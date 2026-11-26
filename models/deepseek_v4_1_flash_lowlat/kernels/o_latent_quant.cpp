@@ -90,7 +90,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         Act input(x + col, typename Act::Shape(M, KTile), typename Act::Stride(M, width));
         TLOAD(src, input);
         if (rotate) {
-            GM<float, M, KTile / 2> cc(c), ss(s);
+            using Table = GM<float, M, KTile / 2>;
+            Table cc(c, typename Table::Shape(M, KTile / 2), typename Table::Stride(M, KTile / 2));
+            Table ss(s, typename Table::Shape(M, KTile / 2), typename Table::Stride(M, KTile / 2));
             TLOAD(cos, cc);
             TLOAD(sin, ss);
         }
