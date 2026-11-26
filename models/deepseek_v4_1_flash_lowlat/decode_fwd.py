@@ -24,14 +24,15 @@ from models.deepseek_v4_1_flash_lowlat.attention import (
 from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES
 from models.deepseek_v4_1_flash_lowlat.compressor import FIXTURE_HISTORY, STATE_RING
 from models.deepseek_v4_1_flash_lowlat.config import (
-    C2A_STORAGE_ROWS, COMPRESSED_CACHE_BYTES, D, DSPARK_TARGET_LAYER_IDS, ENGRAM_K, HC_MULT, HEAD_DIM,
-    INDEX_ROW_BYTES, INDEX_SOURCE_LAYERS, KV_SOURCE_LAYERS, LAYERS, VOCAB, WINDOW_CACHE_BYTES,
+    C2A_STORAGE_ROWS, COMPRESSED_CACHE_BYTES, D, DSPARK_TARGET_LAYER_IDS, ENGRAM_K, EXPERTS, HC_MULT, HEAD_DIM,
+    INDEX_ROW_BYTES, INDEX_SOURCE_LAYERS, KV_SOURCE_LAYERS, LAYERS, ROUTE_TOPK, VOCAB, WINDOW_CACHE_BYTES,
 )
 from models.deepseek_v4_1_flash_lowlat.decode_indexer import POOL, TOP
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.engram import (
     ENGRAM_ROW_WIDTH, ENGRAM_TABLE_ROWS, engram_gate_apply, engram_lookup_async, engram_project_async,
 )
+from models.deepseek_v4_1_flash_lowlat.hc import embed_tokens
 from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
 from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
@@ -42,27 +43,6 @@ from models.deepseek_v4_1_flash_lowlat.validation import audit_collective_codege
 
 EMBED_TILE = 128
 TAP_WIDTH = 3 * D
-
-
-@pl.jit.inline(auto_scope=False)
-def embed_tokens(embedding: pl.Tensor, ids: pl.Tensor, rows: pl.constexpr, vocab_rows: pl.constexpr):
-    x = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
-    pre = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
-    flat = pl.reshape(x, [M_TILE * HC_MULT, D])
-    with pl.spmd(rows, name_hint="embed_tokens", allow_early_resolve=True):
-        row = pl.tile.get_block_idx()
-        token = pl.max(0, pl.min(vocab_rows - 1, pl.read(ids, [row])))
-        for col in pl.range(0, D, EMBED_TILE):
-            value = pl.cast(embedding[token : token + 1, col : col + EMBED_TILE], pl.FP32)
-            for lane in pl.range(HC_MULT):
-                line = row * HC_MULT + lane
-                flat[line : line + 1, col : col + EMBED_TILE] = value
-    with pl.spmd(1, name_hint="embed_identity_mix"):
-        rows_base = pl.tile.get_block_idx()
-        for row in pl.range(rows_base, rows):
-            for lane in pl.range(HC_MULT):
-                pl.write(pre, [row, lane], pl.cast(lane == 0, pl.FP32))
-    return x, pre
 
 
 @pl.jit.inline(auto_scope=False)
@@ -79,8 +59,8 @@ def capture_tap(x: pl.Tensor, request: pl.Tensor, taps: pl.Tensor, col_offset: p
                 )
 
 
-@pl.jit(auto_scope=False)
-def target_decode_rank(
+@pl.jit.inline(auto_scope=False)
+def target_decode_forward(
     norm: pl.Tensor, linear: pl.Tensor, gain: pl.Tensor, bias: pl.Tensor,
     qa: pl.Tensor, sa: pl.Tensor, qb: pl.Tensor, sb: pl.Tensor,
     kv: pl.Tensor, skv: pl.Tensor, qnorm: pl.Tensor, kvnorm: pl.Tensor,
@@ -110,6 +90,8 @@ def target_decode_rank(
     packed_q: pl.constexpr, padded_heads: pl.constexpr, groups: pl.constexpr, o_width: pl.constexpr, inter: pl.constexpr,
     valid: pl.constexpr, vocab: pl.constexpr, engram_n: pl.constexpr, wire_width: pl.constexpr,
     comm_mode: pl.constexpr, use_union_kv: pl.constexpr, table_memory: pl.constexpr,
+    layer_offset: pl.Scalar[pl.INDEX], index_offset: pl.Scalar[pl.INDEX],
+    engram_offset: pl.Scalar[pl.INDEX], head_offset: pl.Scalar[pl.INDEX],
 ):
     """Advance attention and MoE epochs per layer and sparse epochs per publication."""
     lookup_l1 = pl.create_tensor([M_TILE, ENGRAM_K], dtype=pl.BF16)
@@ -122,11 +104,11 @@ def target_decode_rank(
     )
     eng_l1, sq_l1, l1_ready, _ = engram_project_async(
         lookup_l1, engram_wkv[0], engram_codes[0], ones, active, e_value, e_vsig,
-        rank, engram_epoch, tp, rows, width, engram_n, 0,
+        rank, engram_epoch, tp, rows, width, engram_n, engram_offset,
     )
     eng_l14, sq_l14, l14_ready, _ = engram_project_async(
         lookup_l14, engram_wkv[1], engram_codes[1], ones, active, e_value, e_vsig,
-        rank, engram_epoch, tp, rows, width, engram_n, 1,
+        rank, engram_epoch, tp, rows, width, engram_n, engram_offset + 1,
     )
     x, pre = embed_tokens(embedding, token_ids, rows, VOCAB)
     top_bank = pl.create_tensor([8, rows, TOP], dtype=pl.INT32)
@@ -139,13 +121,13 @@ def target_decode_rank(
             updated = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
             x = engram_gate_apply(
                 eng_l1, sq_l1, x, engram_weight[0], updated, e_value, e_vsig, e_stats, e_ssig,
-                rank, engram_epoch, tp, rows, width, rows * HC_MULT, wire_width, l1_ready, 0,
+                rank, engram_epoch, tp, rows, width, rows * HC_MULT, wire_width, l1_ready, engram_offset,
             )
         elif layer == 14:
             updated = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
             x = engram_gate_apply(
                 eng_l14, sq_l14, x, engram_weight[1], updated, e_value, e_vsig, e_stats, e_ssig,
-                rank, engram_epoch, tp, rows, width, rows * HC_MULT, wire_width, l14_ready, 1,
+                rank, engram_epoch, tp, rows, width, rows * HC_MULT, wire_width, l14_ready, engram_offset + 1,
             )
         if layer >= 37:
             tap_col = (layer - 37) * D
@@ -169,7 +151,7 @@ def target_decode_rank(
             cmp[kv_source], idx[kv_source], pages[kv_source], request,
             idxq[index_source], idxs[index_source], idxw[index_source], top_bank[index_source], pool,
             attn_pre, attn_out, a_rs, a_ag, a_sig, row_win, pool_win, i_sig,
-            rank, epoch, index_epoch, layer, layer, index_source, tp, rows, width, heads, q_width,
+            rank, epoch, index_epoch, layer, layer_offset + layer, index_offset + index_source, tp, rows, width, heads, q_width,
             packed_q, padded_heads, groups, o_width, comm_mode, use_union_kv, prior_top, prior_cache, prior_pool,
         )
         next_pre = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
@@ -180,10 +162,57 @@ def target_decode_rank(
             ffn_shared_w1[layer], ffn_shared_s1[layer], ffn_shared_w3[layer], ffn_shared_s3[layer],
             ffn_shared_w2[layer], ffn_shared_s2[layer],
             ffn_w1[layer], ffn_s1[layer], ffn_w3[layer], ffn_s3[layer], ffn_w2[layer], ffn_s2[layer],
-            next_pre, next_state, m_rs, m_ag, m_sig, rank, epoch, tp, rows, width, inter, valid, comm_mode, layer,
+            next_pre, next_state, m_rs, m_ag, m_sig, rank, epoch, tp, rows, width, inter, valid, comm_mode, layer_offset + layer, EXPERTS, ROUTE_TOPK, MAX_ROUTES,
         )
-    sampled = sample_layer(x, pre, head_norm, head_weight, sampled, pairs, h_sig, rank, head_epoch, tp, rows, vocab)
+    sampled = sample_layer(x, pre, head_norm, head_weight, sampled, pairs, h_sig, rank, head_epoch, tp, rows, vocab, head_offset)
     return taps, sampled, cache, cmp, idx, pending
+
+
+@pl.jit(auto_scope=False)
+def target_decode_rank(
+    norm: pl.Tensor, linear: pl.Tensor, gain: pl.Tensor, bias: pl.Tensor, qa: pl.Tensor, sa: pl.Tensor,
+    qb: pl.Tensor, sb: pl.Tensor, kv: pl.Tensor, skv: pl.Tensor, qnorm: pl.Tensor, kvnorm: pl.Tensor,
+    sink: pl.Tensor, wa: pl.Tensor, swa_scale: pl.Tensor, wb: pl.Tensor, swb: pl.Tensor,
+    ffn_norm: pl.Tensor, ffn_linear: pl.Tensor, ffn_coeff_scale: pl.Tensor, ffn_coeff_bias: pl.Tensor,
+    ffn_router: pl.Tensor, ffn_router_bias: pl.Tensor, ffn_shared_w1: pl.Tensor,
+    ffn_shared_s1: pl.Tensor, ffn_shared_w3: pl.Tensor, ffn_shared_s3: pl.Tensor,
+    ffn_shared_w2: pl.Tensor, ffn_shared_s2: pl.Tensor, ffn_w1: pl.Tensor, ffn_s1: pl.Tensor,
+    ffn_w3: pl.Tensor, ffn_s3: pl.Tensor, ffn_w2: pl.Tensor, ffn_s2: pl.Tensor, cmpw: pl.Tensor,
+    cmpgate: pl.Tensor, cmpnorm: pl.Tensor, index_key: pl.Tensor, index_norm: pl.Tensor,
+    idxq: pl.Tensor, idxs: pl.Tensor, idxw: pl.Tensor, embedding: pl.Tensor, token_ids: pl.Tensor,
+    epoch: pl.Tensor, index_epoch: pl.Tensor, engram_epoch: pl.Tensor, head_epoch: pl.Tensor,
+    request: pl.Tensor, ones: pl.Tensor, active: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    slots: pl.Tensor, cache: pl.InOut[pl.Tensor], union_slots: pl.Tensor, key_positions: pl.Tensor,
+    positions: pl.Tensor, cmp_cos: pl.Tensor, cmp_sin: pl.Tensor, ring: pl.Tensor,
+    pending: pl.InOut[pl.Tensor], cmp: pl.InOut[pl.Tensor], idx: pl.InOut[pl.Tensor], pages: pl.Tensor,
+    engram_ids: pl.Tensor, engram_table: pl.Tensor, engram_scales: pl.Tensor, engram_wkv: pl.Tensor,
+    engram_codes: pl.Tensor, engram_weight: pl.Tensor, head_norm: pl.Tensor, head_weight: pl.Tensor,
+    taps: pl.Out[pl.Tensor], sampled: pl.Out[pl.Tensor], a_rs: pld.DistributedTensor,
+    a_ag: pld.DistributedTensor, a_sig: pld.DistributedTensor, m_rs: pld.DistributedTensor,
+    m_ag: pld.DistributedTensor, m_sig: pld.DistributedTensor, row_win: pld.DistributedTensor,
+    pool_win: pld.DistributedTensor, i_sig: pld.DistributedTensor, e_value: pld.DistributedTensor,
+    e_vsig: pld.DistributedTensor, e_stats: pld.DistributedTensor, e_ssig: pld.DistributedTensor,
+    pairs: pld.DistributedTensor, h_sig: pld.DistributedTensor, host_table: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
+    heads: pl.constexpr, q_width: pl.constexpr, packed_q: pl.constexpr, padded_heads: pl.constexpr,
+    groups: pl.constexpr, o_width: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr,
+    vocab: pl.constexpr, engram_n: pl.constexpr, wire_width: pl.constexpr, comm_mode: pl.constexpr,
+    use_union_kv: pl.constexpr, table_memory: pl.constexpr,
+):
+    """Run one target step from caller-managed epoch bases."""
+    return target_decode_forward(
+        norm, linear, gain, bias, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, sink, wa, swa_scale, wb, swb,
+        ffn_norm, ffn_linear, ffn_coeff_scale, ffn_coeff_bias, ffn_router, ffn_router_bias,
+        ffn_shared_w1, ffn_shared_s1, ffn_shared_w3, ffn_shared_s3, ffn_shared_w2, ffn_shared_s2,
+        ffn_w1, ffn_s1, ffn_w3, ffn_s3, ffn_w2, ffn_s2, cmpw, cmpgate, cmpnorm, index_key, index_norm,
+        idxq, idxs, idxw, embedding, token_ids, epoch, index_epoch, engram_epoch, head_epoch, request,
+        ones, active, cos, sin, slots, cache, union_slots, key_positions, positions, cmp_cos, cmp_sin,
+        ring, pending, cmp, idx, pages, engram_ids, engram_table, engram_scales, engram_wkv,
+        engram_codes, engram_weight, head_norm, head_weight, taps, sampled, a_rs, a_ag, a_sig, m_rs,
+        m_ag, m_sig, row_win, pool_win, i_sig, e_value, e_vsig, e_stats, e_ssig, pairs, h_sig,
+        host_table, rank, tp, rows, width, heads, q_width, packed_q, padded_heads, groups, o_width,
+        inter, valid, vocab, engram_n, wire_width, comm_mode, use_union_kv, table_memory, 0, 0, 0, 0,
+    )
 
 
 @pl.jit.host
@@ -320,8 +349,9 @@ def build(g):
 def audit_target_codegen(output, args):
     audit_collective_codegen(output, args.tp, args.comm_mode)
     root = Path(output)
-    unit = root / "next_levels/target_decode_rank"
-    text = (unit / "orchestration/target_decode_rank.cpp").read_text()
+    orchestration, = root.glob("next_levels/*/orchestration/*.cpp")
+    unit = orchestration.parent.parent
+    text = orchestration.read_text()
     embed = text.find("Spmd embed_tokens")
     if embed < 0 or text[:embed].count("Spmd engram_cycle_lookup") != 2:
         raise RuntimeError("both Engram lookups must be submitted before embedding")
@@ -357,7 +387,7 @@ def audit_target_codegen(output, args):
             raise RuntimeError("expected 4+3 owner waiters at both query-owner sites")
 
 
-def run_fixture(g, mode):
+def run_fixture(g, mode, *, token_ids=None, anchor=128):
     from models.deepseek_v4_1_flash_lowlat.collectives import golden_argmax, golden_bands, rank_sum
     from models.deepseek_v4_1_flash_lowlat.compressor import golden_pack, golden_provisional, golden_unpack
     from models.deepseek_v4_1_flash_lowlat.decode_indexer import golden_index_scores, golden_plan, golden_select_index
@@ -370,13 +400,17 @@ def run_fixture(g, mode):
     from models.deepseek_v4_1_flash_lowlat.utils import activation_values, quantize_activation, rms_norm, weight_fixture, weight_values
 
     rng = torch.Generator().manual_seed(128)
-    dim, heads, anchor = 64, 8, 128
+    dim, heads = 64, 8
     positions = torch.arange(anchor, anchor + g.rows)
     key_pos = torch.arange(anchor - 127, anchor + g.rows)
     slots = torch.arange(len(key_pos))
     slots[3] = -1
     length = anchor + g.rows
     x = torch.randn(g.rows, dim, generator=rng).bfloat16().float().unsqueeze(1).repeat(1, HC_MULT, 1)
+    if token_ids is not None:
+        tokens = torch.tensor([*token_ids, *([0] * (g.rows - len(token_ids)))])
+        embedded = torch.sin(tokens[:, None].float() + torch.arange(dim)[None, :] / dim).bfloat16().float()
+        x = embedded.unsqueeze(1).expand(-1, HC_MULT, -1).contiguous()
     incoming = torch.zeros(g.rows, HC_MULT)
     incoming[:, 0] = 1
     norm = torch.ones(dim)

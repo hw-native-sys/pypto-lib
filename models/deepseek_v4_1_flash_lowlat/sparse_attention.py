@@ -57,6 +57,7 @@ def compressed_partials(
     decoded = pl.create_tensor([rows * INDEX_TOPK, HEAD_DIM], dtype=pl.BF16)
     has_keys = pl.create_tensor([jobs, 16], dtype=pl.INT32)
     workers = pl.min(jobs, 2 * pl.system.available_cluster_count())
+    gathered = pl.system.task_invalid()
     if use_union_kv:
         slots = pl.create_tensor([1, UNION_CAP], dtype=pl.INT32)
         remap = pl.create_tensor([rows, INDEX_TOPK], dtype=pl.INT32)
@@ -70,13 +71,15 @@ def compressed_partials(
         union_workers = 2 * pl.system.available_cluster_count()
         with pl.spmd(union_workers, name_hint="sparse_union_fetch", deps=[planned, cache_ready]) as loaded:
             union, dummy = _gather(cache, slots, remap, count, query, union, dummy, UNION_CAP, capacity, 1, 1)
-        with pl.spmd(workers, name_hint="sparse_union_expand", deps=[loaded]) as gathered:
+        with pl.spmd(workers, name_hint="sparse_union_expand", deps=[loaded]) as union_ready:
             decoded, has_keys = _gather(cache, top, remap, count, union, decoded, has_keys,
                                         rows * INDEX_TOPK, capacity, KEY_TILE, 2)
+        gathered = union_ready
     else:
-        with pl.spmd(workers, name_hint="sparse_split_k_gather", deps=[top_ready, cache_ready]) as gathered:
+        with pl.spmd(workers, name_hint="sparse_split_k_gather", deps=[top_ready, cache_ready]) as split_ready:
             decoded, has_keys = _gather(cache, top, top, top, query, decoded, has_keys,
                                         rows * INDEX_TOPK, capacity, KEY_TILE, 0)
+        gathered = split_ready
     qflat = pl.reshape(query, [M_TILE * heads, HEAD_DIM])
     padded_query = pl.create_tensor([rows * padded_heads, HEAD_DIM], dtype=pl.BF16)
     with pl.spmd(rows, name_hint="sparse_pack_query", deps=[qready]) as qpacked:
@@ -160,7 +163,7 @@ def sparse_attention(
     top_ready: pl.Scalar[pl.TASK_ID], cache_ready: pl.Scalar[pl.TASK_ID],
 ):
     win_num, win_stats = window_partials(query, cache, slots, keys, positions, rows, heads,
-                                        packed_q, cache_rows, qready, window_ready)
+                                        packed_q, cache_rows, qready, window_ready, False)
     cmp_num, cmp_stats, done = compressed_partials(query, compressed, top, rows, heads, padded_heads,
                                                    use_union_kv, qready, top_ready, cache_ready)
     return merge_attention(win_num, win_stats, cmp_num, cmp_stats, sink, out,

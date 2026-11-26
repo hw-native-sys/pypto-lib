@@ -172,7 +172,8 @@ __tf__ __aicore__ inline void postprocess(
 #endif
 }
 
-__aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8>& targets) {
+template <typename Slot>
+__aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<Slot, 8>& targets) {
     Batch<bfloat16_t, 512> input;
     Batch<float, 32> cosine, sine;
     Batch<uint8_t, 512> packed;
@@ -202,7 +203,8 @@ __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8
         using PayloadShape = TileShape2D<uint8_t, DYNAMIC, 512>;
         using CodeShape = TileShape2D<uint8_t, DYNAMIC, 32>;
         using RowStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
-        int64_t payload_stride = reinterpret_cast<__gm__ Tensor*>(args[5])->strides[1];
+        auto* descriptor = reinterpret_cast<__gm__ Tensor*>(args[5]);
+        int64_t payload_stride = descriptor->strides[descriptor->ndims - 2];
         int64_t scale_stride = payload_stride;
         auto scale_base = data<uint8_t>(args, 5) + 512;
         GlobalTensor<uint8_t, PayloadShape, RowStride> output_gm(
@@ -219,13 +221,11 @@ __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
 }
-#endif
-} // namespace
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
-#if defined(__DAV_VEC__)
-    Tile<TileType::Vec, int64_t, 1, 128, BLayout::RowMajor, 1, DYNAMIC> slots(128);
-    Vec<int64_t, 8> targets;
+template <typename Slot>
+__aicore__ inline void publish(__gm__ int64_t* args) {
+    Tile<TileType::Vec, Slot, 1, 128, BLayout::RowMajor, 1, DYNAMIC> slots(128);
+    Vec<Slot, 8> targets;
     Vec<bfloat16_t, 512> weight;
     TASSIGN(slots, 15616);
     TASSIGN(targets, 16640);
@@ -239,8 +239,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     for (int base = 0; base < tokens; base += 128) {
         int count = tokens - base < 128 ? tokens - base : 128;
         slots.SetValidCol(count);
-        using SlotGM = GlobalTensor<int64_t, TileShape2D<int64_t, 1, DYNAMIC>, BaseShape2D<int64_t, 1, 128>>;
-        SlotGM slot_gm(data<int64_t>(args, 4) + base, TileShape2D<int64_t, 1, DYNAMIC>(1, count));
+        using SlotGM = GlobalTensor<Slot, TileShape2D<Slot, 1, DYNAMIC>, BaseShape2D<Slot, 1, 128>>;
+        SlotGM slot_gm(data<Slot>(args, 4) + base, TileShape2D<Slot, 1, DYNAMIC>(1, count));
         TLOAD(slots, slot_gm);
         set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
@@ -285,5 +285,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
     if (pending > 0) flush_rows(args, pending, targets);
     pipe_barrier(PIPE_ALL);
+}
+#endif
+}  // namespace
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+#if defined(__DAV_VEC__)
+    auto* slots = reinterpret_cast<__gm__ Tensor*>(args[4]);
+    if (slots->dtype == DataType::INT32) publish<int32_t>(args);
+    else publish<int64_t>(args);
 #endif
 }

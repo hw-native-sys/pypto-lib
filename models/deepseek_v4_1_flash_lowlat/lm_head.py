@@ -28,7 +28,7 @@ SOURCE = KERNELS / "lm_vocab.cpp"
                include_dirs=(pto_isa_include_dir(),))
 def _lm_tiles(
     hidden: pl.Tensor, weight: pl.Tensor, logits: pl.Out[pl.Tensor],
-    score: pl.Out[pl.Tensor], ids: pl.Out[pl.Tensor],
+    score: pl.Out[pl.Tensor], ids: pl.Out[pl.Tensor], active: pl.Tensor,
     base: pl.Scalar[pl.INT32], vocab: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
     full: pl.Scalar[pl.INDEX],
 ) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor]:
@@ -39,7 +39,7 @@ def _lm_tiles(
 def local_lm_head(
     hidden: pl.Tensor, weight: pl.Tensor, logits: pl.Tensor, score: pl.Tensor, ids: pl.Tensor,
     base: pl.Scalar[pl.INT32], vocab: pl.constexpr, rows: pl.constexpr,
-    full: pl.constexpr, dep: pl.Scalar[pl.TASK_ID],
+    full: pl.constexpr, dep: pl.Scalar[pl.TASK_ID], active: pl.Tensor,
 ):
     """Return one FP32 score and global INT32 token per active row."""
     count = (vocab + VOCAB_TILE - 1) // VOCAB_TILE
@@ -47,23 +47,26 @@ def local_lm_head(
     tokens = pl.create_tensor([2 * count * M_TILE, PAIR_WORDS], dtype=pl.INT32)
     workers = pl.min(count, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="lm_vocab_tiles", deps=[dep]) as projected:
-        logits, scores, tokens = _lm_tiles(hidden, weight, logits, scores, tokens, base, vocab, rows, full)
-    with pl.spmd(rows, name_hint="lm_rank_max", deps=[projected]) as ready:
-        row = pl.tile.get_block_idx()
-        best = pl.read(scores, [row, 0])
-        token = pl.read(tokens, [row, 0])
-        for block in pl.range(1, 2 * count):
-            candidate = pl.read(scores, [block * M_TILE + row, 0])
-            new_id = pl.read(tokens, [block * M_TILE + row, 0])
-            if candidate > best or (candidate == best and new_id < token):
-                best = candidate
-                token = new_id
-        score_row = pl.full([1, PAIR_WORDS], dtype=pl.FP32, value=0.0)
-        id_row = pl.full([1, PAIR_WORDS], dtype=pl.INT32, value=0)
-        pl.write(score_row, [0, 0], best)
-        pl.write(id_row, [0, 0], token)
-        score[row : row + 1, :] = score_row
-        ids[row : row + 1, :] = id_row
+        logits, scores, tokens = _lm_tiles(hidden, weight, logits, scores, tokens, active, base, vocab, rows, full)
+    ready = projected
+    if full != 2:
+        with pl.spmd(rows, name_hint="lm_rank_max", deps=[projected]) as folded:
+            row = pl.tile.get_block_idx()
+            best = pl.read(scores, [row, 0])
+            token = pl.read(tokens, [row, 0])
+            for block in pl.range(1, 2 * count):
+                candidate = pl.read(scores, [block * M_TILE + row, 0])
+                new_id = pl.read(tokens, [block * M_TILE + row, 0])
+                if candidate > best or (candidate == best and new_id < token):
+                    best = candidate
+                    token = new_id
+            score_row = pl.full([1, PAIR_WORDS], dtype=pl.FP32, value=0.0)
+            id_row = pl.full([1, PAIR_WORDS], dtype=pl.INT32, value=0)
+            pl.write(score_row, [0, 0], best)
+            pl.write(id_row, [0, 0], token)
+            score[row : row + 1, :] = score_row
+            ids[row : row + 1, :] = id_row
+        ready = folded
     return logits, score, ids, ready
 
 
@@ -74,7 +77,7 @@ def lm_head_entry(
 ):
     """Compute local vocabulary logits and the deterministic per-row winner."""
     start = pl.system.task_invalid()
-    logits, scores, ids, _ = local_lm_head(hidden, weight, logits, scores, ids, 0, vocab, rows, 1, start)
+    logits, scores, ids, _ = local_lm_head(hidden, weight, logits, scores, ids, 0, vocab, rows, 1, start, ids)
     return logits, scores, ids
 
 

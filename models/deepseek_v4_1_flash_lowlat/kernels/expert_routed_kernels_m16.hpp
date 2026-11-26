@@ -110,17 +110,21 @@ __aicore__ inline void run_routed(__gm__ int64_t* args)
     int count_index = args[ScalarBase + 4];
     dcci(counts + count_index, SINGLE_CACHE_LINE);
     int active = counts[count_index];
-    int panels = (width + Lanes * Panel - 1) / (Lanes * Panel);
     int projections = W13 ? 2 : 1;
+    int paired_panels = (width + Lanes * Panel - 1) / (Lanes * Panel);
+    int panels_per_cluster = active * projections * paired_panels < get_block_num(args) ? 1 : Lanes;
+    int panel_width = panels_per_cluster * Panel;
+    int panels = (width + panel_width - 1) / panel_width;
     int items_per_slot = projections * panels;
     for (int work = get_block_idx(args); work < active * items_per_slot; work += get_block_num(args)) {
         int slot = work / items_per_slot;
-        int within = (work % panels) * Lanes * Panel;
+        int within = (work % panels) * panel_width;
         bool up = W13 && (work / panels) % 2 != 0;
         dcci(ids + slot, SINGLE_CACHE_LINE);
         int expert = ids[slot];
         if (expert < 0) continue;
         int col = begin + within;
+        int panel_end = col + panel_width < begin + width ? col + panel_width : begin + width;
 #ifdef __DAV_CUBE__
         Acc<Panel> acc[Lanes];
         TASSIGN(acc[0], 0);
@@ -128,17 +132,17 @@ __aicore__ inline void run_routed(__gm__ int64_t* args)
         if constexpr (W13) {
             IndexedActivation load;
             auto* weight_scale = up ? data<S>(args, 9) : bsc;
-            project_fp4(acc, weight_scale + expert * (k / Group) * n, k, begin + width, col, load, n);
+            project_fp4(acc, weight_scale + expert * (k / Group) * n, k, panel_end, col, load, n);
             auto* out = data<bfloat16_t>(args, up ? 10 : 7) + slot * M * width + within;
-            for (int lane = 0; lane < Lanes && within + lane * Panel < width; ++lane) {
+            for (int lane = 0; lane < Lanes && col + lane * Panel < panel_end; ++lane) {
                 store_acc<bfloat16_t, Panel>(acc[lane], out + lane * Panel, width);
             }
         } else {
             LoadGMActivation load{a + slot * M * k,
                                   reinterpret_cast<__gm__ S*>(asc + slot * M * (k / Group)), k};
-            project_fp4(acc, bsc + expert * (k / Group) * n, k, begin + width, col, load, n);
+            project_fp4(acc, bsc + expert * (k / Group) * n, k, panel_end, col, load, n);
             auto* out = data<float>(args, 7) + slot * M * width + within;
-            for (int lane = 0; lane < Lanes && within + lane * Panel < width; ++lane) {
+            for (int lane = 0; lane < Lanes && col + lane * Panel < panel_end; ++lane) {
                 store_acc<float, Panel>(acc[lane], out + lane * Panel, width);
             }
         }
@@ -147,10 +151,10 @@ __aicore__ inline void run_routed(__gm__ int64_t* args)
         if constexpr (W13) {
             dcci(counts + slot, SINGLE_CACHE_LINE);
             PrepareIndexedActivation prepare{a, asc, tokens + slot * M, counts[slot], k};
-            produce_fp4(weight, k, begin + width, col, prepare, n);
+            produce_fp4(weight, k, panel_end, col, prepare, n);
         } else {
             NoActivation prepare;
-            produce_fp4(weight, k, begin + width, col, prepare, n);
+            produce_fp4(weight, k, panel_end, col, prepare, n);
         }
 #endif
     }

@@ -77,7 +77,7 @@ def attention(
     attn_ready = pl.system.task_invalid()
     if layer < 2:
         attended, ready = swa(query, cache, union_slots, key_positions, positions, sink, attended,
-                              rows, heads, packed_q, CACHE_ROWS, q_ready, window_ready)
+                              rows, heads, packed_q, CACHE_ROWS, q_ready, window_ready, False)
         attn_ready = ready
     else:
         if layer == 2 or layer == 8 or layer == 14:

@@ -92,12 +92,13 @@ def audit_collective_codegen(output, tp, mode):
         raise RuntimeError("missing epoch-minus-two reuse wait argument")
 
 
-def validate(entry, build, check, *, distributed=False, comm_modes=(), variants=None, audit=None):
+def validate(entry, build, check, *, distributed=False, comm_modes=(), variants=None, audit=None,
+             row_choices=VERIFY_ROWS):
     """Run independent CPU checks, PyPTO codegen, or CCEC assembly."""
     parser = argparse.ArgumentParser(description=entry.__doc__)
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("--tp", type=int, choices=TP_CHOICES, default=8)
-    parser.add_argument("--rows", type=int, choices=VERIFY_ROWS, default=6)
+    parser.add_argument("--rows", type=int, choices=row_choices, default=6)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime", choices=["percounter", "tmr"], default="percounter")
     parser.add_argument("--offline", action="store_true", help="Compile and link kernels with CCEC")

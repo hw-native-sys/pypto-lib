@@ -16,8 +16,8 @@ import torch
 from golden import ScalarSpec, TensorSpec
 
 from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, publish_argmax, reduce_argmax
-from models.deepseek_v4_1_flash_lowlat.config import D, HEAD_DIM, HC_MULT, O_LORA
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS, WINDOW_UNION
+from models.deepseek_v4_1_flash_lowlat.config import D, EXPERTS, HEAD_DIM, HC_MULT, O_LORA, ROUTE_TOPK
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, SIGNAL_WORDS, WINDOW_UNION
 from models.deepseek_v4_1_flash_lowlat.hc import hc_collapse_norm, hc_project
 from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS, local_lm_head
 from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
@@ -58,7 +58,7 @@ def attention_layer(
     )
     attended = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
     attended, attn_ready = swa(query, cache, union_slots, keys, positions, sink, attended,
-                              rows, heads, packed_q, CACHE_ROWS, q_ready, kv_ready)
+                              rows, heads, packed_q, CACHE_ROWS, q_ready, kv_ready, False)
     a, s, ready = o_latent(attended, cos, sin, ones, active, woa, soa,
                            rows, heads, groups, q_width, o_width, attn_ready)
     o_project(a, s, wob, sob, x, post, comb, output, rs, ag, signal,
@@ -71,7 +71,7 @@ def sample_layer(
     x: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, weight: pl.Tensor, result: pl.Tensor,
     pairs: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
-    tp: pl.constexpr, rows: pl.constexpr, vocab: pl.constexpr,
+    tp: pl.constexpr, rows: pl.constexpr, vocab: pl.constexpr, epoch_offset: pl.Scalar[pl.INDEX],
 ):
     z = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
     z, ready = hc_collapse_norm(x, incoming, norm, z, rows)
@@ -79,9 +79,9 @@ def sample_layer(
     ids = pl.create_tensor([rows, PAIR_WORDS], dtype=pl.INT32)
     unused = pl.create_tensor([1, PAIR_WORDS], dtype=pl.FP32)
     base = pl.cast(rank * vocab, pl.INT32)
-    unused, scores, ids, projected = local_lm_head(z, weight, unused, scores, ids, base, vocab, rows, 0, ready)
-    publish_argmax(scores, ids, pairs, signal, rank, epoch_state, tp, rows, projected, 0)
-    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, projected, 0)
+    unused, scores, ids, projected = local_lm_head(z, weight, unused, scores, ids, base, vocab, rows, 0, ready, ids)
+    publish_argmax(scores, ids, pairs, signal, rank, epoch_state, tp, rows, projected, epoch_offset)
+    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, projected, epoch_offset)
     return result
 
 
@@ -120,10 +120,10 @@ def single_layer_rank(
         attn_state, attn_pre, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
         shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
         w1, s1, w3, s3, w2, s2, moe_pre, moe_state, m_rs, m_ag, m_signal, rank, epoch_state,
-        tp, rows, width, inter, valid, comm_mode, 0,
+        tp, rows, width, inter, valid, comm_mode, 0, EXPERTS, ROUTE_TOPK, MAX_ROUTES,
     )
     sampled = sample_layer(moe_state, moe_pre, norm, head_weight, sampled,
-                           pairs, head_signal, rank, epoch_state, tp, rows, vocab)
+                           pairs, head_signal, rank, epoch_state, tp, rows, vocab, 0)
     return sampled, cache, attn_pre, attn_state, moe_pre, moe_state
 
 

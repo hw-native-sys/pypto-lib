@@ -41,6 +41,7 @@ def window_partials(
     query_positions: pl.Tensor,
     rows: pl.constexpr, heads: pl.constexpr, packed_q: pl.constexpr, cache_rows: pl.constexpr,
     query_ready: pl.Scalar[pl.TASK_ID], published: pl.Scalar[pl.TASK_ID],
+    full_block: pl.constexpr = False,
 ):
     """Gather one 133-row union and apply independent sliding and future masks."""
     query_width = heads * HEAD_DIM
@@ -82,7 +83,10 @@ def window_partials(
                     key_id = start + lane
                     key = pl.read(key_positions, [0, key_id])
                     slot = pl.read(part_slots, [0, lane])
-                    if token >= rows or key_id >= WINDOW_UNION or slot < 0 or slot >= cache_rows or key > pos or key <= pos - WINDOW:
+                    outside = False
+                    if not full_block:
+                        outside = key > pos or key <= pos - WINDOW
+                    if token >= rows or key_id >= WINDOW_UNION or slot < 0 or slot >= cache_rows or outside:
                         pl.write(values, [0, lane], pl.cast(-3.402823e38, pl.FP32))
                 cols = pl.reshape(values, [KEY_TILE // 8, 8])
                 maxima = pl.col_max(cols)
@@ -170,9 +174,10 @@ def swa(
     query_positions: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
     rows: pl.constexpr, heads: pl.constexpr, packed_q: pl.constexpr, cache_rows: pl.constexpr,
     query_ready: pl.Scalar[pl.TASK_ID], published: pl.Scalar[pl.TASK_ID],
+    full_block: pl.constexpr = False,
 ):
     num, stats = window_partials(query, cache, slots, key_positions, query_positions, rows, heads,
-                                 packed_q, cache_rows, query_ready, published)
+                                 packed_q, cache_rows, query_ready, published, full_block)
     start = pl.system.task_invalid()
     return merge_attention(num, stats, num, stats, sink, output, heads, packed_q, 0, heads, start)
 

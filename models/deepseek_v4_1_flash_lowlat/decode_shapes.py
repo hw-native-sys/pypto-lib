@@ -10,7 +10,10 @@
 
 from dataclasses import dataclass
 
-from models.deepseek_v4_1_flash_lowlat.config import D, HEADS, INTER, O_GROUPS, ROUTE_TOPK, VOCAB, WINDOW
+from models.deepseek_v4_1_flash_lowlat.config import (
+    D, DSPARK_MAX_ROUTES, DSPARK_ROUTE_TOPK, DSPARK_ROUTED_EXPERTS, DSPARK_SPEC_TOKENS,
+    EXPERTS, HEADS, INTER, O_GROUPS, ROUTE_TOPK, VOCAB, WINDOW,
+)
 
 TP_CHOICES = (1, 2, 4, 8)
 VERIFY_ROWS = (1, 6)
@@ -32,8 +35,20 @@ class DecodeShape:
     rows: int = 6
 
     def __post_init__(self):
-        if self.tp not in TP_CHOICES or self.rows not in VERIFY_ROWS:
-            raise ValueError(f"unsupported TP/verify width: {self.tp}/{self.rows}")
+        if self.tp not in TP_CHOICES or self.rows not in (*VERIFY_ROWS, DSPARK_SPEC_TOKENS):
+            raise ValueError(f"unsupported TP/decode width: {self.tp}/{self.rows}")
+
+    @property
+    def experts_count(self):
+        return DSPARK_ROUTED_EXPERTS if self.rows == DSPARK_SPEC_TOKENS else EXPERTS
+
+    @property
+    def route_topk(self):
+        return DSPARK_ROUTE_TOPK if self.rows == DSPARK_SPEC_TOKENS else ROUTE_TOPK
+
+    @property
+    def max_routes(self):
+        return DSPARK_MAX_ROUTES if self.rows == DSPARK_SPEC_TOKENS else MAX_ROUTES
 
     @property
     def local_h(self):

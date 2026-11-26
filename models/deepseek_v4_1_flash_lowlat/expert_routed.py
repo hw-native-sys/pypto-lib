@@ -15,8 +15,8 @@ import torch
 from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
-from models.deepseek_v4_1_flash_lowlat.config import D, INTER, ROUTE_TOPK, SWIGLU_LIMIT
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE
+from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, INTER, SWIGLU_LIMIT
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, VERIFY_ROWS
 from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, golden_route_group, route_group
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, activate
 from models.deepseek_v4_1_flash_lowlat.utils import FP8, activation_values, quantize_activation, weight_fixture, weight_values
@@ -55,30 +55,30 @@ def routed_hidden(
     a: pl.Tensor, a_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
     expert_ids: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor, weights: pl.Tensor,
     inter: pl.constexpr, valid: pl.constexpr,
-    plan: pl.Scalar[pl.TASK_ID], quantized: pl.Scalar[pl.TASK_ID],
+    plan: pl.Scalar[pl.TASK_ID], quantized: pl.Scalar[pl.TASK_ID], max_routes: pl.constexpr = MAX_ROUTES,
 ):
     """Project W1 and W3 in 64-column N panels and quantize the gated result."""
-    projected_gate = pl.create_tensor([MAX_ROUTES, M_TILE, inter], dtype=pl.BF16)
-    projected_up = pl.create_tensor([MAX_ROUTES, M_TILE, inter], dtype=pl.BF16)
+    projected_gate = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.BF16)
+    projected_up = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.BF16)
     workers = pl.system.available_cluster_count()
     with pl.spmd(workers, name_hint="routed_w13", deps=[plan, quantized]) as projected:
         projected_gate, projected_up = _routed_w13(
             a, a_scale, w1, s1, expert_ids, counts, tokens, projected_gate, w3, s3, projected_up,
-            D, inter, inter, 0, MAX_ROUTES,
+            D, inter, inter, 0, max_routes,
         )
-    return activate(projected_gate, projected_up, weights, counts, inter, valid, MAX_ROUTES, projected, projected)
+    return activate(projected_gate, projected_up, weights, counts, inter, valid, max_routes, projected, projected)
 
 
 @pl.jit.inline(auto_scope=False)
 def routed_band(
     a: pl.Tensor, a_scale: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor, expert_ids: pl.Tensor, counts: pl.Tensor,
     tokens: pl.Tensor, out: pl.Tensor, inter: pl.constexpr, width: pl.constexpr,
-    begin: pl.Scalar[pl.INDEX], activated: pl.Scalar[pl.TASK_ID],
+    begin: pl.Scalar[pl.INDEX], activated: pl.Scalar[pl.TASK_ID], max_routes: pl.constexpr = MAX_ROUTES,
 ):
     """Project an independent W2 band with FP32 accumulation and writeback."""
     with pl.spmd(pl.system.available_cluster_count(), name_hint="routed_w2_band", deps=[activated], allow_early_resolve=True) as ready:
         out = _routed(a, a_scale, w2, s2, expert_ids, counts, tokens, out,
-                      inter, D, width, begin, MAX_ROUTES)
+                      inter, D, width, begin, max_routes)
     return out, ready
 
 
@@ -97,13 +97,14 @@ def routed_entry(
     expert_ids: pl.Out[pl.Tensor], counts: pl.Out[pl.Tensor], tokens: pl.Out[pl.Tensor],
     route_weight: pl.Out[pl.Tensor], reverse: pl.Out[pl.Tensor], out: pl.Out[pl.Tensor],
     rows: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr, band: pl.constexpr,
+    route_topk: pl.constexpr, max_routes: pl.constexpr,
 ):
     """Compile compact routing, direct-indexed W13, and FP32 W2."""
     start = pl.system.task_invalid()
-    plan = route_group(ids, weights, expert_ids, counts, tokens, route_weight, reverse, rows, start)
+    plan = route_group(ids, weights, expert_ids, counts, tokens, route_weight, reverse, rows, start, route_topk, max_routes)
     h, hs, activated = routed_hidden(a, a_scale, w1, s1, w3, s3,
-                                    expert_ids, counts, tokens, route_weight, inter, valid, plan, start)
-    out, _ = routed_band(h, hs, w2, s2, expert_ids, counts, tokens, out, inter, band, 0, activated)
+                                    expert_ids, counts, tokens, route_weight, inter, valid, plan, start, max_routes)
+    out, _ = routed_band(h, hs, w2, s2, expert_ids, counts, tokens, out, inter, band, 0, activated, max_routes)
     return expert_ids, counts, tokens, route_weight, reverse, out
 
 
@@ -122,14 +123,16 @@ def build(g):
         TensorSpec("s2", [experts, g.inter_pad // 32, D], torch.uint8),
         TensorSpec("expert_ids", [1, 64], torch.int32),
         TensorSpec("counts", [1, 64], torch.int32),
-        TensorSpec("tokens", [MAX_ROUTES, M_TILE], torch.int32),
-        TensorSpec("route_weight", [MAX_ROUTES, M_TILE], torch.float32),
+        TensorSpec("tokens", [g.max_routes, M_TILE], torch.int32),
+        TensorSpec("route_weight", [g.max_routes, M_TILE], torch.float32),
         TensorSpec("reverse", [g.rows, ROUTE_STRIDE], torch.int32),
-        TensorSpec("out", [MAX_ROUTES, M_TILE, g.local_d], torch.float32),
+        TensorSpec("out", [g.max_routes, M_TILE, g.local_d], torch.float32),
         ScalarSpec("rows", torch.int32, g.rows),
         ScalarSpec("inter", torch.int32, g.inter_pad),
         ScalarSpec("valid", torch.int32, g.inter_valid),
         ScalarSpec("band", torch.int32, g.local_d),
+        ScalarSpec("route_topk", torch.int32, g.route_topk),
+        ScalarSpec("max_routes", torch.int32, g.max_routes),
     ]
 
 
@@ -157,12 +160,38 @@ def check(g):
     for part in parts[1:]:
         total += part
     torch.testing.assert_close(total, unsharded, atol=3e-6, rtol=3e-5)
-    repeated = torch.zeros(g.rows, ROUTE_TOPK, dtype=torch.int32)
+    repeated = torch.zeros(g.rows, g.route_topk, dtype=torch.int32)
     slot_ids, tokens, _, _ = golden_route_group(repeated, torch.ones_like(repeated).float())
-    assert len(slot_ids) == (g.rows * ROUTE_TOPK + M_TILE - 1) // M_TILE
-    assert sum(map(len, tokens)) == g.rows * ROUTE_TOPK
+    assert len(slot_ids) == (g.rows * g.route_topk + M_TILE - 1) // M_TILE
+    assert sum(map(len, tokens)) == g.rows * g.route_topk
     assert not golden_route_group(repeated.fill_(-1), torch.ones_like(repeated).float())[0]
 
 
+def check_n_split(g):
+    """Verify identical K reductions after adaptive W1/W3 and W2 panel scheduling."""
+    rng = torch.Generator().manual_seed(179)
+    valid = g.inter_valid
+    k = g.inter_pad
+    for experts, active in ((6, 6), (15, 3), (15, 5), (15, 15)):
+        for clusters in (32, 36):
+            for cols, width, projections in ((64, k, 2), (k, g.local_d, 1)):
+                if cols == 64:
+                    lhs = torch.randint(-2, 3, (active, 5, cols), generator=rng).float()
+                else:
+                    lhs = torch.randint(-2, 3, (active, 5, cols), generator=rng).float()
+                    lhs[..., valid:] = 0
+                rhs = torch.randint(-2, 3, (active, projections, cols, width), generator=rng).float()
+                want = lhs[:, None] @ rhs
+                panel = 64 if active * projections * ((width + 127) // 128) < clusters else 128
+                result = torch.empty_like(want)
+                jobs = [(ex, projection, col) for ex in range(active) for projection in range(projections)
+                        for col in range(0, width, panel)]
+                for worker in range(clusters):
+                    for ex, projection, col in jobs[worker::clusters]:
+                        result[ex, projection, :, col:col + panel] = lhs[ex] @ rhs[ex, projection, :, col:col + panel]
+                assert active <= experts
+                torch.testing.assert_close(result, want, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
-    validate(routed_entry, build, check)
+    validate(routed_entry, build, check, row_choices=(*VERIFY_ROWS, DSPARK_SPEC_TOKENS))

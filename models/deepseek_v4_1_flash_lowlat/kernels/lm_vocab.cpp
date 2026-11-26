@@ -7,54 +7,18 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
-#include "mxfp8_projection_m16.hpp"
+#include "bf16_vocab.hpp"
 
 using namespace dsv41;
 
 namespace {
 constexpr int D = 5120;
 constexpr int VocabTile = 128;
-constexpr int KChunk = 128;
 constexpr int PairStride = 16;
 constexpr int LogitsReady = 0;
 constexpr int LogitsFree = 1;
 
 #ifdef __DAV_CUBE__
-template <int NT>
-__aicore__ inline void project(__gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, Acc<NT>& acc)
-{
-    MatNZ<bfloat16_t, M, KChunk> am;
-    using BMat = Tile<TileType::Mat, bfloat16_t, KChunk, NT, BLayout::RowMajor, KChunk, NT,
-                      SLayout::ColMajor>;
-    BMat bm;
-    TileLeft<bfloat16_t, M, KChunk> a;
-    TileRight<bfloat16_t, KChunk, NT> b;
-    TASSIGN(am, 0);
-    TASSIGN(bm, M * KChunk * sizeof(bfloat16_t));
-    TASSIGN(a, 0);
-    TASSIGN(b, 0);
-    using X = GM<bfloat16_t, M, KChunk>;
-    using W = GM<bfloat16_t, KChunk, NT, Layout::DN>;
-    for (int offset = 0; offset < D; offset += KChunk) {
-        X ga(x + offset, typename X::Shape(M, KChunk), typename X::Stride(M, D));
-        W gw(weight + offset, typename W::Shape(KChunk, NT), typename W::Stride(D, NT));
-        TLOAD(am, ga);
-        TLOAD<TLoadL2Hint::NotAllocKeep>(bm, gw);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-        TMOV(a, am);
-        TMOV(b, bm);
-        set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-        if (offset == 0) TMATMUL(acc, a, b);
-        else TMATMUL_ACC(acc, acc, a, b);
-        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-    }
-}
-
 template <int NT>
 __aicore__ inline void cube(__gm__ int64_t* args, int col)
 {
@@ -62,7 +26,21 @@ __aicore__ inline void cube(__gm__ int64_t* args, int col)
     TASSIGN(acc, 0);
     auto* hidden = data<bfloat16_t>(args, 0);
     auto* weight = data<bfloat16_t>(args, 1) + col * D;
-    project<NT>(hidden, weight, acc);
+    project<NT, D>(hidden, weight, acc);
+    if (args[9] == 2) {
+        int rows = args[8];
+        TileAcc<float, M, NT, DYNAMIC, NT> prefix(rows);
+        TASSIGN(prefix, 0);
+        using Shape = TileShape2D<float, DYNAMIC, NT>;
+        using RowStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+        GlobalTensor<float, Shape, RowStride> dst(data<float>(args, 2) + col, Shape(rows, NT),
+                                                  RowStride(1, 1, 1, args[7], 1));
+        set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        TSTORE(dst, prefix);
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
     using Lane = Tile<TileType::Vec, float, M, NT / 2>;
     Lane local;
     TASSIGN(local, 0);
@@ -71,7 +49,7 @@ __aicore__ inline void cube(__gm__ int64_t* args, int col)
     TINSERT<Lane, Acc<NT>, AccToVecMode::DualModeSplitN>(local, acc, 0, 0);
     set_intra_block(PIPE_FIX, LogitsReady);
     set_intra_block(PIPE_FIX, LogitsReady + LaneEventOffset);
-    if (args[8]) store_acc<float, NT>(acc, data<float>(args, 2) + col, args[6]);
+    if (args[9]) store_acc<float, NT>(acc, data<float>(args, 2) + col, args[7]);
     wait_intra_block(PIPE_FIX, LogitsFree);
     wait_intra_block(PIPE_FIX, LogitsFree + LaneEventOffset);
     pipe_barrier(PIPE_ALL);
@@ -92,8 +70,8 @@ __aicore__ inline void vector(__gm__ int64_t* args, int col, int task)
     TASSIGN(ids, 5120);
     wait_intra_block(PIPE_S, LogitsReady);
     int lane = get_subblockid();
-    int rows = args[7];
-    int base = args[5] + col + lane * Half;
+    int rows = args[8];
+    int base = args[6] + col + lane * Half;
     TEXPANDS(scores, 0.0f);
     TEXPANDS(ids, static_cast<int32_t>(0));
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
@@ -130,7 +108,16 @@ __aicore__ inline void vector(__gm__ int64_t* args, int col, int task)
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
-    int size = args[6];
+    if (args[9] == 2) {
+#ifdef __DAV_VEC__
+        return;
+#else
+        auto* active = data<int32_t>(args, 5);
+        dcci(active, SINGLE_CACHE_LINE);
+        if (*active != args[8]) return;
+#endif
+    }
+    int size = args[7];
     int tasks = (size + VocabTile - 1) / VocabTile;
     for (int task = get_block_idx(args); task < tasks; task += get_block_num(args)) {
         int col = task * VocabTile;

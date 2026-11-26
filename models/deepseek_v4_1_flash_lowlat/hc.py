@@ -30,6 +30,27 @@ D_INV = 1.0 / D
 HC_WIDTH_INV = 1.0 / HC_WIDTH
 
 
+@pl.jit.inline(auto_scope=False)
+def embed_tokens(embedding: pl.Tensor, ids: pl.Tensor, rows: pl.constexpr, vocab_rows: pl.constexpr):
+    x = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
+    pre = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
+    flat = pl.reshape(x, [M_TILE * HC_MULT, D])
+    with pl.spmd(rows, name_hint="embed_tokens", allow_early_resolve=True):
+        row = pl.tile.get_block_idx()
+        token = pl.max(0, pl.min(vocab_rows - 1, pl.read(ids, [row])))
+        for col in pl.range(0, D, RMS_TILE):
+            value = pl.cast(embedding[token : token + 1, col : col + RMS_TILE], pl.FP32)
+            for lane in pl.range(HC_MULT):
+                line = row * HC_MULT + lane
+                flat[line : line + 1, col : col + RMS_TILE] = value
+    with pl.spmd(1, name_hint="embed_identity_mix"):
+        rows_base = pl.tile.get_block_idx()
+        for row in pl.range(rows_base, rows):
+            for lane in pl.range(HC_MULT):
+                pl.write(pre, [row, lane], pl.cast(lane == 0, pl.FP32))
+    return x, pre
+
+
 @pl.jit.extern(core_type="aic", source=KERNELS / "hc_linear.cpp", include_dirs=(pto_isa_include_dir(),))
 def _hc_linear(
     x: pl.Tensor, weight: pl.Tensor, parts: pl.Out[pl.Tensor],

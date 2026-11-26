@@ -16,8 +16,8 @@ import torch
 from golden import ScalarSpec, TensorSpec
 
 from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, mesh_band, publish_band, release_lane, wait_reuse
-from models.deepseek_v4_1_flash_lowlat.config import D, EXPERTS, HC_MIX, HC_MULT, ROUTE_TOPK
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, SIGNAL_WORDS
+from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, EXPERTS, HC_MIX, HC_MULT, ROUTE_TOPK
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, SIGNAL_WORDS, VERIFY_ROWS
 from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_band, routed_hidden
 from models.deepseek_v4_1_flash_lowlat.expert_shared import shared_hidden
 from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, gate, route_group
@@ -35,9 +35,10 @@ def combine_band(
     shared: pl.Tensor, experts: pl.Tensor, reverse: pl.Tensor, out: pl.Tensor,
     rows: pl.constexpr, width: pl.constexpr,
     shared_ready: pl.Scalar[pl.TASK_ID], routed_ready: pl.Scalar[pl.TASK_ID],
+    route_topk: pl.constexpr, max_routes: pl.constexpr,
 ):
     """Accumulate route entries in top-k order without narrowing W2 partials."""
-    flat = pl.reshape(experts, [MAX_ROUTES * M_TILE, width])
+    flat = pl.reshape(experts, [max_routes * M_TILE, width])
     tiles = width // COMBINE_TILE
     workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="moe_combine_band", deps=[shared_ready, routed_ready], allow_early_resolve=True) as ready:
@@ -45,7 +46,7 @@ def combine_band(
             row = item // tiles
             col = item % tiles * COMBINE_TILE
             acc = shared[row : row + 1, col : col + COMBINE_TILE]
-            for choice in pl.range(ROUTE_TOPK):
+            for choice in pl.range(route_topk):
                 route = pl.read(reverse, [row, choice])
                 if route >= 0:
                     part = flat[route : route + 1, col : col + COMBINE_TILE]
@@ -61,15 +62,16 @@ def moe_partial_band(
     experts: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor, reverse: pl.Tensor,
     rows: pl.constexpr, inter: pl.constexpr, width: pl.constexpr, col: pl.Scalar[pl.INDEX],
     shared_ready: pl.Scalar[pl.TASK_ID], routed_ready: pl.Scalar[pl.TASK_ID],
+    route_topk: pl.constexpr, max_routes: pl.constexpr,
 ):
     shared = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
     shared, projected_shared = project_band(
         h_shared, s_shared, shared_w2, shared_s2, shared, inter, D, width, SHARED_TILE, col, shared_ready)
-    partial = pl.create_tensor([MAX_ROUTES, M_TILE, width], dtype=pl.FP32)
+    partial = pl.create_tensor([max_routes, M_TILE, width], dtype=pl.FP32)
     partial, projected_routed = routed_band(
-        h_routed, s_routed, w2, s2, experts, counts, tokens, partial, inter, width, col, routed_ready)
+        h_routed, s_routed, w2, s2, experts, counts, tokens, partial, inter, width, col, routed_ready, max_routes)
     band = pl.create_tensor([rows, width], dtype=pl.FP32)
-    return combine_band(shared, partial, reverse, band, rows, width, projected_shared, projected_routed)
+    return combine_band(shared, partial, reverse, band, rows, width, projected_shared, projected_routed, route_topk, max_routes)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -86,6 +88,8 @@ def moe_layer(
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr,
     comm_mode: pl.constexpr,
     epoch_offset: pl.Scalar[pl.INDEX] = 0,
+    experts_count: pl.constexpr = EXPERTS, route_topk: pl.constexpr = ROUTE_TOPK,
+    max_routes: pl.constexpr = MAX_ROUTES,
 ):
     """Overlap independent branches and publish each remote band before the local band."""
     post = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
@@ -98,15 +102,16 @@ def moe_layer(
         data, scales, ones, active, shared_w1, shared_s1, shared_w3, shared_s3, inter, valid, quantized)
     ids = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.INT32)
     weights = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.FP32)
-    ids, weights, gated = gate(normalized, router, router_bias, ids, weights, rows, norm_ready)
+    ids, weights, gated = gate(normalized, router, router_bias, ids, weights, rows, norm_ready,
+                               experts_count, route_topk, active, rows == DSPARK_SPEC_TOKENS)
     experts = pl.create_tensor([1, 64], dtype=pl.INT32)
     counts = pl.create_tensor([1, 64], dtype=pl.INT32)
-    tokens = pl.create_tensor([MAX_ROUTES, M_TILE], dtype=pl.INT32)
-    route_weights = pl.create_tensor([MAX_ROUTES, M_TILE], dtype=pl.FP32)
+    tokens = pl.create_tensor([max_routes, M_TILE], dtype=pl.INT32)
+    route_weights = pl.create_tensor([max_routes, M_TILE], dtype=pl.FP32)
     reverse = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.INT32)
-    routed = route_group(ids, weights, experts, counts, tokens, route_weights, reverse, rows, gated)
+    routed = route_group(ids, weights, experts, counts, tokens, route_weights, reverse, rows, gated, route_topk, max_routes)
     h_routed, s_routed, routed_ready = routed_hidden(
-        data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights, inter, valid, routed, quantized)
+        data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights, inter, valid, routed, quantized, max_routes)
     stride = tp * (tp + 2)
     ack_slot = tp * (tp + 1)
     reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride, epoch_offset)
@@ -116,7 +121,7 @@ def moe_layer(
             col = owner * width
             band, combined = moe_partial_band(
                 h_shared, s_shared, shared_w2, shared_s2, h_routed, s_routed, w2, s2,
-                experts, counts, tokens, reverse, rows, inter, width, col, shared_ready, routed_ready)
+                experts, counts, tokens, reverse, rows, inter, width, col, shared_ready, routed_ready, route_topk, max_routes)
             reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
             reduced, received = mesh_band(band, rs, signal, reduced, rank, epoch_state, owner,
                                           tp, rows, width, combined, reusable, epoch_offset)
@@ -128,13 +133,13 @@ def moe_layer(
             col = owner * width
             band, combined = moe_partial_band(
                 h_shared, s_shared, shared_w2, shared_s2, h_routed, s_routed, w2, s2,
-                experts, counts, tokens, reverse, rows, inter, width, col, shared_ready, routed_ready)
+                experts, counts, tokens, reverse, rows, inter, width, col, shared_ready, routed_ready, route_topk, max_routes)
             publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
                          tp, rows, width, combined, reusable, epoch_offset)
         local_col = rank * width
         local, combined = moe_partial_band(
             h_shared, s_shared, shared_w2, shared_s2, h_routed, s_routed, w2, s2,
-            experts, counts, tokens, reverse, rows, inter, width, local_col, shared_ready, routed_ready)
+            experts, counts, tokens, reverse, rows, inter, width, local_col, shared_ready, routed_ready, route_topk, max_routes)
         consumed = rsag_post(local, x, post, comb, output, rs, ag, signal,
                              rank, epoch_state, tp, rows, width, combined, mixes, reusable, epoch_offset)
     release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, epoch_offset)
@@ -153,13 +158,13 @@ def moe_rank(
     rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr,
-    comm_mode: pl.constexpr,
+    experts_count: pl.constexpr, route_topk: pl.constexpr, max_routes: pl.constexpr, comm_mode: pl.constexpr,
 ):
     return moe_layer(
         x, incoming, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
         shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
         w1, s1, w3, s3, w2, s2, next_pre, output, rs, ag, signal, rank, epoch_state,
-        tp, rows, width, inter, valid, comm_mode, 0,
+        tp, rows, width, inter, valid, comm_mode, 0, experts_count, route_topk, max_routes,
     )
 
 
@@ -173,7 +178,7 @@ def moe_entry(
     w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
     next_pre: pl.Out[pl.Tensor], output: pl.Out[pl.Tensor], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr,
-    comm_mode: pl.constexpr,
+    experts_count: pl.constexpr, route_topk: pl.constexpr, max_routes: pl.constexpr, comm_mode: pl.constexpr,
 ):
     """Compile the TP MoE sublayer with an independent band publication DAG."""
     rs_rows = LANES * tp * rows
@@ -193,14 +198,14 @@ def moe_entry(
             ones[rank], active[rank], router[rank], router_bias[rank],
             shared_w1[rank], shared_s1[rank], shared_w3[rank], shared_s3[rank], shared_w2[rank], shared_s2[rank],
             w1[rank], s1[rank], w3[rank], s3[rank], w2[rank], s2[rank],
-            next_pre[rank], output[rank], rs, ag, signal, rank, epoch_state[rank], tp, rows, width, inter, valid, comm_mode,
-            device=rank,
+            next_pre[rank], output[rank], rs, ag, signal, rank, epoch_state[rank], tp, rows, width, inter, valid,
+            experts_count, route_topk, max_routes, comm_mode, device=rank,
         )
     return next_pre, output
 
 
 def build(g):
-    experts, tp = EXPERTS, g.tp
+    experts, tp = g.experts_count, g.tp
     k = g.inter_pad
     specs = [
         ("x", (M_TILE, HC_MULT, D), torch.float32),
@@ -222,7 +227,8 @@ def build(g):
         ("next_pre", (g.rows, HC_MULT), torch.float32),
         ("output", (M_TILE, HC_MULT, D), torch.float32),
     ]
-    scalars = [("tp", tp), ("rows", g.rows), ("width", g.local_d), ("inter", k), ("valid", g.inter_valid)]
+    scalars = [("tp", tp), ("rows", g.rows), ("width", g.local_d), ("inter", k), ("valid", g.inter_valid), ("experts_count", g.experts_count),
+               ("route_topk", g.route_topk), ("max_routes", g.max_routes)]
     return [
         *(TensorSpec(name, [tp, *shape], dtype) for name, shape, dtype in specs),
         TensorSpec("epoch_state", [tp, 1], torch.int32, init_value=torch.ones),
@@ -256,4 +262,5 @@ def check(g):
 
 
 if __name__ == "__main__":
-    validate(moe_entry, build, check, distributed=True, comm_modes=COMM_MODES)
+    validate(moe_entry, build, check, distributed=True, comm_modes=COMM_MODES,
+             row_choices=(*VERIFY_ROWS, DSPARK_SPEC_TOKENS))
