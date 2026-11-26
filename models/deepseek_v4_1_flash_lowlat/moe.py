@@ -21,8 +21,8 @@ from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, 
 from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_band, routed_hidden
 from models.deepseek_v4_1_flash_lowlat.expert_shared import shared_hidden
 from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, gate, route_group
-from models.deepseek_v4_1_flash_lowlat.hc import collective_post, hc_collapse_norm, hc_project
-from models.deepseek_v4_1_flash_lowlat.projection import project, quantize
+from models.deepseek_v4_1_flash_lowlat.hc import collective_post, hc_project
+from models.deepseek_v4_1_flash_lowlat.projection import project, rms_quant
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
@@ -77,13 +77,13 @@ def moe_layer(
     comb = pl.create_tensor([rows, HC_MULT * HC_MULT], dtype=pl.FP32)
     next_pre, post, comb, mixes = hc_project(x, linear, coeff_scale, coeff_bias, next_pre, post, comb, rows)
     normalized = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
-    normalized, norm_ready = hc_collapse_norm(x, incoming, norm, normalized, rows)
-    data, scales, quantized = quantize(normalized, ones, active, D, norm_ready)
+    start = pl.system.task_invalid()
+    normalized, data, scales, quantized = rms_quant(x, incoming, norm, active, normalized, D, rows, 1, 1, start)
     h_shared, s_shared, shared_ready = shared_hidden(
         data, scales, ones, active, shared_w1, shared_s1, shared_w3, shared_s3, inter, valid, quantized)
     ids = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.INT32)
     weights = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.FP32)
-    ids, weights, gated = gate(normalized, router, router_bias, ids, weights, rows, norm_ready,
+    ids, weights, gated = gate(normalized, router, router_bias, ids, weights, rows, quantized,
                                experts_count, route_topk, active, rows == DSPARK_SPEC_TOKENS)
     experts = pl.create_tensor([1, 64], dtype=pl.INT32)
     counts = pl.create_tensor([1, 64], dtype=pl.INT32)

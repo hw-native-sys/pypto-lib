@@ -24,6 +24,7 @@ from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
 from models.deepseek_v4_1_flash_lowlat.o_proj import o_latent, o_project
 from models.deepseek_v4_1_flash_lowlat.o_proj import build as o_build
+from models.deepseek_v4_1_flash_lowlat.projection import rms_quant
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import qkv_project
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import build as qkv_build
 from models.deepseek_v4_1_flash_lowlat.swa import UNION_TILE, golden_swa, swa
@@ -50,10 +51,12 @@ def attention_layer(
     comb = pl.create_tensor([rows, HC_MULT * HC_MULT], dtype=pl.FP32)
     next_pre, post, comb, mixes = hc_project(x, linear, coeff_scale, coeff_bias, next_pre, post, comb, rows)
     collapsed = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
-    collapsed, z_ready = hc_collapse_norm(x, incoming, norm, collapsed, rows)
+    start = pl.system.task_invalid()
+    collapsed, q_input, q_codes, z_ready = rms_quant(
+        x, incoming, norm, active, collapsed, D, rows, 1, 1, start)
     query = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
     query, cache, q_ready, kv_ready, _latent, _latent_ready = qkv_project(
-        collapsed, ones, active, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, write_slots,
+        q_input, q_codes, active, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, write_slots,
         query, cache, rows, heads, q_width, z_ready,
     )
     attended = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)

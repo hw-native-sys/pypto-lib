@@ -289,10 +289,44 @@ __tf__ __aicore__ inline void coefficients(
 #endif
 }
 
+constexpr int MaxSplits = 32;
+using Parts = Tile<TileType::Vec, float, MaxSplits, 32, BLayout::RowMajor, DYNAMIC, 32>;
+
+__tf__ __aicore__ void sum_projection(
+    Input::TileDType __out__ dst, Parts::TileDType __in__ src, int splits)
+{
+    auto* input = (__ubuf__ float*)__cce_get_tile_ptr(src);
+    auto* output = (__ubuf__ float*)__cce_get_tile_ptr(dst);
+#if defined(__CPU_SIM)
+    for (int col = 0; col < 32; ++col) {
+        float value = input[col];
+        for (int split = 1; split < splits; ++split) {
+            value += input[split * 32 + col];
+        }
+        output[col] = value;
+    }
+#else
+    __VEC_SCOPE__ {
+        MaskReg lanes = pset_b32(PAT_VL32);
+        RegTensor<float> acc;
+        vlds(acc, input, 0, NORM);
+        for (uint16_t split = 1; split < splits; ++split) {
+            RegTensor<float> part;
+            vlds(part, input, split * 32, NORM);
+            vadd(acc, acc, part, lanes, MODE_ZEROING);
+        }
+        vsts(acc, output, 0, NORM_B32, lanes);
+        mem_bar(VST_VLD);
+    }
+#endif
+}
+
 __aicore__ inline void sinkhorn(__gm__ int64_t* args) {
     const int tokens = args[7];
     const float eps = *reinterpret_cast<__gm__ float*>(&args[8]);
     const int iterations = args[9];
+    const int splits = args[10];
+    const int leading_rows = args[11];
     Small bias(24), scales(3);
     TASSIGN(bias, 4224);
     TASSIGN(scales, 4352);
@@ -307,21 +341,24 @@ __aicore__ inline void sinkhorn(__gm__ int64_t* args) {
         Small inverse(rows);
         TASSIGN(inverse, 4096);
         Input p0(rows);
+        Parts parts(splits);
         Output pre(rows), post(rows);
         Comb comb(rows);
         TASSIGN(p0, 0);
+        TASSIGN(parts, 5376);
         TASSIGN(pre, 4608);
         TASSIGN(post, 4864);
         TASSIGN(comb, 5120);
         using Shape = TileShape2D<float, DYNAMIC, 32>;
         using Stride = BaseShape2D<float, DYNAMIC, 32>;
         GlobalTensor<float, Shape, Stride> g0(data(args, 0) + start * 32,
-                                               Shape(rows, 32), Stride(rows, 32));
-        TLOAD(p0, g0);
+                                               Shape(splits, 32), Stride(splits, leading_rows * 32));
+        TLOAD(parts, g0);
         GlobalTensor<float, SShape, SStride> ig(data(args, 1) + start * 16, SShape(1, rows), SStride(1, rows));
         TLOAD(inverse, ig);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        sum_projection(p0.data(), parts.data(), splits);
         coefficients(pre.data(), post.data(), comb.data(), p0.data(),
                      inverse.data(), bias.data(), scales.data(), rows, eps, iterations);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

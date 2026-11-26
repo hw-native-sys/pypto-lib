@@ -30,7 +30,7 @@ from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS, local_lm_head
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
 from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
 from models.deepseek_v4_1_flash_lowlat.o_proj import o_latent, o_project
-from models.deepseek_v4_1_flash_lowlat.projection import project, quantize
+from models.deepseek_v4_1_flash_lowlat.projection import project, quantize, rms_quant
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import _publish, qkv_project
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
@@ -152,10 +152,12 @@ def dspark_drafter(
             x, linear[draft_layer], gain[draft_layer], bias[draft_layer], out_pre, mix_post, comb, DSPARK_SPEC_TOKENS,
         )
         normalized = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
-        normalized, norm_ready = hc_collapse_norm(x, pre, norm[draft_layer], normalized, DSPARK_SPEC_TOKENS)
+        start = pl.system.task_invalid()
+        normalized, q_input, q_codes, norm_ready = rms_quant(
+            x, pre, norm[draft_layer], query_active, normalized, D, DSPARK_SPEC_TOKENS, 1, 1, start)
         query = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
         query, layer_cache, q_ready, kv_ready, _q_latent, _q_norm = qkv_project(
-            normalized, ones, query_active, qa[draft_layer], sa[draft_layer], qb[draft_layer], sb[draft_layer],
+            q_input, q_codes, query_active, qa[draft_layer], sa[draft_layer], qb[draft_layer], sb[draft_layer],
             kv[draft_layer], skv[draft_layer], qnorm[draft_layer], kvnorm[draft_layer], query_cos, query_sin,
             query_slots, query, cache[draft_layer], DSPARK_SPEC_TOKENS, heads, heads * HEAD_DIM, norm_ready,
         )

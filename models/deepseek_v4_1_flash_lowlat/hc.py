@@ -21,7 +21,7 @@ from models.deepseek_v4_1_flash_lowlat.collectives import (
 )
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
-from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_quant
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 HC_WIDTH = D * HC_MULT
@@ -29,7 +29,6 @@ COEFF_TILE = 32
 LINEAR_SPLITS = 32
 RMS_TILE = 256
 POST_TILE = 128
-D_INV = 1.0 / D
 HC_WIDTH_INV = 1.0 / HC_WIDTH
 
 
@@ -64,9 +63,10 @@ def _hc_linear(
 
 @pl.jit.extern(core_type="aiv", source=KERNELS / "hc_sinkhorn.cpp", include_dirs=(pto_isa_include_dir(),))
 def _hc_sinkhorn(
-    logits: pl.Tensor, inverse: pl.Tensor, scale: pl.Tensor, bias: pl.Tensor,
+    parts: pl.Tensor, inverse: pl.Tensor, scale: pl.Tensor, bias: pl.Tensor,
     pre: pl.Out[pl.Tensor], post: pl.Out[pl.Tensor], comb: pl.Out[pl.Tensor],
     rows: pl.Scalar[pl.INDEX], eps: pl.Scalar[pl.FP32], iters: pl.Scalar[pl.INDEX],
+    splits: pl.Scalar[pl.INDEX], leading_rows: pl.Scalar[pl.INDEX],
 ) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor]:
     return pre, post, comb
 
@@ -96,16 +96,9 @@ def hc_project(
             squared = squared + pl.read(lanes, [0, lane])
         rms_value = pl.add(pl.full([1, 8], dtype=pl.FP32, value=0.0), squared * HC_WIDTH_INV + RMS_EPS)
         pl.write(inverse, [row, 0], pl.read(pl.rsqrt(rms_value), [0, 0]))
-    logits = pl.create_tensor([M_TILE, COEFF_TILE], dtype=pl.FP32)
-    with pl.spmd(rows, name_hint="hc_ordered_projection", deps=[projected]) as combined:
-        row = pl.tile.get_block_idx()
-        acc = parts[row : row + 1, :]
-        for split in pl.range(1, LINEAR_SPLITS):
-            source = split * M_TILE + row
-            acc = pl.add(acc, parts[source : source + 1, :])
-        logits[row : row + 1, :] = acc
-    with pl.spmd(rows, name_hint="hc_sinkhorn", deps=[combined, stats]) as ready:
-        pre, post, comb = _hc_sinkhorn(logits, inverse, scale, bias, pre, post, comb, rows, HC_EPS, HC_ITERS)
+    with pl.spmd(rows, name_hint="hc_sinkhorn", deps=[projected, stats]) as ready:
+        pre, post, comb = _hc_sinkhorn(parts, inverse, scale, bias, pre, post, comb, rows,
+                                       HC_EPS, HC_ITERS, LINEAR_SPLITS, M_TILE)
     return pre, post, comb, ready
 
 
@@ -113,50 +106,9 @@ def hc_project(
 def hc_collapse_norm(
     x_hc: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, output: pl.Tensor, rows: pl.constexpr,
 ):
-    """Collapse four streams and compute per-token RMS over feature partitions."""
-    flat = pl.reshape(x_hc, [M_TILE * HC_MULT, D])
-    collapsed = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
-    feature_parts = D // RMS_TILE
-    partials = pl.create_tensor([M_TILE * feature_parts, 16], dtype=pl.FP32)
-    workers = pl.min(M_TILE * feature_parts, 2 * pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="hc_collapse") as mixed:
-        for item in pl.range(pl.tile.get_block_idx(), M_TILE * feature_parts, workers):
-            row = item // feature_parts
-            col = item % feature_parts * RMS_TILE
-            at = row * HC_MULT
-            total = pl.full([1, RMS_TILE], dtype=pl.FP32, value=0.0)
-            if row < rows:
-                p0 = pl.mul(flat[at : at + 1, col : col + RMS_TILE], pl.read(incoming, [row, 0]))
-                p1 = pl.mul(flat[at + 1 : at + 2, col : col + RMS_TILE], pl.read(incoming, [row, 1]))
-                p2 = pl.mul(flat[at + 2 : at + 3, col : col + RMS_TILE], pl.read(incoming, [row, 2]))
-                p3 = pl.mul(flat[at + 3 : at + 4, col : col + RMS_TILE], pl.read(incoming, [row, 3]))
-                total = pl.add(pl.add(p0, p1), pl.add(p2, p3))
-            collapsed[row : row + 1, col : col + RMS_TILE] = total
-            squared = pl.mul(total, total)
-            columns = pl.reshape(squared, [RMS_TILE // 8, 8])
-            lane_sum = pl.col_sum(columns)
-            partial = pl.cast(0.0, pl.FP32)
-            for element in pl.unroll(8):
-                partial = partial + pl.read(lane_sum, [0, element])
-            slot = pl.full([1, 16], dtype=pl.FP32, value=0.0)
-            pl.write(slot, [0, 0], partial)
-            partials[item : item + 1, :] = slot
-    inverse = pl.create_tensor([M_TILE, 16], dtype=pl.FP32)
-    with pl.spmd(M_TILE, name_hint="hc_collapse_rms", deps=[mixed]) as stats:
-        row = pl.tile.get_block_idx()
-        sumsq = pl.cast(0.0, pl.FP32)
-        for split in pl.range(feature_parts):
-            sumsq = sumsq + pl.read(partials, [row * feature_parts + split, 0])
-        rms_value = pl.add(pl.full([1, 8], dtype=pl.FP32, value=0.0), sumsq * D_INV + RMS_EPS)
-        pl.write(inverse, [row, 0], pl.read(pl.rsqrt(rms_value), [0, 0]))
-    with pl.spmd(workers, name_hint="hc_apply_norm", deps=[stats]) as ready:
-        for item in pl.range(pl.tile.get_block_idx(), M_TILE * feature_parts, workers):
-            row = item // feature_parts
-            col = item % feature_parts * RMS_TILE
-            value = collapsed[row : row + 1, col : col + RMS_TILE]
-            scaled = pl.mul(value, pl.read(inverse, [row, 0]))
-            scaled = pl.mul(scaled, pl.cast(norm[:, col : col + RMS_TILE], pl.FP32))
-            output[row : row + 1, col : col + RMS_TILE] = pl.cast(scaled, pl.BF16, mode="rint")
+    """Collapse and normalize the head input in one vector launch."""
+    start = pl.system.task_invalid()
+    output, _payload, _scales, ready = rms_quant(x_hc, incoming, norm, norm, output, D, rows, 1, 0, start)
     return output, ready
 
 

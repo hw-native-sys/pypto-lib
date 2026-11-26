@@ -14,6 +14,7 @@ from pathlib import Path
 import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
+from models.deepseek_v4_1_flash_lowlat.config import RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP
 
 KERNELS = Path(__file__).parent / "kernels"
@@ -79,6 +80,32 @@ def quantize(
     with pl.spmd(workers, name_hint="mx_activation", deps=[ready]) as quantized:
         payload, scales = _activation(x, x, weights, counts, payload, scales, width, width, 1, 0)
     return payload, scales, quantized
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "hc_collapse_rms_quant.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def _rms_quant(
+    source: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, counts: pl.Tensor,
+    normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+    width: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX], collapse: pl.Scalar[pl.INDEX],
+    emit: pl.Scalar[pl.INDEX], eps: pl.Scalar[pl.FP32],
+) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor]:
+    return normalized, payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
+def rms_quant(
+    source: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, counts: pl.Tensor,
+    normalized: pl.Tensor, width: pl.constexpr, rows: pl.constexpr, collapse: pl.constexpr,
+    emit: pl.constexpr, dep: pl.Scalar[pl.TASK_ID],
+):
+    """Normalize one row per AIV and optionally emit the paired E8M0 scales."""
+    payload = pl.create_tensor([M_TILE, width], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([1, M_TILE * width // MX_GROUP], dtype=pl.UINT8)
+    with pl.spmd(M_TILE, name_hint="rms_quant", deps=[dep]) as ready:
+        normalized, payload, scales = _rms_quant(
+            source, incoming, norm, counts, normalized, payload, scales, width, rows, collapse, emit, RMS_EPS)
+    return normalized, payload, scales, ready
 
 
 @pl.jit.inline(auto_scope=False)

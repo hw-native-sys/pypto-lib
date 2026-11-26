@@ -17,14 +17,13 @@ from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.config import D, HEAD_DIM, Q_LORA, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
-from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, project, quantize
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, project, quantize, rms_quant
 from models.deepseek_v4_1_flash_lowlat.utils import (
     FP8, activation_values, quantize_activation, rms_norm, rope, weight_fixture, weight_values,
 )
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 WINDOW_BYTES = 544
-Q_INV = 1.0 / Q_LORA
 
 
 @pl.jit.extern(core_type="aiv", source=KERNELS / "rope_heads.cpp", include_dirs=(pto_isa_include_dir(),))
@@ -56,40 +55,25 @@ def rotate_heads(
 
 @pl.jit.inline(auto_scope=False)
 def qkv_project(
-    x: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor,
+    a: pl.Tensor, sa: pl.Tensor, counts: pl.Tensor,
     qa: pl.Tensor, ascale: pl.Tensor, qb: pl.Tensor, bscale: pl.Tensor, kv: pl.Tensor, kvscale: pl.Tensor,
     qnorm: pl.Tensor, kvnorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
     query: pl.Tensor, cache: pl.Tensor, rows: pl.constexpr, heads: pl.constexpr, q_width: pl.constexpr,
     dep: pl.Scalar[pl.TASK_ID],
 ):
     """Launch Q-A and WKV from the same input without a branch-order dependency."""
-    a, sa, quantized = quantize(x, ones, counts, D, dep)
     raw_q = pl.create_tensor([M_TILE, Q_LORA], dtype=pl.BF16)
     raw_kv = pl.create_tensor([M_TILE, HEAD_DIM], dtype=pl.BF16)
-    raw_q, qa_ready = project(a, sa, qa, ascale, raw_q, D, Q_LORA, 1, 0, 64, quantized)
-    raw_kv, kv_ready = project(a, sa, kv, kvscale, raw_kv, D, HEAD_DIM, 1, 0, 64, quantized)
+    raw_q, qa_ready = project(a, sa, qa, ascale, raw_q, D, Q_LORA, 1, 0, 64, dep)
+    raw_kv, kv_ready = project(a, sa, kv, kvscale, raw_kv, D, HEAD_DIM, 1, 0, 64, dep)
     with pl.spmd(rows, name_hint="window_publish", deps=[kv_ready]) as published:
         cache = _publish(raw_kv, kvnorm, cos, sin, slots, cache, rows)
     latent = pl.create_tensor([M_TILE, Q_LORA], dtype=pl.BF16)
-    with pl.spmd(rows, name_hint="q_lora_rms", deps=[qa_ready]) as normalized:
-        row = pl.tile.get_block_idx()
-        value = pl.cast(raw_q[row : row + 1, :], pl.FP32)
-        sq = pl.mul(value, value)
-        folded = pl.reshape(sq, [Q_LORA // 8, 8])
-        lanes = pl.col_sum(folded)
-        sum_sq = pl.cast(0.0, pl.FP32)
-        for lane in pl.unroll(8):
-            sum_sq = sum_sq + pl.read(lanes, [0, lane])
-        mean = sum_sq * Q_INV
-        inv_input = pl.add(pl.full([1, 8], dtype=pl.FP32, value=0.0), mean + RMS_EPS)
-        inverse = pl.read(pl.rsqrt(inv_input), [0, 0])
-        normalized_q = pl.mul(pl.mul(value, inverse), pl.cast(qnorm[:, :], pl.FP32))
-        latent[row : row + 1, :] = pl.cast(normalized_q, pl.BF16, mode="rint")
-    q, q_scale, q_quant = quantize(latent, ones, counts, Q_LORA, normalized)
+    latent, q, q_scale, q_quant = rms_quant(raw_q, raw_q, qnorm, counts, latent, Q_LORA, rows, 0, 1, qa_ready)
     unrotated = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
     unrotated, qb_ready = project(q, q_scale, qb, bscale, unrotated, Q_LORA, q_width, 1, 0, 128, q_quant)
     query, rotated = rotate_heads(unrotated, cos, sin, query, heads, rows, 0, qb_ready)
-    return query, cache, rotated, published, latent, normalized
+    return query, cache, rotated, published, latent, q_quant
 
 
 def golden_qkv(x, qa, qb, kv, qnorm, kvnorm, cos, sin):
@@ -123,8 +107,9 @@ def qkv_entry(
 ):
     """Compile the replicated K/V projection and the rank-local Q projection."""
     start = pl.system.task_invalid()
-    out, cache, _, _, _latent, _latent_ready = qkv_project(x, ones, counts, qa, sa, qb, sb, kv, skv,
-                                   qnorm, kvnorm, cos, sin, slots, out, cache, rows, heads, q_width, start)
+    a, code, quantized = quantize(x, ones, counts, D, start)
+    out, cache, _, _, _latent, _latent_ready = qkv_project(a, code, counts, qa, sa, qb, sb, kv, skv,
+                                   qnorm, kvnorm, cos, sin, slots, out, cache, rows, heads, q_width, quantized)
     return out, cache
 
 
