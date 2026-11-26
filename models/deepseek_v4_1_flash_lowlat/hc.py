@@ -15,7 +15,10 @@ import torch
 from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
-from models.deepseek_v4_1_flash_lowlat.collectives import LANES, rsag_band, wait_band_after
+from models.deepseek_v4_1_flash_lowlat.collectives import (
+    LANES, gathered_tile, reduce_scatter_allgather, release_lane, send_partials,
+    sum_rank_tile, wait_peers_after, wait_reuse_after,
+)
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
@@ -193,29 +196,65 @@ def hc_post_band(
 
 
 @pl.jit.inline(auto_scope=False)
-def rsag_post(
+def write_post_tile(
+    part: pl.Tile[[1, POST_TILE], pl.BF16], x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, out: pl.Tensor,
+    row: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
+):
+    at = row * HC_MULT
+    value = pl.cast(part, pl.FP32)
+    x0 = pl.load(x, [at, col], [1, POST_TILE])
+    x1 = pl.load(x, [at + 1, col], [1, POST_TILE])
+    x2 = pl.load(x, [at + 2, col], [1, POST_TILE])
+    x3 = pl.load(x, [at + 3, col], [1, POST_TILE])
+    for stream in pl.range(HC_MULT):
+        result = pl.mul(value, pl.read(post, [row, stream]))
+        result = pl.add(result, pl.mul(x0, pl.read(comb, [row, stream])))
+        result = pl.add(result, pl.mul(x1, pl.read(comb, [row, HC_MULT + stream])))
+        result = pl.add(result, pl.mul(x2, pl.read(comb, [row, 2 * HC_MULT + stream])))
+        result = pl.add(result, pl.mul(x3, pl.read(comb, [row, 3 * HC_MULT + stream])))
+        pl.store(result, [at + stream, col], out)
+
+
+@pl.jit.inline(auto_scope=False)
+def collective_post(
     local: pl.Tensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Tensor,
     rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
-    produced: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
-    epoch_offset: pl.Scalar[pl.INDEX] = 0, outbound: pl.Scalar[pl.TASK_ID] = None,
+    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr,
+    width: pl.constexpr, mode: pl.constexpr, produced: pl.Scalar[pl.TASK_ID],
+    mixes: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
 ):
-    ag_slot = tp * tp
-    stride = tp * (tp + 2)
-    reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
-    reduced, ready, gathered = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, produced, reusable, epoch_offset, outbound)
-    consumed = pl.system.task_invalid()
-    for owner in pl.range(tp):
-        col = owner * width
-        if tp == 1 or owner == rank:
-            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, ready, mixes, epoch_state, 0, epoch_offset)
-        else:
-            received = wait_band_after(signal, owner, epoch_state, ag_slot, stride, epoch_offset, gathered)
-            src_row = owner * rows
-            used = hc_post_band(ag, x, post, comb, output, rows, width, src_row, col, received, mixes,
-                                epoch_state, tp * rows, epoch_offset)
-        consumed = pl.system.task_dummy(deps=[consumed, used])
-    return consumed
+    """Apply HC post exactly once per feature after the rank-ordered collective."""
+    flat = pl.reshape(x, [M_TILE * HC_MULT, D])
+    dst = pl.reshape(output, [M_TILE * HC_MULT, D])
+    tiles = D // POST_TILE
+    workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
+    reusable = wait_reuse_after(signal, rank, epoch_state, tp, 2 * tp, 3 * tp, epoch_offset, produced)
+    sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, mode, produced, reusable, epoch_offset)
+    consumed = sent
+    if mode == "mesh":
+        low, high = wait_peers_after(signal, rank, epoch_state, tp, 0, 3 * tp, 0, epoch_offset, sent)
+        with pl.spmd(workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]) as ready:
+            epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
+            lane = (epoch - 1) % LANES
+            for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
+                row = item // tiles
+                col = item % tiles * POST_TILE
+                part = sum_rank_tile(local, rs, rank, row, col, 0, col, lane, tp, rows)
+                write_post_tile(part, flat, post, comb, dst, row, col)
+        consumed = ready
+    else:
+        reduced, gathered, low_ag, high_ag = reduce_scatter_allgather(
+            local, rs, ag, signal, rank, epoch_state, 0, tp, rows, width, sent, reusable, epoch_offset)
+        with pl.spmd(workers, name_hint="ag_hc_post", deps=[gathered, low_ag, high_ag, mixes]) as ready:
+            epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
+            lane = (epoch - 1) % LANES
+            for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
+                row = item // tiles
+                col = item % tiles * POST_TILE
+                part = gathered_tile(reduced, ag, rank, row, col, lane, tp, rows, width)
+                write_post_tile(part, flat, post, comb, dst, row, col)
+        consumed = ready
+    release_lane(signal, rank, epoch_state, tp, 2 * tp, 3 * tp, consumed, epoch_offset)
 
 
 def golden_mixes(x_hc, weight, scale, bias):

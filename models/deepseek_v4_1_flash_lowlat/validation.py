@@ -37,9 +37,9 @@ def audit_collective_codegen(output, tp, mode):
         raise RuntimeError("epoch and position tensors must remain device-bound")
 
     fragments = re.split(r"^\s*// (?:Task \d+: |Spmd |Phase-fence barrier \d+: )", code, flags=re.M)
-    producers = ("rs_put", "rs_reduce", "ag_put", "argmax_publish", "mx_projection_band",
-                 "routed_w2_band", "moe_combine_band")
-    peer_grids = ("ag_put", "argmax_publish", "release_lane")
+    producers = ("collective_put", "rs_reduce", "ag_put", "argmax_publish", "mx_projection_band",
+                 "routed_w2", "moe_combine")
+    peer_grids = ("collective_put", "ag_put", "argmax_publish", "release_lane")
     names = tuple(part.splitlines()[0] for part in fragments[1:])
     for name, task in zip(names, fragments[1:], strict=True):
         if name.startswith(producers) and ".set_allow_early_resolve(true)" not in task:
@@ -55,38 +55,40 @@ def audit_collective_codegen(output, tp, mode):
     def has_task(prefix):
         return any(name.startswith(prefix) for name in names)
 
-    if not has_task("rs_reduce"):
-        raise RuntimeError("no rank-ordered reduction found")
+    direct = ("mesh_reduce_and_hc_post", "mesh_reduce")
+    gathered = ("ag_hc_post", "ag_read")
+    if has_task("hc_post_band") or has_task("rs_put"):
+        raise RuntimeError("found a serialized collective site")
+    if mode == "rsag":
+        if not has_task("rs_reduce") or not any(has_task(prefix) for prefix in gathered):
+            raise RuntimeError("missing rank-ordered RS or full-width AG consumer")
+    elif not any(has_task(prefix) for prefix in direct) or has_task("rs_reduce"):
+        raise RuntimeError("missing one-hop rank-ordered Mesh consumer")
+
     if tp == 1:
-        if any(has_task(prefix) for prefix in (*peer_grids, "rs_put", "defer_")):
+        if any(has_task(prefix) for prefix in (*peer_grids, "defer_")):
             raise RuntimeError("TP1 contains remote communication or wait tasks")
         return
-    for prefix in ("ag_put", "release_lane", "defer_peer_group"):
+    for prefix in ("collective_put", "release_lane", "defer_peer_group"):
         if not has_task(prefix):
             raise RuntimeError(f"missing {prefix} task")
-    if mode == "rsag":
-        if not has_task("rs_put") or not has_task("defer_ag_band"):
-            raise RuntimeError("missing remote RS or AG task")
-        local_splits = re.findall(
-            r"if \(\(owner[^=]*== static_cast<int64_t>\(rank\)\)\) \{(.*?)"
-            r"\} else \{\s*// Task \d+: defer_ag_band", code, flags=re.S,
-        )
-        if not local_splits or any("defer_ag_band" in split or "reduced" not in split
-                                   or ".set_dependencies(" not in split for split in local_splits):
-            raise RuntimeError("missing self-local reduce-to-consumer path")
-    elif has_task("rs_put") or has_task("defer_ag_band"):
-        raise RuntimeError("mesh must not contain RS-owner put or AG wait tasks")
+    if mode == "rsag" and not has_task("ag_put"):
+        raise RuntimeError("missing peer-wide AG publication")
 
+    publications = [name for name in names if name.startswith("collective_put")]
+    consumers = [name for name in names if name.startswith(gathered if mode == "rsag" else direct)]
+    if len(publications) != len(consumers):
+        raise RuntimeError("expected one full-width consumer per collective publication")
     waiters = tuple((unit / "kernels/aiv").glob("defer_peer_group*.cpp"))
     if len(waiters) < (4 if tp == 8 else 2):
         raise RuntimeError("missing readiness or reuse waiter groups")
-    ag = tuple((unit / "kernels/aiv").glob("ag_put*.cpp"))
-    for kernel in ag:
-        body = kernel.read_text()
-        data_end = body.find("TPUT")
-        notify = body.find("TNOTIFY", data_end)
-        if data_end < 0 or notify < 0 or "pipe_barrier(PIPE_ALL);" not in body[data_end:notify]:
-            raise RuntimeError(f"payload visibility barrier missing in {kernel.name}")
+    for prefix in ("collective_put", "ag_put"):
+        for kernel in (unit / "kernels/aiv").glob(prefix + "*.cpp"):
+            body = kernel.read_text()
+            data_end = body.find("TPUT")
+            notify = body.find("TNOTIFY", data_end)
+            if data_end < 0 or notify < 0 or "pipe_barrier(PIPE_ALL);" not in body[data_end:notify]:
+                raise RuntimeError(f"payload visibility barrier missing in {kernel.name}")
     lag_waiters = sum(bool(re.search(r"const int64_t v\d+ = 2;", path.read_text())) for path in waiters)
     if lag_waiters < (2 if tp == 8 else 1):
         raise RuntimeError("missing epoch-minus-two reuse wait argument")

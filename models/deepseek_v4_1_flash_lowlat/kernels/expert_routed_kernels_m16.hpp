@@ -36,17 +36,21 @@ __aicore__ inline void run_packed_panel(
 }
 
 template <bool W13>
-__aicore__ inline void run_packed(__gm__ int64_t* args, int k, int n, int width, int begin, int active)
+__aicore__ inline void run_packed(__gm__ int64_t* args, int k, int n, int width, int begin, int active, int packed_width)
 {
     auto* ids = data<int32_t>(args, 4);
-    const int panels = (width + 255) / 256 + (width % 256 == 192);
+    const int band_panels = (packed_width + 255) / 256 + (packed_width % 256 == 192);
+    const int panels = (width / packed_width) * band_panels;
     const int projections = W13 ? 2 : 1;
     for (int work = get_block_idx(args); work < active * projections * panels; work += get_block_num(args)) {
         const int slot = work / (projections * panels);
         const bool up = W13 && (work / panels) % 2 != 0;
         const int panel = work % panels;
-        const int within = panel * 256 < width ? panel * 256 : width - 64;
-        const int nt = panel_width(width - within);
+        const int band = panel / band_panels;
+        const int in_band = (panel % band_panels) * 256;
+        const int band_col = in_band < packed_width ? in_band : packed_width - 64;
+        const int within = band * packed_width + band_col;
+        const int nt = panel_width(packed_width - band_col);
         dcci(ids + slot, SINGLE_CACHE_LINE);
         const int expert = ids[slot];
         if (expert < 0) continue;
@@ -73,7 +77,8 @@ __aicore__ inline void run_routed(__gm__ int64_t* args)
     int active = counts[count_index];
     auto* weight_desc = reinterpret_cast<__gm__ Tensor*>(args[2]);
     if (weight_desc->ndims == 2) {
-        run_packed<W13>(args, k, n, width, begin, active);
+        const int packed_width = W13 ? width : args[ScalarBase + 5];
+        run_packed<W13>(args, k, n, width, begin, active, packed_width);
         return;
     }
     int projections = W13 ? 2 : 1;

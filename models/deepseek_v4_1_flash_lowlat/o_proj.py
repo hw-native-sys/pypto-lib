@@ -15,11 +15,11 @@ import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
 
-from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, mesh_band, publish_band, release_lane, wait_reuse_after
+from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_MULT, HEADS, HEAD_DIM, O_GROUPS, O_LORA
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
-from models.deepseek_v4_1_flash_lowlat.hc import hc_post_band, rsag_post
-from models.deepseek_v4_1_flash_lowlat.projection import project, project_band, quantize
+from models.deepseek_v4_1_flash_lowlat.hc import collective_post
+from models.deepseek_v4_1_flash_lowlat.projection import project, quantize
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import rotate_heads
 from models.deepseek_v4_1_flash_lowlat.utils import (
     FP8, activation_values, quantize_activation, rope, weight_fixture, weight_values,
@@ -63,37 +63,11 @@ def o_project(
     ready: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
     epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
-    """Project O-B bands and apply the selected rank-ordered collective."""
-    stride = tp * (tp + 2)
-    ack_slot = tp * (tp + 1)
-    reusable = wait_reuse_after(signal, rank, epoch_state, tp, ack_slot, stride, epoch_offset, ready)
-    consumed = pl.system.task_invalid()
-    if comm_mode == "mesh":
-        for owner in pl.range(tp):
-            col = owner * width
-            band = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
-            band, produced = project_band(a, s, weight, weight_scale, band, o_width, D, width, O_B_TILE, col, ready)
-            reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
-            reduced, received = mesh_band(band, rs, signal, reduced, rank, epoch_state, owner,
-                                          tp, rows, width, produced, reusable, epoch_offset)
-            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, received, mixes, epoch_state, 0, epoch_offset)
-            consumed = pl.system.task_dummy(deps=[consumed, used])
-    else:
-        outbound = pl.system.task_invalid()
-        for step in pl.range(1, tp):
-            owner = pl.cast((rank + step) % tp, pl.INT32)
-            col = owner * width
-            band = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
-            band, produced = project_band(a, s, weight, weight_scale, band, o_width, D, width, O_B_TILE, col, ready)
-            sent = publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
-                         tp, rows, width, produced, reusable, epoch_offset)
-            outbound = pl.system.task_dummy(deps=[outbound, sent])
-        local = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
-        local_col = rank * width
-        local, produced = project_band(a, s, weight, weight_scale, local, o_width, D, width, O_B_TILE, local_col, ready)
-        consumed = rsag_post(local, x, post, comb, output, rs, ag, signal,
-                             rank, epoch_state, tp, rows, width, produced, mixes, reusable, epoch_offset, outbound)
-    release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, epoch_offset)
+    """Project all O-B columns in one launch and apply the collective HC post."""
+    local = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
+    local, produced = project(a, s, weight, weight_scale, local, o_width, D, 1, 1, O_B_TILE, ready)
+    collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                    tp, rows, width, comm_mode, produced, mixes, epoch_offset)
 
 
 @pl.jit(auto_scope=False)
@@ -125,15 +99,16 @@ def o_proj_entry(
 ):
     """Compile O projection and banded HC on every rank."""
     rs_rows = LANES * tp * rows
+    rs_width = width
     if comm_mode == "mesh":
-        rs_rows = LANES * tp * tp * rows
+        rs_width = D
     ag_rows = LANES * tp * rows
-    sig_rows = LANES * tp * (tp + 2)
-    rs_handle = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    sig_rows = LANES * 3 * tp
+    rs_handle = pld.alloc_window_buffer([rs_rows, rs_width], dtype=pl.FP32)
     ag_handle = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
     sig_handle = pld.alloc_window_buffer([sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        rs = pld.window(rs_handle, [rs_rows, width], dtype=pl.FP32)
+        rs = pld.window(rs_handle, [rs_rows, rs_width], dtype=pl.FP32)
         ag = pld.window(ag_handle, [ag_rows, width], dtype=pl.BF16)
         signal = pld.window(sig_handle, [sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
         o_proj_rank(

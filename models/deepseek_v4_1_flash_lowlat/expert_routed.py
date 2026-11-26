@@ -41,7 +41,7 @@ def _routed(
     a: pl.Tensor, a_scale: pl.Tensor, b: pl.Tensor, b_scale: pl.Tensor, expert_ids: pl.Tensor,
     counts: pl.Tensor, tokens: pl.Tensor, out: pl.Out[pl.Tensor],
     k: pl.Scalar[pl.INDEX], n: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX], begin: pl.Scalar[pl.INDEX],
-    count_index: pl.Scalar[pl.INDEX],
+    count_index: pl.Scalar[pl.INDEX], packed_width: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return out
 
@@ -85,13 +85,13 @@ def routed_hidden(
 @pl.jit.inline(auto_scope=False)
 def routed_band(
     a: pl.Tensor, a_scale: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor, expert_ids: pl.Tensor, counts: pl.Tensor,
-    tokens: pl.Tensor, out: pl.Tensor, inter: pl.constexpr, width: pl.constexpr,
+    tokens: pl.Tensor, out: pl.Tensor, inter: pl.constexpr, width: pl.constexpr, packed_width: pl.constexpr,
     begin: pl.Scalar[pl.INDEX], activated: pl.Scalar[pl.TASK_ID], max_routes: pl.constexpr = MAX_ROUTES,
 ):
     """Project an independent W2 band with FP32 accumulation and writeback."""
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="routed_w2_band", deps=[activated], allow_early_resolve=True) as ready:
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="routed_w2", deps=[activated], allow_early_resolve=True) as ready:
         out = _routed(a, a_scale, w2, s2, expert_ids, counts, tokens, out,
-                      inter, D, width, begin, max_routes)
+                      inter, D, width, begin, max_routes, packed_width)
     return out, ready
 
 
@@ -117,7 +117,7 @@ def routed_entry(
     plan = route_group(ids, weights, expert_ids, counts, tokens, route_weight, reverse, rows, start, route_topk, max_routes)
     h, hs, activated = routed_hidden(a, a_scale, w1, s1, w3, s3,
                                     expert_ids, counts, tokens, route_weight, inter, valid, plan, start, max_routes)
-    out, _ = routed_band(h, hs, w2, s2, expert_ids, counts, tokens, out, inter, band, 0, activated, max_routes)
+    out, _ = routed_band(h, hs, w2, s2, expert_ids, counts, tokens, out, inter, band, band, 0, activated, max_routes)
     return expert_ids, counts, tokens, route_weight, reverse, out
 
 

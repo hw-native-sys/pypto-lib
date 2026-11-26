@@ -199,14 +199,15 @@ def dspark_cycle(
 ):
     """Bind persistent device state and submit one graph per rank."""
     rs_rows = LANES * tp * rows
+    rs_width = width
     if comm_mode == "mesh":
-        rs_rows = LANES * tp * tp * rows
+        rs_width = D
     ag_rows = LANES * tp * rows
-    signal_rows = LANES * tp * (tp + 2)
-    attn_rs = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    signal_rows = LANES * 3 * tp
+    attn_rs = pld.alloc_window_buffer([rs_rows, rs_width], dtype=pl.FP32)
     attn_ag = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
     attn_signal = pld.alloc_window_buffer([signal_rows, SIGNAL_WORDS], dtype=pl.INT32)
-    moe_rs = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    moe_rs = pld.alloc_window_buffer([rs_rows, rs_width], dtype=pl.FP32)
     moe_ag = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
     moe_signal = pld.alloc_window_buffer([signal_rows, SIGNAL_WORDS], dtype=pl.INT32)
     index_rows = pld.alloc_window_buffer([ag_rows, 2 * TOP], dtype=pl.INT32)
@@ -225,26 +226,24 @@ def dspark_cycle(
         table = pld.alloc_window_buffer([2 * ENGRAM_TABLE_ROWS, ENGRAM_ROW_WIDTH], dtype=pl.UINT8)
     d_rows = DSPARK_SPEC_TOKENS
     d_rs_rows = LANES * tp * d_rows
-    if comm_mode == "mesh":
-        d_rs_rows = LANES * tp * tp * d_rows
     d_ag_rows = LANES * tp * d_rows
-    d_signal_rows = LANES * tp * (tp + 2)
+    d_signal_rows = LANES * 3 * tp
     main_rows = LANES * tp * rows
     main_handle = pld.alloc_window_buffer([main_rows, width], dtype=pl.BF16)
     main_events = pld.alloc_window_buffer([LANES * 2 * tp, SIGNAL_WORDS], dtype=pl.INT32)
-    d_attn_rs = pld.alloc_window_buffer([d_rs_rows, width], dtype=pl.FP32)
+    d_attn_rs = pld.alloc_window_buffer([d_rs_rows, rs_width], dtype=pl.FP32)
     d_attn_ag = pld.alloc_window_buffer([d_ag_rows, width], dtype=pl.BF16)
     d_attn_events = pld.alloc_window_buffer([d_signal_rows, SIGNAL_WORDS], dtype=pl.INT32)
-    d_moe_rs = pld.alloc_window_buffer([d_rs_rows, width], dtype=pl.FP32)
+    d_moe_rs = pld.alloc_window_buffer([d_rs_rows, rs_width], dtype=pl.FP32)
     d_moe_ag = pld.alloc_window_buffer([d_ag_rows, width], dtype=pl.BF16)
     d_moe_events = pld.alloc_window_buffer([d_signal_rows, SIGNAL_WORDS], dtype=pl.INT32)
     markov_pair_handle = pld.alloc_window_buffer([LANES * tp, PAIR_WORDS], dtype=pl.INT32)
     markov_signal_handle = pld.alloc_window_buffer([LANES * 2 * tp, SIGNAL_WORDS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        a_rs = pld.window(attn_rs, [rs_rows, width], dtype=pl.FP32)
+        a_rs = pld.window(attn_rs, [rs_rows, rs_width], dtype=pl.FP32)
         a_ag = pld.window(attn_ag, [ag_rows, width], dtype=pl.BF16)
         a_sig = pld.window(attn_signal, [signal_rows, SIGNAL_WORDS], dtype=pl.INT32)
-        m_rs = pld.window(moe_rs, [rs_rows, width], dtype=pl.FP32)
+        m_rs = pld.window(moe_rs, [rs_rows, rs_width], dtype=pl.FP32)
         m_ag = pld.window(moe_ag, [ag_rows, width], dtype=pl.BF16)
         m_sig = pld.window(moe_signal, [signal_rows, SIGNAL_WORDS], dtype=pl.INT32)
         row_win = pld.window(index_rows, [ag_rows, 2 * TOP], dtype=pl.INT32)
@@ -259,10 +258,10 @@ def dspark_cycle(
         host_table = pld.window(table, [2 * ENGRAM_TABLE_ROWS, ENGRAM_ROW_WIDTH], dtype=pl.UINT8)
         main_window = pld.window(main_handle, [main_rows, width], dtype=pl.BF16)
         main_signal = pld.window(main_events, [LANES * 2 * tp, SIGNAL_WORDS], dtype=pl.INT32)
-        d_a_rs = pld.window(d_attn_rs, [d_rs_rows, width], dtype=pl.FP32)
+        d_a_rs = pld.window(d_attn_rs, [d_rs_rows, rs_width], dtype=pl.FP32)
         d_a_ag = pld.window(d_attn_ag, [d_ag_rows, width], dtype=pl.BF16)
         d_a_sig = pld.window(d_attn_events, [d_signal_rows, SIGNAL_WORDS], dtype=pl.INT32)
-        d_m_rs = pld.window(d_moe_rs, [d_rs_rows, width], dtype=pl.FP32)
+        d_m_rs = pld.window(d_moe_rs, [d_rs_rows, rs_width], dtype=pl.FP32)
         d_m_ag = pld.window(d_moe_ag, [d_ag_rows, width], dtype=pl.BF16)
         d_m_sig = pld.window(d_moe_events, [d_signal_rows, SIGNAL_WORDS], dtype=pl.INT32)
         markov_pairs = pld.window(markov_pair_handle, [LANES * tp, PAIR_WORDS], dtype=pl.INT32)

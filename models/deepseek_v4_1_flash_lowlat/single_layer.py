@@ -152,23 +152,24 @@ def single_layer_entry(
     while keeping the same windows and completing each dispatch before updating state.
     """
     rs_rows = LANES * tp * rows
+    rs_width = width
     if comm_mode == "mesh":
-        rs_rows = LANES * tp * tp * rows
+        rs_width = D
     ag_rows = LANES * tp * rows
-    sig_rows = LANES * tp * (tp + 2)
-    attn_rs = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    sig_rows = LANES * 3 * tp
+    attn_rs = pld.alloc_window_buffer([rs_rows, rs_width], dtype=pl.FP32)
     attn_ag = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
     attn_signal = pld.alloc_window_buffer([sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
-    moe_rs = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    moe_rs = pld.alloc_window_buffer([rs_rows, rs_width], dtype=pl.FP32)
     moe_ag = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
     moe_signal = pld.alloc_window_buffer([sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
     argmax = pld.alloc_window_buffer([LANES * tp, 16], dtype=pl.INT32)
     head_sig = pld.alloc_window_buffer([LANES * 2 * tp, SIGNAL_WORDS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        a_rs = pld.window(attn_rs, [rs_rows, width], dtype=pl.FP32)
+        a_rs = pld.window(attn_rs, [rs_rows, rs_width], dtype=pl.FP32)
         a_ag = pld.window(attn_ag, [ag_rows, width], dtype=pl.BF16)
         a_sig = pld.window(attn_signal, [sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
-        m_rs = pld.window(moe_rs, [rs_rows, width], dtype=pl.FP32)
+        m_rs = pld.window(moe_rs, [rs_rows, rs_width], dtype=pl.FP32)
         m_ag = pld.window(moe_ag, [ag_rows, width], dtype=pl.BF16)
         m_sig = pld.window(moe_signal, [sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
         pairs = pld.window(argmax, [LANES * tp, 16], dtype=pl.INT32)

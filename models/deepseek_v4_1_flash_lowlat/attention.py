@@ -236,18 +236,19 @@ def attention_entry(
     comm_mode: pl.constexpr, mode: pl.constexpr, use_union_kv: pl.constexpr,
 ):
     rs_rows = LANES * tp * rows
+    rs_width = width
     if comm_mode == "mesh":
-        rs_rows = LANES * tp * tp * rows
+        rs_width = D
     ag_rows = LANES * tp * rows
-    comm_rows = LANES * tp * (tp + 2)
-    band_handle = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    comm_rows = LANES * 3 * tp
+    band_handle = pld.alloc_window_buffer([rs_rows, rs_width], dtype=pl.FP32)
     reduced_handle = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
     signal_handle = pld.alloc_window_buffer([comm_rows, SIGNAL_WORDS], dtype=pl.INT32)
     row_handle = pld.alloc_window_buffer([ag_rows, 2 * TOP], dtype=pl.INT32)
     pool_handle = pld.alloc_window_buffer([ag_rows, 2 * POOL], dtype=pl.INT32)
     index_handle = pld.alloc_window_buffer([LANES * 3 * tp, SIGNAL_WORDS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        rs = pld.window(band_handle, [rs_rows, width], dtype=pl.FP32)
+        rs = pld.window(band_handle, [rs_rows, rs_width], dtype=pl.FP32)
         ag = pld.window(reduced_handle, [ag_rows, width], dtype=pl.BF16)
         signal = pld.window(signal_handle, [comm_rows, SIGNAL_WORDS], dtype=pl.INT32)
         row_window = pld.window(row_handle, [ag_rows, 2 * TOP], dtype=pl.INT32)
