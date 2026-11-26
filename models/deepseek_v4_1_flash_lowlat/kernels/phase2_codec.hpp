@@ -79,9 +79,9 @@ __aicore__ inline float fp4_value(int code)
 __aicore__ inline float source_value(uint16_t value) { return bf16_value(value); }
 __aicore__ inline float source_value(float value) { return value; }
 
-template <typename Source>
+template <typename Source, typename Angle>
 __aicore__ inline float rotate_element(
-    __gm__ Source* source, __gm__ float* cos, __gm__ float* sin, int col, int width, bool round)
+    Source source, Angle cos, Angle sin, int col, int width, bool round)
 {
     float value = source_value(source[col]);
     if (col >= width - 64) {
@@ -93,9 +93,9 @@ __aicore__ inline float rotate_element(
     return value;
 }
 
-template <int Width, int Group, bool E8, typename Source, typename Output>
+template <int Width, int Group, bool E8, typename Source, typename Angle, typename Output>
 __aicore__ inline void encode_fp4(
-    __gm__ Source* source, __gm__ float* cos, __gm__ float* sin, Output dst, int tie, bool round_rope,
+    Source source, Angle cos, Angle sin, Output dst, int tie, bool round_rope,
     Output separate_scales = nullptr)
 {
     for (int group = 0; group < Width / Group; ++group) {

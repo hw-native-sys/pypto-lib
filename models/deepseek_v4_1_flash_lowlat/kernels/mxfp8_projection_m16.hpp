@@ -59,15 +59,19 @@ template <int NT>
 using Acc = TileAcc<float, M, NT>;
 
 #ifdef __DAV_CUBE__
-template <int NT>
+template <int NT, int KT>
+using ProjectBS = Tile<TileType::Mat, S, KT / Group, NT,
+                       BLayout::ColMajor, KT / Group, NT, SLayout::ColMajor, 32>;
+
+template <int NT, int KT>
 __aicore__ inline void accumulate(
-    Acc<NT>& acc, MatNZ<F, M, KTile>& am, MatAS<KTile>& as,
-    MatNZ<F, KTile, NT>& bm, MatBS<NT>& bs, bool first)
+    Acc<NT>& acc, MatNZ<F, M, KT>& am, MatAS<KT>& as,
+    MatNZ<F, KT, NT>& bm, ProjectBS<NT, KT>& bs, bool first)
 {
-    TileLeft<F, M, KTile> a;
-    TileRight<F, KTile, NT> b;
-    TileLeftScale<S, M, Groups> a_scale;
-    TileRightScale<S, Groups, NT> b_scale;
+    TileLeft<F, M, KT> a;
+    TileRight<F, KT, NT> b;
+    TileLeftScale<S, M, KT / Group> a_scale;
+    TileRightScale<S, KT / Group, NT> b_scale;
     TASSIGN(a, 0);
     TASSIGN(b, 0);
     TASSIGN(a_scale, GetScaleAddr(a.data()));
@@ -116,56 +120,96 @@ __aicore__ inline void store_acc(Acc<NT>& acc, __gm__ T* output, int n)
     pipe_barrier(PIPE_ALL);
 }
 
-template <int NT>
-__aicore__ inline void prefetch_fp8(
-    __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, int k, int n, int col, int offset, int slot)
+constexpr int ProjectionK = 256;
+constexpr int ProjectionSlot = 65536;
+constexpr int ProjectionAScale = M * ProjectionK;
+constexpr int ProjectionWeight = ProjectionAScale + 512;
+constexpr int ProjectionBScale = 49152;
+
+template <int NT, int KT>
+struct ProjectionStage {
+    MatNZ<F, M, KT> activation;
+    MatAS<KT> activation_scale;
+    MatNZ<F, KT, NT> weight;
+    ProjectBS<NT, KT> weight_scale;
+
+    __aicore__ void bind(int slot)
+    {
+        static_assert(ProjectionWeight + ProjectionK * NT <= ProjectionBScale);
+        static_assert(ProjectionBScale + ProjectionK / Group * NT <= ProjectionSlot);
+        const int base = slot * ProjectionSlot;
+        TASSIGN(activation, base);
+        TASSIGN(activation_scale, base + ProjectionAScale);
+        TASSIGN(weight, base + ProjectionWeight);
+        TASSIGN(weight_scale, base + ProjectionBScale);
+    }
+
+    __aicore__ void prefetch(__gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs,
+                             int k, int n, int col, int offset, int slot)
+    {
+        bind(slot);
+        constexpr int ScaleRows = KT / Group;
+        using A = GM<F, M, KT>;
+        using AS = GM<S, M, ScaleRows, Layout::MX_A_ZZ>;
+        using B = GM<F, KT, NT, Layout::NZ>;
+        using BS = GM<S, ScaleRows, NT, Layout::MX_B_NN>;
+        const int scale_col = offset / Group;
+        const int groups = k / Group;
+        A ag(a + offset, typename A::Shape(M, KT), typename A::Stride(M, k));
+        AS asg(as + scale_col * M, typename AS::Shape(M, ScaleRows), typename AS::Stride(M, groups));
+        B bg(b + col * k + offset * 32, typename B::Shape(KT, NT), typename B::Stride(k, n));
+        BS bsg(bs + col * groups + scale_col * 16, typename BS::Shape(ScaleRows, NT), typename BS::Stride(groups, n));
+        TLOAD(activation, ag);
+        TLOAD(activation_scale, asg);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(weight, bg);
+        TLOAD(weight_scale, bsg);
+        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+    }
+
+    __aicore__ void compute(Acc<NT>& acc, int slot, bool first)
+    {
+        bind(slot);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+        accumulate<NT, KT>(acc, activation, activation_scale, weight, weight_scale, first);
+    }
+};
+
+template <int NT, int KT>
+__aicore__ inline void project_tail(
+    Acc<NT>& acc, __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs,
+    int k, int n, int col, int offset)
 {
-    constexpr int SlotStride = 32768;
-    MatNZ<F, M, KTile> am;
-    MatAS<KTile> ams;
-    MatNZ<F, KTile, NT> bm;
-    MatBS<NT> bms;
-    int base = slot * SlotStride;
-    TASSIGN(am, base + AData);
-    TASSIGN(ams, base + AScale);
-    TASSIGN(bm, base + BData);
-    TASSIGN(bms, base + BScale);
-    using GlobalB = GM<F, KTile, NT, Layout::NZ>;
-    load_activation(am, ams, a, as, k, offset);
-    GlobalB bg(b + col * k + offset * 32, typename GlobalB::Shape(KTile, NT),
-               typename GlobalB::Stride(k, n));
-    TLOAD<TLoadL2Hint::NotAllocKeep>(bm, bg);
-    load_weight_scales<NT>(bms, bs, k, n, offset, col);
-    set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+    ProjectionStage<NT, KT> tail;
+    tail.prefetch(a, as, b, bs, k, n, col, offset, 0);
+    tail.compute(acc, 0, offset == 0);
 }
 
 template <int NT>
 __aicore__ inline void project_fp8_acc(
     Acc<NT>& acc, __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, int k, int n, int col)
 {
-    constexpr int SlotStride = 32768;
-    MatNZ<F, M, KTile> am;
-    MatAS<KTile> ams;
-    MatNZ<F, KTile, NT> bm;
-    MatBS<NT> bms;
-    prefetch_fp8<NT>(a, as, b, bs, k, n, col, 0, 0);
-    if (k > KTile) prefetch_fp8<NT>(a, as, b, bs, k, n, col, KTile, 1);
-    for (int offset = 0; offset < k; offset += KTile) {
-        int slot = (offset / KTile) % 2;
-        int base = slot * SlotStride;
-        auto event = static_cast<event_t>(slot);
-        TASSIGN(am, base + AData);
-        TASSIGN(ams, base + AScale);
-        TASSIGN(bm, base + BData);
-        TASSIGN(bms, base + BScale);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, event);
-        accumulate<NT>(acc, am, ams, bm, bms, offset == 0);
-        if (offset + 2 * KTile < k) {
+    const int full = k / ProjectionK;
+    ProjectionStage<NT, ProjectionK> stage;
+    if (full > 0) stage.prefetch(a, as, b, bs, k, n, col, 0, 0);
+    if (full > 1) stage.prefetch(a, as, b, bs, k, n, col, ProjectionK, 1);
+    for (int block = 0; block < full; ++block) {
+        const int slot = block % 2;
+        stage.compute(acc, slot, block == 0);
+        if (block + 2 < full) {
+            const auto event = static_cast<event_t>(slot);
             set_flag(PIPE_MTE1, PIPE_MTE2, event);
             wait_flag(PIPE_MTE1, PIPE_MTE2, event);
-            prefetch_fp8<NT>(a, as, b, bs, k, n, col, offset + 2 * KTile, slot);
+            stage.prefetch(a, as, b, bs, k, n, col, (block + 2) * ProjectionK, slot);
         }
     }
+    int offset = full * ProjectionK;
+    if (k - offset >= 128) {
+        project_tail<NT, 128>(acc, a, as, b, bs, k, n, col, offset);
+        offset += 128;
+    }
+    if (offset < k) project_tail<NT, 64>(acc, a, as, b, bs, k, n, col, offset);
 }
 
 template <int NT, typename T>

@@ -7,7 +7,10 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
+#include <pto/pto-inst.hpp>
 #include "phase2_codec.hpp"
+
+using namespace pto;
 
 using namespace dsv41;
 
@@ -25,14 +28,47 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int ratio = args[8];
     int base = args[9];
     int active = state[1] < rows ? state[1] : rows;
-    for (int row = 0; row < active; ++row) {
+    using Latent = Tile<TileType::Vec, uint16_t, 1, 512>;
+    using Index = Tile<TileType::Vec, uint16_t, 1, 128>;
+    using Trig = Tile<TileType::Vec, float, 1, 32>;
+    using Key = Tile<TileType::Vec, uint8_t, 1, 320>;
+    using IndexKey = Tile<TileType::Vec, uint8_t, 1, 96, BLayout::RowMajor, 1, 68>;
+    Latent a;
+    Index b;
+    Trig cc, ss;
+    Key key;
+    IndexKey idx;
+    TASSIGN(a, 0);
+    TASSIGN(b, 1024);
+    TASSIGN(cc, 1280);
+    TASSIGN(ss, 1408);
+    TASSIGN(key, 1536);
+    TASSIGN(idx, 1856);
+    using Source = GlobalTensor<uint16_t, TileShape2D<uint16_t, 1, 512>, BaseShape2D<uint16_t, 1, 512>>;
+    using IndexSource = GlobalTensor<uint16_t, TileShape2D<uint16_t, 1, 128>, BaseShape2D<uint16_t, 1, 128>>;
+    using Angle = GlobalTensor<float, TileShape2D<float, 1, 32>, BaseShape2D<float, 1, 32>>;
+    using KV = GlobalTensor<uint8_t, TileShape2D<uint8_t, 1, 320>, BaseShape2D<uint8_t, 1, 320>>;
+    using IndexKV = GlobalTensor<uint8_t, TileShape2D<uint8_t, 1, 68>, BaseShape2D<uint8_t, 1, 68>>;
+    for (int row = get_block_idx(args); row < active; row += get_block_num(args)) {
         if (ratio == 2 && ((state[0] + row) & 1) == 0) continue;
-        auto* key = kv + (base + row) * 320;
-        auto* idx = index + (base + row) * 68;
-        encode_fp4<512, 16, false>(latent + row * 512, cos + row * 32, sin + row * 32, key, ratio == 1, true);
-        encode_fp4<128, 32, true>(index_latent + row * 128, cos + row * 32, sin + row * 32, idx, true, true);
-        flush_row(key, 320);
-        flush_row(idx, 68);
+        Source src(latent + row * 512);
+        IndexSource isrc(index_latent + row * 128);
+        Angle c(cos + row * 32), s(sin + row * 32);
+        TLOAD(a, src);
+        TLOAD(b, isrc);
+        TLOAD(cc, c);
+        TLOAD(ss, s);
+        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        encode_fp4<512, 16, false>(a.data(), cc.data(), ss.data(), key.data(), ratio == 1, true);
+        encode_fp4<128, 32, true>(b.data(), cc.data(), ss.data(), idx.data(), true, true);
+        set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+        KV out(kv + (base + row) * 320);
+        IndexKV iout(index + (base + row) * 68);
+        TSTORE(out, key);
+        TSTORE(iout, idx);
+        pipe_barrier(PIPE_ALL);
     }
 #endif
 }

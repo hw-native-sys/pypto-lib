@@ -126,7 +126,7 @@ def compress(
         inverse = pl.read(pl.rsqrt(factors), [0, 0])
         index[row : row + 1, :] = pl.cast(pl.mul(pl.mul(value32, inverse), pl.cast(index_gamma[:, :], pl.FP32)), pl.BF16, mode="rint")
     base = pl.tensor.dim(cache, 0) - M_TILE
-    with pl.spmd(1, name_hint="compress_publish_provisional", deps=[index_norm], allow_early_resolve=True) as ready:
+    with pl.spmd(rows, name_hint="compress_publish_provisional", deps=[index_norm], allow_early_resolve=True) as ready:
         cache, keys = _pack(latent, index, cos, sin, request, cache, keys, rows, ratio, base)
     return cache, keys, ready
 

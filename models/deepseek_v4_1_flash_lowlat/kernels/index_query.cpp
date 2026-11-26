@@ -37,11 +37,26 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     Scale code;
     TASSIGN(payload, 0);
     TASSIGN(code, PackedBytes);
+    using Query = Tile<TileType::Vec, float, GroupHeads, Width>;
+    using Angle = Tile<TileType::Vec, float, 1, 32>;
+    using QueryGM = GlobalTensor<float, TileShape2D<float, GroupHeads, Width>, BaseShape2D<float, GroupHeads, Width>>;
+    using AngleGM = GlobalTensor<float, TileShape2D<float, 1, 32>, BaseShape2D<float, 1, 32>>;
+    Query values;
+    Angle cc, ss;
+    TASSIGN(values, PackedBytes + ScaleBytes);
+    TASSIGN(cc, PackedBytes + ScaleBytes + GroupHeads * Width * sizeof(float));
+    TASSIGN(ss, PackedBytes + ScaleBytes + GroupHeads * Width * sizeof(float) + 128);
     for (int block = get_block_idx(args); block < args[5] * Chunks; block += get_block_num(args)) {
         int row = block / Chunks;
+        QueryGM x(query + block * GroupHeads * Width);
+        AngleGM c(cos + row * 32), s(sin + row * 32);
+        TLOAD(values, x);
+        TLOAD(cc, c);
+        TLOAD(ss, s);
+        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
         for (int head = 0; head < GroupHeads; ++head) {
-            int item = block * GroupHeads + head;
-            encode_fp4<Width, 32, true>(query + item * Width, cos + row * 32, sin + row * 32,
+            encode_fp4<Width, 32, true>(values.data() + head * Width, cc.data(), ss.data(),
                 payload.data() + head * Width / 2, 2, false, code.data() + head * Width / 32);
         }
         set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
