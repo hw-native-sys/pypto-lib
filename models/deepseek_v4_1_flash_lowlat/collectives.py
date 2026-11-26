@@ -104,13 +104,16 @@ def release_lane(
     epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Acknowledge after this rank's last scoped reader has completed."""
+    completion = consumed
     if tp > 1:
-        with pl.spmd(pl.max(1, tp - 1), name_hint="release_lane", deps=[consumed]):
+        with pl.spmd(pl.max(1, tp - 1), name_hint="release_lane", deps=[consumed]) as released:
             link = pl.tile.get_block_idx()
             peer = link + pl.cast(link >= rank, pl.INT32)
             epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
             base = (epoch - 1) % LANES * stride + ack_slot
             pld.system.notify(signal, peer, [base + rank, 0], epoch, op=pld.NotifyOp.Set)
+        completion = released
+    return completion
 
 
 @pl.jit.inline(auto_scope=False)
@@ -294,10 +297,17 @@ def _reduce_rank(
     rank: pl.Scalar[pl.INT32], tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     comm_mode: pl.constexpr, epochs: pl.constexpr,
 ):
-    start = pl.system.task_invalid()
+    previous = pl.system.task_invalid()
+    flat_x = pl.reshape(x, [epochs * rows, tp * width])
     flat_out = pl.reshape(out, [epochs * rows, tp * width])
     for step in pl.range(epochs):
         epoch_state = epochs_state[step]
+        bands = pl.create_tensor([tp * rows, width], dtype=pl.FP32)
+        with pl.spmd(tp, name_hint="pack_collective_bands", deps=[previous]) as packed:
+            band = pl.tile.get_block_idx()
+            for col in pl.range(0, width, COPY_TILE):
+                source = pl.load(flat_x, [step * rows, band * width + col], [rows, COPY_TILE])
+                pl.store(source, [band * rows, col], bands)
         stride = tp * (tp + 2)
         ack_slot = tp * (tp + 1)
         reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride, 0)
@@ -305,10 +315,10 @@ def _reduce_rank(
         if comm_mode == "mesh":
             for owner in pl.range(tp):
                 col = owner * width
-                local = x[step, 0:rows, col : col + width]
+                local = bands[owner * rows : (owner + 1) * rows, :]
                 reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
                 reduced, ready = mesh_band(local, rs, signal, reduced, rank, epoch_state, owner,
-                                           tp, rows, width, start, reusable, 0)
+                                           tp, rows, width, packed, reusable, 0)
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="mesh_read", deps=[ready, consumed]) as read:
                     for c in pl.range(0, width, COPY_TILE):
                         out[step, 0:rows, col + c : col + c + COPY_TILE] = reduced[0:rows, c : c + COPY_TILE]
@@ -316,13 +326,12 @@ def _reduce_rank(
         else:
             for offset in pl.range(1, tp):
                 owner = pl.cast((rank + offset) % tp, pl.INT32)
-                col = owner * width
-                part = x[step, 0:rows, col : col + width]
+                part = bands[owner * rows : (owner + 1) * rows, :]
                 publish_band(part, rs, signal, rank, owner, epoch_state, owner * tp,
-                             tp, rows, width, start, reusable, 0)
-            local = x[step, 0:rows, rank * width : (rank + 1) * width]
+                             tp, rows, width, packed, reusable, 0)
+            local = bands[rank * rows : (rank + 1) * rows, :]
             reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
-            reduced, ready = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, start, reusable, 0)
+            reduced, ready = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, packed, reusable, 0)
             for owner in pl.range(tp):
                 col = owner * width
                 if tp == 1 or owner == rank:
@@ -339,7 +348,7 @@ def _reduce_rank(
                             data = pl.load(ag, [src_row, c], [rows, COPY_TILE])
                             pl.store(data, [step * rows, col + c], flat_out)
                     consumed = read
-        release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, 0)
+        previous = release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, 0)
     return out
 
 

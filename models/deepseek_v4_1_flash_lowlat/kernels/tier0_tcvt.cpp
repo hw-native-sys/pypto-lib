@@ -45,7 +45,7 @@ __aicore__ inline void vector_path(__gm__ int64_t* args)
     int mode = args[9];
     int lane = get_subblockid();
     if (lane >= aivs) return;
-    int worker = get_block_idx() * aivs + lane;
+    int worker = get_block_idx(args) * aivs + lane;
     bool ring = mode >= RingMode;
     Raw raw[4];
     FP4 packed[4];
@@ -128,7 +128,7 @@ __aicore__ inline void cube_path(__gm__ int64_t* args)
         }
     }
     for (int lane = 0; lane < lanes; ++lane) {
-        auto* dst = out + (get_block_idx() * lanes + lane) * OutputWords;
+        auto* dst = out + (get_block_idx(args) * lanes + lane) * OutputWords;
         store_acc<float, Panel>(acc[lane], dst, Panel);
     }
 }

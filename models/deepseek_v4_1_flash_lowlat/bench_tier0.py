@@ -269,18 +269,28 @@ def host_engram_rank(
     raw: pl.Out[pl.Tensor], decoded: pl.Out[pl.Tensor], rank: pl.Scalar[pl.INT32],
     remote_urma: pl.constexpr, decode: pl.constexpr,
 ):
-    with pl.spmd(HOST_READERS, name_hint="host_read_144") as gathered:
+    with pl.spmd(HOST_READERS, name_hint="host_read_144") as mapped:
         for row in pl.range(pl.tile.get_block_idx(), HOST_ROWS, HOST_READERS):
             index = pl.read(indices, [0, row])
             owner = pl.read(owners, [0, row])
             if owner == rank:
                 data = pl.load(table, [index, 0], [1, HOST_WIDTH])
                 pl.store(data, [row, 0], raw)
-            elif remote_urma:
-                pld.tensor.get_async(raw, owner, table, [row, 0], [index, 0], [1, HOST_WIDTH])
-            else:
+            elif not remote_urma:
                 data = pld.tile.remote_load(table, owner, [index, 0], [1, HOST_WIDTH])
                 pl.store(data, [row, 0], raw)
+    gathered = mapped
+    if remote_urma:
+        # Finish local Host MTE before URMA. One request per block keeps the
+        # deferred registrations in each wave bounded.
+        for wave in pl.range(HOST_ROWS // HOST_READERS):
+            with pl.spmd(HOST_READERS, name_hint="host_urma_wave", deps=[gathered]) as fetched:
+                row = wave * HOST_READERS + pl.tile.get_block_idx()
+                owner = pl.read(owners, [0, row])
+                if owner != rank:
+                    index = pl.read(indices, [0, row])
+                    pld.tensor.get_async(raw, owner, table, [row, 0], [index, 0], [1, HOST_WIDTH])
+            gathered = fetched
     if decode:
         flat_scale = pl.reshape(scale, [1, HOST_ROWS * 4])
         with pl.spmd(HOST_READERS, deps=[gathered], name_hint="host_lut_scale_decode"):
@@ -442,6 +452,8 @@ def host_cases(args):
         wanted_raw = table[owners, indices]
         fp8_float = wanted_raw.contiguous().view(torch.float8_e4m3fn).float()
         wanted_value = (fp8_float * scales.float().repeat_interleave(64, -1)).bfloat16()
+        # A local read uses MTE and needs no peer URMA workspace.
+        remote_urma = args.transport == "host-urma" and args.tp > 1 and locality != "local"
         for decode in (False, True):
             raw = torch.empty_like(wanted_raw)
             output = torch.empty_like(wanted_value)
@@ -451,12 +463,13 @@ def host_cases(args):
             meta = {
                 "locality": locality, "row_reuse": reuse, "decode": decode, "rows": HOST_ROWS,
                 "host_payload_bytes": HOST_ROWS * HOST_WIDTH, "device_scale_bytes": HOST_ROWS * 8,
-                "remote_rows_per_rank": (owners != ranks).sum(-1).tolist(), "transport": args.transport,
+                "remote_rows_per_rank": (owners != ranks).sum(-1).tolist(),
+                "transport": "host-urma" if remote_urma else "mapped-mte",
             }
             mode = "decode" if decode else "payload"
             yield Case(f"host_engram/{locality}/{reuse}/{mode}", host_engram_entry,
                        (indices.unsqueeze(1), owners.int().unsqueeze(1), scales, lut, raw, output,
-                        args.transport == "host-urma", decode), expected, meta, {"table": tuple(table)})
+                        remote_urma, decode), expected, meta, {"table": tuple(table)})
 
 
 def percentiles(samples):
@@ -704,7 +717,7 @@ def parse_args():
     mode.add_argument("--cpu-golden", action="store_true")
     parser.add_argument("--runtime", choices=RUNTIMES, default="percounter")
     parser.add_argument("--transport", choices=("mapped-mte", "host-urma"), default="mapped-mte")
-    parser.add_argument("--tp", type=int, choices=(1, 2, 8), default=8)
+    parser.add_argument("--tp", type=int, choices=(1, 2, 4, 8), default=8)
     parser.add_argument("--devices", type=int, nargs="+")
     parser.add_argument("--sku", default="unknown")
     parser.add_argument("--topology", default="unknown")

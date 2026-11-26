@@ -77,6 +77,8 @@ __aicore__ inline void produce_fp4(__gm__ uint8_t* b, int k, int n, int col, Pre
         wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
     }
     wait_intra_block(PIPE_MTE3, WeightFree);
+    // Retire the current conversion before a subsequent call reuses the raw UB slots.
+    pipe_barrier(PIPE_ALL);
 }
 
 __aicore__ inline void produce_fp4(__gm__ uint8_t* b, int k, int n, int col, bool first_prefetched = false)
