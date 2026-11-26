@@ -1,0 +1,237 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+# ci: no-sim
+"""Asynchronous D-sharded Engram projection and residual application."""
+
+import math
+
+import pypto.language as pl
+import pypto.language.distributed as pld
+import torch
+from golden import ScalarSpec, TensorSpec
+
+from models.deepseek_v4_1_flash_lowlat.collectives import allgather_publish, defer_peer_group, rank_sum, wait_band
+from models.deepseek_v4_1_flash_lowlat.config import D, ENGRAM_CLAMP, ENGRAM_K, HC_MULT, RMS_EPS
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
+from models.deepseek_v4_1_flash_lowlat.projection import project, quantize
+from models.deepseek_v4_1_flash_lowlat.utils import FP8, activation_values, quantize_activation, weight_fixture, weight_values
+from models.deepseek_v4_1_flash_lowlat.validation import validate
+
+DOT_SCALE = 1.0 / math.sqrt(D)
+D_INV = 1.0 / D
+VALUE_TILE = 128
+STATS_WIDTH = 16
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_project_async(
+    lookup: pl.Tensor, wkv: pl.Tensor, codes: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor,
+    values: pld.DistributedTensor, value_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
+    tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, n: pl.constexpr,
+):
+    """Project BF16 K/V, compute local key squares, and publish V independently."""
+    start = pl.system.task_invalid()
+    data, scales, quantized = quantize(lookup, ones, counts, ENGRAM_K, start)
+    projected = pl.create_tensor([M_TILE, n], dtype=pl.BF16)
+    projected, ready = project(data, scales, wkv, codes, projected, ENGRAM_K, n, 1, 0, 64, quantized)
+    value = projected[0:rows, HC_MULT * width : (HC_MULT + 1) * width]
+    sent = allgather_publish(value, values, value_signal, rank, epoch, tp, rows, width, VALUE_TILE, ready)
+    sq = pl.create_tensor([rows * HC_MULT, STATS_WIDTH], dtype=pl.FP32)
+    with pl.spmd(rows * HC_MULT, name_hint="engram_key_squares", deps=[ready]) as squared:
+        item = pl.tile.get_block_idx()
+        token = item // HC_MULT
+        channel = item % HC_MULT
+        key = pl.cast(projected[token : token + 1, channel * width : (channel + 1) * width], pl.FP32)
+        columns = pl.reshape(pl.mul(key, key), [width // 8, 8])
+        sums = pl.col_sum(columns)
+        sumsq = pl.cast(0.0, pl.FP32)
+        for i in pl.unroll(8):
+            sumsq = sumsq + pl.read(sums, [0, i])
+        pl.write(sq, [item, 0], sumsq)
+    return projected, sq, squared, sent
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_gate_apply(
+    projected: pl.Tensor, sq: pl.Tensor, x: pl.Tensor, weight: pl.Tensor, out: pl.Tensor,
+    values: pld.DistributedTensor, value_signal: pld.DistributedTensor,
+    stats: pld.DistributedTensor, stats_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
+    tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, stat_rows: pl.constexpr, wire_width: pl.constexpr,
+    projected_ready: pl.Scalar[pl.TASK_ID],
+):
+    """Merge 192 logical bytes of statistics and apply the gate in feature tiles."""
+    flat = pl.reshape(x, [M_TILE * HC_MULT, D])
+    target = pl.reshape(out, [M_TILE * HC_MULT, D])
+    local = pl.create_tensor([stat_rows, STATS_WIDTH], dtype=pl.FP32)
+    xsq = pl.create_tensor([stat_rows, STATS_WIDTH], dtype=pl.FP32)
+    with pl.spmd(stat_rows, name_hint="engram_dot", deps=[projected_ready]) as dot_ready:
+        item = pl.tile.get_block_idx()
+        token = item // HC_MULT
+        lane = item % HC_MULT
+        start = rank * width
+        key = pl.cast(projected[token : token + 1, lane * width : (lane + 1) * width], pl.FP32)
+        source = flat[item : item + 1, start : start + width]
+        gain = weight[lane : lane + 1, start : start + width]
+        dot_values = pl.mul(pl.mul(source, gain), key)
+        dot_cols = pl.reshape(dot_values, [width // 8, 8])
+        dot_partial = pl.col_sum(dot_cols)
+        dot = pl.cast(0.0, pl.FP32)
+        for i in pl.unroll(8):
+            dot = dot + pl.read(dot_partial, [0, i])
+        pair = pl.full([1, STATS_WIDTH], dtype=pl.FP32, value=0.0)
+        pl.write(pair, [0, 0], pl.read(sq, [item, 0]))
+        pl.write(pair, [0, 1], dot)
+        local[item : item + 1, :] = pair
+        acc = pl.full([1, VALUE_TILE], dtype=pl.FP32, value=0.0)
+        for col in pl.range(0, D, VALUE_TILE):
+            view = flat[item : item + 1, col : col + VALUE_TILE]
+            acc = pl.add(acc, pl.mul(view, view))
+        squares = pl.col_sum(pl.reshape(acc, [VALUE_TILE // 8, 8]))
+        sq_x = pl.cast(0.0, pl.FP32)
+        for i in pl.unroll(8):
+            sq_x = sq_x + pl.read(squares, [0, i])
+        pl.write(xsq, [item, 0], sq_x)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="engram_stats_publish", deps=[dot_ready],
+               no_dep_args=[stats, stats_signal]) as sent:
+        wire = pl.tile.full([1, wire_width], dtype=pl.FP32, value=0.0)
+        for item in pl.range(stat_rows):
+            pl.write(wire, [0, 2 * item], pl.read(local, [item, 0]))
+            pl.write(wire, [0, 2 * item + 1], pl.read(local, [item, 1]))
+        for peer in pl.range(tp):
+            pld.tile.remote_store(wire, target=stats, peer=peer, offsets=[rank, 0])
+            pld.system.notify(target=stats_signal, peer=peer, offsets=[rank, 0], value=epoch, op=pld.NotifyOp.Set)
+    peers_low = defer_peer_group(stats_signal, rank, epoch, 0, 4, tp)
+    peers_high = pl.system.task_invalid()
+    if tp > 4:
+        peers_high = defer_peer_group(stats_signal, rank, epoch, 4, tp, tp)
+    gates = pl.create_tensor([stat_rows, STATS_WIDTH], dtype=pl.FP32)
+    with pl.spmd(stat_rows, name_hint="engram_gate", deps=[sent, peers_low, peers_high]) as gate_ready:
+        item = pl.tile.get_block_idx()
+        square_sum = pl.read(stats, [0, 2 * item])
+        dot_value = pl.read(stats, [0, 2 * item + 1])
+        for source in pl.range(1, tp):
+            square_sum = square_sum + pl.read(stats, [source, 2 * item])
+            dot_value = dot_value + pl.read(stats, [source, 2 * item + 1])
+        unit = pl.full([1, STATS_WIDTH], dtype=pl.FP32, value=0.0)
+        k2 = pl.add(unit, square_sum * D_INV + RMS_EPS)
+        x2 = pl.add(unit, pl.read(xsq, [item, 0]) * D_INV + RMS_EPS)
+        signal = pl.mul(pl.rsqrt(k2), pl.rsqrt(x2))
+        signal = pl.mul(signal, dot_value * DOT_SCALE)
+        magnitude = pl.sqrt(pl.maximum(pl.abs(signal), ENGRAM_CLAMP))
+        signed = magnitude
+        if dot_value < 0.0:
+            signed = pl.neg(magnitude)
+        gates[item : item + 1, :] = pl.recip(pl.add(pl.exp(pl.neg(signed)), 1.0))
+    workers = pl.min(stat_rows * (width // VALUE_TILE), 2 * pl.system.available_cluster_count())
+    for owner in pl.range(tp):
+        received = wait_band(value_signal, owner, epoch)
+        with pl.spmd(workers, name_hint="engram_apply", deps=[gate_ready, received]):
+            for item in pl.range(pl.tile.get_block_idx(), stat_rows * (width // VALUE_TILE), workers):
+                row = item // (width // VALUE_TILE)
+                col = item % (width // VALUE_TILE) * VALUE_TILE
+                token_row = row // HC_MULT
+                v = pl.cast(values[owner * rows + token_row : owner * rows + token_row + 1, col : col + VALUE_TILE],
+                            pl.FP32)
+                old = flat[row : row + 1, owner * width + col : owner * width + col + VALUE_TILE]
+                update = pl.add(old, pl.mul(v, pl.read(gates, [row, 0])))
+                rounded = pl.cast(update, pl.BF16, mode="rint")
+                target[row : row + 1, owner * width + col : owner * width + col + VALUE_TILE] = pl.cast(rounded, pl.FP32)
+    return out
+
+
+def golden_from_shards(x, weight, keys, values):
+    width = keys[0].shape[-1]
+    k_stats = [k.float().square().sum(-1) for k in keys]
+    dot_stats = []
+    for i, key in enumerate(keys):
+        part = slice(i * width, (i + 1) * width)
+        dot_stats.append((x[..., part].float() * weight[:, part].float() * key.float()).sum(-1))
+    x_scale = torch.rsqrt(x.float().square().mean(-1) + RMS_EPS)
+    k_scale = torch.rsqrt(rank_sum(k_stats) / x.shape[-1] + RMS_EPS)
+    score = rank_sum(dot_stats) * x_scale * k_scale / math.sqrt(x.shape[-1])
+    gate = torch.copysign(score.abs().clamp_min(ENGRAM_CLAMP).sqrt(), score).sigmoid()
+    return (x.float() + gate.unsqueeze(-1) * torch.cat(values, -1).float().unsqueeze(1)).bfloat16().float()
+
+
+@pl.jit(auto_scope=False)
+def _engram_rank(
+    lookup: pl.Tensor, wkv: pl.Tensor, codes: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor,
+    x: pl.Tensor, weight: pl.Tensor, out: pl.Out[pl.Tensor],
+    values: pld.DistributedTensor, value_signal: pld.DistributedTensor,
+    stats: pld.DistributedTensor, stats_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], tp: pl.constexpr, rows: pl.constexpr,
+    width: pl.constexpr, n: pl.constexpr, stat_rows: pl.constexpr, wire_width: pl.constexpr,
+):
+    projected, sq, ready, _ = engram_project_async(
+        lookup, wkv, codes, ones, counts, values, value_signal, rank, 1, tp, rows, width, n)
+    out = engram_gate_apply(projected, sq, x, weight, out, values, value_signal, stats, stats_signal,
+                            rank, 1, tp, rows, width, stat_rows, wire_width, ready)
+    return out
+
+
+@pl.jit.host
+def engram_entry(
+    lookup: pl.Tensor, wkv: pl.Tensor, codes: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor,
+    x: pl.Tensor, weight: pl.Tensor, out: pl.Out[pl.Tensor],
+    tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, n: pl.constexpr, stat_rows: pl.constexpr, wire_width: pl.constexpr,
+):
+    """Compile the early value publication and late distributed residual update."""
+    value_handle = pld.alloc_window_buffer([tp * rows, width], dtype=pl.BF16)
+    stats_handle = pld.alloc_window_buffer([tp, wire_width], dtype=pl.FP32)
+    value_sig_handle = pld.alloc_window_buffer([tp, SIGNAL_WORDS], dtype=pl.INT32)
+    stats_sig_handle = pld.alloc_window_buffer([tp, SIGNAL_WORDS], dtype=pl.INT32)
+    for rank in pl.range(pld.world_size()):
+        values = pld.window(value_handle, [tp * rows, width], dtype=pl.BF16)
+        stats = pld.window(stats_handle, [tp, wire_width], dtype=pl.FP32)
+        value_sig = pld.window(value_sig_handle, [tp, SIGNAL_WORDS], dtype=pl.INT32)
+        stats_sig = pld.window(stats_sig_handle, [tp, SIGNAL_WORDS], dtype=pl.INT32)
+        _engram_rank(lookup[rank], wkv[rank], codes[rank], ones[rank], counts[rank], x[rank], weight[rank],
+                     out[rank], values, value_sig, stats, stats_sig, rank, tp, rows, width, n, stat_rows, wire_width, device=rank)
+    return out
+
+
+def build(g):
+    n = (HC_MULT + 1) * g.local_d
+    return [
+        TensorSpec("lookup", [g.tp, M_TILE, ENGRAM_K], torch.bfloat16),
+        TensorSpec("wkv", [g.tp, ENGRAM_K, n], FP8),
+        TensorSpec("codes", [g.tp, ENGRAM_K // 32, n], torch.uint8),
+        TensorSpec("ones", [g.tp, 1, M_TILE], torch.float32),
+        TensorSpec("counts", [g.tp, 1, 8], torch.int32),
+        TensorSpec("x", [g.tp, M_TILE, HC_MULT, D], torch.float32),
+        TensorSpec("weight", [g.tp, HC_MULT, D], torch.float32),
+        TensorSpec("out", [g.tp, M_TILE, HC_MULT, D], torch.float32),
+        ScalarSpec("tp", torch.int32, g.tp),
+        ScalarSpec("rows", torch.int32, g.rows),
+        ScalarSpec("width", torch.int32, g.local_d),
+        ScalarSpec("n", torch.int32, n),
+        ScalarSpec("stat_rows", torch.int32, g.rows * HC_MULT),
+        ScalarSpec("wire_width", torch.int32, max(16, g.rows * HC_MULT * 2)),
+    ]
+
+
+def check(g):
+    rng = torch.Generator().manual_seed(11)
+    x = torch.randn(g.rows, HC_MULT, D, generator=rng)
+    lookup, codes = quantize_activation(torch.randn(g.rows, 64, generator=rng).bfloat16())
+    wkv = weight_values(weight_fixture(64, (HC_MULT + 1) * D, rng))
+    kv = (activation_values(lookup, codes) @ wkv).bfloat16().reshape(g.rows, HC_MULT + 1, D)
+    keys = kv[:, :HC_MULT]
+    value = kv[:, HC_MULT]
+    weights = torch.ones(HC_MULT, D)
+    reference = golden_from_shards(x, weights, [keys], [value])
+    result = golden_from_shards(x, weights, keys.chunk(g.tp, -1), value.chunk(g.tp, -1))
+    torch.testing.assert_close(result, reference, rtol=1e-3, atol=1e-4)
+
+
+if __name__ == "__main__":
+    validate(engram_entry, build, check, distributed=True)
