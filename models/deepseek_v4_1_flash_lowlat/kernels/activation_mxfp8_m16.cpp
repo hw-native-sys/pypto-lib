@@ -65,7 +65,8 @@ __aicore__ inline void run(__gm__ int64_t* args)
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         Output out(payload + offset, typename Output::Shape(M, KTile), typename Output::Stride(M, width));
-        Scales code(scales + offset / Group);
+        const int scale_offset = (batch * width + col) / Group * M;
+        Scales code(scales + scale_offset);
         TSTORE(out, dst);
         TSTORE(code, pair);
         pipe_barrier(PIPE_ALL);

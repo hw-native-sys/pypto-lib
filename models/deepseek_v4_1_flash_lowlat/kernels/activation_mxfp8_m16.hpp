@@ -93,6 +93,8 @@ __tf__ __aicore__ inline void quantize_panel(
             MaskReg positive;
             vcmps_gt(positive, exponent, 0, full);
             vmul(value, value, reciprocal, positive, MODE_ZEROING);
+            vmaxs(value, value, -448.0f, full, MODE_ZEROING);
+            vmins(value, value, 448.0f, full, MODE_ZEROING);
             vector_f8e4m3 fp8;
             vcvt(fp8, value, full, ROUND_R, RS_ENABLE, PART_P0);
             vsts((vector_u8&)fp8, payload, row * KTile, PK4_B32, full);

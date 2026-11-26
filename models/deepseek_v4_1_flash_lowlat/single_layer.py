@@ -80,8 +80,8 @@ def sample_layer(
     unused = pl.create_tensor([1, PAIR_WORDS], dtype=pl.FP32)
     base = pl.cast(rank * vocab, pl.INT32)
     unused, scores, ids, projected = local_lm_head(z, weight, unused, scores, ids, base, vocab, rows, 0, ready, ids)
-    publish_argmax(scores, ids, pairs, signal, rank, epoch_state, tp, rows, projected, epoch_offset)
-    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, projected, epoch_offset)
+    sent = publish_argmax(scores, ids, pairs, signal, rank, epoch_state, tp, rows, projected, epoch_offset)
+    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, sent, epoch_offset)
     return result
 
 

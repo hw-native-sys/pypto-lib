@@ -15,7 +15,7 @@ import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
 
-from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, mesh_band, publish_band, release_lane, wait_reuse
+from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, mesh_band, publish_band, release_lane, wait_reuse_after
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_MULT, HEADS, HEAD_DIM, O_GROUPS, O_LORA
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.hc import hc_post_band, rsag_post
@@ -66,7 +66,7 @@ def o_project(
     """Project O-B bands and apply the selected rank-ordered collective."""
     stride = tp * (tp + 2)
     ack_slot = tp * (tp + 1)
-    reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride, epoch_offset)
+    reusable = wait_reuse_after(signal, rank, epoch_state, tp, ack_slot, stride, epoch_offset, ready)
     consumed = pl.system.task_invalid()
     if comm_mode == "mesh":
         for owner in pl.range(tp):
@@ -79,18 +79,20 @@ def o_project(
             used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, received, mixes, epoch_state, 0, epoch_offset)
             consumed = pl.system.task_dummy(deps=[consumed, used])
     else:
+        outbound = pl.system.task_invalid()
         for step in pl.range(1, tp):
             owner = pl.cast((rank + step) % tp, pl.INT32)
             col = owner * width
             band = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
             band, produced = project_band(a, s, weight, weight_scale, band, o_width, D, width, O_B_TILE, col, ready)
-            publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
+            sent = publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
                          tp, rows, width, produced, reusable, epoch_offset)
+            outbound = pl.system.task_dummy(deps=[outbound, sent])
         local = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
         local_col = rank * width
         local, produced = project_band(a, s, weight, weight_scale, local, o_width, D, width, O_B_TILE, local_col, ready)
         consumed = rsag_post(local, x, post, comb, output, rs, ag, signal,
-                             rank, epoch_state, tp, rows, width, produced, mixes, reusable, epoch_offset)
+                             rank, epoch_state, tp, rows, width, produced, mixes, reusable, epoch_offset, outbound)
     release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, epoch_offset)
 
 

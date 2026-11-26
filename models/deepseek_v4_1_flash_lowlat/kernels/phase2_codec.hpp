@@ -93,10 +93,10 @@ __aicore__ inline float rotate_element(
     return value;
 }
 
-template <int Width, int Group, bool E8, typename Source>
+template <int Width, int Group, bool E8, typename Source, typename Output>
 __aicore__ inline void encode_fp4(
-    __gm__ Source* source, __gm__ float* cos, __gm__ float* sin, __gm__ uint8_t* dst, int tie, bool round_rope,
-    __gm__ uint8_t* separate_scales = nullptr)
+    __gm__ Source* source, __gm__ float* cos, __gm__ float* sin, Output dst, int tie, bool round_rope,
+    Output separate_scales = nullptr)
 {
     for (int group = 0; group < Width / Group; ++group) {
         float values[Group];

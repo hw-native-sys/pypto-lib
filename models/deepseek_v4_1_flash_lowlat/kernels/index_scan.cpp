@@ -30,6 +30,8 @@ constexpr int ScoresReady = 5;
 template <typename T, int R, int C, Layout L = Layout::ND>
 using GM = GlobalTensor<T, TileShape2D<T, R, C, L>, BaseShape2D<T, R, C, L>, L>;
 using ResultTile = Tile<TileType::Vec, bfloat16_t, Heads, TokenTile>;
+using ScoreTile = Tile<TileType::Vec, bfloat16_t, 1, TokenTile>;
+using WeightTile = Tile<TileType::Vec, float, 1, Heads>;
 
 #ifdef __DAV_CUBE__
 __aicore__ inline void score_tiles(__gm__ int64_t* args, int row, int first, int last, int stride)
@@ -90,6 +92,32 @@ __aicore__ inline void score_tiles(__gm__ int64_t* args, int row, int first, int
 #endif
 
 #ifdef __DAV_VEC__
+__tf__ __aicore__ inline void weight_scores(
+    ResultTile::TileDType __in__ dots, WeightTile::TileDType __in__ weights, ScoreTile::TileDType __out__ result)
+{
+    auto* score = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(dots);
+    auto* weight = (__ubuf__ float*)__cce_get_tile_ptr(weights);
+    auto* output = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(result);
+    __VEC_SCOPE__ {
+        MaskReg keys = pset_b32(PAT_VL16);
+        RegTensor<float> total;
+        RegTensor<bfloat16_t> rounded;
+        vdup(total, 0.0f, keys, MODE_ZEROING);
+        for (uint16_t head = 0; head < Heads; ++head) {
+            RegTensor<bfloat16_t> raw;
+            RegTensor<float> dot, factor;
+            vlds(raw, score, head * TokenTile, UNPK_B16);
+            vcvt(dot, raw, keys, PART_EVEN);
+            vlds(factor, weight, head, BRC_B32);
+            vmul(dot, dot, factor, keys, MODE_ZEROING);
+            vadd(total, total, dot, keys, MODE_ZEROING);
+            vcvt(rounded, total, keys, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(total, rounded, keys, PART_EVEN);
+        }
+        vsts(rounded, output, 0, PK_B32, keys);
+    }
+}
+
 __aicore__ inline void select_tiles(__gm__ int64_t* args, int row, int length, int first, int last, int stride)
 {
     auto* weights = phase2_data<float>(args, 2) + row * Heads;
@@ -102,9 +130,24 @@ __aicore__ inline void select_tiles(__gm__ int64_t* args, int row, int length, i
     auto* pool = phase2_data<IndexPair>(args, 9) + row * Pool;
     int page_rows = args[11], pages_count = args[12], history = args[13], ratio = args[14];
     bool reindex = args[16], coarse = args[17];
+    const int blocks = (last - first + stride - 1) / stride;
+    const bool keep_all_keys = blocks <= Top / Coarse;
+    const bool keep_all_blocks = blocks <= Pool;
     int top_count = 0, pool_count = 0;
-    Tile<TileType::Vec, uint16_t, Heads, TokenTile> bits;
-    TASSIGN(bits, Received);
+    ResultTile dots;
+    WeightTile factors;
+    ScoreTile totals;
+    Tile<TileType::Vec, uint16_t, 1, TokenTile> bits;
+    TASSIGN(dots, Received);
+    TASSIGN(factors, Heads * TokenTile * sizeof(bfloat16_t));
+    TASSIGN(totals, Heads * (TokenTile * sizeof(bfloat16_t) + sizeof(float)));
+    TASSIGN(bits, Heads * (TokenTile * sizeof(bfloat16_t) + sizeof(float)));
+    for (int head = 0; head < Heads; ++head) {
+        float projected = bf16_value(bf16_bits(weights[head]));
+        factors.SetValue(head, bf16_value(bf16_bits(projected * 0.015625f)));
+    }
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
     int anchor = state[0];
     for (int block = first; block < last; block += stride) {
         int logical_block = reindex && plan[Pool] == 0 ? plan[block] : block;
@@ -118,32 +161,36 @@ __aicore__ inline void select_tiles(__gm__ int64_t* args, int row, int length, i
                 }
                 logical[key] = slot < 0 ? -1 : id;
             }
-            auto* source = keys + (slot < 0 ? 0 : slot) * 68;
-            for (int i = 0; i < 64; ++i) stage[key * 64 + i] = slot < 0 ? 0 : source[i];
-            for (int i = 0; i < 4; ++i) stage[TokenTile * 64 + key * 4 + i] = slot < 0 ? 127 : source[64 + i];
+            auto* source = reinterpret_cast<__gm__ uint32_t*>(keys + (slot < 0 ? 0 : slot) * 68);
+            auto* dest = reinterpret_cast<__gm__ uint32_t*>(stage);
+            for (int i = 0; i < 16; ++i) dest[key * 16 + i] = slot < 0 ? 0 : source[i];
+            dest[TokenTile * 16 + key] = slot < 0 ? 0x7f7f7f7f : source[16];
         }
         flush_row(stage, Scratch);
         set_intra_block(PIPE_S, DataReady);
         wait_intra_block(PIPE_S, ScoresReady);
+        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        weight_scores(dots.data(), factors.data(), totals.data());
+        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
         uint16_t block_score = 0xff80;
         for (int key = 0; key < Coarse; ++key) {
             if (logical[key] < 0) continue;
-            uint16_t total = 0;
-            for (int head = 0; head < Heads; ++head) {
-                float dot = bf16_value(bits.GetValue(head * TokenTile + key));
-                float projected = bf16_value(bf16_bits(weights[head]));
-                float weight = bf16_value(bf16_bits(projected * 0.015625f));
-                total = bf16_bits(dot * weight + bf16_value(total));
-            }
+            uint16_t total = bits.GetValue(key);
             if ((total & 0x7fffu) > 0x7f80u || total == 0xff80u) continue;
-            add_pair(top, Top, top_count, IndexPair{logical[key], total});
+            const IndexPair candidate{logical[key], total};
+            if (keep_all_keys) write_pair(top, top_count++, candidate);
+            else add_pair(top, Top, top_count, candidate);
             if (bf16_value(total) > bf16_value(block_score)) block_score = total;
         }
         if (coarse) {
             bool newest = logical_block == (length - 1) / Coarse;
             if (newest || block_score != 0xff80) {
                 if (block_score == 0x7f80) block_score = 0x7f7f;
-                add_pair(pool, Pool, pool_count, IndexPair{logical_block, newest ? 0x7f80 : block_score});
+                const IndexPair candidate{logical_block, newest ? 0x7f80 : block_score};
+                if (keep_all_blocks) write_pair(pool, pool_count++, candidate);
+                else add_pair(pool, Pool, pool_count, candidate);
             }
         }
     }

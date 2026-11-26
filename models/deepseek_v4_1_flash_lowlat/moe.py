@@ -15,7 +15,7 @@ import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
 
-from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, mesh_band, publish_band, release_lane, wait_reuse
+from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, mesh_band, publish_band, release_lane, wait_reuse_after
 from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, EXPERTS, HC_MIX, HC_MULT, ROUTE_TOPK
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, SIGNAL_WORDS, VERIFY_ROWS
 from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_band, routed_hidden
@@ -114,7 +114,7 @@ def moe_layer(
         data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights, inter, valid, routed, quantized, max_routes)
     stride = tp * (tp + 2)
     ack_slot = tp * (tp + 1)
-    reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride, epoch_offset)
+    reusable = wait_reuse_after(signal, rank, epoch_state, tp, ack_slot, stride, epoch_offset, norm_ready)
     consumed = pl.system.task_invalid()
     if comm_mode == "mesh":
         for owner in pl.range(tp):
@@ -128,20 +128,22 @@ def moe_layer(
             used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, received, mixes, epoch_state, 0, epoch_offset)
             consumed = pl.system.task_dummy(deps=[consumed, used])
     else:
+        outbound = pl.system.task_invalid()
         for offset in pl.range(1, tp):
             owner = pl.cast((rank + offset) % tp, pl.INT32)
             col = owner * width
             band, combined = moe_partial_band(
                 h_shared, s_shared, shared_w2, shared_s2, h_routed, s_routed, w2, s2,
                 experts, counts, tokens, reverse, rows, inter, width, col, shared_ready, routed_ready, route_topk, max_routes)
-            publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
+            sent = publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
                          tp, rows, width, combined, reusable, epoch_offset)
+            outbound = pl.system.task_dummy(deps=[outbound, sent])
         local_col = rank * width
         local, combined = moe_partial_band(
             h_shared, s_shared, shared_w2, shared_s2, h_routed, s_routed, w2, s2,
             experts, counts, tokens, reverse, rows, inter, width, local_col, shared_ready, routed_ready, route_topk, max_routes)
         consumed = rsag_post(local, x, post, comb, output, rs, ag, signal,
-                             rank, epoch_state, tp, rows, width, combined, mixes, reusable, epoch_offset)
+                             rank, epoch_state, tp, rows, width, combined, mixes, reusable, epoch_offset, outbound)
     release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, epoch_offset)
     return next_pre, output
 
@@ -221,9 +223,9 @@ def build(g):
         ("shared_w1", (D, k), FP8), ("shared_s1", (D // 32, k), torch.uint8),
         ("shared_w3", (D, k), FP8), ("shared_s3", (D // 32, k), torch.uint8),
         ("shared_w2", (k, D), FP8), ("shared_s2", (k // 32, D), torch.uint8),
-        ("w1", (experts, D, k // 2), torch.uint8), ("s1", (experts, D // 32, k), torch.uint8),
-        ("w3", (experts, D, k // 2), torch.uint8), ("s3", (experts, D // 32, k), torch.uint8),
-        ("w2", (experts, k, D // 2), torch.uint8), ("s2", (experts, k // 32, D), torch.uint8),
+        ("w1", (experts, D * k // 2), torch.uint8), ("s1", (experts, D // 32, k), torch.uint8),
+        ("w3", (experts, D * k // 2), torch.uint8), ("s3", (experts, D // 32, k), torch.uint8),
+        ("w2", (experts, k * D // 2), torch.uint8), ("s2", (experts, k // 32, D), torch.uint8),
         ("next_pre", (g.rows, HC_MULT), torch.float32),
         ("output", (M_TILE, HC_MULT, D), torch.float32),
     ]

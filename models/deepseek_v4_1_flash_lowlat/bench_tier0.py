@@ -427,6 +427,23 @@ def tcvt_cases(args):
         yield Case(f"tcvt/{name}/{shape}/aiv{aivs}/clusters{clusters}/slots{slots}", tcvt_entry,
                    (packed, activation, a_scale, b_scale, out, knobs), ((checked, want),), meta)
 
+    n, k_stages, clusters = 32, 5, args.cluster_count
+    width, depth = 256, k_stages * 256
+    packed = torch.full((args.tp, n, depth, width // 2), 0x22, dtype=torch.uint8)
+    activation = torch.ones(args.tp, 16, depth).to(torch.float8_e4m3fn)
+    a_scale = torch.full((args.tp, 16, depth // 32), 0x7F, dtype=torch.uint8)
+    b_scale = torch.full((args.tp, depth // 32, width), 0x7F, dtype=torch.uint8)
+    out = torch.empty(args.tp, clusters, 16, width)
+    knobs = torch.tensor([n, k_stages, 2, 4, 4, clusters, args.tcvt_inner], dtype=torch.int32).repeat(args.tp, 1)
+    footprint = n * depth * width // 2 * args.tcvt_inner
+    meta = {
+        "variant": "packed_cube", "shape": "expert_stream", "aivs_per_cluster": 2, "active_aivs": 2 * clusters,
+        "clusters": clusters, "slots": 4, "cluster_dispatch": "dual-aiv-cohort", "panels_per_aiv": n * k_stages * args.tcvt_inner,
+        "inner_repeats": args.tcvt_inner, "packed_input_bytes_per_aiv": footprint // 2, "fp8_output_bytes_per_aiv": footprint,
+    }
+    yield Case("tcvt/packed_cube/expert_stream/aiv2/clusters" + str(clusters) + "/slots4", tcvt_entry,
+               (packed, activation, a_scale, b_scale, out, knobs), ((out, torch.full_like(out, depth)),), meta)
+
 
 def host_cases(args):
     rng = torch.Generator().manual_seed(SEED)
@@ -648,12 +665,14 @@ def cpu_sanity(case):
         torch.testing.assert_close(markers, case.expected[0][1])
     elif case.name.startswith("tcvt/"):
         packed, activation, _, _, _, _ = case.args
-        codes = torch.stack((packed[0, 0] & 0xF, packed[0, 0] >> 4), dim=-1).reshape(64, 64)
+        codes = torch.stack((packed[0, 0] & 0xF, packed[0, 0] >> 4), dim=-1).flatten(-2)
         lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
         weights = lut[(codes & 7).long()] * torch.where(codes < 8, 1, -1)
         converted = weights.to(torch.float8_e4m3fn)
         expected = case.expected[0][1]
-        if case.meta["variant"] == "cube":
+        if case.meta["variant"] == "packed_cube":
+            result = activation[0].float() @ converted.float()
+        elif case.meta["variant"] == "cube":
             k_panels = int(case.args[5][0, 1])
             result = (activation[0].float() @ converted.float()) * k_panels
         else:

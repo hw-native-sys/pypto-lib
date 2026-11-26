@@ -15,7 +15,7 @@ import torch
 from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
-from models.deepseek_v4_1_flash_lowlat.collectives import LANES, rsag_band, wait_band
+from models.deepseek_v4_1_flash_lowlat.collectives import LANES, rsag_band, wait_band_after
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
@@ -198,19 +198,19 @@ def rsag_post(
     rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     produced: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
-    epoch_offset: pl.Scalar[pl.INDEX] = 0,
+    epoch_offset: pl.Scalar[pl.INDEX] = 0, outbound: pl.Scalar[pl.TASK_ID] = None,
 ):
     ag_slot = tp * tp
     stride = tp * (tp + 2)
     reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
-    reduced, ready = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, produced, reusable, epoch_offset)
+    reduced, ready, gathered = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, produced, reusable, epoch_offset, outbound)
     consumed = pl.system.task_invalid()
     for owner in pl.range(tp):
         col = owner * width
         if tp == 1 or owner == rank:
             used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, ready, mixes, epoch_state, 0, epoch_offset)
         else:
-            received = wait_band(signal, owner, epoch_state, ag_slot, stride, epoch_offset)
+            received = wait_band_after(signal, owner, epoch_state, ag_slot, stride, epoch_offset, gathered)
             src_row = owner * rows
             used = hc_post_band(ag, x, post, comb, output, rows, width, src_row, col, received, mixes,
                                 epoch_state, tp * rows, epoch_offset)

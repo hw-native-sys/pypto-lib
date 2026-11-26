@@ -27,6 +27,14 @@ W13_SOURCE = KERNELS / "expert_routed_w13_m16.cpp"
 PANEL_TILE = 64
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "routed_input.cpp", include_dirs=(pto_isa_include_dir(),))
+def _stage_input(
+    a: pl.Tensor, a_scale: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor,
+    grouped: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], active_at: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return grouped, scales
+
+
 @pl.jit.extern(core_type="mixed", aic_source=SOURCE, aiv_source=SOURCE, dual_aiv_dispatch=True,
                include_dirs=(pto_isa_include_dir(),))
 def _routed(
@@ -57,13 +65,18 @@ def routed_hidden(
     inter: pl.constexpr, valid: pl.constexpr,
     plan: pl.Scalar[pl.TASK_ID], quantized: pl.Scalar[pl.TASK_ID], max_routes: pl.constexpr = MAX_ROUTES,
 ):
-    """Project W1 and W3 in 64-column N panels and quantize the gated result."""
+    """Stage expert-local activations once for both routed projections."""
+    grouped = pl.create_tensor([max_routes, M_TILE, D], dtype=pl.FP8E4M3FN)
+    grouped_scales = pl.create_tensor([max_routes, 1, M_TILE * D // 32], dtype=pl.UINT8)
+    stage_workers = pl.min(max_routes, 2 * pl.system.available_cluster_count())
+    with pl.spmd(stage_workers, name_hint="routed_input", deps=[plan, quantized]) as staged:
+        grouped, grouped_scales = _stage_input(a, a_scale, counts, tokens, grouped, grouped_scales, max_routes)
     projected_gate = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.BF16)
     projected_up = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.BF16)
     workers = pl.system.available_cluster_count()
-    with pl.spmd(workers, name_hint="routed_w13", deps=[plan, quantized]) as projected:
+    with pl.spmd(workers, name_hint="routed_w13", deps=[staged]) as projected:
         projected_gate, projected_up = _routed_w13(
-            a, a_scale, w1, s1, expert_ids, counts, tokens, projected_gate, w3, s3, projected_up,
+            grouped, grouped_scales, w1, s1, expert_ids, counts, tokens, projected_gate, w3, s3, projected_up,
             D, inter, inter, 0, max_routes,
         )
     return activate(projected_gate, projected_up, weights, counts, inter, valid, max_routes, projected, projected)
@@ -115,11 +128,11 @@ def build(g):
         TensorSpec("a_scale", [1, M_TILE * D // 32], torch.uint8),
         TensorSpec("ids", [g.rows, ROUTE_STRIDE], torch.int32),
         TensorSpec("weights", [g.rows, ROUTE_STRIDE], torch.float32),
-        TensorSpec("w1", [experts, D, g.inter_pad // 2], torch.uint8),
+        TensorSpec("w1", [experts, D * g.inter_pad // 2], torch.uint8),
         TensorSpec("s1", [experts, D // 32, g.inter_pad], torch.uint8),
-        TensorSpec("w3", [experts, D, g.inter_pad // 2], torch.uint8),
+        TensorSpec("w3", [experts, D * g.inter_pad // 2], torch.uint8),
         TensorSpec("s3", [experts, D // 32, g.inter_pad], torch.uint8),
-        TensorSpec("w2", [experts, g.inter_pad, D // 2], torch.uint8),
+        TensorSpec("w2", [experts, g.inter_pad * D // 2], torch.uint8),
         TensorSpec("s2", [experts, g.inter_pad // 32, D], torch.uint8),
         TensorSpec("expert_ids", [1, 64], torch.int32),
         TensorSpec("counts", [1, 64], torch.int32),

@@ -9,90 +9,52 @@
 
 #pragma once
 #include "expert_routed_mxfp4_m16.hpp"
+#include "routed_panels.hpp"
 
 using namespace dsv41;
 
-namespace {
-constexpr int ActivationReady = 5;
-constexpr int ActivationFree = 6;
-
+template <bool W13, int NT>
+__aicore__ inline void run_packed_panel(
+    __gm__ int64_t* args, int slot, int expert, int k, int n,
+    int width, int within, int col, bool up)
+{
 #ifdef __DAV_CUBE__
-struct IndexedActivation {
-    __aicore__ inline void operator()(MatNZ<F, M, KTile>&, MatAS<KTile>&, int)
-    {
-        wait_intra_block(PIPE_MTE1, ActivationReady);
+    auto* payload = data<F>(args, 0) + slot * M * k;
+    auto* scale = data<S>(args, 1) + slot * M * (k / Group);
+    auto* weight_scale = data<S>(args, up ? 9 : 3) + expert * (k / Group) * n;
+    if constexpr (W13) {
+        auto* out = data<bfloat16_t>(args, up ? 10 : 7) + slot * M * width + within;
+        stream_projection<NT>(payload, scale, weight_scale, out, k, n, col, width);
+    } else {
+        auto* out = data<float>(args, 7) + slot * M * width + within;
+        stream_projection<NT>(payload, scale, weight_scale, out, k, n, col, width);
     }
-    __aicore__ inline void release() { set_intra_block(PIPE_MTE1, ActivationFree); }
-};
+#elif defined(__DAV_VEC__)
+    auto* weight = data<uint8_t>(args, up ? 8 : 2) + (expert * n + col) * (k / 2);
+    stream_weight<NT>(weight, k);
 #endif
+}
 
-#ifdef __DAV_VEC__
-struct PrepareIndexedActivation {
-    __gm__ F* payload;
-    __gm__ uint8_t* scales;
-    __gm__ int32_t* tokens;
-    int rows;
-    int k;
-
-    __aicore__ inline void operator()(int offset)
-    {
-        using Row = Tile<TileType::Vec, int8_t, 1, KTile>;
-        using ND = Tile<TileType::Vec, int8_t, M, KTile>;
-        using NZ = Tile<TileType::Vec, int8_t, M, KTile, BLayout::ColMajor, M, KTile,
-                        SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
-        using Codes = Tile<TileType::Vec, int8_t, 1, M * Groups>;
-        using GlobalRow = GlobalTensor<int8_t, Shape<1, 1, 1, 1, KTile>, pto::Stride<1, 1, 1, 1, 1>>;
-        using GlobalCodes = GlobalTensor<uint8_t, Shape<1, 1, 1, 1, M * Groups>, pto::Stride<1, 1, 1, 1, 1>>;
-        Row row;
-        ND nd;
-        NZ nz;
-        Codes packed_codes, out_codes;
-        Tile<TileType::Vec, uint8_t, 1, M * Groups> raw_codes;
-        TASSIGN(nd, 8192);
-        TASSIGN(nz, 9216);
-        TASSIGN(packed_codes, 10304);
-        TASSIGN(raw_codes, 10304);
-        TASSIGN(out_codes, 10336);
-        TEXPANDS(nd, static_cast<int8_t>(0));
-        TEXPANDS(out_codes, static_cast<int8_t>(ScaleOne));
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
-        GlobalCodes sg(scales + offset / Group * M);
-        TLOAD(raw_codes, sg);
-        dcci(tokens, SINGLE_CACHE_LINE);
-        for (int r = 0; r < rows; ++r) {
-            int token = tokens[r];
-            TASSIGN(row, 8192 + r * KTile);
-            GlobalRow source(reinterpret_cast<__gm__ int8_t*>(payload) + token * k + offset);
-            TLOAD(row, source);
-        }
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
-        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID6);
-        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID6);
-        for (int r = 0; r < rows; ++r) {
-            int token = tokens[r];
-            out_codes.SetValue(2 * r, packed_codes.GetValue(2 * token));
-            out_codes.SetValue(2 * r + 1, packed_codes.GetValue(2 * token + 1));
-        }
-        TMOV(nz, nd);
-        set_flag(PIPE_S, PIPE_MTE3, EVENT_ID6);
-        wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID6);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID6);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID6);
-        MatNZ<int8_t, M, KTile> a;
-        Tile<TileType::Mat, int8_t, 1, M * Groups> code;
-        TASSIGN(a, AData);
-        TASSIGN(code, AScale);
-        TINSERT(a, nz, 0, 0);
-        TINSERT(code, out_codes, 0, 0);
-        set_intra_block(PIPE_MTE3, ActivationReady);
-        wait_intra_block(PIPE_MTE3, ActivationFree);
-        pipe_barrier(PIPE_ALL);
+template <bool W13>
+__aicore__ inline void run_packed(__gm__ int64_t* args, int k, int n, int width, int begin, int active)
+{
+    auto* ids = data<int32_t>(args, 4);
+    const int panels = (width + 255) / 256 + (width % 256 == 192);
+    const int projections = W13 ? 2 : 1;
+    for (int work = get_block_idx(args); work < active * projections * panels; work += get_block_num(args)) {
+        const int slot = work / (projections * panels);
+        const bool up = W13 && (work / panels) % 2 != 0;
+        const int panel = work % panels;
+        const int within = panel * 256 < width ? panel * 256 : width - 64;
+        const int nt = panel_width(width - within);
+        dcci(ids + slot, SINGLE_CACHE_LINE);
+        const int expert = ids[slot];
+        if (expert < 0) continue;
+        if (nt == 256) run_packed_panel<W13, 256>(args, slot, expert, k, n, width, within, begin + within, up);
+        else if (nt == 128) run_packed_panel<W13, 128>(args, slot, expert, k, n, width, within, begin + within, up);
+        else run_packed_panel<W13, 64>(args, slot, expert, k, n, width, within, begin + within, up);
     }
-};
-#endif
-}  // namespace
+}
 
 template <bool W13>
 __aicore__ inline void run_routed(__gm__ int64_t* args)
@@ -103,13 +65,17 @@ __aicore__ inline void run_routed(__gm__ int64_t* args)
     auto* bsc = data<S>(args, 3);
     auto* ids = data<int32_t>(args, 4);
     auto* counts = data<int32_t>(args, 5);
-    auto* tokens = data<int32_t>(args, 6);
     constexpr int ScalarBase = W13 ? 11 : 8;
     int k = args[ScalarBase], n = args[ScalarBase + 1];
     int width = args[ScalarBase + 2], begin = args[ScalarBase + 3];
     int count_index = args[ScalarBase + 4];
     dcci(counts + count_index, SINGLE_CACHE_LINE);
     int active = counts[count_index];
+    auto* weight_desc = reinterpret_cast<__gm__ Tensor*>(args[2]);
+    if (weight_desc->ndims == 2) {
+        run_packed<W13>(args, k, n, width, begin, active);
+        return;
+    }
     int projections = W13 ? 2 : 1;
     int paired_panels = (width + Lanes * Panel - 1) / (Lanes * Panel);
     int panels_per_cluster = active * projections * paired_panels < get_block_num(args) ? 1 : Lanes;
@@ -130,7 +96,8 @@ __aicore__ inline void run_routed(__gm__ int64_t* args)
         TASSIGN(acc[0], 0);
         TASSIGN(acc[1], M * Panel * sizeof(float));
         if constexpr (W13) {
-            IndexedActivation load;
+            LoadGMActivation load{a + slot * M * k,
+                                  reinterpret_cast<__gm__ S*>(asc + slot * M * (k / Group)), k};
             auto* weight_scale = up ? data<S>(args, 9) : bsc;
             project_fp4(acc, weight_scale + expert * (k / Group) * n, k, panel_end, col, load, n);
             auto* out = data<bfloat16_t>(args, up ? 10 : 7) + slot * M * width + within;
@@ -148,14 +115,8 @@ __aicore__ inline void run_routed(__gm__ int64_t* args)
         }
 #elif defined(__DAV_VEC__)
         auto* weight = (up ? data<uint8_t>(args, 8) : b) + expert * k * (n / 2);
-        if constexpr (W13) {
-            dcci(counts + slot, SINGLE_CACHE_LINE);
-            PrepareIndexedActivation prepare{a, asc, tokens + slot * M, counts[slot], k};
-            produce_fp4(weight, k, panel_end, col, prepare, n);
-        } else {
-            NoActivation prepare;
-            produce_fp4(weight, k, panel_end, col, prepare, n);
-        }
+        NoActivation prepare;
+        produce_fp4(weight, k, panel_end, col, prepare, n);
 #endif
     }
 }

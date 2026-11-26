@@ -102,11 +102,11 @@ def target_decode_forward(
     lookup_l14, _ = engram_lookup_async(
         engram_ids[1], engram_table, host_table, engram_scales, lookup_l14, rank, 1, tp, rows, table_memory,
     )
-    eng_l1, sq_l1, l1_ready, _ = engram_project_async(
+    eng_l1, sq_l1, l1_ready, l1_sent = engram_project_async(
         lookup_l1, engram_wkv[0], engram_codes[0], ones, active, e_value, e_vsig,
         rank, engram_epoch, tp, rows, width, engram_n, engram_offset,
     )
-    eng_l14, sq_l14, l14_ready, _ = engram_project_async(
+    eng_l14, sq_l14, l14_ready, l14_sent = engram_project_async(
         lookup_l14, engram_wkv[1], engram_codes[1], ones, active, e_value, e_vsig,
         rank, engram_epoch, tp, rows, width, engram_n, engram_offset + 1,
     )
@@ -121,13 +121,13 @@ def target_decode_forward(
             updated = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
             x = engram_gate_apply(
                 eng_l1, sq_l1, x, engram_weight[0], updated, e_value, e_vsig, e_stats, e_ssig,
-                rank, engram_epoch, tp, rows, width, rows * HC_MULT, wire_width, l1_ready, engram_offset,
+                rank, engram_epoch, tp, rows, width, rows * HC_MULT, wire_width, l1_ready, l1_sent, engram_offset,
             )
         elif layer == 14:
             updated = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
             x = engram_gate_apply(
                 eng_l14, sq_l14, x, engram_weight[1], updated, e_value, e_vsig, e_stats, e_ssig,
-                rank, engram_epoch, tp, rows, width, rows * HC_MULT, wire_width, l14_ready, engram_offset + 1,
+                rank, engram_epoch, tp, rows, width, rows * HC_MULT, wire_width, l14_ready, l14_sent, engram_offset + 1,
             )
         if layer >= 37:
             tap_col = (layer - 37) * D
@@ -359,11 +359,12 @@ def audit_target_codegen(output, args):
         raise RuntimeError("both Engram projections must be submitted at cycle entry")
     if not re.search(r"for \(.*layer.*< 40;", text):
         raise RuntimeError("expected the 40-layer orchestration loop")
-    fragments = re.split(r"^\s*// (?:Task \d+: |Spmd |Phase-fence barrier \d+: )", text, flags=re.M)
-    gather = [part for part in fragments if part.startswith(("sparse_split_k_gather", "sparse_union_plan"))]
+    fragments = re.split(r"^\s*// (?:Task \d+: |Spmd |Group |Phase-fence barrier \d+: )", text, flags=re.M)
+    gather = [part for part in fragments if part.startswith("sparse_union_plan") or
+              (part.startswith("_attend") and re.search(r"\.add_input\(active_cmp", part))]
     if not gather or any("top_ready" not in part.partition("set_dependencies")[0] or
                          "pool_ready" in part.partition("set_dependencies")[0] for part in gather):
-        raise RuntimeError("sparse gather must consume the row selection independently")
+        raise RuntimeError("sparse attention must consume the row selection independently")
     planner = [part for part in fragments if part.startswith("index_plan_reindex_pool")]
     if not planner or not any("prior_pool" in part.partition("set_dependencies")[0] for part in planner):
         raise RuntimeError("Reindex must consume the layer-20 pool")

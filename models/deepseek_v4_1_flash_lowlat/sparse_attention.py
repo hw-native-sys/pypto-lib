@@ -20,7 +20,7 @@ from models.deepseek_v4_1_flash_lowlat.config import COMPRESSED_CACHE_BYTES, HEA
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, WINDOW_UNION
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 from models.deepseek_v4_1_flash_lowlat.swa import (
-    KEY_TILE, K_TILE, PV_TILE, Q_TILE, SCORE_SCALE, STATS_TILE, UNION_TILE, merge_attention, window_partials,
+    KEY_TILE, UNION_TILE, attend_partials, merge_attention, window_partials,
 )
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
@@ -53,11 +53,6 @@ def compressed_partials(
     qready: pl.Scalar[pl.TASK_ID], top_ready: pl.Scalar[pl.TASK_ID], cache_ready: pl.Scalar[pl.TASK_ID],
 ):
     capacity = pl.tensor.dim(cache, 0)
-    jobs = rows * CMP_PARTS
-    decoded = pl.create_tensor([rows * INDEX_TOPK, HEAD_DIM], dtype=pl.BF16)
-    has_keys = pl.create_tensor([jobs, 16], dtype=pl.INT32)
-    workers = pl.min(jobs, 2 * pl.system.available_cluster_count())
-    gathered = pl.system.task_invalid()
     if use_union_kv:
         slots = pl.create_tensor([1, UNION_CAP], dtype=pl.INT32)
         remap = pl.create_tensor([rows, INDEX_TOPK], dtype=pl.INT32)
@@ -71,86 +66,10 @@ def compressed_partials(
         union_workers = 2 * pl.system.available_cluster_count()
         with pl.spmd(union_workers, name_hint="sparse_union_fetch", deps=[planned, cache_ready]) as loaded:
             union, dummy = _gather(cache, slots, remap, count, query, union, dummy, UNION_CAP, capacity, 1, 1)
-        with pl.spmd(workers, name_hint="sparse_union_expand", deps=[loaded]) as union_ready:
-            decoded, has_keys = _gather(cache, top, remap, count, union, decoded, has_keys,
-                                        rows * INDEX_TOPK, capacity, KEY_TILE, 2)
-        gathered = union_ready
-    else:
-        with pl.spmd(workers, name_hint="sparse_split_k_gather", deps=[top_ready, cache_ready]) as split_ready:
-            decoded, has_keys = _gather(cache, top, top, top, query, decoded, has_keys,
-                                        rows * INDEX_TOPK, capacity, KEY_TILE, 0)
-        gathered = split_ready
-    qflat = pl.reshape(query, [M_TILE * heads, HEAD_DIM])
-    padded_query = pl.create_tensor([rows * padded_heads, HEAD_DIM], dtype=pl.BF16)
-    with pl.spmd(rows, name_hint="sparse_pack_query", deps=[qready]) as qpacked:
-        token = pl.tile.get_block_idx()
-        for head in pl.range(padded_heads):
-            if head < heads:
-                value = qflat[token * heads + head : token * heads + head + 1, :]
-            else:
-                value = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
-            dst = token * padded_heads + head
-            padded_query[dst : dst + 1, :] = value
-    scores = pl.create_tensor([jobs * padded_heads, KEY_TILE], dtype=pl.FP32)
-    groups = padded_heads // Q_TILE
-    qworkers = pl.min(jobs * groups, pl.system.available_cluster_count())
-    with pl.spmd(qworkers, name_hint="sparse_qk", deps=[gathered, qpacked]) as scored:
-        for item in pl.range(pl.tile.get_block_idx(), jobs * groups, qworkers):
-            job = item // groups
-            token = job // CMP_PARTS
-            base = item % groups * Q_TILE
-            if pl.read(has_keys, [job, 0]) > 0:
-                acc = pl.create_tensor([Q_TILE, KEY_TILE], dtype=pl.FP32)
-                for k in pl.range(0, HEAD_DIM, K_TILE):
-                    qrow = token * padded_heads + base
-                    q = padded_query[qrow : qrow + Q_TILE, k : k + K_TILE]
-                    key = decoded[job * KEY_TILE : (job + 1) * KEY_TILE, k : k + K_TILE]
-                    acc = pl.matmul_acc(acc, q, key, b_trans=True, init_cond=k == 0)
-                dst = item * Q_TILE
-                scores[dst : dst + Q_TILE, :] = acc
-    prob = pl.create_tensor([jobs * padded_heads, KEY_TILE], dtype=pl.BF16)
-    stats = pl.create_tensor([jobs * padded_heads, STATS_TILE], dtype=pl.FP32)
-    with pl.spmd(workers, name_hint="sparse_mask_lse", deps=[scored]) as normalized:
-        for job in pl.range(pl.tile.get_block_idx(), jobs, workers):
-            token = job // CMP_PARTS
-            first = job % CMP_PARTS * KEY_TILE
-            visible = pl.read(has_keys, [job, 0])
-            for head in pl.range(padded_heads):
-                row = job * padded_heads + head
-                maximum = pl.cast(-1e30, pl.FP32)
-                total = pl.cast(0.0, pl.FP32)
-                if visible > 0 and head < heads:
-                    score_row = pl.load(scores, [row, 0], [1, KEY_TILE])
-                    values = pl.mul(score_row, SCORE_SCALE)
-                    for col in pl.range(KEY_TILE):
-                        slot = pl.read(top, [token, first + col])
-                        if slot < 0 or slot >= capacity:
-                            pl.write(values, [0, col], pl.cast(-3.402823e38, pl.FP32))
-                    maxima = pl.col_max(pl.reshape(values, [KEY_TILE // 8, 8]))
-                    for i in pl.unroll(8):
-                        maximum = pl.max(maximum, pl.read(maxima, [0, i]))
-                    exps = pl.exp(pl.sub(values, maximum))
-                    sums = pl.col_sum(pl.reshape(exps, [KEY_TILE // 8, 8]))
-                    for i in pl.unroll(8):
-                        total = total + pl.read(sums, [0, i])
-                    pl.store(pl.cast(exps, pl.BF16, mode="rint"), [row, 0], prob)
-                stat = pl.full([1, STATS_TILE], dtype=pl.FP32, value=0.0)
-                pl.write(stat, [0, 0], maximum)
-                pl.write(stat, [0, 1], total)
-                stats[row : row + 1, :] = stat
-    numerator = pl.create_tensor([jobs * padded_heads, HEAD_DIM], dtype=pl.FP32)
-    output_items = jobs * groups * (HEAD_DIM // PV_TILE)
-    pworkers = pl.min(output_items, pl.system.available_cluster_count())
-    with pl.spmd(pworkers, name_hint="sparse_pv", deps=[normalized]) as ready:
-        for item in pl.range(pl.tile.get_block_idx(), output_items, pworkers):
-            job = item // (groups * (HEAD_DIM // PV_TILE))
-            start = item // (HEAD_DIM // PV_TILE) * Q_TILE
-            col = item % (HEAD_DIM // PV_TILE) * PV_TILE
-            if pl.read(has_keys, [job, 0]) > 0:
-                p = prob[start : start + Q_TILE, :]
-                v = decoded[job * KEY_TILE : (job + 1) * KEY_TILE, col : col + PV_TILE]
-                numerator[start : start + Q_TILE, col : col + PV_TILE] = pl.matmul(p, v)
-    return numerator, stats, ready
+        return attend_partials(query, cache, top, top, top, union, remap, count,
+                               rows, heads, padded_heads, CMP_PARTS, capacity, 3, qready, top_ready, loaded)
+    return attend_partials(query, cache, top, top, top, query, top, top,
+                           rows, heads, padded_heads, CMP_PARTS, capacity, 2, qready, top_ready, cache_ready)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -162,12 +81,12 @@ def sparse_attention(
     qready: pl.Scalar[pl.TASK_ID], window_ready: pl.Scalar[pl.TASK_ID],
     top_ready: pl.Scalar[pl.TASK_ID], cache_ready: pl.Scalar[pl.TASK_ID],
 ):
-    win_num, win_stats = window_partials(query, cache, slots, keys, positions, rows, heads,
-                                        packed_q, cache_rows, qready, window_ready, False)
+    win_num, win_stats, win_done = window_partials(query, cache, slots, keys, positions, rows, heads,
+                                                   cache_rows, qready, window_ready, False)
     cmp_num, cmp_stats, done = compressed_partials(query, compressed, top, rows, heads, padded_heads,
                                                    use_union_kv, qready, top_ready, cache_ready)
     return merge_attention(win_num, win_stats, cmp_num, cmp_stats, sink, out,
-                           heads, packed_q, CMP_PARTS, padded_heads, done)
+                           heads, rows, CMP_PARTS, win_done, done)
 
 
 @pl.jit(auto_scope=False)

@@ -24,18 +24,32 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int page_rows = args[8], page_count = args[9], history = args[10], ratio = args[11];
     bool physical = args[12];
     int count = 0;
+    bool sorted = true;
     if (row < request[1]) {
-        for (int rank = 0; rank < tp; ++rank) {
-            auto* source = input + (rank * rows + row) * keep;
+        if (tp == 1) {
+            auto* source = input + row * keep;
+            int previous = -1;
             for (int col = 0; col < keep; ++col) {
-                IndexPair candidate = read_pair(source, col);
-                if (candidate.id < 0) break;
-                add_pair(scratch, keep, count, candidate);
+                int id = source[col].id;
+                if (id < 0) break;
+                sorted = sorted && previous < id;
+                previous = id;
+                out[count++] = id;
             }
+        } else {
+            for (int rank = 0; rank < tp; ++rank) {
+                auto* source = input + (rank * rows + row) * keep;
+                for (int col = 0; col < keep; ++col) {
+                    IndexPair candidate = read_pair(source, col);
+                    if (candidate.id < 0) break;
+                    add_pair(scratch, keep, count, candidate);
+                }
+            }
+            for (int i = 0; i < count; ++i) out[i] = scratch[i].id;
+            sorted = false;
         }
     }
-    for (int i = 0; i < count; ++i) out[i] = scratch[i].id;
-    sort_ids(out, count);
+    if (!sorted) sort_ids(out, count);
     for (int i = 0; i < count && physical; ++i) {
         out[i] = physical_key(out[i], request[0], ratio, row, page_rows, pages, page_count, history);
     }

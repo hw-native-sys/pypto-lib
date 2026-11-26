@@ -17,7 +17,7 @@ from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.collectives import (
-    LANES, allgather_publish, release_lane, wait_peers, wait_reuse,
+    LANES, allgather_publish, release_lane, wait_peers_after, wait_reuse_after,
 )
 from models.deepseek_v4_1_flash_lowlat.compressor import FIXTURE_HISTORY, bf16_projection
 from models.deepseek_v4_1_flash_lowlat.config import (
@@ -41,7 +41,8 @@ WIRE_TILE = 128
 
 @pl.jit.extern(core_type="aiv", source=KERNELS / "index_query.cpp", include_dirs=(pto_isa_include_dir(),))
 def _query_pack(query: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-                data: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor]) -> tuple[pl.Tensor, pl.Tensor]:
+                data: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+                rows: pl.Scalar[pl.INDEX]) -> tuple[pl.Tensor, pl.Tensor]:
     return data, scales
 
 
@@ -95,8 +96,9 @@ def project_index_query(
     raw, qr = project_band(a, sa, wq, wq_scale, raw, Q_LORA, WIDTH, WIDTH, 128, 0, quantized)
     data = pl.create_tensor([rows, WIDTH // 2], dtype=pl.UINT8)
     scales = pl.create_tensor([rows, WIDTH // 32], dtype=pl.UINT8)
-    with pl.spmd(rows, name_hint="index_query_pack", deps=[qr], allow_early_resolve=True) as packed:
-        data, scales = _query_pack(raw, cos, sin, data, scales)
+    workers = pl.min(rows * 4, 2 * pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="index_query_pack", deps=[qr], allow_early_resolve=True) as packed:
+        data, scales = _query_pack(raw, cos, sin, data, scales, rows)
     weights = pl.create_tensor([M_TILE, INDEX_HEADS], dtype=pl.FP32)
     weights, weighted = bf16_projection(x, ww, weights, D, INDEX_HEADS, INDEX_HEADS, x_ready)
     return data, scales, weights, packed, weighted
@@ -109,10 +111,11 @@ def publish_query_owner(
     tp: pl.constexpr, rows: pl.constexpr, keep: pl.constexpr, section: pl.Scalar[pl.INDEX],
     selected: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
 ):
+    sent = pl.system.task_invalid()
     if tp > 1:
         if rank < rows:
             with pl.spmd(pl.max(1, tp - 1), name_hint="index_query_owner_publish",
-                         deps=[selected, reusable], allow_early_resolve=True):
+                         deps=[selected, reusable], allow_early_resolve=True) as published:
                 active = pl.min(rows, pl.read(request, [1]))
                 epoch = pl.cast(pl.read(state, [0]) + offset, pl.INT32)
                 lane = (epoch - 1) % LANES
@@ -123,15 +126,18 @@ def publish_query_owner(
                         pld.tensor.put(window, peer, ids, [lane * rows + row, 0], [row, 0], [1, keep],
                                        chunk_rows=1, chunk_cols=WIRE_TILE, pipeline=True)
                     pld.system.notify(signal, peer, [lane * 3 * tp + section + rank, 0], epoch, op=pld.NotifyOp.Set)
+            sent = published
+    return sent
 
 
 @pl.jit.inline(auto_scope=False)
 def wait_query_group(
     signal: pld.DistributedTensor, request: pl.Tensor, state: pl.Tensor,
     rank: pl.Scalar[pl.INT32], offset: pl.Scalar[pl.INDEX], section: pl.Scalar[pl.INDEX],
-    tp: pl.constexpr, rows: pl.constexpr, begin: pl.constexpr, end: pl.constexpr,
+    tp: pl.constexpr, rows: pl.constexpr, begin: pl.constexpr, end: pl.constexpr, sent: pl.Scalar[pl.TASK_ID],
 ):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="index_query_owner_wait", no_dep_args=[signal]) as ready:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="index_query_owner_wait",
+               deps=[sent], no_dep_args=[signal]) as ready:
         epoch = pl.cast(pl.read(state, [0]) + offset, pl.INT32)
         base = (epoch - 1) % LANES * 3 * tp + section
         active = pl.min(tp, pl.min(rows, pl.read(request, [1])))
@@ -149,13 +155,13 @@ def collect_query_ids(
     tp: pl.constexpr, rows: pl.constexpr, keep: pl.constexpr, section: pl.Scalar[pl.INDEX],
     selected: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
 ):
-    publish_query_owner(local, window, signal, request, state, rank, offset, tp, rows, keep, section, selected, reusable)
+    sent = publish_query_owner(local, window, signal, request, state, rank, offset, tp, rows, keep, section, selected, reusable)
     low = pl.system.task_invalid()
     high = pl.system.task_invalid()
     if tp > 1:
-        low = wait_query_group(signal, request, state, rank, offset, section, tp, rows, 0, 4)
+        low = wait_query_group(signal, request, state, rank, offset, section, tp, rows, 0, 4, sent)
     if tp > 5:
-        high = wait_query_group(signal, request, state, rank, offset, section, tp, rows, 4, 7)
+        high = wait_query_group(signal, request, state, rank, offset, section, tp, rows, 4, 7, sent)
     with pl.spmd(rows, name_hint="index_query_owner_read", deps=[low, high, selected]) as ready:
         row = pl.tile.get_block_idx()
         epoch = pl.read(state, [0]) + offset
@@ -186,9 +192,9 @@ def merge_index_rows(
     if mode == "seq_shard":
         sharded = True
     if sharded and tp > 1:
-        allgather_publish(local, window, signal, rank, state, tp, rows, 2 * keep, WIRE_TILE,
+        sent = allgather_publish(local, window, signal, rank, state, tp, rows, 2 * keep, WIRE_TILE,
                           scanned, 0, section, tp, 3 * tp, reusable, offset)
-        low, high = wait_peers(signal, rank, state, tp, section, 3 * tp, 0, offset)
+        low, high = wait_peers_after(signal, rank, state, tp, section, 3 * tp, 0, offset, sent)
         candidates = pl.create_tensor([tp * rows, 2 * keep], dtype=pl.INT32)
         with pl.spmd(tp, name_hint="index_shard_read", deps=[low, high, scanned]) as staged:
             peer = pl.tile.get_block_idx()
@@ -250,7 +256,7 @@ def select_index(
         )
     reusable = pl.system.task_invalid()
     if scan_mode != 0 and tp > 1:
-        reusable = wait_reuse(signal, rank, state, tp, 2 * tp, 3 * tp, offset)
+        reusable = wait_reuse_after(signal, rank, state, tp, 2 * tp, 3 * tp, offset, scanned)
     pool_tid = pl.system.task_invalid()
     if scan_mode == 1 and tp > 1:
         chosen = pl.create_tensor([rows, TOP], dtype=pl.INT32)

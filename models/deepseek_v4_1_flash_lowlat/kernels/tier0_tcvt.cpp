@@ -8,6 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 
 #include "expert_routed_mxfp4_m16.hpp"
+#include "routed_panels.hpp"
 
 using namespace dsv41;
 
@@ -133,10 +134,37 @@ __aicore__ inline void cube_path(__gm__ int64_t* args)
     }
 }
 #endif
+constexpr int PackedStreamMode = 4;
+constexpr int StreamN = 256;
+
+__aicore__ inline void expert_stream(__gm__ int64_t* args)
+{
+    const int panels = args[5], k = args[6] * StreamK, repeats = args[10];
+#ifdef __DAV_CUBE__
+    auto* a = data<F>(args, 1);
+    auto* as = data<S>(args, 2);
+    auto* bs = data<S>(args, 3);
+    auto* out = data<float>(args, 4) + get_block_idx(args) * M * StreamN;
+    for (int repeat = 0; repeat < repeats; ++repeat) {
+        for (int panel = 0; panel < panels; ++panel)
+            stream_projection<StreamN>(a, as, bs, out, k, StreamN, 0, StreamN);
+    }
+#elif defined(__DAV_VEC__)
+    auto* packed = data<uint8_t>(args, 0);
+    for (int repeat = 0; repeat < repeats; ++repeat) {
+        for (int panel = 0; panel < panels; ++panel)
+            stream_weight<StreamN>(packed + panel * k * (StreamN / 2), k);
+    }
+#endif
+}
 }  // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
+    if (args[9] == PackedStreamMode) {
+        expert_stream(args);
+        return;
+    }
 #ifdef __DAV_CUBE__
     if (args[9] == CubeMode) cube_path(args);
 #elif defined(__DAV_VEC__)

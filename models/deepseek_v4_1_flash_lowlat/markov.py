@@ -98,8 +98,8 @@ def markov_sample(
             pl.write(score, [0, 0], best)
             pl.write(token, [0, 0], best_id)
         next_id = pl.create_tensor([1, PAIR_WORDS], dtype=pl.INT32)
-        publish_argmax(score, token, pairs, signal, rank, epoch, tp, 1, local, offset + step)
-        next_id = reduce_argmax(score, token, pairs, signal, next_id, rank, epoch, tp, 1, local, offset + step)
+        sent = publish_argmax(score, token, pairs, signal, rank, epoch, tp, 1, local, offset + step)
+        next_id = reduce_argmax(score, token, pairs, signal, next_id, rank, epoch, tp, 1, sent, offset + step)
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_store_winner"):
             pl.write(drafts, [step, 0], pl.read(next_id, [0, 0]))
         previous = next_id

@@ -17,7 +17,7 @@ from golden import ScalarSpec, TensorSpec
 
 from models.deepseek_v4_1_flash_lowlat.attention import CACHE_ROWS, attention_weight_specs
 from models.deepseek_v4_1_flash_lowlat.collectives import (
-    COMM_MODES, LANES, allgather_publish, release_lane, wait_peers, wait_reuse,
+    COMM_MODES, LANES, allgather_publish, release_lane, wait_peers_after, wait_reuse_after,
 )
 from models.deepseek_v4_1_flash_lowlat.config import (
     D, DSPARK_DRAFT_LAYERS, DSPARK_MAIN_IN, DSPARK_MAX_ROUTES, DSPARK_NOISE_TOKEN_ID, DSPARK_ROUTE_TOPK, DSPARK_ROUTED_EXPERTS,
@@ -62,10 +62,10 @@ def main_proj(
     partial = pl.create_tensor([M_TILE, width], dtype=pl.BF16)
     partial, projected = project(data, codes, weight, scales, partial, DSPARK_MAIN_IN, width, 1, 0, 64, quantized)
     live = partial[0:context_rows, :]
-    reusable = wait_reuse(signal, rank, epoch, tp, tp, 2 * tp, offset)
-    allgather_publish(live, gathered, signal, rank, epoch, tp, context_rows, width, COPY_TILE,
+    reusable = wait_reuse_after(signal, rank, epoch, tp, tp, 2 * tp, offset, projected)
+    sent = allgather_publish(live, gathered, signal, rank, epoch, tp, context_rows, width, COPY_TILE,
                       projected, 0, 0, tp, 2 * tp, reusable, offset)
-    low, high = wait_peers(signal, rank, epoch, tp, 0, 2 * tp, 0, offset)
+    low, high = wait_peers_after(signal, rank, epoch, tp, 0, 2 * tp, 0, offset, sent)
     full = pl.create_tensor([context_rows, D], dtype=pl.BF16)
     with pl.spmd(tp, name_hint="draft_main_gather", deps=[low, high, projected], allow_early_resolve=True) as copied:
         shard = pl.tile.get_block_idx()

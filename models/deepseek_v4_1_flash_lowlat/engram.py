@@ -17,7 +17,7 @@ import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
 
-from models.deepseek_v4_1_flash_lowlat.collectives import LANES, allgather_publish, rank_sum, release_lane, wait_peers, wait_reuse
+from models.deepseek_v4_1_flash_lowlat.collectives import LANES, allgather_publish, rank_sum, release_lane, wait_peers_after, wait_reuse_after
 from models.deepseek_v4_1_flash_lowlat.config import D, ENGRAM_CLAMP, ENGRAM_K, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.projection import project, quantize
@@ -90,10 +90,17 @@ def engram_project_async(
     data, scales, quantized = quantize(lookup, ones, counts, ENGRAM_K, start)
     projected = pl.create_tensor([M_TILE, n], dtype=pl.BF16)
     projected, ready = project(data, scales, wkv, codes, projected, ENGRAM_K, n, 1, 0, 64, quantized)
-    value = projected[0:rows, HC_MULT * width : (HC_MULT + 1) * width]
-    reusable = wait_reuse(value_signal, rank, epoch_state, tp, tp, 2 * tp, epoch_offset)
-    sent = allgather_publish(value, values, value_signal, rank, epoch_state, tp, rows, width, VALUE_TILE,
-                             ready, 0, 0, tp, 2 * tp, reusable, epoch_offset)
+    sent = ready
+    if tp > 1:
+        value = pl.create_tensor([rows, width], dtype=pl.BF16)
+        with pl.spmd(rows, name_hint="engram_pack_value", deps=[ready]) as packed:
+            row = pl.tile.get_block_idx()
+            for col in pl.range(0, width, VALUE_TILE):
+                source = pl.load(projected, [row, HC_MULT * width + col], [1, VALUE_TILE])
+                pl.store(source, [row, col], value)
+        reusable = wait_reuse_after(value_signal, rank, epoch_state, tp, tp, 2 * tp, epoch_offset, packed)
+        sent = allgather_publish(value, values, value_signal, rank, epoch_state, tp, rows, width, VALUE_TILE,
+                                 packed, 0, 0, tp, 2 * tp, reusable, epoch_offset)
     sq = pl.create_tensor([rows * HC_MULT, STATS_WIDTH], dtype=pl.FP32)
     with pl.spmd(rows * HC_MULT, name_hint="engram_key_squares", deps=[ready]) as squared:
         item = pl.tile.get_block_idx()
@@ -112,9 +119,9 @@ def engram_project_async(
 @pl.jit.inline(auto_scope=False)
 def wait_engram_value(
     signal: pld.DistributedTensor, owner: pl.Scalar[pl.INDEX], epoch_state: pl.Tensor,
-    tp: pl.constexpr, epoch_offset: pl.Scalar[pl.INDEX],
+    tp: pl.constexpr, epoch_offset: pl.Scalar[pl.INDEX], sent: pl.Scalar[pl.TASK_ID],
 ):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="engram_defer_value", no_dep_args=[signal]) as ready:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="engram_defer_value", deps=[sent], no_dep_args=[signal]) as ready:
         epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
         base = (epoch - 1) % LANES * 2 * tp
         pld.system.defer_wait(signal, [base + owner, 0], epoch, cmp=pld.WaitCmp.Ge)
@@ -128,7 +135,7 @@ def engram_gate_apply(
     stats: pld.DistributedTensor, stats_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, stat_rows: pl.constexpr, wire_width: pl.constexpr,
-    projected_ready: pl.Scalar[pl.TASK_ID],
+    projected_ready: pl.Scalar[pl.TASK_ID], value_sent: pl.Scalar[pl.TASK_ID],
     epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Merge 192 logical bytes of statistics and apply the gate in feature tiles."""
@@ -163,7 +170,7 @@ def engram_gate_apply(
         for i in pl.unroll(8):
             sq_x = sq_x + pl.read(squares, [0, i])
         pl.write(xsq, [item, 0], sq_x)
-    stats_reusable = wait_reuse(value_signal, rank, epoch_state, tp, tp, 2 * tp, epoch_offset)
+    stats_reusable = wait_reuse_after(value_signal, rank, epoch_state, tp, tp, 2 * tp, epoch_offset, dot_ready)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="engram_stats_publish", deps=[dot_ready, stats_reusable],
                no_dep_args=[stats, stats_signal]) as sent:
         epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
@@ -175,7 +182,7 @@ def engram_gate_apply(
         for peer in pl.range(tp):
             pld.tile.remote_store(wire, target=stats, peer=peer, offsets=[slot, 0])
             pld.system.notify(target=stats_signal, peer=peer, offsets=[slot, 0], value=epoch, op=pld.NotifyOp.Set)
-    peers_low, peers_high = wait_peers(stats_signal, rank, epoch_state, tp, 0, tp, 0, epoch_offset)
+    peers_low, peers_high = wait_peers_after(stats_signal, rank, epoch_state, tp, 0, tp, 0, epoch_offset, sent)
     gates = pl.create_tensor([stat_rows, STATS_WIDTH], dtype=pl.FP32)
     with pl.spmd(stat_rows, name_hint="engram_gate", deps=[sent, peers_low, peers_high]) as gate_ready:
         item = pl.tile.get_block_idx()
@@ -200,7 +207,7 @@ def engram_gate_apply(
     for owner in pl.range(tp):
         received = projected_ready
         if tp > 1 and owner != rank:
-            received = wait_engram_value(value_signal, owner, epoch_state, tp, epoch_offset)
+            received = wait_engram_value(value_signal, owner, epoch_state, tp, epoch_offset, value_sent)
         with pl.spmd(workers, name_hint="engram_apply", deps=[gate_ready, received]) as applied:
             for item in pl.range(pl.tile.get_block_idx(), stat_rows * (width // VALUE_TILE), workers):
                 row = item // (width // VALUE_TILE)
@@ -245,10 +252,10 @@ def _engram_rank(
     rank: pl.Scalar[pl.INT32], tp: pl.constexpr, rows: pl.constexpr,
     width: pl.constexpr, n: pl.constexpr, stat_rows: pl.constexpr, wire_width: pl.constexpr,
 ):
-    projected, sq, ready, _ = engram_project_async(
+    projected, sq, ready, value_sent = engram_project_async(
         lookup, wkv, codes, ones, counts, values, value_signal, rank, epoch_state, tp, rows, width, n, 0)
     out = engram_gate_apply(projected, sq, x, weight, out, values, value_signal, stats, stats_signal,
-                            rank, epoch_state, tp, rows, width, stat_rows, wire_width, ready, 0)
+                            rank, epoch_state, tp, rows, width, stat_rows, wire_width, ready, value_sent, 0)
     return out
 
 

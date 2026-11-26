@@ -122,6 +122,29 @@ def pack_mx_weight(payload, scales, *, k_pad=None, n_pad=None, fp4=False):
     return MXWeight(data, pack_b_scales(codes), k, n, fp4)
 
 
+def pack_routed_panels(payload, band_width):
+    """Repack the [K,N/2] MXFP4 payload to contiguous K-by-N panels.
+
+    Each W2 output band starts a separate N-panel sequence. W1 and W3 use
+    one band of the full local intermediate width. Scales retain MX_B_NN.
+    The flat byte axis distinguishes this format from row-major MXFP4.
+    """
+    k, half_n = payload.shape[-2:]
+    n = 2 * half_n
+    if payload.dtype != torch.uint8 or band_width <= 0 or k == 0 or n == 0 or n % band_width or band_width % 64 or k % 64:
+        raise ValueError("routed payload requires uint8 and aligned K and N bands")
+    panels = []
+    for band in range(0, n, band_width):
+        end = band + band_width
+        col = band
+        while col < end:
+            remaining = end - col
+            width = 256 if remaining >= 256 else 128 if remaining >= 128 else 64
+            panels.append(payload[..., :, col // 2:(col + width) // 2].contiguous().flatten(-2))
+            col += width
+    return torch.cat(panels, dim=-1)
+
+
 def unpack_mx_weight(weight, *, padded=False):
     """Restore logical ND payload and scales from the device format."""
     data = weight.payload
