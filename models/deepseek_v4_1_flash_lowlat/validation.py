@@ -92,7 +92,7 @@ def audit_collective_codegen(output, tp, mode):
         raise RuntimeError("missing epoch-minus-two reuse wait argument")
 
 
-def validate(entry, build, check, *, distributed=False, comm_modes=()):
+def validate(entry, build, check, *, distributed=False, comm_modes=(), variants=None, audit=None):
     """Run independent CPU checks, PyPTO codegen, or CCEC assembly."""
     parser = argparse.ArgumentParser(description=entry.__doc__)
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
@@ -104,6 +104,9 @@ def validate(entry, build, check, *, distributed=False, comm_modes=()):
     if comm_modes:
         parser.add_argument("--audit-codegen", action="store_true")
         parser.add_argument("--comm-mode", choices=comm_modes, default=comm_modes[0])
+    variants = variants or {}
+    for name, values in variants.items():
+        parser.add_argument("--" + name.replace("_", "-"), choices=values, type=type(values[0]), default=values[0])
     args = parser.parse_args()
     geometry = DecodeShape(args.tp, args.rows)
     if not args.compile_only and not args.offline:
@@ -119,13 +122,17 @@ def validate(entry, build, check, *, distributed=False, comm_modes=()):
     ]
     if comm_modes:
         samples.append(args.comm_mode)
+    samples.extend(getattr(args, name) for name in variants)
     runtime = (passes.RuntimeKind.HOST_BUILD_GRAPH if args.runtime == "percounter"
                else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER)
     with passes.PassContext([], runtime=runtime):
         artifact = entry.compile(*samples, config=normalize_config(cfg))
     print(f"PyPTO/PTOAS compilation passed: {artifact.output_dir}")
     if comm_modes and args.audit_codegen:
-        audit_collective_codegen(artifact.output_dir, args.tp, args.comm_mode)
+        if audit is None:
+            audit_collective_codegen(artifact.output_dir, args.tp, args.comm_mode)
+        else:
+            audit(artifact.output_dir, args)
         print("Collective codegen audit passed")
     if args.offline:
         units = sorted(Path(artifact.output_dir).rglob("kernel_config.py"))

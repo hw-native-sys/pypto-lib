@@ -52,7 +52,7 @@ def attention_layer(
     collapsed = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
     collapsed, z_ready = hc_collapse_norm(x, incoming, norm, collapsed, rows)
     query = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
-    query, cache, q_ready, kv_ready = qkv_project(
+    query, cache, q_ready, kv_ready, _latent, _latent_ready = qkv_project(
         collapsed, ones, active, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, write_slots,
         query, cache, rows, heads, q_width, z_ready,
     )
@@ -62,7 +62,7 @@ def attention_layer(
     a, s, ready = o_latent(attended, cos, sin, ones, active, woa, soa,
                            rows, heads, groups, q_width, o_width, attn_ready)
     o_project(a, s, wob, sob, x, post, comb, output, rs, ag, signal,
-              rank, epoch_state, tp, rows, width, o_width, comm_mode, ready, mixes)
+              rank, epoch_state, tp, rows, width, o_width, comm_mode, ready, mixes, 0)
     return next_pre, output, cache
 
 
@@ -80,8 +80,8 @@ def sample_layer(
     unused = pl.create_tensor([1, PAIR_WORDS], dtype=pl.FP32)
     base = pl.cast(rank * vocab, pl.INT32)
     unused, scores, ids, projected = local_lm_head(z, weight, unused, scores, ids, base, vocab, rows, 0, ready)
-    publish_argmax(scores, ids, pairs, signal, rank, epoch_state, tp, rows, projected)
-    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, projected)
+    publish_argmax(scores, ids, pairs, signal, rank, epoch_state, tp, rows, projected, 0)
+    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, projected, 0)
     return result
 
 
@@ -120,7 +120,7 @@ def single_layer_rank(
         attn_state, attn_pre, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
         shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
         w1, s1, w3, s3, w2, s2, moe_pre, moe_state, m_rs, m_ag, m_signal, rank, epoch_state,
-        tp, rows, width, inter, valid, comm_mode,
+        tp, rows, width, inter, valid, comm_mode, 0,
     )
     sampled = sample_layer(moe_state, moe_pre, norm, head_weight, sampled,
                            pairs, head_signal, rank, epoch_state, tp, rows, vocab)

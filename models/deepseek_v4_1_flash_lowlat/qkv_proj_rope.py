@@ -89,7 +89,7 @@ def qkv_project(
     unrotated = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
     unrotated, qb_ready = project(q, q_scale, qb, bscale, unrotated, Q_LORA, q_width, 1, 0, 128, q_quant)
     query, rotated = rotate_heads(unrotated, cos, sin, query, heads, rows, 0, qb_ready)
-    return query, cache, rotated, published
+    return query, cache, rotated, published, latent, normalized
 
 
 def golden_qkv(x, qa, qb, kv, qnorm, kvnorm, cos, sin):
@@ -123,7 +123,7 @@ def qkv_entry(
 ):
     """Compile the replicated K/V projection and the rank-local Q projection."""
     start = pl.system.task_invalid()
-    out, cache, _, _ = qkv_project(x, ones, counts, qa, sa, qb, sb, kv, skv,
+    out, cache, _, _, _latent, _latent_ready = qkv_project(x, ones, counts, qa, sa, qb, sb, kv, skv,
                                    qnorm, kvnorm, cos, sin, slots, out, cache, rows, heads, q_width, start)
     return out, cache
 

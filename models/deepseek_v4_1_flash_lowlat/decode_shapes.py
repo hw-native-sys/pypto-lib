@@ -58,3 +58,28 @@ class DecodeShape:
     @property
     def inter_pad(self):
         return ((self.inter_valid + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT) * MX_K_ALIGNMENT
+
+
+def layer_mode(layer_id):
+    from models.deepseek_v4_1_flash_lowlat.config import COMPRESS_RATIOS, INDEX_SOURCE_LAYERS, KV_SOURCE_LAYERS
+
+    if not 0 <= layer_id < len(COMPRESS_RATIOS):
+        raise ValueError(f"invalid target layer {layer_id}")
+    ratio = COMPRESS_RATIOS[layer_id]
+    if ratio == 0:
+        return "swa"
+    if layer_id in KV_SOURCE_LAYERS:
+        return "c2a_full" if ratio == 2 else "c1a_full"
+    if layer_id in INDEX_SOURCE_LAYERS:
+        return "c1a_reindex"
+    return "c2a_reuse" if ratio == 2 else "c1a_reuse"
+
+
+def cache_owners(layer_id):
+    """Return the compressed KV and top-k owners for a target layer."""
+    from models.deepseek_v4_1_flash_lowlat.config import INDEX_SOURCE_LAYERS, KV_SOURCE_LAYERS
+
+    if layer_mode(layer_id) == "swa":
+        return None, None
+    return tuple(max(owner for owner in sources if owner <= layer_id)
+                 for sources in (KV_SOURCE_LAYERS, INDEX_SOURCE_LAYERS))

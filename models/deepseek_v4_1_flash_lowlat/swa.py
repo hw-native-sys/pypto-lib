@@ -36,18 +36,16 @@ def _swa_gather(
 
 
 @pl.jit.inline(auto_scope=False)
-def swa(
+def window_partials(
     query: pl.Tensor, cache: pl.Tensor, slots: pl.Tensor, key_positions: pl.Tensor,
-    query_positions: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
+    query_positions: pl.Tensor,
     rows: pl.constexpr, heads: pl.constexpr, packed_q: pl.constexpr, cache_rows: pl.constexpr,
     query_ready: pl.Scalar[pl.TASK_ID], published: pl.Scalar[pl.TASK_ID],
 ):
     """Gather one 133-row union and apply independent sliding and future masks."""
     query_width = heads * HEAD_DIM
     active_q = query[0 : packed_q // heads, 0:query_width]
-    active_out = output[0 : packed_q // heads, 0:query_width]
     qflat = pl.reshape(active_q, [packed_q, HEAD_DIM])
-    out = pl.reshape(active_out, [packed_q, HEAD_DIM])
     chunks = UNION_TILE // KEY_TILE
     numerator = pl.create_tensor([chunks * packed_q, HEAD_DIM], dtype=pl.FP32)
     stats = pl.create_tensor([chunks * packed_q, STATS_TILE], dtype=pl.FP32)
@@ -113,9 +111,21 @@ def swa(
                 pv = pl.matmul(p, v, out_dtype=pl.FP32)
                 write_row = chunk * packed_q + first
                 numerator[write_row : write_row + Q_TILE, col : col + PV_TILE] = pv
+    return numerator, stats
+
+
+@pl.jit.inline(auto_scope=False)
+def merge_attention(
+    numerator: pl.Tensor, stats: pl.Tensor, compressed: pl.Tensor, compressed_stats: pl.Tensor,
+    sink: pl.Tensor, output: pl.Tensor, heads: pl.constexpr, packed_q: pl.constexpr,
+    parts: pl.constexpr, padded_heads: pl.constexpr, compressed_ready: pl.Scalar[pl.TASK_ID],
+):
+    active_out = output[0 : packed_q // heads, 0:heads * HEAD_DIM]
+    out = pl.reshape(active_out, [packed_q, HEAD_DIM])
+    chunks = UNION_TILE // KEY_TILE
     merge_items = packed_q * (HEAD_DIM // PV_TILE)
     merge_workers = pl.min(merge_items, 2 * pl.system.available_cluster_count())
-    with pl.spmd(merge_workers, name_hint="swa_merge_chunks") as done:
+    with pl.spmd(merge_workers, name_hint="swa_merge_chunks", deps=[compressed_ready]) as done:
         for item in pl.range(pl.tile.get_block_idx(), merge_items, merge_workers):
             row = item // (HEAD_DIM // PV_TILE)
             col = item % (HEAD_DIM // PV_TILE) * PV_TILE
@@ -123,6 +133,11 @@ def swa(
             common_max = sink_score
             for part in pl.range(chunks):
                 common_max = pl.max(common_max, pl.read(stats, [part * packed_q + row, 0]))
+            token = row // heads
+            head = row % heads
+            for part in pl.range(parts):
+                source = (token * parts + part) * padded_heads + head
+                common_max = pl.max(common_max, pl.read(compressed_stats, [source, 0]))
             zero = pl.full([1, STATS_TILE], dtype=pl.FP32, value=0.0)
             sink_norm = pl.exp(pl.add(zero, sink_score - common_max))
             denominator = pl.read(sink_norm, [0, 0])
@@ -134,10 +149,33 @@ def swa(
                 denominator = denominator + correction * pl.read(stats, [source, 1])
                 local_pv = numerator[source : source + 1, col : col + PV_TILE]
                 result = pl.add(result, pl.mul(local_pv, correction))
+            for part in pl.range(parts):
+                source = (token * parts + part) * padded_heads + head
+                count = pl.read(compressed_stats, [source, 1])
+                if count > 0.0:
+                    delta = pl.read(compressed_stats, [source, 0]) - common_max
+                    correction = pl.read(pl.exp(pl.add(zero, delta)), [0, 0])
+                    denominator = denominator + correction * count
+                    local_pv = compressed[source : source + 1, col : col + PV_TILE]
+                    result = pl.add(result, pl.mul(local_pv, correction))
             inv_total = pl.recip(pl.add(zero, denominator))
             result = pl.mul(result, pl.read(inv_total, [0, 0]))
             out[row : row + 1, col : col + PV_TILE] = pl.cast(result, pl.BF16, mode="rint")
     return output, done
+
+
+@pl.jit.inline(auto_scope=False)
+def swa(
+    query: pl.Tensor, cache: pl.Tensor, slots: pl.Tensor, key_positions: pl.Tensor,
+    query_positions: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
+    rows: pl.constexpr, heads: pl.constexpr, packed_q: pl.constexpr, cache_rows: pl.constexpr,
+    query_ready: pl.Scalar[pl.TASK_ID], published: pl.Scalar[pl.TASK_ID],
+):
+    num, stats = window_partials(query, cache, slots, key_positions, query_positions, rows, heads,
+                                 packed_q, cache_rows, query_ready, published)
+    start = pl.system.task_invalid()
+    return merge_attention(num, stats, num, stats, sink, output, heads, packed_q, 0, heads, start)
+
 
 
 def golden_swa(query, kv, query_positions, key_positions, slots, sink):

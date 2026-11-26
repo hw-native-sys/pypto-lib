@@ -142,6 +142,7 @@ def hc_post_band(
     rows: pl.constexpr, width: pl.constexpr, source_row: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
     received: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
     epoch_state: pl.Tensor, lane_rows: pl.constexpr,
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Consume one BF16 band directly and write its FP32 HC residual update."""
     flat = pl.reshape(x_hc, [M_TILE * HC_MULT, D])
@@ -151,7 +152,7 @@ def hc_post_band(
     with pl.spmd(workers, name_hint="hc_post_band", deps=[received, mixes]) as ready:
         band_row = source_row
         if lane_rows > 0:
-            epoch = pl.cast(pl.read(epoch_state, [0]), pl.INT32)
+            epoch = pl.cast(pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32), pl.INT32)
             band_row = source_row + (epoch - 1) % LANES * lane_rows
         for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
             row = item // tiles
@@ -176,21 +177,22 @@ def rsag_post(
     rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     produced: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     ag_slot = tp * tp
     stride = tp * (tp + 2)
     reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
-    reduced, ready = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, produced, reusable)
+    reduced, ready = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, produced, reusable, epoch_offset)
     consumed = pl.system.task_invalid()
     for owner in pl.range(tp):
         col = owner * width
         if tp == 1 or owner == rank:
-            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, ready, mixes, epoch_state, 0)
+            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, ready, mixes, epoch_state, 0, epoch_offset)
         else:
-            received = wait_band(signal, owner, epoch_state, ag_slot, stride)
+            received = wait_band(signal, owner, epoch_state, ag_slot, stride, epoch_offset)
             src_row = owner * rows
             used = hc_post_band(ag, x, post, comb, output, rows, width, src_row, col, received, mixes,
-                                epoch_state, tp * rows)
+                                epoch_state, tp * rows, epoch_offset)
         consumed = pl.system.task_dummy(deps=[consumed, used])
     return consumed
 
@@ -229,7 +231,7 @@ def hc_entry(
     next_pre, post, comb, mixes = hc_project(x, weight, scale, bias, next_pre, post, comb, rows)
     collapsed, _ = hc_collapse_norm(x, incoming, norm, collapsed, rows)
     no_input_dep = pl.system.task_invalid()
-    hc_post_band(sublayer, x, post, comb, y, rows, D, 0, 0, no_input_dep, mixes, post[0], 0)
+    hc_post_band(sublayer, x, post, comb, y, rows, D, 0, 0, no_input_dep, mixes, post[0], 0, 0)
     return collapsed, next_pre, post, comb, y
 
 

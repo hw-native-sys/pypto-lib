@@ -85,6 +85,7 @@ def moe_layer(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr,
     comm_mode: pl.constexpr,
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Overlap independent branches and publish each remote band before the local band."""
     post = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
@@ -108,7 +109,7 @@ def moe_layer(
         data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights, inter, valid, routed, quantized)
     stride = tp * (tp + 2)
     ack_slot = tp * (tp + 1)
-    reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride)
+    reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride, epoch_offset)
     consumed = pl.system.task_invalid()
     if comm_mode == "mesh":
         for owner in pl.range(tp):
@@ -118,8 +119,8 @@ def moe_layer(
                 experts, counts, tokens, reverse, rows, inter, width, col, shared_ready, routed_ready)
             reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
             reduced, received = mesh_band(band, rs, signal, reduced, rank, epoch_state, owner,
-                                          tp, rows, width, combined, reusable)
-            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, received, mixes, epoch_state, 0)
+                                          tp, rows, width, combined, reusable, epoch_offset)
+            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, received, mixes, epoch_state, 0, epoch_offset)
             consumed = pl.system.task_dummy(deps=[consumed, used])
     else:
         for offset in pl.range(1, tp):
@@ -129,14 +130,14 @@ def moe_layer(
                 h_shared, s_shared, shared_w2, shared_s2, h_routed, s_routed, w2, s2,
                 experts, counts, tokens, reverse, rows, inter, width, col, shared_ready, routed_ready)
             publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
-                         tp, rows, width, combined, reusable)
+                         tp, rows, width, combined, reusable, epoch_offset)
         local_col = rank * width
         local, combined = moe_partial_band(
             h_shared, s_shared, shared_w2, shared_s2, h_routed, s_routed, w2, s2,
             experts, counts, tokens, reverse, rows, inter, width, local_col, shared_ready, routed_ready)
         consumed = rsag_post(local, x, post, comb, output, rs, ag, signal,
-                             rank, epoch_state, tp, rows, width, combined, mixes, reusable)
-    release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed)
+                             rank, epoch_state, tp, rows, width, combined, mixes, reusable, epoch_offset)
+    release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, epoch_offset)
     return next_pre, output
 
 
@@ -158,7 +159,7 @@ def moe_rank(
         x, incoming, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
         shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
         w1, s1, w3, s3, w2, s2, next_pre, output, rs, ag, signal, rank, epoch_state,
-        tp, rows, width, inter, valid, comm_mode,
+        tp, rows, width, inter, valid, comm_mode, 0,
     )
 
 

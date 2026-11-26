@@ -33,11 +33,12 @@ def publish_band(
     signal_slot: pl.Scalar[pl.INDEX],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     ready: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Publish one FP32 contribution to a remote reduce owner."""
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="rs_put", deps=[ready, reusable],
                allow_early_resolve=True, no_dep_args=[inbox, signal]) as sent:
-        epoch = pl.read(epoch_state, [0])
+        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
         lane = (epoch - 1) % LANES
         data_row = (lane * tp + rank) * rows
         sig_row = lane * tp * (tp + 2) + signal_slot + rank
@@ -52,10 +53,11 @@ def defer_peer_group(
     signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     begin: pl.constexpr, end: pl.constexpr, tp: pl.constexpr, slot: pl.Scalar[pl.INDEX],
     stride: pl.Scalar[pl.INDEX], lag: pl.Scalar[pl.INDEX],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Register up to four remote conditions using compact peer indices."""
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="defer_peer_group", no_dep_args=[signal]) as ready:
-        epoch = pl.read(epoch_state, [0])
+        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
         expected = epoch - lag
         base = (epoch - 1) % LANES * stride + slot
         if expected > 0:
@@ -71,13 +73,14 @@ def wait_peers(
     signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, slot: pl.Scalar[pl.INDEX],
     stride: pl.Scalar[pl.INDEX], lag: pl.Scalar[pl.INDEX],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     low = pl.system.task_invalid()
     high = pl.system.task_invalid()
     if tp > 1:
-        low = defer_peer_group(signal, rank, epoch_state, 0, PEERS_PER_WAIT, tp, slot, stride, lag)
+        low = defer_peer_group(signal, rank, epoch_state, 0, PEERS_PER_WAIT, tp, slot, stride, lag, epoch_offset)
     if tp > PEERS_PER_WAIT + 1:
-        high = defer_peer_group(signal, rank, epoch_state, PEERS_PER_WAIT, 7, tp, slot, stride, lag)
+        high = defer_peer_group(signal, rank, epoch_state, PEERS_PER_WAIT, 7, tp, slot, stride, lag, epoch_offset)
     return low, high
 
 
@@ -85,10 +88,11 @@ def wait_peers(
 def wait_reuse(
     signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, ack_slot: pl.Scalar[pl.INDEX], stride: pl.Scalar[pl.INDEX],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     reusable = pl.system.task_invalid()
     if tp > 1:
-        low, high = wait_peers(signal, rank, epoch_state, tp, ack_slot, stride, LANES)
+        low, high = wait_peers(signal, rank, epoch_state, tp, ack_slot, stride, LANES, epoch_offset)
         reusable = pl.system.task_dummy(deps=[low, high])
     return reusable
 
@@ -97,13 +101,14 @@ def wait_reuse(
 def release_lane(
     signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, ack_slot: pl.Scalar[pl.INDEX], stride: pl.Scalar[pl.INDEX], consumed: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Acknowledge after this rank's last scoped reader has completed."""
     if tp > 1:
         with pl.spmd(pl.max(1, tp - 1), name_hint="release_lane", deps=[consumed]):
             link = pl.tile.get_block_idx()
             peer = link + pl.cast(link >= rank, pl.INT32)
-            epoch = pl.read(epoch_state, [0])
+            epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
             base = (epoch - 1) % LANES * stride + ack_slot
             pld.system.notify(signal, peer, [base + rank, 0], epoch, op=pld.NotifyOp.Set)
 
@@ -114,12 +119,13 @@ def reduce_owner(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     data_slot: pl.Scalar[pl.INDEX], signal_slot: pl.Scalar[pl.INDEX], data_stride: pl.Scalar[pl.INDEX],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, local_ready: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Sum FP32 in physical rank order and round to BF16 once."""
-    low, high = wait_peers(signal, rank, epoch_state, tp, signal_slot, tp * (tp + 2), 0)
+    low, high = wait_peers(signal, rank, epoch_state, tp, signal_slot, tp * (tp + 2), 0, epoch_offset)
     workers = pl.min(width // COPY_TILE, 2 * pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="rs_reduce", deps=[local_ready, low, high], allow_early_resolve=True) as ready:
-        epoch = pl.read(epoch_state, [0])
+        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
         data_base = (epoch - 1) % LANES * data_stride + data_slot
         for block in pl.range(pl.tile.get_block_idx(), width // COPY_TILE, workers):
             col = block * COPY_TILE
@@ -146,6 +152,7 @@ def allgather_publish(
     data_slot: pl.Scalar[pl.INDEX], signal_slot: pl.Scalar[pl.INDEX],
     data_stride: pl.Scalar[pl.INDEX], signal_stride: pl.Scalar[pl.INDEX],
     reusable: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Send a source slot to all remote receivers in one SPMD dispatch."""
     sent = ready
@@ -153,7 +160,7 @@ def allgather_publish(
         with pl.spmd(pl.max(1, tp - 1), name_hint="ag_put", deps=[ready, reusable], allow_early_resolve=True) as published:
             link = pl.tile.get_block_idx()
             peer = link + pl.cast(link >= rank, pl.INT32)
-            epoch = pl.read(epoch_state, [0])
+            epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
             lane = (epoch - 1) % LANES
             data_row = (lane * data_stride + data_slot + rank) * rows
             sig_row = lane * signal_stride + signal_slot + rank
@@ -168,9 +175,10 @@ def allgather_publish(
 def wait_band(
     signal: pld.DistributedTensor, owner: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     slot: pl.Scalar[pl.INDEX], stride: pl.Scalar[pl.INDEX],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="defer_ag_band", no_dep_args=[signal]) as ready:
-        epoch = pl.read(epoch_state, [0])
+        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
         base = (epoch - 1) % LANES * stride + slot
         pld.system.defer_wait(signal, [base + owner, 0], epoch, cmp=pld.WaitCmp.Ge)
     return ready
@@ -182,13 +190,14 @@ def mesh_band(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, owner: pl.Scalar[pl.INDEX],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     ready: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     signal_stride = tp * (tp + 2)
     slot = owner * tp
     allgather_publish(local, inbox, signal, rank, epoch_state, tp, rows, width, COPY_TILE,
-                      ready, slot, slot, tp * tp, signal_stride, reusable)
+                      ready, slot, slot, tp * tp, signal_stride, reusable, epoch_offset)
     return reduce_owner(local, inbox, signal, reduced, rank, epoch_state, slot, slot, tp * tp,
-                        tp, rows, width, ready)
+                        tp, rows, width, ready, epoch_offset)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -198,11 +207,12 @@ def rsag_band(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     ready: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     reduced, ready = reduce_owner(local, rs, signal, reduced, rank, epoch_state, 0, rank * tp, tp,
-                                  tp, rows, width, ready)
+                                  tp, rows, width, ready, epoch_offset)
     allgather_publish(reduced, ag, signal, rank, epoch_state, tp, rows, width, COPY_TILE,
-                      ready, 0, tp * tp, tp, tp * (tp + 2), reusable)
+                      ready, 0, tp * tp, tp, tp * (tp + 2), reusable, epoch_offset)
     return reduced, ready
 
 
@@ -211,14 +221,15 @@ def publish_argmax(
     scores: pl.Tensor, ids: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Publish aligned score/ID pairs to remote ranks."""
-    reusable = wait_reuse(signal, rank, epoch_state, tp, tp, 2 * tp)
+    reusable = wait_reuse(signal, rank, epoch_state, tp, tp, 2 * tp, epoch_offset)
     if tp > 1:
         with pl.spmd(pl.max(1, tp - 1), name_hint="argmax_publish", deps=[ready, reusable], allow_early_resolve=True):
             link = pl.tile.get_block_idx()
             peer = link + pl.cast(link >= rank, pl.INT32)
-            epoch = pl.read(epoch_state, [0])
+            epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
             lane = (epoch - 1) % LANES
             base = lane * tp * 2
             wire = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
@@ -235,11 +246,12 @@ def reduce_argmax(
     scores: pl.Tensor, ids: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor,
     out: pl.Tensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Merge remote pairs and the local winner with lowest-global-ID tie breaking."""
-    low, high = wait_peers(signal, rank, epoch_state, tp, 0, 2 * tp, 0)
+    low, high = wait_peers(signal, rank, epoch_state, tp, 0, 2 * tp, 0, epoch_offset)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="argmax_merge", deps=[ready, low, high]) as consumed:
-        epoch = pl.read(epoch_state, [0])
+        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
         lane = (epoch - 1) % LANES
         for row in pl.range(rows):
             score = pl.read(scores, [row, 0])
@@ -254,7 +266,7 @@ def reduce_argmax(
                     score = new_score
                     token = new_token
             pl.write(out, [row, 0], token)
-    release_lane(signal, rank, epoch_state, tp, tp, 2 * tp, consumed)
+    release_lane(signal, rank, epoch_state, tp, tp, 2 * tp, consumed, epoch_offset)
     return out
 
 
@@ -288,7 +300,7 @@ def _reduce_rank(
         epoch_state = epochs_state[step]
         stride = tp * (tp + 2)
         ack_slot = tp * (tp + 1)
-        reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride)
+        reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride, 0)
         consumed = pl.system.task_invalid()
         if comm_mode == "mesh":
             for owner in pl.range(tp):
@@ -296,7 +308,7 @@ def _reduce_rank(
                 local = x[step, 0:rows, col : col + width]
                 reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
                 reduced, ready = mesh_band(local, rs, signal, reduced, rank, epoch_state, owner,
-                                           tp, rows, width, start, reusable)
+                                           tp, rows, width, start, reusable, 0)
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="mesh_read", deps=[ready, consumed]) as read:
                     for c in pl.range(0, width, COPY_TILE):
                         out[step, 0:rows, col + c : col + c + COPY_TILE] = reduced[0:rows, c : c + COPY_TILE]
@@ -307,10 +319,10 @@ def _reduce_rank(
                 col = owner * width
                 part = x[step, 0:rows, col : col + width]
                 publish_band(part, rs, signal, rank, owner, epoch_state, owner * tp,
-                             tp, rows, width, start, reusable)
+                             tp, rows, width, start, reusable, 0)
             local = x[step, 0:rows, rank * width : (rank + 1) * width]
             reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
-            reduced, ready = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, start, reusable)
+            reduced, ready = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, start, reusable, 0)
             for owner in pl.range(tp):
                 col = owner * width
                 if tp == 1 or owner == rank:
@@ -319,7 +331,7 @@ def _reduce_rank(
                             out[step, 0:rows, col + c : col + c + COPY_TILE] = reduced[0:rows, c : c + COPY_TILE]
                     consumed = read
                 else:
-                    received = wait_band(signal, owner, epoch_state, tp * tp, stride)
+                    received = wait_band(signal, owner, epoch_state, tp * tp, stride, 0)
                     with pl.at(level=pl.Level.CORE_GROUP, name_hint="ag_remote_read", deps=[received, consumed]) as read:
                         epoch = pl.read(epoch_state, [0])
                         src_row = ((epoch - 1) % LANES * tp + owner) * rows
@@ -327,7 +339,7 @@ def _reduce_rank(
                             data = pl.load(ag, [src_row, c], [rows, COPY_TILE])
                             pl.store(data, [step * rows, col + c], flat_out)
                     consumed = read
-        release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed)
+        release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, 0)
     return out
 
 

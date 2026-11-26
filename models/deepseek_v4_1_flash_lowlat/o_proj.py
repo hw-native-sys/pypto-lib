@@ -61,11 +61,12 @@ def o_project(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, o_width: pl.constexpr, comm_mode: pl.constexpr,
     ready: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
+    epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Project O-B bands and apply the selected rank-ordered collective."""
     stride = tp * (tp + 2)
     ack_slot = tp * (tp + 1)
-    reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride)
+    reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride, epoch_offset)
     consumed = pl.system.task_invalid()
     if comm_mode == "mesh":
         for owner in pl.range(tp):
@@ -74,8 +75,8 @@ def o_project(
             band, produced = project_band(a, s, weight, weight_scale, band, o_width, D, width, O_B_TILE, col, ready)
             reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
             reduced, received = mesh_band(band, rs, signal, reduced, rank, epoch_state, owner,
-                                          tp, rows, width, produced, reusable)
-            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, received, mixes, epoch_state, 0)
+                                          tp, rows, width, produced, reusable, epoch_offset)
+            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, received, mixes, epoch_state, 0, epoch_offset)
             consumed = pl.system.task_dummy(deps=[consumed, used])
     else:
         for step in pl.range(1, tp):
@@ -84,13 +85,13 @@ def o_project(
             band = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
             band, produced = project_band(a, s, weight, weight_scale, band, o_width, D, width, O_B_TILE, col, ready)
             publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
-                         tp, rows, width, produced, reusable)
+                         tp, rows, width, produced, reusable, epoch_offset)
         local = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
         local_col = rank * width
         local, produced = project_band(a, s, weight, weight_scale, local, o_width, D, width, O_B_TILE, local_col, ready)
         consumed = rsag_post(local, x, post, comb, output, rs, ag, signal,
-                             rank, epoch_state, tp, rows, width, produced, mixes, reusable)
-    release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed)
+                             rank, epoch_state, tp, rows, width, produced, mixes, reusable, epoch_offset)
+    release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed, epoch_offset)
 
 
 @pl.jit(auto_scope=False)
@@ -107,7 +108,7 @@ def o_proj_rank(
     data, scale, ready = o_latent(attended, cos, sin, ones, counts, wa, sa,
                                   rows, heads, groups, head_width, latent_width, start)
     o_project(data, scale, wb, sb, x, post, comb, output, rs, ag, signal,
-              rank, epoch_state, tp, rows, width, latent_width, comm_mode, ready, start)
+              rank, epoch_state, tp, rows, width, latent_width, comm_mode, ready, start, 0)
     return output
 
 

@@ -83,13 +83,13 @@ def comm_rank(
     if tp > 1:
         if pattern == "fan_in":
             if rank == 0:
-                low, high = wait_peers(signal, rank, epoch_state, tp, 0, 0, 0)
+                low, high = wait_peers(signal, rank, epoch_state, tp, 0, 0, 0, 0)
         elif pattern == "ring":
             sender = (rank + tp - 1) % tp
-            low = wait_band(signal, sender, epoch_state, 0, 0)
+            low = wait_band(signal, sender, epoch_state, 0, 0, 0)
         else:
             if rank == 1:
-                low = wait_band(signal, 0, epoch_state, 0, 0)
+                low = wait_band(signal, 0, epoch_state, 0, 0, 0)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="comm_readback", deps=[low, high]):
         for sender in pl.range(tp):
             receives = False
