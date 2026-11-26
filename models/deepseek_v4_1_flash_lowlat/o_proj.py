@@ -15,10 +15,10 @@ import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
 
-from models.deepseek_v4_1_flash_lowlat.collectives import allgather_publish, publish_band, reduce_owner, wait_band
-from models.deepseek_v4_1_flash_lowlat.config import D, HEADS, HEAD_DIM, O_GROUPS, O_LORA
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
-from models.deepseek_v4_1_flash_lowlat.hc import hc_post_band
+from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, mesh_band, publish_band, release_lane, wait_reuse
+from models.deepseek_v4_1_flash_lowlat.config import D, HC_MULT, HEADS, HEAD_DIM, O_GROUPS, O_LORA
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
+from models.deepseek_v4_1_flash_lowlat.hc import hc_post_band, rsag_post
 from models.deepseek_v4_1_flash_lowlat.projection import project, project_band, quantize
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import rotate_heads
 from models.deepseek_v4_1_flash_lowlat.utils import (
@@ -28,7 +28,6 @@ from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 GROUP_WIDTH = HEADS * HEAD_DIM // O_GROUPS
 O_B_TILE = 160
-O_COMM_TILE = 128
 
 
 @pl.jit.inline(auto_scope=False)
@@ -55,43 +54,92 @@ def o_latent(
 
 
 @pl.jit.inline(auto_scope=False)
-def o_project_rsag(
+def o_project(
     a: pl.Tensor, s: pl.Tensor, weight: pl.Tensor, weight_scale: pl.Tensor,
     x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Tensor,
-    rs: pld.DistributedTensor, rs_signal: pld.DistributedTensor,
-    ag: pld.DistributedTensor, ag_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32], tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
-    o_width: pl.constexpr, ready: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
+    rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
+    tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, o_width: pl.constexpr, comm_mode: pl.constexpr,
+    ready: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
 ):
-    """Publish remote O-B bands first and apply mHC directly to received bands."""
-    local_sent = pl.system.task_invalid()
-    for step in pl.range(1, tp + 1):
-        owner = pl.cast((rank + step) % tp, pl.INT32)
-        col = owner * width
-        band = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
-        band, produced = project_band(a, s, weight, weight_scale, band, o_width, D, width, O_B_TILE, col, ready)
-        local_sent = publish_band(band, rs, rs_signal, rank, owner, 1, rows, width, produced)
-    reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
-    reduced, reduced_tid = reduce_owner(rs, rs_signal, reduced, rank, 1, tp, rows, width, local_sent)
-    allgather_publish(reduced, ag, ag_signal, rank, 1, tp, rows, width, O_COMM_TILE, reduced_tid)
-    for owner in pl.range(tp):
-        received = wait_band(ag_signal, owner, 1)
-        hc_post_band(ag, x, post, comb, output, rows, width, owner * rows, owner * width, received, mixes)
+    """Project O-B bands and apply the selected rank-ordered collective."""
+    stride = tp * (tp + 2)
+    ack_slot = tp * (tp + 1)
+    reusable = wait_reuse(signal, rank, epoch_state, tp, ack_slot, stride)
+    consumed = pl.system.task_invalid()
+    if comm_mode == "mesh":
+        for owner in pl.range(tp):
+            col = owner * width
+            band = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
+            band, produced = project_band(a, s, weight, weight_scale, band, o_width, D, width, O_B_TILE, col, ready)
+            reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
+            reduced, received = mesh_band(band, rs, signal, reduced, rank, epoch_state, owner,
+                                          tp, rows, width, produced, reusable)
+            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, received, mixes, epoch_state, 0)
+            consumed = pl.system.task_dummy(deps=[consumed, used])
+    else:
+        for step in pl.range(1, tp):
+            owner = pl.cast((rank + step) % tp, pl.INT32)
+            col = owner * width
+            band = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
+            band, produced = project_band(a, s, weight, weight_scale, band, o_width, D, width, O_B_TILE, col, ready)
+            publish_band(band, rs, signal, rank, owner, epoch_state, owner * tp,
+                         tp, rows, width, produced, reusable)
+        local = pl.create_tensor([M_TILE, width], dtype=pl.FP32)
+        local_col = rank * width
+        local, produced = project_band(a, s, weight, weight_scale, local, o_width, D, width, O_B_TILE, local_col, ready)
+        consumed = rsag_post(local, x, post, comb, output, rs, ag, signal,
+                             rank, epoch_state, tp, rows, width, produced, mixes, reusable)
+    release_lane(signal, rank, epoch_state, tp, ack_slot, stride, consumed)
 
 
 @pl.jit(auto_scope=False)
-def o_proj_entry(
+def o_proj_rank(
     attended: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor,
-    wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor, band: pl.Out[pl.Tensor],
-    rows: pl.constexpr, heads: pl.constexpr, groups: pl.constexpr,
-    head_width: pl.constexpr, latent_width: pl.constexpr, width: pl.constexpr,
+    wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
+    x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Out[pl.Tensor],
+    rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
+    tp: pl.constexpr, rows: pl.constexpr, heads: pl.constexpr, groups: pl.constexpr,
+    head_width: pl.constexpr, latent_width: pl.constexpr, width: pl.constexpr, comm_mode: pl.constexpr,
 ):
-    """Compile a grouped attention projection and its first output band."""
     start = pl.system.task_invalid()
     data, scale, ready = o_latent(attended, cos, sin, ones, counts, wa, sa,
                                   rows, heads, groups, head_width, latent_width, start)
-    band, _ = project_band(data, scale, wb, sb, band, latent_width, D, width, O_B_TILE, 0, ready)
-    return band
+    o_project(data, scale, wb, sb, x, post, comb, output, rs, ag, signal,
+              rank, epoch_state, tp, rows, width, latent_width, comm_mode, ready, start)
+    return output
+
+
+@pl.jit.host
+def o_proj_entry(
+    attended: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor,
+    wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
+    x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Out[pl.Tensor], epoch_state: pl.Tensor,
+    tp: pl.constexpr, rows: pl.constexpr, heads: pl.constexpr, groups: pl.constexpr,
+    head_width: pl.constexpr, latent_width: pl.constexpr, width: pl.constexpr,
+    comm_mode: pl.constexpr,
+):
+    """Compile O projection and banded HC on every rank."""
+    rs_rows = LANES * tp * rows
+    if comm_mode == "mesh":
+        rs_rows = LANES * tp * tp * rows
+    ag_rows = LANES * tp * rows
+    sig_rows = LANES * tp * (tp + 2)
+    rs_handle = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    ag_handle = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
+    sig_handle = pld.alloc_window_buffer([sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
+    for rank in pl.range(pld.world_size()):
+        rs = pld.window(rs_handle, [rs_rows, width], dtype=pl.FP32)
+        ag = pld.window(ag_handle, [ag_rows, width], dtype=pl.BF16)
+        signal = pld.window(sig_handle, [sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
+        o_proj_rank(
+            attended[rank], cos[rank], sin[rank], ones[rank], counts[rank],
+            wa[rank], sa[rank], wb[rank], sb[rank], x[rank], post[rank], comb[rank], output[rank],
+            rs, ag, signal, rank, epoch_state[rank], tp, rows, heads, groups, head_width, latent_width, width, comm_mode,
+            device=rank,
+        )
+    return output
 
 
 def golden_o_project(attended, cos, sin, wo_a, wo_b):
@@ -110,7 +158,7 @@ def build(g):
     groups = g.local_o_groups
     local_q = g.local_h * HEAD_DIM
     local_o = groups * O_LORA
-    return [
+    tensors = [
         TensorSpec("attended", [M_TILE, local_q], torch.bfloat16),
         TensorSpec("cos", [M_TILE, 32], torch.float32),
         TensorSpec("sin", [M_TILE, 32], torch.float32),
@@ -120,7 +168,15 @@ def build(g):
         TensorSpec("sa", [groups, GROUP_WIDTH // 32, O_LORA], torch.uint8),
         TensorSpec("wb", [local_o, D], FP8),
         TensorSpec("sb", [local_o // 32, D], torch.uint8),
-        TensorSpec("band", [M_TILE, g.local_d], torch.float32),
+        TensorSpec("x", [M_TILE, HC_MULT, D], torch.float32),
+        TensorSpec("post", [g.rows, HC_MULT], torch.float32),
+        TensorSpec("comb", [g.rows, HC_MULT * HC_MULT], torch.float32),
+        TensorSpec("output", [M_TILE, HC_MULT, D], torch.float32),
+    ]
+    return [
+        *(TensorSpec(spec.name, [g.tp, *spec.shape], spec.dtype) for spec in tensors),
+        TensorSpec("epoch_state", [g.tp, 1], torch.int32, init_value=torch.ones),
+        ScalarSpec("tp", torch.int32, g.tp),
         ScalarSpec("rows", torch.int32, g.rows),
         ScalarSpec("heads", torch.int32, g.local_h),
         ScalarSpec("groups", torch.int32, groups),
@@ -143,9 +199,10 @@ def check(g):
     parts = zip(values.chunk(g.tp, 1), wa.chunk(g.tp), wb.chunk(g.tp), strict=True)
     partials = [golden_o_project(v, cos, sin, w1, w2) for v, w1, w2 in parts]
     torch.testing.assert_close(rank_sum(partials), expected, rtol=2e-5, atol=2e-6)
-    banded = torch.cat([rank_sum(band) for band in zip(*(p.chunk(g.tp, -1) for p in partials))], dim=-1)
-    torch.testing.assert_close(banded, rank_sum(partials), rtol=0, atol=0)
+    reference = rank_sum(partials).bfloat16().expand(g.tp, -1, -1)
+    for mode in COMM_MODES:
+        torch.testing.assert_close(golden_bands(torch.stack(partials), mode), reference, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
-    validate(o_proj_entry, build, check)
+    validate(o_proj_entry, build, check, distributed=True, comm_modes=COMM_MODES)

@@ -76,7 +76,7 @@ def routed_band(
     begin: pl.Scalar[pl.INDEX], activated: pl.Scalar[pl.TASK_ID],
 ):
     """Project an independent W2 band with FP32 accumulation and writeback."""
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="routed_w2_band", deps=[activated]) as ready:
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="routed_w2_band", deps=[activated], allow_early_resolve=True) as ready:
         out = _routed(a, a_scale, w2, s2, expert_ids, counts, tokens, out,
                       inter, D, width, begin, MAX_ROUTES)
     return out, ready

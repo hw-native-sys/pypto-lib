@@ -104,6 +104,6 @@ def project_band(
 ):
     """Publish one independent FP32 output-column band."""
     workers = pl.min(width // n_tile, pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="mx_projection_band", deps=[dep]) as ready:
+    with pl.spmd(workers, name_hint="mx_projection_band", deps=[dep], allow_early_resolve=True) as ready:
         out = _project(payload, scales, w, ws, out, k, n, 1, 1, n_tile, begin, width)
     return out, ready

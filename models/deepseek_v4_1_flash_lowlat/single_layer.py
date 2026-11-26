@@ -15,14 +15,14 @@ import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
 
-from models.deepseek_v4_1_flash_lowlat.collectives import publish_argmax, reduce_argmax
+from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, publish_argmax, reduce_argmax
 from models.deepseek_v4_1_flash_lowlat.config import D, HEAD_DIM, HC_MULT, O_LORA
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS, WINDOW_UNION
 from models.deepseek_v4_1_flash_lowlat.hc import hc_collapse_norm, hc_project
 from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS, local_lm_head
-from models.deepseek_v4_1_flash_lowlat.moe import moe_rank
+from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
-from models.deepseek_v4_1_flash_lowlat.o_proj import o_latent, o_project_rsag
+from models.deepseek_v4_1_flash_lowlat.o_proj import o_latent, o_project
 from models.deepseek_v4_1_flash_lowlat.o_proj import build as o_build
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import qkv_project
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import build as qkv_build
@@ -32,20 +32,19 @@ from models.deepseek_v4_1_flash_lowlat.validation import validate
 CACHE_ROWS = 256
 
 
-@pl.jit(auto_scope=False)
-def attention_rank(
+@pl.jit.inline(auto_scope=False)
+def attention_layer(
     x: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, linear: pl.Tensor,
     coeff_scale: pl.Tensor, coeff_bias: pl.Tensor, ones: pl.Tensor, active: pl.Tensor,
     qa: pl.Tensor, sa: pl.Tensor, qb: pl.Tensor, sb: pl.Tensor, kv: pl.Tensor, skv: pl.Tensor,
     qnorm: pl.Tensor, kvnorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, write_slots: pl.Tensor,
     cache: pl.InOut[pl.Tensor], union_slots: pl.Tensor, keys: pl.Tensor, positions: pl.Tensor, sink: pl.Tensor,
     woa: pl.Tensor, soa: pl.Tensor, wob: pl.Tensor, sob: pl.Tensor,
-    next_pre: pl.Out[pl.Tensor], output: pl.Out[pl.Tensor],
-    rs: pld.DistributedTensor, rs_signal: pld.DistributedTensor,
-    ag: pld.DistributedTensor, ag_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32], tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
+    next_pre: pl.Tensor, output: pl.Tensor,
+    rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     heads: pl.constexpr, q_width: pl.constexpr, packed_q: pl.constexpr,
-    groups: pl.constexpr, o_width: pl.constexpr,
+    groups: pl.constexpr, o_width: pl.constexpr, comm_mode: pl.constexpr,
 ):
     post = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
     comb = pl.create_tensor([rows, HC_MULT * HC_MULT], dtype=pl.FP32)
@@ -62,16 +61,17 @@ def attention_rank(
                               rows, heads, packed_q, CACHE_ROWS, q_ready, kv_ready)
     a, s, ready = o_latent(attended, cos, sin, ones, active, woa, soa,
                            rows, heads, groups, q_width, o_width, attn_ready)
-    o_project_rsag(a, s, wob, sob, x, post, comb, output, rs, rs_signal, ag, ag_signal,
-                   rank, tp, rows, width, o_width, ready, mixes)
+    o_project(a, s, wob, sob, x, post, comb, output, rs, ag, signal,
+              rank, epoch_state, tp, rows, width, o_width, comm_mode, ready, mixes)
     return next_pre, output, cache
 
 
-@pl.jit(auto_scope=False)
-def sample_rank(
-    x: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, weight: pl.Tensor, result: pl.Out[pl.Tensor],
+@pl.jit.inline(auto_scope=False)
+def sample_layer(
+    x: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, weight: pl.Tensor, result: pl.Tensor,
     pairs: pld.DistributedTensor, signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32], tp: pl.constexpr, rows: pl.constexpr, vocab: pl.constexpr,
+    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
+    tp: pl.constexpr, rows: pl.constexpr, vocab: pl.constexpr,
 ):
     z = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
     z, ready = hc_collapse_norm(x, incoming, norm, z, rows)
@@ -80,9 +80,51 @@ def sample_rank(
     unused = pl.create_tensor([1, PAIR_WORDS], dtype=pl.FP32)
     base = pl.cast(rank * vocab, pl.INT32)
     unused, scores, ids, projected = local_lm_head(z, weight, unused, scores, ids, base, vocab, rows, 0, ready)
-    sent = publish_argmax(scores, ids, pairs, signal, rank, 1, tp, rows, projected)
-    result = reduce_argmax(pairs, signal, result, rank, 1, tp, rows, sent)
+    publish_argmax(scores, ids, pairs, signal, rank, epoch_state, tp, rows, projected)
+    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, projected)
     return result
+
+
+@pl.jit(auto_scope=False)
+def single_layer_rank(
+    x: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, linear: pl.Tensor,
+    coeff_scale: pl.Tensor, coeff_bias: pl.Tensor, ones: pl.Tensor, active: pl.Tensor,
+    router: pl.Tensor, router_bias: pl.Tensor,
+    shared_w1: pl.Tensor, shared_s1: pl.Tensor, shared_w3: pl.Tensor, shared_s3: pl.Tensor,
+    shared_w2: pl.Tensor, shared_s2: pl.Tensor,
+    w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
+    qa: pl.Tensor, sa: pl.Tensor, qb: pl.Tensor, sb: pl.Tensor, kv: pl.Tensor, skv: pl.Tensor,
+    qnorm: pl.Tensor, kvnorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, write_slots: pl.Tensor,
+    woa: pl.Tensor, soa: pl.Tensor, wob: pl.Tensor, sob: pl.Tensor,
+    union_slots: pl.Tensor, keys: pl.Tensor, positions: pl.Tensor, sink: pl.Tensor, head_weight: pl.Tensor,
+    epoch_state: pl.Tensor, cache: pl.InOut[pl.Tensor], sampled: pl.Out[pl.Tensor],
+    attn_pre: pl.Out[pl.Tensor], attn_state: pl.Out[pl.Tensor],
+    moe_pre: pl.Out[pl.Tensor], moe_state: pl.Out[pl.Tensor],
+    a_rs: pld.DistributedTensor, a_ag: pld.DistributedTensor, a_signal: pld.DistributedTensor,
+    m_rs: pld.DistributedTensor, m_ag: pld.DistributedTensor, m_signal: pld.DistributedTensor,
+    pairs: pld.DistributedTensor, head_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr,
+    heads: pl.constexpr, q_width: pl.constexpr, packed_q: pl.constexpr, groups: pl.constexpr, o_width: pl.constexpr,
+    vocab: pl.constexpr, comm_mode: pl.constexpr,
+):
+    """Run the rank-local graph with resident epoch, cache slots and positions."""
+    attn_pre, attn_state, cache = attention_layer(
+        x, incoming, norm, linear, coeff_scale, coeff_bias, ones, active,
+        qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, write_slots, cache,
+        union_slots, keys, positions, sink, woa, soa, wob, sob,
+        attn_pre, attn_state, a_rs, a_ag, a_signal,
+        rank, epoch_state, tp, rows, width, heads, q_width, packed_q, groups, o_width, comm_mode,
+    )
+    moe_pre, moe_state = moe_layer(
+        attn_state, attn_pre, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
+        shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
+        w1, s1, w3, s3, w2, s2, moe_pre, moe_state, m_rs, m_ag, m_signal, rank, epoch_state,
+        tp, rows, width, inter, valid, comm_mode,
+    )
+    sampled = sample_layer(moe_state, moe_pre, norm, head_weight, sampled,
+                           pairs, head_signal, rank, epoch_state, tp, rows, vocab)
+    return sampled, cache, attn_pre, attn_state, moe_pre, moe_state
 
 
 @pl.jit.host
@@ -97,57 +139,58 @@ def single_layer_entry(
     qnorm: pl.Tensor, kvnorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, write_slots: pl.Tensor,
     woa: pl.Tensor, soa: pl.Tensor, wob: pl.Tensor, sob: pl.Tensor,
     union_slots: pl.Tensor, keys: pl.Tensor, positions: pl.Tensor, sink: pl.Tensor, head_weight: pl.Tensor,
-    cache: pl.InOut[pl.Tensor], sampled: pl.Out[pl.Tensor],
+    epoch_state: pl.Tensor, cache: pl.InOut[pl.Tensor], sampled: pl.Out[pl.Tensor],
     attn_pre: pl.Out[pl.Tensor], attn_state: pl.Out[pl.Tensor],
     moe_pre: pl.Out[pl.Tensor], moe_state: pl.Out[pl.Tensor],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr,
     heads: pl.constexpr, q_width: pl.constexpr, packed_q: pl.constexpr, groups: pl.constexpr, o_width: pl.constexpr,
-    vocab: pl.constexpr,
+    vocab: pl.constexpr, comm_mode: pl.constexpr,
 ):
-    """Submit a TP SWA layer, TP MoE sublayer, and distributed head."""
-    a_rs = pld.alloc_window_buffer([tp * rows, width], dtype=pl.FP32)
-    a_ag = pld.alloc_window_buffer([tp * rows, width], dtype=pl.BF16)
-    a_rs_sig = pld.alloc_window_buffer([tp, SIGNAL_WORDS], dtype=pl.INT32)
-    a_ag_sig = pld.alloc_window_buffer([tp, SIGNAL_WORDS], dtype=pl.INT32)
-    m_rs = pld.alloc_window_buffer([tp * rows, width], dtype=pl.FP32)
-    m_ag = pld.alloc_window_buffer([tp * rows, width], dtype=pl.BF16)
-    m_rs_sig = pld.alloc_window_buffer([tp, SIGNAL_WORDS], dtype=pl.INT32)
-    m_ag_sig = pld.alloc_window_buffer([tp, SIGNAL_WORDS], dtype=pl.INT32)
-    argmax = pld.alloc_window_buffer([tp, 16], dtype=pl.INT32)
-    head_sig = pld.alloc_window_buffer([tp, SIGNAL_WORDS], dtype=pl.INT32)
+    """Bind one rank-local L2 program per device.
+
+    Start at epoch one on zeroed windows. Advance the resident epoch monotonically
+    while keeping the same windows and completing each dispatch before updating state.
+    """
+    rs_rows = LANES * tp * rows
+    if comm_mode == "mesh":
+        rs_rows = LANES * tp * tp * rows
+    ag_rows = LANES * tp * rows
+    sig_rows = LANES * tp * (tp + 2)
+    attn_rs = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    attn_ag = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
+    attn_signal = pld.alloc_window_buffer([sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
+    moe_rs = pld.alloc_window_buffer([rs_rows, width], dtype=pl.FP32)
+    moe_ag = pld.alloc_window_buffer([ag_rows, width], dtype=pl.BF16)
+    moe_signal = pld.alloc_window_buffer([sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
+    argmax = pld.alloc_window_buffer([LANES * tp, 16], dtype=pl.INT32)
+    head_sig = pld.alloc_window_buffer([LANES * 2 * tp, SIGNAL_WORDS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        attn_rs = pld.window(a_rs, [tp * rows, width], dtype=pl.FP32)
-        attn_rs_signal = pld.window(a_rs_sig, [tp, SIGNAL_WORDS], dtype=pl.INT32)
-        attn_ag = pld.window(a_ag, [tp * rows, width], dtype=pl.BF16)
-        attn_ag_signal = pld.window(a_ag_sig, [tp, SIGNAL_WORDS], dtype=pl.INT32)
-        attention_rank(
+        a_rs = pld.window(attn_rs, [rs_rows, width], dtype=pl.FP32)
+        a_ag = pld.window(attn_ag, [ag_rows, width], dtype=pl.BF16)
+        a_sig = pld.window(attn_signal, [sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
+        m_rs = pld.window(moe_rs, [rs_rows, width], dtype=pl.FP32)
+        m_ag = pld.window(moe_ag, [ag_rows, width], dtype=pl.BF16)
+        m_sig = pld.window(moe_signal, [sig_rows, SIGNAL_WORDS], dtype=pl.INT32)
+        pairs = pld.window(argmax, [LANES * tp, 16], dtype=pl.INT32)
+        signal = pld.window(head_sig, [LANES * 2 * tp, SIGNAL_WORDS], dtype=pl.INT32)
+        single_layer_rank(
             x[rank], incoming[rank], norm[rank], linear[rank], coeff_scale[rank], coeff_bias[rank],
-            ones[rank], active[rank], qa[rank], sa[rank], qb[rank], sb[rank], kv[rank], skv[rank],
-            qnorm[rank], kvnorm[rank], cos[rank], sin[rank], write_slots[rank], cache[rank],
-            union_slots[rank], keys[rank], positions[rank], sink[rank], woa[rank], soa[rank], wob[rank], sob[rank],
-            attn_pre[rank], attn_state[rank], attn_rs, attn_rs_signal, attn_ag, attn_ag_signal, rank, tp, rows, width,
-            heads, q_width, packed_q, groups, o_width, device=rank,
-        )
-        mrs = pld.window(m_rs, [tp * rows, width], dtype=pl.FP32)
-        mrs_sig = pld.window(m_rs_sig, [tp, SIGNAL_WORDS], dtype=pl.INT32)
-        mag = pld.window(m_ag, [tp * rows, width], dtype=pl.BF16)
-        mag_sig = pld.window(m_ag_sig, [tp, SIGNAL_WORDS], dtype=pl.INT32)
-        moe_rank(
-            attn_state[rank], attn_pre[rank], norm[rank], linear[rank], coeff_scale[rank], coeff_bias[rank],
             ones[rank], active[rank], router[rank], router_bias[rank],
             shared_w1[rank], shared_s1[rank], shared_w3[rank], shared_s3[rank], shared_w2[rank], shared_s2[rank],
-            w1[rank], s1[rank], w3[rank], s3[rank], w2[rank], s2[rank], moe_pre[rank], moe_state[rank],
-            mrs, mrs_sig, mag, mag_sig, rank, 1, tp, rows, width, inter, valid, device=rank,
+            w1[rank], s1[rank], w3[rank], s3[rank], w2[rank], s2[rank],
+            qa[rank], sa[rank], qb[rank], sb[rank], kv[rank], skv[rank],
+            qnorm[rank], kvnorm[rank], cos[rank], sin[rank], write_slots[rank],
+            woa[rank], soa[rank], wob[rank], sob[rank], union_slots[rank], keys[rank], positions[rank], sink[rank],
+            head_weight[rank], epoch_state[rank], cache[rank], sampled[rank],
+            attn_pre[rank], attn_state[rank], moe_pre[rank], moe_state[rank],
+            a_rs, a_ag, a_sig, m_rs, m_ag, m_sig, pairs, signal, rank,
+            tp, rows, width, inter, valid, heads, q_width, packed_q, groups, o_width, vocab, comm_mode, device=rank,
         )
-        argmax_view = pld.window(argmax, [tp, 16], dtype=pl.INT32)
-        signal_view = pld.window(head_sig, [tp, SIGNAL_WORDS], dtype=pl.INT32)
-        sample_rank(moe_state[rank], moe_pre[rank], norm[rank], head_weight[rank], sampled[rank],
-                    argmax_view, signal_view, rank, tp, rows, vocab, device=rank)
     return sampled, cache, attn_pre, attn_state, moe_pre, moe_state
 
 
 def build(g):
-    moe_tensors = [s for s in moe_build(g) if isinstance(s, TensorSpec) and s.name not in ("next_pre", "output")]
+    moe_tensors = [s for s in moe_build(g) if isinstance(s, TensorSpec) and s.name not in ("next_pre", "output", "epoch_state")]
     qkv = {s.name: s for s in qkv_build(g) if isinstance(s, TensorSpec)}
     opr = {s.name: s for s in o_build(g) if isinstance(s, TensorSpec)}
     qkv_names = ("qa", "sa", "qb", "sb", "kv", "skv", "qnorm", "kvnorm", "cos", "sin", "slots")
@@ -159,13 +202,14 @@ def build(g):
         specs.append(TensorSpec("write_slots" if name == "slots" else name, [g.tp, *spec.shape], spec.dtype))
     for name, dst in zip(o_names, o_out_names, strict=True):
         spec = opr[name]
-        specs.append(TensorSpec(dst, [g.tp, *spec.shape], spec.dtype))
+        specs.append(TensorSpec(dst, spec.shape, spec.dtype))
     specs.extend((
         TensorSpec("union_slots", [g.tp, 1, UNION_TILE], torch.int32),
         TensorSpec("keys", [g.tp, 1, UNION_TILE], torch.int32),
         TensorSpec("positions", [g.tp, 1, M_TILE], torch.int32),
         TensorSpec("sink", [g.tp, 1, g.local_h], torch.float32),
         TensorSpec("head_weight", [g.tp, g.vocab, D], torch.bfloat16),
+        TensorSpec("epoch_state", [g.tp, 1], torch.int32, init_value=torch.ones),
         TensorSpec("cache", [g.tp, *qkv["cache"].shape], torch.uint8),
         TensorSpec("sampled", [g.tp, g.rows, PAIR_WORDS], torch.int32),
         TensorSpec("attn_pre", [g.tp, g.rows, HC_MULT], torch.float32),
@@ -239,6 +283,9 @@ def check(g):
     attn_full = golden_post(attn_ref.bfloat16(), x, a_post, a_comb)
     attn_tp = golden_post(rank_sum(attn_parts).bfloat16(), x, a_post, a_comb)
     torch.testing.assert_close(attn_tp, attn_full, rtol=1e-3, atol=1e-3)
+    for mode in COMM_MODES:
+        for reduced in golden_bands(torch.stack(attn_parts), mode):
+            torch.testing.assert_close(golden_post(reduced, x, a_post, a_comb), attn_tp, rtol=0, atol=0)
 
     router = torch.randn(ROUTE_TOPK, fixture_d, generator=rng).bfloat16()
     banks = [
@@ -272,6 +319,9 @@ def check(g):
                     partial[row] += (routed @ w2[section])[0]
             parts.append(partial)
         result = golden_post(rank_sum(parts).bfloat16(), hc, post, comb)
+        for mode in COMM_MODES:
+            for reduced in golden_bands(torch.stack(parts), mode):
+                torch.testing.assert_close(golden_post(reduced, hc, post, comb), result, rtol=0, atol=0)
         return golden_collapse(result, next_pre, norm)
 
     expected = ffn_result(attn_full, 1).float() @ head.float().T
@@ -285,4 +335,4 @@ def check(g):
 
 
 if __name__ == "__main__":
-    validate(single_layer_entry, build, check, distributed=True)
+    validate(single_layer_entry, build, check, distributed=True, comm_modes=COMM_MODES)

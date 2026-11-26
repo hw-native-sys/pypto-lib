@@ -10,6 +10,7 @@
 """Shared CLI and offline compile validation for batch-one operators."""
 
 import argparse
+import re
 from pathlib import Path
 
 import torch
@@ -20,7 +21,78 @@ from pypto.pypto_core import passes
 from pypto.runtime.device_runner import _compile_and_assemble
 
 
-def validate(entry, build, check, *, distributed=False):
+def audit_collective_codegen(output, tp, mode):
+    """Check A5 orchestration guards, grids, early flags and consumer-release edges."""
+    root = Path(output)
+    orchestration = list(root.glob("next_levels/*/orchestration/*.cpp"))
+    if len(orchestration) != 1:
+        raise RuntimeError("expected one rank-local L2 orchestration")
+    orch = orchestration[0]
+    code = orch.read_text()
+    host = (root / "orchestration/host_orch.py").read_text()
+    if host.count("_submit_chip(orch,") != 1:
+        raise RuntimeError("expected one rank-local L2 submission site")
+    unit = orch.parent.parent
+    if "host_tensor_indices" in (unit / "kernel_config.py").read_text():
+        raise RuntimeError("epoch and position tensors must remain device-bound")
+
+    fragments = re.split(r"^\s*// (?:Task \d+: |Spmd |Phase-fence barrier \d+: )", code, flags=re.M)
+    producers = ("rs_put", "rs_reduce", "ag_put", "argmax_publish", "mx_projection_band",
+                 "routed_w2_band", "moe_combine_band")
+    peer_grids = ("ag_put", "argmax_publish", "release_lane")
+    names = tuple(part.splitlines()[0] for part in fragments[1:])
+    for name, task in zip(names, fragments[1:], strict=True):
+        if name.startswith(producers) and ".set_allow_early_resolve(true)" not in task:
+            raise RuntimeError(f"early-resolve flag missing on {name}")
+        if name.startswith(peer_grids):
+            if tp == 1 or f".set_block_num({tp - 1})" not in task:
+                raise RuntimeError(f"incorrect peer grid for {name}")
+            if ".set_dependencies(" not in task:
+                raise RuntimeError(f"explicit dependency missing on {name}")
+        if name.startswith(("defer_ag_band", "defer_peer_group")) and ".add_no_dep(" not in task:
+            raise RuntimeError(f"deferred window must bypass implicit dependencies in {name}")
+
+    def has_task(prefix):
+        return any(name.startswith(prefix) for name in names)
+
+    if not has_task("rs_reduce"):
+        raise RuntimeError("no rank-ordered reduction found")
+    if tp == 1:
+        if any(has_task(prefix) for prefix in (*peer_grids, "rs_put", "defer_")):
+            raise RuntimeError("TP1 contains remote communication or wait tasks")
+        return
+    for prefix in ("ag_put", "release_lane", "defer_peer_group"):
+        if not has_task(prefix):
+            raise RuntimeError(f"missing {prefix} task")
+    if mode == "rsag":
+        if not has_task("rs_put") or not has_task("defer_ag_band"):
+            raise RuntimeError("missing remote RS or AG task")
+        local_splits = re.findall(
+            r"if \(\(owner[^=]*== static_cast<int64_t>\(rank\)\)\) \{(.*?)"
+            r"\} else \{\s*// Task \d+: defer_ag_band", code, flags=re.S,
+        )
+        if not local_splits or any("defer_ag_band" in split or "reduced" not in split
+                                   or ".set_dependencies(" not in split for split in local_splits):
+            raise RuntimeError("missing self-local reduce-to-consumer path")
+    elif has_task("rs_put") or has_task("defer_ag_band"):
+        raise RuntimeError("mesh must not contain RS-owner put or AG wait tasks")
+
+    waiters = tuple((unit / "kernels/aiv").glob("defer_peer_group*.cpp"))
+    if len(waiters) < (4 if tp == 8 else 2):
+        raise RuntimeError("missing readiness or reuse waiter groups")
+    ag = tuple((unit / "kernels/aiv").glob("ag_put*.cpp"))
+    for kernel in ag:
+        body = kernel.read_text()
+        data_end = body.find("TPUT")
+        notify = body.find("TNOTIFY", data_end)
+        if data_end < 0 or notify < 0 or "pipe_barrier(PIPE_ALL);" not in body[data_end:notify]:
+            raise RuntimeError(f"payload visibility barrier missing in {kernel.name}")
+    lag_waiters = sum(bool(re.search(r"const int64_t v\d+ = 2;", path.read_text())) for path in waiters)
+    if lag_waiters < (2 if tp == 8 else 1):
+        raise RuntimeError("missing epoch-minus-two reuse wait argument")
+
+
+def validate(entry, build, check, *, distributed=False, comm_modes=()):
     """Run independent CPU checks, PyPTO codegen, or CCEC assembly."""
     parser = argparse.ArgumentParser(description=entry.__doc__)
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
@@ -29,24 +101,32 @@ def validate(entry, build, check, *, distributed=False):
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime", choices=["percounter", "tmr"], default="percounter")
     parser.add_argument("--offline", action="store_true", help="Compile and link kernels with CCEC")
+    if comm_modes:
+        parser.add_argument("--audit-codegen", action="store_true")
+        parser.add_argument("--comm-mode", choices=comm_modes, default=comm_modes[0])
     args = parser.parse_args()
     geometry = DecodeShape(args.tp, args.rows)
     if not args.compile_only and not args.offline:
         check(geometry)
         print(f"CPU golden checks passed (TP{geometry.tp}, rows={geometry.rows})")
         return
-    cfg = {"backend_type": args.platform}
+    cfg = {"backend_type": args.platform, "execution_mode": False}
     if distributed:
         cfg["distributed_config"] = DistributedConfig(device_ids=list(range(args.tp)))
     samples = [
         spec.to_python() if isinstance(spec, ScalarSpec) else torch.empty(spec.shape, dtype=spec.dtype)
         for spec in build(geometry)
     ]
+    if comm_modes:
+        samples.append(args.comm_mode)
     runtime = (passes.RuntimeKind.HOST_BUILD_GRAPH if args.runtime == "percounter"
                else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER)
     with passes.PassContext([], runtime=runtime):
         artifact = entry.compile(*samples, config=normalize_config(cfg))
     print(f"PyPTO/PTOAS compilation passed: {artifact.output_dir}")
+    if comm_modes and args.audit_codegen:
+        audit_collective_codegen(artifact.output_dir, args.tp, args.comm_mode)
+        print("Collective codegen audit passed")
     if args.offline:
         units = sorted(Path(artifact.output_dir).rglob("kernel_config.py"))
         if not units:

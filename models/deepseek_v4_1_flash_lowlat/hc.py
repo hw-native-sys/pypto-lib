@@ -10,10 +10,12 @@
 """Entry-launched mHC coefficients, parallel collapse, and band expansion."""
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
+from models.deepseek_v4_1_flash_lowlat.collectives import LANES, rsag_band, wait_band
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
@@ -139,6 +141,7 @@ def hc_post_band(
     values: pl.Tensor, x_hc: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Tensor,
     rows: pl.constexpr, width: pl.constexpr, source_row: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
     received: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
+    epoch_state: pl.Tensor, lane_rows: pl.constexpr,
 ):
     """Consume one BF16 band directly and write its FP32 HC residual update."""
     flat = pl.reshape(x_hc, [M_TILE * HC_MULT, D])
@@ -146,11 +149,15 @@ def hc_post_band(
     tiles = width // POST_TILE
     workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="hc_post_band", deps=[received, mixes]) as ready:
+        band_row = source_row
+        if lane_rows > 0:
+            epoch = pl.cast(pl.read(epoch_state, [0]), pl.INT32)
+            band_row = source_row + (epoch - 1) % LANES * lane_rows
         for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
             row = item // tiles
             c = item % tiles * POST_TILE
             xcol = col + c
-            part = pl.cast(values[source_row + row : source_row + row + 1, c : c + POST_TILE], pl.FP32)
+            part = pl.cast(values[band_row + row : band_row + row + 1, c : c + POST_TILE], pl.FP32)
             for lane in pl.range(HC_MULT):
                 result = pl.mul(part, pl.read(post, [row, lane]))
                 for src in pl.range(HC_MULT):
@@ -161,6 +168,31 @@ def hc_post_band(
                 pos = row * HC_MULT + lane
                 dst[pos : pos + 1, xcol : xcol + POST_TILE] = result
     return ready
+
+
+@pl.jit.inline(auto_scope=False)
+def rsag_post(
+    local: pl.Tensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Tensor,
+    rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
+    produced: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID],
+):
+    ag_slot = tp * tp
+    stride = tp * (tp + 2)
+    reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
+    reduced, ready = rsag_band(local, rs, signal, reduced, ag, rank, epoch_state, tp, rows, width, produced, reusable)
+    consumed = pl.system.task_invalid()
+    for owner in pl.range(tp):
+        col = owner * width
+        if tp == 1 or owner == rank:
+            used = hc_post_band(reduced, x, post, comb, output, rows, width, 0, col, ready, mixes, epoch_state, 0)
+        else:
+            received = wait_band(signal, owner, epoch_state, ag_slot, stride)
+            src_row = owner * rows
+            used = hc_post_band(ag, x, post, comb, output, rows, width, src_row, col, received, mixes,
+                                epoch_state, tp * rows)
+        consumed = pl.system.task_dummy(deps=[consumed, used])
+    return consumed
 
 
 def golden_mixes(x_hc, weight, scale, bias):
@@ -197,7 +229,7 @@ def hc_entry(
     next_pre, post, comb, mixes = hc_project(x, weight, scale, bias, next_pre, post, comb, rows)
     collapsed, _ = hc_collapse_norm(x, incoming, norm, collapsed, rows)
     no_input_dep = pl.system.task_invalid()
-    hc_post_band(sublayer, x, post, comb, y, rows, D, 0, 0, no_input_dep, mixes)
+    hc_post_band(sublayer, x, post, comb, y, rows, D, 0, 0, no_input_dep, mixes, post[0], 0)
     return collapsed, next_pre, post, comb, y
 
 
