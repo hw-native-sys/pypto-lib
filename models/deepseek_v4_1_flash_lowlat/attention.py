@@ -129,8 +129,8 @@ def attention(
             q_ready, window_ready, top_ready, cache_ready,
         )
         attn_ready = ready
-    projected, scale, ready = o_latent(attended, cos, sin, ones, active, wa, swa_scale,
-                                       rows, heads, groups, q_width, o_width, attn_ready)
+    projected, scale, ready = o_latent(attended, cos, sin, active, wa, swa_scale,
+                                       groups, q_width, o_width, attn_ready)
     o_project(projected, scale, wb, swb, x, post, comb, out, rs, ag, signal,
               rank, epoch, tp, rows, width, o_width, comm_mode, ready, mixes, layer_offset)
     return pre, out, top_ready, cache_ready, pool_ready

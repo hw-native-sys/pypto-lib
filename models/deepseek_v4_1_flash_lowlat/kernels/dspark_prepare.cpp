@@ -11,6 +11,91 @@
 
 using namespace dsv41;
 
+#ifdef __DAV_VEC__
+namespace {
+using RopeRow = pto::Tile<pto::TileType::Vec, float, 1, Rope>;
+using RopeGM = pto::GlobalTensor<float, pto::Shape<1, 1, 1, 1, Rope>, pto::Stride<Rope, Rope, Rope, Rope, 1>>;
+
+__aicore__ void prepare_rope(
+    __gm__ float* cos, __gm__ float* sin, int index, __gm__ float* target_cos, __gm__ float* target_sin)
+{
+    RopeRow c, s;
+    pto::TASSIGN(c, 0);
+    pto::TASSIGN(s, Rope * sizeof(float));
+    if (index < 0) {
+        pto::TEXPANDS(c, 1.0f);
+        pto::TEXPANDS(s, 0.0f);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    } else {
+        RopeGM src_cos(cos + index * Rope), src_sin(sin + index * Rope);
+        pto::TLOAD(c, src_cos);
+        pto::TLOAD(s, src_sin);
+        set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    }
+    RopeGM dst_cos(target_cos), dst_sin(target_sin);
+    pto::TSTORE(dst_cos, c);
+    pto::TSTORE(dst_sin, s);
+    pipe_barrier(PIPE_ALL);
+}
+
+__aicore__ int verify_token(
+    __gm__ int32_t* state, __gm__ int32_t* pending, int width, int row)
+{
+    if (row >= width) return 0;
+    if (row > 0) return pending[(row - 1) * 16];
+    return state[Anchor];
+}
+
+using WindowRow = pto::Tile<pto::TileType::Vec, int32_t, 1, UnionCarrier>;
+using TokenRow = pto::Tile<pto::TileType::Vec, int32_t, 1, M>;
+using WindowGM = pto::GlobalTensor<int32_t, pto::Shape<1, 1, 1, 1, UnionCarrier>,
+                                   pto::Stride<UnionCarrier, UnionCarrier, UnionCarrier, UnionCarrier, 1>>;
+using TokenGM = pto::GlobalTensor<int32_t, pto::Shape<1, 1, 1, 1, M>, pto::Stride<M, M, M, M, 1>>;
+
+__tf__ __aicore__ void make_window(
+    WindowRow::TileDType __out__ index, WindowRow::TileDType __out__ keys,
+    TokenRow::TileDType __out__ slots, int pos, int width)
+{
+    auto* index_row = (__ubuf__ int32_t*)__cce_get_tile_ptr(index);
+    auto* key_row = (__ubuf__ int32_t*)__cce_get_tile_ptr(keys);
+    auto* dest = (__ubuf__ int32_t*)__cce_get_tile_ptr(slots);
+    __VEC_SCOPE__ {
+        const MaskReg all = pset_b32(PAT_ALL);
+        const MaskReg tokens = pset_b32(PAT_VL16);
+        RegTensor<int32_t> lane, invalid, wrap;
+        vci(lane, 0, INC_ORDER);
+        vbr(invalid, -1);
+        vbr(wrap, Window - 1);
+        MaskReg valid_rows;
+        vcmps_lt(valid_rows, lane, width, tokens);
+        RegTensor<int32_t> write_slot;
+        vadds(write_slot, lane, Window, tokens, MODE_ZEROING);
+        vsel(write_slot, write_slot, invalid, valid_rows);
+        vsts(write_slot, dest, 0, NORM_B32, tokens);
+        for (uint16_t block = 0; block < UnionCarrier / 32; ++block) {
+            const MaskReg lanes = pset_b32(PAT_VL32);
+            RegTensor<int32_t> key, committed, provisional, slot;
+            vadds(key, lane, pos - Window + 1 + block * 32, all, MODE_ZEROING);
+            MaskReg valid, shadow, low;
+            vcmps_ge(low, key, 0, lanes);
+            vcmps_lt(valid, key, pos + width, low);
+            vcmps_ge(shadow, key, pos, lanes);
+            vand(committed, key, wrap, lanes, MODE_ZEROING);
+            vadds(provisional, key, Window - pos, lanes, MODE_ZEROING);
+            vsel(slot, provisional, committed, shadow);
+            if (!width) vcmps_lt(valid, lane, 0, lanes);
+            vsel(slot, slot, invalid, valid);
+            vsel(key, key, invalid, valid);
+            vsts(slot, index_row, block * 32, NORM_B32, lanes);
+            vsts(key, key_row, block * 32, NORM_B32, lanes);
+        }
+    }
+}
+}  // namespace
+#endif
+
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
 #ifdef __DAV_VEC__
@@ -44,85 +129,89 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int drafts = min_int(min_int(Spec, max_int(0, state[Count])), rows - 1);
     int width = valid ? 1 + min_int(drafts, limit - pos - 1) : 0;
     if (control[AnchorOnly] && valid) width = 1;
-    request[0] = pos;
-    request[1] = width;
-    active[0] = max_int(1, width);
-    for (int row = 0; row < M; ++row) {
-        positions[row] = row < width ? pos + row : -1;
-        ids[row] = row >= width ? 0 : row == 0 ? state[Anchor] : pending[(row - 1) * 16];
+    const int block = get_block_idx(args);
+    const int workers = get_block_num(args);
+    WindowRow indices, keys;
+    TokenRow write_slots;
+    pto::TASSIGN(indices, 256);
+    pto::TASSIGN(keys, 896);
+    pto::TASSIGN(write_slots, 1536);
+    make_window(indices.data(), keys.data(), write_slots.data(), pos, width);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    for (int layer = block; layer < TargetLayers; layer += workers) {
+        TokenGM entry(slots + layer * M);
+        WindowGM window_row(window + layer * UnionCarrier);
+        pto::TSTORE(entry, write_slots);
+        pto::TSTORE(window_row, indices);
     }
-    for (int key = 0; key < UnionCarrier; ++key) {
-        int absolute = pos - Window + 1 + key;
-        key_positions[key] = (width && absolute >= 0 && absolute < pos + width) ? absolute : -1;
-    }
-    for (int layer = 0; layer < TargetLayers; ++layer) {
+    if (block == 0) {
+        WindowGM pos_out(key_positions);
+        pto::TSTORE(pos_out, keys);
+        request[0] = pos;
+        request[1] = width;
+        active[0] = max_int(1, width);
         for (int row = 0; row < M; ++row) {
-            slots[layer * M + row] = row < width ? Window + row : -1;
+            positions[row] = row < width ? pos + row : -1;
+            ids[row] = verify_token(state, pending, width, row);
         }
-        for (int key = 0; key < UnionCarrier; ++key) {
-            int absolute = key_positions[key];
-            window[layer * UnionCarrier + key] =
-                absolute < 0 ? -1 : absolute < pos ? absolute % Window : Window + absolute - pos;
+        flush_row(reinterpret_cast<__gm__ uint8_t*>(request), 8 * sizeof(int32_t));
+        flush_row(reinterpret_cast<__gm__ uint8_t*>(ids), M * sizeof(int32_t));
+        flush_row(reinterpret_cast<__gm__ uint8_t*>(positions), M * sizeof(int32_t));
+        flush_row(reinterpret_cast<__gm__ uint8_t*>(active), 8 * sizeof(int32_t));
+    }
+    pipe_barrier(PIPE_ALL);
+    for (int job = block; job < 6 * M; job += workers) {
+        int row = job % M;
+        int pack = job / M;
+        int at = row < width ? pos + row : -1;
+        if (pack < 2) {
+            int src = at >= 0 ? pack * capacity + at : -1;
+            prepare_rope(cos, sin, src, target_cos + job * Rope, target_sin + job * Rope);
+        } else {
+            int compressed = pack == 5 ? at : at >= 0 && (at & 1) ? at - 1 : -1;
+            int src = compressed >= 0 ? capacity + compressed : -1;
+            int offset = (job - 2 * M) * Rope;
+            prepare_rope(cos, sin, src, cmp_cos + offset, cmp_sin + offset);
         }
     }
-    for (int row = 0; row < M; ++row) {
-        int at = positions[row];
-        for (int profile = 0; profile < 2; ++profile) {
-            for (int col = 0; col < Rope; ++col) {
-                int src = (profile * capacity + max_int(at, 0)) * Rope + col;
-                int dst = (profile * M + row) * Rope + col;
-                target_cos[dst] = at < 0 ? 1.0f : cos[src];
-                target_sin[dst] = at < 0 ? 0.0f : sin[src];
-            }
+    for (int hash_row = block; hash_row < 2 * rows; hash_row += workers) {
+        int layer = hash_row / rows;
+        int row = hash_row % rows;
+        using Hash = pto::Tile<pto::TileType::Vec, int32_t, 1, HashColumns>;
+        Hash packed;
+        pto::TASSIGN(packed, 0);
+        int64_t products[3];
+        bool blocked = false;
+        for (int shift = 0; shift < 3; ++shift) {
+            int at = row - shift;
+            int raw = at < 0 ? choose_token(pending, state, at) : verify_token(state, pending, width, at);
+            blocked = blocked || pos + row < shift || raw < 0 || raw >= Vocab;
+            int token = blocked ? control[Pad] : token_map[raw];
+            products[shift] = token * multiplier[layer * 3 + shift];
         }
-        for (int source = 0; source < 4; ++source) {
-            int compressed = source == 3 ? at : at >= 0 && (at & 1) ? at - 1 : -1;
-            for (int col = 0; col < Rope; ++col) {
-                int src = (capacity + max_int(compressed, 0)) * Rope + col;
-                int dst = (source * M + row) * Rope + col;
-                cmp_cos[dst] = compressed < 0 ? 1.0f : cos[src];
-                cmp_sin[dst] = compressed < 0 ? 0.0f : sin[src];
-            }
-        }
-    }
-    for (int layer = 0; layer < 2; ++layer) {
-        for (int row = 0; row < rows; ++row) {
-            int64_t products[3];
-            bool blocked = false;
-            for (int shift = 0; shift < 3; ++shift) {
-                int raw = choose_token(ids, state, row - shift);
-                blocked = blocked || pos + row < shift || raw < 0 || raw >= Vocab;
-                int token = blocked ? control[Pad] : token_map[raw];
-                products[shift] = token * multiplier[layer * 3 + shift];
-            }
-            int64_t rolling = products[0];
-            for (int shift = 1; shift < 3; ++shift) {
-                rolling ^= products[shift];
-                for (int head = 0; head < 12; ++head) {
-                    int feature = (shift - 1) * 12 + head;
-                    int bucket = (layer * HashColumns + feature) * 2;
-                    int prime = buckets[bucket];
-                    int id = -1;
-                    if (row < width && prime > 0) {
-                        int64_t remainder = rolling % prime;
-                        id = static_cast<int>(remainder < 0 ? remainder + prime : remainder) + buckets[bucket + 1];
-                    }
-                    engram[(layer * rows + row) * HashColumns + feature] = id;
+        int64_t rolling = products[0];
+        for (int shift = 1; shift < 3; ++shift) {
+            rolling ^= products[shift];
+            for (int head = 0; head < 12; ++head) {
+                int feature = (shift - 1) * 12 + head;
+                int bucket = (layer * HashColumns + feature) * 2;
+                int prime = buckets[bucket];
+                int id = -1;
+                if (row < width && prime > 0) {
+                    int64_t remainder = rolling % prime;
+                    id = static_cast<int>(remainder < 0 ? remainder + prime : remainder) + buckets[bucket + 1];
                 }
+                packed.SetValue(feature, id);
             }
         }
+        using HashGM = pto::GlobalTensor<int32_t, pto::Shape<1, 1, 1, 1, HashColumns>,
+                                        pto::Stride<HashColumns, HashColumns, HashColumns, HashColumns, 1>>;
+        HashGM dst(engram + hash_row * HashColumns);
+        set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+        pto::TSTORE(dst, packed);
+        pipe_barrier(PIPE_ALL);
     }
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(request), 8 * sizeof(int32_t));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(ids), M * sizeof(int32_t));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(positions), M * sizeof(int32_t));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(active), 8 * sizeof(int32_t));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(slots), TargetLayers * M * sizeof(int32_t));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(window), TargetLayers * UnionCarrier * sizeof(int32_t));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(key_positions), UnionCarrier * sizeof(int32_t));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(target_cos), 2 * M * Rope * sizeof(float));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(target_sin), 2 * M * Rope * sizeof(float));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(cmp_cos), 4 * M * Rope * sizeof(float));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(cmp_sin), 4 * M * Rope * sizeof(float));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(engram), 2 * rows * HashColumns * sizeof(int32_t));
 #endif
 }

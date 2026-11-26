@@ -21,6 +21,7 @@ from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 VOCAB_TILE = 128
 PAIR_WORDS = 16
+VOCAB_SUMMARIES = 64
 SOURCE = KERNELS / "lm_vocab.cpp"
 
 
@@ -35,6 +36,15 @@ def _lm_tiles(
     return logits, score, ids
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "vocab_rank_argmax.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def rank_argmax(
+    scores: pl.Tensor, tokens: pl.Tensor, active: pl.Tensor, score: pl.Out[pl.Tensor], token: pl.Out[pl.Tensor],
+    base: pl.Scalar[pl.INT32], guard: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return score, token
+
+
 @pl.jit.inline(auto_scope=False)
 def local_lm_head(
     hidden: pl.Tensor, weight: pl.Tensor, logits: pl.Tensor, score: pl.Tensor, ids: pl.Tensor,
@@ -43,29 +53,15 @@ def local_lm_head(
 ):
     """Return one FP32 score and global INT32 token per active row."""
     count = (vocab + VOCAB_TILE - 1) // VOCAB_TILE
-    scores = pl.create_tensor([2 * count * M_TILE, PAIR_WORDS], dtype=pl.FP32)
-    tokens = pl.create_tensor([2 * count * M_TILE, PAIR_WORDS], dtype=pl.INT32)
+    scores = pl.create_tensor([M_TILE, VOCAB_SUMMARIES], dtype=pl.FP32)
+    tokens = pl.create_tensor([M_TILE, VOCAB_SUMMARIES], dtype=pl.INT32)
     workers = pl.min(count, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="lm_vocab_tiles", deps=[dep]) as projected:
         logits, scores, tokens = _lm_tiles(hidden, weight, logits, scores, tokens, active, base, vocab, rows, full)
     ready = projected
     if full != 2:
         with pl.spmd(rows, name_hint="lm_rank_max", deps=[projected]) as folded:
-            row = pl.tile.get_block_idx()
-            best = pl.read(scores, [row, 0])
-            token = pl.read(tokens, [row, 0])
-            for block in pl.range(1, 2 * count):
-                candidate = pl.read(scores, [block * M_TILE + row, 0])
-                new_id = pl.read(tokens, [block * M_TILE + row, 0])
-                if candidate > best or (candidate == best and new_id < token):
-                    best = candidate
-                    token = new_id
-            score_row = pl.full([1, PAIR_WORDS], dtype=pl.FP32, value=0.0)
-            id_row = pl.full([1, PAIR_WORDS], dtype=pl.INT32, value=0)
-            pl.write(score_row, [0, 0], best)
-            pl.write(id_row, [0, 0], token)
-            score[row : row + 1, :] = score_row
-            ids[row : row + 1, :] = id_row
+            score, ids = rank_argmax(scores, tokens, active, score, ids, base, 0)
         ready = folded
     return logits, score, ids, ready
 

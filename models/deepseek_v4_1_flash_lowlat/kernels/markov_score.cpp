@@ -7,19 +7,22 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
-#include "bf16_vocab.hpp"
+#include "vocab_argmax.hpp"
 
 using namespace dsv41;
 
 namespace {
 constexpr int Rank = 256;
 constexpr int VocabTile = 128;
-constexpr int Stride = 16;
 constexpr int Ready = 0;
 constexpr int Free = 1;
 
 template <int NT>
-__aicore__ inline void score(__gm__ int64_t* args, int col, int task)
+__aicore__ inline void score(__gm__ int64_t* args, int col
+#ifdef __DAV_VEC__
+                                , WorkerWinners<1>& winners, bool first
+#endif
+)
 {
     constexpr int Half = NT / 2;
     using Lane = Tile<TileType::Vec, float, M, Half>;
@@ -44,32 +47,14 @@ __aicore__ inline void score(__gm__ int64_t* args, int col, int task)
     TASSIGN(base, 8192);
     GM<float, 1, Half> values(data<float>(args, 2) + args[8] * args[7] + begin);
     TLOAD(base, values);
-    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_intra_block(PIPE_S, Ready);
-    int best_id = 0;
-    float maximum = bias.GetValue(0) + base.GetValue(0);
-    for (int i = 1; i < Half; ++i) {
-        float next = bias.GetValue(i) + base.GetValue(i);
-        if (next > maximum) {
-            maximum = next;
-            best_id = i;
-        }
-    }
-    Tile<TileType::Vec, float, 1, Stride> scores;
-    Tile<TileType::Vec, int32_t, 1, Stride> ids;
-    TASSIGN(scores, 8448);
-    TASSIGN(ids, 8512);
-    scores.SetValue(0, maximum);
-    ids.SetValue(0, static_cast<int32_t>(args[6]) + begin + best_id);
-    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
-    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
-    int row = task * 2 + lane;
-    GM<float, 1, Stride> gs(data<float>(args, 3) + row * Stride);
-    GM<int32_t, 1, Stride> gi(data<int32_t>(args, 4) + row * Stride);
-    TSTORE(gs, scores);
-    TSTORE(gi, ids);
-    set_intra_block(PIPE_MTE3, Free);
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    winners.update<Half, true>((__ubuf__ float*)bias.data(), (__ubuf__ float*)base.data(),
+                               static_cast<int32_t>(args[6]) + begin, 1, first);
+    set_intra_block(PIPE_S, Free);
 #endif
     pipe_barrier(PIPE_ALL);
 }
@@ -81,11 +66,24 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     dcci(enabled, SINGLE_CACHE_LINE);
     if (*enabled == 0) return;
     int vocab = args[7];
-    for (int task = get_block_idx(args); task < (vocab + VocabTile - 1) / VocabTile; task += get_block_num(args)) {
+    int block = get_block_idx(args);
+#ifdef __DAV_VEC__
+    WorkerWinners<1> winners;
+#endif
+    for (int task = block; task < (vocab + VocabTile - 1) / VocabTile; task += get_block_num(args)) {
         int col = task * VocabTile;
         int remaining = vocab - col;
-        if (remaining == 32) score<32>(args, col, task);
-        else if (remaining == 64) score<64>(args, col, task);
-        else score<VocabTile>(args, col, task);
+#ifdef __DAV_VEC__
+        if (remaining == 32) score<32>(args, col, winners, task == block);
+        else if (remaining == 64) score<64>(args, col, winners, task == block);
+        else score<VocabTile>(args, col, winners, task == block);
+#else
+        if (remaining == 32) score<32>(args, col);
+        else if (remaining == 64) score<64>(args, col);
+        else score<VocabTile>(args, col);
+#endif
     }
+#ifdef __DAV_VEC__
+    winners.publish(data<float>(args, 3), data<int32_t>(args, 4), block * 2 + get_subblockid(), 2 * get_block_num(args), 1);
+#endif
 }

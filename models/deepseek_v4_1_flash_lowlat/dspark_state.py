@@ -90,9 +90,13 @@ def prepare_cycle(
     cmp_cos = pl.create_tensor([4, M_TILE, 32], dtype=pl.FP32)
     cmp_sin = pl.create_tensor([4, M_TILE, 32], dtype=pl.FP32)
     hashes = pl.create_tensor([2, rows, 24], dtype=pl.INT32)
-    return _prepare(state, control, pending, token_map, multipliers, buckets, cos, sin,
-                    request, ids, positions, active, slots, window, key_positions,
-                    target_cos, target_sin, cmp_cos, cmp_sin, hashes, rows, capacity)
+    workers = pl.min(LAYERS, 2 * pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="dspark_prepare"):
+        (request, ids, positions, active, slots, window, key_positions, target_cos, target_sin,
+         cmp_cos, cmp_sin, hashes) = _prepare(
+            state, control, pending, token_map, multipliers, buckets, cos, sin, request, ids, positions,
+            active, slots, window, key_positions, target_cos, target_sin, cmp_cos, cmp_sin, hashes, rows, capacity)
+    return request, ids, positions, active, slots, window, key_positions, target_cos, target_sin, cmp_cos, cmp_sin, hashes
 
 
 @pl.jit.inline(auto_scope=False)

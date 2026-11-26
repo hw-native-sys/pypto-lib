@@ -19,7 +19,7 @@ from pypto.runtime import pto_isa_include_dir
 from models.deepseek_v4_1_flash_lowlat.collectives import LANES, publish_argmax, reduce_argmax
 from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_MARKOV_RANK, DSPARK_SPEC_TOKENS, VOCAB
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
-from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS, VOCAB_TILE
+from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS, VOCAB_SUMMARIES, VOCAB_TILE, rank_argmax
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
@@ -75,28 +75,15 @@ def markov_sample(
                 prob = pl.read(pl.recip(pl.add(pl.exp(values), 1.0)), [0, 0])
             pl.write(confidence, [step, 0], prob)
 
-        scores = pl.create_tensor([2 * tiles, PAIR_WORDS], dtype=pl.FP32)
-        ids = pl.create_tensor([2 * tiles, PAIR_WORDS], dtype=pl.INT32)
+        scores = pl.create_tensor([1, VOCAB_SUMMARIES], dtype=pl.FP32)
+        ids = pl.create_tensor([1, VOCAB_SUMMARIES], dtype=pl.INT32)
         with pl.spmd(workers, name_hint="markov_dual_aiv_vocab", deps=[looked_up], allow_early_resolve=True) as scored:
             scores, ids = _score(emb, w2, logits, scores, ids,
                                  enabled, global_base, vocab, step)
         score = pl.create_tensor([1, PAIR_WORDS], dtype=pl.FP32)
         token = pl.create_tensor([1, PAIR_WORDS], dtype=pl.INT32)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_rank_argmax", deps=[scored],
-                   allow_early_resolve=True) as local:
-            best = pl.cast(0.0, pl.FP32)
-            best_id = pl.cast(rank * vocab, pl.INT32)
-            if pl.read(enabled, [0]) == 1:
-                best = pl.read(scores, [0, 0])
-                best_id = pl.read(ids, [0, 0])
-                for item in pl.range(1, 2 * tiles):
-                    candidate = pl.read(scores, [item, 0])
-                    candidate_id = pl.read(ids, [item, 0])
-                    if candidate > best or (candidate == best and candidate_id < best_id):
-                        best = candidate
-                        best_id = candidate_id
-            pl.write(score, [0, 0], best)
-            pl.write(token, [0, 0], best_id)
+        with pl.spmd(1, name_hint="markov_rank_argmax", deps=[scored], allow_early_resolve=True) as local:
+            score, token = rank_argmax(scores, ids, enabled, score, token, global_base, 1)
         next_id = pl.create_tensor([1, PAIR_WORDS], dtype=pl.INT32)
         sent = publish_argmax(score, token, pairs, signal, rank, epoch, tp, 1, local, offset + step)
         next_id = reduce_argmax(score, token, pairs, signal, next_id, rank, epoch, tp, 1, sent, offset + step)

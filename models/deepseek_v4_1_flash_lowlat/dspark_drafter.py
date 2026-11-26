@@ -164,8 +164,8 @@ def dspark_drafter(
         attended = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
         attended, attn_ready = dspark_attn(query, layer_cache, window, sink[draft_layer], attended,
                                           heads, packed_q, q_ready, kv_ready)
-        a, s, latent = o_latent(attended, query_cos, query_sin, ones, query_active, wa[draft_layer],
-                                swa_scale[draft_layer], DSPARK_SPEC_TOKENS, heads, groups, heads * HEAD_DIM, groups * O_LORA, attn_ready)
+        a, s, latent = o_latent(attended, query_cos, query_sin, query_active, wa[draft_layer],
+                                swa_scale[draft_layer], groups, heads * HEAD_DIM, groups * O_LORA, attn_ready)
         attn_out = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
         epoch = layer_offset + draft_layer
         o_project(a, s, wb[draft_layer], swb[draft_layer], x, mix_post, comb, attn_out, a_rs, a_ag, a_sig,

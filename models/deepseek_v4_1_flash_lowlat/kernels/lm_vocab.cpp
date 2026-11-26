@@ -7,14 +7,13 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
-#include "bf16_vocab.hpp"
+#include "vocab_argmax.hpp"
 
 using namespace dsv41;
 
 namespace {
 constexpr int D = 5120;
 constexpr int VocabTile = 128;
-constexpr int PairStride = 16;
 constexpr int LogitsReady = 0;
 constexpr int LogitsFree = 1;
 
@@ -58,50 +57,18 @@ __aicore__ inline void cube(__gm__ int64_t* args, int col)
 
 #ifdef __DAV_VEC__
 template <int NT>
-__aicore__ inline void vector(__gm__ int64_t* args, int col, int task)
+__aicore__ inline void vector(__gm__ int64_t* args, int col, WorkerWinners<M>& winners, bool first)
 {
     constexpr int Half = NT / 2;
     using Lane = Tile<TileType::Vec, float, M, Half>;
     Lane logits;
-    Tile<TileType::Vec, float, M, PairStride> scores;
-    Tile<TileType::Vec, int32_t, M, PairStride> ids;
     TASSIGN(logits, 0);
-    TASSIGN(scores, 4096);
-    TASSIGN(ids, 5120);
     wait_intra_block(PIPE_S, LogitsReady);
-    int lane = get_subblockid();
-    int rows = args[8];
-    int base = args[6] + col + lane * Half;
-    TEXPANDS(scores, 0.0f);
-    TEXPANDS(ids, static_cast<int32_t>(0));
-    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    for (int row = 0; row < rows; ++row) {
-        int token = 0;
-        float best = logits.GetValue(row * Half);
-        for (int c = 1; c < Half; ++c) {
-            float value = logits.GetValue(row * Half + c);
-            if (value > best) {
-                best = value;
-                token = c;
-            }
-        }
-        scores.SetValue(row * PairStride, best);
-        ids.SetValue(row * PairStride, base + token);
-    }
-    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-    int dst = (task * 2 + lane) * M * PairStride;
-    GM<float, M, PairStride> gs(data<float>(args, 3) + dst,
-                               typename GM<float, M, PairStride>::Shape(M, PairStride),
-                               typename GM<float, M, PairStride>::Stride(M, PairStride));
-    GM<int32_t, M, PairStride> ti(data<int32_t>(args, 4) + dst,
-                                 typename GM<int32_t, M, PairStride>::Shape(M, PairStride),
-                                 typename GM<int32_t, M, PairStride>::Stride(M, PairStride));
-    TSTORE(gs, scores);
-    TSTORE(ti, ids);
-    set_intra_block(PIPE_MTE3, LogitsFree);
-    pipe_barrier(PIPE_ALL);
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    int base = args[6] + col + get_subblockid() * Half;
+    winners.update<Half, false>((__ubuf__ float*)logits.data(), nullptr, base, args[8], first);
+    set_intra_block(PIPE_S, LogitsFree);
 }
 #endif
 }  // namespace
@@ -119,7 +86,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     }
     int size = args[7];
     int tasks = (size + VocabTile - 1) / VocabTile;
-    for (int task = get_block_idx(args); task < tasks; task += get_block_num(args)) {
+    int block = get_block_idx(args);
+#ifdef __DAV_VEC__
+    WorkerWinners<M> winners;
+#endif
+    for (int task = block; task < tasks; task += get_block_num(args)) {
         int col = task * VocabTile;
         int width = size - col;
 #ifdef __DAV_CUBE__
@@ -127,9 +98,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         else if (width == 64) cube<64>(args, col);
         else cube<VocabTile>(args, col);
 #elif defined(__DAV_VEC__)
-        if (width == 32) vector<32>(args, col, task);
-        else if (width == 64) vector<64>(args, col, task);
-        else vector<VocabTile>(args, col, task);
+        if (width == 32) vector<32>(args, col, winners, task == block);
+        else if (width == 64) vector<64>(args, col, winners, task == block);
+        else vector<VocabTile>(args, col, winners, task == block);
 #endif
     }
+#ifdef __DAV_VEC__
+    winners.publish(data<float>(args, 3), data<int32_t>(args, 4), block * 2 + get_subblockid(), 2 * get_block_num(args), args[8]);
+#endif
 }

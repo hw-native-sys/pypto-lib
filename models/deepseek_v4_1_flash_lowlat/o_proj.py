@@ -8,19 +8,19 @@
 # -----------------------------------------------------------------------------------------------------------
 
 # ci: no-sim
-"""Grouped inverse-RoPE O projection with independently schedulable D bands."""
+"""Grouped inverse-RoPE output projection with a full-width TP reduction."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
+from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_MULT, HEADS, HEAD_DIM, O_GROUPS, O_LORA
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.hc import collective_post
-from models.deepseek_v4_1_flash_lowlat.projection import project, quantize
-from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import rotate_heads
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, MX_TILE, project
 from models.deepseek_v4_1_flash_lowlat.utils import (
     FP8, activation_values, quantize_activation, rope, weight_fixture, weight_values,
 )
@@ -30,27 +30,46 @@ GROUP_WIDTH = HEADS * HEAD_DIM // O_GROUPS
 O_B_TILE = 160
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "o_latent_quant.cpp", include_dirs=(pto_isa_include_dir(),))
+def _o_latent_quant(
+    x: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, active: pl.Tensor,
+    payload: pl.Out[pl.Tensor], codes: pl.Out[pl.Tensor],
+    width: pl.Scalar[pl.INDEX], group_width: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return payload, codes
+
+
+O_LATENT_PROJECT = KERNELS / "o_latent_project.cpp"
+
+
+@pl.jit.extern(core_type="mixed", aic_source=O_LATENT_PROJECT, aiv_source=O_LATENT_PROJECT,
+               include_dirs=(pto_isa_include_dir(),))
+def _o_latent_project(
+    payload: pl.Tensor, codes: pl.Tensor, wa: pl.Tensor, sa: pl.Tensor, active: pl.Tensor,
+    out: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+    k: pl.Scalar[pl.INDEX], n: pl.Scalar[pl.INDEX], groups: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return out, scales
+
+
 @pl.jit.inline(auto_scope=False)
 def o_latent(
-    attended: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor,
-    wa: pl.Tensor, sa: pl.Tensor, rows: pl.constexpr, heads: pl.constexpr,
-    groups: pl.constexpr, head_width: pl.constexpr, latent_width: pl.constexpr,
-    dep: pl.Scalar[pl.TASK_ID],
+    attended: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, counts: pl.Tensor,
+    wa: pl.Tensor, sa: pl.Tensor, groups: pl.constexpr, head_width: pl.constexpr,
+    latent_width: pl.constexpr, dep: pl.Scalar[pl.TASK_ID],
 ):
-    """Build the rank-local normalized input for every O-B band."""
-    rotated = pl.create_tensor([M_TILE, head_width], dtype=pl.BF16)
-    rotated, rotated_tid = rotate_heads(attended, cos, sin, rotated, heads, rows, 1, dep)
-    latent = pl.create_tensor([M_TILE, latent_width], dtype=pl.BF16)
-    for group in pl.range(groups):
-        col = group * GROUP_WIDTH
-        x = rotated[:, col : col + GROUP_WIDTH]
-        x_data, x_scale, quantized = quantize(x, ones, counts, GROUP_WIDTH, rotated_tid)
-        tmp = pl.create_tensor([M_TILE, O_LORA], dtype=pl.BF16)
-        tmp, projected = project(x_data, x_scale, wa[group], sa[group], tmp, GROUP_WIDTH, O_LORA, 1, 0, 64, quantized)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_latent_group", deps=[projected]):
-            latent[:, group * O_LORA : (group + 1) * O_LORA] = tmp[:, :]
-    group_complete = pl.system.task_invalid()
-    return quantize(latent, ones, counts, latent_width, group_complete)
+    """Pack inverse-RoPE head groups and emit the O-B input from the O-A epilogue."""
+    data = pl.create_tensor([groups, M_TILE, GROUP_WIDTH], dtype=pl.FP8E4M3FN)
+    codes = pl.create_tensor([groups, 1, M_TILE * GROUP_WIDTH // MX_GROUP], dtype=pl.UINT8)
+    quant_workers = pl.min(head_width // MX_TILE, 2 * pl.system.available_cluster_count())
+    with pl.spmd(quant_workers, name_hint="o_latent_quant", deps=[dep]) as quantized:
+        data, codes = _o_latent_quant(attended, cos, sin, counts, data, codes, head_width, GROUP_WIDTH)
+    payload = pl.create_tensor([M_TILE, latent_width], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([1, M_TILE * latent_width // MX_GROUP], dtype=pl.UINT8)
+    proj_workers = pl.min(latent_width // MX_TILE, pl.system.available_cluster_count())
+    with pl.spmd(proj_workers, name_hint="o_latent_project", deps=[quantized]) as ready:
+        payload, scales = _o_latent_project(data, codes, wa, sa, counts, payload, scales, GROUP_WIDTH, O_LORA, groups)
+    return payload, scales, ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -81,8 +100,7 @@ def o_proj_rank(
     head_width: pl.constexpr, latent_width: pl.constexpr, width: pl.constexpr, comm_mode: pl.constexpr,
 ):
     start = pl.system.task_invalid()
-    data, scale, ready = o_latent(attended, cos, sin, ones, counts, wa, sa,
-                                  rows, heads, groups, head_width, latent_width, start)
+    data, scale, ready = o_latent(attended, cos, sin, counts, wa, sa, groups, head_width, latent_width, start)
     o_project(data, scale, wb, sb, x, post, comb, output, rs, ag, signal,
               rank, epoch_state, tp, rows, width, latent_width, comm_mode, ready, start, 0)
     return output

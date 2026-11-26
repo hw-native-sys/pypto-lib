@@ -139,17 +139,15 @@ __aicore__ inline void prefetch_fp8(
     set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
 }
 
-template <int NT, typename T>
-__aicore__ inline void project_fp8(
-    __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, __gm__ T* output, int k, int n, int col, int output_stride)
+template <int NT>
+__aicore__ inline void project_fp8_acc(
+    Acc<NT>& acc, __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, int k, int n, int col)
 {
     constexpr int SlotStride = 32768;
     MatNZ<F, M, KTile> am;
     MatAS<KTile> ams;
     MatNZ<F, KTile, NT> bm;
     MatBS<NT> bms;
-    Acc<NT> acc;
-    TASSIGN(acc, 0);
     prefetch_fp8<NT>(a, as, b, bs, k, n, col, 0, 0);
     if (k > KTile) prefetch_fp8<NT>(a, as, b, bs, k, n, col, KTile, 1);
     for (int offset = 0; offset < k; offset += KTile) {
@@ -168,6 +166,15 @@ __aicore__ inline void project_fp8(
             prefetch_fp8<NT>(a, as, b, bs, k, n, col, offset + 2 * KTile, slot);
         }
     }
+}
+
+template <int NT, typename T>
+__aicore__ inline void project_fp8(
+    __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, __gm__ T* output, int k, int n, int col, int output_stride)
+{
+    Acc<NT> acc;
+    TASSIGN(acc, 0);
+    project_fp8_acc(acc, a, as, b, bs, k, n, col);
     store_acc<T, NT>(acc, output, output_stride);
 }
 #endif

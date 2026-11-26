@@ -62,8 +62,8 @@ def attention_layer(
     attended = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
     attended, attn_ready = swa(query, cache, union_slots, keys, positions, sink, attended,
                               rows, heads, packed_q, CACHE_ROWS, q_ready, kv_ready, False)
-    a, s, ready = o_latent(attended, cos, sin, ones, active, woa, soa,
-                           rows, heads, groups, q_width, o_width, attn_ready)
+    a, s, ready = o_latent(attended, cos, sin, active, woa, soa,
+                           groups, q_width, o_width, attn_ready)
     o_project(a, s, wob, sob, x, post, comb, output, rs, ag, signal,
               rank, epoch_state, tp, rows, width, o_width, comm_mode, ready, mixes, 0)
     return next_pre, output, cache
