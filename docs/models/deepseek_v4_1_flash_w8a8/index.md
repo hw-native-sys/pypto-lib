@@ -36,6 +36,15 @@ pass `capture_decode_taps=True` to `config.configure` before importing the
 forward operators. Build and store the two Decode artifacts separately.
 Prefill and tap-enabled Decode skip rows with negative tap-row indices.
 
+For long contexts, use `utils.sliding_page_table(history_table, slots,
+chunk_capacity)` to get the window block table and its per-slot stride.
+Pass the returned table to `utils.window_metadata` and keep each request
+in the same slot across Prefill and Decode. Size the window cache for
+`slots_per_dp * stride + 1` pages. Size the compressed history pool with
+`utils.history_pool_size(history_pages, slots_per_dp, budget) + 1`.
+Both totals include the sentinel page. Compressed and Indexer tables
+continue to address the full history.
+
 For dense Prefill Engram inputs, fill `engram_lookup` and set the first
 element of `engram_inverse` to zero on each rank. For compact inputs,
 supply unique BF16 rows in `engram_unique`, set the first inverse element

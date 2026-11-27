@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 import torch
-from config import BLOCK_SIZE, DeepSeekV41Config
+from config import BLOCK_SIZE, PREFILL_MAX_TOKENS, DeepSeekV41Config
 from config import FLASH as M
 
 
@@ -62,6 +62,34 @@ def paged_slots(
         slots[publish] = mapped
         return slots
     return mapped
+
+
+def history_pool_size(history_pages: int, slots: int, budget: int | None = None) -> int:
+    """Return data pages per DP and compressed source, excluding the sentinel page."""
+    if history_pages < 1 or slots < 1:
+        raise ValueError("history_pages and slots must be positive")
+    maximum = history_pages * slots
+    if budget is None:
+        return maximum
+    if type(budget) is not int or not history_pages <= budget <= maximum:
+        raise ValueError(f"History pool needs {history_pages}..{maximum} data pages per DP")
+    return budget
+
+
+def sliding_page_table(history_table: torch.Tensor, slots: torch.Tensor,
+                       chunk_capacity: int = PREFILL_MAX_TOKENS) -> tuple[torch.Tensor, int]:
+    """Return the SWA page map and data pages per request slot for a Prefill/Decode pair."""
+    if history_table.ndim != 2 or slots.shape != (history_table.shape[0],):
+        raise ValueError("Provide one stable request slot per block-table row")
+    if type(chunk_capacity) is not int or not 1 <= chunk_capacity <= PREFILL_MAX_TOKENS:
+        raise ValueError(f"Sliding-window chunk capacity must be in 1..{PREFILL_MAX_TOKENS}")
+    width = history_table.shape[1]
+    if width <= 16384 // BLOCK_SIZE:
+        return history_table, width
+    pages = (chunk_capacity + M.sliding_window - 1 + BLOCK_SIZE - 1) // BLOCK_SIZE
+    logical = torch.arange(width, dtype=torch.int32, device=history_table.device)
+    mapped = slots[:, None] * pages + logical.remainder(pages)
+    return mapped.masked_fill(history_table < 0, -1), pages
 
 
 def window_metadata(
