@@ -12,10 +12,9 @@
 using namespace dsv41;
 
 namespace {
-constexpr int MaxRows = 8;
+constexpr int MaxRows = 6;
 constexpr int RouteStride = 8;
 constexpr int MaxRoutes = 36;
-constexpr int Splits = 4;
 constexpr int ReverseUb = 65536;
 constexpr int IdsUb = ReverseUb + MaxRows * RouteStride * sizeof(int32_t);
 constexpr int WeightsUb = IdsUb + MaxRows * RouteStride * sizeof(int32_t);
@@ -105,22 +104,31 @@ __aicore__ inline void select(__gm__ float* logits, __gm__ float* bias, int rows
 {
     using Scores = Table<float, MaxRows, Experts>;
     constexpr int Bytes = MaxRows * Experts * sizeof(float);
-    Scores x(rows), temp(rows), y(rows), z(rows);
+    Scores x(rows), temp(rows), y(rows), z(rows), second(rows), third(rows);
     TASSIGN(x, 0);
     TASSIGN(temp, Bytes);
     TASSIGN(y, 2 * Bytes);
     TASSIGN(z, 3 * Bytes);
+    TASSIGN(second, 4 * Bytes);
+    TASSIGN(third, 5 * Bytes);
     GM<float, DYNAMIC, Experts> first(logits, {rows, Experts}, {M, Experts});
+    GM<float, DYNAMIC, Experts> part1(logits + M * Experts, {rows, Experts}, {M, Experts});
+    GM<float, DYNAMIC, Experts> part2(logits + 2 * M * Experts, {rows, Experts}, {M, Experts});
+    GM<float, DYNAMIC, Experts> part3(logits + 3 * M * Experts, {rows, Experts}, {M, Experts});
+    using Bias = Tile<TileType::Vec, float, 1, Experts>;
+    Bias bias_row;
+    TASSIGN(bias_row, 6 * Bytes);
+    GM<float, 1, Experts> bias_src(bias, {1, Experts}, {1, Experts});
     TLOAD(x, first);
-    for (int split = 1; split < Splits; ++split) {
-        GM<float, DYNAMIC, Experts> part(logits + split * M * Experts, {rows, Experts}, {M, Experts});
-        TLOAD(temp, part);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        TADD(x, x, temp);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    }
+    TLOAD(temp, part1);
+    TLOAD(second, part2);
+    TLOAD(third, part3);
+    TLOAD(bias_row, bias_src);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    TADD(x, x, temp);
+    TADD(x, x, second);
+    TADD(x, x, third);
     TABS(y, x);
     TNEG(y, y);
     TEXP(y, y);
@@ -137,13 +145,6 @@ __aicore__ inline void select(__gm__ float* logits, __gm__ float* bias, int rows
     TMUL(z, z, temp);
     TMAX(y, y, z);
     TSQRT(y, y);
-    using Bias = Tile<TileType::Vec, float, 1, Experts>;
-    Bias bias_row;
-    TASSIGN(bias_row, 4 * Bytes);
-    GM<float, 1, Experts> bias_src(bias, {1, Experts}, {1, Experts});
-    TLOAD(bias_row, bias_src);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     TCOLEXPANDADD(x, y, bias_row);
 
     Table<float, MaxRows, RouteStride> den(rows);

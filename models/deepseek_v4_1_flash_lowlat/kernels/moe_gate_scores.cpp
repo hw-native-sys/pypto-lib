@@ -22,62 +22,43 @@ constexpr int Stages = 2;
 constexpr int L0Bytes = 32768;
 
 template <int N>
-__aicore__ inline void prefetch(__gm__ bfloat16_t* x, __gm__ bfloat16_t* w, int k, int slot)
-{
-    constexpr int ABytes = M * TileK * sizeof(bfloat16_t);
-    constexpr int StageBytes = ABytes + N * TileK * sizeof(bfloat16_t);
-    using X = GM<bfloat16_t, M, TileK>;
-    using W = GM<bfloat16_t, TileK, N, Layout::DN>;
-    MatNZ<bfloat16_t, M, TileK> a;
-    Tile<TileType::Mat, bfloat16_t, TileK, N, BLayout::RowMajor, TileK, N, SLayout::ColMajor> b;
-    TASSIGN(a, slot * StageBytes);
-    TASSIGN(b, slot * StageBytes + ABytes);
-    X ga(x + k, {M, TileK}, {M, K});
-    W gb(w + k, {TileK, N}, {K, N});
-    TLOAD(a, ga);
-    TLOAD<TLoadL2Hint::NotAllocKeep>(b, gb);
-    set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
-}
-
-template <int N>
 __aicore__ inline void score_panel(__gm__ bfloat16_t* x, __gm__ bfloat16_t* w, __gm__ float* out, int begin)
 {
     static_assert(TileK * N * sizeof(bfloat16_t) <= L0Bytes);
-    constexpr int ABytes = M * TileK * sizeof(bfloat16_t);
-    constexpr int StageBytes = ABytes + N * TileK * sizeof(bfloat16_t);
-    MatNZ<bfloat16_t, M, TileK> am;
-    Tile<TileType::Mat, bfloat16_t, TileK, N, BLayout::RowMajor, TileK, N, SLayout::ColMajor> bm;
+    constexpr int ABytes = M * SplitK * sizeof(bfloat16_t);
+    using X = GM<bfloat16_t, M, SplitK>;
+    using W = GM<bfloat16_t, SplitK, N, Layout::DN>;
+    MatNZ<bfloat16_t, M, SplitK> am;
+    Tile<TileType::Mat, bfloat16_t, SplitK, N, BLayout::RowMajor, SplitK, N, SLayout::ColMajor> bm;
     TileLeft<bfloat16_t, M, TileK> a;
     TileRight<bfloat16_t, TileK, N> b;
     Acc<N> acc;
+    TASSIGN(am, 0);
+    TASSIGN(bm, ABytes);
     TASSIGN(acc, 0);
-    for (int stage = 0; stage < Stages; ++stage) {
-        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
-        prefetch<N>(x, w, begin + stage * TileK, stage);
-    }
+    X ga(x + begin, {M, SplitK}, {M, K});
+    W gb(w + begin, {SplitK, N}, {K, N});
+    TLOAD(am, ga);
+    TLOAD<TLoadL2Hint::NotAllocKeep>(bm, gb);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+    for (int slot = 0; slot < Stages; ++slot)
+        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(slot));
     for (int step = 0; step < SplitK / TileK; ++step) {
         const int slot = step % Stages;
         const auto event = static_cast<event_t>(slot);
-        TASSIGN(am, slot * StageBytes);
-        TASSIGN(bm, slot * StageBytes + ABytes);
         TASSIGN(a, slot * L0Bytes);
         TASSIGN(b, slot * L0Bytes);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, event);
         wait_flag(PIPE_M, PIPE_MTE1, event);
-        TMOV(a, am);
-        TMOV(b, bm);
+        TEXTRACT(a, am, 0, step * TileK);
+        TEXTRACT(b, bm, step * TileK, 0);
         set_flag(PIPE_MTE1, PIPE_M, event);
         wait_flag(PIPE_MTE1, PIPE_M, event);
         if (step == 0) TMATMUL(acc, a, b);
         else TMATMUL_ACC(acc, acc, a, b);
         set_flag(PIPE_M, PIPE_MTE1, event);
-        if (step + Stages < SplitK / TileK) {
-            set_flag(PIPE_MTE1, PIPE_MTE2, event);
-            wait_flag(PIPE_MTE1, PIPE_MTE2, event);
-            prefetch<N>(x, w, begin + (step + Stages) * TileK, slot);
-        }
     }
-    for (int stage = 0; stage < Stages; ++stage) wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
+    for (int slot = 0; slot < Stages; ++slot) wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(slot));
     store_acc<float, N>(acc, out, Panels * N);
 }
 
