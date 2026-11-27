@@ -22,16 +22,15 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* gate = data<bfloat16_t>(args, 6);
     auto* up = data<bfloat16_t>(args, 7);
     const int k = args[8], n = args[9];
-    constexpr int Wide = 2 * KTile;
-    const int panels = (n + Wide - 1) / Wide;
+    constexpr int Cols = 32;
+    const int panels = n / Cols;
     const int workers = get_block_num(args);
     for (int item = get_block_idx(args); item < 2 * panels; item += workers) {
-        const int col = item % panels * Wide;
+        const int col = item % panels * Cols;
         const bool is_up = item >= panels;
         auto* weight = is_up ? w3 : w1;
         auto* weight_scale = is_up ? s3 : s1;
         auto* out = (is_up ? up : gate) + col;
-        if (n - col >= Wide) project_fp8<Wide>(a, as, weight, weight_scale, out, k, n, col, n, 0, k);
-        else project_fp8<KTile>(a, as, weight, weight_scale, out, k, n, col, n, 0, k);
+        project_fp8<Cols>(a, as, weight, weight_scale, out, k, n, col, n, 0, k);
     }
 }

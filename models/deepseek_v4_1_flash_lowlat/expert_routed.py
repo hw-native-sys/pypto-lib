@@ -23,8 +23,7 @@ from models.deepseek_v4_1_flash_lowlat.utils import FP8, activation_values, quan
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 SOURCE = KERNELS / "expert_routed_mxfp4_m16.cpp"
-W13_PROJECT = KERNELS / "moe_w13_project.cpp"
-PANEL_TILE = 64
+W13_SOURCE = KERNELS / "moe_w13_dual_aiv.cpp"
 
 
 @pl.jit.extern(core_type="mixed", aic_source=SOURCE, aiv_source=SOURCE, dual_aiv_dispatch=True,
@@ -36,6 +35,20 @@ def _routed(
     count_index: pl.Scalar[pl.INDEX], packed_width: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return out
+
+
+@pl.jit.extern(core_type="mixed", aic_source=W13_SOURCE, aiv_source=W13_SOURCE, dual_aiv_dispatch=True,
+               include_dirs=(pto_isa_include_dir(),))
+def _routed_w13(
+    a: pl.Tensor, a_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
+    expert_ids: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor, weights: pl.Tensor,
+    payload: pl.Out[pl.Tensor], scale: pl.Out[pl.Tensor], inter: pl.Scalar[pl.INDEX],
+    valid: pl.Scalar[pl.INDEX], slots: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return payload, scale
+
+
+W13_PROJECT = KERNELS / "moe_w13_project.cpp"
 
 
 @pl.jit.extern(core_type="mixed", aic_source=W13_PROJECT, aiv_source=W13_PROJECT, dual_aiv_dispatch=True,
@@ -69,12 +82,19 @@ def routed_hidden(
     payload = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([max_routes, 1, M_TILE * inter // 32], dtype=pl.UINT8)
     workers = pl.max(1, pl.system.available_cluster_count() - reserve)
-    values = pl.create_tensor([2 * max_routes, M_TILE, inter], dtype=pl.BF16)
-    with pl.spmd(workers, name_hint="routed_w13_project", deps=[plan, quantized], allow_early_resolve=True) as projected:
-        values = _routed_w13_project(a, a_scale, w1, s1, w3, s3, expert_ids, counts, values, D, inter, max_routes)
-    with pl.spmd(pl.system.available_aiv_count(), name_hint="routed_swiglu",
-                 deps=[projected], allow_early_resolve=True) as ready:
-        payload, scales = _routed_swiglu(values, counts, tokens, weights, payload, scales, inter, valid, max_routes)
+    if inter <= 320:
+        values = pl.create_tensor([2 * max_routes, M_TILE, inter], dtype=pl.BF16)
+        with pl.spmd(workers, name_hint="routed_w13_project", deps=[plan, quantized], allow_early_resolve=True) as projected:
+            values = _routed_w13_project(a, a_scale, w1, s1, w3, s3, expert_ids, counts, values, D, inter, max_routes)
+        with pl.spmd(pl.system.available_aiv_count(), name_hint="routed_swiglu",
+                     deps=[projected], allow_early_resolve=True) as split_ready:
+            payload, scales = _routed_swiglu(values, counts, tokens, weights, payload, scales, inter, valid, max_routes)
+        ready = split_ready
+    else:
+        with pl.spmd(workers, name_hint="routed_w13", deps=[plan, quantized], allow_early_resolve=True) as dual_ready:
+            payload, scales = _routed_w13(a, a_scale, w1, s1, w3, s3, expert_ids, counts, tokens, weights,
+                                          payload, scales, inter, valid, max_routes)
+        ready = dual_ready
     return payload, scales, ready
 
 
