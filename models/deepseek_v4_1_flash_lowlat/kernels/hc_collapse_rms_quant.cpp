@@ -255,7 +255,7 @@ __aicore__ void run(__gm__ int64_t* args)
                 Tile<TileType::Vec, uint8_t, 1, Width> zero_payload;
                 TASSIGN(zero_payload, PayloadOffset);
                 TEXPANDS(zero_payload, static_cast<uint8_t>(0));
-                TEXPANDS(scales, static_cast<uint8_t>(ScaleOne));
+                if (row == rows) TEXPANDS(scales, static_cast<uint8_t>(ScaleOne));
             }
         }
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -265,9 +265,13 @@ __aicore__ void run(__gm__ int64_t* args)
         if constexpr (Emit) {
             Payload dst(payload_out + row * Width);
             TSTORE(dst, payload);
-            // Each burst writes exactly two scale bytes in one MX_A_ZZ panel.
-            pto_copy_ubuf_to_gm_align_v2(scales_out + 2 * row, (__ubuf__ uint8_t*)scales.data(),
-                                         0, GroupsPerRow, 2, 0, 2 * M, 32);
+            // Each live row owns two bytes in every MX_A_ZZ panel. The
+            // first padding row fills the entire contiguous padding tail.
+            if (row <= rows) {
+                const int scale_bytes = row < rows ? 2 : 2 * (M - rows);
+                pto_copy_ubuf_to_gm_align_v2(scales_out + 2 * row, (__ubuf__ uint8_t*)scales.data(),
+                                             0, GroupsPerRow, scale_bytes, 0, 2 * M, 32);
+            }
         }
         if (row + get_block_num(args) < M) {
             set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
