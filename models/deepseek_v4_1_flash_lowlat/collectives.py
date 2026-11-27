@@ -41,7 +41,7 @@ if PEERS_PER_WAIT not in (4, 7):
     raise ValueError("DSPARK_PEERS_PER_WAIT must be 4 (stock runtime) or 7 (eight-slot runtime)")
 
 LANES = 2
-COMM_MODES = ("rsag", "mesh")
+COMM_MODES = ("mesh", "rsag")
 
 
 @pl.jit.inline(auto_scope=False)
