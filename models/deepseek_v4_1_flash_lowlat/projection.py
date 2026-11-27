@@ -110,7 +110,7 @@ def rms_quant(
     normalized: pl.Tensor, width: pl.constexpr, rows: pl.constexpr, collapse: pl.constexpr,
     emit: pl.constexpr, dep: pl.Scalar[pl.TASK_ID],
 ):
-    """Normalize one row per AIV and optionally emit the paired E8M0 scales."""
+    """Normalize rows and optionally emit the paired E8M0 scales."""
     payload = pl.create_tensor([M_TILE, width], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, M_TILE * width // MX_GROUP], dtype=pl.UINT8)
     if collapse:
@@ -119,7 +119,8 @@ def rms_quant(
                 source, incoming, norm, counts, normalized, payload, scales, width, rows, collapse, emit, RMS_EPS)
         ready = collapsed
     else:
-        with pl.spmd(M_TILE, name_hint="qnorm_quant", deps=[dep], allow_early_resolve=True) as quantized:
+        workers = pl.min(rows * (width // 256) + M_TILE - rows, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="qnorm_quant", deps=[dep], allow_early_resolve=True) as quantized:
             normalized, payload, scales = _qnorm_quant(source, norm, counts, normalized, payload, scales, rows, RMS_EPS)
         ready = quantized
     return normalized, payload, scales, ready
