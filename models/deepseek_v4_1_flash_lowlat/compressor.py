@@ -137,7 +137,8 @@ def compress(
         inverse = pl.read(pl.rsqrt(factors), [0, 0])
         index[row : row + 1, :] = pl.cast(pl.mul(pl.mul(value32, inverse), pl.cast(index_gamma[:, :], pl.FP32)), pl.BF16, mode="rint")
     base = pl.tensor.dim(cache, 0) - M_TILE
-    pack_workers = pl.min(rows * (HEAD_DIM // INDEX_HEAD_DIM + 1), pl.system.available_aiv_count())
+    packed_rows = (rows + ratio - 1) // ratio
+    pack_workers = pl.min(packed_rows * (HEAD_DIM // INDEX_HEAD_DIM + 1), pl.system.available_aiv_count())
     with pl.spmd(pack_workers, name_hint="compress_publish_provisional", deps=[index_norm],
                  allow_early_resolve=True) as ready:
         cache, keys = _pack(latent, index, cos, sin, request, cache, keys, rows, ratio, base)

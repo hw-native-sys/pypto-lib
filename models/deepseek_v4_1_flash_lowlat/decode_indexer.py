@@ -77,6 +77,18 @@ def _merge(
     return ids
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "index_shard_merge.cpp", include_dirs=(pto_isa_include_dir(),))
+def _shard_merge(
+    local: pl.Tensor, request: pl.Tensor, pages: pl.Tensor, ids: pl.Out[pl.Tensor],
+    window: pld.DistributedTensor, state: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX], keep: pl.Scalar[pl.INDEX], sources: pl.Scalar[pl.INDEX],
+    page_rows: pl.Scalar[pl.INDEX], page_count: pl.Scalar[pl.INDEX], history: pl.Scalar[pl.INDEX],
+    ratio: pl.Scalar[pl.INDEX], physical: pl.Scalar[pl.INDEX], rank: pl.Scalar[pl.INT32],
+    offset: pl.Scalar[pl.INDEX], lanes: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return ids
+
+
 @pl.jit.extern(core_type="aiv", source=KERNELS / "index_remap.cpp", include_dirs=(pto_isa_include_dir(),))
 def _remap(
     ids: pl.Tensor, request: pl.Tensor, pages: pl.Tensor, out: pl.Out[pl.Tensor],
@@ -92,12 +104,22 @@ def project_index_query(
     sin: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor, rows: pl.constexpr,
     x_ready: pl.Scalar[pl.TASK_ID], latent_ready: pl.Scalar[pl.TASK_ID],
 ):
-    a, sa, quantized = quantize(latent, ones, counts, Q_LORA, latent_ready)
+    payload, scales, quantized = quantize(latent, ones, counts, Q_LORA, latent_ready)
+    return project_packed_index_query(x, payload, scales, wq, wq_scale, ww, cos, sin, rows, x_ready, quantized)
+
+
+@pl.jit.inline(auto_scope=False)
+def project_packed_index_query(
+    x: pl.Tensor, payload: pl.Tensor, codes: pl.Tensor, wq: pl.Tensor, wq_scale: pl.Tensor, ww: pl.Tensor,
+    cos: pl.Tensor, sin: pl.Tensor, rows: pl.constexpr,
+    x_ready: pl.Scalar[pl.TASK_ID], quantized: pl.Scalar[pl.TASK_ID],
+):
+    """Project directly from the normalized query's MXFP8 payload."""
     raw = pl.create_tensor([M_TILE, WIDTH], dtype=pl.FP32)
-    raw, qr = project_band(a, sa, wq, wq_scale, raw, Q_LORA, WIDTH, WIDTH, 128, 0, quantized)
+    raw, qr = project_band(payload, codes, wq, wq_scale, raw, Q_LORA, WIDTH, WIDTH, 128, 0, quantized)
     data = pl.create_tensor([rows, WIDTH // 2], dtype=pl.UINT8)
     scales = pl.create_tensor([rows, WIDTH // 32], dtype=pl.UINT8)
-    workers = pl.min(rows * (INDEX_HEADS // 4), pl.system.available_aiv_count())
+    workers = pl.min(rows, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="index_query_pack", deps=[qr], allow_early_resolve=True) as packed:
         data, scales = _query_pack(raw, cos, sin, data, scales, rows)
     weights = pl.create_tensor([M_TILE, INDEX_HEADS], dtype=pl.FP32)
@@ -194,26 +216,14 @@ def merge_index_rows(
     if mode == "seq_shard":
         sharded = True
     if sharded and tp > 1:
-        sent = allgather_publish(local, window, signal, rank, state, tp, rows, 2 * keep, WIRE_TILE,
+        sent = allgather_publish(local, window, signal, rank, state, tp, rows, 2 * keep, 2 * keep,
                           scanned, 0, section, tp, 3 * tp, reusable, offset)
         low, high = wait_peers_after(signal, rank, state, tp, section, 3 * tp, 0, offset, sent)
-        candidates = pl.create_tensor([tp * rows, 2 * keep], dtype=pl.INT32)
-        read_workers = pl.min(tp * rows, pl.system.available_aiv_count())
-        with pl.spmd(read_workers, name_hint="index_shard_read", deps=[low, high, scanned],
-                     allow_early_resolve=True) as staged:
-            epoch = pl.read(state, [0]) + offset
-            band = (epoch - 1) % LANES * tp * rows
-            for item in pl.range(pl.tile.get_block_idx(), tp * rows, read_workers):
-                peer = item // rows
-                row = item % rows
-                if peer == rank:
-                    value = pl.load(local, [row, 0], [1, 2 * keep])
-                else:
-                    value = pl.load(window, [band + item, 0], [1, 2 * keep])
-                pl.store(value, [item, 0], candidates)
-        with pl.spmd(rows, name_hint="index_shard_merge", deps=[staged], allow_early_resolve=True) as selection:
-            out = _merge(candidates, request, pages, out, rows, keep, tp,
-                                  page_rows, page_count, history, ratio, physical)
+        merge_offset = pl.cast(offset, pl.INT32)
+        with pl.spmd(rows, name_hint="index_shard_merge", deps=[low, high, scanned],
+                     allow_early_resolve=True) as selection:
+            out = _shard_merge(local, request, pages, out, window, state, rows, keep, tp,
+                                page_rows, page_count, history, ratio, physical, rank, merge_offset, LANES)
         merged_task = selection
     else:
         with pl.spmd(rows, name_hint="index_local_merge", deps=[scanned], allow_early_resolve=True) as selection:
@@ -251,15 +261,17 @@ def select_index(
         scan_mode = 1
     elif mode == "seq_shard":
         scan_mode = 2
+    # The reuse fence protects the receive lane from the previous epoch.
+    # Publishing waits for both this fence and the local scan.
+    reusable = pl.system.task_invalid()
+    if scan_mode != 0 and tp > 1:
+        reusable = wait_reuse_after(signal, rank, state, tp, 2 * tp, 3 * tp, offset, qready)
     with pl.spmd(rows, name_hint="index_scan_once", deps=[qready, wready, key_ready, planned],
                  allow_early_resolve=True) as scanned:
         scratch, local, local_pool = _scan(
             query, scales, weights, keys, pages, request, plan, scratch, local, local_pool,
             rank, page_rows, page_count, history, ratio, scan_mode, reindex, coarse, rows, tp,
         )
-    reusable = pl.system.task_invalid()
-    if scan_mode != 0 and tp > 1:
-        reusable = wait_reuse_after(signal, rank, state, tp, 2 * tp, 3 * tp, offset, scanned)
     pool_tid = pl.system.task_invalid()
     if scan_mode == 1 and tp > 1:
         chosen = pl.create_tensor([rows, TOP], dtype=pl.INT32)

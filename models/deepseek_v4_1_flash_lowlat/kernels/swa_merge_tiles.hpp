@@ -45,6 +45,19 @@ __aicore__ inline __gm__ float* attention_part_address(__gm__ float* window, __g
     return part < AttentionWindowParts ? window + part * stride : compressed + (part - AttentionWindowParts) * stride;
 }
 
+__tf__ __aicore__ inline void exponentiate_factors(Scalars::TileDType __in__ values, uint16_t used)
+{
+    auto* pointer = (__ubuf__ float*)__cce_get_tile_ptr(values);
+    __VEC_SCOPE__ {
+        uint32_t lanes = used;
+        MaskReg mask = plt_b32(lanes, POST_UPDATE);
+        RegTensor<float> exponents;
+        vlds(exponents, pointer, 0, NORM);
+        vexp(exponents, exponents, mask, MODE_ZEROING);
+        vsts(exponents, pointer, 0, NORM_B32, mask);
+    }
+}
+
 template <int Cols>
 __aicore__ inline void merge_attention_row(
     __gm__ float* window, __gm__ float* ws, __gm__ float* compressed, __gm__ float* cs,
@@ -80,13 +93,12 @@ __aicore__ inline void merge_attention_row(
         TLOAD(part_values, gm);
     }
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    for (int part = 0; part < AttentionMaxParts; ++part) factors.SetValue(part, 0.0f);
     factors.SetValue(0, sink_score - common);
     for (int i = 0; i < count; ++i)
         factors.SetValue(i + 1, raw.GetValue(live[i] * AttentionStatsWidth) - common);
     set_flag(PIPE_S, PIPE_V, EVENT_ID2);
     wait_flag(PIPE_S, PIPE_V, EVENT_ID2);
-    TEXP(factors, factors);
+    exponentiate_factors(factors.data(), count + 1);
     TEXPANDS(acc, 0.0f);
     set_flag(PIPE_V, PIPE_S, EVENT_ID2);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID2);

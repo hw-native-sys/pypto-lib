@@ -51,9 +51,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     TASSIGN(scales, 512 + PackedBytes);
     TASSIGN(packed_index, 512);
 
-    for (int job = get_block_idx(args); job < active * TasksPerRow; job += workers) {
-        const int row = job / TasksPerRow, chunk = job % TasksPerRow;
-        if (ratio == 2 && ((anchor + row) & 1) == 0) continue;
+    const int first = ratio == 2 && (anchor & 1) == 0 ? 1 : 0;
+    const int jobs = ((active + ratio - 1 - first) / ratio) * TasksPerRow;
+    for (int job = get_block_idx(args); job < jobs; job += workers) {
+        const int row = first + ratio * (job / TasksPerRow);
+        const int chunk = job % TasksPerRow;
         const bool is_index = chunk == KVChunks;
         const bool rotate = chunk >= KVChunks - 1;
         auto* input = is_index ? index_latent + row * Chunk : latent + (row * KVChunks + chunk) * Chunk;
@@ -84,8 +86,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
             TSTORE(dst, payload);
             TSTORE(code, scales);
         }
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        if (job + workers < jobs) {
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        }
     }
+    pipe_barrier(PIPE_MTE3);
 #endif
 }

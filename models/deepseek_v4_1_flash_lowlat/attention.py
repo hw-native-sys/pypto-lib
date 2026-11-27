@@ -21,7 +21,7 @@ from models.deepseek_v4_1_flash_lowlat.config import (
     C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, COMPRESSED_CACHE_BYTES, D, HC_MIX, HC_MULT,
     HEAD_DIM, INDEX_HEADS, INDEX_HEAD_DIM, INDEX_ROW_BYTES, O_LORA, Q_LORA, WINDOW_CACHE_BYTES,
 )
-from models.deepseek_v4_1_flash_lowlat.decode_indexer import POOL, TOP, WIDTH, project_index_query, select_index
+from models.deepseek_v4_1_flash_lowlat.decode_indexer import POOL, TOP, WIDTH, project_packed_index_query, select_index
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP, SIGNAL_WORDS, cache_owners, layer_mode
 from models.deepseek_v4_1_flash_lowlat.hc import hc_project
 from models.deepseek_v4_1_flash_lowlat.o_proj import GROUP_WIDTH, o_latent_project, o_project
@@ -69,7 +69,7 @@ def attention(
     normalized, q_input, q_codes, z_ready = rms_quant(
         x, incoming, norm, active, normalized, D, rows, 1, 1, start)
     query = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
-    query, cache, q_ready, window_ready, latent, latent_ready = project_unrotated_query(
+    query, cache, q_ready, window_ready, _latent, q_quantized, q_payload, q_scale = project_unrotated_query(
         q_input, q_codes, active, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, slots,
         query, cache, rows, heads, q_width, z_ready,
     )
@@ -112,8 +112,8 @@ def attention(
             )
             cache_ready = published
         if is_source:
-            iq, qscale, iw, packed, weighted = project_index_query(
-                normalized, latent, idxq, idxs, idxw, cos, sin, ones, active, rows, z_ready, latent_ready,
+            iq, qscale, iw, packed, weighted = project_packed_index_query(
+                normalized, q_payload, q_scale, idxq, idxs, idxw, cos, sin, rows, z_ready, q_quantized,
             )
             if layer < 20:
                 top, pool, selected, _ = select_index(

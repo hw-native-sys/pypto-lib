@@ -83,7 +83,7 @@ def project_unrotated_query(
     qb_workers = pl.min(q_width // 128, pl.system.available_cluster_count())
     with pl.spmd(qb_workers, name_hint="q_b", deps=[q_quant, published], allow_early_resolve=True) as ready:
         query = _project(q, q_scale, qb, bscale, query, Q_LORA, q_width, 1, 0, 128, 0, q_width, 1)
-    return query, cache, ready, published, latent, q_quant
+    return query, cache, ready, published, latent, q_quant, q, q_scale
 
 
 @pl.jit.inline(auto_scope=False)
@@ -95,7 +95,7 @@ def qkv_project(
     dep: pl.Scalar[pl.TASK_ID],
 ):
     unrotated = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
-    unrotated, cache, qb_ready, published, latent, q_quant = project_unrotated_query(
+    unrotated, cache, qb_ready, published, latent, q_quant, _payload, _codes = project_unrotated_query(
         a, sa, counts, qa, ascale, qb, bscale, kv, kvscale, qnorm, kvnorm, cos, sin, slots,
         unrotated, cache, rows, heads, q_width, dep,
     )
