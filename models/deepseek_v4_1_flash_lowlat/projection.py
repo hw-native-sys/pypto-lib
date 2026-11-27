@@ -95,6 +95,15 @@ def _rms_quant(
     return normalized, payload, scales
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "qnorm_quant.cpp", include_dirs=(pto_isa_include_dir(),))
+def _qnorm_quant(
+    source: pl.Tensor, norm: pl.Tensor, counts: pl.Tensor,
+    normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX], eps: pl.Scalar[pl.FP32],
+) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor]:
+    return normalized, payload, scales
+
+
 @pl.jit.inline(auto_scope=False)
 def rms_quant(
     source: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, counts: pl.Tensor,
@@ -104,9 +113,15 @@ def rms_quant(
     """Normalize one row per AIV and optionally emit the paired E8M0 scales."""
     payload = pl.create_tensor([M_TILE, width], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, M_TILE * width // MX_GROUP], dtype=pl.UINT8)
-    with pl.spmd(M_TILE, name_hint="rms_quant", deps=[dep], allow_early_resolve=True) as ready:
-        normalized, payload, scales = _rms_quant(
-            source, incoming, norm, counts, normalized, payload, scales, width, rows, collapse, emit, RMS_EPS)
+    if collapse:
+        with pl.spmd(M_TILE, name_hint="rms_quant", deps=[dep], allow_early_resolve=True) as collapsed:
+            normalized, payload, scales = _rms_quant(
+                source, incoming, norm, counts, normalized, payload, scales, width, rows, collapse, emit, RMS_EPS)
+        ready = collapsed
+    else:
+        with pl.spmd(M_TILE, name_hint="qnorm_quant", deps=[dep], allow_early_resolve=True) as quantized:
+            normalized, payload, scales = _qnorm_quant(source, norm, counts, normalized, payload, scales, rows, RMS_EPS)
+        ready = quantized
     return normalized, payload, scales, ready
 
 
