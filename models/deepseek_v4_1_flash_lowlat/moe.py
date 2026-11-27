@@ -23,7 +23,7 @@ from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, EXPE
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import (
     MAX_ROUTES, MOE_EXPERT_GROUPS, M_TILE, MX_K_ALIGNMENT, SIGNAL_WORDS, VERIFY_ROWS,
 )
-from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_band, routed_hidden
+from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_hidden
 from models.deepseek_v4_1_flash_lowlat.expert_shared import SHARED_CLUSTERS, shared_down, shared_hidden
 from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, gate
 from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, collective_post, hc_project
@@ -33,31 +33,19 @@ from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 DIRECT_BF16 = int(MESH_DIRECT_BF16)
 
-COMBINE_TILE = 512
+W2_SOURCE = KERNELS / "moe_w2_combine.cpp"
 
 
-@pl.jit.extern(core_type="aiv", source=KERNELS / "moe_combine.cpp", include_dirs=(pto_isa_include_dir(),))
-def _combine(
-    shared: pl.Tensor, experts: pl.Tensor, reverse: pl.Tensor, out: pl.Out[pl.Tensor],
-    rows: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX], route_topk: pl.Scalar[pl.INDEX],
+@pl.jit.extern(core_type="mixed", aic_source=W2_SOURCE, aiv_source=W2_SOURCE, dual_aiv_dispatch=True,
+               include_dirs=(pto_isa_include_dir(),))
+def _routed_w2_combine(
+    a: pl.Tensor, a_scale: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor, expert_ids: pl.Tensor, counts: pl.Tensor,
+    reverse: pl.Tensor, shared: pl.Tensor, out: pl.Out[pl.Tensor],
+    inter: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX], max_routes: pl.Scalar[pl.INDEX],
+    packed_width: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX], topk: pl.Scalar[pl.INDEX],
     bf16_wire: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return out
-
-
-@pl.jit.inline(auto_scope=False)
-def combine_experts(
-    shared: pl.Tensor, experts: pl.Tensor, reverse: pl.Tensor, out: pl.Tensor,
-    rows: pl.constexpr, width: pl.constexpr,
-    shared_ready: pl.Scalar[pl.TASK_ID], routed_ready: pl.Scalar[pl.TASK_ID],
-    route_topk: pl.constexpr, bf16_wire: pl.Scalar[pl.INDEX],
-):
-    """Accumulate W2 partials in FP32 and convert once for BF16 wire output."""
-    tiles = width // COMBINE_TILE
-    workers = pl.min(rows * tiles, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="moe_combine", deps=[shared_ready, routed_ready], allow_early_resolve=True) as ready:
-        out = _combine(shared, experts, reverse, out, rows, width, route_topk, bf16_wire)
-    return out, ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -140,13 +128,13 @@ def moe_layer(
             wire_words = MESH_LOCAL_WORDS
             bf16_wire = DIRECT_BF16
     wire = pl.create_tensor([rows, wire_words], dtype=pl.FP32)
-    partial = pl.create_tensor([max_routes, M_TILE, D], dtype=pl.FP32)
-    partial, projected_routed = routed_band(
-        h_routed, s_routed, w2, s2, experts, counts, tokens, partial,
-        (valid * MOE_EXPERT_GROUPS + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT * MX_K_ALIGNMENT, D, width, 0,
-        routed_ready, max_routes, shared_budget)
-    wire, produced = combine_experts(
-        shared, partial, reverse, wire, rows, D, projected_shared, projected_routed, route_topk, bf16_wire)
+    routed_inter = (valid * MOE_EXPERT_GROUPS + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT * MX_K_ALIGNMENT
+    workers = pl.min((D // width) * ((width + 255) // 256), pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="routed_w2_combine", deps=[routed_ready, projected_shared],
+                 allow_early_resolve=True) as produced:
+        wire = _routed_w2_combine(
+            h_routed, s_routed, w2, s2, experts, counts, reverse, shared, wire,
+            routed_inter, D, max_routes, width, rows, route_topk, bf16_wire)
     if tp == 1:
         output = _local_post(wire, x, post, comb, output, rows, produced, mixes)
     else:
