@@ -19,12 +19,12 @@ from pypto.runtime import pto_isa_include_dir
 from models.deepseek_v4_1_flash_lowlat.collectives import (
     COMM_MODES, LANES, MESH_DIRECT_BF16, MESH_LOCAL_WORDS, golden_bands,
 )
-from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, EXPERTS, HC_MIX, HC_MULT, INTER, ROUTE_TOPK
+from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, EXPERTS, HC_MIX, HC_MULT, ROUTE_TOPK
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import (
     MAX_ROUTES, MOE_EXPERT_GROUPS, M_TILE, MX_K_ALIGNMENT, SIGNAL_WORDS, VERIFY_ROWS,
 )
 from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_hidden
-from models.deepseek_v4_1_flash_lowlat.expert_shared import SHARED_CLUSTERS, shared_down, shared_hidden
+from models.deepseek_v4_1_flash_lowlat.expert_shared import shared_down, shared_hidden
 from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, gate
 from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, collective_post, hc_project
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_quant
@@ -100,6 +100,10 @@ def moe_layer(
     normalized = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
     start = pl.system.task_invalid()
     normalized, data, scales, quantized = rms_quant(x, incoming, norm, active, normalized, D, rows, 1, 1, start)
+    h_shared, s_shared, shared_ready = shared_hidden(
+        data, scales, ones, active, shared_w1, shared_s1, shared_w3, shared_s3, inter, valid, quantized)
+    shared = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
+    shared, projected_shared = shared_down(h_shared, s_shared, shared_w2, shared_s2, shared, inter, shared_ready)
     ids = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.INT32)
     weights = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.FP32)
     experts = pl.create_tensor([1, 64], dtype=pl.INT32)
@@ -110,17 +114,11 @@ def moe_layer(
     ids, weights, routed = gate(normalized, router, router_bias, ids, weights, experts, counts, tokens, route_weights,
                                 reverse, rows, quantized, experts_count, route_topk, max_routes,
                                 active, rows == DSPARK_SPEC_TOKENS, MOE_EXPERT_GROUPS, rank)
-    shared_budget = SHARED_CLUSTERS * (1 + inter // INTER)
-    h_shared, s_shared, shared_ready = shared_hidden(
-        data, scales, ones, active, shared_w1, shared_s1, shared_w3, shared_s3, inter, valid, quantized, shared_budget)
     h_routed, s_routed, routed_ready = routed_hidden(
         data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights,
         (valid * MOE_EXPERT_GROUPS + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT * MX_K_ALIGNMENT,
         valid * MOE_EXPERT_GROUPS, routed, quantized,
-        max_routes, shared_budget)
-    shared = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
-    shared, projected_shared = shared_down(h_shared, s_shared, shared_w2, shared_s2, shared, inter, shared_ready,
-                                          shared_budget)
+        max_routes, 0)
     wire_words = D
     bf16_wire = 0
     if tp > 1:
