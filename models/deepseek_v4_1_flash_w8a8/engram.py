@@ -351,6 +351,21 @@ def l2_prefill_engram(
     return output
 
 
+def engram_token_windows(tokens: torch.Tensor, preceding: torch.Tensor, pad_id: int) -> torch.Tensor:
+    """Build current-token-first n-grams for one chunk from compressed token IDs."""
+    if tokens.ndim != 1 or preceding.ndim != 1:
+        raise ValueError("Engram inputs must be one-dimensional compressed token IDs")
+    if tokens.dtype != torch.int64 or preceding.dtype != torch.int64:
+        raise ValueError("Compressed token IDs must be int64")
+    depth = M.engram_max_ngram_size
+    if not tokens.numel():
+        return tokens.new_empty((0, depth))
+    tail = preceding[-(depth - 1):]
+    padding = tokens.new_full((depth - 1 - tail.numel(),), pad_id)
+    sequence = torch.cat((padding, tail, tokens))
+    return sequence.unfold(0, depth, 1).flip((-1,))
+
+
 def prepare_engram_wave(hashes, capacity, read_rows):
     """Pack layer/token/head hashes. read_rows(layer_id, row_ids) supplies BF16 embeddings."""
     if capacity <= 0 or hashes.ndim != 3 or hashes.shape[0] != ENGRAM_LAYERS or hashes.shape[2] != N_HASH_COLS:
