@@ -9,6 +9,8 @@
 
 """Rank-ordered TP reductions, band publication, and deterministic token selection."""
 
+import os
+
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
@@ -19,9 +21,11 @@ from models.deepseek_v4_1_flash_lowlat.decode_shapes import SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 COPY_TILE = 128
-MESH_COPY_TILE = 512
-PEERS_PER_WAIT = 4
-
+MESH_COPY_TILE = 1024
+BAND_COPY_TILE = 640
+PEERS_PER_WAIT = int(os.environ.get("DSPARK_PEERS_PER_WAIT", "4"))
+if PEERS_PER_WAIT not in (4, 7):
+    raise ValueError("DSPARK_PEERS_PER_WAIT must be 4 (stock runtime) or 7 (eight-slot runtime)")
 
 LANES = 2
 COMM_MODES = ("rsag", "mesh")
@@ -34,7 +38,7 @@ def defer_peer_group(
     stride: pl.Scalar[pl.INDEX], lag: pl.Scalar[pl.INDEX],
     epoch_offset: pl.Scalar[pl.INDEX] = 0, prerequisite: pl.Scalar[pl.TASK_ID] = None,
 ):
-    """Register up to four remote conditions using compact peer indices."""
+    """Register one group of remote conditions using compact peer indices."""
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="defer_peer_group",
                deps=[prerequisite], no_dep_args=[signal]) as ready:
         epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
@@ -49,19 +53,41 @@ def defer_peer_group(
 
 
 @pl.jit.inline(auto_scope=False)
+def wait_peer_groups_after(
+    signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
+    tp: pl.constexpr, slot: pl.Scalar[pl.INDEX],
+    stride: pl.Scalar[pl.INDEX], lag: pl.Scalar[pl.INDEX],
+    epoch_offset: pl.Scalar[pl.INDEX], prerequisite: pl.Scalar[pl.TASK_ID],
+    peers_per_wait: pl.constexpr,
+):
+    low = pl.system.task_invalid()
+    high = pl.system.task_invalid()
+    if tp > 1:
+        low = defer_peer_group(signal, rank, epoch_state, 0, peers_per_wait, tp, slot, stride, lag,
+                               epoch_offset, prerequisite)
+    if tp > peers_per_wait + 1:
+        high = defer_peer_group(signal, rank, epoch_state, peers_per_wait, 7, tp, slot, stride, lag,
+                                epoch_offset, prerequisite)
+    return low, high
+
+
+@pl.jit.inline(auto_scope=False)
 def wait_peers_after(
     signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, slot: pl.Scalar[pl.INDEX],
     stride: pl.Scalar[pl.INDEX], lag: pl.Scalar[pl.INDEX],
     epoch_offset: pl.Scalar[pl.INDEX] = 0, prerequisite: pl.Scalar[pl.TASK_ID] = None,
 ):
-    low = pl.system.task_invalid()
-    high = pl.system.task_invalid()
-    if tp > 1:
-        low = defer_peer_group(signal, rank, epoch_state, 0, PEERS_PER_WAIT, tp, slot, stride, lag, epoch_offset, prerequisite)
-    if tp > PEERS_PER_WAIT + 1:
-        high = defer_peer_group(signal, rank, epoch_state, PEERS_PER_WAIT, 7, tp, slot, stride, lag, epoch_offset, prerequisite)
-    return low, high
+    return wait_peer_groups_after(signal, rank, epoch_state, tp, slot, stride, lag, epoch_offset, prerequisite, 4)
+
+
+@pl.jit.inline(auto_scope=False)
+def wait_collective_after(
+    signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
+    tp: pl.constexpr, slot: pl.Scalar[pl.INDEX],
+    epoch_offset: pl.Scalar[pl.INDEX], sent: pl.Scalar[pl.TASK_ID],
+):
+    return wait_peer_groups_after(signal, rank, epoch_state, tp, slot, 3 * tp, 0, epoch_offset, sent, PEERS_PER_WAIT)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -162,12 +188,14 @@ def send_partials(
     local: pl.Tensor, rs: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, local_row: pl.Scalar[pl.INDEX],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, mode: pl.constexpr,
-    produced: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
+    produced: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
 ):
-    """Publish the full contribution for Mesh or one destination band for RS."""
+    """Publish a synchronous contribution after this rank's preceding consumer."""
+    # Every consumer observes all ranks' publications. Before any rank can
+    # publish e, all ranks have published e-1, which follows their read of e-2.
     sent = produced
     if tp > 1:
-        with pl.spmd(tp - 1, name_hint="collective_put", deps=[produced, reusable], allow_early_resolve=True) as published:
+        with pl.spmd(tp - 1, name_hint="collective_put", deps=[produced], allow_early_resolve=True) as published:
             link = pl.tile.get_block_idx()
             peer = link + pl.cast(link >= rank, pl.INT32)
             epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
@@ -178,7 +206,7 @@ def send_partials(
                                [rows, tp * width], chunk_rows=rows, chunk_cols=MESH_COPY_TILE, pipeline=True)
             else:
                 pld.tensor.put(rs, peer, local, [inbox_row, 0], [local_row, peer * width],
-                               [rows, width], chunk_rows=rows, chunk_cols=COPY_TILE, pipeline=True)
+                               [rows, width], chunk_rows=rows, chunk_cols=BAND_COPY_TILE, pipeline=True)
             pld.system.notify(signal, peer, [lane * 3 * tp + rank, 0], epoch, op=pld.NotifyOp.Set)
         sent = published
     return sent
@@ -211,10 +239,10 @@ def reduce_scatter_allgather(
     local: pl.Tensor, rs: pld.DistributedTensor, ag: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, local_row: pl.Scalar[pl.INDEX],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
-    sent: pl.Scalar[pl.TASK_ID], reusable: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
+    sent: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
 ):
     """Reduce this rank's band and return readiness for all gathered bands."""
-    low, high = wait_peers_after(signal, rank, epoch_state, tp, 0, 3 * tp, 0, epoch_offset, sent)
+    low, high = wait_collective_after(signal, rank, epoch_state, tp, 0, epoch_offset, sent)
     reduced = pl.create_tensor([rows, width], dtype=pl.BF16)
     tiles = width // COPY_TILE
     workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
@@ -226,9 +254,10 @@ def reduce_scatter_allgather(
             col = block % tiles * COPY_TILE
             value = sum_rank_tile(local, rs, rank, row, col, local_row, rank * width + col, lane, tp, rows)
             pl.store(value, [row, col], reduced)
-    gathered = allgather_publish(reduced, ag, signal, rank, epoch_state, tp, rows, width, COPY_TILE,
-                                 ready, 0, tp, tp, 3 * tp, reusable, epoch_offset)
-    low_ag, high_ag = wait_peers_after(signal, rank, epoch_state, tp, tp, 3 * tp, 0, epoch_offset, gathered)
+    no_reuse_wait = pl.system.task_invalid()
+    gathered = allgather_publish(reduced, ag, signal, rank, epoch_state, tp, rows, width, BAND_COPY_TILE,
+                                 ready, 0, tp, tp, 3 * tp, no_reuse_wait, epoch_offset)
+    low_ag, high_ag = wait_collective_after(signal, rank, epoch_state, tp, tp, epoch_offset, gathered)
     return reduced, gathered, low_ag, high_ag
 
 
@@ -335,12 +364,11 @@ def _reduce_rank(
     workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
     for step in pl.range(epochs):
         epoch_state = epochs_state[step]
-        reusable = wait_reuse_after(signal, rank, epoch_state, tp, 2 * tp, 3 * tp, 0, previous)
         sent = send_partials(flat_x, rs, signal, rank, epoch_state, step * rows, tp, rows, width, comm_mode,
-                             previous, reusable, 0)
+                             previous, 0)
         received = sent
         if comm_mode == "mesh":
-            low, high = wait_peers_after(signal, rank, epoch_state, tp, 0, 3 * tp, 0, 0, sent)
+            low, high = wait_collective_after(signal, rank, epoch_state, tp, 0, 0, sent)
             with pl.spmd(workers, name_hint="mesh_reduce", deps=[sent, low, high]) as consumed:
                 lane = (pl.read(epoch_state, [0]) - 1) % LANES
                 for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
@@ -351,7 +379,7 @@ def _reduce_rank(
             received = consumed
         else:
             reduced, gathered, low_ag, high_ag = reduce_scatter_allgather(
-                flat_x, rs, ag, signal, rank, epoch_state, step * rows, tp, rows, width, sent, reusable, 0)
+                flat_x, rs, ag, signal, rank, epoch_state, step * rows, tp, rows, width, sent, 0)
             with pl.spmd(workers, name_hint="ag_read", deps=[gathered, low_ag, high_ag, previous]) as combined:
                 lane = (pl.read(epoch_state, [0]) - 1) % LANES
                 for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
@@ -360,7 +388,7 @@ def _reduce_rank(
                     value = gathered_tile(reduced, ag, rank, row, col, lane, tp, rows, width)
                     pl.store(value, [step * rows + row, col], flat_out)
             received = combined
-        previous = release_lane(signal, rank, epoch_state, tp, 2 * tp, 3 * tp, received, 0)
+        previous = received
     return out
 
 
@@ -369,7 +397,7 @@ def collective_entry(
     x: pl.Tensor, epochs_state: pl.Tensor, out: pl.Out[pl.Tensor],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, epochs: pl.constexpr, comm_mode: pl.constexpr,
 ):
-    """Exercise both physical lanes and their receiver-release handshake."""
+    """Exercise four sequential publications across both physical lanes."""
     rs_rows = LANES * tp * rows
     rs_width = width
     if comm_mode == "mesh":
@@ -417,23 +445,11 @@ def check(g):
     if g.tp == 8:
         partial[0].fill_(1e8)
         partial[2].fill_(-1e8)
-    released = torch.zeros(LANES, g.tp, dtype=torch.int32)
-    for epoch in range(1, 5):
-        lane = (epoch - 1) % LANES
-        peers = ~torch.eye(g.tp, dtype=torch.bool)
-        if epoch > LANES:
-            grant = released[lane].expand(g.tp, -1)
-            delayed = grant.clone()
-            delayed[:, -1] = 0
-            if g.tp > 1:
-                assert not (delayed[peers] >= epoch - LANES).all()
-            assert (grant[peers] >= epoch - LANES).all()
-        values = partial[:, epoch - 1]
+    for step in range(4):
+        values = partial[:, step]
         expected = rank_sum(values).bfloat16().expand(g.tp, -1, -1)
         for mode in COMM_MODES:
             torch.testing.assert_close(golden_bands(values, mode), expected, rtol=0, atol=0)
-        released[lane].fill_(epoch)
-    assert released.tolist() == [[3] * g.tp, [4] * g.tp]
     vocab = VOCAB // g.tp
     scores = torch.full((g.tp, g.rows), 2.0)
     ids = torch.arange(g.tp).unsqueeze(1).expand_as(scores).int() * vocab + vocab - 1

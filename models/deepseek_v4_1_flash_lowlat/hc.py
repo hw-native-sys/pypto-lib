@@ -16,8 +16,8 @@ from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.collectives import (
-    LANES, gathered_tile, reduce_scatter_allgather, release_lane, send_partials,
-    sum_rank_tile, wait_peers_after, wait_reuse_after,
+    LANES, gathered_tile, reduce_scatter_allgather, send_partials,
+    wait_collective_after,
 )
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
@@ -167,6 +167,15 @@ def write_post_tile(
         pl.store(result, [at + stream, col], out)
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "mesh_hc_post.cpp", include_dirs=(pto_isa_include_dir(),))
+def _mesh_post(
+    local: pl.Tensor, rs: pld.DistributedTensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor,
+    epoch: pl.Tensor, out: pl.Out[pl.Tensor], rank: pl.Scalar[pl.INT32], tp: pl.Scalar[pl.INDEX],
+    rows: pl.Scalar[pl.INDEX], offset: pl.Scalar[pl.INT32],
+) -> pl.Tensor:
+    return out
+
+
 @pl.jit.inline(auto_scope=False)
 def collective_post(
     local: pl.Tensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Tensor,
@@ -176,28 +185,21 @@ def collective_post(
     mixes: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
 ):
     """Apply HC post exactly once per feature after the rank-ordered collective."""
-    flat = pl.reshape(x, [M_TILE * HC_MULT, D])
-    dst = pl.reshape(output, [M_TILE * HC_MULT, D])
-    tiles = D // POST_TILE
-    workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
-    reusable = wait_reuse_after(signal, rank, epoch_state, tp, 2 * tp, 3 * tp, epoch_offset, produced)
-    sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, mode, produced, reusable, epoch_offset)
-    consumed = sent
+    sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, mode, produced, epoch_offset)
     if mode == "mesh":
-        low, high = wait_peers_after(signal, rank, epoch_state, tp, 0, 3 * tp, 0, epoch_offset, sent)
-        with pl.spmd(workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]) as ready:
-            epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
-            lane = (epoch - 1) % LANES
-            for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
-                row = item // tiles
-                col = item % tiles * POST_TILE
-                part = sum_rank_tile(local, rs, rank, row, col, 0, col, lane, tp, rows)
-                write_post_tile(part, flat, post, comb, dst, row, col)
-        consumed = ready
+        low, high = wait_collective_after(signal, rank, epoch_state, tp, 0, epoch_offset, sent)
+        mesh_workers = pl.min(rows * (D // 256), 2 * pl.system.available_cluster_count())
+        step = pl.cast(epoch_offset, pl.INT32)
+        with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+            output = _mesh_post(local, rs, x, post, comb, epoch_state, output, rank, tp, rows, step)
     else:
+        flat = pl.reshape(x, [M_TILE * HC_MULT, D])
+        dst = pl.reshape(output, [M_TILE * HC_MULT, D])
+        tiles = D // POST_TILE
+        workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
         reduced, gathered, low_ag, high_ag = reduce_scatter_allgather(
-            local, rs, ag, signal, rank, epoch_state, 0, tp, rows, width, sent, reusable, epoch_offset)
-        with pl.spmd(workers, name_hint="ag_hc_post", deps=[gathered, low_ag, high_ag, mixes]) as ready:
+            local, rs, ag, signal, rank, epoch_state, 0, tp, rows, width, sent, epoch_offset)
+        with pl.spmd(workers, name_hint="ag_hc_post", deps=[gathered, low_ag, high_ag, mixes]):
             epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
             lane = (epoch - 1) % LANES
             for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
@@ -205,8 +207,6 @@ def collective_post(
                 col = item % tiles * POST_TILE
                 part = gathered_tile(reduced, ag, rank, row, col, lane, tp, rows, width)
                 write_post_tile(part, flat, post, comb, dst, row, col)
-        consumed = ready
-    release_lane(signal, rank, epoch_state, tp, 2 * tp, 3 * tp, consumed, epoch_offset)
 
 
 def golden_mixes(x_hc, weight, scale, bias):

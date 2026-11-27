@@ -22,7 +22,9 @@ from pypto.runtime.device_runner import _compile_and_assemble
 
 
 def audit_collective_codegen(output, tp, mode):
-    """Check A5 orchestration guards, grids, early flags and consumer-release edges."""
+    """Check synchronous readiness phases and the independent asynchronous domains."""
+    from models.deepseek_v4_1_flash_lowlat.collectives import PEERS_PER_WAIT
+
     root = Path(output)
     orchestration = list(root.glob("next_levels/*/orchestration/*.cpp"))
     if len(orchestration) != 1:
@@ -69,19 +71,41 @@ def audit_collective_codegen(output, tp, mode):
         if any(has_task(prefix) for prefix in (*peer_grids, "defer_")):
             raise RuntimeError("TP1 contains remote communication or wait tasks")
         return
-    for prefix in ("collective_put", "release_lane", "defer_peer_group"):
+    for prefix in ("collective_put", "defer_peer_group"):
         if not has_task(prefix):
             raise RuntimeError(f"missing {prefix} task")
     if mode == "rsag" and not has_task("ag_put"):
         raise RuntimeError("missing peer-wide AG publication")
 
-    publications = [name for name in names if name.startswith("collective_put")]
+    tasks = list(zip(names, fragments[1:], strict=True))
+    publications = [task for name, task in tasks if name.startswith("collective_put")]
     consumers = [name for name in names if name.startswith(gathered if mode == "rsag" else direct)]
     if len(publications) != len(consumers):
         raise RuntimeError("expected one full-width consumer per collective publication")
-    waiters = tuple((unit / "kernels/aiv").glob("defer_peer_group*.cpp"))
-    if len(waiters) < (4 if tp == 8 else 2):
-        raise RuntimeError("missing readiness or reuse waiter groups")
+    signals = set()
+    for task in publications:
+        writes = re.findall(r"\.add_(?:inout|output)\((\w+)\);", task)
+        if len(writes) != 2:
+            raise RuntimeError("expected an inbox and signal on collective_put")
+        signals.add(writes[-1])
+    wait_groups = (tp + PEERS_PER_WAIT - 2) // PEERS_PER_WAIT
+    for signal in signals:
+        is_signal_wait = f".add_no_dep({signal});"
+        signal_writes = (f".add_inout({signal});", f".add_output({signal});")
+        sites = [task for name, task in tasks if name.startswith(("collective_put", "ag_put"))
+                 and any(write in task for write in signal_writes)]
+        waiters = [task for name, task in tasks if name.startswith("defer_peer_group") and is_signal_wait in task]
+        if any(name.startswith("release_lane") and any(write in task for write in signal_writes)
+               for name, task in tasks):
+            raise RuntimeError(f"unexpected synchronous release on {signal}")
+        if len(waiters) != len(sites) * wait_groups:
+            raise RuntimeError(f"incorrect readiness waiter count on {signal}")
+        for site in sites:
+            published = re.search(r"TaskId (published\w*) = \w+\.task_id\(\);", site)
+            if not published or sum(f"] = {published[1]};" in waiter for waiter in waiters) != wait_groups:
+                raise RuntimeError(f"readiness wait must follow publication on {signal}")
+    if sum(name.startswith("engram_apply") for name in names) != sum(name.startswith("engram_gate") for name in names):
+        raise RuntimeError("expected one full-width Engram apply per gate")
     for prefix in ("collective_put", "ag_put"):
         for kernel in (unit / "kernels/aiv").glob(prefix + "*.cpp"):
             body = kernel.read_text()
@@ -89,9 +113,6 @@ def audit_collective_codegen(output, tp, mode):
             notify = body.find("TNOTIFY", data_end)
             if data_end < 0 or notify < 0 or "pipe_barrier(PIPE_ALL);" not in body[data_end:notify]:
                 raise RuntimeError(f"payload visibility barrier missing in {kernel.name}")
-    lag_waiters = sum(bool(re.search(r"const int64_t v\d+ = 2;", path.read_text())) for path in waiters)
-    if lag_waiters < (2 if tp == 8 else 1):
-        raise RuntimeError("missing epoch-minus-two reuse wait argument")
 
 
 def validate(entry, build, check, *, distributed=False, comm_modes=(), variants=None, audit=None,
