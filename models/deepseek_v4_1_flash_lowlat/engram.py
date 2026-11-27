@@ -117,18 +117,6 @@ def engram_project_async(
 
 
 @pl.jit.inline(auto_scope=False)
-def wait_engram_value(
-    signal: pld.DistributedTensor, owner: pl.Scalar[pl.INDEX], epoch_state: pl.Tensor,
-    tp: pl.constexpr, epoch_offset: pl.Scalar[pl.INDEX], sent: pl.Scalar[pl.TASK_ID],
-):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="engram_defer_value", deps=[sent], no_dep_args=[signal]) as ready:
-        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
-        base = (epoch - 1) % LANES * 2 * tp
-        pld.system.defer_wait(signal, [base + owner, 0], epoch, cmp=pld.WaitCmp.Ge)
-    return ready
-
-
-@pl.jit.inline(auto_scope=False)
 def engram_gate_apply(
     projected: pl.Tensor, sq: pl.Tensor, x: pl.Tensor, weight: pl.Tensor, out: pl.Tensor,
     values: pld.DistributedTensor, value_signal: pld.DistributedTensor,
@@ -202,29 +190,29 @@ def engram_gate_apply(
         if dot_value < 0.0:
             signed = pl.neg(magnitude)
         gates[item : item + 1, :] = pl.recip(pl.add(pl.exp(pl.neg(signed)), 1.0))
-    workers = pl.min(stat_rows * (width // VALUE_TILE), 2 * pl.system.available_cluster_count())
-    consumed = pl.system.task_invalid()
-    for owner in pl.range(tp):
-        received = projected_ready
-        if tp > 1 and owner != rank:
-            received = wait_engram_value(value_signal, owner, epoch_state, tp, epoch_offset, value_sent)
-        with pl.spmd(workers, name_hint="engram_apply", deps=[gate_ready, received]) as applied:
-            for item in pl.range(pl.tile.get_block_idx(), stat_rows * (width // VALUE_TILE), workers):
-                row = item // (width // VALUE_TILE)
-                col = item % (width // VALUE_TILE) * VALUE_TILE
-                token_row = row // HC_MULT
-                if owner == rank:
-                    value_col = HC_MULT * width + col
-                    v = pl.cast(projected[token_row : token_row + 1, value_col : value_col + VALUE_TILE], pl.FP32)
-                else:
-                    lane_num = (pl.read(epoch_state, [0]) + epoch_offset - 1) % LANES
-                    start_row = (lane_num * tp + owner) * rows + token_row
-                    v = pl.cast(values[start_row : start_row + 1, col : col + VALUE_TILE], pl.FP32)
-                old = flat[row : row + 1, owner * width + col : owner * width + col + VALUE_TILE]
-                update = pl.add(old, pl.mul(v, pl.read(gates, [row, 0])))
-                rounded = pl.cast(update, pl.BF16, mode="rint")
-                target[row : row + 1, owner * width + col : owner * width + col + VALUE_TILE] = pl.cast(rounded, pl.FP32)
-        consumed = pl.system.task_dummy(deps=[consumed, applied])
+    values_low, values_high = wait_peers_after(value_signal, rank, epoch_state, tp, 0, 2 * tp, 0,
+                                               epoch_offset, value_sent)
+    tiles = D // VALUE_TILE
+    workers = pl.min(stat_rows * tiles, 2 * pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="engram_apply",
+                 deps=[gate_ready, projected_ready, values_low, values_high]) as consumed:
+        lane_num = (pl.read(epoch_state, [0]) + epoch_offset - 1) % LANES
+        for item in pl.range(pl.tile.get_block_idx(), stat_rows * tiles, workers):
+            row = item // tiles
+            col = item % tiles * VALUE_TILE
+            owner = col // width
+            band_col = col % width
+            token_row = row // HC_MULT
+            if owner == rank:
+                value_col = HC_MULT * width + band_col
+                v = pl.cast(pl.load(projected, [token_row, value_col], [1, VALUE_TILE]), pl.FP32)
+            else:
+                start_row = (lane_num * tp + owner) * rows + token_row
+                v = pl.cast(pl.load(values, [start_row, band_col], [1, VALUE_TILE]), pl.FP32)
+            old = pl.load(flat, [row, col], [1, VALUE_TILE])
+            update = pl.add(old, pl.mul(v, pl.read(gates, [row, 0])))
+            rounded = pl.cast(update, pl.BF16, mode="rint")
+            pl.store(pl.cast(rounded, pl.FP32), [row, col], target)
     release_lane(value_signal, rank, epoch_state, tp, tp, 2 * tp, consumed, epoch_offset)
     return out
 

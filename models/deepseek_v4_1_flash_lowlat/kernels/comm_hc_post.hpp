@@ -1,0 +1,228 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+
+#pragma once
+
+#include "mxfp8_projection_m16.hpp"
+
+#ifdef __DAV_VEC__
+namespace dsv41::comm {
+constexpr int Width = 5120;
+constexpr int Streams = 4;
+constexpr int MaxRanks = 8;
+enum class Source { Mesh, Gather, Pair };
+
+template <typename Wire, int Columns>
+using WirePanel = Tile<TileType::Vec, Wire, 1, Columns>;
+template <typename Wire, int Columns>
+using Inbox = Tile<TileType::Vec, Wire, MaxRanks, Columns, BLayout::RowMajor, DYNAMIC, Columns>;
+template <int Columns>
+using Residual = Tile<TileType::Vec, float, Streams, Columns>;
+using PostCoeff = Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, Streams>;
+using Mix = Tile<TileType::Vec, float, 1, Streams * Streams>;
+
+template <typename Wire, int Columns, Source Mode>
+__tf__ __aicore__ void reduce_post(
+    typename Residual<Columns>::TileDType __out__ output,
+    typename WirePanel<Wire, Columns>::TileDType __in__ partial,
+    typename Inbox<Wire, Columns>::TileDType __in__ inbox,
+    typename Residual<Columns>::TileDType __in__ residual, PostCoeff::TileDType __in__ post,
+    Mix::TileDType __in__ mix, int rank, int tp)
+{
+    auto* out = (__ubuf__ float*)__cce_get_tile_ptr(output);
+    auto* own = (__ubuf__ Wire*)__cce_get_tile_ptr(partial);
+    auto* remote = (__ubuf__ Wire*)__cce_get_tile_ptr(inbox);
+    auto* x = (__ubuf__ float*)__cce_get_tile_ptr(residual);
+    auto* p = (__ubuf__ float*)__cce_get_tile_ptr(post);
+    auto* c = (__ubuf__ float*)__cce_get_tile_ptr(mix);
+    __VEC_SCOPE__ {
+        const MaskReg lanes = pset_b32(PAT_ALL);
+        for (uint16_t at = 0; at < Columns / 64; ++at) {
+            const int col = at * 64;
+            RegTensor<float> value, self, x0, x1, x2, x3, coefficient, product, result;
+            if constexpr (std::is_same_v<Wire, float>) {
+                vlds(self, own, col, NORM);
+            } else {
+                RegTensor<bfloat16_t> packed;
+                vlds(packed, own, col, UNPK_B16);
+                vcvt(self, packed, lanes, PART_EVEN);
+            }
+            value = self;
+            if constexpr (Mode != Source::Gather) {
+                const int ranks = Mode == Source::Pair ? 2 : tp;
+                for (uint16_t source = 0; source < ranks; ++source) {
+                    RegTensor<float> next = self;
+                    if (source != rank) {
+                        const int offset = (Mode == Source::Pair ? 0 : source * Columns) + col;
+                        if constexpr (std::is_same_v<Wire, float>) {
+                            vlds(next, remote, offset, NORM);
+                        } else {
+                            RegTensor<bfloat16_t> packed;
+                            vlds(packed, remote, offset, UNPK_B16);
+                            vcvt(next, packed, lanes, PART_EVEN);
+                        }
+                    }
+                    if (source == 0) value = next;
+                    else vadd(value, value, next, lanes, MODE_ZEROING);
+                }
+                RegTensor<bfloat16_t> narrowed;
+                vcvt(narrowed, value, lanes, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(value, narrowed, lanes, PART_EVEN);
+            }
+            vlds(x0, x, col, NORM);
+            vlds(x1, x, Columns + col, NORM);
+            vlds(x2, x, 2 * Columns + col, NORM);
+            vlds(x3, x, 3 * Columns + col, NORM);
+            for (uint16_t stream = 0; stream < Streams; ++stream) {
+                vlds(coefficient, p, stream, BRC_B32);
+                vmul(result, value, coefficient, lanes, MODE_ZEROING);
+                vlds(coefficient, c, stream, BRC_B32);
+                vmul(product, x0, coefficient, lanes, MODE_ZEROING);
+                vadd(result, result, product, lanes, MODE_ZEROING);
+                vlds(coefficient, c, Streams + stream, BRC_B32);
+                vmul(product, x1, coefficient, lanes, MODE_ZEROING);
+                vadd(result, result, product, lanes, MODE_ZEROING);
+                vlds(coefficient, c, 2 * Streams + stream, BRC_B32);
+                vmul(product, x2, coefficient, lanes, MODE_ZEROING);
+                vadd(result, result, product, lanes, MODE_ZEROING);
+                vlds(coefficient, c, 3 * Streams + stream, BRC_B32);
+                vmul(product, x3, coefficient, lanes, MODE_ZEROING);
+                vadd(result, result, product, lanes, MODE_ZEROING);
+                vsts(result, out, stream * Columns + col, NORM_B32, lanes);
+            }
+        }
+    }
+}
+
+template <typename Wire, int Columns>
+struct PostBank {
+    static constexpr int PanelBytes = Columns * sizeof(Wire);
+    static constexpr int RemoteBytes = MaxRanks * PanelBytes;
+    static constexpr int ResidualBytes = Streams * Columns * sizeof(float);
+    static constexpr int PostBytes = 32;
+    static constexpr int MixBytes = Streams * Streams * sizeof(float);
+    static constexpr int Bytes = PanelBytes + RemoteBytes + 2 * ResidualBytes + PostBytes + MixBytes;
+
+    WirePanel<Wire, Columns> own;
+    Inbox<Wire, Columns> remote;
+    Residual<Columns> residual;
+    Residual<Columns> result;
+    PostCoeff post;
+    Mix mix;
+
+    __aicore__ PostBank(int ranks, int base) : remote(ranks)
+    {
+        TASSIGN(own, base);
+        TASSIGN(remote, base + PanelBytes);
+        TASSIGN(residual, base + PanelBytes + RemoteBytes);
+        TASSIGN(result, base + PanelBytes + RemoteBytes + ResidualBytes);
+        TASSIGN(post, base + PanelBytes + RemoteBytes + 2 * ResidualBytes);
+        TASSIGN(mix, base + PanelBytes + RemoteBytes + 2 * ResidualBytes + PostBytes);
+    }
+};
+
+template <int Columns>
+using ResidualGM = GlobalTensor<float, TileShape2D<float, Streams, Columns>, BaseShape2D<float, Streams, Width>>;
+
+template <typename Wire, int Columns, Source Mode>
+__aicore__ __attribute__((always_inline)) inline void load_panel(PostBank<Wire, Columns>& bank, __gm__ Wire* part, __gm__ Wire* inbox,
+                                 __gm__ float* x, __gm__ float* post, __gm__ float* mix,
+                                 int rank, int tp, int rows, int lane, int width, int item)
+{
+    const int row = item / (Width / Columns);
+    const int col = item % (Width / Columns) * Columns;
+    __gm__ Wire* own_data = part + row * Width + col;
+    if constexpr (Mode == Source::Gather) {
+        const int owner = col / width;
+        const int band_col = col % width;
+        own_data = owner == rank ? part + row * width + band_col
+                                 : inbox + ((lane * tp + owner) * rows + row) * width + band_col;
+    }
+    using PanelGM = GlobalTensor<Wire, TileShape2D<Wire, 1, Columns>, BaseShape2D<Wire, 1, Columns>>;
+    PanelGM local(own_data);
+    ResidualGM<Columns> source(x + row * Streams * Width + col);
+    using PostGM = GlobalTensor<float, TileShape2D<float, 1, Streams>, BaseShape2D<float, 1, Streams>>;
+    using MixGM = GlobalTensor<float, TileShape2D<float, 1, Streams * Streams>,
+                               BaseShape2D<float, 1, Streams * Streams>>;
+    PostGM p(post + row * Streams);
+    MixGM m(mix + row * Streams * Streams);
+    TLOAD(bank.own, local);
+    TLOAD(bank.residual, source);
+    TLOAD(bank.post, p);
+    TLOAD(bank.mix, m);
+    if constexpr (Mode != Source::Gather) {
+        if (tp > 1) {
+            constexpr int Pitch = Width * sizeof(float) / sizeof(Wire);
+            const int first = Mode == Source::Pair ? (rank + 4) % 8 : 0;
+            const int ranks = Mode == Source::Pair ? 1 : tp;
+            using GM = GlobalTensor<Wire, TileShape2D<Wire, DYNAMIC, Columns>,
+                                    BaseShape2D<Wire, DYNAMIC, DYNAMIC>>;
+            GM peers(inbox + ((lane * tp + first) * rows + row) * Pitch + col,
+                     typename GM::Shape(ranks, Columns), typename GM::Stride(ranks, rows * Pitch));
+            TLOAD(bank.remote, peers);
+        }
+    }
+}
+
+template <typename Wire, int Columns, Source Mode, event_t Event>
+__aicore__ __attribute__((always_inline)) inline void store_panel(PostBank<Wire, Columns>& bank, __gm__ float* output, int rank, int tp, int item)
+{
+    wait_flag(PIPE_MTE2, PIPE_V, Event);
+    const int local_rank = Mode == Source::Pair ? rank / 4 : rank;
+    reduce_post<Wire, Columns, Mode>(bank.result.data(), bank.own.data(), bank.remote.data(),
+                                   bank.residual.data(), bank.post.data(), bank.mix.data(), local_rank, tp);
+    set_flag(PIPE_V, PIPE_MTE3, Event);
+    wait_flag(PIPE_V, PIPE_MTE3, Event);
+    ResidualGM<Columns> dst(output + item / (Width / Columns) * Streams * Width +
+                            item % (Width / Columns) * Columns);
+    TSTORE(dst, bank.result);
+}
+
+template <typename Wire, int Columns, Source Mode>
+__aicore__ __attribute__((always_inline)) inline void post_entry(__gm__ int64_t* args, int width = Width)
+{
+    using Carrier = std::conditional_t<Mode == Source::Gather, bfloat16_t, float>;
+    auto* part = reinterpret_cast<__gm__ Wire*>(data<Carrier>(args, 0));
+    auto* inbox = reinterpret_cast<__gm__ Wire*>(data<Carrier>(args, 1));
+    auto* x = data<float>(args, 2);
+    auto* post = data<float>(args, 3);
+    auto* mix = data<float>(args, 4);
+    auto* epoch = data<int32_t>(args, 5);
+    auto* output = data<float>(args, 6);
+    const int rank = args[7], tp = args[8], rows = args[9];
+    dcci(epoch, SINGLE_CACHE_LINE);
+    const int lane = (epoch[0] + args[10] - 1) % 2;
+    const int workers = get_block_num(args);
+    const int items = rows * (Width / Columns);
+    const int inbox_ranks = Mode == Source::Mesh ? tp : 1;
+    PostBank<Wire, Columns> first(inbox_ranks, 0);
+    PostBank<Wire, Columns> second(inbox_ranks, first.Bytes);
+    for (int item = get_block_idx(args); item < items; item += 2 * workers) {
+        const int next = item + workers;
+        load_panel<Wire, Columns, Mode>(first, part, inbox, x, post, mix, rank, tp, rows, lane, width, item);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        if (next < items) {
+            load_panel<Wire, Columns, Mode>(second, part, inbox, x, post, mix, rank, tp, rows, lane, width, next);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+        }
+        store_panel<Wire, Columns, Mode, EVENT_ID0>(first, output, rank, tp, item);
+        if (next < items) {
+            store_panel<Wire, Columns, Mode, EVENT_ID1>(second, output, rank, tp, next);
+        }
+        if (item + 2 * workers < items) {
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        }
+    }
+    pipe_barrier(PIPE_MTE3);
+}
+}  // namespace dsv41::comm
+#endif

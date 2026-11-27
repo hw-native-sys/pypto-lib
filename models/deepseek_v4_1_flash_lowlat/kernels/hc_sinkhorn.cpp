@@ -19,8 +19,12 @@
 using namespace pto;
 namespace {
 constexpr int ROWS = 1;
+constexpr int RmsPanels = 20;
+constexpr float RmsWidthInverse = 1.0f / 20480;
+constexpr float RmsEps = 1.0e-6f;
 using Input = Tile<TileType::Vec, float, ROWS, 32, BLayout::RowMajor, DYNAMIC, 32>;
 using Small = Tile<TileType::Vec, float, 1, 32, BLayout::RowMajor, 1, DYNAMIC>;
+using Squares = Tile<TileType::Vec, float, 1, 64, BLayout::RowMajor, 1, RmsPanels>;
 using Output = Tile<TileType::Vec, float, ROWS, 8, BLayout::RowMajor, DYNAMIC, 4>;
 using Comb = Tile<TileType::Vec, float, ROWS, 16, BLayout::RowMajor, DYNAMIC, 16>;
 
@@ -33,22 +37,27 @@ __aicore__ inline __gm__ float* data(__gm__ int64_t* args, int index) {
 __tf__ __aicore__ inline void coefficients(
     Output::TileDType __out__ pre, Output::TileDType __out__ post, Comb::TileDType __out__ comb,
     Input::TileDType __in__ p0,
-    Small::TileDType __in__ inverse, Small::TileDType __in__ bias,
+    Squares::TileDType __in__ squares, Small::TileDType __in__ bias,
     Small::TileDType __in__ scales, uint16_t rows, float eps, uint16_t iterations) {
     auto a0 = (__ubuf__ float*)__cce_get_tile_ptr(p0);
-    auto inv = (__ubuf__ float*)__cce_get_tile_ptr(inverse);
+    auto sumsq = (__ubuf__ float*)__cce_get_tile_ptr(squares);
     auto base = (__ubuf__ float*)__cce_get_tile_ptr(bias);
     auto scale = (__ubuf__ float*)__cce_get_tile_ptr(scales);
     auto out_pre = (__ubuf__ float*)__cce_get_tile_ptr(pre);
     auto out_post = (__ubuf__ float*)__cce_get_tile_ptr(post);
     auto out_comb = (__ubuf__ float*)__cce_get_tile_ptr(comb);
 #if defined(__CPU_SIM)
+    float squared = 0.0f;
+    for (int panel = 0; panel < RmsPanels; ++panel) {
+        squared += sumsq[panel];
+    }
+    const float inverse = 1.0f / std::sqrt(squared * RmsWidthInverse + RmsEps);
     for (int row = 0; row < rows; ++row) {
         float values[24];
         for (int col = 0; col < 24; ++col) {
             int offset = row * 32 + col;
             float total = a0[offset];
-            values[col] = total * inv[row] * scale[col < 4 ? 0 : col < 8 ? 1 : 2] + base[col];
+            values[col] = total * inverse * scale[col < 4 ? 0 : col < 8 ? 1 : 2] + base[col];
         }
         for (int col = 0; col < 4; ++col) {
             out_pre[row * 8 + col] = 1.0f / (1.0f + std::exp(-values[col])) + eps;
@@ -98,8 +107,16 @@ __tf__ __aicore__ inline void coefficients(
         vlds(s0, scale, 0, BRC_B32);
         vlds(s1, scale, 1, BRC_B32);
         vlds(s2, scale, 2, BRC_B32);
-        vgather2(rms, inv, token, mask);
+        uint32_t panels = RmsPanels;
+        const MaskReg valid_panels = plt_b32(panels, POST_UPDATE);
+        vlds(rms, sumsq, 0, NORM);
+        vcadd(rms, rms, valid_panels, MODE_ZEROING);
+        vmuls(rms, rms, RmsWidthInverse, full, MODE_ZEROING);
+        vadds(rms, rms, RmsEps, full, MODE_ZEROING);
+        vsqrt(rms, rms, full, MODE_ZEROING);
         vbr(one, 1.0f);
+        vdiv(rms, one, rms, full, MODE_ZEROING);
+        vdup(rms, rms, full, POS_LOWEST, MODE_ZEROING);
         RegTensor<float> pre_value;
         {
             RegTensor<float> b;
@@ -338,8 +355,8 @@ __aicore__ inline void sinkhorn(__gm__ int64_t* args) {
     TLOAD(scales, sg);
     for (int start = get_block_idx(args) * ROWS; start < tokens; start += get_block_num(args) * ROWS) {
         int rows = tokens - start < ROWS ? tokens - start : ROWS;
-        Small inverse(rows);
-        TASSIGN(inverse, 4096);
+        Squares squares;
+        TASSIGN(squares, 9472);
         Input p0(rows);
         Parts parts(splits);
         Output pre(rows), post(rows);
@@ -350,17 +367,20 @@ __aicore__ inline void sinkhorn(__gm__ int64_t* args) {
         TASSIGN(post, 4864);
         TASSIGN(comb, 5120);
         using Shape = TileShape2D<float, DYNAMIC, 32>;
-        using Stride = BaseShape2D<float, DYNAMIC, 32>;
+        // Consecutive splits are separated by every padded token row.
+        using Stride = BaseShape2D<float, DYNAMIC, DYNAMIC>;
         GlobalTensor<float, Shape, Stride> g0(data(args, 0) + start * 32,
                                                Shape(splits, 32), Stride(splits, leading_rows * 32));
         TLOAD(parts, g0);
-        GlobalTensor<float, SShape, SStride> ig(data(args, 1) + start * 16, SShape(1, rows), SStride(1, rows));
-        TLOAD(inverse, ig);
+        using RmsShape = TileShape2D<float, 1, RmsPanels>;
+        using RmsStride = BaseShape2D<float, 1, RmsPanels>;
+        GlobalTensor<float, RmsShape, RmsStride> sg0(data(args, 1) + start * RmsPanels);
+        TLOAD(squares, sg0);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         sum_projection(p0.data(), parts.data(), splits);
         coefficients(pre.data(), post.data(), comb.data(), p0.data(),
-                     inverse.data(), bias.data(), scales.data(), rows, eps, iterations);
+                     squares.data(), bias.data(), scales.data(), rows, eps, iterations);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         using OShape = TileShape2D<float, DYNAMIC, 4>;
