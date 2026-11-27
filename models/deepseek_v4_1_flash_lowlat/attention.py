@@ -105,7 +105,7 @@ def attention(
                 top, pool, selected, _ = select_index(
                     iq, qscale, iw, active_idx, pages, request, pool, top, pool,
                     row_window, pool_window, index_signal, index_epoch, rank, index_offset, rows, tp,
-                    "query_owner", C2A_STORAGE_ROWS, 2, 0, 0, 0, packed, weighted, cache_ready, pool_ready,
+                    "seq_shard", C2A_STORAGE_ROWS, 2, 0, 0, 0, packed, weighted, cache_ready, pool_ready,
                 )
                 top_ready = selected
             elif layer == 20:
@@ -120,7 +120,7 @@ def attention(
                 top, pool, selected, _ = select_index(
                     iq, qscale, iw, active_idx, pages, request, pool, top, pool,
                     row_window, pool_window, index_signal, index_epoch, rank, index_offset, rows, tp,
-                    "query_owner", C1A_STORAGE_ROWS, 1, 1, 0, 0, packed, weighted, cache_ready, pool_ready,
+                    "seq_shard", C1A_STORAGE_ROWS, 1, 1, 0, 0, packed, weighted, cache_ready, pool_ready,
                 )
                 top_ready = selected
         attended, ready = sparse_attention(

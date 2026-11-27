@@ -24,10 +24,10 @@ from models.deepseek_v4_1_flash_lowlat.utils import FP4_LEVELS, rope
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 STATE_RING = 8
-PROJ_K_TILE = 128
+PROJ_K_TILE = 256
 HEAD_INV = 1.0 / HEAD_DIM
 INDEX_INV = 1.0 / INDEX_HEAD_DIM
-PROJ_N_TILE = 64
+PROJ_N_TILE = 16
 FIXTURE_HISTORY = 256
 
 
@@ -126,7 +126,9 @@ def compress(
         inverse = pl.read(pl.rsqrt(factors), [0, 0])
         index[row : row + 1, :] = pl.cast(pl.mul(pl.mul(value32, inverse), pl.cast(index_gamma[:, :], pl.FP32)), pl.BF16, mode="rint")
     base = pl.tensor.dim(cache, 0) - M_TILE
-    with pl.spmd(rows, name_hint="compress_publish_provisional", deps=[index_norm], allow_early_resolve=True) as ready:
+    pack_workers = pl.min(rows * (HEAD_DIM // INDEX_HEAD_DIM + 1), pl.system.available_aiv_count())
+    with pl.spmd(pack_workers, name_hint="compress_publish_provisional", deps=[index_norm],
+                 allow_early_resolve=True) as ready:
         cache, keys = _pack(latent, index, cos, sin, request, cache, keys, rows, ratio, base)
     return cache, keys, ready
 

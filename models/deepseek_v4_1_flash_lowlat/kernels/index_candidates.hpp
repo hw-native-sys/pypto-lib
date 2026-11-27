@@ -17,12 +17,14 @@ struct IndexPair {
     int score;
 };
 
-__aicore__ inline IndexPair read_pair(__gm__ IndexPair* base, int i)
+template <typename Address>
+__aicore__ inline IndexPair read_pair(Address base, int i)
 {
     return IndexPair{base[i].id, base[i].score};
 }
 
-__aicore__ inline void write_pair(__gm__ IndexPair* base, int i, IndexPair value)
+template <typename Address>
+__aicore__ inline void write_pair(Address base, int i, IndexPair value)
 {
     base[i].id = value.id;
     base[i].score = value.score;
@@ -35,9 +37,9 @@ __aicore__ inline bool worse(IndexPair a, IndexPair b)
     return x < y || (x == y && a.id > b.id);
 }
 
-__aicore__ inline void sift(__gm__ IndexPair* heap, int count, IndexPair value)
+template <typename Address>
+__aicore__ inline void sift(Address heap, int count, IndexPair value, int root = 0)
 {
-    int root = 0;
     while (2 * root + 1 < count) {
         int child = 2 * root + 1;
         IndexPair chosen = read_pair(heap, child);
@@ -52,7 +54,8 @@ __aicore__ inline void sift(__gm__ IndexPair* heap, int count, IndexPair value)
     write_pair(heap, root, value);
 }
 
-__aicore__ inline void add_pair(__gm__ IndexPair* heap, int capacity, int& count, IndexPair value)
+template <typename Address>
+__aicore__ inline void add_pair(Address heap, int capacity, int& count, IndexPair value)
 {
     if (count < capacity) {
         int position = count++;
@@ -69,15 +72,8 @@ __aicore__ inline void add_pair(__gm__ IndexPair* heap, int capacity, int& count
     }
 }
 
-__aicore__ inline void finish_pairs(__gm__ IndexPair* heap, int capacity, int count)
-{
-    for (int i = count; i < capacity; ++i) {
-        write_pair(heap, i, IndexPair{-1, 0xff80});
-    }
-    flush_row(heap, capacity * sizeof(IndexPair));
-}
-
-__aicore__ inline void sort_ids(__gm__ int32_t* ids, int count)
+template <typename Address>
+__aicore__ inline void sort_ids(Address ids, int count)
 {
     for (int end = count / 2 - 1; end >= 0; --end) {
         int pivot = ids[end];

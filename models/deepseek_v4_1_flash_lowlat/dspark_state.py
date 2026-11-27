@@ -127,8 +127,8 @@ def accept_and_commit(
     )
     history = pl.tensor.dim(cmp, 1) - M_TILE
     page_count = pl.tensor.dim(pages, 1)
-    workers = pl.min(LAYERS + KV_SOURCES, 2 * pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="dspark_promote_prefix") as promoted:
+    workers = pl.min(LAYERS + KV_SOURCES * 6, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="dspark_promote_prefix", allow_early_resolve=True) as promoted:
         cache, cmp, idx, ring = _promote(cache, cmp, idx, ring, journal, pages, request, acceptance, history, page_count)
     return (state, cache, cmp, idx, ring, acceptance, anchor, enabled, context_active, query_active, context_slots,
             query_slots, query_ids, window, context_cos, context_sin, query_cos, query_sin, promoted)

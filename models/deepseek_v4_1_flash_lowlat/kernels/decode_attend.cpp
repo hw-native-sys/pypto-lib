@@ -18,7 +18,6 @@ using B = bfloat16_t;
 constexpr int Heads = 16;
 constexpr int Keys = 32;
 constexpr int Dim = 512;
-constexpr int ValueTile = 128;
 constexpr int StatWidth = 16;
 constexpr int WindowRows = 133;
 constexpr int Window = 128;
@@ -314,27 +313,23 @@ __aicore__ inline void cube_attention(__gm__ int64_t* args, int token, int head,
     Mat<Heads, Keys> p;
     TileLeft<B, Heads, Keys> prob;
     Mat<Keys, Dim> v;
-    TileRight<B, Keys, ValueTile> value;
-    TileAcc<float, Heads, ValueTile> weighted;
+    TileRight<B, Keys, Dim> value;
+    TileAcc<float, Heads, Dim> weighted;
     TASSIGN(p, ProbBase);
     TASSIGN(prob, 0);
     TASSIGN(v, KeyBase);
     TASSIGN(value, 0);
     TASSIGN(weighted, 0);
     TMOV(prob, p);
-    for (int col = 0; col < Dim; col += ValueTile) {
-        TEXTRACT(value, v, 0, col);
-        set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-        TMATMUL<AccPhase::Final>(weighted, prob, value);
-        set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-        wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-        using GlobalValue = GlobalTensor<float, TileShape2D<float, Heads, ValueTile>,
-                                         BaseShape2D<float, Heads, Dim>>;
-        GlobalValue out(result + col);
-        TSTORE<STPhase::Final>(out, weighted);
-        pipe_barrier(PIPE_ALL);
-    }
+    TEXTRACT(value, v, 0, 0);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    TMATMUL<AccPhase::Final>(weighted, prob, value);
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    GM<float, Heads, Dim> out(result);
+    TSTORE<STPhase::Final>(out, weighted);
+    pipe_barrier(PIPE_ALL);
     set_intra_block(PIPE_MTE1, GatherFree);
 }
 #endif

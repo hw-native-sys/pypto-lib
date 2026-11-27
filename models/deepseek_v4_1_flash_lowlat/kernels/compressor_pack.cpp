@@ -11,8 +11,20 @@
 #include "phase2_codec.hpp"
 
 using namespace pto;
-
 using namespace dsv41;
+
+#ifdef __DAV_VEC__
+namespace {
+constexpr int Chunk = 128;
+constexpr int KVChunks = 4;
+constexpr int TasksPerRow = KVChunks + 1;
+constexpr int PackedBytes = Chunk / 2;
+constexpr int KVScaleBytes = Chunk / 16 * sizeof(uint16_t);
+constexpr int IndexScaleBytes = Chunk / 32;
+template <typename T, int C>
+using GlobalRow = GlobalTensor<T, TileShape2D<T, 1, C>, BaseShape2D<T, 1, C>>;
+}  // namespace
+#endif
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
@@ -24,51 +36,56 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* state = phase2_data<int32_t>(args, 4);
     auto* kv = phase2_data<uint8_t>(args, 5);
     auto* index = phase2_data<uint8_t>(args, 6);
-    int rows = args[7];
-    int ratio = args[8];
-    int base = args[9];
-    int active = state[1] < rows ? state[1] : rows;
-    using Latent = Tile<TileType::Vec, uint16_t, 1, 512>;
-    using Index = Tile<TileType::Vec, uint16_t, 1, 128>;
-    using Trig = Tile<TileType::Vec, float, 1, 32>;
-    using Key = Tile<TileType::Vec, uint8_t, 1, 320>;
-    using IndexKey = Tile<TileType::Vec, uint8_t, 1, 96, BLayout::RowMajor, 1, 68>;
-    Latent a;
-    Index b;
-    Trig cc, ss;
-    Key key;
-    IndexKey idx;
-    TASSIGN(a, 0);
-    TASSIGN(b, 1024);
-    TASSIGN(cc, 1280);
-    TASSIGN(ss, 1408);
-    TASSIGN(key, 1536);
-    TASSIGN(idx, 1856);
-    using Source = GlobalTensor<uint16_t, TileShape2D<uint16_t, 1, 512>, BaseShape2D<uint16_t, 1, 512>>;
-    using IndexSource = GlobalTensor<uint16_t, TileShape2D<uint16_t, 1, 128>, BaseShape2D<uint16_t, 1, 128>>;
-    using Angle = GlobalTensor<float, TileShape2D<float, 1, 32>, BaseShape2D<float, 1, 32>>;
-    using KV = GlobalTensor<uint8_t, TileShape2D<uint8_t, 1, 320>, BaseShape2D<uint8_t, 1, 320>>;
-    using IndexKV = GlobalTensor<uint8_t, TileShape2D<uint8_t, 1, 68>, BaseShape2D<uint8_t, 1, 68>>;
-    for (int row = get_block_idx(args); row < active; row += get_block_num(args)) {
-        if (ratio == 2 && ((state[0] + row) & 1) == 0) continue;
-        Source src(latent + row * 512);
-        IndexSource isrc(index_latent + row * 128);
-        Angle c(cos + row * 32), s(sin + row * 32);
-        TLOAD(a, src);
-        TLOAD(b, isrc);
-        TLOAD(cc, c);
-        TLOAD(ss, s);
+    const int rows = args[7], ratio = args[8], base = args[9];
+    const int active = state[1] < rows ? state[1] : rows;
+    const int anchor = state[0], workers = get_block_num(args);
+    Tile<TileType::Vec, uint16_t, 1, Chunk> carrier;
+    Tile<TileType::Vec, float, 1, 32> cc, ss;
+    Tile<TileType::Vec, uint8_t, 1, PackedBytes> payload;
+    Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, KVScaleBytes> scales;
+    Tile<TileType::Vec, uint8_t, 1, 96, BLayout::RowMajor, 1, PackedBytes + IndexScaleBytes> packed_index;
+    TASSIGN(carrier, 0);
+    TASSIGN(cc, 256);
+    TASSIGN(ss, 384);
+    TASSIGN(payload, 512);
+    TASSIGN(scales, 512 + PackedBytes);
+    TASSIGN(packed_index, 512);
+
+    for (int job = get_block_idx(args); job < active * TasksPerRow; job += workers) {
+        const int row = job / TasksPerRow, chunk = job % TasksPerRow;
+        if (ratio == 2 && ((anchor + row) & 1) == 0) continue;
+        const bool is_index = chunk == KVChunks;
+        const bool rotate = chunk >= KVChunks - 1;
+        auto* input = is_index ? index_latent + row * Chunk : latent + (row * KVChunks + chunk) * Chunk;
+        GlobalRow<uint16_t, Chunk> src(input);
+        TLOAD(carrier, src);
+        if (rotate) {
+            GlobalRow<float, 32> c(cos + row * 32), s(sin + row * 32);
+            TLOAD(cc, c);
+            TLOAD(ss, s);
+        }
         set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        encode_fp4<512, 16, false>(a.data(), cc.data(), ss.data(), key.data(), ratio == 1, true);
-        encode_fp4<128, 32, true>(b.data(), cc.data(), ss.data(), idx.data(), true, true);
+        if (is_index) {
+            encode_fp4<Chunk, 32, true>(carrier.data(), cc.data(), ss.data(), packed_index.data(), true, true);
+        } else {
+            encode_fp4<Chunk, 16, false>(carrier.data(), cc.data(), ss.data(), payload.data(), ratio == 1, true,
+                                         scales.data(), rotate);
+        }
         set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        KV out(kv + (base + row) * 320);
-        IndexKV iout(index + (base + row) * 68);
-        TSTORE(out, key);
-        TSTORE(iout, idx);
-        pipe_barrier(PIPE_ALL);
+        if (is_index) {
+            GlobalRow<uint8_t, PackedBytes + IndexScaleBytes> dst(index + (base + row) * 68);
+            TSTORE(dst, packed_index);
+        } else {
+            auto* start = kv + (base + row) * 320;
+            GlobalRow<uint8_t, PackedBytes> dst(start + chunk * PackedBytes);
+            GlobalRow<uint8_t, KVScaleBytes> code(start + KVChunks * PackedBytes + chunk * KVScaleBytes);
+            TSTORE(dst, payload);
+            TSTORE(code, scales);
+        }
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     }
 #endif
 }

@@ -96,13 +96,15 @@ __aicore__ inline float rotate_element(
 template <int Width, int Group, bool E8, typename Source, typename Angle, typename Output>
 __aicore__ inline void encode_fp4(
     Source source, Angle cos, Angle sin, Output dst, int tie, bool round_rope,
-    Output separate_scales = nullptr)
+    Output separate_scales = nullptr, bool apply_rope = true)
 {
     for (int group = 0; group < Width / Group; ++group) {
         float values[Group];
         float maximum = 0.0f;
         for (int i = 0; i < Group; ++i) {
-            values[i] = rotate_element(source, cos, sin, group * Group + i, Width, round_rope);
+            const int col = group * Group + i;
+            values[i] = apply_rope ? rotate_element(source, cos, sin, col, Width, round_rope)
+                                   : source_value(source[col]);
             float magnitude = abs_value(values[i]);
             if (magnitude > maximum) maximum = magnitude;
         }

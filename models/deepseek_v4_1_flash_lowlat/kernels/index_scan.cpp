@@ -20,12 +20,14 @@ constexpr int Heads = 32;
 constexpr int Dim = 128;
 constexpr int TokenTile = 16;
 constexpr int Coarse = 8;
+constexpr int BlocksPerTile = TokenTile / Coarse;
 constexpr int Top = 512;
 constexpr int Pool = 2048;
 constexpr int Scratch = TokenTile * 68;
 constexpr int Received = 0;
 constexpr int DataReady = 4;
-constexpr int ScoresReady = 5;
+constexpr int ScoresReady = 6;
+constexpr int StagingLanes = 2;
 
 template <typename T, int R, int C, Layout L = Layout::ND>
 using GM = GlobalTensor<T, TileShape2D<T, R, C, L>, BaseShape2D<T, R, C, L>, L>;
@@ -38,7 +40,7 @@ __aicore__ inline void score_tiles(__gm__ int64_t* args, int row, int first, int
 {
     auto* payload = phase2_data<F4>(args, 0) + row * Heads * Dim / 2;
     auto* qscale = phase2_data<S>(args, 1) + row * Heads * 4;
-    auto* stage = phase2_data<uint8_t>(args, 7) + row * Scratch;
+    auto* stage = phase2_data<uint8_t>(args, 7) + row * StagingLanes * Scratch;
     Tile<TileType::Mat, F4, Heads, Dim, BLayout::ColMajor, Heads, Dim, SLayout::RowMajor> q;
     Tile<TileType::Mat, S, Heads, 4, BLayout::RowMajor, Heads, 4, SLayout::RowMajor, 32> qs;
     TASSIGN(q, 0);
@@ -66,11 +68,14 @@ __aicore__ inline void score_tiles(__gm__ int64_t* args, int row, int first, int
     TASSIGN(right, 0);
     TASSIGN(right_scale, GetScaleAddr(right.data()));
     TASSIGN(dot, 0);
-    TASSIGN(result, Received);
-    for (int block = first; block < last; block += stride) {
-        wait_intra_block(PIPE_MTE2, DataReady);
-        GM<F4, Dim, TokenTile, Layout::DN> payload_mem(reinterpret_cast<__gm__ F4*>(stage));
-        GM<S, 4, TokenTile, Layout::MX_B_DN> scale_mem(reinterpret_cast<__gm__ S*>(stage + TokenTile * 64));
+    int step = 0;
+    for (int block = first; block < last; block += BlocksPerTile * stride, ++step) {
+        const int slot = step % StagingLanes;
+        auto* payload_stage = stage + slot * Scratch;
+        TASSIGN(result, Received + slot * Heads * TokenTile * sizeof(bfloat16_t));
+        wait_intra_block(PIPE_MTE2, DataReady + slot);
+        GM<F4, Dim, TokenTile, Layout::DN> payload_mem(reinterpret_cast<__gm__ F4*>(payload_stage));
+        GM<S, 4, TokenTile, Layout::MX_B_DN> scale_mem(reinterpret_cast<__gm__ S*>(payload_stage + TokenTile * 64));
         TLOAD(k, payload_mem);
         TLOAD(ks, scale_mem);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
@@ -84,7 +89,7 @@ __aicore__ inline void score_tiles(__gm__ int64_t* args, int row, int first, int
         wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
         TMOV<STPhase::Final, ResultTile, TileAcc<float, Heads, TokenTile>, AccToVecMode::SingleModeVec0,
              ReluPreMode::NormalRelu>(result, dot);
-        set_intra_block(PIPE_FIX, ScoresReady);
+        set_intra_block(PIPE_FIX, ScoresReady + slot);
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
     }
@@ -118,84 +123,211 @@ __tf__ __aicore__ inline void weight_scores(
     }
 }
 
+constexpr int RawStride = 96;
+constexpr int KeyUb = 4096;
+constexpr int KeySlotBytes = TokenTile * RawStride + TokenTile * sizeof(uint32_t);
+constexpr int HeapUb = KeyUb + StagingLanes * KeySlotBytes;
+
+using RawKeys = Tile<TileType::Vec, uint8_t, TokenTile, RawStride>;
+using KeyPayload = Tile<TileType::Vec, uint8_t, TokenTile, RawStride, BLayout::RowMajor, TokenTile, 64>;
+using CodeRow = Tile<TileType::Vec, uint32_t, 1, TokenTile>;
+
+__tf__ __aicore__ inline void gather_key_codes(
+    CodeRow::TileDType __out__ target, RawKeys::TileDType __in__ keys)
+{
+    auto* dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(target);
+    auto* src = (__ubuf__ uint32_t*)__cce_get_tile_ptr(keys);
+    __VEC_SCOPE__ {
+        MaskReg valid = pset_b32(PAT_VL16);
+        RegTensor<uint32_t> index, values;
+        vci((RegTensor<int32_t>&)index, 0, INC_ORDER);
+        vmuls(index, index, RawStride / 4, valid, MODE_ZEROING);
+        vadds(index, index, 16, valid, MODE_ZEROING);
+        vgather2(values, src, index, valid);
+        vsts(values, dst, 0, NORM_B32, valid);
+    }
+}
+
+template <int Capacity>
+using CandidateRow = Tile<TileType::Vec, int32_t, 1, Capacity * 2>;
+
+template <int Capacity>
+__tf__ __aicore__ inline void pad_candidates(typename CandidateRow<Capacity>::TileDType __out__ data)
+{
+    auto* output = (__ubuf__ int32_t*)__cce_get_tile_ptr(data);
+    __VEC_SCOPE__ {
+        MaskReg full = pset_b32(PAT_ALL);
+        RegTensor<int32_t> ids, scores, pad, unused;
+        vdup(ids, -1, full, MODE_ZEROING);
+        vdup(scores, 0xff80, full, MODE_ZEROING);
+        vintlv(pad, unused, ids, scores);
+        for (uint16_t word = 0; word < Capacity * 2; word += 64)
+            vsts(pad, output, word, NORM_B32, full);
+    }
+}
+
+struct KeyPlan {
+    __gm__ uint8_t* keys;
+    __gm__ int32_t* pages;
+    __gm__ int32_t* plan;
+    int page_rows, page_count, history, anchor, ratio, row, length;
+    bool planned;
+
+    __aicore__ inline void stage(int block, int last, int stride, int slot,
+                                 int (&logical_block)[BlocksPerTile], int (&logical)[TokenTile],
+                                 __gm__ uint8_t* stage) const
+    {
+        for (int i = 0; i < BlocksPerTile; ++i) {
+            const int item = block + i * stride;
+            logical_block[i] = item >= last ? -1 : (planned ? plan[item] : item);
+        }
+        const int base = KeyUb + slot * KeySlotBytes;
+        const auto event = static_cast<event_t>(slot);
+        RawKeys raw;
+        KeyPayload payload;
+        CodeRow codes;
+        TASSIGN(raw, base);
+        TASSIGN(payload, base);
+        TASSIGN(codes, base + TokenTile * RawStride);
+        TEXPANDS(raw, static_cast<uint8_t>(0));
+        set_flag(PIPE_V, PIPE_MTE2, event);
+        wait_flag(PIPE_V, PIPE_MTE2, event);
+        for (int key = 0; key < TokenTile; ++key) {
+            const int block_id = logical_block[key / Coarse];
+            const int id = block_id * Coarse + key % Coarse;
+            const int physical = block_id >= 0 && id < length
+                ? physical_key(id, anchor, ratio, row, page_rows, pages, page_count, history)
+                : -1;
+            logical[key] = physical < 0 ? -1 : id;
+            if (physical >= 0) {
+                Tile<TileType::Vec, uint8_t, 1, RawStride, BLayout::RowMajor, 1, 68> fragment;
+                TASSIGN(fragment, base + key * RawStride);
+                GM<uint8_t, 1, 68> source(keys + physical * 68);
+                TLOAD(fragment, source);
+            }
+        }
+        set_flag(PIPE_MTE2, PIPE_V, event);
+        wait_flag(PIPE_MTE2, PIPE_V, event);
+        gather_key_codes(codes.data(), raw.data());
+        set_flag(PIPE_V, PIPE_MTE3, event);
+        wait_flag(PIPE_V, PIPE_MTE3, event);
+        GM<uint8_t, TokenTile, 64> dest(stage);
+        GM<uint32_t, 1, TokenTile> scale(reinterpret_cast<__gm__ uint32_t*>(stage + TokenTile * 64));
+        TSTORE(dest, payload);
+        TSTORE(scale, codes);
+        set_intra_block(PIPE_MTE3, DataReady + slot);
+    }
+};
+
+template <int Capacity>
+__aicore__ inline void store_candidates(CandidateRow<Capacity>& items, __gm__ int32_t* out)
+{
+    GM<int32_t, 1, Capacity * 2> destination(out);
+    TSTORE(destination, items);
+}
+
 __aicore__ inline void select_tiles(__gm__ int64_t* args, int row, int length, int first, int last, int stride)
 {
     auto* weights = phase2_data<float>(args, 2) + row * Heads;
-    auto* keys = phase2_data<uint8_t>(args, 3);
-    auto* pages = phase2_data<int32_t>(args, 4);
-    auto* state = phase2_data<int32_t>(args, 5);
+    auto* request = phase2_data<int32_t>(args, 5);
     auto* plan = phase2_data<int32_t>(args, 6) + row * (Pool + 16);
-    auto* stage = phase2_data<uint8_t>(args, 7) + row * Scratch;
-    auto* top = phase2_data<IndexPair>(args, 8) + row * Top;
-    auto* pool = phase2_data<IndexPair>(args, 9) + row * Pool;
-    int page_rows = args[11], pages_count = args[12], history = args[13], ratio = args[14];
-    bool reindex = args[16], coarse = args[17];
-    const int blocks = (last - first + stride - 1) / stride;
+    auto* stage = phase2_data<uint8_t>(args, 7) + row * StagingLanes * Scratch;
+    auto* top = phase2_data<int32_t>(args, 8) + row * Top * 2;
+    auto* pool = phase2_data<int32_t>(args, 9) + row * Pool * 2;
+    const bool coarse = args[17];
+    const int blocks = first < last ? (last - first + stride - 1) / stride : 0;
+    const int tiles = (blocks + BlocksPerTile - 1) / BlocksPerTile;
     const bool keep_all_keys = blocks <= Top / Coarse;
     const bool keep_all_blocks = blocks <= Pool;
-    int top_count = 0, pool_count = 0;
+    CandidateRow<Top> top_items;
+    CandidateRow<Pool> pool_items;
+    TASSIGN(top_items, HeapUb);
+    TASSIGN(pool_items, HeapUb + Top * sizeof(IndexPair));
+    pad_candidates<Top>(top_items.data());
+    if (coarse) pad_candidates<Pool>(pool_items.data());
+    auto* local_top = reinterpret_cast<__ubuf__ IndexPair*>(top_items.data());
+    auto* local_pool = reinterpret_cast<__ubuf__ IndexPair*>(pool_items.data());
+
     ResultTile dots;
     WeightTile factors;
+    Tile<TileType::Vec, bfloat16_t, 1, Heads> rounded_factors;
     ScoreTile totals;
     Tile<TileType::Vec, uint16_t, 1, TokenTile> bits;
-    TASSIGN(dots, Received);
-    TASSIGN(factors, Heads * TokenTile * sizeof(bfloat16_t));
-    TASSIGN(totals, Heads * (TokenTile * sizeof(bfloat16_t) + sizeof(float)));
-    TASSIGN(bits, Heads * (TokenTile * sizeof(bfloat16_t) + sizeof(float)));
-    for (int head = 0; head < Heads; ++head) {
-        float projected = bf16_value(bf16_bits(weights[head]));
-        factors.SetValue(head, bf16_value(bf16_bits(projected * 0.015625f)));
+    constexpr int Factors = Received + StagingLanes * Heads * TokenTile * sizeof(bfloat16_t);
+    TASSIGN(factors, Factors);
+    TASSIGN(rounded_factors, Factors + Heads * sizeof(float));
+    TASSIGN(totals, Factors + Heads * (sizeof(float) + sizeof(bfloat16_t)));
+    TASSIGN(bits, Factors + Heads * (sizeof(float) + sizeof(bfloat16_t)));
+    if (blocks != 0) {
+        GM<float, 1, Heads> source(weights);
+        TLOAD(factors, source);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+        TCVT(rounded_factors, factors, RoundMode::CAST_RINT);
+        TCVT(factors, rounded_factors, RoundMode::CAST_NONE);
+        TMULS(factors, factors, 0.015625f);
+        TCVT(rounded_factors, factors, RoundMode::CAST_RINT);
+        TCVT(factors, rounded_factors, RoundMode::CAST_NONE);
     }
-    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-    int anchor = state[0];
-    for (int block = first; block < last; block += stride) {
-        int logical_block = reindex && plan[Pool] == 0 ? plan[block] : block;
-        int logical[Coarse];
-        for (int key = 0; key < TokenTile; ++key) {
-            int slot = -1;
-            if (key < Coarse) {
-                int id = logical_block * Coarse + key;
-                if (logical_block >= 0 && id < length) {
-                    slot = physical_key(id, anchor, ratio, row, page_rows, pages, pages_count, history);
-                }
-                logical[key] = slot < 0 ? -1 : id;
-            }
-            auto* source = reinterpret_cast<__gm__ uint32_t*>(keys + (slot < 0 ? 0 : slot) * 68);
-            auto* dest = reinterpret_cast<__gm__ uint32_t*>(stage);
-            for (int i = 0; i < 16; ++i) dest[key * 16 + i] = slot < 0 ? 0 : source[i];
-            dest[TokenTile * 16 + key] = slot < 0 ? 0x7f7f7f7f : source[16];
-        }
-        flush_row(stage, Scratch);
-        set_intra_block(PIPE_S, DataReady);
-        wait_intra_block(PIPE_S, ScoresReady);
-        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    KeyPlan keys{
+        phase2_data<uint8_t>(args, 3), phase2_data<int32_t>(args, 4), plan,
+        static_cast<int>(args[11]), static_cast<int>(args[12]), static_cast<int>(args[13]), request[0],
+        static_cast<int>(args[14]), row, length, args[16] && plan[Pool] == 0,
+    };
+    int logical[StagingLanes][TokenTile];
+    int logical_block[StagingLanes][BlocksPerTile];
+    for (int slot = 0; slot < StagingLanes && slot < tiles; ++slot) {
+        keys.stage(first + slot * BlocksPerTile * stride, last, stride, slot,
+                   logical_block[slot], logical[slot], stage + slot * Scratch);
+    }
+    int top_count = 0, pool_count = 0;
+    for (int step = 0; step < tiles; ++step) {
+        const int slot = step % StagingLanes;
+        TASSIGN(dots, Received + slot * Heads * TokenTile * sizeof(bfloat16_t));
+        wait_intra_block(PIPE_V, ScoresReady + slot);
         weight_scores(dots.data(), factors.data(), totals.data());
         set_flag(PIPE_V, PIPE_S, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        uint16_t block_score = 0xff80;
-        for (int key = 0; key < Coarse; ++key) {
-            if (logical[key] < 0) continue;
-            uint16_t total = bits.GetValue(key);
-            if ((total & 0x7fffu) > 0x7f80u || total == 0xff80u) continue;
-            const IndexPair candidate{logical[key], total};
-            if (keep_all_keys) write_pair(top, top_count++, candidate);
-            else add_pair(top, Top, top_count, candidate);
-            if (bf16_value(total) > bf16_value(block_score)) block_score = total;
-        }
-        if (coarse) {
-            bool newest = logical_block == (length - 1) / Coarse;
-            if (newest || block_score != 0xff80) {
-                if (block_score == 0x7f80) block_score = 0x7f7f;
-                const IndexPair candidate{logical_block, newest ? 0x7f80 : block_score};
-                if (keep_all_blocks) write_pair(pool, pool_count++, candidate);
-                else add_pair(pool, Pool, pool_count, candidate);
+        for (int i = 0; i < BlocksPerTile; ++i) {
+            const int block_id = logical_block[slot][i];
+            if (block_id < 0) continue;
+            uint16_t block_score = 0xff80;
+            for (int key = i * Coarse; key < (i + 1) * Coarse; ++key) {
+                const int id = logical[slot][key];
+                if (id < 0) continue;
+                const uint16_t total = bits.GetValue(key);
+                if ((total & 0x7fffu) > 0x7f80u || total == 0xff80u) continue;
+                const IndexPair candidate{id, total};
+                if (keep_all_keys) write_pair(local_top, top_count++, candidate);
+                else add_pair(local_top, Top, top_count, candidate);
+                if (bf16_value(total) > bf16_value(block_score)) block_score = total;
+            }
+            if (coarse) {
+                const bool newest = block_id == (length - 1) / Coarse;
+                if (newest || block_score != 0xff80) {
+                    if (block_score == 0x7f80) block_score = 0x7f7f;
+                    const IndexPair candidate{block_id, newest ? 0x7f80 : block_score};
+                    if (keep_all_blocks) write_pair(local_pool, pool_count++, candidate);
+                    else add_pair(local_pool, Pool, pool_count, candidate);
+                }
             }
         }
+        const int next = step + StagingLanes;
+        if (next < tiles) {
+            keys.stage(first + next * BlocksPerTile * stride, last, stride, slot,
+                       logical_block[slot], logical[slot], stage + slot * Scratch);
+        }
     }
-    finish_pairs(top, Top, top_count);
-    if (coarse) finish_pairs(pool, Pool, pool_count);
+    if (blocks == 0) {
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    } else {
+        set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    }
+    store_candidates<Top>(top_items, top);
+    if (coarse) store_candidates<Pool>(pool_items, pool);
+    pipe_barrier(PIPE_MTE3);
 }
 #endif
 }  // namespace
@@ -208,14 +340,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int row = get_block_idx(args);
     if (row >= request[1] || (mode == 1 && row % static_cast<int>(args[19]) != rank)) {
 #ifdef __DAV_VEC__
-        finish_pairs(phase2_data<IndexPair>(args, 8) + row * Top, Top, 0);
-        if (args[17]) finish_pairs(phase2_data<IndexPair>(args, 9) + row * Pool, Pool, 0);
+        select_tiles(args, row, 0, 0, 0, 1);
 #endif
         return;
     }
     int length = (request[0] + row + 1) / ratio;
     if (length < 0) length = 0;
-    int begin = mode == 2 ? rank : 0;
+    // Rotate the surplus tail across rank-local token rows.
+    int begin = mode == 2 ? (rank + row) % static_cast<int>(args[19]) : 0;
     int stride = mode == 2 ? static_cast<int>(args[19]) : 1;
     int blocks = (length + Coarse - 1) / Coarse;
     if (args[16]) blocks = phase2_data<int32_t>(args, 6)[row * (Pool + 16) + Pool + 1];

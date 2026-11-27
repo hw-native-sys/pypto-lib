@@ -58,13 +58,14 @@ def compressed_partials(
         remap = pl.create_tensor([rows, INDEX_TOPK], dtype=pl.INT32)
         count = pl.create_tensor([1, 16], dtype=pl.INT32)
         scratch = pl.create_tensor([1, 2 * UNION_CAP], dtype=pl.INT32)
-        with pl.spmd(1, name_hint="sparse_union_plan", deps=[top_ready]) as planned:
+        with pl.spmd(1, name_hint="sparse_union_plan", deps=[top_ready], allow_early_resolve=True) as planned:
             slots, remap, count, scratch = _make_union(top, slots, remap, count, scratch,
                                                        rows * INDEX_TOPK, UNION_CAP, capacity)
         union = pl.create_tensor([UNION_CAP, HEAD_DIM], dtype=pl.BF16)
         dummy = pl.create_tensor([1, 16], dtype=pl.INT32)
         union_workers = 2 * pl.system.available_cluster_count()
-        with pl.spmd(union_workers, name_hint="sparse_union_fetch", deps=[planned, cache_ready]) as loaded:
+        with pl.spmd(union_workers, name_hint="sparse_union_fetch", deps=[planned, cache_ready],
+                     allow_early_resolve=True) as loaded:
             union, dummy = _gather(cache, slots, remap, count, query, union, dummy, UNION_CAP, capacity, 1, 1)
         return attend_partials(query, cache, top, top, top, union, remap, count,
                                rows, heads, padded_heads, CMP_PARTS, capacity, 3, qready, top_ready, loaded)

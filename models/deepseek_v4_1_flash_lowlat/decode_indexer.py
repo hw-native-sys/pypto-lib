@@ -35,7 +35,7 @@ WIDTH = INDEX_HEADS * INDEX_HEAD_DIM
 INDEXER_MODES = ("local", "query_owner", "seq_shard")
 INDEX_KINDS = ("c2a_full", "c1a_full", "c1a_reindex")
 LOCAL, QUERY_OWNER, SEQ_SHARD = INDEXER_MODES
-STAGE_WIDTH = 16 * INDEX_ROW_BYTES
+STAGE_WIDTH = 2 * 16 * INDEX_ROW_BYTES
 WIRE_TILE = 128
 
 
@@ -69,18 +69,19 @@ def _plan(
 
 @pl.jit.extern(core_type="aiv", source=KERNELS / "index_merge.cpp", include_dirs=(pto_isa_include_dir(),))
 def _merge(
-    candidates: pl.Tensor, request: pl.Tensor, pages: pl.Tensor, scratch: pl.Out[pl.Tensor], ids: pl.Out[pl.Tensor],
+    candidates: pl.Tensor, request: pl.Tensor, pages: pl.Tensor, ids: pl.Out[pl.Tensor],
     rows: pl.Scalar[pl.INDEX], keep: pl.Scalar[pl.INDEX], sources: pl.Scalar[pl.INDEX],
     page_rows: pl.Scalar[pl.INDEX], page_count: pl.Scalar[pl.INDEX], history: pl.Scalar[pl.INDEX],
     ratio: pl.Scalar[pl.INDEX], physical: pl.Scalar[pl.INDEX],
-) -> tuple[pl.Tensor, pl.Tensor]:
-    return scratch, ids
+) -> pl.Tensor:
+    return ids
 
 
 @pl.jit.extern(core_type="aiv", source=KERNELS / "index_remap.cpp", include_dirs=(pto_isa_include_dir(),))
 def _remap(
     ids: pl.Tensor, request: pl.Tensor, pages: pl.Tensor, out: pl.Out[pl.Tensor],
-    page_rows: pl.Scalar[pl.INDEX], page_count: pl.Scalar[pl.INDEX], history: pl.Scalar[pl.INDEX], ratio: pl.Scalar[pl.INDEX],
+    page_rows: pl.Scalar[pl.INDEX], page_count: pl.Scalar[pl.INDEX], history: pl.Scalar[pl.INDEX],
+    ratio: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return out
 
@@ -96,11 +97,11 @@ def project_index_query(
     raw, qr = project_band(a, sa, wq, wq_scale, raw, Q_LORA, WIDTH, WIDTH, 128, 0, quantized)
     data = pl.create_tensor([rows, WIDTH // 2], dtype=pl.UINT8)
     scales = pl.create_tensor([rows, WIDTH // 32], dtype=pl.UINT8)
-    workers = pl.min(rows * 4, 2 * pl.system.available_cluster_count())
+    workers = pl.min(rows * (INDEX_HEADS // 4), pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="index_query_pack", deps=[qr], allow_early_resolve=True) as packed:
         data, scales = _query_pack(raw, cos, sin, data, scales, rows)
     weights = pl.create_tensor([M_TILE, INDEX_HEADS], dtype=pl.FP32)
-    weights, weighted = bf16_projection(x, ww, weights, D, INDEX_HEADS, INDEX_HEADS, x_ready)
+    weights, weighted = bf16_projection(x, ww, weights, D, INDEX_HEADS, 16, x_ready)
     return data, scales, weights, packed, weighted
 
 
@@ -162,7 +163,8 @@ def collect_query_ids(
         low = wait_query_group(signal, request, state, rank, offset, section, tp, rows, 0, 4, sent)
     if tp > 5:
         high = wait_query_group(signal, request, state, rank, offset, section, tp, rows, 4, 7, sent)
-    with pl.spmd(rows, name_hint="index_query_owner_read", deps=[low, high, selected]) as ready:
+    with pl.spmd(rows, name_hint="index_query_owner_read", deps=[low, high, selected],
+                 allow_early_resolve=True) as ready:
         row = pl.tile.get_block_idx()
         epoch = pl.read(state, [0]) + offset
         lane = (epoch - 1) % LANES
@@ -196,26 +198,26 @@ def merge_index_rows(
                           scanned, 0, section, tp, 3 * tp, reusable, offset)
         low, high = wait_peers_after(signal, rank, state, tp, section, 3 * tp, 0, offset, sent)
         candidates = pl.create_tensor([tp * rows, 2 * keep], dtype=pl.INT32)
-        with pl.spmd(tp, name_hint="index_shard_read", deps=[low, high, scanned]) as staged:
-            peer = pl.tile.get_block_idx()
+        read_workers = pl.min(tp * rows, pl.system.available_aiv_count())
+        with pl.spmd(read_workers, name_hint="index_shard_read", deps=[low, high, scanned],
+                     allow_early_resolve=True) as staged:
             epoch = pl.read(state, [0]) + offset
-            base = ((epoch - 1) % LANES * tp + peer) * rows
-            for row in pl.range(rows):
-                for col in pl.range(0, 2 * keep, WIRE_TILE):
-                    if peer == rank:
-                        value = pl.load(local, [row, col], [1, WIRE_TILE])
-                    else:
-                        value = pl.load(window, [base + row, col], [1, WIRE_TILE])
-                    pl.store(value, [peer * rows + row, col], candidates)
-        scratch = pl.create_tensor([rows, 2 * keep], dtype=pl.INT32)
+            band = (epoch - 1) % LANES * tp * rows
+            for item in pl.range(pl.tile.get_block_idx(), tp * rows, read_workers):
+                peer = item // rows
+                row = item % rows
+                if peer == rank:
+                    value = pl.load(local, [row, 0], [1, 2 * keep])
+                else:
+                    value = pl.load(window, [band + item, 0], [1, 2 * keep])
+                pl.store(value, [item, 0], candidates)
         with pl.spmd(rows, name_hint="index_shard_merge", deps=[staged], allow_early_resolve=True) as selection:
-            scratch, out = _merge(candidates, request, pages, scratch, out, rows, keep, tp,
+            out = _merge(candidates, request, pages, out, rows, keep, tp,
                                   page_rows, page_count, history, ratio, physical)
         merged_task = selection
     else:
-        scratch = pl.create_tensor([rows, 2 * keep], dtype=pl.INT32)
         with pl.spmd(rows, name_hint="index_local_merge", deps=[scanned], allow_early_resolve=True) as selection:
-            scratch, out = _merge(local, request, pages, scratch, out, rows, keep, 1,
+            out = _merge(local, request, pages, out, rows, keep, 1,
                                   page_rows, page_count, history, ratio, physical)
         merged_task = selection
     return out, merged_task
@@ -237,7 +239,8 @@ def select_index(
     planned = pl.system.task_invalid()
     plan = pl.create_tensor([rows, POOL + 16], dtype=pl.INT32)
     if reindex:
-        with pl.spmd(rows, name_hint="index_plan_reindex_pool", deps=[pool_ready]) as ready:
+        with pl.spmd(rows, name_hint="index_plan_reindex_pool", deps=[pool_ready],
+                     allow_early_resolve=True) as ready:
             plan = _plan(pool_input, request, pages, plan, page_rows, page_count, history)
         planned = ready
     scratch = pl.create_tensor([rows, STAGE_WIDTH], dtype=pl.UINT8)
@@ -270,9 +273,10 @@ def select_index(
             logical = pl.create_tensor([rows, TOP], dtype=pl.INT32)
             logical, gathered = collect_query_ids(chosen, row_window, signal, request, logical, state, rank, offset,
                                                    tp, rows, TOP, 0, selected, reusable)
-            with pl.spmd(rows, name_hint="index_remap_local_pages", deps=[gathered],
+            remap_workers = pl.min(rows * (TOP // 64), pl.system.available_aiv_count())
+            with pl.spmd(remap_workers, name_hint="index_remap_local_pages", deps=[gathered],
                          allow_early_resolve=True) as top_tid:
-                top = _remap(logical, request, pages, top, page_rows, page_count, history, ratio)
+                top = _remap(logical, request, pages, top, page_rows, page_count, history, ratio, rows)
         if coarse:
             chosen_pool = pl.create_tensor([rows, POOL], dtype=pl.INT32)
             chosen_pool, selected_pool = merge_index_rows(

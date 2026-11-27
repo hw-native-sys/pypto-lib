@@ -7,9 +7,11 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
+#include <pto/pto-inst.hpp>
 #include "phase2_codec.hpp"
 
 using namespace dsv41;
+using namespace pto;
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
@@ -26,12 +28,28 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int count = 0;
     bool identity = blocks <= Pool;
     int page_rows = args[4], page_count = args[5], history = args[6];
+    using Input = Tile<TileType::Vec, int32_t, 1, Pool>;
+    using Plan = Tile<TileType::Vec, int32_t, 1, Pool + 16>;
+    using Source = GlobalTensor<int32_t, TileShape2D<int32_t, 1, Pool>, BaseShape2D<int32_t, 1, Pool>>;
+    using Destination = GlobalTensor<int32_t, TileShape2D<int32_t, 1, Pool + 16>,
+                                    BaseShape2D<int32_t, 1, Pool + 16>>;
+    Input pool;
+    Plan plan;
+    TASSIGN(pool, 0);
+    TASSIGN(plan, Pool * sizeof(int32_t));
+    Source src(source);
+    TLOAD(pool, src);
+    TEXPANDS(plan, -1);
+    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
     for (int i = 0; i < Pool; ++i) {
-        int id = source[i];
+        int id = pool.GetValue(i);
         if (id < 0) break;
         if (id >= blocks) continue;
         identity = identity && id == count;
-        out[count++] = id;
+        plan.SetValue(count++, id);
     }
     identity = identity && count == blocks;
     int committed_pages = (request[0] + page_rows - 1) / page_rows;
@@ -40,9 +58,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         identity = pages[page] >= 0 && pages[page] < history / page_rows;
         if (page > 0) identity = identity && pages[page] == pages[page - 1] + 1;
     }
-    for (int i = count; i < Pool; ++i) out[i] = -1;
-    out[Pool] = identity;
-    out[Pool + 1] = count;
-    flush_row(out, (Pool + 16) * sizeof(int));
+    plan.SetValue(Pool, identity);
+    plan.SetValue(Pool + 1, count);
+    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    Destination dst(out);
+    TSTORE(dst, plan);
+    pipe_barrier(PIPE_MTE3);
 #endif
 }

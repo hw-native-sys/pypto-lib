@@ -20,7 +20,6 @@ from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 
 UNION_TILE = 160
 Q_TILE = 16
-PV_TILE = HEAD_DIM
 KEY_TILE = 32
 WINDOW_PARTS = UNION_TILE // KEY_TILE
 STATS_TILE = 16
@@ -48,7 +47,8 @@ def attend_partials(
     numerator = pl.create_tensor([rows * parts * padded_heads, HEAD_DIM], dtype=pl.FP32)
     stats = pl.create_tensor([rows * parts * padded_heads, STATS_TILE], dtype=pl.FP32)
     workers = pl.min(rows * parts * (padded_heads // Q_TILE), pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="decode_attend", deps=[query_ready, slots_ready, cache_ready]) as ready:
+    with pl.spmd(workers, name_hint="decode_attend", deps=[query_ready, slots_ready, cache_ready],
+                 allow_early_resolve=True) as ready:
         numerator, stats = _attend(query, cache, slots, keys, positions, union, remap, count, numerator, stats,
                                     rows, heads, padded_heads, parts, capacity, layout)
     return numerator, stats, ready
@@ -71,58 +71,27 @@ def window_partials(
                            query_ready, start, published)
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "swa_merge.cpp", include_dirs=(pto_isa_include_dir(),))
+def _merge_attention(
+    numerator: pl.Tensor, stats: pl.Tensor, compressed: pl.Tensor, compressed_stats: pl.Tensor,
+    sink: pl.Tensor, output: pl.Out[pl.Tensor], rows: pl.Scalar[pl.INDEX], heads: pl.Scalar[pl.INDEX],
+    padded: pl.Scalar[pl.INDEX], parts: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return output
+
+
 @pl.jit.inline(auto_scope=False)
 def merge_attention(
     numerator: pl.Tensor, stats: pl.Tensor, compressed: pl.Tensor, compressed_stats: pl.Tensor,
     sink: pl.Tensor, output: pl.Tensor, heads: pl.constexpr, rows: pl.constexpr,
     parts: pl.constexpr, window_ready: pl.Scalar[pl.TASK_ID], compressed_ready: pl.Scalar[pl.TASK_ID],
 ):
-    out = pl.reshape(output[0:rows, :], [rows * heads, HEAD_DIM])
     padded_heads = (heads + Q_TILE - 1) // Q_TILE * Q_TILE
-    chunks = UNION_TILE // KEY_TILE
-    merge_items = rows * heads * (HEAD_DIM // PV_TILE)
-    merge_workers = pl.min(merge_items, 2 * pl.system.available_cluster_count())
-    with pl.spmd(merge_workers, name_hint="swa_merge_chunks", deps=[window_ready, compressed_ready]) as done:
-        for item in pl.range(pl.tile.get_block_idx(), merge_items, merge_workers):
-            row = item // (HEAD_DIM // PV_TILE)
-            col = item % (HEAD_DIM // PV_TILE) * PV_TILE
-            token = row // heads
-            head = row % heads
-            sink_score = pl.read(sink, [0, head])
-            common_max = sink_score
-            for part in pl.range(chunks):
-                source = (token * chunks + part) * padded_heads + head
-                if pl.read(stats, [source, 1]) > 0.0:
-                    common_max = pl.max(common_max, pl.read(stats, [source, 0]))
-            for part in pl.range(parts):
-                source = (token * parts + part) * padded_heads + head
-                if pl.read(compressed_stats, [source, 1]) > 0.0:
-                    common_max = pl.max(common_max, pl.read(compressed_stats, [source, 0]))
-            zero = pl.full([1, STATS_TILE], dtype=pl.FP32, value=0.0)
-            sink_norm = pl.exp(pl.add(zero, sink_score - common_max))
-            denominator = pl.read(sink_norm, [0, 0])
-            result = pl.full([1, PV_TILE], dtype=pl.FP32, value=0.0)
-            for part in pl.range(chunks):
-                source = (token * chunks + part) * padded_heads + head
-                count = pl.read(stats, [source, 1])
-                if count > 0.0:
-                    delta = pl.read(stats, [source, 0]) - common_max
-                    correction = pl.read(pl.exp(pl.add(zero, delta)), [0, 0])
-                    denominator = denominator + correction * count
-                    local_pv = numerator[source : source + 1, col : col + PV_TILE]
-                    result = pl.add(result, pl.mul(local_pv, correction))
-            for part in pl.range(parts):
-                source = (token * parts + part) * padded_heads + head
-                count = pl.read(compressed_stats, [source, 1])
-                if count > 0.0:
-                    delta = pl.read(compressed_stats, [source, 0]) - common_max
-                    correction = pl.read(pl.exp(pl.add(zero, delta)), [0, 0])
-                    denominator = denominator + correction * count
-                    local_pv = compressed[source : source + 1, col : col + PV_TILE]
-                    result = pl.add(result, pl.mul(local_pv, correction))
-            inv_total = pl.recip(pl.add(zero, denominator))
-            result = pl.mul(result, pl.read(inv_total, [0, 0]))
-            out[row : row + 1, col : col + PV_TILE] = pl.cast(result, pl.BF16, mode="rint")
+    workers = pl.min(rows * heads, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="swa_merge_chunks", deps=[window_ready, compressed_ready],
+                 allow_early_resolve=True) as done:
+        output = _merge_attention(numerator, stats, compressed, compressed_stats, sink, output,
+                                  rows, heads, padded_heads, parts)
     return output, done
 
 

@@ -7,9 +7,31 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
+#include <pto/pto-inst.hpp>
 #include "dspark_state.hpp"
 
 using namespace dsv41;
+using namespace pto;
+
+#ifdef __DAV_VEC__
+namespace {
+template <int Bytes>
+__aicore__ inline void promote_row(__gm__ uint8_t* dst, __gm__ uint8_t* src)
+{
+    constexpr int Padded = (Bytes + 31) / 32 * 32;
+    Tile<TileType::Vec, uint8_t, 1, Padded, BLayout::RowMajor, 1, Bytes> tile;
+    using Row = GlobalTensor<uint8_t, TileShape2D<uint8_t, 1, Bytes>, BaseShape2D<uint8_t, 1, Bytes>>;
+    TASSIGN(tile, 0);
+    Row input(src), output(dst);
+    TLOAD(tile, input);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    TSTORE(output, tile);
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+}
+}  // namespace
+#endif
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
@@ -27,36 +49,35 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int pages_per_source = args[9];
     int pos = request[0];
     int accepted = acceptance[Accepted];
-    for (int layer = get_block_idx(args); layer < TargetLayers + 4; layer += get_block_num(args)) {
-        if (layer < TargetLayers) {
-            auto* base = reinterpret_cast<__gm__ uint32_t*>(cache + layer * WindowCarrier * CacheBytes);
+    const int workers = get_block_num(args);
+    for (int job = get_block_idx(args); job < TargetLayers + 4 * accepted; job += workers) {
+        if (job < TargetLayers) {
+            auto* base = cache + job * WindowCarrier * CacheBytes;
             for (int row = 0; row < accepted; ++row) {
                 int committed = (pos + row) % Window;
-                copy_words(base + committed * (CacheBytes / 4), base + (Window + row) * (CacheBytes / 4), CacheBytes / 4);
+                promote_row<CacheBytes>(base + committed * CacheBytes, base + (Window + row) * CacheBytes);
             }
         } else {
-            int source = layer - TargetLayers;
+            int source = (job - TargetLayers) / accepted;
+            int row = (job - TargetLayers) % accepted;
             int ratio = source == 3 ? 1 : 2;
             int page_size = source == 3 ? 128 : 64;
-            for (int row = 0; row < accepted; ++row) {
-                int absolute = pos + row;
-                if (ratio == 2) {
-                    copy_words(ring + (source * Ring + absolute % Ring) * RingWidth,
-                               journal + (source * M + row) * RingWidth, RingWidth);
-                }
-                if ((absolute + 1) % ratio != 0) continue;
-                int logical = absolute / ratio;
-                int page = logical / page_size;
-                if (page >= pages_per_source) continue;
-                int target = pages[source * pages_per_source + page];
-                if (target < 0 || target >= history / page_size) continue;
-                int dst = source * per_source + target * page_size + logical % page_size;
-                int src = source * per_source + history + row;
-                copy_words(reinterpret_cast<__gm__ uint32_t*>(cmp + dst * CmpBytes),
-                           reinterpret_cast<__gm__ uint32_t*>(cmp + src * CmpBytes), CmpBytes / 4);
-                copy_words(reinterpret_cast<__gm__ uint32_t*>(idx + dst * IndexBytes),
-                           reinterpret_cast<__gm__ uint32_t*>(idx + src * IndexBytes), IndexBytes / 4);
+            int absolute = pos + row;
+            if (ratio == 2) {
+                promote_row<RingWidth * sizeof(float)>(
+                    reinterpret_cast<__gm__ uint8_t*>(ring + (source * Ring + absolute % Ring) * RingWidth),
+                    reinterpret_cast<__gm__ uint8_t*>(journal + (source * M + row) * RingWidth));
             }
+            if ((absolute + 1) % ratio != 0) continue;
+            int logical = absolute / ratio;
+            int page = logical / page_size;
+            if (page >= pages_per_source) continue;
+            int target = pages[source * pages_per_source + page];
+            if (target < 0 || target >= history / page_size) continue;
+            int dst = source * per_source + target * page_size + logical % page_size;
+            int src = source * per_source + history + row;
+            promote_row<CmpBytes>(cmp + dst * CmpBytes, cmp + src * CmpBytes);
+            promote_row<IndexBytes>(idx + dst * IndexBytes, idx + src * IndexBytes);
         }
     }
 #endif

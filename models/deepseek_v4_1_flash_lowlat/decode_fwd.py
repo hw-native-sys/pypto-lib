@@ -351,7 +351,6 @@ def audit_target_codegen(output, args):
     audit_collective_codegen(output, args.tp, args.comm_mode)
     root = Path(output)
     orchestration, = root.glob("next_levels/*/orchestration/*.cpp")
-    unit = orchestration.parent.parent
     text = orchestration.read_text()
     embed = text.find("Spmd embed_tokens")
     if embed < 0 or text[:embed].count("Spmd engram_cycle_lookup") != 2:
@@ -372,21 +371,21 @@ def audit_target_codegen(output, args):
     shard_merges = [part for part in fragments if part.startswith("index_shard_merge")]
     if not all(any(f"add_scalar((uint64_t){keep})" in part for part in shard_merges) for keep in (TOP, POOL)):
         raise RuntimeError("expected separate L20 row and coarse merges")
-    for prefix in ("engram_cycle_lookup", "compress_publish_provisional", "index_query_owner_publish"):
+    for prefix in ("engram_cycle_lookup", "compress_publish_provisional", "index_plan_reindex_pool",
+                   "_attend", "swa_merge_chunks"):
         producers = [part for part in fragments if part.startswith(prefix)]
         if not producers or any(".set_allow_early_resolve(true)" not in part for part in producers):
             raise RuntimeError(f"missing early resolve on {prefix}")
-    if "index_query_owner_wait" not in text or "release_lane" not in text:
-        raise RuntimeError("expected owner waiters and scoped release acknowledgements")
-    if args.tp == 8:
-        wait_sites = sum(part.startswith("index_query_owner_wait") for part in fragments)
-        wait_sizes = set()
-        for program in (unit / "ptoas").glob("index_query_owner_wait*.pto"):
-            body = program.read_text()
-            for begin, end in re.findall(r" = %c(\d+)_index to %c(\d+)_index step %c1_index", body):
-                wait_sizes.add((int(begin), int(end)))
-        if wait_sites != 4 or wait_sizes != {(0, 4), (4, 7)}:
-            raise RuntimeError("expected 4+3 owner waiters at both query-owner sites")
+    if "index_query_owner_wait" in text:
+        raise RuntimeError("target index sources must use sequence shards")
+    if args.tp > 1:
+        shard_reads = [part for part in fragments if part.startswith("index_shard_read")]
+        if len(shard_reads) != 4 or len(shard_merges) != 4:
+            raise RuntimeError("expected one shard exchange per index selection, including the coarse pool")
+        if any(".set_allow_early_resolve(true)" not in part for part in shard_reads):
+            raise RuntimeError("missing early resolve on index shard reads")
+        if "release_lane" not in text:
+            raise RuntimeError("missing scoped index exchange acknowledgements")
 
 
 def run_fixture(g, mode, *, token_ids=None, anchor=128):
