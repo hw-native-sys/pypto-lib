@@ -13,13 +13,25 @@
 import pypto.language as pl
 import torch
 from golden import ScalarSpec, TensorSpec
+from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.config import D, INTER
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
 from models.deepseek_v4_1_flash_lowlat.expert_routed import golden_hidden
-from models.deepseek_v4_1_flash_lowlat.projection import activate, project
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, _project, activate
 from models.deepseek_v4_1_flash_lowlat.utils import FP8, activation_values, quantize_activation, weight_fixture, weight_values
 from models.deepseek_v4_1_flash_lowlat.validation import validate
+
+SHARED_CLUSTERS = 6
+SHARED_W2_TILE = 160
+
+
+@pl.jit.extern(core_type="aic", source=KERNELS / "moe_shared_w13.cpp", include_dirs=(pto_isa_include_dir(),))
+def _shared_w13(
+    a: pl.Tensor, a_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
+    gate: pl.Out[pl.Tensor], up: pl.Out[pl.Tensor], k: pl.Scalar[pl.INDEX], inter: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return gate, up
 
 
 @pl.jit.inline(auto_scope=False)
@@ -27,13 +39,27 @@ def shared_hidden(
     a: pl.Tensor, a_scale: pl.Tensor, ones: pl.Tensor, counts: pl.Tensor,
     w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
     inter: pl.constexpr, valid: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
+    budget: pl.Scalar[pl.INDEX],
 ):
-    """Launch both MXFP8 projections directly from the shared normalized activation."""
-    g = pl.create_tensor([M_TILE, inter], dtype=pl.BF16)
-    u = pl.create_tensor([M_TILE, inter], dtype=pl.BF16)
-    g, gp = project(a, a_scale, w1, s1, g, D, inter, 1, 0, 64, ready)
-    u, up = project(a, a_scale, w3, s3, u, D, inter, 1, 0, 64, ready)
-    return activate(g, u, ones, counts, inter, valid, 1, gp, up)
+    """Share a bounded Cube grid between the two independent projections."""
+    gate = pl.create_tensor([M_TILE, inter], dtype=pl.BF16)
+    up = pl.create_tensor([M_TILE, inter], dtype=pl.BF16)
+    workers = pl.min(pl.min(2 * ((inter + 127) // 128), budget), pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="shared_w13", deps=[ready]) as projected:
+        gate, up = _shared_w13(a, a_scale, w1, s1, w3, s3, gate, up, D, inter)
+    return activate(gate, up, ones, counts, inter, valid, 1, projected, projected)
+
+
+@pl.jit.inline(auto_scope=False)
+def shared_down(
+    a: pl.Tensor, a_scale: pl.Tensor, w: pl.Tensor, w_scale: pl.Tensor,
+    out: pl.Tensor, inter: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
+    budget: pl.Scalar[pl.INDEX],
+):
+    workers = pl.min(budget, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="shared_w2", deps=[ready]) as projected:
+        out = _project(a, a_scale, w, w_scale, out, inter, D, 1, 1, SHARED_W2_TILE, 0, D)
+    return out, projected
 
 
 @pl.jit(auto_scope=False)
@@ -44,8 +70,9 @@ def shared_entry(
 ):
     """Compile the shared W13, activation, and W2 operators."""
     start = pl.system.task_invalid()
-    h, hs, ready = shared_hidden(a, a_scale, ones, counts, w1, s1, w3, s3, inter, valid, start)
-    out, _ = project(h, hs, w2, s2, out, inter, D, 1, 1, 160, ready)
+    budget = SHARED_CLUSTERS * (1 + inter // INTER)
+    h, hs, ready = shared_hidden(a, a_scale, ones, counts, w1, s1, w3, s3, inter, valid, start, budget)
+    out, _ = shared_down(h, hs, w2, s2, out, inter, ready, budget)
     return out
 
 

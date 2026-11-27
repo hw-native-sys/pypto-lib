@@ -12,76 +12,60 @@
 import pypto.language as pl
 import torch
 from golden import ScalarSpec, TensorSpec
+from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, ROUTE_SCALE, ROUTE_TOPK
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, VERIFY_ROWS
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
-GATE_N_TILE = 16
 GATE_K_TILE = 256
-GATE_SPLITS = 2
+GATE_SPLITS = 4
 GATE_SPLIT_K = D // GATE_SPLITS
 ROUTE_STRIDE = 8
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "moe_gate_route.cpp", include_dirs=(pto_isa_include_dir(),))
+def _gate_route(
+    logits: pl.Tensor, bias: pl.Tensor, active: pl.Tensor,
+    ids: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor], expert_ids: pl.Out[pl.Tensor], counts: pl.Out[pl.Tensor],
+    tokens: pl.Out[pl.Tensor], slot_weights: pl.Out[pl.Tensor], reverse: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX], experts: pl.Scalar[pl.INDEX], topk: pl.Scalar[pl.INDEX],
+    max_routes: pl.Scalar[pl.INDEX], guard_inactive: pl.Scalar[pl.INDEX], route_scale: pl.Scalar[pl.FP32],
+) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor]:
+    return ids, weights, expert_ids, counts, tokens, slot_weights, reverse
 
 
 @pl.jit.inline(auto_scope=False)
 def gate(
     x: pl.Tensor, w: pl.Tensor, bias: pl.Tensor, ids: pl.Tensor, weights: pl.Tensor,
+    expert_ids: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor, slot_weights: pl.Tensor, reverse: pl.Tensor,
     rows: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
-    experts_count: pl.constexpr, route_topk: pl.constexpr,
+    experts_count: pl.constexpr, route_topk: pl.constexpr, max_routes: pl.constexpr,
     active: pl.Tensor, guard_inactive: pl.constexpr,
 ):
     """Route with FP32 scores and BF16 operands without materializing enlarged weights."""
     logits = pl.create_tensor([GATE_SPLITS * M_TILE, experts_count], dtype=pl.FP32)
-    workers = pl.min(GATE_SPLITS * (experts_count // GATE_N_TILE), pl.system.available_cluster_count())
+    n_tile = experts_count // 8
+    workers = pl.min(8 * GATE_SPLITS, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="gate_scores", deps=[ready]) as scored:
         worker = pl.tile.get_block_idx()
-        for work in pl.range(worker, GATE_SPLITS * (experts_count // GATE_N_TILE), workers):
-            split = work // (experts_count // GATE_N_TILE)
-            col = work % (experts_count // GATE_N_TILE) * GATE_N_TILE
+        for work in pl.range(worker, 8 * GATE_SPLITS, workers):
+            split = work // 8
+            col = work % 8 * n_tile
             begin = split * GATE_SPLIT_K
-            acc = pl.create_tensor([M_TILE, GATE_N_TILE], dtype=pl.FP32)
+            acc = pl.create_tensor([M_TILE, n_tile], dtype=pl.FP32)
             for local in pl.range(0, GATE_SPLIT_K, GATE_K_TILE):
                 k = begin + local
                 lhs = x[:, k : k + GATE_K_TILE]
-                rhs = w[col : col + GATE_N_TILE, k : k + GATE_K_TILE]
+                rhs = w[col : col + n_tile, k : k + GATE_K_TILE]
                 acc = pl.matmul_acc(acc, lhs, rhs, b_trans=True, init_cond=(local == 0))
-            logits[split * M_TILE : (split + 1) * M_TILE, col : col + GATE_N_TILE] = acc
-    with pl.spmd(rows, name_hint="gate_select", deps=[scored]) as selected:
-        row = pl.tile.get_block_idx()
-        should_route = True
-        if guard_inactive:
-            should_route = pl.read(active, [0, 0]) == rows
-        ids_out = pl.full([1, ROUTE_STRIDE], dtype=pl.INT32, value=-1)
-        route_weights = pl.full([1, ROUTE_STRIDE], dtype=pl.FP32, value=0.0)
-        if should_route:
-            logit = logits[row : row + 1, :]
-            logit = pl.add(logit, logits[M_TILE + row : M_TILE + row + 1, :])
-            zero = pl.full([1, experts_count], dtype=pl.FP32, value=0.0)
-            stable_tail = pl.exp(pl.neg(pl.abs(logit)))
-            main = pl.add(pl.maximum(logit, zero), pl.log(pl.add(stable_tail, 1.0)))
-            floor_weight = pl.minimum(pl.maximum(pl.sub(pl.neg(logit), 10.0), zero), 1.0)
-            floor = pl.mul(floor_weight, pl.exp(pl.minimum(logit, zero)))
-            scores = pl.sqrt(pl.maximum(main, floor))
-            biased = pl.add(scores, bias[:, :])
-            selection = pl.full([8, experts_count], dtype=pl.FP32, value=-3.402823e38)
-            selection[0:1, :] = biased
-            picked = pl.full([1, ROUTE_STRIDE], dtype=pl.FP32, value=0.0)
-            total = pl.cast(0.0, pl.FP32)
-            for route in pl.range(route_topk):
-                index = pl.read(pl.row_argmax(selection), [0, 0])
-                value = pl.read(scores, [0, index])
-                pl.write(selection, [0, index], -3.402823e38)
-                pl.write(ids_out, [0, route], index)
-                pl.write(picked, [0, route], value)
-                total = total + value
-
-            safe_total = pl.add(pl.full([1, ROUTE_STRIDE], dtype=pl.FP32, value=0.0), total)
-            factor = pl.recip(safe_total)
-            route_weights = pl.mul(pl.mul(picked, factor), ROUTE_SCALE)
-        ids[row : row + 1, :] = ids_out
-        weights[row : row + 1, :] = route_weights
-    return ids, weights, selected
+            logits[split * M_TILE : (split + 1) * M_TILE, col : col + n_tile] = acc
+    with pl.spmd(1, name_hint="moe_gate_route", deps=[scored]) as planned:
+        ids, weights, expert_ids, counts, tokens, slot_weights, reverse = _gate_route(
+            logits, bias, active, ids, weights, expert_ids, counts, tokens, slot_weights, reverse,
+            rows, experts_count, route_topk, max_routes, guard_inactive, ROUTE_SCALE)
+    return ids, weights, planned
 
 
 @pl.jit.inline(auto_scope=False)
@@ -160,8 +144,8 @@ def gate_entry(
 ):
     """Route a batch-one input and produce compact expert token lists."""
     start = pl.system.task_invalid()
-    ids, weights, ready = gate(x, w, bias, ids, weights, rows, start, experts_count, route_topk, ids, False)
-    route_group(ids, weights, expert_ids, counts, tokens, route_weight, reverse, rows, ready, route_topk, max_routes)
+    ids, weights, _ = gate(x, w, bias, ids, weights, expert_ids, counts, tokens, route_weight, reverse,
+                           rows, start, experts_count, route_topk, max_routes, ids, False)
     return ids, weights, expert_ids, counts, tokens, route_weight, reverse
 
 

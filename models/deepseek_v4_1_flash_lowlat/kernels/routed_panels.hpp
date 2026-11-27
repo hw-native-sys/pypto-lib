@@ -14,12 +14,18 @@
 namespace dsv41 {
 constexpr int StreamK = 256;
 constexpr int StreamL0K = 128;
-constexpr int ScaleStageK = 4096;
+constexpr int ScaleStageK = 5120;
 constexpr int RawSlots = 4;
 constexpr int L1Slots = 2;
+constexpr int WeightStageK = 2 * StreamK;
 constexpr int WeightL1 = 65536;
+constexpr int ActivationL1 = WeightL1 + L1Slots * WeightStageK * 256;
+constexpr int L0Pitch = 32768;
 constexpr int FreeEvent = 1;
 constexpr int ReadyEvent = 0;
+static_assert(StreamL0K * 256 <= L0Pitch);
+static_assert(4096 + ScaleStageK * 256 / Group <= WeightL1);
+static_assert(ActivationL1 + M * ScaleStageK <= 512 * 1024);
 
 __aicore__ inline int panel_width(int remaining)
 {
@@ -35,6 +41,11 @@ __aicore__ inline int stream_offset(int k, int step)
     return offset;
 }
 
+__aicore__ inline int stream_steps(int k)
+{
+    return (k + StreamK - 1) / StreamK + (k % StreamK == 192);
+}
+
 #ifdef __DAV_VEC__
 template <int NT, int KK>
 __aicore__ inline void stream_load(__gm__ uint8_t* b, int offset, int slot)
@@ -46,7 +57,7 @@ __aicore__ inline void stream_load(__gm__ uint8_t* b, int offset, int slot)
     Raw packed;
     TASSIGN(packed, slot * RawPitch);
     Dense source(b + offset * NT / 2 + get_subblockid() * Half * NT / 2);
-    TLOAD<TLoadL2Hint::NotAllocKeep>(packed, source);
+    TLOAD(packed, source);
     set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
 }
 
@@ -61,7 +72,7 @@ __aicore__ inline void stream_prefetch(__gm__ uint8_t* b, int k, int offset, int
 
 template <int NT, int KK>
 __aicore__ inline void stream_insert(
-    __gm__ uint8_t* b, int k, int step, int offset, bool stage_l1, bool use_cube, bool reload)
+    __gm__ uint8_t* next, int next_offset, int k, int step, bool last)
 {
     constexpr int Half = KK / 2;
     constexpr int RawPitch = StreamK * NT / 4;
@@ -72,49 +83,76 @@ __aicore__ inline void stream_insert(
     Packed packed;
     NZ converted;
     const int raw_slot = step % RawSlots;
-    const int dst_slot = step % L1Slots;
+    const int dst_slot = step % 2;
+    const int weight_slot = (step / 2) % L1Slots;
+    const int weight_offset = (step % 2) * StreamK;
     const auto raw_event = static_cast<event_t>(raw_slot);
     const auto dst_event = static_cast<event_t>(dst_slot);
     TASSIGN(packed, raw_slot * RawPitch);
     TASSIGN(converted, RawSlots * RawPitch + dst_slot * ConvertedPitch);
     wait_flag(PIPE_MTE2, PIPE_V, raw_event);
-    if (stage_l1 && step >= L1Slots) wait_flag(PIPE_MTE3, PIPE_V, dst_event);
+    if (step >= L1Slots) wait_flag(PIPE_MTE3, PIPE_V, dst_event);
     TCVT(converted, packed, RoundMode::CAST_RINT);
-    if (reload) {
+    if (next != nullptr) {
         set_flag(PIPE_V, PIPE_MTE2, raw_event);
         wait_flag(PIPE_V, PIPE_MTE2, raw_event);
-        stream_prefetch<NT>(b, k, stream_offset(k, step + RawSlots), raw_slot);
+        stream_prefetch<NT>(next, k, next_offset, raw_slot);
     }
-    if (stage_l1) {
-        set_flag(PIPE_V, PIPE_MTE3, dst_event);
-        wait_flag(PIPE_V, PIPE_MTE3, dst_event);
-        if (use_cube && step >= L1Slots) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * dst_slot);
-        MatNZ<F, KK, NT> dst;
-        TASSIGN(dst, WeightL1 + dst_slot * StreamK * NT);
-        TINSERT(dst, converted, get_subblockid() * Half, 0);
-        if (use_cube) set_intra_block(PIPE_MTE3, ReadyEvent + 2 * dst_slot);
-        set_flag(PIPE_MTE3, PIPE_V, dst_event);
-    }
+    set_flag(PIPE_V, PIPE_MTE3, dst_event);
+    wait_flag(PIPE_V, PIPE_MTE3, dst_event);
+    if (weight_offset == 0 && step >= 2 * L1Slots)
+        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * weight_slot);
+    MatNZ<F, WeightStageK, NT> dst;
+    TASSIGN(dst, WeightL1 + weight_slot * WeightStageK * NT);
+    TINSERT(dst, converted, weight_offset + get_subblockid() * Half, 0);
+    if (weight_offset != 0 || last) set_intra_block(PIPE_MTE3, ReadyEvent + 2 * weight_slot);
+    set_flag(PIPE_MTE3, PIPE_V, dst_event);
 }
 
+struct PackedCursor {
+    int slice = 0;
+    int panel = 0;
+
+    __aicore__ void advance(int slices, int panels)
+    {
+        if (++slice == slices) {
+            slice = 0;
+            if (++panel == panels) panel = 0;
+        }
+    }
+};
+
 template <int NT>
-__aicore__ inline void stream_weight(__gm__ uint8_t* b, int k, bool stage_l1 = true, bool use_cube = true)
+__aicore__ inline void stream_weight(__gm__ uint8_t* b, int k, int panels = 1, int repeats = 1)
 {
-    for (int slot = 0; slot < RawSlots && stream_offset(k, slot) < k; ++slot) {
-        stream_prefetch<NT>(b, k, stream_offset(k, slot), slot);
+    const int steps = stream_steps(k);
+    const int total = steps * panels * repeats;
+    const int panel_bytes = k * NT / 2;
+    PackedCursor current, future;
+    for (int slot = 0; slot < RawSlots && slot < total; ++slot) {
+        stream_prefetch<NT>(b + future.panel * panel_bytes, k, stream_offset(k, future.slice), slot);
+        future.advance(steps, panels);
     }
-    int step = 0;
-    for (int offset = 0; offset < k; ++step) {
-        const bool reload = stream_offset(k, step + RawSlots) < k;
+    for (int step = 0; step < total; ++step) {
+        const int offset = stream_offset(k, current.slice);
+        auto* next = step + RawSlots < total ? b + future.panel * panel_bytes : nullptr;
+        const int next_offset = stream_offset(k, future.slice);
+        const bool last = step + 1 == total;
         const int kk = panel_width(k - offset);
-        if (kk == StreamK) stream_insert<NT, StreamK>(b, k, step, offset, stage_l1, use_cube, reload);
-        else if (kk == StreamL0K) stream_insert<NT, StreamL0K>(b, k, step, offset, stage_l1, use_cube, reload);
-        else stream_insert<NT, KTile>(b, k, step, offset, stage_l1, use_cube, reload);
-        offset += kk;
+        if (kk == StreamK) stream_insert<NT, StreamK>(next, next_offset, k, step, last);
+        else if (kk == StreamL0K) stream_insert<NT, StreamL0K>(next, next_offset, k, step, last);
+        else stream_insert<NT, KTile>(next, next_offset, k, step, last);
+        current.advance(steps, panels);
+        future.advance(steps, panels);
     }
-    for (int i = 0; stage_l1 && i < L1Slots && i < step; ++i) {
-        int slot = (step - 1 - i) % L1Slots;
-        if (use_cube) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * slot);
+    const int stages = (total + 1) / 2;
+    // Drain both L1 slots before a subsequent weight stream reuses the ring.
+    for (int i = 0; i < L1Slots && i < stages; ++i) {
+        int slot = (stages - 1 - i) % L1Slots;
+        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * slot);
+    }
+    for (int i = 0; i < L1Slots && i < total; ++i) {
+        int slot = (total - 1 - i) % L1Slots;
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
     }
     pipe_barrier(PIPE_ALL);
@@ -122,6 +160,8 @@ __aicore__ inline void stream_weight(__gm__ uint8_t* b, int k, bool stage_l1 = t
 #endif
 
 #ifdef __DAV_CUBE__
+using ActivationStage = Tile<TileType::Mat, F, M, ScaleStageK, BLayout::ColMajor, M, DYNAMIC,
+                             SLayout::RowMajor, 512>;
 template <int NT>
 using BScaleStage = Tile<TileType::Mat, S, ScaleStageK / Group, NT, BLayout::ColMajor,
                          DYNAMIC, NT, SLayout::ColMajor, 32>;
@@ -130,7 +170,8 @@ using AScaleStage = Tile<TileType::Mat, S, M, ScaleStageK / Group, BLayout::RowM
 
 template <int NT>
 __aicore__ inline void load_scale_stage(
-    AScaleStage &a, BScaleStage<NT> &b, __gm__ S* as, __gm__ S* bs, int k, int n, int col, int offset)
+    AScaleStage &a, BScaleStage<NT> &b, __gm__ S* as, __gm__ S* bs, int k, int n, int col, int offset,
+    bool load_a, bool load_b)
 {
     const int q = k / Group;
     const int begin = offset / Group;
@@ -141,82 +182,113 @@ __aicore__ inline void load_scale_stage(
     using BScaleGM = GM<S, DYNAMIC, NT, Layout::MX_B_NN>;
     AScaleGM ag(as + begin * M, typename AScaleGM::Shape(M, valid), typename AScaleGM::Stride(M, q));
     BScaleGM bg(bs + col * q + begin * 16, typename BScaleGM::Shape(valid, NT), typename BScaleGM::Stride(q, n));
-    TLOAD(a, ag);
-    TLOAD(b, bg);
+    if (load_a) TLOAD(a, ag);
+    if (load_b) TLOAD(b, bg);
 }
 
-template <int NT, int KK, int K0>
+template <int NT, int K0>
 __aicore__ inline void stream_multiply(
-    Acc<NT> &out, MatNZ<F, M, KK> &activation, MatNZ<F, KK, NT> &weight,
-    AScaleStage &as, BScaleStage<NT> &bs, int k_offset, int scale_offset, bool first)
+    Acc<NT> &out, ActivationStage &activation, MatNZ<F, WeightStageK, NT> &weight,
+    AScaleStage &as, BScaleStage<NT> &bs, int local, int offset, int step)
 {
     TileLeft<F, M, K0> a;
     TileRight<F, K0, NT> b;
     TileLeftScale<S, M, K0 / Group> sa;
     TileRightScale<S, K0 / Group, NT> sb;
-    TASSIGN(a, 0);
-    TASSIGN(b, 0);
+    const int slot = ((offset + local) / StreamL0K) % 2;
+    const auto event = static_cast<event_t>(slot);
+    wait_flag(PIPE_M, PIPE_MTE1, event);
+    TASSIGN(a, slot * L0Pitch);
+    TASSIGN(b, slot * L0Pitch);
     TASSIGN(sa, GetScaleAddr(a.data()));
     TASSIGN(sb, GetScaleAddr(b.data()));
-    TEXTRACT(a, activation, 0, k_offset);
-    TEXTRACT(b, weight, k_offset, 0);
-    TEXTRACT(sa, as, 0, scale_offset / Group);
-    TEXTRACT(sb, bs, scale_offset / Group, 0);
-    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-    if (first) TMATMUL_MX(out, a, sa, b, sb);
+    const int scale_offset = (offset % ScaleStageK + local) / Group;
+    TEXTRACT(a, activation, 0, offset % ScaleStageK + local);
+    TEXTRACT(b, weight, step % 2 * StreamK + local, 0);
+    TEXTRACT(sa, as, 0, scale_offset);
+    TEXTRACT(sb, bs, scale_offset, 0);
+    set_flag(PIPE_MTE1, PIPE_M, event);
+    wait_flag(PIPE_MTE1, PIPE_M, event);
+    if (offset + local == 0) TMATMUL_MX(out, a, sa, b, sb);
     else TMATMUL_MX(out, out, a, sa, b, sb);
-    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    set_flag(PIPE_M, PIPE_MTE1, event);
 }
 
 template <int NT, int KK>
-__aicore__ inline void stream_stage(
-    Acc<NT> &out, __gm__ F* a, AScaleStage &as, BScaleStage<NT> &bs, int k, int offset, int slot)
+__aicore__ inline void stream_stage(Acc<NT> &out, ActivationStage &activation,
+                                  AScaleStage &as, BScaleStage<NT> &bs, int offset, int step, bool last)
 {
-    MatNZ<F, M, KK> activation;
-    MatNZ<F, KK, NT> weight;
-    TASSIGN(activation, 0);
-    TASSIGN(weight, WeightL1 + slot * StreamK * NT);
-    int available = offset % ScaleStageK;
-    using ActivationGM = GM<F, M, KK>;
-    ActivationGM source(a + offset, typename ActivationGM::Shape(M, KK), typename ActivationGM::Stride(M, k));
-    TLOAD(activation, source);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    for (int lane = 0; lane < 2; ++lane)
-        wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * slot + lane * LaneEventOffset);
+    const int b_slot = (step / 2) % L1Slots;
+    MatNZ<F, WeightStageK, NT> weight;
+    TASSIGN(weight, WeightL1 + b_slot * WeightStageK * NT);
+    if (step % 2 == 0) {
+        for (int lane = 0; lane < 2; ++lane)
+            wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * b_slot + lane * LaneEventOffset);
+    }
     constexpr int K0 = KK < StreamL0K ? KK : StreamL0K;
     for (int local = 0; local < KK; local += K0) {
-        stream_multiply<NT, KK, K0>(out, activation, weight, as, bs, local, available + local, offset + local == 0);
+        stream_multiply<NT, K0>(out, activation, weight, as, bs, local, offset, step);
     }
-    for (int lane = 0; lane < 2; ++lane)
-        set_intra_block(PIPE_MTE1, FreeEvent + 2 * slot + lane * LaneEventOffset);
-    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+    if (step % 2 != 0 || last) {
+        for (int lane = 0; lane < 2; ++lane)
+            set_intra_block(PIPE_MTE1, FreeEvent + 2 * b_slot + lane * LaneEventOffset);
+    }
+}
+
+template <int NT>
+__aicore__ inline void stream_projection_acc(
+    Acc<NT> &acc, __gm__ F* a, __gm__ S* as, __gm__ S* bs, int k, int n, int col,
+    bool reuse_a = false, bool reuse_b = false, int first_step = 0, bool drain = true)
+{
+    AScaleStage a_scale;
+    BScaleStage<NT> b_scale;
+    ActivationStage activation;
+    TASSIGN(activation, ActivationL1);
+    TASSIGN(a_scale, 0);
+    TASSIGN(b_scale, 4096);
+    int step = first_step;
+    if (first_step == 0) {
+        for (int slot = 0; slot < 2; ++slot)
+            set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(slot));
+    }
+    for (int offset = 0; offset < k; ++step) {
+        if (offset % ScaleStageK == 0) {
+            if (offset != 0) {
+                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+                wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+            }
+            const int valid = (k - offset < ScaleStageK) ? k - offset : ScaleStageK;
+            const bool load_a = !reuse_a || k > ScaleStageK;
+            const bool load_b = !reuse_b || k > ScaleStageK;
+            activation.SetValidCol(valid);
+            using ActivationGM = GM<F, M, DYNAMIC>;
+            ActivationGM src(a + offset, {M, valid}, {M, k});
+            if (load_a) TLOAD(activation, src);
+            load_scale_stage<NT>(a_scale, b_scale, as, bs, k, n, col, offset, load_a, load_b);
+            if (load_a || load_b) {
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            }
+        }
+        int kk = panel_width(k - offset);
+        const bool last = drain && offset + kk == k;
+        if (kk == StreamK) stream_stage<NT, StreamK>(acc, activation, a_scale, b_scale, offset, step, last);
+        else if (kk == StreamL0K) stream_stage<NT, StreamL0K>(acc, activation, a_scale, b_scale, offset, step, last);
+        else stream_stage<NT, KTile>(acc, activation, a_scale, b_scale, offset, step, last);
+        offset += kk;
+    }
+    if (drain)
+        for (int slot = 0; slot < 2; ++slot)
+            wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(slot));
 }
 
 template <int NT, typename Out>
 __aicore__ inline void stream_projection(
     __gm__ F* a, __gm__ S* as, __gm__ S* bs, __gm__ Out* out, int k, int n, int col, int out_stride)
 {
-    AScaleStage a_scale;
-    BScaleStage<NT> b_scale;
-    TASSIGN(a_scale, 4096);
-    TASSIGN(b_scale, 8192);
     Acc<NT> acc;
     TASSIGN(acc, 0);
-    int step = 0;
-    for (int offset = 0; offset < k; ++step) {
-        if (offset % ScaleStageK == 0)
-            load_scale_stage<NT>(a_scale, b_scale, as, bs, k, n, col, offset);
-        int slot = step % L1Slots;
-        int kk = panel_width(k - offset);
-        if (kk == StreamK) stream_stage<NT, StreamK>(acc, a, a_scale, b_scale, k, offset, slot);
-        else if (kk == StreamL0K) stream_stage<NT, StreamL0K>(acc, a, a_scale, b_scale, k, offset, slot);
-        else stream_stage<NT, KTile>(acc, a, a_scale, b_scale, k, offset, slot);
-        offset += kk;
-    }
+    stream_projection_acc(acc, a, as, bs, k, n, col);
     store_acc<Out, NT>(acc, out, out_stride);
 }
 #endif

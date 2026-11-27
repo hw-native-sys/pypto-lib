@@ -18,21 +18,13 @@ from pypto.runtime import pto_isa_include_dir
 from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, INTER, SWIGLU_LIMIT
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, VERIFY_ROWS
 from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, golden_route_group, route_group
-from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, activate
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 from models.deepseek_v4_1_flash_lowlat.utils import FP8, activation_values, quantize_activation, weight_fixture, weight_values
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 SOURCE = KERNELS / "expert_routed_mxfp4_m16.cpp"
 W13_SOURCE = KERNELS / "expert_routed_w13_m16.cpp"
 PANEL_TILE = 64
-
-
-@pl.jit.extern(core_type="aiv", source=KERNELS / "routed_input.cpp", include_dirs=(pto_isa_include_dir(),))
-def _stage_input(
-    a: pl.Tensor, a_scale: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor,
-    grouped: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], active_at: pl.Scalar[pl.INDEX],
-) -> tuple[pl.Tensor, pl.Tensor]:
-    return grouped, scales
 
 
 @pl.jit.extern(core_type="mixed", aic_source=SOURCE, aiv_source=SOURCE, dual_aiv_dispatch=True,
@@ -49,13 +41,12 @@ def _routed(
 @pl.jit.extern(core_type="mixed", aic_source=W13_SOURCE, aiv_source=W13_SOURCE, dual_aiv_dispatch=True,
                include_dirs=(pto_isa_include_dir(),))
 def _routed_w13(
-    a: pl.Tensor, a_scale: pl.Tensor, b: pl.Tensor, b_scale: pl.Tensor, expert_ids: pl.Tensor,
-    counts: pl.Tensor, tokens: pl.Tensor, out: pl.Out[pl.Tensor],
-    w3: pl.Tensor, s3: pl.Tensor, up: pl.Out[pl.Tensor],
-    k: pl.Scalar[pl.INDEX], n: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX], begin: pl.Scalar[pl.INDEX],
-    count_index: pl.Scalar[pl.INDEX],
+    a: pl.Tensor, a_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
+    expert_ids: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor, weights: pl.Tensor,
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], k: pl.Scalar[pl.INDEX], inter: pl.Scalar[pl.INDEX],
+    valid: pl.Scalar[pl.INDEX], max_routes: pl.Scalar[pl.INDEX],
 ) -> tuple[pl.Tensor, pl.Tensor]:
-    return out, up
+    return payload, scales
 
 
 @pl.jit.inline(auto_scope=False)
@@ -64,22 +55,16 @@ def routed_hidden(
     expert_ids: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor, weights: pl.Tensor,
     inter: pl.constexpr, valid: pl.constexpr,
     plan: pl.Scalar[pl.TASK_ID], quantized: pl.Scalar[pl.TASK_ID], max_routes: pl.constexpr = MAX_ROUTES,
+    reserve: pl.Scalar[pl.INDEX] = 0,
 ):
-    """Stage expert-local activations once for both routed projections."""
-    grouped = pl.create_tensor([max_routes, M_TILE, D], dtype=pl.FP8E4M3FN)
-    grouped_scales = pl.create_tensor([max_routes, 1, M_TILE * D // 32], dtype=pl.UINT8)
-    stage_workers = pl.min(max_routes, 2 * pl.system.available_cluster_count())
-    with pl.spmd(stage_workers, name_hint="routed_input", deps=[plan, quantized]) as staged:
-        grouped, grouped_scales = _stage_input(a, a_scale, counts, tokens, grouped, grouped_scales, max_routes)
-    projected_gate = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.BF16)
-    projected_up = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.BF16)
-    workers = pl.system.available_cluster_count()
-    with pl.spmd(workers, name_hint="routed_w13", deps=[staged]) as projected:
-        projected_gate, projected_up = _routed_w13(
-            grouped, grouped_scales, w1, s1, expert_ids, counts, tokens, projected_gate, w3, s3, projected_up,
-            D, inter, inter, 0, max_routes,
-        )
-    return activate(projected_gate, projected_up, weights, counts, inter, valid, max_routes, projected, projected)
+    """Project direct input rows, then gather and quantize the routed SwiGLU panels."""
+    payload = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([max_routes, 1, M_TILE * inter // 32], dtype=pl.UINT8)
+    workers = pl.max(1, pl.system.available_cluster_count() - reserve)
+    with pl.spmd(workers, name_hint="routed_w13", deps=[plan, quantized]) as ready:
+        payload, scales = _routed_w13(a, a_scale, w1, s1, w3, s3, expert_ids, counts, tokens, weights,
+                                           payload, scales, D, inter, valid, max_routes)
+    return payload, scales, ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -87,9 +72,11 @@ def routed_band(
     a: pl.Tensor, a_scale: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor, expert_ids: pl.Tensor, counts: pl.Tensor,
     tokens: pl.Tensor, out: pl.Tensor, inter: pl.constexpr, width: pl.constexpr, packed_width: pl.constexpr,
     begin: pl.Scalar[pl.INDEX], activated: pl.Scalar[pl.TASK_ID], max_routes: pl.constexpr = MAX_ROUTES,
+    reserve: pl.Scalar[pl.INDEX] = 0,
 ):
     """Project an independent W2 band with FP32 accumulation and writeback."""
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="routed_w2", deps=[activated], allow_early_resolve=True) as ready:
+    workers = pl.max(1, pl.system.available_cluster_count() - reserve)
+    with pl.spmd(workers, name_hint="routed_w2", deps=[activated], allow_early_resolve=True) as ready:
         out = _routed(a, a_scale, w2, s2, expert_ids, counts, tokens, out,
                       inter, D, width, begin, max_routes, packed_width)
     return out, ready
@@ -116,8 +103,8 @@ def routed_entry(
     start = pl.system.task_invalid()
     plan = route_group(ids, weights, expert_ids, counts, tokens, route_weight, reverse, rows, start, route_topk, max_routes)
     h, hs, activated = routed_hidden(a, a_scale, w1, s1, w3, s3,
-                                    expert_ids, counts, tokens, route_weight, inter, valid, plan, start, max_routes)
-    out, _ = routed_band(h, hs, w2, s2, expert_ids, counts, tokens, out, inter, band, band, 0, activated, max_routes)
+                                    expert_ids, counts, tokens, route_weight, inter, valid, plan, start, max_routes, 0)
+    out, _ = routed_band(h, hs, w2, s2, expert_ids, counts, tokens, out, inter, band, band, 0, activated, max_routes, 0)
     return expert_ids, counts, tokens, route_weight, reverse, out
 
 

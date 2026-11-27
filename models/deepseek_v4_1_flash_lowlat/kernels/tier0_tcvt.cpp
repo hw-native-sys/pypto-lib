@@ -145,16 +145,20 @@ __aicore__ inline void expert_stream(__gm__ int64_t* args)
     auto* as = data<S>(args, 2);
     auto* bs = data<S>(args, 3);
     auto* out = data<float>(args, 4) + get_block_idx(args) * M * StreamN;
-    for (int repeat = 0; repeat < repeats; ++repeat) {
-        for (int panel = 0; panel < panels; ++panel)
-            stream_projection<StreamN>(a, as, bs, out, k, StreamN, 0, StreamN);
+    Acc<StreamN> acc;
+    TASSIGN(acc, 0);
+    const int steps = stream_steps(k);
+    for (int panel = 0; panel < panels * repeats; ++panel) {
+        // Reuse invariant operands and keep the conversion ring live between panels.
+        const bool reuse = panel != 0;
+        stream_projection_acc<StreamN>(acc, a, as, bs, k, StreamN, 0, reuse, reuse,
+                                       panel * steps, panel + 1 == panels * repeats);
     }
+    // The benchmark exposes the final panel for each cluster.
+    store_acc<float, StreamN>(acc, out, StreamN);
 #elif defined(__DAV_VEC__)
     auto* packed = data<uint8_t>(args, 0);
-    for (int repeat = 0; repeat < repeats; ++repeat) {
-        for (int panel = 0; panel < panels; ++panel)
-            stream_weight<StreamN>(packed + panel * k * (StreamN / 2), k);
-    }
+    stream_weight<StreamN>(packed, k, panels, repeats);
 #endif
 }
 }  // namespace

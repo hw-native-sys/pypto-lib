@@ -14,20 +14,28 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
+from pypto.runtime import pto_isa_include_dir
 
-from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands
-from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, EXPERTS, HC_MIX, HC_MULT, ROUTE_TOPK
+from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, sum_rank_tile
+from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, EXPERTS, HC_MIX, HC_MULT, INTER, ROUTE_TOPK
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, SIGNAL_WORDS, VERIFY_ROWS
 from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_band, routed_hidden
-from models.deepseek_v4_1_flash_lowlat.expert_shared import shared_hidden
-from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, gate, route_group
-from models.deepseek_v4_1_flash_lowlat.hc import collective_post, hc_project
-from models.deepseek_v4_1_flash_lowlat.projection import project, rms_quant
+from models.deepseek_v4_1_flash_lowlat.expert_shared import SHARED_CLUSTERS, shared_down, shared_hidden
+from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, gate
+from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, collective_post, hc_project, write_post_tile
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_quant
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
-COMBINE_TILE = 128
-SHARED_TILE = 160
+COMBINE_TILE = 320
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "moe_combine.cpp", include_dirs=(pto_isa_include_dir(),))
+def _combine(
+    shared: pl.Tensor, experts: pl.Tensor, reverse: pl.Tensor, out: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX], route_topk: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return out
 
 
 @pl.jit.inline(auto_scope=False)
@@ -35,24 +43,33 @@ def combine_experts(
     shared: pl.Tensor, experts: pl.Tensor, reverse: pl.Tensor, out: pl.Tensor,
     rows: pl.constexpr, width: pl.constexpr,
     shared_ready: pl.Scalar[pl.TASK_ID], routed_ready: pl.Scalar[pl.TASK_ID],
-    route_topk: pl.constexpr, max_routes: pl.constexpr,
+    route_topk: pl.constexpr,
 ):
     """Accumulate route entries in top-k order without narrowing W2 partials."""
-    flat = pl.reshape(experts, [max_routes * M_TILE, width])
     tiles = width // COMBINE_TILE
-    workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
+    workers = pl.min(rows * tiles, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="moe_combine", deps=[shared_ready, routed_ready], allow_early_resolve=True) as ready:
+        out = _combine(shared, experts, reverse, out, rows, width, route_topk)
+    return out, ready
+
+
+@pl.jit.inline(auto_scope=False)
+def _local_post(
+    local: pl.Tensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Tensor,
+    rs: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+    rows: pl.constexpr, produced: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
+):
+    flat = pl.reshape(x, [M_TILE * HC_MULT, D])
+    dst = pl.reshape(output, [M_TILE * HC_MULT, D])
+    tiles = D // POST_TILE
+    workers = pl.min(rows * tiles, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="moe_local_post", deps=[produced, mixes]):
         for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
             row = item // tiles
-            col = item % tiles * COMBINE_TILE
-            acc = shared[row : row + 1, col : col + COMBINE_TILE]
-            for choice in pl.range(route_topk):
-                route = pl.read(reverse, [row, choice])
-                if route >= 0:
-                    part = flat[route : route + 1, col : col + COMBINE_TILE]
-                    acc = pl.add(acc, part)
-            out[row : row + 1, col : col + COMBINE_TILE] = acc
-    return out, ready
+            col = item % tiles * POST_TILE
+            part = sum_rank_tile(local, rs, rank, row, col, 0, col, 0, 1, rows)
+            write_post_tile(part, flat, post, comb, dst, row, col)
+    return output
 
 
 @pl.jit.inline(auto_scope=False)
@@ -79,32 +96,38 @@ def moe_layer(
     normalized = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
     start = pl.system.task_invalid()
     normalized, data, scales, quantized = rms_quant(x, incoming, norm, active, normalized, D, rows, 1, 1, start)
-    h_shared, s_shared, shared_ready = shared_hidden(
-        data, scales, ones, active, shared_w1, shared_s1, shared_w3, shared_s3, inter, valid, quantized)
     ids = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.INT32)
     weights = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.FP32)
-    ids, weights, gated = gate(normalized, router, router_bias, ids, weights, rows, quantized,
-                               experts_count, route_topk, active, rows == DSPARK_SPEC_TOKENS)
     experts = pl.create_tensor([1, 64], dtype=pl.INT32)
     counts = pl.create_tensor([1, 64], dtype=pl.INT32)
     tokens = pl.create_tensor([max_routes, M_TILE], dtype=pl.INT32)
     route_weights = pl.create_tensor([max_routes, M_TILE], dtype=pl.FP32)
     reverse = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.INT32)
-    routed = route_group(ids, weights, experts, counts, tokens, route_weights, reverse, rows, gated, route_topk, max_routes)
+    ids, weights, routed = gate(normalized, router, router_bias, ids, weights, experts, counts, tokens, route_weights,
+                                reverse, rows, quantized, experts_count, route_topk, max_routes,
+                                active, rows == DSPARK_SPEC_TOKENS)
+    shared_budget = SHARED_CLUSTERS * (1 + inter // INTER)
+    h_shared, s_shared, shared_ready = shared_hidden(
+        data, scales, ones, active, shared_w1, shared_s1, shared_w3, shared_s3, inter, valid, quantized, shared_budget)
     h_routed, s_routed, routed_ready = routed_hidden(
-        data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights, inter, valid, routed, quantized, max_routes)
+        data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights, inter, valid, routed, quantized,
+        max_routes, shared_budget)
     shared = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
-    shared, projected_shared = project(
-        h_shared, s_shared, shared_w2, shared_s2, shared, inter, D, 1, 1, SHARED_TILE, shared_ready)
+    shared, projected_shared = shared_down(h_shared, s_shared, shared_w2, shared_s2, shared, inter, shared_ready,
+                                          shared_budget)
     partial = pl.create_tensor([max_routes, M_TILE, D], dtype=pl.FP32)
     partial, projected_routed = routed_band(
         h_routed, s_routed, w2, s2, experts, counts, tokens, partial, inter, D, width, 0,
-        routed_ready, max_routes)
+        routed_ready, max_routes, shared_budget)
     local = pl.create_tensor([rows, D], dtype=pl.FP32)
     local, produced = combine_experts(
-        shared, partial, reverse, local, rows, D, projected_shared, projected_routed, route_topk, max_routes)
-    collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                    tp, rows, width, comm_mode, produced, mixes, epoch_offset)
+        shared, partial, reverse, local, rows, D, projected_shared, projected_routed, route_topk)
+    if tp == 1:
+        output = _local_post(local, x, post, comb, output, rs, rank, rows, produced, mixes)
+    else:
+        # The inliner checks peer grids before removing the unused TP1 branch.
+        collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                        tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced, mixes, epoch_offset)
     return next_pre, output
 
 
