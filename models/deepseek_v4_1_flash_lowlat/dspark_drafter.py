@@ -50,7 +50,7 @@ def main_proj(
     """Project up to six tap rows locally and normalize after the BF16 allgather."""
     staged = pl.create_tensor([M_TILE, DSPARK_MAIN_IN], dtype=pl.BF16)
     workers = 2 * pl.system.available_cluster_count()
-    with pl.spmd(workers, name_hint="draft_stage_accepted_taps") as staged_ready:
+    with pl.spmd(workers, name_hint="draft_stage_accepted_taps", allow_early_resolve=True) as staged_ready:
         for item in pl.range(pl.tile.get_block_idx(), M_TILE * (DSPARK_MAIN_IN // COPY_TILE), workers):
             row = item // (DSPARK_MAIN_IN // COPY_TILE)
             col = item % (DSPARK_MAIN_IN // COPY_TILE) * COPY_TILE
@@ -80,7 +80,7 @@ def main_proj(
                 pl.store(part, [row, shard * width + col], full)
     release_lane(signal, rank, epoch, tp, tp, 2 * tp, copied, offset)
     main = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
-    with pl.spmd(M_TILE, name_hint="draft_main_full_rms", deps=[copied]) as ready:
+    with pl.spmd(M_TILE, name_hint="draft_main_full_rms", deps=[copied], allow_early_resolve=True) as ready:
         row = pl.tile.get_block_idx()
         out = pl.cast(pl.full([1, D], dtype=pl.FP32, value=0.0), pl.BF16)
         if row < context_rows and pl.read(slots, [row]) >= 0:

@@ -45,7 +45,7 @@ def embed_tokens(embedding: pl.Tensor, ids: pl.Tensor, rows: pl.constexpr, vocab
             for lane in pl.range(HC_MULT):
                 line = row * HC_MULT + lane
                 flat[line : line + 1, col : col + RMS_TILE] = value
-    with pl.spmd(1, name_hint="embed_identity_mix"):
+    with pl.spmd(1, name_hint="embed_identity_mix", allow_early_resolve=True):
         rows_base = pl.tile.get_block_idx()
         for row in pl.range(rows_base, rows):
             for lane in pl.range(HC_MULT):
@@ -85,13 +85,13 @@ def hc_project(
     x = pl.reshape(x_hc, [M_TILE, HC_WIDTH])
     parts = pl.create_tensor([LINEAR_SPLITS * M_TILE, COEFF_TILE], dtype=pl.FP32)
     linear_workers = pl.min(LINEAR_SPLITS, pl.system.available_cluster_count())
-    with pl.spmd(linear_workers, name_hint="hc_linear") as projected:
+    with pl.spmd(linear_workers, name_hint="hc_linear", allow_early_resolve=True) as projected:
         parts = _hc_linear(x, weight, parts, rows, M_TILE)
     squares = pl.create_tensor([rows, RMS_PANELS], dtype=pl.FP32)
     rms_workers = pl.min(rows * RMS_PANELS, 2 * pl.system.available_cluster_count())
-    with pl.spmd(rms_workers, name_hint="hc_stream_rms") as stats:
+    with pl.spmd(rms_workers, name_hint="hc_stream_rms", allow_early_resolve=True) as stats:
         squares = _hc_stream_rms(x, squares, rows)
-    with pl.spmd(rows, name_hint="hc_sinkhorn", deps=[projected, stats]) as ready:
+    with pl.spmd(rows, name_hint="hc_sinkhorn", deps=[projected, stats], allow_early_resolve=True) as ready:
         pre, post, comb = _hc_sinkhorn(parts, squares, scale, bias, pre, post, comb, rows,
                                        HC_EPS, HC_ITERS, LINEAR_SPLITS, M_TILE)
     return pre, post, comb, ready
@@ -177,22 +177,26 @@ def collective_post(
         step = pl.cast(epoch_offset, pl.INT32)
         if MESH_DIRECT_BF16 and tp > 1:
             sent, low, high = exchange_mesh(local, local, rs, signal, rank, epoch_state, 0,
-                                            tp, rows, width, produced, epoch_offset)
-            with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                                            tp, rows, width, produced, epoch_offset, mixes)
+            with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes],
+                         allow_early_resolve=True):
                 _mesh_post(local, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, 1)
         else:
             wire = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
             group = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
             sent, low, high = mesh_publish(
-                local, wire, group, rs, signal, rank, epoch_state, 0, tp, rows, width, produced, epoch_offset)
+                local, wire, group, rs, signal, rank, epoch_state, 0, tp, rows, width, produced, epoch_offset, mixes)
             if MESH_STRATEGY >= 2 and tp == 8:
-                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes],
+                             allow_early_resolve=True):
                     _mesh_post(group, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
             elif MESH_PACKED:
-                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes],
+                             allow_early_resolve=True):
                     _mesh_post(wire, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
             else:
-                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes],
+                             allow_early_resolve=True):
                     _mesh_post(local, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
     else:
         sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, "rsag",

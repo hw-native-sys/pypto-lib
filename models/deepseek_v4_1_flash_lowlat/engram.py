@@ -93,7 +93,7 @@ def engram_project_async(
     sent = ready
     if tp > 1:
         value = pl.create_tensor([rows, width], dtype=pl.BF16)
-        with pl.spmd(rows, name_hint="engram_pack_value", deps=[ready]) as packed:
+        with pl.spmd(rows, name_hint="engram_pack_value", deps=[ready], allow_early_resolve=True) as packed:
             row = pl.tile.get_block_idx()
             for col in pl.range(0, width, VALUE_TILE):
                 source = pl.load(projected, [row, HC_MULT * width + col], [1, VALUE_TILE])
@@ -102,7 +102,7 @@ def engram_project_async(
         sent = allgather_publish(value, values, value_signal, rank, epoch_state, tp, rows, width, VALUE_TILE,
                                  packed, 0, 0, tp, 2 * tp, reusable, epoch_offset)
     sq = pl.create_tensor([rows * HC_MULT, STATS_WIDTH], dtype=pl.FP32)
-    with pl.spmd(rows * HC_MULT, name_hint="engram_key_squares", deps=[ready]) as squared:
+    with pl.spmd(rows * HC_MULT, name_hint="engram_key_squares", deps=[ready], allow_early_resolve=True) as squared:
         item = pl.tile.get_block_idx()
         token = item // HC_MULT
         channel = item % HC_MULT
@@ -131,7 +131,7 @@ def engram_gate_apply(
     target = pl.reshape(out, [M_TILE * HC_MULT, D])
     local = pl.create_tensor([stat_rows, STATS_WIDTH], dtype=pl.FP32)
     xsq = pl.create_tensor([stat_rows, STATS_WIDTH], dtype=pl.FP32)
-    with pl.spmd(stat_rows, name_hint="engram_dot", deps=[projected_ready]) as dot_ready:
+    with pl.spmd(stat_rows, name_hint="engram_dot", deps=[projected_ready], allow_early_resolve=True) as dot_ready:
         item = pl.tile.get_block_idx()
         token = item // HC_MULT
         lane = item % HC_MULT
@@ -172,7 +172,8 @@ def engram_gate_apply(
             pld.system.notify(target=stats_signal, peer=peer, offsets=[slot, 0], value=epoch, op=pld.NotifyOp.Set)
     peers_low, peers_high = wait_peers_after(stats_signal, rank, epoch_state, tp, 0, tp, 0, epoch_offset, sent)
     gates = pl.create_tensor([stat_rows, STATS_WIDTH], dtype=pl.FP32)
-    with pl.spmd(stat_rows, name_hint="engram_gate", deps=[sent, peers_low, peers_high]) as gate_ready:
+    with pl.spmd(stat_rows, name_hint="engram_gate", deps=[sent, peers_low, peers_high],
+                 allow_early_resolve=True) as gate_ready:
         item = pl.tile.get_block_idx()
         lane_base = (pl.read(epoch_state, [0]) + epoch_offset - 1) % LANES * tp
         square_sum = pl.read(stats, [lane_base, 2 * item])
@@ -195,7 +196,7 @@ def engram_gate_apply(
     tiles = D // VALUE_TILE
     workers = pl.min(stat_rows * tiles, 2 * pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="engram_apply",
-                 deps=[gate_ready, projected_ready, values_low, values_high]) as consumed:
+                 deps=[gate_ready, projected_ready, values_low, values_high], allow_early_resolve=True) as consumed:
         lane_num = (pl.read(epoch_state, [0]) + epoch_offset - 1) % LANES
         for item in pl.range(pl.tile.get_block_idx(), stat_rows * tiles, workers):
             row = item // tiles

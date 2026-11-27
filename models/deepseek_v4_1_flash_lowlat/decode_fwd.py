@@ -48,7 +48,7 @@ TAP_WIDTH = 3 * D
 @pl.jit.inline(auto_scope=False)
 def capture_tap(x: pl.Tensor, request: pl.Tensor, taps: pl.Tensor, col_offset: pl.Scalar[pl.INDEX], rows: pl.constexpr):
     flat = pl.reshape(x, [M_TILE * HC_MULT, D])
-    with pl.spmd(rows, name_hint="target_hidden_tap"):
+    with pl.spmd(rows, name_hint="target_hidden_tap", allow_early_resolve=True):
         row = pl.tile.get_block_idx()
         if row < pl.read(request, [1]):
             for col in pl.range(0, D, EMBED_TILE):
