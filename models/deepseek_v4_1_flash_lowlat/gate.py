@@ -21,6 +21,7 @@ from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 GATE_SPLITS = 4
 GATE_PANELS = 8
+GATE_SCORE_CLUSTERS = GATE_PANELS * GATE_SPLITS
 ROUTE_STRIDE = 8
 
 
@@ -44,6 +45,36 @@ def _gate_route(
 
 
 @pl.jit.inline(auto_scope=False)
+def gate_scores(
+    x: pl.Tensor, w: pl.Tensor, experts_count: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
+    cluster_limit: pl.constexpr,
+):
+    """Score the router with BF16 operands and FP32 accumulation."""
+    logits = pl.create_tensor([GATE_SPLITS * M_TILE, experts_count], dtype=pl.FP32)
+    workers = pl.min(cluster_limit, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="gate_scores", deps=[ready], allow_early_resolve=True) as scored:
+        logits = _gate_scores(x, w, logits, experts_count)
+    return logits, scored
+
+
+@pl.jit.inline(auto_scope=False)
+def gate_route(
+    logits: pl.Tensor, bias: pl.Tensor, ids: pl.Tensor, weights: pl.Tensor,
+    expert_ids: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor, slot_weights: pl.Tensor, reverse: pl.Tensor,
+    rows: pl.constexpr, scored: pl.Scalar[pl.TASK_ID],
+    experts_count: pl.constexpr, route_topk: pl.constexpr, max_routes: pl.constexpr,
+    active: pl.Tensor, guard_inactive: pl.constexpr,
+    expert_groups: pl.constexpr, rank: pl.Scalar[pl.INT32],
+):
+    """Select routes and build compact token lists from the router scores."""
+    with pl.spmd(1, name_hint="moe_gate_route", deps=[scored], allow_early_resolve=True) as planned:
+        ids, weights, expert_ids, counts, tokens, slot_weights, reverse = _gate_route(
+            logits, bias, active, ids, weights, expert_ids, counts, tokens, slot_weights, reverse,
+            rows, experts_count, route_topk, max_routes, guard_inactive, ROUTE_SCALE, expert_groups, rank)
+    return ids, weights, planned
+
+
+@pl.jit.inline(auto_scope=False)
 def gate(
     x: pl.Tensor, w: pl.Tensor, bias: pl.Tensor, ids: pl.Tensor, weights: pl.Tensor,
     expert_ids: pl.Tensor, counts: pl.Tensor, tokens: pl.Tensor, slot_weights: pl.Tensor, reverse: pl.Tensor,
@@ -52,16 +83,11 @@ def gate(
     active: pl.Tensor, guard_inactive: pl.constexpr,
     expert_groups: pl.constexpr, rank: pl.Scalar[pl.INT32],
 ):
-    """Route with FP32 scores and BF16 operands without materializing enlarged weights."""
-    logits = pl.create_tensor([GATE_SPLITS * M_TILE, experts_count], dtype=pl.FP32)
-    workers = pl.min(GATE_PANELS * GATE_SPLITS, pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="gate_scores", deps=[ready], allow_early_resolve=True) as scored:
-        logits = _gate_scores(x, w, logits, experts_count)
-    with pl.spmd(1, name_hint="moe_gate_route", deps=[scored], allow_early_resolve=True) as planned:
-        ids, weights, expert_ids, counts, tokens, slot_weights, reverse = _gate_route(
-            logits, bias, active, ids, weights, expert_ids, counts, tokens, slot_weights, reverse,
-            rows, experts_count, route_topk, max_routes, guard_inactive, ROUTE_SCALE, expert_groups, rank)
-    return ids, weights, planned
+    """Route with FP32 scores and BF16 operands."""
+    logits, scored = gate_scores(x, w, experts_count, ready, GATE_SCORE_CLUSTERS)
+    return gate_route(
+        logits, bias, ids, weights, expert_ids, counts, tokens, slot_weights, reverse,
+        rows, scored, experts_count, route_topk, max_routes, active, guard_inactive, expert_groups, rank)
 
 
 @pl.jit.inline(auto_scope=False)
