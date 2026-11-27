@@ -150,7 +150,7 @@ __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weigh
         wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
     }
     set_intra_block(PIPE_MTE3, ResultConsumed);
-    pipe_barrier(PIPE_ALL);
+    pipe_barrier(PIPE_MTE3);
 }
 #endif
 
@@ -184,7 +184,6 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
         TASSIGN(first, WeightBase + stage * WeightStride);
         TASSIGN(second, WeightBase + (Stages + stage) * WeightStride);
         wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage);
-        wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage + LaneEventOffset);
         for (int local = 0; local < K; local += StreamL0K) {
             TileLeft<F, M, StreamL0K> a;
             TileLeftScale<S, M, StreamL0K / Group> sa;
@@ -203,12 +202,16 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
             TASSIGN(s3, GetScaleAddr(b3.data()));
             TEXTRACT(b1, first, local, 0);
             TEXTRACT(s1, first_scale, k / Group, 0);
+            // Each AIV can refill its L1 stage as soon as Cube has extracted that operand.
+            if (local + StreamL0K == K) set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage);
             set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
             wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
             if (k == 0) TMATMUL_MX(gate, a, sa, b1, s1);
             else TMATMUL_MX(gate, gate, a, sa, b1, s1);
             set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            // W1 can already be multiplying while the second AIV inserts W3.
+            if (local == 0) wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage + LaneEventOffset);
             TEXTRACT(b3, second, local, 0);
             TEXTRACT(s3, second_scale, k / Group, 0);
             set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
@@ -217,7 +220,6 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
             else TMATMUL_MX(up, up, a, sa, b3, s3);
             set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
         }
-        set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage);
         set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage + LaneEventOffset);
     }
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
@@ -240,7 +242,7 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
     set_intra_block(PIPE_FIX, ResultReady);
     wait_intra_block(PIPE_FIX, ResultConsumed);
     if constexpr (NT > KTile) wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
-    pipe_barrier(PIPE_ALL);
+    pipe_barrier(PIPE_FIX);
 }
 #endif
 
