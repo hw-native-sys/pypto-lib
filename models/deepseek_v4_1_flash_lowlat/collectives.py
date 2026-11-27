@@ -30,6 +30,7 @@ if MESH_COPY_TILE not in (1024, 2560):
 MESH_STRATEGIES = ("mesh", "mesh_bf16", "hier2x4", "hier2x4_bf16")
 MESH_STRATEGY = MESH_STRATEGIES.index(os.environ.get("DSPARK_MESH_STRATEGY", "mesh"))
 MESH_PACKED = MESH_STRATEGY in (1, 3)
+MESH_EARLY_DEFER = os.environ.get("DSPARK_MESH_EARLY_DEFER", "1") == "1"
 MESH_DIRECT_BF16 = os.environ.get("DSPARK_MESH_DIRECT_BF16", "0") == "1"
 if MESH_DIRECT_BF16 and MESH_STRATEGY != 1:
     raise ValueError("DSPARK_MESH_DIRECT_BF16 requires DSPARK_MESH_STRATEGY=mesh_bf16")
@@ -265,6 +266,7 @@ def exchange_mesh(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, source_row: pl.Scalar[pl.INDEX],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     ready: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
+    entry_ready: pl.Scalar[pl.TASK_ID],
 ):
     if MESH_STRATEGY >= 2 and tp == 8:
         sent_group = send_partials(source, rs, signal, rank, epoch_state, source_row, tp, rows, width, "group",
@@ -288,9 +290,16 @@ def exchange_mesh(
         low = wait_band_after(signal, (rank + 4) % 8, epoch_state, tp, 3 * tp, epoch_offset, sent)
         high = pl.system.task_invalid()
     else:
-        sent = send_partials(source, rs, signal, rank, epoch_state, source_row, tp, rows, width, "mesh",
-                             ready, epoch_offset)
-        low, high = wait_collective_after(signal, rank, epoch_state, tp, 0, epoch_offset, sent)
+        if MESH_EARLY_DEFER:
+            # An old notification in this lane has a smaller epoch. The
+            # previous local consumer gates reuse while the watch is armed.
+            low, high = wait_collective_after(signal, rank, epoch_state, tp, 0, epoch_offset, entry_ready)
+            sent = send_partials(source, rs, signal, rank, epoch_state, source_row, tp, rows, width, "mesh",
+                                 ready, epoch_offset)
+        else:
+            sent = send_partials(source, rs, signal, rank, epoch_state, source_row, tp, rows, width, "mesh",
+                                 ready, epoch_offset)
+            low, high = wait_collective_after(signal, rank, epoch_state, tp, 0, epoch_offset, sent)
     return sent, low, high
 
 
@@ -300,6 +309,7 @@ def mesh_publish(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, local_row: pl.Scalar[pl.INDEX],
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr,
     produced: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
+    entry_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Pack the BF16 wire variant before entering the alternating-lane exchange."""
     if MESH_PACKED:
@@ -308,10 +318,10 @@ def mesh_publish(
         with pl.spmd(pack_workers, name_hint="mesh_pack", deps=[produced], allow_early_resolve=True) as packed_ready:
             _pack_wire(local, wire, first_row, rows)
         sent, low, high = exchange_mesh(
-            wire, group, rs, signal, rank, epoch_state, 0, tp, rows, width, packed_ready, epoch_offset)
+            wire, group, rs, signal, rank, epoch_state, 0, tp, rows, width, packed_ready, epoch_offset, entry_ready)
     else:
         sent, low, high = exchange_mesh(
-            local, group, rs, signal, rank, epoch_state, local_row, tp, rows, width, produced, epoch_offset)
+            local, group, rs, signal, rank, epoch_state, local_row, tp, rows, width, produced, epoch_offset, entry_ready)
     return sent, low, high
 
 
@@ -444,7 +454,7 @@ def _reduce_rank(
             wire = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
             group = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
             sent, low, high = mesh_publish(
-                flat_x, wire, group, rs, signal, rank, epoch_state, step * rows, tp, rows, width, previous, 0)
+                flat_x, wire, group, rs, signal, rank, epoch_state, step * rows, tp, rows, width, previous, 0, previous)
             mesh_workers = pl.min(rows * (D // 256), 2 * pl.system.available_cluster_count())
             kind = MESH_STRATEGY % 2 + 1
             if tp == 8:

@@ -23,9 +23,10 @@ from pypto.runtime.device_runner import _compile_and_assemble
 
 def audit_collective_codegen(output, tp, mode):
     """Check synchronous readiness phases and the independent asynchronous domains."""
-    from models.deepseek_v4_1_flash_lowlat.collectives import MESH_STRATEGY, PEERS_PER_WAIT
+    from models.deepseek_v4_1_flash_lowlat.collectives import MESH_EARLY_DEFER, MESH_STRATEGY, PEERS_PER_WAIT
 
     hierarchical = mode == "mesh" and tp == 8 and MESH_STRATEGY >= 2
+    early_mesh = mode == "mesh" and not hierarchical and MESH_EARLY_DEFER
     root = Path(output)
     orchestration = list(root.glob("next_levels/*/orchestration/*.cpp"))
     if len(orchestration) != 1:
@@ -104,9 +105,21 @@ def audit_collective_codegen(output, tp, mode):
             raise RuntimeError(f"unexpected synchronous release on {signal}")
         if len(waiters) != len(sites) * wait_groups:
             raise RuntimeError(f"incorrect readiness waiter count on {signal}")
-        for site in sites:
+        for index, site in enumerate(sites):
             published = re.search(r"TaskId (published\w*) = \w+\.task_id\(\);", site)
-            if not published or sum(f"] = {published[1]};" in waiter for waiter in waiters) != wait_groups:
+            if not published:
+                raise RuntimeError(f"missing publication task ID on {signal}")
+            publication_edge = f"] = {published[1]};"
+            if early_mesh:
+                group = waiters[index * wait_groups:(index + 1) * wait_groups]
+                watched = [re.search(r"TaskId (ready\w*) = \w+\.task_id\(\);", wait) for wait in group]
+                if any(publication_edge in wait or code.index(wait) >= code.index(site) for wait in group):
+                    raise RuntimeError(f"early Mesh watch must precede independent publication on {signal}")
+                if not any(name.startswith(direct) and publication_edge in task and all(
+                    watch and f"] = {watch[1]};" in task for watch in watched
+                ) for name, task in tasks):
+                    raise RuntimeError(f"Mesh consumer must join publication and all peer watches on {signal}")
+            elif sum(publication_edge in waiter for waiter in waiters) != wait_groups:
                 raise RuntimeError(f"readiness wait must follow publication on {signal}")
     if sum(name.startswith("engram_apply") for name in names) != sum(name.startswith("engram_gate") for name in names):
         raise RuntimeError("expected one full-width Engram apply per gate")

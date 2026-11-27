@@ -90,7 +90,7 @@ def dspark_cycle_rank(
 ):
     """Build the entire cycle loop in one rank-local L2 with immutable epoch inputs."""
     epoch_base = pl.create_tensor([EPOCH_DOMAINS, PAIR_WORDS], dtype=pl.INT32)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_epoch_snapshot"):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_epoch_snapshot", allow_early_resolve=True):
         for domain in pl.range(EPOCH_DOMAINS):
             pl.write(epoch_base, [domain, 0], pl.read(epochs, [domain, 0]))
     last_commit = pl.system.task_invalid()
@@ -352,7 +352,12 @@ def audit_cycle_codegen(output, args):
                    "markov_rank_argmax", "dspark_promote_prefix", "dspark_epoch_snapshot", "dspark_advance_epochs"):
         if sum(name.startswith(symbol) for name, _ in graph) != 1:
             raise RuntimeError(f"expected one {symbol} site")
-    for symbol in ("draft_main_gather", "draft_context_publish", "_score:", "markov_rank_argmax"):
+    early_producers = ("dspark_prepare", "dspark_epoch_snapshot", "embed_tokens", "hc_linear", "hc_stream_rms",
+                       "hc_sinkhorn", "draft_stage_accepted_taps", "draft_main_gather", "draft_context_publish",
+                       "_score:", "markov_rank_argmax")
+    if args.tp > 1 and args.comm_mode == "mesh":
+        early_producers += ("mesh_reduce_and_hc_post",)
+    for symbol in early_producers:
         if not any(name.startswith(symbol) and ".set_allow_early_resolve(true)" in body for name, body in graph):
             raise RuntimeError(f"missing early resolve for {symbol}")
     draft_loop = code.index("draft_layer")

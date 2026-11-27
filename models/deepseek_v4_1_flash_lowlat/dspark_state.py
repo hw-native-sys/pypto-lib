@@ -91,7 +91,7 @@ def prepare_cycle(
     cmp_sin = pl.create_tensor([4, M_TILE, 32], dtype=pl.FP32)
     hashes = pl.create_tensor([2, rows, 24], dtype=pl.INT32)
     workers = pl.min(LAYERS, 2 * pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="dspark_prepare"):
+    with pl.spmd(workers, name_hint="dspark_prepare", allow_early_resolve=True):
         (request, ids, positions, active, slots, window, key_positions, target_cos, target_sin,
          cmp_cos, cmp_sin, hashes) = _prepare(
             state, control, pending, token_map, multipliers, buckets, cos, sin, request, ids, positions,
@@ -140,7 +140,8 @@ def commit_drafts(
     pending_confidence: pl.Tensor, drafts: pl.Tensor, confidence: pl.Tensor, promoted: pl.Scalar[pl.TASK_ID],
 ):
     """Publish pending guesses only into the active generation."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_commit_drafts", deps=[promoted]) as committed:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_commit_drafts", deps=[promoted],
+               allow_early_resolve=True) as committed:
         if pl.read(acceptance, [0]) > 0 and pl.read(state, [1]) == pl.read(control, [0]):
             allow = pl.read(enabled, [0])
             pl.write(state, [4], pl.cast(allow * DSPARK_SPEC_TOKENS, pl.INT32))
