@@ -47,8 +47,8 @@ def rotate_heads(
     x: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, output: pl.Tensor,
     heads: pl.constexpr, rows: pl.constexpr, inverse: pl.constexpr, dep: pl.Scalar[pl.TASK_ID],
 ):
-    workers = pl.min(rows * heads, 2 * pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="head_rope", deps=[dep]) as ready:
+    workers = pl.min(M_TILE * heads, 2 * pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="head_rope", deps=[dep], allow_early_resolve=True) as ready:
         output = _rope(x, cos, sin, output, heads, rows, inverse)
     return output, ready
 

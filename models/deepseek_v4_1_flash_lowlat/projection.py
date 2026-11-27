@@ -35,6 +35,7 @@ def _project(
     n_tile: pl.Scalar[pl.INDEX],
     start: pl.Scalar[pl.INDEX],
     width: pl.Scalar[pl.INDEX],
+    splits: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return out
 
@@ -62,9 +63,10 @@ def project(
     fp32: pl.constexpr = 0, n_tile: pl.constexpr = 64, dep: pl.Scalar[pl.TASK_ID] = None,
 ):
     """Project one or more physical M16 activation matrices."""
-    workers = pl.min(batches * (n // n_tile), pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="mx_projection", deps=[dep]) as ready:
-        out = _project(a, scales, weight, codes, out, k, n, batches, fp32, n_tile, 0, n)
+    tiles = batches * (n // n_tile)
+    workers = pl.min(tiles, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="mx_projection", deps=[dep], allow_early_resolve=True) as ready:
+        out = _project(a, scales, weight, codes, out, k, n, batches, fp32, n_tile, 0, n, 1)
     return out, ready
 
 
@@ -102,7 +104,7 @@ def rms_quant(
     """Normalize one row per AIV and optionally emit the paired E8M0 scales."""
     payload = pl.create_tensor([M_TILE, width], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, M_TILE * width // MX_GROUP], dtype=pl.UINT8)
-    with pl.spmd(M_TILE, name_hint="rms_quant", deps=[dep]) as ready:
+    with pl.spmd(M_TILE, name_hint="rms_quant", deps=[dep], allow_early_resolve=True) as ready:
         normalized, payload, scales = _rms_quant(
             source, incoming, norm, counts, normalized, payload, scales, width, rows, collapse, emit, RMS_EPS)
     return normalized, payload, scales, ready
@@ -132,5 +134,5 @@ def project_band(
     """Publish one independent FP32 output-column band."""
     workers = pl.min(width // n_tile, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="mx_projection_band", deps=[dep], allow_early_resolve=True) as ready:
-        out = _project(payload, scales, w, ws, out, k, n, 1, 1, n_tile, begin, width)
+        out = _project(payload, scales, w, ws, out, k, n, 1, 1, n_tile, begin, width, 1)
     return out, ready

@@ -51,6 +51,42 @@ __tf__ __aicore__ void inverse_rope(
         mem_bar(VST_VLD);
     }
 }
+constexpr int SlotBytes = 7296;
+using Input = GM<bfloat16_t, M, KTile>;
+using Table = GM<float, M, KTile / 2>;
+
+struct QuantSlot {
+    Vec64<bfloat16_t> values;
+    Rope cosine, sine;
+    Weights weights;
+    Vec64<F> encoded;
+    ScalePair code;
+
+    __aicore__ void bind(int slot)
+    {
+        const int base = slot * SlotBytes;
+        TASSIGN(values, base);
+        TASSIGN(cosine, base + 2048);
+        TASSIGN(sine, base + 4096);
+        TASSIGN(weights, base + 6144);
+        TASSIGN(encoded, base + 6208);
+        TASSIGN(code, base + 7232);
+    }
+
+    __aicore__ void load(__gm__ bfloat16_t* input, __gm__ float* c, __gm__ float* s,
+                         int panel, int width, event_t event)
+    {
+        Input src(input + panel * KTile, typename Input::Shape(M, KTile), typename Input::Stride(M, width));
+        TLOAD(values, src);
+        if (panel % PanelsPerHead == PanelsPerHead - 1) {
+            Table cc(c, typename Table::Shape(M, KTile / 2), typename Table::Stride(M, KTile / 2));
+            Table ss(s, typename Table::Shape(M, KTile / 2), typename Table::Stride(M, KTile / 2));
+            TLOAD(cosine, cc);
+            TLOAD(sine, ss);
+        }
+        set_flag(PIPE_MTE2, PIPE_V, event);
+    }
+};
 }  // namespace
 #endif
 
@@ -68,46 +104,46 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* codes = data<uint8_t>(args, 5);
     dcci(active, SINGLE_CACHE_LINE);
     const int rows = active[0];
-    Vec64<bfloat16_t> src;
-    Rope cos, sin;
-    Weights weights;
-    Vec64<F> packed;
-    ScalePair scale;
-    TASSIGN(src, 0);
-    TASSIGN(cos, 2048);
-    TASSIGN(sin, 4096);
-    TASSIGN(weights, 6144);
-    TASSIGN(packed, 6208);
-    TASSIGN(scale, 7232);
-    using Act = GM<bfloat16_t, M, KTile>;
     using Out = GM<F, M, KTile>;
     using Code = GM<uint8_t, 1, M * Groups>;
-    for (int panel = get_block_idx(args); panel < panels; panel += get_block_num(args)) {
+    const int first = get_block_idx(args);
+    const int stride = get_block_num(args);
+    QuantSlot slot;
+    for (int buffer = 0; buffer < 2; ++buffer) {
+        const int panel = first + buffer * stride;
+        if (panel < panels) {
+            slot.bind(buffer);
+            slot.load(x, c, s, panel, width, static_cast<event_t>(buffer));
+        }
+    }
+    int iteration = 0;
+    for (int panel = first; panel < panels; panel += stride, ++iteration) {
+        const int buffer = iteration % 2;
+        const auto event = static_cast<event_t>(buffer);
         const int col = panel * KTile;
         const int group = col / group_k;
         const int lane = col % group_k;
-        const bool rotate = panel % PanelsPerHead == PanelsPerHead - 1;
-        Act input(x + col, typename Act::Shape(M, KTile), typename Act::Stride(M, width));
-        TLOAD(src, input);
-        if (rotate) {
-            using Table = GM<float, M, KTile / 2>;
-            Table cc(c, typename Table::Shape(M, KTile / 2), typename Table::Stride(M, KTile / 2));
-            Table ss(s, typename Table::Shape(M, KTile / 2), typename Table::Stride(M, KTile / 2));
-            TLOAD(cos, cc);
-            TLOAD(sin, ss);
+        slot.bind(buffer);
+        wait_flag(PIPE_MTE2, PIPE_V, event);
+        if (panel % PanelsPerHead == PanelsPerHead - 1) {
+            inverse_rope(slot.values.data(), slot.values.data(), slot.cosine.data(), slot.sine.data(), rows);
         }
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        if (rotate) inverse_rope(src.data(), src.data(), cos.data(), sin.data(), rows);
-        quantize_panel<false, false>(packed.data(), scale.data(), src.data(), src.data(), weights.data(), rows, KTile);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        quantize_panel<false, false>(slot.encoded.data(), slot.code.data(), slot.values.data(), slot.values.data(),
+                                     slot.weights.data(), rows, KTile);
+        set_flag(PIPE_V, PIPE_MTE3, event);
+        wait_flag(PIPE_V, PIPE_MTE3, event);
         Out output(payload + group * M * group_k + lane, typename Out::Shape(M, KTile),
                    typename Out::Stride(M, group_k));
-        Code sc(codes + col / Group * M);
-        TSTORE(output, packed);
-        TSTORE(sc, scale);
-        pipe_barrier(PIPE_ALL);
+        Code scale(codes + col / Group * M);
+        TSTORE(output, slot.encoded);
+        TSTORE(scale, slot.code);
+        const int next = panel + 2 * stride;
+        if (next < panels) {
+            set_flag(PIPE_MTE3, PIPE_MTE2, event);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, event);
+            slot.load(x, c, s, next, width, event);
+        }
     }
+    pipe_barrier(PIPE_ALL);
 #endif
 }

@@ -63,6 +63,54 @@ template <int NT, int KT>
 using ProjectBS = Tile<TileType::Mat, S, KT / Group, NT,
                        BLayout::ColMajor, KT / Group, NT, SLayout::ColMajor, 32>;
 
+constexpr int L0SlotBytes = 32 * 1024;
+constexpr int ProjectionL0K = 128;
+
+struct MxCubePipeline {
+    int step = 0;
+
+    __aicore__ void start()
+    {
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    }
+
+    __aicore__ void drain()
+    {
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    }
+
+    template <int NT, int KK, int K0, typename AS, typename BS>
+    __aicore__ void multiply(
+        Acc<NT>& acc, MatNZ<F, M, KK>& am, AS& as, MatNZ<F, KK, NT>& bm, BS& bs,
+        int offset, int scale_offset)
+    {
+        static_assert(K0 * NT <= L0SlotBytes);
+        const int slot = step % 2;
+        const auto event = static_cast<event_t>(slot);
+        TileLeft<F, M, K0> a;
+        TileRight<F, K0, NT> b;
+        TileLeftScale<S, M, K0 / Group> a_scale;
+        TileRightScale<S, K0 / Group, NT> b_scale;
+        TASSIGN(a, slot * L0SlotBytes);
+        TASSIGN(b, slot * L0SlotBytes);
+        TASSIGN(a_scale, GetScaleAddr(a.data()));
+        TASSIGN(b_scale, GetScaleAddr(b.data()));
+        wait_flag(PIPE_M, PIPE_MTE1, event);
+        TEXTRACT(a, am, 0, offset);
+        TEXTRACT(b, bm, offset, 0);
+        TEXTRACT(a_scale, as, 0, scale_offset / Group);
+        TEXTRACT(b_scale, bs, scale_offset / Group, 0);
+        set_flag(PIPE_MTE1, PIPE_M, event);
+        wait_flag(PIPE_MTE1, PIPE_M, event);
+        if (step == 0) TMATMUL_MX(acc, a, a_scale, b, b_scale);
+        else TMATMUL_MX(acc, acc, a, a_scale, b, b_scale);
+        set_flag(PIPE_M, PIPE_MTE1, event);
+        ++step;
+    }
+};
+
 template <int NT, int KT>
 __aicore__ inline void accumulate(
     Acc<NT>& acc, MatNZ<F, M, KT>& am, MatAS<KT>& as,
@@ -120,14 +168,16 @@ __aicore__ inline void store_acc(Acc<NT>& acc, __gm__ T* output, int n)
     pipe_barrier(PIPE_ALL);
 }
 
-constexpr int ProjectionK = 256;
-constexpr int ProjectionSlot = 65536;
-constexpr int ProjectionAScale = M * ProjectionK;
-constexpr int ProjectionWeight = ProjectionAScale + 512;
-constexpr int ProjectionBScale = 49152;
+constexpr int ProjectionK = 512;
+constexpr int NarrowProjectionK = 1024;
+constexpr int ProjectionSlots = 4;
+constexpr int ProjectionSlot = 512 * 1024 / ProjectionSlots;
 
-template <int NT, int KT>
+template <int NT, int KT, int Base, int SlotBytes>
 struct ProjectionStage {
+    static constexpr int AScaleOffset = M * KT;
+    static constexpr int WeightOffset = AScaleOffset + 512;
+    static constexpr int BScaleOffset = SlotBytes - 4096;
     MatNZ<F, M, KT> activation;
     MatAS<KT> activation_scale;
     MatNZ<F, KT, NT> weight;
@@ -135,13 +185,13 @@ struct ProjectionStage {
 
     __aicore__ void bind(int slot)
     {
-        static_assert(ProjectionWeight + ProjectionK * NT <= ProjectionBScale);
-        static_assert(ProjectionBScale + ProjectionK / Group * NT <= ProjectionSlot);
-        const int base = slot * ProjectionSlot;
+        static_assert(WeightOffset + KT * NT <= BScaleOffset);
+        static_assert(BScaleOffset + KT / Group * NT <= SlotBytes);
+        const int base = Base + slot * SlotBytes;
         TASSIGN(activation, base);
-        TASSIGN(activation_scale, base + ProjectionAScale);
-        TASSIGN(weight, base + ProjectionWeight);
-        TASSIGN(weight_scale, base + ProjectionBScale);
+        TASSIGN(activation_scale, base + AScaleOffset);
+        TASSIGN(weight, base + WeightOffset);
+        TASSIGN(weight_scale, base + BScaleOffset);
     }
 
     __aicore__ void prefetch(__gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs,
@@ -166,60 +216,91 @@ struct ProjectionStage {
         set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
     }
 
-    __aicore__ void compute(Acc<NT>& acc, int slot, bool first)
+    __aicore__ void compute(Acc<NT>& acc, MxCubePipeline& cube, int slot)
     {
         bind(slot);
         wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
-        accumulate<NT, KT>(acc, activation, activation_scale, weight, weight_scale, first);
+        constexpr int CubeK = NT <= 64 ? 512 : NT <= 128 ? 256 : ProjectionL0K;
+        constexpr int K0 = KT < CubeK ? KT : CubeK;
+        for (int inner = 0; inner < KT; inner += K0) {
+            cube.multiply<NT, KT, K0>(acc, activation, activation_scale, weight, weight_scale, inner, inner);
+        }
     }
 };
 
-template <int NT, int KT>
+template <int NT, int KT, int Base, int SlotBytes>
 __aicore__ inline void project_tail(
-    Acc<NT>& acc, __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs,
+    Acc<NT>& acc, MxCubePipeline& cube, __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs,
     int k, int n, int col, int offset)
 {
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-    ProjectionStage<NT, KT> tail;
+    ProjectionStage<NT, KT, Base, SlotBytes> tail;
     tail.prefetch(a, as, b, bs, k, n, col, offset, 0);
-    tail.compute(acc, 0, offset == 0);
+    tail.compute(acc, cube, 0);
+}
+
+template <int NT, int Base = 0, int Slots = ProjectionSlots, int SlotBytes = ProjectionSlot>
+__aicore__ inline void project_fp8_acc(
+    Acc<NT>& acc, __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs,
+    int k, int n, int col, int begin, int end)
+{
+    static_assert(Base + Slots * SlotBytes <= 512 * 1024);
+    constexpr int StageK = NT <= 64 && SlotBytes >= ProjectionSlot ? NarrowProjectionK : ProjectionK;
+    const int full = (end - begin) / StageK;
+    ProjectionStage<NT, StageK, Base, SlotBytes> stage;
+    MxCubePipeline cube;
+    cube.start();
+    for (int slot = 0; slot < Slots && slot < full; ++slot) {
+        stage.prefetch(a, as, b, bs, k, n, col, begin + slot * StageK, slot);
+    }
+    for (int block = 0; block < full; ++block) {
+        const int slot = block % Slots;
+        stage.compute(acc, cube, slot);
+        if (block + Slots < full) {
+            const auto event = static_cast<event_t>(slot);
+            set_flag(PIPE_MTE1, PIPE_MTE2, event);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, event);
+            const int offset = begin + (block + Slots) * StageK;
+            stage.prefetch(a, as, b, bs, k, n, col, offset, slot);
+        }
+    }
+    int offset = begin + full * StageK;
+    if constexpr (StageK > ProjectionK) {
+        if (end - offset >= ProjectionK) {
+            project_tail<NT, ProjectionK, Base, SlotBytes>(acc, cube, a, as, b, bs, k, n, col, offset);
+            offset += ProjectionK;
+        }
+    }
+    if (end - offset >= 256) {
+        project_tail<NT, 256, Base, SlotBytes>(acc, cube, a, as, b, bs, k, n, col, offset);
+        offset += 256;
+    }
+    if (end - offset >= 128) {
+        project_tail<NT, 128, Base, SlotBytes>(acc, cube, a, as, b, bs, k, n, col, offset);
+        offset += 128;
+    }
+    if (offset < end) project_tail<NT, 64, Base, SlotBytes>(acc, cube, a, as, b, bs, k, n, col, offset);
+    cube.drain();
 }
 
 template <int NT>
 __aicore__ inline void project_fp8_acc(
     Acc<NT>& acc, __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, int k, int n, int col)
 {
-    const int full = k / ProjectionK;
-    ProjectionStage<NT, ProjectionK> stage;
-    if (full > 0) stage.prefetch(a, as, b, bs, k, n, col, 0, 0);
-    if (full > 1) stage.prefetch(a, as, b, bs, k, n, col, ProjectionK, 1);
-    for (int block = 0; block < full; ++block) {
-        const int slot = block % 2;
-        stage.compute(acc, slot, block == 0);
-        if (block + 2 < full) {
-            const auto event = static_cast<event_t>(slot);
-            set_flag(PIPE_MTE1, PIPE_MTE2, event);
-            wait_flag(PIPE_MTE1, PIPE_MTE2, event);
-            stage.prefetch(a, as, b, bs, k, n, col, (block + 2) * ProjectionK, slot);
-        }
-    }
-    int offset = full * ProjectionK;
-    if (k - offset >= 128) {
-        project_tail<NT, 128>(acc, a, as, b, bs, k, n, col, offset);
-        offset += 128;
-    }
-    if (offset < k) project_tail<NT, 64>(acc, a, as, b, bs, k, n, col, offset);
+    project_fp8_acc(acc, a, as, b, bs, k, n, col, 0, k);
 }
 
-template <int NT, typename T>
+template <int NT, typename T, int Base = 0, int Slots = ProjectionSlots, int SlotBytes = ProjectionSlot>
 __aicore__ inline void project_fp8(
-    __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, __gm__ T* output, int k, int n, int col, int output_stride)
+    __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, __gm__ T* output,
+    int k, int n, int col, int output_stride, int begin, int end)
 {
     Acc<NT> acc;
     TASSIGN(acc, 0);
-    project_fp8_acc(acc, a, as, b, bs, k, n, col);
+    project_fp8_acc<NT, Base, Slots, SlotBytes>(acc, a, as, b, bs, k, n, col, begin, end);
     store_acc<T, NT>(acc, output, output_stride);
 }
+
 #endif
 }  // namespace dsv41

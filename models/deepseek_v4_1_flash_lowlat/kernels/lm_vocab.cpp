@@ -16,10 +16,11 @@ constexpr int D = 5120;
 constexpr int VocabTile = 128;
 constexpr int LogitsReady = 0;
 constexpr int LogitsFree = 1;
+constexpr int LogitsSlotBytes = M * (VocabTile / 2) * sizeof(float);
 
 #ifdef __DAV_CUBE__
 template <int NT>
-__aicore__ inline void cube(__gm__ int64_t* args, int col)
+__aicore__ inline void cube(__gm__ int64_t* args, int col, int tile)
 {
     Acc<NT> acc;
     TASSIGN(acc, 0);
@@ -37,38 +38,46 @@ __aicore__ inline void cube(__gm__ int64_t* args, int col)
         set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
         wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
         TSTORE(dst, prefix);
-        pipe_barrier(PIPE_ALL);
         return;
     }
     using Lane = Tile<TileType::Vec, float, M, NT / 2>;
     Lane local;
-    TASSIGN(local, 0);
+    const int slot = tile % 2;
+    const int ready = LogitsReady + 2 * slot;
+    const int free = LogitsFree + 2 * slot;
+    TASSIGN(local, slot * LogitsSlotBytes);
+    if (tile >= 2) {
+        wait_intra_block(PIPE_FIX, free);
+        wait_intra_block(PIPE_FIX, free + LaneEventOffset);
+    }
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     TINSERT<Lane, Acc<NT>, AccToVecMode::DualModeSplitN>(local, acc, 0, 0);
-    set_intra_block(PIPE_FIX, LogitsReady);
-    set_intra_block(PIPE_FIX, LogitsReady + LaneEventOffset);
-    if (args[9]) store_acc<float, NT>(acc, data<float>(args, 2) + col, args[7]);
-    wait_intra_block(PIPE_FIX, LogitsFree);
-    wait_intra_block(PIPE_FIX, LogitsFree + LaneEventOffset);
-    pipe_barrier(PIPE_ALL);
+    set_intra_block(PIPE_FIX, ready);
+    set_intra_block(PIPE_FIX, ready + LaneEventOffset);
+    if (args[9]) {
+        using Global = GM<float, M, NT>;
+        Global dst(data<float>(args, 2) + col, typename Global::Shape(M, NT), typename Global::Stride(M, args[7]));
+        TSTORE(dst, acc);
+    }
 }
 #endif
 
 #ifdef __DAV_VEC__
 template <int NT>
-__aicore__ inline void vector(__gm__ int64_t* args, int col, WorkerWinners<M>& winners, bool first)
+__aicore__ inline void vector(__gm__ int64_t* args, int col, WorkerWinners<M>& winners, int tile)
 {
     constexpr int Half = NT / 2;
     using Lane = Tile<TileType::Vec, float, M, Half>;
     Lane logits;
-    TASSIGN(logits, 0);
-    wait_intra_block(PIPE_S, LogitsReady);
+    const int slot = tile % 2;
+    TASSIGN(logits, slot * LogitsSlotBytes);
+    wait_intra_block(PIPE_S, LogitsReady + 2 * slot);
     set_flag(PIPE_S, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
     int base = args[6] + col + get_subblockid() * Half;
-    winners.update<Half, false>((__ubuf__ float*)logits.data(), nullptr, base, args[8], first);
-    set_intra_block(PIPE_S, LogitsFree);
+    winners.update<Half, false>((__ubuf__ float*)logits.data(), nullptr, base, args[8], tile == 0);
+    set_intra_block(PIPE_S, LogitsFree + 2 * slot);
 }
 #endif
 }  // namespace
@@ -90,20 +99,30 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 #ifdef __DAV_VEC__
     WorkerWinners<M> winners;
 #endif
-    for (int task = block; task < tasks; task += get_block_num(args)) {
+    int tile = 0;
+    for (int task = block; task < tasks; task += get_block_num(args), ++tile) {
         int col = task * VocabTile;
         int width = size - col;
 #ifdef __DAV_CUBE__
-        if (width == 32) cube<32>(args, col);
-        else if (width == 64) cube<64>(args, col);
-        else cube<VocabTile>(args, col);
+        if (width == 32) cube<32>(args, col, tile);
+        else if (width == 64) cube<64>(args, col, tile);
+        else cube<VocabTile>(args, col, tile);
 #elif defined(__DAV_VEC__)
-        if (width == 32) vector<32>(args, col, winners, task == block);
-        else if (width == 64) vector<64>(args, col, winners, task == block);
-        else vector<VocabTile>(args, col, winners, task == block);
+        if (width == 32) vector<32>(args, col, winners, tile);
+        else if (width == 64) vector<64>(args, col, winners, tile);
+        else vector<VocabTile>(args, col, winners, tile);
 #endif
     }
-#ifdef __DAV_VEC__
+#ifdef __DAV_CUBE__
+    if (args[9] != 2) {
+        for (int slot = 0; slot < 2 && slot < tile; ++slot) {
+            const int free = LogitsFree + 2 * slot;
+            wait_intra_block(PIPE_FIX, free);
+            wait_intra_block(PIPE_FIX, free + LaneEventOffset);
+        }
+    }
+    pipe_barrier(PIPE_ALL);
+#elif defined(__DAV_VEC__)
     winners.publish(data<float>(args, 3), data<int32_t>(args, 4), block * 2 + get_subblockid(), 2 * get_block_num(args), args[8]);
 #endif
 }
