@@ -119,7 +119,7 @@ def rms_quant(
                 source, incoming, norm, counts, normalized, payload, scales, width, rows, collapse, emit, RMS_EPS)
         ready = collapsed
     else:
-        workers = pl.min(rows * (width // 256) + M_TILE - rows, pl.system.available_aiv_count())
+        workers = pl.min(rows * (width // 256) + 2, pl.system.available_aiv_count())
         with pl.spmd(workers, name_hint="qnorm_quant", deps=[dep], allow_early_resolve=True) as quantized:
             normalized, payload, scales = _qnorm_quant(source, norm, counts, normalized, payload, scales, rows, RMS_EPS)
         ready = quantized

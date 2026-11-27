@@ -17,7 +17,7 @@ from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.config import D, HEAD_DIM, Q_LORA, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
-from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, project, quantize, rms_quant
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, _project, quantize, rms_quant
 from models.deepseek_v4_1_flash_lowlat.utils import (
     FP8, activation_values, quantize_activation, rms_norm, rope, weight_fixture, weight_values,
 )
@@ -53,6 +53,15 @@ def rotate_heads(
     return output, ready
 
 
+@pl.jit.extern(core_type="aic", source=KERNELS / "qkv_a_fused_m16.cpp", include_dirs=(pto_isa_include_dir(),))
+def _qkv_a(
+    payload: pl.Tensor, scales: pl.Tensor, qa: pl.Tensor, qa_scales: pl.Tensor,
+    kv: pl.Tensor, kv_scales: pl.Tensor, query: pl.Out[pl.Tensor], cache: pl.Out[pl.Tensor],
+    hidden: pl.Scalar[pl.INDEX], query_width: pl.Scalar[pl.INDEX], kv_width: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return query, cache
+
+
 @pl.jit.inline(auto_scope=False)
 def project_unrotated_query(
     a: pl.Tensor, sa: pl.Tensor, counts: pl.Tensor,
@@ -64,13 +73,16 @@ def project_unrotated_query(
     """Launch Q-A and WKV from the same input without a branch-order dependency."""
     raw_q = pl.create_tensor([M_TILE, Q_LORA], dtype=pl.BF16)
     raw_kv = pl.create_tensor([M_TILE, HEAD_DIM], dtype=pl.BF16)
-    raw_q, qa_ready = project(a, sa, qa, ascale, raw_q, D, Q_LORA, 1, 0, 64, dep)
-    raw_kv, kv_ready = project(a, sa, kv, kvscale, raw_kv, D, HEAD_DIM, 1, 0, 64, dep)
-    with pl.spmd(rows, name_hint="window_publish", deps=[kv_ready]) as published:
+    workers = pl.min((Q_LORA + HEAD_DIM) // 64, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="qkv_a", deps=[dep], allow_early_resolve=True) as projected:
+        raw_q, raw_kv = _qkv_a(a, sa, qa, ascale, kv, kvscale, raw_q, raw_kv, D, Q_LORA, HEAD_DIM)
+    with pl.spmd(rows, name_hint="window_publish", deps=[projected]) as published:
         cache = _publish(raw_kv, kvnorm, cos, sin, slots, cache, rows)
     latent = pl.create_tensor([M_TILE, Q_LORA], dtype=pl.BF16)
-    latent, q, q_scale, q_quant = rms_quant(raw_q, raw_q, qnorm, counts, latent, Q_LORA, rows, 0, 1, qa_ready)
-    query, ready = project(q, q_scale, qb, bscale, query, Q_LORA, q_width, 1, 0, 128, q_quant)
+    latent, q, q_scale, q_quant = rms_quant(raw_q, raw_q, qnorm, counts, latent, Q_LORA, rows, 0, 1, projected)
+    qb_workers = pl.min(q_width // 128, pl.system.available_cluster_count())
+    with pl.spmd(qb_workers, name_hint="q_b", deps=[q_quant, published], allow_early_resolve=True) as ready:
+        query = _project(q, q_scale, qb, bscale, query, Q_LORA, q_width, 1, 0, 128, 0, q_width, 1)
     return query, cache, ready, published, latent, q_quant
 
 

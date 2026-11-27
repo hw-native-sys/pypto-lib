@@ -29,7 +29,9 @@ from models.deepseek_v4_1_flash_lowlat.projection import rms_quant
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import project_unrotated_query
 from models.deepseek_v4_1_flash_lowlat.sparse_attention import check as check_sparse
 from models.deepseek_v4_1_flash_lowlat.sparse_attention import CMP_PARTS, compressed_partials
-from models.deepseek_v4_1_flash_lowlat.swa import UNION_TILE, merge_attention_quant, window_partials
+from models.deepseek_v4_1_flash_lowlat.swa import (
+    STATS_TILE, UNION_TILE, WINDOW_PARTS, attend_into, dual_partials, merge_attention_quant,
+)
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
@@ -71,9 +73,19 @@ def attention(
         q_input, q_codes, active, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, slots,
         query, cache, rows, heads, q_width, z_ready,
     )
-    win_num, win_stats, win_done = window_partials(
-        query, cache, union_slots, key_positions, positions, rows, heads, CACHE_ROWS, q_ready, window_ready, False, cos, sin, True,
-    )
+    is_source = ((layer == 2 or layer == 8 or layer == 14 or layer == 20)
+                 or (layer >= 24 and layer % 4 == 0))
+    split = layer < 2 or is_source or use_union_kv
+    win_num = pl.create_tensor([rows * WINDOW_PARTS * padded_heads, HEAD_DIM], dtype=pl.FP32)
+    win_stats = pl.create_tensor([rows * WINDOW_PARTS * padded_heads, STATS_TILE], dtype=pl.FP32)
+    win_done = pl.system.task_invalid()
+    if split:
+        win_num, win_stats, watched = attend_into(
+            query, cache, union_slots, key_positions, positions, query, union_slots, union_slots,
+            rows, heads, padded_heads, WINDOW_PARTS, CACHE_ROWS, 0, q_ready, start, window_ready,
+            cos, sin, True, win_num, win_stats,
+        )
+        win_done = watched
     data = pl.create_tensor([groups, M_TILE, GROUP_WIDTH], dtype=pl.FP8E4M3FN)
     codes = pl.create_tensor([groups, 1, M_TILE * GROUP_WIDTH // MX_GROUP], dtype=pl.UINT8)
     top_ready = previous_top
@@ -99,8 +111,6 @@ def attention(
                 cmp_cos, cmp_sin, request, ring, pending, cmp, idx, rows, 1, z_ready,
             )
             cache_ready = published
-        is_source = ((layer == 2 or layer == 8 or layer == 14 or layer == 20)
-                     or (layer >= 24 and layer % 4 == 0))
         if is_source:
             iq, qscale, iw, packed, weighted = project_index_query(
                 normalized, latent, idxq, idxs, idxw, cos, sin, ones, active, rows, z_ready, latent_ready,
@@ -127,12 +137,25 @@ def attention(
                     "seq_shard", C1A_STORAGE_ROWS, 1, 1, 0, 0, packed, weighted, cache_ready, pool_ready,
                 )
                 top_ready = selected
-        cmp_num, cmp_stats, cmp_done = compressed_partials(
-            query, active_cmp, top, rows, heads, padded_heads, use_union_kv, q_ready, top_ready, cache_ready, cos, sin, True,
-        )
-        data, codes, ready = merge_attention_quant(win_num, win_stats, cmp_num, cmp_stats, sink, cos, sin,
-                                                   active, data, codes, heads, rows, CMP_PARTS, GROUP_WIDTH,
-                                                   win_done, cmp_done)
+        if split:
+            cmp_num, cmp_stats, cmp_done = compressed_partials(
+                query, active_cmp, top, rows, heads, padded_heads, use_union_kv,
+                q_ready, top_ready, cache_ready, cos, sin, True,
+            )
+            data, codes, ready = merge_attention_quant(
+                win_num, win_stats, cmp_num, cmp_stats, sink, cos, sin, active,
+                data, codes, heads, rows, CMP_PARTS, GROUP_WIDTH, win_done, cmp_done,
+            )
+        else:
+            win_num, win_stats, cmp_num, cmp_stats, done = dual_partials(
+                query, cache, union_slots, key_positions, positions, active_cmp, top, win_num, win_stats,
+                cos, sin, rows, heads, padded_heads, CACHE_ROWS, CMP_PARTS,
+                q_ready, window_ready, top_ready, cache_ready,
+            )
+            data, codes, ready = merge_attention_quant(
+                win_num, win_stats, cmp_num, cmp_stats, sink, cos, sin, active,
+                data, codes, heads, rows, CMP_PARTS, GROUP_WIDTH, done, done,
+            )
         attn_ready = ready
     projected = pl.create_tensor([M_TILE, o_width], dtype=pl.FP8E4M3FN)
     scale = pl.create_tensor([1, M_TILE * o_width // MX_GROUP], dtype=pl.UINT8)

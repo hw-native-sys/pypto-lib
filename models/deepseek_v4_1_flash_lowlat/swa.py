@@ -40,6 +40,24 @@ def _attend(
 
 
 @pl.jit.inline(auto_scope=False)
+def attend_into(
+    query: pl.Tensor, cache: pl.Tensor, slots: pl.Tensor, keys: pl.Tensor, positions: pl.Tensor,
+    union: pl.Tensor, remap: pl.Tensor, count: pl.Tensor,
+    rows: pl.constexpr, heads: pl.constexpr, padded_heads: pl.Scalar[pl.INDEX], parts: pl.constexpr,
+    capacity: pl.Scalar[pl.INDEX], layout: pl.Scalar[pl.INDEX], query_ready: pl.Scalar[pl.TASK_ID],
+    slots_ready: pl.Scalar[pl.TASK_ID], cache_ready: pl.Scalar[pl.TASK_ID],
+    cosine: pl.Tensor, sine: pl.Tensor, rotary: pl.constexpr,
+    numerator: pl.Tensor, stats: pl.Tensor,
+):
+    workers = pl.min(rows * parts * (padded_heads // Q_TILE), pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="decode_attend", deps=[query_ready, slots_ready, cache_ready],
+                 allow_early_resolve=True) as ready:
+        numerator, stats = _attend(query, cache, slots, keys, positions, union, remap, count, numerator, stats,
+                                    cosine, sine, rows, heads, padded_heads, parts, capacity, layout, rotary)
+    return numerator, stats, ready
+
+
+@pl.jit.inline(auto_scope=False)
 def attend_partials(
     query: pl.Tensor, cache: pl.Tensor, slots: pl.Tensor, keys: pl.Tensor, positions: pl.Tensor,
     union: pl.Tensor, remap: pl.Tensor, count: pl.Tensor,
@@ -50,12 +68,9 @@ def attend_partials(
 ):
     numerator = pl.create_tensor([rows * parts * padded_heads, HEAD_DIM], dtype=pl.FP32)
     stats = pl.create_tensor([rows * parts * padded_heads, STATS_TILE], dtype=pl.FP32)
-    workers = pl.min(rows * parts * (padded_heads // Q_TILE), pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="decode_attend", deps=[query_ready, slots_ready, cache_ready],
-                 allow_early_resolve=True) as ready:
-        numerator, stats = _attend(query, cache, slots, keys, positions, union, remap, count, numerator, stats,
-                                    cosine, sine, rows, heads, padded_heads, parts, capacity, layout, rotary)
-    return numerator, stats, ready
+    return attend_into(query, cache, slots, keys, positions, union, remap, count,
+                       rows, heads, padded_heads, parts, capacity, layout, query_ready, slots_ready, cache_ready,
+                       cosine, sine, rotary, numerator, stats)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -74,6 +89,40 @@ def window_partials(
     return attend_partials(query, cache, slots, key_positions, query_positions, query, slots, slots,
                            rows, heads, padded_heads, WINDOW_PARTS, cache_rows, layout,
                            query_ready, start, published, cosine, sine, rotary)
+
+
+@pl.jit.extern(core_type="mixed", aic_source=KERNELS / "decode_attend_dual.cpp",
+               aiv_source=KERNELS / "decode_attend_dual.cpp", include_dirs=(pto_isa_include_dir(),))
+def _attend_dual(
+    query: pl.Tensor, cache: pl.Tensor, slots: pl.Tensor, keys: pl.Tensor, positions: pl.Tensor,
+    compressed: pl.Tensor, top: pl.Tensor, window: pl.Out[pl.Tensor], window_stats: pl.Out[pl.Tensor],
+    sparse: pl.Out[pl.Tensor], sparse_stats: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX], heads: pl.Scalar[pl.INDEX], padded: pl.Scalar[pl.INDEX],
+    capacity: pl.Scalar[pl.INDEX], compressed_capacity: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor]:
+    return window, window_stats, sparse, sparse_stats
+
+
+@pl.jit.inline(auto_scope=False)
+def dual_partials(
+    query: pl.Tensor, cache: pl.Tensor, slots: pl.Tensor, keys: pl.Tensor, positions: pl.Tensor,
+    compressed: pl.Tensor, top: pl.Tensor, window: pl.Tensor, window_stats: pl.Tensor,
+    cos: pl.Tensor, sin: pl.Tensor, rows: pl.constexpr, heads: pl.constexpr, padded: pl.constexpr,
+    capacity: pl.constexpr, compressed_parts: pl.constexpr,
+    q_ready: pl.Scalar[pl.TASK_ID], window_ready: pl.Scalar[pl.TASK_ID],
+    top_ready: pl.Scalar[pl.TASK_ID], cache_ready: pl.Scalar[pl.TASK_ID],
+):
+    sparse = pl.create_tensor([rows * compressed_parts * padded, HEAD_DIM], dtype=pl.FP32)
+    sparse_stats = pl.create_tensor([rows * compressed_parts * padded, STATS_TILE], dtype=pl.FP32)
+    compressed_capacity = pl.tensor.dim(compressed, 0)
+    tiles = rows * (WINDOW_PARTS + compressed_parts) * (padded // Q_TILE)
+    workers = pl.min(tiles, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="decode_attend_dual", deps=[q_ready, window_ready, top_ready, cache_ready],
+                 allow_early_resolve=True) as ready:
+        window, window_stats, sparse, sparse_stats = _attend_dual(
+            query, cache, slots, keys, positions, compressed, top, window, window_stats,
+            sparse, sparse_stats, cos, sin, rows, heads, padded, capacity, compressed_capacity)
+    return window, window_stats, sparse, sparse_stats, ready
 
 
 @pl.jit.extern(core_type="aiv", source=KERNELS / "swa_merge.cpp", include_dirs=(pto_isa_include_dir(),))

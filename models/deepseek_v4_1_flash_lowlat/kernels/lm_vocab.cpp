@@ -20,13 +20,88 @@ constexpr int LogitsSlotBytes = M * (VocabTile / 2) * sizeof(float);
 
 #ifdef __DAV_CUBE__
 template <int NT>
+struct VocabResident {
+    using Pipeline = VocabPanelPipeline<NT, D>;
+    using Activation = typename Pipeline::AM;
+    using Weight = typename Pipeline::BM;
+    static constexpr int ActivationPanelBytes = M * Chunk * sizeof(bfloat16_t);
+    static constexpr int ActivationBytes = M * D * sizeof(bfloat16_t);
+    static constexpr int WeightPanelBytes = Chunk * NT * sizeof(bfloat16_t);
+    static constexpr int Slots = Pipeline::Slots;
+    static constexpr int Steps = Pipeline::Steps;
+
+    __aicore__ static void prefetch(__gm__ bfloat16_t* hidden, __gm__ bfloat16_t* weight, int step, int slot,
+                                    bool first_tile)
+    {
+        if (first_tile) {
+            Activation a;
+            TASSIGN(a, step * ActivationPanelBytes);
+            using A = GM<bfloat16_t, M, Chunk>;
+            A input(hidden + step * Chunk, typename A::Shape(M, Chunk), typename A::Stride(M, D));
+            TLOAD(a, input);
+        }
+        Weight b;
+        TASSIGN(b, ActivationBytes + slot * WeightPanelBytes);
+        using B = GM<bfloat16_t, Chunk, NT, Layout::DN>;
+        B input(weight + step * Chunk, typename B::Shape(Chunk, NT), typename B::Stride(D, NT));
+        TLOAD<TLoadL2Hint::NotAllocKeep>(b, input);
+        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+    }
+
+    __aicore__ static void run(__gm__ bfloat16_t* hidden, __gm__ bfloat16_t* weight, Acc<NT>& acc, bool first_tile)
+    {
+        static_assert(ActivationBytes + Slots * WeightPanelBytes <= 512 * 1024);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
+        for (int slot = 0; slot < Slots; ++slot) prefetch(hidden, weight, slot, slot, first_tile);
+        for (int step = 0; step < Steps; ++step) {
+            const int slot = step % Slots;
+            const int l0 = step % 2;
+            const auto l1_event = static_cast<event_t>(slot);
+            const auto l0_event = static_cast<event_t>(l0);
+            Activation am;
+            Weight bm;
+            TileLeft<bfloat16_t, M, Chunk> a;
+            TileRight<bfloat16_t, Chunk, NT> b;
+            TASSIGN(am, step * ActivationPanelBytes);
+            TASSIGN(bm, ActivationBytes + slot * WeightPanelBytes);
+            TASSIGN(a, l0 * VocabL0SlotBytes);
+            TASSIGN(b, l0 * VocabL0SlotBytes);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, l1_event);
+            wait_flag(PIPE_M, PIPE_MTE1, l0_event);
+            TMOV(a, am);
+            TMOV(b, bm);
+            set_flag(PIPE_MTE1, PIPE_M, l0_event);
+            wait_flag(PIPE_MTE1, PIPE_M, l0_event);
+            if (step == 0) {
+                wait_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
+                TMATMUL(acc, a, b);
+            } else {
+                TMATMUL_ACC(acc, acc, a, b);
+            }
+            set_flag(PIPE_M, PIPE_MTE1, l0_event);
+            if (step + Slots < Steps) {
+                set_flag(PIPE_MTE1, PIPE_MTE2, l1_event);
+                wait_flag(PIPE_MTE1, PIPE_MTE2, l1_event);
+                prefetch(hidden, weight, step + Slots, slot, first_tile);
+            }
+        }
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+    }
+};
+
+template <int NT>
 __aicore__ inline void cube(__gm__ int64_t* args, int col, int tile)
 {
     Acc<NT> acc;
     TASSIGN(acc, 0);
     auto* hidden = data<bfloat16_t>(args, 0);
     auto* weight = data<bfloat16_t>(args, 1) + col * D;
-    project<NT, D>(hidden, weight, acc);
+    VocabResident<NT>::run(hidden, weight, acc, tile == 0);
     if (args[9] == 2) {
         int rows = args[8];
         TileAcc<float, M, NT, DYNAMIC, NT> prefix(rows);
