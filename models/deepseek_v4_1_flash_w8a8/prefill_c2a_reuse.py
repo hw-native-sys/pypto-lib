@@ -154,7 +154,7 @@ def prefill_c2a_reuse_sp(
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     input_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     attn_input: pl.Tensor[[T_DYN, D], pl.BF16],
     attn_output: pl.Tensor[[SP_T_DYN, D], pl.BF16],
@@ -187,7 +187,7 @@ def prefill_c2a_reuse_sp(
         group_base, tp_rank, num_tokens, attention_epoch,
     )
     group_tokens = pl.tensor.dim(attn_input, 0)
-    partial = pl.create_tensor([group_tokens, D], dtype=pl.BF16)
+    partial = pl.create_tensor([group_tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     if num_tokens > 0:
         prefill_c2a_reuse_attention(
             attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, compressed_indices, output_arrived, partial, num_tokens, attention_epoch,
@@ -232,7 +232,7 @@ def prefill_c2a_reuse(
         [CMP_BLOCKS_DYN, 128, 1, HEAD_DIM // COMPRESSED_CACHE_GROUP], pl.BF16
     ],
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     attn_input: pl.Tensor[[T_DYN, D], pl.BF16],
     attn_output: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -260,7 +260,7 @@ def prefill_c2a_reuse(
         for hc_norm_block in pl.range(norm_worker, norm_tiles, norm_workers):
             rms_norm_tiled(hc_collapsed, attn_norm_weight, attn_input, hc_norm_block, hc_norm_tokens, output_fp32=False, compensated=False)
     attention_tokens = pl.tensor.dim(attn_input, 0)
-    attention_partial = pl.create_tensor([attention_tokens, D], dtype=pl.BF16)
+    attention_partial = pl.create_tensor([attention_tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     prefill_c2a_reuse_attention(
         attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, compressed_indices, output_arrived, attention_partial, num_tokens, attention_epoch,
     )
@@ -379,13 +379,13 @@ def l3_prefill_c2a_reuse(
     compressed_cache.bind_dynamic(1, CMP_BLOCKS_DYN)
     input_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
     input_signal_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
-    data_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    data_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     signal_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     # These signal windows are fresh on every standalone launch.
     for rank in pl.range(pld.world_size()):
         input_data = pld.window(input_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
         input_signal = pld.window(input_signal_buffer, [TP_SIZE, 1], dtype=pl.INT32)
-        data = pld.window(data_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        data = pld.window(data_buffer, [PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         signal = pld.window(signal_buffer, [TP_SIZE, 1], dtype=pl.INT32)
         # Each rank consumes packed MX_B_NN scale rows.
         wq_a_scale_r: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND] = wq_a_scale[rank]

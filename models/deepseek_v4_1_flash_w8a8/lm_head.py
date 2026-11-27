@@ -56,8 +56,8 @@ HC_MULT = M.hc_mult
 
 # Parallelism. Static in the frontend, so both worlds are parsed off argv here.
 # Imported kernels inherit TP from the composing program.
-_TP_CHOICES = (4,)
-_DP_CHOICES = (4,)
+_TP_CHOICES = SUPPORTED_TP_SIZES
+_DP_CHOICES = tuple(EP_SIZE // tp for tp in SUPPORTED_TP_SIZES)
 _TP_DEFAULT = CONFIG_TP_SIZE
 
 
