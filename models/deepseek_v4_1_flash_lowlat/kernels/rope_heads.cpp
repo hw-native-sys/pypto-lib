@@ -50,6 +50,35 @@ __tf__ __aicore__ inline void rotate(
         vsts(raw, dst, Dim - Rope, PK_B32, full);
     }
 }
+constexpr int RowBytes = Dim * sizeof(bfloat16_t);
+constexpr int TableBytes = (Rope / 2) * sizeof(float);
+constexpr int SlotBytes = RowBytes + 2 * TableBytes;
+using GRow = GlobalTensor<bfloat16_t, Shape<1, 1, 1, 1, Dim>, pto::Stride<1, 1, 1, 1, 1>>;
+using GTable = GlobalTensor<float, Shape<1, 1, 1, 1, Rope / 2>, pto::Stride<1, 1, 1, 1, 1>>;
+
+struct RopeSlot {
+    Row<bfloat16_t, Dim> row;
+    Row<float, Rope / 2> cosine, sine;
+
+    __aicore__ void bind(int slot)
+    {
+        const int base = slot * SlotBytes;
+        TASSIGN(row, base);
+        TASSIGN(cosine, base + RowBytes);
+        TASSIGN(sine, base + RowBytes + TableBytes);
+    }
+
+    __aicore__ void load(__gm__ bfloat16_t* source, __gm__ float* c, __gm__ float* s,
+                         int item, int token, event_t event)
+    {
+        GRow input(source + item * Dim);
+        GTable cos(c + token * (Rope / 2)), sin(s + token * (Rope / 2));
+        TLOAD(row, input);
+        TLOAD(cosine, cos);
+        TLOAD(sine, sin);
+        set_flag(PIPE_MTE2, PIPE_V, event);
+    }
+};
 }  // namespace
 #endif
 
@@ -61,32 +90,43 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* sine = data<float>(args, 2);
     auto* output = data<bfloat16_t>(args, 3);
     int heads = args[4], rows = args[5];
-    Row<bfloat16_t, Dim> row;
-    Row<float, Rope / 2> c, s;
-    TASSIGN(row, 0);
-    TASSIGN(c, 1024);
-    TASSIGN(s, 1152);
-    using GRow = GlobalTensor<bfloat16_t, Shape<1, 1, 1, 1, Dim>, pto::Stride<1, 1, 1, 1, 1>>;
-    using GTable = GlobalTensor<float, Shape<1, 1, 1, 1, Rope / 2>, pto::Stride<1, 1, 1, 1, 1>>;
-    for (int item = get_block_idx(args); item < M * heads; item += get_block_num(args)) {
-        int token = item / heads;
-        if (token < rows) {
-            GRow src(source + item * Dim);
-            GTable cos(cosine + token * (Rope / 2)), sin(sine + token * (Rope / 2));
-            TLOAD(row, src);
-            TLOAD(c, cos);
-            TLOAD(s, sin);
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            rotate(row.data(), row.data(), c.data(), s.data(), args[6] != 0);
-        } else {
-            TEXPANDS(row, static_cast<bfloat16_t>(0.0f));
+    const int jobs = M * heads;
+    const int first = get_block_idx(args);
+    const int stride = get_block_num(args);
+    const bool inverse = args[6] != 0;
+    RopeSlot slot;
+    for (int buffer = 0; buffer < 2; ++buffer) {
+        const int item = first + buffer * stride;
+        if (item < rows * heads) {
+            slot.bind(buffer);
+            slot.load(source, cosine, sine, item, item / heads, static_cast<event_t>(buffer));
         }
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        GRow dst(output + item * Dim);
-        TSTORE(dst, row);
-        pipe_barrier(PIPE_ALL);
     }
+    int iteration = 0;
+    for (int item = first; item < jobs; item += stride, ++iteration) {
+        const int buffer = iteration % 2;
+        const auto event = static_cast<event_t>(buffer);
+        slot.bind(buffer);
+        if (item < rows * heads) {
+            wait_flag(PIPE_MTE2, PIPE_V, event);
+            rotate(slot.row.data(), slot.row.data(), slot.cosine.data(), slot.sine.data(), inverse);
+        } else {
+            if (iteration >= 2) wait_flag(PIPE_MTE3, PIPE_V, event);
+            TEXPANDS(slot.row, static_cast<bfloat16_t>(0.0f));
+        }
+        set_flag(PIPE_V, PIPE_MTE3, event);
+        wait_flag(PIPE_V, PIPE_MTE3, event);
+        GRow dst(output + item * Dim);
+        TSTORE(dst, slot.row);
+        const int next = item + 2 * stride;
+        if (next < rows * heads) {
+            set_flag(PIPE_MTE3, PIPE_MTE2, event);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, event);
+            slot.load(source, cosine, sine, next, next / heads, event);
+        } else if (next < jobs) {
+            set_flag(PIPE_MTE3, PIPE_V, event);
+        }
+    }
+    pipe_barrier(PIPE_ALL);
 #endif
 }

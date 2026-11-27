@@ -19,16 +19,23 @@ __aicore__ inline void run(__gm__ int64_t* args)
     int n = args[6];
     int batches = args[7];
     int start = args[10], width = args[11];
+    const int splits = args[12];
+    const int steps = k / KTile;
+    const int tiles = width / NT;
     auto* a = data<F>(args, 0);
     auto* as = data<S>(args, 1);
     auto* b = data<F>(args, 2);
     auto* bs = data<S>(args, 3);
     auto* output = data<T>(args, 4);
-    for (int task = get_block_idx(args); task < batches * (width / NT); task += get_block_num(args)) {
-        int batch = task / (width / NT);
-        int col = task % (width / NT) * NT;
+    for (int task = get_block_idx(args); task < splits * batches * tiles; task += get_block_num(args)) {
+        const int split = task / (batches * tiles);
+        const int batch = task / tiles % batches;
+        const int col = task % tiles * NT;
+        const int begin = split * steps / splits * KTile;
+        const int end = (split + 1) * steps / splits * KTile;
+        auto* destination = output + (split * batches + batch) * M * width + col;
         project_fp8<NT>(a + batch * M * k, as + batch * M * (k / Group), b + batch * k * n,
-                        bs + batch * (k / Group) * n, output + batch * M * width + col, k, n, start + col, width);
+                        bs + batch * (k / Group) * n, destination, k, n, start + col, width, begin, end);
     }
 }
 #endif
