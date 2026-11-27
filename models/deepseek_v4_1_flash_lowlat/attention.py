@@ -26,7 +26,7 @@ from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP, SI
 from models.deepseek_v4_1_flash_lowlat.hc import hc_project
 from models.deepseek_v4_1_flash_lowlat.o_proj import GROUP_WIDTH, o_latent_project, o_project
 from models.deepseek_v4_1_flash_lowlat.projection import rms_quant
-from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import qkv_project
+from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import project_unrotated_query
 from models.deepseek_v4_1_flash_lowlat.sparse_attention import check as check_sparse
 from models.deepseek_v4_1_flash_lowlat.sparse_attention import CMP_PARTS, compressed_partials
 from models.deepseek_v4_1_flash_lowlat.swa import UNION_TILE, merge_attention_quant, window_partials
@@ -67,12 +67,12 @@ def attention(
     normalized, q_input, q_codes, z_ready = rms_quant(
         x, incoming, norm, active, normalized, D, rows, 1, 1, start)
     query = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
-    query, cache, q_ready, window_ready, latent, latent_ready = qkv_project(
+    query, cache, q_ready, window_ready, latent, latent_ready = project_unrotated_query(
         q_input, q_codes, active, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, slots,
         query, cache, rows, heads, q_width, z_ready,
     )
     win_num, win_stats, win_done = window_partials(
-        query, cache, union_slots, key_positions, positions, rows, heads, CACHE_ROWS, q_ready, window_ready, False,
+        query, cache, union_slots, key_positions, positions, rows, heads, CACHE_ROWS, q_ready, window_ready, False, cos, sin, True,
     )
     data = pl.create_tensor([groups, M_TILE, GROUP_WIDTH], dtype=pl.FP8E4M3FN)
     codes = pl.create_tensor([groups, 1, M_TILE * GROUP_WIDTH // MX_GROUP], dtype=pl.UINT8)
@@ -128,7 +128,7 @@ def attention(
                 )
                 top_ready = selected
         cmp_num, cmp_stats, cmp_done = compressed_partials(
-            query, active_cmp, top, rows, heads, padded_heads, use_union_kv, q_ready, top_ready, cache_ready,
+            query, active_cmp, top, rows, heads, padded_heads, use_union_kv, q_ready, top_ready, cache_ready, cos, sin, True,
         )
         data, codes, ready = merge_attention_quant(win_num, win_stats, cmp_num, cmp_stats, sink, cos, sin,
                                                    active, data, codes, heads, rows, CMP_PARTS, GROUP_WIDTH,

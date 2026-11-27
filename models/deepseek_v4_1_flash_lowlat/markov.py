@@ -24,7 +24,6 @@ from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 MARKOV_SOURCE = KERNELS / "markov_score.cpp"
-CONF_TILE = 256
 
 
 @pl.jit.extern(core_type="mixed", aic_source=MARKOV_SOURCE, aiv_source=MARKOV_SOURCE, dual_aiv_dispatch=True,
@@ -34,6 +33,14 @@ def _score(
     enabled: pl.Tensor, base: pl.Scalar[pl.INT32], vocab: pl.Scalar[pl.INDEX], step: pl.Scalar[pl.INDEX],
 ) -> tuple[pl.Tensor, pl.Tensor]:
     return scores, ids
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "vocab_confidence.cpp", include_dirs=(pto_isa_include_dir(),))
+def _confidence(
+    hidden: pl.Tensor, embedding: pl.Tensor, weights: pl.Tensor, enabled: pl.Tensor,
+    confidence: pl.InOut[pl.Tensor], step: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return confidence
 
 
 @pl.jit.inline(auto_scope=False)
@@ -49,8 +56,11 @@ def markov_sample(
     global_base = pl.cast(rank * vocab, pl.INT32)
     for step in pl.range(DSPARK_SPEC_TOKENS):
         emb = pl.create_tensor([M_TILE, DSPARK_MARKOV_RANK], dtype=pl.BF16)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_previous") as looked_up:
-            prev_id = pl.max(0, pl.min(VOCAB - 1, pl.read(previous, [0, 0])))
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_previous", allow_early_resolve=True) as looked_up:
+            winner = pl.read(previous, [0, 0])
+            if step > 0:
+                pl.write(drafts, [step - 1, 0], winner)
+            prev_id = pl.max(0, pl.min(VOCAB - 1, winner))
             if pl.read(enabled, [0]) == 1:
                 emb[0:1, :] = w1[prev_id : prev_id + 1, :]
             else:
@@ -59,21 +69,8 @@ def markov_sample(
             zero_tail = pl.full([M_TILE - 1, DSPARK_MARKOV_RANK], dtype=pl.FP32, value=0.0)
             emb[1:M_TILE, :] = pl.cast(zero_tail, pl.BF16)
 
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_confidence", deps=[looked_up]):
-            prob = pl.cast(0.0, pl.FP32)
-            if pl.read(enabled, [0]) == 1:
-                product = pl.mul(pl.cast(emb[0:1, :], pl.FP32), confidence_weight[:, D:])
-                for col in pl.range(0, D, CONF_TILE):
-                    f = pl.cast(hidden[step : step + 1, col : col + CONF_TILE], pl.FP32)
-                    w = confidence_weight[:, col : col + CONF_TILE]
-                    product = pl.add(product, pl.mul(f, w))
-                sums = pl.col_sum(pl.reshape(product, [CONF_TILE // 8, 8]))
-                total = pl.cast(0.0, pl.FP32)
-                for lane in pl.unroll(8):
-                    total = total + pl.read(sums, [0, lane])
-                values = pl.add(pl.full([1, 8], dtype=pl.FP32, value=0.0), -total)
-                prob = pl.read(pl.recip(pl.add(pl.exp(values), 1.0)), [0, 0])
-            pl.write(confidence, [step, 0], prob)
+        with pl.spmd(1, name_hint="markov_confidence", deps=[looked_up], allow_early_resolve=True):
+            confidence = _confidence(hidden, emb, confidence_weight, enabled, confidence, step)
 
         scores = pl.create_tensor([1, VOCAB_SUMMARIES], dtype=pl.FP32)
         ids = pl.create_tensor([1, VOCAB_SUMMARIES], dtype=pl.INT32)
@@ -87,9 +84,9 @@ def markov_sample(
         next_id = pl.create_tensor([1, PAIR_WORDS], dtype=pl.INT32)
         sent = publish_argmax(score, token, pairs, signal, rank, epoch, tp, 1, local, offset + step)
         next_id = reduce_argmax(score, token, pairs, signal, next_id, rank, epoch, tp, 1, sent, offset + step)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_store_winner"):
-            pl.write(drafts, [step, 0], pl.read(next_id, [0, 0]))
         previous = next_id
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_store_winner", allow_early_resolve=True):
+        pl.write(drafts, [DSPARK_SPEC_TOKENS - 1, 0], pl.read(previous, [0, 0]))
     return drafts, confidence
 
 

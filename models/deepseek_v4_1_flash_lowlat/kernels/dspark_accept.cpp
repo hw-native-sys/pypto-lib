@@ -7,9 +7,53 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
+#include <pto/pto-inst.hpp>
 #include "dspark_state.hpp"
 
 using namespace dsv41;
+using namespace pto;
+
+#ifdef __DAV_VEC__
+namespace {
+__aicore__ inline void publish_rotary(
+    __gm__ float* cos, __gm__ float* sin, __gm__ float* out_cos, __gm__ float* out_sin, int first, int rows)
+{
+    using Table = Tile<TileType::Vec, float, M, Rope>;
+    using Prefix = Tile<TileType::Vec, float, M, Rope, BLayout::RowMajor, DYNAMIC, Rope>;
+    using Shape = TileShape2D<float, DYNAMIC, Rope>;
+    using Stride = BaseShape2D<float, M, Rope>;
+    using Source = GlobalTensor<float, Shape, Stride>;
+    using Output = GlobalTensor<float, TileShape2D<float, M, Rope>, Stride>;
+    constexpr int TableBytes = M * Rope * sizeof(float);
+    Table cosine, sine;
+    TASSIGN(cosine, 0);
+    TASSIGN(sine, TableBytes);
+    TEXPANDS(cosine, 1.0f);
+    TEXPANDS(sine, 0.0f);
+    if (rows > 0) {
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        Prefix cos_prefix(rows), sin_prefix(rows);
+        TASSIGN(cos_prefix, 0);
+        TASSIGN(sin_prefix, TableBytes);
+        Source input_cos(cos + first * Rope, Shape(rows, Rope));
+        Source input_sin(sin + first * Rope, Shape(rows, Rope));
+        TLOAD(cos_prefix, input_cos);
+        TLOAD(sin_prefix, input_sin);
+        set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    } else {
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    }
+    Output destination_cos(out_cos), destination_sin(out_sin);
+    TSTORE(destination_cos, cosine);
+    TSTORE(destination_sin, sine);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+}
+}  // namespace
+#endif
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
@@ -82,12 +126,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         }
         query_slots[row] = draft_query ? Window + row : -1;
         query_ids[row] = row == 0 ? next_token : Noise;
-        for (int col = 0; col < Rope; ++col) {
-            context_cos[row * Rope + col] = commit_context ? cos[(pos + row) * Rope + col] : 1.0f;
-            context_sin[row * Rope + col] = commit_context ? sin[(pos + row) * Rope + col] : 0.0f;
-            query_cos[row * Rope + col] = draft_query ? cos[(next + row) * Rope + col] : 1.0f;
-            query_sin[row * Rope + col] = draft_query ? sin[(next + row) * Rope + col] : 0.0f;
-        }
     }
     for (int i = 0; i < DraftIndex; ++i) {
         int absolute = next - Window + i;
@@ -106,9 +144,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     flush_row(reinterpret_cast<__gm__ uint8_t*>(query_slots), M * sizeof(int32_t));
     flush_row(reinterpret_cast<__gm__ uint8_t*>(query_ids), M * sizeof(int32_t));
     flush_row(reinterpret_cast<__gm__ uint8_t*>(window), DraftIndex * sizeof(int32_t));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(context_cos), M * Rope * sizeof(float));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(context_sin), M * Rope * sizeof(float));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(query_cos), M * Rope * sizeof(float));
-    flush_row(reinterpret_cast<__gm__ uint8_t*>(query_sin), M * Rope * sizeof(float));
+    publish_rotary(cos, sin, context_cos, context_sin, pos, can_draft ? accepted : 0);
+    publish_rotary(cos, sin, query_cos, query_sin, next, can_draft ? Spec : 0);
 #endif
 }

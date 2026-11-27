@@ -26,6 +26,11 @@ constexpr float SoftmaxScale = 0.0441941738f;
 constexpr int KeyBase = 0;
 constexpr int QueryBase = Keys * Dim * sizeof(B);
 constexpr int ProbBase = QueryBase + Heads * Dim * sizeof(B);
+constexpr int RotaryWidth = 64;
+constexpr int RotaryPairs = RotaryWidth / 2;
+constexpr int QueryTailUb = 95232;
+constexpr int QueryTailNzUb = QueryTailUb + Heads * RotaryWidth * sizeof(B);
+constexpr int RotaryTableUb = QueryTailNzUb + (Heads + 1) * RotaryWidth * sizeof(B);
 constexpr int KeyReady = 0;
 constexpr int ScoreReady = 2;
 constexpr int ProbReady = 4;
@@ -99,12 +104,12 @@ __tf__ __aicore__ inline void mask_slots(
 
 __aicore__ inline bool load_visible_slots(__gm__ int64_t* args, Mask& valid, int token, int part, Format format)
 {
-    const int capacity = args[14];
+    const int capacity = args[16];
     const bool window = format == Format::Draft || format == Format::Window;
     const bool causal = format == Format::Window;
     const int position = causal ? phase2_data<int32_t>(args, 4)[token] : 0;
     const int first = part * Keys;
-    const int index = (window ? 0 : token * args[13] * Keys) + first;
+    const int index = (window ? 0 : token * args[15] * Keys) + first;
     GM<int32_t, 1, Keys> slots(phase2_data<int32_t>(args, 2) + index);
     TLOAD(valid, slots);
     Mask keys;
@@ -212,6 +217,43 @@ __tf__ __aicore__ inline void softmax(
     }
 }
 
+using QueryTail = Tile<TileType::Vec, B, Heads, RotaryWidth>;
+using QueryTailNZ = Tile<TileType::Vec, B, Heads, RotaryWidth, BLayout::ColMajor, Heads, RotaryWidth,
+                         SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
+using RotaryTable = Tile<TileType::Vec, float, 1, RotaryPairs>;
+
+__tf__ __aicore__ inline void rotate_query(
+    QueryTail::TileDType input, RotaryTable::TileDType __in__ cosine, RotaryTable::TileDType __in__ sine)
+{
+    auto* q = (__ubuf__ B*)__cce_get_tile_ptr(input);
+    auto* c = (__ubuf__ float*)__cce_get_tile_ptr(cosine);
+    auto* s = (__ubuf__ float*)__cce_get_tile_ptr(sine);
+    __VEC_SCOPE__ {
+        MaskReg full = pset_b32(PAT_ALL);
+        MaskReg half = pset_b32(PAT_VL32);
+        RegTensor<float> cosv, sinv;
+        vlds(cosv, c, 0, NORM);
+        vlds(sinv, s, 0, NORM);
+        for (uint16_t head = 0; head < Heads; ++head) {
+            RegTensor<B> bf;
+            RegTensor<float> values, even, odd, a, b, real, imag, unused;
+            vlds(bf, q, head * RotaryWidth, UNPK_B16);
+            vcvt(values, bf, full, PART_EVEN);
+            vdintlv(even, odd, values, values);
+            vmul(a, even, cosv, half, MODE_ZEROING);
+            vmul(b, odd, sinv, half, MODE_ZEROING);
+            vsub(real, a, b, half);
+            vmul(a, even, sinv, half, MODE_ZEROING);
+            vmul(b, odd, cosv, half, MODE_ZEROING);
+            vadd(imag, a, b, half, MODE_ZEROING);
+            vintlv(values, unused, real, imag);
+            vcvt(bf, values, full, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(bf, q, head * RotaryWidth, PK_B32, full);
+        }
+        mem_bar(VST_VLD);
+    }
+}
+
 template <int Bytes>
 __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid)
 {
@@ -220,19 +262,23 @@ __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid)
     using Stride = pto::Stride<1, 1, 1, Bytes, 1>;
     for (int row = 0; row < Keys;) {
         const int slot = valid.GetValue(row);
+        if (slot < 0) {
+            ++row;
+            continue;
+        }
         int length = 1;
-        while (slot >= 0 && row + length < Keys && valid.GetValue(row + length) == slot + length) {
+        while (row + length < Keys && valid.GetValue(row + length) == slot + length) {
             ++length;
         }
         Records dst(length);
         TASSIGN(dst, PackedBase + row * PackedStride);
-        GlobalTensor<uint8_t, Shape, Stride> src(cache + (slot < 0 ? 0 : slot) * Bytes, Shape(length, Bytes));
+        GlobalTensor<uint8_t, Shape, Stride> src(cache + slot * Bytes, Shape(length, Bytes));
         TLOAD(dst, src);
         row += length;
     }
 }
 
-__aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int part, int out_row, Format format)
+__aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int part, int head, int out_row, Format format)
 {
     auto* cache = phase2_data<uint8_t>(args, 1);
     auto* union_cache = phase2_data<B>(args, 5);
@@ -284,8 +330,25 @@ __aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int par
     TASSIGN(key_mat, KeyBase);
     TASSIGN(prob_mat, ProbBase);
 
+    const bool rotary = args[18];
+    QueryTail query_tail;
+    RotaryTable cosine, sine;
+    if (rotary) {
+        TASSIGN(query_tail, QueryTailUb);
+        TASSIGN(cosine, RotaryTableUb);
+        TASSIGN(sine, RotaryTableUb + RotaryPairs * sizeof(float));
+        using Tail = GlobalTensor<B, TileShape2D<B, Heads, RotaryWidth>, pto::Stride<1, 1, 1, Dim, 1>>;
+        auto* q = phase2_data<B>(args, 0) + (token * args[13] + head) * Dim;
+        Tail query(q + Dim - RotaryWidth);
+        GM<float, 1, RotaryPairs> c(phase2_data<float>(args, 10) + token * RotaryPairs);
+        GM<float, 1, RotaryPairs> s(phase2_data<float>(args, 11) + token * RotaryPairs);
+        TLOAD(query_tail, query);
+        TLOAD(cosine, c);
+        TLOAD(sine, s);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    }
     if (reused) {
-        const int base = (token * args[13] + part) * Keys;
+        const int base = (token * args[15] + part) * Keys;
         for (int i = 0; i < Keys; ++i) {
             Tile<TileType::Vec, B, 1, Dim> row;
             TASSIGN(row, DecodedBase + i * Dim * sizeof(B));
@@ -300,6 +363,18 @@ __aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int par
         load_packed<320>(cache, valid);
     } else {
         load_packed<PackedStride>(cache, valid);
+    }
+    if (rotary) {
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+        rotate_query(query_tail.data(), cosine.data(), sine.data());
+        QueryTailNZ tail;
+        Mat<Heads, Dim> query;
+        TASSIGN(tail, QueryTailNzUb);
+        TASSIGN(query, QueryBase);
+        TMOV(tail, query_tail);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+        TINSERT(query, tail, 0, Dim - RotaryWidth);
     }
     set_flag(PIPE_S, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
@@ -332,13 +407,21 @@ __aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int par
 __aicore__ inline void cube_attention(__gm__ int64_t* args, int token, int head, int out_row)
 {
     auto* statistics = phase2_data<float>(args, 9) + out_row * StatWidth;
-    int heads = args[11];
+    int heads = args[13];
     auto* query = phase2_data<B>(args, 0) + (token * heads + head) * Dim;
     auto* result = phase2_data<float>(args, 8) + out_row * Dim;
     Mat<Heads, Dim> q;
     TASSIGN(q, QueryBase);
-    GM<B, Heads, Dim> query_mem(query);
-    TLOAD(q, query_mem);
+    if (args[18]) {
+        Mat<Heads, Dim - RotaryWidth> prefix;
+        using Prefix = GlobalTensor<B, TileShape2D<B, Heads, Dim - RotaryWidth>, pto::Stride<1, 1, 1, Dim, 1>>;
+        TASSIGN(prefix, QueryBase);
+        Prefix query_mem(query);
+        TLOAD(prefix, query_mem);
+    } else {
+        GM<B, Heads, Dim> query_mem(query);
+        TLOAD(q, query_mem);
+    }
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     wait_intra_block(PIPE_S, KeyReady);
     dcci(statistics, SINGLE_CACHE_LINE);
@@ -394,17 +477,23 @@ __aicore__ inline void cube_attention(__gm__ int64_t* args, int token, int head,
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
-    int rows = args[10], padded = args[12], parts = args[13];
-    auto format = static_cast<Format>(args[15]);
-    int panels = padded / Heads;
-    for (int job = get_block_idx(args); job < rows * parts * panels; job += get_block_num(args)) {
-        int token = job / (parts * panels);
-        int part = job / panels % parts;
-        int head = job % panels * Heads;
+    int rows = args[12], padded = args[14], parts = args[15];
+    auto format = static_cast<Format>(args[17]);
+    const int panels = padded / Heads;
+    const bool compressed = format == Format::Compressed || format == Format::Union;
+    const int workers = get_block_num(args);
+    for (int item = get_block_idx(args); item < rows * parts * panels; item += workers) {
+        const int panel = item % panels;
+        const int tile = item / panels;
+        // Spread the live prefix from each query across different clusters.
+        const int token = compressed ? tile % rows : tile / parts;
+        const int part = compressed ? tile / rows : tile % parts;
+        const int job = (token * parts + part) * panels + panel;
+        const int head = panel * Heads;
 #ifdef __DAV_CUBE__
         cube_attention(args, token, head, job * Heads);
 #elif defined(__DAV_VEC__)
-        vector_attention(args, token, part, job * Heads, format);
+        vector_attention(args, token, part, head, job * Heads, format);
 #endif
     }
 }
