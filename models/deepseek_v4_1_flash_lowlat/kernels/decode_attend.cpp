@@ -30,6 +30,10 @@ constexpr int KeyReady = 0;
 constexpr int ScoreReady = 2;
 constexpr int ProbReady = 4;
 constexpr int GatherFree = 6;
+constexpr int ValidBase = 2048;
+constexpr int KeyPositionBase = ValidBase + Keys * sizeof(int32_t);
+constexpr int PackedBase = 4096;
+constexpr int DecodedBase = PackedBase + Keys * PackedStride;
 
 template <typename T, int R, int C, Layout L = Layout::ND>
 using GM = GlobalTensor<T, TileShape2D<T, R, C, L>, BaseShape2D<T, R, C, L>, L>;
@@ -50,26 +54,75 @@ using ProbNZ = Tile<TileType::Vec, B, Heads, Keys, BLayout::ColMajor, Heads, Key
 
 enum class Format : int { Window = 0, Draft = 1, Compressed = 2, Union = 3 };
 
-__aicore__ inline bool has_keys(__gm__ int64_t* args, int token, int part, Format format)
+#ifdef __DAV_VEC__
+using Active = Tile<TileType::Vec, float, 1, 8>;
+
+__tf__ __aicore__ inline void mask_slots(
+    Mask::TileDType __out__ slots_out, Mask::TileDType __in__ slots_arg, Mask::TileDType __in__ keys_arg,
+    Active::TileDType __out__ active_arg, int capacity, int window_limit, int position, bool causal)
 {
-    auto* slots = phase2_data<int32_t>(args, 2);
-    auto* keys = phase2_data<int32_t>(args, 3);
-    auto* positions = phase2_data<int32_t>(args, 4);
-    const int capacity = args[14];
-    const bool window = format == Format::Draft || format == Format::Window;
-    const int position = format == Format::Window ? positions[token] : 0;
-    const int first = part * Keys;
-    if (!window) slots += token * args[13] * Keys;
-    for (int key = first; key < first + Keys; ++key) {
-        if (window && key >= WindowRows) return false;
-        int slot = slots[key];
-        if (slot < 0 || slot >= capacity) continue;
-        if (format != Format::Window || (keys[key] <= position && keys[key] > position - Window)) return true;
+    auto* slots = (__ubuf__ int32_t*)__cce_get_tile_ptr(slots_arg);
+    auto* dst = (__ubuf__ int32_t*)__cce_get_tile_ptr(slots_out);
+    auto* keys = (__ubuf__ int32_t*)__cce_get_tile_ptr(keys_arg);
+    auto* active = (__ubuf__ float*)__cce_get_tile_ptr(active_arg);
+    __VEC_SCOPE__ {
+        const MaskReg lanes = pset_b32(PAT_VL32);
+        const MaskReg one_lane = pset_b32(PAT_VL1);
+        RegTensor<int32_t> slot, lane, invalid;
+        vlds(slot, slots, 0, NORM);
+        vci(lane, 0, INC_ORDER);
+        MaskReg effective, range;
+        vcmps_ge(effective, slot, 0, lanes);
+        vcmps_lt(range, slot, capacity, lanes);
+        pand(effective, effective, range, lanes);
+        vcmps_lt(range, lane, window_limit, lanes);
+        pand(effective, effective, range, lanes);
+        if (causal) {
+            RegTensor<int32_t> key;
+            vlds(key, keys, 0, NORM);
+            vcmps_le(range, key, position, lanes);
+            pand(effective, effective, range, lanes);
+            vcmps_gt(range, key, position - Window, lanes);
+            pand(effective, effective, range, lanes);
+        }
+        vbr(invalid, -1);
+        vsel(slot, slot, invalid, effective);
+        vsts(slot, dst, 0, NORM_B32, lanes);
+        RegTensor<float> live, zero, count;
+        vbr(live, 1.0f);
+        vbr(zero, 0.0f);
+        vsel(count, live, zero, effective);
+        vcadd(count, count, lanes, MODE_ZEROING);
+        vsts(count, active, 0, ONEPT_B32, one_lane);
     }
-    return false;
 }
 
-#ifdef __DAV_VEC__
+__aicore__ inline bool load_visible_slots(__gm__ int64_t* args, Mask& valid, int token, int part, Format format)
+{
+    const int capacity = args[14];
+    const bool window = format == Format::Draft || format == Format::Window;
+    const bool causal = format == Format::Window;
+    const int position = causal ? phase2_data<int32_t>(args, 4)[token] : 0;
+    const int first = part * Keys;
+    const int index = (window ? 0 : token * args[13] * Keys) + first;
+    GM<int32_t, 1, Keys> slots(phase2_data<int32_t>(args, 2) + index);
+    TLOAD(valid, slots);
+    Mask keys;
+    Active active;
+    TASSIGN(keys, KeyPositionBase);
+    TASSIGN(active, KeyPositionBase + Keys * sizeof(int32_t));
+    if (causal) {
+        GM<int32_t, 1, Keys> source(phase2_data<int32_t>(args, 3) + first);
+        TLOAD(keys, source);
+    }
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+    mask_slots(valid.data(), valid.data(), keys.data(), active.data(), capacity, window ? WindowRows - first : Keys, position, causal);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID1);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID1);
+    return active.GetValue(0) > 0.0f;
+}
+
 template <bool FP4>
 __tf__ __aicore__ inline void unpack(
     Decoded::TileDType __out__ output, Packed::TileDType __in__ packed, Mask::TileDType __in__ valid)
@@ -160,25 +213,35 @@ __tf__ __aicore__ inline void softmax(
 }
 
 template <int Bytes>
-__aicore__ inline void load_record(__gm__ uint8_t* src, int i)
+__aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid)
 {
-    Tile<TileType::Vec, uint8_t, 1, Bytes> row;
-    TASSIGN(row, 4096 + i * PackedStride);
-    GM<uint8_t, 1, Bytes> gm(src);
-    TLOAD(row, gm);
+    using Records = Tile<TileType::Vec, uint8_t, Keys, PackedStride, BLayout::RowMajor, DYNAMIC, Bytes>;
+    using Shape = TileShape2D<uint8_t, DYNAMIC, Bytes>;
+    using Stride = pto::Stride<1, 1, 1, Bytes, 1>;
+    for (int row = 0; row < Keys;) {
+        const int slot = valid.GetValue(row);
+        int length = 1;
+        while (slot >= 0 && row + length < Keys && valid.GetValue(row + length) == slot + length) {
+            ++length;
+        }
+        Records dst(length);
+        TASSIGN(dst, PackedBase + row * PackedStride);
+        GlobalTensor<uint8_t, Shape, Stride> src(cache + (slot < 0 ? 0 : slot) * Bytes, Shape(length, Bytes));
+        TLOAD(dst, src);
+        row += length;
+    }
 }
 
 __aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int part, int out_row, Format format)
 {
     auto* cache = phase2_data<uint8_t>(args, 1);
-    auto* slots = phase2_data<int32_t>(args, 2);
-    auto* keys = phase2_data<int32_t>(args, 3);
-    auto* positions = phase2_data<int32_t>(args, 4);
     auto* union_cache = phase2_data<B>(args, 5);
     auto* remap = phase2_data<int32_t>(args, 6);
     auto* count = phase2_data<int32_t>(args, 7);
     auto* statistics = phase2_data<float>(args, 9) + out_row * StatWidth;
-    const bool live = has_keys(args, token, part, format);
+    Mask valid;
+    TASSIGN(valid, ValidBase);
+    const bool live = load_visible_slots(args, valid, token, part, format);
     if (!live) {
         Stat empty;
         TASSIGN(empty, 0);
@@ -191,17 +254,18 @@ __aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int par
         pipe_barrier(PIPE_ALL);
         return;
     }
-    statistics[2] = 1.0f;
-    dcci(statistics, SINGLE_CACHE_LINE);
-    dsb(DSB_DDR);
-    const int capacity = args[14];
+    Tile<TileType::Vec, float, 1, StatWidth> marker;
+    TASSIGN(marker, KeyPositionBase + Keys * sizeof(int32_t) + 32);
+    TEXPANDS(marker, 1.0f);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+    GM<float, 1, StatWidth> live_out(statistics);
+    TSTORE(live_out, marker);
     const bool compressed = format == Format::Compressed || format == Format::Union;
     const bool reused = format == Format::Union && count[0] >= 0;
-    int position = format == Format::Window ? positions[token] : 0;
     Packed packed;
     Decoded decoded;
     NZ key_nz;
-    Mask valid;
     Score scores;
     Prob prob;
     ProbNZ prob_nz;
@@ -211,9 +275,8 @@ __aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int par
     KeyMat key_mat;
     ProbMat prob_mat;
     TASSIGN(scores, 0);
-    TASSIGN(valid, 2048);
-    TASSIGN(packed, 4096);
-    TASSIGN(decoded, 21504);
+    TASSIGN(packed, PackedBase);
+    TASSIGN(decoded, DecodedBase);
     TASSIGN(key_nz, 54272);
     TASSIGN(prob, 90112);
     TASSIGN(prob_nz, 91136);
@@ -221,28 +284,22 @@ __aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int par
     TASSIGN(key_mat, KeyBase);
     TASSIGN(prob_mat, ProbBase);
 
-    for (int i = 0; i < Keys; ++i) {
-        const int key = part * Keys + i;
-        const int index = compressed ? token * args[13] * Keys + key : key;
-        int slot = slots[index];
-        if (!compressed && key >= WindowRows) slot = -1;
-        if (format == Format::Window && (keys[key] > position || keys[key] <= position - Window)) slot = -1;
-        if (slot >= capacity) slot = -1;
-        valid.SetValue(i, slot);
-        if (reused) {
+    if (reused) {
+        const int base = (token * args[13] + part) * Keys;
+        for (int i = 0; i < Keys; ++i) {
             Tile<TileType::Vec, B, 1, Dim> row;
-            TASSIGN(row, 21504 + i * Dim * sizeof(B));
-            if (slot >= 0) {
-                GM<B, 1, Dim> gm(union_cache + remap[index] * Dim);
+            TASSIGN(row, DecodedBase + i * Dim * sizeof(B));
+            if (valid.GetValue(i) >= 0) {
+                GM<B, 1, Dim> gm(union_cache + remap[base + i] * Dim);
                 TLOAD(row, gm);
             } else {
                 TEXPANDS(row, static_cast<B>(0));
             }
-        } else if (compressed) {
-            load_record<320>(cache + (slot < 0 ? 0 : slot) * 320, i);
-        } else {
-            load_record<544>(cache + (slot < 0 ? 0 : slot) * 544, i);
         }
+    } else if (compressed) {
+        load_packed<320>(cache, valid);
+    } else {
+        load_packed<PackedStride>(cache, valid);
     }
     set_flag(PIPE_S, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
@@ -275,9 +332,6 @@ __aicore__ inline void vector_attention(__gm__ int64_t* args, int token, int par
 __aicore__ inline void cube_attention(__gm__ int64_t* args, int token, int head, int out_row)
 {
     auto* statistics = phase2_data<float>(args, 9) + out_row * StatWidth;
-    wait_intra_block(PIPE_S, KeyReady);
-    dcci(statistics, SINGLE_CACHE_LINE);
-    if (statistics[2] == 0.0f) return;
     int heads = args[11];
     auto* query = phase2_data<B>(args, 0) + (token * heads + head) * Dim;
     auto* result = phase2_data<float>(args, 8) + out_row * Dim;
@@ -286,7 +340,10 @@ __aicore__ inline void cube_attention(__gm__ int64_t* args, int token, int head,
     GM<B, Heads, Dim> query_mem(query);
     TLOAD(q, query_mem);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    wait_intra_block(PIPE_S, KeyReady);
+    dcci(statistics, SINGLE_CACHE_LINE);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    if (statistics[2] == 0.0f) return;
     TileLeft<B, Heads, Dim> left;
     TASSIGN(left, 0);
     TMOV(left, q);
