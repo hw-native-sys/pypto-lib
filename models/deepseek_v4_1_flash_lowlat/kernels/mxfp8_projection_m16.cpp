@@ -34,8 +34,22 @@ __aicore__ inline void run(__gm__ int64_t* args)
         const int begin = split * steps / splits * KTile;
         const int end = (split + 1) * steps / splits * KTile;
         auto* destination = output + (split * batches + batch) * M * width + col;
-        project_fp8<NT>(a + batch * M * k, as + batch * M * (k / Group), b + batch * k * n,
-                        bs + batch * (k / Group) * n, destination, k, n, start + col, width, begin, end);
+        if constexpr (NT == 160) {
+            Acc<NT> acc;
+            TASSIGN(acc, 0);
+            project_fp8_acc(acc, a + batch * M * k, as + batch * M * (k / Group), b + batch * k * n,
+                            bs + batch * (k / Group) * n, k, n, start + col, begin, end);
+            using Output = GM<T, M, NT>;
+            Output target(destination, typename Output::Shape(M, NT), typename Output::Stride(M, width));
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            TSTORE(target, acc);
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        } else {
+            project_fp8<NT>(a + batch * M * k, as + batch * M * (k / Group), b + batch * k * n,
+                            bs + batch * (k / Group) * n, destination, k, n, start + col, width, begin, end);
+        }
     }
 }
 #endif
