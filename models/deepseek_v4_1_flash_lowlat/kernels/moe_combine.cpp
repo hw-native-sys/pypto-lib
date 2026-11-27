@@ -12,7 +12,7 @@
 using namespace dsv41;
 
 namespace {
-constexpr int Cols = 320;
+constexpr int Cols = 512;
 constexpr int MaxTopK = 6;
 constexpr int RouteStride = 8;
 using VectorPart = Tile<TileType::Vec, float, 1, Cols>;

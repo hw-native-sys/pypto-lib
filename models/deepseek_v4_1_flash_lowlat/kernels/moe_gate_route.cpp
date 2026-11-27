@@ -31,20 +31,85 @@ __aicore__ inline void store_table(Table<T, R, C>& tile, __gm__ T* target, int r
 }
 
 template <int Experts>
+__tf__ __aicore__ inline void select_topk(
+    typename Table<float, MaxRows, Experts>::TileDType __in__ logits_arg,
+    typename Table<float, MaxRows, Experts>::TileDType __in__ scores_arg,
+    typename Table<int32_t, MaxRows, RouteStride>::TileDType __out__ ids_arg,
+    typename Table<float, MaxRows, RouteStride>::TileDType __out__ weights_arg,
+    typename Table<float, MaxRows, RouteStride>::TileDType __out__ denom_arg,
+    uint16_t rows, uint16_t topk)
+{
+    auto* logits = (__ubuf__ float*)__cce_get_tile_ptr(logits_arg);
+    auto* scores = (__ubuf__ float*)__cce_get_tile_ptr(scores_arg);
+    auto* ids = (__ubuf__ int32_t*)__cce_get_tile_ptr(ids_arg);
+    auto* weights = (__ubuf__ float*)__cce_get_tile_ptr(weights_arg);
+    auto* denom = (__ubuf__ float*)__cce_get_tile_ptr(denom_arg);
+    constexpr int Lanes = 64;
+    constexpr int Chunks = Experts / Lanes;
+    constexpr float Suppressed = -3.402823e38f;
+    __VEC_SCOPE__ {
+        const MaskReg full = pset_b32(PAT_ALL);
+        const MaskReg one = pset_b32(PAT_VL1);
+        const MaskReg route = pset_b32(PAT_VL8);
+        RegTensor<float> suppressed, zero;
+        vbr(suppressed, Suppressed);
+        vbr(zero, 0.0f);
+        for (uint16_t row = 0; row < rows; ++row) {
+            RegTensor<float> candidates[Chunks];
+            #pragma unroll
+            for (uint16_t chunk = 0; chunk < Chunks; ++chunk)
+                vlds(candidates[chunk], logits, row * Experts + chunk * Lanes, NORM);
+            RegTensor<float> sum = zero;
+            for (uint16_t choice = 0; choice < topk; ++choice) {
+                RegTensor<float> best = suppressed;
+                RegTensor<int32_t> winner;
+                vbr(winner, 0);
+                #pragma unroll
+                for (uint16_t chunk = 0; chunk < Chunks; ++chunk) {
+                    RegTensor<float> packed, score;
+                    RegTensor<int32_t> id;
+                    MaskReg better;
+                    vcmax(packed, candidates[chunk], full, MODE_ZEROING);
+                    vdintlv(score, (RegTensor<float>&)id, packed, zero);
+                    vadds(id, id, chunk * Lanes, one, MODE_ZEROING);
+                    vcmp_lt(better, best, score, one);
+                    vsel(best, score, best, better);
+                    vsel(winner, id, winner, better);
+                }
+                RegTensor<float> score;
+                vgather2(score, scores + row * Experts, (RegTensor<uint32_t>&)winner, one);
+                vadd(sum, sum, score, one, MODE_ZEROING);
+                vsts(winner, ids, row * RouteStride + choice, ONEPT_B32, one);
+                vsts(score, weights, row * RouteStride + choice, ONEPT_B32, one);
+
+                vdup(winner, winner, full, POS_LOWEST, MODE_ZEROING);
+                #pragma unroll
+                for (uint16_t chunk = 0; chunk < Chunks; ++chunk) {
+                    RegTensor<int32_t> indices;
+                    MaskReg chosen;
+                    vci(indices, chunk * Lanes, INC_ORDER);
+                    vcmp_eq(chosen, indices, winner, full);
+                    vsel(candidates[chunk], suppressed, candidates[chunk], chosen);
+                }
+            }
+            vdup(sum, sum, full, POS_LOWEST, MODE_ZEROING);
+            vsts(sum, denom, row * RouteStride, NORM_B32, route);
+        }
+    }
+}
+
+template <int Experts>
 __aicore__ inline void select(__gm__ float* logits, __gm__ float* bias, int rows, int topk, float route_scale,
                               Table<int32_t, MaxRows, RouteStride>& indices,
                               Table<float, MaxRows, RouteStride>& weights)
 {
     using Scores = Table<float, MaxRows, Experts>;
-    using ArgMax = Tile<TileType::Vec, int32_t, MaxRows, 1, BLayout::ColMajor, DYNAMIC, 1>;
     constexpr int Bytes = MaxRows * Experts * sizeof(float);
     Scores x(rows), temp(rows), y(rows), z(rows);
-    ArgMax arg(rows);
     TASSIGN(x, 0);
     TASSIGN(temp, Bytes);
     TASSIGN(y, 2 * Bytes);
     TASSIGN(z, 3 * Bytes);
-    TASSIGN(arg, WeightsUb + MaxRows * RouteStride * sizeof(float));
     GM<float, DYNAMIC, Experts> first(logits, {rows, Experts}, {M, Experts});
     TLOAD(x, first);
     for (int split = 1; split < Splits; ++split) {
@@ -81,30 +146,9 @@ __aicore__ inline void select(__gm__ float* logits, __gm__ float* bias, int rows
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     TCOLEXPANDADD(x, y, bias_row);
 
-    float sums[MaxRows] = {};
-    for (int choice = 0; choice < topk; ++choice) {
-        TROWARGMAX(arg, x, temp);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        for (int row = 0; row < rows; ++row) {
-            const int expert = arg.GetValue(row);
-            const float score = y.GetValue(row * Experts + expert);
-            indices.SetValue(row * RouteStride + choice, expert);
-            weights.SetValue(row * RouteStride + choice, score);
-            x.SetValue(row * Experts + expert, -3.402823e38f);
-            sums[row] += score;
-        }
-        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-    }
     Table<float, MaxRows, RouteStride> den(rows);
     TASSIGN(den, 0);
-    for (int row = 0; row < rows; ++row) {
-        for (int choice = 0; choice < RouteStride; ++choice)
-            den.SetValue(row * RouteStride + choice, sums[row]);
-    }
-    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    select_topk<Experts>(x.data(), y.data(), indices.data(), weights.data(), den.data(), rows, topk);
     TRECIP(den, den);
     TMUL(weights, weights, den);
     TMULS(weights, weights, route_scale);
@@ -158,11 +202,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     TEXPANDS(lengths, static_cast<int32_t>(0));
     TEXPANDS(grouped_tokens, static_cast<int32_t>(-1));
     TEXPANDS(grouped_weights, 0.0f);
+    Table<int32_t, 1, 384> last_slot(1);
+    TASSIGN(last_slot, 512 + 2 * MaxRoutes * M * sizeof(int32_t));
+    TEXPANDS(last_slot, static_cast<int32_t>(-1));
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
 
-    int last_slot[384];
-    for (int i = 0; i < (experts + groups - 1) / groups; ++i) last_slot[i] = -1;
     int used = 0;
     for (int row = 0; live && row < rows; ++row) {
         for (int choice = 0; choice < topk; ++choice) {
@@ -170,11 +215,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
             const int global_expert = picked.GetValue(pos);
             if (global_expert % groups != group) continue;
             const int expert = global_expert / groups;
-            int slot = last_slot[expert];
+            int slot = last_slot.GetValue(expert);
             if (slot < 0 || lengths.GetValue(slot) == M) {
                 slot = used++;
                 by_expert.SetValue(slot, expert);
-                last_slot[expert] = slot;
+                last_slot.SetValue(expert, slot);
             }
             const int lane = lengths.GetValue(slot);
             lengths.SetValue(slot, lane + 1);

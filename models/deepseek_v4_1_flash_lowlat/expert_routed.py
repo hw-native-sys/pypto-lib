@@ -61,7 +61,7 @@ def routed_hidden(
     payload = pl.create_tensor([max_routes, M_TILE, inter], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([max_routes, 1, M_TILE * inter // 32], dtype=pl.UINT8)
     workers = pl.max(1, pl.system.available_cluster_count() - reserve)
-    with pl.spmd(workers, name_hint="routed_w13", deps=[plan, quantized]) as ready:
+    with pl.spmd(workers, name_hint="routed_w13", deps=[plan, quantized], allow_early_resolve=True) as ready:
         payload, scales = _routed_w13(a, a_scale, w1, s1, w3, s3, expert_ids, counts, tokens, weights,
                                            payload, scales, D, inter, valid, max_routes)
     return payload, scales, ready

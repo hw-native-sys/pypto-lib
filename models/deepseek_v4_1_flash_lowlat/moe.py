@@ -31,7 +31,9 @@ from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_quant
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
-COMBINE_TILE = 320
+DIRECT_BF16 = int(MESH_DIRECT_BF16)
+
+COMBINE_TILE = 512
 
 
 @pl.jit.extern(core_type="aiv", source=KERNELS / "moe_combine.cpp", include_dirs=(pto_isa_include_dir(),))
@@ -48,7 +50,7 @@ def combine_experts(
     shared: pl.Tensor, experts: pl.Tensor, reverse: pl.Tensor, out: pl.Tensor,
     rows: pl.constexpr, width: pl.constexpr,
     shared_ready: pl.Scalar[pl.TASK_ID], routed_ready: pl.Scalar[pl.TASK_ID],
-    route_topk: pl.constexpr, bf16_wire: pl.constexpr,
+    route_topk: pl.constexpr, bf16_wire: pl.Scalar[pl.INDEX],
 ):
     """Accumulate W2 partials in FP32 and convert once for BF16 wire output."""
     tiles = width // COMBINE_TILE
@@ -131,29 +133,25 @@ def moe_layer(
     shared = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
     shared, projected_shared = shared_down(h_shared, s_shared, shared_w2, shared_s2, shared, inter, shared_ready,
                                           shared_budget)
+    wire_words = D
+    bf16_wire = 0
+    if tp > 1:
+        if comm_mode == "mesh":
+            wire_words = MESH_LOCAL_WORDS
+            bf16_wire = DIRECT_BF16
+    wire = pl.create_tensor([rows, wire_words], dtype=pl.FP32)
     partial = pl.create_tensor([max_routes, M_TILE, D], dtype=pl.FP32)
     partial, projected_routed = routed_band(
         h_routed, s_routed, w2, s2, experts, counts, tokens, partial,
         (valid * MOE_EXPERT_GROUPS + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT * MX_K_ALIGNMENT, D, width, 0,
         routed_ready, max_routes, shared_budget)
+    wire, produced = combine_experts(
+        shared, partial, reverse, wire, rows, D, projected_shared, projected_routed, route_topk, bf16_wire)
     if tp == 1:
-        local = pl.create_tensor([rows, D], dtype=pl.FP32)
-        local, produced = combine_experts(
-            shared, partial, reverse, local, rows, D, projected_shared, projected_routed, route_topk, 0)
-        output = _local_post(local, x, post, comb, output, rows, produced, mixes)
+        output = _local_post(wire, x, post, comb, output, rows, produced, mixes)
     else:
-        if comm_mode == "mesh":
-            wire = pl.create_tensor([rows, MESH_LOCAL_WORDS], dtype=pl.FP32)
-            wire, sent = combine_experts(
-                shared, partial, reverse, wire, rows, D, projected_shared, projected_routed, route_topk, MESH_DIRECT_BF16)
-            collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                            tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, sent, mixes, epoch_offset)
-        else:
-            local_rsag = pl.create_tensor([rows, D], dtype=pl.FP32)
-            local_rsag, produced_rsag = combine_experts(
-                shared, partial, reverse, local_rsag, rows, D, projected_shared, projected_routed, route_topk, 0)
-            collective_post(local_rsag, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                            tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced_rsag, mixes, epoch_offset)
+        collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                        tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced, mixes, epoch_offset)
     return next_pre, output
 
 

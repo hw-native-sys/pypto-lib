@@ -45,7 +45,7 @@ def shared_hidden(
     gate = pl.create_tensor([M_TILE, inter], dtype=pl.BF16)
     up = pl.create_tensor([M_TILE, inter], dtype=pl.BF16)
     workers = pl.min(pl.min(2 * ((inter + 127) // 128), budget), pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="shared_w13", deps=[ready]) as projected:
+    with pl.spmd(workers, name_hint="shared_w13", deps=[ready], allow_early_resolve=True) as projected:
         gate, up = _shared_w13(a, a_scale, w1, s1, w3, s3, gate, up, D, inter)
     return activate(gate, up, ones, counts, inter, valid, 1, projected, projected)
 
@@ -57,7 +57,7 @@ def shared_down(
     budget: pl.Scalar[pl.INDEX],
 ):
     workers = pl.min(budget, pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="shared_w2", deps=[ready]) as projected:
+    with pl.spmd(workers, name_hint="shared_w2", deps=[ready], allow_early_resolve=True) as projected:
         out = _project(a, a_scale, w, w_scale, out, inter, D, 1, 1, SHARED_W2_TILE, 0, D, 1)
     return out, projected
 

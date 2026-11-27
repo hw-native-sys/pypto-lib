@@ -19,10 +19,16 @@ from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, 
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
-GATE_K_TILE = 256
 GATE_SPLITS = 4
-GATE_SPLIT_K = D // GATE_SPLITS
+GATE_PANELS = 8
 ROUTE_STRIDE = 8
+
+
+@pl.jit.extern(core_type="aic", source=KERNELS / "moe_gate_scores.cpp", include_dirs=(pto_isa_include_dir(),))
+def _gate_scores(
+    x: pl.Tensor, w: pl.Tensor, logits: pl.Out[pl.Tensor], experts: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return logits
 
 
 @pl.jit.extern(core_type="aiv", source=KERNELS / "moe_gate_route.cpp", include_dirs=(pto_isa_include_dir(),))
@@ -48,22 +54,10 @@ def gate(
 ):
     """Route with FP32 scores and BF16 operands without materializing enlarged weights."""
     logits = pl.create_tensor([GATE_SPLITS * M_TILE, experts_count], dtype=pl.FP32)
-    n_tile = experts_count // 8
-    workers = pl.min(8 * GATE_SPLITS, pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="gate_scores", deps=[ready]) as scored:
-        worker = pl.tile.get_block_idx()
-        for work in pl.range(worker, 8 * GATE_SPLITS, workers):
-            split = work // 8
-            col = work % 8 * n_tile
-            begin = split * GATE_SPLIT_K
-            acc = pl.create_tensor([M_TILE, n_tile], dtype=pl.FP32)
-            for local in pl.range(0, GATE_SPLIT_K, GATE_K_TILE):
-                k = begin + local
-                lhs = x[:, k : k + GATE_K_TILE]
-                rhs = w[col : col + n_tile, k : k + GATE_K_TILE]
-                acc = pl.matmul_acc(acc, lhs, rhs, b_trans=True, init_cond=(local == 0))
-            logits[split * M_TILE : (split + 1) * M_TILE, col : col + n_tile] = acc
-    with pl.spmd(1, name_hint="moe_gate_route", deps=[scored]) as planned:
+    workers = pl.min(GATE_PANELS * GATE_SPLITS, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="gate_scores", deps=[ready], allow_early_resolve=True) as scored:
+        logits = _gate_scores(x, w, logits, experts_count)
+    with pl.spmd(1, name_hint="moe_gate_route", deps=[scored], allow_early_resolve=True) as planned:
         ids, weights, expert_ids, counts, tokens, slot_weights, reverse = _gate_route(
             logits, bias, active, ids, weights, expert_ids, counts, tokens, slot_weights, reverse,
             rows, experts_count, route_topk, max_routes, guard_inactive, ROUTE_SCALE, expert_groups, rank)
@@ -78,7 +72,7 @@ def route_group(
     route_topk: pl.constexpr = ROUTE_TOPK, max_routes: pl.constexpr = MAX_ROUTES,
 ):
     """Build bounded per-expert M16 token lists and preserve the input route order."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="route_plan", deps=[dep]) as ready:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="route_plan", deps=[dep], allow_early_resolve=True) as ready:
         for initial in pl.range(max_routes):
             pl.write(expert_ids, [0, initial], pl.cast(-1, pl.INT32))
             pl.write(counts, [0, initial], pl.cast(0, pl.INT32))

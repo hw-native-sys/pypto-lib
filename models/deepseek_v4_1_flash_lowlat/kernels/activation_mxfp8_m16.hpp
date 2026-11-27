@@ -17,7 +17,7 @@ using Vec64 = Tile<TileType::Vec, T, M, KTile>;
 
 using ScalePair = Tile<TileType::Vec, uint8_t, 1, M * Groups>;
 
-template <bool SwiGLU, bool Upward>
+template <bool SwiGLU, bool Upward, bool LiveRowsOnly = false>
 __tf__ __aicore__ inline void quantize_panel(
     typename Vec64<F>::TileDType __out__ output, typename ScalePair::TileDType __out__ scale,
     typename Vec64<bfloat16_t>::TileDType __in__ gate_arg, typename Vec64<bfloat16_t>::TileDType __in__ up_arg,
@@ -37,7 +37,7 @@ __tf__ __aicore__ inline void quantize_panel(
         vdup(zero, 0, full, MODE_ZEROING);
         vdup(scale_one, ScaleOne, full, MODE_ZEROING);
         vdup(max_recip_exponent, 254, full, MODE_ZEROING);
-        for (uint16_t row = 0; row < M; ++row) {
+        for (uint16_t row = 0; row < (LiveRowsOnly ? rows : M); ++row) {
             RegTensor<float> value;
             vdup(value, 0.0f, full, MODE_ZEROING);
             if (row < rows) {
@@ -146,6 +146,7 @@ __aicore__ inline void write_swiglu(__gm__ float* weights, __gm__ int32_t* token
     using TokenRows = Tile<TileType::Vec, int32_t, 1, M>;
     using Source = Tile<TileType::Vec, float, 1, KTile>;
     using Row = Tile<TileType::Vec, bfloat16_t, 1, KTile>;
+    using Padding = Tile<TileType::Vec, uint8_t, M, KTile, BLayout::RowMajor, DYNAMIC, KTile>;
     using WeightsGM = GlobalTensor<float, Shape<1, 1, 1, 1, M>, pto::Stride<1, 1, 1, 1, 1>>;
     using TokensGM = GlobalTensor<int32_t, Shape<1, 1, 1, 1, M>, pto::Stride<1, 1, 1, 1, 1>>;
     constexpr int Gate = SwiGLUUpUb + M * 128 * sizeof(float);
@@ -188,8 +189,17 @@ __aicore__ inline void write_swiglu(__gm__ float* weights, __gm__ int32_t* token
             TCVT(ud, u, RoundMode::CAST_RINT);
         }
         const int columns = valid - col - local;
-        quantize_panel<true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(), rows,
-                                   columns <= 0 ? 0 : (columns < KTile ? columns : KTile));
+        if (rows < M || columns <= 0) {
+            const int live = columns <= 0 ? 0 : rows;
+            Padding zeros(M - live);
+            TASSIGN(zeros, PayloadUb + live * KTile);
+            TEXPANDS(zeros, static_cast<uint8_t>(0));
+            TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
+        }
+        if (columns > 0) {
+            quantize_panel<true, true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(), rows,
+                                             columns < KTile ? columns : KTile);
+        }
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         GM<F, M, KTile> data_dst(payload + col + local, {M, KTile}, {M, width});
