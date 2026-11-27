@@ -55,13 +55,12 @@ __aicore__ inline void merge_attention_row(
     constexpr int PartUb = ScalarUb + 2 * AttentionMaxParts * sizeof(float);
     StatTile raw;
     Scalars factors, denom;
-    Tile<TileType::Vec, float, 1, Cols> acc, parts[2];
+    constexpr int NumeratorsUb = 32768;
+    Tile<TileType::Vec, float, 1, Cols> acc, part_values;
     TASSIGN(raw, 0);
     TASSIGN(factors, ScalarUb);
     TASSIGN(denom, ScalarUb + AttentionMaxParts * sizeof(float));
     TASSIGN(acc, PartUb);
-    TASSIGN(parts[0], PartUb + Cols * sizeof(float));
-    TASSIGN(parts[1], PartUb + 2 * Cols * sizeof(float));
     load_attention_stats(ws, AttentionWindowParts, stat_stride, 0);
     load_attention_stats(cs, extra, stat_stride, AttentionWindowParts);
     set_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
@@ -75,6 +74,12 @@ __aicore__ inline void merge_attention_row(
         if (maximum > common) common = maximum;
         live[count++] = part;
     }
+    for (int i = 0; i < count; ++i) {
+        TASSIGN(part_values, NumeratorsUb + i * Cols * sizeof(float));
+        GlobalRow<float, Cols> gm(attention_part_address(window, compressed, live[i], padded * AttentionWidth));
+        TLOAD(part_values, gm);
+    }
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     for (int part = 0; part < AttentionMaxParts; ++part) factors.SetValue(part, 0.0f);
     factors.SetValue(0, sink_score - common);
     for (int i = 0; i < count; ++i)
@@ -89,24 +94,11 @@ __aicore__ inline void merge_attention_row(
     for (int i = 0; i < count; ++i)
         total += factors.GetValue(i + 1) * raw.GetValue(live[i] * AttentionStatsWidth + 1);
 
-    for (int slot = 0; slot < 2 && slot < count; ++slot) {
-        GlobalRow<float, Cols> gm(attention_part_address(window, compressed, live[slot], padded * AttentionWidth));
-        TLOAD(parts[slot], gm);
-        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
-    }
-    for (int step = 0; step < count; ++step) {
-        const int slot = step % 2;
-        const auto event = static_cast<event_t>(slot);
-        wait_flag(PIPE_MTE2, PIPE_V, event);
-        TMULS(parts[slot], parts[slot], factors.GetValue(step + 1));
-        TADD(acc, acc, parts[slot]);
-        if (step + 2 < count) {
-            set_flag(PIPE_V, PIPE_MTE2, event);
-            wait_flag(PIPE_V, PIPE_MTE2, event);
-            GlobalRow<float, Cols> gm(attention_part_address(window, compressed, live[step + 2], padded * AttentionWidth));
-            TLOAD(parts[slot], gm);
-            set_flag(PIPE_MTE2, PIPE_V, event);
-        }
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    for (int i = 0; i < count; ++i) {
+        TASSIGN(part_values, NumeratorsUb + i * Cols * sizeof(float));
+        TMULS(part_values, part_values, factors.GetValue(i + 1));
+        TADD(acc, acc, part_values);
     }
     TEXPANDS(denom, total);
     TRECIP(denom, denom);

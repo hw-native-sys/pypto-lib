@@ -30,6 +30,23 @@ __aicore__ inline void promote_row(__gm__ uint8_t* dst, __gm__ uint8_t* src)
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
 }
+__aicore__ inline void promote_window(__gm__ uint8_t* dst, __gm__ uint8_t* src, int rows)
+{
+    if (rows == 0) return;
+    using Chunk = Tile<TileType::Vec, uint8_t, Verify, CacheBytes, BLayout::RowMajor, DYNAMIC, CacheBytes>;
+    using Shape = TileShape2D<uint8_t, DYNAMIC, CacheBytes>;
+    using Stride = BaseShape2D<uint8_t, Verify, CacheBytes>;
+    using Rows = GlobalTensor<uint8_t, Shape, Stride>;
+    Chunk tile(rows);
+    TASSIGN(tile, 0);
+    Rows input(src, Shape(rows, CacheBytes)), output(dst, Shape(rows, CacheBytes));
+    TLOAD(tile, input);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    TSTORE(output, tile);
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+}
 }  // namespace
 #endif
 
@@ -53,10 +70,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     for (int job = get_block_idx(args); job < TargetLayers + 4 * accepted; job += workers) {
         if (job < TargetLayers) {
             auto* base = cache + job * WindowCarrier * CacheBytes;
-            for (int row = 0; row < accepted; ++row) {
-                int committed = (pos + row) % Window;
-                promote_row<CacheBytes>(base + committed * CacheBytes, base + (Window + row) * CacheBytes);
-            }
+            const int committed = pos % Window;
+            const int prefix = min_int(accepted, Window - committed);
+            promote_window(base + committed * CacheBytes, base + Window * CacheBytes, prefix);
+            promote_window(base, base + (Window + prefix) * CacheBytes, accepted - prefix);
         } else {
             int source = (job - TargetLayers) / accepted;
             int row = (job - TargetLayers) % accepted;

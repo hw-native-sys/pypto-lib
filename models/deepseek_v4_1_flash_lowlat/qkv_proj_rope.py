@@ -54,7 +54,7 @@ def rotate_heads(
 
 
 @pl.jit.inline(auto_scope=False)
-def qkv_project(
+def project_unrotated_query(
     a: pl.Tensor, sa: pl.Tensor, counts: pl.Tensor,
     qa: pl.Tensor, ascale: pl.Tensor, qb: pl.Tensor, bscale: pl.Tensor, kv: pl.Tensor, kvscale: pl.Tensor,
     qnorm: pl.Tensor, kvnorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
@@ -70,10 +70,25 @@ def qkv_project(
         cache = _publish(raw_kv, kvnorm, cos, sin, slots, cache, rows)
     latent = pl.create_tensor([M_TILE, Q_LORA], dtype=pl.BF16)
     latent, q, q_scale, q_quant = rms_quant(raw_q, raw_q, qnorm, counts, latent, Q_LORA, rows, 0, 1, qa_ready)
+    query, ready = project(q, q_scale, qb, bscale, query, Q_LORA, q_width, 1, 0, 128, q_quant)
+    return query, cache, ready, published, latent, q_quant
+
+
+@pl.jit.inline(auto_scope=False)
+def qkv_project(
+    a: pl.Tensor, sa: pl.Tensor, counts: pl.Tensor,
+    qa: pl.Tensor, ascale: pl.Tensor, qb: pl.Tensor, bscale: pl.Tensor, kv: pl.Tensor, kvscale: pl.Tensor,
+    qnorm: pl.Tensor, kvnorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
+    query: pl.Tensor, cache: pl.Tensor, rows: pl.constexpr, heads: pl.constexpr, q_width: pl.constexpr,
+    dep: pl.Scalar[pl.TASK_ID],
+):
     unrotated = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
-    unrotated, qb_ready = project(q, q_scale, qb, bscale, unrotated, Q_LORA, q_width, 1, 0, 128, q_quant)
-    query, rotated = rotate_heads(unrotated, cos, sin, query, heads, rows, 0, qb_ready)
-    return query, cache, rotated, published, latent, q_quant
+    unrotated, cache, qb_ready, published, latent, q_quant = project_unrotated_query(
+        a, sa, counts, qa, ascale, qb, bscale, kv, kvscale, qnorm, kvnorm, cos, sin, slots,
+        unrotated, cache, rows, heads, q_width, dep,
+    )
+    query, ready = rotate_heads(unrotated, cos, sin, query, heads, rows, 0, qb_ready)
+    return query, cache, ready, published, latent, q_quant
 
 
 def golden_qkv(x, qa, qb, kv, qnorm, kvnorm, cos, sin):

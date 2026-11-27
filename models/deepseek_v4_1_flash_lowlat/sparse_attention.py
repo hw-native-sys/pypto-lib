@@ -51,6 +51,7 @@ def compressed_partials(
     query: pl.Tensor, cache: pl.Tensor, top: pl.Tensor, rows: pl.constexpr, heads: pl.constexpr,
     padded_heads: pl.constexpr, use_union_kv: pl.constexpr,
     qready: pl.Scalar[pl.TASK_ID], top_ready: pl.Scalar[pl.TASK_ID], cache_ready: pl.Scalar[pl.TASK_ID],
+    cosine: pl.Tensor, sine: pl.Tensor, rotary: pl.constexpr,
 ):
     capacity = pl.tensor.dim(cache, 0)
     if use_union_kv:
@@ -68,9 +69,9 @@ def compressed_partials(
                      allow_early_resolve=True) as loaded:
             union, dummy = _gather(cache, slots, remap, count, query, union, dummy, UNION_CAP, capacity, 1, 1)
         return attend_partials(query, cache, top, top, top, union, remap, count,
-                               rows, heads, padded_heads, CMP_PARTS, capacity, 3, qready, top_ready, loaded)
+                               rows, heads, padded_heads, CMP_PARTS, capacity, 3, qready, top_ready, loaded, cosine, sine, rotary)
     return attend_partials(query, cache, top, top, top, query, top, top,
-                           rows, heads, padded_heads, CMP_PARTS, capacity, 2, qready, top_ready, cache_ready)
+                           rows, heads, padded_heads, CMP_PARTS, capacity, 2, qready, top_ready, cache_ready, cosine, sine, rotary)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -83,9 +84,9 @@ def sparse_attention(
     top_ready: pl.Scalar[pl.TASK_ID], cache_ready: pl.Scalar[pl.TASK_ID],
 ):
     win_num, win_stats, win_done = window_partials(query, cache, slots, keys, positions, rows, heads,
-                                                   cache_rows, qready, window_ready, False)
+                                                   cache_rows, qready, window_ready, False, query, query, False)
     cmp_num, cmp_stats, done = compressed_partials(query, compressed, top, rows, heads, padded_heads,
-                                                   use_union_kv, qready, top_ready, cache_ready)
+                                                   use_union_kv, qready, top_ready, cache_ready, query, query, False)
     return merge_attention(win_num, win_stats, cmp_num, cmp_stats, sink, out,
                            heads, rows, CMP_PARTS, win_done, done)
 
