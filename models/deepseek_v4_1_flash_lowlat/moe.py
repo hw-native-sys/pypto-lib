@@ -16,13 +16,17 @@ import torch
 from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
-from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands, sum_rank_tile
+from models.deepseek_v4_1_flash_lowlat.collectives import (
+    COMM_MODES, LANES, MESH_DIRECT_BF16, MESH_LOCAL_WORDS, golden_bands,
+)
 from models.deepseek_v4_1_flash_lowlat.config import D, DSPARK_SPEC_TOKENS, EXPERTS, HC_MIX, HC_MULT, INTER, ROUTE_TOPK
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, SIGNAL_WORDS, VERIFY_ROWS
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import (
+    MAX_ROUTES, MOE_EXPERT_GROUPS, M_TILE, MX_K_ALIGNMENT, SIGNAL_WORDS, VERIFY_ROWS,
+)
 from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_band, routed_hidden
 from models.deepseek_v4_1_flash_lowlat.expert_shared import SHARED_CLUSTERS, shared_down, shared_hidden
 from models.deepseek_v4_1_flash_lowlat.gate import ROUTE_STRIDE, gate
-from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, collective_post, hc_project, write_post_tile
+from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, collective_post, hc_project
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_quant
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
@@ -34,6 +38,7 @@ COMBINE_TILE = 320
 def _combine(
     shared: pl.Tensor, experts: pl.Tensor, reverse: pl.Tensor, out: pl.Out[pl.Tensor],
     rows: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX], route_topk: pl.Scalar[pl.INDEX],
+    bf16_wire: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return out
 
@@ -43,20 +48,19 @@ def combine_experts(
     shared: pl.Tensor, experts: pl.Tensor, reverse: pl.Tensor, out: pl.Tensor,
     rows: pl.constexpr, width: pl.constexpr,
     shared_ready: pl.Scalar[pl.TASK_ID], routed_ready: pl.Scalar[pl.TASK_ID],
-    route_topk: pl.constexpr,
+    route_topk: pl.constexpr, bf16_wire: pl.constexpr,
 ):
-    """Accumulate route entries in top-k order without narrowing W2 partials."""
+    """Accumulate W2 partials in FP32 and convert once for BF16 wire output."""
     tiles = width // COMBINE_TILE
     workers = pl.min(rows * tiles, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="moe_combine", deps=[shared_ready, routed_ready], allow_early_resolve=True) as ready:
-        out = _combine(shared, experts, reverse, out, rows, width, route_topk)
+        out = _combine(shared, experts, reverse, out, rows, width, route_topk, bf16_wire)
     return out, ready
 
 
 @pl.jit.inline(auto_scope=False)
 def _local_post(
     local: pl.Tensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, output: pl.Tensor,
-    rs: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
     rows: pl.constexpr, produced: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
 ):
     flat = pl.reshape(x, [M_TILE * HC_MULT, D])
@@ -67,8 +71,18 @@ def _local_post(
         for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
             row = item // tiles
             col = item % tiles * POST_TILE
-            part = sum_rank_tile(local, rs, rank, row, col, 0, col, 0, 1, rows)
-            write_post_tile(part, flat, post, comb, dst, row, col)
+            value = local[row : row + 1, col : col + POST_TILE]
+            narrowed = pl.cast(value, pl.BF16, mode="rint")
+            part = pl.cast(narrowed, pl.FP32)
+            for lane in pl.range(HC_MULT):
+                result = pl.mul(part, pl.read(post, [row, lane]))
+                for source in pl.range(HC_MULT):
+                    line = row * HC_MULT + source
+                    stream = flat[line : line + 1, col : col + POST_TILE]
+                    weight = pl.read(comb, [row, source * HC_MULT + lane])
+                    result = pl.add(result, pl.mul(stream, weight))
+                line = row * HC_MULT + lane
+                dst[line : line + 1, col : col + POST_TILE] = result
     return output
 
 
@@ -105,29 +119,41 @@ def moe_layer(
     reverse = pl.create_tensor([rows, ROUTE_STRIDE], dtype=pl.INT32)
     ids, weights, routed = gate(normalized, router, router_bias, ids, weights, experts, counts, tokens, route_weights,
                                 reverse, rows, quantized, experts_count, route_topk, max_routes,
-                                active, rows == DSPARK_SPEC_TOKENS)
+                                active, rows == DSPARK_SPEC_TOKENS, MOE_EXPERT_GROUPS, rank)
     shared_budget = SHARED_CLUSTERS * (1 + inter // INTER)
     h_shared, s_shared, shared_ready = shared_hidden(
         data, scales, ones, active, shared_w1, shared_s1, shared_w3, shared_s3, inter, valid, quantized, shared_budget)
     h_routed, s_routed, routed_ready = routed_hidden(
-        data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights, inter, valid, routed, quantized,
+        data, scales, w1, s1, w3, s3, experts, counts, tokens, route_weights,
+        (valid * MOE_EXPERT_GROUPS + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT * MX_K_ALIGNMENT,
+        valid * MOE_EXPERT_GROUPS, routed, quantized,
         max_routes, shared_budget)
     shared = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
     shared, projected_shared = shared_down(h_shared, s_shared, shared_w2, shared_s2, shared, inter, shared_ready,
                                           shared_budget)
     partial = pl.create_tensor([max_routes, M_TILE, D], dtype=pl.FP32)
     partial, projected_routed = routed_band(
-        h_routed, s_routed, w2, s2, experts, counts, tokens, partial, inter, D, width, 0,
+        h_routed, s_routed, w2, s2, experts, counts, tokens, partial,
+        (valid * MOE_EXPERT_GROUPS + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT * MX_K_ALIGNMENT, D, width, 0,
         routed_ready, max_routes, shared_budget)
-    local = pl.create_tensor([rows, D], dtype=pl.FP32)
-    local, produced = combine_experts(
-        shared, partial, reverse, local, rows, D, projected_shared, projected_routed, route_topk)
     if tp == 1:
-        output = _local_post(local, x, post, comb, output, rs, rank, rows, produced, mixes)
+        local = pl.create_tensor([rows, D], dtype=pl.FP32)
+        local, produced = combine_experts(
+            shared, partial, reverse, local, rows, D, projected_shared, projected_routed, route_topk, 0)
+        output = _local_post(local, x, post, comb, output, rows, produced, mixes)
     else:
-        # The inliner checks peer grids before removing the unused TP1 branch.
-        collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                        tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced, mixes, epoch_offset)
+        if comm_mode == "mesh":
+            wire = pl.create_tensor([rows, MESH_LOCAL_WORDS], dtype=pl.FP32)
+            wire, sent = combine_experts(
+                shared, partial, reverse, wire, rows, D, projected_shared, projected_routed, route_topk, MESH_DIRECT_BF16)
+            collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                            tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, sent, mixes, epoch_offset)
+        else:
+            local_rsag = pl.create_tensor([rows, D], dtype=pl.FP32)
+            local_rsag, produced_rsag = combine_experts(
+                shared, partial, reverse, local_rsag, rows, D, projected_shared, projected_routed, route_topk, 0)
+            collective_post(local_rsag, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                            tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced_rsag, mixes, epoch_offset)
     return next_pre, output
 
 
@@ -193,6 +219,7 @@ def moe_entry(
 def build(g):
     experts, tp = g.experts_count, g.tp
     k = g.inter_pad
+    local_experts, rk = g.routed_experts, g.routed_inter_pad
     specs = [
         ("x", (M_TILE, HC_MULT, D), torch.float32),
         ("incoming", (M_TILE, HC_MULT), torch.float32),
@@ -207,9 +234,9 @@ def build(g):
         ("shared_w1", (D, k), FP8), ("shared_s1", (D // 32, k), torch.uint8),
         ("shared_w3", (D, k), FP8), ("shared_s3", (D // 32, k), torch.uint8),
         ("shared_w2", (k, D), FP8), ("shared_s2", (k // 32, D), torch.uint8),
-        ("w1", (experts, D * k // 2), torch.uint8), ("s1", (experts, D // 32, k), torch.uint8),
-        ("w3", (experts, D * k // 2), torch.uint8), ("s3", (experts, D // 32, k), torch.uint8),
-        ("w2", (experts, k * D // 2), torch.uint8), ("s2", (experts, k // 32, D), torch.uint8),
+        ("w1", (local_experts, D * rk // 2), torch.uint8), ("s1", (local_experts, D // 32, rk), torch.uint8),
+        ("w3", (local_experts, D * rk // 2), torch.uint8), ("s3", (local_experts, D // 32, rk), torch.uint8),
+        ("w2", (local_experts, rk * D // 2), torch.uint8), ("s2", (local_experts, rk // 32, D), torch.uint8),
         ("next_pre", (g.rows, HC_MULT), torch.float32),
         ("output", (M_TILE, HC_MULT, D), torch.float32),
     ]

@@ -6,8 +6,9 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Batch-one verify geometry and tensor-parallel weight shapes."""
+"""Batch-one verify geometry and rank-local weight shapes."""
 
+import os
 from dataclasses import dataclass
 
 from models.deepseek_v4_1_flash_lowlat.config import (
@@ -23,6 +24,11 @@ MX_K_ALIGNMENT = 64
 E8M0_ONE = 0x7F
 MAX_ROUTES = max(VERIFY_ROWS) * ROUTE_TOPK
 WINDOW_UNION = WINDOW + max(VERIFY_ROWS) - 1
+MOE_LAYOUTS = {"tp": 1, "ep4tp2": 4, "ep8": 8}
+MOE_LAYOUT = os.environ.get("DSPARK_MOE_LAYOUT", "tp")
+if MOE_LAYOUT not in MOE_LAYOUTS:
+    raise ValueError(f"unsupported DSPARK_MOE_LAYOUT {MOE_LAYOUT!r}")
+MOE_EXPERT_GROUPS = MOE_LAYOUTS[MOE_LAYOUT]
 # Physical stride of one rank's signal row.
 SIGNAL_WORDS = 32
 
@@ -37,6 +43,8 @@ class DecodeShape:
     def __post_init__(self):
         if self.tp not in TP_CHOICES or self.rows not in (*VERIFY_ROWS, DSPARK_SPEC_TOKENS):
             raise ValueError(f"unsupported TP/decode width: {self.tp}/{self.rows}")
+        if MOE_EXPERT_GROUPS > 1 and self.tp != 8:
+            raise ValueError(f"{MOE_LAYOUT} requires eight ranks")
 
     @property
     def experts_count(self):
@@ -73,6 +81,18 @@ class DecodeShape:
     @property
     def inter_pad(self):
         return ((self.inter_valid + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT) * MX_K_ALIGNMENT
+
+    @property
+    def routed_experts(self):
+        return (self.experts_count + MOE_EXPERT_GROUPS - 1) // MOE_EXPERT_GROUPS
+
+    @property
+    def routed_inter_valid(self):
+        return self.inter_valid * MOE_EXPERT_GROUPS
+
+    @property
+    def routed_inter_pad(self):
+        return ((self.routed_inter_valid + MX_K_ALIGNMENT - 1) // MX_K_ALIGNMENT) * MX_K_ALIGNMENT
 
 
 def layer_mode(layer_id):

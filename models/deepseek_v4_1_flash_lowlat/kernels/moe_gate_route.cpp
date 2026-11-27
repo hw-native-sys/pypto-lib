@@ -126,6 +126,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* route_weights = data<float>(args, 8);
     auto* reverse = data<int32_t>(args, 9);
     const int rows = args[10], experts = args[11], topk = args[12], slots = args[13];
+    const int groups = args[16], group = args[17] % groups;
     const uint32_t bits = args[15];
     const float route_scale = __builtin_bit_cast(float, bits);
     if (args[14]) dcci(active, SINGLE_CACHE_LINE);
@@ -161,12 +162,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
 
     int last_slot[384];
-    for (int i = 0; i < experts; ++i) last_slot[i] = -1;
+    for (int i = 0; i < (experts + groups - 1) / groups; ++i) last_slot[i] = -1;
     int used = 0;
     for (int row = 0; live && row < rows; ++row) {
         for (int choice = 0; choice < topk; ++choice) {
             const int pos = row * RouteStride + choice;
-            const int expert = picked.GetValue(pos);
+            const int global_expert = picked.GetValue(pos);
+            if (global_expert % groups != group) continue;
+            const int expert = global_expert / groups;
             int slot = last_slot[expert];
             if (slot < 0 || lengths.GetValue(slot) == M) {
                 slot = used++;

@@ -58,7 +58,7 @@ def shared_down(
 ):
     workers = pl.min(budget, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="shared_w2", deps=[ready]) as projected:
-        out = _project(a, a_scale, w, w_scale, out, inter, D, 1, 1, SHARED_W2_TILE, 0, D)
+        out = _project(a, a_scale, w, w_scale, out, inter, D, 1, 1, SHARED_W2_TILE, 0, D, 1)
     return out, projected
 
 

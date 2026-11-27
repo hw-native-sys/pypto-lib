@@ -48,7 +48,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         else if (args[9] == 128) run<128, float>(args);
         else run<64, float>(args);
     } else {
-        if (args[9] == 128) run<128, bfloat16_t>(args);
+        if (args[9] == 160) run<160, bfloat16_t>(args);
+        else if (args[9] == 128) run<128, bfloat16_t>(args);
         else run<64, bfloat16_t>(args);
     }
 #endif

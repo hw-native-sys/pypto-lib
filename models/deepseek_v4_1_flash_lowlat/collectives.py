@@ -30,6 +30,11 @@ if MESH_COPY_TILE not in (1024, 2560):
 MESH_STRATEGIES = ("mesh", "mesh_bf16", "hier2x4", "hier2x4_bf16")
 MESH_STRATEGY = MESH_STRATEGIES.index(os.environ.get("DSPARK_MESH_STRATEGY", "mesh"))
 MESH_PACKED = MESH_STRATEGY in (1, 3)
+MESH_DIRECT_BF16 = os.environ.get("DSPARK_MESH_DIRECT_BF16", "0") == "1"
+if MESH_DIRECT_BF16 and MESH_STRATEGY != 1:
+    raise ValueError("DSPARK_MESH_DIRECT_BF16 requires DSPARK_MESH_STRATEGY=mesh_bf16")
+# The collective copies two BF16 values per FP32 storage word without conversion.
+MESH_LOCAL_WORDS = D // 2 if MESH_DIRECT_BF16 else D
 MESH_WIRE_WORDS = D // 2 if MESH_PACKED else D
 MESH_GROUP_KIND = 4 if MESH_PACKED else 3
 MESH_FINAL_KIND = MESH_STRATEGY + (1 if MESH_STRATEGY < 2 else 3)

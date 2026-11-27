@@ -32,6 +32,7 @@ def _gate_route(
     tokens: pl.Out[pl.Tensor], slot_weights: pl.Out[pl.Tensor], reverse: pl.Out[pl.Tensor],
     rows: pl.Scalar[pl.INDEX], experts: pl.Scalar[pl.INDEX], topk: pl.Scalar[pl.INDEX],
     max_routes: pl.Scalar[pl.INDEX], guard_inactive: pl.Scalar[pl.INDEX], route_scale: pl.Scalar[pl.FP32],
+    expert_groups: pl.Scalar[pl.INDEX], rank: pl.Scalar[pl.INT32],
 ) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor]:
     return ids, weights, expert_ids, counts, tokens, slot_weights, reverse
 
@@ -43,6 +44,7 @@ def gate(
     rows: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
     experts_count: pl.constexpr, route_topk: pl.constexpr, max_routes: pl.constexpr,
     active: pl.Tensor, guard_inactive: pl.constexpr,
+    expert_groups: pl.constexpr, rank: pl.Scalar[pl.INT32],
 ):
     """Route with FP32 scores and BF16 operands without materializing enlarged weights."""
     logits = pl.create_tensor([GATE_SPLITS * M_TILE, experts_count], dtype=pl.FP32)
@@ -64,7 +66,7 @@ def gate(
     with pl.spmd(1, name_hint="moe_gate_route", deps=[scored]) as planned:
         ids, weights, expert_ids, counts, tokens, slot_weights, reverse = _gate_route(
             logits, bias, active, ids, weights, expert_ids, counts, tokens, slot_weights, reverse,
-            rows, experts_count, route_topk, max_routes, guard_inactive, ROUTE_SCALE)
+            rows, experts_count, route_topk, max_routes, guard_inactive, ROUTE_SCALE, expert_groups, rank)
     return ids, weights, planned
 
 
@@ -113,7 +115,7 @@ def golden_gate(x, weight, bias, route_topk=ROUTE_TOPK):
     return index.int(), picked / picked.sum(-1, keepdim=True) * ROUTE_SCALE
 
 
-def golden_route_group(ids, weights):
+def golden_route_group(ids, weights, *, expert_groups=1, expert_group=0):
     """Group row entries without coalescing duplicate weighted routes."""
     expert_ids = []
     tokens = []
@@ -121,8 +123,9 @@ def golden_route_group(ids, weights):
     reverse = torch.full_like(ids, -1)
     for token, row in enumerate(ids.tolist()):
         for choice, expert in enumerate(row):
-            if expert < 0:
+            if expert < 0 or expert % expert_groups != expert_group:
                 continue
+            expert //= expert_groups
             slot = next((i for i, e in enumerate(expert_ids) if e == expert and len(tokens[i]) < M_TILE), None)
             if slot is None:
                 slot = len(expert_ids)
@@ -145,7 +148,7 @@ def gate_entry(
     """Route a batch-one input and produce compact expert token lists."""
     start = pl.system.task_invalid()
     ids, weights, _ = gate(x, w, bias, ids, weights, expert_ids, counts, tokens, route_weight, reverse,
-                           rows, start, experts_count, route_topk, max_routes, ids, False)
+                           rows, start, experts_count, route_topk, max_routes, ids, False, 1, 0)
     return ids, weights, expert_ids, counts, tokens, route_weight, reverse
 
 
@@ -185,6 +188,20 @@ def check(g):
             assert tokens[group][slot] == row
             assert routes[group][slot] == weights[row, route].item()
     assert not golden_route_group(ids.fill_(-1), weights)[0]
+
+    assigned = torch.arange(g.rows * g.route_topk, dtype=torch.int32).reshape(g.rows, g.route_topk)
+    for groups in (4, 8):
+        recovered = torch.full_like(assigned, -1)
+        for owner in range(groups):
+            local, tokens, values, reverse = golden_route_group(
+                assigned, weights, expert_groups=groups, expert_group=owner)
+            for row, choice in (reverse >= 0).nonzero().tolist():
+                slot, lane = divmod(int(reverse[row, choice]), M_TILE)
+                assert recovered[row, choice] == -1
+                assert tokens[slot][lane] == row
+                assert values[slot][lane] == weights[row, choice].item()
+                recovered[row, choice] = local[slot] * groups + owner
+        torch.testing.assert_close(recovered, assigned, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

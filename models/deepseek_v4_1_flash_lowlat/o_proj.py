@@ -16,7 +16,9 @@ import torch
 from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
-from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES, golden_bands
+from models.deepseek_v4_1_flash_lowlat.collectives import (
+    COMM_MODES, LANES, MESH_DIRECT_BF16, MESH_LOCAL_WORDS, golden_bands,
+)
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_MULT, HEADS, HEAD_DIM, O_GROUPS, O_LORA
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.hc import collective_post
@@ -117,10 +119,22 @@ def o_project(
     epoch_offset: pl.Scalar[pl.INDEX] = 0,
 ):
     """Project all O-B columns in one launch and apply the collective HC post."""
-    local = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
-    local, produced = project(a, s, weight, weight_scale, local, o_width, D, 1, 1, O_B_TILE, ready)
-    collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                    tp, rows, width, comm_mode, produced, mixes, epoch_offset)
+    if comm_mode == "mesh":
+        if MESH_DIRECT_BF16 and tp > 1:
+            wire = pl.create_tensor([M_TILE, MESH_LOCAL_WORDS], dtype=pl.FP32)
+            wire, produced = project(a, s, weight, weight_scale, wire, o_width, D, 1, 0, O_B_TILE, ready)
+            collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                            tp, rows, width, comm_mode, produced, mixes, epoch_offset)
+        else:
+            local_mesh = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
+            local_mesh, produced_mesh = project(a, s, weight, weight_scale, local_mesh, o_width, D, 1, 1, O_B_TILE, ready)
+            collective_post(local_mesh, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                            tp, rows, width, comm_mode, produced_mesh, mixes, epoch_offset)
+    else:
+        local = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
+        local, produced = project(a, s, weight, weight_scale, local, o_width, D, 1, 1, O_B_TILE, ready)
+        collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                        tp, rows, width, comm_mode, produced, mixes, epoch_offset)
 
 
 @pl.jit(auto_scope=False)

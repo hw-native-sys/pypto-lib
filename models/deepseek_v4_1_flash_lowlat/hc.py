@@ -16,7 +16,8 @@ from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.collectives import (
-    LANES, MESH_PACKED, MESH_STRATEGY, MESH_WIRE_WORDS, mesh_publish, reduce_scatter_allgather, send_partials,
+    LANES, MESH_DIRECT_BF16, MESH_PACKED, MESH_STRATEGY, MESH_WIRE_WORDS, exchange_mesh, mesh_publish,
+    reduce_scatter_allgather, send_partials,
 )
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
@@ -172,21 +173,27 @@ def collective_post(
         strategy = MESH_STRATEGY % 2
         if tp == 8:
             strategy = MESH_STRATEGY
-        wire = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
-        group = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
-        sent, low, high = mesh_publish(
-            local, wire, group, rs, signal, rank, epoch_state, 0, tp, rows, width, produced, epoch_offset)
         mesh_workers = pl.min(rows * (D // 256), 2 * pl.system.available_cluster_count())
         step = pl.cast(epoch_offset, pl.INT32)
-        if MESH_STRATEGY >= 2 and tp == 8:
+        if MESH_DIRECT_BF16 and tp > 1:
+            sent, low, high = exchange_mesh(local, local, rs, signal, rank, epoch_state, 0,
+                                            tp, rows, width, produced, epoch_offset)
             with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
-                _mesh_post(group, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
-        elif MESH_PACKED:
-            with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
-                _mesh_post(wire, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
+                _mesh_post(local, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, 1)
         else:
-            with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
-                _mesh_post(local, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
+            wire = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
+            group = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
+            sent, low, high = mesh_publish(
+                local, wire, group, rs, signal, rank, epoch_state, 0, tp, rows, width, produced, epoch_offset)
+            if MESH_STRATEGY >= 2 and tp == 8:
+                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                    _mesh_post(group, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
+            elif MESH_PACKED:
+                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                    _mesh_post(wire, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
+            else:
+                with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                    _mesh_post(local, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
     else:
         sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, "rsag",
                              produced, epoch_offset)

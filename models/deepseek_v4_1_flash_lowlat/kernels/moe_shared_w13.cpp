@@ -31,7 +31,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         auto* weight = is_up ? w3 : w1;
         auto* weight_scale = is_up ? s3 : s1;
         auto* out = (is_up ? up : gate) + col;
-        if (n - col >= Wide) project_fp8<Wide>(a, as, weight, weight_scale, out, k, n, col, n);
-        else project_fp8<KTile>(a, as, weight, weight_scale, out, k, n, col, n);
+        if (n - col >= Wide) project_fp8<Wide>(a, as, weight, weight_scale, out, k, n, col, n, 0, k);
+        else project_fp8<KTile>(a, as, weight, weight_scale, out, k, n, col, n, 0, k);
     }
 }
