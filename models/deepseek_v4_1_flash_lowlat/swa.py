@@ -16,6 +16,7 @@ import torch
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.config import HEAD_DIM, WINDOW
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 
 UNION_TILE = 160
@@ -78,6 +79,34 @@ def _merge_attention(
     padded: pl.Scalar[pl.INDEX], parts: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return output
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "swa_merge_o_quant.cpp", include_dirs=(pto_isa_include_dir(),))
+def _merge_attention_quant(
+    numerator: pl.Tensor, stats: pl.Tensor, compressed: pl.Tensor, compressed_stats: pl.Tensor,
+    sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, active: pl.Tensor,
+    data: pl.Out[pl.Tensor], codes: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX], heads: pl.Scalar[pl.INDEX], padded: pl.Scalar[pl.INDEX],
+    parts: pl.Scalar[pl.INDEX], group_width: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return data, codes
+
+
+@pl.jit.inline(auto_scope=False)
+def merge_attention_quant(
+    numerator: pl.Tensor, stats: pl.Tensor, compressed: pl.Tensor, compressed_stats: pl.Tensor,
+    sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, active: pl.Tensor, data: pl.Tensor, codes: pl.Tensor,
+    heads: pl.constexpr, rows: pl.constexpr, parts: pl.constexpr, group_width: pl.constexpr,
+    window_ready: pl.Scalar[pl.TASK_ID], compressed_ready: pl.Scalar[pl.TASK_ID],
+):
+    """Merge partitions and encode the inverse-rotated heads for O-A."""
+    padded = (heads + Q_TILE - 1) // Q_TILE * Q_TILE
+    workers = pl.min(2 * M_TILE * heads, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="swa_merge_chunks_quant", deps=[window_ready, compressed_ready],
+                 allow_early_resolve=True) as ready:
+        data, codes = _merge_attention_quant(numerator, stats, compressed, compressed_stats, sink, cos, sin,
+                                             active, data, codes, rows, heads, padded, parts, group_width)
+    return data, codes, ready
 
 
 @pl.jit.inline(auto_scope=False)

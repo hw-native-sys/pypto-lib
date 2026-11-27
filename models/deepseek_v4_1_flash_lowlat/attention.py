@@ -22,14 +22,14 @@ from models.deepseek_v4_1_flash_lowlat.config import (
     HEAD_DIM, INDEX_HEADS, INDEX_HEAD_DIM, INDEX_ROW_BYTES, O_LORA, Q_LORA, WINDOW_CACHE_BYTES,
 )
 from models.deepseek_v4_1_flash_lowlat.decode_indexer import POOL, TOP, WIDTH, project_index_query, select_index
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS, cache_owners, layer_mode
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP, SIGNAL_WORDS, cache_owners, layer_mode
 from models.deepseek_v4_1_flash_lowlat.hc import hc_project
-from models.deepseek_v4_1_flash_lowlat.o_proj import GROUP_WIDTH, o_latent, o_project
+from models.deepseek_v4_1_flash_lowlat.o_proj import GROUP_WIDTH, o_latent_project, o_project
 from models.deepseek_v4_1_flash_lowlat.projection import rms_quant
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import qkv_project
 from models.deepseek_v4_1_flash_lowlat.sparse_attention import check as check_sparse
-from models.deepseek_v4_1_flash_lowlat.sparse_attention import sparse_attention
-from models.deepseek_v4_1_flash_lowlat.swa import UNION_TILE, swa
+from models.deepseek_v4_1_flash_lowlat.sparse_attention import CMP_PARTS, compressed_partials
+from models.deepseek_v4_1_flash_lowlat.swa import UNION_TILE, merge_attention_quant, window_partials
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
@@ -71,7 +71,11 @@ def attention(
         q_input, q_codes, active, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, slots,
         query, cache, rows, heads, q_width, z_ready,
     )
-    attended = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
+    win_num, win_stats, win_done = window_partials(
+        query, cache, union_slots, key_positions, positions, rows, heads, CACHE_ROWS, q_ready, window_ready, False,
+    )
+    data = pl.create_tensor([groups, M_TILE, GROUP_WIDTH], dtype=pl.FP8E4M3FN)
+    codes = pl.create_tensor([groups, 1, M_TILE * GROUP_WIDTH // MX_GROUP], dtype=pl.UINT8)
     top_ready = previous_top
     pool_ready = previous_pool
     cache_ready = previous_cache
@@ -79,8 +83,8 @@ def attention(
     active_idx = idx
     attn_ready = pl.system.task_invalid()
     if layer < 2:
-        attended, ready = swa(query, cache, union_slots, key_positions, positions, sink, attended,
-                              rows, heads, packed_q, CACHE_ROWS, q_ready, window_ready, False)
+        data, codes, ready = merge_attention_quant(win_num, win_stats, win_num, win_stats, sink, cos, sin,
+                                                   active, data, codes, heads, rows, 0, GROUP_WIDTH, win_done, start)
         attn_ready = ready
     else:
         if layer == 2 or layer == 8 or layer == 14:
@@ -123,14 +127,17 @@ def attention(
                     "seq_shard", C1A_STORAGE_ROWS, 1, 1, 0, 0, packed, weighted, cache_ready, pool_ready,
                 )
                 top_ready = selected
-        attended, ready = sparse_attention(
-            query, cache, union_slots, key_positions, positions, sink, active_cmp, top, attended,
-            rows, heads, packed_q, padded_heads, CACHE_ROWS, use_union_kv,
-            q_ready, window_ready, top_ready, cache_ready,
+        cmp_num, cmp_stats, cmp_done = compressed_partials(
+            query, active_cmp, top, rows, heads, padded_heads, use_union_kv, q_ready, top_ready, cache_ready,
         )
+        data, codes, ready = merge_attention_quant(win_num, win_stats, cmp_num, cmp_stats, sink, cos, sin,
+                                                   active, data, codes, heads, rows, CMP_PARTS, GROUP_WIDTH,
+                                                   win_done, cmp_done)
         attn_ready = ready
-    projected, scale, ready = o_latent(attended, cos, sin, active, wa, swa_scale,
-                                       groups, q_width, o_width, attn_ready)
+    projected = pl.create_tensor([M_TILE, o_width], dtype=pl.FP8E4M3FN)
+    scale = pl.create_tensor([1, M_TILE * o_width // MX_GROUP], dtype=pl.UINT8)
+    projected, scale, ready = o_latent_project(data, codes, wa, swa_scale, active, projected, scale,
+                                               groups, o_width, attn_ready)
     o_project(projected, scale, wb, swb, x, post, comb, out, rs, ag, signal,
               rank, epoch, tp, rows, width, o_width, comm_mode, ready, mixes, layer_offset)
     return pre, out, top_ready, cache_ready, pool_ready

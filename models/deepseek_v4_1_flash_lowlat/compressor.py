@@ -24,7 +24,6 @@ from models.deepseek_v4_1_flash_lowlat.utils import FP4_LEVELS, rope
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 STATE_RING = 8
-PROJ_K_TILE = 256
 HEAD_INV = 1.0 / HEAD_DIM
 INDEX_INV = 1.0 / INDEX_HEAD_DIM
 PROJ_N_TILE = 16
@@ -40,6 +39,14 @@ def _pack(
     return kv, keys
 
 
+@pl.jit.extern(core_type="aic", source=KERNELS / "bf16_proj_fast.cpp", include_dirs=(pto_isa_include_dir(),))
+def _bf16_project(
+    x: pl.Tensor, weight: pl.Tensor, out: pl.Out[pl.Tensor],
+    kdim: pl.Scalar[pl.INDEX], ndim: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return out
+
+
 @pl.jit.inline(auto_scope=False)
 def bf16_projection(
     x: pl.Tensor, weight: pl.Tensor, out: pl.Tensor,
@@ -47,15 +54,16 @@ def bf16_projection(
 ):
     workers = pl.min(ndim // n_tile, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="bf16_projection", deps=[dep], allow_early_resolve=True) as ready:
-        for part in pl.range(pl.tile.get_block_idx(), ndim // n_tile, workers):
-            col = part * n_tile
-            acc = pl.create_tensor([M_TILE, n_tile], dtype=pl.FP32)
-            for k in pl.range(0, kdim, PROJ_K_TILE):
-                a = x[0:M_TILE, k : k + PROJ_K_TILE]
-                b = weight[k : k + PROJ_K_TILE, col : col + n_tile]
-                acc = pl.matmul_acc(acc, a, b, init_cond=k == 0)
-            out[0:M_TILE, col : col + n_tile] = acc
+        out = _bf16_project(x, weight, out, kdim, ndim)
     return out, ready
+
+
+@pl.jit.extern(core_type="aic", source=KERNELS / "compressor_pair.cpp", include_dirs=(pto_isa_include_dir(),))
+def _bf16_project_pair(
+    x: pl.Tensor, weight: pl.Tensor, gate: pl.Tensor, out: pl.Out[pl.Tensor], gates: pl.Out[pl.Tensor],
+    kdim: pl.Scalar[pl.INDEX], ndim: pl.Scalar[pl.INDEX],
+) -> tuple[pl.Tensor, pl.Tensor]:
+    return out, gates
 
 
 @pl.jit.inline(auto_scope=False)
@@ -67,13 +75,16 @@ def compress(
 ):
     """Keep committed pair state and pages read-only during speculative verification."""
     projected = pl.create_tensor([M_TILE, HEAD_DIM], dtype=pl.FP32)
-    projected, kv_ready = bf16_projection(x, wkv, projected, D, HEAD_DIM, PROJ_N_TILE, dep)
     gates = pl.create_tensor([M_TILE, HEAD_DIM], dtype=pl.FP32)
-    gate_ready = pl.system.task_invalid()
     if ratio == 2:
-        gates, gate_ready = bf16_projection(x, wgate, gates, D, HEAD_DIM, PROJ_N_TILE, dep)
+        workers = pl.min(HEAD_DIM // PROJ_N_TILE, pl.system.available_cluster_count())
+        with pl.spmd(workers, name_hint="compressor_pair", deps=[dep], allow_early_resolve=True) as projected_pair:
+            projected, gates = _bf16_project_pair(x, wkv, wgate, projected, gates, D, HEAD_DIM)
+        kv_ready = projected_pair
+    else:
+        projected, kv_ready = bf16_projection(x, wkv, projected, D, HEAD_DIM, PROJ_N_TILE, dep)
     latent = pl.create_tensor([M_TILE, HEAD_DIM], dtype=pl.BF16)
-    with pl.spmd(M_TILE, name_hint="compress_pool_normalize", deps=[kv_ready, gate_ready],
+    with pl.spmd(M_TILE, name_hint="compress_pool_normalize", deps=[kv_ready],
                  allow_early_resolve=True) as normalized:
         row = pl.tile.get_block_idx()
         value = pl.full([1, HEAD_DIM], dtype=pl.FP32, value=0.0)

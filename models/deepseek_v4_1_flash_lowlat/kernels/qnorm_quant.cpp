@@ -15,15 +15,18 @@ using namespace dsv41;
 #ifdef __DAV_VEC__
 namespace {
 constexpr uint16_t Width = 1280;
-constexpr int Panels = Width / KTile;
+constexpr int PanelsPerBlock = 4;
+constexpr int ChunkWidth = PanelsPerBlock * KTile;
+constexpr int Chunks = Width / ChunkWidth;
 using BfRow = Tile<TileType::Vec, bfloat16_t, 1, Width>;
-using PayloadRow = Tile<TileType::Vec, F, 1, Width>;
-using CodeRows = Tile<TileType::Vec, uint8_t, Panels, 32>;
+using BfChunk = Tile<TileType::Vec, bfloat16_t, 1, ChunkWidth>;
+using PayloadChunk = Tile<TileType::Vec, F, 1, ChunkWidth>;
+using CodeRows = Tile<TileType::Vec, uint8_t, PanelsPerBlock, 32>;
 
 __tf__ __aicore__ void normalize_query(
-    BfRow::TileDType __in__ gain_arg, BfRow::TileDType __in__ input_arg,
-    BfRow::TileDType __out__ normalized_arg, PayloadRow::TileDType __out__ payload_arg,
-    CodeRows::TileDType __out__ scale_arg, bool active, float eps)
+    BfChunk::TileDType __in__ gain_arg, BfRow::TileDType __in__ input_arg,
+    BfChunk::TileDType __out__ normalized_arg, PayloadChunk::TileDType __out__ payload_arg,
+    CodeRows::TileDType __out__ scale_arg, bool active, float eps, int start)
 {
     auto* gain = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(gain_arg);
     auto* input = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(input_arg);
@@ -57,10 +60,11 @@ __tf__ __aicore__ void normalize_query(
         vbr(one, 1.0f);
         vdiv(inverse, one, sums, full, MODE_ZEROING);
         vdup(inverse, inverse, full, POS_LOWEST, MODE_ZEROING);
-        for (uint16_t col = 0; col < Width; col += KTile) {
+#pragma unroll
+        for (uint16_t col = 0; col < ChunkWidth; col += KTile) {
             RegTensor<float> value, weight;
             RegTensor<bfloat16_t> bf;
-            vlds(bf, input, col, UNPK_B16);
+            vlds(bf, input + start, col, UNPK_B16);
             vcvt(value, bf, full, PART_EVEN);
             vlds(bf, gain, col, UNPK_B16);
             vcvt(weight, bf, full, PART_EVEN);
@@ -112,51 +116,81 @@ __tf__ __aicore__ void normalize_query(
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
 #ifdef __DAV_VEC__
-    const int row = get_block_idx(args);
     const int rows = args[6];
     const float eps = *reinterpret_cast<__gm__ float*>(&args[7]);
     auto* counts = data<int32_t>(args, 2);
     dcci(counts, SINGLE_CACHE_LINE);
-    const bool active = row < counts[0];
-    constexpr int GainUb = 0;
-    constexpr int InputUb = GainUb + Width * sizeof(bfloat16_t);
-    constexpr int OutputUb = InputUb + Width * sizeof(bfloat16_t);
+    const int active = counts[0];
+    constexpr int InputUb = 0;
+    constexpr int GainUb = InputUb + Width * sizeof(bfloat16_t);
+    constexpr int OutputUb = GainUb + ChunkWidth * sizeof(bfloat16_t);
     constexpr int PayloadUb = OutputUb + Width * sizeof(bfloat16_t);
     constexpr int CodeUb = PayloadUb + Width * sizeof(F);
     using Row = GlobalTensor<bfloat16_t, TileShape2D<bfloat16_t, 1, Width>, BaseShape2D<bfloat16_t, 1, Width>>;
-    using Packed = GlobalTensor<F, TileShape2D<F, 1, Width>, BaseShape2D<F, 1, Width>>;
-    BfRow source, gain, result;
-    PayloadRow payload;
+    using Chunk = GlobalTensor<bfloat16_t, TileShape2D<bfloat16_t, 1, ChunkWidth>,
+                               BaseShape2D<bfloat16_t, 1, ChunkWidth>>;
+    using Packed = GlobalTensor<F, TileShape2D<F, 1, ChunkWidth>, BaseShape2D<F, 1, ChunkWidth>>;
+    using PackedRow = GlobalTensor<F, TileShape2D<F, 1, Width>, BaseShape2D<F, 1, Width>>;
+    BfRow source, zero_row;
+    BfChunk gain, result;
+    PayloadChunk payload;
     CodeRows codes;
     TASSIGN(source, InputUb);
+    TASSIGN(zero_row, OutputUb);
     TASSIGN(gain, GainUb);
     TASSIGN(result, OutputUb);
     TASSIGN(payload, PayloadUb);
     TASSIGN(codes, CodeUb);
-    if (row < rows) {
-        Row x(data<bfloat16_t>(args, 0) + row * Width);
-        Row gamma(data<bfloat16_t>(args, 1));
-        TLOAD(source, x);
-        TLOAD(gain, gamma);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        normalize_query(gain.data(), source.data(), result.data(), payload.data(), codes.data(), active, eps);
-    } else {
-        Tile<TileType::Vec, uint8_t, 1, Width> zero;
-        TASSIGN(zero, PayloadUb);
-        TEXPANDS(result, static_cast<bfloat16_t>(0.0f));
-        TEXPANDS(zero, static_cast<uint8_t>(0));
-        TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
+    auto* norm = data<bfloat16_t>(args, 3);
+    auto* fp8 = data<F>(args, 4);
+    auto* scale = data<uint8_t>(args, 5);
+    const int jobs = rows * Chunks + M - rows;
+    const int workers = get_block_num(args);
+    for (int job = get_block_idx(args); job < jobs; job += workers) {
+        if (job < rows * Chunks) {
+            const int row = job / Chunks;
+            const int start = job % Chunks * ChunkWidth;
+            Row x(data<bfloat16_t>(args, 0) + row * Width);
+            Chunk gamma(data<bfloat16_t>(args, 1) + start);
+            TLOAD(source, x);
+            TLOAD(gain, gamma);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            normalize_query(gain.data(), source.data(), result.data(), payload.data(), codes.data(), row < active, eps,
+                            start);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            Chunk dst(norm + row * Width + start);
+            Packed encoded(fp8 + row * Width + start);
+            TSTORE(dst, result);
+            TSTORE(encoded, payload);
+            pto_copy_ubuf_to_gm_align_v2(scale + start / KTile * 2 * M + 2 * row, (__ubuf__ uint8_t*)codes.data(),
+                                         0, PanelsPerBlock, 2, 0, 2 * M, 32);
+        } else {
+            const int row = job - rows * Chunks + rows;
+            Tile<TileType::Vec, F, 1, Width> zero_payload;
+            Tile<TileType::Vec, uint8_t, Width / KTile, 32> unit_codes;
+            TASSIGN(zero_payload, PayloadUb);
+            TASSIGN(unit_codes, CodeUb);
+            TEXPANDS(zero_row, static_cast<bfloat16_t>(0.0f));
+            Tile<TileType::Vec, uint8_t, 1, Width> zero_bytes;
+            TASSIGN(zero_bytes, PayloadUb);
+            TEXPANDS(zero_bytes, static_cast<uint8_t>(0));
+            TEXPANDS(unit_codes, static_cast<uint8_t>(ScaleOne));
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            Row dst(norm + row * Width);
+            PackedRow encoded(fp8 + row * Width);
+            TSTORE(dst, zero_row);
+            TSTORE(encoded, zero_payload);
+            pto_copy_ubuf_to_gm_align_v2(scale + 2 * row, (__ubuf__ uint8_t*)unit_codes.data(),
+                                         0, Width / KTile, 2, 0, 2 * M, 32);
+        }
+        if (job + workers < jobs) {
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        }
     }
-
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    Row dst(data<bfloat16_t>(args, 3) + row * Width);
-    Packed fp8(data<F>(args, 4) + row * Width);
-    TSTORE(dst, result);
-    TSTORE(fp8, payload);
-    pto_copy_ubuf_to_gm_align_v2(data<uint8_t>(args, 5) + 2 * row, (__ubuf__ uint8_t*)codes.data(),
-                                 0, Panels, 2, 0, 2 * M, 32);
-    pipe_barrier(PIPE_ALL);
+    pipe_barrier(PIPE_MTE3);
 #endif
 }
