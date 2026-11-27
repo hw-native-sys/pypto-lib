@@ -23,8 +23,9 @@ from pypto.runtime.device_runner import _compile_and_assemble
 
 def audit_collective_codegen(output, tp, mode):
     """Check synchronous readiness phases and the independent asynchronous domains."""
-    from models.deepseek_v4_1_flash_lowlat.collectives import PEERS_PER_WAIT
+    from models.deepseek_v4_1_flash_lowlat.collectives import MESH_STRATEGY, PEERS_PER_WAIT
 
+    hierarchical = mode == "mesh" and tp == 8 and MESH_STRATEGY >= 2
     root = Path(output)
     orchestration = list(root.glob("next_levels/*/orchestration/*.cpp"))
     if len(orchestration) != 1:
@@ -47,11 +48,12 @@ def audit_collective_codegen(output, tp, mode):
         if name.startswith(producers) and ".set_allow_early_resolve(true)" not in task:
             raise RuntimeError(f"early-resolve flag missing on {name}")
         if name.startswith(peer_grids):
-            if tp == 1 or f".set_block_num({tp - 1})" not in task:
+            grids = (1, 3) if hierarchical and name.startswith("collective_put") else (tp - 1,)
+            if tp == 1 or not any(f".set_block_num({grid})" in task for grid in grids):
                 raise RuntimeError(f"incorrect peer grid for {name}")
             if ".set_dependencies(" not in task:
                 raise RuntimeError(f"explicit dependency missing on {name}")
-        if name.startswith(("defer_ag_band", "defer_peer_group")) and ".add_no_dep(" not in task:
+        if name.startswith(("defer_ag_band", "defer_hier_group", "defer_peer_group")) and ".add_no_dep(" not in task:
             raise RuntimeError(f"deferred window must bypass implicit dependencies in {name}")
 
     def has_task(prefix):
@@ -71,7 +73,8 @@ def audit_collective_codegen(output, tp, mode):
         if any(has_task(prefix) for prefix in (*peer_grids, "defer_")):
             raise RuntimeError("TP1 contains remote communication or wait tasks")
         return
-    for prefix in ("collective_put", "defer_peer_group"):
+    waiter = "defer_hier_group" if hierarchical else "defer_peer_group"
+    for prefix in ("collective_put", waiter):
         if not has_task(prefix):
             raise RuntimeError(f"missing {prefix} task")
     if mode == "rsag" and not has_task("ag_put"):
@@ -80,7 +83,7 @@ def audit_collective_codegen(output, tp, mode):
     tasks = list(zip(names, fragments[1:], strict=True))
     publications = [task for name, task in tasks if name.startswith("collective_put")]
     consumers = [name for name in names if name.startswith(gathered if mode == "rsag" else direct)]
-    if len(publications) != len(consumers):
+    if len(publications) != len(consumers) * (2 if hierarchical else 1):
         raise RuntimeError("expected one full-width consumer per collective publication")
     signals = set()
     for task in publications:
@@ -88,13 +91,14 @@ def audit_collective_codegen(output, tp, mode):
         if len(writes) != 2:
             raise RuntimeError("expected an inbox and signal on collective_put")
         signals.add(writes[-1])
-    wait_groups = (tp + PEERS_PER_WAIT - 2) // PEERS_PER_WAIT
+    wait_groups = 1 if hierarchical else (tp + PEERS_PER_WAIT - 2) // PEERS_PER_WAIT
+    waiters_by_phase = ("defer_hier_group", "defer_ag_band") if hierarchical else ("defer_peer_group",)
     for signal in signals:
         is_signal_wait = f".add_no_dep({signal});"
         signal_writes = (f".add_inout({signal});", f".add_output({signal});")
         sites = [task for name, task in tasks if name.startswith(("collective_put", "ag_put"))
                  and any(write in task for write in signal_writes)]
-        waiters = [task for name, task in tasks if name.startswith("defer_peer_group") and is_signal_wait in task]
+        waiters = [task for name, task in tasks if name.startswith(waiters_by_phase) and is_signal_wait in task]
         if any(name.startswith("release_lane") and any(write in task for write in signal_writes)
                for name, task in tasks):
             raise RuntimeError(f"unexpected synchronous release on {signal}")

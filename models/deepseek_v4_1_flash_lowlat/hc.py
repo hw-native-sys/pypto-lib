@@ -16,8 +16,7 @@ from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.collectives import (
-    LANES, gathered_tile, reduce_scatter_allgather, send_partials,
-    wait_collective_after,
+    LANES, MESH_PACKED, MESH_STRATEGY, MESH_WIRE_WORDS, mesh_publish, reduce_scatter_allgather, send_partials,
 )
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
@@ -29,7 +28,7 @@ COEFF_TILE = 32
 LINEAR_SPLITS = 32
 RMS_TILE = 256
 POST_TILE = 128
-HC_WIDTH_INV = 1.0 / HC_WIDTH
+RMS_PANELS = 20
 
 
 @pl.jit.inline(auto_scope=False)
@@ -61,9 +60,14 @@ def _hc_linear(
     return parts
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "hc_stream_rms.cpp", include_dirs=(pto_isa_include_dir(),))
+def _hc_stream_rms(x: pl.Tensor, squares: pl.Out[pl.Tensor], rows: pl.Scalar[pl.INDEX]) -> pl.Tensor:
+    return squares
+
+
 @pl.jit.extern(core_type="aiv", source=KERNELS / "hc_sinkhorn.cpp", include_dirs=(pto_isa_include_dir(),))
 def _hc_sinkhorn(
-    parts: pl.Tensor, inverse: pl.Tensor, scale: pl.Tensor, bias: pl.Tensor,
+    parts: pl.Tensor, squares: pl.Tensor, scale: pl.Tensor, bias: pl.Tensor,
     pre: pl.Out[pl.Tensor], post: pl.Out[pl.Tensor], comb: pl.Out[pl.Tensor],
     rows: pl.Scalar[pl.INDEX], eps: pl.Scalar[pl.FP32], iters: pl.Scalar[pl.INDEX],
     splits: pl.Scalar[pl.INDEX], leading_rows: pl.Scalar[pl.INDEX],
@@ -82,22 +86,12 @@ def hc_project(
     linear_workers = pl.min(LINEAR_SPLITS, pl.system.available_cluster_count())
     with pl.spmd(linear_workers, name_hint="hc_linear") as projected:
         parts = _hc_linear(x, weight, parts, rows, M_TILE)
-    inverse = pl.create_tensor([M_TILE, 16], dtype=pl.FP32)
-    with pl.spmd(rows, name_hint="hc_stream_rms") as stats:
-        row = pl.tile.get_block_idx()
-        sumsq = pl.full([1, RMS_TILE], dtype=pl.FP32, value=0.0)
-        for k in pl.range(0, HC_WIDTH, RMS_TILE):
-            values = x[row : row + 1, k : k + RMS_TILE]
-            sumsq = pl.add(sumsq, pl.mul(values, values))
-        folded = pl.reshape(sumsq, [RMS_TILE // 8, 8])
-        lanes = pl.col_sum(folded)
-        squared = pl.cast(0.0, pl.FP32)
-        for lane in pl.unroll(8):
-            squared = squared + pl.read(lanes, [0, lane])
-        rms_value = pl.add(pl.full([1, 8], dtype=pl.FP32, value=0.0), squared * HC_WIDTH_INV + RMS_EPS)
-        pl.write(inverse, [row, 0], pl.read(pl.rsqrt(rms_value), [0, 0]))
+    squares = pl.create_tensor([rows, RMS_PANELS], dtype=pl.FP32)
+    rms_workers = pl.min(rows * RMS_PANELS, 2 * pl.system.available_cluster_count())
+    with pl.spmd(rms_workers, name_hint="hc_stream_rms") as stats:
+        squares = _hc_stream_rms(x, squares, rows)
     with pl.spmd(rows, name_hint="hc_sinkhorn", deps=[projected, stats]) as ready:
-        pre, post, comb = _hc_sinkhorn(parts, inverse, scale, bias, pre, post, comb, rows,
+        pre, post, comb = _hc_sinkhorn(parts, squares, scale, bias, pre, post, comb, rows,
                                        HC_EPS, HC_ITERS, LINEAR_SPLITS, M_TILE)
     return pre, post, comb, ready
 
@@ -147,31 +141,20 @@ def hc_post_band(
     return ready
 
 
-@pl.jit.inline(auto_scope=False)
-def write_post_tile(
-    part: pl.Tile[[1, POST_TILE], pl.BF16], x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, out: pl.Tensor,
-    row: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
-):
-    at = row * HC_MULT
-    value = pl.cast(part, pl.FP32)
-    x0 = pl.load(x, [at, col], [1, POST_TILE])
-    x1 = pl.load(x, [at + 1, col], [1, POST_TILE])
-    x2 = pl.load(x, [at + 2, col], [1, POST_TILE])
-    x3 = pl.load(x, [at + 3, col], [1, POST_TILE])
-    for stream in pl.range(HC_MULT):
-        result = pl.mul(value, pl.read(post, [row, stream]))
-        result = pl.add(result, pl.mul(x0, pl.read(comb, [row, stream])))
-        result = pl.add(result, pl.mul(x1, pl.read(comb, [row, HC_MULT + stream])))
-        result = pl.add(result, pl.mul(x2, pl.read(comb, [row, 2 * HC_MULT + stream])))
-        result = pl.add(result, pl.mul(x3, pl.read(comb, [row, 3 * HC_MULT + stream])))
-        pl.store(result, [at + stream, col], out)
-
-
 @pl.jit.extern(core_type="aiv", source=KERNELS / "mesh_hc_post.cpp", include_dirs=(pto_isa_include_dir(),))
 def _mesh_post(
     local: pl.Tensor, rs: pld.DistributedTensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor,
     epoch: pl.Tensor, out: pl.Out[pl.Tensor], rank: pl.Scalar[pl.INT32], tp: pl.Scalar[pl.INDEX],
-    rows: pl.Scalar[pl.INDEX], offset: pl.Scalar[pl.INT32],
+    rows: pl.Scalar[pl.INDEX], offset: pl.Scalar[pl.INT32], strategy: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return out
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "ag_hc_post.cpp", include_dirs=(pto_isa_include_dir(),))
+def _ag_post(
+    local: pl.Tensor, ag: pld.DistributedTensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor,
+    epoch: pl.Tensor, out: pl.Out[pl.Tensor], rank: pl.Scalar[pl.INT32], tp: pl.Scalar[pl.INDEX],
+    rows: pl.Scalar[pl.INDEX], offset: pl.Scalar[pl.INT32], width: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return out
 
@@ -185,28 +168,34 @@ def collective_post(
     mixes: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
 ):
     """Apply HC post exactly once per feature after the rank-ordered collective."""
-    sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, mode, produced, epoch_offset)
     if mode == "mesh":
-        low, high = wait_collective_after(signal, rank, epoch_state, tp, 0, epoch_offset, sent)
+        strategy = MESH_STRATEGY % 2
+        if tp == 8:
+            strategy = MESH_STRATEGY
+        wire = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
+        group = pl.create_tensor([rows, MESH_WIRE_WORDS], dtype=pl.FP32)
+        sent, low, high = mesh_publish(
+            local, wire, group, rs, signal, rank, epoch_state, 0, tp, rows, width, produced, epoch_offset)
         mesh_workers = pl.min(rows * (D // 256), 2 * pl.system.available_cluster_count())
         step = pl.cast(epoch_offset, pl.INT32)
-        with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
-            output = _mesh_post(local, rs, x, post, comb, epoch_state, output, rank, tp, rows, step)
+        if MESH_STRATEGY >= 2 and tp == 8:
+            with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                _mesh_post(group, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
+        elif MESH_PACKED:
+            with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                _mesh_post(wire, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
+        else:
+            with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes]):
+                _mesh_post(local, rs, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy)
     else:
-        flat = pl.reshape(x, [M_TILE * HC_MULT, D])
-        dst = pl.reshape(output, [M_TILE * HC_MULT, D])
-        tiles = D // POST_TILE
-        workers = pl.min(rows * tiles, 2 * pl.system.available_cluster_count())
+        sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, "rsag",
+                             produced, epoch_offset)
         reduced, gathered, low_ag, high_ag = reduce_scatter_allgather(
             local, rs, ag, signal, rank, epoch_state, 0, tp, rows, width, sent, epoch_offset)
+        workers = pl.min(rows * (D // 320), 2 * pl.system.available_cluster_count())
+        step = pl.cast(epoch_offset, pl.INT32)
         with pl.spmd(workers, name_hint="ag_hc_post", deps=[gathered, low_ag, high_ag, mixes]):
-            epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
-            lane = (epoch - 1) % LANES
-            for item in pl.range(pl.tile.get_block_idx(), rows * tiles, workers):
-                row = item // tiles
-                col = item % tiles * POST_TILE
-                part = gathered_tile(reduced, ag, rank, row, col, lane, tp, rows, width)
-                write_post_tile(part, flat, post, comb, dst, row, col)
+            output = _ag_post(reduced, ag, x, post, comb, epoch_state, output, rank, tp, rows, step, width)
 
 
 def golden_mixes(x_hc, weight, scale, bias):
