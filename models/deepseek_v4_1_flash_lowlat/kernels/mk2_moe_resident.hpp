@@ -10,6 +10,7 @@
 #pragma once
 
 #include "mk2_moe_abi.hpp"
+#include "optionb_mesh_prenorm.hpp"
 #include "activation_mxfp8_m16.hpp"
 #include "expert_routed_kernels_m16.hpp"
 
@@ -212,6 +213,66 @@ __aicore__ void routed_down(Lane& l, W2PanelLayout layout)
 }
 
 #ifdef __DAV_CUBE__
+// The shared projections use the same L1 slots with either staged or combined loads.
+template <int Columns, bool LoadWeight, bool LoadActivation>
+__aicore__ inline void shared_initial_panel(__gm__ F* x, __gm__ S* xs, __gm__ F* w, __gm__ S* ws,
+                                            int col, int slot)
+{
+    static_assert(LoadWeight != LoadActivation);
+    constexpr int KT = NarrowProjectionK;
+    constexpr int GroupsK = KT / Group;
+    const int offset = slot * KT, group = offset / Group;
+    ProjectionStage<Columns, KT, 0, ProjectionSlot> stage;
+    stage.bind(slot);
+    if constexpr (LoadActivation) {
+        using A = GM<F, M, KT>;
+        using AS = GM<S, M, GroupsK, Layout::MX_A_ZZ>;
+        A ag(x + offset, {M, KT}, {M, Width});
+        AS as(xs + group * M, {M, GroupsK}, {M, Width / Group});
+        TLOAD(stage.activation, ag);
+        TLOAD(stage.activation_scale, as);
+    }
+    if constexpr (LoadWeight) {
+        using B = GM<F, KT, Columns, Layout::NZ>;
+        using BS = GM<S, GroupsK, Columns, Layout::MX_B_NN>;
+        B bg(w + col * Width + offset * 32, {KT, Columns}, {Width, SharedWidth});
+        BS bs(ws + col * (Width / Group) + group * 16, {GroupsK, Columns}, {Width / Group, SharedWidth});
+        TLOAD<TLoadL2Hint::NotAllocKeep>(stage.weight, bg);
+        TLOAD(stage.weight_scale, bs);
+    }
+    if constexpr (LoadActivation) set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+}
+
+template <int Columns>
+__aicore__ inline void run_shared_staged(Lane& lane, int col, __gm__ F* w, __gm__ S* ws, __gm__ bfloat16_t* out)
+{
+    constexpr int KT = NarrowProjectionK;
+    static_assert(Width == 5 * KT);
+    auto* x = data<F>(lane.args, InputPayload);
+    auto* xs = data<S>(lane.args, InputScales);
+    ProjectionStage<Columns, KT, 0, ProjectionSlot> stage;
+    Acc<Columns> acc;
+    TASSIGN(acc, 0);
+    MxCubePipeline cube;
+    cube.start();
+    for (int i = 0; i < ProjectionSlots; ++i)
+        shared_initial_panel<Columns, false, true>(x, xs, w, ws, col, i);
+    for (int i = 0; i < 5; ++i) {
+        const int slot = i % ProjectionSlots;
+        stage.compute(acc, cube, slot);
+        if (i == 0) {
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+            stage.prefetch(x, xs, w, ws, Width, SharedWidth, col, 4 * KT, 0);
+        }
+    }
+    cube.drain();
+    store_acc(acc, out, SharedWidth);
+}
+
+enum class GateOperandState { LoadAll, PrefetchWeights, WeightsStaged };
+
+template <GateOperandState Operands = GateOperandState::LoadAll>
 __aicore__ void gate_and_shared_up(Lane& lane)
 {
     auto* a = lane.args;
@@ -222,9 +283,15 @@ __aicore__ void gate_and_shared_up(Lane& lane)
         constexpr int Columns = Experts / Panels;
         const int split = block / Panels;
         const int col = block % Panels * Columns;
-        gate_parallel::score_panel<Columns, Panels>(data<bfloat16_t>(a, Normalized),
-            data<bfloat16_t>(a, RouterWeight) + col * Width,
-            data<float>(a, GateParts) + split * M * Experts + col, split * (Width / 4));
+        auto* weight = data<bfloat16_t>(a, RouterWeight) + col * Width;
+        const int begin = split * (Width / 4);
+        if constexpr (Operands == GateOperandState::PrefetchWeights) {
+            for (int slot = 0; slot < gate_parallel::Stages; ++slot)
+                gate_parallel::prefetch<Columns, true, false>(nullptr, weight, begin + slot * gate_parallel::TileK, slot);
+        } else {
+            gate_parallel::score_panel<Columns, Panels, Operands == GateOperandState::WeightsStaged>(data<bfloat16_t>(a, Normalized), weight,
+                data<float>(a, GateParts) + split * M * Experts + col, begin);
+        }
     } else {
         const bool up = block >= 24;
         const int panel = (block - GateCubes) % 8;
@@ -232,6 +299,18 @@ __aicore__ void gate_and_shared_up(Lane& lane)
         auto* weight = data<F>(a, up ? SharedW3 : SharedW1);
         auto* scale = data<S>(a, up ? SharedS3 : SharedS1);
         auto* output = data<bfloat16_t>(a, up ? SharedUp : SharedGate) + col;
+        if constexpr (Operands == GateOperandState::PrefetchWeights) {
+            for (int slot = 0; slot < ProjectionSlots; ++slot) {
+                if (panel < 2) shared_initial_panel<64, true, false>(nullptr, nullptr, weight, scale, col, slot);
+                else shared_initial_panel<32, true, false>(nullptr, nullptr, weight, scale, col, slot);
+            }
+            return;
+        }
+        if constexpr (Operands == GateOperandState::WeightsStaged) {
+            if (panel < 2) run_shared_staged<64>(lane, col, weight, scale, output);
+            else run_shared_staged<32>(lane, col, weight, scale, output);
+            return;
+        }
         if (panel < 2)
             project_fp8<64>(data<F>(a, InputPayload), data<S>(a, InputScales), weight, scale,
                 output, Width, SharedWidth, col, SharedWidth, 0, Width);
@@ -287,7 +366,14 @@ __aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
     }
 
 #ifdef __DAV_CUBE__
-    gate_and_shared_up(lane);
+    if (launch && launch->prenorm_ready && launch->wait_for_prenorm) {
+        gate_and_shared_up<GateOperandState::PrefetchWeights>(lane);
+        dsv41::mesh_publication::acquire_rms();
+        lane.stamps[1] = get_sys_cnt();
+        gate_and_shared_up<GateOperandState::WeightsStaged>(lane);
+    } else {
+        gate_and_shared_up(lane);
+    }
 #endif
     lane.join(2);
 
@@ -334,8 +420,9 @@ __aicore__ inline void run_optionb_mk2(__gm__ int64_t* arguments, int block, int
     run_mk2(lane, role);
 }
 
-// The caller must publish the BF16 input, MXFP8 payload and scale pairs
-// before any lane enters this overload. The raw-input entry stays intact.
+// With prenorm_ready, the caller provides the normalized BF16, MXFP8 and
+// scale views. Use wait_for_prenorm if the vector lanes publish those stores
+// through mesh_publication; otherwise fence the input before entering MK2.
 __aicore__ inline void run_optionb_mk2(const Mk2Args& launch, int block, int role)
 {
     Lane lane(launch.descriptors, block, role, launch.packets_ready);

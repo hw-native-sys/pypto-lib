@@ -70,6 +70,9 @@ struct Mk2Args {
     // W1/W3 each contain the stock stream followed by an equal-size
     // two-way K-split stream using twelve 128- and four 192-column panels.
     bool split_k_w13 = false;
+    // With prenorm_ready, each AIV publishes its input slice using
+    // mesh_publication::publish_rms() instead of a separate full-MIX join.
+    bool wait_for_prenorm = false;
 };
 
 struct Lane {

@@ -21,7 +21,7 @@ constexpr int TileK = 128;
 constexpr int Stages = 2;
 constexpr int L0Bytes = 32768;
 
-template <int N>
+template <int N, bool LoadWeight = true, bool LoadActivation = true>
 __aicore__ inline void prefetch(
     __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, int offset, int slot)
 {
@@ -33,12 +33,12 @@ __aicore__ inline void prefetch(
     TASSIGN(b, slot * SlotBytes + ABytes);
     GM<bfloat16_t, M, TileK> gx(x + offset, {M, TileK}, {M, K});
     GM<bfloat16_t, TileK, N, Layout::DN> gw(weight + offset, {TileK, N}, {K, N});
-    TLOAD(a, gx);
-    TLOAD<TLoadL2Hint::NotAllocKeep>(b, gw);
-    set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+    if constexpr (LoadActivation) TLOAD(a, gx);
+    if constexpr (LoadWeight) TLOAD<TLoadL2Hint::NotAllocKeep>(b, gw);
+    if constexpr (LoadActivation) set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
 }
 
-template <int N, int Panels>
+template <int N, int Panels, bool WeightsReady = false>
 __aicore__ inline void score_panel(__gm__ bfloat16_t* x, __gm__ bfloat16_t* w, __gm__ float* out, int begin)
 {
     static_assert(TileK * N * sizeof(bfloat16_t) <= L0Bytes);
@@ -49,7 +49,7 @@ __aicore__ inline void score_panel(__gm__ bfloat16_t* x, __gm__ bfloat16_t* w, _
     TASSIGN(acc, 0);
     for (int slot = 0; slot < Stages; ++slot) {
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(slot));
-        prefetch<N>(x, w, begin + slot * TileK, slot);
+        prefetch<N, !WeightsReady>(x, w, begin + slot * TileK, slot);
     }
     for (int step = 0; step < Steps; ++step) {
         const int slot = step % Stages;
