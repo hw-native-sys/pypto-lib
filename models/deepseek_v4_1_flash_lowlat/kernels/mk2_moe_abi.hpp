@@ -51,6 +51,15 @@ static_assert(OuterGeneration == DescriptorCount && OuterRank + 1 == EntryWords)
 static_assert((ArgumentWords + PackWords) * sizeof(int64_t) + sizeof(Regions) / sizeof(Region) * sizeof(Tensor)
               <= LaneWords * sizeof(int64_t));
 
+struct Mk2Args {
+    __gm__ int64_t* descriptors;
+    bool prenorm_ready = false;
+    // When these descriptors are zero, the caller has filled the lane workspace.
+    int64_t normalized = 0;
+    int64_t input_payload = 0;
+    int64_t input_scales = 0;
+};
+
 struct Lane {
     __gm__ int64_t* args;
     __gm__ int64_t* scratch;

@@ -258,10 +258,9 @@ __aicore__ void route_and_shared_activate(Lane& lane)
 }
 #endif
 
-__aicore__ void run_mk2(Lane& lane, int role)
+__aicore__ inline void normalize_mk2(Lane& lane, int role)
 {
     auto* a = lane.args;
-    lane.stamps[0] = get_sys_cnt();
 #ifdef __DAV_VEC__
     if (role == 1) {
         mk2_normalize::mk2_rms_entry(lane.packet(a[Collapsed], a[Squares], a[Gamma], a[Active], a[Normalized],
@@ -271,6 +270,22 @@ __aicore__ void run_mk2(Lane& lane, int role)
     }
 #endif
     lane.join(1);
+}
+
+__aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
+{
+    auto* a = lane.args;
+    lane.stamps[0] = get_sys_cnt();
+    if (launch == nullptr || !launch->prenorm_ready) {
+        normalize_mk2(lane, role);
+    } else {
+        if (launch->normalized != 0) {
+            lane.args[Normalized] = launch->normalized;
+            lane.args[InputPayload] = launch->input_payload;
+            lane.args[InputScales] = launch->input_scales;
+        }
+        lane.stamps[1] = get_sys_cnt();
+    }
 
 #ifdef __DAV_CUBE__
     gate_and_shared_up(lane);
@@ -314,6 +329,14 @@ __aicore__ inline void run_optionb_mk2(__gm__ int64_t* arguments, int block, int
 {
     Lane lane(arguments, block, role);
     run_mk2(lane, role);
+}
+
+// The caller must publish the BF16 input, MXFP8 payload and scale pairs
+// before any lane enters this overload. The raw-input entry stays intact.
+__aicore__ inline void run_optionb_mk2(const Mk2Args& launch, int block, int role)
+{
+    Lane lane(launch.descriptors, block, role);
+    run_mk2(lane, role, &launch);
 }
 
 }  // namespace dsv41::mk2
