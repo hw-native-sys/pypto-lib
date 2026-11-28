@@ -12,8 +12,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import torch
 
 from quant import MX_GROUP, _quantize_mxfp8_activation, decode_e8m0, unpack_mx_b_scale
@@ -24,7 +22,6 @@ from gemm import golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_lin
 
 import pypto.language as pl
 import pypto.language.distributed as pld
-from pypto.runtime import pto_isa_include_dir
 
 from config import (
     FLASH as M, T_DYN,
@@ -54,6 +51,8 @@ O_OUT_SCALE_COLS = pl.dynamic("O_OUT_SCALE_COLS")
 # tiling
 O_A_N_TILE = 256
 O_A_RECEIVER_READY = 14
+O_A_C2V_BYTES = 256 * O_A_N_TILE * 4
+O_A_C2V_LANE_BYTES = O_A_C2V_BYTES // 2
 O_B_N_TILE = 160
 O_B_ROW_TILE = 256
 HC_ROW_TILE = 28
@@ -587,6 +586,91 @@ def quant_o_vf_pypto(
 
 
 @pl.jit.inline(auto_scope=False)
+def _requantize_o_a_panel(
+    tile_rows: pl.constexpr,
+    rounded: pl.Tile[[tile_rows, 128], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    valid_rows: pl.Scalar[pl.INDEX],
+    auto_vf_sync: pl.constexpr,
+):
+    """Requantize a BF16 panel and pack four E8M0 codes per row for O-B."""
+    flat = pl.reshape(rounded, [tile_rows * 128])
+    quant_bytes = pl.create_tile([tile_rows * 128], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+    scale_pairs = pl.create_tile([tile_rows * 128 // 64], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    scale_bytes = pl.reinterpret_view(scale_pairs, pl.UINT8, shape=[tile_rows * 128 // 32])
+    quant_words = pl.reinterpret_view(quant_bytes, pl.UINT32, shape=[tile_rows * 128 // 4])
+    row_codes = pl.create_tile([tile_rows * 4], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope(auto_sync=auto_vf_sync):
+        q_zero_row = pl.reg.broadcast(0, lanes=4, dtype=pl.UINT16)
+        # Process two rows as eight independent 32-value MX groups.
+        for q_pair in pl.hardware_loop((valid_rows + 1) // 2):
+            q_values = pl.reg.load(flat, offset=q_pair * 256, lanes=256)
+            q_bits = pl.reg.interpret_cast(q_values, dtype=pl.UINT16)
+            q_wide_mask = pl.reg.full_mask(lanes=256)
+            q_exp_mask_wide = pl.reg.broadcast(32640, lanes=256, dtype=pl.UINT16)
+            q_exponents = pl.reg.bitwise_and(q_bits, q_exp_mask_wide)
+            q_groups = pl.reg.reduce_max(q_exponents, q_wide_mask, group_size=32)
+            q_group_mask = pl.reg.full_mask(lanes=8)
+            q_group_maximum = pl.reg.maximums(q_groups, 1024, q_group_mask)
+            q_group_floor = pl.reg.broadcast(1024, lanes=8, dtype=pl.UINT16)
+            q_group_shared = pl.reg.sub(q_group_maximum, q_group_floor)
+            q_group_bias = pl.reg.broadcast(32512, lanes=8, dtype=pl.UINT16)
+            q_group_inverse = pl.reg.sub(q_group_bias, q_group_shared)
+            q_group_nonzero = pl.reg.minimums(q_group_shared, 128, q_group_mask)
+            q_group_nonzero = pl.reg.shift_rights(q_group_nonzero, 7, q_group_mask)
+            q_group_zero = pl.reg.broadcast(0, lanes=8, dtype=pl.UINT16)
+            q_group_keep = pl.reg.sub(q_group_zero, q_group_nonzero)
+            q_group_inverse = pl.reg.bitwise_and(q_group_inverse, q_group_keep)
+            q_wide_inverse = pl.reg.group_broadcast(q_group_inverse, lanes=256)
+            q_wide_reciprocal = pl.reg.interpret_cast(q_wide_inverse, dtype=pl.BF16)
+            q_wide_scaled = pl.reg.mul(q_values, q_wide_reciprocal)
+            q_wide_float = pl.reg.convert(q_wide_scaled, dtype=pl.FP32)
+            # Explicitly clamp to [-448, 448] until A5 CTRL[60] honors saturate=True
+            # (hw-native-sys/pypto#3603).
+            q_wide_float_mask = pl.reg.full_mask(lanes=256)
+            q_wide_clipped = pl.reg.maximums(q_wide_float, -448.0, q_wide_float_mask)
+            q_wide_clipped = pl.reg.minimums(q_wide_clipped, 448.0, q_wide_float_mask)
+            q_wide_fp8 = pl.reg.convert(q_wide_clipped, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+            q_wide_words = pl.reg.interpret_cast(q_wide_fp8, dtype=pl.UINT32)
+            _q_quant_written = pl.reg.store(quant_words, offset=q_pair * 64, value=q_wide_words)
+            q_codes = pl.reg.shift_rights(q_group_shared, 7, q_group_mask)
+            _row_written = pl.reg.store(row_codes, offset=q_pair * 8, value=q_codes)
+        empty = pl.reg.broadcast(0, lanes=128, dtype=pl.INT8)
+        if not auto_vf_sync:
+            pl.reg.mem_bar("VST_VST")
+        # Clear padded rows, including the upper half of an odd final pair.
+        for inactive in pl.hardware_loop(tile_rows - valid_rows):
+            pad_row = valid_rows + inactive
+            _padding_written = pl.reg.store(quant_bytes, offset=pad_row * 128, value=empty)
+            _scales_padded = pl.reg.store(row_codes, offset=pad_row * 4, value=q_zero_row)
+        if not auto_vf_sync:
+            pl.reg.mem_bar("VST_VLD")
+        # Pack the four row codes into the two 16-row scale planes.
+        q_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT16)
+        q_mask = pl.reg.full_mask(lanes=64)
+        q_row_mask = pl.reg.broadcast(15, lanes=64, dtype=pl.UINT16)
+        q_row_id = pl.reg.bitwise_and(q_lane, q_row_mask)
+        q_row_offset = pl.reg.shift_lefts(q_row_id, 2, q_mask)
+        q_plane_mask = pl.reg.broadcast(16, lanes=64, dtype=pl.UINT16)
+        q_plane = pl.reg.bitwise_and(q_lane, q_plane_mask)
+        q_plane = pl.reg.shift_rights(q_plane, 3, q_mask)
+        q_lo_idx = pl.reg.bitwise_or(q_row_offset, q_plane)
+        q_hi_idx = pl.reg.adds(q_lo_idx, 1, q_mask)
+        q_valid = pl.reg.active_mask(32, lanes=64)
+        for q_block in pl.hardware_loop(tile_rows // 16):
+            q_src = pl.reg.load(row_codes, offset=q_block * 64, lanes=64)
+            q_lo = pl.reg.gather_lanes(q_src, q_lo_idx)
+            q_hi = pl.reg.gather_lanes(q_src, q_hi_idx)
+            q_hi = pl.reg.shift_lefts(q_hi, 8, q_mask)
+            q_packed = pl.reg.bitwise_or(q_lo, q_hi)
+            _scales_stored = pl.reg.store(scale_pairs, offset=q_block * 32, value=q_packed, mask=q_valid)
+    quantized = pl.reshape(quant_bytes, [tile_rows, 128])
+    quantized = pl.reinterpret_view(quantized, pl.FP8E4M3FN)
+    scale = pl.reshape(scale_bytes, [tile_rows // 16, 128 // 2])
+    scale = pl.reinterpret_view(scale, pl.FP8E8M0)
+    return quantized, scale
+
+
+@pl.jit.inline(auto_scope=False)
 def _o_proj_a_mixed(
     payload: pl.Tensor,
     weight: pl.Tensor,
@@ -731,84 +815,14 @@ def _o_proj_a_mixed(
                 nb = cube_nb
                 col = cube_col + lane * 128
                 received = pl.aiv_shard(acc)
-                rounded = pl.cast(received, pl.BF16, mode="rint")
-                flat = pl.reshape(rounded, [row_tile * 128])
+                rounded = pl.tile.cast(received, pl.BF16, mode="rint")
                 valid_rows = pl.max(0, pl.min(row_tile, active_rows - row))
-                quant_bytes = pl.create_tile([row_tile * 128], dtype=pl.INT8, target_memory=pl.Mem.Vec)
-                scale_pairs = pl.create_tile([row_tile * 128 // 64], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
-                scale_bytes = pl.reinterpret_view(scale_pairs, pl.UINT8, shape=[row_tile * 128 // 32])
-                quant_words = pl.reinterpret_view(quant_bytes, pl.UINT32, shape=[row_tile * 128 // 4])
-                row_codes = pl.create_tile([row_tile * 4], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
                 # The rounded tile owns its storage while Cube computes the next row block.
                 if cube_mt + 1 < padded_rows // row_tile:
                     pl.system.set_intra_block(4, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
                     pl.system.wait_intra_block(5, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
-                with pl.reg_scope():
-                    q_zero_row = pl.reg.broadcast(0, lanes=4, dtype=pl.UINT16)
-                    # Process two rows as eight independent 32-value MX groups.
-                    for q_pair in pl.hardware_loop((valid_rows + 1) // 2):
-                        q_values = pl.reg.load(flat, offset=q_pair * 256, lanes=256)
-                        q_bits = pl.reg.interpret_cast(q_values, dtype=pl.UINT16)
-                        q_wide_mask = pl.reg.full_mask(lanes=256)
-                        q_exp_mask_wide = pl.reg.broadcast(32640, lanes=256, dtype=pl.UINT16)
-                        q_exponents = pl.reg.bitwise_and(q_bits, q_exp_mask_wide)
-                        q_groups = pl.reg.reduce_max(q_exponents, q_wide_mask, group_size=32)
-                        q_group_mask = pl.reg.full_mask(lanes=8)
-                        q_group_maximum = pl.reg.maximums(q_groups, 1024, q_group_mask)
-                        q_group_floor = pl.reg.broadcast(1024, lanes=8, dtype=pl.UINT16)
-                        q_group_shared = pl.reg.sub(q_group_maximum, q_group_floor)
-                        q_group_bias = pl.reg.broadcast(32512, lanes=8, dtype=pl.UINT16)
-                        q_group_inverse = pl.reg.sub(q_group_bias, q_group_shared)
-                        q_group_nonzero = pl.reg.minimums(q_group_shared, 128, q_group_mask)
-                        q_group_nonzero = pl.reg.shift_rights(q_group_nonzero, 7, q_group_mask)
-                        q_group_zero = pl.reg.broadcast(0, lanes=8, dtype=pl.UINT16)
-                        q_group_keep = pl.reg.sub(q_group_zero, q_group_nonzero)
-                        q_group_inverse = pl.reg.bitwise_and(q_group_inverse, q_group_keep)
-                        q_wide_inverse = pl.reg.group_broadcast(q_group_inverse, lanes=256)
-                        q_wide_reciprocal = pl.reg.interpret_cast(q_wide_inverse, dtype=pl.BF16)
-                        q_wide_scaled = pl.reg.mul(q_values, q_wide_reciprocal)
-                        q_wide_float = pl.reg.convert(q_wide_scaled, dtype=pl.FP32)
-                        # Explicitly clamp to [-448, 448] until A5 CTRL[60] honors saturate=True
-                        # (hw-native-sys/pypto#3603).
-                        q_wide_float_mask = pl.reg.full_mask(lanes=256)
-                        q_wide_clipped = pl.reg.maximums(q_wide_float, -448.0, q_wide_float_mask)
-                        q_wide_clipped = pl.reg.minimums(q_wide_clipped, 448.0, q_wide_float_mask)
-                        q_wide_fp8 = pl.reg.convert(q_wide_clipped, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
-                        q_wide_words = pl.reg.interpret_cast(q_wide_fp8, dtype=pl.UINT32)
-                        _q_quant_written = pl.reg.store(quant_words, offset=q_pair * 64, value=q_wide_words)
-                        q_codes = pl.reg.shift_rights(q_group_shared, 7, q_group_mask)
-                        _row_written = pl.reg.store(row_codes, offset=q_pair * 8, value=q_codes)
-                    empty = pl.reg.broadcast(0, lanes=128, dtype=pl.INT8)
-                    # Clear padded rows, including the upper half of an odd final pair.
-                    for inactive in pl.hardware_loop(row_tile - valid_rows):
-                        pad_row = valid_rows + inactive
-                        _padding_written = pl.reg.store(quant_bytes, offset=pad_row * 128, value=empty)
-                        _scales_padded = pl.reg.store(row_codes, offset=pad_row * 4, value=q_zero_row)
-                    # Pack the four row codes into the two 16-row scale planes.
-                    q_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT16)
-                    q_mask = pl.reg.full_mask(lanes=64)
-                    q_row_mask = pl.reg.broadcast(15, lanes=64, dtype=pl.UINT16)
-                    q_row_id = pl.reg.bitwise_and(q_lane, q_row_mask)
-                    q_row_offset = pl.reg.shift_lefts(q_row_id, 2, q_mask)
-                    q_plane_mask = pl.reg.broadcast(16, lanes=64, dtype=pl.UINT16)
-                    q_plane = pl.reg.bitwise_and(q_lane, q_plane_mask)
-                    q_plane = pl.reg.shift_rights(q_plane, 3, q_mask)
-                    q_lo_idx = pl.reg.bitwise_or(q_row_offset, q_plane)
-                    q_hi_idx = pl.reg.adds(q_lo_idx, 1, q_mask)
-                    q_valid = pl.reg.active_mask(32, lanes=64)
-                    for q_block in pl.hardware_loop(row_tile // 16):
-                        q_src = pl.reg.load(row_codes, offset=q_block * 64, lanes=64)
-                        q_lo = pl.reg.gather_lanes(q_src, q_lo_idx)
-                        q_hi = pl.reg.gather_lanes(q_src, q_hi_idx)
-                        q_hi = pl.reg.shift_lefts(q_hi, 8, q_mask)
-                        q_packed = pl.reg.bitwise_or(q_lo, q_hi)
-                        _scales_stored = pl.reg.store(scale_pairs, offset=q_block * 32, value=q_packed, mask=q_valid)
-                quantized = pl.reshape(quant_bytes, [row_tile, 128])
-                quantized = pl.reinterpret_view(quantized, pl.FP8E4M3FN)
-                scale = pl.reshape(scale_bytes, [row_tile // 16, 128 // 2])
-                scale = pl.reinterpret_view(scale, pl.FP8E8M0)
+                quantized, packed = _requantize_o_a_panel(row_tile, rounded, valid_rows, auto_vf_sync=True)
                 output = pl.store(quantized, [row, group * 1024 + col], output)
-                packed = pl.reshape(scale, [row_tile // 16, 64])
                 scales = pl.store(packed, [row // 16, group * 512 + nb * 128 + lane * 64], scales)
                 # Drain the last pair of vector stores.
                 if padded_rows > row_tile and cube_mt + 1 == padded_rows // row_tile:
@@ -826,15 +840,279 @@ def _o_proj_a_mixed(
     return output, output_scale
 
 
-@pl.jit.extern(core_type="mixed", aic_source=Path(__file__).parent / "kernels" / "o_proj_a_stream.cpp",
-               aiv_source=Path(__file__).parent / "kernels" / "o_proj_a_stream.cpp",
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
-def _o_proj_a_stream(
-    payload: pl.Tensor, weight: pl.Tensor, activation_scale: pl.Tensor, weight_scale: pl.Tensor,
-    output: pl.Out[pl.Tensor], output_scale: pl.Out[pl.Tensor],
+@pl.jit.incore(level=pl.Level.AIC)
+def _oa_prefill_cube(
+    payload: pl.Tensor[[O_GROUP_ROWS, O_GROUP_IN], pl.FP8E4M3FN],
+    weight: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ],
+    activation_scale: pl.Tensor, weight_scale: pl.Tensor,
+    output: pl.Out[pl.Tensor[[O_PAD_ROWS, LOCAL_O_WIDTH], pl.FP8E4M3FN]],
+    output_scale: pl.Out[pl.Tensor], output_width: pl.Scalar[pl.INDEX],
     active_rows: pl.Scalar[pl.INT32], padded_rows: pl.Scalar[pl.INDEX],
-) -> tuple[pl.Tensor, pl.Tensor]:
-    """Project each column panel across full M256 tiles and a bounded final row tile."""
+    tile_m: pl.constexpr,
+):
+    peer = pl.import_peer_buffer(name="oa_acc", peer_func="_oa_prefill_vec")
+    pl.aic_initialize_pipe(c2v_consumer_buf=peer, dir_mask=1, slot_size=O_A_C2V_BYTES, slot_num=1)
+    # Hold one packed MX_B scale panel across all row blocks of its column panel.
+    packed_a = pl.tensor.view(activation_scale, [output_width // O_LORA * padded_rows, 128])
+    packed_b = pl.tensor.view(weight_scale, [output_width, 128])
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    # The receiver owns the UB mailbox once its previous worker has retired.
+    pl.system.wait_intra_block(7, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+    pl.system.wait_intra_block(23, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+    for panel in pl.range(worker, output_width // O_A_N_TILE, workers):
+        group = panel // 4
+        column = (panel % 4) * 256
+        b_block = pl.tensor.view(packed_b, [256, 128], offsets=[group * O_LORA + column, 0])
+        b_scales = pl.tensor.view(b_block, [128, 256], layout=pl.MX_B_NN)
+        resident_b = pl.load(b_scales, [0, 0], [128, 256], target_memory=pl.Mem.Mat)
+        full_rows = padded_rows // 256 * 256
+        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+        for row in pl.range(0, full_rows, 256):
+            input_row = group * padded_rows + row
+            a_block = pl.tensor.view(packed_a, [256, 128], offsets=[input_row, 0])
+            a_scales = pl.tensor.view(a_block, [256, 128], layout=pl.MX_A_ZZ)
+            resident_a = pl.load(a_scales, [0, 0], [256, 128], target_memory=pl.Mem.Mat)
+            acc = pl.create_tile([256, 256], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            for event in pl.unroll(2):
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, event, core_type=pl.KernelType.AIC)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, event, core_type=pl.KernelType.AIC)
+            # Alternate K256 payloads in L1 and K128 fragments in Left/Right.
+            for pair in pl.range(8):
+                k = pair * 512
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+                a0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[0], pl.Mem.Mat] = pl.load(payload, [input_row, k], [256, 256], target_memory=pl.Mem.Mat)
+                b0_3d: pl.Tile[[1, 256, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[1], pl.Mem.Mat] = pl.load(weight, [group, k, column], [1, 256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                b0 = pl.reshape(b0_3d, [256, 256])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+                a1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[4], pl.Mem.Mat] = pl.load(payload, [input_row, k + 256], [256, 256], target_memory=pl.Mem.Mat)
+                b1_3d: pl.Tile[[1, 256, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[5], pl.Mem.Mat] = pl.load(weight, [group, k + 256, column], [1, 256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                b1 = pl.reshape(b1_3d, [256, 256])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+                for bank in pl.unroll(2):
+                    panel_a = a0
+                    panel_b = b0
+                    if bank == 1:
+                        panel_a = a1
+                        panel_b = b1
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
+                    for piece in pl.unroll(2):
+                        scale_col = pair * 16 + bank * 8 + piece * 4
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, piece, core_type=pl.KernelType.AIC)
+                        if piece == 0:
+                            left: pl.Tile[[256, 128], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(panel_a, 0, 0, [256, 128], target_memory=pl.Mem.Left)
+                            right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(panel_b, 0, 0, [128, 256], target_memory=pl.Mem.Right)
+                            left_scale: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[0], pl.Mem.LeftScale] = pl.tile.extract(resident_a, 0, scale_col, [256, 4], target_memory=pl.Mem.LeftScale)
+                            right_scale: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[0], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col, 0, [4, 256], target_memory=pl.Mem.RightScale)
+                        else:
+                            left: pl.Tile[[256, 128], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(panel_a, 0, 128, [256, 128], target_memory=pl.Mem.Left)
+                            right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(panel_b, 128, 0, [128, 256], target_memory=pl.Mem.Right)
+                            left_scale: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[2], pl.Mem.LeftScale] = pl.tile.extract(resident_a, 0, scale_col, [256, 4], target_memory=pl.Mem.LeftScale)
+                            right_scale: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[2], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col, 0, [4, 256], target_memory=pl.Mem.RightScale)
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, piece, core_type=pl.KernelType.AIC)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, piece, core_type=pl.KernelType.AIC)
+                        if bank == 0 and piece == 0 and pair == 0:
+                            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                            acc = pl.matmul_mx(left, left_scale, right, right_scale)
+                        else:
+                            acc = pl.matmul_mx_acc(acc, left, left_scale, right, right_scale)
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, piece, core_type=pl.KernelType.AIC)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank, core_type=pl.KernelType.AIC)
+            for event in pl.unroll(2):
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, event, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, event, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            pl.tpush_to_aiv(acc, split=2)
+            # Defer the matching wait to the next MAD so MTE2 can preload its operands.
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+        if tile_m != 256:
+            # The tail reuses the full-tile operand slots. At M <= 128, two extra
+            # K256 weight panels and two activation panels fit beside the scales.
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            row_tail = full_rows
+            input_row_tail = group * padded_rows + row_tail
+            a_block_tail = pl.tensor.view(packed_a, [tile_m, 128], offsets=[input_row_tail, 0])
+            a_scales_tail = pl.tensor.view(a_block_tail, [tile_m, 128], layout=pl.MX_A_ZZ)
+            resident_a_tail = pl.load(a_scales_tail, [0, 0], [tile_m, 128], target_memory=pl.Mem.Mat)
+            acc_tail = pl.create_tile([tile_m, 256], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            for event_tail in pl.unroll(2):
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, event_tail, core_type=pl.KernelType.AIC)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, event_tail, core_type=pl.KernelType.AIC)
+            if tile_m <= 128:
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
+            tail_group_count = 8
+            tail_step = 512
+            if tile_m <= 128:
+                tail_group_count = 4
+                tail_step = 1024
+            for pair_tail in pl.range(tail_group_count):
+                k_tail = pair_tail * tail_step
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+                a0_tail: pl.Tile[[tile_m, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[0], pl.Mem.Mat] = pl.load(payload, [input_row_tail, k_tail], [tile_m, 256], target_memory=pl.Mem.Mat)
+                b0_3d_tail: pl.Tile[[1, 256, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[1], pl.Mem.Mat] = pl.load(weight, [group, k_tail, column], [1, 256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                b0_tail = pl.reshape(b0_3d_tail, [256, 256])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+                a1_tail: pl.Tile[[tile_m, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[4], pl.Mem.Mat] = pl.load(payload, [input_row_tail, k_tail + 256], [tile_m, 256], target_memory=pl.Mem.Mat)
+                b1_3d_tail: pl.Tile[[1, 256, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[5], pl.Mem.Mat] = pl.load(weight, [group, k_tail + 256, column], [1, 256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                b1_tail = pl.reshape(b1_3d_tail, [256, 256])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+                if tile_m <= 128:
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+                    a2_tail: pl.Tile[[tile_m, 256], pl.FP8E4M3FN, pl.MemRef("oa_tail_a", slots=2)[0], pl.Mem.Mat] = pl.load(payload, [input_row_tail, k_tail + 512], [tile_m, 256], target_memory=pl.Mem.Mat)
+                    b2_3d_tail: pl.Tile[[1, 256, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[2], pl.Mem.Mat] = pl.load(weight, [group, k_tail + 512, column], [1, 256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                    b2_tail = pl.reshape(b2_3d_tail, [256, 256])
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
+                    a3_tail: pl.Tile[[tile_m, 256], pl.FP8E4M3FN, pl.MemRef("oa_tail_a", slots=2)[1], pl.Mem.Mat] = pl.load(payload, [input_row_tail, k_tail + 768], [tile_m, 256], target_memory=pl.Mem.Mat)
+                    b3_3d_tail: pl.Tile[[1, 256, 256], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[3], pl.Mem.Mat] = pl.load(weight, [group, k_tail + 768, column], [1, 256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                    b3_tail = pl.reshape(b3_3d_tail, [256, 256])
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3, core_type=pl.KernelType.AIC)
+                else:
+                    a2_tail = a0_tail
+                    b2_tail = b0_tail
+                    a3_tail = a1_tail
+                    b3_tail = b1_tail
+                for bank_tail in pl.unroll(4):
+                    if bank_tail < 2 or tile_m <= 128:
+                        panel_a_tail = a0_tail
+                        panel_b_tail = b0_tail
+                        if bank_tail == 1:
+                            panel_a_tail = a1_tail
+                            panel_b_tail = b1_tail
+                        if bank_tail == 2:
+                            panel_a_tail = a2_tail
+                            panel_b_tail = b2_tail
+                        elif bank_tail == 3:
+                            panel_a_tail = a3_tail
+                            panel_b_tail = b3_tail
+                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank_tail, core_type=pl.KernelType.AIC)
+                        for piece_tail in pl.unroll(2):
+                            scale_col_tail = (k_tail // 32) + bank_tail * 8 + piece_tail * 4
+                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, piece_tail, core_type=pl.KernelType.AIC)
+                            if piece_tail == 0:
+                                left_tail: pl.Tile[[tile_m, 128], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(panel_a_tail, 0, 0, [tile_m, 128], target_memory=pl.Mem.Left)
+                                right_tail: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(panel_b_tail, 0, 0, [128, 256], target_memory=pl.Mem.Right)
+                                left_scale_tail: pl.Tile[[tile_m, 4], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[0], pl.Mem.LeftScale] = pl.tile.extract(resident_a_tail, 0, scale_col_tail, [tile_m, 4], target_memory=pl.Mem.LeftScale)
+                                right_scale_tail: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[0], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col_tail, 0, [4, 256], target_memory=pl.Mem.RightScale)
+                            else:
+                                left_tail: pl.Tile[[tile_m, 128], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(panel_a_tail, 0, 128, [tile_m, 128], target_memory=pl.Mem.Left)
+                                right_tail: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(panel_b_tail, 128, 0, [128, 256], target_memory=pl.Mem.Right)
+                                left_scale_tail: pl.Tile[[tile_m, 4], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[2], pl.Mem.LeftScale] = pl.tile.extract(resident_a_tail, 0, scale_col_tail, [tile_m, 4], target_memory=pl.Mem.LeftScale)
+                                right_scale_tail: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[2], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col_tail, 0, [4, 256], target_memory=pl.Mem.RightScale)
+                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, piece_tail, core_type=pl.KernelType.AIC)
+                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, piece_tail, core_type=pl.KernelType.AIC)
+                            if bank_tail == 0 and piece_tail == 0 and pair_tail == 0:
+                                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                                acc_tail = pl.matmul_mx(left_tail, left_scale_tail, right_tail, right_scale_tail)
+                            else:
+                                acc_tail = pl.matmul_mx_acc(acc_tail, left_tail, left_scale_tail, right_tail, right_scale_tail)
+                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, piece_tail, core_type=pl.KernelType.AIC)
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank_tail, core_type=pl.KernelType.AIC)
+            if tile_m <= 128:
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
+            for event_tail in pl.unroll(2):
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, event_tail, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, event_tail, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            pl.tpush_to_aiv(acc_tail, split=2)
+            # FIX must finish reading this accumulator before the next row_tail reuses it.
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+    pl.system.wait_intra_block(7, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+    pl.system.wait_intra_block(23, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+    return output, output_scale
+
+
+@pl.jit.inline(auto_scope=False)
+def _oa_stream_vec_rows(
+    output: pl.Tensor, output_scale: pl.Tensor, panel: pl.Scalar[pl.INDEX],
+    output_width: pl.Scalar[pl.INDEX], active_rows: pl.Scalar[pl.INT32], padded_rows: pl.Scalar[pl.INDEX],
+    row_begin: pl.Scalar[pl.INDEX], row_end: pl.Scalar[pl.INDEX], tile_m: pl.constexpr,
+):
+    lane = pl.tile.get_subblock_idx()
+    scales = pl.tensor.view(output_scale, [padded_rows // 16, output_width // 2])
+    for row in pl.range(row_begin, row_end, tile_m):
+        group = panel // 4
+        nb = panel % 4
+        col = nb * O_A_N_TILE + lane * 128
+        received = pl.tpop_from_aic(shape=[tile_m, 128], dtype=pl.FP32, split=2)
+        rounded = pl.tile.cast(received, pl.BF16, mode="rint")
+        pl.tfree_to_aic(received)
+        valid_rows = pl.max(0, pl.min(tile_m, active_rows - row))
+        quantized, packed = _requantize_o_a_panel(tile_m, rounded, valid_rows, auto_vf_sync=False)
+        output = pl.store(quantized, [row, group * 1024 + col], output)
+        scales = pl.store(packed, [row // 16, group * 512 + nb * 128 + lane * 64], scales)
+    return output, output_scale
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _oa_prefill_vec(
+    payload: pl.Tensor[[O_GROUP_ROWS, O_GROUP_IN], pl.FP8E4M3FN],
+    weight: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ],
+    activation_scale: pl.Tensor, weight_scale: pl.Tensor,
+    output: pl.Out[pl.Tensor[[O_PAD_ROWS, LOCAL_O_WIDTH], pl.FP8E4M3FN]],
+    output_scale: pl.Out[pl.Tensor], output_width: pl.Scalar[pl.INDEX],
+    active_rows: pl.Scalar[pl.INT32], padded_rows: pl.Scalar[pl.INDEX],
+    tile_m: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    buf = pl.reserve_buffer(name="oa_acc", size=O_A_C2V_LANE_BYTES)
+    pl.aiv_initialize_pipe(c2v_consumer_buf=buf, dir_mask=1, slot_size=O_A_C2V_BYTES, slot_num=1)
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    pl.system.set_intra_block(7, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+    for panel in pl.range(worker, output_width // O_A_N_TILE, workers):
+        full_rows = padded_rows // 256 * 256
+        output, output_scale = _oa_stream_vec_rows(output, output_scale, panel, output_width, active_rows, padded_rows,
+                                                   0, full_rows, 256)
+        if tile_m != 256:
+            output, output_scale = _oa_stream_vec_rows(output, output_scale, panel, output_width, active_rows, padded_rows,
+                                                       full_rows, padded_rows, tile_m)
+    pl.system.set_intra_block(7, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
+    return output, output_scale
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _oa_prefill_group(
+    payload: pl.Tensor[[O_GROUP_ROWS, O_GROUP_IN], pl.FP8E4M3FN],
+    weight: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ],
+    activation_scale: pl.Tensor, weight_scale: pl.Tensor,
+    output: pl.Out[pl.Tensor[[O_PAD_ROWS, LOCAL_O_WIDTH], pl.FP8E4M3FN]],
+    output_scale: pl.Out[pl.Tensor], output_width: pl.Scalar[pl.INDEX],
+    active_rows: pl.Scalar[pl.INT32], padded_rows: pl.Scalar[pl.INDEX],
+    tile_m: pl.constexpr,
+):
+    output, output_scale = _oa_prefill_cube(payload, weight, activation_scale, weight_scale, output, output_scale, output_width, active_rows, padded_rows, tile_m)
+    return _oa_prefill_vec(payload, weight, activation_scale, weight_scale, output, output_scale, output_width, active_rows, padded_rows, tile_m)
+
+
+@pl.jit.inline(auto_scope=False)
+def _oa_stream_task(
+    payload: pl.Tensor, weight: pl.Tensor, activation_scale: pl.Tensor, weight_scale: pl.Tensor,
+    output: pl.Out[pl.Tensor], output_scale: pl.Out[pl.Tensor], active_rows: pl.Scalar[pl.INT32],
+    padded_rows: pl.Scalar[pl.INDEX],
+    tile_m: pl.constexpr,
+):
+    weight_nz: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = weight[:, :, :]
+    # Prefill layers can have different row counts. Give the shared kernel
+    # the same physical row strides for its input and output MX scales.
+    input_scale_rows = pl.tensor.dim(activation_scale, 1) * LOCAL_O_GROUPS // (O_GROUP_IN // MX_GROUP)
+    output_scale_rows = pl.tensor.dim(output_scale, 1) // (LOCAL_O_WIDTH // 2)
+    packed_a = pl.reshape(activation_scale, [input_scale_rows, O_GROUP_IN // MX_GROUP])
+    packed_out = pl.reshape(output_scale, [output_scale_rows, LOCAL_O_WIDTH // 2])
+    workers = pl.max(1, pl.min(LOCAL_O_WIDTH // O_A_N_TILE, pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="proj_o_a_quant_stream_long"):
+        output, packed_out = _oa_prefill_group(
+            payload, weight_nz, packed_a, weight_scale, output, packed_out,
+            LOCAL_O_WIDTH, active_rows, padded_rows, tile_m,
+        )
     return output, output_scale
 
 
@@ -1363,11 +1641,46 @@ def o_proj_hc_post(
     payload = pl.create_tensor([ob_padded_rows, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     activation_scale = pl.create_tensor([1, ob_padded_rows * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
     if stream_prefill:
-        oa_workers = pl.min(LOCAL_O_WIDTH // O_A_N_TILE, pl.system.available_cluster_count())
-        with pl.spmd(oa_workers, name_hint="proj_o_a_quant_stream_long"):
-            payload, activation_scale = _o_proj_a_stream(
+        tail_rows = padded_rows % 256
+        if tail_rows == 0:
+            _oa_stream_task(
                 payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
-                num_tokens, padded_rows,
+                num_tokens, padded_rows, 256,
+            )
+        elif tail_rows == 32:
+            _oa_stream_task(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+                num_tokens, padded_rows, 32,
+            )
+        elif tail_rows == 64:
+            _oa_stream_task(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+                num_tokens, padded_rows, 64,
+            )
+        elif tail_rows == 96:
+            _oa_stream_task(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+                num_tokens, padded_rows, 96,
+            )
+        elif tail_rows == 128:
+            _oa_stream_task(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+                num_tokens, padded_rows, 128,
+            )
+        elif tail_rows == 160:
+            _oa_stream_task(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+                num_tokens, padded_rows, 160,
+            )
+        elif tail_rows == 192:
+            _oa_stream_task(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+                num_tokens, padded_rows, 192,
+            )
+        else:  # Stream rows are padded to a multiple of 32.
+            _oa_stream_task(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+                num_tokens, padded_rows, 224,
             )
     else:
         payload, activation_scale = o_proj_a_pypto(
@@ -1596,7 +1909,7 @@ def compare_o_proj_hc_post(actual, expected, *, inputs, compare, **kwargs):
     passed, detail = True, "no active rows"
     if active:
         passed, detail = compare(actual[:active], expected[:active], inputs=inputs, **kwargs)
-    if passed and active > 1024 and active % 128:
+    if passed and active > 128 and active % 128:
         tail = slice(active // 128 * 128, active)
         passed, detail = compare(actual[tail], expected[tail], inputs=inputs, **kwargs)
         if not passed:
@@ -1625,7 +1938,8 @@ if __name__ == "__main__":
         parser.error("tokens must be nonnegative")
     cases = (
         (0, True, 80), (1, True, 80), (17, True, 80), (72, False, 80), (80, False, 80),
-        (80, False, 128), (81, False, 80), (129, True, 80), (1025, False, 128),
+        (80, False, 128), (81, False, 80), (129, True, 80), (129, True, 128),
+        (256, False, 128), (384, False, 128), (1025, False, 128),
     )
     if args.tokens is not None:
         cases = ((args.tokens, True, 80),)
