@@ -93,7 +93,7 @@ struct PackedQaStage {
     }
 };
 
-template <int N, bool Weights = false>
+template <int N, bool Weights = false, bool Fused = false>
 __aicore__ inline void qa_packed_panel(StageArgs args, int col, bool query)
 {
     auto* x = mk1::data<F>(args, 0);
@@ -113,9 +113,15 @@ __aicore__ inline void qa_packed_panel(StageArgs args, int col, bool query)
     TASSIGN(acc, 0);
     MxCubePipeline cube;
     cube.start();
-    stage.activation_only(x, sx, 0, 0);
-    stage.activation_only(x, sx, PackedLongK, 1);
-    tail.activation_only(x, sx, 2 * PackedLongK, 2);
+    if constexpr (Fused) {
+        stage.prefetch(x, sx, w, sw, 0, 0);
+        stage.prefetch(x, sx, w, sw, PackedLongK, 1);
+        tail.prefetch(x, sx, w, sw, 2 * PackedLongK, 2);
+    } else {
+        stage.activation_only(x, sx, 0, 0);
+        stage.activation_only(x, sx, PackedLongK, 1);
+        tail.activation_only(x, sx, 2 * PackedLongK, 2);
+    }
     stage.compute(acc, cube, 0);
     stage.compute(acc, cube, 1);
     tail.compute(acc, cube, 2);
@@ -123,15 +129,15 @@ __aicore__ inline void qa_packed_panel(StageArgs args, int col, bool query)
     store_acc(acc, out + col, query ? 1280 : 512);
 }
 
-template <bool Weights = false>
+template <bool Weights = false, bool Fused = false>
 __aicore__ inline void qa_packed(StageArgs args, int block)
 {
     if (block < 16) {
-        qa_packed_panel<64, Weights>(args, block * 64, true);
+        qa_packed_panel<64, Weights, Fused>(args, block * 64, true);
     } else if (block < 24) {
-        qa_packed_panel<64, Weights>(args, (block - 16) * 64, false);
+        qa_packed_panel<64, Weights, Fused>(args, (block - 16) * 64, false);
     } else {
-        qa_packed_panel<32, Weights>(args, 1024 + (block - 24) * 32, true);
+        qa_packed_panel<32, Weights, Fused>(args, 1024 + (block - 24) * 32, true);
     }
 }
 #endif

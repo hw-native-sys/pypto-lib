@@ -24,7 +24,17 @@ constexpr int QbWidth = 4096;
 constexpr int QbTile = 128;
 constexpr int Rows = 6;
 constexpr int Heads = 8;
+constexpr int QNormReady = 10;
 constexpr int Eps = 0x358637bd;
+
+__aicore__ inline void prepare_front_input(const int64_t* input, int block)
+{
+#ifdef __DAV_VEC__
+    const int64_t rms[] = {input[0], input[1], input[2], input[3], input[4], input[5],
+                           input[6], Rows, 1, Eps};
+    mk1_stage_rms::run({rms, 2 * block + static_cast<int>(get_subblockid()), 2 * Clusters});
+#endif
+}
 
 #ifdef __DAV_CUBE__
 template <int K>
@@ -93,7 +103,7 @@ __aicore__ inline void qb_compute(mk1::StageArgs args, int block)
 }
 #endif
 
-__aicore__ inline void front(const int64_t* input, int block, bool rotate)
+__aicore__ inline void front(const int64_t* input, int block, bool rotate, bool prenorm_ready = false)
 {
 #ifdef __DAV_CUBE__
     const int64_t projection[] = {input[5], input[6], input[7], input[8], input[9], input[10],
@@ -102,20 +112,19 @@ __aicore__ inline void front(const int64_t* input, int block, bool rotate)
     const StageArgs args{projection, block, Clusters};
 #endif
 #ifdef __DAV_CUBE__
-    qa_packed<true>(args, block);
+    if (!prenorm_ready) qa_packed<true>(args, block);
 #endif
 #ifdef __DAV_VEC__
     const int sub = get_subblockid();
-    {
-        const int64_t rms[] = {input[0], input[1], input[2], input[3], input[4], input[5],
-                               input[6], Rows, 1, Eps};
-        mk1_stage_rms::run({rms, 2 * block + sub, 2 * Clusters});
-    }
 #endif
-    join();
+    if (!prenorm_ready) {
+        prepare_front_input(input, block);
+        join();
+    }
 
 #ifdef __DAV_CUBE__
-    qa_packed(args, block);
+    if (prenorm_ready) qa_packed<false, true>(args, block);
+    else qa_packed(args, block);
 #elif defined(__DAV_VEC__)
     if (sub == 1 && block < 2) {
         const StageArgs front_args{input, block, Clusters};
@@ -132,12 +141,20 @@ __aicore__ inline void front(const int64_t* input, int block, bool rotate)
     if (sub == 0) {
         const int64_t norm[] = {input[11], input[13], input[3], input[14], input[15], input[16], Rows, Eps};
         mk1_stage_qnorm::run({norm, block, Clusters});
+        // Payload and E8M0 scale stores use the same MTE3 completion edge.
+        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+        dsb(DSB_DDR);
+        set_intra_block(PIPE_S, QNormReady);
     } else if (block < Rows) {
         const int64_t publish[] = {input[12], input[20], input[21], input[22], input[23], input[24], Rows};
         mk1_stage_publish::run({publish, block, Rows});
     }
 #endif
-    join();
+#ifdef __DAV_CUBE__
+    wait_intra_block(PIPE_S, QNormReady);
+    pto::SYNCALL<pto::SyncCoreType::AICOnly>();
+#endif
 
 #ifdef __DAV_CUBE__
     qb_compute(args, block);

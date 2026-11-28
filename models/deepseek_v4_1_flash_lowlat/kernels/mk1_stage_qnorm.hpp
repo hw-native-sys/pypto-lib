@@ -21,7 +21,7 @@ using namespace dsv41;
 #ifdef __DAV_VEC__
 namespace {
 constexpr uint16_t Width = 1280;
-constexpr int PanelsPerBlock = 4;
+constexpr int PanelsPerBlock = Width / KTile;
 constexpr int ChunkWidth = PanelsPerBlock * KTile;
 constexpr int Chunks = Width / ChunkWidth;
 using BfRow = Tile<TileType::Vec, bfloat16_t, 1, Width>;

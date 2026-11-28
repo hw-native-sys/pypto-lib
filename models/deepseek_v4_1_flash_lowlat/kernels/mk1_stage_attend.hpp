@@ -12,13 +12,14 @@
 #include "mk1_attend_live_heads.hpp"
 
 namespace mk1_stage_attend {
-using namespace ::dsv41;
 
+constexpr int PartialHeads = 8;
 
 namespace {
 
 constexpr int WindowParts = 5;
 constexpr int SparseParts = 16;
+constexpr int GroupsPerToken = WindowParts;
 
 template <bool Compressed>
 struct PartitionArguments {
@@ -28,53 +29,64 @@ struct PartitionArguments {
     {
         if (index == 1) return args[Compressed ? 5 : 1];
         if (index == 2) return args[Compressed ? 6 : 2];
-        if (index == 5) return args[0];
-        if (index == 6 || index == 7) return args[2];
         if (index == 8) return args[Compressed ? 9 : 7];
         if (index == 9) return args[Compressed ? 10 : 8];
-        if (index == 10 || index == 11) return args[index + 1];
         if (index == 13) return args[14];
         if (index == 15) return Compressed ? SparseParts : WindowParts;
         if (index == 16) return args[Compressed ? 17 : 16];
-        if (index == 18) return args[18];
         return args[index];
     }
 };
 
-template <bool Compressed>
-__aicore__ inline void partition(mk1::StageArgs args, int token, int part, int panel, int panels)
+template <bool Compressed, int Slot>
+__aicore__ inline void partition(mk1::StageArgs args, int token, int part, bool first)
 {
     constexpr int Parts = Compressed ? SparseParts : WindowParts;
-    const int output = ((token * Parts + part) * panels + panel) * Heads;
-    PartitionArguments<Compressed> view{args};
+    const int output = (token * Parts + part) * PartialHeads;
+    const PartitionArguments<Compressed> view{args};
 #ifdef __DAV_CUBE__
-    cube_attention(view, token, panel * Heads, output);
+    cube_attention<Slot, PartialHeads>(view, token, output, first);
 #elif defined(__DAV_VEC__)
-    constexpr Format Layout = Compressed ? Format::Compressed : Format::Window;
-    vector_attention(view, token, part, panel * Heads, output, Layout);
+    vector_attention<Slot, PartialHeads, Compressed>(view, token, part, output);
 #endif
+}
+
+template <int Slot>
+__aicore__ inline void group_job(mk1::StageArgs args, int token, int group, int job)
+{
+    // Each group gets one window partition and a disjoint stripe of sparse
+    // partitions. Write every partial at its original Merge index.
+    if (job == 0) {
+        partition<false, Slot>(args, token, group, true);
+    } else {
+        partition<true, Slot>(args, token, group + (job - 1) * GroupsPerToken, false);
+    }
 }
 
 }  // namespace
 
 __aicore__ inline void run(mk1::StageArgs args)
 {
-    const int rows = args[13];
-    const int panels = args[15] / Heads;
-    const int workers = get_block_num(args);
-    for (int job = get_block_idx(args); job < rows * (WindowParts + SparseParts) * panels; job += workers) {
-        const int item = job / panels;
-        const int wave = item / rows;
-        const int panel = job % panels;
-        const int token = item % rows;
-        // Distribute the live sparse prefix alongside the window's partitions.
-        if (wave < 2 * WindowParts && wave % 2 == 0) {
-            partition<false>(args, token, wave / 2, panel, panels);
+    const int cluster = get_block_idx(args);
+    const int token = cluster / GroupsPerToken;
+    if (token >= args[13]) return;
+    const int group = cluster % GroupsPerToken;
+    const int jobs = 1 + (SparseParts + GroupsPerToken - 1 - group) / GroupsPerToken;
+#ifdef __DAV_CUBE__
+    for (int job = 0; job < jobs; ++job) {
+        if (job % 2 == 0) {
+            group_job<0>(args, token, group, job);
         } else {
-            const int part = wave < 2 * WindowParts ? wave / 2 : wave - WindowParts;
-            partition<true>(args, token, part, panel, panels);
+            group_job<1>(args, token, group, job);
         }
     }
+#elif defined(__DAV_VEC__)
+    if (get_subblockid() == 0) {
+        for (int job = 0; job < jobs; job += 2) group_job<0>(args, token, group, job);
+    } else {
+        for (int job = 1; job < jobs; job += 2) group_job<1>(args, token, group, job);
+    }
+#endif
 }
 
-}
+}  // namespace mk1_stage_attend

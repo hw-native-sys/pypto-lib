@@ -126,29 +126,31 @@ __tf__ __aicore__ inline void reduce_numerators(
         RegTensor<float> inverse;
         auto* norm = (__ubuf__ float*)__cce_get_tile_ptr(normalization);
         vlds(inverse, norm, 0, BRC_B32);
-        for (uint16_t col = 0; col < Cols; col += 128) {
-            RegTensor<float> sum0, sum1;
-            vbr(sum0, 0.0f);
-            vbr(sum1, 0.0f);
-            for (uint16_t part = 0; part < parts; ++part) {
-                RegTensor<float> coefficient, tile0, tile1;
-                MaskReg live;
-                vlds(coefficient, factors, part, BRC_B32);
-                vcmps_gt(live, coefficient, 0.0f, all);
-                vlds(tile0, source, part * Cols + col, NORM);
-                vlds(tile1, source, part * Cols + col + 64, NORM);
-                vmul(tile0, tile0, coefficient, live, MODE_ZEROING);
-                vmul(tile1, tile1, coefficient, live, MODE_ZEROING);
-                vadd(sum0, sum0, tile0, all, MODE_ZEROING);
-                vadd(sum1, sum1, tile1, all, MODE_ZEROING);
+        // Keep the original per-column addition order. Apply one mask per
+        // partition so an unused numerator cannot contribute even if stale.
+        constexpr int Vectors = Cols / 64;
+        RegTensor<float> sums[Vectors];
+#pragma unroll
+        for (uint16_t v = 0; v < Vectors; ++v) vbr(sums[v], 0.0f);
+        for (uint16_t part = 0; part < parts; ++part) {
+            RegTensor<float> coefficient;
+            MaskReg live;
+            vlds(coefficient, factors, part, BRC_B32);
+            vcmps_gt(live, coefficient, 0.0f, all);
+#pragma unroll
+            for (uint16_t v = 0; v < Vectors; ++v) {
+                RegTensor<float> term;
+                vlds(term, source, part * Cols + v * 64, NORM);
+                vmul(term, term, coefficient, live, MODE_ZEROING);
+                vadd(sums[v], sums[v], term, all, MODE_ZEROING);
             }
-            RegTensor<bfloat16_t> low, high;
-            vmul(sum0, sum0, inverse, all, MODE_ZEROING);
-            vmul(sum1, sum1, inverse, all, MODE_ZEROING);
-            vcvt(low, sum0, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vcvt(high, sum1, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(low, merged, col, PK_B32, all);
-            vsts(high, merged, col + 64, PK_B32, all);
+        }
+#pragma unroll
+        for (uint16_t v = 0; v < Vectors; ++v) {
+            RegTensor<bfloat16_t> result;
+            vmul(sums[v], sums[v], inverse, all, MODE_ZEROING);
+            vcvt(result, sums[v], all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(result, merged, v * 64, PK_B32, all);
         }
     }
 }
@@ -171,15 +173,15 @@ __aicore__ inline void merge_attention_row(
     TASSIGN(acc, PartUb);
     load_attention_stats(ws, AttentionWindowParts, stat_stride, 0);
     load_attention_stats(cs, extra, stat_stride, AttentionWindowParts);
-    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
     load_numerators<Cols>(window, AttentionWindowParts, padded * Cols, NumeratorsUb);
     load_numerators<Cols>(compressed, extra, padded * Cols,
                           NumeratorsUb + AttentionWindowParts * Cols * sizeof(float));
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
     const int parts = AttentionWindowParts + extra;
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     merge_factors(raw.data(), factors.data(), denom.data(), parts, sink_score);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     TASSIGN(part_values, NumeratorsUb);
     reduce_numerators<Cols>(part_values.data(), factors.data(), out.data(), parts, denom.data());
 }

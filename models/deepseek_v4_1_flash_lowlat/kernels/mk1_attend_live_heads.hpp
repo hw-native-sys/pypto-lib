@@ -32,18 +32,15 @@ constexpr int WindowRows = 133;
 constexpr int Window = 128;
 constexpr int PackedStride = 544;
 constexpr float SoftmaxScale = 0.0441941738f;
-constexpr int KeyBase = 0;
-constexpr int QueryBase = Keys * Dim * sizeof(B);
-constexpr int ProbBase = QueryBase + Heads * Dim * sizeof(B);
-constexpr int RotaryWidth = 64;
-constexpr int RotaryPairs = RotaryWidth / 2;
-constexpr int QueryTailUb = 95232;
-constexpr int QueryTailNzUb = QueryTailUb + Heads * RotaryWidth * sizeof(B);
-constexpr int RotaryTableUb = QueryTailNzUb + (Heads + 1) * RotaryWidth * sizeof(B);
 constexpr int KeyReady = 0;
 constexpr int ScoreReady = 2;
 constexpr int ProbReady = 4;
 constexpr int GatherFree = 6;
+constexpr int SecondAiv = 16;
+constexpr int KeyBytes = Keys * Dim * sizeof(B);
+constexpr int ProbBytes = Heads * Keys * sizeof(B);
+constexpr int QueryBase = 2 * (KeyBytes + ProbBytes);
+static_assert(QueryBase + Heads * Dim * sizeof(B) < 96 * 1024);
 constexpr int ValidBase = 2048;
 constexpr int KeyPositionBase = ValidBase + Keys * sizeof(int32_t);
 constexpr int PackedBase = 4096;
@@ -66,7 +63,17 @@ using NZ = Tile<TileType::Vec, B, Keys, Dim, BLayout::ColMajor, Keys, Dim, SLayo
 using ProbNZ = Tile<TileType::Vec, B, Heads, Keys, BLayout::ColMajor, Heads, Keys, SLayout::RowMajor,
                     512, PadValue::Null, CompactMode::RowPlusOne>;
 
-enum class Format : int { Window = 0, Draft = 1, Compressed = 2, Union = 3 };
+template <int Slot>
+constexpr int KeySlot = Slot * KeyBytes;
+
+template <int Slot>
+constexpr int ProbSlot = 2 * KeyBytes + Slot * ProbBytes;
+
+template <int Slot>
+__aicore__ constexpr int cube_event(int event)
+{
+    return event + Slot + Slot * SecondAiv;
+}
 
 #ifdef __DAV_VEC__
 using Active = Tile<TileType::Vec, float, 1, 8>;
@@ -111,12 +118,12 @@ __tf__ __aicore__ inline void mask_slots(
     }
 }
 
-template <typename Packet>
-__aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int token, int part, Format format)
+template <bool Compressed, typename Packet>
+__aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int token, int part)
 {
     const int capacity = args[16];
-    const bool window = format == Format::Draft || format == Format::Window;
-    const bool causal = format == Format::Window;
+    constexpr bool window = !Compressed;
+    constexpr bool causal = window;
     const int position = causal ? attend_data<int32_t>(args, 4)[token] : 0;
     const int first = part * Keys;
     const int index = (window ? 0 : token * args[15] * Keys) + first;
@@ -235,43 +242,6 @@ __tf__ __aicore__ inline void softmax(
     }
 }
 
-using QueryTail = Tile<TileType::Vec, B, Heads, RotaryWidth>;
-using QueryTailNZ = Tile<TileType::Vec, B, Heads, RotaryWidth, BLayout::ColMajor, Heads, RotaryWidth,
-                         SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
-using RotaryTable = Tile<TileType::Vec, float, 1, RotaryPairs>;
-
-__tf__ __aicore__ inline void rotate_query(
-    QueryTail::TileDType input, RotaryTable::TileDType __in__ cosine, RotaryTable::TileDType __in__ sine)
-{
-    auto* q = (__ubuf__ B*)__cce_get_tile_ptr(input);
-    auto* c = (__ubuf__ float*)__cce_get_tile_ptr(cosine);
-    auto* s = (__ubuf__ float*)__cce_get_tile_ptr(sine);
-    __VEC_SCOPE__ {
-        MaskReg full = pset_b32(PAT_ALL);
-        MaskReg half = pset_b32(PAT_VL32);
-        RegTensor<float> cosv, sinv;
-        vlds(cosv, c, 0, NORM);
-        vlds(sinv, s, 0, NORM);
-        for (uint16_t head = 0; head < Heads; ++head) {
-            RegTensor<B> bf;
-            RegTensor<float> values, even, odd, a, b, real, imag, unused;
-            vlds(bf, q, head * RotaryWidth, UNPK_B16);
-            vcvt(values, bf, full, PART_EVEN);
-            vdintlv(even, odd, values, values);
-            vmul(a, even, cosv, half, MODE_ZEROING);
-            vmul(b, odd, sinv, half, MODE_ZEROING);
-            vsub(real, a, b, half);
-            vmul(a, even, sinv, half, MODE_ZEROING);
-            vmul(b, odd, cosv, half, MODE_ZEROING);
-            vadd(imag, a, b, half, MODE_ZEROING);
-            vintlv(values, unused, real, imag);
-            vcvt(bf, values, full, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(bf, q, head * RotaryWidth, PK_B32, full);
-        }
-        mem_bar(VST_VLD);
-    }
-}
-
 template <int Bytes>
 __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid)
 {
@@ -296,38 +266,14 @@ __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid)
     }
 }
 
-template <typename Packet>
-__aicore__ inline void vector_attention(const Packet& args, int token, int part, int head, int out_row, Format format)
+template <int Slot, int StoredHeads, bool Compressed, typename Packet>
+__aicore__ inline void vector_attention(const Packet& args, int token, int part, int out_row)
 {
     auto* cache = attend_data<uint8_t>(args, 1);
-    auto* union_cache = attend_data<B>(args, 5);
-    auto* remap = attend_data<int32_t>(args, 6);
-    auto* count = attend_data<int32_t>(args, 7);
     auto* statistics = attend_data<float>(args, 9) + out_row * StatWidth;
     Mask valid;
     TASSIGN(valid, ValidBase);
-    const bool live = load_visible_slots(args, valid, token, part, format);
-    if (!live) {
-        Stat empty;
-        TASSIGN(empty, 0);
-        TEXPANDS(empty, 0.0f);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        GM<float, Heads, StatWidth> gm(statistics);
-        TSTORE(gm, empty);
-        set_intra_block(PIPE_MTE3, KeyReady);
-        pipe_barrier(PIPE_ALL);
-        return;
-    }
-    Tile<TileType::Vec, float, 1, StatWidth> marker;
-    TASSIGN(marker, KeyPositionBase + Keys * sizeof(int32_t) + 32);
-    TEXPANDS(marker, 1.0f);
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-    GM<float, 1, StatWidth> live_out(statistics);
-    TSTORE(live_out, marker);
-    const bool compressed = format == Format::Compressed || format == Format::Union;
-    const bool reused = format == Format::Union && count[0] >= 0;
+    const bool live = load_visible_slots<Compressed>(args, valid, token, part);
     Packed packed;
     Decoded decoded;
     NZ key_nz;
@@ -346,114 +292,76 @@ __aicore__ inline void vector_attention(const Packet& args, int token, int part,
     TASSIGN(prob, 90112);
     TASSIGN(prob_nz, 91136);
     TASSIGN(stat, 92672);
-    TASSIGN(key_mat, KeyBase);
-    TASSIGN(prob_mat, ProbBase);
+    TASSIGN(key_mat, KeySlot<Slot>);
+    TASSIGN(prob_mat, ProbSlot<Slot>);
 
-    const bool rotary = args[18];
-    QueryTail query_tail;
-    RotaryTable cosine, sine;
-    if (rotary) {
-        TASSIGN(query_tail, QueryTailUb);
-        TASSIGN(cosine, RotaryTableUb);
-        TASSIGN(sine, RotaryTableUb + RotaryPairs * sizeof(float));
-        using Tail = GlobalTensor<B, TileShape2D<B, Heads, RotaryWidth>, pto::Stride<1, 1, 1, Dim, 1>>;
-        auto* q = attend_data<B>(args, 0) + (token * args[13] + head) * Dim;
-        Tail query(q + Dim - RotaryWidth);
-        GM<float, 1, RotaryPairs> c(attend_data<float>(args, 10) + token * RotaryPairs);
-        GM<float, 1, RotaryPairs> s(attend_data<float>(args, 11) + token * RotaryPairs);
-        TLOAD(query_tail, query);
-        TLOAD(cosine, c);
-        TLOAD(sine, s);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-    }
-    if (reused) {
-        const int base = (token * args[15] + part) * Keys;
-        for (int i = 0; i < Keys; ++i) {
-            Tile<TileType::Vec, B, 1, Dim> row;
-            TASSIGN(row, DecodedBase + i * Dim * sizeof(B));
-            if (valid.GetValue(i) >= 0) {
-                GM<B, 1, Dim> gm(union_cache + remap[base + i] * Dim);
-                TLOAD(row, gm);
-            } else {
-                TEXPANDS(row, static_cast<B>(0));
-            }
+    if (live) {
+        if constexpr (Compressed) {
+            load_packed<320>(cache, valid);
+        } else {
+            load_packed<PackedStride>(cache, valid);
         }
-    } else if (compressed) {
-        load_packed<320>(cache, valid);
+        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        unpack<Compressed>(decoded.data(), packed.data(), valid.data());
     } else {
-        load_packed<PackedStride>(cache, valid);
-    }
-    if (rotary) {
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-        rotate_query(query_tail.data(), cosine.data(), sine.data());
-        QueryTailNZ tail;
-        Mat<Heads, Dim> query;
-        TASSIGN(tail, QueryTailNzUb);
-        TASSIGN(query, QueryBase);
-        TMOV(tail, query_tail);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-        TINSERT(query, tail, 0, Dim - RotaryWidth);
-    }
-    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    if (!reused) {
-        if (compressed) unpack<true>(decoded.data(), packed.data(), valid.data());
-        else unpack<false>(decoded.data(), packed.data(), valid.data());
+        // Zero operands give empty partitions the same event sequence as live ones.
+        TEXPANDS(decoded, static_cast<B>(0));
     }
     TMOV(key_nz, decoded);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     TINSERT(key_mat, key_nz, 0, 0);
-    set_intra_block(PIPE_MTE3, KeyReady);
-    wait_intra_block(PIPE_V, ScoreReady);
-    softmax(scores.data(), valid.data(), prob.data(), stat.data());
+    set_intra_block(PIPE_MTE3, KeyReady + Slot);
+    wait_intra_block(PIPE_V, ScoreReady + Slot);
+    if (live) {
+        softmax(scores.data(), valid.data(), prob.data(), stat.data());
+    } else {
+        TEXPANDS(prob, static_cast<B>(0));
+        TEXPANDS(stat, 0.0f);
+    }
     TMOV(prob_nz, prob);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     TINSERT(prob_mat, prob_nz, 0, 0);
-    set_intra_block(PIPE_MTE3, ProbReady);
-    GM<float, Heads, StatWidth> stat_mem(statistics);
-    TSTORE(stat_mem, stat);
-    wait_intra_block(PIPE_MTE3, GatherFree);
-    pipe_barrier(PIPE_ALL);
+    set_intra_block(PIPE_MTE3, ProbReady + Slot);
+    Tile<TileType::Vec, float, StoredHeads, StatWidth> stored;
+    TASSIGN(stored, 92672);
+    GM<float, StoredHeads, StatWidth> stat_mem(statistics);
+    TSTORE(stat_mem, stored);
+    wait_intra_block(PIPE_MTE3, GatherFree + Slot);
+    // UB buffers are reused by the next job on this lane.
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
 }
 #endif
 
 #ifdef __DAV_CUBE__
-template <typename Packet>
-__aicore__ inline void cube_attention(const Packet& args, int token, int head, int out_row)
+template <int Slot, int StoredHeads, typename Packet>
+__aicore__ inline void cube_attention(const Packet& args, int token, int out_row, bool load_query)
 {
-    auto* statistics = attend_data<float>(args, 9) + out_row * StatWidth;
-    int heads = args[13];
-    auto* query = attend_data<B>(args, 0) + (token * heads + head) * Dim;
+    auto* query = attend_data<B>(args, 0) + token * args[13] * Dim;
     auto* result = attend_data<float>(args, 8) + out_row * Dim;
     Mat<Heads, Dim> q;
     TASSIGN(q, QueryBase);
-    if (args[18]) {
-        Mat<Heads, Dim - RotaryWidth> prefix;
-        using Prefix = GlobalTensor<B, TileShape2D<B, Heads, Dim - RotaryWidth>, pto::Stride<1, 1, 1, Dim, 1>>;
-        TASSIGN(prefix, QueryBase);
-        Prefix query_mem(query);
-        TLOAD(prefix, query_mem);
-    } else {
+    if (load_query) {
         GM<B, Heads, Dim> query_mem(query);
         TLOAD(q, query_mem);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     }
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    wait_intra_block(PIPE_S, KeyReady);
-    dcci(statistics, SINGLE_CACHE_LINE);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    if (statistics[2] == 0.0f) return;
+    wait_intra_block(PIPE_S, cube_event<Slot>(KeyReady));
+    if (load_query) wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     TileLeft<B, Heads, Dim> left;
     TASSIGN(left, 0);
     TMOV(left, q);
     using TransposedKey = Tile<TileType::Mat, B, Dim, Keys, BLayout::RowMajor, Dim, Keys, SLayout::ColMajor>;
     TransposedKey key;
     TileRight<B, Dim, Keys> right;
-    TASSIGN(key, KeyBase);
+    TASSIGN(key, KeySlot<Slot>);
     TASSIGN(right, 0);
     TMOV(right, key);
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
@@ -465,33 +373,38 @@ __aicore__ inline void cube_attention(const Packet& args, int token, int head, i
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     Score scores;
     TASSIGN(scores, 0);
-    TMOV<STPhase::Final, Score, TileAcc<float, Heads, Keys>, AccToVecMode::SingleModeVec0>(scores, dot);
-    set_intra_block(PIPE_FIX, ScoreReady);
+    constexpr auto Vector = Slot == 1 ? AccToVecMode::SingleModeVec1 : AccToVecMode::SingleModeVec0;
+    TMOV<STPhase::Final, Score, TileAcc<float, Heads, Keys>, Vector>(scores, dot);
+    set_intra_block(PIPE_FIX, cube_event<Slot>(ScoreReady));
     set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-    wait_intra_block(PIPE_MTE1, ProbReady);
+    wait_intra_block(PIPE_MTE1, cube_event<Slot>(ProbReady));
     Mat<Heads, Keys> p;
     TileLeft<B, Heads, Keys> prob;
     Mat<Keys, Dim> v;
     TileRight<B, Keys, Dim> value;
     TileAcc<float, Heads, Dim> weighted;
-    TASSIGN(p, ProbBase);
+    TASSIGN(p, ProbSlot<Slot>);
     TASSIGN(prob, 0);
-    TASSIGN(v, KeyBase);
+    TASSIGN(v, KeySlot<Slot>);
     TASSIGN(value, 0);
     TASSIGN(weighted, 0);
     TMOV(prob, p);
     TEXTRACT(value, v, 0, 0);
     // The vector lane may refill L1 once MTE1 has taken the operands.
-    set_intra_block(PIPE_MTE1, GatherFree);
+    set_intra_block(PIPE_MTE1, cube_event<Slot>(GatherFree));
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     TMATMUL<AccPhase::Final>(weighted, prob, value);
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    GM<float, Heads, Dim> out(result);
-    TSTORE<STPhase::Final>(out, weighted);
-    pipe_barrier(PIPE_ALL);
+    GM<float, StoredHeads, Dim> out(result);
+    TileAcc<float, Heads, Dim, StoredHeads, Dim> stored;
+    TASSIGN(stored, 0);
+    TSTORE<STPhase::Final>(out, stored);
+    // Retire the output before the next job overwrites L0C.
+    set_flag(PIPE_FIX, PIPE_S, EVENT_ID1);
+    wait_flag(PIPE_FIX, PIPE_S, EVENT_ID1);
 }
 #endif
 }  // namespace

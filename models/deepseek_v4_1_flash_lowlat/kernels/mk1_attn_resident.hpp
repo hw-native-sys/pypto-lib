@@ -71,12 +71,19 @@ static_assert(mk1_abi::Clusters == mk1::Clusters);
 // WindowCache rows use 544 bytes. CompressedCache rows use 320 bytes.
 // Both are contiguous two-dimensional Tensor views. WindowSlots and KeyPositions have 160 padded entries.
 // Back and Full return the M16 x 5120 BF16 O-B output in the supplied wire.
+// A prenorm_ready caller supplies InputPayload and InputScales from a completed
+// RMS for this layer's residual, gamma and active mask, including padded rows.
 
-__aicore__ inline void run_mk1_front(__gm__ const int64_t* descriptors, int cluster)
+__aicore__ inline void run_mk1_front(__gm__ const int64_t* descriptors, int cluster, bool prenorm_ready)
 {
     int64_t input[mk1_abi::FrontDescriptorCount];
     for (int i = 0; i < mk1_abi::FrontDescriptorCount; ++i) input[i] = descriptors[i];
-    mk1::front(input, cluster, true);
+    mk1::front(input, cluster, true, prenorm_ready);
+}
+
+__aicore__ inline void run_mk1_front(__gm__ const int64_t* descriptors, int cluster)
+{
+    run_mk1_front(descriptors, cluster, false);
 }
 
 __aicore__ inline void run_mk1_back(__gm__ const int64_t* descriptors, int cluster)
@@ -86,11 +93,16 @@ __aicore__ inline void run_mk1_back(__gm__ const int64_t* descriptors, int clust
     mk1::back(input, cluster);
 }
 
-__aicore__ inline void run_mk1_full(__gm__ const int64_t* descriptors, int cluster)
+__aicore__ inline void run_mk1_full(__gm__ const int64_t* descriptors, int cluster, bool prenorm_ready)
 {
     int64_t input[mk1_abi::FullDescriptorCount];
     for (int i = 0; i < mk1_abi::FullDescriptorCount; ++i) input[i] = descriptors[i];
-    mk1::full(input, cluster);
+    mk1::full(input, cluster, prenorm_ready);
+}
+
+__aicore__ inline void run_mk1_full(__gm__ const int64_t* descriptors, int cluster)
+{
+    run_mk1_full(descriptors, cluster, false);
 }
 
 }  // namespace dsv41
