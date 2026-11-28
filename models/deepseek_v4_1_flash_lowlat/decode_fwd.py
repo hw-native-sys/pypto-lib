@@ -347,8 +347,42 @@ def build(g):
     return [*specs, *(ScalarSpec(name, i32, value) for name, value in constants)]
 
 
+def _audit_mesh_poll_codegen(root, fragments, tp):
+    """Check the local sender, poll window, and payload-before-notify path."""
+    consumers = [part for part in fragments if part.startswith("mesh_reduce_and_hc_post")]
+    publishers = [part for part in fragments if part.startswith("collective_put")]
+    if not consumers or len(consumers) != len(publishers):
+        raise RuntimeError("expected one native Mesh consumer for each sender")
+    pending = list(consumers)
+    for sender in publishers:
+        windows = re.findall(r"\.add_(?:inout|output)\((\w+)\);", sender)
+        if len(windows) != 2 or f".set_block_num({tp - 1})" not in sender:
+            raise RuntimeError("expected one publishing worker per peer")
+        if ".set_allow_early_resolve(true)" not in sender or "set_dependencies(" not in sender:
+            raise RuntimeError("Mesh publishers must follow the local partial")
+        inbox, signal = windows
+        if any(part.startswith("defer_peer_group") and f".add_no_dep({signal});" in part
+               for part in fragments):
+            raise RuntimeError("native Mesh polling must own peer readiness")
+        receiver = next((part for part in pending if f".add_input({inbox});" in part
+                         and f".add_input({signal});" in part), None)
+        if receiver is None or "_mesh_poll_post" not in receiver:
+            raise RuntimeError("Mesh consumer must read the corresponding inbox and signal")
+        if ".set_allow_early_resolve(true)" not in receiver or "set_dependencies(" not in receiver:
+            raise RuntimeError("Mesh poll must wait for the local partial and HC coefficients")
+        pending.remove(receiver)
+    kernels = list(root.glob("next_levels/*/kernels/aiv/collective_put*.cpp"))
+    if not kernels:
+        raise RuntimeError("missing Mesh publishing kernels")
+    for kernel in kernels:
+        cpp = kernel.read_text()
+        put = cpp.find("TPUT")
+        signal = cpp.find("TNOTIFY", put)
+        if put < 0 or signal < 0 or "pipe_barrier(PIPE_ALL);" not in cpp[put:signal]:
+            raise RuntimeError("publication must make the payload visible before notifying peers")
+
+
 def audit_target_codegen(output, args):
-    audit_collective_codegen(output, args.tp, args.comm_mode)
     root = Path(output)
     orchestration, = root.glob("next_levels/*/orchestration/*.cpp")
     text = orchestration.read_text()
@@ -360,6 +394,10 @@ def audit_target_codegen(output, args):
     if not re.search(r"for \(.*layer.*< 40;", text):
         raise RuntimeError("expected the 40-layer orchestration loop")
     fragments = re.split(r"^\s*// (?:Task \d+: |Spmd |Group |Phase-fence barrier \d+: )", text, flags=re.M)
+    if "_mesh_poll_post" in text:
+        _audit_mesh_poll_codegen(root, fragments, args.tp)
+    else:
+        audit_collective_codegen(output, args.tp, args.comm_mode)
     gather = [part for part in fragments if part.startswith("sparse_union_plan") or
               (part.startswith("_attend") and re.search(r"\.add_input\(active_cmp", part))]
     if not gather or any("top_ready" not in part.partition("set_dependencies")[0] or
@@ -380,10 +418,19 @@ def audit_target_codegen(output, args):
         raise RuntimeError("target index sources must use sequence shards")
     if args.tp > 1:
         shard_reads = [part for part in fragments if part.startswith("index_shard_read")]
-        if len(shard_reads) != 4 or len(shard_merges) != 4:
-            raise RuntimeError("expected one shard exchange per index selection, including the coarse pool")
-        if any(".set_allow_early_resolve(true)" not in part for part in shard_reads):
-            raise RuntimeError("missing early resolve on index shard reads")
+        if len(shard_merges) != 4:
+            raise RuntimeError("expected one shard merge per index selection, including the coarse pool")
+        if shard_reads:
+            if len(shard_reads) != len(shard_merges):
+                raise RuntimeError("expected one staging read per index selection")
+            if any(".set_allow_early_resolve(true)" not in part for part in shard_reads):
+                raise RuntimeError("missing early resolve on index shard reads")
+        else:
+            for merge in shard_merges:
+                deps, _, _ = merge.partition("set_dependencies(")
+                if not ("_shard_merge" in merge and re.search(r"add_input\(ext_(row|pool)_win\)", merge)
+                        and ".set_allow_early_resolve(true)" in merge and len(re.findall(r"_deps_count\+\+\]", deps)) >= 3):
+                    raise RuntimeError("direct index merge must read the window after the scan and both peer waits")
         if "release_lane" not in text:
             raise RuntimeError("missing scoped index exchange acknowledgements")
 
