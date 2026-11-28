@@ -17,7 +17,7 @@ from config import (
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN,
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
-from sparse_attention import attend_window, gather_sparse_attention
+from sparse_attention import attend_window
 from qkv_proj_rope import qkv_quant, q_proj_rope, kv_proj, window_publish
 from o_proj import o_proj_hc_post, retire_prefill_signals
 from hc import hc_head_norm, hc_project, hc_sinkhorn, zero_bf16_padding
@@ -385,10 +385,7 @@ def prefill_swa_cp(
                 qa_row_tile=256, qb_row_tile=128,
             )
             attn_out = pl.create_tensor([Q_TILE, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-            gather_sparse_attention(
-                q, chunk_window_indices, window_cache, chunk_window_indices, window_cache,
-                attn_sink, attn_out, active, compressed_keys=0,
-            )
+            attend_window(q, chunk_window_indices, window_cache, attn_sink, attn_out, active)
             _chunk_output, projection_done = o_proj_hc_post(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],

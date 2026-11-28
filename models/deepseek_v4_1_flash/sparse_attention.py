@@ -692,16 +692,34 @@ def gather_sparse_attention(
     num_tokens: pl.Scalar[pl.INT32],
     compressed_keys: pl.constexpr,
 ):
-    """Attend H=32/64, D=512 packed caches with K=128 or 640 and both Vector lanes."""
+    """Select the window-only or compressed schedule using the caller's key count."""
+    if compressed_keys == 0:
+        attended = attend_window(query, window_indices, window, sink, output, num_tokens)
+    else:
+        attended = _attend_compressed(
+            query, window_indices, window, compressed_indices, compressed, sink, output, num_tokens, compressed_keys,
+        )
+    return attended
+
+
+@pl.jit.inline(auto_scope=False)
+def _attend_compressed(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    compressed_keys: pl.constexpr,
+):
+    """Attend to the packed window and compressed cache with both Vector lanes."""
     query = query[:num_tokens, :]
     active_output = output[:num_tokens, :]
     window_indices = window_indices[:num_tokens, :]
     compressed_indices = compressed_indices[:num_tokens, :]
-    if compressed_keys == 0:
-        query_waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
-        workers = pl.max(1, pl.min(SPARSE_VF_WORKER_TILE, (num_tokens + query_waves - 1) // query_waves))
-    else:
-        workers = pl.max(1, pl.min(num_tokens, SPARSE_VF_WORKER_TILE))
+    workers = pl.max(1, pl.min(num_tokens, SPARSE_VF_WORKER_TILE))
     workers = pl.min(workers, pl.system.available_cluster_count())
     parts = (WINDOW_KEYS + compressed_keys) // 128
     whole_tiles = ((num_tokens + workers - 1) // workers) * parts
