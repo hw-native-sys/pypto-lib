@@ -29,6 +29,124 @@ namespace dsv41::aux::markov_confidence {
 #undef get_block_idx
 #undef get_block_num
 
+namespace dsv41::aux::markov_projection {
+
+constexpr int RetainedColumns = 4 * VocabTile;
+constexpr int EmbeddingBytes = 8192;
+constexpr int TileWeightBytes = VocabTile * Rank * sizeof(bfloat16_t);
+static_assert(EmbeddingBytes + 4 * TileWeightBytes < 512 * 1024);
+
+#ifdef __DAV_CUBE__
+template <int NT>
+using MarkovWeight = typename VocabPanelPipeline<NT, Rank>::BM;
+
+template <int NT>
+__aicore__ inline void prime_panel(__gm__ bfloat16_t* weight, int tile)
+{
+    for (int part = 0; part < 2; ++part) {
+        MarkovWeight<NT> panel;
+        TASSIGN(panel, EmbeddingBytes + tile * TileWeightBytes + part * Chunk * NT * sizeof(bfloat16_t));
+        GM<bfloat16_t, Chunk, NT, Layout::DN> source(weight + part * Chunk, {Chunk, NT}, {Rank, NT});
+        TLOAD<TLoadL2Hint::NotAllocKeep>(panel, source);
+    }
+}
+
+__aicore__ inline void prime(__gm__ int64_t* args)
+{
+    auto* weight = data<bfloat16_t>(args, 1);
+    const int size = args[7];
+    const int tasks = (size + VocabTile - 1) / VocabTile;
+    int tile = 0;
+    for (int task = get_block_idx(); task < tasks; task += get_block_num(), ++tile) {
+        const int col = task * VocabTile;
+        const int width = size - col;
+        if (width == 32) prime_panel<32>(weight + col * Rank, tile);
+        else if (width == 64) prime_panel<64>(weight + col * Rank, tile);
+        else prime_panel<VocabTile>(weight + col * Rank, tile);
+    }
+}
+
+template <int NT>
+__aicore__ inline void score_retained(int tile)
+{
+    MatNZ<bfloat16_t, M, Chunk> embedding;
+    MarkovWeight<NT> panel;
+    Acc<NT> acc;
+    TASSIGN(acc, 0);
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const auto event = static_cast<event_t>(half);
+        TileLeft<bfloat16_t, M, Chunk> a;
+        TileRight<bfloat16_t, Chunk, NT> b;
+        TASSIGN(a, half * VocabL0SlotBytes);
+        TASSIGN(b, half * VocabL0SlotBytes);
+        TASSIGN(embedding, half * M * Chunk * sizeof(bfloat16_t));
+        TASSIGN(panel, EmbeddingBytes + tile * TileWeightBytes + half * Chunk * NT * sizeof(bfloat16_t));
+        TMOV(a, embedding);
+        TMOV(b, panel);
+        set_flag(PIPE_MTE1, PIPE_M, event);
+        wait_flag(PIPE_MTE1, PIPE_M, event);
+        if (half == 0) {
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
+            TMATMUL(acc, a, b);
+        } else {
+            TMATMUL_ACC(acc, acc, a, b);
+        }
+    }
+    using Payload = Tile<TileType::Vec, float, M, NT / 2>;
+    Payload logits;
+    const int slot = tile % 2;
+    const int ready = Ready + 2 * slot;
+    const int credit = Free + 2 * slot;
+    TASSIGN(logits, slot * M * (VocabTile / 2) * sizeof(float));
+    if (tile >= 2) {
+        wait_intra_block(PIPE_FIX, credit);
+        wait_intra_block(PIPE_FIX, credit + LaneEventOffset);
+    }
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    TINSERT<Payload, Acc<NT>, AccToVecMode::DualModeSplitN>(logits, acc, 0, 0);
+    set_intra_block(PIPE_FIX, ready);
+    set_intra_block(PIPE_FIX, ready + LaneEventOffset);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+}
+
+__aicore__ inline void run_retained(__gm__ int64_t* args)
+{
+    auto* enabled = data<int32_t>(args, 5);
+    dcci(enabled, SINGLE_CACHE_LINE);
+    if (*enabled == 0) return;
+    auto* input = data<bfloat16_t>(args, 0);
+    for (int part = 0; part < 2; ++part) {
+        MatNZ<bfloat16_t, M, Chunk> embedding;
+        TASSIGN(embedding, part * M * Chunk * sizeof(bfloat16_t));
+        GM<bfloat16_t, M, Chunk> src(input + part * Chunk, {M, Chunk}, {M, Rank});
+        TLOAD(embedding, src);
+    }
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    const int size = args[7];
+    const int tasks = (size + VocabTile - 1) / VocabTile;
+    int tile = 0;
+    for (int task = get_block_idx(); task < tasks; task += get_block_num(), ++tile) {
+        const int width = size - task * VocabTile;
+        if (width == 32) score_retained<32>(tile);
+        else if (width == 64) score_retained<64>(tile);
+        else score_retained<VocabTile>(tile);
+    }
+    for (int slot = 0; slot < 2 && slot < tile; ++slot) {
+        const int credit = Free + 2 * slot;
+        wait_intra_block(PIPE_FIX, credit);
+        wait_intra_block(PIPE_FIX, credit + LaneEventOffset);
+    }
+    pipe_barrier(PIPE_ALL);
+}
+#endif
+
+}  // namespace dsv41::aux::markov_projection
+
 namespace dsv41::aux {
 
 struct MarkovArgs {
@@ -81,23 +199,52 @@ __aicore__ inline void markov_embed(const __gm__ MarkovArgs& args, int step)
 }
 #endif
 
+#if defined(__DAV_CUBE__)
+__aicore__ inline bool shared_markov_weights(const __gm__ MarkovArgs& args)
+{
+    auto* first = pointer<int64_t>(args.score[0]);
+    auto* weight = data<bfloat16_t>(first, 1);
+    const int words = first[7];
+    if (words > Clusters * markov_projection::RetainedColumns) return false;
+    for (int step = 1; step < Steps; ++step) {
+        auto* next = pointer<int64_t>(args.score[step]);
+        if (next[7] != words || data<bfloat16_t>(next, 1) != weight) return false;
+    }
+    return true;
+}
+#endif
+
 // One 32-triplet native MIX invocation. Each of the five phases owns a
 // separate mailbox row so a faster peer cannot overwrite a live winner.
 __aicore__ inline void run_markov(const __gm__ MarkovArgs& args)
 {
     const auto start = get_sys_cnt();
-    for (int step = 0; step < Steps; ++step) {
-#if defined(__DAV_VEC__)
-        if (role() == 1 && get_block_idx() == 0) markov_embed(args, step);
+#if defined(__DAV_CUBE__)
+    const bool retain = shared_markov_weights(args);
+    if (retain) markov_projection::prime(pointer<int64_t>(args.score[0]));
 #endif
-        join();
-        markov_projection::mk_aux_markov_projection(pointer<int64_t>(args.score[step]));
-        join();
+#if defined(__DAV_VEC__)
+    if (role() == 2 && get_block_idx() == 0) markov_embed(args, 0);
+#endif
+    join();
+    for (int step = 0; step < Steps; ++step) {
+#if defined(__DAV_CUBE__)
+        if (retain) markov_projection::run_retained(pointer<int64_t>(args.score[step]));
+        else
+#endif
+            markov_projection::mk_aux_markov_projection(pointer<int64_t>(args.score[step]));
+        wait_vocab_workers();
 #if defined(__DAV_VEC__)
         if (role() == 2 && get_block_idx() == 1)
             markov_confidence::mk_aux_markov_confidence(pointer<int64_t>(args.confidence[step]));
 #endif
-        vocab_join(args.select[step], args.mesh, 1, args.mesh.phase + step);
+        vocab_join(args.select[step], args.mesh, 1, args.mesh.phase + step, false);
+#if defined(__DAV_VEC__)
+        // This lane already owns the winning ID. The fold rendezvous also
+        // retired the current confidence reader before embedding is reused.
+        if (step + 1 < Steps && role() == 2 && get_block_idx() == 0) markov_embed(args, step + 1);
+#endif
+        join();
     }
     finish(args.receipt, args.mesh.epoch, start);
 }

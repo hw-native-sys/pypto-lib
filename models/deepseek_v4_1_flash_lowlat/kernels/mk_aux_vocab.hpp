@@ -38,46 +38,85 @@ struct VocabJoin {
 };
 static_assert(sizeof(VocabJoin) == 48);
 
-__aicore__ inline void vocab_join(const __gm__ VocabJoin& args, const __gm__ Mesh& mesh, int rows, int phase)
+__aicore__ inline void wait_vocab_workers()
+{
+#if defined(__DAV_VEC__)
+    pipe_barrier(PIPE_MTE3);
+    dsb(DSB_DDR);
+    pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+#endif
+}
+
+#if defined(__DAV_VEC__)
+struct VocabWinner {
+    float score;
+    int token;
+};
+
+__aicore__ inline VocabWinner load_winner(__gm__ int32_t* pair, bool single)
+{
+    if (single) {
+        const auto words = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint64_t*>(pair), 0);
+        return {__builtin_bit_cast(float, static_cast<uint32_t>(words)), static_cast<int32_t>(words >> 32)};
+    }
+    dcci(pair, SINGLE_CACHE_LINE);
+    return {__builtin_bit_cast(float, pair[0]), pair[1]};
+}
+
+__aicore__ inline void send_one_pair(const __gm__ Mesh& mesh, __gm__ int32_t* pair, int phase, int link)
+{
+    if (link >= mesh.ranks - 1) return;
+    const int peer = link + (link >= mesh.rank);
+    auto* dst = peer_address(payload_slot<PairWords>(mesh, phase, mesh.rank), mesh, peer);
+    auto* wire = reinterpret_cast<__gm__ uint64_t*>(dst);
+    __builtin_cce_st_dev(__builtin_cce_ld_dev(reinterpret_cast<__gm__ uint64_t*>(pair), 0), wire, 0);
+    dsb(DSB_DDR);
+    auto* flag = peer_address(flag_slot(mesh, phase, mesh.rank), mesh, peer);
+    __builtin_cce_st_dev(mesh.epoch, flag, 0);
+    dsb(DSB_DDR);
+}
+#endif
+
+__aicore__ inline void vocab_join(const __gm__ VocabJoin& args, const __gm__ Mesh& mesh, int rows, int phase,
+                                 bool join_tail = true)
 {
 #if defined(__DAV_VEC__)
     const int block = get_block_idx();
     if (role() == 1 && block < rows) {
         fold_impl::mk_aux_fold_impl(pointer<int64_t>(args.fold));
+        dsb(DSB_DDR);
+        auto* score = pointer<int32_t>(args.scores) + block * PairWords;
+        auto* id = pointer<int32_t>(args.ids) + block * PairWords;
+        auto* pair = pointer<uint64_t>(args.local) + block;
+        // Rows share a line. An aligned device store publishes the score and
+        // ID together without dirtying adjacent slots in the scalar cache.
+        const auto score_bits = static_cast<uint32_t>(__builtin_cce_ld_dev(score, 0));
+        const auto token = static_cast<uint32_t>(__builtin_cce_ld_dev(id, 0));
+        const uint64_t words = score_bits | (static_cast<uint64_t>(token) << 32);
+        __builtin_cce_st_dev(words, pair, 0);
     }
 #endif
     join();
 #if defined(__DAV_VEC__)
-    if (role() == 1 && block == 0) {
-        auto* pair = pointer<int32_t>(args.local);
-        for (int row = 0; row < rows; ++row) {
-            auto* score = pointer<float>(args.scores) + row * PairWords;
-            auto* id = pointer<int32_t>(args.ids) + row * PairWords;
-            dcci(score, SINGLE_CACHE_LINE);
-            dcci(id, SINGLE_CACHE_LINE);
-            pair[2 * row] = __builtin_bit_cast(int32_t, *score);
-            pair[2 * row + 1] = *id;
-        }
-        dcci(pair, SINGLE_CACHE_LINE);
+    if (role() == 1) {
+        if (rows == 1) send_one_pair(mesh, pointer<int32_t>(args.local), phase, block);
+        else
+            send<PairWords>(mesh, pointer<int32_t>(args.local), phase, block);
     }
-#endif
-    join();
-#if defined(__DAV_VEC__)
-    if (role() == 1)
-        send<PairWords>(mesh, pointer<int32_t>(args.local), phase, block);
     // The row lanes may wait while other lanes are sending. The transfer
     // phase is finished by the join before any lane enters the next step.
     if (role() == 2 && block < rows) {
         auto* own = pointer<int32_t>(args.local) + 2 * block;
-        dcci(own, SINGLE_CACHE_LINE);
-        float score = __builtin_bit_cast(float, own[0]);
-        int token = own[1];
+        const bool single = rows == 1;
+        const auto local = load_winner(own, single);
+        float score = local.score;
+        int token = local.token;
         for (int peer = 0; peer < mesh.ranks; ++peer) {
             if (peer == mesh.rank || !wait_peer(mesh, phase, peer, block)) continue;
             auto* pair = payload_slot<PairWords>(mesh, phase, peer) + 2 * block;
-            dcci(pair, SINGLE_CACHE_LINE);
-            const auto other = __builtin_bit_cast(float, pair[0]);
-            const auto id = pair[1];
+            const auto next = load_winner(pair, single);
+            const auto other = next.score;
+            const int id = next.token;
             if (other > score || (other == score && id < token)) {
                 score = other;
                 token = id;
@@ -91,7 +130,7 @@ __aicore__ inline void vocab_join(const __gm__ VocabJoin& args, const __gm__ Mes
         dcci(out_score, SINGLE_CACHE_LINE);
     }
 #endif
-    join();
+    if (join_tail) join();
 }
 
 }  // namespace dsv41::aux
