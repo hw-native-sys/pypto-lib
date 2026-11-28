@@ -1882,7 +1882,6 @@ def _deepseek_select(
     indices: pl.Out[pl.Tensor],
     table: pl.Tensor,
     request_ids: pl.Tensor,
-    pool_counts: pl.Tensor,
     mode: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT64],
     sorted_index: pl.Scalar[pl.INT64],
@@ -1892,17 +1891,12 @@ def _deepseek_select(
 
 
 @pl.jit.extern(core_type="aiv", source=LI_SOURCE, include_dirs=LI_INCLUDES)
-def _deepseek_select_pool(
+def _rank_truncated_pool(
     scores: pl.Tensor,
     lengths: pl.Tensor,
-    indices: pl.Out[pl.Tensor],
-    table: pl.Tensor,
-    request_ids: pl.Tensor,
-    pool_counts: pl.Out[pl.Tensor],
+    indices: pl.InOut[pl.Tensor],
     mode: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT64],
-    sorted_index: pl.Scalar[pl.INT64],
-    page_rows: pl.Scalar[pl.INT64],
 ) -> pl.Tensor:
     ...
 
@@ -1922,51 +1916,40 @@ def deepseek_select_attention(
     native_sorted = pl.cast(sorted_index, pl.INT64)
     with pl.spmd(64, name_hint="qli_deepseek_attention_select"):
         _deepseek_select(
-            scores, lengths, physical, table, request_ids, lengths,
+            scores, lengths, physical, table, request_ids,
             ATTENTION, active, native_sorted, page_rows,
         )
 
 
 @pl.jit.inline(auto_scope=False)
-def deepseek_select_pool(
-    block_scores: pl.Tensor,
-    token_lengths: pl.Tensor,
-    pool_ids: pl.Tensor,
-    pool_counts: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-):
-    active = pl.cast(num_tokens, pl.INT64)
-    with pl.spmd(64, name_hint="qli_deepseek_pool_select"):
-        _deepseek_select_pool(
-            block_scores, token_lengths, pool_ids, block_scores, token_lengths, pool_counts,
-            POOL, active, 1, 128,
-        )
-
-
-@pl.jit.inline(auto_scope=False)
-def _publish_complete_pool(
+def _publish_pool_rows(
     lengths: pl.Tensor,
     ids: pl.Tensor,
     counts: pl.Tensor,
     active: pl.Scalar[pl.INT32],
+    may_truncate: pl.constexpr,
 ):
-    """Publish every visible block in chronological order when all can be retained."""
+    """Publish counts, all complete rows, and the padding beyond each ranked prefix."""
     rows = pl.tensor.dim(ids, 0)
     capacity = pl.tensor.dim(ids, 1)
     limit = pl.cast(pl.min(capacity, CANDIDATE_TOPK_BLOCKS) * CANDIDATE_BLOCK_SIZE, pl.INT32)
     row_lengths = pl.reshape(lengths, [1, rows])
     row_counts = pl.reshape(counts, [1, rows])
     workers = pl.max(1, pl.min(rows, pl.system.available_aiv_count()))
-    with pl.spmd(workers, name_hint="idx_complete_pool"):
+    with pl.spmd(workers, name_hint="idx_publish_pool_rows"):
         worker = pl.tile.get_block_idx()
         lanes = pl.tile.arange(0, [1, 256], dtype=pl.INT32)
         pl.system.cacheinvalid()
         for row in pl.range(worker, rows, workers):
-            count = pl.cast(0, pl.INT32)
+            length = pl.cast(0, pl.INT32)
             if row < active:
-                length = pl.min(limit, pl.max(0, pl.read(lengths, [row])))
-                count = pl.cast((length + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE, pl.INT32)
-            for begin in pl.range(0, capacity, 256):
+                length = pl.cast(pl.max(0, pl.read(lengths, [row])), pl.INT32)
+            count = pl.cast((pl.min(length, limit) + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE, pl.INT32)
+            first = pl.cast(0, pl.INDEX)
+            if may_truncate:
+                if length > limit:
+                    first = pl.cast(count, pl.INDEX)
+            for begin in pl.range(first, capacity, 256):
                 blocks = pl.add(lanes, pl.cast(begin, pl.INT32))
                 present = pl.tile.cmps(blocks, count, cmp_type=2)
                 selected = pl.tile.select(present, blocks, -1)
@@ -1979,6 +1962,20 @@ def _publish_complete_pool(
             row_ids = pl.add(pl.tile.arange(0, [1, 16], dtype=pl.INT32), pl.cast(begin, pl.INT32))
             active_counts = pl.tile.select(pl.tile.cmps(row_ids, active, cmp_type=2), count_tile, 0)
             pl.store(pl.set_validshape(active_counts, 1, width), [0, begin], row_counts)
+
+
+@pl.jit.inline(auto_scope=False)
+def deepseek_select_pool(
+    block_scores: pl.Tensor,
+    token_lengths: pl.Tensor,
+    pool_ids: pl.Tensor,
+    pool_counts: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    active = pl.cast(num_tokens, pl.INT64)
+    with pl.spmd(64, name_hint="qli_deepseek_pool_select"):
+        pool_ids = _rank_truncated_pool(block_scores, token_lengths, pool_ids, POOL, active)
+    _publish_pool_rows(token_lengths, pool_ids, pool_counts, num_tokens, True)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2036,7 +2033,7 @@ def select_qli(
         scores = pl.create_tensor([tokens, width], dtype=pl.BF16)
         keep = pl.min(pl.tensor.dim(pool_ids, 1), CANDIDATE_TOPK_BLOCKS)
         if capacity <= keep * CANDIDATE_BLOCK_SIZE:
-            _publish_complete_pool(lengths, pool_ids, pool_counts, active)
+            _publish_pool_rows(lengths, pool_ids, pool_counts, active, False)
             score_paged(
                 query, query_scale, raw_weights, key, key_scale, table,
                 request_ids, lengths, metadata, scores, active, scores, False,
