@@ -1,0 +1,105 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+
+#pragma once
+
+#include "mk1_stage_merge.hpp"
+#include "mk1_stage_oa.hpp"
+
+namespace mk1 {
+using namespace dsv41;
+
+constexpr int OaOwners = 16;
+constexpr int OWidth = 1024;
+constexpr int OHidden = 5120;
+constexpr int ObTile = 160;
+constexpr int ObChunk = 256;
+
+#ifdef __DAV_CUBE__
+using ObStage = ProjectionStage<ObTile, ObChunk, 0, ProjectionSlot>;
+
+__aicore__ inline void ob_weights(const int64_t* input, int block)
+{
+    const StageArgs args{input, block, Clusters};
+    auto* weight = mk1::data<F>(args, 14);
+    auto* scale = mk1::data<S>(args, 15);
+    const int col = block * ObTile;
+    ObStage stage;
+    for (int slot = 0; slot < OWidth / ObChunk; ++slot) {
+        const int k = slot * ObChunk;
+        stage.bind(slot);
+        using Matrix = GM<F, ObChunk, ObTile, Layout::NZ>;
+        using Scale = GM<S, ObChunk / Group, ObTile, Layout::MX_B_NN>;
+        Matrix block_w(weight + col * OWidth + k * 32, {ObChunk, ObTile}, {OWidth, OHidden});
+        Scale block_s(scale + col * (OWidth / Group) + (k / Group) * 16,
+                      {ObChunk / Group, ObTile}, {OWidth / Group, OHidden});
+        TLOAD<TLoadL2Hint::NotAllocKeep>(stage.weight, block_w);
+        TLOAD(stage.weight_scale, block_s);
+    }
+}
+
+__aicore__ inline void ob_compute(const int64_t* input, int block)
+{
+    const StageArgs args{input, block, Clusters};
+    auto* data = mk1::data<F>(args, 12);
+    auto* scales = mk1::data<S>(args, 13);
+    ObStage stage;
+    Acc<ObTile> acc;
+    TASSIGN(acc, 0);
+    MxCubePipeline cube;
+    cube.start();
+    for (int slot = 0; slot < OWidth / ObChunk; ++slot) {
+        const int offset = slot * ObChunk;
+        stage.bind(slot);
+        using Matrix = GM<F, M, ObChunk>;
+        using Scale = GM<S, M, ObChunk / Group, Layout::MX_A_ZZ>;
+        Matrix a(data + offset, {M, ObChunk}, {M, OWidth});
+        Scale sa(scales + (offset / Group) * M, {M, ObChunk / Group}, {M, OWidth / Group});
+        TLOAD(stage.activation, a);
+        TLOAD(stage.activation_scale, sa);
+        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+    }
+    for (int slot = 0; slot < OWidth / ObChunk; ++slot) stage.compute(acc, cube, slot);
+    cube.drain();
+    store_acc(acc, mk1::data<bfloat16_t>(args, 16) + block * ObTile, OHidden);
+}
+#endif
+
+__aicore__ inline void back(const int64_t* input, int block)
+{
+#ifdef __DAV_VEC__
+    const int sub = get_subblockid();
+    const int64_t merge[] = {input[0], input[1], input[2], input[3], input[4], input[5],
+                            input[6], input[7], input[8], input[9], 6, 8, 16, 16, 4096};
+    mk1_stage_merge::run({merge, 2 * block + sub, 2 * Clusters});
+#elif defined(__DAV_CUBE__)
+    if (block >= OaOwners) ob_weights(input, block);
+#endif
+    join();
+
+    if (block < OaOwners) {
+#ifdef __DAV_VEC__
+        if (sub == 0) {
+#endif
+            const int64_t oa[] = {input[8], input[9], input[10], input[11], input[7],
+                                  input[12], input[13], 4096, OWidth, 1};
+            mk1_stage_oa::run({oa, block, OaOwners});
+#ifdef __DAV_VEC__
+        }
+#elif defined(__DAV_CUBE__)
+        ob_weights(input, block);
+#endif
+    }
+    join();
+
+#ifdef __DAV_CUBE__
+    ob_compute(input, block);
+#endif
+}
+}
