@@ -254,3 +254,33 @@ __aicore__ inline void emit_resident(
 #endif
 
 }  // namespace dsv41::mesh_prenorm
+
+
+namespace dsv41::mesh_publication {
+
+inline constexpr int RmsPublished = 14;
+
+#ifdef __DAV_VEC__
+// Each vector lane calls once after issuing this layer's payload and scale stores.
+__aicore__ inline void publish_rms()
+{
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    dsb(DSB_DDR);
+    set_intra_block(PIPE_S, RmsPublished);
+}
+#endif
+
+#ifdef __DAV_CUBE__
+// The 32 Cubes call once before consuming the published RMS operands.
+// Independent weight loads can stay in flight during this rendezvous.
+__aicore__ inline void acquire_rms()
+{
+    wait_intra_block(PIPE_S, RmsPublished);
+    wait_intra_block(PIPE_S, RmsPublished + 16);
+    ffts_cross_core_sync(PIPE_FIX, pto::getFFTSMsg(0x0, pto::SYNC_AIC_FLAG));
+    wait_flag_dev(PIPE_S, pto::SYNC_AIC_FLAG);
+}
+#endif
+
+}  // namespace dsv41::mesh_publication
