@@ -14,13 +14,40 @@
 
 #if defined(__DAV_VEC__)
 namespace dsv41::mk2 {
-template <int N>
+template <int N, int PackedN>
+__aicore__ inline void load_down_panel(__gm__ uint8_t* panel, int offset, int slot)
+{
+    if constexpr (N == 160 && PackedN == 160) {
+        constexpr int bytes = StreamK * N / 4;
+        Tile<TileType::Vec, uint8_t, 1, bytes> packed;
+        TASSIGN(packed, slot * bytes);
+        GM<uint8_t, 1, bytes> source(panel + offset * N / 2 + get_subblockid() * bytes,
+                                     {1, bytes}, {1, bytes});
+        TLOAD(packed, source);
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
+    } else if constexpr (N == PackedN) {
+        stream_load<N, StreamK>(panel, offset, slot);
+    } else {
+        constexpr int Half = StreamK / 2;
+        constexpr int Pitch = StreamK * N / 4;
+        using Raw = Tile<TileType::Vec, uint8_t, Half, N / 2>;
+        using Dense = GlobalTensor<uint8_t, TileShape2D<uint8_t, Half, N / 2>,
+                                   BaseShape2D<uint8_t, Half, N / 2>>;
+        Raw raw;
+        TASSIGN(raw, slot * Pitch);
+        Dense source(panel + (offset + get_subblockid() * Half) * PackedN / 2);
+        TLOAD(raw, source);
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
+    }
+}
+
+template <int N, int PackedN = N>
 __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int step, bool last)
 {
     constexpr int Half = StreamK / 2;
     constexpr int RawPitch = StreamK * N / 4;
     constexpr int ConvertedPitch = (Half + 1) * N;
-    using Raw = Tile<TileType::Vec, uint8_t, Half, N / 2>;
+    using Raw = Tile<TileType::Vec, uint8_t, 1, RawPitch>;
     using NZ = Tile<TileType::Vec, F, Half, N, BLayout::ColMajor, Half, N,
                     SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
     const int raw_slot = step % RawSlots;
@@ -41,7 +68,7 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     if (next != nullptr) {
         set_flag(PIPE_V, PIPE_MTE2, raw_event);
         wait_flag(PIPE_V, PIPE_MTE2, raw_event);
-        stream_load<N, StreamK>(next, next_offset, raw_slot);
+        load_down_panel<N, PackedN>(next, next_offset, raw_slot);
     }
     set_flag(PIPE_V, PIPE_MTE3, converted_event);
     wait_flag(PIPE_V, PIPE_MTE3, converted_event);

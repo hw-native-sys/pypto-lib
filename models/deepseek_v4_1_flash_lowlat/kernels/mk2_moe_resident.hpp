@@ -24,20 +24,13 @@
 
 #include "mk2_nz_stream.hpp"
 #include "mk2_w2_continuous.hpp"
+#ifdef __DAV_CUBE__
+#include "mk2_gate_parallel.hpp"
+#endif
 
 // Keep the constituent kernels' arithmetic and packing unchanged. These
 // callable bodies use the enclosing resident task's logical block index.
 #ifdef __DAV_CUBE__
-namespace mk2_gate_cube {
-#define kernel_entry mk2_gate_scores_entry
-#include "moe_gate_scores.cpp"
-#undef kernel_entry
-}
-namespace mk2_shared_cube {
-#define kernel_entry mk2_shared_w13_entry
-#include "moe_shared_w13.cpp"
-#undef kernel_entry
-}
 namespace mk2_shared_down {
 #define kernel_entry mk2_shared_w2_entry
 #include "moe_shared_w2.cpp"
@@ -58,9 +51,13 @@ namespace mk2_route {
 #undef kernel_entry
 }
 namespace mk2_shared_activation {
+#pragma push_macro("get_block_idx")
+#undef get_block_idx
+#define get_block_idx(args) (get_block_idx() - 6)
 #define kernel_entry mk2_shared_activate_entry
 #include "moe_shared_activate.cpp"
 #undef kernel_entry
+#pragma pop_macro("get_block_idx")
 }
 #endif
 
@@ -189,8 +186,6 @@ __aicore__ void nz_up_entry(__gm__ int64_t* args)
 namespace {
 using namespace dsv41;
 using namespace dsv41::mk2;
-constexpr int GateWorkers = 4 * GatePanels;
-constexpr int SharedProjectionTiles = 2 * SharedWidth / 32;
 constexpr int SharedDownTiles = Width / SharedWidth;
 
 __aicore__ void routed_up(Lane& l)
@@ -206,12 +201,13 @@ __aicore__ void routed_up(Lane& l)
 #endif
 }
 
-__aicore__ void routed_down(Lane& l)
+__aicore__ void routed_down(Lane& l, W2PanelLayout layout)
 {
     auto* a = l.args;
+    const int columns = layout == W2PanelLayout::Contiguous160 ? Width / Clusters : LocalWidth;
     w2_continuous_entry(l.packet(a[RoutedPayload], a[RoutedScales], a[RoutedW2], a[RoutedS2],
         a[ExpertIds], a[Counts], a[Reverse], a[SharedOutput], a[Wire], RoutedWidth, Width, RouteSlots,
-        LocalWidth, Rows, 6, 1));
+        columns, Rows, 6, 1));
 }
 
 #ifdef __DAV_CUBE__
@@ -219,16 +215,28 @@ __aicore__ void gate_and_shared_up(Lane& lane)
 {
     auto* a = lane.args;
     const int block = lane.block;
-    if (block < GateWorkers) {
-        const int split = block / GatePanels;
-        const int col = block % GatePanels * 64;
-        mk2_gate_cube::score_panel<64, GatePanels>(data<bfloat16_t>(a, Normalized),
+    constexpr int GateCubes = 16;
+    if (block < GateCubes) {
+        constexpr int Panels = 4;
+        constexpr int Columns = Experts / Panels;
+        const int split = block / Panels;
+        const int col = block % Panels * Columns;
+        gate_parallel::score_panel<Columns, Panels>(data<bfloat16_t>(a, Normalized),
             data<bfloat16_t>(a, RouterWeight) + col * Width,
             data<float>(a, GateParts) + split * M * Experts + col, split * (Width / 4));
-    }
-    if (block < SharedProjectionTiles) {
-        mk2_shared_cube::mk2_shared_w13_entry(lane.packet(a[InputPayload], a[InputScales], a[SharedW1], a[SharedS1],
-            a[SharedW3], a[SharedS3], a[SharedGate], a[SharedUp], Width, SharedWidth));
+    } else {
+        const bool up = block >= 24;
+        const int panel = (block - GateCubes) % 8;
+        const int col = panel < 2 ? panel * 64 : 128 + (panel - 2) * 32;
+        auto* weight = data<F>(a, up ? SharedW3 : SharedW1);
+        auto* scale = data<S>(a, up ? SharedS3 : SharedS1);
+        auto* output = data<bfloat16_t>(a, up ? SharedUp : SharedGate) + col;
+        if (panel < 2)
+            project_fp8<64>(data<F>(a, InputPayload), data<S>(a, InputScales), weight, scale,
+                output, Width, SharedWidth, col, SharedWidth, 0, Width);
+        else
+            project_fp8<32>(data<F>(a, InputPayload), data<S>(a, InputScales), weight, scale,
+                output, Width, SharedWidth, col, SharedWidth, 0, Width);
     }
 }
 #elif defined(__DAV_VEC__)
@@ -244,19 +252,9 @@ __aicore__ void stage_shared_weights(Lane& lane)
     TLOAD<TLoadL2Hint::NormalPersistent>(scratch, up);
 }
 
-__aicore__ void route_and_shared_activate(Lane& lane)
-{
-    auto* a = lane.args;
-    if (lane.block == Router) {
-        mk2_route::mk2_route_entry(lane.packet(a[GateParts], a[Bias], a[Active], a[Ids], a[Weights], a[ExpertIds],
-            a[Counts], a[Tokens], a[RouteWeights], a[Reverse], Rows, Experts, 6, RouteSlots, 0,
-            __builtin_bit_cast(uint32_t, 1.5f), 8, lane.rank));
-    } else if (lane.block < SharedWidth / KTile) {
-        mk2_shared_activation::mk2_shared_activate_entry(lane.packet(a[SharedGate], a[SharedUp], a[Ones],
-            a[Active], a[SharedPayload], a[SharedScales], SharedWidth, 288));
-    }
-}
 #endif
+
+#include "mk2_parallel_phases.hpp"
 
 __aicore__ inline void normalize_mk2(Lane& lane, int role)
 {
@@ -292,10 +290,13 @@ __aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
 #endif
     lane.join(2);
 
-#ifdef __DAV_VEC__
-    if (role == 1) route_and_shared_activate(lane);
-#endif
+    route_rows(lane, role);
     lane.join(3);
+    if (empty_rank(lane)) {
+        shared_only(lane, role);
+        lane.complete();
+        return;
+    }
 
 #if defined(__DAV_VEC__)
     NzLut lut;
@@ -304,14 +305,14 @@ __aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
 #endif
     routed_up(lane);
 #ifdef __DAV_CUBE__
-    if (lane.block < SharedDownTiles) {
+    if (!shared_down_on_idle(lane) && lane.block < SharedDownTiles) {
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(a[SharedPayload], a[SharedScales], a[SharedW2],
             a[SharedS2], a[SharedOutput], Width));
     }
 #endif
     lane.join(4);
 
-    routed_down(lane);
+    routed_down(lane, launch ? launch->w2_layout : W2PanelLayout::Band640);
     lane.complete();
 }
 }  // namespace

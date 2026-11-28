@@ -53,7 +53,7 @@ __aicore__ inline void stream_experts(const DownProjection& p, int col)
     const int total = steps * p.active;
     if (total == 0) return;
     for (int slot = 0; slot < RawSlots; ++slot)
-        stream_load<NT, StreamK>(expert_panel(p, 0, col), slot * StreamK, slot);
+        load_down_panel<NT, NT>(expert_panel(p, 0, col), slot * StreamK, slot);
     for (int step = 0; step < total; ++step) {
         const int next = step + RawSlots;
         auto* panel = next < total ? expert_panel(p, next / steps, col) : nullptr;
@@ -173,6 +173,11 @@ __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args)
     for (int slot = 0; slot < p.active; ++slot) {
         row_offsets[slot] = live_rows;
         live_rows += p.counts[slot];
+    }
+
+    if (packed_width == 160) {
+        project_panel<160>(p, get_block_idx(args) * packed_width, row_offsets);
+        return;
     }
 
     const int band_panels = (packed_width + 255) / 256 + (packed_width % 256 == 192);

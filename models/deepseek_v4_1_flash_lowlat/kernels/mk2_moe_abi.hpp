@@ -51,6 +51,11 @@ static_assert(OuterGeneration == DescriptorCount && OuterRank + 1 == EntryWords)
 static_assert((ArgumentWords + PackWords) * sizeof(int64_t) + sizeof(Regions) / sizeof(Region) * sizeof(Tensor)
               <= LaneWords * sizeof(int64_t));
 
+enum class W2PanelLayout : uint8_t {
+    Band640,       // The existing 256/256/128-column groups.
+    Contiguous160  // Offline-packed 160-column panels in output order.
+};
+
 struct Mk2Args {
     __gm__ int64_t* descriptors;
     bool prenorm_ready = false;
@@ -58,6 +63,7 @@ struct Mk2Args {
     int64_t normalized = 0;
     int64_t input_payload = 0;
     int64_t input_scales = 0;
+    W2PanelLayout w2_layout = W2PanelLayout::Band640;
 };
 
 struct Lane {
