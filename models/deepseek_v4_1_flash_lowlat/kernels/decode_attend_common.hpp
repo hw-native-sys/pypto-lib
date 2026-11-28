@@ -460,7 +460,6 @@ __aicore__ inline void cube_attention(const Packet& args, int token, int head, i
     TMOV<STPhase::Final, Score, TileAcc<float, Heads, Keys>, AccToVecMode::SingleModeVec0>(scores, dot);
     set_intra_block(PIPE_FIX, ScoreReady);
     set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     wait_intra_block(PIPE_MTE1, ProbReady);
     Mat<Heads, Keys> p;
     TileLeft<B, Heads, Keys> prob;
@@ -474,15 +473,17 @@ __aicore__ inline void cube_attention(const Packet& args, int token, int head, i
     TASSIGN(weighted, 0);
     TMOV(prob, p);
     TEXTRACT(value, v, 0, 0);
+    // The vector lane may refill L1 once MTE1 has taken the operands.
+    set_intra_block(PIPE_MTE1, GatherFree);
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     TMATMUL<AccPhase::Final>(weighted, prob, value);
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     GM<float, Heads, Dim> out(result);
     TSTORE<STPhase::Final>(out, weighted);
     pipe_barrier(PIPE_ALL);
-    set_intra_block(PIPE_MTE1, GatherFree);
 }
 #endif
 }  // namespace

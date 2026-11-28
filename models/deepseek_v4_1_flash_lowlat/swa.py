@@ -16,7 +16,6 @@ import torch
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.config import HEAD_DIM, WINDOW
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS
 
 UNION_TILE = 160
@@ -154,7 +153,7 @@ def merge_attention_quant(
 ):
     """Merge partitions and encode the inverse-rotated heads for O-A."""
     padded = (heads + Q_TILE - 1) // Q_TILE * Q_TILE
-    workers = pl.min(2 * M_TILE * heads, pl.system.available_aiv_count())
+    workers = pl.min(rows * heads, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="swa_merge_chunks_quant", deps=[window_ready, compressed_ready],
                  allow_early_resolve=True) as ready:
         data, codes = _merge_attention_quant(numerator, stats, compressed, compressed_stats, sink, cos, sin,

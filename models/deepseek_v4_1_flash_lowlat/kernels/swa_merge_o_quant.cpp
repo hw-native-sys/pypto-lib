@@ -14,7 +14,7 @@ using namespace dsv41;
 
 #ifdef __DAV_VEC__
 namespace {
-constexpr int Cols = AttentionWidth / 2;
+constexpr int Cols = AttentionWidth;
 constexpr int Panels = Cols / KTile;
 using Head = Tile<TileType::Vec, bfloat16_t, 1, Cols>;
 using Encoded = Tile<TileType::Vec, F, 1, Cols>;
@@ -120,7 +120,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     TASSIGN(sine, SinUb);
     TASSIGN(encoded, PayloadUb);
     TASSIGN(scales, CodesUb);
-    const int panels = 2 * heads;
+    const int panels = heads;
     const int workers = get_block_num(args);
     using FP8Pad = Tile<TileType::Vec, F, M, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
     using U8Pad = Tile<TileType::Vec, uint8_t, M, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
@@ -146,9 +146,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     }
     for (int item = get_block_idx(args); item < active * panels; item += workers) {
-        const int row = item / panels, panel = item % panels, head = panel / 2;
+        const int row = item / panels, panel = item % panels, head = panel;
         const int col = panel * Cols;
-        const bool rotate = panel % 2 != 0;
+        const bool rotate = true;
         if (row < active) {
             const int win = row * AttentionWindowParts * padded + head;
             const int cmp = row * extra * padded + head;
@@ -157,9 +157,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
                 TLOAD(cosine, c);
                 TLOAD(sine, s);
             }
-            merge_attention_row(window + win * AttentionWidth + panel % 2 * Cols,
+            merge_attention_row(window + win * AttentionWidth,
                                 window_stats + win * AttentionStatsWidth,
-                                compressed + cmp * AttentionWidth + panel % 2 * Cols,
+                                compressed + cmp * AttentionWidth,
                                 compressed_stats + cmp * AttentionStatsWidth, sink[head], padded, extra,
                                 head_values);
         }

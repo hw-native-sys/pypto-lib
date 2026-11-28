@@ -81,7 +81,7 @@ def project_unrotated_query(
     latent = pl.create_tensor([M_TILE, Q_LORA], dtype=pl.BF16)
     latent, q, q_scale, q_quant = rms_quant(raw_q, raw_q, qnorm, counts, latent, Q_LORA, rows, 0, 1, projected)
     qb_workers = pl.min(q_width // 128, pl.system.available_cluster_count())
-    with pl.spmd(qb_workers, name_hint="q_b", deps=[q_quant, published], allow_early_resolve=True) as ready:
+    with pl.spmd(qb_workers, name_hint="q_b", deps=[q_quant], allow_early_resolve=True) as ready:
         query = _project(q, q_scale, qb, bscale, query, Q_LORA, q_width, 1, 0, 128, 0, q_width, 1)
     return query, cache, ready, published, latent, q_quant, q, q_scale
 

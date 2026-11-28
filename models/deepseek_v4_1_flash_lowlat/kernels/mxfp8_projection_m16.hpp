@@ -251,9 +251,12 @@ __aicore__ inline void project_fp8_acc(
     ProjectionStage<NT, StageK, Base, SlotBytes> stage;
     MxCubePipeline cube;
     cube.start();
+    ProjectionStage<NT, 256, Base, SlotBytes> prefetched_tail;
+    const bool has_tail_slot = full < Slots && (end - begin) % StageK == 256;
     for (int slot = 0; slot < Slots && slot < full; ++slot) {
         stage.prefetch(a, as, b, bs, k, n, col, begin + slot * StageK, slot);
     }
+    if (has_tail_slot) prefetched_tail.prefetch(a, as, b, bs, k, n, col, begin + full * StageK, full);
     for (int block = 0; block < full; ++block) {
         const int slot = block % Slots;
         stage.compute(acc, cube, slot);
@@ -272,7 +275,10 @@ __aicore__ inline void project_fp8_acc(
             offset += ProjectionK;
         }
     }
-    if (end - offset >= 256) {
+    if (has_tail_slot) {
+        prefetched_tail.compute(acc, cube, full);
+        offset += 256;
+    } else if (end - offset >= 256) {
         project_tail<NT, 256, Base, SlotBytes>(acc, cube, a, as, b, bs, k, n, col, offset);
         offset += 256;
     }
