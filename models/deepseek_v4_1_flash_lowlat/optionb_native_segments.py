@@ -1,0 +1,257 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Bind the resident rank tensors to the MK1, MK2 and Mesh packet ABIs."""
+
+from dataclasses import dataclass
+import ctypes as C
+import struct
+import time
+
+import torch
+
+from .optionb_native_runtime import DTYPE, View
+
+ROWS, WIDTH = 6, 5120
+SOURCES = (2, 8, 14, 20, 24, 28, 32, 36)
+TARGET = ((0, 1), (1, 2), (3, 8), (9, 14), (15, 20), (21, 24), (25, 28), (29, 32), (33, 36), (37, 40))
+
+
+@dataclass(frozen=True)
+class PacketRef:
+    index: int
+
+
+class Packets:
+    """Place every generated descriptor and packet in the rank's own HBM."""
+
+    def __init__(self, rank, lib):
+        self.rank = rank
+        self.lib = lib
+        self.descriptors = {}
+        self.packets = []
+
+    def add(self, fields):
+        fields = tuple(fields)
+        for field in fields:
+            if isinstance(field, View):
+                self.descriptors.setdefault(field, len(self.descriptors))
+        handle = PacketRef(len(self.packets))
+        self.packets.append(fields)
+        return handle
+
+    def put(self, data):
+        src = C.create_string_buffer(bytes(data))
+        view = self.rank.alloc((len(data),), *DTYPE["UINT8"])
+        self.rank.chip.copy_to(view.address, C.addressof(src), len(data))
+        return view.address
+
+    def seal(self):
+        count = len(self.descriptors)
+        storage = C.create_string_buffer(count * 128 + 64)
+        address = (C.addressof(storage) + 63) & ~63
+        if self.lib.abi_tensor_size() != 128:
+            raise RuntimeError("Unsupported native tensor ABI")
+        for view, i in self.descriptors.items():
+            shape = (C.c_uint32 * len(view.shape))(*view.shape)
+            self.lib.fill_tensor_layout(address + i * 128, view.address, shape, len(view.shape), view.dtype.value)
+        descriptor_base = self.put(C.string_at(address, count * 128))
+        offsets = []
+        total = 0
+        for fields in self.packets:
+            offsets.append(total)
+            total += ((len(fields) * 8 + 63) // 64) * 64
+        out = self.rank.alloc((total,), *DTYPE["UINT8"])
+        payload = bytearray(total)
+        for offset, fields in zip(offsets, self.packets, strict=True):
+            values = []
+            for field in fields:
+                if isinstance(field, View):
+                    values.append(descriptor_base + self.descriptors[field] * 128)
+                elif isinstance(field, PacketRef):
+                    values.append(out.address + offsets[field.index])
+                else:
+                    values.append(field)
+            struct.pack_into(f"<{len(values)}Q", payload, offset, *values)
+        memory = C.create_string_buffer(bytes(payload))
+        self.rank.chip.copy_to(out.address, C.addressof(memory), total)
+        return [out.address + offset for offset in offsets]
+
+
+def _named(persistent, prefix):
+    matches = [value for name, value in persistent.items() if name.startswith(prefix)]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one resident tensor starting with {prefix!r}")
+    return matches[0]
+
+
+class NativeSegments:
+    def __init__(self, rank, library, weights, ranges, cycles=1):
+        self.rank = rank
+        self.lib = C.CDLL(str(library))
+        self.acl = C.CDLL("libascendcl.so")
+        self.lib.align_and_launch.argtypes = [C.c_int, C.c_void_p, C.c_void_p]
+        self.lib.align_and_launch.restype = C.c_uint64
+        self.lib.abi_tensor_size.restype = C.c_uint64
+        self.lib.fill_tensor_layout.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_uint32, C.c_uint8]
+        self.lib.fill_tensor_layout.restype = None
+        self.acl.aclrtCreateStream.argtypes = [C.POINTER(C.c_void_p)]
+        self.acl.aclrtSynchronizeStreamWithTimeout.argtypes = [C.c_void_p, C.c_int32]
+        self.acl.aclrtDestroyStream.argtypes = [C.c_void_p]
+        self.stream = C.c_void_p()
+        self.packets = Packets(rank, self.lib)
+        self.receipts = {(bounds, cycle): rank.alloc((96, 8), *DTYPE["INT64"])
+                         for bounds in ranges for cycle in range(cycles)}
+        self.swa_top = rank.upload(torch.full((ROWS, 512), -1, dtype=torch.int32)) if ranges[0][0] == 0 else None
+        self.fault = rank.alloc((40, 2, 32), *DTYPE["INT32"])
+        self.fault_zero = torch.zeros(self.fault.shape, dtype=torch.int32)
+        self.work = self._workspace()
+        # Keep separate HBM allocations per layer. Identical fixture panels
+        # share their offline file mapping, but do not share a device cache key.
+        self.weights = {
+            int(layer): {name: rank.upload(value) for name, value in tensors.items()}
+            for layer, tensors in weights.items()
+        }
+        layer_packets = {bounds: self._segment(*bounds) for bounds in ranges}
+        addresses = self.packets.seal()
+        self.entries = {}
+        for (bounds, cycle), receipt in self.receipts.items():
+            packet = addresses[layer_packets[bounds].index]
+            self.entries[bounds, cycle] = self.packets.put(struct.pack("<QQII", packet, receipt.address,
+                                                                     2, bounds[1] - bounds[0]))
+        self._check(self.acl.aclrtCreateStream(C.byref(self.stream)), "create native segment stream")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._check(self.acl.aclrtDestroyStream(self.stream), "destroy native segment stream")
+
+    @staticmethod
+    def _check(code, label):
+        if code:
+            raise RuntimeError(f"{label} failed with ACL code {code}")
+
+    def _workspace(self):
+        result = {}
+        for dtype, entries in (
+            ("FLOAT32", {"attn_x": (16, 4, WIDTH), "attn_pre": (ROWS, 4), "post": (ROWS, 4),
+                         "comb": (ROWS, 16), "parts": (512, 32), "stream_sq": (ROWS, 20),
+                         "attn_z": (ROWS, WIDTH), "attn_sq": (ROWS, 32), "win": (ROWS * 5 * 16, 512),
+                         "ws": (ROWS * 5 * 16, 16), "sparse": (ROWS * 16 * 16, 512),
+                         "ss": (ROWS * 16 * 16, 16), "wire": (ROWS, WIDTH // 2),
+                         "weights": (ROWS, 8), "route_weights": (36, 16)}),
+            ("BFLOAT16", {"norm": (16, WIDTH), "rawq": (16, 1280), "rawkv": (16, 512),
+                          "qnorm": (16, 1280), "unrot": (16, 4096), "query": (16, 4096),
+                          "attn_wire": (16, WIDTH)}),
+            ("FP8E4M3FN", {"a": (16, WIDTH), "q": (16, 1280), "mdata": (1, 16, 4096), "odata": (16, 1024)}),
+            ("UINT8", {"sa": (1, 2560), "sq": (1, 640), "mscale": (1, 1, 2048),
+                       "oscale": (1, 512), "mk2_workspace": (2 * 1024 * 1024,)}),
+            ("INT32", {"ids": (ROWS, 8), "experts": (1, 64), "counts": (1, 64),
+                       "tokens": (36, 16), "reverse": (ROWS, 8)}),
+            ("INT64", {"packets": (96, 256), "mk2_receipts": (96, 8)}),
+        ):
+            for name, shape in entries.items():
+                result[name] = self.rank.alloc(shape, *DTYPE[dtype])
+        return result
+
+    def _hc(self, x, weight, scale, bias, pre):
+        w = self.work
+        linear = self.packets.add((x, weight, w["parts"], ROWS, 16))
+        stats = self.packets.add((x, w["stream_sq"], ROWS))
+        eps = struct.unpack("<I", struct.pack("<f", 1e-6))[0]
+        coeff = self.packets.add((w["parts"], w["stream_sq"], scale, bias, pre, w["post"],
+                                  w["comb"], ROWS, eps, 20, 32, 16))
+        return self.packets.add((linear, stats, coeff))
+
+    def _mesh(self, which, layer, wire, residual, pre, out, z, squares):
+        w, q, p = self.work, self.rank.windows, self.rank.persistent
+        epoch = p["epoch_base"].at(0).address
+        rank, context = self.rank.rank, self.rank.context
+        inbox, signal = q[f"{which}_rs"].address, q[f"{which}_sig"].address
+        send = self.packets.add((wire.address, inbox, signal, epoch, rank, 8, ROWS, 2, WIDTH // 2,
+                                 layer, context, context, 2, 0))
+        post = self.packets.add((wire.address, inbox, signal, residual.address, w["post"].address,
+                                 w["comb"].address, epoch, out.address, pre.address, z.address, squares.address,
+                                 rank, 8, ROWS, layer, self.fault.at(layer).at(which == "m").address, 2, 0))
+        return send, post
+
+    def _layer(self, lid):
+        q, p, w = self.rank.views, self.rank.persistent, self.work
+        x, z, squares, pre = (p[f"carry_{key}"].at(lid) for key in ("x", "z", "squares", "pre"))
+        x_next, z_next, sq_next, pre_next = (p[f"carry_{key}"].at(lid + 1) for key in ("x", "z", "squares", "pre"))
+        active = _named(p, "active_inline")
+        cos = _named(p, "target_cos_inline").at(min(lid // 2, 1))
+        sin = _named(p, "target_sin_inline").at(min(lid // 2, 1))
+        slots = _named(p, "slots_inline").at(lid)
+        union = _named(p, "window_inline").at(lid)
+        key_positions = _named(p, "key_positions_inline")
+        positions = _named(p, "positions_inline")
+        top = self.swa_top if lid < 2 else _named(p, "top_bank_inline").at(
+            max(i for i, owner in enumerate(SOURCES) if owner <= lid)
+        )
+        kv = q["cmp"].at(min(3, max(0, (lid - 2) // 6)) if lid < 20 else 3)
+        cache = q["cache"].at(lid)
+        cache = View(cache.address, (256, 544), cache.dtype, cache.itemsize)
+        weights = self.weights[lid]
+
+        def layer(name):
+            return q[name].at(lid)
+
+        if lid == 1:
+            x = p["engram_x"]
+        setup = self.packets.add((x.address, pre.address, z.address, squares.address)) if lid < 2 else 0
+        hc0 = self._hc(x, layer("linear"), layer("gain"), layer("bias"), w["attn_pre"])
+        mk1 = self.packets.add((
+            z, squares, layer("norm"), active, w["norm"], w["a"], w["sa"],
+            weights["qa"], weights["sa"], weights["kv"], weights["skv"], w["rawq"], w["rawkv"],
+            layer("qnorm"), w["qnorm"], w["q"], w["sq"], layer("qb"), layer("sb"), w["unrot"],
+            layer("kvnorm"), cos, sin, slots, cache, w["query"],
+            w["win"], w["ws"], w["sparse"], w["ss"], layer("sink"), w["mdata"], w["mscale"],
+            layer("wa"), layer("swa_scale"), w["odata"], w["oscale"], layer("wb"), layer("swb"),
+            w["attn_wire"], union, key_positions, positions, kv, top,
+        ))
+        send0, post0 = self._mesh("a", lid, w["attn_wire"], x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"])
+        hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next)
+        mk2 = self.packets.add((
+            w["attn_z"], w["attn_sq"], layer("ffn_norm"), active, q["ones"], layer("ffn_router"),
+            layer("ffn_router_bias"), layer("ffn_shared_w1"), layer("ffn_shared_s1"), layer("ffn_shared_w3"),
+            layer("ffn_shared_s3"), layer("ffn_shared_w2"), layer("ffn_shared_s2"),
+            weights["w1"], layer("ffn_s1"), weights["w3"], layer("ffn_s3"), weights["w2"], layer("ffn_s2"),
+            w["ids"], w["weights"], w["experts"], w["counts"], w["tokens"], w["route_weights"],
+            w["reverse"], w["wire"], w["packets"], w["mk2_receipts"], w["mk2_workspace"], lid + 1, self.rank.rank,
+        ))
+        send1, post1 = self._mesh("m", lid, w["wire"], w["attn_x"], pre_next, x_next, z_next, sq_next)
+        return (mk1, mk2, hc0, hc1, send0, post0, send1, post1, setup)
+
+    def _segment(self, begin, end):
+        return self.packets.add(item for i in range(begin, end) for item in self._layer(i))
+
+    def reset(self):
+        self.rank.copy_to(self.fault, self.fault_zero)
+
+    def run(self, bounds, cycle=0):
+        start = self.lib.align_and_launch(self.rank.device, self.entries[bounds, cycle], self.stream)
+        if not start:
+            raise RuntimeError("Native rank alignment failed")
+        self._check(self.acl.aclrtSynchronizeStreamWithTimeout(self.stream, 12000), "native segment completion")
+        return start, time.monotonic_ns()
+
+    def validate(self, bounds, cycle=0):
+        error = torch.empty_like(self.fault_zero)
+        self.rank.copy_from(self.fault, error)
+        if bool(torch.any(error)):
+            raise AssertionError(error.nonzero().tolist())
+        stamp = torch.empty((96, 8), dtype=torch.int64)
+        self.rank.copy_from(self.receipts[bounds, cycle], stamp)
+        if not torch.equal(stamp[:, 2], torch.arange(1, 97)) or not bool(torch.all(stamp[:, 7] == bounds[1] - bounds[0])):
+            raise AssertionError("Missing or incomplete native segment lanes")
+        return {"native_device_ns": int(stamp[:, 1].max() - stamp[:, 0].min()),
+                "mk1_ns": int(stamp[:, 3].max()), "mk2_ns": int(stamp[:, 4].max()),
+                "mesh_ns": int(stamp[:, 5].max()), "hc_ns": int(stamp[:, 6].max())}

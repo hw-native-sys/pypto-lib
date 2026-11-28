@@ -482,6 +482,48 @@ def check(g):
         assert state.valid == valid
 
 
+def optionb_cycle_plan(full_target=False):
+    """Return ordered stock and native phases at the DSpark layer boundaries."""
+    from models.deepseek_v4_1_flash_lowlat.optionb_native_segments import TARGET
+
+    if not full_target:
+        return (
+            ("stock", (0, 3, True, False)), ("native", (3, 8)), ("stock", (8, LAYERS, False, True)),
+        )
+    plan = [("aux", (0, 0, True, False)), ("native", TARGET[0]), ("aux", (1, 2, False, False, 1))]
+    for start, end in TARGET[1:]:
+        plan.append(("native", (start, end)))
+        if end < LAYERS:
+            plan.append(("source", (end, end + 1, False, False)))
+    plan.append(("aux", (37, LAYERS, False, True, 2)))
+    return tuple(plan)
+
+
+def run_optionb_cycle_rank(rank, layout, stock_phase, native, *, before_launch, cycle=None, validate_receipts=True):
+    """Run the opt-in hybrid cycle on the same HBM and IPC windows as stock.
+
+    Each stock phase and native MIX grid settles before ownership passes to
+    the next phase. The callback coordinates launch entry across the ranks.
+    """
+    from models.deepseek_v4_1_flash_lowlat.optionb_native_runtime import enabled
+
+    if not enabled():
+        raise RuntimeError("Set DSPARK_OPTIONB_NATIVE=1 to run a hybrid DSpark cycle")
+    plan = optionb_cycle_plan(layout.get("full_target", False))
+    stamps = []
+    if validate_receipts:
+        native.reset()
+    for stage, (kind, parameters) in enumerate(plan):
+        before_launch(stage)
+        if kind == "native":
+            stamps.append(native.run(parameters, cycle or 0))
+        else:
+            args = rank.stock_arguments(layout, cycle=cycle, phase=parameters)
+            stamps.append(rank.run(stock_phase, args))
+    receipts = {params: native.validate(params) for kind, params in plan if kind == "native"} if validate_receipts else {}
+    return stamps, receipts
+
+
 if __name__ == "__main__":
     validate(dspark_cycle, build, check, distributed=True, comm_modes=COMM_MODES, audit=audit_cycle_codegen,
              variants={"cycles": CYCLES, "draft_final": (1, 0), "use_union_kv": (0, 1),

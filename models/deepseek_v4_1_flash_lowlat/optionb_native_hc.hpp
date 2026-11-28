@@ -1,0 +1,74 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include "tensor.h"
+#include "intrinsic.h"
+#include <pto/pto-inst.hpp>
+
+#if defined(__CCE_AICORE__)
+#define get_block_idx(args) get_block_idx()
+#define get_block_num(args) 16
+#if defined(__DAV_CUBE__)
+namespace optionb_hc_linear {
+#define kernel_entry optionb_hc_linear_entry
+#include "kernels/hc_linear.cpp"
+#undef kernel_entry
+}
+#elif defined(__DAV_VEC__)
+namespace optionb_hc_rms {
+#define kernel_entry optionb_hc_rms_entry
+#include "kernels/hc_stream_rms.cpp"
+#undef kernel_entry
+}
+#undef get_block_num
+#define get_block_num(args) 6
+namespace optionb_hc_coeff {
+#define kernel_entry optionb_hc_coeff_entry
+#include "kernels/hc_sinkhorn.cpp"
+#undef kernel_entry
+}
+#endif
+#undef get_block_num
+#undef get_block_idx
+
+namespace optionb {
+
+struct HcProjectionPacket {
+    uint64_t linear_args;
+    uint64_t stream_rms_args;
+    uint64_t coefficient_args;
+};
+
+__aicore__ inline void hc_projection(const __gm__ HcProjectionPacket &args, int cluster, int role)
+{
+#ifdef __DAV_CUBE__
+    if (cluster < 16)
+        optionb_hc_linear::optionb_hc_linear_entry(reinterpret_cast<__gm__ int64_t *>(args.linear_args));
+#elif defined(__DAV_VEC__)
+    if (role == 1 && cluster < 16)
+        optionb_hc_rms::optionb_hc_rms_entry(reinterpret_cast<__gm__ int64_t *>(args.stream_rms_args));
+#endif
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+    pto::SYNCALL<pto::SyncCoreType::Mix>();
+#ifdef __DAV_VEC__
+    if (role == 1 && cluster < 6)
+        optionb_hc_coeff::optionb_hc_coeff_entry(reinterpret_cast<__gm__ int64_t *>(args.coefficient_args));
+#endif
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+    pto::SYNCALL<pto::SyncCoreType::Mix>();
+}
+
+}  // namespace optionb
+#endif
