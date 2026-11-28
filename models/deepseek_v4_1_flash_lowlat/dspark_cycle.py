@@ -378,8 +378,9 @@ def audit_cycle_codegen(output, args):
                 raise RuntimeError(f"missing Markov {symbol}")
         if args.tp == 8:
             waiters = [frag for name, frag in graph if name.startswith("defer_peer_group") and frag in recurrence]
-            if len(waiters) != 4:
-                raise RuntimeError("expected two 4+3 Markov wait groups for reuse and readiness")
+            expected_waiters = 2 if "_argmax_peer_publish" in recurrence else 4
+            if len(waiters) != expected_waiters:
+                raise RuntimeError("invalid Markov peer wait and lane-reuse group count")
             bounds = set()
             for path in orch.parent.parent.glob("ptoas/defer_peer_group*.pto"):
                 for low, high in re.findall(r" = %c(\d+)_index to %c(\d+)_index step %c1_index", path.read_text()):

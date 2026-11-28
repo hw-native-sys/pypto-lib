@@ -17,7 +17,7 @@ from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.collectives import (
-    LANES, allgather_publish, release_lane, wait_peers_after, wait_reuse_after,
+    LANES, AUX_MESH_POLL, allgather_publish, release_lane, wait_peers_after, wait_reuse_after,
 )
 from models.deepseek_v4_1_flash_lowlat.compressor import FIXTURE_HISTORY, bf16_projection
 from models.deepseek_v4_1_flash_lowlat.config import (
@@ -85,6 +85,19 @@ def _shard_merge(
     page_rows: pl.Scalar[pl.INDEX], page_count: pl.Scalar[pl.INDEX], history: pl.Scalar[pl.INDEX],
     ratio: pl.Scalar[pl.INDEX], physical: pl.Scalar[pl.INDEX], rank: pl.Scalar[pl.INT32],
     offset: pl.Scalar[pl.INDEX], lanes: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return ids
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "index_shard_mesh_merge.cpp", include_dirs=(pto_isa_include_dir(),))
+def _shard_mesh_merge(
+    local: pl.Tensor, request: pl.Tensor, pages: pl.Tensor, ids: pl.Out[pl.Tensor],
+    window: pld.DistributedTensor, state: pl.Tensor, signal: pld.DistributedTensor,
+    rows: pl.Scalar[pl.INDEX], keep: pl.Scalar[pl.INDEX], sources: pl.Scalar[pl.INDEX],
+    page_rows: pl.Scalar[pl.INDEX], page_count: pl.Scalar[pl.INDEX], history: pl.Scalar[pl.INDEX],
+    ratio: pl.Scalar[pl.INDEX], physical: pl.Scalar[pl.INDEX], rank: pl.Scalar[pl.INT32],
+    offset: pl.Scalar[pl.INDEX], lanes: pl.Scalar[pl.INDEX],
+    section: pl.Scalar[pl.INDEX], poll: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     return ids
 
@@ -202,6 +215,16 @@ def collect_query_ids(
     return out, ready
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "index_send_rows.cpp", include_dirs=(pto_isa_include_dir(),))
+def _put_index_rows(
+    local: pl.Tensor, window: pld.DistributedTensor, signal: pld.DistributedTensor, epoch: pl.Tensor,
+    rank: pl.Scalar[pl.INT32], tp: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+    words: pl.Scalar[pl.INDEX], section: pl.Scalar[pl.INDEX], step: pl.Scalar[pl.INT32],
+    window_ctx: pl.Scalar[pl.UINT64], signal_ctx: pl.Scalar[pl.UINT64],
+):
+    pass
+
+
 @pl.jit.inline(auto_scope=False)
 def merge_index_rows(
     local: pl.Tensor, window: pld.DistributedTensor, signal: pld.DistributedTensor, request: pl.Tensor,
@@ -216,15 +239,30 @@ def merge_index_rows(
     if mode == "seq_shard":
         sharded = True
     if sharded and tp > 1:
-        sent = allgather_publish(local, window, signal, rank, state, tp, rows, 2 * keep, 2 * keep,
-                          scanned, 0, section, tp, 3 * tp, reusable, offset)
-        low, high = wait_peers_after(signal, rank, state, tp, section, 3 * tp, 0, offset, sent)
         merge_offset = pl.cast(offset, pl.INT32)
-        with pl.spmd(rows, name_hint="index_shard_merge", deps=[low, high, scanned],
-                     allow_early_resolve=True) as selection:
-            out = _shard_merge(local, request, pages, out, window, state, rows, keep, tp,
-                                page_rows, page_count, history, ratio, physical, rank, merge_offset, LANES)
-        merged_task = selection
+        if AUX_MESH_POLL:
+            window_ctx = pld.system.get_comm_ctx(window)
+            signal_ctx = pld.system.get_comm_ctx(signal)
+            workers = pl.min(tp - 1, pl.system.available_aiv_count())
+            with pl.spmd(workers, name_hint="ag_put", deps=[scanned, reusable],
+                         allow_early_resolve=True):
+                _put_index_rows(local, window, signal, state, rank, tp, rows, 2 * keep,
+                                section, merge_offset, window_ctx, signal_ctx)
+            with pl.spmd(rows, name_hint="index_shard_merge", deps=[scanned],
+                         allow_early_resolve=True) as polled:
+                out = _shard_mesh_merge(local, request, pages, out, window, state, signal, rows, keep, tp,
+                                        page_rows, page_count, history, ratio, physical, rank, merge_offset, LANES,
+                                        section, 1)
+            merged_task = polled
+        else:
+            sent = allgather_publish(local, window, signal, rank, state, tp, rows, 2 * keep, 2 * keep,
+                                     scanned, 0, section, tp, 3 * tp, reusable, offset)
+            low, high = wait_peers_after(signal, rank, state, tp, section, 3 * tp, 0, offset, sent)
+            with pl.spmd(rows, name_hint="index_shard_merge", deps=[low, high, scanned],
+                         allow_early_resolve=True) as selection:
+                out = _shard_merge(local, request, pages, out, window, state, rows, keep, tp,
+                                   page_rows, page_count, history, ratio, physical, rank, merge_offset, LANES)
+            merged_task = selection
     else:
         with pl.spmd(rows, name_hint="index_local_merge", deps=[scanned], allow_early_resolve=True) as selection:
             out = _merge(local, request, pages, out, rows, keep, 1,

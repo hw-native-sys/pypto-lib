@@ -454,11 +454,17 @@ def audit_target_codegen(output, args):
             if any(".set_allow_early_resolve(true)" not in part for part in shard_reads):
                 raise RuntimeError("missing early resolve on index shard reads")
         else:
+            native_index = "_put_index_rows" in text
+            required = 1 if native_index else 3
             for merge in shard_merges:
                 deps, _, _ = merge.partition("set_dependencies(")
-                if not ("_shard_merge" in merge and re.search(r"add_input\(ext_(row|pool)_win\)", merge)
-                        and ".set_allow_early_resolve(true)" in merge and len(re.findall(r"_deps_count\+\+\]", deps)) >= 3):
-                    raise RuntimeError("direct index merge must read the window after the scan and both peer waits")
+                source = re.search(r"add_input\(ext_(row|pool)_win\)", merge)
+                count = len(re.findall(r"_deps_count\+\+\]", deps))
+                if not (re.search(r"_shard_(?:mesh_)?merge", merge) and source and ".set_allow_early_resolve(true)" in merge
+                        and count >= required):
+                    raise RuntimeError("direct index merge is missing its receive window or readiness")
+                if native_index and not re.search(r"add_input\(ext_i_sig\)", merge):
+                    raise RuntimeError("native index merge is missing peer epochs")
         if "release_lane" not in text:
             raise RuntimeError("missing scoped index exchange acknowledgements")
 

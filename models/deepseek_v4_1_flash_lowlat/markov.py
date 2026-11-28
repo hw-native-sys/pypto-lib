@@ -83,7 +83,7 @@ def markov_sample(
             score, token = rank_argmax(scores, ids, enabled, score, token, global_base, 1)
         next_id = pl.create_tensor([1, PAIR_WORDS], dtype=pl.INT32)
         sent = publish_argmax(score, token, pairs, signal, rank, epoch, tp, 1, local, offset + step)
-        next_id = reduce_argmax(score, token, pairs, signal, next_id, rank, epoch, tp, 1, sent, offset + step)
+        next_id = reduce_argmax(score, token, pairs, signal, next_id, rank, epoch, tp, 1, sent, offset + step, local)
         previous = next_id
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_store_winner", allow_early_resolve=True):
         pl.write(drafts, [DSPARK_SPEC_TOKENS - 1, 0], pl.read(previous, [0, 0]))

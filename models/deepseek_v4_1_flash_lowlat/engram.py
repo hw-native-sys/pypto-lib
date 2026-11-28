@@ -17,7 +17,9 @@ import pypto.language.distributed as pld
 import torch
 from golden import ScalarSpec, TensorSpec
 
-from models.deepseek_v4_1_flash_lowlat.collectives import LANES, allgather_publish, rank_sum, release_lane, wait_peers_after, wait_reuse_after
+from models.deepseek_v4_1_flash_lowlat.collectives import (
+    LANES, AUX_MESH_POLL, allgather_publish, rank_sum, release_lane, wait_peers_after, wait_reuse_after,
+)
 from models.deepseek_v4_1_flash_lowlat.config import D, ENGRAM_CLAMP, ENGRAM_K, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.projection import project, quantize
@@ -168,22 +170,44 @@ def engram_gate_apply(
             pl.write(wire, [0, 2 * item], pl.read(local, [item, 0]))
             pl.write(wire, [0, 2 * item + 1], pl.read(local, [item, 1]))
         for peer in pl.range(tp):
-            pld.tile.remote_store(wire, target=stats, peer=peer, offsets=[slot, 0])
-            pld.system.notify(target=stats_signal, peer=peer, offsets=[slot, 0], value=epoch, op=pld.NotifyOp.Set)
-    peers_low, peers_high = wait_peers_after(stats_signal, rank, epoch_state, tp, 0, tp, 0, epoch_offset, sent)
+            if not AUX_MESH_POLL or peer != rank:
+                pld.tile.remote_store(wire, target=stats, peer=peer, offsets=[slot, 0])
+                pld.system.notify(target=stats_signal, peer=peer, offsets=[slot, 0], value=epoch, op=pld.NotifyOp.Set)
+    stats_ready = sent
+    if AUX_MESH_POLL:
+        stats_ready = dot_ready
+    peers_low = pl.system.task_invalid()
+    peers_high = pl.system.task_invalid()
+    if not AUX_MESH_POLL:
+        peers_low, peers_high = wait_peers_after(stats_signal, rank, epoch_state, tp, 0, tp, 0, epoch_offset, sent)
     gates = pl.create_tensor([stat_rows, STATS_WIDTH], dtype=pl.FP32)
-    with pl.spmd(stat_rows, name_hint="engram_gate", deps=[sent, peers_low, peers_high],
+    with pl.spmd(stat_rows, name_hint="engram_gate", deps=[stats_ready, peers_low, peers_high],
                  allow_early_resolve=True) as gate_ready:
         item = pl.tile.get_block_idx()
-        lane_base = (pl.read(epoch_state, [0]) + epoch_offset - 1) % LANES * tp
-        square_sum = pl.read(stats, [lane_base, 2 * item])
-        dot_value = pl.read(stats, [lane_base, 2 * item + 1])
-        for source in pl.range(1, tp):
-            square_sum = square_sum + pl.read(stats, [lane_base + source, 2 * item])
-            dot_value = dot_value + pl.read(stats, [lane_base + source, 2 * item + 1])
+        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
+        lane_base = (epoch - 1) % LANES * tp
+        x_square = pl.read(xsq, [item, 0])
+        square_sum = pl.cast(0.0, pl.FP32)
+        dot_value = pl.cast(0.0, pl.FP32)
+        own_square = pl.read(local, [item, 0])
+        own_dot = pl.read(local, [item, 1])
+        for source in pl.range(tp):
+            key_square = own_square
+            dot = own_dot
+            if not AUX_MESH_POLL or source != rank:
+                if AUX_MESH_POLL and tp > 1:
+                    pld.system.wait(stats_signal, [lane_base + source, 0], epoch, cmp=pld.WaitCmp.Ge)
+                key_square = pl.read(stats, [lane_base + source, 2 * item])
+                dot = pl.read(stats, [lane_base + source, 2 * item + 1])
+            if source == 0:
+                square_sum = key_square
+                dot_value = dot
+            else:
+                square_sum = square_sum + key_square
+                dot_value = dot_value + dot
         unit = pl.full([1, STATS_WIDTH], dtype=pl.FP32, value=0.0)
         k2 = pl.add(unit, square_sum * D_INV + RMS_EPS)
-        x2 = pl.add(unit, pl.read(xsq, [item, 0]) * D_INV + RMS_EPS)
+        x2 = pl.add(unit, x_square * D_INV + RMS_EPS)
         signal = pl.mul(pl.rsqrt(k2), pl.rsqrt(x2))
         signal = pl.mul(signal, dot_value * DOT_SCALE)
         magnitude = pl.sqrt(pl.maximum(pl.abs(signal), ENGRAM_CLAMP))
@@ -191,27 +215,43 @@ def engram_gate_apply(
         if dot_value < 0.0:
             signed = pl.neg(magnitude)
         gates[item : item + 1, :] = pl.recip(pl.add(pl.exp(pl.neg(signed)), 1.0))
-    values_low, values_high = wait_peers_after(value_signal, rank, epoch_state, tp, 0, 2 * tp, 0,
-                                               epoch_offset, value_sent)
+    values_low = pl.system.task_invalid()
+    values_high = pl.system.task_invalid()
     tiles = D // VALUE_TILE
     workers = pl.min(stat_rows * tiles, 2 * pl.system.available_cluster_count())
+    applied_after = pl.system.task_invalid()
+    if AUX_MESH_POLL and tp > 1:
+        workers = pl.min(workers, 32)
+        applied_after = value_sent
+    else:
+        values_low, values_high = wait_peers_after(value_signal, rank, epoch_state, tp, 0, 2 * tp, 0,
+                                                   epoch_offset, value_sent)
     with pl.spmd(workers, name_hint="engram_apply",
-                 deps=[gate_ready, projected_ready, values_low, values_high], allow_early_resolve=True) as consumed:
-        lane_num = (pl.read(epoch_state, [0]) + epoch_offset - 1) % LANES
+                 deps=[gate_ready, projected_ready, applied_after, values_low, values_high],
+                 allow_early_resolve=True) as consumed:
+        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
+        lane_num = (epoch - 1) % LANES
+        waited = pl.cast(0, pl.INT32)
         for item in pl.range(pl.tile.get_block_idx(), stat_rows * tiles, workers):
             row = item // tiles
             col = item % tiles * VALUE_TILE
             owner = col // width
             band_col = col % width
             token_row = row // HC_MULT
+            old = pl.load(flat, [row, col], [1, VALUE_TILE])
+            gate = pl.read(gates, [row, 0])
             if owner == rank:
                 value_col = HC_MULT * width + band_col
                 v = pl.cast(pl.load(projected, [token_row, value_col], [1, VALUE_TILE]), pl.FP32)
             else:
+                if AUX_MESH_POLL and tp > 1:
+                    bit = pl.cast(1, pl.INT32) << pl.cast(owner, pl.INT32)
+                    if (waited & bit) == 0:
+                        pld.system.wait(value_signal, [lane_num * 2 * tp + owner, 0], epoch, cmp=pld.WaitCmp.Ge)
+                        waited = waited | bit
                 start_row = (lane_num * tp + owner) * rows + token_row
                 v = pl.cast(pl.load(values, [start_row, band_col], [1, VALUE_TILE]), pl.FP32)
-            old = pl.load(flat, [row, col], [1, VALUE_TILE])
-            update = pl.add(old, pl.mul(v, pl.read(gates, [row, 0])))
+            update = pl.add(old, pl.mul(v, gate))
             rounded = pl.cast(update, pl.BF16, mode="rint")
             pl.store(pl.cast(rounded, pl.FP32), [row, col], target)
     release_lane(value_signal, rank, epoch_state, tp, tp, 2 * tp, consumed, epoch_offset)

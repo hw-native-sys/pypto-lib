@@ -19,7 +19,7 @@ from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.config import D, VOCAB
-from models.deepseek_v4_1_flash_lowlat.decode_shapes import SIGNAL_WORDS
+from models.deepseek_v4_1_flash_lowlat.decode_shapes import MOE_EXPERT_GROUPS, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 COPY_TILE = 128
@@ -48,6 +48,8 @@ if PEERS_PER_WAIT not in (4, 7):
 
 LANES = 2
 COMM_MODES = ("mesh", "rsag")
+AUX_MESH_POLL = (os.environ.get("DSPARK_MESH_POLL", "0") == "1"
+                 and MOE_EXPERT_GROUPS == 4 and MESH_STRATEGY == 0)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -421,6 +423,15 @@ def gathered_tile(
     return value
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "argmax_mesh_publish.cpp", include_dirs=(pto_isa_include_dir(),))
+def _argmax_peer_publish(
+    scores: pl.Tensor, ids: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor,
+    epoch: pl.Tensor, rank: pl.Scalar[pl.INT32], tp: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+    step: pl.Scalar[pl.INT32], inbox_ctx: pl.Scalar[pl.UINT64], signal_ctx: pl.Scalar[pl.UINT64],
+):
+    pass
+
+
 @pl.jit.inline(auto_scope=False)
 def publish_argmax(
     scores: pl.Tensor, ids: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor,
@@ -431,7 +442,16 @@ def publish_argmax(
     """Publish aligned score/ID pairs to remote ranks."""
     reusable = wait_reuse_after(signal, rank, epoch_state, tp, tp, 2 * tp, epoch_offset, ready)
     sent = ready
-    if tp > 1:
+    if AUX_MESH_POLL and tp > 1:
+        inbox_ctx = pld.system.get_comm_ctx(inbox)
+        signal_ctx = pld.system.get_comm_ctx(signal)
+        step = pl.cast(epoch_offset, pl.INT32)
+        workers = pl.min(tp - 1, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="argmax_publish", deps=[ready, reusable], allow_early_resolve=True) as published:
+            _argmax_peer_publish(scores, ids, inbox, signal, epoch_state, rank, tp, rows, step,
+                                 inbox_ctx, signal_ctx)
+        sent = published
+    elif tp > 1:
         with pl.spmd(pl.max(1, tp - 1), name_hint="argmax_publish", deps=[ready, reusable], allow_early_resolve=True) as published:
             link = pl.tile.get_block_idx()
             peer = link + pl.cast(link >= rank, pl.INT32)
@@ -450,30 +470,50 @@ def publish_argmax(
 
 
 @pl.jit.inline(auto_scope=False)
+def merge_argmax_pairs(
+    scores: pl.Tensor, ids: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor,
+    out: pl.Tensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
+    tp: pl.constexpr, rows: pl.constexpr, epoch_offset: pl.Scalar[pl.INDEX], poll: pl.constexpr,
+):
+    epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
+    lane = (epoch - 1) % LANES
+    for row in pl.range(rows):
+        score = pl.read(scores, [row, 0])
+        token = pl.read(ids, [row, 0])
+        for link in pl.range(tp - 1):
+            peer = link + pl.cast(link >= rank, pl.INT32)
+            if poll and row == 0:
+                pld.system.wait(signal, [lane * 2 * tp + peer, 0], epoch, cmp=pld.WaitCmp.Ge)
+            wire = pl.load(inbox, [lane * tp + peer, 0], [1, 16])
+            score_view = pl.reinterpret_view(wire, pl.FP32)
+            new_score = pl.read(score_view, [0, row * 2])
+            new_token = pl.read(wire, [0, row * 2 + 1])
+            if new_score > score or (new_score == score and new_token < token):
+                score = new_score
+                token = new_token
+        pl.write(out, [row, 0], token)
+    return out
+
+
+@pl.jit.inline(auto_scope=False)
 def reduce_argmax(
     scores: pl.Tensor, ids: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor,
     out: pl.Tensor, rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
-    epoch_offset: pl.Scalar[pl.INDEX] = 0,
+    epoch_offset: pl.Scalar[pl.INDEX] = 0, produced: pl.Scalar[pl.TASK_ID] = None,
 ):
     """Merge remote pairs and the local winner with lowest-global-ID tie breaking."""
-    low, high = wait_peers_after(signal, rank, epoch_state, tp, 0, 2 * tp, 0, epoch_offset, ready)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="argmax_merge", deps=[ready, low, high]) as consumed:
-        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
-        lane = (epoch - 1) % LANES
-        for row in pl.range(rows):
-            score = pl.read(scores, [row, 0])
-            token = pl.read(ids, [row, 0])
-            for link in pl.range(tp - 1):
-                peer = link + pl.cast(link >= rank, pl.INT32)
-                wire = pl.load(inbox, [lane * tp + peer, 0], [1, 16])
-                score_view = pl.reinterpret_view(wire, pl.FP32)
-                new_score = pl.read(score_view, [0, row * 2])
-                new_token = pl.read(wire, [0, row * 2 + 1])
-                if new_score > score or (new_score == score and new_token < token):
-                    score = new_score
-                    token = new_token
-            pl.write(out, [row, 0], token)
+    consumed = pl.system.task_invalid()
+    if AUX_MESH_POLL and tp > 1:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="argmax_merge", deps=[produced],
+                   no_dep_args=[signal]) as polled:
+            out = merge_argmax_pairs(scores, ids, inbox, signal, out, rank, epoch_state, tp, rows, epoch_offset, True)
+        consumed = polled
+    else:
+        low, high = wait_peers_after(signal, rank, epoch_state, tp, 0, 2 * tp, 0, epoch_offset, ready)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="argmax_merge", deps=[ready, low, high]) as merged:
+            out = merge_argmax_pairs(scores, ids, inbox, signal, out, rank, epoch_state, tp, rows, epoch_offset, False)
+        consumed = merged
     release_lane(signal, rank, epoch_state, tp, tp, 2 * tp, consumed, epoch_offset)
     return out
 

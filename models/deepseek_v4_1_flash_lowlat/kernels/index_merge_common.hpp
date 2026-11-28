@@ -216,9 +216,25 @@ __tf__ __aicore__ void double_sort(
     }
 }
 
+struct ShardEpoch {
+    __gm__ int32_t* flags;
+    int owner;
+    int expected;
+
+    __aicore__ inline void wait(int peer) const
+    {
+        if (flags == nullptr || peer == owner) return;
+        auto* flag = flags + peer * 32;
+        while (true) {
+            dcci(flag, SINGLE_CACHE_LINE);
+            if (*reinterpret_cast<__gm__ volatile int32_t*>(flag) >= expected) break;
+        }
+    }
+};
+
 __aicore__ inline void select_dense(
     __gm__ int32_t* input, int row, int rows, int sources, WordTile<DenseKeep>& result,
-    __gm__ int32_t* local, int owner)
+    __gm__ int32_t* local, int owner, const ShardEpoch& ready)
 {
     using Source = Tile<TileType::Vec, int32_t, 8, 2 * DenseKeep, BLayout::RowMajor, DYNAMIC, 2 * DenseKeep>;
     using Shape = TileShape2D<int32_t, DYNAMIC, 2 * DenseKeep>;
@@ -233,14 +249,28 @@ __aicore__ inline void select_dense(
     TASSIGN(keys, 3 * RowBytes);
     TASSIGN(a, 4 * RowBytes);
     TASSIGN(b, 6 * RowBytes);
-    GlobalTensor<int32_t, Shape, Stride> source(input + row * 2 * DenseKeep, Shape(sources, 2 * DenseKeep),
-                                               Stride(1, 1, 1, rows * 2 * DenseKeep, 1));
-    TLOAD(candidates, source);
-    if (owner >= 0) {
-        WordTile<2 * DenseKeep> own;
-        TASSIGN(own, owner * 2 * DenseKeep * sizeof(int32_t));
-        GlobalRow<2 * DenseKeep> own_source(local + row * 2 * DenseKeep);
-        TLOAD(own, own_source);
+    if (ready.flags != nullptr) {
+        WordTile<2 * DenseKeep> tile;
+        TASSIGN(tile, owner * 2 * DenseKeep * sizeof(int32_t));
+        GlobalRow<2 * DenseKeep> own(local + row * 2 * DenseKeep);
+        TLOAD(tile, own);
+        for (int peer = 0; peer < sources; ++peer) {
+            if (peer == owner) continue;
+            ready.wait(peer);
+            TASSIGN(tile, peer * 2 * DenseKeep * sizeof(int32_t));
+            GlobalRow<2 * DenseKeep> source(input + (peer * rows + row) * 2 * DenseKeep);
+            TLOAD(tile, source);
+        }
+    } else {
+        GlobalTensor<int32_t, Shape, Stride> source(input + row * 2 * DenseKeep, Shape(sources, 2 * DenseKeep),
+                                                   Stride(1, 1, 1, rows * 2 * DenseKeep, 1));
+        TLOAD(candidates, source);
+        if (owner >= 0) {
+            WordTile<2 * DenseKeep> own;
+            TASSIGN(own, owner * 2 * DenseKeep * sizeof(int32_t));
+            GlobalRow<2 * DenseKeep> own_source(local + row * 2 * DenseKeep);
+            TLOAD(own, own_source);
+        }
     }
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -259,7 +289,7 @@ template <int Keep>
 __aicore__ inline void merge(
     __gm__ int32_t* input, __gm__ int32_t* request, __gm__ int32_t* pages, __gm__ int32_t* out,
     int rows, int sources, int page_rows, int page_count, int history, int ratio, bool physical, int row,
-    __gm__ int32_t* local = nullptr, int owner = -1)
+    __gm__ int32_t* local = nullptr, int owner = -1, ShardEpoch ready = {nullptr, -1, 0})
 {
     out += row * Keep;
     WordTile<2 * Keep> buffers[2], retained;
@@ -283,7 +313,7 @@ __aicore__ inline void merge(
         bool dense = false;
         if constexpr (Keep == DenseKeep) {
             if ((sources == 2 || sources == 4 || sources == 8) && request[0] / ratio > Keep) {
-                select_dense(input, row, rows, sources, result, local, owner);
+                select_dense(input, row, rows, sources, result, local, owner, ready);
                 int lower = 0, upper = Keep;
                 while (lower < upper) {
                     const int middle = (lower + upper) / 2;
@@ -296,13 +326,24 @@ __aicore__ inline void merge(
             }
         }
         if (!dense) {
-            for (int peer = 0; peer < sources && peer < 2; ++peer)
+            WordTile<2 * Keep> own_candidates;
+            const bool preloaded = ready.flags != nullptr;
+            if (preloaded) {
+                TASSIGN(own_candidates, 8 * Keep * sizeof(int32_t));
+                load_candidates<Keep>(own_candidates, local + row * 2 * Keep, EVENT_ID3);
+            }
+            for (int peer = 0; peer < sources && peer < 2; ++peer) {
+                if (preloaded && peer == owner) continue;
+                ready.wait(peer);
                 load_candidates<Keep>(buffers[peer], shard_row<Keep>(input, local, owner, peer, row, rows),
                                       static_cast<event_t>(peer));
+            }
             for (int peer = 0; peer < sources; ++peer) {
                 const auto event = static_cast<event_t>(peer % 2);
-                wait_flag(PIPE_MTE2, PIPE_S, event);
-                auto* data = reinterpret_cast<__ubuf__ IndexPair*>(buffers[peer % 2].data());
+                const bool own = preloaded && peer == owner;
+                wait_flag(PIPE_MTE2, PIPE_S, own ? EVENT_ID3 : event);
+                auto* data = reinterpret_cast<__ubuf__ IndexPair*>(
+                    own ? own_candidates.data() : buffers[peer % 2].data());
                 for (int col = 0; col < Keep; ++col) {
                     const IndexPair value = read_pair(data, col);
                     if (value.id < 0) break;
@@ -318,10 +359,12 @@ __aicore__ inline void merge(
                     }
                     add_pair(heap, Keep, count, value);
                 }
-                if (peer + 2 < sources) {
+                const int next_peer = peer + 2;
+                if (next_peer < sources && !(preloaded && next_peer == owner)) {
                     set_flag(PIPE_S, PIPE_MTE2, event);
                     wait_flag(PIPE_S, PIPE_MTE2, event);
-                    load_candidates<Keep>(buffers[peer % 2], shard_row<Keep>(input, local, owner, peer + 2, row, rows),
+                    ready.wait(next_peer);
+                    load_candidates<Keep>(buffers[peer % 2], shard_row<Keep>(input, local, owner, next_peer, row, rows),
                                           event);
                 }
             }

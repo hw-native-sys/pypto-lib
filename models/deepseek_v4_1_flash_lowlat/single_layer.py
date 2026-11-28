@@ -84,7 +84,7 @@ def sample_layer(
     base = pl.cast(rank * vocab, pl.INT32)
     unused, scores, ids, projected = local_lm_head(z, weight, unused, scores, ids, base, vocab, rows, 0, ready, ids)
     sent = publish_argmax(scores, ids, pairs, signal, rank, epoch_state, tp, rows, projected, epoch_offset)
-    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, sent, epoch_offset)
+    result = reduce_argmax(scores, ids, pairs, signal, result, rank, epoch_state, tp, rows, sent, epoch_offset, projected)
     return result
 
 
