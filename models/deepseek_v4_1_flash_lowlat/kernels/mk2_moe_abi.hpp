@@ -67,6 +67,9 @@ struct Mk2Args {
     // The caller may reuse lane packets after preparing them with the same
     // descriptors and fencing their publication before entering MK2.
     bool packets_ready = false;
+    // W1/W3 each contain the stock stream followed by an equal-size
+    // two-way K-split stream using twelve 128- and four 192-column panels.
+    bool split_k_w13 = false;
 };
 
 struct Lane {

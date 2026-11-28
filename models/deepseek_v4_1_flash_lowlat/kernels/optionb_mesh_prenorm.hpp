@@ -96,14 +96,14 @@ template <int Columns>
 using ScalePanel = RmsRow<uint8_t, Columns / KTile * M * Groups>;
 
 template <int Columns>
-__tf__ __aicore__ void normalize_panel(
+__tf__ __aicore__ void normalize_rows(
     typename RmsRow<bfloat16_t, Columns>::TileDType __in__ gain_arg,
     typename RmsRow<float, Columns>::TileDType __in__ collapsed_arg,
     RmsRow<float, ArrivalSlots>::TileDType __in__ partial_arg,
     typename RmsRow<bfloat16_t, Columns>::TileDType __out__ normalized_arg,
     typename RmsRow<F, Columns>::TileDType __out__ payload_arg,
-    typename ScalePanel<Columns>::TileDType __out__ scale_arg, uint16_t row, bool active,
-    uint32_t workers, float eps)
+    typename ScalePanel<Columns>::TileDType __out__ scale_arg, uint16_t active,
+    float eps)
 {
     auto* gain = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(gain_arg);
     auto* collapsed = (__ubuf__ float*)__cce_get_tile_ptr(collapsed_arg);
@@ -117,68 +117,71 @@ __tf__ __aicore__ void normalize_panel(
         MaskReg upper;
         pnot(upper, lower, full);
         const MaskReg one_code = pset_b16(PAT_VL1);
-        RegTensor<float> sum, one, inverse;
-        const MaskReg valid = plt_b32(workers, POST_UPDATE);
-        vlds(sum, partials, 0, NORM);
-        vcadd(sum, sum, valid, MODE_ZEROING);
-        vmuls(sum, sum, 1.0f / Width, full, MODE_ZEROING);
-        vadds(sum, sum, eps, full, MODE_ZEROING);
-        vsqrt(sum, sum, full, MODE_ZEROING);
-        vbr(one, 1.0f);
-        vdiv(inverse, one, sum, full, MODE_ZEROING);
-        vdup(inverse, inverse, full, POS_LOWEST, MODE_ZEROING);
-        RegTensor<int32_t> zero, max_code;
-        vbr(zero, 0);
-        vbr(max_code, 254);
-        for (uint16_t col = 0; col < Columns; col += KTile) {
-            RegTensor<float> value, weight;
-            RegTensor<bfloat16_t> bf;
-            vlds(value, collapsed, col, NORM);
-            vlds(bf, gain, col, UNPK_B16);
-            vcvt(weight, bf, full, PART_EVEN);
-            vmul(value, value, inverse, full, MODE_ZEROING);
-            vmul(value, value, weight, full, MODE_ZEROING);
-            vcvt(bf, value, full, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(bf, normalized, col, PK_B32, full);
-            {
-                RegTensor<int32_t> exponent;
-                vbr(exponent, ScaleOne);
-                if (active) {
-                    vcvt(value, bf, full, PART_EVEN);
-                    RegTensor<float> abs_value, lo, hi, max_value;
-                    vabs(abs_value, value, full);
-                    vcmax(lo, abs_value, lower);
-                    vcmax(hi, abs_value, upper);
-                    vdup(lo, lo, full, POS_LOWEST, MODE_ZEROING);
-                    vdup(hi, hi, full, POS_LOWEST, MODE_ZEROING);
-                    vsel(max_value, lo, hi, lower);
-                    vshrs(exponent, (RegTensor<int32_t>&)max_value, 23, full, MODE_ZEROING);
-                    vadds(exponent, exponent, -8, full, MODE_ZEROING);
-                    vmax(exponent, exponent, zero, full, MODE_ZEROING);
-                    RegTensor<int32_t> reciprocal;
-                    vsub(reciprocal, max_code, exponent, full);
-                    vshls(reciprocal, reciprocal, 23, full);
-                    MaskReg positive;
-                    vcmps_gt(positive, exponent, 0, full);
-                    vmul(value, value, (RegTensor<float>&)reciprocal, positive, MODE_ZEROING);
-                    vmaxs(value, value, -448.0f, full, MODE_ZEROING);
-                    vmins(value, value, 448.0f, full, MODE_ZEROING);
-                } else {
-                    vbr(value, 0.0f);
+        for (uint16_t row = 0; row < MaxRows; ++row) {
+            RegTensor<float> sum, one, inverse;
+            const MaskReg valid = pset_b32(PAT_ALL);
+            vlds(sum, partials, row * ArrivalSlots, NORM);
+            vcadd(sum, sum, valid, MODE_ZEROING);
+            vmuls(sum, sum, 1.0f / Width, full, MODE_ZEROING);
+            vadds(sum, sum, eps, full, MODE_ZEROING);
+            vsqrt(sum, sum, full, MODE_ZEROING);
+            vbr(one, 1.0f);
+            vdiv(inverse, one, sum, full, MODE_ZEROING);
+            vdup(inverse, inverse, full, POS_LOWEST, MODE_ZEROING);
+            RegTensor<int32_t> zero, max_code;
+            vbr(zero, 0);
+            vbr(max_code, 254);
+            for (uint16_t col = 0; col < Columns; col += KTile) {
+                RegTensor<float> value, weight;
+                RegTensor<bfloat16_t> bf;
+                vlds(value, collapsed, row * Columns + col, NORM);
+                vlds(bf, gain, col, UNPK_B16);
+                vcvt(weight, bf, full, PART_EVEN);
+                vmul(value, value, inverse, full, MODE_ZEROING);
+                vmul(value, value, weight, full, MODE_ZEROING);
+                vcvt(bf, value, full, ROUND_R, RS_DISABLE, PART_EVEN);
+                vsts(bf, normalized, row * Columns + col, PK_B32, full);
+                {
+                    RegTensor<int32_t> exponent;
+                    vbr(exponent, ScaleOne);
+                    if (row < active) {
+                        vcvt(value, bf, full, PART_EVEN);
+                        RegTensor<float> abs_value, lo, hi, max_value;
+                        vabs(abs_value, value, full);
+                        vcmax(lo, abs_value, lower);
+                        vcmax(hi, abs_value, upper);
+                        vdup(lo, lo, full, POS_LOWEST, MODE_ZEROING);
+                        vdup(hi, hi, full, POS_LOWEST, MODE_ZEROING);
+                        vsel(max_value, lo, hi, lower);
+                        vshrs(exponent, (RegTensor<int32_t>&)max_value, 23, full, MODE_ZEROING);
+                        vadds(exponent, exponent, -8, full, MODE_ZEROING);
+                        vmax(exponent, exponent, zero, full, MODE_ZEROING);
+                        RegTensor<int32_t> reciprocal;
+                        vsub(reciprocal, max_code, exponent, full);
+                        vshls(reciprocal, reciprocal, 23, full);
+                        MaskReg positive;
+                        vcmps_gt(positive, exponent, 0, full);
+                        vmul(value, value, (RegTensor<float>&)reciprocal, positive, MODE_ZEROING);
+                        vmaxs(value, value, -448.0f, full, MODE_ZEROING);
+                        vmins(value, value, 448.0f, full, MODE_ZEROING);
+                    } else {
+                        vbr(value, 0.0f);
+                    }
+                    vector_f8e4m3 fp8;
+                    vcvt(fp8, value, full, ROUND_R, RS_ENABLE, PART_P0);
+                    vsts((vector_u8&)fp8, payload, row * Columns + col, PK4_B32, full);
+                    RegTensor<uint32_t> first, second;
+                    vdup(first, (RegTensor<uint32_t>&)exponent, full, POS_LOWEST, MODE_ZEROING);
+                    vdup(second, (RegTensor<uint32_t>&)exponent, full, POS_HIGHEST, MODE_ZEROING);
+                    vshls(second, second, 8u, full);
+                    vor(first, first, second, full);
+                    vsts((RegTensor<uint16_t>&)first, scale, col / KTile * M + row, ONEPT_B16, one_code);
                 }
-                vector_f8e4m3 fp8;
-                vcvt(fp8, value, full, ROUND_R, RS_ENABLE, PART_P0);
-                vsts((vector_u8&)fp8, payload, col, PK4_B32, full);
-                RegTensor<uint32_t> first, second;
-                vdup(first, (RegTensor<uint32_t>&)exponent, full, POS_LOWEST, MODE_ZEROING);
-                vdup(second, (RegTensor<uint32_t>&)exponent, full, POS_HIGHEST, MODE_ZEROING);
-                vshls(second, second, 8u, full);
-                vor(first, first, second, full);
-                vsts((RegTensor<uint16_t>&)first, scale, col / KTile * M + row, ONEPT_B16, one_code);
             }
         }
     }
 }
+
 
 
 struct ResidentRms {
@@ -216,18 +219,16 @@ __aicore__ inline void emit_resident(
     TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    for (uint16_t row = 0; row < MaxRows; ++row) {
-        RmsRow<float, Columns> value;
-        RmsRow<float, ArrivalSlots> partial;
-        RmsRow<bfloat16_t, Columns> normalized;
-        RmsRow<F, Columns> quantized;
-        TASSIGN(value, contracted + row * Columns * sizeof(float));
-        TASSIGN(partial, scratch + Statistics + row * ArrivalSlots * sizeof(float));
-        TASSIGN(normalized, scratch + Norm + row * Columns * sizeof(bfloat16_t));
-        TASSIGN(quantized, scratch + Payload + row * Columns);
-        normalize_panel<Columns>(gain.data(), value.data(), partial.data(), normalized.data(),
-                                 quantized.data(), codes.data(), row, row < rms.active, ArrivalSlots, rms.epsilon);
-    }
+    RmsRow<float, Columns> input;
+    RmsRow<float, ArrivalSlots> partial;
+    RmsRow<bfloat16_t, Columns> norm_ptr;
+    RmsRow<F, Columns> quant_ptr;
+    TASSIGN(input, contracted);
+    TASSIGN(partial, scratch + Statistics);
+    TASSIGN(norm_ptr, scratch + Norm);
+    TASSIGN(quant_ptr, scratch + Payload);
+    normalize_rows<Columns>(gain.data(), input.data(), partial.data(), norm_ptr.data(),
+        quant_ptr.data(), codes.data(), rms.active, rms.epsilon);
     Rows<bfloat16_t, M, Columns> norm_pad(M - MaxRows);
     TASSIGN(norm_pad, scratch + Norm + MaxRows * Columns * sizeof(bfloat16_t));
     TEXPANDS(norm_pad, static_cast<bfloat16_t>(0));

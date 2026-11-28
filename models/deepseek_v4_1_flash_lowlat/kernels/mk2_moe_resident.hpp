@@ -24,6 +24,7 @@
 
 #include "mk2_nz_stream.hpp"
 #include "mk2_w2_continuous.hpp"
+#include "mk2_w13_split.hpp"
 #ifdef __DAV_CUBE__
 #include "mk2_gate_parallel.hpp"
 #endif
@@ -303,7 +304,8 @@ __aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
     TASSIGN(lut, NzLutUb);
     init_nz_lut(lut.data());
 #endif
-    routed_up(lane);
+    const bool split_w13 = launch && launch->split_k_w13 && dsv41::mk2::splitk::run(lane);
+    if (!split_w13) routed_up(lane);
 #ifdef __DAV_CUBE__
     if (!shared_down_on_idle(lane) && lane.block < SharedDownTiles) {
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(a[SharedPayload], a[SharedScales], a[SharedW2],
