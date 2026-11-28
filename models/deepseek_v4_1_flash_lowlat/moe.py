@@ -10,6 +10,10 @@
 # ci: no-sim
 """Tensor-parallel MoE with early shared-expert and mHC branches."""
 
+import os
+from pathlib import Path
+from typing import NamedTuple
+
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
@@ -37,6 +41,56 @@ MOE_GATE_CLUSTERS = 24 if PARALLEL_GATE_SHARED else GATE_SCORE_CLUSTERS
 MOE_SHARED_CLUSTERS = SHARED_W13_CLUSTERS // 2 if PARALLEL_GATE_SHARED else SHARED_W13_CLUSTERS
 
 W2_SOURCE = KERNELS / "moe_w2_combine.cpp"
+
+
+class OptionBMk2(NamedTuple):
+    """Device header and packed MXFP4 payloads for one Option B layer and rank."""
+
+    device_header: Path
+    w1: torch.Tensor
+    w3: torch.Tensor
+    w2: torch.Tensor
+
+
+def _pack_optionb_mk2_payload(source: torch.Tensor, k: int, width: int, band: int) -> torch.Tensor:
+    if source.device.type != "cpu" or source.dtype != torch.uint8 or source.ndim != 2:
+        raise ValueError("Option B MK2 expects a CPU uint8 [experts, packed bytes] payload")
+    if source.shape[1] != k * width // 2:
+        raise ValueError("Option B MK2 payload has the wrong packed size")
+    experts = source.shape[0]
+    packed = torch.empty_like(source, memory_format=torch.contiguous_format)
+    for begin in range(0, width, band):
+        end = begin + band
+        col = begin
+        while col < end:
+            panel = min(256, end - col)
+            first, last = col * k // 2, (col + panel) * k // 2
+            raw = source[:, first:last].reshape(experts, k // 128, 8, 16, panel // 32, 16)
+            codes = torch.stack((raw & 15, raw >> 4), dim=-1)
+            fractals = codes.permute(0, 1, 4, 2, 3, 5, 6).reshape(experts, k // 128, panel // 32, 8, 512)
+            packed[:, first:last] = (fractals[..., :256] | (fractals[..., 256:] << 4)).flatten(1)
+            col += panel
+    return packed
+
+
+def prepare_optionb_mk2(w1: torch.Tensor, w3: torch.Tensor, w2: torch.Tensor) -> OptionBMk2 | None:
+    """Prepare stock panel-packed EP8 weights for the opt-in native layer ABI.
+
+    Bind the returned payloads to the W1, W3 and W2 slots in ``mk2_args``.
+    Keep the original E8M0 scales in the scale slots and use ``device_header``
+    for the native MIX translation unit. A disabled result leaves ``RunMk2`` clear.
+    """
+    if os.getenv("DSPARK_MK2", "0") != "1":
+        return None
+    if any(weight.ndim != 2 for weight in (w1, w3, w2)) or not (w1.shape[0] == w3.shape[0] == w2.shape[0]):
+        raise ValueError("Option B MK2 routed payloads must share the same expert axis")
+    inter = 2304
+    return OptionBMk2(
+        KERNELS / "mk2_moe_resident.hpp",
+        _pack_optionb_mk2_payload(w1, D, inter, inter),
+        _pack_optionb_mk2_payload(w3, D, inter, inter),
+        _pack_optionb_mk2_payload(w2, inter, D, D // 8),
+    )
 
 
 @pl.jit.extern(core_type="mixed", aic_source=W2_SOURCE, aiv_source=W2_SOURCE, dual_aiv_dispatch=True,
