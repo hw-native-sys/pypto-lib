@@ -101,6 +101,10 @@ __aicore__ inline void score(__gm__ int64_t* args)
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
-    if (args[3] == 384) score<48, 8>(args);
-    else score<16, 8>(args);
+    if (args[3] == 384) {
+        if (get_block_num(args) == 24) score<64, 6>(args);
+        else score<48, 8>(args);
+    } else {
+        score<16, 8>(args);
+    }
 }
