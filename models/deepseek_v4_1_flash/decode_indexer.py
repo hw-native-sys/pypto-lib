@@ -1894,7 +1894,7 @@ def _deepseek_select(
 def _rank_truncated_pool(
     scores: pl.Tensor,
     lengths: pl.Tensor,
-    indices: pl.InOut[pl.Tensor],
+    indices: pl.Out[pl.Tensor],
     mode: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT64],
 ) -> pl.Tensor:
