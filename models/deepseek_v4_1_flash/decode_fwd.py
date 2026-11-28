@@ -940,6 +940,8 @@ def l2_decode_fwd(
 @pl.jit.host
 def l3_decode_fwd(
     engram_ids: pl.Tensor[[EP_SIZE, 2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
+    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
     engram_wkv: pl.Tensor[[EP_SIZE, 2, ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[EP_SIZE, 2 * (ENGRAM_K // 32), KV_OUT], pl.FP8E8M0],
     engram_weight: pl.Tensor[[EP_SIZE, 2, HC_MULT, D], pl.FP32],
@@ -1097,14 +1099,8 @@ def l3_decode_fwd(
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
     engram_ids.bind_dynamic(1, ENGRAM_LOOKUPS_DYN)
-    engram_scale_buffer = pld.alloc_window_buffer(
-        [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8, memory_source="host", init="engram_scale",
-    )
-    engram_payload_buffer = pld.alloc_window_buffer([2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8, memory_source="host", init="engram_payload")
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     for rank in pl.range(pld.world_size()):
-        engram_scales = pld.window(engram_scale_buffer, [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
-        engram_payload = pld.window(engram_payload_buffer, [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8)
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         l2_decode_fwd(
             engram_ids[rank], engram_scales, engram_payload,
@@ -1140,8 +1136,6 @@ def l3_decode_fwd(
             shared_w1_scale[rank], shared_w2_scale[rank], shared_w3_scale[rank],
             device=rank,
         )
-    return dspark_target_hidden
-
 
 
 import inspect
@@ -1214,6 +1208,8 @@ def build_tensor_specs(*, sparse_zero_routed=False):
     request_ids = torch.nn.functional.pad(request_ids, (0, MOE_TOKENS - FIXTURE_TOKENS), value=-1)
     position_ids = torch.nn.functional.pad(position_ids, (0, MOE_TOKENS - FIXTURE_TOKENS), value=-1)
     for name in l3_decode_fwd.param_names:
+        if name in ("engram_scales", "engram_payload"):
+            continue
         annotation = signature.parameters[name].annotation
         shape = [_fixture_extent(dim) for dim in annotation.shape]
         dtype = _torch_dtype(annotation.dtype)
