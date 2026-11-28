@@ -18,8 +18,8 @@ from golden import ScalarSpec, TensorSpec
 from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.collectives import (
-    LANES, MESH_DIRECT_BF16, MESH_PACKED, MESH_STRATEGY, MESH_WIRE_WORDS, exchange_mesh, mesh_publish,
-    reduce_scatter_allgather, send_mesh_rows, send_partials,
+    LANES, MESH_DIRECT_BF16, MESH_LOCAL_WORDS, MESH_PACKED, MESH_STRATEGY, MESH_WIRE_WORDS, exchange_mesh, mesh_publish,
+    reduce_scatter_allgather, send_mesh_rows, send_overlap_mesh_rows, send_partials,
 )
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
@@ -34,6 +34,8 @@ POST_TILE = 128
 RMS_PANELS = 20
 MESH_POLL = os.environ.get("DSPARK_MESH_POLL", "0") == "1"
 MESH_POLL_SHARDS = 2
+MESH_OVERLAP = MESH_POLL and (MESH_STRATEGY == 0 or MESH_DIRECT_BF16)
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -181,8 +183,10 @@ def collective_post(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr,
     width: pl.constexpr, mode: pl.constexpr, produced: pl.Scalar[pl.TASK_ID],
     mixes: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
+    previous: pl.Scalar[pl.TASK_ID] = None,
 ):
     """Apply HC post exactly once per feature after the rank-ordered collective."""
+    sent = pl.system.task_invalid()
     if mode == "mesh":
         strategy = MESH_STRATEGY % 2
         if tp == 8:
@@ -193,16 +197,30 @@ def collective_post(
             shards = 0
             if MESH_STRATEGY == 0 and rows >= MESH_POLL_SHARDS:
                 shards = MESH_POLL_SHARDS
-                sent = send_mesh_rows(local, rs, signal, rank, epoch_state, tp, rows, MESH_POLL_SHARDS,
-                                      MESH_WIRE_WORDS, produced, epoch_offset)
-            else:
-                sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, "mesh",
-                                     produced, epoch_offset)
             slots = pl.system.available_aiv_count()
             recv_workers = pl.min(pl.min(rows * (D // 256), 32), slots)
-            with pl.spmd(recv_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, mixes],
-                         allow_early_resolve=True):
-                _mesh_poll_post(local, rs, signal, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy, shards)
+            if MESH_OVERLAP:
+                if MESH_STRATEGY == 0 and rows >= MESH_POLL_SHARDS:
+                    sent = send_overlap_mesh_rows(local, rs, signal, rank, epoch_state, tp, rows, MESH_POLL_SHARDS,
+                                                  MESH_WIRE_WORDS, produced, epoch_offset, previous)
+                else:
+                    sent = send_overlap_mesh_rows(local, rs, signal, rank, epoch_state, tp, rows, 1,
+                                                  MESH_LOCAL_WORDS, produced, epoch_offset, previous)
+                with pl.spmd(recv_workers, name_hint="mesh_reduce_and_hc_post", deps=[produced, mixes],
+                             allow_early_resolve=True):
+                    _mesh_poll_post(local, rs, signal, x, post, comb, epoch_state, output,
+                                    rank, tp, rows, step, strategy, shards)
+            else:
+                if MESH_STRATEGY == 0 and rows >= MESH_POLL_SHARDS:
+                    sent = send_mesh_rows(local, rs, signal, rank, epoch_state, tp, rows, MESH_POLL_SHARDS,
+                                          MESH_WIRE_WORDS, produced, epoch_offset)
+                else:
+                    sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, "mesh",
+                                         produced, epoch_offset)
+                with pl.spmd(recv_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, mixes],
+                             allow_early_resolve=True):
+                    _mesh_poll_post(local, rs, signal, x, post, comb, epoch_state, output,
+                                    rank, tp, rows, step, strategy, shards)
         elif MESH_DIRECT_BF16 and tp > 1:
             sent, low, high = exchange_mesh(local, local, rs, signal, rank, epoch_state, 0,
                                             tp, rows, width, produced, epoch_offset, mixes)
@@ -235,6 +253,7 @@ def collective_post(
         step = pl.cast(epoch_offset, pl.INT32)
         with pl.spmd(workers, name_hint="ag_hc_post", deps=[gathered, low_ag, high_ag, mixes]):
             output = _ag_post(reduced, ag, x, post, comb, epoch_state, output, rank, tp, rows, step, width)
+    return sent
 
 
 def golden_mixes(x_hc, weight, scale, bias):

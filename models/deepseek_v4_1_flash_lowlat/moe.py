@@ -94,7 +94,7 @@ def moe_layer(
     comm_mode: pl.constexpr,
     epoch_offset: pl.Scalar[pl.INDEX] = 0,
     experts_count: pl.constexpr = EXPERTS, route_topk: pl.constexpr = ROUTE_TOPK,
-    max_routes: pl.constexpr = MAX_ROUTES,
+    max_routes: pl.constexpr = MAX_ROUTES, previous: pl.Scalar[pl.TASK_ID] = None,
 ):
     """Overlap shared and routed experts before the rank-ordered reduction."""
     post = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
@@ -141,12 +141,13 @@ def moe_layer(
         wire = _routed_w2_combine(
             h_routed, s_routed, w2, s2, experts, counts, reverse, shared, wire,
             routed_inter, D, max_routes, width, rows, route_topk, bf16_wire)
+    sent = pl.system.task_invalid()
     if tp == 1:
         output = _local_post(wire, x, post, comb, output, rows, produced, mixes)
     else:
-        collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                        tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced, mixes, epoch_offset)
-    return next_pre, output
+        sent = collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                        tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced, mixes, epoch_offset, previous)
+    return next_pre, output, sent
 
 
 @pl.jit(auto_scope=False)
@@ -163,12 +164,14 @@ def moe_rank(
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, inter: pl.constexpr, valid: pl.constexpr,
     experts_count: pl.constexpr, route_topk: pl.constexpr, max_routes: pl.constexpr, comm_mode: pl.constexpr,
 ):
-    return moe_layer(
+    start = pl.system.task_invalid()
+    next_pre, output, sent = moe_layer(
         x, incoming, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
         shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
         w1, s1, w3, s3, w2, s2, next_pre, output, rs, ag, signal, rank, epoch_state,
-        tp, rows, width, inter, valid, comm_mode, 0, experts_count, route_topk, max_routes,
+        tp, rows, width, inter, valid, comm_mode, 0, experts_count, route_topk, max_routes, start,
     )
+    return next_pre, output
 
 
 @pl.jit.host

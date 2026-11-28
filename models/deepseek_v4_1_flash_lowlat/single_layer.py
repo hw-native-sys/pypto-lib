@@ -65,7 +65,7 @@ def attention_layer(
     a, s, ready = o_latent(attended, cos, sin, active, woa, soa,
                            groups, q_width, o_width, attn_ready)
     o_project(a, s, wob, sob, x, post, comb, output, rs, ag, signal,
-              rank, epoch_state, tp, rows, width, o_width, comm_mode, ready, mixes, 0)
+              rank, epoch_state, tp, rows, width, o_width, comm_mode, ready, mixes, 0, start)
     return next_pre, output, cache
 
 
@@ -119,11 +119,12 @@ def single_layer_rank(
         attn_pre, attn_state, a_rs, a_ag, a_signal,
         rank, epoch_state, tp, rows, width, heads, q_width, packed_q, groups, o_width, comm_mode,
     )
-    moe_pre, moe_state = moe_layer(
+    start = pl.system.task_invalid()
+    moe_pre, moe_state, sent = moe_layer(
         attn_state, attn_pre, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
         shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
         w1, s1, w3, s3, w2, s2, moe_pre, moe_state, m_rs, m_ag, m_signal, rank, epoch_state,
-        tp, rows, width, inter, valid, comm_mode, 0, EXPERTS, ROUTE_TOPK, MAX_ROUTES,
+        tp, rows, width, inter, valid, comm_mode, 0, EXPERTS, ROUTE_TOPK, MAX_ROUTES, start,
     )
     sampled = sample_layer(moe_state, moe_pre, norm, head_weight, sampled,
                            pairs, head_signal, rank, epoch_state, tp, rows, vocab, 0)

@@ -246,6 +246,38 @@ def send_mesh_rows(
     return published
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "mesh_send_rows.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def _send_mesh_rows(
+    local: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor, epoch: pl.Tensor,
+    rank: pl.Scalar[pl.INT32], tp: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+    shards: pl.Scalar[pl.INDEX], words: pl.Scalar[pl.INDEX], offset: pl.Scalar[pl.INT32],
+    inbox_ctx: pl.Scalar[pl.UINT64], signal_ctx: pl.Scalar[pl.UINT64],
+):
+    pass
+
+
+@pl.jit.inline(auto_scope=False)
+def send_overlap_mesh_rows(
+    local: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr,
+    shards: pl.constexpr, words: pl.constexpr,
+    produced: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
+    previous: pl.Scalar[pl.TASK_ID],
+):
+    # Only the peer copies of inbox and signal are written by the sender.
+    # Keep its local window arguments read-only so the receiver can run concurrently.
+    inbox_ctx = pld.system.get_comm_ctx(inbox)
+    signal_ctx = pld.system.get_comm_ctx(signal)
+    workers = pl.min((tp - 1) * shards, pl.system.available_aiv_count())
+    step = pl.cast(epoch_offset, pl.INT32)
+    with pl.spmd(workers, name_hint="collective_put", deps=[produced, previous],
+                 allow_early_resolve=True) as published:
+        _send_mesh_rows(local, inbox, signal, epoch_state, rank, tp, rows, shards, words,
+                        step, inbox_ctx, signal_ctx)
+    return published
+
+
 @pl.jit.inline(auto_scope=False)
 def send_partials(
     local: pl.Tensor, rs: pld.DistributedTensor, signal: pld.DistributedTensor,

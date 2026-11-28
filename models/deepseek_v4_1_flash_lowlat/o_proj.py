@@ -96,25 +96,27 @@ def o_project(
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor,
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, o_width: pl.constexpr, comm_mode: pl.constexpr,
     ready: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
-    epoch_offset: pl.Scalar[pl.INDEX] = 0,
+    epoch_offset: pl.Scalar[pl.INDEX] = 0, previous: pl.Scalar[pl.TASK_ID] = None,
 ):
     """Project all O-B columns in one launch and apply the collective HC post."""
+    sent = pl.system.task_invalid()
     if comm_mode == "mesh":
         if MESH_DIRECT_BF16 and tp > 1:
             wire = pl.create_tensor([M_TILE, MESH_LOCAL_WORDS], dtype=pl.FP32)
             wire, produced = project(a, s, weight, weight_scale, wire, o_width, D, 1, 0, O_B_TILE, ready)
-            collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                            tp, rows, width, comm_mode, produced, mixes, epoch_offset)
+            sent = collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                            tp, rows, width, comm_mode, produced, mixes, epoch_offset, previous)
         else:
             local_mesh = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
             local_mesh, produced_mesh = project(a, s, weight, weight_scale, local_mesh, o_width, D, 1, 1, O_B_TILE, ready)
-            collective_post(local_mesh, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                            tp, rows, width, comm_mode, produced_mesh, mixes, epoch_offset)
+            sent = collective_post(local_mesh, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                            tp, rows, width, comm_mode, produced_mesh, mixes, epoch_offset, previous)
     else:
         local = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
         local, produced = project(a, s, weight, weight_scale, local, o_width, D, 1, 1, O_B_TILE, ready)
-        collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                        tp, rows, width, comm_mode, produced, mixes, epoch_offset)
+        sent = collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
+                        tp, rows, width, comm_mode, produced, mixes, epoch_offset, previous)
+    return sent
 
 
 @pl.jit(auto_scope=False)
@@ -130,7 +132,7 @@ def o_proj_rank(
     start = pl.system.task_invalid()
     data, scale, ready = o_latent(attended, cos, sin, counts, wa, sa, groups, head_width, latent_width, start)
     o_project(data, scale, wb, sb, x, post, comb, output, rs, ag, signal,
-              rank, epoch_state, tp, rows, width, latent_width, comm_mode, ready, start, 0)
+              rank, epoch_state, tp, rows, width, latent_width, comm_mode, ready, start, 0, start)
     return output
 
 

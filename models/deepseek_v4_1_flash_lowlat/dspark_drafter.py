@@ -25,7 +25,7 @@ from models.deepseek_v4_1_flash_lowlat.config import (
 )
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import DecodeShape, M_TILE, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.dspark_attn import draft_query_rows, dspark_attn
-from models.deepseek_v4_1_flash_lowlat.hc import embed_tokens, hc_collapse_norm, hc_project
+from models.deepseek_v4_1_flash_lowlat.hc import MESH_OVERLAP, embed_tokens, hc_collapse_norm, hc_project
 from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS, local_lm_head
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
 from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
@@ -144,6 +144,7 @@ def dspark_drafter(
 
     q_width = heads * HEAD_DIM
     x, pre = embed_tokens(embedding, query_ids, DSPARK_SPEC_TOKENS, VOCAB)
+    previous_sent = pl.system.task_invalid()
     for draft_layer in pl.range(DSPARK_DRAFT_LAYERS):
         out_pre = pl.create_tensor([DSPARK_SPEC_TOKENS, HC_MULT], dtype=pl.FP32)
         mix_post = pl.create_tensor([DSPARK_SPEC_TOKENS, HC_MULT], dtype=pl.FP32)
@@ -168,19 +169,23 @@ def dspark_drafter(
                                 swa_scale[draft_layer], groups, heads * HEAD_DIM, groups * O_LORA, attn_ready)
         attn_out = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
         epoch = layer_offset + draft_layer
-        o_project(a, s, wb[draft_layer], swb[draft_layer], x, mix_post, comb, attn_out, a_rs, a_ag, a_sig,
-                  rank, layer_epoch, tp, DSPARK_SPEC_TOKENS, width, groups * O_LORA, comm_mode, latent, mixes, epoch)
+        attn_sent = o_project(a, s, wb[draft_layer], swb[draft_layer], x, mix_post, comb, attn_out, a_rs, a_ag, a_sig,
+                  rank, layer_epoch, tp, DSPARK_SPEC_TOKENS, width, groups * O_LORA, comm_mode, latent, mixes, epoch, previous_sent)
         next_pre = pl.create_tensor([DSPARK_SPEC_TOKENS, HC_MULT], dtype=pl.FP32)
         next_state = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
-        pre, x = moe_layer(
+        pre, x, previous_sent = moe_layer(
             attn_out, out_pre, ffn_norm[draft_layer], ffn_linear[draft_layer], ffn_coeff_scale[draft_layer],
             ffn_coeff_bias[draft_layer], ones, query_active, ffn_router[draft_layer], ffn_router_bias[draft_layer],
             ffn_shared_w1[draft_layer], ffn_shared_s1[draft_layer], ffn_shared_w3[draft_layer], ffn_shared_s3[draft_layer],
             ffn_shared_w2[draft_layer], ffn_shared_s2[draft_layer], ffn_w1[draft_layer], ffn_s1[draft_layer],
             ffn_w3[draft_layer], ffn_s3[draft_layer], ffn_w2[draft_layer], ffn_s2[draft_layer],
             next_pre, next_state, m_rs, m_ag, m_sig, rank, layer_epoch, tp, DSPARK_SPEC_TOKENS, width, inter, valid, comm_mode,
-            epoch, DSPARK_ROUTED_EXPERTS, DSPARK_ROUTE_TOPK, DSPARK_MAX_ROUTES,
+            epoch, DSPARK_ROUTED_EXPERTS, DSPARK_ROUTE_TOPK, DSPARK_MAX_ROUTES, attn_sent,
         )
+    if comm_mode == "mesh":
+        if MESH_OVERLAP and tp == 8:
+            # Keep the final publication in this scope's completion chain.
+            last_mesh_send = pl.system.task_dummy(deps=[previous_sent])
     hidden, hidden_ready = hc_collapse_norm(x, pre, head_norm, hidden, DSPARK_SPEC_TOKENS)
     scores = pl.create_tensor([DSPARK_SPEC_TOKENS, PAIR_WORDS], dtype=pl.FP32)
     ids = pl.create_tensor([DSPARK_SPEC_TOKENS, PAIR_WORDS], dtype=pl.INT32)

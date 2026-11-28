@@ -32,7 +32,7 @@ from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, 
 from models.deepseek_v4_1_flash_lowlat.engram import (
     ENGRAM_ROW_WIDTH, ENGRAM_TABLE_ROWS, engram_gate_apply, engram_lookup_async, engram_project_async,
 )
-from models.deepseek_v4_1_flash_lowlat.hc import embed_tokens
+from models.deepseek_v4_1_flash_lowlat.hc import MESH_OVERLAP, embed_tokens
 from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
 from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
@@ -116,6 +116,7 @@ def target_decode_forward(
     prior_top = pl.system.task_invalid()
     prior_cache = pl.system.task_invalid()
     prior_pool = pl.system.task_invalid()
+    previous_sent = pl.system.task_invalid()
     for layer in pl.range(LAYERS):
         if layer == 1:
             updated = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
@@ -141,7 +142,7 @@ def target_decode_forward(
         rope_source = pl.min(layer // 2, 1)
         attn_pre = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
         attn_out = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
-        attn_pre, attn_out, prior_top, prior_cache, prior_pool = attention(
+        attn_pre, attn_out, prior_top, prior_cache, prior_pool, attn_sent = attention(
             x, pre, norm[layer], linear[layer], gain[layer], bias[layer], ones, active,
             qa[layer], sa[layer], qb[layer], sb[layer], kv[layer], skv[layer], qnorm[layer], kvnorm[layer],
             cos[rope_source], sin[rope_source], slots[layer], cache[layer], union_slots[layer], key_positions,
@@ -152,18 +153,22 @@ def target_decode_forward(
             idxq[index_source], idxs[index_source], idxw[index_source], top_bank[index_source], pool,
             attn_pre, attn_out, a_rs, a_ag, a_sig, row_win, pool_win, i_sig,
             rank, epoch, index_epoch, layer, layer_offset + layer, index_offset + index_source, tp, rows, width, heads, q_width,
-            packed_q, padded_heads, groups, o_width, comm_mode, use_union_kv, prior_top, prior_cache, prior_pool,
+            packed_q, padded_heads, groups, o_width, comm_mode, use_union_kv, prior_top, prior_cache, prior_pool, previous_sent,
         )
         next_pre = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
         next_state = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
-        pre, x = moe_layer(
+        pre, x, previous_sent = moe_layer(
             attn_out, attn_pre, ffn_norm[layer], ffn_linear[layer], ffn_coeff_scale[layer], ffn_coeff_bias[layer],
             ones, active, ffn_router[layer], ffn_router_bias[layer],
             ffn_shared_w1[layer], ffn_shared_s1[layer], ffn_shared_w3[layer], ffn_shared_s3[layer],
             ffn_shared_w2[layer], ffn_shared_s2[layer],
             ffn_w1[layer], ffn_s1[layer], ffn_w3[layer], ffn_s3[layer], ffn_w2[layer], ffn_s2[layer],
-            next_pre, next_state, m_rs, m_ag, m_sig, rank, epoch, tp, rows, width, inter, valid, comm_mode, layer_offset + layer, EXPERTS, ROUTE_TOPK, MAX_ROUTES,
+            next_pre, next_state, m_rs, m_ag, m_sig, rank, epoch, tp, rows, width, inter, valid, comm_mode, layer_offset + layer, EXPERTS, ROUTE_TOPK, MAX_ROUTES, attn_sent,
         )
+    if comm_mode == "mesh":
+        if MESH_OVERLAP and tp == 8:
+            # Keep the final publication in this scope's completion chain.
+            last_mesh_send = pl.system.task_dummy(deps=[previous_sent])
     sampled = sample_layer(x, pre, head_norm, head_weight, sampled, pairs, h_sig, rank, head_epoch, tp, rows, vocab, head_offset)
     return taps, sampled, cache, cmp, idx, pending
 
@@ -347,17 +352,24 @@ def build(g):
     return [*specs, *(ScalarSpec(name, i32, value) for name, value in constants)]
 
 
-def _audit_mesh_poll_codegen(root, fragments, tp):
+def _audit_mesh_poll_codegen(root, fragments):
     """Check the local sender, poll window, and payload-before-notify path."""
     consumers = [part for part in fragments if part.startswith("mesh_reduce_and_hc_post")]
     publishers = [part for part in fragments if part.startswith("collective_put")]
     if not consumers or len(consumers) != len(publishers):
         raise RuntimeError("expected one native Mesh consumer for each sender")
     pending = list(consumers)
+    uses_overlap = any("_send_mesh_rows" in sender for sender in publishers)
     for sender in publishers:
-        windows = re.findall(r"\.add_(?:inout|output)\((\w+)\);", sender)
-        if len(windows) != 2 or f".set_block_num({tp - 1})" not in sender:
-            raise RuntimeError("expected one publishing worker per peer")
+        overlap = "_send_mesh_rows" in sender
+        if overlap:
+            windows = re.findall(r"\.add_input\((ext_\w+)\);", sender)
+            if ".add_inout(" in sender or ".add_output(" in sender:
+                raise RuntimeError("peer-only publication must leave local windows readable")
+        else:
+            windows = re.findall(r"\.add_(?:inout|output)\((\w+)\);", sender)
+        if len(windows) != 2 or ".set_block_num(" not in sender:
+            raise RuntimeError("expected two Mesh windows and an explicit publishing width")
         if ".set_allow_early_resolve(true)" not in sender or "set_dependencies(" not in sender:
             raise RuntimeError("Mesh publishers must follow the local partial")
         inbox, signal = windows
@@ -370,7 +382,23 @@ def _audit_mesh_poll_codegen(root, fragments, tp):
             raise RuntimeError("Mesh consumer must read the corresponding inbox and signal")
         if ".set_allow_early_resolve(true)" not in receiver or "set_dependencies(" not in receiver:
             raise RuntimeError("Mesh poll must wait for the local partial and HC coefficients")
+        if overlap:
+            dispatch = re.search(r"TaskId (\w+) = \w+\.task_id\(\);", sender)
+            if dispatch is None:
+                raise RuntimeError("missing Mesh publisher task ID")
+            sender_ids = {dispatch[1], *re.findall(rf"(\w+) = {dispatch[1]};", sender)}
+            if sender_ids.intersection(re.findall(r"\w+", receiver)):
+                raise RuntimeError("Mesh receiver must be independent of its local publisher")
         pending.remove(receiver)
+    if uses_overlap:
+        cpp = (Path(__file__).parent / "kernels/mesh_send_rows.cpp").read_text()
+        put = cpp.find("TPUT")
+        drain = cpp.find("dsb(DSB_DDR);", put)
+        copy = cpp.find("copy_rows<", drain)
+        notify = cpp.find("notify(flag, epoch);", copy)
+        if not 0 <= put < drain < copy < notify:
+            raise RuntimeError("publication must make the payload visible before notifying peers")
+        return
     kernels = list(root.glob("next_levels/*/kernels/aiv/collective_put*.cpp"))
     if not kernels:
         raise RuntimeError("missing Mesh publishing kernels")
@@ -395,7 +423,7 @@ def audit_target_codegen(output, args):
         raise RuntimeError("expected the 40-layer orchestration loop")
     fragments = re.split(r"^\s*// (?:Task \d+: |Spmd |Group |Phase-fence barrier \d+: )", text, flags=re.M)
     if "_mesh_poll_post" in text:
-        _audit_mesh_poll_codegen(root, fragments, args.tp)
+        _audit_mesh_poll_codegen(root, fragments)
     else:
         audit_collective_codegen(output, args.tp, args.comm_mode)
     gather = [part for part in fragments if part.startswith("sparse_union_plan") or

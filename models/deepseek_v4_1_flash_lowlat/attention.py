@@ -59,6 +59,7 @@ def attention(
     q_width: pl.constexpr, packed_q: pl.constexpr, padded_heads: pl.constexpr,
     groups: pl.constexpr, o_width: pl.constexpr, comm_mode: pl.constexpr, use_union_kv: pl.constexpr,
     previous_top: pl.Scalar[pl.TASK_ID], previous_cache: pl.Scalar[pl.TASK_ID], previous_pool: pl.Scalar[pl.TASK_ID],
+    previous_sent: pl.Scalar[pl.TASK_ID] = None,
 ):
     """Run the layer's attention and keep the candidate pool live independently."""
     post = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
@@ -161,9 +162,9 @@ def attention(
     scale = pl.create_tensor([1, M_TILE * o_width // MX_GROUP], dtype=pl.UINT8)
     projected, scale, ready = o_latent_project(data, codes, wa, swa_scale, active, projected, scale,
                                                groups, o_width, attn_ready)
-    o_project(projected, scale, wb, swb, x, post, comb, out, rs, ag, signal,
-              rank, epoch, tp, rows, width, o_width, comm_mode, ready, mixes, layer_offset)
-    return pre, out, top_ready, cache_ready, pool_ready
+    sent = o_project(projected, scale, wb, swb, x, post, comb, out, rs, ag, signal,
+              rank, epoch, tp, rows, width, o_width, comm_mode, ready, mixes, layer_offset, previous_sent)
+    return pre, out, top_ready, cache_ready, pool_ready, sent
 
 
 def attention_weight_specs(g):
@@ -239,14 +240,14 @@ def attention_rank(
     elif mode == "c1a_reuse":
         layer = 21
     start = pl.system.task_invalid()
-    pre, out, _, _, _ = attention(
+    pre, out, _, _, _, sent = attention(
         x, incoming, norm, linear, gain, bias, ones, active, qa, sa, qb, sb, kv, skv,
         qnorm, kvnorm, cos, sin, slots, cache, union_slots, key_positions, positions, sink, wa, swa_scale, wb, swb,
         cmpw, cmpgate, cmpnorm, index_key, index_norm, cmp_cos, cmp_sin, ring, pending,
         cmp, idx, pages, request, idxq, idxs, idxw, top, pool, pre, out,
         rs, ag, signal, row_window, pool_window, index_signal,
         rank, epoch, index_epoch, layer, 0, 0, tp, rows, width, heads, q_width, packed_q, padded_heads,
-        groups, o_width, comm_mode, use_union_kv, start, start, start,
+        groups, o_width, comm_mode, use_union_kv, start, start, start, start,
     )
     return pre, out
 
