@@ -75,7 +75,64 @@ __aicore__ inline void send_one_pair(const __gm__ Mesh& mesh, __gm__ int32_t* pa
     __builtin_cce_st_dev(mesh.epoch, flag, 0);
     dsb(DSB_DDR);
 }
+__aicore__ inline VocabWinner fold_vocab_row(__gm__ int64_t* packet, int row = 0)
+{
+    if (packet[6] != 0) {
+        auto* enabled = data<int32_t>(packet, 2);
+        dcci(enabled, SINGLE_CACHE_LINE);
+        if (*enabled == 0) return {0.0f, static_cast<int>(packet[5])};
+    }
+    Tile<TileType::Vec, float, 1, VocabWorkers> scores;
+    Tile<TileType::Vec, int32_t, 1, VocabWorkers> ids;
+    Tile<TileType::Vec, float, 1, PairWords> score;
+    Tile<TileType::Vec, int32_t, 1, PairWords> token;
+    TASSIGN(scores, 0);
+    TASSIGN(ids, 256);
+    TASSIGN(score, 512);
+    TASSIGN(token, 576);
+    GM<float, 1, VocabWorkers> in_scores(data<float>(packet, 0) + row * VocabWorkers, {1, VocabWorkers}, {1, VocabWorkers});
+    GM<int32_t, 1, VocabWorkers> in_ids(data<int32_t>(packet, 1) + row * VocabWorkers, {1, VocabWorkers}, {1, VocabWorkers});
+    TLOAD(scores, in_scores);
+    TLOAD(ids, in_ids);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    argmax_values<false>((__ubuf__ float*)scores.data(), nullptr, (__ubuf__ int32_t*)ids.data(),
+                         (__ubuf__ float*)score.data(), (__ubuf__ int32_t*)token.data(), 0, VocabWorkers);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    return {score.GetValue(0), token.GetValue(0)};
+}
+
+__aicore__ inline uint64_t winner_bits(VocabWinner winner)
+{
+    return __builtin_bit_cast(uint32_t, winner.score) |
+           (static_cast<uint64_t>(static_cast<uint32_t>(winner.token)) << 32);
+}
+
+__aicore__ inline void send_winner_value(const __gm__ Mesh& mesh, VocabWinner winner, int phase, int link)
+{
+    if (link >= mesh.ranks - 1) return;
+    const int peer = link + (link >= mesh.rank);
+    auto* row = peer_address(payload_slot<PairWords>(mesh, phase, mesh.rank), mesh, peer);
+    __builtin_cce_st_dev(winner_bits(winner), reinterpret_cast<__gm__ uint64_t*>(row), 0);
+    dsb(DSB_DDR);
+    auto* flag = peer_address(flag_slot(mesh, phase, mesh.rank), mesh, peer);
+    __builtin_cce_st_dev(mesh.epoch, flag, 0);
+    dsb(DSB_DDR);
+}
+
+__aicore__ inline VocabWinner receive_single_row(const __gm__ Mesh& mesh, VocabWinner winner, int phase)
+{
+    for (int peer = 0; peer < mesh.ranks; ++peer) {
+        if (peer == mesh.rank || !wait_peer(mesh, phase, peer, 0)) continue;
+        const auto candidate = load_winner(payload_slot<PairWords>(mesh, phase, peer), true);
+        if (candidate.score > winner.score ||
+            (candidate.score == winner.score && candidate.token < winner.token)) winner = candidate;
+    }
+    return winner;
+}
 #endif
+
 
 __aicore__ inline void vocab_join(const __gm__ VocabJoin& args, const __gm__ Mesh& mesh, int rows, int phase,
                                  bool join_tail = true)

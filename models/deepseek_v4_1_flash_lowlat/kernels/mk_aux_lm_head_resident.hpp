@@ -32,13 +32,14 @@ namespace dsv41::aux::lm_projection {
 namespace dsv41::aux::lm_projection {
 
 #ifdef __DAV_CUBE__
-template <int NT>
+template <int NT, bool Packed, bool Deep>
 struct StreamedVocab {
     static constexpr int TransferK = 512;
-    static constexpr int Slots = 2;
+    static constexpr bool StageActivation = Packed && Deep;
+    static constexpr int Slots = StageActivation ? 3 : 2;
     static constexpr int Steps = D / TransferK;
     static constexpr int ActivationPanelBytes = M * TransferK * sizeof(bfloat16_t);
-    static constexpr int ActivationBytes = M * D * sizeof(bfloat16_t);
+    static constexpr int ActivationBytes = (StageActivation ? Slots : Steps) * ActivationPanelBytes;
     static constexpr int WeightPanelBytes = TransferK * NT * sizeof(bfloat16_t);
     static_assert(ActivationBytes + Slots * WeightPanelBytes <= 512 * 1024);
     using Activation = MatNZ<bfloat16_t, M, TransferK>;
@@ -50,16 +51,29 @@ struct StreamedVocab {
         Weight panel;
         TASSIGN(panel, ActivationBytes + slot * WeightPanelBytes);
         using GmWeight = GM<bfloat16_t, TransferK, NT, Layout::DN>;
-        GmWeight source(weight + step * TransferK, {TransferK, NT}, {D, NT});
+        if constexpr (Packed) {
+            // A ZN weight tile is physically the transpose-view of an NZ tile.
+            // The offline slab already has that layout, so MTE2 copies it
+            // directly instead of running the dense-to-fractal transform.
+            MatNZ<bfloat16_t, NT, TransferK> raw;
+            TASSIGN(raw, ActivationBytes + slot * WeightPanelBytes);
+            using Source = GM<bfloat16_t, NT, TransferK, Layout::NZ>;
+            Source src(weight + step * NT * TransferK, {NT, TransferK}, {NT, TransferK});
+            TLOAD<TLoadL2Hint::NotAllocKeep>(raw, src);
+            return;
+        }
+        constexpr int WeightStride = Packed ? TransferK : D;
+        const int offset = step * TransferK * (Packed ? NT : 1);
+        GmWeight source(weight + offset, {TransferK, NT}, {WeightStride, NT});
         TLOAD<TLoadL2Hint::NotAllocKeep>(panel, source);
     }
 
     __aicore__ static void prefetch(__gm__ bfloat16_t* hidden, __gm__ bfloat16_t* weight,
                                      int step, int slot, bool first, bool weights_ready)
     {
-        if (first) {
+        if (first || StageActivation) {
             Activation panel;
-            TASSIGN(panel, step * ActivationPanelBytes);
+            TASSIGN(panel, (StageActivation ? slot : step) * ActivationPanelBytes);
             GM<bfloat16_t, M, TransferK> source(hidden + step * TransferK, {M, TransferK}, {M, D});
             TLOAD(panel, source);
         }
@@ -79,7 +93,7 @@ struct StreamedVocab {
             const auto ready = static_cast<event_t>(slot);
             Activation activation;
             Weight panel;
-            TASSIGN(activation, step * ActivationPanelBytes);
+            TASSIGN(activation, (StageActivation ? slot : step) * ActivationPanelBytes);
             TASSIGN(panel, ActivationBytes + slot * WeightPanelBytes);
             wait_flag(PIPE_MTE2, PIPE_MTE1, ready);
 #pragma unroll
@@ -121,32 +135,58 @@ struct StreamedVocab {
     }
 };
 
-template <int NT>
-__aicore__ inline void prime_first_tile(__gm__ bfloat16_t* weight)
+// The slab stream concatenates Cubes in block order. Each Cube stores its
+// strided vocab tiles in task order and each tile stores ten K512 slabs.
+// Within a slab the N rows each have 512 contiguous BF16 elements.
+__aicore__ inline int64_t slab_cube_offset(int vocab, int block)
 {
-    for (int slot = 0; slot < StreamedVocab<NT>::Slots; ++slot)
-        StreamedVocab<NT>::load_weights(weight, slot, slot);
+    const int tiles = (vocab + VocabTile - 1) / VocabTile;
+    const int extra = tiles % Clusters;
+    const int preceding_tiles = block * (tiles / Clusters) + (block < extra ? block : extra);
+    const int tail_columns = vocab - (tiles - 1) * VocabTile;
+    const int tail_block = (tiles - 1) % Clusters;
+    const int shortened = block > tail_block ? VocabTile - tail_columns : 0;
+    return static_cast<int64_t>(preceding_tiles * VocabTile - shortened) * D;
 }
 
-__aicore__ inline void prime(__gm__ int64_t* args)
+template <bool Packed>
+__aicore__ inline __gm__ bfloat16_t* weight_tile(
+    __gm__ int64_t* args, uint64_t slabs, int col, int tile)
+{
+    if constexpr (Packed) {
+        return pointer<bfloat16_t>(slabs) + slab_cube_offset(args[7], get_block_idx()) +
+               static_cast<int64_t>(tile) * VocabTile * D;
+    }
+    return data<bfloat16_t>(args, 1) + col * D;
+}
+
+template <int NT, bool Packed, bool Deep>
+__aicore__ inline void prime_first_tile(__gm__ bfloat16_t* weight)
+{
+    for (int slot = 0; slot < StreamedVocab<NT, Packed, Deep>::Slots; ++slot)
+        StreamedVocab<NT, Packed, Deep>::load_weights(weight, slot, slot);
+}
+
+template <bool Packed, bool Deep>
+__aicore__ inline void prime(__gm__ int64_t* args, uint64_t slabs)
 {
     const int col = get_block_idx() * VocabTile;
     const int width = args[7] - col;
     if (width <= 0) return;
-    auto* weight = data<bfloat16_t>(args, 1) + col * D;
-    if (width == 32) prime_first_tile<32>(weight);
-    else if (width == 64) prime_first_tile<64>(weight);
-    else prime_first_tile<VocabTile>(weight);
+    auto* weight = weight_tile<Packed>(args, slabs, col, 0);
+    if (width == 32) prime_first_tile<32, Packed, Deep>(weight);
+    else if (width == 64) prime_first_tile<64, Packed, Deep>(weight);
+    else prime_first_tile<VocabTile, Packed, Deep>(weight);
 }
 
-template <int NT>
-__aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bool primed)
+template <int NT, bool Packed, bool Deep>
+__aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bool primed, uint64_t slabs)
 {
     Acc<NT> acc;
     TASSIGN(acc, 0);
     auto* hidden = data<bfloat16_t>(args, 0);
-    auto* weight = data<bfloat16_t>(args, 1) + col * D;
-    StreamedVocab<NT>::run(hidden, weight, acc, tile == 0, primed && tile == 0);
+    auto* weight = weight_tile<Packed>(args, slabs, col, tile);
+    StreamedVocab<NT, Packed, Deep>::run(hidden, weight, acc, tile == 0, primed && tile == 0);
     if (args[9] == 2) {
         int rows = args[8];
         TileAcc<float, M, NT, DYNAMIC, NT> prefix(rows);
@@ -183,7 +223,8 @@ __aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bo
 }
 #endif
 
-__aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed)
+template <bool Packed, bool Deep>
+__aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed, uint64_t slabs)
 {
     if (args[9] == 2) {
 #ifdef __DAV_VEC__
@@ -205,9 +246,9 @@ __aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed)
         int col = task * VocabTile;
         int width = size - col;
 #ifdef __DAV_CUBE__
-        if (width == 32) streamed_cube<32>(args, col, tile, primed);
-        else if (width == 64) streamed_cube<64>(args, col, tile, primed);
-        else streamed_cube<VocabTile>(args, col, tile, primed);
+        if (width == 32) streamed_cube<32, Packed, Deep>(args, col, tile, primed, slabs);
+        else if (width == 64) streamed_cube<64, Packed, Deep>(args, col, tile, primed, slabs);
+        else streamed_cube<VocabTile, Packed, Deep>(args, col, tile, primed, slabs);
 #elif defined(__DAV_VEC__)
         if (width == 32) vector<32>(args, col, winners, tile);
         else if (width == 64) vector<64>(args, col, winners, tile);
@@ -245,22 +286,34 @@ static_assert(sizeof(LmHeadArgs) == 128);
 
 // Target projection packet uses full=0. Draft callers set full=2 and bind
 // the logits directly to the following Markov invocation.
-__aicore__ inline void run_lm_head(const __gm__ LmHeadArgs& args)
+// A nonzero slab address opts into the offline, bit-preserving repack.
+// The projection packet and LmHeadArgs layout are identical on both paths.
+__aicore__ inline void run_lm_head(const __gm__ LmHeadArgs& args, uint64_t slabs)
 {
     const auto start = get_sys_cnt();
 #if defined(__DAV_CUBE__)
-    lm_projection::prime(pointer<int64_t>(args.projection));
+    if (slabs && args.emit_draft_logits != 0) lm_projection::prime<true, true>(pointer<int64_t>(args.projection), slabs);
+    else if (slabs) lm_projection::prime<true, false>(pointer<int64_t>(args.projection), slabs);
+    else lm_projection::prime<false, false>(pointer<int64_t>(args.projection), 0);
 #endif
 #if defined(__DAV_VEC__)
     if (role() == 1 && get_block_idx() < M) lm_rms::mk_aux_lm_rms(pointer<int64_t>(args.norm));
 #endif
     join();
-    lm_projection::run_streamed(pointer<int64_t>(args.projection), true);
+    if (slabs && args.emit_draft_logits != 0) lm_projection::run_streamed<true, true>(pointer<int64_t>(args.projection), true, slabs);
+    else if (slabs) lm_projection::run_streamed<true, false>(pointer<int64_t>(args.projection), true, slabs);
+    else lm_projection::run_streamed<false, false>(pointer<int64_t>(args.projection), true, 0);
     if (args.emit_draft_logits == 0) wait_vocab_workers();
     else join();
-    if (args.emit_draft_logits == 0)
+    if (args.emit_draft_logits == 0) {
         vocab_join(args.select, args.mesh, args.rows, args.mesh.phase);
+    }
     finish(args.receipt, args.mesh.epoch, start);
+}
+
+__aicore__ inline void run_lm_head(const __gm__ LmHeadArgs& args)
+{
+    run_lm_head(args, 0);
 }
 
 }  // namespace dsv41::aux

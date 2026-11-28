@@ -81,8 +81,8 @@ __aicore__ inline void score_retained(int tile)
         TileRight<bfloat16_t, Chunk, NT> b;
         TASSIGN(a, half * VocabL0SlotBytes);
         TASSIGN(b, half * VocabL0SlotBytes);
-        TASSIGN(embedding, half * M * Chunk * sizeof(bfloat16_t));
         TASSIGN(panel, EmbeddingBytes + tile * TileWeightBytes + half * Chunk * NT * sizeof(bfloat16_t));
+        TASSIGN(embedding, half * M * Chunk * sizeof(bfloat16_t));
         TMOV(a, embedding);
         TMOV(b, panel);
         set_flag(PIPE_MTE1, PIPE_M, event);
@@ -214,6 +214,43 @@ __aicore__ inline bool shared_markov_weights(const __gm__ MarkovArgs& args)
 }
 #endif
 
+
+#if defined(__DAV_VEC__)
+__aicore__ inline void overlap_markov_join(const __gm__ MarkovArgs& args, int step)
+{
+    const int block = get_block_idx();
+    const auto& select = args.select[step];
+    const auto& mesh = args.mesh;
+    auto* packet = pointer<int64_t>(select.fold);
+    const int phase = mesh.phase + step;
+    if (role() == 1 && (block < mesh.ranks - 1 || block == 0)) {
+        // The input is just 64 rank-local winners. Each link folds it
+        // independently, which removes the rank-fold rendezvous.
+        const auto local = fold_vocab_row(packet);
+        if (block == 0) {
+            auto* score = pointer<float>(select.scores);
+            auto* id = pointer<int32_t>(select.ids);
+            *score = local.score;
+            *id = local.token;
+            dcci(score, SINGLE_CACHE_LINE);
+            dcci(id, SINGLE_CACHE_LINE);
+            __builtin_cce_st_dev(winner_bits(local), pointer<uint64_t>(select.local), 0);
+        }
+        send_winner_value(mesh, local, phase, block);
+    }
+    if (role() == 2 && block == 0) {
+        markov_confidence::mk_aux_markov_confidence(pointer<int64_t>(args.confidence[step]));
+        const auto winner = receive_single_row(mesh, fold_vocab_row(packet), phase);
+        auto* score = pointer<float>(select.winner_scores);
+        auto* id = pointer<int32_t>(select.winner_ids);
+        *score = winner.score;
+        *id = winner.token;
+        dcci(score, SINGLE_CACHE_LINE);
+        dcci(id, SINGLE_CACHE_LINE);
+    }
+}
+#endif
+
 // One 32-triplet native MIX invocation. Each of the five phases owns a
 // separate mailbox row so a faster peer cannot overwrite a live winner.
 __aicore__ inline void run_markov(const __gm__ MarkovArgs& args)
@@ -235,13 +272,10 @@ __aicore__ inline void run_markov(const __gm__ MarkovArgs& args)
             markov_projection::mk_aux_markov_projection(pointer<int64_t>(args.score[step]));
         wait_vocab_workers();
 #if defined(__DAV_VEC__)
-        if (role() == 2 && get_block_idx() == 1)
-            markov_confidence::mk_aux_markov_confidence(pointer<int64_t>(args.confidence[step]));
+        overlap_markov_join(args, step);
 #endif
-        vocab_join(args.select[step], args.mesh, 1, args.mesh.phase + step, false);
 #if defined(__DAV_VEC__)
-        // This lane already owns the winning ID. The fold rendezvous also
-        // retired the current confidence reader before embedding is reused.
+        // The receiving lane has finished confidence and owns the next ID.
         if (step + 1 < Steps && role() == 2 && get_block_idx() == 0) markov_embed(args, step + 1);
 #endif
         join();
