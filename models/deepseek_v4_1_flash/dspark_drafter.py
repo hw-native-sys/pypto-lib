@@ -36,6 +36,7 @@ from input_pack import pack_x_hc
 from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, make_decode_moe
 
 from dspark_attn import dspark_attn, dspark_context_kv
+from sparse_attention import DECODE_SHORT_ROWS
 from qkv_proj_rope import qkv_quant
 from utils import forward_replay_weight_shapes
 
@@ -429,13 +430,14 @@ def dspark_metadata(
     rope_cos: pl.Out[pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32]],
     rope_sin: pl.Out[pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32]],
     pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
+    submitted_requests: pl.Scalar[pl.INDEX],
 ):
     """Prepare proposal rows, sliding-window indices, RoPE, and LM-head row IDs."""
     batch = pl.tensor.dim(anchor_ids, 0)
     table_blocks = pl.tensor.dim(block_tables, 2)
     rope_rows = pl.tensor.dim(draft_cos, 0)
     proposal_rows = pl.tensor.dim(proposal_row_indices, 0)
-    query_rows = batch * DSPARK_QUERY_WIDTH
+    query_rows = submitted_requests * DSPARK_QUERY_WIDTH
     request_groups = (MOE_TOKENS + DSPARK_QUERY_WIDTH - 1) // DSPARK_QUERY_WIDTH
     flat_anchor_ids = pl.reshape(anchor_ids, [1, batch])
     flat_first_positions = pl.reshape(first_query_positions, [1, batch])
@@ -457,7 +459,7 @@ def dspark_metadata(
             anchor_token = pl.cast(0, pl.INT64)
             if request < batch:
                 request_slot = pl.read(slot_ids, [request])
-                if request_slot >= 0 and request_slot < DECODE_BATCH:
+                if request < submitted_requests and request_slot >= 0 and request_slot < DECODE_BATCH:
                     state = pl.load(state_meta, [request_slot, 0], [1, 8])
                     valid_slot = pl.read(state, [0, STATE_VALID]) == 1
                     generation = pl.read(state, [0, STATE_GENERATION])
@@ -600,6 +602,7 @@ def dspark_query(
     draft_pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
     moe_workspace: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
+    submitted_requests: pl.Scalar[pl.INDEX],
 ):
     # MOE_TOKENS must cover batch * DSPARK_QUERY_WIDTH query rows.
     padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
@@ -611,56 +614,86 @@ def dspark_query(
     dspark_metadata(
         slot_ids, generations, state_tokens, state_meta, block_tables, draft_cos, draft_sin,
         anchor_ids, first_query_positions, proposal_row_indices,
-        padded_ids, padded_slots, padded_indices, rope_cos, rope_sin, pre_mix,
+        padded_ids, padded_slots, padded_indices, rope_cos, rope_sin, pre_mix, submitted_requests,
     )
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
     pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=512)
 
-    batch = pl.tensor.dim(anchor_ids, 0)
-    query_tokens = batch * DSPARK_QUERY_WIDTH
+    query_tokens = pl.max(1, submitted_requests) * DSPARK_QUERY_WIDTH
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, query_tokens, rank, N_LOCAL_EXPERTS, TOPK)
-    for layer in pl.range(DSPARK_DRAFT_LAYERS):
-        weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
-        layer_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[weight_layer]
-        layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[weight_layer]
-        layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[weight_layer]
-        layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[weight_layer]
-        layer_routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w1_scale[weight_layer]
-        layer_routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN] = routed_w2_scale[weight_layer]
-        layer_routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w3_scale[weight_layer]
-        layer_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[weight_layer]
-        layer_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[weight_layer]
-        layer_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[weight_layer]
-        x_mixed = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
-        attention_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
-        attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
-        dspark_attn(
-            x_hc, pre_mix,
-            hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer], attn_norm_weight[weight_layer],
-            wq_a[weight_layer], layer_wq_a_scale, q_norm_weight[weight_layer], wq_b[weight_layer], layer_wq_b_scale,
-            wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer], attn_sink[weight_layer],
-            wo_a[weight_layer], wo_a_scale[weight_layer], wo_b[weight_layer], layer_wo_b_scale,
-            rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], window_cache[layer],
-            attention_pre_mix, attention_hidden,
-            query_tokens,
-        )
-
-        draft_moe(
-            attention_hidden, attention_pre_mix,
-            hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer],
-            ffn_norm_weight[weight_layer],
-            gate_weight[weight_layer], correction_bias[weight_layer],
-            routed_w1[weight_layer], layer_routed_w1_scale,
-            routed_w2[weight_layer], layer_routed_w2_scale,
-            routed_w3[weight_layer], layer_routed_w3_scale,
-            shared_w1[weight_layer], layer_shared_w1_scale,
-            shared_w2[weight_layer], layer_shared_w2_scale,
-            shared_w3[weight_layer], layer_shared_w3_scale,
-            pre_mix, x_mixed, x_hc,
-            moe_workspace, query_tokens, force_topk,
-        )
+    for layout in pl.unroll(2):
+        attention_rows = DECODE_SHORT_ROWS + layout * (MOE_TOKENS - DECODE_SHORT_ROWS)
+        if (layout == 0 and query_tokens <= DECODE_SHORT_ROWS) or (layout == 1 and query_tokens > DECODE_SHORT_ROWS):
+            for layer in pl.range(DSPARK_DRAFT_LAYERS):
+                weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
+                layer_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[weight_layer]
+                layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[weight_layer]
+                layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[weight_layer]
+                layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[weight_layer]
+                layer_routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w1_scale[weight_layer]
+                layer_routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN] = routed_w2_scale[weight_layer]
+                layer_routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w3_scale[weight_layer]
+                layer_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[weight_layer]
+                layer_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[weight_layer]
+                layer_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[weight_layer]
+                x_mixed = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
+                attention_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
+                attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
+                draft_layer_window = window_cache[layer]
+                layer_hc_attn_fn = hc_attn_fn[weight_layer]
+                layer_hc_attn_scale = hc_attn_scale[weight_layer]
+                layer_hc_attn_base = hc_attn_base[weight_layer]
+                layer_attn_norm_weight = attn_norm_weight[weight_layer]
+                layer_wq_a = wq_a[weight_layer]
+                layer_q_norm_weight = q_norm_weight[weight_layer]
+                layer_wq_b = wq_b[weight_layer]
+                layer_wkv = wkv[weight_layer]
+                layer_kv_norm_weight = kv_norm_weight[weight_layer]
+                layer_attn_sink = attn_sink[weight_layer]
+                layer_wo_a = wo_a[weight_layer]
+                layer_wo_a_scale = wo_a_scale[weight_layer]
+                layer_wo_b = wo_b[weight_layer]
+                layer_padded_slots = padded_slots[layer]
+                layer_padded_indices = padded_indices[layer]
+                layer_hc_ffn_fn = hc_ffn_fn[weight_layer]
+                layer_hc_ffn_scale = hc_ffn_scale[weight_layer]
+                layer_hc_ffn_base = hc_ffn_base[weight_layer]
+                layer_ffn_norm_weight = ffn_norm_weight[weight_layer]
+                layer_gate_weight = gate_weight[weight_layer]
+                layer_correction_bias = correction_bias[weight_layer]
+                layer_routed_w1 = routed_w1[weight_layer]
+                layer_routed_w2 = routed_w2[weight_layer]
+                layer_routed_w3 = routed_w3[weight_layer]
+                layer_shared_w1 = shared_w1[weight_layer]
+                layer_shared_w2 = shared_w2[weight_layer]
+                layer_shared_w3 = shared_w3[weight_layer]
+                with pl.graph("dspark_draft_layer"):
+                    dspark_attn(
+                        x_hc, pre_mix,
+                        layer_hc_attn_fn, layer_hc_attn_scale, layer_hc_attn_base, layer_attn_norm_weight,
+                        layer_wq_a, layer_wq_a_scale, layer_q_norm_weight, layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale, layer_kv_norm_weight, layer_attn_sink,
+                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                        rope_cos, rope_sin, layer_padded_slots, layer_padded_indices, draft_layer_window,
+                        attention_pre_mix, attention_hidden,
+                        query_tokens, attention_rows,
+                    )
+                    draft_moe(
+                        attention_hidden, attention_pre_mix,
+                        layer_hc_ffn_fn, layer_hc_ffn_scale, layer_hc_ffn_base,
+                        layer_ffn_norm_weight,
+                        layer_gate_weight, layer_correction_bias,
+                        layer_routed_w1, layer_routed_w1_scale,
+                        layer_routed_w2, layer_routed_w2_scale,
+                        layer_routed_w3, layer_routed_w3_scale,
+                        layer_shared_w1, layer_shared_w1_scale,
+                        layer_shared_w2, layer_shared_w2_scale,
+                        layer_shared_w3, layer_shared_w3_scale,
+                        pre_mix, x_mixed, x_hc,
+                        moe_workspace, query_tokens, force_topk,
+                    )
 
 
 @pl.jit.inline(auto_scope=False)

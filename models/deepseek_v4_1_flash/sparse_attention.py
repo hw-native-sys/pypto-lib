@@ -16,7 +16,7 @@ import torch
 from pypto.runtime import pto_isa_include_dir
 
 from config import (
-    FLASH as M, CACHE_ROWS_DYN, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
+    FLASH as M, MOE_TOKENS, CACHE_ROWS_DYN, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
 from quant import (
     dequantize_mxfp4_cache, dequantize_mxfp8_cache, quantize_mxfp4_cache, quantize_mxfp8_cache,
@@ -36,6 +36,8 @@ INDEX_TOPK = M.index_topk
 SCALE = HEAD_DIM ** -0.5
 
 # tiling
+DECODE_SHORT_ROWS = 16
+GATHER_AUTO_BALANCE = -1
 SPARSE_VF_WORKER_TILE = 32
 SPARSE_VF_KEY_TILE = 128
 SPARSE_VF_GATHER_TILE = 32
@@ -214,7 +216,6 @@ def _sparse_swa_cube(
     query: pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16],
     output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
-    workers: pl.Scalar[pl.INT32],
 ):
     """Multiply QK and PV using one L1 copy of the window KV tile."""
     pl.func_attr({"split_aiv": True})
@@ -229,6 +230,7 @@ def _sparse_swa_cube(
     pl.system.aic_initialize_pipe(value_peer, dir_mask=1, slot_size=SPARSE_VF_SWA_RESULT_SLOT_BYTES, slot_num=1, id=3)
     pl.system.aic_initialize_pipe(value_peer_hi, dir_mask=1, slot_size=SPARSE_VF_SWA_RESULT_SLOT_BYTES, slot_num=1, id=4)
     worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
     first_token = worker * num_tokens // workers
     last_token = (worker + 1) * num_tokens // workers
     # Static groups keep QK one token ahead of PV without carrying a popped
@@ -439,7 +441,6 @@ def _sparse_swa_vector(
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
     output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
-    workers: pl.Scalar[pl.INT32],
 ):
     """Decode FP8 KV directly into the Cube pipe and apply sink normalization."""
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
@@ -458,6 +459,7 @@ def _sparse_swa_vector(
     lane32 = pl.cast(lane, pl.INT32)
     head = lane * SPARSE_VF_FUSED_AIV_HEAD_TILE
     sink_tile = pl.tile.load(sink, [0, head], [1, SPARSE_VF_FUSED_AIV_HEAD_TILE])
+    workers = pl.tile.get_block_num()
     first_token = worker * num_tokens // workers
     last_token = (worker + 1) * num_tokens // workers
     norm = pl.tile.full([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, value=0.0)
@@ -646,10 +648,9 @@ def _sparse_swa_group(
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
     output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
-    workers: pl.Scalar[pl.INT32],
 ):
-    output = _sparse_swa_cube(query, output, num_tokens, workers)
-    output = _sparse_swa_vector(indices, window, sink, output, num_tokens, workers)
+    output = _sparse_swa_cube(query, output, num_tokens)
+    output = _sparse_swa_vector(indices, window, sink, output, num_tokens)
     return output
 
 
@@ -663,20 +664,24 @@ def attend_window(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     """Run one mixed-core SWA task over the active query rows."""
+    waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
+    workers = pl.max(1, (num_tokens + waves - 1) // waves)
+    workers = pl.min(workers, pl.system.available_cluster_count())
+    return _attend_window_rows(query[:num_tokens, :], indices[:num_tokens, :], window, sink,
+                               output[:num_tokens, :], num_tokens, workers)
+
+
+@pl.jit.inline(auto_scope=False)
+def _attend_window_rows(query: pl.Tensor, indices: pl.Tensor, window: pl.Tensor, sink: pl.Tensor,
+                        output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], workers: pl.Scalar[pl.INDEX]):
     rows = pl.tensor.dim(window, 0) * WINDOW_KEYS
     flat_window = pl.reshape(window, [rows, WINDOW_CACHE_BYTES])
-    query = query[:num_tokens, :]
-    indices = indices[:num_tokens, :]
-    output = output[:num_tokens, :]
     tokens = pl.tensor.dim(query, 0)
     flat_query = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
     flat_output = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
     sink_row = pl.reshape(sink, [1, LOCAL_H])
-    waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
-    workers = pl.max(1, (num_tokens + waves - 1) // waves)
-    workers = pl.min(workers, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="sparse_swa_fused") as attended:
-        _sparse_swa_group(flat_query, indices, flat_window, sink_row, flat_output, num_tokens, workers)
+        _sparse_swa_group(flat_query, indices, flat_window, sink_row, flat_output, num_tokens)
     return attended
 
 
@@ -703,6 +708,19 @@ def gather_sparse_attention(
 
 
 @pl.jit.inline(auto_scope=False)
+def _reset_gather_partials(partials: pl.Tensor, workers: pl.Scalar[pl.INDEX]):
+    """Clear the split-query completion flags before a synchronized gather."""
+    partials_size = pl.tensor.dim(partials, 0)
+    ready_offset = 2 * workers * 64 * (HEAD_DIM + 2)
+    flat_partials = pl.reshape(partials, [1, partials_size])
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_gather_reset") as reset:
+        flags = pl.tile.full([1, 2 * SPARSE_VF_WORKER_TILE], dtype=pl.FP32, value=0.0)
+        flags = pl.tile.set_validshape(flags, 1, 2 * workers)
+        pl.store(flags, [0, ready_offset], flat_partials)
+    return reset
+
+
+@pl.jit.inline(auto_scope=False)
 def _attend_compressed(
     query: pl.Tensor,
     window_indices: pl.Tensor,
@@ -725,9 +743,8 @@ def _attend_compressed(
     whole_tiles = ((num_tokens + workers - 1) // workers) * parts
     balanced_tiles = (num_tokens * parts + workers - 1) // workers
     balanced = pl.cast(0, pl.INT32)
-    if num_tokens > workers:
-        if whole_tiles - balanced_tiles >= 3:
-            balanced = pl.cast(1, pl.INT32)
+    if whole_tiles - balanced_tiles >= 3:
+        balanced = pl.cast(1, pl.INT32)
     slots = pl.max(1, 2 * workers * balanced)
     partials_size = slots * 64 * (HEAD_DIM + 2) + 2 * workers
     partials = pl.create_tensor([partials_size], dtype=pl.FP32)
@@ -737,12 +754,7 @@ def _attend_compressed(
     batch_pages = (num_tokens + page_rows - 1) // page_rows
     plan_pool = num_tokens >= INDEX_TOPK or pl.tensor.dim(compressed, 0) <= batch_pages + 1
     if balanced != 0:
-        ready_offset = 2 * workers * 64 * (HEAD_DIM + 2)
-        flat_partials = pl.reshape(partials, [1, partials_size])
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_gather_reset") as reset:
-            flags = pl.tile.full([1, 2 * SPARSE_VF_WORKER_TILE], dtype=pl.FP32, value=0.0)
-            flags = pl.tile.set_validshape(flags, 1, 2 * workers)
-            pl.store(flags, [0, ready_offset], flat_partials)
+        reset = _reset_gather_partials(partials, workers)
         with pl.spmd(workers, name_hint="sparse_gather_vf", sync_start=True, deps=[reset]) as attended:
             _gather_sparse_vf_rows(
                 active_output, query, sink, window, compressed,
@@ -750,6 +762,7 @@ def _attend_compressed(
                 balanced, cache_mode=compressed_keys,
             )
     elif compressed_keys == INDEX_TOPK and num_tokens >= SPARSE_VF_WORKER_TILE and plan_pool:
+        parts = (WINDOW_KEYS + compressed_keys) // 128
         tiles_per_worker = ((num_tokens + workers - 1) // workers) * parts
         plan_cols = 128 + ((tiles_per_worker + 127) // 128) * 128
         compact_plan = pl.create_tensor([workers * plan_cols], dtype=pl.INT32)
@@ -767,6 +780,54 @@ def _attend_compressed(
                 balanced, cache_mode=compressed_keys,
             )
     return attended
+
+
+@pl.jit.inline(auto_scope=False)
+def gather_decode_attention(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    compressed_keys: pl.constexpr,
+    rows: pl.Scalar[pl.INDEX],
+):
+    """Attend H=32/64, D=512 packed caches with K=128 or 640 and both Vector lanes."""
+    if compressed_keys == 0 and query.shape[0] == MOE_TOKENS:
+        _attend_window_rows(query[:rows, :], window_indices[:rows, :], window, sink,
+                            output[:rows, :], num_tokens, pl.system.available_cluster_count())
+    elif compressed_keys == 0:
+        attend_window(query, window_indices, window, sink, output, num_tokens)
+    elif query.shape[0] == MOE_TOKENS:
+        output_rows = output[:rows, :]
+        query_rows = query[:rows, :]
+        window_indices_rows = window_indices[:rows, :]
+        compressed_indices_rows = compressed_indices[:rows, :]
+        workers = pl.system.available_cluster_count()
+        if rows > DECODE_SHORT_ROWS:
+            # The graph fixes the scratch size. The kernel selects the schedule from its live row count.
+            partials_size = 2 * SPARSE_VF_WORKER_TILE * (64 * (HEAD_DIM + 2) + 1)
+            partials = pl.create_tensor([partials_size], dtype=pl.FP32)
+            reset = _reset_gather_partials(partials, workers)
+            with pl.spmd(workers, name_hint="sparse_gather_vf", sync_start=True, deps=[reset]):
+                _gather_sparse_vf_rows(output_rows, query_rows, sink, window, compressed,
+                                       window_indices_rows, compressed_indices_rows,
+                                       partials, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, pl.cast(GATHER_AUTO_BALANCE, pl.INT32),
+                                       cache_mode=compressed_keys)
+        else:
+            scratch = pl.create_tensor([1], dtype=pl.FP32)
+            with pl.spmd(workers, name_hint="sparse_gather_vf"):
+                _gather_sparse_vf_rows(output_rows, query_rows, sink, window, compressed,
+                                       window_indices_rows, compressed_indices_rows,
+                                       scratch, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, pl.cast(0, pl.INT32),
+                                       cache_mode=compressed_keys)
+    else:
+        gather_sparse_attention(
+            query, window_indices, window, compressed_indices, compressed, sink, output, num_tokens, compressed_keys,
+        )
 
 
 @pl.jit.inline(auto_scope=False)

@@ -255,16 +255,12 @@ def q_norm_quant(
     capacity = pl.tensor.dim(payload, 0)
     scale_rows = capacity // MX_M_TILE * (Q_LORA // 64)
     scale_blocks = pl.reshape(scales, [scale_rows, MX_M_TILE * 2])
-    # Use half-tiles when all packed groups fit across the available Vector cores.
-    available_vectors = 2 * pl.system.available_cluster_count()
-    row_tile = MX_M_TILE
-    if capacity <= (MX_M_TILE // 2) * available_vectors:
-        row_tile = MX_M_TILE // 2
-    chunks = capacity // row_tile
-    norm_workers = pl.max(pl.min(chunks, available_vectors), 1)
-    with pl.spmd(norm_workers, name_hint="q_norm_quant"):
+    with pl.spmd(pl.system.available_aiv_count(), name_hint="q_norm_quant"):
         worker = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
+        row_tile = MX_M_TILE
+        if capacity <= (MX_M_TILE // 2) * workers:
+            row_tile = MX_M_TILE // 2
         for first in pl.range(worker * row_tile, capacity, workers * row_tile):
             active = pl.max(0, pl.min(row_tile, rows - first))
             quant_bytes = pl.create_tile([MX_M_TILE * Q_LORA], dtype=pl.INT8, target_memory=pl.Mem.Vec)
@@ -340,24 +336,34 @@ def q_norm_quant(
 
 
 @pl.jit.inline(auto_scope=False)
+def _qkv_input_buffers(x: pl.Tensor, row_tile: pl.constexpr):
+    """Cover both the K/V projection tile and the Index-Q tile."""
+    if row_tile == PROJ_M_TILE:
+        payload = pl.create_tensor(
+            [((x.shape[0] + PROJ_M_TILE - 1) // PROJ_M_TILE) * PROJ_M_TILE, D], dtype=pl.FP8E4M3FN,
+        )
+        scales = pl.create_tensor(
+            [1, ((x.shape[0] + PROJ_M_TILE - 1) // PROJ_M_TILE) * PROJ_M_TILE * (D // 32)], dtype=pl.FP8E8M0,
+        )
+        return payload, scales
+    index_rows = ((x.shape[0] + PROJ_M_TILE - 1) // PROJ_M_TILE) * PROJ_M_TILE
+    projection_rows = ((x.shape[0] + row_tile - 1) // row_tile) * row_tile
+    padded_rows = pl.max(index_rows, projection_rows)
+    payload = pl.create_tensor([padded_rows, D], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
+    return payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
 def qkv_quant(
     x: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     row_tile: pl.constexpr = 80,
 ):
     """Quantize shared Q/KV inputs with padded rows and M16-packed scales."""
-    capacity = pl.tensor.dim(x, 0)
-    projection_rows = ((capacity + row_tile - 1) // row_tile) * row_tile
-    # Shared input covers both native projection row tiles.
-    index_rows = ((capacity + PROJ_M_TILE - 1) // PROJ_M_TILE) * PROJ_M_TILE
-    padded_rows = pl.max(projection_rows, index_rows)
-    payload = pl.create_tensor([padded_rows, D], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
-    quant_blocks = (padded_rows // MX_M_TILE) * (D // MX_K_TILE)
-    quant_workers = pl.min(quant_blocks, 2 * pl.system.available_cluster_count())
-    if num_tokens == 72 and padded_rows == 80:
-        quant_workers = pl.min(quant_workers, 50)
-    with pl.spmd(quant_workers, name_hint="qkv_quant"):
+    payload, scales = _qkv_input_buffers(x, row_tile)
+    padded_rows = pl.tensor.dim(payload, 0)
+    with pl.spmd(pl.system.available_aiv_count(), name_hint="qkv_quant"):
         first = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
         column_tiles = D // MX_K_TILE
@@ -489,25 +495,31 @@ def _proj_q_a_decode(
     k_tile: pl.constexpr,
 ):
     """Project tiles with two L1 panels of five MX fragments each."""
-    panel_k = 5 * k_tile
-    panel_pairs = D // (2 * panel_k)
-    # Each scale band packs 16 rows and one exponent per 32 K values.
-    scale_width = 16 * (k_tile // 32)
-    panel_scale_width = 5 * scale_width
-    output_tiles = Q_LORA // n_tile
     nz_weight: pl.Tensor[[5120, 1280], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
     raw_b = pl.tensor.view(weight_scale, [80, 2560], layout=pl.ND)
-    tasks = ((rows + m_tile - 1) // m_tile) * output_tiles
-    budget = pl.min(worker_limit, pl.system.available_cluster_count())
-    workers = pl.max(1, pl.min(tasks, budget))
-    for worker in pl.spmd(workers, sync_start=False, name_hint="proj_q_a"):
+    row_tiles = (rows + m_tile - 1) // m_tile
+    padded_rows = row_tiles * m_tile
+    payload = payload[:padded_rows, :]
+    activation_scale = activation_scale[:, :padded_rows * (D // 32)]
+    tasks = row_tiles * (Q_LORA // n_tile)
+    workers = pl.system.available_cluster_count()
+    if worker_limit < 32 or m_tile >= PROJ_WIDE_M_TILE:
+        workers = pl.cast(pl.max(1, pl.min(tasks, pl.min(workers, worker_limit))), pl.INT32)
+    with pl.spmd(workers, sync_start=False, name_hint="proj_q_a"):
+        worker = pl.tile.get_block_idx()
+        panel_k = 5 * k_tile
+        panel_pairs = D // (2 * panel_k)
+        # Each scale band packs 16 rows and one exponent per 32 K values.
+        scale_width = 16 * (k_tile // 32)
+        panel_scale_width = 5 * scale_width
+        output_tiles = Q_LORA // n_tile
         scale_bands = pl.tensor.dim(activation_scale, 1) // 2560
         raw_a = pl.tensor.view(activation_scale, [scale_bands, 2560], layout=pl.ND)
         for base in pl.range(0, tasks, pl.tile.get_block_num()):
             task = base + worker
             if task < tasks:
                 row = task // output_tiles * m_tile
-                col = task % output_tiles * n_tile
+                col = pl.max(0, task % output_tiles) * n_tile
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
                 # Fill both L1 banks before starting the first five-fragment panel.
@@ -835,7 +847,7 @@ def proj_q_a(
     worker_limit: pl.constexpr = 32,
 ):
     """Project Q-A using the caller's row tile and worker limit."""
-    payload_rows = pl.tensor.dim(payload, 0)
+    payload_rows = payload.shape[0]
     narrow_tiles = (rows + 127) // 128
     wide_tiles = (rows + 255) // 256
     budget = pl.max(1, pl.min(worker_limit, pl.system.available_cluster_count()))
@@ -875,7 +887,7 @@ def q_proj_rope(
     qb_row_tile: pl.constexpr = 80,
 ):
     """Project NZ QA/QB weights, rotate Q, and retain normalized rows for Index-Q."""
-    # Prefill Q-A selects the grid from its active rows and worker budget.
+    # Native QA tiles: M80/N64, M128/N128, or M256/N128; QB tiles: M80/N256 or M128/N256.
     qa_tile = qa_row_tile
     # Minimize padded row work; equal padding selects the wider tile.
     narrow_rows = ((num_tokens + PROJ_M_TILE - 1) // PROJ_M_TILE) * PROJ_M_TILE
@@ -884,36 +896,46 @@ def q_proj_rope(
         if wide_rows <= narrow_rows:
             if padded_rows >= wide_rows:
                 qa_tile = PROJ_WIDE_M_TILE
-    # Keep the padded latent and packed scale buffers shared with Index-Q.
     qb_tile = qb_row_tile
     if qb_row_tile == PROJ_M_TILE:
         if wide_rows <= narrow_rows:
             qb_tile = PROJ_WIDE_M_TILE
-    qb_padded_rows = ((num_tokens + qb_tile - 1) // qb_tile) * qb_tile
-    payload_rows = pl.max(padded_rows, qb_padded_rows)
-    qb_payload = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.FP8E4M3FN)
-    qb_scales = pl.create_tensor([1, payload_rows * (Q_LORA // 32)], dtype=pl.FP8E8M0)
-    projected = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.BF16)
-    # M128 needs a full input tile even when the caller supplies padded_rows at runtime.
-    if qa_row_tile == PROJ_M_TILE:
-        if payload.shape[0] < PROJ_WIDE_M_TILE:
-            projected = proj_q_a_pypto(payload, wq_a, scales, wq_a_scale, projected, num_tokens, qa_worker_limit)
-        elif padded_rows >= PROJ_WIDE_M_TILE and qa_tile == PROJ_WIDE_M_TILE:
-            projected = _proj_q_a_decode(payload, wq_a, scales, wq_a_scale, projected, num_tokens, qa_worker_limit, 128, 128, 128)
-        else:
-            projected = proj_q_a_pypto(payload, wq_a, scales, wq_a_scale, projected, num_tokens, qa_worker_limit)
-    else:
-        projected = proj_q_a(payload, wq_a, scales, wq_a_scale, projected, num_tokens, qa_tile, qa_worker_limit)
-    latent_rows = pl.tensor.dim(query_latent, 0)
-    norm_latent = pl.tensor.slice(query_latent, [latent_rows, Q_LORA], [0, 0])
-    norm_payload = pl.tensor.slice(qb_payload, [payload_rows, Q_LORA], [0, 0])
-    norm_scales = pl.tensor.slice(qb_scales, [1, payload_rows * (Q_LORA // 32)], [0, 0])
-    q_norm_quant(projected, q_norm_weight, norm_latent, norm_payload, norm_scales, num_tokens)
-    query = _dispatch_q_b(
-        qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
-        num_tokens, LOCAL_H * HEAD_DIM, 0, qb_worker_limit, qb_tile, qb_row_tile,
+    # The adaptive QB tile never pads past the requested tile's rounded capacity.
+    qb_payload = pl.create_tensor(
+        [((payload.shape[0] + qb_row_tile - 1) // qb_row_tile) * qb_row_tile, Q_LORA], dtype=pl.FP8E4M3FN,
     )
-    return qb_payload, qb_scales
+    qb_scales = pl.create_tensor(
+        [1, ((payload.shape[0] + qb_row_tile - 1) // qb_row_tile) * qb_row_tile * (Q_LORA // 32)],
+        dtype=pl.FP8E8M0,
+    )
+    projection_buffer = pl.create_tensor(
+        [((payload.shape[0] + qb_row_tile - 1) // qb_row_tile) * qb_row_tile, Q_LORA], dtype=pl.BF16,
+    )
+    if payload.shape[0] == PROJ_M_TILE:
+        projected = proj_q_a_pypto(payload, wq_a, scales, wq_a_scale, projection_buffer, PROJ_M_TILE, qa_worker_limit)
+    else:
+        projected = proj_q_a(
+            payload, wq_a, scales, wq_a_scale, projection_buffer, num_tokens, qa_tile, qa_worker_limit,
+        )
+    _normalized = q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, num_tokens)
+    if payload.shape[0] == PROJ_M_TILE and qb_row_tile == PROJ_M_TILE:
+        workers = pl.system.available_cluster_count()
+        if qb_worker_limit < 32:
+            workers = pl.min(workers, qb_worker_limit)
+        query = _proj_q_b_tile_pypto(
+            qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
+            num_tokens, LOCAL_H * HEAD_DIM, 0, workers, PROJ_M_TILE, False,
+        )
+        packed_rows = PROJ_M_TILE
+    else:
+        query = _dispatch_q_b(
+            qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
+            num_tokens, LOCAL_H * HEAD_DIM, 0, qb_worker_limit, qb_tile, qb_row_tile,
+        )
+        packed_rows = pl.max(padded_rows, ((num_tokens + qb_tile - 1) // qb_tile) * qb_tile)
+    packed_payload = qb_payload[:packed_rows, :]
+    packed_scales = qb_scales[:, :packed_rows * (Q_LORA // 32)]
+    return packed_payload, packed_scales
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1200,11 +1222,15 @@ def window_publish(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     """Fuse RMSNorm, RoPE, group-32 FP8 quantization, and window cache publication."""
-    workers = pl.max(1, pl.min(num_tokens, WINDOW_PUBLISH_WORKER_TILE))
     cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
     flat_cache = pl.reshape(cache, [cache_rows, 544])
-    with pl.spmd(workers, name_hint="norm_rope_pub_win"):
-        _published = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache, num_tokens)
+    rows = kv_projection.shape[0]
+    values = kv_projection[:rows, :]
+    cosine = rope_cos[:rows, :]
+    sine = rope_sin[:rows, :]
+    window_slots = slots[:rows]
+    with pl.spmd(pl.system.available_aiv_count(), name_hint="norm_rope_pub_win"):
+        _published = norm_rope_publish(values, kv_norm_weight, cosine, sine, window_slots, flat_cache, num_tokens)
     return cache
 
 
@@ -1285,18 +1311,19 @@ def _proj_q_b_tile_pypto(
         odd_k_slot = 2
     capacity = pl.tensor.dim(payload, 0)
     row_tiles = (rows + M_TILE - 1) // M_TILE
-    lanes = workers
-    if row_tiles > 1:
-        lanes = pl.max(workers // row_tiles // 2 * 2, 2)
-    n_tiles = width // Q_B_N_TILE
-    base_waves = n_tiles // lanes
-    extra_lanes = n_tiles % lanes
     for worker in pl.spmd(workers, name_hint="proj_q_b", sync_start=sync_start, optimizations=[pl.cross_core_slot(slot_num=4)]):
+        block_count = pl.tile.get_block_num()
+        lanes = block_count
+        if row_tiles > 1:
+            lanes = pl.max(block_count // row_tiles // 2 * 2, 2)
+        n_tiles = width // Q_B_N_TILE
+        base_waves = n_tiles // lanes
+        extra_lanes = n_tiles % lanes
         # AIV0 owns the full RoPE tail and releases its UB to FIX before the first push.
         if pl.tile.get_subblock_idx() == 0:
             pl.system.set_intra_block(Q_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
         pl.system.wait_intra_block(Q_B_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
-        for task in pl.range(worker, row_tiles * lanes, workers):
+        for task in pl.range(worker, row_tiles * lanes, block_count):
             row = 0
             n_lane = worker
             if row_tiles > 1:
@@ -1751,7 +1778,8 @@ def _dispatch_q_b(
     """Launch one Q-B mixed group across all M and N tiles."""
     row_tiles = (rows + tile - 1) // tile
     tasks = row_tiles * (width // Q_B_N_TILE)
-    workers = pl.max(pl.min(tasks, pl.min(worker_limit, pl.system.available_cluster_count())), 1)
+    workers = pl.max(1, pl.min(tasks, worker_limit))
+    workers = pl.min(workers, pl.system.available_cluster_count())
     active_workers = workers
     if row_tile_hint == PROJ_WIDE_M_TILE:
         if row_tiles > 1:
@@ -1823,7 +1851,7 @@ def proj_q_b_pypto(
 def _proj_kv_tile_pypto(
     payload: pl.Tensor,
     weight: pl.Tensor,
-    activation_scale: pl.Tensor,
+    a_bytes: pl.Tensor,
     weight_scale: pl.Tensor,
     output: pl.Tensor,
     rows: pl.Scalar[pl.INDEX],
@@ -1834,21 +1862,22 @@ def _proj_kv_tile_pypto(
     prefetch_four_panels: pl.constexpr = False,
 ):
     """Distribute row-major output tiles across one SPMD group."""
-    panel_k = 2 * k_tile
-    groups = k_tile // 32
     scale_width = D // 32
-    activation_bytes = pl.tensor.dim(activation_scale, 1)
-    a_bytes = pl.tensor.view(activation_scale, [activation_bytes], layout=pl.ND)
     b_bytes = pl.tensor.view(weight_scale, [scale_width * HEAD_DIM], layout=pl.ND)
     nz_weight: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
-    columns = HEAD_DIM // n_tile
-    tasks = ((rows + m_tile - 1) // m_tile) * columns
-    workers = pl.max(pl.min(tasks, pl.min(worker_limit, pl.system.available_cluster_count())), 1)
+    tasks = ((rows + m_tile - 1) // m_tile) * (HEAD_DIM // n_tile)
+    workers = pl.system.available_cluster_count()
+    if worker_limit < 32 or m_tile >= PROJ_WIDE_M_TILE:
+        workers = pl.cast(pl.max(1, pl.min(tasks, pl.min(workers, worker_limit))), pl.INT32)
     # Assign row-major tiles round-robin across the group.
-    for worker in pl.spmd(workers, name_hint="proj_kv"):
+    with pl.spmd(workers, name_hint="proj_kv"):
+        worker = pl.tile.get_block_idx()
+        panel_k = 2 * k_tile
+        groups = k_tile // 32
+        columns = HEAD_DIM // n_tile
         for task in pl.range(worker, tasks, pl.tile.get_block_num()):
             row = task // columns * m_tile
-            col = task % columns * n_tile
+            col = pl.max(0, task % columns) * n_tile
             valid_rows = pl.min(m_tile, rows - row)
             a_window = pl.tensor.view(a_bytes, [m_tile * scale_width], offsets=[row * scale_width])
             a_scales = pl.tensor.view(a_window, [m_tile, scale_width], layout=pl.MX_A_ZZ)
@@ -2003,26 +2032,31 @@ def kv_proj_pypto(
     row_tile: pl.constexpr = 80,
 ):
     """Project packed KV weights using the model's decode or prefill output tiles."""
+    a_bytes = scales[0]
     if row_tile == 256:
         # Use the widest column tile that supplies enough work for this prefill.
         row_tiles = (num_tokens + 255) // 256
         workers = pl.max(1, pl.min(worker_limit, pl.system.available_cluster_count()))
         if num_tokens <= 128:
             kv_projection = _proj_kv_tile_pypto(
-                payload, wkv, scales, wkv_scale, kv_projection, num_tokens, worker_limit, 128, KV_N_TILE, 128, False,
+                payload, wkv, a_bytes, wkv_scale, kv_projection, num_tokens, worker_limit, 128, KV_N_TILE, 128, False,
             )
         elif row_tiles * (HEAD_DIM // 256) >= workers:
             kv_projection = _proj_kv_tile_pypto(
-                payload, wkv, scales, wkv_scale, kv_projection, num_tokens, worker_limit, 256, 256, 128, False,
+                payload, wkv, a_bytes, wkv_scale, kv_projection, num_tokens, worker_limit, 256, 256, 128, False,
             )
         elif row_tiles * (HEAD_DIM // 128) >= workers:
             kv_projection = _proj_kv_tile_pypto(
-                payload, wkv, scales, wkv_scale, kv_projection, num_tokens, worker_limit, 256, 128, 128, False,
+                payload, wkv, a_bytes, wkv_scale, kv_projection, num_tokens, worker_limit, 256, 128, 128, False,
             )
         else:
             kv_projection = _proj_kv_tile_pypto(
-                payload, wkv, scales, wkv_scale, kv_projection, num_tokens, worker_limit, 256, KV_N_TILE, 128, False,
+                payload, wkv, a_bytes, wkv_scale, kv_projection, num_tokens, worker_limit, 256, KV_N_TILE, 128, False,
             )
+    elif payload.shape[0] == PROJ_M_TILE:
+        kv_projection = _proj_kv_tile_pypto(
+            payload, wkv, a_bytes, wkv_scale, kv_projection, num_tokens, worker_limit, PROJ_M_TILE, KV_N_TILE, 256, False,
+        )
     elif (
         worker_limit >= 32
         and pl.tensor.dim(payload, 0) >= 5 * 80
@@ -2030,11 +2064,11 @@ def kv_proj_pypto(
         and pl.min(worker_limit, pl.system.available_cluster_count()) == 32
     ):
         kv_projection = _proj_kv_tile_pypto(
-            payload, wkv, scales, wkv_scale, kv_projection, num_tokens, worker_limit, 80, KV_N_TILE, 256, True,
+            payload, wkv, a_bytes, wkv_scale, kv_projection, num_tokens, worker_limit, 80, KV_N_TILE, 256, True,
         )
     else:
         kv_projection = _proj_kv_tile_pypto(
-            payload, wkv, scales, wkv_scale, kv_projection, num_tokens, worker_limit, 80, KV_N_TILE, 256, False,
+            payload, wkv, a_bytes, wkv_scale, kv_projection, num_tokens, worker_limit, 80, KV_N_TILE, 256, False,
         )
     return kv_projection
 
@@ -2325,6 +2359,10 @@ def build_proj_q_a_validation_specs(active, capacity, row_tile):
         TensorSpec("projected", [capacity, Q_LORA], torch.bfloat16, init_value=13.0),
         qkv["num_tokens"], ScalarSpec("row_tile", torch.int64, row_tile),
     ]
+
+
+
+
 
 
 if __name__ == "__main__":

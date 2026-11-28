@@ -698,15 +698,20 @@ def markov_propose(
     slot_ids: pl.Tensor,
     generations: pl.Tensor,
     proposal_owner: pl.Tensor,
+    submitted_requests: pl.Scalar[pl.INDEX],
     publish_to_state: pl.constexpr,
 ):
     """Select the five-step sampler from the live requests' proposal temperatures."""
     batch = pl.tensor.dim(anchor_ids, 0)
+    anchors = pl.reshape(anchor_ids, [batch])
+    ids_out = pl.reshape(draft_ids, [batch, DSPARK_QUERY_WIDTH])
+    conf_out = pl.reshape(confidences, [batch, DSPARK_QUERY_WIDTH])
     padded = (batch + 15) // 16 * 16
     hidden = pl.reshape(head_hidden, [batch * DSPARK_QUERY_WIDTH, D])
     base = pl.reshape(base_logits, [batch, DSPARK_QUERY_WIDTH * VOCAB])
     probability_rows = pl.create_tensor([batch], dtype=pl.INT32)
-    flat_owners = pl.reshape(proposal_owner, [1, batch])
+    slots = pl.tensor.dim(proposal_owner, 0)
+    flat_owners = pl.reshape(proposal_owner, [1, slots])
     route = pl.create_tensor([16], dtype=pl.INT32)
     for _worker in pl.spmd(1, name_hint="markov_sampling_mode"):
         stochastic = pl.cast(0, pl.INT32)
@@ -725,7 +730,7 @@ def markov_propose(
                         need_probs = pl.cast(1, pl.INT32)
                 output_row = pl.cast(-1, pl.INT32)
                 slot = pl.read(slot_ids, [request])
-                if slot >= 0 and slot < batch:
+                if request < submitted_requests and slot >= 0 and slot < slots:
                     header = pl.load(proposal_probs, [slot, 0], [1, 8], [1, STATE_META_WIDTH])
                     valid = pl.tile.read(header, [0, STATE_VALID])
                     generation = pl.tile.read(header, [0, STATE_GENERATION])
@@ -742,7 +747,7 @@ def markov_propose(
         pl.write(route, [0], stochastic)
         pl.write(route, [1], need_probs)
         if publish_to_state:
-            pl.store(pl.set_validshape(owners, 1, batch), [0, 0], flat_owners)
+            pl.store(pl.set_validshape(owners, 1, slots), [0, 0], flat_owners)
     clusters = pl.system.available_cluster_count()
     partials = pl.create_tensor([batch, clusters * PARTIAL_STRIDE], dtype=pl.INT32)
     embedding = pl.create_tensor([padded, MARKOV_RANK], dtype=pl.BF16)
@@ -758,10 +763,10 @@ def markov_propose(
     masses = pl.create_tensor([batch, VOCAB // PROPOSAL_PANEL_WIDTH * PROPOSAL_MASS_STRIDE], dtype=pl.FP32)
     with pl.spmd(clusters, name_hint="markov_propose", sync_start=True):
         sampled_ids, sampled_conf, sampled_probs = _markov_proposal_group(
-            base, hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
+            base, hidden, anchors, markov_w1, markov_w2, confidence_weight,
             temperatures, top_ks, top_ps, seeds, first_positions, embedding, scores, scores_grid,
             filtered, weights, row_stats, partial_maxima, partials, masses, draft_state, greedy_drafts, confidence_state,
-            draft_ids, confidences, proposal_probs,
+            ids_out, conf_out, proposal_probs,
             probability_rows, route, publish_to_state,
         )
     return sampled_ids, sampled_conf, sampled_probs
@@ -790,7 +795,7 @@ def markov_proposal_test(
         base_logits, head_hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
         temperatures, top_ks, top_ps, seeds, first_positions,
         draft_ids, confidences, proposal_probs, first_positions, first_positions, first_positions,
-        publish_to_state=False,
+        pl.tensor.dim(anchor_ids, 0), publish_to_state=False,
     )
 
 

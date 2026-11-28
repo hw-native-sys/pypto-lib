@@ -326,6 +326,17 @@ def l2_decode_fwd_dspark(
     sampling_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
 ):
+    # A TP group exchanges vocabulary shards at one common panel stride.
+    # Sampling still consumes only the live prefix belonging to this rank.
+    submitted_rows = pl.max(0, pl.min(pl.read(attention_num_tokens, [rank]), TARGET_ROWS))
+    submitted_requests = (submitted_rows + ROWS - 1) // ROWS
+    live_rows = pl.max(1, submitted_rows)
+    group_rows = live_rows
+    if LM_HEAD_TP_SIZE > 1:
+        tp_base = rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE
+        for peer in pl.unroll(LM_HEAD_TP_SIZE):
+            group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [tp_base + peer]))
+
     # Propose the current draft block.
     proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
     draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
@@ -340,31 +351,38 @@ def l2_decode_fwd_dspark(
         draft_ffn_norm_weight, draft_gate_weight, draft_correction_bias, draft_routed_w1, draft_routed_w1_scale,
         draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
         draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
-        draft_x_hc, draft_pre_mix, draft_moe_workspace, rank,
+        draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, submitted_requests,
     )
-    markov_batch = pl.tensor.dim(anchor_ids, 0)
+    markov_batch = pl.max(1, submitted_requests)
+    draft_anchors = anchor_ids[:markov_batch]
     markov_rows = markov_batch * MARKOV_DSPARK_QUERY_WIDTH
     markov_hidden = draft_x_hc[:markov_rows, :, :]
     markov_pre_mix = draft_pre_mix[:markov_rows, :]
-    markov_flat_hidden = pl.reshape(draft_head_hidden, [markov_rows, D])
+    markov_flat_hidden = pl.reshape(
+        draft_head_hidden, [pl.tensor.dim(draft_head_hidden, 0) * MARKOV_DSPARK_QUERY_WIDTH, D],
+    )
     markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
     hc_head_norm_store(
         markov_hidden, markov_pre_mix, markov_final_norm_weight,
         markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64,
     )
-    markov_logits = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.FP32)
+    group_requests = (pl.min(group_rows, TARGET_ROWS) + ROWS - 1) // ROWS
+    markov_panel_rows = (group_requests * MARKOV_DSPARK_QUERY_WIDTH + 15) // 16 * 16
+    markov_logits = pl.create_tensor([markov_panel_rows, MARKOV_VOCAB], dtype=pl.FP32)
     lm_head(
         markov_normalized, markov_lm_head_weight, proposal_row_indices, markov_logits,
         markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
         rank, MARKOV_MAX_LOGIT_ROWS,
     )
-    markov_base_logits = pl.reshape(markov_logits[:markov_rows, :], [markov_batch, MARKOV_DSPARK_QUERY_WIDTH, MARKOV_VOCAB])
+    markov_base_logits = pl.reshape(
+        markov_logits[:markov_rows, :], [pl.tensor.dim(draft_anchors, 0), MARKOV_DSPARK_QUERY_WIDTH, MARKOV_VOCAB],
+    )
     proposal_owner = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
     markov_propose(
-        markov_base_logits, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+        markov_base_logits, draft_head_hidden[:markov_batch, :, :], draft_anchors, markov_markov_w1, markov_markov_w2,
         markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
-        sampling_seeds, first_query_positions, draft_ids, confidences, state_meta,
-        slot_ids, generations, proposal_owner, publish_to_state=True,
+        sampling_seeds, first_query_positions, draft_ids[:markov_batch, :], confidences[:markov_batch, :], state_meta,
+        slot_ids, generations, proposal_owner, submitted_requests, publish_to_state=True,
     )
 
     # Prepare target rows from the anchor and draft tokens.
@@ -389,7 +407,7 @@ def l2_decode_fwd_dspark(
         target_window_table, target_c2a_table, target_c1a_table, local_x_hc,
         local_pre_mix, local_position_ids, local_request_ids, local_window_slots,
         local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
-        proposals,
+        proposals, submitted_requests,
     )
 
     engram_ids = dspark_engram_hash(
@@ -442,14 +460,6 @@ def l2_decode_fwd_dspark(
         x_hc, pre_mix, target_hidden_padded,
         position_ids, request_ids, window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
     )
-    # A TP group exchanges vocabulary shards at one common panel stride.
-    # Sampling still consumes only the live prefix belonging to this rank.
-    live_rows = pl.max(1, pl.min(pl.read(attention_num_tokens, [rank]), TARGET_ROWS))
-    group_rows = live_rows
-    if LM_HEAD_TP_SIZE > 1:
-        tp_base = rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE
-        for peer in pl.unroll(LM_HEAD_TP_SIZE):
-            group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [tp_base + peer]))
     head_rows = (pl.min(group_rows, TARGET_ROWS) + 15) // 16 * 16
     sample_hidden = local_x_hc[:head_rows, :, :]
     sample_pre_mix = local_pre_mix[:head_rows, :]

@@ -397,8 +397,7 @@ def _quant_o_vf_schedule(
     # Form the view before pl.spmd.
     scale_stride = O_QUANT_HEADS_PER_GROUP * O_QUANT_SCALE_COLS
     scale_view = pl.reshape(scales, [LOCAL_O_GROUPS * pl.tensor.dim(scales, 1) // scale_stride, scale_stride])
-    workers = pl.max(1, pl.min(O_QUANT_HEADS, 2 * pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="quant_o_vf_pypto") as published:
+    with pl.spmd(pl.system.available_aiv_count(), name_hint="quant_o_vf_pypto") as published:
         worker = pl.tile.get_block_idx()
         worker_count = pl.tile.get_block_num()
         row_blocks = (padded_rows + tile_rows - 1) // tile_rows
@@ -1696,8 +1695,7 @@ def o_proj_hc_post(
             payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
             LOCAL_O_WIDTH, num_tokens, padded_rows, oa_tile,
         )
-    ob_tasks = ((total_rows + ob_row_tile - 1) // ob_row_tile) * ((D + O_B_N_TILE - 1) // O_B_N_TILE)
-    ob_workers = pl.max(1, pl.min(ob_tasks, pl.system.available_cluster_count()))
+    ob_workers = pl.system.available_cluster_count()
     output, ready = o_proj_b_hc_post(
         payload, wo_b, activation_scale, wo_b_scale,
         residual, post_mix, residual_mix,

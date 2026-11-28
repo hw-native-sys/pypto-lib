@@ -277,7 +277,7 @@ def _gate_select_routes(
     experts: pl.constexpr,
 ):
     """Apply sqrt-softplus and bias, select routes, and clear the inactive output rows."""
-    blocks = (active_tokens + GATE_T_TILE - 1) // GATE_T_TILE
+    blocks = (T_PAD + GATE_T_TILE - 1) // GATE_T_TILE
     if T_PAD == 384 and columns == 32:
         workers = pl.max(1, pl.min(blocks, pl.min(40, pl.system.available_aiv_count())))
     elif columns == 128:
@@ -459,8 +459,7 @@ def _gate_project(xg_buf: pl.Tensor, gate_w: pl.Tensor, active_tokens: pl.Scalar
     column_tiles = (n_experts + n_tile - 1) // n_tile
     logits = pl.create_tensor([T_PAD, column_tiles * n_tile], dtype=pl.FP32)
     tasks = row_tiles * column_tiles
-    workers = pl.max(1, pl.min(tasks, pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="gate_project"):
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="gate_project"):
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, tasks, pl.tile.get_block_num()):
             row = block // column_tiles * GATE_M_TILE
