@@ -72,6 +72,11 @@ class NativeTarget(NativeSegments):
 
     def _workspace(self):
         work = super()._workspace()
+        self.mesh_partials = self.lib.native_mesh_partials()
+        if self.mesh_partials not in (32, 64):
+            raise RuntimeError("Unsupported native Mesh partial count")
+        if self.mesh_partials == 64:
+            work["ub_squares"] = self.rank.alloc((6, 64), *DTYPE["FLOAT32"])
         work.update(moe.workspace(self.rank))
         for key, columns in (("empty_sparse", 512), ("empty_sparse_stats", 16)):
             work[key] = self.rank.upload(torch.zeros((6 * 16 * 8, columns), dtype=torch.float32))
@@ -82,7 +87,7 @@ class NativeTarget(NativeSegments):
                          "index_proj": (16, 128), "index_raw": (16, 4096), "index_weight": (16, 32),
                          "engram_local": (24, 16), "engram_xsq": (24, 16), "engram_gates": (24, 16),
                          "head_tiles": (16, 64), "head_local_scores": (6, 16), "head_scores": (6, 16),
-                         "head_unused": (16, 128), "cached_hc": (6, 32)}),
+                         "head_unused": (16, 128), "cached_hc": (6, self.mesh_partials)}),
             ("BFLOAT16", {"source_latent": (16, 512), "index_key": (16, 128), "head_hidden": (16, 5120)}),
             ("UINT8", {"index_query": (6, 2048), "index_scales": (6, 128), "index_scratch": (6, 2176),
                        "head_scale": (16, 160)}),

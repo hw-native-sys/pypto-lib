@@ -10,6 +10,15 @@
 
 #include <stdint.h>
 
+#ifndef DSPARK_OPTIONB_STOCK_MESH
+#define DSPARK_OPTIONB_UB_MESH 1
+#endif
+#define DSPARK_OPTIONB_SOURCE_OVERLAP 1
+#define DSPARK_OPTIONB_DRAFT_LOOKAHEAD 1
+#define DSPARK_OPTIONB_FAST_PREPARE 1
+#define DSPARK_OPTIONB_PACK_ENGRAM_STATS 1
+#define DSPARK_OPTIONB_COMPACT_MERGE 1
+
 namespace optionb {
 struct LayerPacket {
     uint64_t mk1;

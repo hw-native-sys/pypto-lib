@@ -37,6 +37,7 @@ class Packets:
         self.lib = lib
         self.descriptors = {}
         self.packets = []
+        self.lanes = []
 
     def add(self, fields):
         fields = tuple(fields)
@@ -46,6 +47,15 @@ class Packets:
         handle = PacketRef(len(self.packets))
         self.packets.append(fields)
         return handle
+
+    def bind_lanes(self, fields):
+        fields = tuple(fields)
+        for field in fields:
+            if isinstance(field, View):
+                self.descriptors.setdefault(field, len(self.descriptors))
+        view = self.rank.alloc((96, 256), *DTYPE["INT64"])
+        self.lanes.append((view, fields))
+        return view
 
     def put(self, data):
         src = C.create_string_buffer(bytes(data))
@@ -70,7 +80,7 @@ class Packets:
             total += ((len(fields) * 8 + 63) // 64) * 64
         out = self.rank.alloc((total,), *DTYPE["UINT8"])
         payload = bytearray(total)
-        for offset, fields in zip(offsets, self.packets, strict=True):
+        def resolve(fields):
             values = []
             for field in fields:
                 if isinstance(field, View):
@@ -79,9 +89,17 @@ class Packets:
                     values.append(out.address + offsets[field.index])
                 else:
                     values.append(field)
-            struct.pack_into(f"<{len(values)}Q", payload, offset, *values)
+            return values
+
+        for offset, fields in zip(offsets, self.packets, strict=True):
+            struct.pack_into(f"<{len(fields)}Q", payload, offset, *resolve(fields))
         memory = C.create_string_buffer(bytes(payload))
         self.rank.chip.copy_to(out.address, C.addressof(memory), total)
+        for view, fields in self.lanes:
+            words = resolve(fields)
+            lane = struct.pack("<256Q", *words, *([0] * (256 - len(words))))
+            memory = C.create_string_buffer(lane * 96)
+            self.rank.chip.copy_to(view.address, C.addressof(memory), len(lane) * 96)
         return [out.address + offset for offset in offsets]
 
 
@@ -179,12 +197,15 @@ class NativeSegments:
                                   w["comb"], rows, eps, 20, 32, 16))
         return self.packets.add((linear, stats, coeff))
 
-    def _mesh(self, which, layer, wire, residual, pre, out, z, squares, *, draft=False):
+    def _mesh(self, which, layer, wire, residual, pre, out, z, squares, *, draft=False, unified=False):
         w, q, p = self.work, self.rank.windows, self.rank.persistent
         epoch = p["epoch_base"].at(5 if draft else 0).address
         rank, context = self.rank.rank, self.rank.context
         prefix = "d_" if draft else ""
-        rows = 5 if draft else ROWS
+        ub_mesh = unified and "ub_squares" in w
+        rows = 5 if draft and not ub_mesh else ROWS
+        if ub_mesh:
+            squares = w["ub_squares"]
         fault_layer = layer + 40 if draft else layer
         inbox, signal = q[f"{prefix}{which}_rs"].address, q[f"{prefix}{which}_sig"].address
         send = self.packets.add((wire.address, inbox, signal, epoch, rank, 8, rows, 2, WIDTH // 2,
@@ -258,7 +279,8 @@ class NativeSegments:
             layer("wa"), layer("swa_scale"), w["odata"], w["oscale"], layer("wb"), layer("swb"),
             w["attn_wire"], union, key_positions, positions, kv, top,
         ))
-        send0, post0 = self._mesh("a", lid, w["attn_wire"], x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"], draft=draft)
+        send0, post0 = self._mesh("a", lid, w["attn_wire"], x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"],
+                                  draft=draft, unified=unified)
         hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows, cached=unified)
         if unified:
             mk2 = optionb_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft, self.rank.rank)
@@ -271,7 +293,8 @@ class NativeSegments:
                 w["ids"], w["weights"], w["experts"], w["counts"], w["tokens"], w["route_weights"],
                 w["reverse"], w["wire"], w["packets"], w["mk2_receipts"], w["mk2_workspace"], lid + (41 if draft else 1), self.rank.rank,
             ))
-        send1, post1 = self._mesh("m", lid, w["wire"], w["attn_x"], pre_next, x_next, z_next, sq_next, draft=draft)
+        send1, post1 = self._mesh("m", lid, w["wire"], w["attn_x"], pre_next, x_next, z_next, sq_next,
+                                  draft=draft, unified=unified)
         packets = (mk1, mk2, hc0, hc1, send0, post0, send1, post1, setup)
         if not unified:
             return packets

@@ -69,12 +69,22 @@ __aicore__ inline void capture_tap(uint64_t packet, int cluster, int role)
     join();
 }
 
-__aicore__ inline void run_accept(const __gm__ AcceptArgs &args, int cluster, int role)
+struct NoDraftWork {
+    __aicore__ inline void prepare(int, int) const {}
+    __aicore__ inline void project(int, int) const {}
+};
+
+template <typename DraftWork = NoDraftWork>
+__aicore__ inline void run_accept(const __gm__ AcceptArgs &args, int cluster, int role, DraftWork draft = {})
 {
 #ifdef __DAV_VEC__
     if (cluster == 0 && role == 1) ::optionb_state::accept_impl::optionb_accept(pointer<int64_t>(args.accept));
+    else draft.prepare(cluster, role);
 #endif
     join();
+#ifdef __DAV_CUBE__
+    draft.project(cluster, role);
+#endif
 #ifdef __DAV_VEC__
     ::optionb_state::promote_impl::optionb_promote(pointer<int64_t>(args.promote));
 #endif

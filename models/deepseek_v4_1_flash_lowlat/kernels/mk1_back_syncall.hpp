@@ -87,6 +87,7 @@ __aicore__ inline void preload_output_weights(const int64_t* input, int block)
 
 struct NoMergeHook {
     __aicore__ inline void operator()(int, int) const {}
+    __aicore__ inline void merge(mk1::StageArgs args) const { mk1_stage_merge::run(args); }
 };
 
 template <typename MergeHook = NoMergeHook>
@@ -99,7 +100,7 @@ __aicore__ inline void back(const int64_t* input, int block, int partial_heads =
     const int sub = get_subblockid();
     const int64_t merge[] = {input[0], input[1], input[2], input[3], input[4], input[5],
                             input[6], input[7], input[8], input[9], rows, 8, partial_heads, 16, 4096};
-    mk1_stage_merge::run({merge, 2 * block + sub, 2 * Clusters});
+    hook.merge({merge, 2 * block + sub, 2 * Clusters});
     // Retire payload and scale stores before reusing the Merge UB.
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);

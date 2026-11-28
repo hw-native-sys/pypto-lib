@@ -31,6 +31,7 @@ GROUPS = {
     "draft": ("optionb", (
         ("draft_gather", "draft_main_gather", PHYSICAL, 8),
         ("draft_rms", "draft_main_full_rms", PHYSICAL, 16),
+        ("draft_rms_ahead", "draft_main_full_rms", "(get_block_idx() - 16)", 16),
         ("draft_embed", "embed_tokens", PHYSICAL, 5),
         ("draft_identity", "embed_identity_mix_0", PHYSICAL, 1),
     )),
@@ -47,7 +48,8 @@ def generate_includes(artifact, output):
     if hc.count(token) != 1:
         raise ValueError("The HC reducer no longer exposes the expected square-panel count")
     (output / "optionb_native_generated_hc_cached.hpp").write_text(
-        hc.replace(token, "constexpr int RmsPanels = 32;")
+        hc.replace(token, "#ifdef DSPARK_OPTIONB_UB_MESH\nconstexpr int RmsPanels = 64;\n"
+                   "#else\nconstexpr int RmsPanels = 32;\n#endif")
     )
     prepare = (Path(__file__).parent / "kernels" / "dspark_prepare.cpp").read_text()
     first = prepare.index("    WindowRow indices, keys;")
@@ -55,7 +57,60 @@ def generate_includes(artifact, output):
     last = prepare.index(stmt, first)
     window = prepare[first:last].replace("layer < TargetLayers", "layer < 1")
     prepare = prepare[:first] + "    if (block == 0) {\n" + window + prepare[last + len("    if (block == 0) {\n"):]
+    first = prepare.index("    for (int hash_row = block;")
+    last = prepare.index("#endif", first)
+    original_hash = prepare[first:last]
+    split_hash = original_hash.replace(
+        "int hash_row = block; hash_row < 2 * rows; hash_row += workers",
+        "int job = block; job < 6 * rows; job += workers",
+    ).replace("        int layer = hash_row / rows;",
+              "        const int hash_row = job / 3;\n        const int group = job % 3 * 8;\n"
+              "        int layer = hash_row / rows;").replace("1, HashColumns", "1, 8")
+    start = split_hash.index("        int64_t rolling = products[0];")
+    stop = split_hash.index("        using HashGM", start)
+    split_hash = split_hash[:start] + """        const int64_t pair = products[0] ^ products[1];
+        for (int i = 0; i < 8; ++i) {
+            const int feature = group + i;
+            const int64_t rolling = feature < 12 ? pair : pair ^ products[2];
+            const int bucket = (layer * HashColumns + feature) * 2;
+            const int prime = buckets[bucket];
+            int id = -1;
+            if (row < width && prime > 0) {
+                const int64_t remainder = rolling % prime;
+                id = static_cast<int>(remainder < 0 ? remainder + prime : remainder) + buckets[bucket + 1];
+            }
+            packed.SetValue(i, id);
+        }
+""" + split_hash[stop:]
+    split_hash = split_hash.replace("engram + hash_row * HashColumns)", "engram + hash_row * HashColumns + group)")
+    prepare = (prepare[:first] + "#ifdef DSPARK_OPTIONB_FAST_PREPARE\n" + split_hash +
+               "#else\n" + original_hash + "#endif\n" + prepare[last:])
     (output / "optionb_native_generated_prepare.hpp").write_text(prepare)
+    source_layer = (Path(__file__).parent / "kernels" / "mk_aux_source_layer_resident.hpp").read_text()
+    signature = "__aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)"
+    body = source_layer[source_layer.index(signature):source_layer.rindex("}  // namespace dsv41::aux")]
+    exchange = "#if defined(__DAV_VEC__)\n    if (args.fine.ranks == 1)"
+    if body.count(exchange) != 1:
+        raise ValueError("The source bridge no longer exposes the peer-exchange boundary")
+    body = body.replace(signature, "template <typename Window>\n"
+                        "__aicore__ inline void run_source_overlapped(const __gm__ SourceArgs& args, const Window& window)")
+    scan_join = "    join();\n\n" + exchange
+    if body.count(scan_join) != 1:
+        raise ValueError("The source bridge no longer exposes the scan join")
+    body = body.replace(scan_join, "    window(false, args.coarse_enabled != 0);\n"
+                        "    join();\n    window(true, args.coarse_enabled != 0);\n" + exchange)
+    (output / "optionb_native_generated_source.hpp").write_text("namespace dsv41::aux {\n" + body + "}\n")
+    merge = (Path(__file__).parent / "kernels" / "mk1_stage_merge.hpp").read_text()
+    signature = "__aicore__ inline void run(mk1::StageArgs args)"
+    reducer = "compressed_stats + cmp * AttentionStatsWidth, sink[head], padded, extra,"
+    body = merge[merge.index(signature):merge.rindex("}")]
+    if body.count(reducer) != 1:
+        raise ValueError("The MK1 reducer no longer exposes its sparse-part count")
+    body = body.replace(signature, "__aicore__ inline void run_limited(mk1::StageArgs args, int sparse_parts)")
+    body = body.replace(reducer, reducer.replace("padded, extra,", "padded, sparse_parts,"))
+    body = body.replace("GlobalRow<", "::dsv41::GM<").replace("GM<float, KTile / 2>", "GM<float, 1, KTile / 2>")
+    body = body.replace("GM<F, Cols>", "GM<F, 1, Cols>")
+    (output / "optionb_native_generated_merge.hpp").write_text("namespace mk1_stage_merge {\n" + body + "}\n")
     for group, (namespace, functions) in GROUPS.items():
         lines = ["#include <cstdint>", "#include <pto/pto-inst.hpp>",
                  '#include "tensor.h"', '#include "intrinsic.h"']

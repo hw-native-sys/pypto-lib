@@ -46,6 +46,9 @@ def workspace(rank):
     work["native_taps"] = rank.upload(torch.zeros((16, MAIN_WIDTH), dtype=torch.bfloat16))
     for key, shape in (("draft_visibility", (1, 160)), ("draft_position", (1, 16))):
         work[key] = rank.upload(torch.zeros(shape, dtype=torch.int32))
+    work["context_all_slots"] = rank.upload(torch.tensor([0] * 6 + [-1] * 10, dtype=torch.int32))
+    work["context_all_active"] = rank.upload(torch.tensor([6] + [0] * 7, dtype=torch.int32))
+    rank.copy_to(work["main_hidden"], torch.zeros(work["main_hidden"].shape, dtype=torch.bfloat16))
     for key in ("draft_z", "draft_squares", "draft_pre"):
         rank.copy_to(work[key], torch.zeros(work[key].shape, dtype=torch.float32))
     return work
@@ -103,8 +106,11 @@ def bind_draft(target, eps):
     live = View(near.address, (6, LOCAL_WIDTH), near.dtype, near.itemsize)
     gather = packets.add((p["epoch_base"].at(4), live, target.rank.windows["main_window"], w["main_full"], rank, ctx))
     rms = packets.add((w["context_slots"].at(0), w["main_full"], q["main_norm"], w["main_hidden"]))
+    rms_all = packets.add((w["context_all_slots"], w["main_full"], q["main_norm"], w["main_hidden"]))
     context_quant = packets.add((w["main_hidden"], w["main_hidden"], q["ones"], w["context_active"],
                                  w["context_payload"], w["context_scale"], D, D, 1, 0))
+    quant_all = packets.add((w["main_hidden"], w["main_hidden"], q["ones"], w["context_all_active"],
+                             w["context_payload"], w["context_scale"], D, D, 1, 0))
     project, publish = [], []
     for lid in range(DRAFT_LAYERS):
         project.append(packets.add((w["context_payload"], w["context_scale"], q["draft_kv"].at(lid),
@@ -126,4 +132,5 @@ def bind_draft(target, eps):
     markov = bind_markov(target)
     mesh = target._raw_mesh("main_window", "main_signal", w["main_fault"], 1, 0)
     return packets.add((*mesh, main_quant, main_project, near.address, gather, rms, context_quant,
-                        *project, *publish, embed, identity, layers, head, markov, w["enabled"].address))
+                        *project, *publish, embed, identity, layers, head, markov, w["enabled"].address,
+                        w["main_full"].address, rms_all, quant_all))

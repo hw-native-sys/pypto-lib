@@ -11,10 +11,15 @@
 
 import struct
 
+from .moe import _pack_optionb_mk2_payload
 from .optionb_native_runtime import DTYPE
 
 WIDTH, ROUTED, SHARED, ROUTES = 5120, 2304, 320, 36
 ROUTE_SCALE = struct.unpack("<I", struct.pack("<f", 1.5))[0]
+
+def pack_w2(weight):
+    """Pack raw MXFP4 W2 into 32 contiguous 160-column panels."""
+    return _pack_optionb_mk2_payload(weight, ROUTED, WIDTH, WIDTH // 32)
 
 
 def workspace(rank):
@@ -30,21 +35,27 @@ def workspace(rank):
 
 def bind(packets, w, q, layer, weights, active, rows, draft, rank):
     experts, topk = (128, 3) if draft else (384, 6)
-    gate = packets.add((layer("ffn_router"), w["gate_parts"]))
-    shared = packets.add((w["a"], w["sa"], layer("ffn_shared_w1"), layer("ffn_shared_s1"),
-                          layer("ffn_shared_w3"), layer("ffn_shared_s3"), w["shared_gate"],
-                          w["shared_up"], WIDTH, SHARED))
+    wide = "w2_160" in weights
+    w2 = weights["w2_160"] if wide else weights["w2"]
+    prefix = (
+        w["attn_z"], w["attn_sq"], layer("ffn_norm"), active, q["ones"], layer("ffn_router"), layer("ffn_router_bias"),
+        layer("ffn_shared_w1"), layer("ffn_shared_s1"), layer("ffn_shared_w3"), layer("ffn_shared_s3"),
+        layer("ffn_shared_w2"), layer("ffn_shared_s2"),
+        weights["w1"], layer("ffn_s1"), weights["w3"], layer("ffn_s3"), w2, layer("ffn_s2"),
+    )
+    routing = (w["ids"], w["weights"], w["experts"], w["counts"], w["tokens"], w["route_weights"], w["reverse"])
+    lanes = packets.bind_lanes((
+        *prefix, w["norm"], w["a"], w["sa"], w["gate_parts"], *routing,
+        w["shared_gate"], w["shared_up"], w["shared_data"], w["shared_codes"], w["shared_output"],
+        w["routed_data"], w["routed_codes"], w["wire"],
+    ))
+    bound = packets.add((*prefix, *routing, w["wire"], lanes, w["mk2_receipts"], w["mk2_workspace"], 0, rank))
     route = packets.add((w["gate_parts"], layer("ffn_router_bias"), active, w["ids"], w["weights"],
                          w["experts"], w["counts"], w["tokens"], w["route_weights"], w["reverse"],
                          rows, experts, topk, ROUTES, 0, ROUTE_SCALE, 8, rank))
     activation = packets.add((w["shared_gate"], w["shared_up"], q["ones"], active, w["shared_data"],
                               w["shared_codes"], SHARED, 288))
-    up = packets.add((w["a"], w["sa"], weights["w1"], layer("ffn_s1"), weights["w3"], layer("ffn_s3"),
-                      w["experts"], w["counts"], w["tokens"], w["route_weights"], w["routed_data"],
-                      w["routed_codes"], ROUTED, ROUTED, ROUTES))
-    shared_down = packets.add((w["shared_data"], w["shared_codes"], layer("ffn_shared_w2"),
-                               layer("ffn_shared_s2"), w["shared_output"], WIDTH))
-    down = packets.add((w["routed_data"], w["routed_codes"], weights["w2"], layer("ffn_s2"),
+    down = packets.add((w["routed_data"], w["routed_codes"], w2, layer("ffn_s2"),
                         w["experts"], w["counts"], w["reverse"], w["shared_output"], w["wire"],
-                        ROUTED, WIDTH, ROUTES, WIDTH // 8, rows, topk, 1))
-    return packets.add((gate, shared, route, activation, up, shared_down, down))
+                        ROUTED, WIDTH, ROUTES, WIDTH // (32 if wide else 8), rows, topk, 1))
+    return packets.add((bound, route, activation, down))

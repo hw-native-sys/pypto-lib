@@ -95,10 +95,18 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         dsb(DSB_DDR);
         engram_dot::optionb_engram_dot(pointer<int64_t>(a.dot));
+#ifdef DSPARK_OPTIONB_PACK_ENGRAM_STATS
+        auto *from = pointer<uint32_t>(a.local_stats) + 16 * block;
+        auto *to = pointer<uint64_t>(a.packed_stats) + block;
+        const auto low = static_cast<uint32_t>(__builtin_cce_ld_dev(from, 0));
+        const auto high = static_cast<uint32_t>(__builtin_cce_ld_dev(from + 1, 0));
+        __builtin_cce_st_dev(low | (static_cast<uint64_t>(high) << 32), to, 0);
+#endif
     }
     if (lane == 2) send_engram_values(a, block);
 #endif
     join();
+#ifndef DSPARK_OPTIONB_PACK_ENGRAM_STATS
 #ifdef __DAV_VEC__
     if (lane == 1 && block == 0) {
         auto *from = pointer<int32_t>(a.local_stats);
@@ -112,6 +120,7 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
     }
 #endif
     join();
+#endif
 #ifdef __DAV_VEC__
     if (lane == 2) send<48>(a.statistics, pointer<int32_t>(a.packed_stats), a.statistics.phase, block);
     if (lane == 1 && block < 24) {

@@ -30,6 +30,15 @@ extern "C" uint64_t abi_tensor_size()
     return sizeof(Tensor);
 }
 
+extern "C" int native_mesh_partials()
+{
+#ifdef DSPARK_OPTIONB_UB_MESH
+    return 64;
+#else
+    return 32;
+#endif
+}
+
 extern "C" void fill_tensor_layout(
     Tensor *descriptor, uint64_t address, const uint32_t *shape, uint32_t dims, uint8_t dtype)
 {

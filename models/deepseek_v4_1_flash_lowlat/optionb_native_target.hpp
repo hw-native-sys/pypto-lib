@@ -42,7 +42,16 @@ static_assert(sizeof(TargetLayer) == 128 && sizeof(TargetPacket) == 120);
 } // namespace optionb
 
 #ifdef __CCE_AICORE__
+#ifdef __DAV_VEC__
+namespace dsv41::aux {
+template <int Width>
+using GlobalRow = GM<int32_t, 1, Width>;
+}
+#endif
 #include "kernels/mk_aux_source_layer_resident.hpp"
+#ifdef DSPARK_OPTIONB_SOURCE_OVERLAP
+#include "optionb_native_generated_source.hpp"
+#endif
 #include "kernels/mk_aux_lm_head_resident.hpp"
 #include "kernels/mk_aux_engram_resident.hpp"
 #include "kernels/mk_aux_accept_resident.hpp"
@@ -73,19 +82,55 @@ struct SourceBridge {
     const __gm__ TargetLayer &layer;
     uint64_t &source_ticks;
 
-    __aicore__ inline void operator()() const
+    __aicore__ inline bool operator()(const WindowDuringSource &window) const
     {
-        if (!layer.source) return;
+        if (!layer.source) return false;
         const auto started = get_sys_cnt();
 #ifdef __DAV_CUBE__
         index_project::optionb_index_project(pointer<int64_t>(layer.source_query));
         index_score::optionb_index_score(pointer<int64_t>(layer.source_score));
 #endif
         join();
-        dsv41::aux::run_source_layer(*pointer<const dsv41::aux::SourceArgs>(layer.source));
+        const auto &args = *pointer<const dsv41::aux::SourceArgs>(layer.source);
+#ifdef DSPARK_OPTIONB_SOURCE_OVERLAP
+        dsv41::aux::run_source_overlapped(args, window);
+#else
+        dsv41::aux::run_source_layer(args);
+#endif
         source_ticks += get_sys_cnt() - started;
+#ifdef DSPARK_OPTIONB_SOURCE_OVERLAP
+        return true;
+#else
+        return false;
+#endif
     }
 };
+
+#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+__aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArgs &head,
+                                              uint64_t draft, int block, int role)
+{
+    using namespace dsv41::aux;
+    const auto start = get_sys_cnt();
+#ifdef __DAV_CUBE__
+    lm_projection::prime(pointer<int64_t>(head.projection));
+#elif defined(__DAV_VEC__)
+    if (role == 1 && block < dsv41::M) lm_rms::mk_aux_lm_rms(pointer<int64_t>(head.norm));
+    if (role == 2 && draft) draft_exchange(*pointer<const DraftArgs>(draft), block);
+#endif
+    optionb::join();
+#ifdef __DAV_VEC__
+    if (draft && role == 2 && block >= 16 && block < 22) {
+        const auto &a = *pointer<const DraftArgs>(draft);
+        draft_rms_ahead::optionb_draft_rms_ahead(pointer<int64_t>(a.main_rms_all));
+    }
+#endif
+    lm_projection::run_streamed(pointer<int64_t>(head.projection), true);
+    wait_vocab_workers();
+    vocab_join(head.select, head.mesh, head.rows, head.mesh.phase);
+    finish(head.receipt, head.mesh.epoch, start);
+}
+#endif
 
 __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *packet, int cluster, int role)
 {
@@ -131,11 +176,18 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
             head->mesh.epoch = epochs[48];
             dcci(&head->mesh, SINGLE_CACHE_LINE);
         } else if (packet->draft) {
+#ifndef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
             dcci(epochs + 64, SINGLE_CACHE_LINE);
+#endif
             dcci(epochs + 96, SINGLE_CACHE_LINE);
             auto *draft = pointer<DraftArgs>(packet->draft);
+#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+            dcci(&draft->main.epoch, SINGLE_CACHE_LINE);
+            ++draft->main.epoch;
+#else
             draft->main.epoch = epochs[64];
-            draft->main.phase = (epochs[64] - 1) % 2;
+#endif
+            draft->main.phase = (draft->main.epoch - 1) % 2;
             dcci(&draft->main, SINGLE_CACHE_LINE);
             auto *markov = pointer<dsv41::aux::MarkovArgs>(draft->markov);
             markov->mesh.epoch = epochs[96];
@@ -171,10 +223,20 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
                                           packet->hc_squares, SourceBridge{layer, source}, i < 2 ? 0 : i < 20 ? 2 : 1, layer.tap, next, ahead);
     }
     const auto head = get_sys_cnt();
+#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+    target_head_with_draft(*pointer<const dsv41::aux::LmHeadArgs>(packet->head), packet->draft, cluster, role);
+#else
     dsv41::aux::run_lm_head(*pointer<const dsv41::aux::LmHeadArgs>(packet->head));
+#endif
     const auto sampled = get_sys_cnt();
-    if (packet->acceptance)
+    if (packet->acceptance) {
+#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+        dsv41::aux::run_accept(*pointer<const dsv41::aux::AcceptArgs>(packet->acceptance), cluster, role,
+                               DraftDuringAccept{packet->draft});
+#else
         dsv41::aux::run_accept(*pointer<const dsv41::aux::AcceptArgs>(packet->acceptance), cluster, role);
+#endif
+    }
     const auto accepted = get_sys_cnt();
     uint64_t draft = 0, draft_lm = 0, markov = 0, draft_context = 0;
     if (packet->draft)
