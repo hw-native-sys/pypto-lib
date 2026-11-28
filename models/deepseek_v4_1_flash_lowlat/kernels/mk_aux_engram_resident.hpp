@@ -9,6 +9,7 @@
 #pragma once
 
 #include "mk_aux_shared.hpp"
+#include "../optionb_native_engram_lookup.hpp"
 
 #ifdef __DAV_CUBE__
 #define get_block_idx(args) get_block_idx()
@@ -33,6 +34,15 @@ namespace dsv41::aux::engram_quant {
 }
 #undef get_block_idx
 #undef get_block_num
+#define get_block_idx(args) (2 * get_block_idx() + get_subblockid())
+#define get_block_num(args) 64
+namespace dsv41::aux::engram_quant_parallel {
+#define kernel_entry optionb_engram_quant_parallel
+#include "activation_mxfp8_m16.cpp"
+#undef kernel_entry
+}
+#undef get_block_idx
+#undef get_block_num
 #include "optionb_native_generated_engram.hpp"
 #endif
 
@@ -43,47 +53,50 @@ struct EngramArgs {
     uint64_t lookup;
     uint64_t quantize;
     uint64_t project;
-    uint64_t value;
     uint64_t squares;
     uint64_t dot;
     uint64_t gate;
     uint64_t apply;
     uint64_t local_stats;
     uint64_t packed_stats;
-    uint64_t packed_values;
-    uint64_t lookup_workers;
     uint64_t bank;
 };
-static_assert(sizeof(EngramArgs) == 200);
+static_assert(sizeof(EngramArgs) == 176);
+
+#ifdef __DAV_VEC__
+__aicore__ inline void send_engram_values(const __gm__ EngramArgs &a, int link)
+{
+    if (link >= a.values.ranks - 1) return;
+    const int peer = link + (link >= a.values.rank);
+    constexpr int Rows = 6, Width = 640, ProjectionWidth = 3200;
+    auto *projection = dsv41::data<bfloat16_t>(pointer<int64_t>(a.project), 4);
+    auto *slot = pointer<bfloat16_t>(a.values.inbox) +
+                 (a.values.phase * a.values.ranks + a.values.rank) * Rows * Width;
+    dsv41::GM<bfloat16_t, Rows, Width> src(projection + 4 * Width, {Rows, Width}, {Rows, ProjectionWidth});
+    dsv41::GM<bfloat16_t, Rows, Width> dst(peer_address(slot, a.values, peer));
+    pto::Tile<pto::TileType::Vec, bfloat16_t, Rows, Width> tile;
+    TASSIGN(tile, 0);
+    pto::comm::TPUT(dst, src, tile);
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+    dsv41::GM<int32_t, 1, 1> ready(peer_address(flag_slot(a.values, a.values.phase, a.values.rank), a.values, peer));
+    pto::comm::TNOTIFY(ready, a.values.epoch, pto::comm::NotifyOp::Set);
+}
+#endif
 
 __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
 {
     const int block = get_block_idx();
     const int lane = role();
 #ifdef __DAV_VEC__
-    const int logical = 2 * block + lane - 1;
-    if (logical < a.lookup_workers) {
-        if (a.bank == 0) engram_lookup::optionb_engram_lookup(pointer<int64_t>(a.lookup));
-        else engram_lookup_1::optionb_engram_lookup_1(pointer<int64_t>(a.lookup));
+    if (lane == 1 && block < 24) {
+        engram_squares::optionb_engram_squares(pointer<int64_t>(a.squares));
+        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+        dsb(DSB_DDR);
+        engram_dot::optionb_engram_dot(pointer<int64_t>(a.dot));
     }
-#endif
-    join();
-#ifdef __DAV_VEC__
-    if (lane == 1) engram_quant::optionb_engram_quant(pointer<int64_t>(a.quantize));
-#endif
-    join();
-#ifdef __DAV_CUBE__
-    engram_project::optionb_engram_project(pointer<int64_t>(a.project));
-#endif
-    join();
-#ifdef __DAV_VEC__
-    if (lane == 1 && block < 24) engram_squares::optionb_engram_squares(pointer<int64_t>(a.squares));
-    if (lane == 2 && block < 6) engram_value::optionb_engram_value(pointer<int64_t>(a.value));
-#endif
-    join();
-#ifdef __DAV_VEC__
-    if (lane == 1 && block < 24) engram_dot::optionb_engram_dot(pointer<int64_t>(a.dot));
-    if (lane == 2) send<1920>(a.values, pointer<int32_t>(a.packed_values), a.values.phase, block);
+    if (lane == 2) send_engram_values(a, block);
 #endif
     join();
 #ifdef __DAV_VEC__
@@ -115,16 +128,9 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
 #endif
     join();
 #ifdef __DAV_VEC__
-    if (lane == 1) {
-        bool ready = true;
-        for (int peer = 0; peer < a.values.ranks; ++peer) {
-            if (peer != a.values.rank && !wait_peer(a.values, a.values.phase, peer, block)) ready = false;
-        }
-        if (ready) {
-            if (a.bank == 0) engram_apply::optionb_engram_apply(pointer<int64_t>(a.apply));
-            else engram_apply_1::optionb_engram_apply_1(pointer<int64_t>(a.apply));
-        }
-    }
+    // The stats release on every peer follows the joined value send.
+    if (a.bank == 0) engram_apply::optionb_engram_apply(pointer<int64_t>(a.apply));
+    else engram_apply_1::optionb_engram_apply_1(pointer<int64_t>(a.apply));
 #endif
     join();
 }

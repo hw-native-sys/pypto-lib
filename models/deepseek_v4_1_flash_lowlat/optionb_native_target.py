@@ -9,11 +9,13 @@
 
 """Bind a complete hard-MIX target launch to the DSpark resident rank."""
 
+import ctypes as C
 import struct
 
 import torch
 
 from . import optionb_native_draft as draft
+from . import optionb_native_moe as moe
 from .optionb_native_runtime import DTYPE, View
 from .optionb_native_segments import NativeSegments, SOURCES, _named
 
@@ -43,7 +45,21 @@ class NativeTarget(NativeSegments):
 
     def __init__(self, rank, library, weights, *, cycles=1, whole=True):
         self.whole = whole
-        super().__init__(rank, library, weights, (TARGET_RANGE,), cycles)
+        self.notice = C.c_void_p()
+        self.notice_id = C.c_uint32()
+        try:
+            super().__init__(rank, library, weights, (TARGET_RANGE,), cycles)
+        except BaseException:
+            if self.notice.value:
+                self.lib.free_hc_notice(self.notice, self.notice_id)
+            raise
+
+    def __exit__(self, *exc):
+        super().__exit__(*exc)
+        self._check(self.lib.free_hc_notice(self.notice, self.notice_id), "release HC readiness counter")
+
+    def _carry_view(self, key, layer):
+        return super()._carry_view(key, layer % 2 if self.whole else layer)
 
     def _attention_input(self, lid, x):
         return self.rank.persistent["engram_x"] if lid in ENGRAM else x
@@ -56,6 +72,9 @@ class NativeTarget(NativeSegments):
 
     def _workspace(self):
         work = super()._workspace()
+        work.update(moe.workspace(self.rank))
+        for key, columns in (("empty_sparse", 512), ("empty_sparse_stats", 16)):
+            work[key] = self.rank.upload(torch.zeros((6 * 16 * 8, columns), dtype=torch.float32))
         if self.whole:
             work.update(draft.workspace(self.rank))
         for kind, entries in (
@@ -63,13 +82,13 @@ class NativeTarget(NativeSegments):
                          "index_proj": (16, 128), "index_raw": (16, 4096), "index_weight": (16, 32),
                          "engram_local": (24, 16), "engram_xsq": (24, 16), "engram_gates": (24, 16),
                          "head_tiles": (16, 64), "head_local_scores": (6, 16), "head_scores": (6, 16),
-                         "head_unused": (16, 128)}),
+                         "head_unused": (16, 128), "cached_hc": (6, 32)}),
             ("BFLOAT16", {"source_latent": (16, 512), "index_key": (16, 128), "head_hidden": (16, 5120)}),
             ("UINT8", {"index_query": (6, 2048), "index_scales": (6, 128), "index_scratch": (6, 2176),
                        "head_scale": (16, 160)}),
             ("INT32", {"index_plan": (6, 2064), "index_local": (6, 1024), "pool_local": (6, 4096),
                        "source_fault": (2, 32, 32), "engram_fault": (2, 32, 32), "engram_stats": (48,),
-                       "head_fault": (32, 32), "head_ids": (16, 64), "head_local_ids": (6, 16), "head_pair": (16,)}),
+                       "head_fault": (32, 32), "head_ids": (16, 64), "head_local_ids": (6, 16), "head_pair": (16,), "hc_epoch": (16,)}),
         ):
             for name, shape in entries.items():
                 work[name] = self.rank.alloc(shape, *DTYPE[kind])
@@ -124,44 +143,42 @@ class NativeTarget(NativeSegments):
     def _engram(self, lid):
         q, p, w = self.rank.views, self.rank.persistent, self.work
         bank = ENGRAM.index(lid)
-        lookup = tuple(v for k, v in p.items() if k.startswith("lookup_l"))[bank]
         prefix = ("payload_inline11360", "scales_inline11361", "projected_inline11340",
-                  "value_inline11344", "sq_inline11350") if bank == 0 else (
+                  "sq_inline11350") if bank == 0 else (
                   "payload_inline11426", "scales_inline11427", "projected_inline11406",
-                  "value_inline11410", "sq_inline11416")
-        payload, scales, projected, values, squares = (p[name] for name in prefix)
+                  "sq_inline11416")
+        payload, scales, projected, squares = (p[name] for name in prefix)
         rank, context = self.rank.rank, self.rank.context
         epoch = p["epoch_base"].at(2)
-        x = p["carry_x"].at(lid)
+        x = self._carry_view("x", lid)
         original, updated = (View(v.address, (64, 5120), v.dtype, v.itemsize) for v in (x, p["engram_x"]))
-        a = self.packets.add((self._metadata("hashes").at(bank), q["engram_table"], q["engram_scales"], lookup, 64))
-        quant = self.packets.add((lookup, lookup, q["ones"], self._metadata("active"), payload, scales, 6144, 6144, 1, 0))
+        a = self.packets.add((self._metadata("hashes").at(bank), q["engram_table"], q["engram_scales"]))
+        quant = self.packets.add((0, 0, q["ones"], self._metadata("active"), payload, scales, 6144, 6144, 1, 0))
         proj = self.packets.add((payload, scales, q["engram_wkv"].at(bank), q["engram_codes"].at(bank),
-                                 projected, 6144, 3200, 1, 0, 64, 0, 3200, 1))
-        value = self.packets.add((projected, values))
+                                 projected, 6144, 3200, 1, 0, 128, 0, 3200, 1))
         sq = self.packets.add((projected, squares))
         dot = self.packets.add((projected, original, q["engram_weight"].at(bank), squares,
                                 w["engram_local"], w["engram_xsq"], rank))
         gate = self.packets.add((epoch, w["engram_xsq"], w["engram_local"], self.rank.windows["e_stats"],
                                  w["engram_gates"], context))
         apply = self.packets.add((epoch, original, w["engram_gates"], projected, self.rank.windows["e_value"],
-                                  updated, 32, rank, context))
+                                  updated, 64, rank, context))
         mesh_v = self._raw_mesh("e_value", "e_vsig", w["engram_fault"].at(0), bank + 1, bank)
         mesh_s = self._raw_mesh("e_stats", "e_ssig", w["engram_fault"].at(1), bank + 1, bank)
-        return self.packets.add((*mesh_v, *mesh_s, a, quant, proj, value, sq, dot, gate, apply,
-                                 w["engram_local"].address, w["engram_stats"].address, values.address, 64, bank))
+        return self.packets.add((*mesh_v, *mesh_s, a, quant, proj, sq, dot, gate, apply,
+                                 w["engram_local"].address, w["engram_stats"].address, bank))
 
     def _target_layer(self, lid):
-        fields = list(self._layer(lid))
+        fields = self._layer(lid, unified=True)
         source = query = score = 0
         if lid in SOURCES:
             desc = self.packets.packets[fields[0].index]
             source, query, score = self._source(lid, desc)
-            back = self.packets.add((*desc[26:31], desc[21], desc[22], desc[3], *desc[31:40]))
-            fields[0] = self.packets.add((*desc, back))
         engram = self._engram(lid) if lid in ENGRAM else 0
         p = self.rank.persistent
-        tap = self.packets.add((self._metadata("request"), p["taps"], p["carry_x"].at(lid), (lid - 37) * 5120)) if lid >= 37 else 0
+        taps = self.work["native_taps"] if self.whole else p["taps"]
+        tap = self.packets.add((taps.address + (lid - 36) * 5120 * 2,
+                                self._metadata("request").address)) if 36 <= lid <= 38 else 0
         return (*fields, source, query, score, engram, tap)
 
     def _head(self):
@@ -169,7 +186,7 @@ class NativeTarget(NativeSegments):
         weight = q["head_weight"]
         base = self.rank.rank * weight.shape[0]
         active = self._metadata("active")
-        rms = self.packets.add((p["carry_x"].at(40), p["carry_pre"].at(40), q["head_norm"], active, w["head_hidden"],
+        rms = self.packets.add((self._carry_view("x", 40), self._carry_view("pre", 40), q["head_norm"], active, w["head_hidden"],
                                 w["head_unused"], w["head_scale"], 5120, 6, 1, 0, EPS))
         lm = self.packets.add((w["head_hidden"], weight, w["head_unused"], w["head_tiles"], w["head_ids"],
                                active, base, weight.shape[0], 6, 0))
@@ -182,6 +199,12 @@ class NativeTarget(NativeSegments):
 
     def _build_entries(self, ranges, cycles):
         q, p = self.rank.views, self.rank.persistent
+        notice_address = C.c_uint64()
+        self.lib.make_hc_notice.argtypes = [C.POINTER(C.c_void_p), C.POINTER(C.c_uint64), C.POINTER(C.c_uint32)]
+        self.lib.reset_hc_notice.argtypes = [C.c_void_p, C.c_void_p]
+        self.lib.free_hc_notice.argtypes = [C.c_void_p, C.c_uint32]
+        self._check(self.lib.make_hc_notice(C.byref(self.notice), C.byref(notice_address), C.byref(self.notice_id)),
+                    "allocate HC readiness counter")
         metadata = tuple(self._metadata(key) for key in ("request", "ids", "positions", "active", "slots", "window",
                          "key_positions", "target_cos", "target_sin", "cmp_cos", "cmp_sin", "hashes"))
         prepare = self.packets.add((*(q[key] for key in ("state", "control", "pending_ids", "token_map", "multipliers",
@@ -196,11 +219,12 @@ class NativeTarget(NativeSegments):
         entries = {}
         for cycle, (accept, commit) in enumerate(state_updates):
             receipt = self.receipts[TARGET_RANGE, cycle]
-            payload = struct.pack("<QQII9Q", offsets[layers.index], receipt.address, 3, 40,
+            payload = struct.pack("<QQII12Q", offsets[layers.index], receipt.address, 3, 40,
                                   offsets[prepare.index], offsets[embed.index], offsets[identity.index], offsets[head.index],
                                   q["epochs"].address, p["epoch_base"].address,
                                   offsets[accept.index] if accept else 0, offsets[draft_args.index] if draft_args else 0,
-                                  offsets[commit.index] if commit else 0)
+                                  offsets[commit.index] if commit else 0, notice_address.value,
+                                  self.work["cached_hc"].address, self.work["hc_epoch"].address)
             entries[TARGET_RANGE, cycle] = self.packets.put(payload)
         return entries
 
@@ -212,6 +236,8 @@ class NativeTarget(NativeSegments):
 
     def reset(self):
         super().reset()
+        self._check(self.lib.reset_hc_notice(self.notice, self.stream), "reset HC readiness counter")
+        self._check(self.acl.aclrtSynchronizeStreamWithTimeout(self.stream, 12000), "settle HC readiness reset")
         for view in self._communication_faults():
             self.rank.copy_to(view, torch.zeros(view.shape, dtype=torch.int32))
 
@@ -230,4 +256,9 @@ class NativeTarget(NativeSegments):
         critical = stamp[stamp[:, 1].argmax()]
         phases = {name + "_ns": int(critical[index]) for index, name in enumerate(fields, start=3)}
         wall = int(critical[1] - stamp[:, 0].min())
-        return {"wall_ns": wall, **phases, "device_bookkeeping_ns": wall - sum(phases.values())}
+        context = int(critical[13])
+        return {"wall_ns": wall, **phases, "device_bookkeeping_ns": wall - sum(phases.values()),
+                "draft_context_ns": context, "draft_layers_ns": phases["draft_ns"] - context,
+                "engram_overlap_lookup_ns": int(stamp[:, 14].max()),
+                                "engram_overlap_projection_ns": int(stamp[:, 15].max()),
+                "device_begin_ns": int(stamp[:, 0].min()), "device_end_ns": int(critical[1])}

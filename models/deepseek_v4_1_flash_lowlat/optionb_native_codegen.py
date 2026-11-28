@@ -16,15 +16,12 @@ PHYSICAL = "get_block_idx()"
 VECTOR = "2 * get_block_idx() + get_subblockid()"
 GROUPS = {
     "engram": ("dsv41::aux", (
-        ("engram_lookup", "engram_cycle_lookup", VECTOR, 64),
-        ("engram_value", "engram_pack_value", PHYSICAL, 6),
         ("engram_squares", "engram_key_squares", PHYSICAL, 24),
         ("engram_dot", "engram_dot", PHYSICAL, 24),
         ("engram_gate", "engram_gate", PHYSICAL, 24),
-        ("engram_apply", "engram_apply", PHYSICAL, 32),
+        ("engram_apply", "engram_apply", VECTOR, 64),
         ("engram_gate_1", "engram_gate_0", PHYSICAL, 24),
-        ("engram_apply_1", "engram_apply_0", PHYSICAL, 32),
-        ("engram_lookup_1", "engram_cycle_lookup_0", VECTOR, 64),
+        ("engram_apply_1", "engram_apply_0", VECTOR, 64),
     )),
     "state": ("dsv41::aux", (
         ("cycle_embed", "embed_tokens", PHYSICAL, 6),
@@ -32,7 +29,6 @@ GROUPS = {
         ("cycle_tap", "target_hidden_tap", PHYSICAL, 6),
     )),
     "draft": ("optionb", (
-        ("draft_staging", "draft_stage_accepted_taps", "2*get_block_idx()+get_subblockid()", 64),
         ("draft_gather", "draft_main_gather", PHYSICAL, 8),
         ("draft_rms", "draft_main_full_rms", PHYSICAL, 16),
         ("draft_embed", "embed_tokens", PHYSICAL, 5),
@@ -46,6 +42,20 @@ def generate_includes(artifact, output):
     source = Path(artifact).resolve() / "next_levels" / "dspark_cycle_rank" / "kernels" / "aiv"
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
+    hc = (Path(__file__).parent / "kernels" / "hc_sinkhorn.cpp").read_text()
+    token = "constexpr int RmsPanels = 20;"
+    if hc.count(token) != 1:
+        raise ValueError("The HC reducer no longer exposes the expected square-panel count")
+    (output / "optionb_native_generated_hc_cached.hpp").write_text(
+        hc.replace(token, "constexpr int RmsPanels = 32;")
+    )
+    prepare = (Path(__file__).parent / "kernels" / "dspark_prepare.cpp").read_text()
+    first = prepare.index("    WindowRow indices, keys;")
+    stmt = "    if (block == 0) {\n        WindowGM pos_out(key_positions);"
+    last = prepare.index(stmt, first)
+    window = prepare[first:last].replace("layer < TargetLayers", "layer < 1")
+    prepare = prepare[:first] + "    if (block == 0) {\n" + window + prepare[last + len("    if (block == 0) {\n"):]
+    (output / "optionb_native_generated_prepare.hpp").write_text(prepare)
     for group, (namespace, functions) in GROUPS.items():
         lines = ["#include <cstdint>", "#include <pto/pto-inst.hpp>",
                  '#include "tensor.h"', '#include "intrinsic.h"']

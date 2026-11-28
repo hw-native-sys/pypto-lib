@@ -14,7 +14,7 @@ namespace optionb {
 constexpr uint32_t TargetVersion = 3;
 
 struct TargetLayer {
-    LayerPacket layer;
+    ResidentLayerPacket layer;
     uint64_t source;
     uint64_t source_query;
     uint64_t source_score;
@@ -33,9 +33,12 @@ struct TargetPacket {
     uint64_t acceptance;
     uint64_t draft;
     uint64_t commit;
+    uint64_t hc_notice;
+    uint64_t hc_squares;
+    uint64_t hc_epoch;
 };
 
-static_assert(sizeof(TargetLayer) == 112 && sizeof(TargetPacket) == 96);
+static_assert(sizeof(TargetLayer) == 128 && sizeof(TargetPacket) == 120);
 } // namespace optionb
 
 #ifdef __CCE_AICORE__
@@ -66,15 +69,13 @@ namespace index_score {
 #undef get_block_num
 #endif
 
-struct SourceAttention {
+struct SourceBridge {
     const __gm__ TargetLayer &layer;
     uint64_t &source_ticks;
 
-    __aicore__ inline void operator()(uint64_t packet, int cluster) const
+    __aicore__ inline void operator()() const
     {
-        const auto *desc = pointer<const int64_t>(packet);
-        dsv41::run_mk1_front(desc, cluster);
-        join();
+        if (!layer.source) return;
         const auto started = get_sys_cnt();
 #ifdef __DAV_CUBE__
         index_project::optionb_index_project(pointer<int64_t>(layer.source_query));
@@ -83,25 +84,6 @@ struct SourceAttention {
         join();
         dsv41::aux::run_source_layer(*pointer<const dsv41::aux::SourceArgs>(layer.source));
         source_ticks += get_sys_cnt() - started;
-
-        const auto *window = pointer<const Tensor>(desc[24]);
-        const auto *compressed = pointer<const Tensor>(desc[43]);
-        dcci(window, SINGLE_CACHE_LINE);
-        dcci(compressed, SINGLE_CACHE_LINE);
-        const int64_t attention[] = {
-            desc[25], desc[24], desc[40], desc[41], desc[42], desc[43], desc[44], desc[26], desc[27],
-            desc[28], desc[29], desc[21], desc[22], 6, 8, 16,
-            window->shapes[window->ndims - 2], compressed->shapes[compressed->ndims - 2], 0
-        };
-#ifdef __DAV_VEC__
-        if (get_subblockid() == 0)
-#endif
-        mk1_stage_attend::run({attention, cluster, 32});
-        join();
-
-        // Wave 21A's packed Full suffix stores distinct query and output
-        // descriptor lists. Read the Back list from its dedicated GM packet.
-        dsv41::run_mk1_back(pointer<const int64_t>(desc[45]), cluster);
     }
 };
 
@@ -113,6 +95,10 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     const auto begin = get_sys_cnt();
 #ifdef __DAV_VEC__
     if (role == 1 && cluster == 0) {
+        auto *epoch = pointer<uint32_t>(packet->hc_epoch);
+        *epoch = static_cast<uint32_t>(__builtin_cce_ld_dev(pointer<uint32_t>(packet->hc_notice), 0)) /
+                 hc_overlap::CreditsPerEpoch + 1;
+        dcci(epoch, SINGLE_CACHE_LINE);
         auto *src = pointer<int32_t>(packet->epoch_source);
         auto *dst = pointer<int32_t>(packet->epoch_snapshot);
         for (int i = 0; i < 7; ++i) {
@@ -120,57 +106,69 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
             dst[i * 16] = src[i * 16];
             dcci(dst + i * 16, SINGLE_CACHE_LINE);
         }
-        uint32_t source_epoch = dst[16];
-        for (int layer = 0; layer < 40; ++layer) {
-            if (layers[layer].source) {
-                auto *source = pointer<dsv41::aux::SourceArgs>(layers[layer].source);
-                source->fine.epoch = source_epoch;
-                source->coarse.epoch = source_epoch++;
-                dcci(&source->fine, SINGLE_CACHE_LINE);
-                dcci(&source->coarse.epoch, SINGLE_CACHE_LINE);
-            }
-            if (layers[layer].engram) {
-                auto *engram = pointer<dsv41::aux::EngramArgs>(layers[layer].engram);
-                const auto epoch = dst[32] + engram->bank;
-                engram->values.epoch = engram->statistics.epoch = epoch;
-                engram->values.phase = engram->statistics.phase = (epoch - 1) % 2;
-                dcci(&engram->values, SINGLE_CACHE_LINE);
-                dcci(&engram->statistics.epoch, SINGLE_CACHE_LINE);
-            }
-        }
-        auto *head = pointer<dsv41::aux::LmHeadArgs>(packet->head);
-        head->mesh.epoch = dst[48];
-        dcci(&head->mesh, SINGLE_CACHE_LINE);
-        if (packet->draft) {
+    }
+    if (role == 2 && cluster < 12) {
+        auto *epochs = pointer<int32_t>(packet->epoch_source);
+        constexpr int source_layers[] = {2, 8, 14, 20, 24, 28, 32, 36};
+        if (cluster < 8) {
+            dcci(epochs + 16, SINGLE_CACHE_LINE);
+            auto *source = pointer<dsv41::aux::SourceArgs>(layers[source_layers[cluster]].source);
+            source->fine.epoch = source->coarse.epoch = epochs[16] + cluster;
+            dcci(&source->fine, SINGLE_CACHE_LINE);
+            dcci(&source->coarse.epoch, SINGLE_CACHE_LINE);
+        } else if (cluster < 10) {
+            dcci(epochs + 32, SINGLE_CACHE_LINE);
+            const uint32_t bank = cluster - 8;
+            auto *engram = pointer<dsv41::aux::EngramArgs>(layers[bank ? 14 : 1].engram);
+            const uint32_t epoch = epochs[32] + bank;
+            engram->values.epoch = engram->statistics.epoch = epoch;
+            engram->values.phase = engram->statistics.phase = (epoch - 1) % 2;
+            dcci(&engram->values, SINGLE_CACHE_LINE);
+            dcci(&engram->statistics.epoch, SINGLE_CACHE_LINE);
+        } else if (cluster == 10) {
+            dcci(epochs + 48, SINGLE_CACHE_LINE);
+            auto *head = pointer<dsv41::aux::LmHeadArgs>(packet->head);
+            head->mesh.epoch = epochs[48];
+            dcci(&head->mesh, SINGLE_CACHE_LINE);
+        } else if (packet->draft) {
+            dcci(epochs + 64, SINGLE_CACHE_LINE);
+            dcci(epochs + 96, SINGLE_CACHE_LINE);
             auto *draft = pointer<DraftArgs>(packet->draft);
-            draft->main.epoch = dst[64];
-            draft->main.phase = (dst[64] - 1) % 2;
+            draft->main.epoch = epochs[64];
+            draft->main.phase = (epochs[64] - 1) % 2;
             dcci(&draft->main, SINGLE_CACHE_LINE);
             auto *markov = pointer<dsv41::aux::MarkovArgs>(draft->markov);
-            markov->mesh.epoch = dst[96];
+            markov->mesh.epoch = epochs[96];
             dcci(&markov->mesh, SINGLE_CACHE_LINE);
         }
     }
 #endif
     dsv41::aux::cycle_prepare(packet->prepare, packet->embed, packet->identity, cluster, role);
+    auto *epoch_address = pointer<uint32_t>(packet->hc_epoch);
+    dcci(epoch_address, SINGLE_CACHE_LINE);
+    const uint32_t hc_epoch = *epoch_address;
     const auto prepared = get_sys_cnt();
-    uint64_t source = 0, engram = 0, layers_time = 0, taps = 0;
+    uint64_t source = 0, engram = 0, taps = 0, engram_lookup = 0, engram_projection = 0;
 #pragma clang loop unroll(disable)
     for (uint32_t i = 0; i < 40; ++i) {
         const auto &layer = layers[i];
-        const auto side = get_sys_cnt();
         if (layer.engram) {
+            const auto start = get_sys_cnt();
             dsv41::aux::run_engram(*pointer<const dsv41::aux::EngramArgs>(layer.engram));
-            engram += get_sys_cnt() - side;
+            engram += get_sys_cnt() - start;
         }
-        if (layer.tap) {
-            dsv41::aux::capture_tap(layer.tap, cluster, role);
-            taps += get_sys_cnt() - side;
+        Lookahead ahead{};
+        if (i == 0 || i == 13) {
+            const auto &input = *pointer<const dsv41::aux::EngramArgs>(layers[i + 1].engram);
+            ahead = {input.lookup, input.quantize, input.project, static_cast<uint32_t>(input.bank),
+                     &engram_lookup, &engram_projection};
+        } else if (i == 39 && packet->draft) {
+            const auto &input = *pointer<const DraftArgs>(packet->draft);
+            ahead = {0, input.main_quant, input.main_project};
         }
-        const auto start = get_sys_cnt();
-        if (layer.source) run_layer(layer.layer, cluster, role, SourceAttention{layer, source});
-        else run_layer(layer.layer, cluster, role, FullAttention{});
-        layers_time += get_sys_cnt() - start;
+        const uint64_t next = layer.layer.next_norm ? layers[i + 1].layer.base.mk1 : 0;
+        taps += resident_layer<6, 384>(layer.layer, cluster, role, packet->hc_notice, hc_epoch + 2 * i,
+                                          packet->hc_squares, SourceBridge{layer, source}, i < 2 ? 0 : i < 20 ? 2 : 1, layer.tap, next, ahead);
     }
     const auto head = get_sys_cnt();
     dsv41::aux::run_lm_head(*pointer<const dsv41::aux::LmHeadArgs>(packet->head));
@@ -178,9 +176,10 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     if (packet->acceptance)
         dsv41::aux::run_accept(*pointer<const dsv41::aux::AcceptArgs>(packet->acceptance), cluster, role);
     const auto accepted = get_sys_cnt();
-    uint64_t draft = 0, draft_lm = 0, markov = 0;
+    uint64_t draft = 0, draft_lm = 0, markov = 0, draft_context = 0;
     if (packet->draft)
-        run_draft(*pointer<const DraftArgs>(packet->draft), cluster, role, draft, draft_lm, markov);
+        run_draft(*pointer<const DraftArgs>(packet->draft), cluster, role, draft, draft_lm, markov, draft_context,
+                  packet->hc_notice, hc_epoch + 80, packet->hc_squares);
     const auto before_commit = get_sys_cnt();
     if (packet->commit)
         dsv41::aux::commit_cycle(*pointer<const dsv41::aux::CommitArgs>(packet->commit), cluster, role);
@@ -189,7 +188,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     out[1] = finish;
     out[2] = 3 * cluster + role + 1;
     out[3] = prepared - begin;
-    out[4] = layers_time - source;
+    out[4] = head - prepared - source - engram - taps;
     out[5] = source;
     out[6] = engram;
     out[7] = taps;
@@ -198,6 +197,9 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     out[10] = draft;
     out[11] = draft_lm;
     out[12] = markov;
+    out[13] = draft_context;
+    out[14] = engram_lookup;
+    out[15] = engram_projection;
     dcci(out, SINGLE_CACHE_LINE);
     dcci(out + 8, SINGLE_CACHE_LINE);
     dsb(DSB_DDR);

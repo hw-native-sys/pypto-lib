@@ -28,8 +28,8 @@ def workspace(rank):
             "markov_local_score": (1, 16), "markov_winner_score": (1, 16), "confidence": (STEPS, 8),
         },
         "BFLOAT16": {
-            "staged_taps": (16, MAIN_WIDTH), "main_near": (16, LOCAL_WIDTH), "main_full": (6, D),
-            "main_hidden": (16, D), "context_kv": (16, 512), "draft_hidden": (16, D), "markov_embed": (16, 256),
+            "main_near": (16, LOCAL_WIDTH), "main_full": (6, D),
+            "main_hidden": (16, D), "context_kv": (3, 16, 512), "draft_hidden": (16, D), "markov_embed": (16, 256),
         },
         "FP8E4M3FN": {"main_payload": (16, MAIN_WIDTH), "context_payload": (16, D)},
         "UINT8": {"main_scale": (1, MAIN_WIDTH // 2), "context_scale": (1, D // 2), "draft_dummy_scale": (16, 160)},
@@ -43,6 +43,7 @@ def workspace(rank):
     for dtype, entries in shapes.items():
         for key, shape in entries.items():
             work[key] = rank.alloc(shape, *DTYPE[dtype])
+    work["native_taps"] = rank.upload(torch.zeros((16, MAIN_WIDTH), dtype=torch.bfloat16))
     for key, shape in (("draft_visibility", (1, 160)), ("draft_position", (1, 16))):
         work[key] = rank.upload(torch.zeros(shape, dtype=torch.int32))
     for key in ("draft_z", "draft_squares", "draft_pre"):
@@ -93,8 +94,8 @@ def bind_draft(target, eps):
     q, p, w = target.rank.views, target.rank.persistent, target.work
     packets = target.packets
     rank, ctx = target.rank.rank, target.rank.context
-    stage = packets.add((w["staged_taps"], w["context_slots"].at(0), p["taps"], 64))
-    main_quant = packets.add((w["staged_taps"], w["staged_taps"], q["ones"], w["context_active"], w["main_payload"],
+    taps = w["native_taps"]
+    main_quant = packets.add((taps, taps, q["ones"], target._metadata("active"), w["main_payload"],
                               w["main_scale"], MAIN_WIDTH, MAIN_WIDTH, 1, 0))
     main_project = packets.add((w["main_payload"], w["main_scale"], q["main_weight"], q["main_scale"], w["main_near"],
                                  MAIN_WIDTH, LOCAL_WIDTH, 1, 0, 64, 0, LOCAL_WIDTH, 1))
@@ -107,14 +108,14 @@ def bind_draft(target, eps):
     project, publish = [], []
     for lid in range(DRAFT_LAYERS):
         project.append(packets.add((w["context_payload"], w["context_scale"], q["draft_kv"].at(lid),
-                                    q["draft_skv"].at(lid), w["context_kv"], D, 512, 1, 0, 64, 0, 512, 1)))
+                                    q["draft_skv"].at(lid), w["context_kv"].at(lid), D, 512, 1, 0, 64, 0, 512, 1)))
         cache = q["draft_cache"].at(lid)
         cache = View(cache.address, (256, 544), cache.dtype, cache.itemsize)
-        publish.append(packets.add((w["context_kv"], q["draft_kvnorm"].at(lid), w["context_cos"], w["context_sin"],
+        publish.append(packets.add((w["context_kv"].at(lid), q["draft_kvnorm"].at(lid), w["context_cos"], w["context_sin"],
                                     w["context_slots"].at(lid), cache, 6)))
     embed = packets.add((w["query_ids"], w["draft_x"].at(0), q["embedding"]))
     identity = packets.add((w["draft_pre"].at(0),))
-    layers = packets.add(field for lid in range(DRAFT_LAYERS) for field in target._layer(lid, draft=True))
+    layers = packets.add(field for lid in range(DRAFT_LAYERS) for field in target._layer(lid, draft=True, unified=True))
     head_rms = packets.add((w["draft_x"].at(3), w["draft_pre"].at(3), q["draft_head_norm"], w["query_active"],
                            w["draft_hidden"], w["draft_unused"], w["draft_dummy_scale"], D, STEPS, 1, 0, eps))
     shard = q["draft_head_weight"].shape[0]
@@ -124,5 +125,5 @@ def bind_draft(target, eps):
     head = packets.add((0,) * 12 + (head_rms, head_lm, 0, STEPS | 1 << 32))
     markov = bind_markov(target)
     mesh = target._raw_mesh("main_window", "main_signal", w["main_fault"], 1, 0)
-    return packets.add((*mesh, stage, main_quant, main_project, near.address, gather, rms, context_quant,
+    return packets.add((*mesh, main_quant, main_project, near.address, gather, rms, context_quant,
                         *project, *publish, embed, identity, layers, head, markov, w["enabled"].address))

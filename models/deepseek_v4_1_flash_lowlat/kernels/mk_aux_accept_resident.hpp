@@ -18,10 +18,10 @@ using ::dsv41::phase2_data;
 }
 #include "dspark_state.hpp"
 #define get_block_idx(args) (2 * get_block_idx() + get_subblockid())
-#define get_block_num(args) 40
+#define get_block_num(args) 64
 namespace prepare_impl {
 #define kernel_entry optionb_prepare_state
-#include "dspark_prepare.cpp"
+#include "optionb_native_generated_prepare.hpp"
 #undef kernel_entry
 }
 #undef get_block_num
@@ -51,7 +51,7 @@ struct AcceptArgs {
 __aicore__ inline void cycle_prepare(uint64_t prepare, uint64_t embed, uint64_t identity, int cluster, int role)
 {
 #ifdef __DAV_VEC__
-    if (2 * cluster + role - 1 < 40) ::optionb_state::prepare_impl::optionb_prepare_state(pointer<int64_t>(prepare));
+    ::optionb_state::prepare_impl::optionb_prepare_state(pointer<int64_t>(prepare));
     if (cluster == 0 && role == 2) cycle_identity::optionb_cycle_identity(pointer<int64_t>(identity));
 #endif
     join();

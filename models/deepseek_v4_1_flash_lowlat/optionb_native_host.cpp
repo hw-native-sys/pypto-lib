@@ -36,3 +36,42 @@ extern "C" void fill_tensor_layout(
     *descriptor = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(address), shape, dims,
                                                      static_cast<DataType>(dtype));
 }
+
+
+#include <acl/acl.h>
+#include <rt_external_device.h>
+
+extern "C" int make_hc_notice(aclrtCntNotify *handle, uint64_t *address, uint32_t *id)
+{
+    int rc = aclrtCntNotifyCreate(handle, 0);
+    if (rc != 0) return rc;
+    rc = aclrtCntNotifyGetId(*handle, id);
+    if (rc == 0) {
+        rtDevResInfo mapping{0, RT_PROCESS_CP1, RT_RES_TYPE_STARS_CNT_NOTIFY_RECORD, 0, *id};
+        uint32_t bytes = 0;
+        rtDevResAddrInfo info{address, &bytes};
+        rc = rtGetDevResAddress(&mapping, &info);
+        if (rc == 0 && (*address == 0 || (*address & 31) != 0 || bytes < 4)) {
+            rtReleaseDevResAddress(&mapping);
+            rc = -1;
+        }
+    }
+    if (rc != 0) {
+        aclrtCntNotifyDestroy(*handle);
+        *handle = nullptr;
+    }
+    return rc;
+}
+
+extern "C" int reset_hc_notice(aclrtCntNotify handle, aclrtStream stream)
+{
+    return aclrtCntNotifyReset(handle, stream);
+}
+
+extern "C" int free_hc_notice(aclrtCntNotify handle, uint32_t id)
+{
+    rtDevResInfo mapping{0, RT_PROCESS_CP1, RT_RES_TYPE_STARS_CNT_NOTIFY_RECORD, 0, id};
+    const int rc = rtReleaseDevResAddress(&mapping);
+    const int destroy = aclrtCntNotifyDestroy(handle);
+    return rc != 0 ? rc : destroy;
+}

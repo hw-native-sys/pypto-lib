@@ -72,21 +72,30 @@ __aicore__ inline void ob_compute(const int64_t* input, int block)
 }
 #endif
 
-__aicore__ inline void back(const int64_t* input, int block, int partial_heads = 16)
+struct NoMergeHook {
+    __aicore__ inline void operator()(int, int) const {}
+};
+
+// A caller may schedule independent Cube and second-AIV work during Merge.
+template <typename MergeHook = NoMergeHook>
+__aicore__ inline void back(const int64_t* input, int block, int partial_heads = 16,
+                            MergeHook hook = {}, int rows = 6)
 {
     const int64_t oa[] = {input[8], input[9], input[10], input[11], input[7],
                           input[12], input[13], 4096, OWidth, 1};
 #ifdef __DAV_VEC__
     const int sub = get_subblockid();
     const int64_t merge[] = {input[0], input[1], input[2], input[3], input[4], input[5],
-                            input[6], input[7], input[8], input[9], 6, 8, partial_heads, 16, 4096};
+                            input[6], input[7], input[8], input[9], rows, 8, partial_heads, 16, 4096};
     mk1_stage_merge::run({merge, 2 * block + sub, 2 * Clusters});
     // Retire payload and scale stores before reusing the Merge UB.
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     dsb(DSB_DDR);
     set_intra_block(PIPE_S, MergeReady);
+    if (sub == 1) hook(block, 2);
 #elif defined(__DAV_CUBE__)
+    hook(block, 0);
     if (block < OaOwners) {
         mk1_stage_oa::prefetch_weights({oa, block, OaOwners}, block * KTile);
     } else {

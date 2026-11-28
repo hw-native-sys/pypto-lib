@@ -524,13 +524,15 @@ def run_optionb_cycle_rank(rank, layout, stock_phase, native, *, before_launch, 
     return stamps, receipts
 
 
-def run_optionb_native_cycle(native, cycle=0):
+def run_optionb_native_cycle(native, cycle=0, *, enqueue=False):
     """Launch one complete EP8 Direct-BF16 cycle over resident rank state."""
     from models.deepseek_v4_1_flash_lowlat.optionb_native_runtime import enabled
     from models.deepseek_v4_1_flash_lowlat.optionb_native_target import TARGET_RANGE
 
     if not enabled() or not native.whole:
         raise RuntimeError("The complete resident cycle requires DSPARK_OPTIONB_NATIVE=1")
+    if enqueue:
+        return native.enqueue(TARGET_RANGE, cycle)
     return native.run(TARGET_RANGE, cycle)
 
 

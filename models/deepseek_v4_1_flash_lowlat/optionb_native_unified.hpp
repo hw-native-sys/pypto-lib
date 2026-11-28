@@ -1,0 +1,313 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
+#pragma once
+
+#include "optionb_native_device.hpp"
+
+namespace optionb {
+
+struct Lookahead {
+    uint64_t lookup = 0;
+    uint64_t quant = 0;
+    uint64_t project = 0;
+    uint32_t bank = 0;
+    uint64_t *lookup_ticks = nullptr;
+    uint64_t *projection_ticks = nullptr;
+
+    __aicore__ inline void prepare() const
+    {
+#ifdef __DAV_VEC__
+        if (!quant) return;
+        const auto started = get_sys_cnt();
+        auto *quant_args = reinterpret_cast<__gm__ int64_t *>(quant);
+        if (lookup) {
+            engram_lookup::run(reinterpret_cast<__gm__ int64_t *>(lookup), quant_args, bank);
+        } else {
+            dsv41::aux::engram_quant_parallel::optionb_engram_quant_parallel(quant_args);
+        }
+        if (lookup_ticks) *lookup_ticks += get_sys_cnt() - started;
+#endif
+    }
+
+    __aicore__ inline void project_input() const
+    {
+#ifdef __DAV_CUBE__
+        const auto started = get_sys_cnt();
+        dsv41::aux::engram_project::optionb_engram_project(reinterpret_cast<__gm__ int64_t *>(project));
+        if (projection_ticks) *projection_ticks += get_sys_cnt() - started;
+#endif
+    }
+};
+
+struct NoSourceBridge {
+    __aicore__ inline void operator()() const {}
+};
+
+#ifdef __DAV_CUBE__
+__aicore__ inline void prime_attention(uint64_t packet, int block)
+{
+    if (!packet) return;
+    const auto *in = reinterpret_cast<__gm__ const int64_t *>(packet);
+    const int64_t projection[] = {in[5], in[6], in[7], in[8], in[9], in[10],
+        in[11], in[12], in[13], in[3], in[14], in[15], in[16], in[17], in[18], in[19]};
+    mk1::qa_packed<true>({projection, block, 32}, block);
+}
+#endif
+
+// The preceding Mesh has retired the normalized activation and primed Q-A/KV
+// weights. Continue with the resident MK1 stages using those same L1 slots.
+__aicore__ inline void prefetched_front(const int64_t *in, int block)
+{
+#ifdef __DAV_CUBE__
+    const int64_t projection[] = {in[5], in[6], in[7], in[8], in[9], in[10],
+        in[11], in[12], in[13], in[3], in[14], in[15], in[16], in[17], in[18], in[19]};
+    const mk1::StageArgs args{projection, block, 32};
+    mk1::qa_packed(args, block);
+#else
+    const int lane = get_subblockid();
+    if (lane == 1 && block < 2) {
+        const mk1::StageArgs tiles{in, block, 32};
+        mk1_stage_qnorm::pad_rows(mk1::data<bfloat16_t>(tiles, 14), mk1::data<dsv41::F>(tiles, 15),
+                                  mk1::data<uint8_t>(tiles, 16), mk1::Rows, block);
+        pipe_barrier(PIPE_MTE3);
+    }
+#endif
+    join();
+#ifdef __DAV_CUBE__
+    mk1::qb_preload(args, block);
+    wait_intra_block(PIPE_S, mk1::QNormReady);
+    pto::SYNCALL<pto::SyncCoreType::AICOnly>();
+    mk1::qb_compute(args, block);
+    if (block % 4 == 3) set_intra_block(PIPE_S, mk1::LocalRopeReady);
+#else
+    if (lane == 0) {
+        const int64_t norm[] = {in[11], in[13], in[3], in[14], in[15], in[16], mk1::Rows, mk1::Eps};
+        mk1_stage_qnorm::run({norm, block, 32});
+        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+        dsb(DSB_DDR);
+        set_intra_block(PIPE_S, mk1::QNormReady);
+        if (block % 4 == 3) mk1::qb_rotate_tail({in, block, 32});
+    } else if (block < mk1::Rows) {
+        const int64_t publish[] = {in[12], in[20], in[21], in[22], in[23], in[24], mk1::Rows};
+        mk1_stage_publish::run({publish, block, mk1::Rows});
+    }
+#endif
+}
+
+__aicore__ inline void bounded_attention(mk1::StageArgs args, int block, int rows, int parts)
+{
+    constexpr int Groups = mk1_stage_attend::GroupsPerToken;
+    constexpr int MaxSparse = 16;
+    constexpr int Heads = mk1_stage_attend::PartialHeads;
+    const int row = block / Groups;
+    if (row >= rows) return;
+    const int group = block % Groups;
+    const int jobs = 1 + (parts + Groups - 1 - group) / Groups;
+#ifdef __DAV_CUBE__
+    for (int job = 0; job < jobs; ++job) {
+        if (job % 2 == 0) mk1_stage_attend::group_job<0>(args, row, group, job);
+        else mk1_stage_attend::group_job<1>(args, row, group, job);
+    }
+#else
+    const int lane = get_subblockid();
+    if (lane == 0) {
+        for (int job = 0; job < jobs; job += 2)
+            mk1_stage_attend::group_job<0>(args, row, group, job);
+    } else {
+        for (int job = 1; job < jobs; job += 2)
+            mk1_stage_attend::group_job<1>(args, row, group, job);
+    }
+    // The Merge ABI retains its committed 16-part stride. Give every
+    // unvisited partition zero mass and let Merge mask its numerator.
+    pipe_barrier(PIPE_ALL);
+    auto *stats = mk1::data<float>(args, 10);
+    using Zero = pto::Tile<pto::TileType::Vec, float, Heads, 16>;
+    Zero pad;
+    TASSIGN(pad, 0);
+    TEXPANDS(pad, 0.0f);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID6);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID6);
+    for (int job = 1 + lane; group + (job - 1) * Groups < MaxSparse; job += 2) {
+        const int part = group + (job - 1) * Groups;
+        if (part < parts) continue;
+        dsv41::GM<float, Heads, 16> dst(stats + (row * MaxSparse + part) * Heads * 16);
+        TSTORE(dst, pad);
+    }
+    pipe_barrier(PIPE_ALL);
+#endif
+}
+
+template <typename Bridge>
+__aicore__ inline void resident_attention(uint64_t packet, int block, int rows, bool prenorm, int sparse_ratio,
+                                          const HcMergeHook &hc, const Bridge &bridge)
+{
+    auto *source = reinterpret_cast<__gm__ const int64_t *>(packet);
+    int64_t in[mk1_abi::FullDescriptorCount];
+    for (int i = 0; i < mk1_abi::FullDescriptorCount; ++i) in[i] = source[i];
+    if (prenorm) prefetched_front(in, block);
+    else mk1::front(in, block, false, false);
+    join();
+    bridge();
+    auto *window = reinterpret_cast<__gm__ Tensor *>(in[24]);
+    auto *compressed = reinterpret_cast<__gm__ Tensor *>(in[43]);
+    dcci(window, SINGLE_CACHE_LINE);
+    dcci(compressed, SINGLE_CACHE_LINE);
+    const int64_t attention[] = {in[19], in[24], in[40], in[41], in[42], in[43], in[44],
+        in[26], in[27], in[28], in[29], in[21], in[22], rows, 8, 16,
+        window->shapes[window->ndims - 2], compressed->shapes[compressed->ndims - 2]};
+    if (sparse_ratio == 0) {
+        const int row = block / mk1_stage_attend::GroupsPerToken;
+#ifdef __DAV_VEC__
+        if (get_subblockid() == 0)
+#endif
+        {
+            if (row < rows) mk1_stage_attend::group_job<0>(
+                {attention, block, 32}, row, block % mk1_stage_attend::GroupsPerToken, 0);
+        }
+    } else {
+        auto *binding = reinterpret_cast<__gm__ const Tensor *>(in[42]);
+        const auto *positions = reinterpret_cast<__gm__ int32_t *>(binding->buffer.addr) + binding->start_offset;
+        dcci(positions, SINGLE_CACHE_LINE);
+        const int visible = positions[0] + rows;
+        const int count = (visible + sparse_ratio * 32 - 1) / (sparse_ratio * 32);
+        bounded_attention({attention, block, 32}, block, rows, count < 16 ? count : 16);
+    }
+    join();
+    const int64_t back[] = {in[26], in[27], in[28], in[29], in[30], in[21], in[22], in[3],
+        in[31], in[32], in[33], in[34], in[35], in[36], in[37], in[38], in[39]};
+    mk1::back(back, block, mk1_stage_attend::PartialHeads, hc, rows);
+}
+
+} // namespace optionb
+
+namespace dsv41::mk2 {
+
+struct ResidentMoeStages {
+    uint64_t gate;
+    uint64_t shared_up;
+    uint64_t route;
+    uint64_t activate;
+    uint64_t routed_up;
+    uint64_t shared_down;
+    uint64_t routed_down;
+};
+
+__aicore__ inline __gm__ int64_t *stage_args(uint64_t address)
+{
+    return reinterpret_cast<__gm__ int64_t *>(address);
+}
+
+// Caller-owned packets keep the MK2 intermediate addresses resident. The
+// input payload and complete scale pairs have settled at the Mesh emit join.
+template <int RoutedExperts>
+__aicore__ inline void resident_moe(const Mk2Args &launch, int block, int role,
+                                    const optionb::HcMergeHook &hc, const optionb::Lookahead &ahead)
+{
+    auto &stage = *reinterpret_cast<__gm__ const ResidentMoeStages *>(launch.descriptors);
+#ifdef __DAV_CUBE__
+    constexpr int Panels = RoutedExperts / 64;
+    if (block < 4 * Panels) {
+        auto *gate = stage_args(stage.gate);
+        const int split = block / Panels;
+        const int col = block % Panels * 64;
+        const auto *input = reinterpret_cast<__gm__ const Tensor *>(launch.normalized);
+        auto *normalized = reinterpret_cast<__gm__ bfloat16_t *>(input->buffer.addr) + input->start_offset;
+        mk2_gate_cube::score_panel<64, Panels>(normalized,
+            data<bfloat16_t>(gate, 0) + col * Width,
+            data<float>(gate, 1) + split * M * RoutedExperts + col, split * (Width / 4));
+    }
+    if (block < SharedProjectionTiles)
+        mk2_shared_cube::mk2_shared_w13_entry(stage_args(stage.shared_up));
+#endif
+    ahead.prepare();
+    optionb::join();
+    hc(block, role);
+#ifdef __DAV_VEC__
+    if (role == 1) {
+        if (block == Router) mk2_route::mk2_route_entry(stage_args(stage.route));
+        else if (block < SharedWidth / KTile)
+            mk2_shared_activation::mk2_shared_activate_entry(stage_args(stage.activate));
+    }
+#endif
+    optionb::join();
+#ifdef __DAV_VEC__
+    NzLut lut;
+    TASSIGN(lut, NzLutUb);
+    init_nz_lut(lut.data());
+    mk2_routed_up::nz_up_entry(stage_args(stage.routed_up));
+#else
+    mk2_routed_up::mk2_routed_w13_entry(stage_args(stage.routed_up));
+    if (block < SharedDownTiles)
+        mk2_shared_down::mk2_shared_w2_entry(stage_args(stage.shared_down));
+#endif
+    optionb::join();
+    w2_continuous_entry(stage_args(stage.routed_down));
+}
+
+} // namespace dsv41::mk2
+
+namespace optionb {
+
+__aicore__ inline void release_wire()
+{
+    constexpr int WireReady = 10;
+#ifdef __DAV_CUBE__
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+    pto::SYNCALL<pto::SyncCoreType::AICOnly>();
+    set_intra_block(PIPE_S, WireReady);
+    set_intra_block(PIPE_S, WireReady + 16);
+#else
+    wait_intra_block(PIPE_S, WireReady);
+#endif
+}
+
+template <int Rows, int Experts, typename Bridge>
+__aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &layer, int block, int role,
+                                      uint64_t notice, uint32_t epoch, uint64_t squares,
+                                      const Bridge &bridge, int sparse_ratio, uint64_t tap = 0, uint64_t next = 0,
+                                      const Lookahead &ahead = {})
+{
+    const auto &base = layer.base;
+    const bool prepared = base.prepare_input == 0;
+    if (!prepared) {
+#ifdef __DAV_VEC__
+        if (role == 1 && block < Rows) {
+            optionb_prepare::run(reinterpret_cast<__gm__ const uint64_t *>(base.prepare_input), block);
+        }
+#endif
+        join();
+        hc_fresh_squares(base.attention_hc, block, role);
+    }
+    resident_attention(base.mk1, block, Rows, prepared, sparse_ratio,
+        HcMergeHook{base.attention_hc, notice, epoch, prepared}, bridge);
+    release_wire();
+
+    mesh(base.attention_send, base.attention_post, block, role, notice, epoch, squares);
+    emit_prenorm(layer.attention_norm, block, role);
+    auto *norm = reinterpret_cast<__gm__ const int64_t *>(layer.attention_norm);
+    const dsv41::mk2::Mk2Args launch{
+        reinterpret_cast<__gm__ int64_t *>(base.mk2), true, norm[4], norm[5], norm[6]
+    };
+    dsv41::mk2::resident_moe<Experts>(
+        launch, block, role, HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, ahead);
+    release_wire();
+
+#ifdef __DAV_CUBE__
+    if (ahead.project) ahead.project_input();
+    else prime_attention(next, block);
+#endif
+    const auto tap_ticks = mesh(base.moe_send, base.moe_post, block, role, notice, epoch + 1,
+                               layer.next_norm ? squares : 0, tap);
+    emit_prenorm(layer.next_norm, block, role);
+    return tap_ticks;
+}
+
+} // namespace optionb

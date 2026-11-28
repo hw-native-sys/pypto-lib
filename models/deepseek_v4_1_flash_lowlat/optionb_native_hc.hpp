@@ -37,9 +37,16 @@ namespace optionb_hc_coeff {
 #include "kernels/hc_sinkhorn.cpp"
 #undef kernel_entry
 }
+namespace optionb_hc_cached_coeff {
+#define kernel_entry optionb_hc_cached_coeff_entry
+#include "optionb_native_generated_hc_cached.hpp"
+#undef kernel_entry
+}
 #endif
 #undef get_block_num
 #undef get_block_idx
+
+#include "kernels/optionb_hc_overlapped.hpp"
 
 namespace optionb {
 
@@ -70,5 +77,51 @@ __aicore__ inline void hc_projection(const __gm__ HcProjectionPacket &args, int 
     pto::SYNCALL<pto::SyncCoreType::Mix>();
 }
 
+
+__aicore__ inline void hc_fresh_squares(uint64_t address, int block, int role)
+{
+#ifdef __DAV_VEC__
+    if (role == 1 && block < 16) {
+        const auto &p = *reinterpret_cast<__gm__ const HcProjectionPacket *>(address);
+        optionb_hc_rms::optionb_hc_rms_entry(reinterpret_cast<__gm__ int64_t *>(p.stream_rms_args));
+    }
+#endif
+}
+
+struct HcProjectWork {
+    const __gm__ HcProjectionPacket &p;
+    __aicore__ inline void operator()() const
+    {
+#ifdef __DAV_CUBE__
+        optionb_hc_linear::optionb_hc_linear_entry(reinterpret_cast<__gm__ int64_t *>(p.linear_args));
+#endif
+    }
+};
+
+struct HcFactorWork {
+    const __gm__ HcProjectionPacket &p;
+    bool cached;
+    __aicore__ inline void operator()() const
+    {
+#ifdef __DAV_VEC__
+        auto *coeff = reinterpret_cast<__gm__ int64_t *>(p.coefficient_args);
+        if (cached) optionb_hc_cached_coeff::optionb_hc_cached_coeff_entry(coeff);
+        else optionb_hc_coeff::optionb_hc_coeff_entry(coeff);
+#endif
+    }
+};
+
+struct HcMergeHook {
+    uint64_t packet;
+    uint64_t notice;
+    uint32_t epoch;
+    bool cached;
+
+    __aicore__ inline void operator()(int block, int role) const
+    {
+        const auto &p = *reinterpret_cast<__gm__ const HcProjectionPacket *>(packet);
+        hc_overlap::compute(notice, epoch, block, role, HcProjectWork{p}, HcFactorWork{p, cached});
+    }
+};
 }  // namespace optionb
 #endif

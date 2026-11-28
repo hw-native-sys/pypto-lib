@@ -22,6 +22,13 @@ struct LayerPacket {
     uint64_t moe_post;
     uint64_t prepare_input;
 };
+struct ResidentLayerPacket {
+    LayerPacket base;
+    uint64_t attention_norm;
+    uint64_t next_norm;
+};
+static_assert(sizeof(ResidentLayerPacket) == 88);
+
 struct SegmentPacket {
     uint64_t layers;
     uint64_t receipts;
@@ -40,6 +47,7 @@ static_assert(sizeof(LayerPacket) == 72 && sizeof(SegmentPacket) == 24);
 #undef MK2_NATIVE
 #define DSPARK_MK1 1
 #include "kernels/mk1_attn_resident.hpp"
+#include "kernels/optionb_mesh_prenorm.hpp"
 
 namespace optionb {
 template <typename T>
@@ -75,18 +83,50 @@ __aicore__ inline void join()
     pto::SYNCALL<pto::SyncCoreType::Mix>();
 }
 
-__aicore__ __attribute__((noinline)) void mesh(uint64_t send, uint64_t post, int cluster, int role)
+__aicore__ __attribute__((noinline)) uint64_t mesh(uint64_t send, uint64_t post, int cluster, int role,
+          uint64_t notice = 0, uint32_t epoch = 0, uint64_t hc_squares = 0, uint64_t tap = 0)
 {
+    uint64_t tap_ticks = 0;
 #ifdef __DAV_VEC__
     if (role == 2 && cluster < 14)
-        optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send));
-    dsv41::comm::post_and_collapse(reinterpret_cast<__gm__ int64_t *>(post), role, nullptr);
+        optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), notice != 0);
+    auto *args = reinterpret_cast<__gm__ int64_t *>(post);
+    if (notice && role == 1 && cluster == 0 && !hc_overlap::await(notice, epoch * hc_overlap::CreditsPerEpoch)) {
+        auto *fault = mesh_data<uint32_t>(args, 15);
+        fault[cluster] = 0xbeef;
+        dcci(fault + cluster, SINGLE_CACHE_LINE);
+    }
+    tap_ticks = dsv41::comm::post_and_collapse(args, role, nullptr, hc_squares, tap, notice != 0);
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+#endif
+    join();
+    return tap_ticks;
+}
+
+
+#ifdef __DAV_VEC__
+template <int Columns>
+struct PrenormEmitter {
+    __gm__ int64_t *args;
+    __aicore__ inline void operator()(int col) const
+    {
+        mk2_normalize::dsv41::finish<Columns, true>(args, col);
+    }
+};
+#endif
+
+__aicore__ inline void emit_prenorm(uint64_t packet, int cluster, int role)
+{
+    if (!packet) return;
+#ifdef __DAV_VEC__
+    auto *args = reinterpret_cast<__gm__ int64_t *>(packet);
+    dsv41::mesh_prenorm::emit_next_input(cluster, role - 1, PrenormEmitter<64>{args}, PrenormEmitter<128>{args});
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
 #endif
     join();
 }
-
 
 struct LayerTicks {
     uint64_t attention;

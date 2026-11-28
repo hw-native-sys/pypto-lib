@@ -16,6 +16,7 @@ import time
 
 import torch
 
+from . import optionb_native_moe
 from .optionb_native_runtime import DTYPE, View
 
 ROWS, WIDTH = 6, 5120
@@ -168,12 +169,13 @@ class NativeSegments:
                 result[name] = self.rank.alloc(shape, *DTYPE[dtype])
         return result
 
-    def _hc(self, x, weight, scale, bias, pre, rows=ROWS):
+    def _hc(self, x, weight, scale, bias, pre, rows=ROWS, *, cached=False):
         w = self.work
         linear = self.packets.add((x, weight, w["parts"], rows, 16))
         stats = self.packets.add((x, w["stream_sq"], rows))
         eps = struct.unpack("<I", struct.pack("<f", 1e-6))[0]
-        coeff = self.packets.add((w["parts"], w["stream_sq"], scale, bias, pre, w["post"],
+        squares = w["cached_hc"] if cached else w["stream_sq"]
+        coeff = self.packets.add((w["parts"], squares, scale, bias, pre, w["post"],
                                   w["comb"], rows, eps, 20, 32, 16))
         return self.packets.add((linear, stats, coeff))
 
@@ -192,13 +194,16 @@ class NativeSegments:
                                  rank, 8, rows, layer, self.fault.at(fault_layer).at(which == "m").address, 2, 0))
         return send, post
 
+    def _carry_view(self, key, layer):
+        return self.rank.persistent["carry_" + key].at(layer)
+
     def _attention_input(self, lid, x):
         return self.rank.persistent["engram_x"] if lid == 1 else x
 
     def _prepare_input(self, lid):
         return lid < 2
 
-    def _layer(self, lid, *, draft=False):
+    def _layer(self, lid, *, draft=False, unified=False):
         q, p, w = self.rank.views, self.rank.persistent, self.work
         if draft:
             # The draft kernels carry five live rows in the same padded tiles.
@@ -215,13 +220,13 @@ class NativeSegments:
             rows = 5
             prepare = lid == 0
         else:
-            x, z, squares, pre = (p[f"carry_{key}"].at(lid) for key in ("x", "z", "squares", "pre"))
-            x_next, z_next, sq_next, pre_next = (p[f"carry_{key}"].at(lid + 1) for key in ("x", "z", "squares", "pre"))
+            x, z, squares, pre = (self._carry_view(key, lid) for key in ("x", "z", "squares", "pre"))
+            x_next, z_next, sq_next, pre_next = (self._carry_view(key, lid + 1) for key in ("x", "z", "squares", "pre"))
             active = _named(p, "active_inline")
             cos = _named(p, "target_cos_inline").at(min(lid // 2, 1))
             sin = _named(p, "target_sin_inline").at(min(lid // 2, 1))
-            slots = _named(p, "slots_inline").at(lid)
-            union = _named(p, "window_inline").at(lid)
+            slots = _named(p, "slots_inline").at(0 if unified else lid)
+            union = _named(p, "window_inline").at(0 if unified else lid)
             key_positions = _named(p, "key_positions_inline")
             positions = _named(p, "positions_inline")
             top = self.swa_top if lid < 2 else _named(p, "top_bank_inline").at(
@@ -240,28 +245,43 @@ class NativeSegments:
             return q[prefix + name].at(lid)
 
         setup = self.packets.add((x.address, pre.address, z.address, squares.address)) if prepare else 0
-        hc0 = self._hc(x, layer("linear"), layer("gain"), layer("bias"), w["attn_pre"], rows)
+        hc0 = self._hc(x, layer("linear"), layer("gain"), layer("bias"), w["attn_pre"], rows, cached=unified and not prepare)
+        sw_only = unified and (draft or lid < 2)
+        sparse = w["empty_sparse"] if sw_only else w["sparse"]
+        sparse_stats = w["empty_sparse_stats"] if sw_only else w["ss"]
         mk1 = self.packets.add((
             z, squares, layer("norm"), active, w["norm"], w["a"], w["sa"],
             weights["qa"], weights["sa"], weights["kv"], weights["skv"], w["rawq"], w["rawkv"],
             layer("qnorm"), w["qnorm"], w["q"], w["sq"], layer("qb"), layer("sb"), w["unrot"],
             layer("kvnorm"), cos, sin, slots, cache, w["query"],
-            w["win"], w["ws"], w["sparse"], w["ss"], layer("sink"), w["mdata"], w["mscale"],
+            w["win"], w["ws"], sparse, sparse_stats, layer("sink"), w["mdata"], w["mscale"],
             layer("wa"), layer("swa_scale"), w["odata"], w["oscale"], layer("wb"), layer("swb"),
             w["attn_wire"], union, key_positions, positions, kv, top,
         ))
         send0, post0 = self._mesh("a", lid, w["attn_wire"], x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"], draft=draft)
-        hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows)
-        mk2 = self.packets.add((
-            w["attn_z"], w["attn_sq"], layer("ffn_norm"), active, q["ones"], layer("ffn_router"),
-            layer("ffn_router_bias"), layer("ffn_shared_w1"), layer("ffn_shared_s1"), layer("ffn_shared_w3"),
-            layer("ffn_shared_s3"), layer("ffn_shared_w2"), layer("ffn_shared_s2"),
-            weights["w1"], layer("ffn_s1"), weights["w3"], layer("ffn_s3"), weights["w2"], layer("ffn_s2"),
-            w["ids"], w["weights"], w["experts"], w["counts"], w["tokens"], w["route_weights"],
-            w["reverse"], w["wire"], w["packets"], w["mk2_receipts"], w["mk2_workspace"], lid + (41 if draft else 1), self.rank.rank,
-        ))
+        hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows, cached=unified)
+        if unified:
+            mk2 = optionb_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft, self.rank.rank)
+        else:
+            mk2 = self.packets.add((
+                w["attn_z"], w["attn_sq"], layer("ffn_norm"), active, q["ones"], layer("ffn_router"),
+                layer("ffn_router_bias"), layer("ffn_shared_w1"), layer("ffn_shared_s1"), layer("ffn_shared_w3"),
+                layer("ffn_shared_s3"), layer("ffn_shared_w2"), layer("ffn_shared_s2"),
+                weights["w1"], layer("ffn_s1"), weights["w3"], layer("ffn_s3"), weights["w2"], layer("ffn_s2"),
+                w["ids"], w["weights"], w["experts"], w["counts"], w["tokens"], w["route_weights"],
+                w["reverse"], w["wire"], w["packets"], w["mk2_receipts"], w["mk2_workspace"], lid + (41 if draft else 1), self.rank.rank,
+            ))
         send1, post1 = self._mesh("m", lid, w["wire"], w["attn_x"], pre_next, x_next, z_next, sq_next, draft=draft)
-        return (mk1, mk2, hc0, hc1, send0, post0, send1, post1, setup)
+        packets = (mk1, mk2, hc0, hc1, send0, post0, send1, post1, setup)
+        if not unified:
+            return packets
+
+        eps = struct.unpack("<I", struct.pack("<f", 1e-6))[0]
+        out = (active, w["norm"], w["a"], w["sa"], rows, 1, eps)
+        ffn_norm = self.packets.add((w["attn_z"], w["attn_sq"], layer("ffn_norm"), *out))
+        next_ready = lid < 2 if draft else lid < 39 and not self._prepare_input(lid + 1)
+        next_norm = self.packets.add((z_next, sq_next, q[prefix + "norm"].at(lid + 1), *out)) if next_ready else 0
+        return (*packets, ffn_norm, next_norm)
 
     def _segment(self, begin, end):
         return self.packets.add(item for i in range(begin, end) for item in self._layer(i))
@@ -269,12 +289,18 @@ class NativeSegments:
     def reset(self):
         self.rank.copy_to(self.fault, self.fault_zero)
 
-    def run(self, bounds, cycle=0):
+    def enqueue(self, bounds, cycle=0):
         start = self.lib.align_and_launch(self.rank.device, self.entries[bounds, cycle], self.stream)
         if not start:
             raise RuntimeError("Native rank alignment failed")
+        return start
+
+    def synchronize(self):
         self._check(self.acl.aclrtSynchronizeStreamWithTimeout(self.stream, 12000), "native segment completion")
-        return start, time.monotonic_ns()
+        return time.monotonic_ns()
+
+    def run(self, bounds, cycle=0):
+        return self.enqueue(bounds, cycle), self.synchronize()
 
     def validate(self, bounds, cycle=0):
         error = torch.empty_like(self.fault_zero)

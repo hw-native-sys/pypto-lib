@@ -32,9 +32,8 @@ __aicore__ inline void notify(__gm__ int32_t* flag, int epoch)
 
 template <int ChunkRows, int ChunkCols, int Words>
 __aicore__ __attribute__((always_inline)) inline void copy_rows(
-    __gm__ float* target, __gm__ float* source, int count, int stages)
+    __gm__ float* target, __gm__ float* source, int count, int stages, int pitch)
 {
-    constexpr int Width = 5120;
     using Chunk = Tile<TileType::Vec, float, ChunkRows, ChunkCols, BLayout::RowMajor, DYNAMIC, DYNAMIC>;
     using View = GM<float, DYNAMIC, Words>;
     Chunk ping(stages, ChunkCols);
@@ -44,11 +43,7 @@ __aicore__ __attribute__((always_inline)) inline void copy_rows(
     TASSIGN(pong, ChunkRows * ChunkCols * sizeof(float));
 #endif
     View src(source, {count, Words}, {count, Words});
-#ifdef OPTIONB_TIGHT_INBOX
-    View dst(target, {count, Words}, {count, Words});
-#else
-    View dst(target, {count, Words}, {count, Width});
-#endif
+    View dst(target, {count, Words}, {count, pitch});
 #ifdef OPTIONB_WIDE_SEND
     pto::comm::TPUT(dst, src, ping);
 #else
@@ -63,7 +58,7 @@ __aicore__ __attribute__((always_inline)) inline void copy_rows(
 }  // namespace
 #endif
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight)
 {
 #ifdef __DAV_VEC__
     auto* local = optionb::mesh_data<float>(args, 0);
@@ -86,11 +81,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 #else
     const int worker = get_block_idx(args);
 #endif
-#ifdef OPTIONB_TIGHT_INBOX
-    const int pitch = words;
-#else
-    constexpr int pitch = 5120;
-#endif
+    const int pitch = tight ? words : 5120;
     for (int job = worker; job < (ranks - 1) * shards; job += get_block_num(args)) {
         const int link = job / shards;
         const int shard = job % shards;
@@ -99,11 +90,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         const int count = (shard + 1) * rows / shards - first;
         auto* target = peer_view(inbox, inbox_ctx, peer) + (((lane * ranks + rank) * rows) + first) * pitch;
 #ifdef OPTIONB_WIDE_SEND
-        if (words == 2560) copy_rows<6, 2560, 2560>(target, local + first * words, count, count);
+        if (words == 2560) copy_rows<6, 2560, 2560>(target, local + first * words, count, count, pitch);
 #else
-        if (words == 2560) copy_rows<M, 1280, 2560>(target, local + first * words, count, count);
+        if (words == 2560) copy_rows<M, 1280, 2560>(target, local + first * words, count, count, pitch);
 #endif
-        else copy_rows<1, 5120, 5120>(target, local + first * words, count, 1);
+        else copy_rows<1, 5120, 5120>(target, local + first * words, count, 1, pitch);
         auto* flag = peer_view(signal, signal_ctx, peer) + (lane * 3 * ranks + shard * ranks + rank) * 32;
         notify(flag, epoch);
     }
