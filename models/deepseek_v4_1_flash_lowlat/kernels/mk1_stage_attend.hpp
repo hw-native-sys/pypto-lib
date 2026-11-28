@@ -63,15 +63,40 @@ __aicore__ inline void group_job(mk1::StageArgs args, int token, int group, int 
     }
 }
 
+template <int Slot>
+__aicore__ inline void overflow(mk1::StageArgs args, int first, int count)
+{
+    // Part 15 is the fifth job on the first triplet of each token. The
+    // last two triplets take three such jobs each and retain original slots.
+    for (int job = Slot; job < count; job += 2)
+        partition<true, Slot>(args, first + job, SparseParts - 1, true);
+}
+
+
 }  // namespace
 
 __aicore__ inline void run(mk1::StageArgs args)
 {
     const int cluster = get_block_idx(args);
+    const int grouped = args[13] * GroupsPerToken;
+    if (cluster >= grouped) {
+        const int first = (cluster - grouped) * 3;
+        const int count = args[13] - first < 3 ? args[13] - first : 3;
+#if defined(__DAV_CUBE__)
+        for (int job = 0; job < count; ++job) {
+            if (job % 2 == 0) partition<true, 0>(args, first + job, SparseParts - 1, true);
+            else partition<true, 1>(args, first + job, SparseParts - 1, true);
+        }
+#elif defined(__DAV_VEC__)
+        if (get_subblockid() == 0) overflow<0>(args, first, count);
+        else overflow<1>(args, first, count);
+#endif
+        return;
+    }
     const int token = cluster / GroupsPerToken;
     if (token >= args[13]) return;
     const int group = cluster % GroupsPerToken;
-    const int jobs = 1 + (SparseParts + GroupsPerToken - 1 - group) / GroupsPerToken;
+    constexpr int jobs = 4;
 #ifdef __DAV_CUBE__
     for (int job = 0; job < jobs; ++job) {
         if (job % 2 == 0) {

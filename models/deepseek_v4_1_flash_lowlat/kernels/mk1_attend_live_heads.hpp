@@ -115,11 +115,21 @@ __tf__ __aicore__ inline void mask_slots(
         vsel(count, live, zero, effective);
         vcadd(count, count, lanes, MODE_ZEROING);
         vsts(count, active, 0, ONEPT_B32, one_lane);
+        RegTensor<int32_t> base;
+        vdup(base, slot, lanes, POS_LOWEST, MODE_ZEROING);
+        vadd(base, base, lane, lanes, MODE_ZEROING);
+        MaskReg contiguous;
+        vcmp_eq(contiguous, slot, base, lanes);
+        pand(contiguous, contiguous, effective, lanes);
+        vsel(count, live, zero, contiguous);
+        vcadd(count, count, lanes, MODE_ZEROING);
+        vsts(count, active, 1, ONEPT_B32, one_lane);
     }
 }
 
 template <bool Compressed, typename Packet>
-__aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int token, int part)
+__aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int token, int part,
+                                             bool& contiguous)
 {
     const int capacity = args[16];
     constexpr bool window = !Compressed;
@@ -142,6 +152,7 @@ __aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int t
     mask_slots(valid.data(), valid.data(), keys.data(), active.data(), capacity, window ? WindowRows - first : Keys, position, causal);
     set_flag(PIPE_V, PIPE_S, EVENT_ID1);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID1);
+    contiguous = active.GetValue(1) == Keys;
     return active.GetValue(0) > 0.0f;
 }
 
@@ -243,11 +254,18 @@ __tf__ __aicore__ inline void softmax(
 }
 
 template <int Bytes>
-__aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid)
+__aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool contiguous)
 {
     using Records = Tile<TileType::Vec, uint8_t, Keys, PackedStride, BLayout::RowMajor, DYNAMIC, Bytes>;
     using Shape = TileShape2D<uint8_t, DYNAMIC, Bytes>;
     using Stride = pto::Stride<1, 1, 1, Bytes, 1>;
+    if (contiguous) {
+        Records dst(Keys);
+        TASSIGN(dst, PackedBase);
+        GlobalTensor<uint8_t, Shape, Stride> src(cache + valid.GetValue(0) * Bytes, Shape(Keys, Bytes));
+        TLOAD(dst, src);
+        return;
+    }
     for (int row = 0; row < Keys;) {
         const int slot = valid.GetValue(row);
         if (slot < 0) {
@@ -273,7 +291,8 @@ __aicore__ inline void vector_attention(const Packet& args, int token, int part,
     auto* statistics = attend_data<float>(args, 9) + out_row * StatWidth;
     Mask valid;
     TASSIGN(valid, ValidBase);
-    const bool live = load_visible_slots<Compressed>(args, valid, token, part);
+    bool contiguous = false;
+    const bool live = load_visible_slots<Compressed>(args, valid, token, part, contiguous);
     Packed packed;
     Decoded decoded;
     NZ key_nz;
@@ -297,9 +316,9 @@ __aicore__ inline void vector_attention(const Packet& args, int token, int part,
 
     if (live) {
         if constexpr (Compressed) {
-            load_packed<320>(cache, valid);
+            load_packed<320>(cache, valid, contiguous);
         } else {
-            load_packed<PackedStride>(cache, valid);
+            load_packed<PackedStride>(cache, valid, contiguous);
         }
         set_flag(PIPE_S, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
@@ -357,7 +376,7 @@ __aicore__ inline void cube_attention(const Packet& args, int token, int out_row
     if (load_query) wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     TileLeft<B, Heads, Dim> left;
     TASSIGN(left, 0);
-    TMOV(left, q);
+    if (load_query) TMOV(left, q);
     using TransposedKey = Tile<TileType::Mat, B, Dim, Keys, BLayout::RowMajor, Dim, Keys, SLayout::ColMajor>;
     TransposedKey key;
     TileRight<B, Dim, Keys> right;
@@ -384,7 +403,8 @@ __aicore__ inline void cube_attention(const Packet& args, int token, int out_row
     TileRight<B, Keys, Dim> value;
     TileAcc<float, Heads, Dim> weighted;
     TASSIGN(p, ProbSlot<Slot>);
-    TASSIGN(prob, 0);
+    // The query remains at L0A base while the value product uses this slot.
+    TASSIGN(prob, Heads * Dim * sizeof(B));
     TASSIGN(v, KeySlot<Slot>);
     TASSIGN(value, 0);
     TASSIGN(weighted, 0);

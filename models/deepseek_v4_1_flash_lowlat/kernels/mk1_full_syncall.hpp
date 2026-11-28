@@ -31,9 +31,13 @@ __aicore__ inline void full(const int64_t* input, int block, bool prenorm_ready 
     const int64_t attention[] = {input[19], input[24], input[40], input[41], input[42], input[43], input[44], input[26], input[27], input[28], input[29], input[21], input[22],
         Rows, Heads, 16, window_rows, compressed_rows};
     mk1_stage_attend::run({attention, block, Clusters});
-    join();
-
     const int64_t back_args[] = {input[26], input[27], input[28], input[29], input[30], input[21], input[22], input[3], input[31], input[32], input[33], input[34], input[35], input[36], input[37], input[38], input[39]};
-    back(back_args, block, mk1_stage_attend::PartialHeads);
+    // The overflow triplets can start O-B when their shorter Attend wave retires.
+    const bool weights_ready = block >= Clusters - 2;
+#ifdef __DAV_CUBE__
+    if (weights_ready) preload_output_weights(back_args, block);
+#endif
+    join();
+    back(back_args, block, mk1_stage_attend::PartialHeads, weights_ready);
 }
 }

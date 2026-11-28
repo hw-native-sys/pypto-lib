@@ -21,7 +21,7 @@ using namespace dsv41;
 #ifdef __DAV_VEC__
 namespace {
 constexpr uint16_t Width = 1280;
-constexpr int PanelsPerBlock = Width / KTile;
+constexpr int PanelsPerBlock = Width / (KTile * 4);
 constexpr int ChunkWidth = PanelsPerBlock * KTile;
 constexpr int Chunks = Width / ChunkWidth;
 using BfRow = Tile<TileType::Vec, bfloat16_t, 1, Width>;
@@ -159,7 +159,22 @@ __aicore__ inline void pad_rows(__gm__ bfloat16_t* normalized, __gm__ F* payload
 }  // namespace
 #endif
 
-__aicore__ inline void run(mk1::StageArgs args)
+#if defined(__DAV_VEC__)
+__aicore__ inline void stage_gain(mk1::StageArgs args)
+{
+    const int worker = get_block_idx(args);
+    if (worker >= args[6] * Chunks) return;
+    const int start = (worker % Chunks) * ChunkWidth;
+    using Chunk = GlobalTensor<bfloat16_t, TileShape2D<bfloat16_t, 1, ChunkWidth>,
+                               BaseShape2D<bfloat16_t, 1, ChunkWidth>>;
+    BfChunk gain;
+    TASSIGN(gain, Width * sizeof(bfloat16_t));
+    Chunk source(mk1::data<bfloat16_t>(args, 1) + start);
+    TLOAD(gain, source);
+}
+#endif
+
+__aicore__ inline void run(mk1::StageArgs args, bool gain_ready = false)
 {
 #ifdef __DAV_VEC__
     const int rows = args[6];
@@ -197,7 +212,7 @@ __aicore__ inline void run(mk1::StageArgs args)
             Row x(mk1::data<bfloat16_t>(args, 0) + row * Width);
             Chunk gamma(mk1::data<bfloat16_t>(args, 1) + start);
             TLOAD(source, x);
-            TLOAD(gain, gamma);
+            if (!gain_ready || job != get_block_idx(args)) TLOAD(gain, gamma);
             set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             normalize_query(gain.data(), source.data(), result.data(), payload.data(), codes.data(), row < active, eps,

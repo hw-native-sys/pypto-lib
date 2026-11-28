@@ -72,13 +72,25 @@ __aicore__ inline void ob_compute(const int64_t* input, int block)
 }
 #endif
 
+#ifdef __DAV_CUBE__
+__aicore__ inline void preload_output_weights(const int64_t* input, int block)
+{
+    if (block < OaOwners) {
+        const int64_t oa[] = {input[8], input[9], input[10], input[11], input[7],
+                              input[12], input[13], 4096, OWidth, 1};
+        mk1_stage_oa::prefetch_weights({oa, block, OaOwners}, block * KTile);
+    } else {
+        ob_weights(input, block);
+    }
+}
+#endif
+
 struct NoMergeHook {
     __aicore__ inline void operator()(int, int) const {}
 };
 
-// A caller may schedule independent Cube and second-AIV work during Merge.
 template <typename MergeHook = NoMergeHook>
-__aicore__ inline void back(const int64_t* input, int block, int partial_heads = 16,
+__aicore__ inline void back(const int64_t* input, int block, int partial_heads = 16, bool weights_ready = false,
                             MergeHook hook = {}, int rows = 6)
 {
     const int64_t oa[] = {input[8], input[9], input[10], input[11], input[7],
@@ -96,11 +108,7 @@ __aicore__ inline void back(const int64_t* input, int block, int partial_heads =
     if (sub == 1) hook(block, 2);
 #elif defined(__DAV_CUBE__)
     hook(block, 0);
-    if (block < OaOwners) {
-        mk1_stage_oa::prefetch_weights({oa, block, OaOwners}, block * KTile);
-    } else {
-        ob_weights(input, block);
-    }
+    if (!weights_ready) preload_output_weights(input, block);
     wait_intra_block(PIPE_S, MergeReady);
     wait_intra_block(PIPE_S, MergeReady + 16);
     pto::SYNCALL<pto::SyncCoreType::AICOnly>();

@@ -99,7 +99,8 @@ __aicore__ inline void qb_compute(mk1::StageArgs args, int block)
     stage.compute(acc, cube, 1);
     tail.compute(acc, cube, 2);
     cube.drain();
-    store_acc(acc, mk1::data<bfloat16_t>(args, 15) + block * QbTile, QbWidth);
+    auto* out = mk1::data<bfloat16_t>(args, 15) + block * QbTile;
+    store_acc(acc, out, QbWidth);
 }
 #endif
 
@@ -126,6 +127,10 @@ __aicore__ inline void front(const int64_t* input, int block, bool rotate, bool 
     if (prenorm_ready) qa_packed<false, true>(args, block);
     else qa_packed(args, block);
 #elif defined(__DAV_VEC__)
+    if (sub == 0) {
+        const int64_t norm[] = {input[11], input[13], input[3], input[14], input[15], input[16], Rows, Eps};
+        mk1_stage_qnorm::stage_gain({norm, block, Clusters});
+    }
     if (sub == 1 && block < 2) {
         const StageArgs front_args{input, block, Clusters};
         mk1_stage_qnorm::pad_rows(mk1::data<bfloat16_t>(front_args, 14), mk1::data<F>(front_args, 15),
@@ -140,7 +145,7 @@ __aicore__ inline void front(const int64_t* input, int block, bool rotate, bool 
 #elif defined(__DAV_VEC__)
     if (sub == 0) {
         const int64_t norm[] = {input[11], input[13], input[3], input[14], input[15], input[16], Rows, Eps};
-        mk1_stage_qnorm::run({norm, block, Clusters});
+        mk1_stage_qnorm::run({norm, block, Clusters}, true);
         // Payload and E8M0 scale stores use the same MTE3 completion edge.
         set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
