@@ -19,7 +19,7 @@ from pypto.runtime import pto_isa_include_dir
 
 from models.deepseek_v4_1_flash_lowlat.collectives import (
     LANES, MESH_DIRECT_BF16, MESH_PACKED, MESH_STRATEGY, MESH_WIRE_WORDS, exchange_mesh, mesh_publish,
-    reduce_scatter_allgather, send_partials,
+    reduce_scatter_allgather, send_mesh_rows, send_partials,
 )
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_EPS, HC_ITERS, HC_MIX, HC_MULT, RMS_EPS
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE
@@ -33,6 +33,7 @@ RMS_TILE = 256
 POST_TILE = 128
 RMS_PANELS = 20
 MESH_POLL = os.environ.get("DSPARK_MESH_POLL", "0") == "1"
+MESH_POLL_SHARDS = 2
 
 
 @pl.jit.inline(auto_scope=False)
@@ -87,11 +88,11 @@ def hc_project(
     """Launch mHC projection independently of the incoming pre-mix."""
     x = pl.reshape(x_hc, [M_TILE, HC_WIDTH])
     parts = pl.create_tensor([LINEAR_SPLITS * M_TILE, COEFF_TILE], dtype=pl.FP32)
-    linear_workers = pl.min(LINEAR_SPLITS, pl.system.available_cluster_count())
+    linear_workers = pl.min(16, pl.system.available_cluster_count())
     with pl.spmd(linear_workers, name_hint="hc_linear", allow_early_resolve=True) as projected:
         parts = _hc_linear(x, weight, parts, rows, M_TILE)
     squares = pl.create_tensor([rows, RMS_PANELS], dtype=pl.FP32)
-    rms_workers = pl.min(rows * RMS_PANELS, 2 * pl.system.available_cluster_count())
+    rms_workers = pl.min(pl.min(rows * RMS_PANELS, 16), pl.system.available_aiv_count())
     with pl.spmd(rms_workers, name_hint="hc_stream_rms", allow_early_resolve=True) as stats:
         squares = _hc_stream_rms(x, squares, rows)
     with pl.spmd(rows, name_hint="hc_sinkhorn", deps=[projected, stats], allow_early_resolve=True) as ready:
@@ -189,12 +190,19 @@ def collective_post(
         mesh_workers = pl.min(rows * (D // 256), 2 * pl.system.available_cluster_count())
         step = pl.cast(epoch_offset, pl.INT32)
         if MESH_POLL and tp == 8 and (MESH_STRATEGY == 0 or MESH_DIRECT_BF16):
-            sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, "mesh", produced, epoch_offset)
+            shards = 0
+            if MESH_STRATEGY == 0 and rows >= MESH_POLL_SHARDS:
+                shards = MESH_POLL_SHARDS
+                sent = send_mesh_rows(local, rs, signal, rank, epoch_state, tp, rows, MESH_POLL_SHARDS,
+                                      MESH_WIRE_WORDS, produced, epoch_offset)
+            else:
+                sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, "mesh",
+                                     produced, epoch_offset)
             slots = pl.system.available_aiv_count()
             recv_workers = pl.min(pl.min(rows * (D // 256), 32), slots)
             with pl.spmd(recv_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, mixes],
                          allow_early_resolve=True):
-                _mesh_poll_post(local, rs, signal, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy, 0)
+                _mesh_poll_post(local, rs, signal, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy, shards)
         elif MESH_DIRECT_BF16 and tp > 1:
             sent, low, high = exchange_mesh(local, local, rs, signal, rank, epoch_state, 0,
                                             tp, rows, width, produced, epoch_offset, mixes)

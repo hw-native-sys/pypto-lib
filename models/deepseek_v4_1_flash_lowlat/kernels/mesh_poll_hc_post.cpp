@@ -13,6 +13,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
 #ifdef __DAV_VEC__
     if (args[12] == 1) dsv41::comm::poll_post<bfloat16_t>(args);
+    else if (args[13] == 2) dsv41::comm::poll_post<float, 2>(args);
     else dsv41::comm::poll_post<float>(args);
 #endif
 }

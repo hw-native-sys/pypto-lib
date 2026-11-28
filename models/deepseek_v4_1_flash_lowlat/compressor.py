@@ -211,11 +211,16 @@ def compressor_entry(
     return pending, cache, keys
 
 
+def pack_compressor_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Store output columns contiguously along the projection's K dimension."""
+    return weight.transpose(-1, -2).contiguous()
+
+
 def build(g):
     bf = torch.bfloat16
     tensors = [
-        ("x", (M_TILE, D), bf), ("wkv", (D, HEAD_DIM), bf), ("wgate", (D, HEAD_DIM), bf),
-        ("gamma", (1, HEAD_DIM), bf), ("wk", (HEAD_DIM, INDEX_HEAD_DIM), bf),
+        ("x", (M_TILE, D), bf), ("wkv", (HEAD_DIM, D), bf), ("wgate", (HEAD_DIM, D), bf),
+        ("gamma", (1, HEAD_DIM), bf), ("wk", (INDEX_HEAD_DIM, HEAD_DIM), bf),
         ("index_gamma", (1, INDEX_HEAD_DIM), bf), ("cos", (M_TILE, 32), torch.float32),
         ("sin", (M_TILE, 32), torch.float32), ("request", (8,), torch.int32),
         ("ring", (STATE_RING, 2 * HEAD_DIM), torch.float32), ("pending", (M_TILE, 2 * HEAD_DIM), torch.float32),
@@ -227,6 +232,10 @@ def build(g):
 
 def check(g):
     rng = torch.Generator().manual_seed(59)
+    weight = torch.arange(24, dtype=torch.bfloat16).reshape(6, 4)
+    packed = pack_compressor_weight(weight)
+    assert packed.is_contiguous() and packed.shape == (4, 6)
+    torch.testing.assert_close(packed.T, weight, rtol=0, atol=0)
     for ratio in (1, 2):
         for anchor in (7, 8, 127, 128, 255, 256):
             keys = torch.randn(g.rows, HEAD_DIM, generator=rng)

@@ -15,10 +15,10 @@
 namespace dsv41::comm {
 constexpr int SignalPitch = 32;
 
-template <typename Wire, int Columns>
+template <typename Wire, int Columns, int Shards>
 __aicore__ __attribute__((always_inline)) inline void poll_mesh_panel(
     __gm__ int32_t* signals, __gm__ Wire* inbox, int rank, int tp, int rows, int lane, int expected,
-    int row, int col, int bank_base)
+    int shard, int row, int col, int bank_base)
 {
     constexpr int Pitch = Width * sizeof(float) / sizeof(Wire);
     using Panel = GlobalTensor<Wire, TileShape2D<Wire, 1, Columns>, BaseShape2D<Wire, 1, Columns>>;
@@ -27,9 +27,14 @@ __aicore__ __attribute__((always_inline)) inline void poll_mesh_panel(
         for (int peer = 0; peer < tp; ++peer) {
             const unsigned bit = 1u << peer;
             if ((pending & bit) == 0) continue;
-            auto* flag = signals + (lane * 3 * tp + peer) * SignalPitch;
+            auto* flag = signals + ((lane * 3 + shard) * tp + peer) * SignalPitch;
             dcci(flag, SINGLE_CACHE_LINE);
-            if (*reinterpret_cast<__gm__ volatile int32_t*>(flag) < expected) continue;
+            const int observed = *reinterpret_cast<__gm__ volatile int32_t*>(flag);
+            if constexpr (Shards == 1) {
+                if (observed < expected) continue;
+            } else {
+                if (observed != expected) continue;
+            }
             WirePanel<Wire, Columns> tile;
             TASSIGN(tile, bank_base + (1 + peer) * Columns * sizeof(Wire));
             Panel source(inbox + ((lane * tp + peer) * rows + row) * Pitch + col);
@@ -69,7 +74,7 @@ __tf__ __aicore__ inline void prepare_products(
     }
 }
 
-template <typename Wire>
+template <typename Wire, int Shards = 1>
 __aicore__ __attribute__((always_inline)) inline void poll_post(__gm__ int64_t* args)
 {
     constexpr int Columns = 256;
@@ -82,55 +87,64 @@ __aicore__ __attribute__((always_inline)) inline void poll_post(__gm__ int64_t* 
     auto* mix = data<float>(args, 5);
     auto* epoch = data<int32_t>(args, 6);
     auto* output = data<float>(args, 7);
-    const int rank = args[8], tp = args[9], rows = args[10], offset = args[11], shards = args[13];
+    const int rank = args[8], tp = args[9], rows = args[10], offset = args[11];
     dcci(epoch, SINGLE_CACHE_LINE);
     const int current_epoch = epoch[0] + offset;
     const int lane = (current_epoch - 1) % 2;
-    const int expected = shards == 0 ? current_epoch : ((current_epoch - 1) / 2 + 1) * shards;
     const int workers = get_block_num(args);
-    const int items = rows * (Width / Columns);
-    int item = get_block_idx(args);
-    if (item >= items) return;
-    Bank first(tp, 0), second(tp, Bank::Bytes);
-    Products<Columns> products;
-    Residual<Columns> products_alias;
-    TASSIGN(products, 2 * Bank::Bytes);
-    TASSIGN(products_alias, 2 * Bank::Bytes);
-    load_panel<Wire, Columns, Source::Mesh, false>(first, local, inbox, x, post, mix,
-                                                  rank, tp, rows, lane, Width, item);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    // Cache products separately to preserve the original order of additions.
-    prepare_products<Columns>(products.data(), first.residual.data(), first.mix.data());
-    const int row = item / (Width / Columns);
-    const int col = (item % (Width / Columns)) * Columns;
-    poll_mesh_panel<Wire, Columns>(signals, inbox, rank, tp, rows, lane, expected, row, col, 0);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    reduce_post<Wire, Columns, Source::Mesh, true>(first.result.data(), first.own.data(), first.remote.data(),
-                                                  products_alias.data(), first.post.data(), first.mix.data(), rank, tp);
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    ResidualGM<Columns> dst(output + row * Streams * Width + col);
-    TSTORE(dst, first.result);
-    item += workers;
-    if (item < items) pipe_barrier(PIPE_ALL);
-    // The local consumer keeps this receive lane live until this dispatch finishes.
-    for (; item < items; item += 2 * workers) {
-        const int next = item + workers;
-        load_panel<Wire, Columns, Source::Mesh>(first, local, inbox, x, post, mix,
-                                               rank, tp, rows, lane, Width, item);
+    const int first_worker = get_block_idx(args);
+    constexpr int Panels = Width / Columns;
+    // Keep all panels a worker consumes in one shard behind the same epoch check.
+    for (int shard = first_worker % Shards; shard < Shards; shard += workers) {
+        const int begin = (shard * rows / Shards) * Panels;
+        const int items = ((shard + 1) * rows / Shards) * Panels;
+        const int shard_workers = (workers + Shards - 1 - shard) / Shards;
+        const int stride = shard_workers > 0 ? shard_workers : 1;
+        int item = begin + first_worker / Shards;
+        if (item >= items) continue;
+        Bank first(tp, 0), second(tp, Bank::Bytes);
+        Products<Columns> products;
+        Residual<Columns> products_alias;
+        TASSIGN(products, 2 * Bank::Bytes);
+        TASSIGN(products_alias, 2 * Bank::Bytes);
+        load_panel<Wire, Columns, Source::Mesh, false>(first, local, inbox, x, post, mix,
+                                                      rank, tp, rows, lane, Width, item);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        if (next < items) {
-            load_panel<Wire, Columns, Source::Mesh>(second, local, inbox, x, post, mix,
-                                                   rank, tp, rows, lane, Width, next);
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        // Cache products separately to preserve the original order of additions.
+        prepare_products<Columns>(products.data(), first.residual.data(), first.mix.data());
+        const int row = item / (Width / Columns);
+        const int col = (item % (Width / Columns)) * Columns;
+        poll_mesh_panel<Wire, Columns, Shards>(signals, inbox, rank, tp, rows, lane, current_epoch, shard, row, col, 0);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        reduce_post<Wire, Columns, Source::Mesh, true>(first.result.data(), first.own.data(), first.remote.data(),
+                                                      products_alias.data(), first.post.data(), first.mix.data(), rank, tp);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        ResidualGM<Columns> dst(output + row * Streams * Width + col);
+        TSTORE(dst, first.result);
+        item += stride;
+        if (item < items) pipe_barrier(PIPE_ALL);
+        // The local consumer keeps this receive lane live until this dispatch finishes.
+        for (; item < items; item += 2 * stride) {
+            const int next = item + stride;
+            load_panel<Wire, Columns, Source::Mesh>(first, local, inbox, x, post, mix,
+                                                   rank, tp, rows, lane, Width, item);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            if (next < items) {
+                load_panel<Wire, Columns, Source::Mesh>(second, local, inbox, x, post, mix,
+                                                       rank, tp, rows, lane, Width, next);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            }
+            store_panel<Wire, Columns, Source::Mesh, EVENT_ID0>(first, output, rank, tp, item);
+            if (next < items) store_panel<Wire, Columns, Source::Mesh, EVENT_ID1>(second, output, rank, tp, next);
+            if (item + 2 * stride < items) pipe_barrier(PIPE_ALL);
         }
-        store_panel<Wire, Columns, Source::Mesh, EVENT_ID0>(first, output, rank, tp, item);
-        if (next < items) store_panel<Wire, Columns, Source::Mesh, EVENT_ID1>(second, output, rank, tp, next);
-        if (item + 2 * workers < items) pipe_barrier(PIPE_ALL);
+        pipe_barrier(PIPE_MTE3);
+        if constexpr (Shards == 1) break;
+        if (shard + workers < Shards) pipe_barrier(PIPE_ALL);
     }
-    pipe_barrier(PIPE_MTE3);
 }
 }  // namespace dsv41::comm
 #endif

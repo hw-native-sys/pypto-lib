@@ -28,33 +28,47 @@ constexpr int L0SlotBytesBF16 = KTileBF16 * NTile * sizeof(bfloat16_t);
 
 template <bool Pair>
 using Activation = MatNZ<bfloat16_t, M, StageK<Pair>>;
-template <bool Pair>
-using Weight = MatNZ<bfloat16_t, StageK<Pair>, NTile>;
+template <bool Pair, bool Transposed>
+using Weight = std::conditional_t<Transposed,
+    Tile<TileType::Mat, bfloat16_t, StageK<Pair>, NTile, BLayout::RowMajor,
+         StageK<Pair>, NTile, SLayout::ColMajor>,
+    MatNZ<bfloat16_t, StageK<Pair>, NTile>>;
 
-template <bool Pair>
+__aicore__ inline bool transposed_weight(__gm__ int64_t* args, int index, int k, int n)
+{
+    auto* desc = reinterpret_cast<__gm__ Tensor*>(args[index]);
+    return k != n && desc->shapes[0] == n && desc->shapes[1] == k;
+}
+
+template <bool Pair, bool Transposed>
 __aicore__ inline void prefetch(
     __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, __gm__ bfloat16_t* gate, int k, int n, int offset, int slot)
 {
     Activation<Pair> activation;
-    Weight<Pair> panel;
+    Weight<Pair, Transposed> panel;
     TASSIGN(activation, slot * L1SlotBytes<Pair>);
     TASSIGN(panel, slot * L1SlotBytes<Pair> + ActivationBytes<Pair>);
     using X = GM<bfloat16_t, M, StageK<Pair>>;
-    using W = GM<bfloat16_t, StageK<Pair>, NTile>;
+    constexpr auto Storage = Transposed ? Layout::DN : Layout::ND;
+    using W = GM<bfloat16_t, StageK<Pair>, NTile, Storage>;
     X gx(x + offset, typename X::Shape(M, StageK<Pair>), typename X::Stride(M, k));
-    W gw(weight + offset * n, typename W::Shape(StageK<Pair>, NTile), typename W::Stride(StageK<Pair>, n));
+    const int step = Transposed ? offset : offset * n;
+    const int pitch = Transposed ? k : n;
+    const auto shape = typename W::Shape(StageK<Pair>, NTile);
+    const auto stride = typename W::Stride(Transposed ? k : StageK<Pair>, Transposed ? NTile : pitch);
+    W gw(weight + step, shape, stride);
     TLOAD(activation, gx);
     TLOAD(panel, gw);
     if constexpr (Pair) {
-        Weight<Pair> panel_gate;
+        Weight<Pair, Transposed> panel_gate;
         TASSIGN(panel_gate, slot * L1SlotBytes<Pair> + 2 * ActivationBytes<Pair>);
-        W gg(gate + offset * n, typename W::Shape(StageK<Pair>, NTile), typename W::Stride(StageK<Pair>, n));
+        W gg(gate + step, shape, stride);
         TLOAD(panel_gate, gg);
     }
     set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
 }
 
-template <bool Pair>
+template <bool Pair, bool Transposed>
 __aicore__ inline void project_tile(
     __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, __gm__ float* out,
     __gm__ bfloat16_t* gate, __gm__ float* gate_out, int k, int n)
@@ -66,14 +80,18 @@ __aicore__ inline void project_tile(
     const int steps = k / StageK<Pair>;
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    if constexpr (Pair) {
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+    }
     for (int slot = 0; slot < L1Slots && slot < steps; ++slot) {
-        prefetch<Pair>(x, weight, gate, k, n, slot * StageK<Pair>, slot);
+        prefetch<Pair, Transposed>(x, weight, gate, k, n, slot * StageK<Pair>, slot);
     }
     for (int step = 0; step < steps; ++step) {
         const int slot = step % L1Slots;
         const auto l1_event = static_cast<event_t>(slot);
         Activation<Pair> activation;
-        Weight<Pair> panel, gate_panel;
+        Weight<Pair, Transposed> panel, gate_panel;
         TASSIGN(activation, slot * L1SlotBytes<Pair>);
         TASSIGN(panel, slot * L1SlotBytes<Pair> + ActivationBytes<Pair>);
         if constexpr (Pair) TASSIGN(gate_panel, slot * L1SlotBytes<Pair> + 2 * ActivationBytes<Pair>);
@@ -82,14 +100,24 @@ __aicore__ inline void project_tile(
         for (int inner = 0; inner < StageK<Pair> / KTileBF16; ++inner) {
             const int buffer = inner % 2;
             const auto event = static_cast<event_t>(buffer);
+            const auto gate_event = static_cast<event_t>(buffer + 2);
             TileLeft<bfloat16_t, M, KTileBF16> a;
             TileRight<bfloat16_t, KTileBF16, NTile> b;
+            TileRight<bfloat16_t, KTileBF16, NTile> bg;
             TASSIGN(a, buffer * L0SlotBytesBF16);
             TASSIGN(b, buffer * L0SlotBytesBF16);
             wait_flag(PIPE_M, PIPE_MTE1, event);
+            if constexpr (Pair) {
+                wait_flag(PIPE_M, PIPE_MTE1, gate_event);
+                TASSIGN(bg, (buffer + 2) * L0SlotBytesBF16);
+            }
             TEXTRACT(a, activation, 0, inner * KTileBF16);
             TEXTRACT(b, panel, inner * KTileBF16, 0);
             set_flag(PIPE_MTE1, PIPE_M, event);
+            if constexpr (Pair) {
+                TEXTRACT(bg, gate_panel, inner * KTileBF16, 0);
+                set_flag(PIPE_MTE1, PIPE_M, gate_event);
+            }
             wait_flag(PIPE_MTE1, PIPE_M, event);
             if (step == 0 && inner == 0) {
                 TMATMUL(acc, a, b);
@@ -98,28 +126,37 @@ __aicore__ inline void project_tile(
             }
             set_flag(PIPE_M, PIPE_MTE1, event);
             if constexpr (Pair) {
-                wait_flag(PIPE_M, PIPE_MTE1, event);
-                TEXTRACT(b, gate_panel, inner * KTileBF16, 0);
-                set_flag(PIPE_MTE1, PIPE_M, event);
-                wait_flag(PIPE_MTE1, PIPE_M, event);
+                wait_flag(PIPE_MTE1, PIPE_M, gate_event);
                 if (step == 0 && inner == 0) {
-                    TMATMUL(gate_acc, a, b);
+                    TMATMUL(gate_acc, a, bg);
                 } else {
-                    TMATMUL_ACC(gate_acc, gate_acc, a, b);
+                    TMATMUL_ACC(gate_acc, gate_acc, a, bg);
                 }
-                set_flag(PIPE_M, PIPE_MTE1, event);
+                set_flag(PIPE_M, PIPE_MTE1, gate_event);
             }
         }
         if (step + L1Slots < steps) {
             set_flag(PIPE_MTE1, PIPE_MTE2, l1_event);
             wait_flag(PIPE_MTE1, PIPE_MTE2, l1_event);
-            prefetch<Pair>(x, weight, gate, k, n, (step + L1Slots) * StageK<Pair>, slot);
+            prefetch<Pair, Transposed>(x, weight, gate, k, n, (step + L1Slots) * StageK<Pair>, slot);
         }
     }
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-    store_acc<float, NTile>(acc, out, n);
-    if constexpr (Pair) store_acc<float, NTile>(gate_acc, gate_out, n);
+    if constexpr (Pair) {
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+        using Output = GM<float, M, NTile>;
+        Output values(out, {M, NTile}, {M, n});
+        Output gates(gate_out, {M, NTile}, {M, n});
+        set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        TSTORE(values, acc);
+        TSTORE(gates, gate_acc);
+        pipe_barrier(PIPE_ALL);
+    } else {
+        store_acc<float, NTile>(acc, out, n);
+    }
 }
 }  // namespace
 #endif

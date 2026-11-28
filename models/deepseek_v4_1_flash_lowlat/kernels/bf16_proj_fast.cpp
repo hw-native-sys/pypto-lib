@@ -17,9 +17,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* out = data<float>(args, 2);
     const int k = args[3];
     const int n = args[4];
+    const bool packed = transposed_weight(args, 1, k, n);
     for (int part = get_block_idx(args); part < n / NTile; part += get_block_num(args)) {
         const int col = part * NTile;
-        project_tile<false>(x, weight + col, out + col, nullptr, nullptr, k, n);
+        if (packed) {
+            project_tile<false, true>(x, weight + col * k, out + col, nullptr, nullptr, k, n);
+        } else {
+            project_tile<false, false>(x, weight + col, out + col, nullptr, nullptr, k, n);
+        }
     }
 #endif
 }

@@ -66,21 +66,20 @@ __tf__ __aicore__ inline void select_topk(
             RegTensor<float> sum = zero;
             for (uint16_t choice = 0; choice < topk; ++choice) {
                 RegTensor<float> maxima = candidates[0];
+                RegTensor<int32_t> first = indices[0];
                 #pragma unroll
-                for (uint16_t chunk = 1; chunk < Chunks; ++chunk)
+                for (uint16_t chunk = 1; chunk < Chunks; ++chunk) {
+                    MaskReg larger;
+                    vcmp_gt(larger, candidates[chunk], maxima, full);
+                    vsel(first, indices[chunk], first, larger);
                     vmax(maxima, maxima, candidates[chunk], full, MODE_ZEROING);
+                }
                 RegTensor<float> best;
                 vcmax(best, maxima, full, MODE_ZEROING);
                 vdup(best, best, full, POS_LOWEST, MODE_ZEROING);
-                RegTensor<int32_t> first = sentinel;
-                #pragma unroll
-                for (uint16_t chunk = 0; chunk < Chunks; ++chunk) {
-                    RegTensor<int32_t> found;
-                    MaskReg match;
-                    vcmp_eq(match, candidates[chunk], best, full);
-                    vsel(found, indices[chunk], sentinel, match);
-                    vmin(first, first, found, full, MODE_ZEROING);
-                }
+                MaskReg match;
+                vcmp_eq(match, maxima, best, full);
+                vsel(first, first, sentinel, match);
                 RegTensor<int32_t> winner;
                 vcmin(winner, first, full, MODE_ZEROING);
                 RegTensor<float> score;
@@ -137,6 +136,7 @@ __tf__ __aicore__ inline void score_rows(
                 vabs(y, x, full);
                 vmuls(y, y, -1.0f, full, MODE_ZEROING);
                 vexp(y, y, full, MODE_ZEROING);
+                RegTensor<float> exponential = y;
                 vadds(y, y, 1.0f, full, MODE_ZEROING);
                 vln(y, y, full, MODE_ZEROING);
                 vmaxs(t, x, 0.0f, full, MODE_ZEROING);
@@ -145,9 +145,7 @@ __tf__ __aicore__ inline void score_rows(
                 vadds(z, z, -10.0f, full, MODE_ZEROING);
                 vmaxs(z, z, 0.0f, full, MODE_ZEROING);
                 vmins(z, z, 1.0f, full, MODE_ZEROING);
-                vmins(t, x, 0.0f, full, MODE_ZEROING);
-                vexp(t, t, full, MODE_ZEROING);
-                vmul(z, z, t, full, MODE_ZEROING);
+                vmul(z, z, exponential, full, MODE_ZEROING);
                 vmax(y, y, z, full, MODE_ZEROING);
                 vsqrt(y, y, full, MODE_ZEROING);
                 vlds(b, bias, shift, NORM);
@@ -260,6 +258,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         else select<128>(logits, bias, rows, topk, route_scale, picked, values);
     }
 
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    store_table(picked, ids, rows);
+    store_table(values, weights, rows);
+
     Table<int32_t, 1, 64> by_expert(1), lengths(1);
     Table<int32_t, MaxRoutes, M> grouped_tokens(slots);
     Table<float, MaxRoutes, M> grouped_weights(slots);
@@ -303,8 +306,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-    store_table(picked, ids, rows);
-    store_table(values, weights, rows);
     store_table(by_expert, expert_ids, 1);
     store_table(lengths, counts, 1);
     store_table(grouped_tokens, tokens, slots);

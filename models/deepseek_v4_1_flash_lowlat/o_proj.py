@@ -22,7 +22,7 @@ from models.deepseek_v4_1_flash_lowlat.collectives import (
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_MULT, HEADS, HEAD_DIM, O_GROUPS, O_LORA
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.hc import collective_post
-from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, MX_TILE, _project, project
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, MX_TILE, project
 from models.deepseek_v4_1_flash_lowlat.utils import (
     FP8, activation_values, quantize_activation, rope, weight_fixture, weight_values,
 )
@@ -54,37 +54,17 @@ def _o_latent_project(
     return out, scales
 
 
-@pl.jit.extern(core_type="aiv", source=KERNELS / "o_latent_finish.cpp", include_dirs=(pto_isa_include_dir(),))
-def _o_latent_finish(
-    partials: pl.Tensor, active: pl.Tensor, payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
-    n: pl.Scalar[pl.INDEX],
-) -> tuple[pl.Tensor, pl.Tensor]:
-    return payload, scales
-
-
 @pl.jit.inline(auto_scope=False)
 def o_latent_project(
     data: pl.Tensor, codes: pl.Tensor, wa: pl.Tensor, sa: pl.Tensor, counts: pl.Tensor,
     payload: pl.Tensor, scales: pl.Tensor, groups: pl.constexpr, latent_width: pl.constexpr,
     quantized: pl.Scalar[pl.TASK_ID],
 ):
-    """Project and quantize output latents, distributing K when one head group is local."""
+    """Project and quantize output latents, finishing a full K tile in the MIX launch."""
     workers = pl.system.available_cluster_count()
-    ready = pl.system.task_invalid()
-    if groups == 1:
-        partials = pl.create_tensor([2, M_TILE, O_LORA], dtype=pl.FP32)
-        proj_workers = pl.min(2 * O_LORA // MX_TILE, workers)
-        with pl.spmd(proj_workers, name_hint="o_latent_split", deps=[quantized], allow_early_resolve=True) as projected:
-            partials = _project(data, codes, wa, sa, partials, GROUP_WIDTH, O_LORA, 1, 1, MX_TILE, 0, O_LORA, 2)
-        vecs = pl.min(O_LORA // MX_TILE, 2 * workers)
-        with pl.spmd(vecs, name_hint="o_latent_finish", deps=[projected], allow_early_resolve=True) as finished:
-            payload, scales = _o_latent_finish(partials, counts, payload, scales, O_LORA)
-        ready = finished
-    else:
-        proj_workers = pl.min(latent_width // MX_TILE, workers)
-        with pl.spmd(proj_workers, name_hint="o_latent_project", deps=[quantized], allow_early_resolve=True) as fused:
-            payload, scales = _o_latent_project(data, codes, wa, sa, counts, payload, scales, GROUP_WIDTH, O_LORA, groups)
-        ready = fused
+    proj_workers = pl.min(latent_width // MX_TILE, workers)
+    with pl.spmd(proj_workers, name_hint="o_latent_project", deps=[quantized], allow_early_resolve=True) as ready:
+        payload, scales = _o_latent_project(data, codes, wa, sa, counts, payload, scales, GROUP_WIDTH, O_LORA, groups)
     return payload, scales, ready
 
 

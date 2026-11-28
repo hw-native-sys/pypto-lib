@@ -220,6 +220,33 @@ def _reduce_native(
 
 
 @pl.jit.inline(auto_scope=False)
+def send_mesh_rows(
+    local: pl.Tensor, inbox: pld.DistributedTensor, signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, tp: pl.constexpr, rows: pl.constexpr,
+    shards: pl.constexpr, words: pl.constexpr,
+    produced: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
+):
+    """Publish one epoch in each row shard's signal slot after its payload is visible."""
+    jobs = (tp - 1) * shards
+    workers = pl.min(jobs, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="collective_put", deps=[produced], allow_early_resolve=True) as published:
+        epoch = pl.cast(pl.read(epoch_state, [0]) + epoch_offset, pl.INT32)
+        lane = (epoch - 1) % LANES
+        for job in pl.range(pl.tile.get_block_idx(), jobs, workers):
+            link = job // shards
+            peer = link + pl.cast(link >= rank, pl.INT32)
+            shard = job % shards
+            begin = shard * rows // shards
+            end = (shard + 1) * rows // shards
+            inbox_row = (lane * tp + rank) * rows + begin
+            pld.tensor.put(inbox, peer, local, [inbox_row, 0], [begin, 0],
+                           [end - begin, words], chunk_rows=1, chunk_cols=words, pipeline=True)
+            pld.system.notify(signal, peer, [lane * 3 * tp + shard * tp + rank, 0], epoch,
+                              op=pld.NotifyOp.Set)
+    return published
+
+
+@pl.jit.inline(auto_scope=False)
 def send_partials(
     local: pl.Tensor, rs: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch_state: pl.Tensor, local_row: pl.Scalar[pl.INDEX],

@@ -300,10 +300,16 @@ def dspark_cycle(
     return state, pending_ids, pending_confidence, epochs, acceptance_log, cache, cmp, idx, ring, draft_cache
 
 
+COMPRESSOR_PACKED_WEIGHTS = ("cmpw", "cmpgate", "index_key")
+
+
 def build(g):
     i32, f32, bf = torch.int32, torch.float32, torch.bfloat16
     target = {spec.name: spec for spec in target_build(g)}
     target.update({spec.name: spec for spec in drafter_weights(g)})
+    for name in COMPRESSOR_PACKED_WEIGHTS:
+        spec = target[name]
+        target[name] = TensorSpec(name, (*spec.shape[:-2], spec.shape[-1], spec.shape[-2]), spec.dtype)
     tensors = (
         *state_specs(), ("markov_w1", (VOCAB, DSPARK_MARKOV_RANK), bf),
         ("markov_w2", (g.vocab, DSPARK_MARKOV_RANK), bf), ("markov_conf_weight", (1, D + DSPARK_MARKOV_RANK), f32),
