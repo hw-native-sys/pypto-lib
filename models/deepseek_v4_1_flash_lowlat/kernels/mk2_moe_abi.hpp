@@ -64,6 +64,9 @@ struct Mk2Args {
     int64_t input_payload = 0;
     int64_t input_scales = 0;
     W2PanelLayout w2_layout = W2PanelLayout::Band640;
+    // The caller may reuse lane packets after preparing them with the same
+    // descriptors and fencing their publication before entering MK2.
+    bool packets_ready = false;
 };
 
 struct Lane {
@@ -75,12 +78,13 @@ struct Lane {
     uint64_t stamps[6];
     int block;
 
-    __aicore__ Lane(__gm__ int64_t* source, int block_id, int kernel_role)
+    __aicore__ Lane(__gm__ int64_t* source, int block_id, int kernel_role, bool packets_ready = false)
         : args(data<int64_t>(source, OuterPackets) + LaneWords * (3 * block_id + kernel_role)),
           scratch(args + ArgumentWords),
           receipt(data<int64_t>(source, OuterReceipt) + ReceiptWords * (3 * block_id + kernel_role)),
           generation(source[OuterGeneration]), rank(source[OuterRank]), block(block_id)
     {
+        if (packets_ready) return;
         for (int i = 0; i < OuterIds; ++i) args[i] = source[i];
         for (int i = 0; i <= Reverse - Ids; ++i) args[Ids + i] = source[OuterIds + i];
         args[Wire] = source[OuterWire];

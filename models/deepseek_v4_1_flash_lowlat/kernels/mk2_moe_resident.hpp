@@ -336,7 +336,7 @@ __aicore__ inline void run_optionb_mk2(__gm__ int64_t* arguments, int block, int
 // before any lane enters this overload. The raw-input entry stays intact.
 __aicore__ inline void run_optionb_mk2(const Mk2Args& launch, int block, int role)
 {
-    Lane lane(launch.descriptors, block, role);
+    Lane lane(launch.descriptors, block, role, launch.packets_ready);
     run_mk2(lane, role, &launch);
 }
 
