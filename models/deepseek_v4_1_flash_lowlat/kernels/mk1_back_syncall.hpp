@@ -15,6 +15,7 @@
 namespace mk1 {
 using namespace dsv41;
 
+constexpr int MergeReady = 9;
 constexpr int OaOwners = 16;
 constexpr int OWidth = 1024;
 constexpr int OHidden = 5120;
@@ -73,22 +74,33 @@ __aicore__ inline void ob_compute(const int64_t* input, int block)
 
 __aicore__ inline void back(const int64_t* input, int block)
 {
+    const int64_t oa[] = {input[8], input[9], input[10], input[11], input[7],
+                          input[12], input[13], 4096, OWidth, 1};
 #ifdef __DAV_VEC__
     const int sub = get_subblockid();
     const int64_t merge[] = {input[0], input[1], input[2], input[3], input[4], input[5],
                             input[6], input[7], input[8], input[9], 6, 8, 16, 16, 4096};
     mk1_stage_merge::run({merge, 2 * block + sub, 2 * Clusters});
+    // Retire payload and scale stores before reusing the Merge UB.
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    dsb(DSB_DDR);
+    set_intra_block(PIPE_S, MergeReady);
 #elif defined(__DAV_CUBE__)
-    if (block >= OaOwners) ob_weights(input, block);
+    if (block < OaOwners) {
+        mk1_stage_oa::prefetch_weights({oa, block, OaOwners}, block * KTile);
+    } else {
+        ob_weights(input, block);
+    }
+    wait_intra_block(PIPE_S, MergeReady);
+    wait_intra_block(PIPE_S, MergeReady + 16);
+    pto::SYNCALL<pto::SyncCoreType::AICOnly>();
 #endif
-    join();
 
     if (block < OaOwners) {
 #ifdef __DAV_VEC__
         if (sub == 0) {
 #endif
-            const int64_t oa[] = {input[8], input[9], input[10], input[11], input[7],
-                                  input[12], input[13], 4096, OWidth, 1};
             mk1_stage_oa::run({oa, block, OaOwners});
 #ifdef __DAV_VEC__
         }

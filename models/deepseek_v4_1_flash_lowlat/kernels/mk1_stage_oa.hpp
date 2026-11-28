@@ -22,6 +22,27 @@ using BfPanel = Tile<TileType::Vec, bfloat16_t, M, KTile>;
 using FpPanel = Tile<TileType::Vec, float, M, KTile>;
 
 #ifdef __DAV_CUBE__
+__aicore__ inline void prefetch_weights(mk1::StageArgs args, int col)
+{
+    constexpr int K = NarrowProjectionK;
+    constexpr int N = 1024;
+    constexpr int Width = 4096;
+    auto* weight = mk1::data<F>(args, 2);
+    auto* scales = mk1::data<S>(args, 3);
+    ProjectionStage<KTile, K, 0, ProjectionSlot> stage;
+    using Weights = GM<F, K, KTile, Layout::NZ>;
+    using Scales = GM<S, K / Group, KTile, Layout::MX_B_NN>;
+    for (int slot = 0; slot < 4; ++slot) {
+        const int offset = slot * K;
+        stage.bind(slot);
+        Weights w(weight + col * Width + offset * 32, {K, KTile}, {Width, N});
+        Scales sw(scales + col * (Width / Group) + offset / Group * 16,
+                  {K / Group, KTile}, {Width / Group, N});
+        TLOAD<TLoadL2Hint::NotAllocKeep>(stage.weight, w);
+        TLOAD(stage.weight_scale, sw);
+    }
+}
+
 __aicore__ inline void project_split(
     Acc<KTile>& low, Acc<KTile>& high, __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs,
     int k, int n, int col)
@@ -32,7 +53,15 @@ __aicore__ inline void project_split(
         MxCubePipeline cube;
         cube.start();
         for (int slot = 0; slot < 4; ++slot) {
-            stage.prefetch(a, as, b, bs, k, n, col, slot * StageK, slot);
+            const int offset = slot * StageK;
+            stage.bind(slot);
+            using Payload = GM<F, M, StageK>;
+            using Scales = GM<S, M, StageK / Group, Layout::MX_A_ZZ>;
+            Payload x(a + offset, {M, StageK}, {M, k});
+            Scales sx(as + offset / Group * M, {M, StageK / Group}, {M, k / Group});
+            TLOAD(stage.activation, x);
+            TLOAD(stage.activation_scale, sx);
+            set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
         }
         stage.compute(low, cube, 0);
         stage.compute(low, cube, 1);
