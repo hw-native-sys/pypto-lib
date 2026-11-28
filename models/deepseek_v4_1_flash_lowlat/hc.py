@@ -9,6 +9,8 @@
 
 """Entry-launched mHC coefficients, parallel collapse, and band expansion."""
 
+import os
+
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
@@ -30,6 +32,7 @@ LINEAR_SPLITS = 32
 RMS_TILE = 256
 POST_TILE = 128
 RMS_PANELS = 20
+MESH_POLL = os.environ.get("DSPARK_MESH_POLL", "0") == "1"
 
 
 @pl.jit.inline(auto_scope=False)
@@ -151,6 +154,16 @@ def _mesh_post(
     return out
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "mesh_poll_hc_post.cpp", include_dirs=(pto_isa_include_dir(),))
+def _mesh_poll_post(
+    local: pl.Tensor, rs: pld.DistributedTensor, signal: pld.DistributedTensor,
+    x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, epoch: pl.Tensor, out: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32], tp: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+    offset: pl.Scalar[pl.INT32], strategy: pl.Scalar[pl.INDEX], shards: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return out
+
+
 @pl.jit.extern(core_type="aiv", source=KERNELS / "ag_hc_post.cpp", include_dirs=(pto_isa_include_dir(),))
 def _ag_post(
     local: pl.Tensor, ag: pld.DistributedTensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor,
@@ -175,7 +188,14 @@ def collective_post(
             strategy = MESH_STRATEGY
         mesh_workers = pl.min(rows * (D // 256), 2 * pl.system.available_cluster_count())
         step = pl.cast(epoch_offset, pl.INT32)
-        if MESH_DIRECT_BF16 and tp > 1:
+        if MESH_POLL and tp == 8 and (MESH_STRATEGY == 0 or MESH_DIRECT_BF16):
+            sent = send_partials(local, rs, signal, rank, epoch_state, 0, tp, rows, width, "mesh", produced, epoch_offset)
+            slots = pl.system.available_aiv_count()
+            recv_workers = pl.min(pl.min(rows * (D // 256), 32), slots)
+            with pl.spmd(recv_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, mixes],
+                         allow_early_resolve=True):
+                _mesh_poll_post(local, rs, signal, x, post, comb, epoch_state, output, rank, tp, rows, step, strategy, 0)
+        elif MESH_DIRECT_BF16 and tp > 1:
             sent, low, high = exchange_mesh(local, local, rs, signal, rank, epoch_state, 0,
                                             tp, rows, width, produced, epoch_offset, mixes)
             with pl.spmd(mesh_workers, name_hint="mesh_reduce_and_hc_post", deps=[sent, low, high, mixes],

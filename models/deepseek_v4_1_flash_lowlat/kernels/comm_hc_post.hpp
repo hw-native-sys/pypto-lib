@@ -27,7 +27,7 @@ using Residual = Tile<TileType::Vec, float, Streams, Columns>;
 using PostCoeff = Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, Streams>;
 using Mix = Tile<TileType::Vec, float, 1, Streams * Streams>;
 
-template <typename Wire, int Columns, Source Mode>
+template <typename Wire, int Columns, Source Mode, bool CachedProducts = false>
 __tf__ __aicore__ void reduce_post(
     typename Residual<Columns>::TileDType __out__ output,
     typename WirePanel<Wire, Columns>::TileDType __in__ partial,
@@ -75,25 +75,34 @@ __tf__ __aicore__ void reduce_post(
                 vcvt(narrowed, value, lanes, ROUND_R, RS_DISABLE, PART_EVEN);
                 vcvt(value, narrowed, lanes, PART_EVEN);
             }
-            vlds(x0, x, col, NORM);
-            vlds(x1, x, Columns + col, NORM);
-            vlds(x2, x, 2 * Columns + col, NORM);
-            vlds(x3, x, 3 * Columns + col, NORM);
+            if constexpr (!CachedProducts) {
+                vlds(x0, x, col, NORM);
+                vlds(x1, x, Columns + col, NORM);
+                vlds(x2, x, 2 * Columns + col, NORM);
+                vlds(x3, x, 3 * Columns + col, NORM);
+            }
             for (uint16_t stream = 0; stream < Streams; ++stream) {
                 vlds(coefficient, p, stream, BRC_B32);
                 vmul(result, value, coefficient, lanes, MODE_ZEROING);
-                vlds(coefficient, c, stream, BRC_B32);
-                vmul(product, x0, coefficient, lanes, MODE_ZEROING);
-                vadd(result, result, product, lanes, MODE_ZEROING);
-                vlds(coefficient, c, Streams + stream, BRC_B32);
-                vmul(product, x1, coefficient, lanes, MODE_ZEROING);
-                vadd(result, result, product, lanes, MODE_ZEROING);
-                vlds(coefficient, c, 2 * Streams + stream, BRC_B32);
-                vmul(product, x2, coefficient, lanes, MODE_ZEROING);
-                vadd(result, result, product, lanes, MODE_ZEROING);
-                vlds(coefficient, c, 3 * Streams + stream, BRC_B32);
-                vmul(product, x3, coefficient, lanes, MODE_ZEROING);
-                vadd(result, result, product, lanes, MODE_ZEROING);
+                if constexpr (CachedProducts) {
+                    for (uint16_t source = 0; source < Streams; ++source) {
+                        vlds(product, x, (source * Streams + stream) * Columns + col, NORM);
+                        vadd(result, result, product, lanes, MODE_ZEROING);
+                    }
+                } else {
+                    vlds(coefficient, c, stream, BRC_B32);
+                    vmul(product, x0, coefficient, lanes, MODE_ZEROING);
+                    vadd(result, result, product, lanes, MODE_ZEROING);
+                    vlds(coefficient, c, Streams + stream, BRC_B32);
+                    vmul(product, x1, coefficient, lanes, MODE_ZEROING);
+                    vadd(result, result, product, lanes, MODE_ZEROING);
+                    vlds(coefficient, c, 2 * Streams + stream, BRC_B32);
+                    vmul(product, x2, coefficient, lanes, MODE_ZEROING);
+                    vadd(result, result, product, lanes, MODE_ZEROING);
+                    vlds(coefficient, c, 3 * Streams + stream, BRC_B32);
+                    vmul(product, x3, coefficient, lanes, MODE_ZEROING);
+                    vadd(result, result, product, lanes, MODE_ZEROING);
+                }
                 vsts(result, out, stream * Columns + col, NORM_B32, lanes);
             }
         }
@@ -130,7 +139,7 @@ struct PostBank {
 template <int Columns>
 using ResidualGM = GlobalTensor<float, TileShape2D<float, Streams, Columns>, BaseShape2D<float, Streams, Width>>;
 
-template <typename Wire, int Columns, Source Mode>
+template <typename Wire, int Columns, Source Mode, bool LoadRemote = true>
 __aicore__ __attribute__((always_inline)) inline void load_panel(PostBank<Wire, Columns>& bank, __gm__ Wire* part, __gm__ Wire* inbox,
                                  __gm__ float* x, __gm__ float* post, __gm__ float* mix,
                                  int rank, int tp, int rows, int lane, int width, int item)
@@ -156,7 +165,7 @@ __aicore__ __attribute__((always_inline)) inline void load_panel(PostBank<Wire, 
     TLOAD(bank.residual, source);
     TLOAD(bank.post, p);
     TLOAD(bank.mix, m);
-    if constexpr (Mode != Source::Gather) {
+    if constexpr (Mode != Source::Gather && LoadRemote) {
         if (tp > 1) {
             constexpr int Pitch = Width * sizeof(float) / sizeof(Wire);
             const int first = Mode == Source::Pair ? (rank + 4) % 8 : 0;
