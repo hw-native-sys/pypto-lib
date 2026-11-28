@@ -60,7 +60,7 @@ __aicore__ void post_and_collapse(__gm__ int64_t* args, int role, __gm__ uint64_
     const int total_rows = rows;
     const int half = rows / 2;
     const int first = (role == 2) * half;
-    const int limit = first + half;
+    const int limit = role == 2 ? rows : half;
 #else
     const int total_rows = rows;
     const int first = 0, limit = rows;

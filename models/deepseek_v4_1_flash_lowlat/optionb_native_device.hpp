@@ -87,6 +87,58 @@ __aicore__ __attribute__((noinline)) void mesh(uint64_t send, uint64_t post, int
     join();
 }
 
+
+struct LayerTicks {
+    uint64_t attention;
+    uint64_t moe;
+    uint64_t hc;
+    uint64_t mesh;
+};
+
+struct TargetMoe {
+    __aicore__ inline void operator()(__gm__ int64_t *packet, int cluster, int role) const
+    {
+        dsv41::mk2::run_optionb_mk2(packet, cluster, role);
+    }
+};
+
+template <typename Attention, typename Moe = TargetMoe>
+__aicore__ inline LayerTicks run_layer(const __gm__ LayerPacket &layer, int cluster, int role,
+                                       const Attention &attention, const Moe &moe = Moe{}, int rows = 6)
+{
+    const uint64_t begin = get_sys_cnt();
+    if (layer.prepare_input) {
+#ifdef __DAV_VEC__
+        if (role == 1 && cluster < rows) {
+            optionb_prepare::run(reinterpret_cast<__gm__ const uint64_t *>(layer.prepare_input), cluster);
+        }
+#endif
+        join();
+    }
+    hc_projection(*reinterpret_cast<__gm__ const HcProjectionPacket *>(layer.attention_hc), cluster, role);
+    const uint64_t attn_hc = get_sys_cnt();
+    attention(layer.mk1, cluster);
+    join();
+    const uint64_t attn_done = get_sys_cnt();
+    mesh(layer.attention_send, layer.attention_post, cluster, role);
+    const uint64_t moe_start = get_sys_cnt();
+    hc_projection(*reinterpret_cast<__gm__ const HcProjectionPacket *>(layer.ffn_hc), cluster, role);
+    const uint64_t moe_hc = get_sys_cnt();
+    moe(reinterpret_cast<__gm__ int64_t *>(layer.mk2), cluster, role);
+    join();
+    const uint64_t moe_done = get_sys_cnt();
+    mesh(layer.moe_send, layer.moe_post, cluster, role);
+    return {attn_done - attn_hc, moe_done - moe_hc, (attn_hc - begin) + (moe_hc - moe_start),
+            (moe_start - attn_done) + (static_cast<uint64_t>(get_sys_cnt()) - moe_done)};
+}
+
+struct FullAttention {
+    __aicore__ inline void operator()(uint64_t packet, int cluster) const
+    {
+        dsv41::run_mk1_full(reinterpret_cast<__gm__ const int64_t *>(packet), cluster);
+    }
+};
+
 __aicore__ __attribute__((noinline)) void run_segment(__gm__ const SegmentPacket *packet, int cluster, int role)
 {
     if (packet->version != 2 || packet->count == 0 || packet->count > 40) return;
@@ -100,32 +152,11 @@ __aicore__ __attribute__((noinline)) void run_segment(__gm__ const SegmentPacket
 #pragma clang loop unroll(disable)
     for (uint32_t i = 0; i < packet->count; ++i) {
         const auto &layer = layers[i];
-        const auto begin = get_sys_cnt();
-        if (layer.prepare_input) {
-#ifdef __DAV_VEC__
-            if (role == 1 && cluster < 6) {
-                optionb_prepare::run(reinterpret_cast<__gm__ const uint64_t *>(layer.prepare_input), cluster);
-            }
-#endif
-            join();
-        }
-        hc_projection(*reinterpret_cast<__gm__ const HcProjectionPacket *>(layer.attention_hc), cluster, role);
-        const auto attn_hc = get_sys_cnt();
-        dsv41::run_mk1_full(reinterpret_cast<__gm__ const int64_t *>(layer.mk1), cluster);
-        join();
-        const auto attn_done = get_sys_cnt();
-        mesh(layer.attention_send, layer.attention_post, cluster, role);
-        const auto moe_start = get_sys_cnt();
-        hc_projection(*reinterpret_cast<__gm__ const HcProjectionPacket *>(layer.ffn_hc), cluster, role);
-        const auto moe_hc = get_sys_cnt();
-        dsv41::mk2::run_optionb_mk2(reinterpret_cast<__gm__ int64_t *>(layer.mk2), cluster, role);
-        join();
-        const auto moe_done = get_sys_cnt();
-        mesh(layer.moe_send, layer.moe_post, cluster, role);
-        hc_ticks += (attn_hc - begin) + (moe_hc - moe_start);
-        mk1_ticks += attn_done - attn_hc;
-        mk2_ticks += moe_done - moe_hc;
-        mesh_ticks += (moe_start - attn_done) + (get_sys_cnt() - moe_done);
+        const auto ticks = run_layer(layer, cluster, role, FullAttention{});
+        hc_ticks += ticks.hc;
+        mk1_ticks += ticks.attention;
+        mk2_ticks += ticks.moe;
+        mesh_ticks += ticks.mesh;
     }
     receipt[0] = started;
     receipt[1] = get_sys_cnt();

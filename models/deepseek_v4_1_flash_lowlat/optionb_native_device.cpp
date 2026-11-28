@@ -8,6 +8,7 @@
 
 #include <pto/pto-inst.hpp>
 #include "optionb_native_device.hpp"
+#include "optionb_native_target.hpp"
 
 extern "C" __global__ AICORE void DsparkOptionBSegment(__gm__ const optionb::SegmentPacket *args)
 {
@@ -17,7 +18,11 @@ extern "C" __global__ AICORE void DsparkOptionBSegment(__gm__ const optionb::Seg
 #else
     constexpr int role = 0;
 #endif
-    optionb::run_segment(args, get_block_idx(), role);
+    if (args->version == optionb::TargetVersion) {
+        optionb::run_target(reinterpret_cast<__gm__ const optionb::TargetPacket *>(args), get_block_idx(), role);
+    } else {
+        optionb::run_segment(args, get_block_idx(), role);
+    }
 #endif
 }
 

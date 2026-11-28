@@ -92,6 +92,9 @@ def _named(persistent, prefix):
 
 
 class NativeSegments:
+    receipt_words = 8
+    layer_slots = 40
+
     def __init__(self, rank, library, weights, ranges, cycles=1):
         self.rank = rank
         self.lib = C.CDLL(str(library))
@@ -106,10 +109,10 @@ class NativeSegments:
         self.acl.aclrtDestroyStream.argtypes = [C.c_void_p]
         self.stream = C.c_void_p()
         self.packets = Packets(rank, self.lib)
-        self.receipts = {(bounds, cycle): rank.alloc((96, 8), *DTYPE["INT64"])
+        self.receipts = {(bounds, cycle): rank.alloc((96, self.receipt_words), *DTYPE["INT64"])
                          for bounds in ranges for cycle in range(cycles)}
         self.swa_top = rank.upload(torch.full((ROWS, 512), -1, dtype=torch.int32)) if ranges[0][0] == 0 else None
-        self.fault = rank.alloc((40, 2, 32), *DTYPE["INT32"])
+        self.fault = rank.alloc((self.layer_slots, 2, 32), *DTYPE["INT32"])
         self.fault_zero = torch.zeros(self.fault.shape, dtype=torch.int32)
         self.work = self._workspace()
         # Keep separate HBM allocations per layer. Identical fixture panels
@@ -118,14 +121,18 @@ class NativeSegments:
             int(layer): {name: rank.upload(value) for name, value in tensors.items()}
             for layer, tensors in weights.items()
         }
+        self.entries = self._build_entries(ranges, cycles)
+        self._check(self.acl.aclrtCreateStream(C.byref(self.stream)), "create native segment stream")
+
+    def _build_entries(self, ranges, cycles):
         layer_packets = {bounds: self._segment(*bounds) for bounds in ranges}
         addresses = self.packets.seal()
-        self.entries = {}
+        entries = {}
         for (bounds, cycle), receipt in self.receipts.items():
             packet = addresses[layer_packets[bounds].index]
-            self.entries[bounds, cycle] = self.packets.put(struct.pack("<QQII", packet, receipt.address,
-                                                                     2, bounds[1] - bounds[0]))
-        self._check(self.acl.aclrtCreateStream(C.byref(self.stream)), "create native segment stream")
+            entries[bounds, cycle] = self.packets.put(struct.pack("<QQII", packet, receipt.address,
+                                                                  2, bounds[1] - bounds[0]))
+        return entries
 
     def __enter__(self):
         return self
@@ -161,53 +168,79 @@ class NativeSegments:
                 result[name] = self.rank.alloc(shape, *DTYPE[dtype])
         return result
 
-    def _hc(self, x, weight, scale, bias, pre):
+    def _hc(self, x, weight, scale, bias, pre, rows=ROWS):
         w = self.work
-        linear = self.packets.add((x, weight, w["parts"], ROWS, 16))
-        stats = self.packets.add((x, w["stream_sq"], ROWS))
+        linear = self.packets.add((x, weight, w["parts"], rows, 16))
+        stats = self.packets.add((x, w["stream_sq"], rows))
         eps = struct.unpack("<I", struct.pack("<f", 1e-6))[0]
         coeff = self.packets.add((w["parts"], w["stream_sq"], scale, bias, pre, w["post"],
-                                  w["comb"], ROWS, eps, 20, 32, 16))
+                                  w["comb"], rows, eps, 20, 32, 16))
         return self.packets.add((linear, stats, coeff))
 
-    def _mesh(self, which, layer, wire, residual, pre, out, z, squares):
+    def _mesh(self, which, layer, wire, residual, pre, out, z, squares, *, draft=False):
         w, q, p = self.work, self.rank.windows, self.rank.persistent
-        epoch = p["epoch_base"].at(0).address
+        epoch = p["epoch_base"].at(5 if draft else 0).address
         rank, context = self.rank.rank, self.rank.context
-        inbox, signal = q[f"{which}_rs"].address, q[f"{which}_sig"].address
-        send = self.packets.add((wire.address, inbox, signal, epoch, rank, 8, ROWS, 2, WIDTH // 2,
+        prefix = "d_" if draft else ""
+        rows = 5 if draft else ROWS
+        fault_layer = layer + 40 if draft else layer
+        inbox, signal = q[f"{prefix}{which}_rs"].address, q[f"{prefix}{which}_sig"].address
+        send = self.packets.add((wire.address, inbox, signal, epoch, rank, 8, rows, 2, WIDTH // 2,
                                  layer, context, context, 2, 0))
         post = self.packets.add((wire.address, inbox, signal, residual.address, w["post"].address,
                                  w["comb"].address, epoch, out.address, pre.address, z.address, squares.address,
-                                 rank, 8, ROWS, layer, self.fault.at(layer).at(which == "m").address, 2, 0))
+                                 rank, 8, rows, layer, self.fault.at(fault_layer).at(which == "m").address, 2, 0))
         return send, post
 
-    def _layer(self, lid):
+    def _attention_input(self, lid, x):
+        return self.rank.persistent["engram_x"] if lid == 1 else x
+
+    def _prepare_input(self, lid):
+        return lid < 2
+
+    def _layer(self, lid, *, draft=False):
         q, p, w = self.rank.views, self.rank.persistent, self.work
-        x, z, squares, pre = (p[f"carry_{key}"].at(lid) for key in ("x", "z", "squares", "pre"))
-        x_next, z_next, sq_next, pre_next = (p[f"carry_{key}"].at(lid + 1) for key in ("x", "z", "squares", "pre"))
-        active = _named(p, "active_inline")
-        cos = _named(p, "target_cos_inline").at(min(lid // 2, 1))
-        sin = _named(p, "target_sin_inline").at(min(lid // 2, 1))
-        slots = _named(p, "slots_inline").at(lid)
-        union = _named(p, "window_inline").at(lid)
-        key_positions = _named(p, "key_positions_inline")
-        positions = _named(p, "positions_inline")
-        top = self.swa_top if lid < 2 else _named(p, "top_bank_inline").at(
-            max(i for i, owner in enumerate(SOURCES) if owner <= lid)
-        )
-        kv = q["cmp"].at(min(3, max(0, (lid - 2) // 6)) if lid < 20 else 3)
-        cache = q["cache"].at(lid)
+        if draft:
+            # The draft kernels carry five live rows in the same padded tiles.
+            x, z, squares, pre = (w[f"draft_{key}"].at(lid) for key in ("x", "z", "squares", "pre"))
+            x_next, z_next, sq_next, pre_next = (w[f"draft_{key}"].at(lid + 1) for key in ("x", "z", "squares", "pre"))
+            active, cos, sin, slots, union = (w[name] for name in
+                ("query_active", "query_cos", "query_sin", "query_slots", "draft_window"))
+            key_positions, positions = w["draft_visibility"], w["draft_position"]
+            top = self.swa_top
+            kv = q["cmp"].at(0)
+            cache = q["draft_cache"].at(lid)
+            weights = self.weights[lid + 40]
+            prefix = "draft_"
+            rows = 5
+            prepare = lid == 0
+        else:
+            x, z, squares, pre = (p[f"carry_{key}"].at(lid) for key in ("x", "z", "squares", "pre"))
+            x_next, z_next, sq_next, pre_next = (p[f"carry_{key}"].at(lid + 1) for key in ("x", "z", "squares", "pre"))
+            active = _named(p, "active_inline")
+            cos = _named(p, "target_cos_inline").at(min(lid // 2, 1))
+            sin = _named(p, "target_sin_inline").at(min(lid // 2, 1))
+            slots = _named(p, "slots_inline").at(lid)
+            union = _named(p, "window_inline").at(lid)
+            key_positions = _named(p, "key_positions_inline")
+            positions = _named(p, "positions_inline")
+            top = self.swa_top if lid < 2 else _named(p, "top_bank_inline").at(
+                max(i for i, owner in enumerate(SOURCES) if owner <= lid)
+            )
+            kv = q["cmp"].at(min(3, max(0, (lid - 2) // 6)) if lid < 20 else 3)
+            cache = q["cache"].at(lid)
+            weights = self.weights[lid]
+            prefix = ""
+            rows = ROWS
+            x = self._attention_input(lid, x)
+            prepare = self._prepare_input(lid)
         cache = View(cache.address, (256, 544), cache.dtype, cache.itemsize)
-        weights = self.weights[lid]
 
         def layer(name):
-            return q[name].at(lid)
+            return q[prefix + name].at(lid)
 
-        if lid == 1:
-            x = p["engram_x"]
-        setup = self.packets.add((x.address, pre.address, z.address, squares.address)) if lid < 2 else 0
-        hc0 = self._hc(x, layer("linear"), layer("gain"), layer("bias"), w["attn_pre"])
+        setup = self.packets.add((x.address, pre.address, z.address, squares.address)) if prepare else 0
+        hc0 = self._hc(x, layer("linear"), layer("gain"), layer("bias"), w["attn_pre"], rows)
         mk1 = self.packets.add((
             z, squares, layer("norm"), active, w["norm"], w["a"], w["sa"],
             weights["qa"], weights["sa"], weights["kv"], weights["skv"], w["rawq"], w["rawkv"],
@@ -217,17 +250,17 @@ class NativeSegments:
             layer("wa"), layer("swa_scale"), w["odata"], w["oscale"], layer("wb"), layer("swb"),
             w["attn_wire"], union, key_positions, positions, kv, top,
         ))
-        send0, post0 = self._mesh("a", lid, w["attn_wire"], x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"])
-        hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next)
+        send0, post0 = self._mesh("a", lid, w["attn_wire"], x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"], draft=draft)
+        hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows)
         mk2 = self.packets.add((
             w["attn_z"], w["attn_sq"], layer("ffn_norm"), active, q["ones"], layer("ffn_router"),
             layer("ffn_router_bias"), layer("ffn_shared_w1"), layer("ffn_shared_s1"), layer("ffn_shared_w3"),
             layer("ffn_shared_s3"), layer("ffn_shared_w2"), layer("ffn_shared_s2"),
             weights["w1"], layer("ffn_s1"), weights["w3"], layer("ffn_s3"), weights["w2"], layer("ffn_s2"),
             w["ids"], w["weights"], w["experts"], w["counts"], w["tokens"], w["route_weights"],
-            w["reverse"], w["wire"], w["packets"], w["mk2_receipts"], w["mk2_workspace"], lid + 1, self.rank.rank,
+            w["reverse"], w["wire"], w["packets"], w["mk2_receipts"], w["mk2_workspace"], lid + (41 if draft else 1), self.rank.rank,
         ))
-        send1, post1 = self._mesh("m", lid, w["wire"], w["attn_x"], pre_next, x_next, z_next, sq_next)
+        send1, post1 = self._mesh("m", lid, w["wire"], w["attn_x"], pre_next, x_next, z_next, sq_next, draft=draft)
         return (mk1, mk2, hc0, hc1, send0, post0, send1, post1, setup)
 
     def _segment(self, begin, end):

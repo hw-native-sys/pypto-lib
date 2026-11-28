@@ -108,7 +108,8 @@ class ResidentRank:
         return view
 
     def initialize(self, layout, inputs):
-        sizes = [((entry["size"] + 63) // 64) * 64 for entry in layout["windows"]]
+        windows = (*layout["windows"], *layout.get("native_windows", ()))
+        sizes = [((entry["size"] + 63) // 64) * 64 for entry in windows]
         self.window_size = sum(sizes)
         self.context = self.chip.comm_alloc_windows(self.comm, self.window_size)
         self.window_base = self.chip.comm_get_local_window_base(self.comm)
@@ -116,7 +117,7 @@ class ResidentRank:
         if self.chip.comm_get_window_size(self.comm) < self.window_size:
             raise RuntimeError("Communication window is smaller than the stock graph needs")
         offset = 0
-        for entry, size in zip(layout["windows"], sizes, strict=True):
+        for entry, size in zip(windows, sizes, strict=True):
             dtype, itemsize = DTYPE[entry["dtype"]]
             view = View(self.window_base + offset, tuple(entry["shape"]), dtype, itemsize)
             if view.nbytes != entry["size"]:

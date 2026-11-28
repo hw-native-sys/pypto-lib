@@ -1,0 +1,233 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Bind a complete hard-MIX target launch to the DSpark resident rank."""
+
+import struct
+
+import torch
+
+from . import optionb_native_draft as draft
+from .optionb_native_runtime import DTYPE, View
+from .optionb_native_segments import NativeSegments, SOURCES, _named
+
+EPS = struct.unpack("<I", struct.pack("<f", 1e-6))[0]
+ENGRAM = (1, 14)
+TARGET_RANGE = (0, 40)
+
+
+def _pair(low, high):
+    return low | high << 32
+
+
+def target_layout(stock):
+    windows = []
+    for name, rows, cols in (("source_fine", 8 * 8 * 6, 1024), ("source_coarse", 8 * 6, 4096),
+                            ("source_fine_flags", 64, 32), ("source_coarse_flags", 8, 32),
+                            ("native_markov", 40, 16), ("native_markov_flags", 40, 32)):
+        windows.append({"name": name, "shape": (rows, cols), "dtype": "INT32", "size": rows * cols * 4})
+    return {**stock, "native_windows": windows}
+
+
+class NativeTarget(NativeSegments):
+    """Drive input preparation, 40 target layers and sampling in one grid."""
+
+    receipt_words = 16
+    layer_slots = 43
+
+    def __init__(self, rank, library, weights, *, cycles=1, whole=True):
+        self.whole = whole
+        super().__init__(rank, library, weights, (TARGET_RANGE,), cycles)
+
+    def _attention_input(self, lid, x):
+        return self.rank.persistent["engram_x"] if lid in ENGRAM else x
+
+    def _prepare_input(self, lid):
+        return lid < 2 or lid == 14
+
+    def _metadata(self, name):
+        return _named(self.rank.persistent, name + "_inline")
+
+    def _workspace(self):
+        work = super()._workspace()
+        if self.whole:
+            work.update(draft.workspace(self.rank))
+        for kind, entries in (
+            ("FLOAT32", {"source_proj": (16, 512), "source_gates": (16, 512),
+                         "index_proj": (16, 128), "index_raw": (16, 4096), "index_weight": (16, 32),
+                         "engram_local": (24, 16), "engram_xsq": (24, 16), "engram_gates": (24, 16),
+                         "head_tiles": (16, 64), "head_local_scores": (6, 16), "head_scores": (6, 16),
+                         "head_unused": (16, 128)}),
+            ("BFLOAT16", {"source_latent": (16, 512), "index_key": (16, 128), "head_hidden": (16, 5120)}),
+            ("UINT8", {"index_query": (6, 2048), "index_scales": (6, 128), "index_scratch": (6, 2176),
+                       "head_scale": (16, 160)}),
+            ("INT32", {"index_plan": (6, 2064), "index_local": (6, 1024), "pool_local": (6, 4096),
+                       "source_fault": (2, 32, 32), "engram_fault": (2, 32, 32), "engram_stats": (48,),
+                       "head_fault": (32, 32), "head_ids": (16, 64), "head_local_ids": (6, 16), "head_pair": (16,)}),
+        ):
+            for name, shape in entries.items():
+                work[name] = self.rank.alloc(shape, *DTYPE[kind])
+        return work
+
+    def _raw_mesh(self, inbox, flags, fault, epoch, phase):
+        rank = self.rank
+        return (rank.windows[inbox].address, rank.windows[flags].address, rank.context, fault.address,
+                _pair(rank.rank, 8), _pair(epoch, phase))
+
+    def _source(self, layer, mk1):
+        q, w, p = self.rank.views, self.work, self.rank.persistent
+        idx_owner = SOURCES.index(layer)
+        kv_owner = min(idx_owner, 3)
+        ratio, reindex = (2 if layer < 20 else 1), int(layer > 20)
+        coarse = int(layer == 20)
+        page = 64 if ratio == 2 else 128
+        keys, pages = q["idx"].at(kv_owner), q["pages"].at(kv_owner)
+        request = self._metadata("request")
+        history, page_count = keys.shape[0] - 16, pages.shape[0]
+        latent = w["source_latent"]
+        qcos, qsin = (self._metadata("target_cos").at(1), self._metadata("target_sin").at(1))
+        ccos, csin = (self._metadata("cmp_cos").at(kv_owner), self._metadata("cmp_sin").at(kv_owner))
+        normalized, q_payload, q_scale = mk1[4], mk1[15], mk1[16]
+        query_project = self.packets.add((q_payload, q_scale, q["idxq"].at(idx_owner), q["idxs"].at(idx_owner),
+                                         w["index_raw"], 1280, 4096, 1, 1, 128, 0, 4096, 1))
+        query_score = self.packets.add((normalized, q["idxw"].at(idx_owner), w["index_weight"], 5120, 32))
+        pair = self.packets.add((normalized, q["cmpw"].at(kv_owner), q["cmpgate"].at(kv_owner),
+                                 w["source_proj"], w["source_gates"], 5120, 512))
+        project = self.packets.add((normalized, q["cmpw"].at(kv_owner), w["source_proj"], 5120, 512))
+        index = self.packets.add((latent, q["index_key"].at(kv_owner), w["index_proj"], 512, 128))
+        publish = self.packets.add((latent, w["index_key"], ccos, csin, request, q["cmp"].at(kv_owner),
+                                    keys, 6, ratio, history))
+        query = self.packets.add((w["index_raw"], qcos, qsin, w["index_query"], w["index_scales"], 6))
+        plan = self.packets.add((self._metadata("pool"), request, pages, w["index_plan"], page, page_count, history))
+        scan = self.packets.add((w["index_query"], w["index_scales"], w["index_weight"], keys, pages, request,
+                                 w["index_plan"], w["index_scratch"], w["index_local"], w["pool_local"],
+                                 self.rank.rank, page, page_count, history, ratio, 2, reindex, coarse, 6, 8))
+        merge_fine = self.packets.add((w["index_local"], request, pages, mk1[44], 0, 0,
+                                       6, 512, 8, page, page_count, history, ratio, 1))
+        merge_coarse = self.packets.add((w["pool_local"], request, pages, self._metadata("pool"), 0, 0,
+                                         6, 2048, 8, page, page_count, history, ratio, 0))
+        fine = self._raw_mesh("source_fine", "source_fine_flags", w["source_fault"].at(0), idx_owner + 1, idx_owner)
+        pool = self._raw_mesh("source_coarse", "source_coarse_flags", w["source_fault"].at(1), idx_owner + 1, 0)
+        pointers = (w["source_proj"], w["source_gates"], q["cmpnorm"].at(kv_owner), request,
+                    q["ring"].at(kv_owner), p["journal"].at(kv_owner), latent, w["index_proj"],
+                    q["index_norm"].at(kv_owner), w["index_key"], w["index_local"], w["pool_local"])
+        args = self.packets.add((*fine, *pool, pair, project, index, publish, query, plan, scan, merge_fine, merge_coarse,
+                                 *(v.address for v in pointers), 0, _pair(6, ratio), _pair(reindex, coarse)))
+        return args, query_project, query_score
+
+    def _engram(self, lid):
+        q, p, w = self.rank.views, self.rank.persistent, self.work
+        bank = ENGRAM.index(lid)
+        lookup = tuple(v for k, v in p.items() if k.startswith("lookup_l"))[bank]
+        prefix = ("payload_inline11360", "scales_inline11361", "projected_inline11340",
+                  "value_inline11344", "sq_inline11350") if bank == 0 else (
+                  "payload_inline11426", "scales_inline11427", "projected_inline11406",
+                  "value_inline11410", "sq_inline11416")
+        payload, scales, projected, values, squares = (p[name] for name in prefix)
+        rank, context = self.rank.rank, self.rank.context
+        epoch = p["epoch_base"].at(2)
+        x = p["carry_x"].at(lid)
+        original, updated = (View(v.address, (64, 5120), v.dtype, v.itemsize) for v in (x, p["engram_x"]))
+        a = self.packets.add((self._metadata("hashes").at(bank), q["engram_table"], q["engram_scales"], lookup, 64))
+        quant = self.packets.add((lookup, lookup, q["ones"], self._metadata("active"), payload, scales, 6144, 6144, 1, 0))
+        proj = self.packets.add((payload, scales, q["engram_wkv"].at(bank), q["engram_codes"].at(bank),
+                                 projected, 6144, 3200, 1, 0, 64, 0, 3200, 1))
+        value = self.packets.add((projected, values))
+        sq = self.packets.add((projected, squares))
+        dot = self.packets.add((projected, original, q["engram_weight"].at(bank), squares,
+                                w["engram_local"], w["engram_xsq"], rank))
+        gate = self.packets.add((epoch, w["engram_xsq"], w["engram_local"], self.rank.windows["e_stats"],
+                                 w["engram_gates"], context))
+        apply = self.packets.add((epoch, original, w["engram_gates"], projected, self.rank.windows["e_value"],
+                                  updated, 32, rank, context))
+        mesh_v = self._raw_mesh("e_value", "e_vsig", w["engram_fault"].at(0), bank + 1, bank)
+        mesh_s = self._raw_mesh("e_stats", "e_ssig", w["engram_fault"].at(1), bank + 1, bank)
+        return self.packets.add((*mesh_v, *mesh_s, a, quant, proj, value, sq, dot, gate, apply,
+                                 w["engram_local"].address, w["engram_stats"].address, values.address, 64, bank))
+
+    def _target_layer(self, lid):
+        fields = list(self._layer(lid))
+        source = query = score = 0
+        if lid in SOURCES:
+            desc = self.packets.packets[fields[0].index]
+            source, query, score = self._source(lid, desc)
+            back = self.packets.add((*desc[26:31], desc[21], desc[22], desc[3], *desc[31:40]))
+            fields[0] = self.packets.add((*desc, back))
+        engram = self._engram(lid) if lid in ENGRAM else 0
+        p = self.rank.persistent
+        tap = self.packets.add((self._metadata("request"), p["taps"], p["carry_x"].at(lid), (lid - 37) * 5120)) if lid >= 37 else 0
+        return (*fields, source, query, score, engram, tap)
+
+    def _head(self):
+        q, p, w = self.rank.views, self.rank.persistent, self.work
+        weight = q["head_weight"]
+        base = self.rank.rank * weight.shape[0]
+        active = self._metadata("active")
+        rms = self.packets.add((p["carry_x"].at(40), p["carry_pre"].at(40), q["head_norm"], active, w["head_hidden"],
+                                w["head_unused"], w["head_scale"], 5120, 6, 1, 0, EPS))
+        lm = self.packets.add((w["head_hidden"], weight, w["head_unused"], w["head_tiles"], w["head_ids"],
+                               active, base, weight.shape[0], 6, 0))
+        fold = self.packets.add((w["head_tiles"], w["head_ids"], active, w["head_local_scores"],
+                                 w["head_local_ids"], base, 0))
+        mesh = self._raw_mesh("pairs", "h_sig", w["head_fault"], 1, 0)
+        return self.packets.add((*mesh, fold, w["head_local_scores"].address, w["head_local_ids"].address,
+                                 w["head_pair"].address, w["head_scores"].address, p["sampled"].address,
+                                 rms, lm, 0, _pair(6, 0)))
+
+    def _build_entries(self, ranges, cycles):
+        q, p = self.rank.views, self.rank.persistent
+        metadata = tuple(self._metadata(key) for key in ("request", "ids", "positions", "active", "slots", "window",
+                         "key_positions", "target_cos", "target_sin", "cmp_cos", "cmp_sin", "hashes"))
+        prepare = self.packets.add((*(q[key] for key in ("state", "control", "pending_ids", "token_map", "multipliers",
+                                                         "buckets", "rope_cos", "rope_sin")), *metadata, 6, 256))
+        embed = self.packets.add((self._metadata("ids"), p["carry_x"].at(0), q["embedding"]))
+        identity = self.packets.add((p["carry_pre"].at(0),))
+        head = self._head()
+        layers = self.packets.add(v for lid in range(40) for v in self._target_layer(lid))
+        draft_args = draft.bind_draft(self, EPS) if self.whole else None
+        state_updates = [draft.bind_accept(self, cycle) for cycle in range(cycles)] if self.whole else [(None, None)]
+        offsets = self.packets.seal()
+        entries = {}
+        for cycle, (accept, commit) in enumerate(state_updates):
+            receipt = self.receipts[TARGET_RANGE, cycle]
+            payload = struct.pack("<QQII9Q", offsets[layers.index], receipt.address, 3, 40,
+                                  offsets[prepare.index], offsets[embed.index], offsets[identity.index], offsets[head.index],
+                                  q["epochs"].address, p["epoch_base"].address,
+                                  offsets[accept.index] if accept else 0, offsets[draft_args.index] if draft_args else 0,
+                                  offsets[commit.index] if commit else 0)
+            entries[TARGET_RANGE, cycle] = self.packets.put(payload)
+        return entries
+
+    def _communication_faults(self):
+        names = ("source_fault", "engram_fault", "head_fault")
+        if self.whole:
+            names += ("main_fault", "markov_fault")
+        return (self.work[name] for name in names)
+
+    def reset(self):
+        super().reset()
+        for view in self._communication_faults():
+            self.rank.copy_to(view, torch.zeros(view.shape, dtype=torch.int32))
+
+    def validate_target(self, cycle=0):
+        for view in (self.fault, *self._communication_faults()):
+            fault = torch.empty(view.shape, dtype=torch.int32)
+            self.rank.copy_from(view, fault)
+            if torch.any(fault):
+                raise RuntimeError(f"Native Mesh failed at {fault.nonzero().tolist()}")
+        view = self.receipts[TARGET_RANGE, cycle]
+        stamp = torch.empty(view.shape, dtype=torch.int64)
+        self.rank.copy_from(view, stamp)
+        if not torch.equal(stamp[:, 2], torch.arange(1, 97)):
+            raise RuntimeError("Missing lane in native target")
+        fields = ("prepare", "target", "source", "engram", "taps", "target_lm", "accept", "draft", "draft_lm", "markov")
+        critical = stamp[stamp[:, 1].argmax()]
+        phases = {name + "_ns": int(critical[index]) for index, name in enumerate(fields, start=3)}
+        wall = int(critical[1] - stamp[:, 0].min())
+        return {"wall_ns": wall, **phases, "device_bookkeeping_ns": wall - sum(phases.values())}
