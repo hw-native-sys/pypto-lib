@@ -27,13 +27,13 @@ using Residual = Tile<TileType::Vec, float, Streams, Columns>;
 using PostCoeff = Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, Streams>;
 using Mix = Tile<TileType::Vec, float, 1, Streams * Streams>;
 
-template <typename Wire, int Columns, Source Mode, bool CachedProducts = false>
+template <typename Wire, int Columns, Source Mode, bool CachedProducts = false, bool Collapse = false>
 __tf__ __aicore__ void reduce_post(
     typename Residual<Columns>::TileDType __out__ output,
     typename WirePanel<Wire, Columns>::TileDType __in__ partial,
     typename Inbox<Wire, Columns>::TileDType __in__ inbox,
     typename Residual<Columns>::TileDType __in__ residual, PostCoeff::TileDType __in__ post,
-    Mix::TileDType __in__ mix, int rank, int tp)
+    Mix::TileDType __in__ mix, int rank, int tp, int incoming = 0, int collapsed = 0, int partial_sum = 0)
 {
     auto* out = (__ubuf__ float*)__cce_get_tile_ptr(output);
     auto* own = (__ubuf__ Wire*)__cce_get_tile_ptr(partial);
@@ -42,10 +42,17 @@ __tf__ __aicore__ void reduce_post(
     auto* p = (__ubuf__ float*)__cce_get_tile_ptr(post);
     auto* c = (__ubuf__ float*)__cce_get_tile_ptr(mix);
     __VEC_SCOPE__ {
-        const MaskReg lanes = pset_b32(PAT_ALL);
-        for (uint16_t at = 0; at < Columns / 64; ++at) {
+        const MaskReg full = pset_b32(PAT_ALL);
+        RegTensor<float> squares;
+        if constexpr (Collapse) vbr(squares, 0.0f);
+        for (uint16_t at = 0; at < (Columns + 63) / 64; ++at) {
             const int col = at * 64;
+            MaskReg lanes = full;
+            if constexpr (Columns % 64 == 32) {
+                if (col + 64 > Columns) lanes = pset_b32(PAT_VL32);
+            }
             RegTensor<float> value, self, x0, x1, x2, x3, coefficient, product, result;
+            RegTensor<float> z0, z1, z2, z3;
             if constexpr (std::is_same_v<Wire, float>) {
                 vlds(self, own, col, NORM);
             } else {
@@ -104,7 +111,29 @@ __tf__ __aicore__ void reduce_post(
                     vadd(result, result, product, lanes, MODE_ZEROING);
                 }
                 vsts(result, out, stream * Columns + col, NORM_B32, lanes);
+                if constexpr (Collapse) {
+                    auto* pre = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(incoming));
+                    vlds(coefficient, pre, stream, BRC_B32);
+                    vmul(result, result, coefficient, lanes, MODE_ZEROING);
+                    if (stream == 0) z0 = result;
+                    else if (stream == 1) z1 = result;
+                    else if (stream == 2) z2 = result;
+                    else z3 = result;
+                }
             }
+            if constexpr (Collapse) {
+                vadd(z0, z0, z1, lanes, MODE_ZEROING);
+                vadd(z2, z2, z3, lanes, MODE_ZEROING);
+                vadd(z0, z0, z2, lanes, MODE_ZEROING);
+                vsts(z0, reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(collapsed)), col, NORM_B32, lanes);
+                vmul(z0, z0, z0, lanes, MODE_ZEROING);
+                vadd(squares, squares, z0, full, MODE_ZEROING);
+            }
+        }
+        if constexpr (Collapse) {
+            vcadd(squares, squares, full, MODE_ZEROING);
+            auto* partial = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(partial_sum));
+            vsts(squares, partial, 0, NORM_B32, pset_b32(PAT_VL1));
         }
     }
 }

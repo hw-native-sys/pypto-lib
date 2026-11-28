@@ -32,10 +32,11 @@ from models.deepseek_v4_1_flash_lowlat.decode_shapes import MAX_ROUTES, M_TILE, 
 from models.deepseek_v4_1_flash_lowlat.engram import (
     ENGRAM_ROW_WIDTH, ENGRAM_TABLE_ROWS, engram_gate_apply, engram_lookup_async, engram_project_async,
 )
-from models.deepseek_v4_1_flash_lowlat.hc import MESH_OVERLAP, embed_tokens
+from models.deepseek_v4_1_flash_lowlat.hc import MESH_OVERLAP, SPLIT_RMS, embed_tokens
 from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
 from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
+from models.deepseek_v4_1_flash_lowlat.projection import rms_input_buffers
 from models.deepseek_v4_1_flash_lowlat.single_layer import sample_layer
 from models.deepseek_v4_1_flash_lowlat.swa import UNION_TILE
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
@@ -117,6 +118,12 @@ def target_decode_forward(
     prior_cache = pl.system.task_invalid()
     prior_pool = pl.system.task_invalid()
     previous_sent = pl.system.task_invalid()
+    prepare = 0
+    if comm_mode == "mesh":
+        if SPLIT_RMS != 0 and tp == 8 and rows <= 6:
+            if pl.system.available_aiv_count() >= 32:
+                prepare = 1
+    state_z, state_squares = rms_input_buffers(rows, D)
     for layer in pl.range(LAYERS):
         if layer == 1:
             updated = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
@@ -142,6 +149,10 @@ def target_decode_forward(
         rope_source = pl.min(layer // 2, 1)
         attn_pre = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
         attn_out = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
+        attn_z, attn_squares = rms_input_buffers(rows, D)
+        use_prepared = prepare
+        if layer <= 1 or layer == 14:
+            use_prepared = 0
         attn_pre, attn_out, prior_top, prior_cache, prior_pool, attn_sent = attention(
             x, pre, norm[layer], linear[layer], gain[layer], bias[layer], ones, active,
             qa[layer], sa[layer], qb[layer], sb[layer], kv[layer], skv[layer], qnorm[layer], kvnorm[layer],
@@ -154,9 +165,14 @@ def target_decode_forward(
             attn_pre, attn_out, a_rs, a_ag, a_sig, row_win, pool_win, i_sig,
             rank, epoch, index_epoch, layer, layer_offset + layer, index_offset + index_source, tp, rows, width, heads, q_width,
             packed_q, padded_heads, groups, o_width, comm_mode, use_union_kv, prior_top, prior_cache, prior_pool, previous_sent,
+            state_z, state_squares, use_prepared, attn_z, attn_squares, prepare,
         )
         next_pre = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
         next_state = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
+        state_z, state_squares = rms_input_buffers(rows, D)
+        prepare_next = prepare
+        if layer == 0 or layer == 13 or layer == LAYERS - 1:
+            prepare_next = 0
         pre, x, previous_sent = moe_layer(
             attn_out, attn_pre, ffn_norm[layer], ffn_linear[layer], ffn_coeff_scale[layer], ffn_coeff_bias[layer],
             ones, active, ffn_router[layer], ffn_router_bias[layer],
@@ -164,6 +180,7 @@ def target_decode_forward(
             ffn_shared_w2[layer], ffn_shared_s2[layer],
             ffn_w1[layer], ffn_s1[layer], ffn_w3[layer], ffn_s3[layer], ffn_w2[layer], ffn_s2[layer],
             next_pre, next_state, m_rs, m_ag, m_sig, rank, epoch, tp, rows, width, inter, valid, comm_mode, layer_offset + layer, EXPERTS, ROUTE_TOPK, MAX_ROUTES, attn_sent,
+            attn_z, attn_squares, prepare, state_z, state_squares, prepare_next,
         )
     if comm_mode == "mesh":
         if MESH_OVERLAP and tp == 8:

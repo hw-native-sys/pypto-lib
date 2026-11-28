@@ -22,7 +22,7 @@ from models.deepseek_v4_1_flash_lowlat.collectives import (
 from models.deepseek_v4_1_flash_lowlat.config import D, HC_MULT, HEADS, HEAD_DIM, O_GROUPS, O_LORA
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.hc import collective_post
-from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, MX_TILE, project
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, MX_TILE, project, rms_input_buffers
 from models.deepseek_v4_1_flash_lowlat.utils import (
     FP8, activation_values, quantize_activation, rope, weight_fixture, weight_values,
 )
@@ -97,6 +97,8 @@ def o_project(
     tp: pl.constexpr, rows: pl.constexpr, width: pl.constexpr, o_width: pl.constexpr, comm_mode: pl.constexpr,
     ready: pl.Scalar[pl.TASK_ID], mixes: pl.Scalar[pl.TASK_ID],
     epoch_offset: pl.Scalar[pl.INDEX] = 0, previous: pl.Scalar[pl.TASK_ID] = None,
+    next_pre: pl.Tensor = None, collapsed: pl.Tensor = None, squares: pl.Tensor = None,
+    prepare_rms: pl.Scalar[pl.INDEX] = 0,
 ):
     """Project all O-B columns in one launch and apply the collective HC post."""
     sent = pl.system.task_invalid()
@@ -105,17 +107,20 @@ def o_project(
             wire = pl.create_tensor([M_TILE, MESH_LOCAL_WORDS], dtype=pl.FP32)
             wire, produced = project(a, s, weight, weight_scale, wire, o_width, D, 1, 0, O_B_TILE, ready)
             sent = collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                            tp, rows, width, comm_mode, produced, mixes, epoch_offset, previous)
+                            tp, rows, width, comm_mode, produced, mixes, epoch_offset, previous,
+                            next_pre, collapsed, squares, prepare_rms)
         else:
             local_mesh = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
             local_mesh, produced_mesh = project(a, s, weight, weight_scale, local_mesh, o_width, D, 1, 1, O_B_TILE, ready)
             sent = collective_post(local_mesh, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                            tp, rows, width, comm_mode, produced_mesh, mixes, epoch_offset, previous)
+                            tp, rows, width, comm_mode, produced_mesh, mixes, epoch_offset, previous,
+                            next_pre, collapsed, squares, prepare_rms)
     else:
         local = pl.create_tensor([M_TILE, D], dtype=pl.FP32)
         local, produced = project(a, s, weight, weight_scale, local, o_width, D, 1, 1, O_B_TILE, ready)
         sent = collective_post(local, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                        tp, rows, width, comm_mode, produced, mixes, epoch_offset, previous)
+                        tp, rows, width, comm_mode, produced, mixes, epoch_offset, previous,
+                            next_pre, collapsed, squares, prepare_rms)
     return sent
 
 
@@ -131,8 +136,9 @@ def o_proj_rank(
 ):
     start = pl.system.task_invalid()
     data, scale, ready = o_latent(attended, cos, sin, counts, wa, sa, groups, head_width, latent_width, start)
+    z, squares = rms_input_buffers(rows, D)
     o_project(data, scale, wb, sb, x, post, comb, output, rs, ag, signal,
-              rank, epoch_state, tp, rows, width, latent_width, comm_mode, ready, start, 0, start)
+              rank, epoch_state, tp, rows, width, latent_width, comm_mode, ready, start, 0, start, post, z, squares, 0)
     return output
 
 

@@ -104,6 +104,22 @@ def _qnorm_quant(
     return normalized, payload, scales
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "hc_rms_norm_quant_fast.cpp", include_dirs=(pto_isa_include_dir(),))
+def _rms_norm_quant_fast(
+    collapsed: pl.Tensor, squares: pl.Tensor, norm: pl.Tensor, counts: pl.Tensor,
+    normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX], emit: pl.Scalar[pl.INDEX], eps: pl.Scalar[pl.FP32],
+) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor]:
+    return normalized, payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
+def rms_input_buffers(rows: pl.constexpr, width: pl.constexpr):
+    collapsed = pl.create_tensor([rows, width], dtype=pl.FP32)
+    squares = pl.create_tensor([rows, 32], dtype=pl.FP32)
+    return collapsed, squares
+
+
 @pl.jit.inline(auto_scope=False)
 def rms_quant(
     source: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, counts: pl.Tensor,
@@ -123,6 +139,26 @@ def rms_quant(
         with pl.spmd(workers, name_hint="qnorm_quant", deps=[dep], allow_early_resolve=True) as quantized:
             normalized, payload, scales = _qnorm_quant(source, norm, counts, normalized, payload, scales, rows, RMS_EPS)
         ready = quantized
+    return normalized, payload, scales, ready
+
+
+@pl.jit.inline(auto_scope=False)
+def rms_quant_prepared(
+    source: pl.Tensor, incoming: pl.Tensor, norm: pl.Tensor, counts: pl.Tensor, normalized: pl.Tensor,
+    prepared: pl.Tensor, squares: pl.Tensor, width: pl.constexpr, rows: pl.constexpr, emit: pl.constexpr,
+    use_prepared: pl.Scalar[pl.INDEX],
+):
+    """Consume receive-side RMS partials when the preceding sublayer produced them."""
+    if use_prepared != 0:
+        payload = pl.create_tensor([M_TILE, width], dtype=pl.FP8E4M3FN)
+        scales = pl.create_tensor([1, M_TILE * width // MX_GROUP], dtype=pl.UINT8)
+        with pl.spmd(32, name_hint="rms_norm_quant_fast", allow_early_resolve=True) as ready:
+            normalized, payload, scales = _rms_norm_quant_fast(
+                prepared, squares, norm, counts, normalized, payload, scales, rows, emit, RMS_EPS)
+    else:
+        start = pl.system.task_invalid()
+        normalized, payload, scales, ready = rms_quant(
+            source, incoming, norm, counts, normalized, width, rows, 1, emit, start)
     return normalized, payload, scales, ready
 
 

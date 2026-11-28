@@ -24,7 +24,7 @@ from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
 from models.deepseek_v4_1_flash_lowlat.o_proj import o_latent, o_project
 from models.deepseek_v4_1_flash_lowlat.o_proj import build as o_build
-from models.deepseek_v4_1_flash_lowlat.projection import rms_quant
+from models.deepseek_v4_1_flash_lowlat.projection import rms_input_buffers, rms_quant
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import qkv_project
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import build as qkv_build
 from models.deepseek_v4_1_flash_lowlat.swa import UNION_TILE, golden_swa, swa
@@ -64,8 +64,10 @@ def attention_layer(
                               rows, heads, packed_q, CACHE_ROWS, q_ready, kv_ready, False)
     a, s, ready = o_latent(attended, cos, sin, active, woa, soa,
                            groups, q_width, o_width, attn_ready)
+    next_z, next_squares = rms_input_buffers(rows, D)
     o_project(a, s, wob, sob, x, post, comb, output, rs, ag, signal,
-              rank, epoch_state, tp, rows, width, o_width, comm_mode, ready, mixes, 0, start)
+              rank, epoch_state, tp, rows, width, o_width, comm_mode, ready, mixes, 0, start,
+              next_pre, next_z, next_squares, 0)
     return next_pre, output, cache
 
 
@@ -120,11 +122,13 @@ def single_layer_rank(
         rank, epoch_state, tp, rows, width, heads, q_width, packed_q, groups, o_width, comm_mode,
     )
     start = pl.system.task_invalid()
+    z, squares = rms_input_buffers(rows, D)
     moe_pre, moe_state, sent = moe_layer(
         attn_state, attn_pre, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
         shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
         w1, s1, w3, s3, w2, s2, moe_pre, moe_state, m_rs, m_ag, m_signal, rank, epoch_state,
         tp, rows, width, inter, valid, comm_mode, 0, EXPERTS, ROUTE_TOPK, MAX_ROUTES, start,
+        z, squares, 0, z, squares, 0,
     )
     sampled = sample_layer(moe_state, moe_pre, norm, head_weight, sampled,
                            pairs, head_signal, rank, epoch_state, tp, rows, vocab, 0)

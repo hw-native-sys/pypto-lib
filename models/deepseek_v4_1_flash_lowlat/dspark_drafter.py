@@ -25,12 +25,12 @@ from models.deepseek_v4_1_flash_lowlat.config import (
 )
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import DecodeShape, M_TILE, SIGNAL_WORDS
 from models.deepseek_v4_1_flash_lowlat.dspark_attn import draft_query_rows, dspark_attn
-from models.deepseek_v4_1_flash_lowlat.hc import MESH_OVERLAP, embed_tokens, hc_collapse_norm, hc_project
+from models.deepseek_v4_1_flash_lowlat.hc import MESH_OVERLAP, SPLIT_RMS, embed_tokens, hc_collapse_norm, hc_project
 from models.deepseek_v4_1_flash_lowlat.lm_head import PAIR_WORDS, local_lm_head
 from models.deepseek_v4_1_flash_lowlat.moe import build as moe_build
 from models.deepseek_v4_1_flash_lowlat.moe import moe_layer
 from models.deepseek_v4_1_flash_lowlat.o_proj import o_latent, o_project
-from models.deepseek_v4_1_flash_lowlat.projection import project, quantize, rms_quant
+from models.deepseek_v4_1_flash_lowlat.projection import project, quantize, rms_input_buffers, rms_quant, rms_quant_prepared
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import _publish, qkv_project
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
@@ -145,6 +145,12 @@ def dspark_drafter(
     q_width = heads * HEAD_DIM
     x, pre = embed_tokens(embedding, query_ids, DSPARK_SPEC_TOKENS, VOCAB)
     previous_sent = pl.system.task_invalid()
+    prepare = 0
+    if comm_mode == "mesh":
+        if SPLIT_RMS != 0 and tp == 8:
+            if pl.system.available_aiv_count() >= 32:
+                prepare = 1
+    state_z, state_squares = rms_input_buffers(DSPARK_SPEC_TOKENS, D)
     for draft_layer in pl.range(DSPARK_DRAFT_LAYERS):
         out_pre = pl.create_tensor([DSPARK_SPEC_TOKENS, HC_MULT], dtype=pl.FP32)
         mix_post = pl.create_tensor([DSPARK_SPEC_TOKENS, HC_MULT], dtype=pl.FP32)
@@ -154,8 +160,16 @@ def dspark_drafter(
         )
         normalized = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
         start = pl.system.task_invalid()
-        normalized, q_input, q_codes, norm_ready = rms_quant(
-            x, pre, norm[draft_layer], query_active, normalized, D, DSPARK_SPEC_TOKENS, 1, 1, start)
+        if SPLIT_RMS != 0:
+            use_prepared = prepare
+            if draft_layer == 0:
+                use_prepared = 0
+            normalized, q_input, q_codes, norm_ready = rms_quant_prepared(
+                x, pre, norm[draft_layer], query_active, normalized, state_z, state_squares,
+                D, DSPARK_SPEC_TOKENS, 1, use_prepared)
+        else:
+            normalized, q_input, q_codes, norm_ready = rms_quant(
+                x, pre, norm[draft_layer], query_active, normalized, D, DSPARK_SPEC_TOKENS, 1, 1, start)
         query = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
         query, layer_cache, q_ready, kv_ready, _q_latent, _q_norm = qkv_project(
             q_input, q_codes, query_active, qa[draft_layer], sa[draft_layer], qb[draft_layer], sb[draft_layer],
@@ -169,10 +183,13 @@ def dspark_drafter(
                                 swa_scale[draft_layer], groups, heads * HEAD_DIM, groups * O_LORA, attn_ready)
         attn_out = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
         epoch = layer_offset + draft_layer
+        attn_z, attn_squares = rms_input_buffers(DSPARK_SPEC_TOKENS, D)
         attn_sent = o_project(a, s, wb[draft_layer], swb[draft_layer], x, mix_post, comb, attn_out, a_rs, a_ag, a_sig,
-                  rank, layer_epoch, tp, DSPARK_SPEC_TOKENS, width, groups * O_LORA, comm_mode, latent, mixes, epoch, previous_sent)
+                  rank, layer_epoch, tp, DSPARK_SPEC_TOKENS, width, groups * O_LORA, comm_mode, latent, mixes,
+                  epoch, previous_sent, out_pre, attn_z, attn_squares, prepare)
         next_pre = pl.create_tensor([DSPARK_SPEC_TOKENS, HC_MULT], dtype=pl.FP32)
         next_state = pl.create_tensor([M_TILE, HC_MULT, D], dtype=pl.FP32)
+        state_z, state_squares = rms_input_buffers(DSPARK_SPEC_TOKENS, D)
         pre, x, previous_sent = moe_layer(
             attn_out, out_pre, ffn_norm[draft_layer], ffn_linear[draft_layer], ffn_coeff_scale[draft_layer],
             ffn_coeff_bias[draft_layer], ones, query_active, ffn_router[draft_layer], ffn_router_bias[draft_layer],
@@ -181,12 +198,17 @@ def dspark_drafter(
             ffn_w3[draft_layer], ffn_s3[draft_layer], ffn_w2[draft_layer], ffn_s2[draft_layer],
             next_pre, next_state, m_rs, m_ag, m_sig, rank, layer_epoch, tp, DSPARK_SPEC_TOKENS, width, inter, valid, comm_mode,
             epoch, DSPARK_ROUTED_EXPERTS, DSPARK_ROUTE_TOPK, DSPARK_MAX_ROUTES, attn_sent,
+            attn_z, attn_squares, prepare, state_z, state_squares, prepare,
         )
     if comm_mode == "mesh":
         if MESH_OVERLAP and tp == 8:
             # Keep the final publication in this scope's completion chain.
             last_mesh_send = pl.system.task_dummy(deps=[previous_sent])
-    hidden, hidden_ready = hc_collapse_norm(x, pre, head_norm, hidden, DSPARK_SPEC_TOKENS)
+    if SPLIT_RMS != 0:
+        hidden, _payload, _scales, hidden_ready = rms_quant_prepared(
+            x, pre, head_norm, query_active, hidden, state_z, state_squares, D, DSPARK_SPEC_TOKENS, 0, prepare)
+    else:
+        hidden, hidden_ready = hc_collapse_norm(x, pre, head_norm, hidden, DSPARK_SPEC_TOKENS)
     scores = pl.create_tensor([DSPARK_SPEC_TOKENS, PAIR_WORDS], dtype=pl.FP32)
     ids = pl.create_tensor([DSPARK_SPEC_TOKENS, PAIR_WORDS], dtype=pl.INT32)
     base = pl.cast(rank * vocab, pl.INT32)

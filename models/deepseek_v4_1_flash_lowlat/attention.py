@@ -23,9 +23,9 @@ from models.deepseek_v4_1_flash_lowlat.config import (
 )
 from models.deepseek_v4_1_flash_lowlat.decode_indexer import POOL, TOP, WIDTH, project_packed_index_query, select_index
 from models.deepseek_v4_1_flash_lowlat.decode_shapes import M_TILE, MX_GROUP, SIGNAL_WORDS, cache_owners, layer_mode
-from models.deepseek_v4_1_flash_lowlat.hc import hc_project
+from models.deepseek_v4_1_flash_lowlat.hc import SPLIT_RMS, hc_project
 from models.deepseek_v4_1_flash_lowlat.o_proj import GROUP_WIDTH, o_latent_project, o_project
-from models.deepseek_v4_1_flash_lowlat.projection import rms_quant
+from models.deepseek_v4_1_flash_lowlat.projection import rms_input_buffers, rms_quant, rms_quant_prepared
 from models.deepseek_v4_1_flash_lowlat.qkv_proj_rope import project_unrotated_query
 from models.deepseek_v4_1_flash_lowlat.sparse_attention import check as check_sparse
 from models.deepseek_v4_1_flash_lowlat.sparse_attention import CMP_PARTS, compressed_partials
@@ -60,6 +60,8 @@ def attention(
     groups: pl.constexpr, o_width: pl.constexpr, comm_mode: pl.constexpr, use_union_kv: pl.constexpr,
     previous_top: pl.Scalar[pl.TASK_ID], previous_cache: pl.Scalar[pl.TASK_ID], previous_pool: pl.Scalar[pl.TASK_ID],
     previous_sent: pl.Scalar[pl.TASK_ID] = None,
+    prepared: pl.Tensor = None, squares: pl.Tensor = None, use_prepared: pl.Scalar[pl.INDEX] = 0,
+    next_z: pl.Tensor = None, next_squares: pl.Tensor = None, prepare_rms: pl.Scalar[pl.INDEX] = 0,
 ):
     """Run the layer's attention and keep the candidate pool live independently."""
     post = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
@@ -67,8 +69,12 @@ def attention(
     pre, post, comb, mixes = hc_project(x, linear, gain, bias, pre, post, comb, rows)
     normalized = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
     start = pl.system.task_invalid()
-    normalized, q_input, q_codes, z_ready = rms_quant(
-        x, incoming, norm, active, normalized, D, rows, 1, 1, start)
+    if SPLIT_RMS != 0:
+        normalized, q_input, q_codes, z_ready = rms_quant_prepared(
+            x, incoming, norm, active, normalized, prepared, squares, D, rows, 1, use_prepared)
+    else:
+        normalized, q_input, q_codes, z_ready = rms_quant(
+            x, incoming, norm, active, normalized, D, rows, 1, 1, start)
     query = pl.create_tensor([M_TILE, q_width], dtype=pl.BF16)
     query, cache, q_ready, window_ready, _latent, q_quantized, q_payload, q_scale = project_unrotated_query(
         q_input, q_codes, active, qa, sa, qb, sb, kv, skv, qnorm, kvnorm, cos, sin, slots,
@@ -163,7 +169,8 @@ def attention(
     projected, scale, ready = o_latent_project(data, codes, wa, swa_scale, active, projected, scale,
                                                groups, o_width, attn_ready)
     sent = o_project(projected, scale, wb, swb, x, post, comb, out, rs, ag, signal,
-              rank, epoch, tp, rows, width, o_width, comm_mode, ready, mixes, layer_offset, previous_sent)
+              rank, epoch, tp, rows, width, o_width, comm_mode, ready, mixes, layer_offset, previous_sent,
+              pre, next_z, next_squares, prepare_rms)
     return pre, out, top_ready, cache_ready, pool_ready, sent
 
 
@@ -240,6 +247,7 @@ def attention_rank(
     elif mode == "c1a_reuse":
         layer = 21
     start = pl.system.task_invalid()
+    z, squares = rms_input_buffers(rows, D)
     pre, out, _, _, _, sent = attention(
         x, incoming, norm, linear, gain, bias, ones, active, qa, sa, qb, sb, kv, skv,
         qnorm, kvnorm, cos, sin, slots, cache, union_slots, key_positions, positions, sink, wa, swa_scale, wb, swb,
@@ -248,6 +256,7 @@ def attention_rank(
         rs, ag, signal, row_window, pool_window, index_signal,
         rank, epoch, index_epoch, layer, 0, 0, tp, rows, width, heads, q_width, packed_q, padded_heads,
         groups, o_width, comm_mode, use_union_kv, start, start, start, start,
+        z, squares, 0, z, squares, 0,
     )
     return pre, out
 

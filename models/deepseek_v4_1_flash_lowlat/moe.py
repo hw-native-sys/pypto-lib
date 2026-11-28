@@ -26,8 +26,8 @@ from models.deepseek_v4_1_flash_lowlat.decode_shapes import (
 from models.deepseek_v4_1_flash_lowlat.expert_routed import routed_hidden
 from models.deepseek_v4_1_flash_lowlat.expert_shared import SHARED_W13_CLUSTERS, shared_down, shared_hidden
 from models.deepseek_v4_1_flash_lowlat.gate import GATE_SCORE_CLUSTERS, ROUTE_STRIDE, gate_route, gate_scores
-from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, collective_post, hc_project
-from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_quant
+from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, SPLIT_RMS, collective_post, hc_project
+from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_input_buffers, rms_quant, rms_quant_prepared
 from models.deepseek_v4_1_flash_lowlat.utils import FP8
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
@@ -95,6 +95,8 @@ def moe_layer(
     epoch_offset: pl.Scalar[pl.INDEX] = 0,
     experts_count: pl.constexpr = EXPERTS, route_topk: pl.constexpr = ROUTE_TOPK,
     max_routes: pl.constexpr = MAX_ROUTES, previous: pl.Scalar[pl.TASK_ID] = None,
+    prepared: pl.Tensor = None, squares: pl.Tensor = None, use_prepared: pl.Scalar[pl.INDEX] = 0,
+    next_z: pl.Tensor = None, next_squares: pl.Tensor = None, prepare_rms: pl.Scalar[pl.INDEX] = 0,
 ):
     """Overlap shared and routed experts before the rank-ordered reduction."""
     post = pl.create_tensor([rows, HC_MULT], dtype=pl.FP32)
@@ -102,7 +104,11 @@ def moe_layer(
     next_pre, post, comb, mixes = hc_project(x, linear, coeff_scale, coeff_bias, next_pre, post, comb, rows)
     normalized = pl.create_tensor([M_TILE, D], dtype=pl.BF16)
     start = pl.system.task_invalid()
-    normalized, data, scales, quantized = rms_quant(x, incoming, norm, active, normalized, D, rows, 1, 1, start)
+    if SPLIT_RMS != 0:
+        normalized, data, scales, quantized = rms_quant_prepared(
+            x, incoming, norm, active, normalized, prepared, squares, D, rows, 1, use_prepared)
+    else:
+        normalized, data, scales, quantized = rms_quant(x, incoming, norm, active, normalized, D, rows, 1, 1, start)
     logits, scored = gate_scores(normalized, router, experts_count, quantized, MOE_GATE_CLUSTERS)
     shared_input = scored
     if PARALLEL_GATE_SHARED:
@@ -146,7 +152,8 @@ def moe_layer(
         output = _local_post(wire, x, post, comb, output, rows, produced, mixes)
     else:
         sent = collective_post(wire, x, post, comb, output, rs, ag, signal, rank, epoch_state,
-                        tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced, mixes, epoch_offset, previous)
+                        tp + 1 // tp, rows, width // (1 + 1 // tp), comm_mode, produced, mixes, epoch_offset, previous,
+                        next_pre, next_z, next_squares, prepare_rms)
     return next_pre, output, sent
 
 
@@ -165,11 +172,13 @@ def moe_rank(
     experts_count: pl.constexpr, route_topk: pl.constexpr, max_routes: pl.constexpr, comm_mode: pl.constexpr,
 ):
     start = pl.system.task_invalid()
+    z, squares = rms_input_buffers(rows, D)
     next_pre, output, sent = moe_layer(
         x, incoming, norm, linear, coeff_scale, coeff_bias, ones, active, router, router_bias,
         shared_w1, shared_s1, shared_w3, shared_s3, shared_w2, shared_s2,
         w1, s1, w3, s3, w2, s2, next_pre, output, rs, ag, signal, rank, epoch_state,
         tp, rows, width, inter, valid, comm_mode, 0, experts_count, route_topk, max_routes, start,
+        z, squares, 0, z, squares, 0,
     )
     return next_pre, output
 

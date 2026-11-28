@@ -35,6 +35,10 @@ RMS_PANELS = 20
 MESH_POLL = os.environ.get("DSPARK_MESH_POLL", "0") == "1"
 MESH_POLL_SHARDS = 2
 MESH_OVERLAP = MESH_POLL and (MESH_STRATEGY == 0 or MESH_DIRECT_BF16)
+SPLIT_RMS = int(
+    MESH_POLL and MESH_DIRECT_BF16 and os.environ.get("DSPARK_MOE_LAYOUT") == "ep8"
+    and os.environ.get("DSPARK_SPLIT_RMS", "0") == "1"
+)
 
 
 
@@ -167,6 +171,16 @@ def _mesh_poll_post(
     return out
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "mesh_poll_post_rms_stats.cpp", include_dirs=(pto_isa_include_dir(),))
+def _mesh_poll_post_rms_stats(
+    local: pl.Tensor, rs: pld.DistributedTensor, signal: pld.DistributedTensor,
+    x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, epoch: pl.Tensor, out: pl.Out[pl.Tensor],
+    incoming: pl.Tensor, collapsed: pl.Out[pl.Tensor], squares: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32], tp: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX], offset: pl.Scalar[pl.INT32],
+) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor]:
+    return out, collapsed, squares
+
+
 @pl.jit.extern(core_type="aiv", source=KERNELS / "ag_hc_post.cpp", include_dirs=(pto_isa_include_dir(),))
 def _ag_post(
     local: pl.Tensor, ag: pld.DistributedTensor, x: pl.Tensor, post: pl.Tensor, comb: pl.Tensor,
@@ -184,6 +198,8 @@ def collective_post(
     width: pl.constexpr, mode: pl.constexpr, produced: pl.Scalar[pl.TASK_ID],
     mixes: pl.Scalar[pl.TASK_ID], epoch_offset: pl.Scalar[pl.INDEX],
     previous: pl.Scalar[pl.TASK_ID] = None,
+    next_pre: pl.Tensor = None, collapsed: pl.Tensor = None, squares: pl.Tensor = None,
+    prepare_rms: pl.Scalar[pl.INDEX] = 0,
 ):
     """Apply HC post exactly once per feature after the rank-ordered collective."""
     sent = pl.system.task_invalid()
@@ -206,10 +222,15 @@ def collective_post(
                 else:
                     sent = send_overlap_mesh_rows(local, rs, signal, rank, epoch_state, tp, rows, 1,
                                                   MESH_LOCAL_WORDS, produced, epoch_offset, previous)
-                with pl.spmd(recv_workers, name_hint="mesh_reduce_and_hc_post", deps=[produced, mixes],
-                             allow_early_resolve=True):
-                    _mesh_poll_post(local, rs, signal, x, post, comb, epoch_state, output,
-                                    rank, tp, rows, step, strategy, shards)
+                if SPLIT_RMS != 0 and prepare_rms != 0:
+                    with pl.spmd(32, name_hint="mesh_post_rms_stats", deps=[produced, mixes], allow_early_resolve=True):
+                        _mesh_poll_post_rms_stats(local, rs, signal, x, post, comb, epoch_state, output,
+                                                  next_pre, collapsed, squares, rank, tp, rows, step)
+                else:
+                    with pl.spmd(recv_workers, name_hint="mesh_reduce_and_hc_post", deps=[produced, mixes],
+                                 allow_early_resolve=True):
+                        _mesh_poll_post(local, rs, signal, x, post, comb, epoch_state, output,
+                                        rank, tp, rows, step, strategy, shards)
             else:
                 if MESH_STRATEGY == 0 and rows >= MESH_POLL_SHARDS:
                     sent = send_mesh_rows(local, rs, signal, rank, epoch_state, tp, rows, MESH_POLL_SHARDS,
