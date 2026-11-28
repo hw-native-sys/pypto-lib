@@ -9,6 +9,9 @@
 
 """Vocabulary-sharded M16 LM head with per-tile and deterministic rank argmax."""
 
+import os
+from pathlib import Path
+
 import pypto.language as pl
 import torch
 from golden import ScalarSpec, TensorSpec
@@ -23,6 +26,17 @@ VOCAB_TILE = 128
 PAIR_WORDS = 16
 VOCAB_SUMMARIES = 64
 SOURCE = KERNELS / "lm_vocab.cpp"
+
+
+def optionb_aux_headers() -> dict[str, Path]:
+    """Select the native auxiliary device bodies for the Option B linker."""
+    if os.getenv("DSPARK_NATIVE_AUX", "0") != "1":
+        return {}
+    return {
+        "markov": KERNELS / "mk_aux_markov_resident.hpp",
+        "lm_head": KERNELS / "mk_aux_lm_head_resident.hpp",
+        "source_layer": KERNELS / "mk_aux_source_layer_resident.hpp",
+    }
 
 
 @pl.jit.extern(core_type="mixed", aic_source=SOURCE, aiv_source=SOURCE, dual_aiv_dispatch=True,
