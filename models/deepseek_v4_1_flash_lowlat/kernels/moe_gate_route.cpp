@@ -35,14 +35,12 @@ __tf__ __aicore__ inline void select_topk(
     typename Table<float, MaxRows, Experts>::TileDType __in__ scores_arg,
     typename Table<int32_t, MaxRows, RouteStride>::TileDType __out__ ids_arg,
     typename Table<float, MaxRows, RouteStride>::TileDType __out__ weights_arg,
-    typename Table<float, MaxRows, RouteStride>::TileDType __out__ denom_arg,
-    uint16_t rows, uint16_t topk)
+    uint16_t rows, uint16_t topk, float route_scale)
 {
     auto* logits = (__ubuf__ float*)__cce_get_tile_ptr(logits_arg);
     auto* scores = (__ubuf__ float*)__cce_get_tile_ptr(scores_arg);
     auto* ids = (__ubuf__ int32_t*)__cce_get_tile_ptr(ids_arg);
     auto* weights = (__ubuf__ float*)__cce_get_tile_ptr(weights_arg);
-    auto* denom = (__ubuf__ float*)__cce_get_tile_ptr(denom_arg);
     constexpr int Lanes = 64;
     constexpr int Chunks = Experts / Lanes;
     constexpr float Suppressed = -3.402823e38f;
@@ -50,9 +48,12 @@ __tf__ __aicore__ inline void select_topk(
         const MaskReg full = pset_b32(PAT_ALL);
         const MaskReg one = pset_b32(PAT_VL1);
         const MaskReg route = pset_b32(PAT_VL8);
-        RegTensor<float> suppressed, zero;
+        RegTensor<float> suppressed, zero, unity;
+        RegTensor<int32_t> routes;
         vbr(suppressed, Suppressed);
         vbr(zero, 0.0f);
+        vbr(unity, 1.0f);
+        vci(routes, 0, INC_ORDER);
         RegTensor<int32_t> indices[Chunks], sentinel;
         vbr(sentinel, 2147483647);
         #pragma unroll
@@ -63,7 +64,7 @@ __tf__ __aicore__ inline void select_topk(
             #pragma unroll
             for (uint16_t chunk = 0; chunk < Chunks; ++chunk)
                 vlds(candidates[chunk], logits, row * Experts + chunk * Lanes, NORM);
-            RegTensor<float> sum = zero;
+            RegTensor<float> sum = zero, selected = zero;
             for (uint16_t choice = 0; choice < topk; ++choice) {
                 RegTensor<float> maxima = candidates[0];
                 RegTensor<int32_t> first = indices[0];
@@ -86,7 +87,9 @@ __tf__ __aicore__ inline void select_topk(
                 vgather2(score, scores + row * Experts, (RegTensor<uint32_t>&)winner, one);
                 vadd(sum, sum, score, one, MODE_ZEROING);
                 vsts(winner, ids, row * RouteStride + choice, ONEPT_B32, one);
-                vsts(score, weights, row * RouteStride + choice, ONEPT_B32, one);
+                MaskReg output_lane;
+                vcmps_eq(output_lane, routes, choice, route);
+                vdup(selected, score, output_lane, POS_LOWEST, MODE_MERGING);
 
                 vdup(winner, winner, full, POS_LOWEST, MODE_ZEROING);
                 #pragma unroll
@@ -96,8 +99,11 @@ __tf__ __aicore__ inline void select_topk(
                     vsel(candidates[chunk], suppressed, candidates[chunk], chosen);
                 }
             }
-            vdup(sum, sum, full, POS_LOWEST, MODE_ZEROING);
-            vsts(sum, denom, row * RouteStride, NORM_B32, route);
+            vdup(sum, sum, route, POS_LOWEST, MODE_ZEROING);
+            vdiv(sum, unity, sum, route);
+            vmul(selected, selected, sum, route, MODE_ZEROING);
+            vmuls(selected, selected, route_scale, route, MODE_ZEROING);
+            vsts(selected, weights, row * RouteStride, NORM_B32, route);
         }
     }
 }
@@ -188,12 +194,7 @@ __aicore__ inline void select(__gm__ float* logits, __gm__ float* bias, int rows
     score_rows<Experts>(x.data(), temp.data(), second.data(), third.data(), bias_row.data(),
                         x.data(), y.data(), rows);
 
-    Table<float, MaxRows, RouteStride> den(rows);
-    TASSIGN(den, 0);
-    select_topk<Experts>(x.data(), y.data(), indices.data(), weights.data(), den.data(), rows, topk);
-    TRECIP(den, den);
-    TMUL(weights, weights, den);
-    TMULS(weights, weights, route_scale);
+    select_topk<Experts>(x.data(), y.data(), indices.data(), weights.data(), rows, topk, route_scale);
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
 }

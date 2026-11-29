@@ -349,6 +349,248 @@ __aicore__ inline void encode_tree(
 #include "compressor_pack.cpp"
 #undef kernel_entry
 #undef encode_fp4
+namespace prescan {
+namespace {
+constexpr int Chunk = 128;
+constexpr int KVChunks = 4;
+constexpr int PackedBytes = Chunk / 2;
+constexpr int KVScaleBytes = Chunk / 16 * sizeof(uint16_t);
+constexpr int IndexScaleBytes = Chunk / 32;
+template <typename T, int C>
+using GlobalRow = GlobalTensor<T, TileShape2D<T, 1, C>, BaseShape2D<T, 1, C>>;
+using Carrier = Tile<TileType::Vec, uint16_t, 1, Chunk>;
+using Angle = Tile<TileType::Vec, float, 1, 32>;
+using Payload = Tile<TileType::Vec, uint8_t, 1, PackedBytes>;
+using ScaleWords = Tile<TileType::Vec, uint32_t, 1, Chunk>;
+using IndexRecord = Tile<TileType::Vec, uint8_t, 1, 96, BLayout::RowMajor, 1, PackedBytes + IndexScaleBytes>;
+
+__aicore__ inline void round_bf16(RegTensor<uint32_t>& result, RegTensor<uint32_t> input, MaskReg active)
+{
+    RegTensor<uint32_t> parity, one, magnitude, limit;
+    vshrs(parity, input, 16, active, MODE_ZEROING);
+    vbr(one, 1u);
+    vand(parity, parity, one, active, MODE_ZEROING);
+    vadd(result, input, parity, active, MODE_ZEROING);
+    vadds(result, result, 0x7fffu, active, MODE_ZEROING);
+    vshrs(result, result, 16, active, MODE_ZEROING);
+    vbr(limit, 0x7fffffffu);
+    vand(magnitude, input, limit, active, MODE_ZEROING);
+    MaskReg nan;
+    vcmps_gt(nan, magnitude, 0x7f800000u, active);
+    vshrs(parity, input, 16, nan, MODE_ZEROING);
+    vbr(one, 0x40u);
+    vor(parity, parity, one, nan, MODE_ZEROING);
+    vsel(result, parity, result, nan);
+}
+
+template <int Group, bool E8, typename Packed>
+__tf__ __aicore__ inline void encode_vector(
+    Carrier::TileDType __in__ carrier, Angle::TileDType __in__ cosine, Angle::TileDType __in__ sine,
+    typename Packed::TileDType __out__ packed, ScaleWords::TileDType __out__ scales, bool rotate, int tie)
+{
+    auto* src = (__ubuf__ uint16_t*)__cce_get_tile_ptr(carrier);
+    auto* cp = (__ubuf__ float*)__cce_get_tile_ptr(cosine);
+    auto* sp = (__ubuf__ float*)__cce_get_tile_ptr(sine);
+    auto* dst = (__ubuf__ uint8_t*)__cce_get_tile_ptr(packed);
+    auto* metadata = (__ubuf__ uint32_t*)__cce_get_tile_ptr(scales);
+    __VEC_SCOPE__ {
+        MaskReg full = pset_b32(PAT_ALL), half = pset_b32(PAT_VL32);
+        RegTensor<int32_t> lanes;
+        RegTensor<float> one, six, low_scale;
+        RegTensor<uint32_t> sign_mask, abs_mask;
+        vci(lanes, 0, INC_ORDER);
+        vbr(one, 1.0f);
+        vbr(six, 6.0f);
+        vbr(low_scale, 0.001953125f);
+        vbr(sign_mask, 8u);
+        vbr(abs_mask, 0x7fffffffu);
+        for (uint16_t segment = 0; segment < 2; ++segment) {
+            RegTensor<uint16_t> raw;
+            RegTensor<float> values;
+            vlds(raw, src, segment * 64, UNPK_B16);
+            vshls((RegTensor<uint32_t>&)values, (RegTensor<uint32_t>&)raw, 16, full, MODE_ZEROING);
+            if (segment == 1 && rotate) {
+                RegTensor<float> c, s, even, odd, a, b, real, imag, unused;
+                vlds(c, cp, 0, NORM);
+                vlds(s, sp, 0, NORM);
+                vdintlv(even, odd, values, values);
+                vmul(a, even, c, half, MODE_ZEROING);
+                vmul(b, odd, s, half, MODE_ZEROING);
+                vsub(real, a, b, half);
+                vmul(a, odd, c, half, MODE_ZEROING);
+                vmul(b, even, s, half, MODE_ZEROING);
+                vadd(imag, a, b, half, MODE_ZEROING);
+                vintlv(values, unused, real, imag);
+                RegTensor<uint32_t> bf;
+                round_bf16(bf, (RegTensor<uint32_t>&)values, full);
+                vshls((RegTensor<uint32_t>&)values, bf, 16, full, MODE_ZEROING);
+            }
+            RegTensor<float> magnitude, maxima;
+            RegTensor<uint32_t> bits;
+            vand(bits, (RegTensor<uint32_t>&)values, abs_mask, full, MODE_ZEROING);
+            MaskReg numeric;
+            vcmps_le(numeric, bits, 0x7f800000u, full);
+            MaskReg nan;
+            pnot(nan, numeric, full);
+            vdup(bits, 0u, nan, MODE_MERGING);
+            magnitude = (RegTensor<float>&)bits;
+            vbr(maxima, 0.0f);
+            for (uint16_t group = 0; group < 64 / Group; ++group) {
+                MaskReg past, before, group_mask;
+                vcmps_ge(past, lanes, int(group * Group), full);
+                vcmps_lt(before, lanes, int((group + 1) * Group), full);
+                pand(group_mask, past, before, full);
+                RegTensor<float> peak;
+                vcmax(peak, magnitude, group_mask);
+                vdup(peak, peak, full, POS_LOWEST, MODE_ZEROING);
+                vsel(maxima, peak, maxima, group_mask);
+            }
+            RegTensor<float> scale, inverse, normalized;
+            if constexpr (!E8) {
+                pto::DivDiffCompensationFloatImpl<float, RegTensor<float>>(scale, maxima, six, full);
+            }
+            RegTensor<uint32_t> codes;
+            if constexpr (E8) {
+                RegTensor<uint32_t> mantissa, mask;
+                vbr(mask, 0x7fffffu);
+                vand(mantissa, (RegTensor<uint32_t>&)maxima, mask, full, MODE_ZEROING);
+                vshrs(codes, (RegTensor<uint32_t>&)maxima, 23, full, MODE_ZEROING);
+                vmaxs(codes, codes, 2u, full, MODE_ZEROING);
+                vadds(codes, codes, 0xfffffffeu, full, MODE_ZEROING);
+                MaskReg rounded_up;
+                vcmps_gt(rounded_up, mantissa, 0x400000u, full);
+                vadds(codes, codes, 1u, rounded_up, MODE_MERGING);
+                vmaxs(codes, codes, 1u, full, MODE_ZEROING);
+                vmins(codes, codes, 254u, full, MODE_ZEROING);
+                MaskReg infinite;
+                vcmps_eq(infinite, (RegTensor<uint32_t>&)maxima, 0x7f800000u, full);
+                vdup(codes, 254u, infinite, MODE_MERGING);
+                vshls((RegTensor<uint32_t>&)scale, codes, 23, full, MODE_ZEROING);
+            } else {
+                vmax(scale, scale, low_scale, full, MODE_ZEROING);
+                round_bf16(codes, (RegTensor<uint32_t>&)scale, full);
+                vshls((RegTensor<uint32_t>&)scale, codes, 16, full, MODE_ZEROING);
+            }
+            if constexpr (E8) {
+                vdiv(inverse, one, scale, full, MODE_ZEROING);
+            } else {
+                pto::DivDiffCompensationFloatImpl<float, RegTensor<float>>(inverse, one, scale, full);
+            }
+            vmul(normalized, values, inverse, full, MODE_ZEROING);
+            RegTensor<uint32_t> mag, level, flags;
+            vand(mag, (RegTensor<uint32_t>&)normalized, abs_mask, full, MODE_ZEROING);
+            const uint32_t boundaries[7] = {0x3e800000, 0x3f400000, 0x3fa00000, 0x3fe00000,
+                                             0x40200000, 0x40600000, 0x40a00000};
+            MaskReg finite_or_inf;
+            vcmps_le(finite_or_inf, mag, 0x7f800000u, full);
+            vbr(level, 0u);
+#pragma unroll
+            for (uint16_t boundary = 0; boundary < 7; ++boundary) {
+                const uint32_t limit = boundaries[boundary] + (tie == 0 || (tie == 1 && (boundary % 2 == 0)));
+                MaskReg qualifies;
+                vcmps_ge(qualifies, mag, limit, finite_or_inf);
+                vdup(level, static_cast<uint32_t>(boundary + 1), qualifies, MODE_MERGING);
+            }
+            vshrs(flags, (RegTensor<uint32_t>&)normalized, 28, full, MODE_ZEROING);
+            vand(flags, flags, sign_mask, full, MODE_ZEROING);
+            vor(level, level, flags, full, MODE_ZEROING);
+            RegTensor<uint32_t> even, odd, bytes;
+            vdintlv(even, odd, level, level);
+            vshls(odd, odd, 4, half, MODE_ZEROING);
+            vor(bytes, even, odd, half, MODE_ZEROING);
+            vsts(bytes, (__ubuf__ uint32_t*)(dst + segment * 32), 0, PK4_B32, half);
+
+            vsts(codes, metadata, segment * 64, NORM_B32, full);
+        }
+    }
+}
+
+__aicore__ inline void load_angles(__gm__ int64_t* args, int row, Angle& cc, Angle& ss)
+{
+    GlobalRow<float, 32> cos(phase2_data<float>(args, 2) + row * 32);
+    GlobalRow<float, 32> sin(phase2_data<float>(args, 3) + row * 32);
+    TLOAD(cc, cos);
+    TLOAD(ss, sin);
+}
+
+__aicore__ inline void pack_index_row(__gm__ int64_t* args, int row, int carrier_ub = 0)
+{
+    Carrier carrier;
+    Angle cc, ss;
+    IndexRecord record;
+    ScaleWords scale_words;
+    TASSIGN(carrier, carrier_ub);
+    TASSIGN(cc, 256);
+    TASSIGN(ss, 384);
+    TASSIGN(record, 512);
+    TASSIGN(scale_words, 640);
+    if (!carrier_ub) {
+        GlobalRow<uint16_t, Chunk> src(phase2_data<uint16_t>(args, 1) + row * Chunk);
+        TLOAD(carrier, src);
+    }
+    load_angles(args, row, cc, ss);
+    PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
+    encode_vector<32, true, IndexRecord>(
+        carrier.data(), cc.data(), ss.data(), record.data(), scale_words.data(), true, 1);
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    for (int group = 0; group < Chunk / 32; ++group)
+        record.SetValue(PackedBytes + group, scale_words.GetValue(group * 32));
+    PtoSetWaitFlag<PIPE_S, PIPE_MTE3>();
+    const int dst_row = static_cast<int>(args[9]) + row;
+    GlobalRow<uint8_t, PackedBytes + IndexScaleBytes> dst(phase2_data<uint8_t>(args, 6) + dst_row * 68);
+    TSTORE(dst, record);
+    pipe_barrier(PIPE_MTE3);
+}
+
+__aicore__ inline void pack_kv_row(__gm__ int64_t* args, int row)
+{
+    constexpr int Width = KVChunks * Chunk;
+    constexpr int InputBytes = Width * sizeof(uint16_t);
+    constexpr int RecordBytes = (PackedBytes + KVScaleBytes) * KVChunks;
+    constexpr int RecordUb = InputBytes + 2 * 32 * sizeof(float);
+    constexpr int CodesUb = RecordUb + RecordBytes;
+    Tile<TileType::Vec, uint16_t, 1, Width> input;
+    Tile<TileType::Vec, uint8_t, 1, RecordBytes> record;
+    Angle cc, ss;
+    TASSIGN(input, 0);
+    TASSIGN(cc, InputBytes);
+    TASSIGN(ss, InputBytes + 32 * sizeof(float));
+    TASSIGN(record, RecordUb);
+    GlobalRow<uint16_t, Width> src(phase2_data<uint16_t>(args, 0) + row * Width);
+    TLOAD(input, src);
+    load_angles(args, row, cc, ss);
+    PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
+    const int tie = args[8] == 1;
+    for (int chunk = 0; chunk < KVChunks; ++chunk) {
+        Carrier carrier;
+        Payload payload;
+        ScaleWords scale_words;
+        TASSIGN(carrier, chunk * Chunk * sizeof(uint16_t));
+        TASSIGN(payload, RecordUb + chunk * PackedBytes);
+        TASSIGN(scale_words, CodesUb + chunk * Chunk * sizeof(uint32_t));
+        encode_vector<16, false, Payload>(carrier.data(), cc.data(), ss.data(), payload.data(),
+                                          scale_words.data(), chunk == KVChunks - 1, tie);
+    }
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    for (int chunk = 0; chunk < KVChunks; ++chunk) {
+        ScaleWords scale_words;
+        TASSIGN(scale_words, CodesUb + chunk * Chunk * sizeof(uint32_t));
+        for (int group = 0; group < Chunk / 16; ++group) {
+            const uint32_t bits = scale_words.GetValue(group * 16);
+            const int offset = KVChunks * PackedBytes + chunk * KVScaleBytes + 2 * group;
+            record.SetValue(offset, bits & 255u);
+            record.SetValue(offset + 1, bits >> 8);
+        }
+    }
+    PtoSetWaitFlag<PIPE_S, PIPE_MTE3>();
+    const int dst_row = static_cast<int>(args[9]) + row;
+    GlobalRow<uint8_t, RecordBytes> dst(phase2_data<uint8_t>(args, 5) + dst_row * RecordBytes);
+    TSTORE(dst, record);
+    pipe_barrier(PIPE_MTE3);
+}
+
+}  // namespace
+}
 }
 namespace dsv41::aux::source_query {
 #define kernel_entry mk_aux_source_query
@@ -404,6 +646,8 @@ struct SourceArgs {
 static_assert(sizeof(SourceArgs) == 288);
 
 #if defined(__DAV_VEC__)
+constexpr int NormalisedUb = 12288;
+
 template <int Width>
 __aicore__ inline void normalise(__gm__ bfloat16_t* gain, __gm__ bfloat16_t* output)
 {
@@ -414,7 +658,7 @@ __aicore__ inline void normalise(__gm__ bfloat16_t* gain, __gm__ bfloat16_t* out
     TASSIGN(f, 0);
     TASSIGN(square, 8192);
     TASSIGN(panels, 8192);
-    TASSIGN(bf, 12288);
+    TASSIGN(bf, NormalisedUb);
     TASSIGN(weight, 14336);
     TASSIGN(gamma, 16384);
     TASSIGN(sum, 20480);
@@ -518,6 +762,25 @@ __aicore__ inline void index_row(const __gm__ SourceArgs& args, int row)
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     normalise<Width>(pointer<bfloat16_t>(args.index_gamma), pointer<bfloat16_t>(args.index) + row * Width);
+}
+
+#endif
+
+#if defined(__DAV_VEC__)
+__aicore__ inline void publish_source_rows(const __gm__ SourceArgs& args, int block)
+{
+    auto* publish = pointer<int64_t>(args.publish);
+    const auto* request = phase2_data<int32_t>(publish, 4);
+    const int active = request[1] < args.rows ? request[1] : args.rows;
+    const int ratio = args.ratio;
+    const int first = ratio == 2 && (request[0] & 1) == 0 ? 1 : 0;
+    if (role() == 1) {
+        if (block < active && block >= first && (block - first) % ratio == 0)
+            source_pack::prescan::pack_index_row(publish, block);
+    } else {
+        const int row = first + ratio * block;
+        if (row < active) source_pack::prescan::pack_kv_row(publish, row);
+    }
 }
 
 template <int MaxWords>
@@ -651,6 +914,40 @@ __tf__ __aicore__ inline void union_bitmaps(typename BitmapInput<Words>::TileDTy
     }
 }
 
+// The first C1A request has no committed historical keys. Preserve the
+// provisional IDs reported by the merge and publish each at most once.
+__aicore__ inline void canonicalize_first_c1a_row(
+    WordTile<512>& selected, __gm__ int64_t* args, int anchor, int row)
+{
+    if (anchor != 0 || args[12] != 1 || args[13] == 0 || row < 0 || row >= 32) return;
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    const int history = args[11];
+    uint32_t present = 0;
+    bool canonical = true;
+    int count = 0;
+    for (int i = 0; i < 512; ++i) {
+        const int id = selected.GetValue(i);
+        if (id < 0) continue;
+        const int provisional = id - history;
+        if (provisional < 0 || provisional > row) {
+            canonical = false;
+            continue;
+        }
+        const uint32_t bit = 1u << provisional;
+        canonical &= (present & bit) == 0 && i == count;
+        present |= bit;
+        ++count;
+    }
+    if (canonical) return;
+    count = 0;
+    while (present) {
+        const int provisional = __builtin_ctz(present);
+        selected.SetValue(count++, history + provisional);
+        present &= present - 1;
+    }
+    for (int i = count; i < 512; ++i) selected.SetValue(i, -1);
+}
+
 template <int Keep, int Words>
 __aicore__ inline void merge_bitmap(__gm__ int64_t* args, const __gm__ Mesh& mesh, int row)
 {
@@ -694,6 +991,7 @@ __aicore__ inline void merge_bitmap(__gm__ int64_t* args, const __gm__ Mesh& mes
             }
         }
     }
+    if constexpr (Keep == 512) canonicalize_first_c1a_row(result, args, request[0], row);
     set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -810,6 +1108,10 @@ __aicore__ inline void merge_compact(__gm__ int64_t* args, const __gm__ Mesh& me
             }
         }
     }
+    if constexpr (Keep == 512) {
+        canonicalize_first_c1a_row(result, args, request[0], row);
+        PtoSetWaitFlag<PIPE_S, PIPE_MTE3>();
+    }
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     GlobalRow<Keep> destination(out);
@@ -874,7 +1176,8 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
 #endif
         join();
 #if defined(__DAV_VEC__)
-        if (role() == 1) source_pack::mk_aux_source_pack(pointer<int64_t>(args.publish));
+        if (long_scan) publish_source_rows(args, block);
+        else if (role() == 1) source_pack::mk_aux_source_pack(pointer<int64_t>(args.publish));
 #endif
     }
 #if defined(__DAV_VEC__)
@@ -950,7 +1253,8 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
         {
             if (role() == 2) {
                 if (block < MaxRanks) {
-                    send_index<8192>(args.fine, args.local_top, args.rows * 1024, block);
+                    if (long_scan) source_scan::send_long_prefix(args.fine, block);
+                    else send_index<8192>(args.fine, args.local_top, args.rows * 1024, block);
                 } else if (args.coarse_enabled != 0) {
                     if (long_scan)
                         send_compact<2048, source_scan::LongPoolPrefix>(
@@ -962,12 +1266,12 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
             if (role() == 1) {
                 if (block < args.rows) {
                     if (long_scan)
-                        source_scan::merge_long<512, 512>(pointer<int64_t>(args.merge_fine), args.fine, block);
+                        source_scan::merge_long_prefix(pointer<int64_t>(args.merge_fine), args.fine, block);
                     else
                         merge_peer_rows<512>(pointer<int64_t>(args.merge_fine), args.fine, block);
                 } else if (args.coarse_enabled != 0 && block >= M && block - M < args.rows) {
                     if (long_scan)
-                        source_scan::merge_long<2048, source_scan::LongPoolPrefix>(
+                        source_scan::merge_long_pool(
                             pointer<int64_t>(args.merge_coarse), args.coarse, block - M);
                     else
                         merge_peer_rows<2048>(pointer<int64_t>(args.merge_coarse), args.coarse, block - M);

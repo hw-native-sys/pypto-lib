@@ -47,11 +47,11 @@ __aicore__ inline __gm__ uint8_t* expert_panel(const DownProjection& p, int slot
 }
 
 template <int NT>
-__aicore__ inline void stream_experts(const DownProjection& p, int col)
+__aicore__ inline int stream_experts(const DownProjection& p, int col)
 {
     const int steps = p.k / StreamK;
     const int total = steps * p.active;
-    if (total == 0) return;
+    if (total == 0) return 0;
     for (int slot = 0; slot < RawSlots; ++slot)
         load_down_panel<NT, NT>(expert_panel(p, 0, col), slot * StreamK, slot);
     for (int step = 0; step < total; ++step) {
@@ -59,7 +59,7 @@ __aicore__ inline void stream_experts(const DownProjection& p, int col)
         auto* panel = next < total ? expert_panel(p, next / steps, col) : nullptr;
         nz_down_insert<NT>(panel, (next % steps) * StreamK, step, step + 1 == total);
     }
-    nz_down_retire(total);
+    return total;
 }
 #endif
 
@@ -143,8 +143,9 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     constexpr int RowBytes = Cols * sizeof(float);
 #ifdef __DAV_CUBE__
     using Result = Tile<TileType::Vec, float, M, Cols>;
+    constexpr bool DoubleBuffer = NT == 160;
+    constexpr int AccumulatorBytes = M * NT * sizeof(float);
     Acc<NT> acc;
-    TASSIGN(acc, 0);
     const bool overlap = overlap_operands && p.k == ResidentDownK && p.active > 1;
     if (overlap) {
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
@@ -152,6 +153,13 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
         prefetch_expert<NT>(p, 0, col);
     }
     for (int slot = 0; slot < p.active; ++slot) {
+        const int bank = DoubleBuffer ? slot % 2 : 0;
+        TASSIGN(acc, bank * AccumulatorBytes);
+        // Fixpipe can drain one result while Cube accumulates into the other bank.
+        if (DoubleBuffer && slot >= 2) {
+            if (bank == 0) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+            else wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
+        }
         if (overlap) {
             if (slot + 1 < p.active) prefetch_expert<NT>(p, slot + 1, col);
             project_preloaded(acc, p, slot);
@@ -179,8 +187,13 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
         TEXTRACT<Result, Acc<NT>, AccToVecMode::SingleModeVec0>(result, acc, 0, 0);
         if constexpr (NT > KTile)
             TEXTRACT<Result, Acc<NT>, AccToVecMode::SingleModeVec1>(result, acc, 0, Cols);
-        set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        if (bank == 0) set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        else set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
+        if constexpr (!DoubleBuffer) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    }
+    if constexpr (DoubleBuffer) {
+        if (p.active > 0) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        if (p.active > 1) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
     }
     set_intra_block(PIPE_FIX, PartialsReady);
     if constexpr (NT > KTile) set_intra_block(PIPE_FIX, PartialsReady + LaneEventOffset);
@@ -194,7 +207,9 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     using Row = Tile<TileType::Vec, float, 1, Cols>;
     using Output = Tile<TileType::Vec, float, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
     using Packed = Tile<TileType::Vec, bfloat16_t, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
-    stream_experts<NT>(p, col);
+    const int steps = stream_experts<NT>(p, col);
+    constexpr bool PrefetchShared = NT == 160;
+    if constexpr (!PrefetchShared) nz_down_retire(steps);
     const int lane = get_subblockid();
     if (NT == KTile && lane != 0) return;
 
@@ -203,8 +218,16 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     TASSIGN(tile, SharedUb);
     GM<float, DYNAMIC, Cols> shared(p.shared + offset, {p.rows, Cols}, {p.rows, p.width});
     TLOAD(tile, shared);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    if constexpr (PrefetchShared) {
+        // SharedUb follows the entire partials arena, so shared-output DMA can
+        // overlap the last routed projection and the weight-stream retire.
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+        nz_down_retire(steps);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+    } else {
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    }
     wait_intra_block(PIPE_V, PartialsReady);
     for (int row = 0; row < p.rows; ++row) {
         Row acc;

@@ -155,6 +155,8 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     dcci(enabled, SINGLE_CACHE_LINE);
     const int mode = *enabled;
     if (mode == dsv41::DraftDisabled) return;
+    const auto& markov_args = *pointer<const dsv41::aux::MarkovArgs>(a.markov);
+    const bool stream_first = mode == dsv41::DraftPropose;
     const auto start = get_sys_cnt();
     const auto *layers = pointer<const ResidentLayerPacket>(a.layers);
 #if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
@@ -168,6 +170,10 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
 #else
         draft_embed::optionb_draft_embed(pointer<int64_t>(a.embed));
 #endif
+    }
+    if (stream_first && role == 2 && cluster == 0) {
+        pipe_barrier(PIPE_ALL);
+        dsv41::aux::markov_embed(markov_args, 0);
     }
 #endif
 #ifndef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
@@ -225,9 +231,15 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
                                   squares, NoSourceBridge{}, 0, 0, next, {}, primed);
     }
     const auto lm = get_sys_cnt();
-    dsv41::aux::run_lm_head(*pointer<const dsv41::aux::LmHeadArgs>(a.head), a.head_slabs);
+    const auto& lm_args = *pointer<const dsv41::aux::LmHeadArgs>(a.head);
+    if (stream_first) {
+        dsv41::aux::run_lm_head(lm_args, a.head_slabs,
+                               dsv41::aux::DraftFirstMarkov{pointer<int64_t>(markov_args.score[0])});
+    } else {
+        dsv41::aux::run_lm_head(lm_args, a.head_slabs);
+    }
     const auto sampling = get_sys_cnt();
-    dsv41::aux::run_markov(*pointer<const dsv41::aux::MarkovArgs>(a.markov));
+    dsv41::aux::run_markov(markov_args, stream_first);
     body = lm - start;
     head = sampling - lm;
     markov = get_sys_cnt() - sampling;

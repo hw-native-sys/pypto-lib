@@ -35,15 +35,19 @@ using ResultTile = Tile<TileType::Vec, bfloat16_t, Heads, TokenTile>;
 using ScoreTile = Tile<TileType::Vec, bfloat16_t, 1, TokenTile>;
 using WeightTile = Tile<TileType::Vec, float, 1, Heads>;
 
+constexpr int KeyPayloadL1 = 16384;
+constexpr int KeyScalesL1 = 32768;
+
 #ifdef __DAV_CUBE__
-template <int Keys = TokenTile>
+template <int Keys = TokenTile, bool Local = false>
 __aicore__ inline void score_tiles(
-    __gm__ int64_t* args, int row, int first, int last, int stride, __gm__ uint8_t* staging = nullptr)
+    __gm__ int64_t* args, int row, int first, int last, int stride)
 {
     auto* payload = phase2_data<F4>(args, 0) + row * Heads * Dim / 2;
     auto* qscale = phase2_data<S>(args, 1) + row * Heads * 4;
     constexpr int StageBytes = Keys * 68;
-    auto* stage = staging ? staging : phase2_data<uint8_t>(args, 7) + row * StagingLanes * StageBytes;
+    static_assert(Local == (Keys != TokenTile));
+    auto* stage = phase2_data<uint8_t>(args, 7) + row * StagingLanes * StageBytes;
     Tile<TileType::Mat, F4, Heads, Dim, BLayout::ColMajor, Heads, Dim, SLayout::RowMajor> q;
     Tile<TileType::Mat, S, Heads, 4, BLayout::RowMajor, Heads, 4, SLayout::RowMajor, 32> qs;
     TASSIGN(q, 0);
@@ -77,16 +81,19 @@ __aicore__ inline void score_tiles(
         const int slot = step % StagingLanes;
         auto* payload_stage = stage + slot * StageBytes;
         TASSIGN(result, Received + slot * Heads * Keys * sizeof(bfloat16_t));
-        wait_intra_block(PIPE_MTE2, DataReady + slot);
-        if constexpr (Keys != TokenTile) {
-            if (step != 0) wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        if constexpr (Local) {
+            TASSIGN(k, KeyPayloadL1 + slot * Keys * 64);
+            TASSIGN(ks, KeyScalesL1 + slot * Keys * 4);
+            wait_intra_block(PIPE_MTE1, DataReady + slot);
+        } else {
+            wait_intra_block(PIPE_MTE2, DataReady + slot);
+            GM<F4, Dim, Keys, Layout::DN> payload_mem(reinterpret_cast<__gm__ F4*>(payload_stage));
+            GM<S, 4, Keys, Layout::MX_B_DN> scale_mem(reinterpret_cast<__gm__ S*>(payload_stage + Keys * 64));
+            TLOAD(k, payload_mem);
+            TLOAD(ks, scale_mem);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
         }
-        GM<F4, Dim, Keys, Layout::DN> payload_mem(reinterpret_cast<__gm__ F4*>(payload_stage));
-        GM<S, 4, Keys, Layout::MX_B_DN> scale_mem(reinterpret_cast<__gm__ S*>(payload_stage + Keys * 64));
-        TLOAD(k, payload_mem);
-        TLOAD(ks, scale_mem);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
         if constexpr (Keys != TokenTile) {
             if (step != 0) wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
         }
@@ -99,7 +106,6 @@ __aicore__ inline void score_tiles(
             // A ready second slot can advance while Cube is still using
             // the first slot's L1 and L0B operands.
             if (block + (Keys / Coarse) * stride < last) {
-                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
                 set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
             }
         }

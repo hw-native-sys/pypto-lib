@@ -140,45 +140,57 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
                               InputK, n, panel.column, 0, false, true);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    constexpr int CubeK = KTile;
+    constexpr int BankBytes = L0SlotBytes;
+    static_assert(CubeK * Columns <= BankBytes);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-    TileLeft<F, M, K> lhs;
-    TileLeftScale<S, M, K / Group> lhs_codes;
-    TileRight<F, K, Columns> rhs;
-    TileRightScale<S, K / Group, Columns> rhs_codes;
-    TASSIGN(lhs, 0);
-    TASSIGN(lhs_codes, GetScaleAddr(lhs.data()));
-    TASSIGN(rhs, 0);
-    TASSIGN(rhs_codes, GetScaleAddr(rhs.data()));
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     for (int step = 0; step < Steps; ++step) {
         const int stage = step % Stages;
-        const int k = step * K;
         MatNZ<F, K, Columns> w1, w3;
         TASSIGN(w1, Layout::Weights + stage * K * Columns);
         TASSIGN(w3, Layout::Weights + (Stages + stage) * K * Columns);
-        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-        TEXTRACT(lhs, activation, 0, k);
-        TEXTRACT(lhs_codes, a_scale, 0, k / Group);
         wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage);
-        TEXTRACT(rhs, w1, 0, 0);
-        TEXTRACT(rhs_codes, scale1, k / Group, 0);
-        set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage);
-        set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-        if (step == 0) TMATMUL_MX(gate, lhs, lhs_codes, rhs, rhs_codes);
-        else TMATMUL_MX(gate, gate, lhs, lhs_codes, rhs, rhs_codes);
-        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-        wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage + LaneEventOffset);
-        TEXTRACT(rhs, w3, 0, 0);
-        TEXTRACT(rhs_codes, scale3, k / Group, 0);
+        for (int local = 0; local < K; local += CubeK) {
+            const int k = step * K + local;
+            TileLeft<F, M, CubeK> lhs;
+            TileLeftScale<S, M, CubeK / Group> lhs_codes;
+            TileRight<F, CubeK, Columns> rhs1, rhs3;
+            TileRightScale<S, CubeK / Group, Columns> rhs1_codes, rhs3_codes;
+            TASSIGN(lhs, local / CubeK * BankBytes);
+            TASSIGN(lhs_codes, GetScaleAddr(lhs.data()));
+            TASSIGN(rhs1, 0);
+            TASSIGN(rhs3, BankBytes);
+            TASSIGN(rhs1_codes, GetScaleAddr(rhs1.data()));
+            TASSIGN(rhs3_codes, GetScaleAddr(rhs3.data()));
+            // The intervening W1 uses the other L0A bank and retires
+            // the previous W3 read before this bank is reused.
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            TEXTRACT(lhs, activation, 0, k);
+            TEXTRACT(lhs_codes, a_scale, 0, k / Group);
+            TEXTRACT(rhs1, w1, local, 0);
+            TEXTRACT(rhs1_codes, scale1, k / Group, 0);
+            if (local + CubeK == K) set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            if (k == 0) TMATMUL_MX(gate, lhs, lhs_codes, rhs1, rhs1_codes);
+            else TMATMUL_MX(gate, gate, lhs, lhs_codes, rhs1, rhs1_codes);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            // Load W3 into its own L0B bank while W1 is multiplying.
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            if (local == 0) wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage + LaneEventOffset);
+            TEXTRACT(rhs3, w3, local, 0);
+            TEXTRACT(rhs3_codes, scale3, k / Group, 0);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            if (k == 0) TMATMUL_MX(up, lhs, lhs_codes, rhs3, rhs3_codes);
+            else TMATMUL_MX(up, up, lhs, lhs_codes, rhs3, rhs3_codes);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+        }
         set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage + LaneEventOffset);
-        set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-        if (step == 0) TMATMUL_MX(up, lhs, lhs_codes, rhs, rhs_codes);
-        else TMATMUL_MX(up, up, lhs, lhs_codes, rhs, rhs_codes);
-        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     }
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
     using Left = Tile<TileType::Vec, float, M, Layout::Left>;

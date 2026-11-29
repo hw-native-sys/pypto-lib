@@ -31,6 +31,10 @@ namespace dsv41::aux::lm_projection {
 
 namespace dsv41::aux::lm_projection {
 
+struct NoTileConsumer {
+    static constexpr bool Enabled = false;
+};
+
 #ifdef __DAV_CUBE__
 template <int NT, bool Packed, bool Deep>
 struct StreamedVocab {
@@ -82,7 +86,7 @@ struct StreamedVocab {
     }
 
     __aicore__ static void run(__gm__ bfloat16_t* hidden, __gm__ bfloat16_t* weight, Acc<NT>& acc,
-                                 bool first, bool primed)
+                                 bool first, bool primed, __gm__ bfloat16_t* next_weight)
     {
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
@@ -126,6 +130,12 @@ struct StreamedVocab {
                 set_flag(PIPE_MTE1, PIPE_MTE2, ready);
                 wait_flag(PIPE_MTE1, PIPE_MTE2, ready);
                 prefetch(hidden, weight, step + Slots, slot, first, false);
+            } else if (next_weight != nullptr) {
+                // The current tile will not read this L1 slot again. Begin
+                // the next vocab tile while Fixpipe and its argmax retire.
+                set_flag(PIPE_MTE1, PIPE_MTE2, ready);
+                wait_flag(PIPE_MTE1, PIPE_MTE2, ready);
+                load_weights(next_weight, slot, slot);
             }
         }
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
@@ -179,14 +189,18 @@ __aicore__ inline void prime(__gm__ int64_t* args, uint64_t slabs)
     else prime_first_tile<VocabTile, Packed, Deep>(weight);
 }
 
-template <int NT, bool Packed, bool Deep>
-__aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bool primed, uint64_t slabs)
+template <int NT, bool Packed, bool Deep, typename TileConsumer>
+__aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bool primed, uint64_t slabs,
+                                      bool prepare_next, const TileConsumer& consumer)
 {
+    if constexpr (TileConsumer::Enabled) consumer.template stage<NT>(col, tile);
     Acc<NT> acc;
     TASSIGN(acc, 0);
     auto* hidden = data<bfloat16_t>(args, 0);
     auto* weight = weight_tile<Packed>(args, slabs, col, tile);
-    StreamedVocab<NT, Packed, Deep>::run(hidden, weight, acc, tile == 0, primed && tile == 0);
+    __gm__ bfloat16_t* next = nullptr;
+    if (prepare_next) next = weight_tile<Packed>(args, slabs, col + get_block_num() * VocabTile, tile + 1);
+    StreamedVocab<NT, Packed, Deep>::run(hidden, weight, acc, tile == 0, primed, next);
     if (args[9] == 2) {
         int rows = args[8];
         TileAcc<float, M, NT, DYNAMIC, NT> prefix(rows);
@@ -198,6 +212,7 @@ __aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bo
         set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
         wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
         TSTORE(dst, prefix);
+        if constexpr (TileConsumer::Enabled) consumer.template consume_cube<NT>(acc, tile);
         return;
     }
     using Lane = Tile<TileType::Vec, float, M, NT / 2>;
@@ -223,36 +238,48 @@ __aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bo
 }
 #endif
 
-template <bool Packed, bool Deep>
-__aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed, uint64_t slabs)
+template <bool Packed, bool Deep, typename TileConsumer = NoTileConsumer>
+__aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed, uint64_t slabs,
+                                     const TileConsumer& consumer = {})
 {
     if (args[9] == 2) {
 #ifdef __DAV_VEC__
-        return;
-#else
+        if constexpr (!TileConsumer::Enabled) return;
+#endif
         auto* active = data<int32_t>(args, 5);
         dcci(active, SINGLE_CACHE_LINE);
         if (*active != args[8]) return;
-#endif
     }
     int size = args[7];
     int tasks = (size + VocabTile - 1) / VocabTile;
     int block = get_block_idx();
 #ifdef __DAV_VEC__
-    WorkerWinners<M> winners;
+    WorkerWinners<TileConsumer::Enabled ? 1 : M> winners;
 #endif
     int tile = 0;
+#ifdef __DAV_CUBE__
+    bool next_primed = primed;
+#endif
     for (int task = block; task < tasks; task += get_block_num(), ++tile) {
         int col = task * VocabTile;
         int width = size - col;
 #ifdef __DAV_CUBE__
-        if (width == 32) streamed_cube<32, Packed, Deep>(args, col, tile, primed, slabs);
-        else if (width == 64) streamed_cube<64, Packed, Deep>(args, col, tile, primed, slabs);
-        else streamed_cube<VocabTile, Packed, Deep>(args, col, tile, primed, slabs);
+        // The last short panel uses a different L1 layout and primes itself.
+        const bool prepare_next = Packed && width - get_block_num() * VocabTile >= VocabTile;
+        if (width == 32) streamed_cube<32, Packed, Deep>(args, col, tile, next_primed, slabs, false, consumer);
+        else if (width == 64) streamed_cube<64, Packed, Deep>(args, col, tile, next_primed, slabs, false, consumer);
+        else streamed_cube<VocabTile, Packed, Deep>(args, col, tile, next_primed, slabs, prepare_next, consumer);
+        next_primed = prepare_next;
 #elif defined(__DAV_VEC__)
-        if (width == 32) vector<32>(args, col, winners, tile);
-        else if (width == 64) vector<64>(args, col, winners, tile);
-        else vector<VocabTile>(args, col, winners, tile);
+        if constexpr (TileConsumer::Enabled) {
+            if (width == 32) consumer.template consume_vector<32>(col, tile, winners);
+            else if (width == 64) consumer.template consume_vector<64>(col, tile, winners);
+            else consumer.template consume_vector<VocabTile>(col, tile, winners);
+        } else {
+            if (width == 32) vector<32>(args, col, winners, tile);
+            else if (width == 64) vector<64>(args, col, winners, tile);
+            else vector<VocabTile>(args, col, winners, tile);
+        }
 #endif
     }
 #ifdef __DAV_CUBE__
@@ -263,9 +290,12 @@ __aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed, uint64_t 
             wait_intra_block(PIPE_FIX, free + LaneEventOffset);
         }
     }
+    if constexpr (TileConsumer::Enabled) consumer.retire(tile);
     pipe_barrier(PIPE_ALL);
 #elif defined(__DAV_VEC__)
-    winners.publish(data<float>(args, 3), data<int32_t>(args, 4), block * 2 + get_subblockid(), 2 * get_block_num(), args[8]);
+    if constexpr (TileConsumer::Enabled) consumer.publish(winners);
+    else winners.publish(data<float>(args, 3), data<int32_t>(args, 4), block * 2 + get_subblockid(),
+                         2 * get_block_num(), args[8]);
 #endif
 }
 
@@ -288,7 +318,8 @@ static_assert(sizeof(LmHeadArgs) == 128);
 // the logits directly to the following Markov invocation.
 // A nonzero slab address opts into the offline, bit-preserving repack.
 // The projection packet and LmHeadArgs layout are identical on both paths.
-__aicore__ inline void run_lm_head(const __gm__ LmHeadArgs& args, uint64_t slabs)
+template <typename TileConsumer = lm_projection::NoTileConsumer>
+__aicore__ inline void run_lm_head(const __gm__ LmHeadArgs& args, uint64_t slabs, const TileConsumer& consumer = {})
 {
     const auto start = get_sys_cnt();
 #if defined(__DAV_CUBE__)
@@ -300,9 +331,9 @@ __aicore__ inline void run_lm_head(const __gm__ LmHeadArgs& args, uint64_t slabs
     if (role() == 1 && get_block_idx() < M) lm_rms::mk_aux_lm_rms(pointer<int64_t>(args.norm));
 #endif
     join();
-    if (slabs && args.emit_draft_logits != 0) lm_projection::run_streamed<true, true>(pointer<int64_t>(args.projection), true, slabs);
-    else if (slabs) lm_projection::run_streamed<true, false>(pointer<int64_t>(args.projection), true, slabs);
-    else lm_projection::run_streamed<false, false>(pointer<int64_t>(args.projection), true, 0);
+    if (slabs && args.emit_draft_logits != 0) lm_projection::run_streamed<true, true>(pointer<int64_t>(args.projection), true, slabs, consumer);
+    else if (slabs) lm_projection::run_streamed<true, false>(pointer<int64_t>(args.projection), true, slabs, consumer);
+    else lm_projection::run_streamed<false, false>(pointer<int64_t>(args.projection), true, 0, consumer);
     if (args.emit_draft_logits == 0) wait_vocab_workers();
     else join();
     if (args.emit_draft_logits == 0) {

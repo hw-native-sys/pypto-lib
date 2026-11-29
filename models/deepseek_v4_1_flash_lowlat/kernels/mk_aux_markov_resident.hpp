@@ -10,7 +10,7 @@
 
 #pragma once
 
-#include "mk_aux_vocab.hpp"
+#include "mk_aux_lm_head_resident.hpp"
 
 #define get_block_idx(args) get_block_idx()
 #define get_block_num(args) get_block_num()
@@ -41,11 +41,11 @@ template <int NT>
 using MarkovWeight = typename VocabPanelPipeline<NT, Rank>::BM;
 
 template <int NT>
-__aicore__ inline void prime_panel(__gm__ bfloat16_t* weight, int tile)
+__aicore__ inline void prime_panel(__gm__ bfloat16_t* weight, int tile, int base = 0)
 {
     for (int part = 0; part < 2; ++part) {
         MarkovWeight<NT> panel;
-        TASSIGN(panel, EmbeddingBytes + tile * TileWeightBytes + part * Chunk * NT * sizeof(bfloat16_t));
+        TASSIGN(panel, base + EmbeddingBytes + tile * TileWeightBytes + part * Chunk * NT * sizeof(bfloat16_t));
         GM<bfloat16_t, Chunk, NT, Layout::DN> source(weight + part * Chunk, {Chunk, NT}, {Rank, NT});
         TLOAD<TLoadL2Hint::NotAllocKeep>(panel, source);
     }
@@ -67,12 +67,10 @@ __aicore__ inline void prime(__gm__ int64_t* args)
 }
 
 template <int NT>
-__aicore__ inline void score_retained(int tile)
+__aicore__ inline void project_retained(Acc<NT>& acc, int tile, int base)
 {
     MatNZ<bfloat16_t, M, Chunk> embedding;
     MarkovWeight<NT> panel;
-    Acc<NT> acc;
-    TASSIGN(acc, 0);
     set_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -81,8 +79,8 @@ __aicore__ inline void score_retained(int tile)
         TileRight<bfloat16_t, Chunk, NT> b;
         TASSIGN(a, half * VocabL0SlotBytes);
         TASSIGN(b, half * VocabL0SlotBytes);
-        TASSIGN(panel, EmbeddingBytes + tile * TileWeightBytes + half * Chunk * NT * sizeof(bfloat16_t));
-        TASSIGN(embedding, half * M * Chunk * sizeof(bfloat16_t));
+        TASSIGN(panel, base + EmbeddingBytes + tile * TileWeightBytes + half * Chunk * NT * sizeof(bfloat16_t));
+        TASSIGN(embedding, base + half * M * Chunk * sizeof(bfloat16_t));
         TMOV(a, embedding);
         TMOV(b, panel);
         set_flag(PIPE_MTE1, PIPE_M, event);
@@ -94,13 +92,18 @@ __aicore__ inline void score_retained(int tile)
             TMATMUL_ACC(acc, acc, a, b);
         }
     }
+}
+
+template <int NT>
+__aicore__ inline void publish_bias(Acc<NT>& acc, int tile, bool wait_credit)
+{
     using Payload = Tile<TileType::Vec, float, M, NT / 2>;
     Payload logits;
     const int slot = tile % 2;
     const int ready = Ready + 2 * slot;
     const int credit = Free + 2 * slot;
     TASSIGN(logits, slot * M * (VocabTile / 2) * sizeof(float));
-    if (tile >= 2) {
+    if (wait_credit && tile >= 2) {
         wait_intra_block(PIPE_FIX, credit);
         wait_intra_block(PIPE_FIX, credit + LaneEventOffset);
     }
@@ -113,18 +116,32 @@ __aicore__ inline void score_retained(int tile)
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
 }
 
+template <int NT>
+__aicore__ inline void score_retained(int tile)
+{
+    Acc<NT> acc;
+    TASSIGN(acc, 0);
+    project_retained(acc, tile, 0);
+    publish_bias(acc, tile, true);
+}
+
+__aicore__ inline void load_embedding(__gm__ int64_t* args, int base)
+{
+    auto* input = data<bfloat16_t>(args, 0);
+    for (int part = 0; part < 2; ++part) {
+        MatNZ<bfloat16_t, M, Chunk> embedding;
+        TASSIGN(embedding, base + part * M * Chunk * sizeof(bfloat16_t));
+        GM<bfloat16_t, M, Chunk> src(input + part * Chunk, {M, Chunk}, {M, Rank});
+        TLOAD(embedding, src);
+    }
+}
+
 __aicore__ inline void run_retained(__gm__ int64_t* args)
 {
     auto* enabled = data<int32_t>(args, 5);
     dcci(enabled, SINGLE_CACHE_LINE);
     if (*enabled == 0) return;
-    auto* input = data<bfloat16_t>(args, 0);
-    for (int part = 0; part < 2; ++part) {
-        MatNZ<bfloat16_t, M, Chunk> embedding;
-        TASSIGN(embedding, part * M * Chunk * sizeof(bfloat16_t));
-        GM<bfloat16_t, M, Chunk> src(input + part * Chunk, {M, Chunk}, {M, Rank});
-        TLOAD(embedding, src);
-    }
+    load_embedding(args, 0);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     const int size = args[7];
@@ -161,6 +178,86 @@ struct MarkovArgs {
     uint64_t receipt;
 };
 static_assert(sizeof(MarkovArgs) == 408);
+
+struct DraftFirstMarkov {
+    static constexpr bool Enabled = true;
+    static constexpr int DraftLogitsUb = 16 * 1024;
+    static constexpr int SlotBytes = M * (markov_projection::VocabTile / 2) * sizeof(float);
+    __gm__ int64_t* args;
+
+#ifdef __DAV_CUBE__
+    // The draft LM uses at most 432 KiB for three activation/weight
+    // slots. The predecessor and its current bias weights fit above it.
+    static constexpr int MarkovL1 = lm_projection::StreamedVocab<markov_projection::VocabTile, true, true>::ActivationBytes
+        + 3 * lm_projection::StreamedVocab<markov_projection::VocabTile, true, true>::WeightPanelBytes;
+    static_assert(MarkovL1 + markov_projection::EmbeddingBytes + markov_projection::TileWeightBytes <= 512 * 1024);
+    static_assert(MarkovL1 >= lm_projection::StreamedVocab<markov_projection::VocabTile, false, false>::ActivationBytes
+        + 2 * lm_projection::StreamedVocab<markov_projection::VocabTile, false, false>::WeightPanelBytes);
+
+    template <int NT>
+    __aicore__ inline void stage(int col, int tile) const
+    {
+        if (tile == 0) markov_projection::load_embedding(args, MarkovL1);
+        auto* weight = data<bfloat16_t>(args, 1) + col * markov_projection::Rank;
+        markov_projection::prime_panel<NT>(weight, 0, MarkovL1);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
+    }
+
+    template <int NT>
+    __aicore__ inline void consume_cube(Acc<NT>& logits, int tile) const
+    {
+        using namespace markov_projection;
+        const int slot = tile % 2;
+        if (tile >= 2) {
+            wait_intra_block(PIPE_FIX, Free + 2 * slot);
+            wait_intra_block(PIPE_FIX, Free + 2 * slot + LaneEventOffset);
+        }
+        using Payload = Tile<TileType::Vec, float, M, NT / 2>;
+        Payload base;
+        TASSIGN(base, DraftLogitsUb + slot * SlotBytes);
+        TINSERT<Payload, Acc<NT>, AccToVecMode::DualModeSplitN>(base, logits, 0, 0);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
+        Acc<NT> bias;
+        TASSIGN(bias, 0);
+        project_retained(bias, 0, MarkovL1);
+        publish_bias(bias, tile, false);
+        PtoSetWaitFlag<PIPE_MTE1, PIPE_MTE2>();
+    }
+
+    __aicore__ inline void retire(int tiles) const
+    {
+        using namespace markov_projection;
+        for (int slot = 0; slot < 2 && slot < tiles; ++slot) {
+            wait_intra_block(PIPE_FIX, Free + 2 * slot);
+            wait_intra_block(PIPE_FIX, Free + 2 * slot + LaneEventOffset);
+        }
+    }
+#elif defined(__DAV_VEC__)
+    template <int NT>
+    __aicore__ inline void consume_vector(int col, int tile, WorkerWinners<1>& winners) const
+    {
+        using namespace markov_projection;
+        constexpr int Half = NT / 2;
+        const int slot = tile % 2;
+        using Payload = Tile<TileType::Vec, float, M, Half>;
+        Payload base, bias;
+        TASSIGN(base, DraftLogitsUb + slot * SlotBytes);
+        TASSIGN(bias, slot * SlotBytes);
+        wait_intra_block(PIPE_S, Ready + 2 * slot);
+        PtoSetWaitFlag<PIPE_S, PIPE_V>();
+        const int token_base = static_cast<int32_t>(args[6]) + col + get_subblockid() * Half;
+        winners.update<Half, true>((__ubuf__ float*)bias.data(), (__ubuf__ float*)base.data(), token_base, 1,
+                                  tile == 0);
+        set_intra_block(PIPE_S, Free + 2 * slot);
+    }
+
+    __aicore__ inline void publish(WorkerWinners<1>& winners) const
+    {
+        winners.publish(data<float>(args, 3), data<int32_t>(args, 4), 2 * get_block_idx() + get_subblockid(),
+                        2 * get_block_num(), 1);
+    }
+#endif
+};
 
 #if defined(__DAV_VEC__)
 __aicore__ inline void markov_embed(const __gm__ MarkovArgs& args, int step)
@@ -253,7 +350,7 @@ __aicore__ inline void overlap_markov_join(const __gm__ MarkovArgs& args, int st
 
 // One 32-triplet native MIX invocation. Each of the five phases owns a
 // separate mailbox row so a faster peer cannot overwrite a live winner.
-__aicore__ inline void run_markov(const __gm__ MarkovArgs& args)
+__aicore__ inline void run_markov(const __gm__ MarkovArgs& args, bool first_ready = false)
 {
     const auto start = get_sys_cnt();
 #if defined(__DAV_CUBE__)
@@ -261,10 +358,11 @@ __aicore__ inline void run_markov(const __gm__ MarkovArgs& args)
     if (retain) markov_projection::prime(pointer<int64_t>(args.score[0]));
 #endif
 #if defined(__DAV_VEC__)
-    if (role() == 2 && get_block_idx() == 0) markov_embed(args, 0);
+    if (first_ready) overlap_markov_join(args, 0);
+    if (role() == 2 && get_block_idx() == 0) markov_embed(args, first_ready ? 1 : 0);
 #endif
     join();
-    for (int step = 0; step < Steps; ++step) {
+    for (int step = first_ready ? 1 : 0; step < Steps; ++step) {
 #if defined(__DAV_CUBE__)
         if (retain) markov_projection::run_retained(pointer<int64_t>(args.score[step]));
         else

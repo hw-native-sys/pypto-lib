@@ -199,7 +199,7 @@ __tf__ __aicore__ inline void softmax(
     auto* stat = (__ubuf__ float*)__cce_get_tile_ptr(statistics);
     __VEC_SCOPE__ {
         MaskReg lanes = pset_b32(PAT_VL32);
-        MaskReg one = pset_b32(PAT_VL1);
+        MaskReg pair = pset_b32(PAT_VL2);
         RegTensor<int32_t> ids;
         RegTensor<float> zero, invalid;
         vlds(ids, mask, 0, NORM);
@@ -219,8 +219,9 @@ __tf__ __aicore__ inline void softmax(
             vexp(x, x, lanes, MODE_ZEROING);
             vsel(x, x, zero, visible);
             vcadd(sum, x, lanes, MODE_ZEROING);
-            vsts(max, stat, head * StatWidth, ONEPT_B32, one);
-            vsts(sum, stat, head * StatWidth + 1, ONEPT_B32, one);
+            RegTensor<float> stats, unused;
+            vintlv(stats, unused, max, sum);
+            vsts(stats, stat, head * StatWidth, NORM_B32, pair);
             vcvt(bf, x, lanes, ROUND_R, RS_DISABLE, PART_EVEN);
             vsts(bf, prob, head * Keys, PK_B32, lanes);
         }
