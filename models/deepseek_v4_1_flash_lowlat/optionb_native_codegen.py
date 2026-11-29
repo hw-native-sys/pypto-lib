@@ -85,7 +85,22 @@ def generate_includes(artifact, output):
     split_hash = split_hash.replace("engram + hash_row * HashColumns)", "engram + hash_row * HashColumns + group)")
     prepare = (prepare[:first] + "#ifdef DSPARK_OPTIONB_FAST_PREPARE\n" + split_hash +
                "#else\n" + original_hash + "#endif\n" + prepare[last:])
+    first = prepare.index("    for (int job = block; job < 6 * M;")
+    last = prepare.index("#ifdef DSPARK_OPTIONB_FAST_PREPARE", first)
+    rope = prepare[first:last]
+    live_rope = rope.replace("job < 6 * M", "job < 6 * rows")
+    live_rope = live_rope.replace("job % M", "job % rows").replace("job / M", "job / rows")
+    live_rope = live_rope.replace("job * Rope", "(pack * M + row) * Rope")
+    live_rope = live_rope.replace("(job - 2 * M) * Rope", "((pack - 2) * M + row) * Rope")
+    prepare = prepare[:first] + "#ifdef DSPARK_OPTIONB_SHORT_ROPE\n" + live_rope + "#else\n" + rope + "#endif\n" + prepare[last:]
     (output / "optionb_native_generated_prepare.hpp").write_text(prepare)
+    mesh = (Path(__file__).parent / "kernels" / "optionb_mesh_ub.hpp").read_text()
+    residual_store = "    TSTORE(dest, x);\n"
+    if mesh.count(residual_store) != 1:
+        raise ValueError("The UB Mesh residual publication changed")
+    (output / "optionb_native_generated_mesh_ub.hpp").write_text(
+        mesh.replace(residual_store, residual_store + "    if (!panel.rms.normalized) return;\n")
+    )
     source_layer = (Path(__file__).parent / "kernels" / "mk_aux_source_layer_resident.hpp").read_text()
     signature = "__aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)"
     body = source_layer[source_layer.index(signature):source_layer.rindex("}  // namespace dsv41::aux")]
@@ -94,6 +109,10 @@ def generate_includes(artifact, output):
         raise ValueError("The source bridge no longer exposes the peer-exchange boundary")
     body = body.replace(signature, "template <typename Window>\n"
                         "__aicore__ inline void run_source_overlapped(const __gm__ SourceArgs& args, const Window& window)")
+    slot = "    const int block = get_block_idx();\n"
+    if body.count(slot) != 1:
+        raise ValueError("The source bridge no longer exposes its entry boundary")
+    body = body.replace(slot, slot + "    window.score_index();\n")
     scan_join = "    join();\n\n" + exchange
     if body.count(scan_join) != 1:
         raise ValueError("The source bridge no longer exposes the scan join")

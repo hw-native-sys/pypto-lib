@@ -8,9 +8,16 @@
 
 #pragma once
 
+#ifdef DSPARK_OPTIONB_OMIT_UNUSED_RMS
+#include "optionb_native_generated_mesh_ub.hpp"
+#else
 #include "kernels/optionb_mesh_ub.hpp"
+#endif
 
 namespace optionb {
+#ifdef __DAV_CUBE__
+__aicore__ inline void prime_attention(uint64_t packet, int block);
+#endif
 #ifdef __DAV_VEC__
 struct AcquireShard {
     __gm__ int32_t *flags;
@@ -102,7 +109,7 @@ struct JoinMesh {
 
 __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     uint64_t send, uint64_t post, uint64_t normalize, int block, int role, uint64_t notice,
-    uint32_t epoch, uint64_t squares, uint64_t tap = 0)
+    uint32_t epoch, uint64_t squares, uint64_t tap = 0, bool publish_next = false, uint64_t next_qkv = 0)
 {
     uint64_t ticks = 0;
 #ifdef __DAV_VEC__
@@ -118,13 +125,16 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     dcci(base, SINGLE_CACHE_LINE);
     const int expected = base[0] + args[14];
     const int rank = args[11], peers = args[12], slot = (expected - 1) % args[16];
-    auto *norm = reinterpret_cast<__gm__ int64_t *>(normalize);
     using dsv41::data;
-    const dsv41::mesh_prenorm::resident::ResidentRms rms{
+    dsv41::mesh_prenorm::resident::ResidentRms rms{};
+    if (normalize) {
+        auto *norm = reinterpret_cast<__gm__ int64_t *>(normalize);
+        rms = {
         mesh_data<float>(args, 10), data<bfloat16_t>(norm, 2), data<bfloat16_t>(norm, 4),
         data<dsv41::F>(norm, 5), data<uint8_t>(norm, 6),
         static_cast<uint16_t>(*data<int32_t>(norm, 3)), *reinterpret_cast<__gm__ float *>(norm + 9),
-    };
+        };
+    }
     const dsv41::mesh_ub::MeshPanel panel{
         mesh_data<bfloat16_t>(args, 0), mesh_data<bfloat16_t>(args, 1),
         mesh_data<float>(args, 3), mesh_data<float>(args, 8), mesh_data<float>(args, 4),
@@ -137,9 +147,18 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
         JoinMesh{worker, tap, ticks}, RetireMesh{});
 #else
     dsv41::mesh_ub::release_acquired_shards();
-    join();
+    if (normalize) join();
+#ifdef DSPARK_OPTIONB_LATE_WEIGHT
+    if (next_qkv) prime_attention(next_qkv, block);
 #endif
-    join();
+#endif
+    if (publish_next) {
+#ifdef __DAV_VEC__
+        dsv41::mesh_publication::publish_rms();
+#endif
+    } else {
+        join();
+    }
     return ticks;
 }
 } // namespace optionb

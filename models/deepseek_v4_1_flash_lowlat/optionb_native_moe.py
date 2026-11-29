@@ -33,7 +33,7 @@ def workspace(rank):
             for dtype, entries in shapes.items() for name, shape in entries.items()}
 
 
-def bind(packets, w, q, layer, weights, active, rows, draft, rank):
+def bind(packets, w, q, layer, weights, active, rows, draft, rank, split_w13=False):
     experts, topk = (128, 3) if draft else (384, 6)
     wide = "w2_160" in weights
     w2 = weights["w2_160"] if wide else weights["w2"]
@@ -58,4 +58,4 @@ def bind(packets, w, q, layer, weights, active, rows, draft, rank):
     down = packets.add((w["routed_data"], w["routed_codes"], w2, layer("ffn_s2"),
                         w["experts"], w["counts"], w["reverse"], w["shared_output"], w["wire"],
                         ROUTED, WIDTH, ROUTES, WIDTH // (32 if wide else 8), rows, topk, 1))
-    return packets.add((bound, route, activation, down))
+    return packets.add((bound, route, activation, down, int(split_w13)))

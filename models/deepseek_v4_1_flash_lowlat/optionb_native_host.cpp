@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 
 #include "optionb_native_device.hpp"
+#include "optionb_native_target.hpp"
 #include "percounter_launch_barrier.h"
 #include "tensor.h"
 
@@ -37,6 +38,11 @@ extern "C" int native_mesh_partials()
 #else
     return 32;
 #endif
+}
+
+extern "C" int native_target_packet_version()
+{
+    return optionb::TargetVersion;
 }
 
 extern "C" void fill_tensor_layout(

@@ -82,6 +82,141 @@ __aicore__ inline void send_engram_values(const __gm__ EngramArgs &a, int link)
     dsv41::GM<int32_t, 1, 1> ready(peer_address(flag_slot(a.values, a.values.phase, a.values.rank), a.values, peer));
     pto::comm::TNOTIFY(ready, a.values.epoch, pto::comm::NotifyOp::Set);
 }
+
+#ifdef DSPARK_OPTIONB_FAST_ENGRAM
+namespace engram_resident {
+using namespace pto;
+constexpr int Width = 5120, Band = 640, Streams = 4, Rows = 6;
+constexpr int Step = 128, SumColumns = 8;
+using Hidden = Tile<TileType::Vec, float, 1, Width>;
+using Square = Tile<TileType::Vec, float, 1, Step>;
+
+__tf__ __aicore__ inline void square_hidden(Hidden::TileDType __in__ in, Square::TileDType __out__ out)
+{
+    auto *hidden = (__ubuf__ float *)__cce_get_tile_ptr(in);
+    auto *square = (__ubuf__ float *)__cce_get_tile_ptr(out);
+    __VEC_SCOPE__ {
+        const auto mask = pset_b32(PAT_ALL);
+        RegTensor<float> low, high, x, product;
+        vbr(low, 0.0f);
+        vbr(high, 0.0f);
+        for (uint16_t offset = 0; offset < Width; offset += Step) {
+            vlds(x, hidden, offset, NORM);
+            vmul(product, x, x, mask, MODE_ZEROING);
+            vadd(low, low, product, mask, MODE_ZEROING);
+            vlds(x, hidden, offset + 64, NORM);
+            vmul(product, x, x, mask, MODE_ZEROING);
+            vadd(high, high, product, mask, MODE_ZEROING);
+        }
+        vsts(low, square, 0, NORM_B32, mask);
+        vsts(high, square, 64, NORM_B32, mask);
+    }
+}
+
+template <int Elements>
+__aicore__ inline float sum_columns(int offset, int scratch)
+{
+    Tile<TileType::Vec, float, Elements / SumColumns, SumColumns> values;
+    Tile<TileType::Vec, float, 1, SumColumns> sums;
+    TASSIGN(values, offset);
+    TASSIGN(sums, scratch);
+    TCOLSUM(sums, values);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    float result = 0.0f;
+#pragma unroll
+    for (int i = 0; i < SumColumns; ++i) result += sums.GetValue(i);
+    return result;
+}
+
+__aicore__ inline void dot(const __gm__ EngramArgs &a, int item)
+{
+    auto *args = pointer<int64_t>(a.dot);
+    const int row = item / Streams, channel = item % Streams;
+    constexpr int Raw = Width * sizeof(float), Key = Raw + Band * sizeof(bfloat16_t);
+    constexpr int Gain = Key + Band * sizeof(float), Work = Gain + Band * sizeof(float);
+    constexpr int Sums = Work + Band * sizeof(float);
+    using FloatBand = Tile<TileType::Vec, float, 1, Band>;
+    using WireBand = Tile<TileType::Vec, bfloat16_t, 1, Band>;
+    Hidden hidden;
+    WireBand raw;
+    FloatBand slice, key, gain, work;
+    Square xsq;
+    TASSIGN(hidden, 0);
+    TASSIGN(raw, Raw);
+    TASSIGN(slice, a.values.rank * Band * sizeof(float));
+    TASSIGN(key, Key);
+    TASSIGN(gain, Gain);
+    TASSIGN(work, Work);
+    TASSIGN(xsq, Work);
+    dsv41::GM<float, 1, Width> source(dsv41::data<float>(args, 1) + item * Width);
+    dsv41::GM<float, 1, Band> scale(dsv41::data<float>(args, 2) + channel * Width + a.values.rank * Band);
+    dsv41::GM<bfloat16_t, 1, Band> encoded(dsv41::data<bfloat16_t>(args, 0) + (row * (Streams + 1) + channel) * Band);
+    TLOAD(hidden, source);
+    TLOAD(gain, scale);
+    TLOAD(raw, encoded);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    TCVT(key, raw, RoundMode::CAST_NONE);
+    TMUL(work, key, key);
+    const float key_square = sum_columns<Band>(Work, Sums);
+    TMUL(work, slice, gain);
+    TMUL(work, work, key);
+    const float product = sum_columns<Band>(Work, Sums);
+    square_hidden(hidden.data(), xsq.data());
+    const float hidden_square = sum_columns<Step>(Work, Sums);
+    const uint32_t kbits = __builtin_bit_cast(uint32_t, key_square);
+    const uint32_t dbits = __builtin_bit_cast(uint32_t, product);
+    const uint32_t xbits = __builtin_bit_cast(uint32_t, hidden_square);
+    const uint64_t pair = kbits | (static_cast<uint64_t>(dbits) << 32);
+    __builtin_cce_st_dev(pair, pointer<uint64_t>(a.local_stats) + 8 * item, 0);
+    __builtin_cce_st_dev(pair, pointer<uint64_t>(a.packed_stats) + item, 0);
+    __builtin_cce_st_dev(xbits, dsv41::data<uint32_t>(args, 5) + 16 * item, 0);
+}
+
+__aicore__ inline void apply(const __gm__ EngramArgs &a, int worker)
+{
+    auto *args = pointer<int64_t>(a.apply);
+    const auto &mesh = a.values;
+    const int peer = worker % mesh.ranks;
+    const int band = peer * Band;
+    const bool local = peer == mesh.rank;
+    auto *x = dsv41::data<float>(args, 1);
+    auto *gates = dsv41::data<float>(args, 2);
+    auto *out = dsv41::data<float>(args, 5);
+    auto *value = local ? dsv41::data<bfloat16_t>(args, 3) + Streams * Band
+                        : pointer<bfloat16_t>(mesh.inbox) + ((mesh.phase * mesh.ranks + peer) * Rows) * Band;
+    const int stride = local ? (Streams + 1) * Band : Band;
+    Tile<TileType::Vec, float, 1, Band> src, update;
+    Tile<TileType::Vec, bfloat16_t, 1, Band> wire;
+    TASSIGN(src, 0);
+    TASSIGN(update, Band * sizeof(float));
+    TASSIGN(wire, 2 * Band * sizeof(float));
+    for (int row = worker / mesh.ranks; row < Rows * Streams; row += 64 / mesh.ranks) {
+        dsv41::GM<float, 1, Band> original(x + row * Width + band);
+        dsv41::GM<float, 1, Band> output(out + row * Width + band);
+        dsv41::GM<bfloat16_t, 1, Band> payload(value + row / Streams * stride);
+        const auto gate_bits = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t *>(gates + 16 * row), 0);
+        const float gate = __builtin_bit_cast(float, static_cast<uint32_t>(gate_bits));
+        TLOAD(src, original);
+        TLOAD(wire, payload);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        TCVT(update, wire, RoundMode::CAST_NONE);
+        TMULS(update, update, gate);
+        TADD(update, update, src);
+        TCVT(wire, update, RoundMode::CAST_RINT);
+        TCVT(update, wire, RoundMode::CAST_NONE);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        TSTORE(output, update);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    }
+}
+
+} // namespace engram_resident
+#endif
 #endif
 
 __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
@@ -90,6 +225,9 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
     const int lane = role();
 #ifdef __DAV_VEC__
     if (lane == 1 && block < 24) {
+#ifdef DSPARK_OPTIONB_FAST_ENGRAM
+        engram_resident::dot(a, block);
+#else
         engram_squares::optionb_engram_squares(pointer<int64_t>(a.squares));
         set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
@@ -101,6 +239,7 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
         const auto low = static_cast<uint32_t>(__builtin_cce_ld_dev(from, 0));
         const auto high = static_cast<uint32_t>(__builtin_cce_ld_dev(from + 1, 0));
         __builtin_cce_st_dev(low | (static_cast<uint64_t>(high) << 32), to, 0);
+#endif
 #endif
     }
     if (lane == 2) send_engram_values(a, block);
@@ -138,8 +277,12 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
     join();
 #ifdef __DAV_VEC__
     // The stats release on every peer follows the joined value send.
+#if defined(DSPARK_OPTIONB_FAST_ENGRAM)
+    engram_resident::apply(a, 2 * block + lane - 1);
+#else
     if (a.bank == 0) engram_apply::optionb_engram_apply(pointer<int64_t>(a.apply));
     else engram_apply_1::optionb_engram_apply_1(pointer<int64_t>(a.apply));
+#endif
 #endif
     join();
 }

@@ -283,7 +283,8 @@ class NativeSegments:
                                   draft=draft, unified=unified)
         hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows, cached=unified)
         if unified:
-            mk2 = optionb_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft, self.rank.rank)
+            mk2 = optionb_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft,
+                                          self.rank.rank, self.split_w13)
         else:
             mk2 = self.packets.add((
                 w["attn_z"], w["attn_sq"], layer("ffn_norm"), active, q["ones"], layer("ffn_router"),

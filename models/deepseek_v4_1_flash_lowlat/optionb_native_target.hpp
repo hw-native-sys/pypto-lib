@@ -11,7 +11,7 @@
 #include "optionb_native_device.hpp"
 
 namespace optionb {
-constexpr uint32_t TargetVersion = 3;
+constexpr uint32_t TargetVersion = 4;
 
 struct TargetLayer {
     ResidentLayerPacket layer;
@@ -36,9 +36,10 @@ struct TargetPacket {
     uint64_t hc_notice;
     uint64_t hc_squares;
     uint64_t hc_epoch;
+    uint64_t head_slabs;
 };
 
-static_assert(sizeof(TargetLayer) == 128 && sizeof(TargetPacket) == 120);
+static_assert(sizeof(TargetLayer) == 128 && sizeof(TargetPacket) == 128);
 } // namespace optionb
 
 #ifdef __CCE_AICORE__
@@ -69,11 +70,19 @@ using ::dsv41::GM;
 #include "kernels/mxfp8_projection_m16.cpp"
 #undef kernel_entry
 }
+#ifdef DSPARK_OPTIONB_SOURCE_SCORE
+#pragma push_macro("get_block_idx")
+#undef get_block_idx
+#define get_block_idx(args) 0
+#endif
 namespace index_score {
 #define kernel_entry optionb_index_score
 #include "kernels/bf16_proj_fast.cpp"
 #undef kernel_entry
 }
+#ifdef DSPARK_OPTIONB_SOURCE_SCORE
+#pragma pop_macro("get_block_idx")
+#endif
 #undef get_block_idx
 #undef get_block_num
 #endif
@@ -82,17 +91,22 @@ struct SourceBridge {
     const __gm__ TargetLayer &layer;
     uint64_t &source_ticks;
 
-    __aicore__ inline bool operator()(const WindowDuringSource &window) const
+    __aicore__ inline bool operator()(WindowDuringSource window) const
     {
         if (!layer.source) return false;
         const auto started = get_sys_cnt();
 #ifdef __DAV_CUBE__
         index_project::optionb_index_project(pointer<int64_t>(layer.source_query));
+#if !defined(DSPARK_OPTIONB_SOURCE_SCORE)
         index_score::optionb_index_score(pointer<int64_t>(layer.source_score));
+#endif
 #endif
         join();
         const auto &args = *pointer<const dsv41::aux::SourceArgs>(layer.source);
 #ifdef DSPARK_OPTIONB_SOURCE_OVERLAP
+#ifdef DSPARK_OPTIONB_SOURCE_SCORE
+        window.score = layer.source_score;
+#endif
         dsv41::aux::run_source_overlapped(args, window);
 #else
         dsv41::aux::run_source_layer(args);
@@ -108,12 +122,13 @@ struct SourceBridge {
 
 #ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
 __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArgs &head,
-                                              uint64_t draft, int block, int role)
+                                              uint64_t slabs, uint64_t draft, int block, int role)
 {
     using namespace dsv41::aux;
     const auto start = get_sys_cnt();
 #ifdef __DAV_CUBE__
-    lm_projection::prime(pointer<int64_t>(head.projection));
+    if (slabs) lm_projection::prime<true, false>(pointer<int64_t>(head.projection), slabs);
+    else lm_projection::prime<false, false>(pointer<int64_t>(head.projection), 0);
 #elif defined(__DAV_VEC__)
     if (role == 1 && block < dsv41::M) lm_rms::mk_aux_lm_rms(pointer<int64_t>(head.norm));
     if (role == 2 && draft) draft_exchange(*pointer<const DraftArgs>(draft), block);
@@ -125,7 +140,8 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
         draft_rms_ahead::optionb_draft_rms_ahead(pointer<int64_t>(a.main_rms_all));
     }
 #endif
-    lm_projection::run_streamed(pointer<int64_t>(head.projection), true);
+    if (slabs) lm_projection::run_streamed<true, false>(pointer<int64_t>(head.projection), true, slabs);
+    else lm_projection::run_streamed<false, false>(pointer<int64_t>(head.projection), true, 0);
     wait_vocab_workers();
     vocab_join(head.select, head.mesh, head.rows, head.mesh.phase);
     finish(head.receipt, head.mesh.epoch, start);
@@ -138,12 +154,16 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     auto *layers = pointer<const TargetLayer>(packet->prefix.layers);
     auto *out = pointer<uint64_t>(packet->prefix.receipts) + (3 * cluster + role) * 16;
     const auto begin = get_sys_cnt();
+#if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
+    prime_attention(layers[0].layer.base.mk1, cluster);
+#endif
 #ifdef __DAV_VEC__
     if (role == 1 && cluster == 0) {
         auto *epoch = pointer<uint32_t>(packet->hc_epoch);
         *epoch = static_cast<uint32_t>(__builtin_cce_ld_dev(pointer<uint32_t>(packet->hc_notice), 0)) /
                  hc_overlap::CreditsPerEpoch + 1;
         dcci(epoch, SINGLE_CACHE_LINE);
+#ifndef DSPARK_OPTIONB_EARLY_SETUP
         auto *src = pointer<int32_t>(packet->epoch_source);
         auto *dst = pointer<int32_t>(packet->epoch_snapshot);
         for (int i = 0; i < 7; ++i) {
@@ -151,7 +171,17 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
             dst[i * 16] = src[i * 16];
             dcci(dst + i * 16, SINGLE_CACHE_LINE);
         }
+#endif
     }
+#ifdef DSPARK_OPTIONB_EARLY_SETUP
+    if (role == 2 && cluster >= 12 && cluster < 19) {
+        const int offset = (cluster - 12) * 16;
+        auto *src = pointer<uint32_t>(packet->epoch_source) + offset;
+        auto *dst = pointer<uint32_t>(packet->epoch_snapshot) + offset;
+        const auto value = static_cast<uint32_t>(__builtin_cce_ld_dev(src, 0));
+        __builtin_cce_st_dev(value, dst, 0);
+    }
+#endif
     if (role == 2 && cluster < 12) {
         auto *epochs = pointer<int32_t>(packet->epoch_source);
         constexpr int source_layers[] = {2, 8, 14, 20, 24, 28, 32, 36};
@@ -204,8 +234,16 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
 #pragma clang loop unroll(disable)
     for (uint32_t i = 0; i < 40; ++i) {
         const auto &layer = layers[i];
+#ifdef DSPARK_OPTIONB_EARLY_SETUP
+        const bool primed = i == 0 || layer.engram;
+#else
+        constexpr bool primed = false;
+#endif
         if (layer.engram) {
             const auto start = get_sys_cnt();
+#if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
+            prime_attention(layer.layer.base.mk1, cluster);
+#endif
             dsv41::aux::run_engram(*pointer<const dsv41::aux::EngramArgs>(layer.engram));
             engram += get_sys_cnt() - start;
         }
@@ -220,13 +258,15 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
         }
         const uint64_t next = layer.layer.next_norm ? layers[i + 1].layer.base.mk1 : 0;
         taps += resident_layer<6, 384>(layer.layer, cluster, role, packet->hc_notice, hc_epoch + 2 * i,
-                                          packet->hc_squares, SourceBridge{layer, source}, i < 2 ? 0 : i < 20 ? 2 : 1, layer.tap, next, ahead);
+            packet->hc_squares, SourceBridge{layer, source}, i < 2 ? 0 : i < 20 ? 2 : 1, layer.tap, next, ahead,
+            primed);
     }
     const auto head = get_sys_cnt();
 #ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
-    target_head_with_draft(*pointer<const dsv41::aux::LmHeadArgs>(packet->head), packet->draft, cluster, role);
+    target_head_with_draft(*pointer<const dsv41::aux::LmHeadArgs>(packet->head), packet->head_slabs,
+                           packet->draft, cluster, role);
 #else
-    dsv41::aux::run_lm_head(*pointer<const dsv41::aux::LmHeadArgs>(packet->head));
+    dsv41::aux::run_lm_head(*pointer<const dsv41::aux::LmHeadArgs>(packet->head), packet->head_slabs);
 #endif
     const auto sampled = get_sys_cnt();
     if (packet->acceptance) {

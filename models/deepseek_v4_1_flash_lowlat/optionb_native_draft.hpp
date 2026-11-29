@@ -75,8 +75,9 @@ struct DraftArgs {
     uint64_t main_full;
     uint64_t main_rms_all;
     uint64_t context_quant_all;
+    uint64_t head_slabs;
 };
-static_assert(sizeof(DraftArgs) == 216);
+static_assert(sizeof(DraftArgs) == 224);
 
 #ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
 struct DraftDuringAccept {
@@ -136,9 +137,19 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     dcci(enabled, SINGLE_CACHE_LINE);
     if (*enabled != 1) return;
     const auto start = get_sys_cnt();
+    const auto *layers = pointer<const ResidentLayerPacket>(a.layers);
+#if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
+    prime_attention(layers[0].base.mk1, cluster);
+#endif
 #ifdef __DAV_VEC__
     if (role == 2 && cluster == 0) draft_identity::optionb_draft_identity(pointer<int64_t>(a.identity));
-    if (role == 2 && cluster < 5) draft_embed::optionb_draft_embed(pointer<int64_t>(a.embed));
+    if (role == 2 && cluster < 5) {
+#ifdef DSPARK_OPTIONB_WIDE_EMBED
+        embed_row(pointer<int64_t>(a.embed), cluster);
+#else
+        draft_embed::optionb_draft_embed(pointer<int64_t>(a.embed));
+#endif
+    }
 #endif
 #ifndef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
     join();
@@ -180,14 +191,18 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     }
 #endif
     context = get_sys_cnt() - start;
-    const auto *layers = pointer<const ResidentLayerPacket>(a.layers);
     for (int layer = 0; layer < 3; ++layer) {
         const uint64_t next = layers[layer].next_norm ? layers[layer + 1].base.mk1 : 0;
+#ifdef DSPARK_OPTIONB_EARLY_SETUP
+        const bool primed = layer == 0;
+#else
+        constexpr bool primed = false;
+#endif
         resident_layer<5, 128>(layers[layer], cluster, role, notice, epoch + 2 * layer,
-                                  squares, NoSourceBridge{}, 0, 0, next);
+                                  squares, NoSourceBridge{}, 0, 0, next, {}, primed);
     }
     const auto lm = get_sys_cnt();
-    dsv41::aux::run_lm_head(*pointer<const dsv41::aux::LmHeadArgs>(a.head));
+    dsv41::aux::run_lm_head(*pointer<const dsv41::aux::LmHeadArgs>(a.head), a.head_slabs);
     const auto sampling = get_sys_cnt();
     dsv41::aux::run_markov(*pointer<const dsv41::aux::MarkovArgs>(a.markov));
     body = lm - start;

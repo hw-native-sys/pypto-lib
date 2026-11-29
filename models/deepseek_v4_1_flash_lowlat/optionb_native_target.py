@@ -43,8 +43,16 @@ class NativeTarget(NativeSegments):
     receipt_words = 16
     layer_slots = 43
 
-    def __init__(self, rank, library, weights, *, cycles=1, whole=True):
+    def __init__(self, rank, library, weights, *, cycles=1, whole=True, lm_slabs=None, split_w13=False):
         self.whole = whole
+        self.lm_slabs = lm_slabs or {}
+        self.split_w13 = split_w13
+        if split_w13:
+            for layer in weights.values():
+                w1, w3 = layer["w1"], layer["w3"]
+                if (w1.shape != w3.shape or w1.ndim != 2 or not w1.shape[0] or w1.shape[0] % 2 != 0 or
+                        w1.shape[1] != 5120 * 2304 // 2 or w1.dtype != torch.uint8 or w3.dtype != torch.uint8):
+                    raise ValueError("Split W13 requires paired continuity and split uint8 weight banks")
         self.notice = C.c_void_p()
         self.notice_id = C.c_uint32()
         try:
@@ -71,7 +79,17 @@ class NativeTarget(NativeSegments):
         return _named(self.rank.persistent, name + "_inline")
 
     def _workspace(self):
+        packet_version = getattr(self.lib, "native_target_packet_version", None)
+        if packet_version is None or packet_version() != 4:
+            raise RuntimeError("Unsupported native target packet version")
         work = super()._workspace()
+        for name, packed in self.lm_slabs.items():
+            if name not in {"head_weight", "draft_head_weight"}:
+                raise ValueError(f"Unsupported LM slab {name}")
+            raw = self.rank.views[name]
+            if packed.ndim != 1 or packed.numel() != raw.shape[0] * raw.shape[1] or packed.dtype != torch.bfloat16:
+                raise ValueError(f"Invalid offline LM slab for {name}")
+            work[name + "_slabs"] = self.rank.upload(packed)
         self.mesh_partials = self.lib.native_mesh_partials()
         if self.mesh_partials not in (32, 64):
             raise RuntimeError("Unsupported native Mesh partial count")
@@ -212,6 +230,9 @@ class NativeTarget(NativeSegments):
                     "allocate HC readiness counter")
         metadata = tuple(self._metadata(key) for key in ("request", "ids", "positions", "active", "slots", "window",
                          "key_positions", "target_cos", "target_sin", "cmp_cos", "cmp_sin", "hashes"))
+        for name, value in (("target_cos", 1), ("target_sin", 0), ("cmp_cos", 1), ("cmp_sin", 0)):
+            view = self._metadata(name)
+            self.rank.copy_to(view, torch.full(view.shape, value, dtype=torch.float32))
         prepare = self.packets.add((*(q[key] for key in ("state", "control", "pending_ids", "token_map", "multipliers",
                                                          "buckets", "rope_cos", "rope_sin")), *metadata, 6, 256))
         embed = self.packets.add((self._metadata("ids"), p["carry_x"].at(0), q["embedding"]))
@@ -224,12 +245,14 @@ class NativeTarget(NativeSegments):
         entries = {}
         for cycle, (accept, commit) in enumerate(state_updates):
             receipt = self.receipts[TARGET_RANGE, cycle]
-            payload = struct.pack("<QQII12Q", offsets[layers.index], receipt.address, 3, 40,
+            slabs = self.work.get("head_weight_slabs")
+            payload = struct.pack("<QQII13Q", offsets[layers.index], receipt.address, 4, 40,
                                   offsets[prepare.index], offsets[embed.index], offsets[identity.index], offsets[head.index],
                                   q["epochs"].address, p["epoch_base"].address,
                                   offsets[accept.index] if accept else 0, offsets[draft_args.index] if draft_args else 0,
                                   offsets[commit.index] if commit else 0, notice_address.value,
-                                  self.work["cached_hc"].address, self.work["hc_epoch"].address)
+                                  self.work["cached_hc"].address, self.work["hc_epoch"].address,
+                                  slabs.address if slabs is not None else 0)
             entries[TARGET_RANGE, cycle] = self.packets.put(payload)
         return entries
 

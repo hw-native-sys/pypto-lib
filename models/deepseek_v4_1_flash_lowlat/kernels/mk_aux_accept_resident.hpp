@@ -40,6 +40,9 @@ namespace accept_impl {
 }
 } // namespace optionb_state
 #include "optionb_native_generated_state.hpp"
+#ifdef DSPARK_OPTIONB_WIDE_EMBED
+#include "../optionb_native_embed.hpp"
+#endif
 #endif
 
 namespace dsv41::aux {
@@ -56,9 +59,16 @@ __aicore__ inline void cycle_prepare(uint64_t prepare, uint64_t embed, uint64_t 
 #endif
     join();
 #ifdef __DAV_VEC__
-    if (cluster < 6 && role == 1) cycle_embed::optionb_cycle_embed(pointer<int64_t>(embed));
+    if (cluster < 6 && role == 1) {
+#ifdef DSPARK_OPTIONB_WIDE_EMBED
+        optionb::embed_row(pointer<int64_t>(embed), cluster);
+#else
+        cycle_embed::optionb_cycle_embed(pointer<int64_t>(embed));
 #endif
-    join();
+        dsb(DSB_DDR);
+    }
+#endif
+    // Layer zero collapses each row on its embedding lane before its setup join.
 }
 
 __aicore__ inline void capture_tap(uint64_t packet, int cluster, int role)
@@ -107,6 +117,31 @@ struct CommitArgs {
 __aicore__ inline void commit_cycle(const __gm__ CommitArgs &args, int cluster, int role)
 {
 #ifdef __DAV_VEC__
+#ifdef DSPARK_OPTIONB_EARLY_SETUP
+    if (role == 1 && cluster < 5) {
+        auto *state = pointer<uint32_t>(args.state);
+        auto *control = pointer<uint32_t>(args.control);
+        auto *accepted = pointer<uint32_t>(args.acceptance);
+        if (static_cast<int32_t>(__builtin_cce_ld_dev(accepted, 0)) > 0 &&
+            __builtin_cce_ld_dev(state + 1, 0) == __builtin_cce_ld_dev(control, 0)) {
+            const bool live = __builtin_cce_ld_dev(pointer<uint32_t>(args.enabled), 0) == 1;
+            const int id_offset = cluster * 16, confidence_offset = cluster * 8;
+            const uint32_t token = live ? __builtin_cce_ld_dev(pointer<uint32_t>(args.drafts) + id_offset, 0) : UINT32_MAX;
+            const uint32_t confidence = live
+                ? __builtin_cce_ld_dev(pointer<uint32_t>(args.confidence) + confidence_offset, 0) : 0;
+            __builtin_cce_st_dev(token, pointer<uint32_t>(args.pending) + id_offset, 0);
+            __builtin_cce_st_dev(confidence, pointer<uint32_t>(args.pending_confidence) + confidence_offset, 0);
+            if (cluster == 0) __builtin_cce_st_dev(live ? 5u : 0u, state + 4, 0);
+        }
+    } else if (role == 2 && cluster < 7) {
+        constexpr uint32_t steps[] = {40, 8, 2, 1, 1, 3, 5};
+        const int offset = cluster * 16;
+        auto *src = pointer<uint32_t>(args.epoch_snapshot) + offset;
+        auto *dst = pointer<uint32_t>(args.epochs) + offset;
+        const auto value = static_cast<uint32_t>(__builtin_cce_ld_dev(src, 0)) + steps[cluster];
+        __builtin_cce_st_dev(value, dst, 0);
+    }
+#else
     if (cluster == 0 && role == 1) {
         auto *state = pointer<int32_t>(args.state);
         auto *control = pointer<int32_t>(args.control);
@@ -144,6 +179,9 @@ __aicore__ inline void commit_cycle(const __gm__ CommitArgs &args, int cluster, 
         }
     }
 #endif
-    join();
+#endif
+    // The queued grid on the same stream starts after every lane retires.
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
 }
 } // namespace dsv41::aux

@@ -131,6 +131,7 @@ def bind_draft(target, eps):
     head = packets.add((0,) * 12 + (head_rms, head_lm, 0, STEPS | 1 << 32))
     markov = bind_markov(target)
     mesh = target._raw_mesh("main_window", "main_signal", w["main_fault"], 1, 0)
+    slabs = w.get("draft_head_weight_slabs")
     return packets.add((*mesh, main_quant, main_project, near.address, gather, rms, context_quant,
                         *project, *publish, embed, identity, layers, head, markov, w["enabled"].address,
-                        w["main_full"].address, rms_all, quant_all))
+                        w["main_full"].address, rms_all, quant_all, slabs.address if slabs is not None else 0))
