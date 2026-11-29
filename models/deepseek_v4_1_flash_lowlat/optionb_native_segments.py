@@ -171,10 +171,11 @@ class NativeSegments:
                          "comb": (ROWS, 16), "parts": (512, 32), "stream_sq": (ROWS, 20),
                          "attn_z": (ROWS, WIDTH), "attn_sq": (ROWS, 32), "win": (ROWS * 5 * 16, 512),
                          "ws": (ROWS * 5 * 16, 16), "sparse": (ROWS * 16 * 16, 512),
-                         "ss": (ROWS * 16 * 16, 16),
+                         "ss": (ROWS * 16 * 16, 16), "wire": (ROWS, WIDTH // 2),
                          "weights": (ROWS, 8), "route_weights": (36, 16)}),
             ("BFLOAT16", {"norm": (16, WIDTH), "rawq": (16, 1280), "rawkv": (16, 512),
-                          "qnorm": (16, 1280), "unrot": (16, 4096), "query": (16, 4096)}),
+                          "qnorm": (16, 1280), "unrot": (16, 4096), "query": (16, 4096),
+                          "attn_wire": (16, WIDTH)}),
             ("FP8E4M3FN", {"a": (16, WIDTH), "q": (16, 1280), "mdata": (1, 16, 4096), "odata": (16, 1024)}),
             ("UINT8", {"sa": (1, 2560), "sq": (1, 640), "mscale": (1, 1, 2048),
                        "oscale": (1, 512), "mk2_workspace": (2 * 1024 * 1024,)}),
@@ -271,15 +272,9 @@ class NativeSegments:
             x = self._attention_input(lid, x)
             prepare = self._prepare_input(lid)
         cache = View(cache.address, (256, 544), cache.dtype, cache.itemsize)
-        if unified and "ub_squares" in w:
-            # The resident path resolves the current epoch slot on device.
-            attn_wire = self._wire_slots("a", rows, draft)[0]
-            moe_wire = self._wire_slots("m", rows, draft)[0]
-        else:
-            if "attn_wire" not in w:
-                w["attn_wire"] = self.rank.alloc((16, WIDTH), *DTYPE["BFLOAT16"])
-                w["wire"] = self.rank.alloc((ROWS, WIDTH // 2), *DTYPE["FLOAT32"])
-            attn_wire, moe_wire = w["attn_wire"], w["wire"]
+        # Bind the packet's dedicated wire views. Resident Mesh producers
+        # resolve the current epoch slot from the Mesh packet on device.
+        attn_wire, moe_wire = w["attn_wire"], w["wire"]
 
         def layer(name):
             return q[prefix + name].at(lid)
@@ -302,7 +297,7 @@ class NativeSegments:
                                   draft=draft, unified=unified)
         hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows, cached=unified)
         if unified:
-            mk2 = optionb_native_moe.bind(self.packets, {**w, "wire": moe_wire}, q, layer, weights, active, rows, draft,
+            mk2 = optionb_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft,
                                           self.rank.rank, self.split_w13,
                                           replica_factor=self.draft_replica_factor if draft else self.replica_factor,
                                           replica_map=w.get("target_replica_map") if not draft else None)
