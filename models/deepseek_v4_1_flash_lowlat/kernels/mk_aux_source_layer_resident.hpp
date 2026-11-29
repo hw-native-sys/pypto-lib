@@ -429,7 +429,7 @@ __aicore__ inline void normalise(__gm__ bfloat16_t* gain, __gm__ bfloat16_t* out
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
     float energy = 0;
     for (int i = 0; i < 8; ++i) energy += sum.GetValue(i);
-    const float factor = energy * (1.0f / Width) + 0.000001f;
+    const float factor = energy * (1.0f / Width) + 1.0e-20f;
     set_flag(PIPE_S, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
     TEXPANDS(sum, factor);
@@ -611,55 +611,6 @@ __aicore__ inline __gm__ uint32_t* bitmap_slot(const __gm__ Mesh& mesh, int rank
 template <int Words>
 using Bitmap = Tile<TileType::Vec, uint32_t, 1, Words>;
 template <int Keep, int Words>
-__tf__ __aicore__ inline void decode_bitmap(
-    typename Bitmap<Words>::TileDType __in__ bits_arg, typename Bitmap<Words>::TileDType __in__ offsets_arg,
-    typename WordTile<Keep>::TileDType __out__ output_arg)
-{
-    auto* bits = (__ubuf__ uint32_t*)__cce_get_tile_ptr(bits_arg);
-    auto* offsets = (__ubuf__ uint32_t*)__cce_get_tile_ptr(offsets_arg);
-    auto* out = (__ubuf__ int32_t*)__cce_get_tile_ptr(output_arg);
-    __VEC_SCOPE__ {
-        const MaskReg all = pset_b32(PAT_VL32);
-        RegTensor<uint32_t> one, powers, lower_bits, mask1, mask2, mask4;
-        RegTensor<int32_t> lane;
-        vbr(one, 1u);
-        vbr(mask1, 0x55555555u);
-        vbr(mask2, 0x33333333u);
-        vbr(mask4, 0x0f0f0f0fu);
-        vci(lane, 0, INC_ORDER);
-        vshl(powers, one, lane, all, MODE_ZEROING);
-        vsub(lower_bits, powers, one, all);
-        for (uint16_t word = 0; word < Words; ++word) {
-            RegTensor<uint32_t> packed, start, active, count, tmp, other;
-            vlds(packed, bits, word, BRC_B32);
-            vlds(start, offsets, word, BRC_B32);
-            vand(active, packed, powers, all, MODE_ZEROING);
-            MaskReg live;
-            vcmps_ne(live, active, 0, all);
-            // Popcount of the lower bits gives each live ID its unique
-            // position inside this word's ascending sequence.
-            vand(count, packed, lower_bits, all, MODE_ZEROING);
-            vshrs(tmp, count, 1, all, MODE_ZEROING);
-            vand(tmp, tmp, mask1, all, MODE_ZEROING);
-            vsub(count, count, tmp, all);
-            vshrs(tmp, count, 2, all, MODE_ZEROING);
-            vand(tmp, tmp, mask2, all, MODE_ZEROING);
-            vand(other, count, mask2, all, MODE_ZEROING);
-            vadd(count, tmp, other, all, MODE_ZEROING);
-            vshrs(tmp, count, 4, all, MODE_ZEROING);
-            vadd(count, count, tmp, all, MODE_ZEROING);
-            vand(count, count, mask4, all, MODE_ZEROING);
-            vmuls(count, count, 0x01010101u, all, MODE_ZEROING);
-            vshrs(count, count, 24, all, MODE_ZEROING);
-            vadd(count, count, start, all, MODE_ZEROING);
-            RegTensor<int32_t> ids;
-            vadds(ids, lane, static_cast<int>(word) * 32, all, MODE_ZEROING);
-            vscatter(ids, out, count, live);
-        }
-    }
-}
-
-template <int Keep, int Words>
 __aicore__ inline void send_bitmap(const __gm__ Mesh& mesh, int rows, int link)
 {
     if (link >= mesh.ranks - 1) return;
@@ -726,42 +677,20 @@ __aicore__ inline void merge_bitmap(__gm__ int64_t* args, const __gm__ Mesh& mes
         union_bitmaps<Words>(gathered.data());
         set_flag(PIPE_V, PIPE_S, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        Bitmap<Words> bits, offsets;
+        Bitmap<Words> bits;
         TASSIGN(bits, 0);
-        TASSIGN(offsets, 12288);
+        auto* pages = phase2_data<int32_t>(args, 2);
+        const int page_rows = args[9], page_count = args[10], history = args[11], ratio = args[12];
+        const int anchor = request[0];
         int count = 0;
-        for (int word = 0; word < Words; ++word) {
-            offsets.SetValue(word, count);
-            count += __builtin_popcount(bits.GetValue(word));
-        }
-        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-        decode_bitmap<Keep, Words>(bits.data(), offsets.data(), result.data());
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        if (args[13] != 0 && count > 0) {
-            auto* pages = phase2_data<int32_t>(args, 2);
-            const int page_rows = args[9], page_count = args[10];
-            if ((page_rows == 64 || page_rows == 128) && page_count > 0 && page_count <= PageCapacity) {
-                PageTile table(page_count);
-                TASSIGN(table, 16384);
-                using Shape = TileShape2D<int32_t, 1, DYNAMIC>;
-                using Stride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
-                GlobalTensor<int32_t, Shape, Stride> source(pages, Shape(1, page_count),
-                                                           Stride(1, 1, 1, page_count, 1));
-                TLOAD(table, source);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-                map_selected<Keep>(result.data(), table.data(), (count + 63) / 64 * 64,
-                                   page_rows, page_count, args[11], args[12], request[0], row);
-                set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-            } else {
-                for (int i = 0; i < count; ++i)
-                    result.SetValue(i, physical_key(result.GetValue(i), request[0], args[12], row,
-                                                    page_rows, pages, page_count, args[11]));
+        for (int word = 0; word < Words && count < Keep; ++word) {
+            uint32_t remaining = bits.GetValue(word);
+            while (remaining && count < Keep) {
+                const int logical = 32 * word + __builtin_ctz(remaining);
+                remaining &= remaining - 1;
+                const int id = args[13] ? physical_key(logical, anchor, ratio, row,
+                                                      page_rows, pages, page_count, history) : logical;
+                if (id >= 0) result.SetValue(count++, id);
             }
         }
     }
@@ -910,12 +839,19 @@ __aicore__ inline void merge_peer_rows(__gm__ int64_t* args, const __gm__ Mesh& 
 
 
 
+} // namespace dsv41::aux
+
+#include "optionb_16k_indexer.hpp"
+
+namespace dsv41::aux {
+
 // The controller binds existing Tensor-ABI packets, so the caller can reuse
 // the query, projection and packed KV buffers owned by the MK1 split.
 __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
 {
     const auto start = get_sys_cnt();
     const int block = get_block_idx();
+    const bool long_scan = source_scan::long_scan_eligible(args);
 #if defined(__DAV_VEC__)
     if (role() == 2 && args.query != 0) source_query::mk_aux_source_query(pointer<int64_t>(args.query));
 #endif
@@ -944,8 +880,12 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
 #if defined(__DAV_VEC__)
     if (role() == 1 && block < args.rows && args.reindex != 0) {
         auto* packet = pointer<int64_t>(args.plan);
-        source_plan::mk_aux_source_plan(packet);
-        if (pointer<int32_t>(args.request)[0] < 1153) certify_bitmap_plan(packet, block);
+        if (long_scan) {
+            source_scan::plan_long_scan(packet, block);
+        } else {
+            source_plan::mk_aux_source_plan(packet);
+            if (pointer<int32_t>(args.request)[0] < 1153) certify_bitmap_plan(packet, block);
+        }
     }
 #endif
     join();
@@ -955,7 +895,9 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
     const int anchor = reindex_mask ? pointer<int32_t>(args.request)[0] : -1;
     const bool fine_bits = blocks > 0 && anchor >= 0 && anchor < 1153 && fine_bitmap_eligible(args, anchor);
 #endif
-    if (block < args.rows && role() != 2) {
+    if (long_scan) {
+        source_scan::run_long_scan(args, block);
+    } else if (block < args.rows && role() != 2) {
         auto* scan = pointer<int64_t>(args.scan);
 #if defined(__DAV_VEC__)
         if (args.reindex != 0) {
@@ -967,6 +909,12 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
 #else
         if (args.reindex != 0) source_scan::run_coalesced(scan);
         else source_scan::mk_aux_source_scan(scan);
+#endif
+    }
+    if (long_scan) {
+        join();
+#if defined(__DAV_VEC__)
+        source_scan::finish_long_scan(args, block);
 #endif
     }
     join();
@@ -1004,14 +952,25 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
                 if (block < MaxRanks) {
                     send_index<8192>(args.fine, args.local_top, args.rows * 1024, block);
                 } else if (args.coarse_enabled != 0) {
-                    send_index<8192>(args.coarse, args.local_pool, args.rows * 4096, block - MaxRanks);
+                    if (long_scan)
+                        send_compact<2048, source_scan::LongPoolPrefix>(
+                            args.coarse, args.local_pool, args.rows, block - MaxRanks);
+                    else
+                        send_index<8192>(args.coarse, args.local_pool, args.rows * 4096, block - MaxRanks);
                 }
             }
             if (role() == 1) {
                 if (block < args.rows) {
-                    merge_peer_rows<512>(pointer<int64_t>(args.merge_fine), args.fine, block);
+                    if (long_scan)
+                        source_scan::merge_long<512, 512>(pointer<int64_t>(args.merge_fine), args.fine, block);
+                    else
+                        merge_peer_rows<512>(pointer<int64_t>(args.merge_fine), args.fine, block);
                 } else if (args.coarse_enabled != 0 && block >= M && block - M < args.rows) {
-                    merge_peer_rows<2048>(pointer<int64_t>(args.merge_coarse), args.coarse, block - M);
+                    if (long_scan)
+                        source_scan::merge_long<2048, source_scan::LongPoolPrefix>(
+                            pointer<int64_t>(args.merge_coarse), args.coarse, block - M);
+                    else
+                        merge_peer_rows<2048>(pointer<int64_t>(args.merge_coarse), args.coarse, block - M);
                 }
             }
         }

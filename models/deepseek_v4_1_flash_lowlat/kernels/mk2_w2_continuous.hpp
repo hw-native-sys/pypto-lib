@@ -63,8 +63,81 @@ __aicore__ inline void stream_experts(const DownProjection& p, int col)
 }
 #endif
 
+#ifdef __DAV_CUBE__
+constexpr int ResidentDownK = 2304;
+
 template <int NT>
-__aicore__ inline void project_panel(const DownProjection& p, int col, const int* row_offsets)
+struct ExpertOperands {
+    ActivationStage activation;
+    AScaleStage activation_scale;
+    BScaleStage<NT> weight_scale;
+
+    __aicore__ inline void bind(int bank)
+    {
+        constexpr int ActivationBytes = M * ResidentDownK;
+        constexpr int WeightScaleBytes = ScaleStageK / Group * NT;
+        constexpr int ActivationScaleBytes = M * ScaleStageK / Group;
+        constexpr int Scales = ActivationL1 + 2 * ActivationBytes;
+        static_assert(Scales + 2 * (WeightScaleBytes + ActivationScaleBytes) <= 512 * 1024);
+        TASSIGN(activation, ActivationL1 + bank * ActivationBytes);
+        TASSIGN(weight_scale, Scales + bank * WeightScaleBytes);
+        TASSIGN(activation_scale, Scales + 2 * WeightScaleBytes + bank * ActivationScaleBytes);
+        activation.SetValidCol(ResidentDownK);
+    }
+
+    __aicore__ inline void load(const DownProjection& p, int expert_slot, int col)
+    {
+        auto* input = p.input + expert_slot * M * ResidentDownK;
+        auto* scales = p.input_scale + expert_slot * M * (ResidentDownK / Group);
+        auto* weights = p.weight_scale + p.ids[expert_slot] * (ResidentDownK / Group) * p.width;
+        const int rows = p.counts[expert_slot];
+        using LiveRows = Tile<TileType::Mat, F, M, ScaleStageK, BLayout::ColMajor, DYNAMIC, DYNAMIC,
+                              SLayout::RowMajor, 512>;
+        LiveRows live(rows, ResidentDownK);
+        TASSIGN(live, reinterpret_cast<uint64_t>(activation.data()));
+        GM<F, DYNAMIC, ResidentDownK> src(input, {rows, ResidentDownK}, {M, ResidentDownK});
+        TLOAD(live, src);
+        load_scale_stage<NT>(activation_scale, weight_scale, scales, weights, ResidentDownK, p.width,
+                             col, 0, true, true);
+    }
+};
+
+template <int NT>
+__aicore__ inline void prefetch_expert(const DownProjection& p, int slot, int col)
+{
+    const int bank = slot % 2;
+    const auto ready = static_cast<event_t>(EVENT_ID4 + bank);
+    if (slot >= 2) wait_flag(PIPE_MTE1, PIPE_MTE2, ready);
+    ExpertOperands<NT> next;
+    next.bind(bank);
+    next.load(p, slot, col);
+    set_flag(PIPE_MTE2, PIPE_MTE1, ready);
+}
+
+template <int NT>
+__aicore__ inline void project_preloaded(Acc<NT>& acc, const DownProjection& p, int slot)
+{
+    constexpr int Steps = ResidentDownK / StreamK;
+    const int bank = slot % 2;
+    const auto ready = static_cast<event_t>(EVENT_ID4 + bank);
+    ExpertOperands<NT> live;
+    live.bind(bank);
+    // These tile views are reconstructed after the load, so restore their K extents.
+    live.activation_scale.SetValidCol(ResidentDownK / Group);
+    live.weight_scale.SetValidRow(ResidentDownK / Group);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, ready);
+    for (int step = 0; step < Steps; ++step) {
+        const bool last = slot + 1 == p.active && step + 1 == Steps;
+        stream_stage<NT, StreamK>(acc, live.activation, live.activation_scale, live.weight_scale,
+                                   step * StreamK, slot * Steps + step, last);
+    }
+    if (slot + 2 < p.active) set_flag(PIPE_MTE1, PIPE_MTE2, ready);
+}
+#endif
+
+template <int NT>
+__aicore__ inline void project_panel(const DownProjection& p, int col, const int* row_offsets,
+                                      bool overlap_operands)
 {
     constexpr int Cols = NT == KTile ? NT : NT / 2;
     constexpr int RowBytes = Cols * sizeof(float);
@@ -72,18 +145,33 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     using Result = Tile<TileType::Vec, float, M, Cols>;
     Acc<NT> acc;
     TASSIGN(acc, 0);
+    const bool overlap = overlap_operands && p.k == ResidentDownK && p.active > 1;
+    if (overlap) {
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+        prefetch_expert<NT>(p, 0, col);
+    }
     for (int slot = 0; slot < p.active; ++slot) {
-        const int expert = p.ids[slot];
-        auto* input = p.input + slot * M * p.k;
-        auto* input_scale = p.input_scale + slot * M * (p.k / Group);
-        auto* weight_scale = p.weight_scale + expert * (p.k / Group) * p.width;
-        const int first_step = slot * (p.k / StreamK);
-        const bool final = slot + 1 == p.active;
-        stream_projection_acc(acc, input, input_scale, weight_scale, p.k, p.width, col,
-                              false, false, first_step, final);
-        // Retire L1 operand reads before the next expert reloads activation and scales.
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        if (overlap) {
+            if (slot + 1 < p.active) prefetch_expert<NT>(p, slot + 1, col);
+            project_preloaded(acc, p, slot);
+            if (slot + 1 == p.active) {
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            }
+        } else {
+            const int expert = p.ids[slot];
+            auto* input = p.input + slot * M * p.k;
+            auto* input_scale = p.input_scale + slot * M * (p.k / Group);
+            auto* weight_scale = p.weight_scale + expert * (p.k / Group) * p.width;
+            const int first_step = slot * (p.k / StreamK);
+            const bool final = slot + 1 == p.active;
+            stream_projection_acc(acc, input, input_scale, weight_scale, p.k, p.width, col,
+                                  false, false, first_step, final);
+            // Retire L1 operand reads before the next expert reloads activation and scales.
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        }
         Result result;
         TASSIGN(result, PartialsUb + row_offsets[slot] * RowBytes);
         set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
@@ -151,7 +239,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
 }
 }  // namespace
 
-__aicore__ inline void w2_continuous_entry(__gm__ int64_t* args)
+__aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_operands = true)
 {
     auto* counts = data<int32_t>(args, 5);
     const int slots = args[11], packed_width = args[12];
@@ -176,7 +264,7 @@ __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args)
     }
 
     if (packed_width == 160) {
-        project_panel<160>(p, get_block_idx(args) * packed_width, row_offsets);
+        project_panel<160>(p, get_block_idx(args) * packed_width, row_offsets, overlap_operands);
         return;
     }
 
@@ -188,8 +276,8 @@ __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args)
         const int col = raw_col < packed_width ? raw_col : packed_width - 64;
         const int output_col = band * packed_width + col;
         const int width = panel_width(packed_width - col);
-        if (width == 256) project_panel<256>(p, output_col, row_offsets);
-        else if (width == 128) project_panel<128>(p, output_col, row_offsets);
+        if (width == 256) project_panel<256>(p, output_col, row_offsets, overlap_operands);
+        else if (width == 128) project_panel<128>(p, output_col, row_offsets, overlap_operands);
     }
 }
 }  // namespace dsv41::mk2

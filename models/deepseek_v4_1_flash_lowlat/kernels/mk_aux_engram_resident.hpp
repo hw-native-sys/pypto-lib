@@ -73,7 +73,7 @@ __aicore__ inline void send_engram_values(const __gm__ EngramArgs &a, int link)
     auto *slot = pointer<bfloat16_t>(a.values.inbox) +
                  (a.values.phase * a.values.ranks + a.values.rank) * Rows * Width;
     dsv41::GM<bfloat16_t, Rows, Width> src(projection + 4 * Width, {Rows, Width}, {Rows, ProjectionWidth});
-    dsv41::GM<bfloat16_t, Rows, Width> dst(peer_address(slot, a.values, peer));
+    dsv41::GM<bfloat16_t, Rows, Width> dst(peer_address(slot, a.values, peer), {Rows, Width}, {Rows, Width});
     pto::Tile<pto::TileType::Vec, bfloat16_t, Rows, Width> tile;
     TASSIGN(tile, 0);
     pto::comm::TPUT(dst, src, tile);

@@ -17,7 +17,7 @@ using Vec64 = Tile<TileType::Vec, T, M, KTile>;
 
 using ScalePair = Tile<TileType::Vec, uint8_t, 1, M * Groups>;
 
-template <bool SwiGLU, bool Upward, bool LiveRowsOnly = false>
+template <bool SwiGLU, bool LiveRowsOnly = false>
 __tf__ __aicore__ inline void quantize_panel(
     typename Vec64<F>::TileDType __out__ output, typename ScalePair::TileDType __out__ scale,
     typename Vec64<bfloat16_t>::TileDType __in__ gate_arg, typename Vec64<bfloat16_t>::TileDType __in__ up_arg,
@@ -33,8 +33,7 @@ __tf__ __aicore__ inline void quantize_panel(
         MaskReg lower = pset_b32(PAT_VL32), upper;
         pnot(upper, lower, full);
         MaskReg one = pset_b16(PAT_VL1);
-        RegTensor<int32_t> zero, scale_one, max_recip_exponent;
-        vdup(zero, 0, full, MODE_ZEROING);
+        RegTensor<int32_t> scale_one, max_recip_exponent;
         vdup(scale_one, ScaleOne, full, MODE_ZEROING);
         vdup(max_recip_exponent, 254, full, MODE_ZEROING);
         for (uint16_t row = 0; row < (LiveRowsOnly ? rows : M); ++row) {
@@ -74,16 +73,11 @@ __tf__ __aicore__ inline void quantize_panel(
             vdup(hi, hi, full, POS_LOWEST, MODE_ZEROING);
             vsel(maximum, lo, hi, lower);
             RegTensor<int32_t> exponent, reciprocal_code;
-            if constexpr (Upward) {
-                vmaxs(maximum, maximum, 1e-4f, full, MODE_ZEROING);
-                vmuls(maximum, maximum, 1.0f / 448.0f, full, MODE_ZEROING);
-                vadds(exponent, (RegTensor<int32_t>&)maximum, 8388607, full, MODE_ZEROING);
-                vshrs(exponent, exponent, 23, full, MODE_ZEROING);
-            } else {
-                vshrs(exponent, (RegTensor<int32_t>&)maximum, 23, full, MODE_ZEROING);
-                vadds(exponent, exponent, -8, full, MODE_ZEROING);
-                vmax(exponent, exponent, zero, full, MODE_ZEROING);
-            }
+            // Match the checkpoint's upward E8M0 scaling.
+            vmaxs(maximum, maximum, 1e-4f, full, MODE_ZEROING);
+            vmuls(maximum, maximum, 1.0f / 448.0f, full, MODE_ZEROING);
+            vadds(exponent, (RegTensor<int32_t>&)maximum, 8388607, full, MODE_ZEROING);
+            vshrs(exponent, exponent, 23, full, MODE_ZEROING);
             if (row >= rows || columns == 0) exponent = scale_one;
             else if (columns < KTile) vsel(exponent, exponent, scale_one, lower);
             vsub(reciprocal_code, max_recip_exponent, exponent, full);

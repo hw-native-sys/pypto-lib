@@ -62,7 +62,7 @@ def bind_accept(target, cycle):
     a = packets.add((q["state"], q["control"], target._metadata("ids"), p["sampled"], request, q["rope_cos"],
                      q["rope_sin"], acceptance, *(w[k] for k in ("anchor", "enabled", "context_active", "query_active",
                      "context_slots", "query_slots", "query_ids", "draft_window", "context_cos", "context_sin",
-                     "query_cos", "query_sin")), 256, 1))
+                     "query_cos", "query_sin")), target.rope_capacity, 1))
     promote = packets.add((q["cache"], q["cmp"], q["idx"], q["ring"], p["journal"], q["pages"], request,
                            acceptance, q["cmp"].shape[1] - 16, q["pages"].shape[1]))
     accept = packets.add((a, promote))

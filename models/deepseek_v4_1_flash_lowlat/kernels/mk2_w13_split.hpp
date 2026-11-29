@@ -133,7 +133,7 @@ __aicore__ inline void quantize_rows(__gm__ int32_t* tokens, __gm__ float* weigh
             TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
         }
         if (live > 0)
-            quantize_panel<true, true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(),
+            quantize_panel<true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(),
                                             live, columns < KTile ? columns : KTile);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);

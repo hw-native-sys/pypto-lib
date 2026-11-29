@@ -134,7 +134,8 @@ __aicore__ inline void run(mk1::StageArgs args)
     using PadStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
     const int worker = get_block_idx(args);
     const int padding_worker = worker - rows * panels;
-    const int initial_panel = padding_worker >= 0 ? padding_worker % panels : panels;
+    const int initial_panel = padding_worker >= 0 && padding_worker < 2 * panels
+        ? padding_worker % panels : panels;
     const int half = padding_worker / panels;
     const int pad_begin = active + (M - active) * half / 2;
     const int pad_end = active + (M - active) * (half + 1) / 2;

@@ -87,8 +87,11 @@ using ::dsv41::GM;
 }
 #ifdef DSPARK_OPTIONB_SOURCE_SCORE
 #pragma push_macro("get_block_idx")
+#pragma push_macro("get_block_num")
 #undef get_block_idx
+#undef get_block_num
 #define get_block_idx(args) 0
+#define get_block_num(args) 1
 #endif
 namespace index_score {
 #define kernel_entry optionb_index_score
@@ -96,6 +99,7 @@ namespace index_score {
 #undef kernel_entry
 }
 #ifdef DSPARK_OPTIONB_SOURCE_SCORE
+#pragma pop_macro("get_block_num")
 #pragma pop_macro("get_block_idx")
 #endif
 #undef get_block_idx
@@ -165,7 +169,9 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
 
 #ifdef __DAV_VEC__
 __aicore__ inline void write_decode_receipt(const __gm__ dsv41::aux::CommitArgs &commit,
-                                           __gm__ DecodeReceipt *out, uint64_t begin, uint64_t end, uint32_t target_core_ns)
+                                           __gm__ DecodeReceipt *out, uint64_t begin, uint64_t end,
+                                           const TargetPhaseTimes &timing, uint64_t target_core, uint64_t source,
+                                           uint64_t draft_layers, uint64_t lm_markov_accept)
 {
     auto *state = pointer<int32_t>(commit.state);
     auto *accepted = pointer<int32_t>(commit.acceptance);
@@ -186,8 +192,18 @@ __aicore__ inline void write_decode_receipt(const __gm__ dsv41::aux::CommitArgs 
         out->pending[row] = row < out->count ? static_cast<int32_t>(__builtin_cce_ld_dev(
             reinterpret_cast<__gm__ uint32_t *>(drafts + row * 16), 0)) : -1;
     }
-    out->target_core_ns = target_core_ns;
+    out->target_core_ns = target_core;
+    out->mk1_ns = timing.mk1 - source;
+    out->mesh0_ns = timing.mesh0;
+    out->mk2_ns = timing.mk2;
+    out->mesh1_ns = timing.mesh1;
+    out->source_ns = source;
+    out->draft_layers_ns = draft_layers;
+    out->lm_markov_accept_ns = lm_markov_accept;
+    const auto covered = timing.mk1 + timing.mesh0 + timing.mk2 + timing.mesh1 + draft_layers + lm_markov_accept;
+    out->device_other_ns = end - begin - covered;
     dcci(out, SINGLE_CACHE_LINE);
+    dcci(reinterpret_cast<__gm__ uint64_t *>(out) + 8, SINGLE_CACHE_LINE);
 }
 #endif
 
@@ -284,6 +300,8 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     }
 #endif
     uint64_t source = 0, engram = 0, taps = 0, engram_lookup = 0, engram_projection = 0;
+    TargetPhaseTimes timing{};
+    auto *profile = decode_receipt && cluster == 0 && role == 1 ? &timing : nullptr;
 #pragma clang loop unroll(disable)
     for (uint32_t i = 0; i < 40; ++i) {
         const auto &layer = layers[i];
@@ -317,7 +335,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
         const uint64_t next = layer.layer.next_norm ? layers[i + 1].layer.base.mk1 : 0;
         taps += resident_layer<6, 384>(layer.layer, cluster, role, packet->hc_notice, hc_epoch + 2 * i,
             packet->hc_squares, SourceBridge{layer, source}, i < 2 ? 0 : i < 20 ? 2 : 1, layer.tap, next, ahead,
-            primed);
+            primed, profile);
     }
     const auto head = get_sys_cnt();
 #ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
@@ -347,7 +365,9 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
 #ifdef __DAV_VEC__
     if (decode_receipt && packet->commit && cluster == 0 && role == 1) {
         write_decode_receipt(*pointer<const dsv41::aux::CommitArgs>(packet->commit),
-                             pointer<DecodeReceipt>(decode_receipt), begin, finish, head - prepared - source - engram - taps);
+                             pointer<DecodeReceipt>(decode_receipt), begin, finish, timing,
+                             head - prepared - source - engram - taps, source, draft - draft_context,
+                             accepted - head + finish - before_commit + draft_lm + markov);
     }
 #endif
     out[0] = begin;

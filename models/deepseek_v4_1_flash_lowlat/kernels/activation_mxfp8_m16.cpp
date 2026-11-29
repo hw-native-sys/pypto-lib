@@ -61,7 +61,7 @@ __aicore__ inline void run(__gm__ int64_t* args)
         int columns = valid_width - col;
         if (columns > KTile) columns = KTile;
         if (columns < 0) columns = 0;
-        quantize_panel<SwiGLU, SwiGLU>(dst.data(), pair.data(), gt.data(), ut.data(), wt.data(), rows, columns);
+        quantize_panel<SwiGLU>(dst.data(), pair.data(), gt.data(), ut.data(), wt.data(), rows, columns);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         Output out(payload + offset, typename Output::Shape(M, KTile), typename Output::Stride(M, width));

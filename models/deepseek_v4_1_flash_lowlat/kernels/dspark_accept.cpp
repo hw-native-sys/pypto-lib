@@ -85,10 +85,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int next_token = 0;
     int accepted = 0;
     bool terminal = false;
+    const bool prefill = control[Prefill] == 1;
     bool valid = width > 0 && state[Valid] == 1 && state[Generation] == control[Expected] &&
                  state[Position] == pos;
     if (valid) {
-        int match = 0;
+        int match = prefill ? width - 1 : 0;
         int eos = control[Eos];
         while (ids[match] != eos && match + 1 < width && sampled[match * 16] == ids[match + 1]) ++match;
         accepted = match + 1;
@@ -105,21 +106,23 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         state[Count] = 0;
         state[Anchor] = next_token;
         terminal = prev1 == eos || next_token == eos || pos + accepted >= min_int(state[Limit], capacity);
-        if (terminal) state[Valid] = 0;
+        if (terminal && !prefill) state[Valid] = 0;
         flush_row(reinterpret_cast<__gm__ uint8_t*>(state), 8 * sizeof(int32_t));
     }
     int next = pos + accepted;
-    bool can_draft = valid && !terminal && !control[AnchorOnly] && draft_enabled &&
+    bool can_draft = !prefill && valid && !terminal && !control[AnchorOnly] && draft_enabled &&
                      next + Spec < min_int(state[Limit], capacity);
+    const bool seed_draft = draft_enabled && prefill && valid;
+    const bool publish_context = can_draft || seed_draft;
     acceptance[Accepted] = accepted;
     acceptance[CanDraft] = can_draft;
     acceptance[NextPosition] = next;
     anchor[0] = next_token;
-    enabled[0] = can_draft;
-    context_active[0] = can_draft ? accepted : 1;
+    enabled[0] = seed_draft ? ::dsv41::DraftSeedContext : can_draft ? ::dsv41::DraftPropose : ::dsv41::DraftDisabled;
+    context_active[0] = publish_context ? accepted : 1;
     query_active[0] = can_draft ? Spec : 1;
     for (int row = 0; row < M; ++row) {
-        bool commit_context = can_draft && row < accepted;
+        bool commit_context = publish_context && row < accepted;
         bool draft_query = can_draft && row < Spec;
         for (int layer = 0; layer < DraftLayers; ++layer) {
             context_slots[layer * M + row] = commit_context ? (pos + row) % Window : -1;
@@ -144,7 +147,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     flush_row(reinterpret_cast<__gm__ uint8_t*>(query_slots), M * sizeof(int32_t));
     flush_row(reinterpret_cast<__gm__ uint8_t*>(query_ids), M * sizeof(int32_t));
     flush_row(reinterpret_cast<__gm__ uint8_t*>(window), DraftIndex * sizeof(int32_t));
-    publish_rotary(cos, sin, context_cos, context_sin, pos, can_draft ? accepted : 0);
+    publish_rotary(cos, sin, context_cos, context_sin, pos, publish_context ? accepted : 0);
     publish_rotary(cos, sin, query_cos, query_sin, next, can_draft ? Spec : 0);
 #endif
 }

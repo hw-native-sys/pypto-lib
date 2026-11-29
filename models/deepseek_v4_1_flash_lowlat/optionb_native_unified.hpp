@@ -420,13 +420,22 @@ __aicore__ inline void release_wire()
 #endif
 }
 
+struct TargetPhaseTimes {
+    uint64_t mk1 = 0;
+    uint64_t mesh0 = 0;
+    uint64_t mk2 = 0;
+    uint64_t mesh1 = 0;
+};
+
 template <int Rows, int Experts, typename Bridge>
 __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &layer, int block, int role,
                                       uint64_t notice, uint32_t epoch, uint64_t squares,
                                       const Bridge &bridge, int sparse_ratio, uint64_t tap = 0, uint64_t next = 0,
-                                      const Lookahead &ahead = {}, bool primed = false)
+                                      const Lookahead &ahead = {}, bool primed = false,
+                                      TargetPhaseTimes *timing = nullptr)
 {
     const auto &base = layer.base;
+    const auto begin = timing ? get_sys_cnt() : 0;
     const bool prepared = base.prepare_input == 0;
     if (!prepared) {
 #ifdef __DAV_VEC__
@@ -440,6 +449,7 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     resident_attention(base.mk1, block, Rows, prepared, sparse_ratio,
         HcMergeHook{base.attention_hc, notice, epoch, prepared}, bridge, primed);
     release_wire();
+    const auto mesh0_begin = timing ? get_sys_cnt() : 0;
 
 #if defined(DSPARK_OPTIONB_UB_MESH) && defined(DSPARK_OPTIONB_MK2_PUBLISH)
     constexpr bool publish_mk2_input = true;
@@ -454,9 +464,11 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     mesh(base.attention_send, base.attention_post, block, role, notice, epoch, squares);
     emit_prenorm(layer.attention_norm, block, role);
 #endif
+    const auto mk2_begin = timing ? get_sys_cnt() : 0;
     dsv41::mk2::resident_moe<Experts>(
         base.mk2, block, role, publish_mk2_input, HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, ahead);
     release_wire();
+    const auto mesh1_begin = timing ? get_sys_cnt() : 0;
 
 #ifdef __DAV_CUBE__
     if (ahead.project) ahead.project_input();
@@ -471,14 +483,20 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     const uint64_t norm_next = layer.next_norm ? layer.next_norm : layer.attention_norm;
 #endif
     const auto mesh1_publish = layer.next_norm ? MeshPublish::AfterResidual : MeshPublish::Join;
-    return mesh_resident(base.moe_send, base.moe_post, norm_next,
+    const auto tap_ticks = mesh_resident(base.moe_send, base.moe_post, norm_next,
                          block, role, notice, epoch + 1, layer.next_norm ? squares : 0, tap, mesh1_publish, next);
 #else
     const auto tap_ticks = mesh(base.moe_send, base.moe_post, block, role, notice, epoch + 1,
                                 layer.next_norm ? squares : 0, tap);
     emit_prenorm(layer.next_norm, block, role);
-    return tap_ticks;
 #endif
+    if (timing) {
+        timing->mk1 += mesh0_begin - begin;
+        timing->mesh0 += mk2_begin - mesh0_begin;
+        timing->mk2 += mesh1_begin - mk2_begin;
+        timing->mesh1 += get_sys_cnt() - mesh1_begin;
+    }
+    return tap_ticks;
 }
 
 } // namespace optionb

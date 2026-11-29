@@ -251,11 +251,13 @@ struct HostCycle {
 
 struct HostDecodeSample {
     optionb::DecodeReceipt device;
+    uint64_t host_begin_ns;
+    uint64_t host_end_ns;
     uint64_t gather_ns;
     uint64_t upload_and_align_ns;
     uint64_t launch_to_readback_ns;
 };
-static_assert(sizeof(HostDecodeSample) == 88);
+static_assert(sizeof(HostDecodeSample) == 168);
 
 uint64_t monotonic_ns()
 {
@@ -383,7 +385,7 @@ extern "C" int run_native_decode_staged(
         if (next.accepted < 1 || next.accepted > rows || next.position != previous_position + next.accepted
             || next.count < 0 || next.count > ProbeRows - 1 || next.device_end < next.device_begin)
             return -4;
-        samples[(*cycles)++] = {next, staged - begin, launched - staged, done - launched};
+        samples[(*cycles)++] = {next, begin, done, staged - begin, launched - staged, done - launched};
         std::copy_n(tokens.begin(), next.accepted, output + *emitted);
         *emitted += next.accepted;
         if (!next.live && next.anchor == eos && output[*emitted - 1] != eos && *emitted < budget)

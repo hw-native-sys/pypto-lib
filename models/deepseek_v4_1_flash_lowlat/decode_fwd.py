@@ -24,7 +24,7 @@ from models.deepseek_v4_1_flash_lowlat.attention import (
 from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES
 from models.deepseek_v4_1_flash_lowlat.compressor import FIXTURE_HISTORY, STATE_RING
 from models.deepseek_v4_1_flash_lowlat.config import (
-    C2A_STORAGE_ROWS, COMPRESSED_CACHE_BYTES, D, DSPARK_TARGET_LAYER_IDS, ENGRAM_K, EXPERTS, HC_MULT, HEAD_DIM,
+    C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, COMPRESSED_CACHE_BYTES, D, DSPARK_TARGET_LAYER_IDS, ENGRAM_K, EXPERTS, HC_MULT, HEAD_DIM,
     INDEX_ROW_BYTES, INDEX_SOURCE_LAYERS, KV_SOURCE_LAYERS, LAYERS, ROUTE_TOPK, VOCAB, WINDOW_CACHE_BYTES,
 )
 from models.deepseek_v4_1_flash_lowlat.decode_indexer import POOL, TOP
@@ -332,7 +332,9 @@ def target_decode(
     return taps, sampled, cache, cmp, idx, pending
 
 
-def build(g):
+def build(g, *, history_capacity=FIXTURE_HISTORY):
+    if history_capacity < C1A_STORAGE_ROWS or history_capacity % C1A_STORAGE_ROWS:
+        raise ValueError("Decode history must be a positive multiple of the C1A page size")
     bf, f32, byte, i32 = torch.bfloat16, torch.float32, torch.uint8, torch.int32
     specs = [TensorSpec(name, (g.tp, LAYERS, *dims), dtype) for name, dims, dtype in attention_weight_specs(g)]
     drop = ("x", "incoming", "ones", "active", "next_pre", "output", "epoch_state")
@@ -354,9 +356,9 @@ def build(g):
         ("cmp_cos", (sources, M_TILE, 32), f32), ("cmp_sin", (sources, M_TILE, 32), f32),
         ("ring", (sources, STATE_RING, 2 * HEAD_DIM), f32),
         ("pending", (sources, M_TILE, 2 * HEAD_DIM), f32),
-        ("cmp", (sources, FIXTURE_HISTORY + M_TILE, COMPRESSED_CACHE_BYTES), byte),
-        ("idx", (sources, FIXTURE_HISTORY + M_TILE, INDEX_ROW_BYTES), byte),
-        ("pages", (sources, FIXTURE_HISTORY // C2A_STORAGE_ROWS), i32),
+        ("cmp", (sources, history_capacity + M_TILE, COMPRESSED_CACHE_BYTES), byte),
+        ("idx", (sources, history_capacity + M_TILE, INDEX_ROW_BYTES), byte),
+        ("pages", (sources, history_capacity // C2A_STORAGE_ROWS), i32),
         ("engram_ids", (2, g.rows, 24), i32), ("engram_table", (table_rows, ENGRAM_ROW_WIDTH), byte),
         ("engram_scales", (table_rows, 32), byte),
         ("engram_wkv", (2, ENGRAM_K, engram_n), FP8), ("engram_codes", (2, ENGRAM_K // 32, engram_n), byte),

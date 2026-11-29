@@ -25,7 +25,7 @@ constexpr int QbTile = 128;
 constexpr int Rows = 6;
 constexpr int Heads = 8;
 constexpr int QNormReady = 10;
-constexpr int Eps = 0x358637bd;
+constexpr int Eps = 0x1e3ce508;
 
 __aicore__ inline void prepare_front_input(const int64_t* input, int block)
 {

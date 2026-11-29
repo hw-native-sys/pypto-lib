@@ -14,6 +14,8 @@
 #include "tensor.h"
 
 namespace dsv41 {
+enum DraftMode { DraftDisabled, DraftPropose, DraftSeedContext };
+
 template <typename T>
 __aicore__ inline __gm__ T* phase2_data(__gm__ int64_t* args, int i)
 {

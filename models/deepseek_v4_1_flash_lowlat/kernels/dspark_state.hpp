@@ -32,7 +32,7 @@ constexpr int Vocab = 129280;
 constexpr int Noise = 128799;
 
 enum StateField { Valid, Generation, Position, Limit, Count, Anchor, Previous1, Previous2 };
-enum ControlField { Expected, Eos, AnchorOnly, Pad };
+enum ControlField { Expected, Eos, AnchorOnly, Pad, Prefill };
 enum AcceptanceField { Accepted, CanDraft, NextPosition };
 
 __aicore__ inline int min_int(int a, int b) { return a < b ? a : b; }

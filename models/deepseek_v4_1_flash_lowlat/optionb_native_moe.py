@@ -11,7 +11,7 @@
 
 import struct
 
-from .moe import _pack_optionb_mk2_payload
+from .utils import _pack_optionb_mk2_payload
 from .optionb_native_runtime import DTYPE
 
 WIDTH, ROUTED, SHARED, ROUTES = 5120, 2304, 320, 36

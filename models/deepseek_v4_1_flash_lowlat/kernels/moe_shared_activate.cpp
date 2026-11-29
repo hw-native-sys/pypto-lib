@@ -60,7 +60,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
             TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
         }
         if (live > 0)
-            quantize_panel<true, true, true>(q.data(), codes.data(), g.data(), u.data(), w.data(), live,
+            quantize_panel<true, true>(q.data(), codes.data(), g.data(), u.data(), w.data(), live,
                                              columns < KTile ? columns : KTile);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

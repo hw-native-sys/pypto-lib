@@ -36,11 +36,14 @@ using ScoreTile = Tile<TileType::Vec, bfloat16_t, 1, TokenTile>;
 using WeightTile = Tile<TileType::Vec, float, 1, Heads>;
 
 #ifdef __DAV_CUBE__
-__aicore__ inline void score_tiles(__gm__ int64_t* args, int row, int first, int last, int stride)
+template <int Keys = TokenTile>
+__aicore__ inline void score_tiles(
+    __gm__ int64_t* args, int row, int first, int last, int stride, __gm__ uint8_t* staging = nullptr)
 {
     auto* payload = phase2_data<F4>(args, 0) + row * Heads * Dim / 2;
     auto* qscale = phase2_data<S>(args, 1) + row * Heads * 4;
-    auto* stage = phase2_data<uint8_t>(args, 7) + row * StagingLanes * Scratch;
+    constexpr int StageBytes = Keys * 68;
+    auto* stage = staging ? staging : phase2_data<uint8_t>(args, 7) + row * StagingLanes * StageBytes;
     Tile<TileType::Mat, F4, Heads, Dim, BLayout::ColMajor, Heads, Dim, SLayout::RowMajor> q;
     Tile<TileType::Mat, S, Heads, 4, BLayout::RowMajor, Heads, 4, SLayout::RowMajor, 32> qs;
     TASSIGN(q, 0);
@@ -57,37 +60,52 @@ __aicore__ inline void score_tiles(__gm__ int64_t* args, int row, int first, int
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     TEXTRACT(left, q, 0, 0);
     TEXTRACT(left_scale, qs, 0, 0);
-    Tile<TileType::Mat, F4, Dim, TokenTile, BLayout::RowMajor, Dim, TokenTile, SLayout::ColMajor> k;
-    Tile<TileType::Mat, S, 4, TokenTile, BLayout::ColMajor, 4, TokenTile, SLayout::ColMajor, 32> ks;
-    TileRight<F4, Dim, TokenTile> right;
-    TileRightScale<S, 4, TokenTile> right_scale;
-    TileAcc<float, Heads, TokenTile> dot;
-    ResultTile result;
+    Tile<TileType::Mat, F4, Dim, Keys, BLayout::RowMajor, Dim, Keys, SLayout::ColMajor> k;
+    Tile<TileType::Mat, S, 4, Keys, BLayout::ColMajor, 4, Keys, SLayout::ColMajor, 32> ks;
+    TileRight<F4, Dim, Keys> right;
+    TileRightScale<S, 4, Keys> right_scale;
+    TileAcc<float, Heads, Keys> dot;
+    using Output = Tile<TileType::Vec, bfloat16_t, Heads, Keys>;
+    Output result;
     TASSIGN(k, 16384);
     TASSIGN(ks, 32768);
     TASSIGN(right, 0);
     TASSIGN(right_scale, GetScaleAddr(right.data()));
     TASSIGN(dot, 0);
     int step = 0;
-    for (int block = first; block < last; block += BlocksPerTile * stride, ++step) {
+    for (int block = first; block < last; block += (Keys / Coarse) * stride, ++step) {
         const int slot = step % StagingLanes;
-        auto* payload_stage = stage + slot * Scratch;
-        TASSIGN(result, Received + slot * Heads * TokenTile * sizeof(bfloat16_t));
+        auto* payload_stage = stage + slot * StageBytes;
+        TASSIGN(result, Received + slot * Heads * Keys * sizeof(bfloat16_t));
         wait_intra_block(PIPE_MTE2, DataReady + slot);
-        GM<F4, Dim, TokenTile, Layout::DN> payload_mem(reinterpret_cast<__gm__ F4*>(payload_stage));
-        GM<S, 4, TokenTile, Layout::MX_B_DN> scale_mem(reinterpret_cast<__gm__ S*>(payload_stage + TokenTile * 64));
+        if constexpr (Keys != TokenTile) {
+            if (step != 0) wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        }
+        GM<F4, Dim, Keys, Layout::DN> payload_mem(reinterpret_cast<__gm__ F4*>(payload_stage));
+        GM<S, 4, Keys, Layout::MX_B_DN> scale_mem(reinterpret_cast<__gm__ S*>(payload_stage + Keys * 64));
         TLOAD(k, payload_mem);
         TLOAD(ks, scale_mem);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+        if constexpr (Keys != TokenTile) {
+            if (step != 0) wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+        }
         TMOV(right, k);
         TMOV(right_scale, ks);
         set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
         wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
         TMATMUL_MX<AccPhase::Final>(dot, left, left_scale, right, right_scale);
+        if constexpr (Keys != TokenTile) {
+            // A ready second slot can advance while Cube is still using
+            // the first slot's L1 and L0B operands.
+            if (block + (Keys / Coarse) * stride < last) {
+                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+            }
+        }
         set_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
         wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
-        TMOV<STPhase::Final, ResultTile, TileAcc<float, Heads, TokenTile>, AccToVecMode::SingleModeVec0,
+        TMOV<STPhase::Final, Output, TileAcc<float, Heads, Keys>, AccToVecMode::SingleModeVec0,
              ReluPreMode::NormalRelu>(result, dot);
         set_intra_block(PIPE_FIX, ScoresReady + slot);
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
@@ -97,21 +115,24 @@ __aicore__ inline void score_tiles(__gm__ int64_t* args, int row, int first, int
 #endif
 
 #ifdef __DAV_VEC__
+template <int Keys = TokenTile>
 __tf__ __aicore__ inline void weight_scores(
-    ResultTile::TileDType __in__ dots, WeightTile::TileDType __in__ weights, ScoreTile::TileDType __out__ result)
+    typename Tile<TileType::Vec, bfloat16_t, Heads, Keys>::TileDType __in__ dots,
+    WeightTile::TileDType __in__ weights,
+    typename Tile<TileType::Vec, bfloat16_t, 1, Keys>::TileDType __out__ result)
 {
     auto* score = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(dots);
     auto* weight = (__ubuf__ float*)__cce_get_tile_ptr(weights);
     auto* output = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(result);
     __VEC_SCOPE__ {
-        MaskReg keys = pset_b32(PAT_VL16);
+        MaskReg keys = Keys == TokenTile ? pset_b32(PAT_VL16) : pset_b32(PAT_ALL);
         RegTensor<float> total;
         RegTensor<bfloat16_t> rounded;
         vdup(total, 0.0f, keys, MODE_ZEROING);
         for (uint16_t head = 0; head < Heads; ++head) {
             RegTensor<bfloat16_t> raw;
             RegTensor<float> dot, factor;
-            vlds(raw, score, head * TokenTile, UNPK_B16);
+            vlds(raw, score, head * Keys, UNPK_B16);
             vcvt(dot, raw, keys, PART_EVEN);
             vlds(factor, weight, head, BRC_B32);
             vmul(dot, dot, factor, keys, MODE_ZEROING);

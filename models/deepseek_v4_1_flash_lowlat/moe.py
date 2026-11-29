@@ -32,7 +32,7 @@ from models.deepseek_v4_1_flash_lowlat.expert_shared import SHARED_W13_CLUSTERS,
 from models.deepseek_v4_1_flash_lowlat.gate import GATE_SCORE_CLUSTERS, ROUTE_STRIDE, gate_route, gate_scores
 from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, SPLIT_RMS, collective_post, hc_project
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_input_buffers, rms_quant, rms_quant_prepared
-from models.deepseek_v4_1_flash_lowlat.utils import FP8
+from models.deepseek_v4_1_flash_lowlat.utils import FP8, _pack_optionb_mk2_payload
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 DIRECT_BF16 = int(MESH_DIRECT_BF16)
@@ -50,27 +50,6 @@ class OptionBMk2(NamedTuple):
     w1: torch.Tensor
     w3: torch.Tensor
     w2: torch.Tensor
-
-
-def _pack_optionb_mk2_payload(source: torch.Tensor, k: int, width: int, band: int) -> torch.Tensor:
-    if source.device.type != "cpu" or source.dtype != torch.uint8 or source.ndim != 2:
-        raise ValueError("Option B MK2 expects a CPU uint8 [experts, packed bytes] payload")
-    if source.shape[1] != k * width // 2:
-        raise ValueError("Option B MK2 payload has the wrong packed size")
-    experts = source.shape[0]
-    packed = torch.empty_like(source, memory_format=torch.contiguous_format)
-    for begin in range(0, width, band):
-        end = begin + band
-        col = begin
-        while col < end:
-            panel = min(256, end - col)
-            first, last = col * k // 2, (col + panel) * k // 2
-            raw = source[:, first:last].reshape(experts, k // 128, 8, 16, panel // 32, 16)
-            codes = torch.stack((raw & 15, raw >> 4), dim=-1)
-            fractals = codes.permute(0, 1, 4, 2, 3, 5, 6).reshape(experts, k // 128, panel // 32, 8, 512)
-            packed[:, first:last] = (fractals[..., :256] | (fractals[..., 256:] << 4)).flatten(1)
-            col += panel
-    return packed
 
 
 def prepare_optionb_mk2(w1: torch.Tensor, w3: torch.Tensor, w2: torch.Tensor) -> OptionBMk2 | None:

@@ -48,9 +48,10 @@ __aicore__ inline void prefetch(
     Weight<Pair, Transposed> panel;
     TASSIGN(activation, slot * L1SlotBytes<Pair>);
     TASSIGN(panel, slot * L1SlotBytes<Pair> + ActivationBytes<Pair>);
-    using X = GM<bfloat16_t, M, StageK<Pair>>;
+    // The resident attention header also declares a fixed-stride GM alias.
+    using X = ::dsv41::GM<bfloat16_t, M, StageK<Pair>>;
     constexpr auto Storage = Transposed ? Layout::DN : Layout::ND;
-    using W = GM<bfloat16_t, StageK<Pair>, NTile, Storage>;
+    using W = ::dsv41::GM<bfloat16_t, StageK<Pair>, NTile, Storage>;
     X gx(x + offset, typename X::Shape(M, StageK<Pair>), typename X::Stride(M, k));
     const int step = Transposed ? offset : offset * n;
     const int pitch = Transposed ? k : n;
@@ -146,7 +147,7 @@ __aicore__ inline void project_tile(
     if constexpr (Pair) {
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
-        using Output = GM<float, M, NTile>;
+        using Output = ::dsv41::GM<float, M, NTile>;
         Output values(out, {M, NTile}, {M, n});
         Output gates(gate_out, {M, NTile}, {M, n});
         set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);

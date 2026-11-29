@@ -10,6 +10,7 @@
 
 #include "optionb_native_unified.hpp"
 #include "kernels/mk_aux_markov_resident.hpp"
+#include "kernels/phase2_codec.hpp"
 
 #ifdef __DAV_VEC__
 #include "optionb_native_generated_draft.hpp"
@@ -119,7 +120,7 @@ __aicore__ inline void draft_exchange(const __gm__ DraftArgs &a, int block)
             : reinterpret_cast<__gm__ bfloat16_t *>(dsv41::aux::payload_slot<1920>(mesh, mesh.phase, peer));
         Tile<TileType::Vec, bfloat16_t, 6, 640> tile;
         TASSIGN(tile, 0);
-        dsv41::GM<bfloat16_t, 6, 640> src(source);
+        dsv41::GM<bfloat16_t, 6, 640> src(source, {6, 640}, {6, 640});
         dsv41::GM<bfloat16_t, 6, 640> dst(pointer<bfloat16_t>(a.main_full) + peer * 640, {6, 640}, {6, 5120});
         TLOAD<TLoadL2Hint::NotAllocDrop>(tile, src);
         set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
@@ -135,7 +136,8 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
 {
     auto *enabled = pointer<int32_t>(a.enabled);
     dcci(enabled, SINGLE_CACHE_LINE);
-    if (*enabled != 1) return;
+    const int mode = *enabled;
+    if (mode == dsv41::DraftDisabled) return;
     const auto start = get_sys_cnt();
     const auto *layers = pointer<const ResidentLayerPacket>(a.layers);
 #if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
@@ -191,6 +193,10 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     }
 #endif
     context = get_sys_cnt() - start;
+    if (mode == dsv41::DraftSeedContext) {
+        body = context;
+        return;
+    }
     for (int layer = 0; layer < 3; ++layer) {
         const uint64_t next = layers[layer].next_norm ? layers[layer + 1].base.mk1 : 0;
 #ifdef DSPARK_OPTIONB_EARLY_SETUP

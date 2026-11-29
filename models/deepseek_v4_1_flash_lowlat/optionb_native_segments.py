@@ -300,7 +300,7 @@ class NativeSegments:
         if not unified:
             return packets
 
-        eps = struct.unpack("<I", struct.pack("<f", 1e-6))[0]
+        eps = struct.unpack("<I", struct.pack("<f", 1e-20))[0]
         out = (active, w["norm"], w["a"], w["sa"], rows, 1, eps)
         ffn_norm = self.packets.add((w["attn_z"], w["attn_sq"], layer("ffn_norm"), *out))
         next_ready = lid < 2 if draft else lid < 39 and not self._prepare_input(lid + 1)

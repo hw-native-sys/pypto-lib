@@ -143,10 +143,13 @@ def commit_drafts(
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_commit_drafts", deps=[promoted],
                allow_early_resolve=True) as committed:
         if pl.read(acceptance, [0]) > 0 and pl.read(state, [1]) == pl.read(control, [0]):
-            allow = pl.read(enabled, [0])
-            pl.write(state, [4], pl.cast(allow * DSPARK_SPEC_TOKENS, pl.INT32))
+            proposed = pl.read(enabled, [0]) == 1
+            if proposed:
+                pl.write(state, [4], pl.cast(DSPARK_SPEC_TOKENS, pl.INT32))
+            else:
+                pl.write(state, [4], pl.cast(0, pl.INT32))
             for row in pl.range(DSPARK_SPEC_TOKENS):
-                if allow == 1:
+                if proposed:
                     pl.write(pending, [row, 0], pl.read(drafts, [row, 0]))
                     pl.write(pending_confidence, [row, 0], pl.read(confidence, [row, 0]))
                 else:
@@ -178,14 +181,16 @@ def state_entry(
     return state_out, pending, pending_confidence, cache_out, cmp_out, idx_out, ring_out, acceptance_out
 
 
-def state_specs():
+def state_specs(rope_capacity=ROPE_CAPACITY):
+    if rope_capacity < 1:
+        raise ValueError("RoPE capacity must be positive")
     i32, f32, byte = torch.int32, torch.float32, torch.uint8
     return (
         ("state", (STATE_WORDS,), i32), ("control", (8,), i32),
         ("pending_ids", (DSPARK_SPEC_TOKENS, PAIR_WORDS), i32),
         ("pending_confidence", (DSPARK_SPEC_TOKENS, 8), f32),
         ("token_map", (VOCAB,), i32), ("multipliers", (2, 3), torch.int64), ("buckets", (2, 24, 2), i32),
-        ("rope_cos", (2, ROPE_CAPACITY, 32), f32), ("rope_sin", (2, ROPE_CAPACITY, 32), f32),
+        ("rope_cos", (2, rope_capacity, 32), f32), ("rope_sin", (2, rope_capacity, 32), f32),
     )
 
 

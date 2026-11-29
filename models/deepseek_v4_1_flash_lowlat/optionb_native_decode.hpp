@@ -24,8 +24,16 @@ struct DecodeReceipt {
     int32_t can_draft;
     int32_t pending[5];
     uint32_t target_core_ns;
+    uint64_t mk1_ns;
+    uint64_t mesh0_ns;
+    uint64_t mk2_ns;
+    uint64_t mesh1_ns;
+    uint64_t source_ns;
+    uint64_t draft_layers_ns;
+    uint64_t lm_markov_accept_ns;
+    uint64_t device_other_ns;
 };
 
-static_assert(sizeof(DecodeReceipt) == 64);
+static_assert(sizeof(DecodeReceipt) == 128);
 
 } // namespace optionb

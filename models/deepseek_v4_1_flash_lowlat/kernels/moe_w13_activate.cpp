@@ -68,7 +68,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
             TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
         }
         if (live > 0)
-            quantize_panel<true, true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(),
+            quantize_panel<true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(),
                                              live, columns < KTile ? columns : KTile);
         const int index = slot * M * n;
         GM<F, M, KTile> output(payload + index + col, {M, KTile}, {M, n});

@@ -145,6 +145,27 @@ def pack_routed_panels(payload, band_width):
     return torch.cat(panels, dim=-1)
 
 
+def _pack_optionb_mk2_payload(source: torch.Tensor, k: int, width: int, band: int) -> torch.Tensor:
+    if source.device.type != "cpu" or source.dtype != torch.uint8 or source.ndim != 2:
+        raise ValueError("Option B MK2 expects a CPU uint8 [experts, packed bytes] payload")
+    if source.shape[1] != k * width // 2:
+        raise ValueError("Option B MK2 payload has the wrong packed size")
+    experts = source.shape[0]
+    packed = torch.empty_like(source, memory_format=torch.contiguous_format)
+    for begin in range(0, width, band):
+        end = begin + band
+        col = begin
+        while col < end:
+            panel = min(256, end - col)
+            first, last = col * k // 2, (col + panel) * k // 2
+            raw = source[:, first:last].reshape(experts, k // 128, 8, 16, panel // 32, 16)
+            codes = torch.stack((raw & 15, raw >> 4), dim=-1)
+            fractals = codes.permute(0, 1, 4, 2, 3, 5, 6).reshape(experts, k // 128, panel // 32, 8, 512)
+            packed[:, first:last] = (fractals[..., :256] | (fractals[..., 256:] << 4)).flatten(1)
+            col += panel
+    return packed
+
+
 def unpack_mx_weight(weight, *, padded=False):
     """Restore logical ND payload and scales from the device format."""
     data = weight.payload

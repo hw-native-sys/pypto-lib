@@ -128,7 +128,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         if (panel % PanelsPerHead == PanelsPerHead - 1) {
             inverse_rope(slot.values.data(), slot.values.data(), slot.cosine.data(), slot.sine.data(), rows);
         }
-        quantize_panel<false, false>(slot.encoded.data(), slot.code.data(), slot.values.data(), slot.values.data(),
+        quantize_panel<false>(slot.encoded.data(), slot.code.data(), slot.values.data(), slot.values.data(),
                                      slot.weights.data(), rows, KTile);
         set_flag(PIPE_V, PIPE_MTE3, event);
         wait_flag(PIPE_V, PIPE_MTE3, event);

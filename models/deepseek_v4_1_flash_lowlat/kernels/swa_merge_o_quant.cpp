@@ -62,9 +62,11 @@ __tf__ __aicore__ inline void encode_head(
                 vdup(lo, lo, full, POS_LOWEST, MODE_ZEROING);
                 vdup(hi, hi, full, POS_LOWEST, MODE_ZEROING);
                 vsel(maximum, lo, hi, lower);
-                vshrs(exponent, (RegTensor<int32_t>&)maximum, 23, full, MODE_ZEROING);
-                vadds(exponent, exponent, -8, full, MODE_ZEROING);
-                vmax(exponent, exponent, zero, full, MODE_ZEROING);
+                RegTensor<float> scale_input;
+                vmaxs(scale_input, maximum, 1.0e-4f, full, MODE_ZEROING);
+                vmuls(scale_input, scale_input, 1.0f / 448.0f, full, MODE_ZEROING);
+                vadds(exponent, (RegTensor<int32_t>&)scale_input, 8388607, full, MODE_ZEROING);
+                vshrs(exponent, exponent, 23, full, MODE_ZEROING);
                 RegTensor<int32_t> reciprocal;
                 vsub(reciprocal, max_reciprocal, exponent, full);
                 vshls(reciprocal, reciprocal, 23, full);

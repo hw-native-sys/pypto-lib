@@ -240,8 +240,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     const int shift = __builtin_ctz(static_cast<uint32_t>(groups));
     const uint32_t bits = args[15];
     const float route_scale = __builtin_bit_cast(float, bits);
-    if (args[14]) dcci(active, SINGLE_CACHE_LINE);
-    const bool live = !args[14] || *active == rows;
+    dcci(active, SINGLE_CACHE_LINE);
+    const int live_rows = *active < rows ? *active : rows;
+    const bool live = live_rows > 0 && (!args[14] || live_rows == rows);
 
     Table<int32_t, MaxRows, RouteStride> picked(rows), inverse(rows);
     Table<float, MaxRows, RouteStride> values(rows);
@@ -254,8 +255,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
     if (live) {
-        if (experts == 384) select<384>(logits, bias, rows, topk, route_scale, picked, values);
-        else select<128>(logits, bias, rows, topk, route_scale, picked, values);
+        if (experts == 384) select<384>(logits, bias, live_rows, topk, route_scale, picked, values);
+        else select<128>(logits, bias, live_rows, topk, route_scale, picked, values);
     }
 
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -281,7 +282,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
 
     int used = 0;
-    for (int row = 0; live && row < rows; ++row) {
+    for (int row = 0; live && row < live_rows; ++row) {
         for (int choice = 0; choice < topk; ++choice) {
             const int pos = row * RouteStride + choice;
             const int global_expert = picked.GetValue(pos);

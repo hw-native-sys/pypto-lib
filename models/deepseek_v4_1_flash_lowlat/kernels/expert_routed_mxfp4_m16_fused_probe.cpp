@@ -125,7 +125,7 @@ __aicore__ inline void vec(__gm__ int64_t* args)
         if (col + Lanes * Panel >= Inter) prefetch_fp4_first(w2, OutputN, lane * Panel);
         int valid = InterValid - panel;
         if (valid > Panel) valid = Panel;
-        quantize_panel<true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(), rows, valid);
+        quantize_panel<true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(), rows, valid);
         TMOV(nz, raw);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

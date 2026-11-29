@@ -1,0 +1,232 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+
+// Included in the resident routed-up namespace after the stock MXFP8
+// projection and epilogue helpers.
+namespace wide_w13 {
+constexpr int K = 128;
+constexpr int Steps = InputK / K;
+constexpr int PackedColumns = 256;
+constexpr int VectorSlots = 2;
+template <int Columns>
+struct Geometry {
+    static constexpr int PackedBytes = K * Columns / 2;
+    static constexpr int ConvertedBytes = (K + 1) * Columns;
+    static constexpr int Scale1 = Scale0L1 + InputK / Group * Columns;
+    static constexpr int Weights = 128 * 1024;
+    static constexpr int Activation = Weights + 2 * Stages * K * Columns;
+    static constexpr int Left = Columns == 320 ? 128 : Columns / 2;
+    static constexpr int Right = Columns - Left;
+    static_assert(Scale1 + InputK / Group * Columns <= Weights);
+    static_assert(Activation + M * InputK <= 512 * 1024);
+};
+
+struct Panel {
+    int expert;
+    int slot;
+    int column;
+};
+
+#ifdef __DAV_VEC__
+__aicore__ inline void load_fragment(__gm__ uint8_t* weights, int column, int step,
+                                     int columns, int ub)
+{
+    const int packed = column / PackedColumns * PackedColumns;
+    const int within = column - packed;
+    const int bytes = columns * K / 2;
+    auto* address = weights + packed * (InputK / 2) + step * (K * PackedColumns / 2) + within * K / 2;
+    using Raw = Tile<TileType::Vec, uint8_t, 1, K * PackedColumns / 2, BLayout::RowMajor, 1, DYNAMIC>;
+    Raw raw(bytes);
+    TASSIGN(raw, ub);
+    GM<uint8_t, 1, DYNAMIC> slice(address, {1, bytes}, {1, bytes});
+    TLOAD<TLoadL2Hint::NotAllocKeep>(raw, slice);
+}
+
+template <int Columns>
+__aicore__ inline void load_panel(__gm__ uint8_t* weights, int column, int step, int slot)
+{
+    const int first = PackedColumns - column % PackedColumns;
+    const int ub = slot * Geometry<Columns>::PackedBytes;
+    load_fragment(weights, column, step, first, ub);
+    load_fragment(weights, column + first, step, Columns - first, ub + first * K / 2);
+    set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
+}
+
+template <int Columns>
+__aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint8_t* next_weight,
+                                    int next_col, int lane, bool primed)
+{
+    using namespace dsv41::mk2;
+    using Layout = Geometry<Columns>;
+    constexpr int PackedBytes = Layout::PackedBytes;
+    constexpr int ConvertedBytes = Layout::ConvertedBytes;
+    using Raw = Tile<TileType::Vec, uint8_t, 1, PackedBytes>;
+    using Converted = Tile<TileType::Vec, F, K, Columns, BLayout::ColMajor, K, Columns,
+                           SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
+    static_assert(VectorSlots * PackedBytes + Stages * ConvertedBytes <= NzLutUb);
+    NzLut lut;
+    TASSIGN(lut, NzLutUb);
+    if (!primed)
+        for (int slot = 0; slot < VectorSlots; ++slot) load_panel<Columns>(weight, col, slot, slot);
+    for (int step = 0; step < Steps; ++step) {
+        const int slot = step % VectorSlots;
+        const int stage = step % Stages;
+        const auto raw_event = static_cast<event_t>(slot);
+        const auto converted_event = static_cast<event_t>(stage);
+        Raw raw;
+        Converted converted;
+        TASSIGN(raw, slot * PackedBytes);
+        TASSIGN(converted, VectorSlots * PackedBytes + stage * ConvertedBytes);
+        wait_flag(PIPE_MTE2, PIPE_V, raw_event);
+        if (step >= Stages) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
+        expand_nz_fp4<K, Columns, 4, Converted, Raw>(converted.data(), raw.data(), lut.data());
+        const int future = step + VectorSlots;
+        if (future < Steps || next_weight) {
+            set_flag(PIPE_V, PIPE_MTE2, raw_event);
+            wait_flag(PIPE_V, PIPE_MTE2, raw_event);
+            if (future < Steps) load_panel<Columns>(weight, col, future, slot);
+            else load_panel<Columns>(next_weight, next_col, future - Steps, slot);
+        }
+        set_flag(PIPE_V, PIPE_MTE3, converted_event);
+        wait_flag(PIPE_V, PIPE_MTE3, converted_event);
+        if (step >= Stages) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
+        MatNZ<F, K, Columns> l1;
+        TASSIGN(l1, Layout::Weights + (lane * Stages + stage) * K * Columns);
+        TINSERT(l1, converted, 0, 0);
+        set_intra_block(PIPE_MTE3, ReadyEvent + 2 * stage);
+        set_flag(PIPE_MTE3, PIPE_V, converted_event);
+    }
+    for (int slot = 0; slot < Stages; ++slot) {
+        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * slot);
+        wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
+    }
+    // The FP32 output tile can reuse the retired conversion storage.
+    set_intra_block(PIPE_MTE3, ResultConsumed);
+}
+#endif
+
+#ifdef __DAV_CUBE__
+template <int Columns>
+__aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bool primed)
+{
+    using Layout = Geometry<Columns>;
+    ActivationStage activation;
+    AScaleStage a_scale;
+    BScaleStage<Columns> scale1, scale3;
+    Acc<Columns> gate, up;
+    TASSIGN(activation, Layout::Activation);
+    TASSIGN(a_scale, 0);
+    TASSIGN(scale1, Scale0L1);
+    TASSIGN(scale3, Layout::Scale1);
+    TASSIGN(gate, 0);
+    TASSIGN(up, M * Columns * sizeof(float));
+    activation.SetValidCol(InputK);
+    auto* input = data<F>(args, 0);
+    auto* codes = data<S>(args, 1);
+    if (!primed) {
+        GM<F, M, InputK> source(input, {M, InputK}, {M, InputK});
+        TLOAD(activation, source);
+    }
+    const int expert_codes = panel.expert * (InputK / Group) * n;
+    load_scale_stage<Columns>(a_scale, scale1, codes, data<S>(args, 3) + expert_codes,
+                              InputK, n, panel.column, 0, !primed, true);
+    load_scale_stage<Columns>(a_scale, scale3, codes, data<S>(args, 5) + expert_codes,
+                              InputK, n, panel.column, 0, false, true);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    TileLeft<F, M, K> lhs;
+    TileLeftScale<S, M, K / Group> lhs_codes;
+    TileRight<F, K, Columns> rhs;
+    TileRightScale<S, K / Group, Columns> rhs_codes;
+    TASSIGN(lhs, 0);
+    TASSIGN(lhs_codes, GetScaleAddr(lhs.data()));
+    TASSIGN(rhs, 0);
+    TASSIGN(rhs_codes, GetScaleAddr(rhs.data()));
+    for (int step = 0; step < Steps; ++step) {
+        const int stage = step % Stages;
+        const int k = step * K;
+        MatNZ<F, K, Columns> w1, w3;
+        TASSIGN(w1, Layout::Weights + stage * K * Columns);
+        TASSIGN(w3, Layout::Weights + (Stages + stage) * K * Columns);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        TEXTRACT(lhs, activation, 0, k);
+        TEXTRACT(lhs_codes, a_scale, 0, k / Group);
+        wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage);
+        TEXTRACT(rhs, w1, 0, 0);
+        TEXTRACT(rhs_codes, scale1, k / Group, 0);
+        set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage);
+        set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+        wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+        if (step == 0) TMATMUL_MX(gate, lhs, lhs_codes, rhs, rhs_codes);
+        else TMATMUL_MX(gate, gate, lhs, lhs_codes, rhs, rhs_codes);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage + LaneEventOffset);
+        TEXTRACT(rhs, w3, 0, 0);
+        TEXTRACT(rhs_codes, scale3, k / Group, 0);
+        set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage + LaneEventOffset);
+        set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+        wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+        if (step == 0) TMATMUL_MX(up, lhs, lhs_codes, rhs, rhs_codes);
+        else TMATMUL_MX(up, up, lhs, lhs_codes, rhs, rhs_codes);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    }
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+    using Left = Tile<TileType::Vec, float, M, Layout::Left>;
+    using Right = Tile<TileType::Vec, float, M, Layout::Right>;
+    Left first_left, second_left;
+    Right first_right, second_right;
+    TASSIGN(first_left, ResultBase);
+    TASSIGN(first_right, ResultBase);
+    TASSIGN(second_left, ResultBase + M * Layout::Left * sizeof(float));
+    TASSIGN(second_right, ResultBase + M * Layout::Right * sizeof(float));
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_intra_block(PIPE_FIX, ResultConsumed);
+    wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
+    TEXTRACT<Left, Acc<Columns>, AccToVecMode::SingleModeVec0>(first_left, gate, 0, 0);
+    TEXTRACT<Left, Acc<Columns>, AccToVecMode::SingleModeVec0>(second_left, up, 0, 0);
+    TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(first_right, gate, 0, Layout::Left);
+    TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(second_right, up, 0, Layout::Left);
+    set_intra_block(PIPE_FIX, ResultReady);
+    set_intra_block(PIPE_FIX, ResultReady + LaneEventOffset);
+    wait_intra_block(PIPE_FIX, ResultConsumed);
+    wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
+    pipe_barrier(PIPE_FIX);
+}
+#endif
+
+template <int Columns>
+__aicore__ inline void wide_panel(__gm__ int64_t* args, Panel panel, Panel next, int n,
+                                  int rows, bool primed)
+{
+#ifdef __DAV_VEC__
+    const int lane = get_subblockid();
+    auto* base = data<uint8_t>(args, 2 + 2 * lane);
+    auto* weight = base + panel.expert * n * (InputK / 2);
+    auto* prefetch = next.expert >= 0 ? base + next.expert * n * (InputK / 2) : nullptr;
+    stream_panel<Columns>(weight, panel.column, prefetch, next.column, lane, primed);
+    using Layout = Geometry<Columns>;
+    const int offset = panel.slot * M * n;
+    auto* tokens = data<int32_t>(args, 8) + panel.slot * M;
+    auto* weights = data<float>(args, 9) + panel.slot * M;
+    auto* payload = data<F>(args, 10) + offset;
+    auto* scales = data<uint8_t>(args, 11) + offset / Group;
+    if (lane == 0)
+        activate_rows<Layout::Left>(tokens, weights, payload, scales, n, panel.column, rows, n);
+    else
+        activate_rows<Layout::Right>(tokens, weights, payload, scales, n, panel.column + Layout::Left, rows, n);
+#else
+    wide_project<Columns>(args, panel, n, primed);
+#endif
+}
+} // namespace wide_w13

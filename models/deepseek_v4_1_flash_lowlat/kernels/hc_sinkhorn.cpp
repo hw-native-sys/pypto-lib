@@ -21,7 +21,7 @@ namespace {
 constexpr int ROWS = 1;
 constexpr int RmsPanels = 20;
 constexpr float RmsWidthInverse = 1.0f / 20480;
-constexpr float RmsEps = 1.0e-6f;
+constexpr float RmsEps = 1.0e-20f;
 using Input = Tile<TileType::Vec, float, ROWS, 32, BLayout::RowMajor, DYNAMIC, 32>;
 using Small = Tile<TileType::Vec, float, 1, 32, BLayout::RowMajor, 1, DYNAMIC>;
 using Squares = Tile<TileType::Vec, float, 1, 64, BLayout::RowMajor, 1, RmsPanels>;

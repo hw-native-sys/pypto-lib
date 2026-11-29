@@ -19,7 +19,7 @@ import torch
 from golden import ScalarSpec, TensorSpec
 
 from models.deepseek_v4_1_flash_lowlat.collectives import COMM_MODES, LANES
-from models.deepseek_v4_1_flash_lowlat.compressor import STATE_RING
+from models.deepseek_v4_1_flash_lowlat.compressor import FIXTURE_HISTORY, STATE_RING
 from models.deepseek_v4_1_flash_lowlat.config import (
     D, DSPARK_DRAFT_LAYERS, DSPARK_MARKOV_RANK, DSPARK_SPEC_TOKENS, HEAD_DIM, LAYERS, VOCAB,
 )
@@ -303,15 +303,15 @@ def dspark_cycle(
 COMPRESSOR_PACKED_WEIGHTS = ("cmpw", "cmpgate", "index_key")
 
 
-def build(g):
+def build(g, *, history_capacity=FIXTURE_HISTORY, rope_capacity=ROPE_CAPACITY):
     i32, f32, bf = torch.int32, torch.float32, torch.bfloat16
-    target = {spec.name: spec for spec in target_build(g)}
+    target = {spec.name: spec for spec in target_build(g, history_capacity=history_capacity)}
     target.update({spec.name: spec for spec in drafter_weights(g)})
     for name in COMPRESSOR_PACKED_WEIGHTS:
         spec = target[name]
         target[name] = TensorSpec(name, (*spec.shape[:-2], spec.shape[-1], spec.shape[-2]), spec.dtype)
     tensors = (
-        *state_specs(), ("markov_w1", (VOCAB, DSPARK_MARKOV_RANK), bf),
+        *state_specs(rope_capacity), ("markov_w1", (VOCAB, DSPARK_MARKOV_RANK), bf),
         ("markov_w2", (g.vocab, DSPARK_MARKOV_RANK), bf), ("markov_conf_weight", (1, D + DSPARK_MARKOV_RANK), f32),
         ("epochs", (EPOCH_DOMAINS, PAIR_WORDS), i32), ("acceptance_log", (max(CYCLES), 8), i32),
     )
@@ -338,7 +338,7 @@ def build(g):
         'groups', 'o_width', 'inter', 'valid', 'vocab', 'engram_n', 'wire_width',
     )
     return [*(target[name] for name in order), ScalarSpec("draft_packed_q", i32, draft_query_rows(g.local_h)),
-            ScalarSpec("rope_capacity", i32, ROPE_CAPACITY)]
+            ScalarSpec("rope_capacity", i32, rope_capacity)]
 
 
 def audit_cycle_codegen(output, args):

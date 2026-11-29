@@ -183,6 +183,81 @@ __aicore__ void nz_up_entry(__gm__ int64_t* args)
     }
 }
 #endif
+
+#include "optionb_mk2_multi_expert.hpp"
+
+__aicore__ inline void run_routed_panels(__gm__ int64_t* args)
+{
+    auto* ids = data<int32_t>(args, 6);
+    auto* counts = data<int32_t>(args, 7);
+    const int n = args[12], limit = args[14];
+    const int workers = get_block_num(args);
+    dcci(counts + limit, SINGLE_CACHE_LINE);
+    const int active = counts[limit];
+    if (n != dsv41::mk2::RoutedWidth || workers != dsv41::mk2::Clusters ||
+        (active != 4 && active != 5 && active != 8 && active != 11)) {
+#if defined(__DAV_VEC__)
+        nz_up_entry(args);
+#else
+        mk2_routed_w13_entry(args);
+#endif
+        return;
+    }
+    acquire_route_ids(ids, active);
+    acquire_route_ids(counts, active);
+    const int worker = get_block_idx(args);
+    if (active == 4) {
+        const int slot = worker / 8;
+        const int joint = worker % 8;
+        if (joint < 4) {
+            wide_w13::wide_panel<320>(args, {ids[slot], slot, joint * 320},
+                                           {-1,0,0}, n, counts[slot], false);
+        } else {
+            const int col = 1280 + (joint - 4) * 256;
+#ifdef __DAV_VEC__
+            nz_up_tile<256>(args, ids[slot], slot, n, col, counts[slot], -1, 0, false);
+#else
+            project<256>(args, ids[slot], slot, n, col, counts[slot], n, col, 256);
+#endif
+        }
+        return;
+    }
+    const int wide = active == 8 || active >= 11 ? 4 : 6;
+    const int total_wide = active * wide;
+    for (int job = worker; job < total_wide; job += workers) {
+        const int slot = job / wide;
+        const int next = job + workers;
+        const wide_w13::Panel panel{ids[slot], slot, job % wide * 384};
+        const wide_w13::Panel future{
+            next < total_wide ? ids[next / wide] : -1, next / wide, next % wide * 384,
+        };
+        wide_w13::wide_panel<384>(args, panel, future, n, counts[slot], job >= workers);
+    }
+    if (wide == 6) return;
+
+    // For the mixed schedule, triplets with one wide panel can take two
+    // narrow panels. Triplets with two wide panels take at most one.
+    const int doubles = total_wide - workers;
+    const int singles = workers - doubles;
+    int first = worker, count = 1;
+    if (active >= 11) {
+        first = worker < doubles ? 2 * singles + worker : 2 * (worker - doubles);
+        count = worker < doubles ? 1 : 2;
+    }
+    for (int i = 0; i < count && first + i < active * 3; ++i) {
+        const int job = first + i;
+        const int slot = job / 3;
+        const int column = wide * 384 + (job % 3) * 256;
+        const int next = job + 1;
+        const bool more = i + 1 < count && next < active * 3;
+#ifdef __DAV_VEC__
+        nz_up_tile<256>(args, ids[slot], slot, n, column, counts[slot], more ? ids[next / 3] : -1,
+                        wide * 384 + next % 3 * 256, i != 0);
+#else
+        project<256>(args, ids[slot], slot, n, column, counts[slot], n, column, 256);
+#endif
+    }
+}
 }
 
 namespace {
@@ -196,11 +271,7 @@ __aicore__ void routed_up(Lane& l)
     auto* packed = l.packet(a[InputPayload], a[InputScales], a[RoutedW1], a[RoutedS1],
         a[RoutedW3], a[RoutedS3], a[ExpertIds], a[Counts], a[Tokens], a[RouteWeights],
         a[RoutedPayload], a[RoutedScales], RoutedWidth, RoutedWidth, RouteSlots);
-#if defined(__DAV_VEC__)
-    mk2_routed_up::nz_up_entry(packed);
-#else
-    mk2_routed_up::mk2_routed_w13_entry(packed);
-#endif
+    mk2_routed_up::run_routed_panels(packed);
 }
 
 __aicore__ void routed_down(Lane& l, W2PanelLayout layout)
@@ -342,7 +413,7 @@ __aicore__ inline void normalize_mk2(Lane& lane, int role)
 #ifdef __DAV_VEC__
     if (role == 1) {
         mk2_normalize::mk2_rms_entry(lane.packet(a[Collapsed], a[Squares], a[Gamma], a[Active], a[Normalized],
-            a[InputPayload], a[InputScales], Rows, 1, __builtin_bit_cast(uint32_t, 0.000001f)));
+            a[InputPayload], a[InputScales], Rows, 1, __builtin_bit_cast(uint32_t, 1.0e-20f)));
     } else {
         stage_shared_weights(lane);
     }

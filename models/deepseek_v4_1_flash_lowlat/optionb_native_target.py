@@ -21,7 +21,7 @@ from .optionb_native_engram import BANK_BYTES, BANKS, PAYLOAD_BYTES, NativeEngra
 from .optionb_native_runtime import DTYPE, View
 from .optionb_native_segments import NativeSegments, SOURCES, _named
 
-EPS = struct.unpack("<I", struct.pack("<f", 1e-6))[0]
+EPS = struct.unpack("<I", struct.pack("<f", 1e-20))[0]
 ENGRAM = (1, 14)
 TARGET_RANGE = (0, 40)
 
@@ -46,6 +46,7 @@ class NativeTarget(NativeSegments):
     """Drive input preparation, 40 target layers and sampling in one grid."""
 
     receipt_words = 16
+    decode_sample = struct.Struct("<QQ11iI13Q")
     layer_slots = 43
 
     def __init__(
@@ -112,7 +113,7 @@ class NativeTarget(NativeSegments):
         work = super()._workspace()
         if self.host_engram:
             work["host_engram_input"] = self.rank.alloc((BANKS, BANK_BYTES), *DTYPE["UINT8"])
-            work["decode_receipt"] = self.rank.alloc((64,), *DTYPE["UINT8"])
+            work["decode_receipt"] = self.rank.alloc((128,), *DTYPE["UINT8"])
             work["upload_flag"] = self.rank.alloc((64,), *DTYPE["UINT8"])
         for name, packed in self.lm_slabs.items():
             if name not in {"head_weight", "draft_head_weight"}:
@@ -366,7 +367,7 @@ class NativeTarget(NativeSegments):
         self.rank.copy_to(flag, torch.zeros(flag.shape, dtype=torch.uint8))
         history = (C.c_int32 * len(prior))(*prior)
         tokens = (C.c_int32 * budget)()
-        sample = struct.Struct("<QQ12iQQQ")
+        sample = self.decode_sample
         trace = (C.c_uint64 * (sample.size // C.sizeof(C.c_uint64) * budget))()
         emitted, cycles = C.c_int(), C.c_int()
         stage_path = None if shared_stage is None else fsencode(shared_stage)
