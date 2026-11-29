@@ -219,6 +219,7 @@ __aicore__ inline void apply(const __gm__ EngramArgs &a, int worker)
 #endif
 #endif
 
+template <bool VectorRetire = false>
 __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
 {
     const int block = get_block_idx();
@@ -284,6 +285,15 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a)
     else engram_apply_1::optionb_engram_apply_1(pointer<int64_t>(a.apply));
 #endif
 #endif
-    join();
+    if constexpr (VectorRetire) {
+#ifdef __DAV_VEC__
+        // The first attention setup consumes the completed vector outputs.
+        // Cube meets those consumers at the input-preparation join.
+        dsb(DSB_DDR);
+        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+#endif
+    } else {
+        join();
+    }
 }
 } // namespace dsv41::aux

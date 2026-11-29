@@ -201,7 +201,16 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     if (cluster < 18 && role == 1)
         draft_publish::optionb_draft_publish(pointer<int64_t>(a.context_publish[cluster / 6]));
 #endif
-    join();
+    if (mode == dsv41::DraftSeedContext) {
+        join();
+    } else {
+#ifdef __DAV_VEC__
+        // Vector setup needs the embeddings and context. Cube joins the
+        // same work at the first resident layer's input preparation.
+        dsb(DSB_DDR);
+        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+#endif
+    }
 #else
     for (int layer = 0; layer <= 3; ++layer) {
 #ifdef __DAV_CUBE__

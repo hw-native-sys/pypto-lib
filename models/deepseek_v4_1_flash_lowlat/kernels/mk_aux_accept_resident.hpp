@@ -23,6 +23,78 @@ namespace prepare_impl {
 #define kernel_entry optionb_prepare_state
 #include "optionb_native_generated_prepare.hpp"
 #undef kernel_entry
+
+// Host-staged Engram binds packed bytes directly to the projection, so
+// prepare only the verification window, active rows, token IDs and RoPE.
+__aicore__ inline void prepare_host_staged(__gm__ int64_t *args)
+{
+    auto *state = phase2_data<int32_t>(args, 0);
+    auto *control = phase2_data<int32_t>(args, 1);
+    auto *pending = phase2_data<int32_t>(args, 2);
+    auto *cos = phase2_data<float>(args, 6);
+    auto *sin = phase2_data<float>(args, 7);
+    auto *request = phase2_data<int32_t>(args, 8);
+    auto *ids = phase2_data<int32_t>(args, 9);
+    auto *positions = phase2_data<int32_t>(args, 10);
+    auto *active = phase2_data<int32_t>(args, 11);
+    auto *slots = phase2_data<int32_t>(args, 12);
+    auto *window = phase2_data<int32_t>(args, 13);
+    auto *key_positions = phase2_data<int32_t>(args, 14);
+    auto *target_cos = phase2_data<float>(args, 15);
+    auto *target_sin = phase2_data<float>(args, 16);
+    auto *cmp_cos = phase2_data<float>(args, 17);
+    auto *cmp_sin = phase2_data<float>(args, 18);
+    const int rows = args[20];
+    const int capacity = args[21];
+    const bool valid = state[Valid] == 1 && state[Generation] == control[Expected] &&
+                       state[Position] >= 0 && state[Position] < state[Limit] && state[Position] < capacity;
+    const int pos = valid ? state[Position] : 0;
+    const int limit = min_int(state[Limit], capacity);
+    const int drafts = min_int(min_int(Spec, max_int(0, state[Count])), rows - 1);
+    const int width = valid ? (control[AnchorOnly] ? 1 : 1 + min_int(drafts, limit - pos - 1)) : 0;
+    const int block = get_block_idx(args);
+    if (block == 0) {
+        WindowRow indices, keys;
+        TokenRow write_slots;
+        pto::TASSIGN(indices, 256);
+        pto::TASSIGN(keys, 896);
+        pto::TASSIGN(write_slots, 1536);
+        make_window(indices.data(), keys.data(), write_slots.data(), pos, width);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        TokenGM entry(slots);
+        WindowGM window_row(window), pos_out(key_positions);
+        pto::TSTORE(entry, write_slots);
+        pto::TSTORE(window_row, indices);
+        pto::TSTORE(pos_out, keys);
+        request[0] = pos;
+        request[1] = width;
+        active[0] = max_int(1, width);
+        for (int row = 0; row < M; ++row) {
+            positions[row] = row < width ? pos + row : -1;
+            ids[row] = verify_token(state, pending, width, row);
+        }
+        flush_row(reinterpret_cast<__gm__ uint8_t *>(request), 8 * sizeof(int32_t));
+        flush_row(reinterpret_cast<__gm__ uint8_t *>(ids), M * sizeof(int32_t));
+        flush_row(reinterpret_cast<__gm__ uint8_t *>(positions), M * sizeof(int32_t));
+        flush_row(reinterpret_cast<__gm__ uint8_t *>(active), 8 * sizeof(int32_t));
+    }
+    pipe_barrier(PIPE_ALL);
+    for (int job = block; job < 6 * rows; job += get_block_num(args)) {
+        const int row = job % rows;
+        const int pack = job / rows;
+        const int at = row < width ? pos + row : -1;
+        if (pack < 2) {
+            const int src = at >= 0 ? pack * capacity + at : -1;
+            prepare_rope(cos, sin, src, target_cos + (pack * M + row) * Rope, target_sin + (pack * M + row) * Rope);
+        } else {
+            const int compressed = pack == 5 ? at : at >= 0 && (at & 1) ? at - 1 : -1;
+            const int src = compressed >= 0 ? capacity + compressed : -1;
+            const int offset = ((pack - 2) * M + row) * Rope;
+            prepare_rope(cos, sin, src, cmp_cos + offset, cmp_sin + offset);
+        }
+    }
+}
 }
 #undef get_block_num
 #define get_block_num(args) 64
@@ -51,13 +123,22 @@ struct AcceptArgs {
     uint64_t promote;
 };
 
+template <bool HostStaged = false>
 __aicore__ inline void cycle_prepare(uint64_t prepare, uint64_t embed, uint64_t identity, int cluster, int role)
 {
 #ifdef __DAV_VEC__
-    ::optionb_state::prepare_impl::optionb_prepare_state(pointer<int64_t>(prepare));
+    if constexpr (HostStaged) ::optionb_state::prepare_impl::prepare_host_staged(pointer<int64_t>(prepare));
+    else ::optionb_state::prepare_impl::optionb_prepare_state(pointer<int64_t>(prepare));
     if (cluster == 0 && role == 2) cycle_identity::optionb_cycle_identity(pointer<int64_t>(identity));
 #endif
-    join();
+    if constexpr (HostStaged) {
+#ifdef __DAV_VEC__
+        dsb(DSB_DDR);
+        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+#endif
+    } else {
+        join();
+    }
 #ifdef __DAV_VEC__
     if (cluster < 6 && role == 1) {
 #ifdef DSPARK_OPTIONB_WIDE_EMBED

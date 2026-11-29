@@ -53,6 +53,13 @@ struct DecodeTargetPacket {
     uint64_t upload_flag;
 };
 
+struct alignas(64) DispatchSlot {
+    DecodeReceipt receipt;
+    uint32_t sequence;
+};
+static_assert(sizeof(DispatchSlot) == 192);
+inline constexpr int DispatchBatch = 64;
+
 static_assert(sizeof(DecodeTargetPacket) == 144);
 static_assert(sizeof(TargetLayer) == 128 && sizeof(TargetPacket) == 128);
 } // namespace optionb
@@ -109,11 +116,12 @@ namespace index_score {
 struct SourceBridge {
     const __gm__ TargetLayer &layer;
     uint64_t &source_ticks;
+    bool measure;
 
     __aicore__ inline bool operator()(WindowDuringSource window) const
     {
         if (!layer.source) return false;
-        const auto started = get_sys_cnt();
+        const auto started = measure ? get_sys_cnt() : 0;
 #ifdef __DAV_CUBE__
         index_project::optionb_index_project(pointer<int64_t>(layer.source_query));
 #if !defined(DSPARK_OPTIONB_SOURCE_SCORE)
@@ -130,7 +138,7 @@ struct SourceBridge {
 #else
         dsv41::aux::run_source_layer(args);
 #endif
-        source_ticks += get_sys_cnt() - started;
+        if (measure) source_ticks += get_sys_cnt() - started;
 #ifdef DSPARK_OPTIONB_SOURCE_OVERLAP
         return true;
 #else
@@ -207,22 +215,30 @@ __aicore__ inline void write_decode_receipt(const __gm__ dsv41::aux::CommitArgs 
 }
 #endif
 
+template <bool Persistent = false>
 __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *packet, int cluster, int role,
                                                    uint64_t decode_receipt = 0, uint64_t upload_flag = 0)
 {
     if (packet->prefix.count != 40) return;
     auto *layers = pointer<const TargetLayer>(packet->prefix.layers);
     auto *out = pointer<uint64_t>(packet->prefix.receipts) + (3 * cluster + role) * 16;
-    const auto begin = get_sys_cnt();
+#ifdef __DAV_VEC__
+    const bool measure = !Persistent || (cluster == 0 && role == 1);
+#else
+    constexpr bool measure = !Persistent;
+#endif
+    const auto begin = measure ? get_sys_cnt() : 0;
 #if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
     prime_attention(layers[0].layer.base.mk1, cluster);
 #endif
 #ifdef __DAV_VEC__
     if (role == 1 && cluster == 0) {
-        auto *epoch = pointer<uint32_t>(packet->hc_epoch);
-        *epoch = static_cast<uint32_t>(__builtin_cce_ld_dev(pointer<uint32_t>(packet->hc_notice), 0)) /
-                 hc_overlap::CreditsPerEpoch + 1;
-        dcci(epoch, SINGLE_CACHE_LINE);
+        if constexpr (!Persistent) {
+            auto *epoch = pointer<uint32_t>(packet->hc_epoch);
+            *epoch = static_cast<uint32_t>(__builtin_cce_ld_dev(pointer<uint32_t>(packet->hc_notice), 0)) /
+                     hc_overlap::CreditsPerEpoch + 1;
+            dcci(epoch, SINGLE_CACHE_LINE);
+        }
 #ifndef DSPARK_OPTIONB_EARLY_SETUP
         auto *src = pointer<int32_t>(packet->epoch_source);
         auto *dst = pointer<int32_t>(packet->epoch_snapshot);
@@ -285,18 +301,30 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
         }
     }
 #endif
-    dsv41::aux::cycle_prepare(packet->prepare, packet->embed, packet->identity, cluster, role);
-    auto *epoch_address = pointer<uint32_t>(packet->hc_epoch);
-    dcci(epoch_address, SINGLE_CACHE_LINE);
-    const uint32_t hc_epoch = *epoch_address;
-    const auto prepared = get_sys_cnt();
+    dsv41::aux::cycle_prepare<Persistent>(packet->prepare, packet->embed, packet->identity, cluster, role);
+    uint32_t hc_epoch;
+    if constexpr (Persistent) {
+        // Hardware credits from the previous cycle retired at the dispatch
+        // join. Layer zero cannot add new credits before its prepare join.
+        const auto notice = static_cast<uint32_t>(__builtin_cce_ld_dev(pointer<uint32_t>(packet->hc_notice), 0));
+        hc_epoch = notice / hc_overlap::CreditsPerEpoch + 1;
+    } else {
+        auto *epoch_address = pointer<uint32_t>(packet->hc_epoch);
+        dcci(epoch_address, SINGLE_CACHE_LINE);
+        hc_epoch = *epoch_address;
+    }
+    const auto prepared = measure ? get_sys_cnt() : 0;
     uint32_t upload_ticket = 0;
 #ifdef __DAV_CUBE__
     if (upload_flag) {
         const auto &commit = *pointer<const dsv41::aux::CommitArgs>(packet->commit);
         auto *position = pointer<uint32_t>(commit.state) + 2;
-        dcci(position, SINGLE_CACHE_LINE);
-        upload_ticket = *position + 1;
+        if constexpr (Persistent) {
+            upload_ticket = static_cast<uint32_t>(__builtin_cce_ld_dev(position, 0)) + 1;
+        } else {
+            dcci(position, SINGLE_CACHE_LINE);
+            upload_ticket = *position + 1;
+        }
     }
 #endif
     uint64_t source = 0, engram = 0, taps = 0, engram_lookup = 0, engram_projection = 0;
@@ -311,18 +339,25 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
         constexpr bool primed = false;
 #endif
         if (layer.engram) {
-            const auto start = get_sys_cnt();
+            const auto start = measure ? get_sys_cnt() : 0;
 #if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
             prime_attention(layer.layer.base.mk1, cluster);
 #endif
-            dsv41::aux::run_engram(*pointer<const dsv41::aux::EngramArgs>(layer.engram));
-            engram += get_sys_cnt() - start;
+            const auto &engram_args = *pointer<const dsv41::aux::EngramArgs>(layer.engram);
+            if constexpr (Persistent) {
+                if (layer.layer.base.prepare_input) dsv41::aux::run_engram<true>(engram_args);
+                else dsv41::aux::run_engram(engram_args);
+            } else {
+                dsv41::aux::run_engram(engram_args);
+            }
+            if (measure) engram += get_sys_cnt() - start;
         }
         Lookahead ahead{};
         if (i == 0 || i == 13) {
             const auto &input = *pointer<const dsv41::aux::EngramArgs>(layers[i + 1].engram);
             ahead = {input.lookup, input.quantize, input.project, static_cast<uint32_t>(input.bank),
-                     &engram_lookup, &engram_projection};
+                     measure ? &engram_lookup : nullptr,
+                     measure ? &engram_projection : nullptr};
             if (i == 0 && upload_flag) {
                 ahead.upload_flag = upload_flag;
                 ahead.upload_ticket = upload_ticket;
@@ -334,17 +369,17 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
         }
         const uint64_t next = layer.layer.next_norm ? layers[i + 1].layer.base.mk1 : 0;
         taps += resident_layer<6, 384>(layer.layer, cluster, role, packet->hc_notice, hc_epoch + 2 * i,
-            packet->hc_squares, SourceBridge{layer, source}, i < 2 ? 0 : i < 20 ? 2 : 1, layer.tap, next, ahead,
+            packet->hc_squares, SourceBridge{layer, source, measure}, i < 2 ? 0 : i < 20 ? 2 : 1, layer.tap, next, ahead,
             primed, profile);
     }
-    const auto head = get_sys_cnt();
+    const auto head = measure ? get_sys_cnt() : 0;
 #ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
     target_head_with_draft(*pointer<const dsv41::aux::LmHeadArgs>(packet->head), packet->head_slabs,
                            packet->draft, cluster, role);
 #else
     dsv41::aux::run_lm_head(*pointer<const dsv41::aux::LmHeadArgs>(packet->head), packet->head_slabs);
 #endif
-    const auto sampled = get_sys_cnt();
+    const auto sampled = measure ? get_sys_cnt() : 0;
     if (packet->acceptance) {
 #ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
         dsv41::aux::run_accept(*pointer<const dsv41::aux::AcceptArgs>(packet->acceptance), cluster, role,
@@ -353,15 +388,15 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
         dsv41::aux::run_accept(*pointer<const dsv41::aux::AcceptArgs>(packet->acceptance), cluster, role);
 #endif
     }
-    const auto accepted = get_sys_cnt();
+    const auto accepted = measure ? get_sys_cnt() : 0;
     uint64_t draft = 0, draft_lm = 0, markov = 0, draft_context = 0;
     if (packet->draft)
         run_draft(*pointer<const DraftArgs>(packet->draft), cluster, role, draft, draft_lm, markov, draft_context,
                   packet->hc_notice, hc_epoch + 80, packet->hc_squares);
-    const auto before_commit = get_sys_cnt();
+    const auto before_commit = measure ? get_sys_cnt() : 0;
     if (packet->commit)
         dsv41::aux::commit_cycle(*pointer<const dsv41::aux::CommitArgs>(packet->commit), cluster, role);
-    const auto finish = get_sys_cnt();
+    const auto finish = measure ? get_sys_cnt() : 0;
 #ifdef __DAV_VEC__
     if (decode_receipt && packet->commit && cluster == 0 && role == 1) {
         write_decode_receipt(*pointer<const dsv41::aux::CommitArgs>(packet->commit),
@@ -370,6 +405,9 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
                              accepted - head + finish - before_commit + draft_lm + markov);
     }
 #endif
+    // The persistent caller uses the compact receipt and joins before
+    // advancing the epoch. Per-lane timing is needed by standalone replay.
+    if constexpr (Persistent) return;
     out[0] = begin;
     out[1] = finish;
     out[2] = 3 * cluster + role + 1;

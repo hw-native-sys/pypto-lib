@@ -10,6 +10,7 @@
 """Bind a complete hard-MIX target launch to the DSpark resident rank."""
 
 import ctypes as C
+import os
 from os import fsencode
 import struct
 
@@ -97,9 +98,9 @@ class NativeTarget(NativeSegments):
             raise
 
     def __exit__(self, *exc):
-        super().__exit__(*exc)
         if self._host_cycle:
             self.lib.close_host_cycle(self._host_cycle)
+        super().__exit__(*exc)
         if self._host_table:
             self._host_table.close()
         self._check(self.lib.free_hc_notice(self.notice, self.notice_id), "release HC readiness counter")
@@ -336,12 +337,25 @@ class NativeTarget(NativeSegments):
             C.c_int32, C.c_int32, C.c_int32, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p,
             C.c_char_p, C.c_int, C.c_void_p,
         ]
+        self._persistent_decode = getattr(self.lib, "run_native_decode_persistent", None)
+        if self._persistent_decode is not None:
+            self._persistent_decode.argtypes = self.lib.run_native_decode_staged.argtypes
+            self._persistent_decode.restype = C.c_int
         engram = NativeEngram(self.lib, checkpoint, manifest, hashing)
         try:
             self._host_cycle = self.lib.open_host_cycle()
             if not self._host_cycle:
                 raise RuntimeError("Could not allocate the pinned native cycle arena")
+            if self._persistent_decode is not None:
+                prepare = self.lib.prepare_native_dispatch
+                prepare.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_int]
+                prepare.restype = C.c_int
+                self._check(prepare(self._host_cycle, engram.handle, self.stream, self.rank.rank),
+                            "prepare persistent decode")
         except BaseException:
+            if self._host_cycle:
+                self.lib.close_host_cycle(self._host_cycle)
+                self._host_cycle = None
             engram.close()
             raise
         self._host_table = engram
@@ -394,7 +408,23 @@ class NativeTarget(NativeSegments):
         emitted, cycles = C.c_int(), C.c_int()
         stage_path = None if shared_stage is None else fsencode(shared_stage)
         self._host_engram_in_flight = True
-        self._check(self.lib.run_native_decode_staged(
+        decode = self.lib.run_native_decode_staged
+        if stage_path and self._persistent_decode is not None:
+            if self.rank.rank == 0:
+                slot_bytes = 64 + BANKS * BANK_BYTES
+                fd = os.open(stage_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    if os.fstat(fd).st_size not in (slot_bytes, 2 * slot_bytes):
+                        raise ValueError("Invalid shared Engram stage size")
+                    os.ftruncate(fd, 2 * slot_bytes)
+                    for offset in (0, slot_bytes):
+                        if os.pwrite(fd, bytes(64), offset) != 64:
+                            raise OSError("Could not reset the shared Engram slot")
+                finally:
+                    os.close(fd)
+            self.rank.chip.comm_barrier(self.rank.comm)
+            decode = self._persistent_decode
+        self._check(decode(
             self._host_cycle, self._host_table.handle, self.rank.device, self._decode_entry, self.stream,
             self.work["host_engram_input"].address, self.work["decode_receipt"].address, position, anchor, eos,
             history, budget, tokens, C.byref(emitted), trace, C.byref(cycles),
@@ -402,7 +432,10 @@ class NativeTarget(NativeSegments):
         ), "native decode to EOS")
         self._host_engram_in_flight = False
         if cycles.value:
-            self.validate_target(0)
+            if decode == self._persistent_decode:
+                self._check_communication_faults()
+            else:
+                self.validate_target(0)
         return tokens[:emitted.value], bytes(trace)[:sample.size * cycles.value]
 
     def _communication_faults(self):
@@ -418,12 +451,15 @@ class NativeTarget(NativeSegments):
         for view in self._communication_faults():
             self.rank.copy_to(view, torch.zeros(view.shape, dtype=torch.int32))
 
-    def validate_target(self, cycle=0):
+    def _check_communication_faults(self):
         for view in (self.fault, *self._communication_faults()):
             fault = torch.empty(view.shape, dtype=torch.int32)
             self.rank.copy_from(view, fault)
             if torch.any(fault):
                 raise RuntimeError(f"Native Mesh failed at {fault.nonzero().tolist()}")
+
+    def validate_target(self, cycle=0):
+        self._check_communication_faults()
         view = self.receipts[TARGET_RANGE, cycle]
         stamp = torch.empty(view.shape, dtype=torch.int64)
         self.rank.copy_from(view, stamp)
