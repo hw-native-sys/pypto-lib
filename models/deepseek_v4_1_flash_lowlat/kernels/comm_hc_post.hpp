@@ -28,7 +28,7 @@ using PostCoeff = Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, Streams
 using Mix = Tile<TileType::Vec, float, 1, Streams * Streams>;
 
 template <typename Wire, int Columns, Source Mode, bool CachedProducts = false, bool Collapse = false,
-          bool SelfInInbox = false>
+          bool SelfInInbox = false, int RankCount = 0>
 __tf__ __aicore__ void reduce_post(
     typename Residual<Columns>::TileDType __out__ output,
     typename WirePanel<Wire, Columns>::TileDType __in__ partial,
@@ -66,7 +66,8 @@ __tf__ __aicore__ void reduce_post(
                 value = self;
             }
             if constexpr (Mode != Source::Gather) {
-                const int ranks = Mode == Source::Pair ? 2 : tp;
+                const int ranks = Mode == Source::Pair ? 2 : (RankCount > 0 ? RankCount : tp);
+#pragma unroll
                 for (uint16_t source = 0; source < ranks; ++source) {
                     RegTensor<float> next;
                     if (SelfInInbox || source != rank) {

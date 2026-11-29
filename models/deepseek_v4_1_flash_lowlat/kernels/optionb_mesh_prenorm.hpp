@@ -196,20 +196,23 @@ struct ResidentRms {
     float epsilon;
 };
 
-template <int Columns, int Count, int First, bool LoadStatistics>
-__aicore__ inline void load_resident(const ResidentRms& rms, int column, int scratch)
+template <int Columns>
+__aicore__ inline void load_gain(const ResidentRms& rms, int column, int scratch)
 {
     RmsRow<bfloat16_t, Columns> gain;
     TASSIGN(gain, scratch);
     RowGM<bfloat16_t, Columns> gain_source(rms.gamma + column);
     TLOAD(gain, gain_source);
-    if constexpr (LoadStatistics) {
-        Rows<float, Count, ArrivalSlots> sums(Count);
-        TASSIGN(sums, scratch + Columns * sizeof(bfloat16_t));
-        RowsGM<float, ArrivalSlots> statistics(rms.squares + First * ArrivalSlots,
-                                              {Count, ArrivalSlots}, {Count, ArrivalSlots});
-        TLOAD(sums, statistics);
-    }
+}
+
+template <int Count, int First>
+__aicore__ inline void load_statistics(const ResidentRms& rms, int scratch)
+{
+    Rows<float, Count, ArrivalSlots> sums(Count);
+    TASSIGN(sums, scratch);
+    RowsGM<float, ArrivalSlots> statistics(rms.squares + First * ArrivalSlots,
+                                          {Count, ArrivalSlots}, {Count, ArrivalSlots});
+    TLOAD(sums, statistics);
 }
 
 // Keep contracted columns and the shared row partials in UB across the RMS join.
@@ -255,9 +258,11 @@ __aicore__ inline void emit_resident(
     TASSIGN(normalized, scratch + Norm);
     TASSIGN(quantized, scratch + Payload);
     const int offset = First * Width + column;
-    RowsGM<bfloat16_t, Columns> destination(rms.normalized + offset, {StoreRows, Columns}, {StoreRows, Width});
+    if (rms.normalized) {
+        RowsGM<bfloat16_t, Columns> destination(rms.normalized + offset, {StoreRows, Columns}, {StoreRows, Width});
+        TSTORE(destination, normalized);
+    }
     RowsGM<F, Columns> payload(rms.payload + offset, {StoreRows, Columns}, {StoreRows, Width});
-    TSTORE(destination, normalized);
     TSTORE(payload, quantized);
     auto* scale = rms.scales + (column / KTile) * M * Groups;
     if constexpr (First == 0 && Last) {

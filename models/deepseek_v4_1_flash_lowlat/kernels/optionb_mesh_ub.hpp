@@ -138,6 +138,8 @@ struct PanelWork {
     static constexpr int HcParts = Partials + Count * 32;
     static constexpr int Result = HcParts + Count * 32;
     static constexpr int Scratch = Result + Count * comm::Streams * Columns * sizeof(float);
+    // The tap scratch and the preloaded gains have disjoint addresses.
+    static constexpr int TapScratch = Scratch + 12 * 1024;
     static constexpr int End = Scratch + 16 * 1024;
     static_assert(End <= 192 * 1024);
 
@@ -204,7 +206,7 @@ struct PanelWork {
         for (int row = 0; row < Count; ++row) {
             Bank bank(panel.peers, Base + row * Bank::Bytes);
             TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
-            reduce_post<Wire, Columns, Source::Mesh, false, false, SelfInInbox>(
+            reduce_post<Wire, Columns, Source::Mesh, false, false, SelfInInbox, SelfInInbox ? MaxRanks : 0>(
                 bank.result.data(), bank.own.data(), bank.remote.data(), bank.residual.data(),
                 bank.post.data(), bank.mix.data(), panel.rank, panel.peers);
         }
@@ -228,7 +230,7 @@ struct PanelWork {
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         if (!panel.publish_before_residual) store_residual();
-        if (!panel.rms.normalized) return;
+        if (!panel.rms.payload) return;
 
         const int index = First * Workers + worker;
         TASSIGN(partial, Partials);
@@ -243,11 +245,14 @@ struct PanelWork {
 
     static constexpr int Statistics = Scratch + Columns * sizeof(bfloat16_t);
 
-    template <bool LoadStatistics>
-    __aicore__ inline void load_norm() const
+    __aicore__ inline void preload_gain() const
     {
-        mesh_prenorm::resident::load_resident<Columns, Count, First, LoadStatistics>(
-            panel.rms, column, Scratch);
+        if (panel.rms.payload) mesh_prenorm::resident::load_gain<Columns>(panel.rms, column, Scratch);
+    }
+
+    __aicore__ inline void load_statistics() const
+    {
+        mesh_prenorm::resident::load_statistics<Count, First>(panel.rms, Statistics);
     }
 
     template <bool Last>
@@ -260,7 +265,7 @@ struct PanelWork {
     template <typename Tap>
     __aicore__ inline void capture(const Tap& tap) const
     {
-        if (tap.address) tap.template capture<Columns, Count, First>(column, Result, Scratch);
+        if (tap.address) tap.template capture<Columns, Count, First>(column, Result, TapScratch);
     }
 };
 
@@ -272,10 +277,12 @@ __aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
     using FirstPanel = PanelWork<Columns, Count, First, RankRows, SelfInInbox, 0>;
     FirstPanel first{panel, col, worker};
     first.load_local();
+    first.preload_gain();
     if constexpr (Other > 0) {
         PanelWork<Other, Count, First, RankRows, SelfInInbox, FirstPanel::End> second{
             panel, col + Columns, worker + 1};
         second.load_local();
+        second.preload_gain();
         acquire();
         first.load_remote();
         second.load_remote();
@@ -283,14 +290,13 @@ __aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         first.post();
         second.post();
-        if (!panel.rms.normalized) return;
+        if (!panel.rms.payload) return;
         retire();
         first.capture(tap);
         second.capture(tap);
         pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
         // The two column panels use the same RMS partials for these rows.
-        first.template load_norm<true>();
-        second.template load_norm<false>();
+        first.load_statistics();
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         first.template normalize<Last>();
@@ -306,11 +312,11 @@ __aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         first.post();
-        if (!panel.rms.normalized) return;
+        if (!panel.rms.payload) return;
         retire();
         first.capture(tap);
         pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
-        first.template load_norm<true>();
+        first.load_statistics();
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         first.template normalize<Last>();

@@ -318,9 +318,14 @@ class NativeSegments:
 
         eps = struct.unpack("<I", struct.pack("<f", 1e-20))[0]
         out = (active, w["norm"], w["a"], w["sa"], rows, 1, eps)
-        ffn_norm = self.packets.add((w["attn_z"], w["attn_sq"], layer("ffn_norm"), *out))
+        ffn_norm = self.packets.add((w["attn_z"], w["attn_sq"], layer("ffn_norm"), *out, 0))
         next_ready = lid < 2 if draft else lid < 39 and not self._prepare_input(lid + 1)
-        next_norm = self.packets.add((z_next, sq_next, q[prefix + "norm"].at(lid + 1), *out)) if next_ready else 0
+        # Target Source layers read the BF16 input for scoring and compression.
+        skip_bf16 = draft or lid + 1 not in SOURCES
+        next_norm = (
+            self.packets.add((z_next, sq_next, q[prefix + "norm"].at(lid + 1), *out, int(skip_bf16)))
+            if next_ready else 0
+        )
         return (*packets, ffn_norm, next_norm)
 
     def _segment(self, begin, end):

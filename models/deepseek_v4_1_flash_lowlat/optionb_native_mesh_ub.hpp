@@ -57,8 +57,8 @@ struct AcquireShard {
                 const unsigned bit = 1u << peer;
                 if (!(pending & bit)) continue;
                 auto *flag = flags + ((slot * 3 + side) * peers + peer) * dsv41::comm::SignalPitch;
-                dcci(flag, SINGLE_CACHE_LINE);
-                if (*reinterpret_cast<__gm__ volatile int32_t *>(flag) == expected) pending &= ~bit;
+                const auto observed = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t *>(flag), 0);
+                if (static_cast<int32_t>(observed) == expected) pending &= ~bit;
             }
         }
         if (pending) {
@@ -139,8 +139,9 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     dsv41::mesh_prenorm::resident::ResidentRms rms{};
     if (normalize) {
         auto *norm = reinterpret_cast<__gm__ int64_t *>(normalize);
+        const bool skip_bf16 = norm[10] != 0;
         rms = {
-            mesh_data<float>(args, 10), data<bfloat16_t>(norm, 2), data<bfloat16_t>(norm, 4),
+            mesh_data<float>(args, 10), data<bfloat16_t>(norm, 2), skip_bf16 ? nullptr : data<bfloat16_t>(norm, 4),
             data<dsv41::F>(norm, 5), data<uint8_t>(norm, 6),
             static_cast<uint16_t>(*data<int32_t>(norm, 3)), *reinterpret_cast<__gm__ float *>(norm + 9),
         };
