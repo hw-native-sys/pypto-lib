@@ -52,11 +52,11 @@ void round_hf32(T& tile) {
 }
 #endif
 
-__aicore__ inline void load(__gm__ float* x, __gm__ float* weight, int rows, int k, int slot) {
+__aicore__ inline void load(__gm__ float* x, __gm__ float* weight, int rows, int k, int slot, int l1_base, int l1_stride) {
     AM a(rows);
     BM b;
-    TASSIGN(a, slot * L1_SLOT_BYTES);
-    TASSIGN(b, slot * L1_SLOT_BYTES + A_L1_BYTES);
+    TASSIGN(a, l1_base + slot * l1_stride);
+    TASSIGN(b, l1_base + slot * l1_stride + A_L1_BYTES);
     using AShape = TileShape2D<float, DYNAMIC, K_L1_TILE>;
     using AStride = BaseShape2D<float, DYNAMIC, K>;
     GlobalTensor<float, AShape, AStride> ag(x + k, AShape(rows, K_L1_TILE), AStride(rows, K));
@@ -73,7 +73,7 @@ __aicore__ inline void load(__gm__ float* x, __gm__ float* weight, int rows, int
 }
 } // namespace
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+__aicore__ inline void project(__gm__ int64_t* args, int workers, int l1_base, int l1_stride) {
     int rows = args[3];
     int padded_rows = args[4];
     int tasks = (rows + M_TILE - 1) / M_TILE * SPLITS;
@@ -84,7 +84,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     uint64_t saved_ctrl = get_ctrl();
     acc.SetMadTF32Mode(RoundMode::CAST_ROUND);
 #endif
-    for (int task = get_block_idx(args); task < tasks; task += get_block_num(args)) {
+    for (int task = get_block_idx(args); task < tasks; task += workers) {
         int row = task / SPLITS * M_TILE;
         int split = task % SPLITS;
         int valid_rows = rows - row < M_TILE ? rows - row : M_TILE;
@@ -93,15 +93,15 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         acc.SetValidRow(valid_rows);
         for (int slot = 0; slot < 2; ++slot) {
             set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(slot));
-            load(x, weight, valid_rows, slot * K_L1_TILE, slot);
+            load(x, weight, valid_rows, slot * K_L1_TILE, slot, l1_base, l1_stride);
         }
         for (int step = 0; step < K_SPLIT / K_L1_TILE; ++step) {
             int slot = step % 2;
             event_t event = static_cast<event_t>(slot);
             AM a(valid_rows);
             BM b;
-            TASSIGN(a, slot * L1_SLOT_BYTES);
-            TASSIGN(b, slot * L1_SLOT_BYTES + A_L1_BYTES);
+            TASSIGN(a, l1_base + slot * l1_stride);
+            TASSIGN(b, l1_base + slot * l1_stride + A_L1_BYTES);
             wait_flag(PIPE_MTE2, PIPE_MTE1, event);
             for (int kb = 0; kb < K_L1_TILE / K_TILE; ++kb) {
                 int inner_slot = (step * (K_L1_TILE / K_TILE) + kb) % 2;
@@ -122,7 +122,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
             if (step + 2 < K_SPLIT / K_L1_TILE) {
                 set_flag(PIPE_MTE1, PIPE_MTE2, event);
                 wait_flag(PIPE_MTE1, PIPE_MTE2, event);
-                load(x, weight, valid_rows, (step + 2) * K_L1_TILE, slot);
+                load(x, weight, valid_rows, (step + 2) * K_L1_TILE, slot, l1_base, l1_stride);
             }
         }
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
@@ -139,4 +139,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #if !defined(__CPU_SIM) && !defined(__COSTMODEL)
     set_ctrl(saved_ctrl);
 #endif
+}
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
+{
+    project(args, get_block_num(args), 0, L1_SLOT_BYTES);
 }

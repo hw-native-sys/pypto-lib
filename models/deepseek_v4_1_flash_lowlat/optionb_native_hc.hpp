@@ -93,7 +93,13 @@ struct HcProjectWork {
     __aicore__ inline void operator()() const
     {
 #ifdef __DAV_CUBE__
-        optionb_hc_linear::optionb_hc_linear_entry(reinterpret_cast<__gm__ int64_t *>(p.linear_args));
+        // Four O-B weight panels already occupy the front of the L1 slots
+        // on some Cube lanes. Each HC load lives between that panel and its scales.
+        constexpr int HcL1Base = 48 * 1024;
+        constexpr int ProjectionSlot = 128 * 1024;
+        static_assert(HcL1Base + optionb_hc_linear::L1_SLOT_BYTES <= ProjectionSlot - 4096);
+        optionb_hc_linear::project(reinterpret_cast<__gm__ int64_t *>(p.linear_args),
+                                  hc_overlap::ProjectionGroups, HcL1Base, ProjectionSlot);
 #endif
     }
 };

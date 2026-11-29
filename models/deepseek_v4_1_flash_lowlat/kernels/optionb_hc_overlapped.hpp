@@ -19,7 +19,7 @@
 
 namespace optionb::hc_overlap {
 
-constexpr int ProjectionGroups = 16;
+constexpr int ProjectionGroups = 32;
 constexpr int FactorGroups = 6;
 constexpr int CreditsPerEpoch = ProjectionGroups + FactorGroups;
 constexpr int ProjectionDone = 8;

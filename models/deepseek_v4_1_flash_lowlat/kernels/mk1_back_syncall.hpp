@@ -16,6 +16,7 @@ namespace mk1 {
 using namespace dsv41;
 
 constexpr int MergeReady = 9;
+constexpr int OaOutputReady = 11;
 constexpr int OaOwners = 16;
 constexpr int OWidth = 1024;
 constexpr int OHidden = 5120;
@@ -93,6 +94,8 @@ __aicore__ inline void preload_output_weights(const int64_t* input, int block)
 #endif
 
 struct NoMergeHook {
+    static constexpr bool JoinOaProducers = false;
+
     __aicore__ inline void operator()(int, int) const {}
     __aicore__ inline void merge(mk1::StageArgs args) const { mk1_stage_merge::run(args); }
 };
@@ -129,12 +132,26 @@ __aicore__ inline void back(const int64_t* input, int block, int partial_heads =
             // O-B loads into L1 while the paired AIV quantizes the O-A result.
             mk1_stage_oa::run<true>({oa, block, OaOwners});
 #ifdef __DAV_VEC__
+            if constexpr (MergeHook::JoinOaProducers) {
+                set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+                wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+                dsb(DSB_DDR);
+                set_intra_block(PIPE_S, OaOutputReady);
+            }
         }
 #elif defined(__DAV_CUBE__)
         ob_weights(input, block);
 #endif
     }
-    join();
+    if constexpr (MergeHook::JoinOaProducers) {
+#ifdef __DAV_CUBE__
+        // O-B consumes the sixteen AIV0 payloads. Mesh acquires HC separately.
+        if (block < OaOwners) wait_intra_block(PIPE_S, OaOutputReady);
+        pto::SYNCALL<pto::SyncCoreType::AICOnly>();
+#endif
+    } else {
+        join();
+    }
 
 #ifdef __DAV_CUBE__
     ob_compute(input, block, rows, wire);

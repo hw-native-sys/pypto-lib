@@ -178,6 +178,8 @@ template <typename Bridge>
 __aicore__ inline bool source_qnorm(const Bridge& bridge) { return bridge.layer.source != 0; }
 
 struct ResidentMerge {
+    static constexpr bool JoinOaProducers = true;
+
     const HcMergeHook &hc;
     int sparse_parts;
     __aicore__ inline void operator()(int block, int role) const { hc(block, role); }
