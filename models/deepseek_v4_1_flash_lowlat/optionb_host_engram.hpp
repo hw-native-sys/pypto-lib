@@ -18,6 +18,10 @@
 #include <memory>
 #include <stdexcept>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -108,7 +112,7 @@ inline float round_bf16(float value)
 
 struct Quantization {
     uint8_t code;
-    std::array<uint8_t, 127> payload;
+    std::array<uint8_t, 128> payload;
 };
 
 // Tabulate the checkpoint dequantization, BF16 round and upward MX quantization
@@ -203,8 +207,24 @@ public:
                             if (map.code == 255) return false;
                             const int column = head * (HeadWidth / Group) + group;
                             scales[(column / 2 * TileRows + row) * 2 + column % 2] = map.code;
+#if defined(__aarch64__)
+                            const auto table0 = vld1q_u8_x4(map.payload.data());
+                            const auto table1 = vld1q_u8_x4(map.payload.data() + 64);
+                            const auto absolute = vdupq_n_u8(127);
+                            const auto sign = vdupq_n_u8(128);
+                            const auto cutoff = vdupq_n_u8(64);
+                            for (int offset = 0; offset < Group; offset += 16) {
+                                const auto raw = vld1q_u8(src + offset);
+                                const auto index = vandq_u8(raw, absolute);
+                                const auto lower = vqtbl4q_u8(table0, index);
+                                const auto upper = vqtbl4q_u8(table1, vsubq_u8(index, cutoff));
+                                const auto mapped = vorrq_u8(vorrq_u8(lower, upper), vandq_u8(raw, sign));
+                                vst1q_u8(dest + group * Group + offset, mapped);
+                            }
+#else
                             for (int k = 0; k < Group; ++k)
                                 dest[group * Group + k] = (src[k] & 128) | map.payload[src[k] & 127];
+#endif
                         }
                     }
                 }
