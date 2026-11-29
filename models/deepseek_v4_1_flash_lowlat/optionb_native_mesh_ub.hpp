@@ -8,11 +8,7 @@
 
 #pragma once
 
-#ifdef DSPARK_OPTIONB_OMIT_UNUSED_RMS
-#include "optionb_native_generated_mesh_ub.hpp"
-#else
 #include "kernels/optionb_mesh_ub.hpp"
-#endif
 
 namespace optionb {
 #ifdef __DAV_CUBE__
@@ -107,9 +103,11 @@ struct JoinMesh {
 };
 #endif
 
+enum class MeshPublish { Join, AfterResidual, BeforeResidual };
+
 __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     uint64_t send, uint64_t post, uint64_t normalize, int block, int role, uint64_t notice,
-    uint32_t epoch, uint64_t squares, uint64_t tap = 0, bool publish_next = false, uint64_t next_qkv = 0)
+    uint32_t epoch, uint64_t squares, uint64_t tap = 0, MeshPublish publish = MeshPublish::Join, uint64_t next_qkv = 0)
 {
     uint64_t ticks = 0;
 #ifdef __DAV_VEC__
@@ -139,7 +137,7 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
         mesh_data<bfloat16_t>(args, 0), mesh_data<bfloat16_t>(args, 1),
         mesh_data<float>(args, 3), mesh_data<float>(args, 8), mesh_data<float>(args, 4),
         mesh_data<float>(args, 5), mesh_data<float>(args, 7),
-        reinterpret_cast<__gm__ float *>(squares), rms, rank, peers, slot,
+        reinterpret_cast<__gm__ float *>(squares), rms, rank, peers, slot, publish == MeshPublish::BeforeResidual,
     };
     const int worker = block * 2 + role - 1;
     // The split post and contraction share this partial join and scale-pair mapping.
@@ -153,11 +151,11 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     if (next_qkv) prime_attention(next_qkv, block);
 #endif
 #endif
-    if (publish_next) {
+    if (publish == MeshPublish::AfterResidual) {
 #ifdef __DAV_VEC__
         dsv41::mesh_publication::publish_rms();
 #endif
-    } else {
+    } else if (publish == MeshPublish::Join) {
         join();
     }
     return ticks;

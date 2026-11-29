@@ -431,8 +431,9 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     constexpr bool publish_mk2_input = false;
 #endif
 #ifdef DSPARK_OPTIONB_UB_MESH
+    constexpr auto mesh0_publish = publish_mk2_input ? MeshPublish::BeforeResidual : MeshPublish::Join;
     mesh_resident(base.attention_send, base.attention_post, layer.attention_norm,
-                  block, role, notice, epoch, squares, 0, publish_mk2_input);
+                  block, role, notice, epoch, squares, 0, mesh0_publish);
 #else
     mesh(base.attention_send, base.attention_post, block, role, notice, epoch, squares);
     emit_prenorm(layer.attention_norm, block, role);
@@ -453,8 +454,9 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
 #else
     const uint64_t norm_next = layer.next_norm ? layer.next_norm : layer.attention_norm;
 #endif
+    const auto mesh1_publish = layer.next_norm ? MeshPublish::AfterResidual : MeshPublish::Join;
     return mesh_resident(base.moe_send, base.moe_post, norm_next,
-                         block, role, notice, epoch + 1, layer.next_norm ? squares : 0, tap, layer.next_norm != 0, next);
+                         block, role, notice, epoch + 1, layer.next_norm ? squares : 0, tap, mesh1_publish, next);
 #else
     const auto tap_ticks = mesh(base.moe_send, base.moe_post, block, role, notice, epoch + 1,
                                 layer.next_norm ? squares : 0, tap);

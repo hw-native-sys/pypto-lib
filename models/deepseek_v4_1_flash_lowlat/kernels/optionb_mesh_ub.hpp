@@ -218,6 +218,9 @@ __aicore__ inline void process_mesh_panel(const MeshPanel& panel, int column, in
     TASSIGN(x, Result);
     OutputGM dest(output + column);
     if (!panel.publish_before_residual) TSTORE(dest, x);
+#ifdef DSPARK_OPTIONB_OMIT_UNUSED_RMS
+    if (!panel.rms.normalized) return;
+#endif
     TASSIGN(partial, Partials);
     pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(sums + worker),
         (__ubuf__ uint8_t*)partial.data(), 0, Rows, sizeof(float), 0, Workers * sizeof(float), 32);
