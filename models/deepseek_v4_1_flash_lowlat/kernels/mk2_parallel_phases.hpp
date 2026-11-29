@@ -31,11 +31,8 @@ __aicore__ inline void shared_down_panel(Lane& lane, int col)
     store_acc(acc, data<float>(a, SharedOutput) + col, Width);
 }
 
-__aicore__ inline bool shared_down_on_idle(Lane& lane, bool resident_w13 = false)
+__aicore__ inline bool shared_down_on_idle(Lane& lane, int active, bool resident_w13 = false)
 {
-    auto* counts = data<int32_t>(lane.args, Counts) + RouteSlots;
-    dcci(counts, SINGLE_CACHE_LINE);
-    const int active = *counts;
     if (resident_w13 && active >= 3 && active <= 5) {
         constexpr int Panels = Width / SharedWidth;
         if (active == 4) {

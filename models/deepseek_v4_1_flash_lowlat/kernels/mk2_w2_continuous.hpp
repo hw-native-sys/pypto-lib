@@ -278,18 +278,28 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
 }
 }  // namespace
 
+template <typename T, bool Bound>
+__aicore__ inline __gm__ T* down_descriptor(__gm__ int64_t* args, int index)
+{
+    if constexpr (!Bound) return data<T>(args, index);
+    // Resident packet descriptors are bound once, before the device launch.
+    auto* tensor = reinterpret_cast<__gm__ Tensor*>(args[index]);
+    return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
+}
+
+template <bool Bound = false>
 __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_operands = true,
                                            bool primed = false, bool routes_acquired = false,
                                            __gm__ bfloat16_t* wire = nullptr)
 {
-    auto* counts = data<int32_t>(args, 5);
+    auto* counts = down_descriptor<int32_t, Bound>(args, 5);
     const int slots = args[11], packed_width = args[12];
     // The resident W13 stage acquired these same count and ID lines on every lane.
     if (!routes_acquired) dcci(counts + slots, SINGLE_CACHE_LINE);
     DownProjection p{
-        data<F>(args, 0), data<S>(args, 1), data<uint8_t>(args, 2), data<S>(args, 3),
-        data<int32_t>(args, 4), counts, data<int32_t>(args, 6), data<float>(args, 7),
-        wire ? reinterpret_cast<__gm__ float*>(wire) : data<float>(args, 8),
+        down_descriptor<F, Bound>(args, 0), down_descriptor<S, Bound>(args, 1), down_descriptor<uint8_t, Bound>(args, 2), down_descriptor<S, Bound>(args, 3),
+        down_descriptor<int32_t, Bound>(args, 4), counts, down_descriptor<int32_t, Bound>(args, 6), down_descriptor<float, Bound>(args, 7),
+        wire ? reinterpret_cast<__gm__ float*>(wire) : down_descriptor<float, Bound>(args, 8),
         static_cast<int>(args[9]), static_cast<int>(args[10]), static_cast<int>(args[13]),
         static_cast<int>(args[14]), counts[slots], args[15] != 0,
     };

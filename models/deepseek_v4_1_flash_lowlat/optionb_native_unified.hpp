@@ -330,7 +330,7 @@ template <int RoutedExperts, GateOperandState Operands>
 __aicore__ inline void gate_and_shared(Lane &lane)
 {
     if constexpr (RoutedExperts == Experts) {
-        gate_and_shared_up<Operands>(lane);
+        gate_and_shared_up<Operands, 3>(lane);
     } else if (lane.block >= 16) {
         gate_and_shared_up<Operands>(lane);
     } else {
@@ -423,7 +423,7 @@ __aicore__ inline void route_resident_rows(Lane &lane, int role, const __gm__ Re
 
 // Caller-owned packets preserve the draft geometry and the live HC schedule.
 template <int RoutedExperts, int MeshRows>
-__aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool wait_for_prenorm,
+__aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int block, int role, bool wait_for_prenorm,
                                     const optionb::HcMergeHook &hc, const optionb::Lookahead &ahead,
                                     uint64_t mesh_post)
 {
@@ -443,6 +443,11 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
     } else {
         gate_and_shared<RoutedExperts, GateOperandState::LoadAll>(lane);
     }
+#endif
+#ifdef __DAV_VEC__
+    NzLut lut;
+    TASSIGN(lut, NzLutUb);
+    init_nz_lut<true>(lut.data());
 #endif
     ahead.prepare();
     optionb::join();
@@ -480,11 +485,6 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
         shared_only(lane, role);
         return;
     }
-#ifdef __DAV_VEC__
-    NzLut lut;
-    TASSIGN(lut, NzLutUb);
-    init_nz_lut<true>(lut.data());
-#endif
     const bool split = launch.split_k_w13 && splitk::run(lane);
     if (!split) routed_up(lane, active);
     bool w2_primed = false;
@@ -493,7 +493,7 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
     if (!split) w2_primed = prime_w2_weights(stage_args(stage.routed_down), block);
 #endif
 #ifdef __DAV_CUBE__
-    if (!shared_down_on_idle(lane, !split) && block < SharedDownTiles)
+    if (!shared_down_on_idle(lane, active, !split) && block < SharedDownTiles)
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(
             args[SharedPayload], args[SharedScales], args[SharedW2], args[SharedS2], args[SharedOutput], Width));
 #endif
@@ -502,7 +502,7 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
 #ifdef __DAV_VEC__
     wire = optionb::mesh_wire<MeshRows>(mesh_post);
 #endif
-    w2_continuous_entry(stage_args(stage.routed_down), true, w2_primed, !split, wire);
+    w2_continuous_entry<true>(stage_args(stage.routed_down), true, w2_primed, !split, wire);
 }
 
 } // namespace dsv41::mk2

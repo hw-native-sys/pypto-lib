@@ -302,7 +302,11 @@ __aicore__ void routed_down(Lane& l, W2PanelLayout layout)
 }
 
 #ifdef __DAV_CUBE__
-// The shared projections use the same L1 slots with either staged or combined loads.
+// Fit all five shared-up K slices in L1 before the inputs arrive.
+constexpr int SharedProjectionSlots = Width / NarrowProjectionK;
+constexpr int SharedProjectionSlot = 96 * 1024;
+static_assert(SharedProjectionSlots * SharedProjectionSlot <= 512 * 1024);
+
 template <int Columns, bool LoadWeight, bool LoadActivation>
 __aicore__ inline void shared_initial_panel(__gm__ F* x, __gm__ S* xs, __gm__ F* w, __gm__ S* ws,
                                             int col, int slot)
@@ -311,7 +315,7 @@ __aicore__ inline void shared_initial_panel(__gm__ F* x, __gm__ S* xs, __gm__ F*
     constexpr int KT = NarrowProjectionK;
     constexpr int GroupsK = KT / Group;
     const int offset = slot * KT, group = offset / Group;
-    ProjectionStage<Columns, KT, 0, ProjectionSlot> stage;
+    ProjectionStage<Columns, KT, 0, SharedProjectionSlot> stage;
     stage.bind(slot);
     if constexpr (LoadActivation) {
         using A = GM<F, M, KT>;
@@ -339,36 +343,28 @@ __aicore__ inline void run_shared_staged(Lane& lane, int col, __gm__ F* w, __gm_
     static_assert(Width == 5 * KT);
     auto* x = data<F>(lane.args, InputPayload);
     auto* xs = data<S>(lane.args, InputScales);
-    ProjectionStage<Columns, KT, 0, ProjectionSlot> stage;
+    ProjectionStage<Columns, KT, 0, SharedProjectionSlot> stage;
     Acc<Columns> acc;
     TASSIGN(acc, 0);
     MxCubePipeline cube;
     cube.start();
-    for (int i = 0; i < ProjectionSlots; ++i)
+    for (int i = 0; i < SharedProjectionSlots; ++i)
         shared_initial_panel<Columns, false, true>(x, xs, w, ws, col, i);
-    for (int i = 0; i < 5; ++i) {
-        const int slot = i % ProjectionSlots;
+    for (int slot = 0; slot < SharedProjectionSlots; ++slot)
         stage.compute(acc, cube, slot);
-        if (i == 0) {
-            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-            stage.prefetch(x, xs, w, ws, Width, SharedWidth, col, 4 * KT, 0);
-        }
-    }
     cube.drain();
     store_acc(acc, out, SharedWidth);
 }
 
 enum class GateOperandState { LoadAll, PrefetchWeights, WeightsStaged };
 
-template <GateOperandState Operands = GateOperandState::LoadAll>
+template <GateOperandState Operands = GateOperandState::LoadAll, int Panels = 4>
 __aicore__ void gate_and_shared_up(Lane& lane)
 {
     auto* a = lane.args;
     const int block = lane.block;
-    constexpr int GateCubes = 16;
+    constexpr int GateCubes = 4 * Panels;
     if (block < GateCubes) {
-        constexpr int Panels = 4;
         constexpr int Columns = Experts / Panels;
         const int split = block / Panels;
         const int col = block % Panels * Columns;
@@ -382,25 +378,28 @@ __aicore__ void gate_and_shared_up(Lane& lane)
                 data<float>(a, GateParts) + split * M * Experts + col, begin);
         }
     } else {
-        const bool up = block >= 24;
-        const int panel = (block - GateCubes) % 8;
-        const int col = panel < 2 ? panel * 64 : 128 + (panel - 2) * 32;
+        constexpr bool Rebalanced = Panels == 3;
+        constexpr int SharedPanels = (Clusters - GateCubes) / 2;
+        const bool up = block >= GateCubes + SharedPanels;
+        const int panel = (block - GateCubes) % SharedPanels;
+        const bool wide = !Rebalanced && panel < 2;
+        const int col = Rebalanced ? panel * 32 : wide ? panel * 64 : 128 + (panel - 2) * 32;
         auto* weight = data<F>(a, up ? SharedW3 : SharedW1);
         auto* scale = data<S>(a, up ? SharedS3 : SharedS1);
         auto* output = data<bfloat16_t>(a, up ? SharedUp : SharedGate) + col;
         if constexpr (Operands == GateOperandState::PrefetchWeights) {
-            for (int slot = 0; slot < ProjectionSlots; ++slot) {
-                if (panel < 2) shared_initial_panel<64, true, false>(nullptr, nullptr, weight, scale, col, slot);
+            for (int slot = 0; slot < SharedProjectionSlots; ++slot) {
+                if (wide) shared_initial_panel<64, true, false>(nullptr, nullptr, weight, scale, col, slot);
                 else shared_initial_panel<32, true, false>(nullptr, nullptr, weight, scale, col, slot);
             }
             return;
         }
         if constexpr (Operands == GateOperandState::WeightsStaged) {
-            if (panel < 2) run_shared_staged<64>(lane, col, weight, scale, output);
+            if (wide) run_shared_staged<64>(lane, col, weight, scale, output);
             else run_shared_staged<32>(lane, col, weight, scale, output);
             return;
         }
-        if (panel < 2)
+        if (wide)
             project_fp8<64>(data<F>(a, InputPayload), data<S>(a, InputScales), weight, scale,
                 output, Width, SharedWidth, col, SharedWidth, 0, Width);
         else
@@ -483,7 +482,7 @@ __aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
     const bool split_w13 = launch && launch->split_k_w13 && dsv41::mk2::splitk::run(lane);
     if (!split_w13) routed_up(lane, active);
 #ifdef __DAV_CUBE__
-    if (!shared_down_on_idle(lane) && lane.block < SharedDownTiles) {
+    if (!shared_down_on_idle(lane, active) && lane.block < SharedDownTiles) {
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(a[SharedPayload], a[SharedScales], a[SharedW2],
             a[SharedS2], a[SharedOutput], Width));
     }
