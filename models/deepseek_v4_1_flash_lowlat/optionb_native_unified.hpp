@@ -240,7 +240,7 @@ __aicore__ inline void bounded_attention(mk1::StageArgs args, int block, int row
 
 template <typename Bridge>
 __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, bool prenorm, int sparse_ratio,
-                                          const HcMergeHook &hc, const Bridge &bridge, bool primed)
+                                          const HcMergeHook &hc, const Bridge &bridge, bool primed, __gm__ bfloat16_t *wire)
 {
     auto *source = reinterpret_cast<__gm__ const int64_t *>(packet);
     int64_t in[mk1_abi::FullDescriptorCount];
@@ -297,7 +297,7 @@ __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, 
     if (staged_weights) mk1::preload_output_weights(back, block);
 #endif
     join();
-    mk1::back(back, block, mk1_stage_attend::PartialHeads, staged_weights, ResidentMerge{hc, parts}, rows);
+    mk1::back(back, block, mk1_stage_attend::PartialHeads, staged_weights, ResidentMerge{hc, parts}, rows, wire);
 }
 
 } // namespace optionb
@@ -382,9 +382,10 @@ __aicore__ inline void route_resident_rows(Lane &lane, int role, const __gm__ Re
 }
 
 // Caller-owned packets preserve the draft geometry and the live HC schedule.
-template <int RoutedExperts>
+template <int RoutedExperts, int MeshRows>
 __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool wait_for_prenorm,
-                                    const optionb::HcMergeHook &hc, const optionb::Lookahead &ahead)
+                                    const optionb::HcMergeHook &hc, const optionb::Lookahead &ahead,
+                                    uint64_t mesh_post)
 {
     auto &stage = *reinterpret_cast<__gm__ const ResidentMoeStages *>(packet);
     Mk2Args launch{stage_args(stage.bound)};
@@ -420,6 +421,19 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
     if (replicated) hc(block, role);
     optionb::join();
     if (full && empty_rank(lane)) {
+#ifdef __DAV_VEC__
+        if constexpr (optionb::MeshSelfSlot) {
+            if (role == 1) {
+                auto *post = stage_args(mesh_post);
+                const int slot = optionb::mesh_slot(post, optionb::mesh_expected(post));
+                const int64_t original = args[Wire];
+                args[Wire] = post[18 + slot];
+                shared_only(lane, role);
+                args[Wire] = original;
+                return;
+            }
+        }
+#endif
         shared_only(lane, role);
         return;
     }
@@ -441,7 +455,11 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
             args[SharedPayload], args[SharedScales], args[SharedW2], args[SharedS2], args[SharedOutput], Width));
 #endif
     optionb::join();
-    w2_continuous_entry(stage_args(stage.routed_down), true, w2_primed, !split);
+    __gm__ bfloat16_t *wire = nullptr;
+#ifdef __DAV_VEC__
+    wire = optionb::mesh_wire<MeshRows>(mesh_post);
+#endif
+    w2_continuous_entry(stage_args(stage.routed_down), true, w2_primed, !split, wire);
 }
 
 } // namespace dsv41::mk2
@@ -477,6 +495,8 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
                                       TargetPhaseTimes *timing = nullptr)
 {
     const auto &base = layer.base;
+    constexpr int MeshRows = MeshDraftPacket ? Rows : 6;
+    constexpr int PostRows = MeshSelfSlot ? Rows : MeshRows;
     const auto begin = timing ? get_sys_cnt() : 0;
     const bool prepared = base.prepare_input == 0;
     if (!prepared) {
@@ -488,8 +508,12 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
         join();
         hc_fresh_squares(base.attention_hc, block, role);
     }
+    __gm__ bfloat16_t *attention_wire = nullptr;
+#ifdef __DAV_CUBE__
+    attention_wire = mesh_wire<MeshRows>(base.attention_post);
+#endif
     resident_attention(base.mk1, block, Rows, prepared, sparse_ratio,
-        HcMergeHook{base.attention_hc, notice, epoch, prepared}, bridge, primed);
+        HcMergeHook{base.attention_hc, notice, epoch, prepared}, bridge, primed, attention_wire);
     release_wire();
     const auto mesh0_begin = timing ? get_sys_cnt() : 0;
 
@@ -500,15 +524,15 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
 #endif
 #ifdef DSPARK_OPTIONB_UB_MESH
     constexpr auto mesh0_publish = publish_mk2_input ? MeshPublish::BeforeResidual : MeshPublish::Join;
-    mesh_resident(base.attention_send, base.attention_post, layer.attention_norm,
+    mesh_resident<MeshRows, PostRows>(base.attention_send, base.attention_post, layer.attention_norm,
                   block, role, notice, epoch, squares, 0, mesh0_publish);
 #else
     mesh(base.attention_send, base.attention_post, block, role, notice, epoch, squares);
     emit_prenorm(layer.attention_norm, block, role);
 #endif
     const auto mk2_begin = timing ? get_sys_cnt() : 0;
-    dsv41::mk2::resident_moe<Experts>(
-        base.mk2, block, role, publish_mk2_input, HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, ahead);
+    dsv41::mk2::resident_moe<Experts, MeshRows>(base.mk2, block, role, publish_mk2_input,
+        HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, ahead, base.moe_post);
     release_wire();
     const auto mesh1_begin = timing ? get_sys_cnt() : 0;
 
@@ -525,7 +549,7 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     const uint64_t norm_next = layer.next_norm ? layer.next_norm : layer.attention_norm;
 #endif
     const auto mesh1_publish = layer.next_norm ? MeshPublish::BeforeResidual : MeshPublish::Join;
-    const auto tap_ticks = mesh_resident(base.moe_send, base.moe_post, norm_next,
+    const auto tap_ticks = mesh_resident<MeshRows, PostRows>(base.moe_send, base.moe_post, norm_next,
                          block, role, notice, epoch + 1, layer.next_norm ? squares : 0, tap, mesh1_publish, next);
 #else
     const auto tap_ticks = mesh(base.moe_send, base.moe_post, block, role, notice, epoch + 1,

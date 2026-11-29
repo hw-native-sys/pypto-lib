@@ -27,7 +27,8 @@ using Residual = Tile<TileType::Vec, float, Streams, Columns>;
 using PostCoeff = Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, Streams>;
 using Mix = Tile<TileType::Vec, float, 1, Streams * Streams>;
 
-template <typename Wire, int Columns, Source Mode, bool CachedProducts = false, bool Collapse = false>
+template <typename Wire, int Columns, Source Mode, bool CachedProducts = false, bool Collapse = false,
+          bool SelfInInbox = false>
 __tf__ __aicore__ void reduce_post(
     typename Residual<Columns>::TileDType __out__ output,
     typename WirePanel<Wire, Columns>::TileDType __in__ partial,
@@ -53,19 +54,22 @@ __tf__ __aicore__ void reduce_post(
             }
             RegTensor<float> value, self, x0, x1, x2, x3, coefficient, product, result;
             RegTensor<float> z0, z1, z2, z3;
-            if constexpr (std::is_same_v<Wire, float>) {
-                vlds(self, own, col, NORM);
-            } else {
-                RegTensor<bfloat16_t> packed;
-                vlds(packed, own, col, UNPK_B16);
-                vcvt(self, packed, lanes, PART_EVEN);
+            static_assert(!SelfInInbox || Mode == Source::Mesh);
+            if constexpr (!SelfInInbox) {
+                if constexpr (std::is_same_v<Wire, float>) {
+                    vlds(self, own, col, NORM);
+                } else {
+                    RegTensor<bfloat16_t> packed;
+                    vlds(packed, own, col, UNPK_B16);
+                    vcvt(self, packed, lanes, PART_EVEN);
+                }
+                value = self;
             }
-            value = self;
             if constexpr (Mode != Source::Gather) {
                 const int ranks = Mode == Source::Pair ? 2 : tp;
                 for (uint16_t source = 0; source < ranks; ++source) {
-                    RegTensor<float> next = self;
-                    if (source != rank) {
+                    RegTensor<float> next;
+                    if (SelfInInbox || source != rank) {
                         const int offset = (Mode == Source::Pair ? 0 : source * Columns) + col;
                         if constexpr (std::is_same_v<Wire, float>) {
                             vlds(next, remote, offset, NORM);
@@ -74,6 +78,8 @@ __tf__ __aicore__ void reduce_post(
                             vlds(packed, remote, offset, UNPK_B16);
                             vcvt(next, packed, lanes, PART_EVEN);
                         }
+                    } else {
+                        next = self;
                     }
                     if (source == 0) value = next;
                     else vadd(value, value, next, lanes, MODE_ZEROING);

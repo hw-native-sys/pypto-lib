@@ -45,7 +45,7 @@ __aicore__ inline void ob_weights(const int64_t* input, int block)
     }
 }
 
-__aicore__ inline void ob_compute(const int64_t* input, int block)
+__aicore__ inline void ob_compute(const int64_t* input, int block, int rows, __gm__ bfloat16_t* wire)
 {
     const StageArgs args{input, block, Clusters};
     auto* data = mk1::data<F>(args, 12);
@@ -68,7 +68,14 @@ __aicore__ inline void ob_compute(const int64_t* input, int block)
     }
     for (int slot = 0; slot < OWidth / ObChunk; ++slot) stage.compute(acc, cube, slot);
     cube.drain();
-    store_acc(acc, mk1::data<bfloat16_t>(args, 16) + block * ObTile, OHidden);
+    if (wire) {
+        // Keep the 16-row L0C pitch and limit Fixpipe's GM extent to the live rows.
+        TileAcc<float, M, ObTile, DYNAMIC> active(rows);
+        TASSIGN(active, 0);
+        store_acc(active, wire + block * ObTile, OHidden);
+    } else {
+        store_acc(acc, mk1::data<bfloat16_t>(args, 16) + block * ObTile, OHidden);
+    }
 }
 #endif
 
@@ -92,7 +99,7 @@ struct NoMergeHook {
 
 template <typename MergeHook = NoMergeHook>
 __aicore__ inline void back(const int64_t* input, int block, int partial_heads = 16, bool weights_ready = false,
-                            MergeHook hook = {}, int rows = 6)
+                            MergeHook hook = {}, int rows = 6, __gm__ bfloat16_t* wire = nullptr)
 {
     const int64_t oa[] = {input[8], input[9], input[10], input[11], input[7],
                           input[12], input[13], 4096, OWidth, 1};
@@ -130,7 +137,7 @@ __aicore__ inline void back(const int64_t* input, int block, int partial_heads =
     join();
 
 #ifdef __DAV_CUBE__
-    ob_compute(input, block);
+    ob_compute(input, block, rows, wire);
 #endif
 }
 }

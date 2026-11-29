@@ -171,11 +171,10 @@ class NativeSegments:
                          "comb": (ROWS, 16), "parts": (512, 32), "stream_sq": (ROWS, 20),
                          "attn_z": (ROWS, WIDTH), "attn_sq": (ROWS, 32), "win": (ROWS * 5 * 16, 512),
                          "ws": (ROWS * 5 * 16, 16), "sparse": (ROWS * 16 * 16, 512),
-                         "ss": (ROWS * 16 * 16, 16), "wire": (ROWS, WIDTH // 2),
+                         "ss": (ROWS * 16 * 16, 16),
                          "weights": (ROWS, 8), "route_weights": (36, 16)}),
             ("BFLOAT16", {"norm": (16, WIDTH), "rawq": (16, 1280), "rawkv": (16, 512),
-                          "qnorm": (16, 1280), "unrot": (16, 4096), "query": (16, 4096),
-                          "attn_wire": (16, WIDTH)}),
+                          "qnorm": (16, 1280), "unrot": (16, 4096), "query": (16, 4096)}),
             ("FP8E4M3FN", {"a": (16, WIDTH), "q": (16, 1280), "mdata": (1, 16, 4096), "odata": (16, 1024)}),
             ("UINT8", {"sa": (1, 2560), "sq": (1, 640), "mscale": (1, 1, 2048),
                        "oscale": (1, 512), "mk2_workspace": (2 * 1024 * 1024,)}),
@@ -197,22 +196,33 @@ class NativeSegments:
                                   w["comb"], rows, eps, 20, 32, 16))
         return self.packets.add((linear, stats, coeff))
 
+    def _wire_slots(self, which, rows, draft):
+        prefix = "d_" if draft else ""
+        inbox = self.rank.windows[f"{prefix}{which}_rs"].address
+        stride = rows * WIDTH * 2
+        rank = self.rank.rank
+        return tuple(View(inbox + (slot * 8 + rank) * stride, (rows, WIDTH), *DTYPE["BFLOAT16"])
+                     for slot in range(2))
+
     def _mesh(self, which, layer, wire, residual, pre, out, z, squares, *, draft=False, unified=False):
         w, q, p = self.work, self.rank.windows, self.rank.persistent
         epoch = p["epoch_base"].at(5 if draft else 0).address
         rank, context = self.rank.rank, self.rank.context
         prefix = "d_" if draft else ""
         ub_mesh = unified and "ub_squares" in w
-        rows = 5 if draft and not ub_mesh else ROWS
+        rows = 5 if draft else ROWS
         if ub_mesh:
             squares = w["ub_squares"]
         fault_layer = layer + 40 if draft else layer
         inbox, signal = q[f"{prefix}{which}_rs"].address, q[f"{prefix}{which}_sig"].address
         send = self.packets.add((wire.address, inbox, signal, epoch, rank, 8, rows, 2, WIDTH // 2,
                                  layer, context, context, 2, 0))
+        # The target shared-only W2 path uses a lane-private Tensor descriptor.
+        # Regular O-B and W2 stores resolve the same slot directly from the epoch.
+        slots = self._wire_slots(which, rows, draft) if ub_mesh and which == "m" and not draft else ()
         post = self.packets.add((wire.address, inbox, signal, residual.address, w["post"].address,
                                  w["comb"].address, epoch, out.address, pre.address, z.address, squares.address,
-                                 rank, 8, rows, layer, self.fault.at(fault_layer).at(which == "m").address, 2, 0))
+                                 rank, 8, rows, layer, self.fault.at(fault_layer).at(which == "m").address, 2, 0, *slots))
         return send, post
 
     def _carry_view(self, key, layer):
@@ -261,6 +271,15 @@ class NativeSegments:
             x = self._attention_input(lid, x)
             prepare = self._prepare_input(lid)
         cache = View(cache.address, (256, 544), cache.dtype, cache.itemsize)
+        if unified and "ub_squares" in w:
+            # The resident path resolves the current epoch slot on device.
+            attn_wire = self._wire_slots("a", rows, draft)[0]
+            moe_wire = self._wire_slots("m", rows, draft)[0]
+        else:
+            if "attn_wire" not in w:
+                w["attn_wire"] = self.rank.alloc((16, WIDTH), *DTYPE["BFLOAT16"])
+                w["wire"] = self.rank.alloc((ROWS, WIDTH // 2), *DTYPE["FLOAT32"])
+            attn_wire, moe_wire = w["attn_wire"], w["wire"]
 
         def layer(name):
             return q[prefix + name].at(lid)
@@ -277,13 +296,13 @@ class NativeSegments:
             layer("kvnorm"), cos, sin, slots, cache, w["query"],
             w["win"], w["ws"], sparse, sparse_stats, layer("sink"), w["mdata"], w["mscale"],
             layer("wa"), layer("swa_scale"), w["odata"], w["oscale"], layer("wb"), layer("swb"),
-            w["attn_wire"], union, key_positions, positions, kv, top,
+            attn_wire, union, key_positions, positions, kv, top,
         ))
-        send0, post0 = self._mesh("a", lid, w["attn_wire"], x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"],
+        send0, post0 = self._mesh("a", lid, attn_wire, x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"],
                                   draft=draft, unified=unified)
         hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows, cached=unified)
         if unified:
-            mk2 = optionb_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft,
+            mk2 = optionb_native_moe.bind(self.packets, {**w, "wire": moe_wire}, q, layer, weights, active, rows, draft,
                                           self.rank.rank, self.split_w13,
                                           replica_factor=self.draft_replica_factor if draft else self.replica_factor,
                                           replica_map=w.get("target_replica_map") if not draft else None)
@@ -296,7 +315,7 @@ class NativeSegments:
                 w["ids"], w["weights"], w["experts"], w["counts"], w["tokens"], w["route_weights"],
                 w["reverse"], w["wire"], w["packets"], w["mk2_receipts"], w["mk2_workspace"], lid + (41 if draft else 1), self.rank.rank,
             ))
-        send1, post1 = self._mesh("m", lid, w["wire"], w["attn_x"], pre_next, x_next, z_next, sq_next,
+        send1, post1 = self._mesh("m", lid, moe_wire, w["attn_x"], pre_next, x_next, z_next, sq_next,
                                   draft=draft, unified=unified)
         packets = (mk1, mk2, hc0, hc1, send0, post0, send1, post1, setup)
         if not unified:

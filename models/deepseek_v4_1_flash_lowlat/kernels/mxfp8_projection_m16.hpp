@@ -157,11 +157,12 @@ __aicore__ inline void load_weight_scales(MatBS<NT>& bs, __gm__ S* scales, int k
     TLOAD(bs, bg);
 }
 
-template <typename T, int NT>
-__aicore__ inline void store_acc(Acc<NT>& acc, __gm__ T* output, int n)
+template <typename T, int NT, int ValidRows = M>
+__aicore__ inline void store_acc(TileAcc<float, M, NT, ValidRows>& acc, __gm__ T* output, int n)
 {
-    using Global = GM<T, M, NT>;
-    Global target(output, typename Global::Shape(M, NT), typename Global::Stride(M, n));
+    using Global = GM<T, ValidRows, NT>;
+    const int rows = acc.GetValidRow();
+    Global target(output, typename Global::Shape(rows, NT), typename Global::Stride(rows, n));
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     TSTORE(target, acc);

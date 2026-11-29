@@ -279,7 +279,8 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
 }  // namespace
 
 __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_operands = true,
-                                           bool primed = false, bool routes_acquired = false)
+                                           bool primed = false, bool routes_acquired = false,
+                                           __gm__ bfloat16_t* wire = nullptr)
 {
     auto* counts = data<int32_t>(args, 5);
     const int slots = args[11], packed_width = args[12];
@@ -287,7 +288,8 @@ __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_op
     if (!routes_acquired) dcci(counts + slots, SINGLE_CACHE_LINE);
     DownProjection p{
         data<F>(args, 0), data<S>(args, 1), data<uint8_t>(args, 2), data<S>(args, 3),
-        data<int32_t>(args, 4), counts, data<int32_t>(args, 6), data<float>(args, 7), data<float>(args, 8),
+        data<int32_t>(args, 4), counts, data<int32_t>(args, 6), data<float>(args, 7),
+        wire ? reinterpret_cast<__gm__ float*>(wire) : data<float>(args, 8),
         static_cast<int>(args[9]), static_cast<int>(args[10]), static_cast<int>(args[13]),
         static_cast<int>(args[14]), counts[slots], args[15] != 0,
     };

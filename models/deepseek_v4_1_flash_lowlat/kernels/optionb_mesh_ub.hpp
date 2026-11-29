@@ -18,10 +18,15 @@ inline constexpr int ShardAcquired = 9;
 inline constexpr int BothShardsReady = 10;
 
 #ifdef __DAV_CUBE__
-__aicore__ inline void release_acquired_shards()
+__aicore__ inline void await_acquired_shards()
 {
     wait_intra_block(PIPE_S, ShardAcquired);
     wait_intra_block(PIPE_S, ShardAcquired + 16);
+}
+
+__aicore__ inline void release_acquired_shards()
+{
+    await_acquired_shards();
     set_intra_block(PIPE_S, BothShardsReady);
     set_intra_block(PIPE_S, BothShardsReady + 16);
 }
@@ -45,10 +50,15 @@ struct MeshPanel {
     bool publish_before_residual = false;
 };
 
-__aicore__ inline void publish_acquired_shard()
+__aicore__ inline void signal_acquired_shard()
 {
     dsb(DSB_DDR);
     set_intra_block(PIPE_S, ShardAcquired);
+}
+
+__aicore__ inline void publish_acquired_shard()
+{
+    signal_acquired_shard();
     wait_intra_block(PIPE_S, BothShardsReady);
     dsb(DSB_DDR);
 }
@@ -114,153 +124,223 @@ __tf__ __aicore__ inline void contract_residual_panel(
     }
 }
 
-template <int Columns, typename Acquire, typename Join, typename Retire>
-__aicore__ inline void process_mesh_panel(const MeshPanel& panel, int column, int worker,
-                                         __gm__ uint64_t* stamp, Acquire acquire, Join join, Retire retire)
-{
-    using namespace pto;
-    using namespace dsv41::comm;
-    constexpr int Rows = 6;
-    constexpr int Width = 5120;
-    constexpr int Workers = 64;
+template <int Columns, int Count, int First, int RankRows, bool SelfInInbox, int Base>
+struct PanelWork {
     using Wire = bfloat16_t;
-    using Bank = PostBank<Wire, Columns>;
-    constexpr int Pre = Rows * Bank::Bytes;
-    constexpr int Contracted = Pre + Rows * 32;
-    constexpr int Partials = Contracted + Rows * Columns * sizeof(float);
-    constexpr int HcParts = Partials + Rows * 32;
-    constexpr int Result = HcParts + Rows * 32;
-    constexpr int RmsScratch = Result + Rows * Streams * Columns * sizeof(float);
-    static_assert(RmsScratch + 32 * 1024 <= 192 * 1024);
+    using Bank = comm::PostBank<Wire, Columns>;
+    using Partial = mesh_prenorm::resident::RmsRow<float, 8>;
+    using Output = pto::Tile<pto::TileType::Vec, float, Count * comm::Streams, Columns>;
+    using OutputGM = pto::GlobalTensor<float, pto::TileShape2D<float, Count * comm::Streams, Columns>,
+                                      pto::BaseShape2D<float, Count * comm::Streams, comm::Width>>;
+    static constexpr int Pre = Base + Count * Bank::Bytes;
+    static constexpr int Contracted = Pre + Count * 32;
+    static constexpr int Partials = Contracted + Count * Columns * sizeof(float);
+    static constexpr int HcParts = Partials + Count * 32;
+    static constexpr int Result = HcParts + Count * 32;
+    static constexpr int Scratch = Result + Count * comm::Streams * Columns * sizeof(float);
+    static constexpr int End = Scratch + 16 * 1024;
+    static_assert(End <= 192 * 1024);
 
-    auto* local = panel.local;
-    auto* inbox = panel.inbox;
-    auto* residual = panel.residual;
-    auto* post = panel.post;
-    auto* mix = panel.mix;
-    auto* output = panel.output;
-    auto* pre = panel.pre;
-    auto* sums = panel.rms.squares;
-    const int rank = panel.rank, peers = panel.peers, slot = panel.slot;
+    const MeshPanel& panel;
+    int column;
+    int worker;
 
-    using WireGM = GlobalTensor<Wire, TileShape2D<Wire, 1, Columns>, BaseShape2D<Wire, 1, Columns>>;
-    using GainGM = GlobalTensor<float, TileShape2D<float, 1, Streams>, BaseShape2D<float, 1, Streams>>;
-    using MixGM = GlobalTensor<float, TileShape2D<float, 1, Streams * Streams>,
-                               BaseShape2D<float, 1, Streams * Streams>>;
-    using PeerGM = GlobalTensor<Wire, TileShape2D<Wire, DYNAMIC, Columns>,
-                               BaseShape2D<Wire, DYNAMIC, DYNAMIC>>;
-    dsv41::mesh_prenorm::resident::RmsRow<float, 8> partial;
-    for (int row = 0; row < Rows; ++row) {
-        Bank bank(peers, row * Bank::Bytes);
-        WireGM part(local + row * Width + column);
-        ResidualGM<Columns> x(residual + row * Streams * Width + column);
-        GainGM p(post + row * Streams);
-        MixGM m(mix + row * Streams * Streams);
-        GainGM h(pre + row * Streams);
-        PostCoeff prior;
-        TASSIGN(prior, Pre + row * 32);
-        TLOAD(bank.own, part);
-        TLOAD(bank.residual, x);
-        TLOAD(bank.post, p);
-        TLOAD(bank.mix, m);
-        TLOAD(prior, h);
-    }
-
-#ifdef OPTIONB_PROFILE
-    const auto poll_begin = get_sys_cnt();
-#endif
-    acquire();
-#ifdef OPTIONB_PROFILE
-    const auto post_begin = get_sys_cnt();
-    stamp[2] = post_begin - poll_begin;
-#endif
-
-    for (int row = 0; row < Rows; ++row) {
-        Bank bank(peers, row * Bank::Bytes);
-        PeerGM source(inbox + ((slot * peers) * Rows + row) * Width + column,
-                      {peers, Columns}, {peers, Rows * Width});
-        TLOAD<TLoadL2Hint::NotAllocDrop>(bank.remote, source);
-    }
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    for (int row = 0; row < Rows; ++row) {
-        Bank bank(peers, row * Bank::Bytes);
-        TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
-        reduce_post<Wire, Columns, Source::Mesh, false, false>(
-            bank.result.data(), bank.own.data(), bank.remote.data(), bank.residual.data(),
-            bank.post.data(), bank.mix.data(), rank, peers);
-    }
-
-    if (panel.next_squares != nullptr) {
-        for (int row = 0; row < Rows; ++row) {
-            Bank bank(peers, row * Bank::Bytes);
-            TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
-            TASSIGN(partial, HcParts + row * 32);
-            residual_squares<Columns>(bank.result.data(), partial.data());
+    __aicore__ inline void load_local() const
+    {
+        using namespace pto;
+        using namespace comm;
+        using WireGM = GlobalTensor<Wire, TileShape2D<Wire, 1, Columns>, BaseShape2D<Wire, 1, Columns>>;
+        using GainGM = GlobalTensor<float, TileShape2D<float, 1, Streams>, BaseShape2D<float, 1, Streams>>;
+        using MixGM = GlobalTensor<float, TileShape2D<float, 1, Streams * Streams>,
+                                   BaseShape2D<float, 1, Streams * Streams>>;
+        for (int row = 0; row < Count; ++row) {
+            const int physical = First + row;
+            Bank bank(panel.peers, Base + row * Bank::Bytes);
+            if constexpr (!SelfInInbox) {
+                WireGM part(panel.local + physical * Width + column);
+                TLOAD(bank.own, part);
+            }
+            ResidualGM<Columns> x(panel.residual + physical * Streams * Width + column);
+            GainGM p(panel.post + physical * Streams);
+            MixGM m(panel.mix + physical * Streams * Streams);
+            GainGM h(panel.pre + physical * Streams);
+            PostCoeff prior;
+            TASSIGN(prior, Pre + row * 32);
+            TLOAD(bank.residual, x);
+            TLOAD(bank.post, p);
+            TLOAD(bank.mix, m);
+            TLOAD(prior, h);
         }
     }
 
-    // Separate the contraction so the post vector body holds fewer live registers.
-    for (int row = 0; row < Rows; ++row) {
-        Bank bank(peers, row * Bank::Bytes);
-        TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
-        PostCoeff prior;
-        TASSIGN(prior, Pre + row * 32);
-        contract_residual_panel<Columns>(bank.result.data(), prior.data(),
-            Contracted + row * Columns * sizeof(float), Partials + row * 32);
-    }
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    using Output = Tile<TileType::Vec, float, Rows * Streams, Columns>;
-    using OutputGM = GlobalTensor<float, TileShape2D<float, Rows * Streams, Columns>,
-                                  BaseShape2D<float, Rows * Streams, Width>>;
-    Output x;
-    TASSIGN(x, Result);
-    OutputGM dest(output + column);
-    if (!panel.publish_before_residual) TSTORE(dest, x);
-#ifdef DSPARK_OPTIONB_OMIT_UNUSED_RMS
-    if (!panel.rms.normalized) return;
-#endif
-    TASSIGN(partial, Partials);
-    pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(sums + worker),
-        (__ubuf__ uint8_t*)partial.data(), 0, Rows, sizeof(float), 0, Workers * sizeof(float), 32);
-    if (panel.next_squares != nullptr) {
-        auto* next = panel.next_squares;
-        TASSIGN(partial, HcParts);
-        pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(next + worker),
-            (__ubuf__ uint8_t*)partial.data(), 0, Rows, sizeof(float), 0, Workers * sizeof(float), 32);
-    }
-    retire();
-#ifdef OPTIONB_PROFILE
-    const auto join_begin = get_sys_cnt();
-    stamp[4] = join_begin - post_begin;
-#endif
-    join();
-#ifdef OPTIONB_PROFILE
-    const auto emit_begin = get_sys_cnt();
-    stamp[5] = emit_begin - join_begin;
-#endif
-    mesh_prenorm::resident::emit_resident<Columns>(panel.rms, column, Contracted, RmsScratch);
-    if (panel.publish_before_residual) {
-        dsv41::mesh_publication::publish_rms();
+    __aicore__ inline void store_residual() const
+    {
+        using namespace pto;
+        Output x;
+        TASSIGN(x, Result);
+        OutputGM dest(panel.output + First * comm::Streams * comm::Width + column);
         TSTORE(dest, x);
     }
+
+    __aicore__ inline void load_remote() const
+    {
+        using namespace pto;
+        using namespace comm;
+        using PeerGM = GlobalTensor<Wire, TileShape2D<Wire, DYNAMIC, Columns>,
+                                   BaseShape2D<Wire, DYNAMIC, DYNAMIC>>;
+        for (int row = 0; row < Count; ++row) {
+            Bank bank(panel.peers, Base + row * Bank::Bytes);
+            PeerGM source(panel.inbox + (panel.slot * panel.peers * RankRows + First + row) * Width + column,
+                          {panel.peers, Columns}, {panel.peers, RankRows * Width});
+            TLOAD<TLoadL2Hint::NotAllocDrop>(bank.remote, source);
+        }
+    }
+
+    __aicore__ inline void post() const
+    {
+        using namespace pto;
+        using namespace comm;
+        constexpr int Workers = mesh_prenorm::resident::ArrivalSlots;
+        for (int row = 0; row < Count; ++row) {
+            Bank bank(panel.peers, Base + row * Bank::Bytes);
+            TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
+            reduce_post<Wire, Columns, Source::Mesh, false, false, SelfInInbox>(
+                bank.result.data(), bank.own.data(), bank.remote.data(), bank.residual.data(),
+                bank.post.data(), bank.mix.data(), panel.rank, panel.peers);
+        }
+        Partial partial;
+        if (panel.next_squares) {
+            for (int row = 0; row < Count; ++row) {
+                Bank bank(panel.peers, Base + row * Bank::Bytes);
+                TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
+                TASSIGN(partial, HcParts + row * 32);
+                residual_squares<Columns>(bank.result.data(), partial.data());
+            }
+        }
+        for (int row = 0; row < Count; ++row) {
+            Bank bank(panel.peers, Base + row * Bank::Bytes);
+            TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
+            PostCoeff prior;
+            TASSIGN(prior, Pre + row * 32);
+            contract_residual_panel<Columns>(bank.result.data(), prior.data(),
+                Contracted + row * Columns * sizeof(float), Partials + row * 32);
+        }
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        if (!panel.publish_before_residual) store_residual();
+        if (!panel.rms.normalized) return;
+
+        const int index = First * Workers + worker;
+        TASSIGN(partial, Partials);
+        pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(panel.rms.squares + index),
+            (__ubuf__ uint8_t*)partial.data(), 0, Count, sizeof(float), 0, Workers * sizeof(float), 32);
+        if (panel.next_squares) {
+            TASSIGN(partial, HcParts);
+            pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(panel.next_squares + index),
+                (__ubuf__ uint8_t*)partial.data(), 0, Count, sizeof(float), 0, Workers * sizeof(float), 32);
+        }
+    }
+
+    static constexpr int Statistics = Scratch + Columns * sizeof(bfloat16_t);
+
+    template <bool LoadStatistics>
+    __aicore__ inline void load_norm() const
+    {
+        mesh_prenorm::resident::load_resident<Columns, Count, First, LoadStatistics>(
+            panel.rms, column, Scratch);
+    }
+
+    template <bool Last>
+    __aicore__ inline void normalize(int statistics = Statistics) const
+    {
+        mesh_prenorm::resident::emit_resident<Columns, Count, First, Last>(
+            panel.rms, column, Contracted, Scratch, statistics);
+    }
+
+    template <typename Tap>
+    __aicore__ inline void capture(const Tap& tap) const
+    {
+        if (tap.address) tap.template capture<Columns, Count, First>(column, Result, Scratch);
+    }
+};
+
+template <int Count, int First, int RankRows, bool SelfInInbox, bool Last, int Columns, int Other = 0,
+          typename Acquire, typename Tap, typename Retire>
+__aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
+                                Acquire acquire, const Tap& tap, Retire retire)
+{
+    using FirstPanel = PanelWork<Columns, Count, First, RankRows, SelfInInbox, 0>;
+    FirstPanel first{panel, col, worker};
+    first.load_local();
+    if constexpr (Other > 0) {
+        PanelWork<Other, Count, First, RankRows, SelfInInbox, FirstPanel::End> second{
+            panel, col + Columns, worker + 1};
+        second.load_local();
+        acquire();
+        first.load_remote();
+        second.load_remote();
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        first.post();
+        second.post();
+        if (!panel.rms.normalized) return;
+        retire();
+        first.capture(tap);
+        second.capture(tap);
+        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+        // The two column panels use the same RMS partials for these rows.
+        first.template load_norm<true>();
+        second.template load_norm<false>();
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        first.template normalize<Last>();
+        second.template normalize<Last>(FirstPanel::Statistics);
+        if (panel.publish_before_residual) {
+            mesh_publication::publish_rms();
+            first.store_residual();
+            second.store_residual();
+        }
+    } else {
+        acquire();
+        first.load_remote();
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        first.post();
+        if (!panel.rms.normalized) return;
+        retire();
+        first.capture(tap);
+        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+        first.template load_norm<true>();
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        first.template normalize<Last>();
+        if (panel.publish_before_residual) {
+            mesh_publication::publish_rms();
+            first.store_residual();
+        }
+    }
     retire();
-#ifdef OPTIONB_PROFILE
-    stamp[6] = get_sys_cnt() - emit_begin;
-#endif
 }
 
-template <typename Acquire, typename Join, typename Retire>
-__aicore__ inline void run(const MeshPanel& panel, int worker, __gm__ uint64_t* stamp,
-                           Acquire acquire, Join join, Retire retire)
+template <int Count, int First, int RankRows, bool SelfInInbox, bool Last, bool Split,
+          typename Acquire, typename Tap, typename Retire>
+__aicore__ inline void run(const MeshPanel& panel, int worker, Acquire acquire, const Tap& tap, Retire retire)
 {
     const int base = worker / 4 * 320;
     const int lane = worker % 4;
-    if (lane == 3)
-        process_mesh_panel<128>(panel, base + 192, worker, stamp, acquire, join, retire);
-    else
-        process_mesh_panel<64>(panel, base + lane * 64, worker, stamp, acquire, join, retire);
+    if constexpr (Split) {
+        if (lane == 0)
+            run_panels<Count, First, RankRows, SelfInInbox, Last, 64, 64>(panel, base, worker, acquire, tap, retire);
+        else
+            run_panels<Count, First, RankRows, SelfInInbox, Last, 64, 128>(
+                panel, base + 128, worker, acquire, tap, retire);
+    } else {
+        if (lane == 3)
+            run_panels<Count, First, RankRows, SelfInInbox, Last, 128>(panel, base + 192, worker, acquire, tap, retire);
+        else
+            run_panels<Count, First, RankRows, SelfInInbox, Last, 64>(
+                panel, base + lane * 64, worker, acquire, tap, retire);
+    }
 }
 #endif
 

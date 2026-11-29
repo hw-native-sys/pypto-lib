@@ -11,6 +11,34 @@
 #include "kernels/optionb_mesh_ub.hpp"
 
 namespace optionb {
+
+inline constexpr bool MeshSelfSlot = true;
+inline constexpr bool MeshSplitReceive = true;
+inline constexpr bool MeshDraftPacket = true;
+inline constexpr int MeshGuardRows = 0;
+
+__aicore__ inline int mesh_expected(__gm__ int64_t *post)
+{
+    auto *base = mesh_data<int32_t>(post, 6);
+    dcci(base, SINGLE_CACHE_LINE);
+    return base[0] + post[14];
+}
+
+__aicore__ inline int mesh_slot(__gm__ int64_t *post, int expected)
+{
+    return (expected - 1) % post[16];
+}
+
+template <int PacketRows>
+__aicore__ inline __gm__ bfloat16_t *mesh_wire(uint64_t packet)
+{
+    if constexpr (!MeshSelfSlot) return nullptr;
+    auto *post = reinterpret_cast<__gm__ int64_t *>(packet);
+    const int slot = mesh_slot(post, mesh_expected(post));
+    const int rank = post[11], peers = post[12];
+    return mesh_data<bfloat16_t>(post, 1) + (slot * peers + rank) * (PacketRows + MeshGuardRows) * 5120;
+}
+
 #ifdef __DAV_CUBE__
 __aicore__ inline void prime_attention(uint64_t packet, int block);
 #endif
@@ -38,7 +66,8 @@ struct AcquireShard {
             *status = pending;
             dcci(status, SINGLE_CACHE_LINE);
         }
-        dsv41::mesh_ub::publish_acquired_shard();
+        if constexpr (MeshSplitReceive) dsv41::mesh_ub::signal_acquired_shard();
+        else dsv41::mesh_ub::publish_acquired_shard();
     }
 };
 
@@ -51,60 +80,45 @@ struct RetireMesh {
     }
 };
 
-struct JoinMesh {
-    const int worker;
-    const uint64_t tap;
+struct MeshTap {
+    const uint64_t address;
     uint64_t &ticks;
 
-    template <int Columns>
-    __aicore__ inline void capture(int column) const
+    template <int Columns, int Count, int First>
+    __aicore__ inline void capture(int column, int result, int scratch) const
     {
         using namespace pto;
         using namespace dsv41::comm;
-        constexpr int Rows = 6, Width = 5120;
-        // These offsets locate the live residual tile named Result in process_mesh_panel.
-        using Bank = PostBank<bfloat16_t, Columns>;
-        constexpr int Result = Rows * (Bank::Bytes + Columns * sizeof(float) + 3 * 32);
-        constexpr int Temp = Result + Rows * Streams * Columns * sizeof(float);
-        auto *packet = reinterpret_cast<__gm__ const uint64_t *>(tap);
+        const auto started = get_sys_cnt();
+        auto *packet = reinterpret_cast<__gm__ const uint64_t *>(address);
         auto *request = reinterpret_cast<__gm__ int32_t *>(packet[1]);
         dcci(request, SINGLE_CACHE_LINE);
         auto *out = reinterpret_cast<__gm__ bfloat16_t *>(packet[0]) + column;
-        for (int row = 0; row < Rows && row < request[1]; ++row) {
+        for (int row = 0; row < Count && First + row < request[1]; ++row) {
             Residual<Columns> residual;
             Row<float, Columns> sum;
             Row<bfloat16_t, Columns> value;
-            TASSIGN(residual, Result + row * Streams * Columns * sizeof(float));
-            TASSIGN(sum, Temp);
-            TASSIGN(value, Temp + Columns * sizeof(float));
+            TASSIGN(residual, result + row * Streams * Columns * sizeof(float));
+            TASSIGN(sum, scratch);
+            TASSIGN(value, scratch + Columns * sizeof(float));
             TCOLSUM(sum, residual);
             TMULS(sum, sum, 0.25f);
             TCVT(value, sum, RoundMode::CAST_RINT);
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
             wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
-            RowGM<bfloat16_t, Columns> dest(out + row * 3 * Width);
+            RowGM<bfloat16_t, Columns> dest(out + (First + row) * 3 * dsv41::comm::Width);
             TSTORE(dest, value);
             set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
             wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
         }
-    }
-
-    __aicore__ inline void operator()() const
-    {
-        if (tap) {
-            const auto started = get_sys_cnt();
-            const int column = (worker / 4 * 5 + worker % 4) * 64;
-            if (worker % 4 == 3) capture<128>(column);
-            else capture<64>(column);
-            ticks = get_sys_cnt() - started;
-        }
-        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+        ticks += get_sys_cnt() - started;
     }
 };
 #endif
 
 enum class MeshPublish { Join, BeforeResidual };
 
+template <int PacketRows, int PostRows>
 __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     uint64_t send, uint64_t post, uint64_t normalize, int block, int role, uint64_t notice,
     uint32_t epoch, uint64_t squares, uint64_t tap = 0, MeshPublish publish = MeshPublish::Join, uint64_t next_qkv = 0)
@@ -112,17 +126,15 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     uint64_t ticks = 0;
 #ifdef __DAV_VEC__
     if (role == 2 && block < 14)
-        optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), true);
+        optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), true, PacketRows, MeshGuardRows, MeshSelfSlot);
     auto *args = reinterpret_cast<__gm__ int64_t *>(post);
     auto *fault = mesh_data<uint32_t>(args, 15);
     if (!hc_overlap::await(notice, epoch * hc_overlap::CreditsPerEpoch)) {
         fault[block] = 0xbeef;
         dcci(fault + block, SINGLE_CACHE_LINE);
     }
-    auto *base = mesh_data<int32_t>(args, 6);
-    dcci(base, SINGLE_CACHE_LINE);
-    const int expected = base[0] + args[14];
-    const int rank = args[11], peers = args[12], slot = (expected - 1) % args[16];
+    const int expected = mesh_expected(args);
+    const int rank = args[11], peers = args[12], slot = mesh_slot(args, expected);
     using dsv41::data;
     dsv41::mesh_prenorm::resident::ResidentRms rms{};
     if (normalize) {
@@ -139,13 +151,27 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
         mesh_data<float>(args, 5), mesh_data<float>(args, 7),
         reinterpret_cast<__gm__ float *>(squares), rms, rank, peers, slot, publish == MeshPublish::BeforeResidual,
     };
-    const int worker = block * 2 + role - 1;
-    // The split post and contraction share this partial join and scale-pair mapping.
-    dsv41::mesh_ub::run(panel, worker, nullptr,
-        AcquireShard{mesh_data<int32_t>(args, 2), fault, rank, peers, slot, expected, block, role - 1},
-        JoinMesh{worker, tap, ticks}, RetireMesh{});
+    constexpr int RankRows = PacketRows + MeshGuardRows;
+    const AcquireShard acquire{mesh_data<int32_t>(args, 2), fault, rank, peers, slot, expected, block, role - 1};
+    const MeshTap capture{tap, ticks};
+    const int worker = block * 2;
+    if constexpr (MeshSplitReceive) {
+        constexpr int Half = PacketRows / 2;
+        if (role == 1)
+            dsv41::mesh_ub::run<Half, 0, RankRows, MeshSelfSlot, false, true>(
+                panel, worker, acquire, capture, RetireMesh{});
+        else
+            dsv41::mesh_ub::run<PostRows - Half, Half, RankRows, MeshSelfSlot, true, true>(
+                panel, worker, acquire, capture, RetireMesh{});
+    } else {
+        dsv41::mesh_ub::run<PostRows, 0, RankRows, MeshSelfSlot, true, false>(
+            panel, worker + role - 1, acquire, capture, RetireMesh{});
+    }
 #else
-    dsv41::mesh_ub::release_acquired_shards();
+    // Keep the Cube rendezvous before the next consumer reuses intra-block events.
+    // Each AIV continues directly after publishing its own shard arrival.
+    if constexpr (MeshSplitReceive) dsv41::mesh_ub::await_acquired_shards();
+    else dsv41::mesh_ub::release_acquired_shards();
 #ifdef DSPARK_OPTIONB_LATE_WEIGHT
     if (next_qkv) prime_attention(next_qkv, block);
 #endif

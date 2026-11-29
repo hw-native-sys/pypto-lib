@@ -58,14 +58,15 @@ __aicore__ __attribute__((always_inline)) inline void copy_rows(
 }  // namespace
 #endif
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight)
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight, int packet_rows = 0,
+                                      int guard_rows = 0, bool direct = false)
 {
 #ifdef __DAV_VEC__
     auto* local = optionb::mesh_data<float>(args, 0);
     auto* inbox = optionb::mesh_data<float>(args, 1);
     auto* signal = optionb::mesh_data<int32_t>(args, 2);
     auto* base = optionb::mesh_data<int32_t>(args, 3);
-    const int rank = args[4], ranks = args[5], rows = args[6], shards = args[7];
+    const int rank = args[4], ranks = args[5], rows = packet_rows ? packet_rows : args[6], shards = args[7];
     const int words = args[8];
     auto* inbox_ctx = reinterpret_cast<__gm__ int64_t*>(args[10]);
     auto* signal_ctx = reinterpret_cast<__gm__ int64_t*>(args[11]);
@@ -82,13 +83,16 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight)
     const int worker = get_block_idx(args);
 #endif
     const int pitch = tight ? words : 5120;
+    const int rank_pitch = (rows + guard_rows) * pitch;
+    const int own_offset = (lane * ranks + rank) * rank_pitch;
+    if (direct) local = inbox + own_offset;
     for (int job = worker; job < (ranks - 1) * shards; job += get_block_num(args)) {
         const int link = job / shards;
         const int shard = job % shards;
         const int peer = link + (link >= rank);
         const int first = shard * rows / shards;
         const int count = (shard + 1) * rows / shards - first;
-        auto* target = peer_view(inbox, inbox_ctx, peer) + (((lane * ranks + rank) * rows) + first) * pitch;
+        auto* target = peer_view(inbox, inbox_ctx, peer) + own_offset + first * pitch;
 #ifdef OPTIONB_WIDE_SEND
         if (words == 2560) copy_rows<6, 2560, 2560>(target, local + first * words, count, count, pitch);
 #else
