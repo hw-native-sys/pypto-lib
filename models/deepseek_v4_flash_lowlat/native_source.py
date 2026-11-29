@@ -35,8 +35,13 @@ KERNEL_PATTERN = re.compile(
 
 def fingerprint():
     """Key JIT artifacts by both the native fragment and its selector."""
-    content = NATIVE_SOURCE.read_bytes() + b"\0" + Path(__file__).read_bytes()
-    return hashlib.sha256(content).hexdigest()
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and path.suffix in (".py", ".cpp", ".inc", ".hpp"):
+            digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def normalized_cpp(text):
