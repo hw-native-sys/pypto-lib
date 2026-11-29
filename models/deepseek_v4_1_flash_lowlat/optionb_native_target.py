@@ -337,10 +337,7 @@ class NativeTarget(NativeSegments):
             C.c_int32, C.c_int32, C.c_int32, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p,
             C.c_char_p, C.c_int, C.c_void_p,
         ]
-        # Stock EP8 uses the staged entry to keep long frozen continuations exact.
-        self._persistent_decode = (
-            getattr(self.lib, "run_native_decode_persistent", None) if self.replicated else None
-        )
+        self._persistent_decode = getattr(self.lib, "run_native_decode_persistent", None)
         if self._persistent_decode is not None:
             self._persistent_decode.argtypes = self.lib.run_native_decode_staged.argtypes
             self._persistent_decode.restype = C.c_int
