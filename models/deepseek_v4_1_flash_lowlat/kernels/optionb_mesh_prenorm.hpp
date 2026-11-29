@@ -231,20 +231,15 @@ __aicore__ inline void emit_resident(
     TASSIGN(quant_ptr, scratch + Payload);
     normalize_rows<Columns>(gain.data(), input.data(), partial.data(), norm_ptr.data(),
         quant_ptr.data(), codes.data(), rms.active, rms.epsilon);
-    Rows<bfloat16_t, M, Columns> norm_pad(M - MaxRows);
-    TASSIGN(norm_pad, scratch + Norm + MaxRows * Columns * sizeof(bfloat16_t));
-    TEXPANDS(norm_pad, static_cast<bfloat16_t>(0));
-    Rows<uint8_t, M, Columns> payload_pad(M - MaxRows);
-    TASSIGN(payload_pad, scratch + Payload + MaxRows * Columns);
-    TEXPANDS(payload_pad, static_cast<uint8_t>(0));
+    // MK1 input preparation zeros rows MaxRows through M - 1 of these shared buffers.
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    Rows<bfloat16_t, M, Columns> normalized(M);
-    Rows<F, M, Columns> quantized(M);
+    Rows<bfloat16_t, M, Columns> normalized(MaxRows);
+    Rows<F, M, Columns> quantized(MaxRows);
     TASSIGN(normalized, scratch + Norm);
     TASSIGN(quantized, scratch + Payload);
-    RowsGM<bfloat16_t, Columns> destination(rms.normalized + column, {M, Columns}, {M, Width});
-    RowsGM<F, Columns> payload(rms.payload + column, {M, Columns}, {M, Width});
+    RowsGM<bfloat16_t, Columns> destination(rms.normalized + column, {MaxRows, Columns}, {MaxRows, Width});
+    RowsGM<F, Columns> payload(rms.payload + column, {MaxRows, Columns}, {MaxRows, Width});
     RowGM<uint8_t, ScaleBytes> scales(rms.scales + (column / KTile) * M * Groups);
     TSTORE(destination, normalized);
     TSTORE(payload, quantized);

@@ -103,7 +103,7 @@ struct JoinMesh {
 };
 #endif
 
-enum class MeshPublish { Join, AfterResidual, BeforeResidual };
+enum class MeshPublish { Join, BeforeResidual };
 
 __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     uint64_t send, uint64_t post, uint64_t normalize, int block, int role, uint64_t notice,
@@ -150,11 +150,7 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     if (next_qkv) prime_attention(next_qkv, block);
 #endif
 #endif
-    if (publish == MeshPublish::AfterResidual) {
-#ifdef __DAV_VEC__
-        dsv41::mesh_publication::publish_rms();
-#endif
-    } else if (publish == MeshPublish::Join) {
+    if (publish == MeshPublish::Join) {
         join();
     }
     return ticks;

@@ -506,7 +506,7 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
 #else
     const uint64_t norm_next = layer.next_norm ? layer.next_norm : layer.attention_norm;
 #endif
-    const auto mesh1_publish = layer.next_norm ? MeshPublish::AfterResidual : MeshPublish::Join;
+    const auto mesh1_publish = layer.next_norm ? MeshPublish::BeforeResidual : MeshPublish::Join;
     const auto tap_ticks = mesh_resident(base.moe_send, base.moe_post, norm_next,
                          block, role, notice, epoch + 1, layer.next_norm ? squares : 0, tap, mesh1_publish, next);
 #else

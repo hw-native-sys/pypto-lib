@@ -41,7 +41,7 @@ struct MeshPanel {
     int rank;
     int peers;
     int slot;
-    // The next MK2 gates the residual consumer at its full-MIX Gate join.
+    // A full-MIX join in MK1 or MK2 gates the next residual consumer.
     bool publish_before_residual = false;
 };
 
