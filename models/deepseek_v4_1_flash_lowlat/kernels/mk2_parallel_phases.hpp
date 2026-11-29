@@ -66,6 +66,7 @@ constexpr int RowPicked = 9;
 constexpr int GroupReady = 10;
 
 #ifdef __DAV_VEC__
+template <bool SignalCube = true>
 __aicore__ inline void pick_route_row(Lane& lane)
 {
     auto* a = lane.args;
@@ -85,7 +86,7 @@ __aicore__ inline void pick_route_row(Lane& lane)
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     dsb(DSB_DDR);
-    set_intra_block(PIPE_S, RowPicked);
+    if constexpr (SignalCube) set_intra_block(PIPE_S, RowPicked);
 }
 
 __aicore__ inline void group_route_rows(Lane& lane)
@@ -176,11 +177,11 @@ __aicore__ inline void route_rows(Lane& lane, int role)
 #endif
 }
 
-__aicore__ inline bool empty_rank(Lane& lane)
+__aicore__ inline int route_count(Lane& lane)
 {
     auto* counts = data<int32_t>(lane.args, Counts) + RouteSlots;
     dcci(counts, SINGLE_CACHE_LINE);
-    return *counts == 0;
+    return *counts;
 }
 
 __aicore__ inline void shared_only(Lane& lane, int role)

@@ -22,7 +22,7 @@ struct Geometry {
         ? VectorSlots * PackedBytes + Stages * ConvertedBytes : ResultBase;
     static constexpr int Scale1 = Scale0L1 + InputK / Group * Columns;
     static constexpr int Weights = 128 * 1024;
-    static constexpr int Activation = Weights + 2 * Stages * K * Columns;
+    static constexpr int Activation = Weights + 2 * ResidentStages * K * Columns;
     static constexpr int Left = Columns == 320 ? 128 : Columns / 2;
     static constexpr int Right = Columns - Left;
     static_assert(Scale1 + InputK / Group * Columns <= Weights);
@@ -112,16 +112,17 @@ __aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint
     }
     for (int step = 0; step < Steps; ++step) {
         const int slot = step % VectorSlots;
-        const int stage = step % Stages;
+        const int stage = step % ResidentStages;
+        const int converted_slot = step % Stages;
         const auto raw_event = static_cast<event_t>(PairedLoads ? slot / 2 : slot);
-        const auto converted_event = static_cast<event_t>(stage);
+        const auto converted_event = static_cast<event_t>(converted_slot);
         Raw raw;
         Converted converted;
         TASSIGN(raw, slot * PackedBytes);
-        TASSIGN(converted, VectorSlots * PackedBytes + stage * ConvertedBytes);
+        TASSIGN(converted, VectorSlots * PackedBytes + converted_slot * ConvertedBytes);
         if (!PairedLoads || step % 2 == 0) wait_flag(PIPE_MTE2, PIPE_V, raw_event);
         if (step >= Stages) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
-        expand_nz_fp4<K, Columns, 4, Converted, Raw, true>(converted.data(), raw.data(), lut.data());
+        expand_nz_fp4<K, Columns, 8, Converted, Raw, true>(converted.data(), raw.data(), lut.data());
         const int future = step + VectorSlots;
         if ((!PairedLoads || step % 2 == 1) && (future < Steps || next_weight)) {
             set_flag(PIPE_V, PIPE_MTE2, raw_event);
@@ -132,17 +133,17 @@ __aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint
         }
         set_flag(PIPE_V, PIPE_MTE3, converted_event);
         wait_flag(PIPE_V, PIPE_MTE3, converted_event);
-        if (step >= Stages) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
+        if (step >= ResidentStages) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
         MatNZ<F, K, Columns> l1;
-        TASSIGN(l1, Layout::Weights + (lane * Stages + stage) * K * Columns);
+        TASSIGN(l1, Layout::Weights + (lane * ResidentStages + stage) * K * Columns);
         TINSERT(l1, converted, 0, 0);
         set_intra_block(PIPE_MTE3, ReadyEvent + 2 * stage);
         set_flag(PIPE_MTE3, PIPE_V, converted_event);
     }
-    for (int slot = 0; slot < Stages; ++slot) {
-        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * slot);
+    for (int stage = 0; stage < ResidentStages; ++stage)
+        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
+    for (int slot = 0; slot < Stages; ++slot)
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
-    }
     // Retire both conversion slots before releasing Fixpipe.
     set_intra_block(PIPE_MTE3, ResultConsumed);
 }
@@ -183,10 +184,10 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     for (int step = 0; step < Steps; ++step) {
-        const int stage = step % Stages;
+        const int stage = step % ResidentStages;
         MatNZ<F, K, Columns> w1, w3;
         TASSIGN(w1, Layout::Weights + stage * K * Columns);
-        TASSIGN(w3, Layout::Weights + (Stages + stage) * K * Columns);
+        TASSIGN(w3, Layout::Weights + (ResidentStages + stage) * K * Columns);
         wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage);
         for (int local = 0; local < K; local += CubeK) {
             const int k = step * K + local;

@@ -377,6 +377,19 @@ __aicore__ inline void route_resident_rows(Lane &lane, int role, const __gm__ Re
         route_rows(lane, role);
         return;
     }
+    if (full && replica_factor == 2) {
+#ifdef __DAV_VEC__
+        if (role == 1 && lane.block < Rows) pick_route_row<false>(lane);
+        // The router reads only the vector lanes' published route rows.
+        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+        if (role == 1 && lane.block == Router) {
+            mk2_route::group_replicated_rows(stage_args(stage.route), replica_factor);
+        } else if (role == 1 && lane.block >= Rows && lane.block < Rows + SharedWidth / KTile) {
+            mk2_shared_activation::mk2_shared_activate_entry(stage_args(stage.activate));
+        }
+#endif
+        return;
+    }
 #ifdef __DAV_CUBE__
     if (full) {
         if (lane.block < Rows) wait_intra_block(PIPE_S, RowPicked);
@@ -444,7 +457,8 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
     // The route writers and the HC factor AIVs publish to different consumers.
     if (replicated && full) join_route_stage(block, role);
     else optionb::join();
-    if (full && empty_rank(lane)) {
+    const int active = route_count(lane);
+    if (full && active == 0) {
 #ifdef __DAV_VEC__
         if constexpr (optionb::MeshSelfSlot) {
             if (role == 1) {
@@ -467,7 +481,7 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
     init_nz_lut<true>(lut.data());
 #endif
     const bool split = launch.split_k_w13 && splitk::run(lane);
-    if (!split) routed_up(lane);
+    if (!split) routed_up(lane, active);
     bool w2_primed = false;
 #ifdef __DAV_VEC__
     // The narrower E=4 W13 triplets can load W2 while the others finish W13.

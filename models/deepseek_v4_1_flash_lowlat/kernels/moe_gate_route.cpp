@@ -284,32 +284,36 @@ __aicore__ inline void assign_replicas(Table<int32_t, MaxRows, RouteStride>& pic
             }
             if (!changed) break;
         }
-        int min_load = loads[0];
+        int min_load = loads[0], max_load = loads[0];
         for (int rank = 1; rank < ReplicaRanks; ++rank) {
             if (loads[rank] < min_load) min_load = loads[rank];
+            if (loads[rank] > max_load) max_load = loads[rank];
         }
-        uint64_t members[ReplicaRanks] = {};
-        for (int i = 0; i < used; ++i) members[destinations[i]] |= 1ULL << i;
-        for (int i = 0; i < used; ++i) {
-            const int from = destinations[i], via = alternatives[i];
-            // A balancing swap preserves or raises the minimum load.
-            if (loads[from] <= min_load + 1) continue;
-            uint64_t possible = members[via];
-            while (possible) {
-                const int j = __builtin_ctzll(possible);
-                possible &= possible - 1;
-                const int to = alternatives[j];
-                if (loads[to] + 1 < loads[from]) {
-                    destinations[i] = via;
-                    alternatives[i] = from;
-                    destinations[j] = to;
-                    alternatives[j] = via;
-                    --loads[from];
-                    ++loads[to];
-                    members[from] ^= 1ULL << i;
-                    members[via] ^= (1ULL << i) | (1ULL << j);
-                    members[to] |= 1ULL << j;
-                    break;
+        // A balanced load has no donor for the ordered two-hop swap.
+        if (max_load > min_load + 1) {
+            uint64_t members[ReplicaRanks] = {};
+            for (int i = 0; i < used; ++i) members[destinations[i]] |= 1ULL << i;
+            for (int i = 0; i < used; ++i) {
+                const int from = destinations[i], via = alternatives[i];
+                // A balancing swap preserves or raises the minimum load.
+                if (loads[from] <= min_load + 1) continue;
+                uint64_t possible = members[via];
+                while (possible) {
+                    const int j = __builtin_ctzll(possible);
+                    possible &= possible - 1;
+                    const int to = alternatives[j];
+                    if (loads[to] + 1 < loads[from]) {
+                        destinations[i] = via;
+                        alternatives[i] = from;
+                        destinations[j] = to;
+                        alternatives[j] = via;
+                        --loads[from];
+                        ++loads[to];
+                        members[from] ^= 1ULL << i;
+                        members[via] ^= (1ULL << i) | (1ULL << j);
+                        members[to] |= 1ULL << j;
+                        break;
+                    }
                 }
             }
         }
@@ -317,7 +321,61 @@ __aicore__ inline void assign_replicas(Table<int32_t, MaxRows, RouteStride>& pic
     for (int i = 0; i < used; ++i) owner.SetValue(experts[i], destinations[i]);
 }
 
-template <bool Replicated>
+using LocalRoutes = Table<int32_t, 1, 64>;
+using LocalRouteMasks = Table<float, 1, 8>;
+
+__tf__ __aicore__ inline void find_local_routes(
+    Table<int32_t, MaxRows, RouteStride>::TileDType __in__ picked_arg,
+    ReplicaMap::TileDType __in__ owner_arg, ReplicaMap::TileDType __in__ placement_arg,
+    LocalRoutes::TileDType __out__ local_arg,
+    LocalRouteMasks::TileDType __out__ masks_arg, int group)
+{
+    auto* picked = (__ubuf__ int32_t*)__cce_get_tile_ptr(picked_arg);
+    auto* owner = (__ubuf__ int32_t*)__cce_get_tile_ptr(owner_arg);
+    auto* placement = (__ubuf__ int32_t*)__cce_get_tile_ptr(placement_arg);
+    auto* local = (__ubuf__ int32_t*)__cce_get_tile_ptr(local_arg);
+    auto* masks = (__ubuf__ float*)__cce_get_tile_ptr(masks_arg);
+    __VEC_SCOPE__ {
+        constexpr int Chunk = 16;
+        constexpr int Routes = MaxRows * RouteStride;
+        MaskReg full = pset_b32(PAT_ALL);
+        MaskReg one = pset_b32(PAT_VL1);
+        uint32_t live = Routes;
+        MaskReg valid = plt_b32(live, POST_UPDATE);
+        RegTensor<int32_t> expert, entry, rank, slot, position, ones, end;
+        vlds(expert, picked, 0, NORM);
+        MaskReg found;
+        vcmps_ge(found, expert, 0, valid);
+        vgather2(rank, owner, (RegTensor<uint32_t>&)expert, found);
+        MaskReg on_rank;
+        vcmps_eq(on_rank, rank, group, found);
+        vgather2(entry, placement, (RegTensor<uint32_t>&)expert, on_rank);
+        vshrs(slot, entry, 6, on_rank, MODE_ZEROING);
+        vsts(slot, local, 0, NORM_B32, valid);
+        vci(position, 0, INC_ORDER);
+        RegTensor<int32_t> shift_mask;
+        vdup(shift_mask, Chunk - 1, full, MODE_ZEROING);
+        vand(end, position, shift_mask, full, MODE_ZEROING);
+        vdup(ones, 1, full, MODE_ZEROING);
+        RegTensor<uint32_t> bits;
+        vshl(bits, (RegTensor<uint32_t>&)ones, end, on_rank, MODE_ZEROING);
+#pragma unroll
+        for (uint16_t chunk = 0; chunk < Routes / Chunk; ++chunk) {
+            MaskReg lo, hi, lanes;
+            vcmps_ge(lo, position, chunk * Chunk, valid);
+            vcmps_lt(hi, position, (chunk + 1) * Chunk, valid);
+            pand(lanes, lo, hi, valid);
+            RegTensor<float> sum, zero;
+            vcvt(sum, (RegTensor<int32_t>&)bits, full, ROUND_R);
+            vdup(zero, 0.0f, full, MODE_ZEROING);
+            vsel(sum, sum, zero, lanes);
+            vcadd(sum, sum, full, MODE_ZEROING);
+            vsts(sum, masks, chunk, ONEPT_B32, one);
+        }
+    }
+}
+
+template <bool Replicated, bool Compact = false>
 __aicore__ inline void emit_groups(__gm__ int64_t* args, Table<int32_t, MaxRows, RouteStride>& picked,
                                    Table<float, MaxRows, RouteStride>& values, int live_rows,
                                    int replica_factor)
@@ -366,27 +424,56 @@ __aicore__ inline void emit_groups(__gm__ int64_t* args, Table<int32_t, MaxRows,
     }
 
     int used = 0;
-    for (int row = 0; row < live_rows; ++row) {
-        for (int choice = 0; choice < topk; ++choice) {
-            const int pos = row * RouteStride + choice;
-            const int global_expert = picked.GetValue(pos);
-            int expert;
-            if constexpr (Replicated) {
-                if (owner.GetValue(global_expert) != group) continue;
-                expert = replica_factor == 2 ? (placement.GetValue(global_expert) >> 6) - 1 : global_expert;
-            } else {
-                if ((global_expert & (groups - 1)) != group) continue;
-                expert = global_expert >> shift;
+    if constexpr (Compact) {
+        LocalRoutes local(1);
+        LocalRouteMasks masks(1);
+        TASSIGN(local, 36 * 1024);
+        TASSIGN(masks, 36 * 1024 + 256);
+        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        find_local_routes(picked.data(), owner.data(), placement.data(), local.data(), masks.data(), group);
+        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        for (int chunk = 0; chunk < MaxRows * RouteStride / 16; ++chunk) {
+            auto pending = static_cast<uint32_t>(masks.GetValue(chunk));
+            while (pending) {
+                const int pos = 16 * chunk + __builtin_ctz(pending);
+                pending &= pending - 1;
+                const int expert = local.GetValue(pos) - 1;
+                int slot = last_slot.GetValue(expert);
+                if (slot < 0) {
+                    slot = used++;
+                    by_expert.SetValue(slot, expert);
+                    last_slot.SetValue(expert, slot);
+                }
+                const int lane = lengths.GetValue(slot);
+                lengths.SetValue(slot, lane + 1);
+                inverse.SetValue(pos, slot * M + lane);
             }
-            int slot = last_slot.GetValue(expert);
-            if (slot < 0) {
-                slot = used++;
-                by_expert.SetValue(slot, expert);
-                last_slot.SetValue(expert, slot);
+        }
+    } else {
+        for (int row = 0; row < live_rows; ++row) {
+            for (int choice = 0; choice < topk; ++choice) {
+                const int pos = row * RouteStride + choice;
+                const int global_expert = picked.GetValue(pos);
+                int expert;
+                if constexpr (Replicated) {
+                    if (owner.GetValue(global_expert) != group) continue;
+                    expert = replica_factor == 2 ? (placement.GetValue(global_expert) >> 6) - 1 : global_expert;
+                } else {
+                    if ((global_expert & (groups - 1)) != group) continue;
+                    expert = global_expert >> shift;
+                }
+                int slot = last_slot.GetValue(expert);
+                if (slot < 0) {
+                    slot = used++;
+                    by_expert.SetValue(slot, expert);
+                    last_slot.SetValue(expert, slot);
+                }
+                const int lane = lengths.GetValue(slot);
+                lengths.SetValue(slot, lane + 1);
+                inverse.SetValue(pos, slot * M + lane);
             }
-            const int lane = lengths.GetValue(slot);
-            lengths.SetValue(slot, lane + 1);
-            inverse.SetValue(pos, slot * M + lane);
         }
     }
     lengths.SetValue(slots, used);
@@ -454,7 +541,8 @@ __aicore__ inline void group_replicated_rows(__gm__ int64_t* args, int factor)
     GM<float, DYNAMIC, RouteStride> weights(data<float>(args, 4), {rows, RouteStride}, {rows, RouteStride});
     TLOAD(picked, ids);
     TLOAD(values, weights);
-    emit_groups<true>(args, picked, values, rows, factor);
+    if (factor == 2 && rows == MaxRows && args[12] == 6) emit_groups<true, true>(args, picked, values, rows, factor);
+    else emit_groups<true>(args, picked, values, rows, factor);
 }
 #endif
 }  // namespace

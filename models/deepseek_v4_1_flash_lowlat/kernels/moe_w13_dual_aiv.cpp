@@ -15,6 +15,8 @@ namespace {
 constexpr int InputK = 5120;
 constexpr int RawRing = 4;
 constexpr int Stages = 2;
+constexpr int ResidentStages = 3;
+static_assert(ReadyEvent + 2 * (ResidentStages - 1) + 1 < 6);
 constexpr int WeightStride = 32768;
 constexpr int Scale0L1 = 4096;
 constexpr int Scale1L1 = Scale0L1 + InputK / Group * 256;
@@ -155,7 +157,7 @@ __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weigh
 #endif
 
 #ifdef __DAV_CUBE__
-template <int NT>
+template <int NT, int L1Stages>
 __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input, __gm__ S* input_scale,
                                     __gm__ S* w1_scale, __gm__ S* w3_scale, int n, int col)
 {
@@ -165,7 +167,9 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
     ActivationStage activation;
     AScaleStage a_scale;
     BScaleStage<NT> first_scale, second_scale;
-    TASSIGN(activation, ActivationBase);
+    constexpr int ActivationStart = WeightBase + 2 * L1Stages * WeightStride;
+    static_assert(ActivationStart + M * InputK <= 512 * 1024);
+    TASSIGN(activation, ActivationStart);
     TASSIGN(a_scale, 0);
     TASSIGN(first_scale, Scale0L1);
     TASSIGN(second_scale, Scale1L1);
@@ -179,10 +183,10 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     for (int step = 0; step < Steps; ++step) {
-        const int stage = step % Stages;
+        const int stage = step % L1Stages;
         MatNZ<F, K, NT> first, second;
         TASSIGN(first, WeightBase + stage * WeightStride);
-        TASSIGN(second, WeightBase + (Stages + stage) * WeightStride);
+        TASSIGN(second, WeightBase + (L1Stages + stage) * WeightStride);
         wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage);
         for (int local = 0; local < K; local += StreamL0K) {
             TileLeft<F, M, StreamL0K> a;
@@ -246,7 +250,7 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
 }
 #endif
 
-template <int NT>
+template <int NT, int L1Stages = Stages>
 __aicore__ inline void project(__gm__ int64_t* args, int expert, int slot, int n, int col, int rows,
                                 int valid, int packed_col, int packed)
 {
@@ -255,7 +259,7 @@ __aicore__ inline void project(__gm__ int64_t* args, int expert, int slot, int n
     TASSIGN(gate, 0);
     TASSIGN(up, M * NT * sizeof(float));
     const int expert_scale = expert * (InputK / Group) * n;
-    project_pair(gate, up, data<F>(args, 0), data<S>(args, 1), data<S>(args, 3) + expert_scale,
+    project_pair<NT, L1Stages>(gate, up, data<F>(args, 0), data<S>(args, 1), data<S>(args, 3) + expert_scale,
                  data<S>(args, 5) + expert_scale, n, col);
 #elif defined(__DAV_VEC__)
     const int lane = get_subblockid();
@@ -274,13 +278,12 @@ __aicore__ inline void project(__gm__ int64_t* args, int expert, int slot, int n
 }
 }  // namespace
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
+template <int L1Stages>
+__aicore__ inline void project_routed_panels(__gm__ int64_t* args, int active)
 {
     auto* ids = data<int32_t>(args, 6);
     auto* counts = data<int32_t>(args, 7);
-    const int n = args[12], valid = args[13], limit = args[14];
-    dcci(counts + limit, SINGLE_CACHE_LINE);
-    const int active = counts[limit];
+    const int n = args[12], valid = args[13];
     acquire_route_ids(ids, active);
     acquire_route_ids(counts, active);
     const int workers = get_block_num(args);
@@ -296,8 +299,15 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         if (n - packed_col == 192 && col == n - 64) packed_col = col;
         const int packed = panel_width(n - packed_col);
         const int cols = tile < packed ? tile : packed;
-        if (cols == 256) project<256>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
-        else if (cols == 128) project<128>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
-        else project<64>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
+        if (cols == 256) project<256, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
+        else if (cols == 128) project<128, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
+        else project<64, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
     }
+}
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
+{
+    auto* counts = data<int32_t>(args, 7) + args[14];
+    dcci(counts, SINGLE_CACHE_LINE);
+    project_routed_panels<Stages>(args, *counts);
 }

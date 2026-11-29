@@ -84,6 +84,17 @@ __aicore__ void nz_up_load(__gm__ uint8_t* weight, int packed, int step, int slo
     set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
 }
 
+// A full 256-column panel holds its two consecutive K128 slices contiguously.
+__aicore__ inline void nz_up_load_pair(__gm__ uint8_t* weight, int step, int slot)
+{
+    constexpr int Bytes = 2 * dsv41::mk2::NzK * 256 / 2;
+    Tile<TileType::Vec, uint8_t, 1, Bytes> raw;
+    TASSIGN(raw, slot * Bytes);
+    GM<uint8_t, 1, Bytes> source(weight + step * (Bytes / 2), {1, Bytes}, {1, Bytes});
+    TLOAD<TLoadL2Hint::NotAllocKeep>(raw, source);
+    set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
+}
+
 template <int N>
 __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int packed, int lane, bool primed)
 {
@@ -99,40 +110,50 @@ __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int 
                     SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
     NzLut lut;
     TASSIGN(lut, NzLutUb);
-    if (!primed)
-        for (int slot = 0; slot < RawRing; ++slot) nz_up_load<N>(weight, packed, slot, slot);
+    constexpr bool Paired = N == 256;
+    static_assert(RawRing % 2 == 0 && Steps % 2 == 0);
+    if (!primed) {
+        if constexpr (Paired) {
+            for (int slot = 0; slot < RawRing / 2; ++slot) nz_up_load_pair(weight, 2 * slot, slot);
+        } else {
+            for (int slot = 0; slot < RawRing; ++slot) nz_up_load<N>(weight, packed, slot, slot);
+        }
+    }
     for (int step = 0; step < Steps; ++step) {
         const int raw_slot = step % RawRing;
-        const int stage = step % Stages;
-        const auto raw_event = static_cast<event_t>(raw_slot);
-        const auto converted_event = static_cast<event_t>(stage);
+        const int stage = step % ResidentStages;
+        const int converted_slot = step % Stages;
+        const auto raw_event = static_cast<event_t>(Paired ? raw_slot / 2 : raw_slot);
+        const auto converted_event = static_cast<event_t>(converted_slot);
         Raw raw;
         NZ converted;
         TASSIGN(raw, raw_slot * RawPitch);
-        TASSIGN(converted, ConvertedBase + stage * ConvertedPitch);
-        wait_flag(PIPE_MTE2, PIPE_V, raw_event);
+        TASSIGN(converted, ConvertedBase + converted_slot * ConvertedPitch);
+        if (!Paired || step % 2 == 0) wait_flag(PIPE_MTE2, PIPE_V, raw_event);
         if (step >= Stages) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
-        expand_nz_fp4<K, N, 4, NZ, Raw, true>(converted.data(), raw.data(), lut.data());
+        expand_nz_fp4<K, N, 8, NZ, Raw, true>(converted.data(), raw.data(), lut.data());
         const int future = step + RawRing;
-        if (future < Steps || next != nullptr) {
+        if ((!Paired || step % 2 == 1) && (future < Steps || next != nullptr)) {
             set_flag(PIPE_V, PIPE_MTE2, raw_event);
             wait_flag(PIPE_V, PIPE_MTE2, raw_event);
-            if (future < Steps) nz_up_load<N>(weight, packed, future, raw_slot);
-            else nz_up_load<N>(next, packed, future - Steps, raw_slot);
+            auto* source = future < Steps ? weight : next;
+            const int offset = future < Steps ? future : future - Steps;
+            if constexpr (Paired) nz_up_load_pair(source, offset - 1, raw_slot / 2);
+            else nz_up_load<N>(source, packed, offset, raw_slot);
         }
         set_flag(PIPE_V, PIPE_MTE3, converted_event);
         wait_flag(PIPE_V, PIPE_MTE3, converted_event);
-        if (step >= Stages) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
+        if (step >= ResidentStages) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
         MatNZ<F, K, N> l1;
-        TASSIGN(l1, WeightBase + (lane * Stages + stage) * WeightStride);
+        TASSIGN(l1, WeightBase + (lane * ResidentStages + stage) * WeightStride);
         TINSERT(l1, converted, 0, 0);
         set_intra_block(PIPE_MTE3, ReadyEvent + 2 * stage);
         set_flag(PIPE_MTE3, PIPE_V, converted_event);
     }
-    for (int stage = 0; stage < Stages; ++stage) {
+    for (int stage = 0; stage < ResidentStages; ++stage)
         wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
-        wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(stage));
-    }
+    for (int slot = 0; slot < Stages; ++slot)
+        wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
 }
 
 template <int N>
@@ -158,13 +179,11 @@ __aicore__ void nz_up_tile(__gm__ int64_t* args, int expert, int slot, int n, in
         n, col + lane * Cols, rows, n);
 }
 
-__aicore__ void nz_up_entry(__gm__ int64_t* args)
+__aicore__ void nz_up_entry(__gm__ int64_t* args, int active)
 {
     auto* ids = data<int32_t>(args, 6);
     auto* counts = data<int32_t>(args, 7);
-    const int n = args[12], capacity = args[14];
-    dcci(counts + capacity, SINGLE_CACHE_LINE);
-    const int active = counts[capacity];
+    const int n = args[12];
     acquire_route_ids(ids, active);
     acquire_route_ids(counts, active);
     const int workers = get_block_num(args);
@@ -187,20 +206,18 @@ __aicore__ void nz_up_entry(__gm__ int64_t* args)
 
 #include "optionb_mk2_multi_expert.hpp"
 
-__aicore__ inline void run_routed_panels(__gm__ int64_t* args)
+__aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
 {
     auto* ids = data<int32_t>(args, 6);
     auto* counts = data<int32_t>(args, 7);
-    const int n = args[12], limit = args[14];
+    const int n = args[12];
     const int workers = get_block_num(args);
-    dcci(counts + limit, SINGLE_CACHE_LINE);
-    const int active = counts[limit];
     if (n != dsv41::mk2::RoutedWidth || workers != dsv41::mk2::Clusters ||
         (active != 4 && active != 5 && active != 8 && active != 11)) {
 #if defined(__DAV_VEC__)
-        nz_up_entry(args);
+        nz_up_entry(args, active);
 #else
-        mk2_routed_w13_entry(args);
+        project_routed_panels<ResidentStages>(args, active);
 #endif
         return;
     }
@@ -218,7 +235,7 @@ __aicore__ inline void run_routed_panels(__gm__ int64_t* args)
 #ifdef __DAV_VEC__
             nz_up_tile<256>(args, ids[slot], slot, n, col, counts[slot], -1, 0, false);
 #else
-            project<256>(args, ids[slot], slot, n, col, counts[slot], n, col, 256);
+            project<256, ResidentStages>(args, ids[slot], slot, n, col, counts[slot], n, col, 256);
 #endif
         }
         return;
@@ -255,7 +272,7 @@ __aicore__ inline void run_routed_panels(__gm__ int64_t* args)
         nz_up_tile<256>(args, ids[slot], slot, n, column, counts[slot], more ? ids[next / 3] : -1,
                         wide * 384 + next % 3 * 256, i != 0);
 #else
-        project<256>(args, ids[slot], slot, n, column, counts[slot], n, column, 256);
+        project<256, ResidentStages>(args, ids[slot], slot, n, column, counts[slot], n, column, 256);
 #endif
     }
 }
@@ -266,13 +283,13 @@ using namespace dsv41;
 using namespace dsv41::mk2;
 constexpr int SharedDownTiles = Width / SharedWidth;
 
-__aicore__ void routed_up(Lane& l)
+__aicore__ void routed_up(Lane& l, int active)
 {
     auto* a = l.args;
     auto* packed = l.packet(a[InputPayload], a[InputScales], a[RoutedW1], a[RoutedS1],
         a[RoutedW3], a[RoutedS3], a[ExpertIds], a[Counts], a[Tokens], a[RouteWeights],
         a[RoutedPayload], a[RoutedScales], RoutedWidth, RoutedWidth, RouteSlots);
-    mk2_routed_up::run_routed_panels(packed);
+    mk2_routed_up::run_routed_panels(packed, active);
 }
 
 __aicore__ void routed_down(Lane& l, W2PanelLayout layout)
@@ -451,7 +468,8 @@ __aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
 
     route_rows(lane, role);
     lane.join(3);
-    if (empty_rank(lane)) {
+    const int active = route_count(lane);
+    if (active == 0) {
         shared_only(lane, role);
         lane.complete();
         return;
@@ -463,7 +481,7 @@ __aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
     init_nz_lut<true>(lut.data());
 #endif
     const bool split_w13 = launch && launch->split_k_w13 && dsv41::mk2::splitk::run(lane);
-    if (!split_w13) routed_up(lane);
+    if (!split_w13) routed_up(lane, active);
 #ifdef __DAV_CUBE__
     if (!shared_down_on_idle(lane) && lane.block < SharedDownTiles) {
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(a[SharedPayload], a[SharedScales], a[SharedW2],
