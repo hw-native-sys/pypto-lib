@@ -20,6 +20,9 @@ extern "C" __global__ AICORE void DsparkOptionBSegment(__gm__ const optionb::Seg
 #endif
     if (args->version == optionb::TargetVersion) {
         optionb::run_target(reinterpret_cast<__gm__ const optionb::TargetPacket *>(args), get_block_idx(), role);
+    } else if (args->version == optionb::DecodeTargetVersion) {
+        const auto *packet = reinterpret_cast<__gm__ const optionb::DecodeTargetPacket *>(args);
+        optionb::run_target(&packet->target, get_block_idx(), role, packet->decode_receipt);
     } else if (args->version == 2) {
         optionb::run_segment(args, get_block_idx(), role);
     }

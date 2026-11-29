@@ -16,6 +16,7 @@ import torch
 
 from . import optionb_native_draft as draft
 from . import optionb_native_moe as moe
+from .optionb_native_engram import BANK_BYTES, BANKS, PAYLOAD_BYTES, NativeEngram
 from .optionb_native_runtime import DTYPE, View
 from .optionb_native_segments import NativeSegments, SOURCES, _named
 
@@ -28,13 +29,16 @@ def _pair(low, high):
     return low | high << 32
 
 
-def target_layout(stock):
+def target_layout(stock, *, host_engram=False):
     windows = []
     for name, rows, cols in (("source_fine", 8 * 8 * 6, 1024), ("source_coarse", 8 * 6, 4096),
                             ("source_fine_flags", 64, 32), ("source_coarse_flags", 8, 32),
                             ("native_markov", 40, 16), ("native_markov_flags", 40, 32)):
         windows.append({"name": name, "shape": (rows, cols), "dtype": "INT32", "size": rows * cols * 4})
-    return {**stock, "native_windows": windows}
+    tensors = stock["tensors"]
+    if host_engram:
+        tensors = [name for name in tensors if name not in {"engram_table", "engram_scales"}]
+    return {**stock, "tensors": tensors, "native_windows": windows}
 
 
 class NativeTarget(NativeSegments):
@@ -43,7 +47,25 @@ class NativeTarget(NativeSegments):
     receipt_words = 16
     layer_slots = 43
 
-    def __init__(self, rank, library, weights, *, cycles=1, whole=True, lm_slabs=None, split_w13=False):
+    def __init__(
+        self, rank, library, weights, *, cycles=1, whole=True, lm_slabs=None, split_w13=False, host_engram=False,
+    ):
+        if host_engram and not whole:
+            raise ValueError("Host Engram requires a native target with the decode state pipeline")
+        self.host_engram = host_engram
+        self._host_table = None
+        self._host_cycle = None
+        self._host_engram_ready = False
+        self._host_engram_in_flight = False
+        cos, sin = (rank.views[name] for name in ("rope_cos", "rope_sin"))
+        if (
+            cos.shape != sin.shape or len(cos.shape) != 3
+            or cos.shape[0] != 2 or cos.shape[1] < 1 or cos.shape[2] != 32
+            or (cos.dtype, cos.itemsize) != DTYPE["FLOAT32"]
+            or (sin.dtype, sin.itemsize) != DTYPE["FLOAT32"]
+        ):
+            raise ValueError("Native RoPE tables must be matching FP32 [2, positions, 32] tensors")
+        self.rope_capacity = cos.shape[1]
         self.whole = whole
         self.lm_slabs = lm_slabs or {}
         self.split_w13 = split_w13
@@ -64,6 +86,10 @@ class NativeTarget(NativeSegments):
 
     def __exit__(self, *exc):
         super().__exit__(*exc)
+        if self._host_cycle:
+            self.lib.close_host_cycle(self._host_cycle)
+        if self._host_table:
+            self._host_table.close()
         self._check(self.lib.free_hc_notice(self.notice, self.notice_id), "release HC readiness counter")
 
     def _carry_view(self, key, layer):
@@ -83,6 +109,9 @@ class NativeTarget(NativeSegments):
         if packet_version is None or packet_version() != 4:
             raise RuntimeError("Unsupported native target packet version")
         work = super()._workspace()
+        if self.host_engram:
+            work["host_engram_input"] = self.rank.alloc((BANKS, BANK_BYTES), *DTYPE["UINT8"])
+            work["decode_receipt"] = self.rank.alloc((64,), *DTYPE["UINT8"])
         for name, packed in self.lm_slabs.items():
             if name not in {"head_weight", "draft_head_weight"}:
                 raise ValueError(f"Unsupported LM slab {name}")
@@ -175,8 +204,14 @@ class NativeTarget(NativeSegments):
         epoch = p["epoch_base"].at(2)
         x = self._carry_view("x", lid)
         original, updated = (View(v.address, (64, 5120), v.dtype, v.itemsize) for v in (x, p["engram_x"]))
-        a = self.packets.add((self._metadata("hashes").at(bank), q["engram_table"], q["engram_scales"]))
-        quant = self.packets.add((0, 0, q["ones"], self._metadata("active"), payload, scales, 6144, 6144, 1, 0))
+        if self.host_engram:
+            base = w["host_engram_input"].address + bank * BANK_BYTES
+            payload = View(base, payload.shape, payload.dtype, payload.itemsize)
+            scales = View(base + PAYLOAD_BYTES, scales.shape, scales.dtype, scales.itemsize)
+            a = quant = 0
+        else:
+            a = self.packets.add((self._metadata("hashes").at(bank), q["engram_table"], q["engram_scales"]))
+            quant = self.packets.add((0, 0, q["ones"], self._metadata("active"), payload, scales, 6144, 6144, 1, 0))
         proj = self.packets.add((payload, scales, q["engram_wkv"].at(bank), q["engram_codes"].at(bank),
                                  projected, 6144, 3200, 1, 0, 128, 0, 3200, 1))
         sq = self.packets.add((projected, squares))
@@ -234,7 +269,7 @@ class NativeTarget(NativeSegments):
             view = self._metadata(name)
             self.rank.copy_to(view, torch.full(view.shape, value, dtype=torch.float32))
         prepare = self.packets.add((*(q[key] for key in ("state", "control", "pending_ids", "token_map", "multipliers",
-                                                         "buckets", "rope_cos", "rope_sin")), *metadata, 6, 256))
+                                                         "buckets", "rope_cos", "rope_sin")), *metadata, 6, self.rope_capacity))
         embed = self.packets.add((self._metadata("ids"), p["carry_x"].at(0), q["embedding"]))
         identity = self.packets.add((p["carry_pre"].at(0),))
         head = self._head()
@@ -246,15 +281,91 @@ class NativeTarget(NativeSegments):
         for cycle, (accept, commit) in enumerate(state_updates):
             receipt = self.receipts[TARGET_RANGE, cycle]
             slabs = self.work.get("head_weight_slabs")
-            payload = struct.pack("<QQII13Q", offsets[layers.index], receipt.address, 4, 40,
+            version = 5 if self.host_engram else 4
+            payload = struct.pack("<QQII13Q", offsets[layers.index], receipt.address, version, 40,
                                   offsets[prepare.index], offsets[embed.index], offsets[identity.index], offsets[head.index],
                                   q["epochs"].address, p["epoch_base"].address,
                                   offsets[accept.index] if accept else 0, offsets[draft_args.index] if draft_args else 0,
                                   offsets[commit.index] if commit else 0, notice_address.value,
                                   self.work["cached_hc"].address, self.work["hc_epoch"].address,
                                   slabs.address if slabs is not None else 0)
+            if self.host_engram:
+                payload += struct.pack("<Q", self.work["decode_receipt"].address)
             entries[TARGET_RANGE, cycle] = self.packets.put(payload)
         return entries
+
+    def bind_host_engram(self, checkpoint, manifest, hashing):
+        """Bind the checkpoint's host-offloaded spans and released token hash metadata."""
+        if not self.host_engram or self._host_cycle is not None:
+            raise RuntimeError("Host Engram requires an unbound host-Engram target")
+        self.lib.open_host_cycle.argtypes = []
+        self.lib.open_host_cycle.restype = C.c_void_p
+        self.lib.close_host_cycle.argtypes = [C.c_void_p]
+        self.lib.close_host_cycle.restype = None
+        self.lib.stage_native_engram.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_int,
+                                                C.c_void_p, C.c_int, C.c_void_p]
+        self.lib.run_native_decode.argtypes = [
+            C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p,
+            C.c_int32, C.c_int32, C.c_int32, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p,
+        ]
+        engram = NativeEngram(self.lib, checkpoint, manifest, hashing)
+        try:
+            self._host_cycle = self.lib.open_host_cycle()
+            if not self._host_cycle:
+                raise RuntimeError("Could not allocate the pinned native cycle arena")
+        except BaseException:
+            engram.close()
+            raise
+        self._host_table = engram
+
+    def stage_native_engram(self, tokens, prior):
+        """Stage one verification tile using up to three preceding committed token IDs."""
+        if not self._host_cycle or self._host_engram_in_flight:
+            raise RuntimeError("Engram staging requires an idle, bound host-Engram target")
+        current = (C.c_int32 * len(tokens))(*tokens)
+        history = (C.c_int32 * len(prior))(*prior)
+        self._host_engram_ready = False
+        self._check(self.lib.stage_native_engram(
+            self._host_cycle, self._host_table.handle, current, len(current), history, len(history),
+            self.work["host_engram_input"].address,
+        ), "stage native checkpoint Engram")
+        self._host_engram_ready = True
+
+    def enqueue(self, bounds, cycle=0):
+        if self.host_engram and not self._host_engram_ready:
+            raise RuntimeError("Stage the checkpoint Engram rows before enqueueing the cycle")
+        result = super().enqueue(bounds, cycle)
+        if self.host_engram:
+            self._host_engram_ready = False
+            self._host_engram_in_flight = True
+        return result
+
+    def synchronize(self):
+        result = super().synchronize()
+        self._host_engram_in_flight = False
+        return result
+
+    def decode_to_eos(self, position, anchor, prior, budget, *, eos):
+        """Run from a committed prefix and return emitted tokens and binary cycle receipts.
+
+        Initialize the device request state with the supplied position and
+        anchor and with zero pending drafts before calling this method.
+        """
+        if not self._host_cycle or self._host_engram_in_flight or self._host_engram_ready:
+            raise RuntimeError("Decode requires an idle host-Engram target without staged rows")
+        if position < 0 or budget < 0 or len(prior) != min(position, 3):
+            raise ValueError("Expected the final three committed tokens and a nonnegative decode budget")
+        history = (C.c_int32 * len(prior))(*prior)
+        tokens = (C.c_int32 * budget)()
+        sample = struct.Struct("<QQ12iQQQ")
+        trace = (C.c_uint64 * (sample.size // C.sizeof(C.c_uint64) * budget))()
+        emitted, cycles = C.c_int(), C.c_int()
+        self._check(self.lib.run_native_decode(
+            self._host_cycle, self._host_table.handle, self.rank.device, self.entries[TARGET_RANGE, 0], self.stream,
+            self.work["host_engram_input"].address, self.work["decode_receipt"].address, position, anchor, eos,
+            history, budget, tokens, C.byref(emitted), trace, C.byref(cycles),
+        ), "native decode to EOS")
+        return tokens[:emitted.value], bytes(trace)[:sample.size * cycles.value]
 
     def _communication_faults(self):
         names = ("source_fault", "engram_fault", "head_fault")

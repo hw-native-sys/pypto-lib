@@ -10,8 +10,11 @@
 
 #include "optionb_native_device.hpp"
 
+#include "optionb_native_decode.hpp"
+
 namespace optionb {
 constexpr uint32_t TargetVersion = 4;
+constexpr uint32_t DecodeTargetVersion = 5;
 
 struct TargetLayer {
     ResidentLayerPacket layer;
@@ -39,6 +42,12 @@ struct TargetPacket {
     uint64_t head_slabs;
 };
 
+struct DecodeTargetPacket {
+    TargetPacket target;
+    uint64_t decode_receipt;
+};
+
+static_assert(sizeof(DecodeTargetPacket) == 136);
 static_assert(sizeof(TargetLayer) == 128 && sizeof(TargetPacket) == 128);
 } // namespace optionb
 
@@ -148,7 +157,36 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
 }
 #endif
 
-__aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *packet, int cluster, int role)
+#ifdef __DAV_VEC__
+__aicore__ inline void write_decode_receipt(const __gm__ dsv41::aux::CommitArgs &commit,
+                                           __gm__ DecodeReceipt *out, uint64_t begin, uint64_t end)
+{
+    auto *state = pointer<int32_t>(commit.state);
+    auto *accepted = pointer<int32_t>(commit.acceptance);
+    auto *drafts = pointer<int32_t>(commit.drafts);
+    dcci(state, SINGLE_CACHE_LINE);
+    dcci(accepted, SINGLE_CACHE_LINE);
+    out->device_begin = begin;
+    out->device_end = end;
+    out->live = state[0];
+    out->position = state[2];
+    out->count = state[4];
+    out->anchor = state[5];
+    out->accepted = accepted[0];
+    out->can_draft = accepted[1];
+    // Each pending row is committed by a separate lane. Read from the same
+    // published draft rows so the receipt needs no additional full-MIX join.
+    for (int row = 0; row < 5; ++row) {
+        out->pending[row] = row < out->count ? static_cast<int32_t>(__builtin_cce_ld_dev(
+            reinterpret_cast<__gm__ uint32_t *>(drafts + row * 16), 0)) : -1;
+    }
+    out->reserved = 0;
+    dcci(out, SINGLE_CACHE_LINE);
+}
+#endif
+
+__aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *packet, int cluster, int role,
+                                                   uint64_t decode_receipt = 0)
 {
     if (packet->prefix.count != 40) return;
     auto *layers = pointer<const TargetLayer>(packet->prefix.layers);
@@ -286,6 +324,12 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     if (packet->commit)
         dsv41::aux::commit_cycle(*pointer<const dsv41::aux::CommitArgs>(packet->commit), cluster, role);
     const auto finish = get_sys_cnt();
+#ifdef __DAV_VEC__
+    if (decode_receipt && packet->commit && cluster == 0 && role == 1) {
+        write_decode_receipt(*pointer<const dsv41::aux::CommitArgs>(packet->commit),
+                             pointer<DecodeReceipt>(decode_receipt), begin, finish);
+    }
+#endif
     out[0] = begin;
     out[1] = finish;
     out[2] = 3 * cluster + role + 1;
