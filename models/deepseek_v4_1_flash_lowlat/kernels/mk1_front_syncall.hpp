@@ -82,7 +82,7 @@ __aicore__ inline void qb_preload(mk1::StageArgs args, int block)
     preload(tail, w, s, col, 1024, 2);
 }
 
-__aicore__ inline void qb_compute(mk1::StageArgs args, int block)
+__aicore__ inline void qb_compute(mk1::StageArgs args, int block, bool local_rope = true)
 {
     QbStage<512> stage;
     QbStage<256> tail;
@@ -99,6 +99,15 @@ __aicore__ inline void qb_compute(mk1::StageArgs args, int block)
     stage.compute(acc, cube, 1);
     tail.compute(acc, cube, 2);
     cube.drain();
+    if (local_rope && block % 4 == 3) {
+        static_assert(QbTile == RopePanelCols);
+        RopePanel panel;
+        TASSIGN(panel, RopePanelUb);
+        PtoSetWaitFlag<PIPE_M, PIPE_FIX>();
+        TEXTRACT<RopePanel, Acc<QbTile>, AccToVecMode::SingleModeVec0>(panel, acc, 0, 0);
+        PtoSetWaitFlag<PIPE_FIX, PIPE_S>();
+        return;
+    }
     auto* out = mk1::data<bfloat16_t>(args, 15) + block * QbTile;
     store_acc(acc, out, QbWidth);
 }
@@ -162,7 +171,7 @@ __aicore__ inline void front(const int64_t* input, int block, bool rotate, bool 
 #endif
 
 #ifdef __DAV_CUBE__
-    qb_compute(args, block);
+    qb_compute(args, block, !rotate);
     if (!rotate && block % 4 == 3) set_intra_block(PIPE_S, LocalRopeReady);
 #elif defined(__DAV_VEC__)
     if (!rotate && block % 4 == 3 && sub == 0) qb_rotate_tail({input, block, Clusters});

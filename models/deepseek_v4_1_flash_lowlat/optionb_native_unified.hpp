@@ -190,8 +190,16 @@ __aicore__ inline void bounded_attention(mk1::StageArgs args, int block, int row
     constexpr int MaxSparse = 16;
     constexpr int Heads = mk1_stage_attend::PartialHeads;
     const int row = block / Groups;
-    if (row >= rows) return;
+    const bool move_window = parts == MaxSparse && rows == 6 && !only_sparse;
+    if (row >= rows) {
+        if (move_window) mk1_stage_attend::spare_windows(args, (block - rows * Groups) * 3);
+        return;
+    }
     const int group = block % Groups;
+    if (move_window && group == 0) {
+        mk1_stage_attend::full_sparse_stripe(args, row);
+        return;
+    }
     const int jobs = 1 + (parts + Groups - 1 - group) / Groups;
 #ifdef __DAV_CUBE__
     for (int job = only_sparse ? 1 : 0; job < jobs; ++job) {

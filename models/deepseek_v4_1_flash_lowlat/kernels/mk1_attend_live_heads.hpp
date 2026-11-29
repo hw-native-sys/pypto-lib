@@ -360,20 +360,29 @@ __aicore__ inline void vector_attention(const Packet& args, int token, int part,
 #endif
 
 #ifdef __DAV_CUBE__
-template <int Slot, int StoredHeads, typename Packet>
-__aicore__ inline void cube_attention(const Packet& args, int token, int out_row, bool load_query)
+template <typename Packet>
+__aicore__ inline void stage_attention_query(const Packet& args, int token, int slot)
 {
     auto* query = attend_data<B>(args, 0) + token * args[13] * Dim;
+    Mat<Heads, Dim> q;
+    TASSIGN(q, QueryBase + slot * Heads * Dim * sizeof(B));
+    GM<B, Heads, Dim> query_mem(query);
+    TLOAD(q, query_mem);
+}
+
+template <int Slot, int StoredHeads, typename Packet>
+__aicore__ inline void cube_attention(const Packet& args, int token, int out_row, bool load_query,
+                                      int query_slot = 0, bool prestaged = false)
+{
     auto* result = attend_data<float>(args, 8) + out_row * Dim;
     Mat<Heads, Dim> q;
-    TASSIGN(q, QueryBase);
-    if (load_query) {
-        GM<B, Heads, Dim> query_mem(query);
-        TLOAD(q, query_mem);
+    TASSIGN(q, QueryBase + query_slot * Heads * Dim * sizeof(B));
+    if (load_query && !prestaged) {
+        stage_attention_query(args, token, query_slot);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     }
     wait_intra_block(PIPE_S, cube_event<Slot>(KeyReady));
-    if (load_query) wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    if (load_query && !prestaged) wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     TileLeft<B, Heads, Dim> left;
     TASSIGN(left, 0);
     if (load_query) TMOV(left, q);

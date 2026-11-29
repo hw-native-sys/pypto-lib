@@ -39,13 +39,13 @@ struct PartitionArguments {
 };
 
 template <bool Compressed, int Slot>
-__aicore__ inline void partition(mk1::StageArgs args, int token, int part, bool first)
+__aicore__ inline void partition(mk1::StageArgs args, int token, int part, bool first, int query_slot = 0, bool prestaged = false)
 {
     constexpr int Parts = Compressed ? SparseParts : WindowParts;
     const int output = (token * Parts + part) * PartialHeads;
     const PartitionArguments<Compressed> view{args};
 #ifdef __DAV_CUBE__
-    cube_attention<Slot, PartialHeads>(view, token, output, first);
+    cube_attention<Slot, PartialHeads>(view, token, output, first, query_slot, prestaged);
 #elif defined(__DAV_VEC__)
     vector_attention<Slot, PartialHeads, Compressed>(view, token, part, output);
 #endif
@@ -61,6 +61,47 @@ __aicore__ inline void group_job(mk1::StageArgs args, int token, int group, int 
     } else {
         partition<true, Slot>(args, token, group + (job - 1) * GroupsPerToken, false);
     }
+}
+
+// The spare triplets keep the three Q rows in separate L1 slots.
+__aicore__ inline void spare_windows(mk1::StageArgs args, int first)
+{
+    const PartitionArguments<false> view{args};
+#ifdef __DAV_CUBE__
+    for (int job = 0; job < 3; ++job)
+        stage_attention_query(view, first + job, job);
+    PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE1>();
+    partition<false, 0>(args, first, 0, true, 0, true);
+    partition<false, 1>(args, first + 1, 0, true, 1, true);
+    partition<false, 0>(args, first + 2, 0, true, 2, true);
+#elif defined(__DAV_VEC__)
+    if (get_subblockid() == 0) {
+        partition<false, 0>(args, first, 0, true);
+        partition<false, 0>(args, first + 2, 0, true);
+    } else {
+        partition<false, 1>(args, first + 1, 0, true);
+    }
+#endif
+}
+
+__aicore__ inline void full_sparse_stripe(mk1::StageArgs args, int row)
+{
+#ifdef __DAV_VEC__
+    if (get_subblockid() == 0) {
+#endif
+        partition<true, 0>(args, row, 0, true);
+#ifdef __DAV_CUBE__
+        partition<true, 1>(args, row, 5, false);
+#endif
+        partition<true, 0>(args, row, 10, false);
+#ifdef __DAV_VEC__
+    } else {
+        partition<true, 1>(args, row, 5, false);
+#endif
+        partition<true, 1>(args, row, 15, false);
+#ifdef __DAV_VEC__
+    }
+#endif
 }
 
 template <int Slot>
