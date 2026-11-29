@@ -13,11 +13,13 @@ namespace wide_w13 {
 constexpr int K = 128;
 constexpr int Steps = InputK / K;
 constexpr int PackedColumns = 256;
-constexpr int VectorSlots = 2;
 template <int Columns>
 struct Geometry {
     static constexpr int PackedBytes = K * Columns / 2;
     static constexpr int ConvertedBytes = (K + 1) * Columns;
+    static constexpr int VectorSlots = Columns == 320 ? 4 : 2;
+    static constexpr int OutputBase = Columns == 320
+        ? VectorSlots * PackedBytes + Stages * ConvertedBytes : ResultBase;
     static constexpr int Scale1 = Scale0L1 + InputK / Group * Columns;
     static constexpr int Weights = 128 * 1024;
     static constexpr int Activation = Weights + 2 * Stages * K * Columns;
@@ -59,38 +61,73 @@ __aicore__ inline void load_panel(__gm__ uint8_t* weights, int column, int step,
 }
 
 template <int Columns>
+__aicore__ inline void load_pair_fragment(__gm__ uint8_t* weights, int column, int step,
+                                          int columns, int ub)
+{
+    constexpr int Pitch = Geometry<Columns>::PackedBytes;
+    constexpr int SourcePitch = K * PackedColumns / 2;
+    const int packed = column / PackedColumns * PackedColumns;
+    const int bytes = columns * K / 2;
+    auto* address = weights + packed * (InputK / 2) + step * SourcePitch + (column - packed) * K / 2;
+    // One strided copy reads the same two K128 fragments as two individual copies.
+    using RawPair = Tile<TileType::Vec, uint8_t, 2, Pitch, BLayout::RowMajor, 2, DYNAMIC>;
+    RawPair raw(bytes);
+    TASSIGN(raw, ub);
+    GM<uint8_t, 2, DYNAMIC> slice(address, {2, bytes}, {2, SourcePitch});
+    TLOAD<TLoadL2Hint::NotAllocKeep>(raw, slice);
+}
+
+template <int Columns>
+__aicore__ inline void load_pair(__gm__ uint8_t* weights, int column, int step, int pair_slot)
+{
+    const int first = PackedColumns - column % PackedColumns;
+    const int ub = pair_slot * 2 * Geometry<Columns>::PackedBytes;
+    load_pair_fragment<Columns>(weights, column, step, first, ub);
+    load_pair_fragment<Columns>(weights, column + first, step, Columns - first, ub + first * K / 2);
+    set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(pair_slot));
+}
+
+template <int Columns>
 __aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint8_t* next_weight,
                                     int next_col, int lane, bool primed)
 {
     using namespace dsv41::mk2;
     using Layout = Geometry<Columns>;
+    constexpr int VectorSlots = Layout::VectorSlots;
     constexpr int PackedBytes = Layout::PackedBytes;
     constexpr int ConvertedBytes = Layout::ConvertedBytes;
     using Raw = Tile<TileType::Vec, uint8_t, 1, PackedBytes>;
     using Converted = Tile<TileType::Vec, F, K, Columns, BLayout::ColMajor, K, Columns,
                            SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
-    static_assert(VectorSlots * PackedBytes + Stages * ConvertedBytes <= NzLutUb);
+    static_assert(VectorSlots * PackedBytes + Stages * ConvertedBytes <= W13LutStart);
+    static_assert(Columns != 320 || VectorSlots * PackedBytes + Stages * ConvertedBytes <= Layout::OutputBase);
     NzLut lut;
     TASSIGN(lut, NzLutUb);
-    if (!primed)
+    constexpr bool PairedLoads = Columns == 320;
+    if constexpr (PairedLoads) {
+        static_assert(VectorSlots == 4 && Steps % 2 == 0);
+        for (int slot = 0; slot < VectorSlots / 2; ++slot) load_pair<Columns>(weight, col, 2 * slot, slot);
+    } else if (!primed) {
         for (int slot = 0; slot < VectorSlots; ++slot) load_panel<Columns>(weight, col, slot, slot);
+    }
     for (int step = 0; step < Steps; ++step) {
         const int slot = step % VectorSlots;
         const int stage = step % Stages;
-        const auto raw_event = static_cast<event_t>(slot);
+        const auto raw_event = static_cast<event_t>(PairedLoads ? slot / 2 : slot);
         const auto converted_event = static_cast<event_t>(stage);
         Raw raw;
         Converted converted;
         TASSIGN(raw, slot * PackedBytes);
         TASSIGN(converted, VectorSlots * PackedBytes + stage * ConvertedBytes);
-        wait_flag(PIPE_MTE2, PIPE_V, raw_event);
+        if (!PairedLoads || step % 2 == 0) wait_flag(PIPE_MTE2, PIPE_V, raw_event);
         if (step >= Stages) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
-        expand_nz_fp4<K, Columns, 4, Converted, Raw>(converted.data(), raw.data(), lut.data());
+        expand_nz_fp4<K, Columns, 4, Converted, Raw, true>(converted.data(), raw.data(), lut.data());
         const int future = step + VectorSlots;
-        if (future < Steps || next_weight) {
+        if ((!PairedLoads || step % 2 == 1) && (future < Steps || next_weight)) {
             set_flag(PIPE_V, PIPE_MTE2, raw_event);
             wait_flag(PIPE_V, PIPE_MTE2, raw_event);
-            if (future < Steps) load_panel<Columns>(weight, col, future, slot);
+            if constexpr (PairedLoads) load_pair<Columns>(weight, col, future - 1, slot / 2);
+            else if (future < Steps) load_panel<Columns>(weight, col, future, slot);
             else load_panel<Columns>(next_weight, next_col, future - Steps, slot);
         }
         set_flag(PIPE_V, PIPE_MTE3, converted_event);
@@ -106,7 +143,7 @@ __aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint
         wait_intra_block(PIPE_MTE3, FreeEvent + 2 * slot);
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
     }
-    // The FP32 output tile can reuse the retired conversion storage.
+    // Retire both conversion slots before releasing Fixpipe.
     set_intra_block(PIPE_MTE3, ResultConsumed);
 }
 #endif
@@ -197,10 +234,10 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
     using Right = Tile<TileType::Vec, float, M, Layout::Right>;
     Left first_left, second_left;
     Right first_right, second_right;
-    TASSIGN(first_left, ResultBase);
-    TASSIGN(first_right, ResultBase);
-    TASSIGN(second_left, ResultBase + M * Layout::Left * sizeof(float));
-    TASSIGN(second_right, ResultBase + M * Layout::Right * sizeof(float));
+    TASSIGN(first_left, Layout::OutputBase);
+    TASSIGN(first_right, Layout::OutputBase);
+    TASSIGN(second_left, Layout::OutputBase + M * Layout::Left * sizeof(float));
+    TASSIGN(second_right, Layout::OutputBase + M * Layout::Right * sizeof(float));
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_intra_block(PIPE_FIX, ResultConsumed);
@@ -234,9 +271,9 @@ __aicore__ inline void wide_panel(__gm__ int64_t* args, Panel panel, Panel next,
     auto* payload = data<F>(args, 10) + offset;
     auto* scales = data<uint8_t>(args, 11) + offset / Group;
     if (lane == 0)
-        activate_rows<Layout::Left>(tokens, weights, payload, scales, n, panel.column, rows, n);
+        activate_rows<Layout::Left, Layout::OutputBase>(tokens, weights, payload, scales, n, panel.column, rows, n);
     else
-        activate_rows<Layout::Right>(tokens, weights, payload, scales, n, panel.column + Layout::Left, rows, n);
+        activate_rows<Layout::Right, Layout::OutputBase>(tokens, weights, payload, scales, n, panel.column + Layout::Left, rows, n);
 #else
     wide_project<Columns>(args, panel, n, primed);
 #endif

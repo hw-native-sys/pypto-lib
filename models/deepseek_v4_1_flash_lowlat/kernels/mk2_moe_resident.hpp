@@ -93,6 +93,7 @@ __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int 
     constexpr int RawPitch = K * N / 2;
     constexpr int ConvertedPitch = (K + 1) * N;
     constexpr int ConvertedBase = RawRing * RawPitch;
+    static_assert(ConvertedBase + Stages * ConvertedPitch <= W13LutStart);
     using Raw = Tile<TileType::Vec, uint8_t, K, N / 2>;
     using NZ = Tile<TileType::Vec, F, K, N, BLayout::ColMajor, K, N,
                     SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
@@ -111,7 +112,7 @@ __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int 
         TASSIGN(converted, ConvertedBase + stage * ConvertedPitch);
         wait_flag(PIPE_MTE2, PIPE_V, raw_event);
         if (step >= Stages) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
-        expand_nz_fp4<K, N, 4, NZ, Raw>(converted.data(), raw.data(), lut.data());
+        expand_nz_fp4<K, N, 4, NZ, Raw, true>(converted.data(), raw.data(), lut.data());
         const int future = step + RawRing;
         if (future < Steps || next != nullptr) {
             set_flag(PIPE_V, PIPE_MTE2, raw_event);
@@ -459,7 +460,7 @@ __aicore__ void run_mk2(Lane& lane, int role, const Mk2Args* launch = nullptr)
 #if defined(__DAV_VEC__)
     NzLut lut;
     TASSIGN(lut, NzLutUb);
-    init_nz_lut(lut.data());
+    init_nz_lut<true>(lut.data());
 #endif
     const bool split_w13 = launch && launch->split_k_w13 && dsv41::mk2::splitk::run(lane);
     if (!split_w13) routed_up(lane);

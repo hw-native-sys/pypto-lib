@@ -85,11 +85,11 @@ __aicore__ inline void stream_weights(__gm__ uint8_t* weight, int packed, int la
     }
 }
 
-template <int Cols>
+template <int Cols, int OutputBase = ResultBase>
 __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weights, __gm__ F* payload,
                                      __gm__ uint8_t* scales, int n, int col, int rows, int valid)
 {
-    constexpr int Up = ResultBase + M * Cols * sizeof(float);
+    constexpr int Up = OutputBase + M * Cols * sizeof(float);
     constexpr int BfGate = Up + M * Cols * sizeof(float);
     constexpr int BfUp = BfGate + M * KTile * sizeof(bfloat16_t);
     constexpr int RouteUb = BfUp + M * KTile * sizeof(bfloat16_t);
@@ -123,7 +123,7 @@ __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weigh
             BfRow gate_row, up_row;
             const int source = (tokens[row] * Cols + local) * sizeof(float);
             const int target = row * KTile * sizeof(bfloat16_t);
-            TASSIGN(gate_in, ResultBase + source);
+            TASSIGN(gate_in, OutputBase + source);
             TASSIGN(up_in, Up + source);
             TASSIGN(gate_row, BfGate + target);
             TASSIGN(up_row, BfUp + target);

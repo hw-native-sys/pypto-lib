@@ -348,6 +348,26 @@ __aicore__ inline void gate_and_shared(Lane &lane)
 }
 #endif
 
+constexpr int RouteStageReady = 5;
+
+__aicore__ inline void join_route_stage(int block, int role)
+{
+#ifdef __DAV_CUBE__
+    if (block == Router || (block >= Rows && block < Rows + SharedWidth / KTile))
+        wait_intra_block(PIPE_S, RouteStageReady);
+    pto::SYNCALL<pto::SyncCoreType::AICOnly>();
+    set_intra_block(PIPE_S, RouteStageReady);
+    set_intra_block(PIPE_S, RouteStageReady + LaneEventOffset);
+#else
+    if (role == 1 && (block == Router || (block >= Rows && block < Rows + SharedWidth / KTile))) {
+        pipe_barrier(PIPE_ALL);
+        dsb(DSB_DDR);
+        set_intra_block(PIPE_S, RouteStageReady);
+    }
+    wait_intra_block(PIPE_S, RouteStageReady);
+#endif
+}
+
 __aicore__ inline void route_resident_rows(Lane &lane, int role, const __gm__ ResidentMoeStages &stage,
                                            bool full, int replica_factor)
 {
@@ -419,7 +439,9 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
     route_resident_rows(lane, role, stage, full, replica_factor);
     // The replicated router can assign experts while the HC lanes publish coefficients.
     if (replicated) hc(block, role);
-    optionb::join();
+    // The route writers and the HC factor AIVs publish to different consumers.
+    if (replicated && full) join_route_stage(block, role);
+    else optionb::join();
     if (full && empty_rank(lane)) {
 #ifdef __DAV_VEC__
         if constexpr (optionb::MeshSelfSlot) {
@@ -440,7 +462,7 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
 #ifdef __DAV_VEC__
     NzLut lut;
     TASSIGN(lut, NzLutUb);
-    init_nz_lut(lut.data());
+    init_nz_lut<true>(lut.data());
 #endif
     const bool split = launch.split_k_w13 && splitk::run(lane);
     if (!split) routed_up(lane);
