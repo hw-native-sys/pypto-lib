@@ -119,7 +119,8 @@ __aicore__ inline void back(const int64_t* input, int block, int partial_heads =
 #ifdef __DAV_VEC__
         if (sub == 0) {
 #endif
-            mk1_stage_oa::run({oa, block, OaOwners});
+            // O-B loads into L1 while the paired AIV quantizes the O-A result.
+            mk1_stage_oa::run<true>({oa, block, OaOwners});
 #ifdef __DAV_VEC__
         }
 #elif defined(__DAV_CUBE__)

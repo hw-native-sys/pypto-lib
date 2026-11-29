@@ -139,6 +139,7 @@ __tf__ __aicore__ inline void finish_split_panel(
 }
 #endif
 
+template <bool PublishAtJoin = false>
 __aicore__ inline void run(mk1::StageArgs args)
 {
     constexpr int LowUb = 2048;
@@ -180,7 +181,7 @@ __aicore__ inline void run(mk1::StageArgs args)
             TINSERT<BfPanel, Acc<KTile>, AccToVecMode::SingleModeVec0>(bf, low, 0, 0);
         }
         set_intra_block(PIPE_FIX, Ready);
-        wait_intra_block(PIPE_FIX, Done);
+        if constexpr (!PublishAtJoin) wait_intra_block(PIPE_FIX, Done);
 #elif defined(__DAV_VEC__)
         auto* counts = mk1::data<int32_t>(args, 4);
         dcci(counts, SINGLE_CACHE_LINE);
@@ -215,11 +216,11 @@ __aicore__ inline void run(mk1::StageArgs args)
         GM<uint8_t, 1, M * Groups> scales(mk1::data<uint8_t>(args, 6) + offset / Group * M);
         TSTORE(output, fp);
         TSTORE(scales, code);
-        set_intra_block(PIPE_MTE3, Done);
+        if constexpr (!PublishAtJoin) set_intra_block(PIPE_MTE3, Done);
 #endif
         if (item + workers < groups * panels) pipe_barrier(PIPE_ALL);
     }
-    pipe_barrier(PIPE_ALL);
+    if constexpr (!PublishAtJoin) pipe_barrier(PIPE_ALL);
 }
 
 }
