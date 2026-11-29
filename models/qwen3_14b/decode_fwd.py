@@ -167,7 +167,7 @@ K_CHUNK = 256  # inner pipe width for residual_rms_cast and post_rms_reduce
 MLP_TN = 1024  # output N-tile per task (= silu task N-width = DOWN_TN)
 GATE_N_TILE = 1024
 K_SPLITS_MLP = 5
-GATE_UP_K_TILE = 64
+GATE_UP_K_TILE = 128
 MLP_K_SLICE = HIDDEN // K_SPLITS_MLP  # 1024 K per task
 MLP_ON = INTERMEDIATE // MLP_TN  # 17 output N-blocks (= silu task count)
 
