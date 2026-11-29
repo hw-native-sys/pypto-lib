@@ -397,14 +397,19 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
 #endif
     ahead.prepare();
     optionb::join();
-    hc(block, role);
+    const int replica_factor = stage.replica_factor;
+    const bool replicated = replica_factor > 1;
+    // Stock EP8 has a short grouping phase, so start HC before the row handoff.
+    if (!replicated) hc(block, role);
     bool full = false;
     if constexpr (RoutedExperts == Experts) {
         auto *active = data<int32_t>(args, Active);
         dcci(active, SINGLE_CACHE_LINE);
         full = *active == Rows;
     }
-    route_resident_rows(lane, role, stage, full, stage.replica_factor);
+    route_resident_rows(lane, role, stage, full, replica_factor);
+    // The replicated router can assign experts while the HC lanes publish coefficients.
+    if (replicated) hc(block, role);
     optionb::join();
     if (full && empty_rank(lane)) {
         shared_only(lane, role);
@@ -418,7 +423,7 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
     const bool split = launch.split_k_w13 && splitk::run(lane);
     if (!split) routed_up(lane);
 #ifdef __DAV_CUBE__
-    if (!shared_down_on_idle(lane) && block < SharedDownTiles)
+    if (!shared_down_on_idle(lane, !split) && block < SharedDownTiles)
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(
             args[SharedPayload], args[SharedScales], args[SharedW2], args[SharedS2], args[SharedOutput], Width));
 #endif

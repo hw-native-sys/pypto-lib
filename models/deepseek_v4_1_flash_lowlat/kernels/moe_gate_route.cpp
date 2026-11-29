@@ -271,6 +271,7 @@ __aicore__ inline void assign_replicas(Table<int32_t, MaxRows, RouteStride>& pic
 
     if (factor == 2) {
         for (int sweep = 0; sweep < 3; ++sweep) {
+            bool changed = false;
             for (int i = 0; i < used; ++i) {
                 const int from = destinations[i], to = alternatives[i];
                 if (loads[to] + 1 < loads[from]) {
@@ -278,13 +279,21 @@ __aicore__ inline void assign_replicas(Table<int32_t, MaxRows, RouteStride>& pic
                     alternatives[i] = from;
                     --loads[from];
                     ++loads[to];
+                    changed = true;
                 }
             }
+            if (!changed) break;
+        }
+        int min_load = loads[0];
+        for (int rank = 1; rank < ReplicaRanks; ++rank) {
+            if (loads[rank] < min_load) min_load = loads[rank];
         }
         uint64_t members[ReplicaRanks] = {};
         for (int i = 0; i < used; ++i) members[destinations[i]] |= 1ULL << i;
         for (int i = 0; i < used; ++i) {
             const int from = destinations[i], via = alternatives[i];
+            // A balancing swap preserves or raises the minimum load.
+            if (loads[from] <= min_load + 1) continue;
             uint64_t possible = members[via];
             while (possible) {
                 const int j = __builtin_ctzll(possible);

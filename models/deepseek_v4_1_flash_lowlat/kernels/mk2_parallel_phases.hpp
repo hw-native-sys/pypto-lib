@@ -31,11 +31,27 @@ __aicore__ inline void shared_down_panel(Lane& lane, int col)
     store_acc(acc, data<float>(a, SharedOutput) + col, Width);
 }
 
-__aicore__ inline bool shared_down_on_idle(Lane& lane)
+__aicore__ inline bool shared_down_on_idle(Lane& lane, bool resident_w13 = false)
 {
     auto* counts = data<int32_t>(lane.args, Counts) + RouteSlots;
     dcci(counts, SINGLE_CACHE_LINE);
     const int active = *counts;
+    if (resident_w13 && active >= 3 && active <= 5) {
+        constexpr int Panels = Width / SharedWidth;
+        if (active == 4) {
+            // Each expert's four 256-column panels finish before its four wide panels.
+            const int panel = lane.block % 8 - 4;
+            if (panel >= 0)
+                shared_down_panel<SharedWidth>(lane, (lane.block / 8 * 4 + panel) * SharedWidth);
+        } else {
+            // E=3 uses 27 panels of 256 columns. E=5 uses 30 panels of 384 columns.
+            const int routed_workers = active == 3 ? 27 : 30;
+            for (int panel = lane.block - routed_workers;
+                 panel >= 0 && panel < Panels; panel += Clusters - routed_workers)
+                shared_down_panel<SharedWidth>(lane, panel * SharedWidth);
+        }
+        return true;
+    }
     if (active != 1 && active != 2) return false;
     constexpr int RoutedWorkers = 18;
     const int worker = lane.block - RoutedWorkers;
