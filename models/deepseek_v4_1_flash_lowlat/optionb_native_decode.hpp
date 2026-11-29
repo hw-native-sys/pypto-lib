@@ -23,7 +23,7 @@ struct DecodeReceipt {
     int32_t accepted;
     int32_t can_draft;
     int32_t pending[5];
-    int32_t reserved;
+    uint32_t target_core_ns;
 };
 
 static_assert(sizeof(DecodeReceipt) == 64);

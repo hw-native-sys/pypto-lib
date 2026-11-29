@@ -12,7 +12,10 @@
 #include "percounter_launch_barrier.h"
 #include "tensor.h"
 
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
+#include <thread>
 #include <time.h>
 
 extern "C" void launch_optionb_cycle(const optionb::SegmentPacket *, void *);
@@ -116,12 +119,131 @@ extern "C" int gather_host_engram(const optionb::host::Engram *engram, const int
 }
 
 namespace {
+constexpr int StageBytes = optionb::host::Banks * optionb::host::BankBytes;
+struct alignas(64) SharedEngram {
+    uint32_t ticket;
+    int32_t status, rows, prior_count;
+    int32_t tokens[optionb::host::ProbeRows];
+    int32_t prior[optionb::host::History];
+    alignas(64) uint8_t packed[StageBytes];
+};
+static_assert(sizeof(SharedEngram) == 64 + StageBytes);
+
+class SharedStage {
+public:
+    explicit SharedStage(const char *file)
+    {
+        if (!file) return;
+        const int fd = open(file, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return;
+        struct stat metadata {};
+        if (fstat(fd, &metadata) != 0 || !S_ISREG(metadata.st_mode) || metadata.st_size != sizeof(SharedEngram)) {
+            close(fd);
+            return;
+        }
+        auto *address = mmap(nullptr, sizeof(SharedEngram), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (address != MAP_FAILED) shared = static_cast<SharedEngram *>(address);
+    }
+
+    ~SharedStage() { if (shared) munmap(shared, sizeof(*shared)); }
+
+    SharedEngram *shared = nullptr;
+};
+
+class ParallelGather {
+public:
+    ParallelGather(const optionb::host::Engram &engram, int rank) : engram_(engram)
+    {
+        if (rank != 0) return;
+        try {
+            for (size_t i = 0; i < workers_.size(); ++i)
+                workers_[i] = std::thread(&ParallelGather::work, this, i);
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+
+    ~ParallelGather() { stop(); }
+
+    bool gather(const int32_t *tokens, int rows, const int32_t *prior, int prior_count, uint8_t *output)
+    {
+        if (rows == 1) return engram_.gather(tokens, rows, prior, prior_count, output, nullptr);
+        if (rows < 1 || rows > optionb::host::ProbeRows) return false;
+        optionb::host::Engram::initialize_output(output, rows);
+        tokens_ = tokens;
+        prior_ = prior;
+        output_ = output;
+        rows_ = rows;
+        prior_count_ = prior_count;
+        remaining_.store(workers_.size(), std::memory_order_relaxed);
+        ok_.store(true, std::memory_order_relaxed);
+        generation_.fetch_add(1, std::memory_order_release);
+        unsigned spins = 0;
+        while (remaining_.load(std::memory_order_acquire) != 0) spin(spins);
+        return ok_.load(std::memory_order_relaxed);
+    }
+
+private:
+    static void spin(unsigned &spins)
+    {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+        if ((++spins & 4095) == 0) std::this_thread::yield();
+    }
+
+    void work(int partition)
+    {
+        const int row = partition % optionb::host::ProbeRows;
+        const int bank = partition / optionb::host::ProbeRows;
+        unsigned generation = 0, spins = 0;
+        while (true) {
+            const auto ticket = generation_.load(std::memory_order_acquire);
+            if (ticket == generation) {
+                if (stopped_.load(std::memory_order_relaxed)) return;
+                spin(spins);
+                continue;
+            }
+            generation = ticket;
+            if (stopped_.load(std::memory_order_relaxed)) return;
+            const bool active = row < rows_;
+            if (active && !engram_.gather(tokens_, rows_, prior_, prior_count_, output_, nullptr, row, bank))
+                ok_.store(false, std::memory_order_relaxed);
+            remaining_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    void stop()
+    {
+        stopped_.store(true, std::memory_order_relaxed);
+        generation_.fetch_add(1, std::memory_order_release);
+        for (auto &worker : workers_)
+            if (worker.joinable()) worker.join();
+    }
+
+    const optionb::host::Engram &engram_;
+    std::array<std::thread, optionb::host::ProbeRows * optionb::host::Banks> workers_;
+    const int32_t *tokens_ = nullptr, *prior_ = nullptr;
+    uint8_t *output_ = nullptr;
+    int rows_ = 0, prior_count_ = 0;
+    std::atomic<unsigned> generation_{0};
+    std::atomic<int> remaining_{0};
+    std::atomic<bool> stopped_{false}, ok_{false};
+};
+
 struct HostCycle {
     uint8_t *engram = nullptr;
     optionb::DecodeReceipt *receipt = nullptr;
+    aclrtStream upload = nullptr;
 
     ~HostCycle()
     {
+        if (upload) {
+            aclrtSynchronizeStreamWithTimeout(upload, 12000);
+            aclrtDestroyStream(upload);
+        }
         if (receipt) aclrtFreeHost(receipt);
         if (engram) aclrtFreeHost(engram);
     }
@@ -147,11 +269,13 @@ extern "C" void *open_host_cycle()
 {
     auto cycle = std::make_unique<HostCycle>();
     void *engram;
-    if (aclrtMallocHost(&engram, optionb::host::Banks * optionb::host::BankBytes)) return nullptr;
+    if (aclrtMallocHost(&engram, StageBytes + 64)) return nullptr;
     cycle->engram = static_cast<uint8_t *>(engram);
     void *receipt;
     if (aclrtMallocHost(&receipt, sizeof(optionb::DecodeReceipt))) return nullptr;
     cycle->receipt = static_cast<optionb::DecodeReceipt *>(receipt);
+    if (aclrtCreateStream(&cycle->upload)) return nullptr;
+    std::memset(cycle->engram + StageBytes, 0, 64);
     return cycle.release();
 }
 
@@ -169,10 +293,11 @@ extern "C" int stage_native_engram(HostCycle *cycle, const optionb::host::Engram
     return aclrtMemcpy(device_engram, Bytes, cycle->engram, Bytes, ACL_MEMCPY_HOST_TO_DEVICE);
 }
 
-extern "C" int run_native_decode(
+extern "C" int run_native_decode_staged(
     HostCycle *cycle, const optionb::host::Engram *engram, int device, const optionb::SegmentPacket *packet,
     aclrtStream stream, void *device_engram, const void *device_receipt, int32_t position, int32_t anchor, int32_t eos,
-    const int32_t *initial_history, int budget, int32_t *output, int *emitted, HostDecodeSample *samples, int *cycles)
+    const int32_t *initial_history, int budget, int32_t *output, int *emitted, HostDecodeSample *samples, int *cycles,
+    const char *shared_path, int rank, void *upload_flag)
 {
     using namespace optionb::host;
     constexpr int Bytes = Banks * BankBytes;
@@ -185,6 +310,17 @@ extern "C" int run_native_decode(
         return 0;
     }
 
+    SharedStage stage(shared_path);
+    std::unique_ptr<ParallelGather> gather;
+    if (shared_path) {
+        const char *barrier = std::getenv("PERCOUNTER_HOST_BARRIER_PATH");
+        if (!stage.shared || !barrier || !*barrier) return -5;
+        try {
+            if (rank == 0) gather = std::make_unique<ParallelGather>(*engram, rank);
+        } catch (...) {
+            return -6;
+        }
+    }
     optionb::DecodeReceipt next{};
     next.position = position;
     next.anchor = anchor;
@@ -195,12 +331,44 @@ extern "C" int run_native_decode(
         std::array<int32_t, ProbeRows> tokens;
         tokens[0] = next.anchor;
         std::copy_n(next.pending, rows - 1, tokens.begin() + 1);
-        if (!engram->gather(tokens.data(), rows, prior.data(), prior_count, cycle->engram, nullptr)) return -1;
+        const uint32_t ticket = next.position + 1;
+        if (stage.shared) {
+            auto &packed = *stage.shared;
+            // The launch barrier retires all readers before the next ticket
+            // can recycle this shared staging slot.
+            if (rank == 0) {
+                packed.status = gather->gather(tokens.data(), rows, prior.data(), prior_count, packed.packed);
+                packed.rows = rows;
+                packed.prior_count = prior_count;
+                std::copy_n(tokens.begin(), rows, packed.tokens);
+                std::copy_n(prior.begin(), prior_count, packed.prior);
+                __atomic_store_n(&packed.ticket, ticket, __ATOMIC_RELEASE);
+            } else {
+                const auto deadline = begin + 30000000000ULL;
+                unsigned spins = 0;
+                while (__atomic_load_n(&packed.ticket, __ATOMIC_ACQUIRE) != ticket) {
+                    if ((++spins & 255U) == 0 && monotonic_ns() >= deadline) return -5;
+#if defined(__aarch64__)
+                    __asm__ volatile("yield" ::: "memory");
+#endif
+                }
+            }
+            if (!packed.status || packed.rows != rows || packed.prior_count != prior_count
+                || !std::equal(tokens.begin(), tokens.begin() + rows, packed.tokens)
+                || !std::equal(prior.begin(), prior.begin() + prior_count, packed.prior)) return -1;
+            std::memcpy(cycle->engram, packed.packed, sizeof(packed.packed));
+        } else if (!engram->gather(tokens.data(), rows, prior.data(), prior_count, cycle->engram, nullptr)) {
+            return -1;
+        }
         const auto staged = monotonic_ns();
 
-        if (!simpler::a5::wait_for_percounter_launch_group(device)) return -3;
-        int status = aclrtMemcpyAsync(device_engram, Bytes, cycle->engram, Bytes, ACL_MEMCPY_HOST_TO_DEVICE, stream);
+        int status = aclrtMemcpyAsync(device_engram, Bytes, cycle->engram, Bytes,
+                                      ACL_MEMCPY_HOST_TO_DEVICE, cycle->upload);
         if (status) return status;
+        std::memcpy(cycle->engram + Bytes, &ticket, sizeof(ticket));
+        status = aclrtMemcpyAsync(upload_flag, 64, cycle->engram + Bytes, 64, ACL_MEMCPY_HOST_TO_DEVICE, cycle->upload);
+        if (status) return status;
+        if (!simpler::a5::wait_for_percounter_launch_group(device)) return -3;
         const auto launched = monotonic_ns();
         launch_optionb_cycle(packet, stream);
         const int copy = aclrtMemcpyAsync(cycle->receipt, sizeof(next), device_receipt, sizeof(next),
@@ -227,5 +395,5 @@ extern "C" int run_native_decode(
         std::copy_n(tokens.begin() + next.accepted - append, append, prior.begin() + retained);
         prior_count = retained + append;
     }
-    return 0;
+    return aclrtSynchronizeStreamWithTimeout(cycle->upload, 12000);
 }

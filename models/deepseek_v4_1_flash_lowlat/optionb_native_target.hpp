@@ -14,7 +14,8 @@
 
 namespace optionb {
 constexpr uint32_t TargetVersion = 4;
-constexpr uint32_t DecodeTargetVersion = 5;
+constexpr uint32_t CompactTargetVersion = 5;
+constexpr uint32_t DecodeTargetVersion = 6;
 
 struct TargetLayer {
     ResidentLayerPacket layer;
@@ -42,12 +43,17 @@ struct TargetPacket {
     uint64_t head_slabs;
 };
 
-struct DecodeTargetPacket {
+struct CompactTargetPacket {
     TargetPacket target;
     uint64_t decode_receipt;
 };
 
-static_assert(sizeof(DecodeTargetPacket) == 136);
+struct DecodeTargetPacket {
+    CompactTargetPacket compact;
+    uint64_t upload_flag;
+};
+
+static_assert(sizeof(DecodeTargetPacket) == 144);
 static_assert(sizeof(TargetLayer) == 128 && sizeof(TargetPacket) == 128);
 } // namespace optionb
 
@@ -159,7 +165,7 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
 
 #ifdef __DAV_VEC__
 __aicore__ inline void write_decode_receipt(const __gm__ dsv41::aux::CommitArgs &commit,
-                                           __gm__ DecodeReceipt *out, uint64_t begin, uint64_t end)
+                                           __gm__ DecodeReceipt *out, uint64_t begin, uint64_t end, uint32_t target_core_ns)
 {
     auto *state = pointer<int32_t>(commit.state);
     auto *accepted = pointer<int32_t>(commit.acceptance);
@@ -180,13 +186,13 @@ __aicore__ inline void write_decode_receipt(const __gm__ dsv41::aux::CommitArgs 
         out->pending[row] = row < out->count ? static_cast<int32_t>(__builtin_cce_ld_dev(
             reinterpret_cast<__gm__ uint32_t *>(drafts + row * 16), 0)) : -1;
     }
-    out->reserved = 0;
+    out->target_core_ns = target_core_ns;
     dcci(out, SINGLE_CACHE_LINE);
 }
 #endif
 
 __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *packet, int cluster, int role,
-                                                   uint64_t decode_receipt = 0)
+                                                   uint64_t decode_receipt = 0, uint64_t upload_flag = 0)
 {
     if (packet->prefix.count != 40) return;
     auto *layers = pointer<const TargetLayer>(packet->prefix.layers);
@@ -268,6 +274,15 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     dcci(epoch_address, SINGLE_CACHE_LINE);
     const uint32_t hc_epoch = *epoch_address;
     const auto prepared = get_sys_cnt();
+    uint32_t upload_ticket = 0;
+#ifdef __DAV_CUBE__
+    if (upload_flag) {
+        const auto &commit = *pointer<const dsv41::aux::CommitArgs>(packet->commit);
+        auto *position = pointer<uint32_t>(commit.state) + 2;
+        dcci(position, SINGLE_CACHE_LINE);
+        upload_ticket = *position + 1;
+    }
+#endif
     uint64_t source = 0, engram = 0, taps = 0, engram_lookup = 0, engram_projection = 0;
 #pragma clang loop unroll(disable)
     for (uint32_t i = 0; i < 40; ++i) {
@@ -290,6 +305,11 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
             const auto &input = *pointer<const dsv41::aux::EngramArgs>(layers[i + 1].engram);
             ahead = {input.lookup, input.quantize, input.project, static_cast<uint32_t>(input.bank),
                      &engram_lookup, &engram_projection};
+            if (i == 0 && upload_flag) {
+                ahead.upload_flag = upload_flag;
+                ahead.upload_ticket = upload_ticket;
+                ahead.upload_fault = input.values.fault;
+            }
         } else if (i == 39 && packet->draft) {
             const auto &input = *pointer<const DraftArgs>(packet->draft);
             ahead = {0, input.main_quant, input.main_project};
@@ -327,7 +347,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
 #ifdef __DAV_VEC__
     if (decode_receipt && packet->commit && cluster == 0 && role == 1) {
         write_decode_receipt(*pointer<const dsv41::aux::CommitArgs>(packet->commit),
-                             pointer<DecodeReceipt>(decode_receipt), begin, finish);
+                             pointer<DecodeReceipt>(decode_receipt), begin, finish, head - prepared - source - engram - taps);
     }
 #endif
     out[0] = begin;

@@ -31,6 +31,9 @@ struct Lookahead {
     uint32_t bank = 0;
     uint64_t *lookup_ticks = nullptr;
     uint64_t *projection_ticks = nullptr;
+    uint64_t upload_flag = 0;
+    uint64_t upload_fault = 0;
+    uint32_t upload_ticket = 0;
 
     __aicore__ inline void prepare() const
     {
@@ -51,6 +54,19 @@ struct Lookahead {
     {
 #ifdef __DAV_CUBE__
         const auto started = get_sys_cnt();
+        if (upload_flag) {
+            auto *notice = reinterpret_cast<__gm__ uint32_t *>(upload_flag);
+            const auto deadline = started + 8000000;
+            while (true) {
+                dcci(notice, SINGLE_CACHE_LINE);
+                if (*reinterpret_cast<__gm__ volatile uint32_t *>(notice) == upload_ticket) break;
+                if (get_sys_cnt() >= deadline) {
+                    auto *fault = reinterpret_cast<__gm__ uint32_t *>(upload_fault) + get_block_idx();
+                    __builtin_cce_st_dev(0xe624u, fault, 0);
+                    break;
+                }
+            }
+        }
         dsv41::aux::engram_project::optionb_engram_project(reinterpret_cast<__gm__ int64_t *>(project));
         if (projection_ticks) *projection_ticks += get_sys_cnt() - started;
 #endif

@@ -10,6 +10,7 @@
 """Bind a complete hard-MIX target launch to the DSpark resident rank."""
 
 import ctypes as C
+from os import fsencode
 import struct
 
 import torch
@@ -112,6 +113,7 @@ class NativeTarget(NativeSegments):
         if self.host_engram:
             work["host_engram_input"] = self.rank.alloc((BANKS, BANK_BYTES), *DTYPE["UINT8"])
             work["decode_receipt"] = self.rank.alloc((64,), *DTYPE["UINT8"])
+            work["upload_flag"] = self.rank.alloc((64,), *DTYPE["UINT8"])
         for name, packed in self.lm_slabs.items():
             if name not in {"head_weight", "draft_head_weight"}:
                 raise ValueError(f"Unsupported LM slab {name}")
@@ -281,17 +283,19 @@ class NativeTarget(NativeSegments):
         for cycle, (accept, commit) in enumerate(state_updates):
             receipt = self.receipts[TARGET_RANGE, cycle]
             slabs = self.work.get("head_weight_slabs")
-            version = 5 if self.host_engram else 4
-            payload = struct.pack("<QQII13Q", offsets[layers.index], receipt.address, version, 40,
+            payload = struct.pack("<QQII13Q", offsets[layers.index], receipt.address, 4, 40,
                                   offsets[prepare.index], offsets[embed.index], offsets[identity.index], offsets[head.index],
                                   q["epochs"].address, p["epoch_base"].address,
                                   offsets[accept.index] if accept else 0, offsets[draft_args.index] if draft_args else 0,
                                   offsets[commit.index] if commit else 0, notice_address.value,
                                   self.work["cached_hc"].address, self.work["hc_epoch"].address,
                                   slabs.address if slabs is not None else 0)
-            if self.host_engram:
-                payload += struct.pack("<Q", self.work["decode_receipt"].address)
             entries[TARGET_RANGE, cycle] = self.packets.put(payload)
+            if self.host_engram and cycle == 0:
+                fast = bytearray(payload + struct.pack("<QQ", self.work["decode_receipt"].address,
+                                                       self.work["upload_flag"].address))
+                struct.pack_into("<I", fast, 16, 6)
+                self._decode_entry = self.packets.put(fast)
         return entries
 
     def bind_host_engram(self, checkpoint, manifest, hashing):
@@ -304,9 +308,10 @@ class NativeTarget(NativeSegments):
         self.lib.close_host_cycle.restype = None
         self.lib.stage_native_engram.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_int,
                                                 C.c_void_p, C.c_int, C.c_void_p]
-        self.lib.run_native_decode.argtypes = [
+        self.lib.run_native_decode_staged.argtypes = [
             C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p,
             C.c_int32, C.c_int32, C.c_int32, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p,
+            C.c_char_p, C.c_int, C.c_void_p,
         ]
         engram = NativeEngram(self.lib, checkpoint, manifest, hashing)
         try:
@@ -345,26 +350,36 @@ class NativeTarget(NativeSegments):
         self._host_engram_in_flight = False
         return result
 
-    def decode_to_eos(self, position, anchor, prior, budget, *, eos):
+    def decode_to_eos(self, position, anchor, prior, budget, *, eos, shared_stage=None):
         """Run from a committed prefix and return emitted tokens and binary cycle receipts.
 
         Initialize the device request state with the supplied position and
         anchor and with zero pending drafts before calling this method.
+        A shared stage file must come from create_shared_engram_stage and
+        belong to this request's existing percounter launch barrier.
         """
         if not self._host_cycle or self._host_engram_in_flight or self._host_engram_ready:
             raise RuntimeError("Decode requires an idle host-Engram target without staged rows")
         if position < 0 or budget < 0 or len(prior) != min(position, 3):
             raise ValueError("Expected the final three committed tokens and a nonnegative decode budget")
+        flag = self.work["upload_flag"]
+        self.rank.copy_to(flag, torch.zeros(flag.shape, dtype=torch.uint8))
         history = (C.c_int32 * len(prior))(*prior)
         tokens = (C.c_int32 * budget)()
         sample = struct.Struct("<QQ12iQQQ")
         trace = (C.c_uint64 * (sample.size // C.sizeof(C.c_uint64) * budget))()
         emitted, cycles = C.c_int(), C.c_int()
-        self._check(self.lib.run_native_decode(
-            self._host_cycle, self._host_table.handle, self.rank.device, self.entries[TARGET_RANGE, 0], self.stream,
+        stage_path = None if shared_stage is None else fsencode(shared_stage)
+        self._host_engram_in_flight = True
+        self._check(self.lib.run_native_decode_staged(
+            self._host_cycle, self._host_table.handle, self.rank.device, self._decode_entry, self.stream,
             self.work["host_engram_input"].address, self.work["decode_receipt"].address, position, anchor, eos,
             history, budget, tokens, C.byref(emitted), trace, C.byref(cycles),
+            stage_path, self.rank.rank, flag.address,
         ), "native decode to EOS")
+        self._host_engram_in_flight = False
+        if cycles.value:
+            self.validate_target(0)
         return tokens[:emitted.value], bytes(trace)[:sample.size * cycles.value]
 
     def _communication_faults(self):

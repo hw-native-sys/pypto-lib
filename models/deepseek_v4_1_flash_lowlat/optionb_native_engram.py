@@ -72,3 +72,11 @@ class NativeEngram:
         err = self.lib.gather_host_engram(self.handle, current, len(current), history, len(history), destination, hashes)
         if err:
             raise ValueError("Native Engram could not encode the requested rows")
+
+
+def create_shared_engram_stage(path):
+    """Create the file-backed staging slot for one synchronized EP8 request."""
+    path = Path(path)
+    with path.open("xb") as stream:
+        stream.truncate(64 + BANKS * BANK_BYTES)
+    return path

@@ -170,8 +170,17 @@ public:
         requantization();
     }
 
+    static void initialize_output(uint8_t *out, int rows)
+    {
+        for (int bank = 0; bank < Banks; ++bank) {
+            auto *payload = out + bank * BankBytes;
+            std::memset(payload + rows * Width, 0, (TileRows - rows) * Width);
+            std::memset(payload + PayloadBytes, 127, ScaleBytes);
+        }
+    }
+
     bool gather(const int32_t *tokens, int rows, const int32_t *prior, int prior_count,
-                uint8_t *out, uint64_t *hashes) const
+                uint8_t *out, uint64_t *hashes, int selected_row = -1, int selected_bank = -1) const
     {
         if (rows < 1 || rows > ProbeRows || prior_count < 0 || prior_count > History) return false;
         std::array<uint64_t, History + ProbeRows> ids;
@@ -181,13 +190,17 @@ public:
             if (id < 0 || id >= Vocabulary) return false;
             ids[History - prior_count + i] = vocabulary_[id];
         }
+        if (selected_row >= rows || selected_bank >= Banks) return false;
+        if (selected_row < 0) initialize_output(out, rows);
+        const int first = selected_row < 0 ? 0 : selected_row;
+        const int end = selected_row < 0 ? rows : selected_row + 1;
         const auto &quant = requantization();
-        for (int bank = 0; bank < Banks; ++bank) {
+        const int first_bank = selected_bank < 0 ? 0 : selected_bank;
+        const int end_bank = selected_bank < 0 ? Banks : selected_bank + 1;
+        for (int bank = first_bank; bank < end_bank; ++bank) {
             auto *payload = out + bank * BankBytes;
             auto *scales = payload + PayloadBytes;
-            std::memset(payload + rows * Width, 0, (TileRows - rows) * Width);
-            std::memset(scales, 127, ScaleBytes);
-            for (int row = 0; row < rows; ++row) {
+            for (int row = first; row < end; ++row) {
                 const auto &table = tables_[bank];
                 uint64_t hash = ids[row + History] * multipliers_[bank][0];
                 for (int shift = 1; shift <= History; ++shift) {
