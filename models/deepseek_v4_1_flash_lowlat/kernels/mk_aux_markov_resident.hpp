@@ -260,13 +260,18 @@ struct DraftFirstMarkov {
 };
 
 #if defined(__DAV_VEC__)
-__aicore__ inline void markov_embed(const __gm__ MarkovArgs& args, int step)
+__aicore__ inline int clamp_markov_token(int token)
 {
     constexpr int VocabSize = 129280;
+    return token < 0 ? 0 : token >= VocabSize ? VocabSize - 1 : token;
+}
+
+__aicore__ inline void markov_embed(const __gm__ MarkovArgs& args, int step, int winner = -1)
+{
     constexpr int HiddenRank = 256;
     auto* previous = pointer<int32_t>(step == 0 ? args.anchor : args.select[step - 1].winner_ids);
     auto* enabled = pointer<int32_t>(args.enabled);
-    dcci(previous, SINGLE_CACHE_LINE);
+    if (winner < 0) dcci(previous, SINGLE_CACHE_LINE);
     dcci(enabled, SINGLE_CACHE_LINE);
     auto* embedding = pointer<bfloat16_t>(args.embedding);
     Tile<TileType::Vec, bfloat16_t, M, HiddenRank> zero;
@@ -280,9 +285,7 @@ __aicore__ inline void markov_embed(const __gm__ MarkovArgs& args, int step)
         pipe_barrier(PIPE_MTE3);
     }
     if (*enabled == 1) {
-        int token = *previous;
-        if (token < 0) token = 0;
-        if (token >= VocabSize) token = VocabSize - 1;
+        const int token = clamp_markov_token(winner < 0 ? *previous : winner);
         using Row = Tile<TileType::Vec, bfloat16_t, 1, HiddenRank>;
         Row input;
         TASSIGN(input, 0);
@@ -313,6 +316,22 @@ __aicore__ inline bool shared_markov_weights(const __gm__ MarkovArgs& args)
 
 
 #if defined(__DAV_VEC__)
+__aicore__ inline void confidence_from_predecessor(const __gm__ MarkovArgs& args, int step)
+{
+    auto *packet = pointer<int64_t>(args.confidence[step]);
+    const auto enabled = __builtin_cce_ld_dev(pointer<uint32_t>(args.enabled), 0);
+    float probability = 0.0f;
+    if (enabled == dsv41::DraftPropose) {
+        auto *previous = pointer<uint32_t>(step == 0 ? args.anchor : args.select[step - 1].winner_ids);
+        const int token = clamp_markov_token(static_cast<int32_t>(__builtin_cce_ld_dev(previous, 0)));
+        auto *embedding = pointer<bfloat16_t>(args.previous_weight) + token * markov_confidence::Rank;
+        probability = markov_confidence::compute(dsv41::phase2_data<bfloat16_t>(packet, 0) + step * markov_confidence::Hidden,
+                                                 embedding, dsv41::phase2_data<float>(packet, 2));
+    }
+    auto *out = dsv41::phase2_data<uint32_t>(packet, 4) + step * markov_confidence::ConfidenceStride;
+    __builtin_cce_st_dev(__builtin_bit_cast(uint32_t, probability), out, 0);
+}
+
 __aicore__ inline void overlap_markov_join(const __gm__ MarkovArgs& args, int step)
 {
     const int block = get_block_idx();
@@ -335,8 +354,9 @@ __aicore__ inline void overlap_markov_join(const __gm__ MarkovArgs& args, int st
         }
         send_winner_value(mesh, local, phase, block);
     }
+    // The predecessor table row stays valid while the receiver publishes the next embedding.
+    if (role() == 2 && block == 1) confidence_from_predecessor(args, step);
     if (role() == 2 && block == 0) {
-        markov_confidence::mk_aux_markov_confidence(pointer<int64_t>(args.confidence[step]));
         const auto winner = receive_single_row(mesh, fold_vocab_row(packet), phase);
         auto* score = pointer<float>(select.winner_scores);
         auto* id = pointer<int32_t>(select.winner_ids);
@@ -344,6 +364,7 @@ __aicore__ inline void overlap_markov_join(const __gm__ MarkovArgs& args, int st
         *id = winner.token;
         dcci(score, SINGLE_CACHE_LINE);
         dcci(id, SINGLE_CACHE_LINE);
+        if (step + 1 < Steps) markov_embed(args, step + 1, winner.token);
     }
 }
 #endif
@@ -359,7 +380,7 @@ __aicore__ inline void run_markov(const __gm__ MarkovArgs& args, bool first_read
 #endif
 #if defined(__DAV_VEC__)
     if (first_ready) overlap_markov_join(args, 0);
-    if (role() == 2 && get_block_idx() == 0) markov_embed(args, first_ready ? 1 : 0);
+    if (!first_ready && role() == 2 && get_block_idx() == 0) markov_embed(args, 0);
 #endif
     join();
     for (int step = first_ready ? 1 : 0; step < Steps; ++step) {
@@ -371,10 +392,6 @@ __aicore__ inline void run_markov(const __gm__ MarkovArgs& args, bool first_read
         wait_vocab_workers();
 #if defined(__DAV_VEC__)
         overlap_markov_join(args, step);
-#endif
-#if defined(__DAV_VEC__)
-        // The receiving lane has finished confidence and owns the next ID.
-        if (step + 1 < Steps && role() == 2 && get_block_idx() == 0) markov_embed(args, step + 1);
 #endif
         join();
     }

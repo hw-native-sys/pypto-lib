@@ -176,43 +176,47 @@ __aicore__ inline void dot(const __gm__ EngramArgs &a, int item)
 
 __aicore__ inline void apply(const __gm__ EngramArgs &a, int worker)
 {
-    auto *args = pointer<int64_t>(a.apply);
     const auto &mesh = a.values;
+    const int row = worker / mesh.ranks;
+    if (row >= Rows) return;
     const int peer = worker % mesh.ranks;
     const int band = peer * Band;
     const bool local = peer == mesh.rank;
-    auto *x = dsv41::data<float>(args, 1);
-    auto *gates = dsv41::data<float>(args, 2);
-    auto *out = dsv41::data<float>(args, 5);
-    auto *value = local ? dsv41::data<bfloat16_t>(args, 3) + Streams * Band
-                        : pointer<bfloat16_t>(mesh.inbox) + ((mesh.phase * mesh.ranks + peer) * Rows) * Band;
-    const int stride = local ? (Streams + 1) * Band : Band;
-    Tile<TileType::Vec, float, 1, Band> src, update;
-    Tile<TileType::Vec, bfloat16_t, 1, Band> wire;
-    TASSIGN(src, 0);
-    TASSIGN(update, Band * sizeof(float));
-    TASSIGN(wire, 2 * Band * sizeof(float));
-    for (int row = worker / mesh.ranks; row < Rows * Streams; row += 64 / mesh.ranks) {
-        dsv41::GM<float, 1, Band> original(x + row * Width + band);
-        dsv41::GM<float, 1, Band> output(out + row * Width + band);
-        dsv41::GM<bfloat16_t, 1, Band> payload(value + row / Streams * stride);
-        const auto gate_bits = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t *>(gates + 16 * row), 0);
-        const float gate = __builtin_bit_cast(float, static_cast<uint32_t>(gate_bits));
-        TLOAD(src, original);
-        TLOAD(wire, payload);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        TCVT(update, wire, RoundMode::CAST_NONE);
-        TMULS(update, update, gate);
-        TADD(update, update, src);
-        TCVT(wire, update, RoundMode::CAST_RINT);
-        TCVT(update, wire, RoundMode::CAST_NONE);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        TSTORE(output, update);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    auto *args = pointer<int64_t>(a.apply);
+    auto *gates = dsv41::data<float>(args, 2) + row * Streams * 16;
+    auto *value = local ? dsv41::data<bfloat16_t>(args, 3) + (row * (Streams + 1) + Streams) * Band
+                        : pointer<bfloat16_t>(mesh.inbox) + ((mesh.phase * mesh.ranks + peer) * Rows + row) * Band;
+    using Row = Tile<TileType::Vec, float, 1, Band>;
+    using Wire = Tile<TileType::Vec, bfloat16_t, 1, Band>;
+    using StreamsTile = Tile<TileType::Vec, float, Streams, Band>;
+    constexpr int RowBytes = Band * sizeof(float), ValueUb = Streams * RowBytes;
+    StreamsTile hidden;
+    Row decoded, input, update;
+    Wire payload;
+    TASSIGN(hidden, 0);
+    TASSIGN(decoded, ValueUb);
+    TASSIGN(update, ValueUb + RowBytes);
+    TASSIGN(payload, ValueUb + 2 * RowBytes);
+    const int offset = row * Streams * Width + band;
+    dsv41::GM<float, Streams, Band> source(dsv41::data<float>(args, 1) + offset,
+                                           {Streams, Band}, {Streams, Width});
+    dsv41::GM<float, Streams, Band> output(dsv41::data<float>(args, 5) + offset, {Streams, Band}, {Streams, Width});
+    dsv41::GM<bfloat16_t, 1, Band> wire(value);
+    TLOAD(hidden, source);
+    TLOAD(payload, wire);
+    PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
+    TCVT(decoded, payload, RoundMode::CAST_NONE);
+    for (int channel = 0; channel < Streams; ++channel) {
+        TASSIGN(input, channel * RowBytes);
+        const auto gate_bits = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t *>(gates + 16 * channel), 0);
+        const auto gate = __builtin_bit_cast(float, static_cast<uint32_t>(gate_bits));
+        TMULS(update, decoded, gate);
+        TADD(update, update, input);
+        TCVT(payload, update, RoundMode::CAST_RINT);
+        TCVT(input, payload, RoundMode::CAST_NONE);
     }
+    PtoSetWaitFlag<PIPE_V, PIPE_MTE3>();
+    TSTORE(output, hidden);
 }
 
 } // namespace engram_resident

@@ -170,7 +170,7 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
     if (slabs) lm_projection::run_streamed<true, false>(pointer<int64_t>(head.projection), true, slabs);
     else lm_projection::run_streamed<false, false>(pointer<int64_t>(head.projection), true, 0);
     wait_vocab_workers();
-    vocab_join(head.select, head.mesh, head.rows, head.mesh.phase);
+    target_vocab_join(head);
     finish(head.receipt, head.mesh.epoch, start);
 }
 #endif

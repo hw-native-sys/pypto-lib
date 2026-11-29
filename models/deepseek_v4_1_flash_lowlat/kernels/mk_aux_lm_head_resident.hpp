@@ -86,11 +86,11 @@ struct StreamedVocab {
     }
 
     __aicore__ static void run(__gm__ bfloat16_t* hidden, __gm__ bfloat16_t* weight, Acc<NT>& acc,
-                                 bool first, bool primed, __gm__ bfloat16_t* next_weight)
+                                 bool first, bool primed, __gm__ bfloat16_t* next_weight, bool banked, int tile)
     {
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-        set_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
+        if (!banked) set_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
         for (int slot = 0; slot < Slots; ++slot) prefetch(hidden, weight, slot, slot, first, primed);
         for (int step = 0; step < Steps; ++step) {
             const int slot = step % Slots;
@@ -119,7 +119,8 @@ struct StreamedVocab {
                 set_flag(PIPE_MTE1, PIPE_M, use);
                 wait_flag(PIPE_MTE1, PIPE_M, use);
                 if (step == 0 && inner == 0) {
-                    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
+                    if (!banked) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
+                    else if (tile >= 2) wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(4 + tile % 2));
                     TMATMUL(acc, a, b);
                 } else {
                     TMATMUL_ACC(acc, acc, a, b);
@@ -195,12 +196,15 @@ __aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bo
 {
     if constexpr (TileConsumer::Enabled) consumer.template stage<NT>(col, tile);
     Acc<NT> acc;
-    TASSIGN(acc, 0);
+    // The target has a single Fixpipe consumer per bank. Draft's first
+    // Markov bias reuses L0C, so its LM projection keeps the serial fence.
+    const bool banked = args[9] == 0;
+    TASSIGN(acc, banked ? tile % 2 * M * VocabTile * sizeof(float) : 0);
     auto* hidden = data<bfloat16_t>(args, 0);
     auto* weight = weight_tile<Packed>(args, slabs, col, tile);
     __gm__ bfloat16_t* next = nullptr;
     if (prepare_next) next = weight_tile<Packed>(args, slabs, col + get_block_num() * VocabTile, tile + 1);
-    StreamedVocab<NT, Packed, Deep>::run(hidden, weight, acc, tile == 0, primed, next);
+    StreamedVocab<NT, Packed, Deep>::run(hidden, weight, acc, tile == 0, primed, next, banked, tile);
     if (args[9] == 2) {
         int rows = args[8];
         TileAcc<float, M, NT, DYNAMIC, NT> prefix(rows);
@@ -230,11 +234,76 @@ __aicore__ inline void streamed_cube(__gm__ int64_t* args, int col, int tile, bo
     TINSERT<Lane, Acc<NT>, AccToVecMode::DualModeSplitN>(local, acc, 0, 0);
     set_intra_block(PIPE_FIX, ready);
     set_intra_block(PIPE_FIX, ready + LaneEventOffset);
+    if (banked) set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(4 + slot));
     if (args[9]) {
         using Global = GM<float, M, NT>;
         Global dst(data<float>(args, 2) + col, typename Global::Shape(M, NT), typename Global::Stride(M, args[7]));
         TSTORE(dst, acc);
     }
+}
+#endif
+
+#if defined(__DAV_VEC__)
+template <int Columns>
+__aicore__ inline void merge_tile_winners(__ubuf__ float *logits, __ubuf__ float *scores, __ubuf__ int32_t *tokens,
+                                         int base, int rows, bool first)
+{
+    __VEC_SCOPE__ {
+        uint32_t width = Columns;
+        const auto active = plt_b32(width, POST_UPDATE);
+        const auto all = pset_b32(PAT_ALL);
+        const auto one = pset_b32(PAT_VL1);
+        RegTensor<float> invalid;
+        vbr(invalid, -std::numeric_limits<float>::infinity());
+        RegTensor<int32_t> ignored, ids;
+        vbr(ignored, INT32_MAX);
+        vci(ids, base, INC_ORDER);
+        for (uint16_t row = 0; row < rows; ++row) {
+            RegTensor<float> value, best;
+            vlds(value, logits, row * Columns, NORM);
+            vsel(value, value, invalid, active);
+            vcmax(best, value, all);
+            vdup(best, best, all, POS_LOWEST, MODE_ZEROING);
+            MaskReg ties;
+            vcmp_eq(ties, best, value, active);
+            RegTensor<int32_t> matching, token;
+            vsel(matching, ids, ignored, ties);
+            vcmin(token, matching, all);
+            const int offset = row * ArgmaxPitch;
+            if (!first) {
+                RegTensor<float> previous;
+                RegTensor<int32_t> previous_id;
+                vlds(previous, scores, offset, BRC_B32);
+                vlds(previous_id, tokens, offset, BRC_B32);
+                MaskReg higher, equal, lower_id, take;
+                vcmp_gt(higher, best, previous, one);
+                vcmp_eq(equal, best, previous, one);
+                vcmp_lt(lower_id, token, previous_id, equal);
+                por(take, higher, lower_id, one);
+                vsel(best, best, previous, take);
+                vsel(token, token, previous_id, take);
+            }
+            vsts(best, scores, offset, ONEPT_B32, one);
+            vsts(token, tokens, offset, ONEPT_B32, one);
+        }
+    }
+}
+
+template <int NT>
+__aicore__ inline void vector_streamed(__gm__ int64_t *args, int col, WorkerWinners<M> &winners, int tile)
+{
+    constexpr int Half = NT / 2;
+    using Lane = Tile<TileType::Vec, float, M, Half>;
+    Lane logits;
+    const int slot = tile % 2;
+    TASSIGN(logits, slot * LogitsSlotBytes);
+    wait_intra_block(PIPE_S, LogitsReady + 2 * slot);
+    PtoSetWaitFlag<PIPE_S, PIPE_V>();
+    const int base = args[6] + col + get_subblockid() * Half;
+    merge_tile_winners<Half>((__ubuf__ float *)logits.data(), (__ubuf__ float *)winners.scores.data(),
+                             (__ubuf__ int32_t *)winners.tokens.data(), base, args[8], tile == 0);
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    set_intra_block(PIPE_S, LogitsFree + 2 * slot);
 }
 #endif
 
@@ -265,7 +334,7 @@ __aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed, uint64_t 
         int width = size - col;
 #ifdef __DAV_CUBE__
         // The last short panel uses a different L1 layout and primes itself.
-        const bool prepare_next = Packed && width - get_block_num() * VocabTile >= VocabTile;
+        const bool prepare_next = width - get_block_num() * VocabTile >= VocabTile;
         if (width == 32) streamed_cube<32, Packed, Deep>(args, col, tile, next_primed, slabs, false, consumer);
         else if (width == 64) streamed_cube<64, Packed, Deep>(args, col, tile, next_primed, slabs, false, consumer);
         else streamed_cube<VocabTile, Packed, Deep>(args, col, tile, next_primed, slabs, prepare_next, consumer);
@@ -276,9 +345,9 @@ __aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed, uint64_t 
             else if (width == 64) consumer.template consume_vector<64>(col, tile, winners);
             else consumer.template consume_vector<VocabTile>(col, tile, winners);
         } else {
-            if (width == 32) vector<32>(args, col, winners, tile);
-            else if (width == 64) vector<64>(args, col, winners, tile);
-            else vector<VocabTile>(args, col, winners, tile);
+            if (width == 32) vector_streamed<32>(args, col, winners, tile);
+            else if (width == 64) vector_streamed<64>(args, col, winners, tile);
+            else vector_streamed<VocabTile>(args, col, winners, tile);
         }
 #endif
     }
@@ -288,6 +357,7 @@ __aicore__ inline void run_streamed(__gm__ int64_t* args, bool primed, uint64_t 
             const int free = LogitsFree + 2 * slot;
             wait_intra_block(PIPE_FIX, free);
             wait_intra_block(PIPE_FIX, free + LaneEventOffset);
+            if (args[9] == 0) wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(4 + slot));
         }
     }
     if constexpr (TileConsumer::Enabled) consumer.retire(tile);
@@ -314,6 +384,45 @@ struct LmHeadArgs {
 };
 static_assert(sizeof(LmHeadArgs) == 128);
 
+__aicore__ inline void target_vocab_join(const __gm__ LmHeadArgs& head)
+{
+#ifdef __DAV_VEC__
+    const auto& args = head.select;
+    const auto& mesh = head.mesh;
+    const int block = get_block_idx();
+    const int lane = role();
+    if (lane == 1 && block < head.rows) {
+        const auto local = fold_vocab_row(pointer<int64_t>(args.fold), block);
+        __builtin_cce_st_dev(__builtin_bit_cast(uint32_t, local.score), pointer<uint32_t>(args.scores) + block * PairWords, 0);
+        __builtin_cce_st_dev(static_cast<uint32_t>(local.token), pointer<uint32_t>(args.ids) + block * PairWords, 0);
+        __builtin_cce_st_dev(winner_bits(local), pointer<uint64_t>(args.local) + block, 0);
+    }
+    wait_vocab_workers();
+    if (lane == 1) {
+        auto* input = pointer<int32_t>(args.local);
+        if (head.rows == 1) send_one_pair(mesh, input, mesh.phase, block);
+        else send<PairWords>(mesh, input, mesh.phase, block);
+    } else if (block < head.rows) {
+        auto winner = load_winner(pointer<int32_t>(args.local) + 2 * block, true);
+        for (int peer = 0; peer < mesh.ranks; ++peer) {
+            if (peer == mesh.rank || !wait_peer(mesh, mesh.phase, peer, block)) continue;
+            const auto candidate = load_winner(payload_slot<PairWords>(mesh, mesh.phase, peer) + 2 * block, true);
+            if (candidate.score > winner.score || (candidate.score == winner.score && candidate.token < winner.token)) {
+                winner = candidate;
+            }
+        }
+        auto* score = pointer<float>(args.winner_scores) + block * PairWords;
+        auto* id = pointer<int32_t>(args.winner_ids) + block * PairWords;
+        *score = winner.score;
+        *id = winner.token;
+        dcci(score, SINGLE_CACHE_LINE);
+        dcci(id, SINGLE_CACHE_LINE);
+    }
+#endif
+    join();
+}
+
+
 // Target projection packet uses full=0. Draft callers set full=2 and bind
 // the logits directly to the following Markov invocation.
 // A nonzero slab address opts into the offline, bit-preserving repack.
@@ -337,7 +446,7 @@ __aicore__ inline void run_lm_head(const __gm__ LmHeadArgs& args, uint64_t slabs
     if (args.emit_draft_logits == 0) wait_vocab_workers();
     else join();
     if (args.emit_draft_logits == 0) {
-        vocab_join(args.select, args.mesh, args.rows, args.mesh.phase);
+        target_vocab_join(args);
     }
     finish(args.receipt, args.mesh.epoch, start);
 }
