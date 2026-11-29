@@ -13,8 +13,10 @@ import pypto.language as pl
 from .device_metadata import history_ring_to_window
 from .qkv_proj_rope import rope_prepare
 from .kv_tp8 import draft_kv_projection_tp8,draft_kv_norm_tp8
+from ..resident_layouts import DRAFTER_K_TILE as MAIN_PROJ_K_TILE
+from ..resident_layouts import DRAFTER_N_TILE as MAIN_PROJ_N_TILE
 from .entry import (
-    D,MAIN_IN,MAIN_PROJ_T_TILE,MAIN_PROJ_N_TILE,MAIN_PROJ_K_TILE,
+    D,MAIN_IN,MAIN_PROJ_T_TILE,
     DSPARK_QUERY_WIDTH,DSPARK_MOE_TOKENS,DSPARK_NOISE_TOKEN_ID,
     HC_MULT,lookup_embedding,rms_norm,
 )

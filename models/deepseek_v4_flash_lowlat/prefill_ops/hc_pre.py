@@ -13,11 +13,20 @@ from math import gcd
 
 import pypto.language as pl
 
-from config import FLASH as M, DECODE_BATCH, DECODE_SEQ, TP, PREFILL_BATCH, PREFILL_SEQ
-from rmsnorm import rms_norm_apply, rms_norm_inverse
+from models.deepseek_v4_flash_lowlat.hc_pre import _golden_a2a3_cube_linear
+
+from models.deepseek_v4_flash_lowlat.config import FLASH as M
+from models.deepseek_v4_flash_lowlat.rmsnorm_common import rms_norm_apply, rms_norm_inverse
 
 
 # Dynamic shape variables.
+
+DECODE_BATCH = 64
+DECODE_SEQ = 8
+TP = 4
+PREFILL_BATCH = 1
+PREFILL_SEQ = 512
+
 T_DYN = pl.dynamic("T_DYN")  # T = B * S
 HC_LINEAR_T_DYN = pl.dynamic("HC_LINEAR_T_DYN")
 HC_SPLIT_T_DYN = pl.dynamic("HC_SPLIT_T_DYN")
@@ -497,33 +506,6 @@ def hc_pre_norm(
     return mixed_tid
 
 
-def _golden_a2a3_cube_linear(x_flat_2d, hc_fn):
-    """Emulate the A2/A3 f32 Cube MAD reduction used by the HC projection."""
-    import torch
-
-    cube_acc_k = 4
-    group_block = 64
-    assert LINEAR_K_PER_SPLIT % cube_acc_k == 0
-    groups_per_split = LINEAR_K_PER_SPLIT // cube_acc_k
-
-    t_dim = x_flat_2d.shape[0]
-    x_groups = x_flat_2d.reshape(t_dim, 1, LINEAR_OK, groups_per_split, cube_acc_k)
-    w_groups = hc_fn.reshape(1, MIX_HC, LINEAR_OK, groups_per_split, cube_acc_k)
-    split_mixes = torch.zeros(t_dim, MIX_HC, LINEAR_OK, dtype=torch.float32)
-    for group0 in range(0, groups_per_split, group_block):
-        x_block = x_groups[..., group0:group0 + group_block, :].double()
-        w_block = w_groups[..., group0:group0 + group_block, :].double()
-        group_dots = (x_block * w_block).sum(dim=-1)
-        for group in range(group_dots.shape[-1]):
-            split_mixes = (split_mixes.double() + group_dots[..., group]).float()
-
-    # Match the kernel's ascending split order.
-    mixes = torch.zeros(t_dim, MIX_HC, dtype=torch.float32)
-    for split in range(LINEAR_OK):
-        mixes += split_mixes[..., split]
-    return mixes
-
-
 def golden_hc_pre(tensors):
     """Torch reference matching the target HC-pre reduction and nonlinearities."""
     import torch
@@ -545,7 +527,7 @@ def golden_hc_pre(tensors):
     # A2/A3 f32 Cube MAD accumulates four consecutive products before rounding
     # the updated accumulator to FP32.  Reproduce that target-defined reduction
     # instead of using Torch's different reduction tree.
-    mixes = _golden_a2a3_cube_linear(x_flat_2d, hc_fn)
+    mixes = _golden_a2a3_cube_linear(x_flat_2d, hc_fn, split_count=LINEAR_OK)
     mixes *= rsqrt
 
     pre = torch.sigmoid(mixes[..., :HC_MULT] * hc_scale[0] + hc_base[:HC_MULT]) + HC_EPS

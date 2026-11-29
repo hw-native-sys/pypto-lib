@@ -12,111 +12,54 @@
 import functools
 
 import pypto.language as pl
-from causal_cache_ready import (
-    CAUSAL_READY, CAUSAL_BLOCKS_DYN, CAUSAL_FAMILIES, CAUSAL_REQUIRED_COLS, CAUSAL_QUERY_TILE,
-    causal_tensor_specs, causal_required_prefixes, causal_query_ready, causal_layer_ready,
-)
-from echo_prefetch import (
-    ECHO_PREFETCH, ECHO_DIAGNOSTICS, ECHO_STATE_ROWS, ECHO_LAYERS, ECHO_SIGNAL_COLS,
-    ECHO_QUERY_TILE, ECHO_TOPK, ECHO_MAX_CANDIDATES,
-    echo_plan_from_histogram, echo_prefetch_kv, echo_record_exact_end,
-    echo_load_estimate, echo_commit_chunk, echo_account_query,
-)
-from projection_exchange import (
+from models.deepseek_v4_flash_lowlat.prefill_ops.projection_exchange import (
     PROJECTION_KINDS, PROJECTION_RANKS, PROJECTION_SIGNAL_ROWS,
     PROJECTION_WINDOW_COLS, PROJECTION_WINDOW_ROWS,
     projection_degree, projection_tensor_specs,
 )
-from qkv_proj_rope import kv_proj_cache_causal, kv_proj_rope_cp
+from models.deepseek_v4_flash_lowlat.prefill_ops.qkv_proj_rope import kv_proj_rope_cp
 
-from projection_weight_layout import PROJECTION_WEIGHT_LAYOUT
-from utils import checkpoint_ends_tensor
+from models.deepseek_v4_flash_lowlat.prefill_ops.projection_weight_layout import PROJECTION_WEIGHT_LAYOUT
+from models.deepseek_v4_flash_lowlat.prefill_ops.utils import checkpoint_ends_tensor
 
-from config import (
-    FLASH as M,
-    BLOCK_SIZE,
-    CSA_INNER_STATE_BLOCKS_PER_REQUEST,
-    CSA_STATE_BLOCKS_PER_REQUEST,
-    INT8_AMAX_EPS,
-    INT8_SCALE_MAX,
-    KV_ORI_BLOCK_NUM,
-    PREFILL_SEQ,
-)
+from models.deepseek_v4_flash_lowlat.config import FLASH as M, INT8_AMAX_EPS, INT8_SCALE_MAX
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_metadata import BLOCK_SIZE
 
-from prefill_compressor_ratio4 import compressor_ratio4_causal, compressor_ratio4_cp
-from prefill_indexer_compressor import prefill_indexer_compressor_causal, prefill_indexer_compressor_cp
-from prefill_compressor_ratio4 import (
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_compressor_ratio4 import compressor_ratio4_cp
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_indexer_compressor import prefill_indexer_compressor_cp
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_compressor_ratio4 import (
     CSA_STATE_BLOCK_NUM,
     CSA_STATE_BLOCK_SIZE,
     CSA_STATE_MAX_BLOCKS,
     compressor_ratio4,
     golden_prefill_compressor_ratio4,
 )
-from hc_post import golden_hc_post, hc_post
-from hc_pre import golden_hc_pre, hc_pre
-from prefill_indexer import (
-    COMPRESS_RATIO as INDEXER_COMPRESS_RATIO,
-    IDX_CACHE_BLOCK_NUM,
-    IDX_CACHE_MAX_BLOCKS,
-    INDEXER_MAX_CANDIDATES,
-    PREFILL_DENSE_TILE as INDEXER_QUERY_TILE,
-    ROPE_ROW_TILE as INDEXER_ROPE_ROW_TILE,
-    TOPK_ARENA_ROWS,
-    TOPK_PAIR_WIDTH,
-    TOPK_GROUPS_PER_QUERY,
-    _prefill_indexer_exact_tile,
-    _prefill_indexer_dense_score_echo,
-    _prefill_indexer_dense_tile,
-    gen_shared_weight,
-    golden_prefill_indexer_core,
-    prefill_indexer,
-    prefill_indexer_query,
-    prepare_indexer_query_rope,
-    topk_prefix_contract_error,
-)
-from prefill_indexer_compressor import (
+from models.deepseek_v4_flash_lowlat.hc_post_common import golden_hc_post, hc_post
+from models.deepseek_v4_flash_lowlat.prefill_ops.hc_pre import golden_hc_pre, hc_pre
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_indexer import COMPRESS_RATIO as INDEXER_COMPRESS_RATIO, IDX_CACHE_BLOCK_NUM, IDX_CACHE_MAX_BLOCKS, INDEXER_MAX_CANDIDATES, PREFILL_DENSE_TILE as INDEXER_QUERY_TILE, ROPE_ROW_TILE as INDEXER_ROPE_ROW_TILE, TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH, _prefill_indexer_dense_tile, gen_shared_weight, golden_prefill_indexer_core, prefill_indexer, prefill_indexer_query, prepare_indexer_query_rope, topk_prefix_contract_error
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_indexer_compressor import (
     INNER_STATE_BLOCK_NUM,
     INNER_STATE_BLOCK_SIZE,
     INNER_STATE_MAX_BLOCKS,
     prefill_indexer_compressor,
 )
-from prefill_metadata import (
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_metadata import (
     CHECKPOINT_TILES_DYN, CHECKPOINTS_PER_TILE,
     QUERY_START_LOC_DYN, REQUESTS_DYN,
 )
-from qkv_proj_rope import golden_qkv_proj_rope, qkv_proj_rope
-from rmsnorm import golden_rms_norm, rms_norm
-from prefill_sparse_attn import (
-    PREFILL_ATTN_BLOCKS,
-    PREFILL_ATTN_TILE,
-    PREFILL_QUERY_TILE,
-    PREFILL_QUERY_STATS_ROWS,
-    PREFILL_QUERY_BLOCKS,
-    T_PAD,
-    HEAD_TILE,
-    HEADS_PER_GROUP,
-    ROPE_DIM,
-    _prepare_sparse_attn_rope,
-    _sparse_attn_o_proj,
-    _sparse_attn_wave,
-    _sparse_gather_raw, _sparse_gather_cmp_echo, _sparse_attn_compute_wave,
-    PREFILL_RING_HEAP,
-    PREFILL_SPARSE_PAD as SPARSE_PREFILL_SPARSE_PAD,
-    SPARSE_CMP_BIAS_COLS,
-    VALID_BLOCK_MASK_COLS,
-    golden_prefill_sparse_attn,
-    sparse_attn_physical,
-)
+from models.deepseek_v4_flash_lowlat.prefill_ops.qkv_proj_rope import golden_qkv_proj_rope, qkv_proj_rope
+from models.deepseek_v4_flash_lowlat.rmsnorm_common import golden_rms_norm, rms_norm
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_sparse_attn import PREFILL_ATTN_BLOCKS, PREFILL_ATTN_TILE, PREFILL_QUERY_TILE, PREFILL_QUERY_STATS_ROWS, PREFILL_QUERY_BLOCKS, T_PAD, HEAD_TILE, HEADS_PER_GROUP, ROPE_DIM, _prepare_sparse_attn_rope, _sparse_attn_o_proj, _sparse_attn_wave, PREFILL_RING_HEAP, PREFILL_SPARSE_PAD as SPARSE_PREFILL_SPARSE_PAD, SPARSE_CMP_BIAS_COLS, VALID_BLOCK_MASK_COLS, golden_prefill_sparse_attn, sparse_attn_physical
 
 import pypto.language.distributed as pld
 
-from prefill_cp_token_allgather import (
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_cp_token_allgather import (
     PREFILL_GROUP_CAP,
     TP_SIZE,
     _parse_int_argv,
     prefill_cp_token_allgather_step,
 )
-from prefill_o_proj import (
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_o_proj import (
     O_PROJ_LOCAL_GROUPS,
     O_PROJ_SCRATCH_D,
     O_PROJ_SCRATCH_GROUPS,
@@ -128,10 +71,16 @@ from prefill_o_proj import (
     O_PROJ_WO_B_WINDOW_ROWS,
     gather_o_proj_full_weights,
 )
-from qkv_proj_rope import kv_proj_rope, q_proj_rope, rope_prepare
+from models.deepseek_v4_flash_lowlat.prefill_ops.qkv_proj_rope import kv_proj_rope, q_proj_rope, rope_prepare
 
 
 # Largest runtime token count the prefill path accepts (Issue #905 P4).
+
+CSA_INNER_STATE_BLOCKS_PER_REQUEST = 8
+CSA_STATE_BLOCKS_PER_REQUEST = 8
+KV_ORI_BLOCK_NUM = 512
+PREFILL_SEQ = 512
+
 PREFILL_MAX_TOKENS = 8192
 
 PROJECTION_D = projection_degree("csa")
@@ -191,8 +140,6 @@ CSA_CACHE_WRITE_TILE = 64
 CSA_ROPE_TILE = 8
 QUERY_PIPELINE = bool(_parse_int_argv("--prefill-query-pipeline", 0))
 INDEXER_ARENAS = _parse_int_argv("--prefill-indexer-arenas", 1)
-if ECHO_PREFETCH != 0 and INDEXER_ARENAS != 2:
-    raise ValueError("ECHO prefetch requires two independent indexer arenas")
 if INDEXER_ARENAS not in (1, 2):
     raise ValueError("Prefill indexer arenas must be one or two")
 
@@ -461,180 +408,6 @@ prefill_attention_csa = pl.jit.inline(_prefill_attention_csa)
 prefill_attention_csa_test = pl.jit(_prefill_attention_csa)
 
 
-def golden_prefill_attention_csa(tensors):
-    """Torch reference for token-major packed CSA with overlay compressor/indexer."""
-    import torch
-
-    from utils import cache_row_from_table
-
-    token_count = int(tensors["x_hc"].shape[0])
-    x_hc_flat = tensors["x_hc"].view(token_count, HC_MULT, D)
-    x_mixed = torch.zeros(token_count, D, dtype=torch.bfloat16)
-    post = torch.zeros(token_count, HC_MULT, dtype=torch.float32)
-    comb = torch.zeros(token_count, HC_MULT * HC_MULT, dtype=torch.float32)
-    golden_hc_pre(
-        {
-            "x": x_hc_flat,
-            "hc_fn": tensors["hc_attn_fn"],
-            "hc_scale": tensors["hc_attn_scale"],
-            "hc_base": tensors["hc_attn_base"],
-            "x_mixed": x_mixed,
-            "post": post,
-            "comb": comb,
-        }
-    )
-
-    q = torch.zeros(token_count, H, HEAD_DIM, dtype=torch.bfloat16)
-    kv = torch.zeros(token_count, HEAD_DIM, dtype=torch.bfloat16)
-    qr = torch.zeros(token_count, Q_LORA, dtype=torch.int8)
-    qr_scale = torch.zeros(token_count, 1, dtype=torch.float32)
-    x_normed = golden_rms_norm(x_mixed, tensors["attn_norm_w"])
-    rope_cos_t = tensors["freqs_cos"].contiguous()
-    rope_sin_t = tensors["freqs_sin"].contiguous()
-    golden_qkv_proj_rope(
-        {
-            "x": x_normed.view(token_count, D),
-            "wq_a": tensors["wq_a"],
-            "wq_b": tensors["wq_b"],
-            "wq_b_scale": tensors["wq_b_scale"],
-            "wkv": tensors["wkv"],
-            "rope_cos": rope_cos_t,
-            "rope_sin": rope_sin_t,
-            "gamma_cq": tensors["gamma_cq"],
-            "gamma_ckv": tensors["gamma_ckv"],
-            "q": q,
-            "kv": kv,
-            "qr": qr,
-            "qr_scale": qr_scale,
-        }
-    )
-
-    query_start_loc = tensors["query_start_loc"]
-    for request in range(query_start_loc.numel() - 1):
-        request_start = int(query_start_loc[request].item())
-        request_end = int(query_start_loc[request + 1].item())
-        if request_end <= request_start:
-            continue
-        request_rows = slice(request_start, request_end)
-        golden_prefill_compressor_ratio4(
-            {
-                "x": x_normed[request_rows].view(request_end - request_start, D),
-                "compress_state": tensors["compress_state"],
-                "compress_state_block_table": tensors["compress_state_block_table"][request : request + 1],
-                "wkv": tensors["cmp_wkv"],
-                "wgate": tensors["cmp_wgate"],
-                "ape": tensors["cmp_ape"],
-                "norm_w": tensors["cmp_norm_w"],
-                "cmp_freqs_cos": tensors["cmp_freqs_cos"][request_rows],
-                "cmp_freqs_sin": tensors["cmp_freqs_sin"][request_rows],
-                "cmp_kv": tensors["cmp_kv"],
-                "position_ids": tensors["position_ids"][request_rows],
-                "state_checkpoint_ends": tensors["state_checkpoint_ends"][request : request + 1],
-                "cmp_slot_mapping": tensors["cmp_slot_mapping"][request_rows],
-                "state_slot_mapping": tensors["state_slot_mapping"][request_rows],
-            }
-        )
-    idx_cos = rope_cos_t[:, :HALF_ROPE].float().contiguous()
-    idx_sin = rope_sin_t[:, :HALF_ROPE].float().contiguous()
-    cmp_topk_indices = golden_prefill_indexer_core(
-        {
-            "x": x_normed.view(token_count, D),
-            "query_start_loc": tensors["query_start_loc"],
-            "state_checkpoint_ends": tensors["state_checkpoint_ends"],
-            "qr": qr,
-            "qr_scale": qr_scale,
-            "wq_b": tensors["idx_wq_b"],
-            "wq_b_scale": tensors["idx_wq_b_scale"],
-            "weights_proj": tensors["idx_weights_proj"],
-            "cos": idx_cos,
-            "sin": idx_sin,
-            "cmp_freqs_cos": tensors["cmp_freqs_cos"],
-            "cmp_freqs_sin": tensors["cmp_freqs_sin"],
-            "hadamard": tensors["hadamard_idx"],
-            "inner_compress_state": tensors["inner_compress_state"],
-            "inner_compress_state_block_table": tensors["inner_compress_state_block_table"],
-            "inner_wkv": tensors["inner_wkv"],
-            "inner_wgate": tensors["inner_wgate"],
-            "inner_ape": tensors["inner_ape"],
-            "inner_norm_w": tensors["inner_norm_w"],
-            "idx_kv_cache": tensors["idx_kv_cache"],
-            "idx_kv_scale": tensors["idx_kv_scale"],
-            "idx_block_table": tensors["idx_block_table"],
-            "position_ids": tensors["position_ids"],
-            "local_request_ids": tensors["local_request_ids"],
-            "idx_slot_mapping": tensors["idx_slot_mapping"],
-            "inner_state_slot_mapping": tensors["inner_state_slot_mapping"],
-        }
-    )
-
-    kv_cache_in = tensors["kv_cache"].clone()
-    kv_cache_flat = kv_cache_in.view(CSA_ORI_BLOCK_NUM * BLOCK_SIZE, HEAD_DIM)
-    for t in range(token_count):
-        dst_row = int(tensors["ori_slot_mapping"][t].item())
-        if dst_row >= 0:
-            kv_cache_flat[dst_row, :] = kv[t]
-
-    def assemble_swa_indices():
-        swa_idx = torch.full((token_count, WIN), -1, dtype=torch.int32)
-        pos = tensors["position_ids"]
-        ori_table = tensors["ori_block_table"]
-        request_ids = tensors["local_request_ids"]
-        for t in range(token_count):
-            request_id = int(request_ids[t].item())
-            if request_id < 0:
-                continue
-            abs_pos = int(pos[t].item())
-            window_valid = min(WIN, abs_pos + 1)
-            key_start_abs = abs_pos + 1 - window_valid
-            for k, key_abs in enumerate(range(key_start_abs, abs_pos + 1)):
-                row = cache_row_from_table(ori_table[request_id], key_abs)
-                if row >= 0:
-                    swa_idx[t, k] = row
-        return swa_idx
-
-    contract_error = topk_prefix_contract_error(
-        cmp_topk_indices,
-        tensors["position_ids"],
-    )
-    if contract_error:
-        raise AssertionError(f"prefill indexer top-k contract failed: {contract_error}")
-    swa_indices = assemble_swa_indices()
-    cmp_indices = cmp_topk_indices.clone()
-    attn_out = torch.zeros(token_count, D, dtype=torch.bfloat16)
-    golden_prefill_sparse_attn(
-        {
-            "q": q,
-            "ori_kv": kv_cache_in,
-            "swa_indices": swa_indices,
-            "cmp_kv": tensors["cmp_kv"],
-            "cmp_block_table": tensors["cmp_block_table"],
-            "local_request_ids": tensors["local_request_ids"],
-            "cmp_indices": cmp_indices,
-            "attn_sink": tensors["attn_sink"],
-            "freqs_cos": rope_cos_t,
-            "freqs_sin": rope_sin_t,
-            "wo_a": tensors["wo_a"],
-            "wo_b": tensors["wo_b"],
-            "wo_b_scale": tensors["wo_b_scale"],
-            "attn_out": attn_out,
-        }
-    )
-
-    tensors["kv_cache"][:] = kv_cache_in
-
-    y = torch.zeros(token_count, HC_MULT, D, dtype=torch.float32)
-    golden_hc_post(
-        {
-            "x": attn_out,
-            "residual": tensors["x_hc"],
-            "post": post,
-            "comb": comb,
-            "y": y,
-        }
-    )
-    tensors["x_out"][:] = y
-
-
 @functools.lru_cache(maxsize=None)
 def _state_block_table(max_blocks, physical_blocks):
     """Constant scrambled state block table [max_blocks]."""
@@ -651,7 +424,7 @@ def build_tensor_specs(
 ):
     import torch
     from golden import TensorSpec
-    from utils import (
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import (
         int8_quant_per_row,
         pack_nz,
         prefill_state_fixture,
@@ -1129,332 +902,6 @@ def _quant_w_per_output_channel_local(w):
 
 
 @pl.jit.inline(auto_scope=False)
-def _echo_query_wave(
-    scores: pl.Tensor,
-    pairs: pl.Tensor,
-    histogram: pl.Tensor,
-    plan_indices: pl.Tensor,
-    logical_map: pl.Tensor,
-    counts: pl.Tensor,
-    prefetched: pl.Tensor,
-    q: pl.Tensor,
-    kv_cache: pl.Tensor,
-    swa_indices: pl.Tensor,
-    cmp_kv: pl.Tensor,
-    cmp_block_table: pl.Tensor,
-    request_ids: pl.Tensor,
-    topk: pl.Tensor,
-    valid_block_mask: pl.Tensor,
-    attn_sink: pl.Tensor,
-    rows: pl.Scalar[pl.INDEX],
-    packed: pl.Tensor,
-    kv: pl.Tensor,
-    bias: pl.Tensor,
-    mi: pl.Tensor,
-    li: pl.Tensor,
-    oi: pl.Tensor,
-    rope_cos: pl.Tensor,
-    rope_sin: pl.Tensor,
-    rope_swap: pl.Tensor,
-    position_ids: pl.Tensor,
-    estimate: pl.Tensor,
-    record: pl.Tensor,
-    diagnostics: pl.Tensor,
-    layer: pl.Scalar[pl.INT32],
-    rank: pl.Scalar[pl.INT32],
-    epoch: pl.Scalar[pl.INT32],
-    query_epoch: pl.Scalar[pl.INT32],
-    query_base: pl.Scalar[pl.INDEX],
-    dense_base: pl.Scalar[pl.INDEX],
-    query_rows: pl.Scalar[pl.INDEX],
-    score_ready: pl.Scalar[pl.TASK_ID],
-    slot_retired: pl.Scalar[pl.TASK_ID],
-    packed_ready: pl.Scalar[pl.TASK_ID],
-    prior_compute: pl.Scalar[pl.TASK_ID],
-):
-    planned = echo_plan_from_histogram(scores, position_ids, request_ids, estimate, histogram, plan_indices, logical_map, counts, score_ready, slot_retired, query_base, query_rows, query_epoch)
-    prefetched_ready = echo_prefetch_kv(plan_indices, logical_map, counts, prefetched, cmp_kv, cmp_block_table, request_ids, query_base, query_rows, planned)
-    exact = _prefill_indexer_exact_tile(position_ids, request_ids, scores, pairs, topk, score_ready, query_base, query_rows)
-    recorded_value = echo_record_exact_end(pairs, position_ids, request_ids, record, query_base, query_rows, rank, epoch, pl.const(TOPK_GROUPS_PER_QUERY, pl.INDEX), exact)
-    recorded = pl.system.task_dummy(deps=[recorded_value, planned])
-    gather_ready = pl.system.task_dummy(deps=[exact, prefetched_ready, slot_retired, packed_ready])
-    raw_ready = _sparse_gather_raw(q, kv_cache, swa_indices, topk, valid_block_mask, request_ids, kv, bias, gather_ready, query_base, rows)
-    fill_ready = _sparse_gather_cmp_echo(q, cmp_kv, cmp_block_table, request_ids, topk, valid_block_mask, kv, prefetched, logical_map, counts, query_epoch, gather_ready, query_base, rows)
-    merged = _sparse_attn_compute_wave(q, kv, bias, valid_block_mask, attn_sink, packed, mi, li, oi, rope_cos, rope_sin, rope_swap, raw_ready, fill_ready, prior_compute, query_base, dense_base, rows)
-    retired = merged
-    if ECHO_DIAGNOSTICS != 0:
-        retired = echo_account_query(counts, diagnostics, layer * 2 + epoch % 2, query_rows, merged)
-    return merged, recorded, retired
-
-
-@pl.jit.inline(auto_scope=False)
-def _prefill_csa_echo_schedule(
-    x: pl.Tensor,
-    qr: pl.Tensor,
-    qr_scale: pl.Tensor,
-    idx_wq_b: pl.Tensor,
-    idx_wq_b_scale: pl.Tensor,
-    weights_proj: pl.Tensor,
-    idx_cos: pl.Tensor,
-    idx_sin: pl.Tensor,
-    hadamard: pl.Tensor,
-    idx_kv_cache: pl.Tensor,
-    idx_kv_scale: pl.Tensor,
-    idx_block_table: pl.Tensor,
-    position_ids: pl.Tensor,
-    request_ids: pl.Tensor,
-    q: pl.Tensor,
-    kv_cache: pl.Tensor,
-    swa_indices: pl.Tensor,
-    cmp_kv: pl.Tensor,
-    cmp_block_table: pl.Tensor,
-    valid_block_mask: pl.Tensor,
-    attn_sink: pl.Tensor,
-    freqs_cos: pl.Tensor,
-    freqs_sin: pl.Tensor,
-    wo_a: pl.Tensor,
-    wo_b: pl.Tensor,
-    wo_b_scale: pl.Tensor,
-    attn_out: pl.Tensor,
-    scores: pl.Tensor[[INDEXER_QUERY_TILE, INDEXER_MAX_CANDIDATES], pl.FP32],
-    pairs: pl.Tensor[[TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], pl.FP32],
-    next_scores: pl.Tensor[[INDEXER_QUERY_TILE, INDEXER_MAX_CANDIDATES], pl.FP32],
-    next_pairs: pl.Tensor[[TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], pl.FP32],
-    echo_state: pld.DistributedTensor[[ECHO_STATE_ROWS, 16], pl.FP32],
-    echo_signal: pld.DistributedTensor[[ECHO_LAYERS, ECHO_SIGNAL_COLS], pl.INT32],
-    echo_diagnostics: pl.Tensor,
-    echo_layer: pl.Scalar[pl.INT32],
-    echo_rank: pl.Scalar[pl.INT32],
-    echo_epoch: pl.Scalar[pl.INT32],
-    echo_first_chunk: pl.Scalar[pl.INT32],
-    cache_ready: pl.Scalar[pl.TASK_ID],
-    o_proj_weight_dep: pl.Scalar[pl.TASK_ID],
-    causal_signal: pld.DistributedTensor[[CAUSAL_FAMILIES, 1], pl.INT32],
-    causal_required: pl.Tensor[[CAUSAL_BLOCKS_DYN, CAUSAL_REQUIRED_COLS], pl.INT32],
-    causal_epoch_base: pl.Scalar[pl.INT32],
-):
-    """Pipeline exact index selection, double-buffered gather, and ordered attention."""
-    rows = pl.tensor.dim(x, 0)
-    x = pl.reshape(x, [rows, D])
-    qr = pl.reshape(qr, [rows, Q_LORA])
-    qr_scale = pl.reshape(qr_scale, [rows, 1])
-    idx_cos = pl.reshape(idx_cos, [rows, HALF_ROPE])
-    idx_sin = pl.reshape(idx_sin, [rows, HALF_ROPE])
-    position_ids = pl.reshape(position_ids, [rows])
-    request_ids = pl.reshape(request_ids, [rows])
-    q = pl.reshape(q, [rows, H, HEAD_DIM])
-    swa_indices = pl.reshape(swa_indices, [rows, WIN])
-    valid_block_mask = pl.reshape(valid_block_mask, [rows, VALID_BLOCK_MASK_COLS])
-    freqs_cos = pl.reshape(freqs_cos, [rows, ROPE_HEAD_DIM])
-    freqs_sin = pl.reshape(freqs_sin, [rows, ROPE_HEAD_DIM])
-    attn_out = pl.reshape(attn_out, [rows, D])
-    topk = pl.create_tensor([rows, IDX_TOPK], dtype=pl.INT32, manual_dep=True)
-    dup_idx = pl.create_tensor([1, ROPE_HEAD_DIM], dtype=pl.INT32)
-    swap_idx = pl.create_tensor([INDEXER_ROPE_ROW_TILE, ROPE_HEAD_DIM], dtype=pl.INT32)
-    sign = pl.create_tensor([1, ROPE_HEAD_DIM], dtype=pl.FP32)
-    indexer_ready = prepare_indexer_query_rope(dup_idx, swap_idx, sign, cache_ready)
-    estimate = pl.create_tensor([2], dtype=pl.FP32)
-    estimate_ready = echo_load_estimate(echo_state, estimate, echo_diagnostics, echo_layer, echo_first_chunk, echo_epoch, indexer_ready)
-    record = pl.create_tensor([1, 16], dtype=pl.FP32)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="echo_record_init", deps=[estimate_ready]) as record_init:
-        zero = pl.tile.full([1, 16], dtype=pl.FP32, value=0.0)
-        pl.tile.write(zero, [0, 0], pl.const(-1.0, pl.FP32))
-        pl.tile.write(zero, [0, 3], pl.cast(echo_epoch, pl.FP32))
-        pl.store(zero, [0, 0], record)
-    indexer_ready = record_init
-    last_record = pl.array.create(1, pl.TASK_ID)
-    last_record[0] = record_init
-    last_projection = pl.array.create(1, pl.TASK_ID)
-    last_projection[0] = record_init
-    selection_retired = pl.array.create(INDEXER_ARENAS, pl.TASK_ID)
-    for arena in pl.unroll(INDEXER_ARENAS):
-        selection_retired[arena] = indexer_ready
-    selected = pl.array.create(1, pl.TASK_ID)
-    selected[0] = indexer_ready
-
-    # Two gather slots, retired by their respective attention consumers.
-    kv_rows = PREFILL_QUERY_TILE * SPARSE_PREFILL_SPARSE_PAD
-    kv_slots = pl.create_tensor([2 * kv_rows, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
-    bias_slots = pl.create_tensor([2 * PREFILL_QUERY_TILE, SPARSE_PREFILL_SPARSE_PAD], dtype=pl.FP32, manual_dep=True)
-    mi_slots = pl.create_tensor([2 * PREFILL_QUERY_STATS_ROWS, 1], dtype=pl.FP32, manual_dep=True)
-    li_slots = pl.create_tensor([2 * PREFILL_QUERY_STATS_ROWS, 1], dtype=pl.FP32, manual_dep=True)
-    oi_slots = pl.create_tensor([2 * PREFILL_QUERY_STATS_ROWS, HEAD_DIM], dtype=pl.FP32, manual_dep=True)
-    consumed = pl.array.create(2, pl.TASK_ID)
-    consumed[0] = cache_ready
-    consumed[1] = cache_ready
-    computed = pl.array.create(1, pl.TASK_ID)
-    computed[0] = cache_ready
-
-    echo_histogram_0 = pl.create_tensor([ECHO_QUERY_TILE, 256], dtype=pl.FP32, manual_dep=True)
-    echo_indices_0 = pl.create_tensor([ECHO_QUERY_TILE, ECHO_TOPK], dtype=pl.INT32, manual_dep=True)
-    echo_map_0 = pl.create_tensor([ECHO_QUERY_TILE, ECHO_MAX_CANDIDATES], dtype=pl.INT32, manual_dep=True)
-    echo_counts_0 = pl.create_tensor([ECHO_QUERY_TILE, 16], dtype=pl.INT32, manual_dep=True)
-    echo_prefetched_0 = pl.create_tensor([ECHO_QUERY_TILE * ECHO_TOPK, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
-    echo_histogram_1 = pl.create_tensor([ECHO_QUERY_TILE, 256], dtype=pl.FP32, manual_dep=True)
-    echo_indices_1 = pl.create_tensor([ECHO_QUERY_TILE, ECHO_TOPK], dtype=pl.INT32, manual_dep=True)
-    echo_map_1 = pl.create_tensor([ECHO_QUERY_TILE, ECHO_MAX_CANDIDATES], dtype=pl.INT32, manual_dep=True)
-    echo_counts_1 = pl.create_tensor([ECHO_QUERY_TILE, 16], dtype=pl.INT32, manual_dep=True)
-    echo_prefetched_1 = pl.create_tensor([ECHO_QUERY_TILE * ECHO_TOPK, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
-
-    for tile_base in pl.range(0, rows, T_PAD):
-        with pl.scope():
-            tile_rows = pl.min(T_PAD, rows - tile_base)
-            packed = pl.create_tensor([O_GROUPS * T_PAD * HEADS_PER_GROUP, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
-            with pl.spmd(O_GROUPS * T_PAD * HEADS_PER_GROUP // PREFILL_QUERY_TILE, name_hint="prefill_csa_pipeline_packed_init") as packed_ready:
-                packed_row = pl.tile.get_block_idx() * PREFILL_QUERY_TILE
-                packed[packed_row : packed_row + PREFILL_QUERY_TILE, :] = pl.full([PREFILL_QUERY_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
-            rope_cos = pl.create_tensor([T_PAD, ROPE_DIM], dtype=pl.FP32, manual_dep=True)
-            rope_sin = pl.create_tensor([T_PAD, ROPE_DIM], dtype=pl.FP32, manual_dep=True)
-            rope_swap = pl.create_tensor([HEAD_TILE, ROPE_DIM], dtype=pl.INT32, manual_dep=True)
-            rope_ready = _prepare_sparse_attn_rope(
-                freqs_cos, freqs_sin, rope_cos, rope_sin, rope_swap, tile_base, tile_rows, packed_ready,
-            )
-            computed[0] = pl.system.task_dummy(deps=[computed[0], rope_ready])
-            for block in pl.unroll(PREFILL_QUERY_BLOCKS):
-                dense_base = block * PREFILL_QUERY_TILE
-                query_base = tile_base + dense_base
-                if dense_base < tile_rows:
-                    query_rows = pl.min(PREFILL_QUERY_TILE, tile_rows - dense_base)
-                    arena = block % INDEXER_ARENAS
-                    lane = block % 2
-                    selected[0] = selection_retired[arena]
-                    arena_prior = selected[0]
-                    if CAUSAL_READY:
-                        arena_prior = causal_query_ready(
-                            causal_signal, causal_required, causal_epoch_base,
-                            query_base // CAUSAL_QUERY_TILE, arena_prior,
-                        )
-                    if INDEXER_ARENAS == 2:
-                        if arena == 0:
-                            score_ready = _prefill_indexer_dense_score_echo(
-                                x, qr, qr_scale, idx_wq_b, idx_wq_b_scale, weights_proj, idx_cos, idx_sin, hadamard,
-                                dup_idx, swap_idx, sign, idx_kv_cache, idx_kv_scale, idx_block_table, request_ids, position_ids,
-                                scores, echo_histogram_0, estimate, arena_prior, query_base, query_rows,
-                            )
-                            selected[0] = score_ready
-                        else:
-                            score_ready = _prefill_indexer_dense_score_echo(
-                                x, qr, qr_scale, idx_wq_b, idx_wq_b_scale, weights_proj, idx_cos, idx_sin, hadamard,
-                                dup_idx, swap_idx, sign, idx_kv_cache, idx_kv_scale, idx_block_table, request_ids, position_ids,
-                                next_scores, echo_histogram_1, estimate, arena_prior, query_base, query_rows,
-                            )
-                            selected[0] = score_ready
-                    else:
-                        score_ready = _prefill_indexer_dense_score_echo(
-                            x, qr, qr_scale, idx_wq_b, idx_wq_b_scale, weights_proj, idx_cos, idx_sin, hadamard,
-                            dup_idx, swap_idx, sign, idx_kv_cache, idx_kv_scale, idx_block_table, request_ids, position_ids,
-                            scores, echo_histogram_0, estimate, arena_prior, query_base, query_rows,
-                        )
-                        selected[0] = score_ready
-                    kv = pl.slice(kv_slots, [kv_rows, HEAD_DIM], [lane * kv_rows, 0])
-                    bias = pl.slice(bias_slots, [PREFILL_QUERY_TILE, SPARSE_PREFILL_SPARSE_PAD], [lane * PREFILL_QUERY_TILE, 0])
-                    mi = pl.slice(mi_slots, [PREFILL_QUERY_STATS_ROWS, 1], [lane * PREFILL_QUERY_STATS_ROWS, 0])
-                    li = pl.slice(li_slots, [PREFILL_QUERY_STATS_ROWS, 1], [lane * PREFILL_QUERY_STATS_ROWS, 0])
-                    oi = pl.slice(oi_slots, [PREFILL_QUERY_STATS_ROWS, HEAD_DIM], [lane * PREFILL_QUERY_STATS_ROWS, 0])
-                    score_ready = selected[0]
-                    slot_retired = consumed[lane]
-                    prior_compute = computed[0]
-                    query_epoch = pl.cast(query_base // ECHO_QUERY_TILE + 1, pl.INT32)
-                    if lane == 0:
-                        merged, recorded, retired = _echo_query_wave(
-                            scores, pairs, echo_histogram_0, echo_indices_0, echo_map_0, echo_counts_0, echo_prefetched_0,
-                            q, kv_cache, swa_indices, cmp_kv, cmp_block_table, request_ids, topk,
-                            valid_block_mask, attn_sink, rows, packed, kv, bias, mi, li, oi,
-                            rope_cos, rope_sin, rope_swap, position_ids, estimate, record, echo_diagnostics,
-                            echo_layer, echo_rank, echo_epoch, query_epoch, query_base, dense_base, query_rows,
-                            score_ready, slot_retired, packed_ready, prior_compute,
-                        )
-                    else:
-                        merged, recorded, retired = _echo_query_wave(
-                            next_scores, next_pairs, echo_histogram_1, echo_indices_1, echo_map_1, echo_counts_1, echo_prefetched_1,
-                            q, kv_cache, swa_indices, cmp_kv, cmp_block_table, request_ids, topk,
-                            valid_block_mask, attn_sink, rows, packed, kv, bias, mi, li, oi,
-                            rope_cos, rope_sin, rope_swap, position_ids, estimate, record, echo_diagnostics,
-                            echo_layer, echo_rank, echo_epoch, query_epoch, query_base, dense_base, query_rows,
-                            score_ready, slot_retired, packed_ready, prior_compute,
-                        )
-                    selection_retired[arena] = recorded
-                    last_record[0] = recorded
-                    consumed[lane] = retired
-                    computed[0] = merged
-            heads_ready = computed[0]
-            projected = _sparse_attn_o_proj(
-                packed, wo_a, wo_b, wo_b_scale, attn_out, tile_base, tile_rows,
-                heads_ready, o_proj_weight_dep,
-            )
-            last_projection[0] = projected
-    record_ready = last_record[0]
-    if ECHO_DIAGNOSTICS != 0:
-        record_ready = pl.system.task_dummy(deps=[record_ready, consumed[0], consumed[1]])
-    committed = echo_commit_chunk(echo_state, echo_signal, record, estimate, echo_diagnostics, echo_layer, echo_rank, echo_epoch, echo_first_chunk, record_ready)
-    final_projection = last_projection[0]
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="echo_layer_retired", deps=[committed, final_projection, consumed[0], consumed[1]]):
-        if rows > 0:
-            value = pl.read(attn_out, [0, 0])
-            pl.write(attn_out, [0, 0], value)
-    return attn_out
-
-
-
-@pl.jit.inline(auto_scope=False)
-def prefill_csa_echo_pipeline(
-    x: pl.Tensor,
-    qr: pl.Tensor,
-    qr_scale: pl.Tensor,
-    idx_wq_b: pl.Tensor,
-    idx_wq_b_scale: pl.Tensor,
-    weights_proj: pl.Tensor,
-    idx_cos: pl.Tensor,
-    idx_sin: pl.Tensor,
-    hadamard: pl.Tensor,
-    idx_kv_cache: pl.Tensor,
-    idx_kv_scale: pl.Tensor,
-    idx_block_table: pl.Tensor,
-    position_ids: pl.Tensor,
-    request_ids: pl.Tensor,
-    q: pl.Tensor,
-    kv_cache: pl.Tensor,
-    swa_indices: pl.Tensor,
-    cmp_kv: pl.Tensor,
-    cmp_block_table: pl.Tensor,
-    valid_block_mask: pl.Tensor,
-    attn_sink: pl.Tensor,
-    freqs_cos: pl.Tensor,
-    freqs_sin: pl.Tensor,
-    wo_a: pl.Tensor,
-    wo_b: pl.Tensor,
-    wo_b_scale: pl.Tensor,
-    attn_out: pl.Tensor,
-    echo_state: pld.DistributedTensor[[ECHO_STATE_ROWS, 16], pl.FP32],
-    echo_signal: pld.DistributedTensor[[ECHO_LAYERS, ECHO_SIGNAL_COLS], pl.INT32],
-    echo_diagnostics: pl.Tensor,
-    echo_layer: pl.Scalar[pl.INT32],
-    echo_rank: pl.Scalar[pl.INT32],
-    echo_epoch: pl.Scalar[pl.INT32],
-    echo_first_chunk: pl.Scalar[pl.INT32],
-    cache_ready: pl.Scalar[pl.TASK_ID],
-    o_proj_weight_dep: pl.Scalar[pl.TASK_ID],
-    causal_signal: pld.DistributedTensor[[CAUSAL_FAMILIES, 1], pl.INT32],
-    causal_required: pl.Tensor[[CAUSAL_BLOCKS_DYN, CAUSAL_REQUIRED_COLS], pl.INT32],
-    causal_epoch_base: pl.Scalar[pl.INT32],
-):
-    scores = pl.create_tensor([INDEXER_QUERY_TILE, INDEXER_MAX_CANDIDATES], dtype=pl.FP32, manual_dep=True)
-    pairs = pl.create_tensor([TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], dtype=pl.FP32, manual_dep=True)
-    next_scores = pl.create_tensor([INDEXER_QUERY_TILE, INDEXER_MAX_CANDIDATES], dtype=pl.FP32, manual_dep=True)
-    next_pairs = pl.create_tensor([TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], dtype=pl.FP32, manual_dep=True)
-    _prefill_csa_echo_schedule(
-        x, qr, qr_scale, idx_wq_b, idx_wq_b_scale, weights_proj, idx_cos, idx_sin, hadamard,
-        idx_kv_cache, idx_kv_scale, idx_block_table, position_ids, request_ids, q, kv_cache,
-        swa_indices, cmp_kv, cmp_block_table, valid_block_mask, attn_sink, freqs_cos, freqs_sin,
-        wo_a, wo_b, wo_b_scale, attn_out, scores, pairs, next_scores, next_pairs,
-        echo_state, echo_signal, echo_diagnostics, echo_layer, echo_rank, echo_epoch, echo_first_chunk,
-        cache_ready, o_proj_weight_dep,
-        causal_signal, causal_required, causal_epoch_base,
-    )
-    return attn_out
-
-
-@pl.jit.inline(auto_scope=False)
 def _prefill_csa_pipeline_schedule(
     x: pl.Tensor,
     qr: pl.Tensor,
@@ -1717,14 +1164,6 @@ def prefill_attention_csa_cp_core(
     projection_peers: pl.Tensor[[PROJECTION_RANKS], pl.INT32],
     projection_epochs: pl.Array[PROJECTION_KINDS, pl.INT32],
     projection_rank: pl.Scalar[pl.INT32],
-    causal_ready_signal: pld.DistributedTensor[[CAUSAL_FAMILIES, 1], pl.INT32],
-    causal_epoch_base: pl.Scalar[pl.INT32],
-    echo_state: pld.DistributedTensor[[ECHO_STATE_ROWS, 16], pl.FP32],
-    echo_signal: pld.DistributedTensor[[ECHO_LAYERS, ECHO_SIGNAL_COLS], pl.INT32],
-    echo_diagnostics: pl.Tensor[[2 * ECHO_LAYERS, 16], pl.FP32],
-    echo_layer: pl.Scalar[pl.INT32],
-    echo_epoch: pl.Scalar[pl.INT32],
-    echo_first_chunk: pl.Scalar[pl.INT32],
 ):
     """CSA attention body: local queries/indexer and replicated full KV state."""
     q_dim = pl.tensor.dim(x_normed_local, 0)
@@ -1745,57 +1184,31 @@ def prefill_attention_csa_cp_core(
     kv_swap_idx = pl.create_tensor([kv_dim, ROPE_HEAD_DIM], dtype=pl.INT32)
     rope_prepare(freqs_cos_full, freqs_sin_full, kv_cos_il, kv_sin_signed, kv_swap_idx)
 
-    causal_completions = pl.array.create(4, pl.TASK_ID)
-    for causal_stage in pl.unroll(4):
-        causal_completions[causal_stage] = late_dep
-    causal_required = pl.create_tensor([(q_dim + CAUSAL_QUERY_TILE - 1) // CAUSAL_QUERY_TILE, CAUSAL_REQUIRED_COLS], dtype=pl.INT32)
-    if CAUSAL_READY:
-        causal_metadata_ready = causal_required_prefixes(
-            query_start_loc, position_ids_full, position_ids_local, local_request_ids,
-            causal_required, late_dep, COMPRESS_RATIO, True,
+    kv_full = pl.create_tensor([kv_dim, HEAD_DIM], dtype=pl.BF16)
+    if PROJECTION_D < 8:
+        kv_proj_rope_cp(
+            x_normed_full, wkv, gamma_ckv, kv_cos_il, kv_sin_signed, kv_swap_idx, kv_full, late_dep,
+            projection_window, projection_prepared, projection_ready, projection_consumed, projection_peers,
+            projection_epochs, projection_rank, 1, PROJECTION_D,
         )
-        causal_completions[0] = causal_metadata_ready
-        causal_raw_complete = kv_proj_cache_causal(
-            x_normed_full, wkv, gamma_ckv, kv_cos_il, kv_sin_signed, kv_swap_idx,
-            kv_cache, ori_slot_mapping_full, causal_ready_signal, projection_rank, late_dep,
-        )
-        causal_completions[1] = causal_raw_complete
     else:
-        kv_full = pl.create_tensor([kv_dim, HEAD_DIM], dtype=pl.BF16)
-        if PROJECTION_D < 8:
-            kv_proj_rope_cp(
-                x_normed_full, wkv, gamma_ckv, kv_cos_il, kv_sin_signed, kv_swap_idx, kv_full, late_dep,
-                projection_window, projection_prepared, projection_ready, projection_consumed, projection_peers,
-                projection_epochs, projection_rank, 1, PROJECTION_D,
-            )
-        else:
-            kv_proj_rope(x_normed_full, wkv, gamma_ckv, kv_cos_il, kv_sin_signed, kv_swap_idx, kv_full, late_dep)
+        kv_proj_rope(x_normed_full, wkv, gamma_ckv, kv_cos_il, kv_sin_signed, kv_swap_idx, kv_full, late_dep)
 
-        ori_block_num = pl.tensor.dim(kv_cache, 0)
-        ori_cache_rows = ori_block_num * BLOCK_SIZE
-        kv_cache_flat = pl.reshape(kv_cache, [ori_cache_rows, HEAD_DIM])
-        cache_write_blocks = (kv_dim + CSA_CACHE_WRITE_TILE - 1) // CSA_CACHE_WRITE_TILE
-        for prep_block in pl.spmd(cache_write_blocks, name_hint="prefill_csa_cp_cache_write"):
-            prep_base = prep_block * CSA_CACHE_WRITE_TILE
-            for prep_offset in pl.range(CSA_CACHE_WRITE_TILE):
-                write_t = prep_base + prep_offset
-                if write_t < kv_dim:
-                    write_row_raw = pl.read(ori_slot_mapping_full, [write_t])
-                    if write_row_raw >= 0:
-                        write_row = pl.cast(write_row_raw, pl.INDEX)
-                        kv_cache_flat[write_row : write_row + 1, :] = kv_full[write_t : write_t + 1, :]
+    ori_block_num = pl.tensor.dim(kv_cache, 0)
+    ori_cache_rows = ori_block_num * BLOCK_SIZE
+    kv_cache_flat = pl.reshape(kv_cache, [ori_cache_rows, HEAD_DIM])
+    cache_write_blocks = (kv_dim + CSA_CACHE_WRITE_TILE - 1) // CSA_CACHE_WRITE_TILE
+    for prep_block in pl.spmd(cache_write_blocks, name_hint="prefill_csa_cp_cache_write"):
+        prep_base = prep_block * CSA_CACHE_WRITE_TILE
+        for prep_offset in pl.range(CSA_CACHE_WRITE_TILE):
+            write_t = prep_base + prep_offset
+            if write_t < kv_dim:
+                write_row_raw = pl.read(ori_slot_mapping_full, [write_t])
+                if write_row_raw >= 0:
+                    write_row = pl.cast(write_row_raw, pl.INDEX)
+                    kv_cache_flat[write_row : write_row + 1, :] = kv_full[write_t : write_t + 1, :]
 
-    if CAUSAL_READY:
-        causal_compressed_complete = compressor_ratio4_causal(
-            x_normed_full, query_start_loc, state_checkpoint_ends,
-            compress_state, compress_state_block_table,
-            cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
-            cmp_freqs_cos_full, cmp_freqs_sin_full,
-            cmp_kv, position_ids_full, cmp_slot_mapping_full, state_slot_mapping_full,
-            causal_ready_signal, projection_rank, late_dep,
-        )
-        causal_completions[2] = causal_compressed_complete
-    elif PROJECTION_D < 8:
+    if PROJECTION_D < 8:
         compressor_ratio4_cp(
             x_normed_full,
             query_start_loc, state_checkpoint_ends,
@@ -1819,19 +1232,7 @@ def prefill_attention_csa_cp_core(
 
     # Gathered-stream indexer cache with global positions and mappings.
     indexer_cache_ready = pl.array.create(1, pl.TASK_ID)
-    if CAUSAL_READY:
-        causal_indexer_complete = prefill_indexer_compressor_causal(
-            x_normed_full, query_start_loc, state_checkpoint_ends,
-            inner_compress_state, inner_compress_state_block_table,
-            inner_wkv, inner_wgate, inner_ape, inner_norm_w,
-            cmp_freqs_cos_full, cmp_freqs_sin_full, hadamard_idx,
-            idx_kv_cache, idx_kv_scale,
-            position_ids_full, idx_slot_mapping_full, inner_state_slot_mapping_full,
-            causal_ready_signal, projection_rank, late_dep,
-        )
-        causal_completions[3] = causal_indexer_complete
-        indexer_cache_ready[0] = causal_indexer_complete
-    elif PROJECTION_D < 8:
+    if PROJECTION_D < 8:
         prefill_indexer_compressor_cp(
             x_normed_full,
             query_start_loc, state_checkpoint_ends,
@@ -1910,38 +1311,14 @@ def prefill_attention_csa_cp_core(
 
     if QUERY_PIPELINE:
         query_cache_ready = indexer_cache_ready[0]
-        if CAUSAL_READY:
-            query_cache_ready = causal_completions[0]
-        if ECHO_PREFETCH != 0:
-            prefill_csa_echo_pipeline(
-                x_normed_local, qr, qr_scale, idx_wq_b, idx_wq_b_scale, idx_weights_proj,
-                idx_cos, idx_sin, hadamard_idx, idx_kv_cache, idx_kv_scale, idx_block_table,
-                position_ids_local, local_request_ids, q, kv_cache, swa_indices,
-                cmp_kv, cmp_block_table, valid_block_mask, attn_sink,
-                freqs_cos_local, freqs_sin_local, wo_a, wo_b, wo_b_scale, attn_out_local,
-                echo_state, echo_signal, echo_diagnostics, echo_layer, projection_rank,
-                echo_epoch, echo_first_chunk, query_cache_ready, o_proj_weight_dep,
-                causal_ready_signal, causal_required, causal_epoch_base,
-            )
-        elif CAUSAL_READY:
-            prefill_csa_query_pipeline_causal(
-                x_normed_local, qr, qr_scale, idx_wq_b, idx_wq_b_scale, idx_weights_proj,
-                idx_cos, idx_sin, hadamard_idx, idx_kv_cache, idx_kv_scale, idx_block_table,
-                position_ids_local, local_request_ids, q, kv_cache, swa_indices,
-                cmp_kv, cmp_block_table, valid_block_mask, attn_sink,
-                freqs_cos_local, freqs_sin_local, wo_a, wo_b, wo_b_scale, attn_out_local,
-                query_cache_ready, o_proj_weight_dep,
-                causal_ready_signal, causal_required, causal_epoch_base,
-            )
-        else:
-            prefill_csa_query_pipeline(
-                x_normed_local, qr, qr_scale, idx_wq_b, idx_wq_b_scale, idx_weights_proj,
-                idx_cos, idx_sin, hadamard_idx, idx_kv_cache, idx_kv_scale, idx_block_table,
-                position_ids_local, local_request_ids, q, kv_cache, swa_indices,
-                cmp_kv, cmp_block_table, valid_block_mask, attn_sink,
-                freqs_cos_local, freqs_sin_local, wo_a, wo_b, wo_b_scale, attn_out_local,
-                query_cache_ready, o_proj_weight_dep,
-            )
+        prefill_csa_query_pipeline(
+            x_normed_local, qr, qr_scale, idx_wq_b, idx_wq_b_scale, idx_weights_proj,
+            idx_cos, idx_sin, hadamard_idx, idx_kv_cache, idx_kv_scale, idx_block_table,
+            position_ids_local, local_request_ids, q, kv_cache, swa_indices,
+            cmp_kv, cmp_block_table, valid_block_mask, attn_sink,
+            freqs_cos_local, freqs_sin_local, wo_a, wo_b, wo_b_scale, attn_out_local,
+            query_cache_ready, o_proj_weight_dep,
+        )
     else:
         cmp_topk_indices = pl.create_tensor([q_dim, IDX_TOPK], dtype=pl.INT32)
         cmp_topk_indices = prefill_indexer_query(
@@ -1965,12 +1342,6 @@ def prefill_attention_csa_cp_core(
             attn_out_local,
             o_proj_weight_dep,
         )
-    if CAUSAL_READY:
-        causal_producers_complete = pl.system.task_dummy(deps=[causal_completions[1], causal_completions[2], causal_completions[3]])
-        causal_complete = causal_layer_ready(causal_ready_signal, causal_epoch_base, kv_dim, causal_producers_complete)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="causal_csa_layer_publish", deps=[causal_complete]):
-            causal_output_anchor = pl.read(attn_out_local, [0, 0])
-            pl.write(attn_out_local, [0, 0], causal_output_anchor)
     return attn_out_local
 
 
@@ -2049,13 +1420,6 @@ def prefill_attention_csa_cp(
     projection_consumed: pld.DistributedTensor[[PROJECTION_SIGNAL_ROWS, PROJECTION_RANKS], pl.INT32],
     projection_peers: pl.Tensor[[3, PROJECTION_RANKS], pl.INT32],
     projection_epochs: pl.Array[PROJECTION_KINDS, pl.INT32],
-    causal_ready_signal: pld.DistributedTensor[[CAUSAL_FAMILIES, 1], pl.INT32],
-    causal_epoch_base: pl.Scalar[pl.INT32],
-    echo_state: pld.DistributedTensor[[ECHO_STATE_ROWS, 16], pl.FP32],
-    echo_signal: pld.DistributedTensor[[ECHO_LAYERS, ECHO_SIGNAL_COLS], pl.INT32],
-    echo_diagnostics: pl.Tensor[[2 * ECHO_LAYERS, 16], pl.FP32],
-    echo_epoch: pl.Scalar[pl.INT32],
-    echo_first_chunk: pl.Scalar[pl.INT32],
 ):
     """DSA-CP CSA with replicated HC state at both layer boundaries."""
     o_proj_weight_dep = gather_o_proj_full_weights(
@@ -2115,8 +1479,6 @@ def prefill_attention_csa_cp(
         attn_out_local,
         late_dep, o_proj_weight_dep,
         projection_window, projection_prepared, projection_ready, projection_consumed, projection_peers[1], projection_epochs, group_base + tp_rank,
-        causal_ready_signal, causal_epoch_base + (weight_epoch - 1) * pl.cast(kv_dim, pl.INT32),
-                         echo_state, echo_signal, echo_diagnostics, pl.max((weight_epoch - 3) // 2, 0), echo_epoch, echo_first_chunk,
     )
 
     attn_out_full = pl.create_tensor([kv_dim, D], dtype=pl.BF16)
@@ -2203,13 +1565,6 @@ def prefill_attention_csa_cp_test(
     projection_consumed: pld.DistributedTensor[[PROJECTION_SIGNAL_ROWS, PROJECTION_RANKS], pl.INT32],
     projection_peers: pl.Tensor[[3, PROJECTION_RANKS], pl.INT32],
     projection_epoch_bases: pl.Tensor[[PROJECTION_KINDS], pl.INT32],
-    causal_ready_signal: pld.DistributedTensor[[CAUSAL_FAMILIES, 1], pl.INT32],
-    causal_epoch_bases: pl.Tensor[[1], pl.INT32],
-    echo_state: pld.DistributedTensor[[ECHO_STATE_ROWS, 16], pl.FP32],
-    echo_signal: pld.DistributedTensor[[ECHO_LAYERS, ECHO_SIGNAL_COLS], pl.INT32],
-    echo_diagnostics: pl.InOut[pl.Tensor[[2 * ECHO_LAYERS, 16], pl.FP32]],
-    echo_epoch: pl.Scalar[pl.INT32],
-    echo_first_chunk: pl.Scalar[pl.INT32],
 ):
     projection_epochs = pl.array.create(PROJECTION_KINDS, pl.INT32)
     for projection_kind in pl.unroll(PROJECTION_KINDS):
@@ -2280,8 +1635,6 @@ def prefill_attention_csa_cp_test(
         o_proj_order_fence,
         group_base, tp_rank, pl.const(1, pl.INT32),
         projection_window, projection_prepared, projection_ready, projection_consumed, projection_peers, projection_epochs,
-        causal_ready_signal, pl.read(causal_epoch_bases, [0]),
-                                    echo_state, echo_signal, echo_diagnostics, echo_epoch, echo_first_chunk,
     )
     return x_out_full
 
@@ -2349,10 +1702,6 @@ def l3_prefill_attention_csa_cp(
     x_out_full: pl.Out[pl.Tensor[[TP_SIZE, CP_KV_T_DYN, HC_MULT, D], pl.FP32]],
     projection_peers: pl.Tensor[[TP_SIZE, 3, PROJECTION_RANKS], pl.INT32],
     projection_epoch_bases: pl.Tensor[[TP_SIZE, PROJECTION_KINDS], pl.INT32],
-    causal_epoch_bases: pl.Tensor[[TP_SIZE, 1], pl.INT32],
-    echo_diagnostics: pl.InOut[pl.Tensor[[TP_SIZE, 2 * ECHO_LAYERS, 16], pl.FP32]],
-    echo_epoch: pl.Scalar[pl.INT32],
-    echo_first_chunk: pl.Scalar[pl.INT32],
 ):
     """Launch one CP group's CSA block, one child per rank."""
     x_hc_full.bind_dynamic(1, CP_KV_T_DYN)
@@ -2394,18 +1743,12 @@ def l3_prefill_attention_csa_cp(
     projection_prepared_buf = pld.alloc_window_buffer([PROJECTION_SIGNAL_ROWS, PROJECTION_RANKS], dtype=pl.INT32)
     projection_ready_buf = pld.alloc_window_buffer([PROJECTION_SIGNAL_ROWS, PROJECTION_RANKS], dtype=pl.INT32)
     projection_consumed_buf = pld.alloc_window_buffer([PROJECTION_SIGNAL_ROWS, PROJECTION_RANKS], dtype=pl.INT32)
-    causal_ready_buf = pld.alloc_window_buffer([CAUSAL_FAMILIES, 1], dtype=pl.INT32)
 
-    echo_state_buf = pld.alloc_window_buffer([ECHO_STATE_ROWS, 16], dtype=pl.FP32)
-    echo_signal_buf = pld.alloc_window_buffer([ECHO_LAYERS, ECHO_SIGNAL_COLS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        echo_state = pld.window(echo_state_buf, [ECHO_STATE_ROWS, 16], dtype=pl.FP32)
-        echo_signal = pld.window(echo_signal_buf, [ECHO_LAYERS, ECHO_SIGNAL_COLS], dtype=pl.INT32)
         projection_window = pld.window(projection_window_buf, [PROJECTION_WINDOW_ROWS, PROJECTION_WINDOW_COLS], dtype=pl.FP32)
         projection_prepared = pld.window(projection_prepared_buf, [PROJECTION_SIGNAL_ROWS, PROJECTION_RANKS], dtype=pl.INT32)
         projection_ready = pld.window(projection_ready_buf, [PROJECTION_SIGNAL_ROWS, PROJECTION_RANKS], dtype=pl.INT32)
         projection_consumed = pld.window(projection_consumed_buf, [PROJECTION_SIGNAL_ROWS, PROJECTION_RANKS], dtype=pl.INT32)
-        causal_ready_signal = pld.window(causal_ready_buf, [CAUSAL_FAMILIES, 1], dtype=pl.INT32)
 
         gather_window = pld.window(gather_window_buf, [PREFILL_GROUP_CAP, D], dtype=pl.BF16)
         gather_signal = pld.window(gather_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
@@ -2447,10 +1790,182 @@ def l3_prefill_attention_csa_cp(
             o_proj_weight_ready, o_proj_weight_consumed,
             0, rank,
             projection_window, projection_prepared, projection_ready, projection_consumed, projection_peers[rank], projection_epoch_bases[rank],
-            causal_ready_signal, causal_epoch_bases[rank],
-            echo_state, echo_signal, echo_diagnostics[rank], echo_epoch, echo_first_chunk,
             device=rank,
         )
+
+
+def golden_prefill_attention_csa(tensors):
+    """Torch reference for token-major packed CSA with overlay compressor/indexer."""
+    import torch
+
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import cache_row_from_table
+
+    token_count = int(tensors["x_hc"].shape[0])
+    x_hc_flat = tensors["x_hc"].view(token_count, HC_MULT, D)
+    x_mixed = torch.zeros(token_count, D, dtype=torch.bfloat16)
+    post = torch.zeros(token_count, HC_MULT, dtype=torch.float32)
+    comb = torch.zeros(token_count, HC_MULT * HC_MULT, dtype=torch.float32)
+    golden_hc_pre(
+        {
+            "x": x_hc_flat,
+            "hc_fn": tensors["hc_attn_fn"],
+            "hc_scale": tensors["hc_attn_scale"],
+            "hc_base": tensors["hc_attn_base"],
+            "x_mixed": x_mixed,
+            "post": post,
+            "comb": comb,
+        }
+    )
+
+    q = torch.zeros(token_count, H, HEAD_DIM, dtype=torch.bfloat16)
+    kv = torch.zeros(token_count, HEAD_DIM, dtype=torch.bfloat16)
+    qr = torch.zeros(token_count, Q_LORA, dtype=torch.int8)
+    qr_scale = torch.zeros(token_count, 1, dtype=torch.float32)
+    x_normed = golden_rms_norm(x_mixed, tensors["attn_norm_w"])
+    rope_cos_t = tensors["freqs_cos"].contiguous()
+    rope_sin_t = tensors["freqs_sin"].contiguous()
+    golden_qkv_proj_rope(
+        {
+            "x": x_normed.view(token_count, D),
+            "wq_a": tensors["wq_a"],
+            "wq_b": tensors["wq_b"],
+            "wq_b_scale": tensors["wq_b_scale"],
+            "wkv": tensors["wkv"],
+            "rope_cos": rope_cos_t,
+            "rope_sin": rope_sin_t,
+            "gamma_cq": tensors["gamma_cq"],
+            "gamma_ckv": tensors["gamma_ckv"],
+            "q": q,
+            "kv": kv,
+            "qr": qr,
+            "qr_scale": qr_scale,
+        }
+    )
+
+    query_start_loc = tensors["query_start_loc"]
+    for request in range(query_start_loc.numel() - 1):
+        request_start = int(query_start_loc[request].item())
+        request_end = int(query_start_loc[request + 1].item())
+        if request_end <= request_start:
+            continue
+        request_rows = slice(request_start, request_end)
+        golden_prefill_compressor_ratio4(
+            {
+                "x": x_normed[request_rows].view(request_end - request_start, D),
+                "compress_state": tensors["compress_state"],
+                "compress_state_block_table": tensors["compress_state_block_table"][request : request + 1],
+                "wkv": tensors["cmp_wkv"],
+                "wgate": tensors["cmp_wgate"],
+                "ape": tensors["cmp_ape"],
+                "norm_w": tensors["cmp_norm_w"],
+                "cmp_freqs_cos": tensors["cmp_freqs_cos"][request_rows],
+                "cmp_freqs_sin": tensors["cmp_freqs_sin"][request_rows],
+                "cmp_kv": tensors["cmp_kv"],
+                "position_ids": tensors["position_ids"][request_rows],
+                "state_checkpoint_ends": tensors["state_checkpoint_ends"][request : request + 1],
+                "cmp_slot_mapping": tensors["cmp_slot_mapping"][request_rows],
+                "state_slot_mapping": tensors["state_slot_mapping"][request_rows],
+            }
+        )
+    idx_cos = rope_cos_t[:, :HALF_ROPE].float().contiguous()
+    idx_sin = rope_sin_t[:, :HALF_ROPE].float().contiguous()
+    cmp_topk_indices = golden_prefill_indexer_core(
+        {
+            "x": x_normed.view(token_count, D),
+            "query_start_loc": tensors["query_start_loc"],
+            "state_checkpoint_ends": tensors["state_checkpoint_ends"],
+            "qr": qr,
+            "qr_scale": qr_scale,
+            "wq_b": tensors["idx_wq_b"],
+            "wq_b_scale": tensors["idx_wq_b_scale"],
+            "weights_proj": tensors["idx_weights_proj"],
+            "cos": idx_cos,
+            "sin": idx_sin,
+            "cmp_freqs_cos": tensors["cmp_freqs_cos"],
+            "cmp_freqs_sin": tensors["cmp_freqs_sin"],
+            "hadamard": tensors["hadamard_idx"],
+            "inner_compress_state": tensors["inner_compress_state"],
+            "inner_compress_state_block_table": tensors["inner_compress_state_block_table"],
+            "inner_wkv": tensors["inner_wkv"],
+            "inner_wgate": tensors["inner_wgate"],
+            "inner_ape": tensors["inner_ape"],
+            "inner_norm_w": tensors["inner_norm_w"],
+            "idx_kv_cache": tensors["idx_kv_cache"],
+            "idx_kv_scale": tensors["idx_kv_scale"],
+            "idx_block_table": tensors["idx_block_table"],
+            "position_ids": tensors["position_ids"],
+            "local_request_ids": tensors["local_request_ids"],
+            "idx_slot_mapping": tensors["idx_slot_mapping"],
+            "inner_state_slot_mapping": tensors["inner_state_slot_mapping"],
+        }
+    )
+
+    kv_cache_in = tensors["kv_cache"].clone()
+    kv_cache_flat = kv_cache_in.view(CSA_ORI_BLOCK_NUM * BLOCK_SIZE, HEAD_DIM)
+    for t in range(token_count):
+        dst_row = int(tensors["ori_slot_mapping"][t].item())
+        if dst_row >= 0:
+            kv_cache_flat[dst_row, :] = kv[t]
+
+    def assemble_swa_indices():
+        swa_idx = torch.full((token_count, WIN), -1, dtype=torch.int32)
+        pos = tensors["position_ids"]
+        ori_table = tensors["ori_block_table"]
+        request_ids = tensors["local_request_ids"]
+        for t in range(token_count):
+            request_id = int(request_ids[t].item())
+            if request_id < 0:
+                continue
+            abs_pos = int(pos[t].item())
+            window_valid = min(WIN, abs_pos + 1)
+            key_start_abs = abs_pos + 1 - window_valid
+            for k, key_abs in enumerate(range(key_start_abs, abs_pos + 1)):
+                row = cache_row_from_table(ori_table[request_id], key_abs)
+                if row >= 0:
+                    swa_idx[t, k] = row
+        return swa_idx
+
+    contract_error = topk_prefix_contract_error(
+        cmp_topk_indices,
+        tensors["position_ids"],
+    )
+    if contract_error:
+        raise AssertionError(f"prefill indexer top-k contract failed: {contract_error}")
+    swa_indices = assemble_swa_indices()
+    cmp_indices = cmp_topk_indices.clone()
+    attn_out = torch.zeros(token_count, D, dtype=torch.bfloat16)
+    golden_prefill_sparse_attn(
+        {
+            "q": q,
+            "ori_kv": kv_cache_in,
+            "swa_indices": swa_indices,
+            "cmp_kv": tensors["cmp_kv"],
+            "cmp_block_table": tensors["cmp_block_table"],
+            "local_request_ids": tensors["local_request_ids"],
+            "cmp_indices": cmp_indices,
+            "attn_sink": tensors["attn_sink"],
+            "freqs_cos": rope_cos_t,
+            "freqs_sin": rope_sin_t,
+            "wo_a": tensors["wo_a"],
+            "wo_b": tensors["wo_b"],
+            "wo_b_scale": tensors["wo_b_scale"],
+            "attn_out": attn_out,
+        }
+    )
+
+    tensors["kv_cache"][:] = kv_cache_in
+
+    y = torch.zeros(token_count, HC_MULT, D, dtype=torch.float32)
+    golden_hc_post(
+        {
+            "x": attn_out,
+            "residual": tensors["x_hc"],
+            "post": post,
+            "comb": comb,
+            "y": y,
+        }
+    )
+    tensors["x_out"][:] = y
 
 
 def build_cp_tensor_specs(
@@ -2463,7 +1978,7 @@ def build_cp_tensor_specs(
     import torch
 
     from golden import TensorSpec
-    from prefill_cp_token_allgather import cp_stack, materialize_spec
+    from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_cp_token_allgather import cp_stack, materialize_spec
 
     if tp_size != TP_SIZE:
         raise ValueError(f"tp_size={tp_size} must match import-time TP_SIZE={TP_SIZE}")
@@ -2526,13 +2041,8 @@ def build_cp_tensor_specs(
                 spec.name, [tp_size, *spec.shape], spec.dtype,
                 init_value=cp_stack(value, tp_size),
             ))
-    from golden import ScalarSpec
     # The harness specializes positional arguments in the declared spec order.
     specs.extend(projection_tensor_specs(tp_size))
-    specs.extend(causal_tensor_specs(tp_size))
-    specs.append(TensorSpec("echo_diagnostics", [tp_size, 2 * ECHO_LAYERS, 16], torch.float32, init_value=torch.zeros))
-    specs.append(ScalarSpec("echo_epoch", torch.int32, 1))
-    specs.append(ScalarSpec("echo_first_chunk", torch.int32, 1))
     return specs
 
 
@@ -2541,8 +2051,8 @@ def build_ragged2_cp_tensor_specs(tp_size: int = TP_SIZE, checkpoint_ends: tuple
     import torch
 
     from golden import TensorSpec
-    from prefill_cp_token_allgather import cp_stack
-    from utils import (
+    from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_cp_token_allgather import cp_stack
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import (
         block_table as make_block_table,
         cache_row_from_table,
         compressed_slot_mapping,
@@ -2870,212 +2380,3 @@ if __name__ == "__main__":
         if result.error:
             print(result.error)
         raise SystemExit(1)
-
-
-@pl.jit.inline(auto_scope=False)
-def _prefill_csa_pipeline_schedule_causal(
-    x: pl.Tensor,
-    qr: pl.Tensor,
-    qr_scale: pl.Tensor,
-    idx_wq_b: pl.Tensor,
-    idx_wq_b_scale: pl.Tensor,
-    weights_proj: pl.Tensor,
-    idx_cos: pl.Tensor,
-    idx_sin: pl.Tensor,
-    hadamard: pl.Tensor,
-    idx_kv_cache: pl.Tensor,
-    idx_kv_scale: pl.Tensor,
-    idx_block_table: pl.Tensor,
-    position_ids: pl.Tensor,
-    request_ids: pl.Tensor,
-    q: pl.Tensor,
-    kv_cache: pl.Tensor,
-    swa_indices: pl.Tensor,
-    cmp_kv: pl.Tensor,
-    cmp_block_table: pl.Tensor,
-    valid_block_mask: pl.Tensor,
-    attn_sink: pl.Tensor,
-    freqs_cos: pl.Tensor,
-    freqs_sin: pl.Tensor,
-    wo_a: pl.Tensor,
-    wo_b: pl.Tensor,
-    wo_b_scale: pl.Tensor,
-    attn_out: pl.Tensor,
-    scores: pl.Tensor[[INDEXER_QUERY_TILE, INDEXER_MAX_CANDIDATES], pl.FP32],
-    pairs: pl.Tensor[[TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], pl.FP32],
-    next_scores: pl.Tensor[[INDEXER_QUERY_TILE, INDEXER_MAX_CANDIDATES], pl.FP32],
-    next_pairs: pl.Tensor[[TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], pl.FP32],
-    cache_ready: pl.Scalar[pl.TASK_ID],
-    o_proj_weight_dep: pl.Scalar[pl.TASK_ID],
-    causal_signal: pld.DistributedTensor[[CAUSAL_FAMILIES, 1], pl.INT32],
-    causal_required: pl.Tensor[[CAUSAL_BLOCKS_DYN, CAUSAL_REQUIRED_COLS], pl.INT32],
-    causal_epoch_base: pl.Scalar[pl.INT32],
-):
-    """Pipeline exact index selection, double-buffered gather, and ordered attention."""
-    rows = pl.tensor.dim(x, 0)
-    topk = pl.create_tensor([rows, IDX_TOPK], dtype=pl.INT32, manual_dep=True)
-    dup_idx = pl.create_tensor([1, ROPE_HEAD_DIM], dtype=pl.INT32)
-    swap_idx = pl.create_tensor([INDEXER_ROPE_ROW_TILE, ROPE_HEAD_DIM], dtype=pl.INT32)
-    sign = pl.create_tensor([1, ROPE_HEAD_DIM], dtype=pl.FP32)
-    indexer_ready = prepare_indexer_query_rope(dup_idx, swap_idx, sign, cache_ready)
-    selection_retired = pl.array.create(INDEXER_ARENAS, pl.TASK_ID)
-    for arena in pl.unroll(INDEXER_ARENAS):
-        selection_retired[arena] = indexer_ready
-    selected = pl.array.create(1, pl.TASK_ID)
-    selected[0] = indexer_ready
-
-    # Two gather slots, retired by their respective attention consumers.
-    kv_rows = PREFILL_QUERY_TILE * SPARSE_PREFILL_SPARSE_PAD
-    kv_slots = pl.create_tensor([2 * kv_rows, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
-    bias_slots = pl.create_tensor([2 * PREFILL_QUERY_TILE, SPARSE_PREFILL_SPARSE_PAD], dtype=pl.FP32, manual_dep=True)
-    mi_slots = pl.create_tensor([2 * PREFILL_QUERY_STATS_ROWS, 1], dtype=pl.FP32, manual_dep=True)
-    li_slots = pl.create_tensor([2 * PREFILL_QUERY_STATS_ROWS, 1], dtype=pl.FP32, manual_dep=True)
-    oi_slots = pl.create_tensor([2 * PREFILL_QUERY_STATS_ROWS, HEAD_DIM], dtype=pl.FP32, manual_dep=True)
-    consumed = pl.array.create(2, pl.TASK_ID)
-    consumed[0] = cache_ready
-    consumed[1] = cache_ready
-    computed = pl.array.create(1, pl.TASK_ID)
-    computed[0] = cache_ready
-
-    for tile_base in pl.range(0, rows, T_PAD):
-        with pl.scope():
-            tile_rows = pl.min(T_PAD, rows - tile_base)
-            packed = pl.create_tensor([O_GROUPS * T_PAD * HEADS_PER_GROUP, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
-            with pl.spmd(O_GROUPS * T_PAD * HEADS_PER_GROUP // PREFILL_QUERY_TILE, name_hint="prefill_csa_pipeline_packed_init") as packed_ready:
-                packed_row = pl.tile.get_block_idx() * PREFILL_QUERY_TILE
-                packed[packed_row : packed_row + PREFILL_QUERY_TILE, :] = pl.full([PREFILL_QUERY_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
-            rope_cos = pl.create_tensor([T_PAD, ROPE_DIM], dtype=pl.FP32, manual_dep=True)
-            rope_sin = pl.create_tensor([T_PAD, ROPE_DIM], dtype=pl.FP32, manual_dep=True)
-            rope_swap = pl.create_tensor([HEAD_TILE, ROPE_DIM], dtype=pl.INT32, manual_dep=True)
-            rope_ready = _prepare_sparse_attn_rope(
-                freqs_cos, freqs_sin, rope_cos, rope_sin, rope_swap, tile_base, tile_rows, packed_ready,
-            )
-            computed[0] = pl.system.task_dummy(deps=[computed[0], rope_ready])
-            for block in pl.unroll(PREFILL_QUERY_BLOCKS):
-                dense_base = block * PREFILL_QUERY_TILE
-                query_base = tile_base + dense_base
-                if dense_base < tile_rows:
-                    query_rows = pl.min(PREFILL_QUERY_TILE, tile_rows - dense_base)
-                    arena = block % INDEXER_ARENAS
-                    lane = block % 2
-                    selected[0] = selection_retired[arena]
-                    if CAUSAL_READY:
-                        causal_prior_selection = selected[0]
-                        causal_block_ready = causal_query_ready(
-                            causal_signal, causal_required, causal_epoch_base,
-                            query_base // CAUSAL_QUERY_TILE, causal_prior_selection,
-                        )
-                        selected[0] = causal_block_ready
-                    if INDEXER_ARENAS == 2:
-                        if arena == 0:
-                            _prefill_indexer_dense_tile(
-                                x, qr, qr_scale, idx_wq_b, idx_wq_b_scale, weights_proj,
-                                idx_cos, idx_sin, hadamard, idx_kv_cache, idx_kv_scale, idx_block_table,
-                                request_ids, topk, position_ids, dup_idx, swap_idx, sign,
-                                scores, pairs, selected, query_base, query_rows, pl.const(0, pl.INT32),
-                            )
-                        else:
-                            _prefill_indexer_dense_tile(
-                                x, qr, qr_scale, idx_wq_b, idx_wq_b_scale, weights_proj,
-                                idx_cos, idx_sin, hadamard, idx_kv_cache, idx_kv_scale, idx_block_table,
-                                request_ids, topk, position_ids, dup_idx, swap_idx, sign,
-                                next_scores, next_pairs, selected, query_base, query_rows, pl.const(0, pl.INT32),
-                            )
-                    else:
-                        _prefill_indexer_dense_tile(
-                            x, qr, qr_scale, idx_wq_b, idx_wq_b_scale, weights_proj,
-                            idx_cos, idx_sin, hadamard, idx_kv_cache, idx_kv_scale, idx_block_table,
-                            request_ids, topk, position_ids, dup_idx, swap_idx, sign,
-                            scores, pairs, selected, query_base, query_rows, pl.const(0, pl.INT32),
-                        )
-                    selection_retired[arena] = selected[0]
-                    kv = pl.slice(kv_slots, [kv_rows, HEAD_DIM], [lane * kv_rows, 0])
-                    bias = pl.slice(bias_slots, [PREFILL_QUERY_TILE, SPARSE_PREFILL_SPARSE_PAD], [lane * PREFILL_QUERY_TILE, 0])
-                    mi = pl.slice(mi_slots, [PREFILL_QUERY_STATS_ROWS, 1], [lane * PREFILL_QUERY_STATS_ROWS, 0])
-                    li = pl.slice(li_slots, [PREFILL_QUERY_STATS_ROWS, 1], [lane * PREFILL_QUERY_STATS_ROWS, 0])
-                    oi = pl.slice(oi_slots, [PREFILL_QUERY_STATS_ROWS, HEAD_DIM], [lane * PREFILL_QUERY_STATS_ROWS, 0])
-                    gather_ready = pl.system.task_dummy(deps=[selected[0], consumed[lane], packed_ready])
-                    prior_compute = computed[0]
-                    merged = _sparse_attn_wave(
-                        q, kv_cache, swa_indices, cmp_kv, cmp_block_table, request_ids, topk,
-                        valid_block_mask, attn_sink, rows, packed, kv, bias, mi, li, oi,
-                        rope_cos, rope_sin, rope_swap, gather_ready, prior_compute, query_base, dense_base,
-                    )
-                    consumed[lane] = merged
-                    computed[0] = merged
-            heads_ready = computed[0]
-            _sparse_attn_o_proj(
-                packed, wo_a, wo_b, wo_b_scale, attn_out, tile_base, tile_rows,
-                heads_ready, o_proj_weight_dep,
-            )
-    return attn_out
-
-
-
-@pl.jit.inline(auto_scope=False)
-def prefill_csa_query_pipeline_causal(
-    x: pl.Tensor,
-    qr: pl.Tensor,
-    qr_scale: pl.Tensor,
-    idx_wq_b: pl.Tensor,
-    idx_wq_b_scale: pl.Tensor,
-    weights_proj: pl.Tensor,
-    idx_cos: pl.Tensor,
-    idx_sin: pl.Tensor,
-    hadamard: pl.Tensor,
-    idx_kv_cache: pl.Tensor,
-    idx_kv_scale: pl.Tensor,
-    idx_block_table: pl.Tensor,
-    position_ids: pl.Tensor,
-    request_ids: pl.Tensor,
-    q: pl.Tensor,
-    kv_cache: pl.Tensor,
-    swa_indices: pl.Tensor,
-    cmp_kv: pl.Tensor,
-    cmp_block_table: pl.Tensor,
-    valid_block_mask: pl.Tensor,
-    attn_sink: pl.Tensor,
-    freqs_cos: pl.Tensor,
-    freqs_sin: pl.Tensor,
-    wo_a: pl.Tensor,
-    wo_b: pl.Tensor,
-    wo_b_scale: pl.Tensor,
-    attn_out: pl.Tensor,
-    cache_ready: pl.Scalar[pl.TASK_ID],
-    o_proj_weight_dep: pl.Scalar[pl.TASK_ID],
-    causal_signal: pld.DistributedTensor[[CAUSAL_FAMILIES, 1], pl.INT32],
-    causal_required: pl.Tensor[[CAUSAL_BLOCKS_DYN, CAUSAL_REQUIRED_COLS], pl.INT32],
-    causal_epoch_base: pl.Scalar[pl.INT32],
-):
-    """Allocate bounded indexer arenas and dispatch the shared query schedule."""
-    scores = pl.create_tensor([INDEXER_QUERY_TILE, INDEXER_MAX_CANDIDATES], dtype=pl.FP32, manual_dep=True)
-    pairs = pl.create_tensor([TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], dtype=pl.FP32, manual_dep=True)
-    if INDEXER_ARENAS == 2:
-        next_scores = pl.create_tensor([INDEXER_QUERY_TILE, INDEXER_MAX_CANDIDATES], dtype=pl.FP32, manual_dep=True)
-        next_pairs = pl.create_tensor([TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], dtype=pl.FP32, manual_dep=True)
-        _prefill_csa_pipeline_schedule_causal(
-            x, qr, qr_scale, idx_wq_b,
-            idx_wq_b_scale, weights_proj, idx_cos, idx_sin,
-            hadamard, idx_kv_cache, idx_kv_scale, idx_block_table,
-            position_ids, request_ids, q, kv_cache,
-            swa_indices, cmp_kv, cmp_block_table, valid_block_mask,
-            attn_sink, freqs_cos, freqs_sin, wo_a,
-            wo_b, wo_b_scale, attn_out, scores,
-            pairs, next_scores, next_pairs, cache_ready,
-            o_proj_weight_dep,
-            causal_signal, causal_required, causal_epoch_base,
-        )
-    else:
-        _prefill_csa_pipeline_schedule_causal(
-            x, qr, qr_scale, idx_wq_b,
-            idx_wq_b_scale, weights_proj, idx_cos, idx_sin,
-            hadamard, idx_kv_cache, idx_kv_scale, idx_block_table,
-            position_ids, request_ids, q, kv_cache,
-            swa_indices, cmp_kv, cmp_block_table, valid_block_mask,
-            attn_sink, freqs_cos, freqs_sin, wo_a,
-            wo_b, wo_b_scale, attn_out, scores,
-            pairs, scores, pairs, cache_ready,
-            o_proj_weight_dep,
-            causal_signal, causal_required, causal_epoch_base,
-        )
-    return attn_out

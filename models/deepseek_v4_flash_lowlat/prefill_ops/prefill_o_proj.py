@@ -11,8 +11,8 @@
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from config import FLASH as M
-from prefill_cp_token_allgather import TP_SIZE
+from models.deepseek_v4_flash_lowlat.config import FLASH as M
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_cp_token_allgather import TP_SIZE
 
 
 # model config

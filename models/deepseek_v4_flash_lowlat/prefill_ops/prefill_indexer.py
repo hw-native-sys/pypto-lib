@@ -9,23 +9,13 @@
 """DeepSeek-V4 packed prefill indexer: compressed index KV cache + per-token compressed top-k."""
 
 import pypto.language as pl
-from causal_cache_ready import CAUSAL_READY
-from echo_prefetch import ECHO_BIN_TILE
 
-from projection_weight_layout import PROJECTION_WEIGHT_LAYOUT
+from models.deepseek_v4_flash_lowlat.prefill_ops.projection_weight_layout import PROJECTION_WEIGHT_LAYOUT
 
-from config import (
-    FLASH as M,
-    BLOCK_SIZE,
-    CSA_INNER_STATE_BLOCKS_PER_REQUEST,
-    FP32_NEG_INF,
-    INT8_SCALE_MAX,
-    INT8_AMAX_EPS,
-    PREFILL_BATCH,
-    PREFILL_SEQ,
-)
+from models.deepseek_v4_flash_lowlat.config import FLASH as M, FP32_NEG_INF, INT8_SCALE_MAX, INT8_AMAX_EPS
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_metadata import BLOCK_SIZE
 
-from prefill_indexer_compressor import (
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_indexer_compressor import (
     INNER_STATE_BLOCK_NUM,
     INNER_STATE_BLOCK_SIZE,
     INNER_STATE_MAX_BLOCKS,
@@ -33,11 +23,16 @@ from prefill_indexer_compressor import (
     golden_prefill_indexer_compressor,
     prefill_indexer_compressor,
 )
-from prefill_metadata import (
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_metadata import (
     CHECKPOINT_TILES_DYN, CHECKPOINTS_PER_TILE,
     QUERY_START_LOC_DYN, REQUESTS_DYN,
 )
 
+
+
+CSA_INNER_STATE_BLOCKS_PER_REQUEST = 8
+PREFILL_BATCH = 1
+PREFILL_SEQ = 512
 
 PREFILL_MAX_TOKENS = 8192
 
@@ -285,69 +280,6 @@ def _topk_query_merge(
             output_index = pl.tile.read(root_indices, [0, lane])
             pl.tile.write(output_indices, [0, lane], output_index)
         pl.store(output_indices, [output_query, 0], topk_indices)
-
-
-
-
-@pl.jit.inline(auto_scope=False)
-def _prefill_indexer_score_echo(
-    qr_hadamard_i8: pl.Tensor,
-    qr_hadamard_scale_dq: pl.Tensor,
-    weights: pl.Tensor,
-    idx_kv_cache: pl.Tensor,
-    idx_kv_scale: pl.Tensor,
-    idx_block_table: pl.Tensor,
-    local_request_ids: pl.Tensor,
-    position_ids: pl.Tensor,
-    score_arena: pl.Tensor,
-    histogram: pl.Tensor,
-    estimate: pl.Tensor,
-    prior: pl.Scalar[pl.TASK_ID],
-    tile_base: pl.Scalar[pl.INDEX],
-    tile_rows: pl.Scalar[pl.INDEX],
-):
-    idx_block_num = pl.tensor.dim(idx_kv_cache, 0)
-    idx_cache_rows = idx_block_num * BLOCK_SIZE
-    kv_cache_i8_flat = pl.reshape(idx_kv_cache, [idx_cache_rows, IDX_HEAD_DIM])
-    kv_scale_flat = pl.reshape(idx_kv_scale, [idx_cache_rows, 1])
-    bin_template = pl.create_tensor([16, 1], dtype=pl.FP32)
-    with pl.spmd(tile_rows, name_hint="echo_histogram_initialize", deps=[prior]) as histogram_init:
-        query = pl.tile.get_block_idx()
-        if query == 0:
-            for bin_row in pl.range(16):
-                bin_value = pl.cast(pl.cast(bin_row, pl.INT32), pl.FP32)
-                pl.write(bin_template, [bin_row, 0], bin_value)
-        output_query = tile_base + query
-        request = pl.read(local_request_ids, [output_query])
-        position = pl.read(position_ids, [output_query])
-        if request == 0 and (position + 1) // COMPRESS_RATIO > IDX_TOPK:
-            zero = pl.tile.full([1, 256], dtype=pl.FP32, value=0.0)
-            pl.store(zero, [query, 0], histogram)
-
-    causal_score_tid_choices = pl.array.create(1, pl.TASK_ID)
-    if CAUSAL_READY:
-        causal_query_rows = pl.tensor.dim(position_ids, 0)
-        causal_position_ids_view = pl.reshape(position_ids, [causal_query_rows])
-        causal_local_request_ids_view = pl.reshape(local_request_ids, [causal_query_rows])
-        if False:
-            causal_specialize_echo_idx_score_histogram_wave_score_arena = pl.create_tensor([PREFILL_DENSE_TILE, INDEXER_MAX_CANDIDATES], dtype=pl.FP32)
-            causal_specialize_echo_idx_score_histogram_wave_histogram = pl.create_tensor([PREFILL_DENSE_TILE, 256], dtype=pl.FP32)
-            _causal_reader_echo_idx_score_histogram_wave(estimate, tile_rows, tile_base, causal_position_ids_view, causal_local_request_ids_view, qr_hadamard_i8, qr_hadamard_scale_dq, weights, causal_specialize_echo_idx_score_histogram_wave_score_arena, idx_block_table, idx_block_num, kv_cache_i8_flat, kv_scale_flat, bin_template, causal_specialize_echo_idx_score_histogram_wave_histogram)
-        (score_arena, histogram), score_tid_causal = pl.spmd_submit(
-            self._causal_reader_echo_idx_score_histogram_wave,  # noqa: F821 - materialized by @pl.jit
-            estimate, tile_rows, tile_base, causal_position_ids_view, causal_local_request_ids_view, qr_hadamard_i8, qr_hadamard_scale_dq, weights, score_arena, idx_block_table, idx_block_num, pl.no_dep(kv_cache_i8_flat), pl.no_dep(kv_scale_flat), bin_template, histogram,
-            core_num=TOPK_SCORE_WORKERS, deps=[histogram_init],
-        )
-        causal_score_tid_choices[0] = score_tid_causal
-    else:
-        with pl.spmd(
-            TOPK_SCORE_WORKERS, name_hint="echo_idx_score_histogram_wave", deps=[histogram_init],
-        ) as score_tid:
-            with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.NONE, slot_num=2)]):
-                _causal_echo_idx_score_histogram_wave_body(estimate, tile_rows, tile_base, position_ids, local_request_ids, qr_hadamard_i8, qr_hadamard_scale_dq, weights, score_arena, idx_block_table, idx_block_num, kv_cache_i8_flat, kv_scale_flat, bin_template, histogram)
-        causal_score_tid_choices[0] = score_tid
-    score_tid = causal_score_tid_choices[0]
-    return score_tid
 
 
 @pl.jit.inline(auto_scope=False)
@@ -608,37 +540,6 @@ def _prefill_indexer_project_tile(
 
 
 @pl.jit.inline(auto_scope=False)
-def _prefill_indexer_dense_score_echo(
-    x: pl.Tensor,
-    qr: pl.Tensor,
-    qr_scale: pl.Tensor,
-    wq_b: pl.Tensor,
-    wq_b_scale: pl.Tensor,
-    weights_proj: pl.Tensor,
-    cos: pl.Tensor,
-    sin: pl.Tensor,
-    hadamard: pl.Tensor,
-    rope_dup_idx_template: pl.Tensor,
-    rope_swap_idx_template: pl.Tensor,
-    rope_sign_template: pl.Tensor,
-    idx_kv_cache: pl.Tensor,
-    idx_kv_scale: pl.Tensor,
-    idx_block_table: pl.Tensor,
-    local_request_ids: pl.Tensor,
-    position_ids: pl.Tensor,
-    score_arena: pl.Tensor,
-    histogram: pl.Tensor,
-    estimate: pl.Tensor,
-    prior: pl.Scalar[pl.TASK_ID],
-    tile_base: pl.Scalar[pl.INDEX],
-    tile_rows: pl.Scalar[pl.INDEX],
-):
-    projected, projected_scale, projected_weights = _prefill_indexer_project_tile(x, qr, qr_scale, wq_b, wq_b_scale, weights_proj, cos, sin, hadamard, rope_dup_idx_template, rope_swap_idx_template, rope_sign_template, tile_base, tile_rows)
-    ready = _prefill_indexer_score_echo(projected, projected_scale, projected_weights, idx_kv_cache, idx_kv_scale, idx_block_table, local_request_ids, position_ids, score_arena, histogram, estimate, prior, tile_base, tile_rows)
-    return ready
-
-
-@pl.jit.inline(auto_scope=False)
 def _prefill_indexer_exact_tile(
     position_ids: pl.Tensor,
     local_request_ids: pl.Tensor,
@@ -655,6 +556,73 @@ def _prefill_indexer_exact_tile(
     with pl.spmd(tile_rows, name_hint="prefill_idx_topk_query_merge", deps=[topk_tid]) as merge_tid:
         _topk_query_merge(position_ids, local_request_ids, pair_arena, topk_indices, tile_base)
     return merge_tid
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_idx_score_leaf_wave_body(
+    tile_rows: pl.Scalar[pl.INDEX],
+    tile_base: pl.Scalar[pl.INDEX],
+    position_ids: pl.Tensor,
+    local_request_ids: pl.Tensor,
+    qr_hadamard_i8: pl.Tensor,
+    qr_hadamard_scale_dq: pl.Tensor,
+    weights: pl.Tensor,
+    score_arena: pl.Tensor,
+    idx_block_table: pl.Tensor,
+    idx_block_num: pl.Scalar[pl.INDEX],
+    kv_cache_i8_flat: pl.Tensor,
+    kv_scale_flat: pl.Tensor,
+):
+    """Compute the prefill_idx_score_leaf_wave reader body."""
+    worker = pl.tile.get_block_idx()
+    global_leaf_base = 0
+    for query in pl.range(tile_rows):
+        output_query = tile_base + query
+        position = pl.read(position_ids, [output_query])
+        request_id = pl.read(local_request_ids, [output_query])
+        visible_count = 0
+        if request_id >= 0:
+            visible_count = pl.max(pl.min((position + 1) // COMPRESS_RATIO, INDEXER_MAX_CANDIDATES), 0)
+        leaf_count = (visible_count + TOPK_LEAF_TILE - 1) // TOPK_LEAF_TILE
+        base_mod = global_leaf_base % TOPK_SCORE_WORKERS
+        first_leaf = (worker + base_mod) % TOPK_SCORE_WORKERS
+        for leaf in pl.range(first_leaf, leaf_count, TOPK_SCORE_WORKERS):
+            logical_begin = leaf * TOPK_LEAF_TILE
+            valid_count = pl.min(TOPK_LEAF_TILE, visible_count - logical_begin)
+            query_head_begin = query * IDX_N_HEADS
+            query_vector = qr_hadamard_i8[query_head_begin : query_head_begin + IDX_N_HEADS, 0:IDX_HEAD_DIM]
+            query_scale_heads = qr_hadamard_scale_dq[query_head_begin : query_head_begin + IDX_N_HEADS, 0:1]
+            query_scale = pl.reshape(query_scale_heads, [1, IDX_N_HEADS])
+            query_weight = weights[query : query + 1, 0:IDX_N_HEADS]
+            for page in pl.pipeline(0, (valid_count + BLOCK_SIZE - 1) // BLOCK_SIZE, stage=2):
+                page_begin = page * BLOCK_SIZE
+                logical_row = logical_begin + page_begin
+                logical_page = logical_row // BLOCK_SIZE
+                physical_block_raw = pl.cast(-1, pl.INT32)
+                if request_id >= 0:
+                    physical_block_raw = pl.read(idx_block_table, [request_id, logical_page])
+                score_valid = pl.full([1, BLOCK_SIZE], dtype=pl.FP32, value=FP32_NEG_INF)
+                if physical_block_raw >= 0 and physical_block_raw < idx_block_num:
+                    physical_block = pl.cast(physical_block_raw, pl.INDEX)
+                    physical_row = physical_block * BLOCK_SIZE
+                    kv_i8 = kv_cache_i8_flat[physical_row : physical_row + BLOCK_SIZE, 0:IDX_HEAD_DIM]
+                    score_i32 = pl.matmul(kv_i8, query_vector, out_dtype=pl.INT32, b_trans=True)
+                    score_fp32 = pl.cast(score_i32, target_type=pl.FP32, mode="none")
+                    score_fp32 = pl.col_expand_mul(score_fp32, query_scale)
+                    score_fp32 = pl.maximum(score_fp32, 0.0)
+                    score_fp32 = pl.col_expand_mul(score_fp32, query_weight)
+                    kv_scale = kv_scale_flat[physical_row : physical_row + BLOCK_SIZE, 0:1]
+                    score_sum = pl.row_sum(score_fp32)
+                    score_scaled = pl.mul(score_sum, kv_scale)
+                    score_row = pl.reshape(score_scaled, [1, BLOCK_SIZE])
+                    valid_rows = pl.min(BLOCK_SIZE, valid_count - page_begin)
+                    score_valid_view = pl.set_validshape(score_row, 1, valid_rows)
+                    score_padded = pl.fillpad(score_valid_view, pad_value=pl.PadValue.min)
+                    score_floor = pl.full([1, BLOCK_SIZE], dtype=pl.FP32, value=FP32_NEG_INF)
+                    score_valid = pl.maximum(score_padded, score_floor)
+                score_arena[query : query + 1, logical_row : logical_row + BLOCK_SIZE] = score_valid
+        global_leaf_base = global_leaf_base + leaf_count
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -680,28 +648,11 @@ def _prefill_indexer_score_topk(
     idx_cache_rows = idx_block_num * BLOCK_SIZE
     kv_cache_i8_flat = pl.reshape(idx_kv_cache, [idx_cache_rows, IDX_HEAD_DIM])
     kv_scale_flat = pl.reshape(idx_kv_scale, [idx_cache_rows, 1])
-    causal_score_tid_choices = pl.array.create(1, pl.TASK_ID)
-    if CAUSAL_READY:
-        causal_query_rows = pl.tensor.dim(position_ids, 0)
-        causal_position_ids_view = pl.reshape(position_ids, [causal_query_rows])
-        causal_local_request_ids_view = pl.reshape(local_request_ids, [causal_query_rows])
-        if False:
-            causal_specialize_prefill_idx_score_leaf_wave_score_arena = pl.create_tensor([PREFILL_DENSE_TILE, INDEXER_MAX_CANDIDATES], dtype=pl.FP32)
-            _causal_reader_prefill_idx_score_leaf_wave(tile_rows, tile_base, causal_position_ids_view, causal_local_request_ids_view, qr_hadamard_i8, qr_hadamard_scale_dq, weights, causal_specialize_prefill_idx_score_leaf_wave_score_arena, idx_block_table, idx_block_num, kv_cache_i8_flat, kv_scale_flat)
-        score_arena, score_tid_causal = pl.spmd_submit(
-            self._causal_reader_prefill_idx_score_leaf_wave,  # noqa: F821 - materialized by @pl.jit
-            tile_rows, tile_base, causal_position_ids_view, causal_local_request_ids_view, qr_hadamard_i8, qr_hadamard_scale_dq, weights, score_arena, idx_block_table, idx_block_num, pl.no_dep(kv_cache_i8_flat), pl.no_dep(kv_scale_flat),
-            core_num=TOPK_SCORE_WORKERS, deps=[completion[0]],
-        )
-        causal_score_tid_choices[0] = score_tid_causal
-    else:
-        with pl.spmd(
-            TOPK_SCORE_WORKERS, name_hint="prefill_idx_score_leaf_wave", deps=[completion[0]],
-        ) as score_tid:
-            with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.NONE, slot_num=2)]):
-                _causal_prefill_idx_score_leaf_wave_body(tile_rows, tile_base, position_ids, local_request_ids, qr_hadamard_i8, qr_hadamard_scale_dq, weights, score_arena, idx_block_table, idx_block_num, kv_cache_i8_flat, kv_scale_flat)
-        causal_score_tid_choices[0] = score_tid
-    score_tid = causal_score_tid_choices[0]
+    with pl.spmd(
+        TOPK_SCORE_WORKERS, name_hint="prefill_idx_score_leaf_wave", deps=[completion[0]],
+    ) as score_tid:
+        with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.NONE, slot_num=2)]):
+            _prefill_idx_score_leaf_wave_body(tile_rows, tile_base, position_ids, local_request_ids, qr_hadamard_i8, qr_hadamard_scale_dq, weights, score_arena, idx_block_table, idx_block_num, kv_cache_i8_flat, kv_scale_flat)
 
     if score_only != 0:
         completion[0] = score_tid
@@ -898,215 +849,6 @@ def prefill_indexer_query(
     return cmp_topk_indices
 
 
-@pl.jit.inline(auto_scope=False)
-def _causal_echo_idx_score_histogram_wave_body(
-    estimate: pl.Tensor,
-    tile_rows: pl.Scalar[pl.INDEX],
-    tile_base: pl.Scalar[pl.INDEX],
-    position_ids: pl.Tensor,
-    local_request_ids: pl.Tensor,
-    qr_hadamard_i8: pl.Tensor,
-    qr_hadamard_scale_dq: pl.Tensor,
-    weights: pl.Tensor,
-    score_arena: pl.Tensor,
-    idx_block_table: pl.Tensor,
-    idx_block_num: pl.Scalar[pl.INDEX],
-    kv_cache_i8_flat: pl.Tensor,
-    kv_scale_flat: pl.Tensor,
-    bin_template: pl.Tensor,
-    histogram: pl.Tensor,
-):
-    """Compute the unchanged echo_idx_score_histogram_wave reader body."""
-    worker = pl.tile.get_block_idx()
-    shift = pl.read(estimate, [0])
-    estimate_valid = pl.read(estimate, [1])
-    global_leaf_base = 0
-    for query in pl.range(tile_rows):
-        output_query = tile_base + query
-        position = pl.read(position_ids, [output_query])
-        request_id = pl.read(local_request_ids, [output_query])
-        visible_count = 0
-        if request_id >= 0:
-            visible_count = pl.max(pl.min((position + 1) // COMPRESS_RATIO, INDEXER_MAX_CANDIDATES), 0)
-        leaf_count = (visible_count + TOPK_LEAF_TILE - 1) // TOPK_LEAF_TILE
-        base_mod = global_leaf_base % TOPK_SCORE_WORKERS
-        first_leaf = (worker + base_mod) % TOPK_SCORE_WORKERS
-        for leaf in pl.range(first_leaf, leaf_count, TOPK_SCORE_WORKERS):
-            logical_begin = leaf * TOPK_LEAF_TILE
-            valid_count = pl.min(TOPK_LEAF_TILE, visible_count - logical_begin)
-            query_head_begin = query * IDX_N_HEADS
-            query_vector = qr_hadamard_i8[query_head_begin : query_head_begin + IDX_N_HEADS, 0:IDX_HEAD_DIM]
-            query_scale_heads = qr_hadamard_scale_dq[query_head_begin : query_head_begin + IDX_N_HEADS, 0:1]
-            query_scale = pl.reshape(query_scale_heads, [1, IDX_N_HEADS])
-            query_weight = weights[query : query + 1, 0:IDX_N_HEADS]
-            for page in pl.pipeline(0, (valid_count + BLOCK_SIZE - 1) // BLOCK_SIZE, stage=2):
-                page_begin = page * BLOCK_SIZE
-                logical_row = logical_begin + page_begin
-                logical_page = logical_row // BLOCK_SIZE
-                physical_block_raw = pl.cast(-1, pl.INT32)
-                if request_id >= 0:
-                    physical_block_raw = pl.read(idx_block_table, [request_id, logical_page])
-                score_empty = pl.full([1, BLOCK_SIZE], dtype=pl.FP32, value=FP32_NEG_INF)
-                score_empty_view = pl.set_validshape(score_empty, 1, BLOCK_SIZE)
-                score_valid = pl.fillpad(score_empty_view, pad_value=pl.PadValue.min)
-                if physical_block_raw >= 0 and physical_block_raw < idx_block_num:
-                    physical_block = pl.cast(physical_block_raw, pl.INDEX)
-                    physical_row = physical_block * BLOCK_SIZE
-                    kv_i8 = kv_cache_i8_flat[physical_row : physical_row + BLOCK_SIZE, 0:IDX_HEAD_DIM]
-                    score_i32 = pl.matmul(kv_i8, query_vector, out_dtype=pl.INT32, b_trans=True)
-                    score_fp32 = pl.cast(score_i32, target_type=pl.FP32, mode="none")
-                    score_fp32 = pl.col_expand_mul(score_fp32, query_scale)
-                    score_fp32 = pl.maximum(score_fp32, 0.0)
-                    score_fp32 = pl.col_expand_mul(score_fp32, query_weight)
-                    kv_scale = kv_scale_flat[physical_row : physical_row + BLOCK_SIZE, 0:1]
-                    score_sum = pl.row_sum(score_fp32)
-                    score_scaled = pl.mul(score_sum, kv_scale)
-                    score_row = pl.reshape(score_scaled, [1, BLOCK_SIZE])
-                    valid_rows = pl.min(BLOCK_SIZE, valid_count - page_begin)
-                    score_valid_view = pl.set_validshape(score_row, 1, valid_rows)
-                    score_padded = pl.fillpad(score_valid_view, pad_value=pl.PadValue.min)
-                    score_floor = pl.full([1, BLOCK_SIZE], dtype=pl.FP32, value=FP32_NEG_INF)
-                    score_valid = pl.maximum(score_padded, score_floor)
-                if visible_count > IDX_TOPK and request_id == 0 and estimate_valid > 0.0:
-                    page_valid = pl.min(BLOCK_SIZE, valid_count - page_begin)
-                    echo_shifted = pl.sub(score_valid, shift)
-                    echo_halfwords = pl.tensor.reinterpret_view(echo_shifted, pl.INT16)
-                    echo_high_word = pl.tensor.gather(echo_halfwords, mask_pattern=pl.tile.MaskPattern.P1010)
-                    echo_magnitude_word = pl.tensor.ands(echo_high_word, 32767)
-                    echo_high_byte = pl.tensor.shrs(echo_magnitude_word, 8)
-                    echo_magnitude = pl.cast(echo_high_byte, target_type=pl.FP32)
-                    echo_positive = pl.add(echo_magnitude, 128.0)
-                    echo_negative = pl.add(pl.neg(echo_magnitude), 127.0)
-                    echo_sign_flag = pl.tensor.cmp(echo_shifted, 0.0, cmp_type=2)
-                    echo_signed_delta = pl.mul(pl.sub(echo_negative, echo_positive), echo_sign_flag)
-                    echo_ordered = pl.add(echo_positive, echo_signed_delta)
-                    echo_number_flag = pl.tensor.cmp(score_valid, score_valid, cmp_type=0)
-                    echo_keys = pl.add(pl.mul(echo_ordered, echo_number_flag), pl.add(echo_number_flag, -1.0))
-                    for echo_bin_base in pl.range(0, 256, ECHO_BIN_TILE):
-                        echo_bin_offset = pl.cast(pl.cast(echo_bin_base, pl.INT32), pl.FP32)
-                        echo_bins = pl.add(bin_template, echo_bin_offset)
-                        echo_zero = pl.full([ECHO_BIN_TILE, BLOCK_SIZE], dtype=pl.FP32, value=0.0)
-                        echo_expanded = pl.col_expand_add(echo_zero, echo_keys)
-                        echo_difference = pl.row_expand_sub(echo_expanded, echo_bins)
-                        echo_absolute = pl.maximum(echo_difference, pl.neg(echo_difference))
-                        echo_matched = pl.add(pl.neg(pl.minimum(echo_absolute, 1.0)), 1.0)
-                        echo_valid = pl.set_validshape(echo_matched, ECHO_BIN_TILE, page_valid)
-                        echo_padded = pl.fillpad(echo_valid, pad_value=pl.PadValue.zero)
-                        echo_added = pl.reshape(pl.row_sum(echo_padded), [1, ECHO_BIN_TILE])
-                        pl.assemble(histogram, echo_added, [query, echo_bin_base], atomic=pl.AtomicType.Add)
-                score_arena[query : query + 1, logical_row : logical_row + BLOCK_SIZE] = score_valid
-        global_leaf_base = global_leaf_base + leaf_count
-
-
-@pl.jit.incore
-def _causal_reader_echo_idx_score_histogram_wave(
-    estimate: pl.Tensor,
-    tile_rows: pl.Scalar[pl.INDEX],
-    tile_base: pl.Scalar[pl.INDEX],
-    position_ids: pl.Tensor,
-    local_request_ids: pl.Tensor,
-    qr_hadamard_i8: pl.Tensor,
-    qr_hadamard_scale_dq: pl.Tensor,
-    weights: pl.Tensor,
-    score_arena: pl.InOut[pl.Tensor[[PREFILL_DENSE_TILE, INDEXER_MAX_CANDIDATES], pl.FP32]],
-    idx_block_table: pl.Tensor,
-    idx_block_num: pl.Scalar[pl.INDEX],
-    kv_cache_i8_flat: pl.Tensor,
-    kv_scale_flat: pl.Tensor,
-    bin_template: pl.Tensor,
-    histogram: pl.InOut[pl.Tensor[[PREFILL_DENSE_TILE, 256], pl.FP32]],
-):
-    """Read persistent caches with explicit NoDep directions."""
-    _causal_echo_idx_score_histogram_wave_body(estimate, tile_rows, tile_base, position_ids, local_request_ids, qr_hadamard_i8, qr_hadamard_scale_dq, weights, score_arena, idx_block_table, idx_block_num, kv_cache_i8_flat, kv_scale_flat, bin_template, histogram)
-    return score_arena, histogram
-
-
-@pl.jit.inline(auto_scope=False)
-def _causal_prefill_idx_score_leaf_wave_body(
-    tile_rows: pl.Scalar[pl.INDEX],
-    tile_base: pl.Scalar[pl.INDEX],
-    position_ids: pl.Tensor,
-    local_request_ids: pl.Tensor,
-    qr_hadamard_i8: pl.Tensor,
-    qr_hadamard_scale_dq: pl.Tensor,
-    weights: pl.Tensor,
-    score_arena: pl.Tensor,
-    idx_block_table: pl.Tensor,
-    idx_block_num: pl.Scalar[pl.INDEX],
-    kv_cache_i8_flat: pl.Tensor,
-    kv_scale_flat: pl.Tensor,
-):
-    """Compute the unchanged prefill_idx_score_leaf_wave reader body."""
-    worker = pl.tile.get_block_idx()
-    global_leaf_base = 0
-    for query in pl.range(tile_rows):
-        output_query = tile_base + query
-        position = pl.read(position_ids, [output_query])
-        request_id = pl.read(local_request_ids, [output_query])
-        visible_count = 0
-        if request_id >= 0:
-            visible_count = pl.max(pl.min((position + 1) // COMPRESS_RATIO, INDEXER_MAX_CANDIDATES), 0)
-        leaf_count = (visible_count + TOPK_LEAF_TILE - 1) // TOPK_LEAF_TILE
-        base_mod = global_leaf_base % TOPK_SCORE_WORKERS
-        first_leaf = (worker + base_mod) % TOPK_SCORE_WORKERS
-        for leaf in pl.range(first_leaf, leaf_count, TOPK_SCORE_WORKERS):
-            logical_begin = leaf * TOPK_LEAF_TILE
-            valid_count = pl.min(TOPK_LEAF_TILE, visible_count - logical_begin)
-            query_head_begin = query * IDX_N_HEADS
-            query_vector = qr_hadamard_i8[query_head_begin : query_head_begin + IDX_N_HEADS, 0:IDX_HEAD_DIM]
-            query_scale_heads = qr_hadamard_scale_dq[query_head_begin : query_head_begin + IDX_N_HEADS, 0:1]
-            query_scale = pl.reshape(query_scale_heads, [1, IDX_N_HEADS])
-            query_weight = weights[query : query + 1, 0:IDX_N_HEADS]
-            for page in pl.pipeline(0, (valid_count + BLOCK_SIZE - 1) // BLOCK_SIZE, stage=2):
-                page_begin = page * BLOCK_SIZE
-                logical_row = logical_begin + page_begin
-                logical_page = logical_row // BLOCK_SIZE
-                physical_block_raw = pl.cast(-1, pl.INT32)
-                if request_id >= 0:
-                    physical_block_raw = pl.read(idx_block_table, [request_id, logical_page])
-                score_valid = pl.full([1, BLOCK_SIZE], dtype=pl.FP32, value=FP32_NEG_INF)
-                if physical_block_raw >= 0 and physical_block_raw < idx_block_num:
-                    physical_block = pl.cast(physical_block_raw, pl.INDEX)
-                    physical_row = physical_block * BLOCK_SIZE
-                    kv_i8 = kv_cache_i8_flat[physical_row : physical_row + BLOCK_SIZE, 0:IDX_HEAD_DIM]
-                    score_i32 = pl.matmul(kv_i8, query_vector, out_dtype=pl.INT32, b_trans=True)
-                    score_fp32 = pl.cast(score_i32, target_type=pl.FP32, mode="none")
-                    score_fp32 = pl.col_expand_mul(score_fp32, query_scale)
-                    score_fp32 = pl.maximum(score_fp32, 0.0)
-                    score_fp32 = pl.col_expand_mul(score_fp32, query_weight)
-                    kv_scale = kv_scale_flat[physical_row : physical_row + BLOCK_SIZE, 0:1]
-                    score_sum = pl.row_sum(score_fp32)
-                    score_scaled = pl.mul(score_sum, kv_scale)
-                    score_row = pl.reshape(score_scaled, [1, BLOCK_SIZE])
-                    valid_rows = pl.min(BLOCK_SIZE, valid_count - page_begin)
-                    score_valid_view = pl.set_validshape(score_row, 1, valid_rows)
-                    score_padded = pl.fillpad(score_valid_view, pad_value=pl.PadValue.min)
-                    score_floor = pl.full([1, BLOCK_SIZE], dtype=pl.FP32, value=FP32_NEG_INF)
-                    score_valid = pl.maximum(score_padded, score_floor)
-                score_arena[query : query + 1, logical_row : logical_row + BLOCK_SIZE] = score_valid
-        global_leaf_base = global_leaf_base + leaf_count
-
-
-@pl.jit.incore
-def _causal_reader_prefill_idx_score_leaf_wave(
-    tile_rows: pl.Scalar[pl.INDEX],
-    tile_base: pl.Scalar[pl.INDEX],
-    position_ids: pl.Tensor,
-    local_request_ids: pl.Tensor,
-    qr_hadamard_i8: pl.Tensor,
-    qr_hadamard_scale_dq: pl.Tensor,
-    weights: pl.Tensor,
-    score_arena: pl.InOut[pl.Tensor[[PREFILL_DENSE_TILE, INDEXER_MAX_CANDIDATES], pl.FP32]],
-    idx_block_table: pl.Tensor,
-    idx_block_num: pl.Scalar[pl.INDEX],
-    kv_cache_i8_flat: pl.Tensor,
-    kv_scale_flat: pl.Tensor,
-):
-    """Read persistent caches with explicit NoDep directions."""
-    _causal_prefill_idx_score_leaf_wave_body(tile_rows, tile_base, position_ids, local_request_ids, qr_hadamard_i8, qr_hadamard_scale_dq, weights, score_arena, idx_block_table, idx_block_num, kv_cache_i8_flat, kv_scale_flat)
-    return score_arena
-
-
 def topk_prefix_contract_error(topk_indices, position_ids, num_tokens=None):
     """Return an error string if the top-k prefix contract is broken."""
     import torch
@@ -1146,8 +888,95 @@ def topk_prefix_contract_error(topk_indices, position_ids, num_tokens=None):
     return None
 
 
+@pl.jit
+def prefill_indexer_test(
+    x: pl.Tensor[[T_DYN, D], pl.BF16],
+    query_start_loc: pl.Tensor[[QUERY_START_LOC_DYN], pl.INT32],
+    state_checkpoint_ends: pl.Tensor[[REQUESTS_DYN, CHECKPOINT_TILES_DYN, CHECKPOINTS_PER_TILE], pl.INT32],
+    qr: pl.Tensor[[T_DYN, Q_LORA], pl.INT8],
+    qr_scale: pl.Tensor[[T_DYN, 1], pl.FP32],
+    # NOT pl.NZ: o0/tail_o0 are formed via integer division of a flattened
+    # spmd index (qr_n = idx // qr_full_row_blocks), which NZ addressability
+    # cannot prove non-negative (only bare spmd/loop indices and their
+    # sums/products with constants are provable, not a quotient).
+    wq_b: pl.Tensor[[Q_LORA, IDX_N_HEADS * IDX_HEAD_DIM], pl.INT8],
+    wq_b_scale: pl.Tensor[[IDX_N_HEADS * IDX_HEAD_DIM], pl.FP32],
+    weights_proj: pl.Tensor[[D, IDX_N_HEADS], pl.BF16, PROJECTION_WEIGHT_LAYOUT],
+    cos: pl.Tensor[[T_DYN, ROPE_HEAD_DIM // 2], pl.FP32],
+    sin: pl.Tensor[[T_DYN, ROPE_HEAD_DIM // 2], pl.FP32],
+    cmp_freqs_cos: pl.Tensor[[T_DYN, ROPE_HEAD_DIM], pl.BF16],
+    cmp_freqs_sin: pl.Tensor[[T_DYN, ROPE_HEAD_DIM], pl.BF16],
+    hadamard: pl.Tensor[[IDX_HEAD_DIM, IDX_HEAD_DIM], pl.BF16],
+    inner_compress_state: pl.InOut[
+        pl.Tensor[[INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_COMPRESS_STATE_DIM], pl.FP32]
+    ],
+    inner_compress_state_block_table: pl.Tensor[[REQUESTS_DYN, INNER_STATE_MAX_BLOCKS], pl.INT32],
+    inner_wkv: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
+    inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
+    inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
+    inner_norm_w: pl.Tensor[[INNER_HEAD_DIM], pl.BF16],
+    idx_kv_cache: pl.InOut[pl.Tensor[[IDX_BLOCK_NUM_DYN, BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
+    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
+    idx_block_table: pl.Tensor[[REQUESTS_DYN, IDX_CACHE_MAX_BLOCKS], pl.INT32],
+    topk_idxs: pl.Out[pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32]],
+    position_ids: pl.Tensor[[T_DYN], pl.INT32],
+    local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
+    idx_slot_mapping: pl.Tensor[[T_DYN], pl.INT64],
+    inner_state_slot_mapping: pl.Tensor[[T_DYN], pl.INT64],
+):
+    x.bind_dynamic(0, T_DYN)
+    query_start_loc.bind_dynamic(0, QUERY_START_LOC_DYN)
+    state_checkpoint_ends.bind_dynamic(0, REQUESTS_DYN)
+    state_checkpoint_ends.bind_dynamic(1, CHECKPOINT_TILES_DYN)
+    qr.bind_dynamic(0, T_DYN)
+    qr_scale.bind_dynamic(0, T_DYN)
+    cos.bind_dynamic(0, T_DYN)
+    sin.bind_dynamic(0, T_DYN)
+    cmp_freqs_cos.bind_dynamic(0, T_DYN)
+    cmp_freqs_sin.bind_dynamic(0, T_DYN)
+    inner_compress_state.bind_dynamic(0, INNER_STATE_BLOCK_NUM_DYN)
+    inner_compress_state_block_table.bind_dynamic(0, REQUESTS_DYN)
+    idx_kv_cache.bind_dynamic(0, IDX_BLOCK_NUM_DYN)
+    idx_kv_scale.bind_dynamic(0, IDX_BLOCK_NUM_DYN)
+    topk_idxs.bind_dynamic(0, T_DYN)
+    position_ids.bind_dynamic(0, T_DYN)
+    local_request_ids.bind_dynamic(0, T_DYN)
+    idx_slot_mapping.bind_dynamic(0, T_DYN)
+    inner_state_slot_mapping.bind_dynamic(0, T_DYN)
+
+    prefill_indexer(
+        x,
+        query_start_loc, state_checkpoint_ends,
+        qr,
+        qr_scale,
+        wq_b,
+        wq_b_scale,
+        weights_proj,
+        cos,
+        sin,
+        cmp_freqs_cos,
+        cmp_freqs_sin,
+        hadamard,
+        inner_compress_state,
+        inner_compress_state_block_table,
+        inner_wkv,
+        inner_wgate,
+        inner_ape,
+        inner_norm_w,
+        idx_kv_cache,
+        idx_kv_scale,
+        idx_block_table,
+        topk_idxs,
+        position_ids,
+        local_request_ids,
+        idx_slot_mapping,
+        inner_state_slot_mapping,
+    )
+    return idx_kv_cache, idx_kv_scale, topk_idxs
+
+
 def golden_prefill_indexer_core(tensors):
-    from utils import int8_quant_per_row, unpack_nz
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import int8_quant_per_row, unpack_nz
     import torch
 
     token_count = int(tensors["x"].shape[0])
@@ -1269,93 +1098,6 @@ def golden_prefill_indexer(tensors):
     tensors["topk_idxs"][:] = topk_idxs
 
 
-@pl.jit
-def prefill_indexer_test(
-    x: pl.Tensor[[T_DYN, D], pl.BF16],
-    query_start_loc: pl.Tensor[[QUERY_START_LOC_DYN], pl.INT32],
-    state_checkpoint_ends: pl.Tensor[[REQUESTS_DYN, CHECKPOINT_TILES_DYN, CHECKPOINTS_PER_TILE], pl.INT32],
-    qr: pl.Tensor[[T_DYN, Q_LORA], pl.INT8],
-    qr_scale: pl.Tensor[[T_DYN, 1], pl.FP32],
-    # NOT pl.NZ: o0/tail_o0 are formed via integer division of a flattened
-    # spmd index (qr_n = idx // qr_full_row_blocks), which NZ addressability
-    # cannot prove non-negative (only bare spmd/loop indices and their
-    # sums/products with constants are provable, not a quotient).
-    wq_b: pl.Tensor[[Q_LORA, IDX_N_HEADS * IDX_HEAD_DIM], pl.INT8],
-    wq_b_scale: pl.Tensor[[IDX_N_HEADS * IDX_HEAD_DIM], pl.FP32],
-    weights_proj: pl.Tensor[[D, IDX_N_HEADS], pl.BF16, PROJECTION_WEIGHT_LAYOUT],
-    cos: pl.Tensor[[T_DYN, ROPE_HEAD_DIM // 2], pl.FP32],
-    sin: pl.Tensor[[T_DYN, ROPE_HEAD_DIM // 2], pl.FP32],
-    cmp_freqs_cos: pl.Tensor[[T_DYN, ROPE_HEAD_DIM], pl.BF16],
-    cmp_freqs_sin: pl.Tensor[[T_DYN, ROPE_HEAD_DIM], pl.BF16],
-    hadamard: pl.Tensor[[IDX_HEAD_DIM, IDX_HEAD_DIM], pl.BF16],
-    inner_compress_state: pl.InOut[
-        pl.Tensor[[INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_COMPRESS_STATE_DIM], pl.FP32]
-    ],
-    inner_compress_state_block_table: pl.Tensor[[REQUESTS_DYN, INNER_STATE_MAX_BLOCKS], pl.INT32],
-    inner_wkv: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
-    inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
-    inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
-    inner_norm_w: pl.Tensor[[INNER_HEAD_DIM], pl.BF16],
-    idx_kv_cache: pl.InOut[pl.Tensor[[IDX_BLOCK_NUM_DYN, BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
-    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
-    idx_block_table: pl.Tensor[[REQUESTS_DYN, IDX_CACHE_MAX_BLOCKS], pl.INT32],
-    topk_idxs: pl.Out[pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32]],
-    position_ids: pl.Tensor[[T_DYN], pl.INT32],
-    local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
-    idx_slot_mapping: pl.Tensor[[T_DYN], pl.INT64],
-    inner_state_slot_mapping: pl.Tensor[[T_DYN], pl.INT64],
-):
-    x.bind_dynamic(0, T_DYN)
-    query_start_loc.bind_dynamic(0, QUERY_START_LOC_DYN)
-    state_checkpoint_ends.bind_dynamic(0, REQUESTS_DYN)
-    state_checkpoint_ends.bind_dynamic(1, CHECKPOINT_TILES_DYN)
-    qr.bind_dynamic(0, T_DYN)
-    qr_scale.bind_dynamic(0, T_DYN)
-    cos.bind_dynamic(0, T_DYN)
-    sin.bind_dynamic(0, T_DYN)
-    cmp_freqs_cos.bind_dynamic(0, T_DYN)
-    cmp_freqs_sin.bind_dynamic(0, T_DYN)
-    inner_compress_state.bind_dynamic(0, INNER_STATE_BLOCK_NUM_DYN)
-    inner_compress_state_block_table.bind_dynamic(0, REQUESTS_DYN)
-    idx_kv_cache.bind_dynamic(0, IDX_BLOCK_NUM_DYN)
-    idx_kv_scale.bind_dynamic(0, IDX_BLOCK_NUM_DYN)
-    topk_idxs.bind_dynamic(0, T_DYN)
-    position_ids.bind_dynamic(0, T_DYN)
-    local_request_ids.bind_dynamic(0, T_DYN)
-    idx_slot_mapping.bind_dynamic(0, T_DYN)
-    inner_state_slot_mapping.bind_dynamic(0, T_DYN)
-
-    prefill_indexer(
-        x,
-        query_start_loc, state_checkpoint_ends,
-        qr,
-        qr_scale,
-        wq_b,
-        wq_b_scale,
-        weights_proj,
-        cos,
-        sin,
-        cmp_freqs_cos,
-        cmp_freqs_sin,
-        hadamard,
-        inner_compress_state,
-        inner_compress_state_block_table,
-        inner_wkv,
-        inner_wgate,
-        inner_ape,
-        inner_norm_w,
-        idx_kv_cache,
-        idx_kv_scale,
-        idx_block_table,
-        topk_idxs,
-        position_ids,
-        local_request_ids,
-        idx_slot_mapping,
-        inner_state_slot_mapping,
-    )
-    return idx_kv_cache, idx_kv_scale, topk_idxs
-
-
 def gen_shared_weight(shape, dequant_std, chan_cv):
     """Synthesize a per-output-channel-symmetric INT8 weight + FP32 scale on the real
     DeepSeek-V4-Flash MXFP8 grid (e4m3 + 128x128-block E8M0 scale), then re-quantize
@@ -1385,10 +1127,10 @@ def gen_shared_weight(shape, dequant_std, chan_cv):
 
 
 def build_tensor_specs(start_pos: int = START_POS, token_count: int = PREFILL_SEQ):
-    from utils import checkpoint_ends_tensor, int8_quant_per_row, pack_nz
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import checkpoint_ends_tensor, int8_quant_per_row, pack_nz
     import torch
     from golden import TensorSpec
-    from utils import token_local_rope
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import token_local_rope
 
     if token_count <= 0 or token_count > PREFILL_MAX_TOKENS:
         raise ValueError(f"token_count must be in [1, {PREFILL_MAX_TOKENS}], got {token_count}")
@@ -1633,7 +1375,7 @@ if __name__ == "__main__":
     import argparse
     import torch
     from golden import ratio_allclose, run
-    from utils import int8_quant_per_row
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import int8_quant_per_row
 
     parser = argparse.ArgumentParser(
         description="Standalone token-major DeepSeek V4 prefill indexer validation."
@@ -1666,7 +1408,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     def score_selected_indices(token_id, indices, expected_outputs, inputs):
-        from utils import unpack_nz
+        from models.deepseek_v4_flash_lowlat.prefill_ops.utils import unpack_nz
 
         qr = inputs["qr"][token_id : token_id + 1]
         qr_scale = inputs["qr_scale"][token_id : token_id + 1].float()

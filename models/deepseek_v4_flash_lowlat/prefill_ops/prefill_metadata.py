@@ -11,6 +11,15 @@
 import pypto.language as pl
 
 
+# Page geometry used by the prefill views of decode-owned caches.
+BLOCK_SIZE = 32
+COMPRESSED_BLOCK_TOKENS = 128
+HCA_CMP_STORAGE_BLOCK_SIZE = COMPRESSED_BLOCK_TOKENS // 128
+C4A_COMPRESSOR_BLOCK_SIZE = 2
+C128_COMPRESSOR_BLOCK_SIZE = 8
+PREFILL_STATE_ROWS = 8
+
+
 # Dynamic dimensions shared by packed prefill metadata consumers.
 REQUESTS_DYN = pl.dynamic("PREFILL_METADATA_REQUESTS_DYN")
 QUERY_START_LOC_DYN = pl.dynamic("PREFILL_METADATA_QUERY_START_LOC_DYN")

@@ -9,22 +9,18 @@
 # ci: devices=2
 """Context-parallel prefill token-row all-gather into rank-major order on every rank."""
 
+from models.deepseek_v4_flash_lowlat.config import _parse_int_argv
+
 from math import gcd
 
-import sys
 
 # runtime configuration
+
+MOE_TOKENS = 128
+DECODE_SEQ = 8
+
 _TP_CHOICES = (1, 2, 4, 8)
 _TP_DEFAULT = 2
-
-
-def _parse_int_argv(flag: str, default: int) -> int:
-    for index, arg in enumerate(sys.argv):
-        if arg == flag and index + 1 < len(sys.argv):
-            return int(sys.argv[index + 1])
-        if arg.startswith(f"{flag}="):
-            return int(arg.split("=", 1)[1])
-    return default
 
 
 TP_SIZE = _parse_int_argv("--tp", _TP_DEFAULT)
@@ -34,7 +30,7 @@ if TP_SIZE not in _TP_CHOICES:
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from config import FLASH as M, MOE_TOKENS, DECODE_SEQ
+from models.deepseek_v4_flash_lowlat.config import FLASH as M
 
 
 # Dynamic shape variables.

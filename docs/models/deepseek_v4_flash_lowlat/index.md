@@ -28,64 +28,6 @@ end-to-end speedup in the representative 16K scope; each generated artifact
 requires its own correctness and performance qualification. Histogram selection
 and EMA recall are not enabled by that option alone.
 
-The separate opt-in `--prefill-echo-prefetch` requires two indexer arenas. It
-accumulates 256 ordered score bins in the existing score wave, then prefetches
-only complete high bins while the original exact top-512 selection proceeds.
-A direct logical-index map supplies prefetched rows and fills every miss from
-the original paged cache in exact selected order. Two transport slots retire
-with their actual attention consumers. This is device-HBM staging, not a host
-KV offload service; score, selection, quantization and attention arithmetic stay
-unchanged. NaN score queries use the original gather fallback.
-
-The request-zero stream uses the preceding outer chunk's global final exact
-kth score for a per-layer EMA with alpha 0.5. Other packed requests retain
-exact scoring and gather without inheriting that prediction. The first chunk
-keeps the estimate invalid and performs exact selection and gather. Its global
-final exact kth score initializes the estimate; early prefetch begins only in a
-later chunk with a valid estimate. A valid numerical zero is an initialized EMA.
-An epoch replay retains the same input estimate instead of advancing EMA twice.
-Generated metadata includes required `echo_epoch`, `echo_first_chunk`, and an
-owned FP32 `echo_diagnostics` buffer with two snapshots per CSA layer. Epochs
-must be positive, below 2^24, and advance per prepared program after successful
-whole-chunk completion. Set the first-chunk flag for every new request; no
-per-query host state update is required.
-
-`--prefill-echo-diagnostics` adds recall/miss counters for separate diagnostic
-runs. It must not be silently substituted for an ordinary timing plan. The
-feature remains off by default. CPU source/protocol checks and native artifacts
-do not establish device numerical correctness, actual prefetch overlap or an
-end-to-end gain; these qualifications remain pending for this new option.
-
-
-The opt-in prefill option `--prefill-causal-ready` publishes completed cache
-prefixes in 512-token producer tiles. Each 128-query CSA block waits for its
-logical causal range rather than the complete current chunk. Publication covers
-raw-KV normalization and RoPE, compressed-KV pooling and cache writes, and both
-the indexer's INT8 keys and FP32 dequantization scales. Cache readers use explicit
-readiness dependencies; logical positions and request origins determine those
-dependencies independently of rank-local physical page numbers. SWA uses the raw
-prefix, while HCA uses raw and compressed prefixes with its existing ordered
-query waves and 512-query output projection.
-
-This option currently requires projection degree eight. Its three INT32 prefix
-counters reserve one physical full-stream row extent per layer, including unused
-channels for layers without that cache family. The per-query requirement table
-has 16 INT32 columns per row; only the first three are semantic. Metadata stores
-own complete 64-byte rows. Raw projection staging has two bounded slots retired
-by actual cache scatter, and the existing attention workspaces retain their
-consumer retirement. Layer completion joins all cache publishers and attention
-outputs before the next ordered stage.
-
-Callers bind `causal_epoch_bases` using `prepare_causal_bindings` and advance the
-base with `advance_causal_epoch` only after successful whole-chunk completion.
-Retained domains keep separate bases for independently compiled plans. Before
-submission, callers must admit the complete reservation against INT32 overflow;
-a failed domain must be discarded. `--prefill-causal-full-wait` is a diagnostic
-variant that retains the same producer/control path and waits for full current
-prefixes. Compile each plan in a fresh setup process. Both options default off.
-Native preparation does not establish device correctness or performance; the
-causal option requires its own full output/cache and ordinary timing gates.
-
 Prefill MoE execution has an independent slab geometry. The build option
 `--prefill-moe-wave-tokens` selects 8, 32, 64, 128, 1024, 2048 or 8192 rows,
 with 2048 as the default in this branch. Routed and shared experts use bounded
@@ -144,7 +86,7 @@ cover every submitted parent, including drained lookahead work. Reusing a
 program at a larger anchor does not require banks for all earlier positions.
 
 The combined experimental mechanism entry exposes 100 prefill parameters,
-including real causal epoch metadata, ECHO diagnostics and request/chunk tags.
+including the projection and gate epoch metadata for each chunk.
 The earlier entry has 96 parameters. Bind the generated metadata and allocate
 its required resources; an old positional argument table cannot be reused.
 This prefill interface change does not change the native decode interfaces.
@@ -158,7 +100,7 @@ forward's golden-facing entry retains its full-weight reference inputs.
 The experimental prefill option `--prefill-oproj-b-batched` groups independent
 O-projection B output slabs in one grid while retaining the existing GEMM
 fragments and ordered epilogue. It defaults off and changes no decode path.
-See [the dispatch batching notes](prefill_oproj_batch.md) for its scope.
+See [Prefill](#prefill) for the caller contract.
 
 ## Precision contract
 
@@ -541,9 +483,7 @@ attention queries. Bind the decode Worker's existing TP8 weight banks, original
 quantization scales, and cache allocations. The chunk entry reshapes contiguous
 layer banks through borrowed device views and never uploads another weight set.
 Query LoRA, query expansion, indexer-gate and vocabulary projections keep the
-decode banks' ND storage. The isolated import loads lowlat's private copies in
-`prefill_ops/`; callers must not repack these resident banks into NZ. The DSpark
-model's operators and configuration remain unchanged.
+decode banks' ND storage. The prefill kernels read those views directly. Bind the resident banks in ND layout.
 `load_prefill_programs(mode="serial")` loads the six component entries for the
 same TP8 numerical baseline.
 
@@ -572,6 +512,23 @@ are not requested by this helper. Host tensors passed directly to a prepared
 Worker submission must use shared storage allocated before the Worker starts.
 For cache initialization, the distributed Worker's `copy_to` stages
 non-inherited CPU buffers.
+
+For compact prompt input, register the mutable BF16 `CompactInput` buffer
+before Worker preparation. Fill it for each request and retire the upload
+before reusing the buffer. `l3_expand_compact_input` expands the BF16
+embedding bits into the existing FP32 HC input on each rank. The public
+prefill tensor keeps its FP32 dtype and shape. Include expansion in
+request-to-first-token timing.
+
+Use `l3_initialize_prefill_caches` before the first chunk of a fresh
+request when it owns the supplied physical buffers. It initializes raw and
+compressed caches to zero. For each compressor-state row, it fills the first
+half with zero and the score half with the minimum finite FP32 value. Wait
+for initialization before submitting
+prefill. Use the page initializer for newly allocated pages when live or
+shared-prefix rows must be retained. Keep cache allocations, retained
+communication windows and other runtime allocations within the memory budget,
+leaving the 12 GiB reserve used by this TP8 configuration.
 
 For single-machine prefill and decode, the caller uses the same rank-local
 cache allocations and waits for each prefill dispatch before dependent decode
@@ -614,6 +571,26 @@ This permits subsequent index scoring and gather to become ready before the
 preceding attention finishes. Generated dependencies establish eligibility;
 actual overlap and wall-time benefit still require device measurements.
 
+The opt-in `--prefill-oproj-a-batched` and
+`--prefill-oproj-b-batched` settings group independent projection blocks in
+one grid. Group quantization waits for all A fragments, and the ordered
+output epilogue waits for the full B grid. Each block writes a disjoint
+slab and uses the same projection arithmetic and scaling as the default.
+
+With `--prefill-moe-owner-reduce`, each rank sends contiguous token rows
+to their owner. The owner accumulates the eight FP32 contributions in
+rank order, rounds once to BF16 and broadcasts the result. Keep both
+receive and result lanes live until their consumers retire.
+`--prefill-moe-direct-post` requires owner reduction and consumes the
+completed BF16 lane directly. Batched gather, expert affinity and parallel
+routing keep the original route mapping and combine order. Account for
+the retained windows in the Worker memory budget.
+
+For a retained gate exchange domain, bind `gate_epoch_bases` with
+`prepare_gate_bindings`. Use `advance_gate_epoch` after each successful
+chunk, passing the physical row count of the full chunk. Check the
+reservation before dispatch and discard the domain after a failed chunk.
+
 Generate the chunk artifact without a Worker using:
 
 ```bash
@@ -639,10 +616,7 @@ matched a copied-cache control for all sampled IDs and final logits, hidden
 states and cache contents. The timing loop omits per-step diagnostic readbacks;
 its host-stepped latency is not the original speculative serving TPOT.
 This qualifies the tested allocation handoff; longer contexts
-and complete serving sessions remain unvalidated. Histogram/EMA early prefetch remains device-unqualified. Tile-specific cache
-publication dependencies are not implemented by this option.
-Their configuration must not be advertised as available or selected from
-unmeasured cost estimates.
+and complete serving sessions remain unvalidated.
 
 
 ### Deployment
