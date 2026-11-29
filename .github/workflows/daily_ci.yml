@@ -16,6 +16,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYPTO_A5_REF: cb8de0ecc7bc2175e00150d577924cc469f1aba8
+
 jobs:
   model-tests-sim:
     if: ${{ !inputs.performance_only }}
@@ -75,6 +78,7 @@ jobs:
           # AttributeError, raised before anything compiled. a2a3sim keeps the
           # default, which is the version the serving torch_npu pin requires.
           torch-version: ${{ matrix.platform == 'a5sim' && 'torch==2.10.0' || 'torch==2.6.0' }}
+          pypto-ref: ${{ matrix.platform == 'a5sim' && env.PYPTO_A5_REF || '' }}
 
       - name: Select all simulator models
         id: selection
@@ -173,6 +177,7 @@ jobs:
           toolchain: bundle
           # A5 MXFP8 entries require float8_e8m0fnu from newer Torch.
           torch-version: 'torch==2.10.0'
+          pypto-ref: ${{ matrix.platform == 'a5' && env.PYPTO_A5_REF || '' }}
 
       - name: Select all device models
         id: selection
@@ -261,6 +266,7 @@ jobs:
           pip-cache-name: pip-operator-performance-${{ matrix.platform }}
           toolchain: bundle
           torch-version: 'torch==2.10.0'
+          pypto-ref: ${{ matrix.platform == 'a5' && env.PYPTO_A5_REF || '' }}
 
       - name: Run operator performance cases
         id: perf
