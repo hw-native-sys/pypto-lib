@@ -98,7 +98,7 @@ struct JoinMesh {
             else capture<64>(column);
             ticks = get_sys_cnt() - started;
         }
-        join();
+        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
     }
 };
 #endif
@@ -146,7 +146,6 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
         JoinMesh{worker, tap, ticks}, RetireMesh{});
 #else
     dsv41::mesh_ub::release_acquired_shards();
-    if (normalize) join();
 #ifdef DSPARK_OPTIONB_LATE_WEIGHT
     if (next_qkv) prime_attention(next_qkv, block);
 #endif
