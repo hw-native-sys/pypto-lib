@@ -264,10 +264,8 @@ inline constexpr int RmsPublished = 14;
 // Each vector lane calls once after issuing this layer's payload and scale stores.
 __aicore__ inline void publish_rms()
 {
-    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-    dsb(DSB_DDR);
-    set_intra_block(PIPE_S, RmsPublished);
+    // Publish in order with the BF16, payload and scale stores.
+    set_intra_block(PIPE_MTE3, RmsPublished);
 }
 #endif
 

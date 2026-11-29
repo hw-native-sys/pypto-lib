@@ -41,6 +41,8 @@ struct MeshPanel {
     int rank;
     int peers;
     int slot;
+    // The next MK2 gates the residual consumer at its full-MIX Gate join.
+    bool publish_before_residual = false;
 };
 
 __aicore__ inline void publish_acquired_shard()
@@ -215,7 +217,7 @@ __aicore__ inline void process_mesh_panel(const MeshPanel& panel, int column, in
     Output x;
     TASSIGN(x, Result);
     OutputGM dest(output + column);
-    TSTORE(dest, x);
+    if (!panel.publish_before_residual) TSTORE(dest, x);
     TASSIGN(partial, Partials);
     pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(sums + worker),
         (__ubuf__ uint8_t*)partial.data(), 0, Rows, sizeof(float), 0, Workers * sizeof(float), 32);
@@ -236,6 +238,10 @@ __aicore__ inline void process_mesh_panel(const MeshPanel& panel, int column, in
     stamp[5] = emit_begin - join_begin;
 #endif
     mesh_prenorm::resident::emit_resident<Columns>(panel.rms, column, Contracted, RmsScratch);
+    if (panel.publish_before_residual) {
+        dsv41::mesh_publication::publish_rms();
+        TSTORE(dest, x);
+    }
     retire();
 #ifdef OPTIONB_PROFILE
     stamp[6] = get_sys_cnt() - emit_begin;
