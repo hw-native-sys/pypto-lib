@@ -140,7 +140,9 @@ struct WindowDuringSource {
     __aicore__ inline void score_index() const
     {
 #if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_SOURCE_SCORE)
-        if (block == 31) index_score::optionb_index_score(reinterpret_cast<__gm__ int64_t *>(score));
+        if (block >= 30) {
+            dsv41::aux::source_projection::score_panel(reinterpret_cast<__gm__ int64_t*>(score), block - 30);
+        }
 #endif
     }
 

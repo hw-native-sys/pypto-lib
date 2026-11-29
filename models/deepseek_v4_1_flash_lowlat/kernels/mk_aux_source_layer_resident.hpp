@@ -28,6 +28,21 @@ namespace dsv41::aux::source_projection {
 #define kernel_entry mk_aux_source_projection
 #include "bf16_proj_fast.cpp"
 #undef kernel_entry
+
+__aicore__ inline void score_panel(__gm__ int64_t* args, int panel)
+{
+    auto* x = data<bfloat16_t>(args, 0);
+    auto* weight = data<bfloat16_t>(args, 1);
+    auto* out = data<float>(args, 2);
+    const int k = args[3];
+    const int n = args[4];
+    const int col = panel * NTile;
+    if (transposed_weight(args, 1, k, n)) {
+        project_tile<false, true>(x, weight + col * k, out + col, nullptr, nullptr, k, n);
+    } else {
+        project_tile<false, false>(x, weight + col, out + col, nullptr, nullptr, k, n);
+    }
+}
 }
 #endif
 namespace dsv41::aux::source_scan {
