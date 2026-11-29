@@ -53,6 +53,7 @@ O_A_N_TILE = 256
 O_A_RECEIVER_READY = 14
 O_A_C2V_BYTES = 256 * O_A_N_TILE * 4
 O_A_C2V_LANE_BYTES = O_A_C2V_BYTES // 2
+O_B_RECEIVER_READY = 14
 O_B_N_TILE = 160
 O_B_ROW_TILE = 256
 HC_ROW_TILE = 28
@@ -1164,6 +1165,10 @@ def _o_b_hc_decode(
     mix_rows = pl.reshape(residual_mix, [mix_count, HC_MULT * HC_MULT])
     output_rows = pl.reshape(output, [out_count * HC_MULT, D])
     with pl.spmd(workers, name_hint="proj_o_b_hc_post", optimizations=[pl.cross_core_slot(slot_num=1)]) as ready:
+        # Each Vector lane grants its initial UB slot when it owns the worker.
+        pl.system.set_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+        pl.system.wait_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+        pl.system.wait_intra_block(O_B_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
         worker = pl.tile.get_block_idx()
         group_count = pl.tile.get_block_num()
         column_limit = ((D // n_tile + group_count - 1 - worker) // group_count) * n_tile
@@ -1370,6 +1375,10 @@ def _o_b_hc_prefill(
     with pl.spmd(workers, name_hint="proj_o_b_hc_post", optimizations=[pl.cross_core_slot(slot_num=1)]) as ready:
         if row_tile == 128:
             pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+        # Each Vector lane grants its initial UB slot when it owns the worker.
+        pl.system.set_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+        pl.system.wait_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+        pl.system.wait_intra_block(O_B_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
         worker = pl.tile.get_block_idx()
         workers_in_group = pl.tile.get_block_num()
         tile_count = ((rows + O_B_ROW_TILE - 1) // O_B_ROW_TILE) * (D // n_tile)
