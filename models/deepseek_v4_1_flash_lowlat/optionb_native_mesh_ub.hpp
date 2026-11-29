@@ -130,9 +130,9 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     if (normalize) {
         auto *norm = reinterpret_cast<__gm__ int64_t *>(normalize);
         rms = {
-        mesh_data<float>(args, 10), data<bfloat16_t>(norm, 2), data<bfloat16_t>(norm, 4),
-        data<dsv41::F>(norm, 5), data<uint8_t>(norm, 6),
-        static_cast<uint16_t>(*data<int32_t>(norm, 3)), *reinterpret_cast<__gm__ float *>(norm + 9),
+            mesh_data<float>(args, 10), data<bfloat16_t>(norm, 2), data<bfloat16_t>(norm, 4),
+            data<dsv41::F>(norm, 5), data<uint8_t>(norm, 6),
+            static_cast<uint16_t>(*data<int32_t>(norm, 3)), *reinterpret_cast<__gm__ float *>(norm + 9),
         };
     }
     const dsv41::mesh_ub::MeshPanel panel{
@@ -142,6 +142,7 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
         reinterpret_cast<__gm__ float *>(squares), rms, rank, peers, slot,
     };
     const int worker = block * 2 + role - 1;
+    // The split post and contraction share this partial join and scale-pair mapping.
     dsv41::mesh_ub::run(panel, worker, nullptr,
         AcquireShard{mesh_data<int32_t>(args, 2), fault, rank, peers, slot, expected, block, role - 1},
         JoinMesh{worker, tap, ticks}, RetireMesh{});

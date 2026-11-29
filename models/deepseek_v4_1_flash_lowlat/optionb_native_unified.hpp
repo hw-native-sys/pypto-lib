@@ -293,29 +293,56 @@ __aicore__ inline __gm__ int64_t *stage_args(uint64_t address)
     return reinterpret_cast<__gm__ int64_t *>(address);
 }
 
-// Caller-owned packets keep the MK2 intermediate addresses resident. The
-// input payload and complete scale pairs have settled at the Mesh emit join.
-template <int RoutedExperts>
-__aicore__ inline void resident_moe(uint64_t packet, int block, int role,
-                                    const optionb::HcMergeHook &hc, const optionb::Lookahead &ahead)
-{
-    auto &stage = *reinterpret_cast<__gm__ const ResidentMoeStages *>(packet);
-    Lane lane(stage_args(stage.bound), block, role, true);
-    auto *args = lane.args;
 #ifdef __DAV_CUBE__
-#if defined(DSPARK_OPTIONB_UB_MESH) && defined(DSPARK_OPTIONB_MK2_PUBLISH)
-    dsv41::mesh_publication::acquire_rms();
-#endif
-    if (RoutedExperts == Experts || block >= 16) {
-        gate_and_shared_up(lane);
+template <int RoutedExperts, GateOperandState Operands>
+__aicore__ inline void gate_and_shared(Lane &lane)
+{
+    if constexpr (RoutedExperts == Experts) {
+        gate_and_shared_up<Operands>(lane);
+    } else if (lane.block >= 16) {
+        gate_and_shared_up<Operands>(lane);
     } else {
         constexpr int Panels = 4;
         constexpr int Columns = RoutedExperts / Panels;
-        const int split = block / Panels;
-        const int col = block % Panels * Columns;
-        gate_parallel::score_panel<Columns, Panels>(data<bfloat16_t>(args, Normalized),
-            data<bfloat16_t>(args, RouterWeight) + col * Width,
-            data<float>(args, GateParts) + split * M * RoutedExperts + col, split * (Width / 4));
+        const int split = lane.block / Panels;
+        const int col = lane.block % Panels * Columns;
+        const int begin = split * (Width / 4);
+        auto *args = lane.args;
+        auto *weight = data<bfloat16_t>(args, RouterWeight) + col * Width;
+        if constexpr (Operands == GateOperandState::PrefetchWeights) {
+            for (int slot = 0; slot < gate_parallel::Stages; ++slot) {
+                gate_parallel::prefetch<Columns, true, false>(nullptr, weight,
+                    begin + slot * gate_parallel::TileK, slot);
+            }
+        } else {
+            gate_parallel::score_panel<Columns, Panels, Operands == GateOperandState::WeightsStaged>(
+                data<bfloat16_t>(args, Normalized), weight,
+                data<float>(args, GateParts) + split * M * RoutedExperts + col, begin);
+        }
+    }
+}
+#endif
+
+// Caller-owned packets preserve the draft geometry and the live HC schedule.
+template <int RoutedExperts>
+__aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool wait_for_prenorm,
+                                    const optionb::HcMergeHook &hc, const optionb::Lookahead &ahead)
+{
+    auto &stage = *reinterpret_cast<__gm__ const ResidentMoeStages *>(packet);
+    Mk2Args launch{stage_args(stage.bound)};
+    launch.prenorm_ready = true;
+    launch.packets_ready = true;
+    launch.split_k_w13 = stage.split_w13 != 0;
+    launch.wait_for_prenorm = wait_for_prenorm;
+    Lane lane(launch.descriptors, block, role, launch.packets_ready);
+    auto *args = lane.args;
+#ifdef __DAV_CUBE__
+    if (launch.wait_for_prenorm) {
+        gate_and_shared<RoutedExperts, GateOperandState::PrefetchWeights>(lane);
+        dsv41::mesh_publication::acquire_rms();
+        gate_and_shared<RoutedExperts, GateOperandState::WeightsStaged>(lane);
+    } else {
+        gate_and_shared<RoutedExperts, GateOperandState::LoadAll>(lane);
     }
 #endif
     ahead.prepare();
@@ -348,7 +375,7 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role,
     TASSIGN(lut, NzLutUb);
     init_nz_lut(lut.data());
 #endif
-    const bool split = stage.split_w13 && splitk::run(lane);
+    const bool split = launch.split_k_w13 && splitk::run(lane);
     if (!split) routed_up(lane);
 #ifdef __DAV_CUBE__
     if (!shared_down_on_idle(lane) && block < SharedDownTiles)
@@ -398,19 +425,20 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
         HcMergeHook{base.attention_hc, notice, epoch, prepared}, bridge, primed);
     release_wire();
 
-#ifdef DSPARK_OPTIONB_UB_MESH
-#ifdef DSPARK_OPTIONB_MK2_PUBLISH
-    mesh_resident(base.attention_send, base.attention_post, layer.attention_norm,
-                  block, role, notice, epoch, squares, 0, true);
+#if defined(DSPARK_OPTIONB_UB_MESH) && defined(DSPARK_OPTIONB_MK2_PUBLISH)
+    constexpr bool publish_mk2_input = true;
 #else
-    mesh_resident(base.attention_send, base.attention_post, layer.attention_norm, block, role, notice, epoch, squares);
+    constexpr bool publish_mk2_input = false;
 #endif
+#ifdef DSPARK_OPTIONB_UB_MESH
+    mesh_resident(base.attention_send, base.attention_post, layer.attention_norm,
+                  block, role, notice, epoch, squares, 0, publish_mk2_input);
 #else
     mesh(base.attention_send, base.attention_post, block, role, notice, epoch, squares);
     emit_prenorm(layer.attention_norm, block, role);
 #endif
     dsv41::mk2::resident_moe<Experts>(
-        base.mk2, block, role, HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, ahead);
+        base.mk2, block, role, publish_mk2_input, HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, ahead);
     release_wire();
 
 #ifdef __DAV_CUBE__
