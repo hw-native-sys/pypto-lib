@@ -110,24 +110,41 @@ struct DraftDuringAccept {
 __aicore__ inline void draft_exchange(const __gm__ DraftArgs &a, int block)
 {
     using namespace pto;
+    constexpr int Rows = 6, Shard = 640, Width = 5120;
+    constexpr int Words = Rows * Shard * sizeof(bfloat16_t) / sizeof(int32_t);
     const auto &mesh = a.main;
-    if (block < 7) {
-        dsv41::aux::send<1920>(mesh, pointer<int32_t>(a.main_partial), mesh.phase, block);
-    } else if (block >= 8 && block < 16) {
-        const int peer = block - 8;
-        if (peer != mesh.rank && !dsv41::aux::wait_peer(mesh, mesh.phase, peer, block)) return;
-        auto *source = peer == mesh.rank ? pointer<bfloat16_t>(a.main_partial)
-            : reinterpret_cast<__gm__ bfloat16_t *>(dsv41::aux::payload_slot<1920>(mesh, mesh.phase, peer));
-        Tile<TileType::Vec, bfloat16_t, 6, 640> tile;
-        TASSIGN(tile, 0);
-        dsv41::GM<bfloat16_t, 6, 640> src(source, {6, 640}, {6, 640});
-        dsv41::GM<bfloat16_t, 6, 640> dst(pointer<bfloat16_t>(a.main_full) + peer * 640, {6, 640}, {6, 5120});
-        TLOAD<TLoadL2Hint::NotAllocDrop>(tile, src);
-        set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-        TSTORE(dst, tile);
-        pipe_barrier(PIPE_ALL);
+    if (block < 8 || block >= 16) return;
+    const int peer = block - 8;
+    auto *own = pointer<bfloat16_t>(a.main_partial);
+    auto *slot = dsv41::aux::payload_slot<Words>(mesh, mesh.phase, peer);
+    const bool local = peer == mesh.rank;
+    if (!local && !dsv41::aux::wait_peer(mesh, mesh.phase, peer, block)) return;
+    auto *source = local ? own : reinterpret_cast<__gm__ bfloat16_t *>(dsv41::aux::peer_address(slot, mesh, peer));
+
+    Tile<TileType::Vec, bfloat16_t, Rows, Shard> tile;
+    TASSIGN(tile, 0);
+    dsv41::GM<bfloat16_t, Rows, Shard> src(source, {Rows, Shard}, {Rows, Shard});
+    TLOAD<TLoadL2Hint::NotAllocDrop>(tile, src);
+    PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE3>();
+    dsv41::GM<bfloat16_t, Rows, Shard> dst(pointer<bfloat16_t>(a.main_full) + peer * Shard,
+                                          {Rows, Shard}, {Rows, Width});
+    TSTORE(dst, tile);
+    if (local) {
+        // One owner copies the complete shard to the rank-symmetric window
+        // before any peer may load it.
+        dsv41::GM<bfloat16_t, Rows, Shard> published(reinterpret_cast<__gm__ bfloat16_t *>(slot),
+                                                    {Rows, Shard}, {Rows, Shard});
+        TSTORE<TStoreL2Hint::NotAllocClean>(published, tile);
+        pipe_barrier(PIPE_MTE3);
+        dsb(DSB_DDR);
+        auto *flag = dsv41::aux::flag_slot(mesh, mesh.phase, mesh.rank);
+        for (int receiver = 0; receiver < mesh.ranks; ++receiver) {
+            if (receiver == mesh.rank) continue;
+            dsv41::GM<int32_t, 1, 1> ready(dsv41::aux::peer_address(flag, mesh, receiver));
+            pto::comm::TNOTIFY(ready, mesh.epoch, pto::comm::NotifyOp::Set);
+        }
     }
+    pipe_barrier(PIPE_MTE3);
 }
 #endif
 

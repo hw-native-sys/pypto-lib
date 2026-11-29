@@ -51,6 +51,7 @@ class NativeTarget(NativeSegments):
 
     def __init__(
         self, rank, library, weights, *, cycles=1, whole=True, lm_slabs=None, split_w13=False, host_engram=False,
+        replica_factor=1, draft_replica_factor=1, routed_pack=None, w2_carrier=None,
     ):
         if host_engram and not whole:
             raise ValueError("Host Engram requires a native target with the decode state pipeline")
@@ -71,6 +72,15 @@ class NativeTarget(NativeSegments):
         self.whole = whole
         self.lm_slabs = lm_slabs or {}
         self.split_w13 = split_w13
+        if replica_factor not in (1, 2) or draft_replica_factor not in (1, 8):
+            raise ValueError("Native MoE supports Target replication 1 or 2 and Draft replication 1 or 8")
+        self.replica_factor = replica_factor
+        self.draft_replica_factor = draft_replica_factor
+        self.replicated = replica_factor != 1 or draft_replica_factor != 1
+        if self.replicated and (not whole or rank.world != 8 or split_w13 or routed_pack is None):
+            raise ValueError("Replicated MoE requires the whole EP8 cycle, a routed pack, and whole-expert W13")
+        self.routed_pack, self.w2_carrier = routed_pack, w2_carrier
+        self.target_experts, self.target_replica_map = moe.target_replica_layout(rank.rank) if replica_factor == 2 else ((), None)
         if split_w13:
             for layer in weights.values():
                 w1, w3 = layer["w1"], layer["w3"]
@@ -106,11 +116,23 @@ class NativeTarget(NativeSegments):
     def _metadata(self, name):
         return _named(self.rank.persistent, name + "_inline")
 
+    def _upload_weights(self, layer, tensors):
+        experts = self.target_experts if layer < 40 else range(128) if self.draft_replica_factor == 8 else ()
+        if not experts:
+            return super()._upload_weights(layer, tensors)
+        dense = {name: value for name, value in tensors.items() if name not in (*moe.ROUTED_FIELDS, "w2")}
+        return (super()._upload_weights(layer, dense)
+                | moe.upload_replicated_routed(self.rank, self.routed_pack, self.w2_carrier, layer, experts))
+
     def _workspace(self):
         packet_version = getattr(self.lib, "native_target_packet_version", None)
         if packet_version is None or packet_version() != 4:
             raise RuntimeError("Unsupported native target packet version")
+        if self.replicated and getattr(self.lib, "native_moe_replication", None) is None:
+            raise RuntimeError("The native device image does not support MoE replication")
         work = super()._workspace()
+        if self.target_replica_map is not None:
+            work["target_replica_map"] = self.rank.upload(self.target_replica_map)
         if self.host_engram:
             work["host_engram_input"] = self.rank.alloc((BANKS, BANK_BYTES), *DTYPE["UINT8"])
             work["decode_receipt"] = self.rank.alloc((128,), *DTYPE["UINT8"])

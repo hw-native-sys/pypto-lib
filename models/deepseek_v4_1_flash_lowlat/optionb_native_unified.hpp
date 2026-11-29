@@ -302,6 +302,7 @@ struct ResidentMoeStages {
     uint64_t activate;
     uint64_t routed_down;
     uint64_t split_w13;
+    uint64_t replica_factor;
 };
 
 __aicore__ inline __gm__ int64_t *stage_args(uint64_t address)
@@ -339,6 +340,39 @@ __aicore__ inline void gate_and_shared(Lane &lane)
 }
 #endif
 
+__aicore__ inline void route_resident_rows(Lane &lane, int role, const __gm__ ResidentMoeStages &stage,
+                                           bool full, int replica_factor)
+{
+    if (full && replica_factor <= 1) {
+        route_rows(lane, role);
+        return;
+    }
+#ifdef __DAV_CUBE__
+    if (full) {
+        if (lane.block < Rows) wait_intra_block(PIPE_S, RowPicked);
+        pto::SYNCALL<pto::SyncCoreType::AICOnly>();
+        if (lane.block == Router) set_intra_block(PIPE_S, GroupReady);
+    }
+#elif defined(__DAV_VEC__)
+    if (role != 1) return;
+    if (full && lane.block < Rows) {
+        pick_route_row(lane);
+    } else if (lane.block >= Rows && lane.block < Rows + SharedWidth / KTile) {
+        mk2_shared_activation::mk2_shared_activate_entry(stage_args(stage.activate));
+    } else if (lane.block == Router) {
+        auto *args = stage_args(stage.route);
+        if (full) {
+            wait_intra_block(PIPE_S, GroupReady);
+            mk2_route::group_replicated_rows(args, replica_factor);
+        } else if (replica_factor > 1) {
+            mk2_route::select_and_group<true>(args, replica_factor);
+        } else {
+            mk2_route::mk2_route_entry(args);
+        }
+    }
+#endif
+}
+
 // Caller-owned packets preserve the draft geometry and the live HC schedule.
 template <int RoutedExperts>
 __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool wait_for_prenorm,
@@ -370,17 +404,7 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
         dcci(active, SINGLE_CACHE_LINE);
         full = *active == Rows;
     }
-    if (full) {
-        route_rows(lane, role);
-    } else {
-#ifdef __DAV_VEC__
-        if (role == 1) {
-            if (block == Router) mk2_route::mk2_route_entry(stage_args(stage.route));
-            else if (block >= Rows && block < Rows + SharedWidth / KTile)
-                mk2_shared_activation::mk2_shared_activate_entry(stage_args(stage.activate));
-        }
-#endif
-    }
+    route_resident_rows(lane, role, stage, full, stage.replica_factor);
     optionb::join();
     if (full && empty_rank(lane)) {
         shared_only(lane, role);

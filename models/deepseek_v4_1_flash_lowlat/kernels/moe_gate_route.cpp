@@ -221,49 +221,119 @@ __tf__ __aicore__ inline void scatter_routes(
         vscatter(weight, weights, (RegTensor<uint32_t>&)address, selected);
     }
 }
-}  // namespace
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
+constexpr int ReplicaExperts = 384;
+constexpr int ReplicaRanks = 8;
+using ReplicaMap = Table<int32_t, 1, ReplicaExperts>;
+
+__aicore__ inline void assign_replicas(Table<int32_t, MaxRows, RouteStride>& picked,
+                                       int live_rows, int topk, int factor,
+                                       ReplicaMap& placement, ReplicaMap& owner)
 {
-    auto* logits = data<float>(args, 0);
-    auto* bias = data<float>(args, 1);
-    auto* active = data<int32_t>(args, 2);
-    auto* ids = data<int32_t>(args, 3);
-    auto* weights = data<float>(args, 4);
+    uint32_t present[ReplicaExperts / 32] = {};
+    for (int row = 0; row < live_rows; ++row) {
+        for (int choice = 0; choice < topk; ++choice) {
+            const int expert = picked.GetValue(row * RouteStride + choice);
+            present[expert / 32] |= 1U << (expert % 32);
+        }
+    }
+
+    int experts[MaxRoutes], destinations[MaxRoutes], alternatives[MaxRoutes];
+    int loads[ReplicaRanks] = {};
+    int used = 0;
+    for (int word = 0; word < ReplicaExperts / 32; ++word) {
+        uint32_t bits = present[word];
+        while (bits) {
+            const int expert = word * 32 + __builtin_ctz(bits);
+            bits &= bits - 1;
+            int rank = 0, alternate = 0;
+            if (factor == 2) {
+                const int encoding = placement.GetValue(expert);
+                rank = encoding & 7;
+                alternate = (encoding >> 3) & 7;
+                if (loads[alternate] < loads[rank] || (loads[alternate] == loads[rank] && alternate < rank)) {
+                    const int primary = rank;
+                    rank = alternate;
+                    alternate = primary;
+                }
+            } else {
+                for (int peer = 1; peer < ReplicaRanks; ++peer) {
+                    if (loads[peer] < loads[rank]) rank = peer;
+                }
+            }
+            ++loads[rank];
+            experts[used] = expert;
+            destinations[used] = rank;
+            alternatives[used++] = alternate;
+        }
+    }
+
+    if (factor == 2) {
+        for (int sweep = 0; sweep < 3; ++sweep) {
+            for (int i = 0; i < used; ++i) {
+                const int from = destinations[i], to = alternatives[i];
+                if (loads[to] + 1 < loads[from]) {
+                    destinations[i] = to;
+                    alternatives[i] = from;
+                    --loads[from];
+                    ++loads[to];
+                }
+            }
+        }
+        uint64_t members[ReplicaRanks] = {};
+        for (int i = 0; i < used; ++i) members[destinations[i]] |= 1ULL << i;
+        for (int i = 0; i < used; ++i) {
+            const int from = destinations[i], via = alternatives[i];
+            uint64_t possible = members[via];
+            while (possible) {
+                const int j = __builtin_ctzll(possible);
+                possible &= possible - 1;
+                const int to = alternatives[j];
+                if (loads[to] + 1 < loads[from]) {
+                    destinations[i] = via;
+                    alternatives[i] = from;
+                    destinations[j] = to;
+                    alternatives[j] = via;
+                    --loads[from];
+                    ++loads[to];
+                    members[from] ^= 1ULL << i;
+                    members[via] ^= (1ULL << i) | (1ULL << j);
+                    members[to] |= 1ULL << j;
+                    break;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < used; ++i) owner.SetValue(experts[i], destinations[i]);
+}
+
+template <bool Replicated>
+__aicore__ inline void emit_groups(__gm__ int64_t* args, Table<int32_t, MaxRows, RouteStride>& picked,
+                                   Table<float, MaxRows, RouteStride>& values, int live_rows,
+                                   int replica_factor)
+{
     auto* expert_ids = data<int32_t>(args, 5);
     auto* counts = data<int32_t>(args, 6);
     auto* tokens = data<int32_t>(args, 7);
     auto* route_weights = data<float>(args, 8);
     auto* reverse = data<int32_t>(args, 9);
-    const int rows = args[10], experts = args[11], topk = args[12], slots = args[13];
+    const int rows = args[10], topk = args[12], slots = args[13];
     const int groups = args[16], group = args[17] & (groups - 1);
     const int shift = __builtin_ctz(static_cast<uint32_t>(groups));
-    const uint32_t bits = args[15];
-    const float route_scale = __builtin_bit_cast(float, bits);
-    dcci(active, SINGLE_CACHE_LINE);
-    const int live_rows = *active < rows ? *active : rows;
-    const bool live = live_rows > 0 && (!args[14] || live_rows == rows);
-
-    Table<int32_t, MaxRows, RouteStride> picked(rows), inverse(rows);
-    Table<float, MaxRows, RouteStride> values(rows);
-    TASSIGN(picked, IdsUb);
+    Table<int32_t, MaxRows, RouteStride> inverse(rows);
     TASSIGN(inverse, ReverseUb);
-    TASSIGN(values, WeightsUb);
-    TEXPANDS(picked, static_cast<int32_t>(-1));
     TEXPANDS(inverse, static_cast<int32_t>(-1));
-    TEXPANDS(values, 0.0f);
-    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    if (live) {
-        if (experts == 384) select<384>(logits, bias, live_rows, topk, route_scale, picked, values);
-        else select<128>(logits, bias, live_rows, topk, route_scale, picked, values);
+    ReplicaMap placement(1), owner(1);
+    if constexpr (Replicated) {
+        TASSIGN(placement, 32768);
+        TASSIGN(owner, 32768 + ReplicaExperts * sizeof(int32_t));
+        if (replica_factor == 2) {
+            GM<int32_t, 1, ReplicaExperts> input(data<int32_t>(args, 18), {1, ReplicaExperts}, {1, ReplicaExperts});
+            TLOAD(placement, input);
+        }
+        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
     }
-
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    store_table(picked, ids, rows);
-    store_table(values, weights, rows);
-
     Table<int32_t, 1, 64> by_expert(1), lengths(1);
     Table<int32_t, MaxRoutes, M> grouped_tokens(slots);
     Table<float, MaxRoutes, M> grouped_weights(slots);
@@ -281,13 +351,23 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
 
+    if constexpr (Replicated) {
+        assign_replicas(picked, live_rows, topk, replica_factor, placement, owner);
+    }
+
     int used = 0;
-    for (int row = 0; live && row < live_rows; ++row) {
+    for (int row = 0; row < live_rows; ++row) {
         for (int choice = 0; choice < topk; ++choice) {
             const int pos = row * RouteStride + choice;
             const int global_expert = picked.GetValue(pos);
-            if ((global_expert & (groups - 1)) != group) continue;
-            const int expert = global_expert >> shift;
+            int expert;
+            if constexpr (Replicated) {
+                if (owner.GetValue(global_expert) != group) continue;
+                expert = replica_factor == 2 ? (placement.GetValue(global_expert) >> 6) - 1 : global_expert;
+            } else {
+                if ((global_expert & (groups - 1)) != group) continue;
+                expert = global_expert >> shift;
+            }
             int slot = last_slot.GetValue(expert);
             if (slot < 0) {
                 slot = used++;
@@ -313,4 +393,63 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     store_table(grouped_weights, route_weights, slots);
     store_table(inverse, reverse, rows);
     pipe_barrier(PIPE_ALL);
+}
+
+template <bool Replicated>
+__aicore__ inline void select_and_group(__gm__ int64_t* args, int replica_factor)
+{
+
+    auto* logits = data<float>(args, 0);
+    auto* bias = data<float>(args, 1);
+    auto* active = data<int32_t>(args, 2);
+    auto* ids = data<int32_t>(args, 3);
+    auto* weights = data<float>(args, 4);
+    const int rows = args[10], experts = args[11], topk = args[12];
+    const uint32_t bits = args[15];
+    const float route_scale = __builtin_bit_cast(float, bits);
+    dcci(active, SINGLE_CACHE_LINE);
+    const int live_rows = *active < rows ? *active : rows;
+    const bool live = live_rows > 0 && (!args[14] || live_rows == rows);
+
+    Table<int32_t, MaxRows, RouteStride> picked(rows);
+    Table<float, MaxRows, RouteStride> values(rows);
+    TASSIGN(picked, IdsUb);
+    TASSIGN(values, WeightsUb);
+    TEXPANDS(picked, static_cast<int32_t>(-1));
+    TEXPANDS(values, 0.0f);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    if (live) {
+        if (experts == 384) select<384>(logits, bias, live_rows, topk, route_scale, picked, values);
+        else select<128>(logits, bias, live_rows, topk, route_scale, picked, values);
+    }
+
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    store_table(picked, ids, rows);
+    store_table(values, weights, rows);
+
+    emit_groups<Replicated>(args, picked, values, live ? live_rows : 0, replica_factor);
+}
+
+#ifdef MK2_NATIVE
+__aicore__ inline void group_replicated_rows(__gm__ int64_t* args, int factor)
+{
+    const int rows = args[10];
+    Table<int32_t, MaxRows, RouteStride> picked(rows);
+    Table<float, MaxRows, RouteStride> values(rows);
+    TASSIGN(picked, IdsUb);
+    TASSIGN(values, WeightsUb);
+    GM<int32_t, DYNAMIC, RouteStride> ids(data<int32_t>(args, 3), {rows, RouteStride}, {rows, RouteStride});
+    GM<float, DYNAMIC, RouteStride> weights(data<float>(args, 4), {rows, RouteStride}, {rows, RouteStride});
+    TLOAD(picked, ids);
+    TLOAD(values, weights);
+    emit_groups<true>(args, picked, values, rows, factor);
+}
+#endif
+}  // namespace
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
+{
+    select_and_group<false>(args, 1);
 }

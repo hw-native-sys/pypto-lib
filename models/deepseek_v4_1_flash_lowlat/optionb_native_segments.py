@@ -136,12 +136,12 @@ class NativeSegments:
         self.work = self._workspace()
         # Keep separate HBM allocations per layer. Identical fixture panels
         # share their offline file mapping, but do not share a device cache key.
-        self.weights = {
-            int(layer): {name: rank.upload(value) for name, value in tensors.items()}
-            for layer, tensors in weights.items()
-        }
+        self.weights = {int(layer): self._upload_weights(int(layer), tensors) for layer, tensors in weights.items()}
         self.entries = self._build_entries(ranges, cycles)
         self._check(self.acl.aclrtCreateStream(C.byref(self.stream)), "create native segment stream")
+
+    def _upload_weights(self, layer, tensors):
+        return {name: self.rank.upload(value) for name, value in tensors.items()}
 
     def _build_entries(self, ranges, cycles):
         layer_packets = {bounds: self._segment(*bounds) for bounds in ranges}
@@ -284,7 +284,9 @@ class NativeSegments:
         hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows, cached=unified)
         if unified:
             mk2 = optionb_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft,
-                                          self.rank.rank, self.split_w13)
+                                          self.rank.rank, self.split_w13,
+                                          replica_factor=self.draft_replica_factor if draft else self.replica_factor,
+                                          replica_map=w.get("target_replica_map") if not draft else None)
         else:
             mk2 = self.packets.add((
                 w["attn_z"], w["attn_sq"], layer("ffn_norm"), active, q["ones"], layer("ffn_router"),

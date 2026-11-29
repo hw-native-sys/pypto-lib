@@ -50,6 +50,11 @@ extern "C" int native_target_packet_version()
     return optionb::TargetVersion;
 }
 
+extern "C" int native_moe_replication()
+{
+    return 1;
+}
+
 extern "C" void fill_tensor_layout(
     Tensor *descriptor, uint64_t address, const uint32_t *shape, uint32_t dims, uint8_t dtype)
 {
