@@ -422,13 +422,18 @@ __aicore__ inline void resident_moe(uint64_t packet, int block, int role, bool w
 #endif
     const bool split = launch.split_k_w13 && splitk::run(lane);
     if (!split) routed_up(lane);
+    bool w2_primed = false;
+#ifdef __DAV_VEC__
+    // The narrower E=4 W13 triplets can load W2 while the others finish W13.
+    if (!split) w2_primed = prime_w2_weights(stage_args(stage.routed_down), block);
+#endif
 #ifdef __DAV_CUBE__
     if (!shared_down_on_idle(lane, !split) && block < SharedDownTiles)
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(
             args[SharedPayload], args[SharedScales], args[SharedW2], args[SharedS2], args[SharedOutput], Width));
 #endif
     optionb::join();
-    w2_continuous_entry(stage_args(stage.routed_down));
+    w2_continuous_entry(stage_args(stage.routed_down), true, w2_primed, !split);
 }
 
 } // namespace dsv41::mk2

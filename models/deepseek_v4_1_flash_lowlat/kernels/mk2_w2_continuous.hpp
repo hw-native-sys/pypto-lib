@@ -46,13 +46,28 @@ __aicore__ inline __gm__ uint8_t* expert_panel(const DownProjection& p, int slot
     return p.weight + (p.ids[slot] * p.width + col) * (p.k / 2);
 }
 
+constexpr int PrimedRawSlots = 2;
+
+__aicore__ inline bool prime_w2_weights(__gm__ int64_t* args, int block)
+{
+    auto* counts = data<int32_t>(args, 5);
+    const int slots = args[11], packed_width = args[12];
+    if (packed_width != 160 || counts[slots] != 4 || block % 8 < 4) return false;
+    const int first = data<int32_t>(args, 4)[0];
+    const int k = args[9], width = args[10];
+    auto* weight = data<uint8_t>(args, 2) + (first * width + block * packed_width) * (k / 2);
+    for (int slot = 0; slot < PrimedRawSlots; ++slot)
+        load_down_panel<160, 160>(weight, slot * StreamK, slot);
+    return true;
+}
+
 template <int NT>
-__aicore__ inline int stream_experts(const DownProjection& p, int col)
+__aicore__ inline int stream_experts(const DownProjection& p, int col, bool primed)
 {
     const int steps = p.k / StreamK;
     const int total = steps * p.active;
     if (total == 0) return 0;
-    for (int slot = 0; slot < RawSlots; ++slot)
+    for (int slot = primed ? PrimedRawSlots : 0; slot < RawSlots; ++slot)
         load_down_panel<NT, NT>(expert_panel(p, 0, col), slot * StreamK, slot);
     for (int step = 0; step < total; ++step) {
         const int next = step + RawSlots;
@@ -137,7 +152,7 @@ __aicore__ inline void project_preloaded(Acc<NT>& acc, const DownProjection& p, 
 
 template <int NT>
 __aicore__ inline void project_panel(const DownProjection& p, int col, const int* row_offsets,
-                                      bool overlap_operands)
+                                      bool overlap_operands, bool primed = false, bool routes_acquired = false)
 {
     constexpr int Cols = NT == KTile ? NT : NT / 2;
     constexpr int RowBytes = Cols * sizeof(float);
@@ -207,7 +222,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     using Row = Tile<TileType::Vec, float, 1, Cols>;
     using Output = Tile<TileType::Vec, float, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
     using Packed = Tile<TileType::Vec, bfloat16_t, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
-    const int steps = stream_experts<NT>(p, col);
+    const int steps = stream_experts<NT>(p, col, primed);
     constexpr bool PrefetchShared = NT == 160;
     if constexpr (!PrefetchShared) nz_down_retire(steps);
     const int lane = get_subblockid();
@@ -257,24 +272,29 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
         TSTORE(out, tile);
     }
     set_intra_block(PIPE_MTE3, OutputWritten);
-    pipe_barrier(PIPE_ALL);
+    if (routes_acquired) pipe_barrier(PIPE_MTE3);
+    else pipe_barrier(PIPE_ALL);
 #endif
 }
 }  // namespace
 
-__aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_operands = true)
+__aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_operands = true,
+                                           bool primed = false, bool routes_acquired = false)
 {
     auto* counts = data<int32_t>(args, 5);
     const int slots = args[11], packed_width = args[12];
-    dcci(counts + slots, SINGLE_CACHE_LINE);
+    // The resident W13 stage acquired these same count and ID lines on every lane.
+    if (!routes_acquired) dcci(counts + slots, SINGLE_CACHE_LINE);
     DownProjection p{
         data<F>(args, 0), data<S>(args, 1), data<uint8_t>(args, 2), data<S>(args, 3),
         data<int32_t>(args, 4), counts, data<int32_t>(args, 6), data<float>(args, 7), data<float>(args, 8),
         static_cast<int>(args[9]), static_cast<int>(args[10]), static_cast<int>(args[13]),
         static_cast<int>(args[14]), counts[slots], args[15] != 0,
     };
-    acquire_route_ids(p.ids, p.active);
-    acquire_route_ids(p.counts, p.active);
+    if (!routes_acquired) {
+        acquire_route_ids(p.ids, p.active);
+        acquire_route_ids(p.counts, p.active);
+    }
 #ifdef __DAV_VEC__
     acquire_route_ids(p.reverse, p.rows * RouteStride);
 #endif
@@ -287,7 +307,7 @@ __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_op
     }
 
     if (packed_width == 160) {
-        project_panel<160>(p, get_block_idx(args) * packed_width, row_offsets, overlap_operands);
+        project_panel<160>(p, get_block_idx(args) * packed_width, row_offsets, overlap_operands, primed, routes_acquired);
         return;
     }
 
