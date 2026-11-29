@@ -3274,5 +3274,44 @@ def test_explicit_target_config_matches_legacy_platform(platform):
     assert explicit.compile_kwargs() == legacy.compile_kwargs()
 
 
+def test_jit_entry_compiles_external_distributed_params_from_signature(monkeypatch):
+    from golden.runner import _jit_entry
+
+    class _FakeDistributedTensor:
+        pass
+
+    fake_lang = types.ModuleType("pypto.language")
+    fake_lang.RUNTIME = object()
+    fake_dist = types.ModuleType("pypto.language.distributed")
+    fake_typing = types.ModuleType("pypto.language.distributed.typing")
+    fake_typing.DistributedTensor = _FakeDistributedTensor
+    fake_dist.typing = fake_typing
+    fake_lang.distributed = fake_dist
+    monkeypatch.setitem(sys.modules, "pypto.language", fake_lang)
+    monkeypatch.setitem(sys.modules, "pypto.language.distributed", fake_dist)
+    monkeypatch.setitem(sys.modules, "pypto.language.distributed.typing", fake_typing)
+
+    def _fn(x, win: _FakeDistributedTensor(), step):  # noqa: B008
+        del x, win, step
+
+    calls = []
+
+    class _FakeJit:
+        _func = staticmethod(_fn)
+
+        def compile(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return "compiled"
+
+    specs = [
+        TensorSpec("x", [2, 4], torch.bfloat16),
+        ScalarSpec("step", torch.int32, 7),
+    ]
+    compile_step, prologue, _ = _jit_entry(_FakeJit(), specs)
+    compile_scalars = prologue([specs[1]], None)
+    assert compile_step("cfg", compile_scalars) == "compiled"
+    assert calls == [((), {"config": "cfg", "step": 7})]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -13,6 +13,7 @@ Public entry point: :func:`run`.
 """
 
 import ast
+import inspect
 import math
 import os
 import re
@@ -1120,8 +1121,9 @@ def _validate_compiled_spec_abi(
         return
 
     param_infos, _, _ = metadata
-    _check_param_abi(param_infos, specs)
-    _stamp_directions(specs, param_infos)
+    regular_infos = [info for info in param_infos if not getattr(info, "is_distributed", False)]
+    _check_param_abi(regular_infos, specs)
+    _stamp_directions(specs, regular_infos)
 
 
 def _l3_pure_out_names(compiled: Any) -> set[str]:
@@ -1300,12 +1302,18 @@ def _run_l3_resident(
         # across rounds and let kernels clear their own signal windows. The
         # ordinary validation path stays one-shot unless the caller asks for
         # retained domains or repeated dispatches.
+        metadata_getter = getattr(compiled, "_get_metadata", None)
+        metadata = metadata_getter() if callable(metadata_getter) else None
+        param_infos = metadata[0] if isinstance(metadata, tuple) and len(metadata) == 3 else ()
+        external_windows = [
+            info for info in param_infos if getattr(info, "is_distributed", False)
+        ]
         prepare_kwargs: dict[str, Any] = {}
         if bench:
             prepare_kwargs.update(persistent=True, reset_persistent_windows=False)
         elif persistent:
             prepare_kwargs.update(persistent=True, reset_persistent_windows=reset_persistent_windows)
-        if window_sources is not None:
+        if window_sources is not None and not external_windows:
             prepare_kwargs["window_sources"] = window_sources
         if prepare_kwargs:
             # Prewarm the runtime arena with the same ring sizing the dispatch uses.
@@ -1316,7 +1324,29 @@ def _run_l3_resident(
             # (name, handle, is_stacked, worker_id) — is_stacked picks the matching
             # free below; worker_id is the card a whole-tensor buffer was allocated on.
             resident_handles: list[tuple[str, Any, bool, int]] = []
+            external_domain = None
+            external_tensors: dict[str, Any] = {}
             try:
+                if external_windows:
+                    if window_sources is None:
+                        raise ValueError("external Host windows require window_sources")
+                    from pypto.runtime import DomainBufferSpec  # noqa: PLC0415
+
+                    world_size = len(rt.dc.device_ids)
+                    buffers = [
+                        DomainBufferSpec(_strip_ssa_suffix(info.name), tuple(info.shape), info.dtype)
+                        for info in external_windows
+                    ]
+                    external_domain = rt.create_comm_domain(
+                        members=tuple(range(world_size)),
+                        buffers=buffers,
+                        memory_source="host",
+                        workspace_engines=(),
+                        window_sources=window_sources,
+                    )
+                    external_tensors = {
+                        buf.name: external_domain.tensor(buf.name) for buf in buffers
+                    }
                 for s in resident_specs:
                     if s.resident == "stacked":
                         # Leading-dim sharded: shard i of a [world_size, *tail] weight
@@ -1347,15 +1377,29 @@ def _run_l3_resident(
                 resident_args = {name: handle for name, handle, _, _ in resident_handles}
 
                 def _dispatch_args(benchmark_dispatch_index: int | None) -> list[Any]:
-                    return _ordered_args(
+                    regular_args = _ordered_args(
                         specs, tensors, scalar_specs_eff,
                         ctypes_scalars=False,
                         benchmark_dispatch_index=benchmark_dispatch_index,
                         overrides=resident_args,
                     )
+                    if not external_windows:
+                        return regular_args
+                    regular_iter = iter(regular_args)
+                    return [
+                        external_tensors[_strip_ssa_suffix(info.name)]
+                        if getattr(info, "is_distributed", False)
+                        else next(regular_iter)
+                        for info in param_infos
+                    ]
 
                 dispatch_fn(rt, _dispatch_args, resident_handles)
             finally:
+                if external_domain is not None:
+                    try:
+                        external_domain.release()
+                    except Exception as e:  # noqa: BLE001 — best-effort cleanup
+                        print(f"[RUN] warning: failed to release external comm domain: {e}", flush=True)
                 # Free every resident tensor; a failure on one must not leak the rest.
                 for name, handle, is_stacked, wid in resident_handles:
                     try:
@@ -1824,6 +1868,29 @@ def _program_entry(
     return _compile, None, "Program compile"
 
 
+def _has_distributed_param(fn: Any) -> bool:
+    """Return whether ``fn`` declares any external ``DistributedTensor`` parameter."""
+    func = getattr(fn, "_func", fn)
+    if not callable(func):
+        return False
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    try:
+        from pypto.language.distributed.typing import DistributedTensor  # noqa: PLC0415
+    except ImportError:
+        return False
+    for param in sig.parameters.values():
+        ann = param.annotation
+        if ann is inspect.Parameter.empty:
+            continue
+        inner = getattr(ann, "inner", ann)
+        if isinstance(inner, DistributedTensor) or inner is DistributedTensor:
+            return True
+    return False
+
+
 def _jit_entry(
     fn: Any, specs: list[TensorSpec | ScalarSpec]
 ) -> tuple[
@@ -1852,13 +1919,13 @@ def _jit_entry(
 
     def _compile(cfg: Any, compile_scalars: dict[str, ScalarSpec]) -> Any:
         scalar_specs = [s for s in specs if isinstance(s, ScalarSpec)]
-        if any(spec.compile_runtime for spec in scalar_specs):
+        if any(spec.compile_runtime for spec in scalar_specs) or _has_distributed_param(fn):
             import pypto.language as pl
 
-            # pl.RUNTIME is accepted only by annotation-driven signature
-            # compilation: omit every tensor sample and provide all scalar
-            # parameters by name. Unmarked scalars retain their literal
-            # specialization semantics.
+            # pl.RUNTIME and external DistributedTensor parameters require
+            # annotation-driven signature compilation: omit every tensor sample
+            # and provide all scalar parameters by name. Unmarked scalars retain
+            # their literal specialization semantics.
             scalar_compile_args = {
                 spec.name: (
                     pl.RUNTIME

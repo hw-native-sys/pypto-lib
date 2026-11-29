@@ -569,7 +569,7 @@ def engram(
 
 
 @contextmanager
-def zero_engram_window_sources(rank_count, shard_rows, *, compile_only=False):
+def zero_engram_window_sources(rank_count, shard_rows, *, compile_only=False, scale_key="engram_scales"):
     """Bind a sparse zero-filled payload and scale shard to each smoke rank."""
     if compile_only:
         yield None
@@ -578,7 +578,7 @@ def zero_engram_window_sources(rank_count, shard_rows, *, compile_only=False):
     with TemporaryFile() as payload, TemporaryFile() as scales:
         payload.truncate(rows * HEAD_DIM)
         scales.truncate(rows * (HEAD_DIM // 32))
-        yield {"engram_payload": [payload] * rank_count, "engram_scale": [scales] * rank_count}
+        yield {"engram_payload": [payload] * rank_count, scale_key: [scales] * rank_count}
 
 
 def build_random_engram_ids(ranks, capacity, active_tokens, table_rows):
