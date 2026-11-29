@@ -13,7 +13,7 @@ namespace dsv41::aux::source_scan {
 
 constexpr int LongKeys = 64;
 constexpr int ScanRows = 6;
-constexpr int ScanSplits = 4;
+constexpr int ScanSplits = 5;
 constexpr int ScoreWords = 2 * Pool;
 constexpr int LongPoolPrefix = 320;
 constexpr int ScanPage = 128;
@@ -59,7 +59,7 @@ struct LongScan {
 
 __aicore__ inline __gm__ uint32_t* scan_runs(const __gm__ SourceArgs& args, int row)
 {
-    // Four ranked producer runs and the coarse tile maxima occupy the
+    // Five ranked producer runs and the coarse tile maxima occupy the
     // unused local coarse inbox row until the respective row reducers run.
     return pointer<uint32_t>(args.coarse.inbox) +
         ((args.coarse.phase * MaxRanks + args.coarse.rank) * ScanRows + row) * ScoreWords;
@@ -207,6 +207,10 @@ struct LongKeyPlan {
         using Records = Tile<TileType::Vec, uint8_t, Coarse, RawStride, BLayout::RowMajor, DYNAMIC, 68>;
         using RecordShape = TileShape2D<uint8_t, DYNAMIC, 68>;
         using RecordStride = pto::Stride<1, 1, 1, 68, 1>;
+        // Long-scan eligibility fixes the page extent to 64 or 128 rows.
+        const int page_shift = ratio == 2 ? 6 : 7;
+        const int page_mask = page_rows - 1;
+        const int history_pages = history >> page_shift;
         for (int i = 0; i < LongKeys / Coarse; ++i) {
             const int ordinal = tile * (LongKeys / Coarse) + i;
             const int item = shape.rank_first + ordinal * MaxRanks;
@@ -214,9 +218,10 @@ struct LongKeyPlan {
             const int left = shape.length - first;
             int mask = 0;
             if (first >= 0 && left >= Coarse && (first + Coarse) * ratio - 1 < shape.anchor) {
-                const int physical = physical_key(first, shape.anchor, ratio, shape.row, page_rows,
-                                                  pages, page_count, history);
-                if (physical >= 0) {
+                const int page = first >> page_shift;
+                const int block = page < page_count ? pages[page] : -1;
+                if (block >= 0 && block < history_pages) {
+                    const int physical = (block << page_shift) + (first & page_mask);
                     Records sub(Coarse);
                     TASSIGN(sub, base + i * Coarse * RawStride);
                     GlobalTensor<uint8_t, RecordShape, RecordStride> src(keys + physical * 68, RecordShape(Coarse, 68));
@@ -267,8 +272,12 @@ __aicore__ inline void run_long_scan(const __gm__ SourceArgs& args, int cluster)
     auto* scan = pointer<int64_t>(args.scan);
     const LongScan shape(scan, row);
     const int span = (shape.tiles + ScanSplits - 1) / ScanSplits;
-    const int begin = cluster / ScanRows * span;
-    const int end = begin + span < shape.tiles ? begin + span : shape.tiles;
+    const int split = cluster / ScanRows;
+    // Spread one extra tile to each of the first remainder owners.
+    const int base = shape.tiles / ScanSplits;
+    const int remainder = shape.tiles % ScanSplits;
+    const int begin = split * base + (split < remainder ? split : remainder);
+    const int end = begin + base + (split < remainder);
     if (begin >= end) return;
 #ifdef __DAV_CUBE__
     constexpr int BlockTile = LongKeys / Coarse * MaxRanks;
@@ -276,7 +285,7 @@ __aicore__ inline void run_long_scan(const __gm__ SourceArgs& args, int cluster)
     const int last = shape.rank_first + end * BlockTile;
     score_tiles<LongKeys, true>(scan, row, first, last, MaxRanks);
 #elif defined(__DAV_VEC__)
-    score_long(scan, shape, begin, end, scan_runs(args, row), cluster / ScanRows, span,
+    score_long(scan, shape, begin, end, scan_runs(args, row), split, span,
                args.coarse_enabled != 0);
 #endif
 }
@@ -587,9 +596,16 @@ __aicore__ inline void score_long(
     const int width = sort_width((end - begin) * LongKeys);
     ScoreRecords output;
     TASSIGN(output, TileSortUb);
-    rank_scores<LongKeys>(ranked.data(), sort.ids.data(), sort.keys.data(), sort.a.data(), sort.b.data(), width);
     const int keep = producer_width(span);
-    copy_ranked(ranked.data(), sort.a.data(), output.data(), keep < width ? keep : width);
+    if (width == LongKeys) {
+        Tile<TileType::Vec, uint32_t, 1, LongKeys> first_run, destination;
+        TASSIGN(first_run, RunsUb);
+        TASSIGN(destination, TileSortUb);
+        TMOV(destination, first_run);
+    } else {
+        rank_scores<LongKeys>(ranked.data(), sort.ids.data(), sort.keys.data(), sort.a.data(), sort.b.data(), width);
+        copy_ranked(ranked.data(), sort.a.data(), output.data(), keep < width ? keep : width);
+    }
     if (keep > width) {
         using Pad = Tile<TileType::Vec, uint32_t, 1, Top, BLayout::RowMajor, 1, DYNAMIC>;
         Pad pad(keep - width);
@@ -615,7 +631,7 @@ __aicore__ inline void score_long(
 template <int Run = LongKeys>
 __aicore__ inline void merge_producers(ScoreSort& sort, int width)
 {
-    if (width == Run) sort.sort<Run>(ScanSplits * Run);
+    if (width == Run) sort.sort<Run>(sort_width(8 * Run));
     else if constexpr (Run < Top) merge_producers<2 * Run>(sort, width);
 }
 
@@ -637,8 +653,8 @@ __aicore__ inline void select_long_fine(const __gm__ SourceArgs& args, int row, 
     } else {
         const int span = (tiles + ScanSplits - 1) / ScanSplits;
         const int run = producer_width(span);
-        const int splits = (tiles + span - 1) / span;
-        const int keep = ScanSplits * run < Top ? ScanSplits * run : Top;
+        const int splits = tiles < ScanSplits ? tiles : ScanSplits;
+        const int keep = 8 * run < Top ? 8 * run : Top;
         TEXPANDS(sort.records, 0xffffffffu);
         PtoSetWaitFlag<PIPE_V, PIPE_MTE2>();
         using Input = Tile<TileType::Vec, uint32_t, 1, ProducerWords, BLayout::RowMajor, 1, DYNAMIC>;

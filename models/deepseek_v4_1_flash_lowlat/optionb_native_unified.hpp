@@ -86,7 +86,7 @@ __aicore__ inline void prime_attention(uint64_t packet, int block)
 
 // The preceding Mesh has retired the normalized activation and primed Q-A/KV
 // weights. Continue with the resident MK1 stages using those same L1 slots.
-__aicore__ inline void prefetched_front(const int64_t *in, int block, bool published)
+__aicore__ inline void prefetched_front(const int64_t *in, int block, bool published, bool store_bf16)
 {
 #ifdef __DAV_CUBE__
     const int64_t projection[] = {in[5], in[6], in[7], in[8], in[9], in[10],
@@ -105,7 +105,7 @@ __aicore__ inline void prefetched_front(const int64_t *in, int block, bool publi
     if (lane == 1 && block < 2) {
         const mk1::StageArgs tiles{in, block, 32};
         mk1_stage_qnorm::pad_rows(mk1::data<bfloat16_t>(tiles, 14), mk1::data<dsv41::F>(tiles, 15),
-                                  mk1::data<uint8_t>(tiles, 16), mk1::Rows, block);
+                                  mk1::data<uint8_t>(tiles, 16), mk1::Rows, block, store_bf16);
         pipe_barrier(PIPE_MTE3);
     }
 #endif
@@ -119,7 +119,7 @@ __aicore__ inline void prefetched_front(const int64_t *in, int block, bool publi
 #else
     if (lane == 0) {
         const int64_t norm[] = {in[11], in[13], in[3], in[14], in[15], in[16], mk1::Rows, mk1::Eps};
-        mk1_stage_qnorm::run({norm, block, 32}, true);
+        mk1_stage_qnorm::run({norm, block, 32}, true, store_bf16);
         set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         dsb(DSB_DDR);
@@ -172,6 +172,11 @@ struct NoSourceBridge {
     __aicore__ inline bool operator()(const WindowDuringSource &) const { return false; }
 };
 
+__aicore__ inline bool source_qnorm(const NoSourceBridge&) { return false; }
+
+template <typename Bridge>
+__aicore__ inline bool source_qnorm(const Bridge& bridge) { return bridge.layer.source != 0; }
+
 struct ResidentMerge {
     const HcMergeHook &hc;
     int sparse_parts;
@@ -198,11 +203,11 @@ __aicore__ inline void bounded_attention(mk1::StageArgs args, int block, int row
         return;
     }
     const int group = block % Groups;
-    if (move_window && group == 0) {
+    if (move_window && group == 0 && row % 3 != 2) {
         mk1_stage_attend::full_sparse_stripe(args, row);
         return;
     }
-    const int jobs = 1 + (parts + Groups - 1 - group) / Groups;
+    const int jobs = 1 + (parts + Groups - 1 - group) / Groups - (move_window && group == 0);
 #ifdef __DAV_CUBE__
     for (int job = only_sparse ? 1 : 0; job < jobs; ++job) {
         if (job == 1 && only_sparse) mk1_stage_attend::partition<true, 1>(args, row, group, true);
@@ -248,7 +253,7 @@ __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, 
     int64_t in[mk1_abi::FullDescriptorCount];
     for (int i = 0; i < mk1_abi::FullDescriptorCount; ++i) in[i] = source[i];
     if (prenorm) {
-        prefetched_front(in, block, true);
+        prefetched_front(in, block, true, source_qnorm(bridge));
     } else if (primed) {
         mk1::prepare_front_input(in, block);
 #ifdef DSPARK_OPTIONB_UB_MESH
@@ -258,7 +263,7 @@ __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, 
 #else
         join();
 #endif
-        prefetched_front(in, block, true);
+        prefetched_front(in, block, true, source_qnorm(bridge));
     } else {
         mk1::front(in, block, false, false);
     }

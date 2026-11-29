@@ -19,10 +19,123 @@
 #define get_block_idx(args) get_block_idx()
 #define get_block_num(args) get_block_num()
 #if defined(__DAV_CUBE__)
+namespace dsv41::aux::source_projection {
+extern "C" __aicore__ void mk_aux_source_projection(__gm__ int64_t* args);
+}
 namespace dsv41::aux::source_pair {
 #define kernel_entry mk_aux_source_pair
 #include "compressor_pair.cpp"
 #undef kernel_entry
+
+template <int Columns, bool Transposed>
+struct LatentStage {
+    static constexpr int K = 1024;
+    static constexpr int ActivationBytes = M * K * sizeof(bfloat16_t);
+    static constexpr int SlotBytes = (M + Columns) * K * sizeof(bfloat16_t);
+    static_assert(4 * SlotBytes <= 512 * 1024);
+    using Activation = MatNZ<bfloat16_t, M, K>;
+    using Weight = std::conditional_t<Transposed,
+        Tile<TileType::Mat, bfloat16_t, K, Columns, BLayout::RowMajor, K, Columns, SLayout::ColMajor>,
+        MatNZ<bfloat16_t, K, Columns>>;
+    Activation activation;
+    Weight weight;
+
+    __aicore__ inline void bind(int slot)
+    {
+        TASSIGN(activation, slot * SlotBytes);
+        TASSIGN(weight, slot * SlotBytes + ActivationBytes);
+    }
+
+    __aicore__ inline void load(__gm__ bfloat16_t* input, __gm__ bfloat16_t* panel,
+                                int k, int n, int step, int slot)
+    {
+        bind(slot);
+        using X = ::dsv41::GM<bfloat16_t, M, K>;
+        using W = ::dsv41::GM<bfloat16_t, K, Columns, Transposed ? Layout::DN : Layout::ND>;
+        const int offset = step * K;
+        X x(input + offset, {M, K}, {M, k});
+        W w(panel + (Transposed ? offset : offset * n), {K, Columns},
+            {Transposed ? k : K, Transposed ? Columns : n});
+        TLOAD(activation, x);
+        TLOAD(weight, w);
+        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+    }
+};
+
+template <int Columns, bool Transposed>
+__aicore__ inline void latent_panel(__gm__ bfloat16_t* activation, __gm__ bfloat16_t* weight,
+                                   __gm__ float* result, int n, int col)
+{
+    using Stage = LatentStage<Columns, Transposed>;
+    constexpr int K = 5120;
+    constexpr int KStep = 256;
+    constexpr int Stages = K / Stage::K;
+    constexpr int Slots = 4;
+    constexpr int L0Activation = M * KStep * sizeof(bfloat16_t);
+    constexpr int L0Weight = Columns * KStep * sizeof(bfloat16_t);
+    auto* panel = weight + (Transposed ? col * K : col);
+    Stage stage;
+    Acc<Columns> output;
+    TASSIGN(output, 0);
+    for (int slot = 0; slot < Slots; ++slot)
+        stage.load(activation, panel, K, n, slot, slot);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    for (int step = 0; step < Stages; ++step) {
+        const int slot = step % Slots;
+        const auto ready = static_cast<event_t>(slot);
+        stage.bind(slot);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, ready);
+#pragma unroll
+        for (int inner = 0; inner < Stage::K / KStep; ++inner) {
+            const int half = inner % 2;
+            const auto event = static_cast<event_t>(half);
+            TileLeft<bfloat16_t, M, KStep> a;
+            TileRight<bfloat16_t, KStep, Columns> b;
+            TASSIGN(a, half * L0Activation);
+            TASSIGN(b, half * L0Weight);
+            wait_flag(PIPE_M, PIPE_MTE1, event);
+            TEXTRACT(a, stage.activation, 0, inner * KStep);
+            TEXTRACT(b, stage.weight, inner * KStep, 0);
+            set_flag(PIPE_MTE1, PIPE_M, event);
+            wait_flag(PIPE_MTE1, PIPE_M, event);
+            if (step == 0 && inner == 0) TMATMUL(output, a, b);
+            else TMATMUL_ACC(output, output, a, b);
+            set_flag(PIPE_M, PIPE_MTE1, event);
+        }
+        if (step + Slots < Stages) {
+            set_flag(PIPE_MTE1, PIPE_MTE2, ready);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, ready);
+            stage.load(activation, panel, K, n, step + Slots, slot);
+        }
+    }
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    store_acc<float, Columns>(output, result + col, n);
+}
+
+template <bool Paired>
+__aicore__ inline void project_latent(__gm__ int64_t* args, int block)
+{
+    const int k = args[Paired ? 5 : 3];
+    const int n = args[Paired ? 6 : 4];
+    if (k != 5120 || n != 512) {
+        if constexpr (Paired) mk_aux_source_pair(args);
+        else source_projection::mk_aux_source_projection(args);
+        return;
+    }
+    constexpr int Columns = Paired ? 32 : 16;
+    const bool gate = Paired && block >= 512 / Columns;
+    const int col = (block % (512 / Columns)) * Columns;
+    const int weight_arg = gate ? 2 : 1;
+    auto* activation = data<bfloat16_t>(args, 0);
+    auto* weight = data<bfloat16_t>(args, weight_arg);
+    auto* output = data<float>(args, Paired ? (gate ? 4 : 3) : 2);
+    if (transposed_weight(args, 1, k, n))
+        latent_panel<Columns, true>(activation, weight, output, n, col);
+    else
+        latent_panel<Columns, false>(activation, weight, output, n, col);
+}
 }
 namespace dsv41::aux::source_projection {
 #define kernel_entry mk_aux_source_projection
@@ -1174,8 +1287,8 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
 #endif
     if (args.reindex == 0) {
 #if defined(__DAV_CUBE__)
-        if (args.ratio == 2) source_pair::mk_aux_source_pair(pointer<int64_t>(args.pair));
-        else source_projection::mk_aux_source_projection(pointer<int64_t>(args.latent_projection));
+        if (args.ratio == 2) source_pair::project_latent<true>(pointer<int64_t>(args.pair), block);
+        else source_pair::project_latent<false>(pointer<int64_t>(args.latent_projection), block);
 #endif
         join();
 #if defined(__DAV_VEC__)

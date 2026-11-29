@@ -115,6 +115,26 @@ __tf__ __aicore__ inline void mask_slots(
         vsel(count, live, zero, effective);
         vcadd(count, count, lanes, MODE_ZEROING);
         vsts(count, active, 0, ONEPT_B32, one_lane);
+        if (causal) {
+            RegTensor<int32_t> invalid_lane, start, end, delta, small, large;
+            vbr(invalid_lane, Keys);
+            vsel(start, lane, invalid_lane, effective);
+            vcmin(start, start, lanes);
+            vsts((RegTensor<float>&)start, active, 2, ONEPT_B32, one_lane);
+            vbr(invalid_lane, -1);
+            vsel(end, lane, invalid_lane, effective);
+            vcmax(end, end, lanes);
+            vsts((RegTensor<float>&)end, active, 3, ONEPT_B32, one_lane);
+            vsub(delta, slot, lane, lanes);
+            vbr(invalid_lane, 0x7fffffff);
+            vsel(small, delta, invalid_lane, effective);
+            vcmin(small, small, lanes);
+            vsts((RegTensor<float>&)small, active, 4, ONEPT_B32, one_lane);
+            vbr(invalid_lane, -0x7fffffff);
+            vsel(large, delta, invalid_lane, effective);
+            vcmax(large, large, lanes);
+            vsts((RegTensor<float>&)large, active, 5, ONEPT_B32, one_lane);
+        }
         RegTensor<int32_t> base;
         vdup(base, slot, lanes, POS_LOWEST, MODE_ZEROING);
         vadd(base, base, lane, lanes, MODE_ZEROING);
@@ -129,7 +149,7 @@ __tf__ __aicore__ inline void mask_slots(
 
 template <bool Compressed, typename Packet>
 __aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int token, int part,
-                                             bool& contiguous)
+                                             bool& contiguous, int& first_live, int& live_count)
 {
     const int capacity = args[16];
     constexpr bool window = !Compressed;
@@ -152,8 +172,16 @@ __aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int t
     mask_slots(valid.data(), valid.data(), keys.data(), active.data(), capacity, window ? WindowRows - first : Keys, position, causal);
     set_flag(PIPE_V, PIPE_S, EVENT_ID1);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID1);
-    contiguous = active.GetValue(1) == Keys;
-    return active.GetValue(0) > 0.0f;
+    live_count = static_cast<int>(active.GetValue(0));
+    if constexpr (causal) {
+        auto* summary = reinterpret_cast<__ubuf__ int32_t*>(active.data());
+        first_live = summary[2];
+        contiguous = summary[3] - first_live + 1 == live_count && summary[4] == summary[5];
+    } else {
+        first_live = 0;
+        contiguous = active.GetValue(1) == Keys;
+    }
+    return live_count > 0;
 }
 
 template <bool FP4>
@@ -254,15 +282,15 @@ __tf__ __aicore__ inline void softmax(
 }
 
 template <int Bytes>
-__aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool contiguous)
+__aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool contiguous, int first_live, int live_count)
 {
     using Records = Tile<TileType::Vec, uint8_t, Keys, PackedStride, BLayout::RowMajor, DYNAMIC, Bytes>;
     using Shape = TileShape2D<uint8_t, DYNAMIC, Bytes>;
     using Stride = pto::Stride<1, 1, 1, Bytes, 1>;
     if (contiguous) {
-        Records dst(Keys);
-        TASSIGN(dst, PackedBase);
-        GlobalTensor<uint8_t, Shape, Stride> src(cache + valid.GetValue(0) * Bytes, Shape(Keys, Bytes));
+        Records dst(live_count);
+        TASSIGN(dst, PackedBase + first_live * PackedStride);
+        GlobalTensor<uint8_t, Shape, Stride> src(cache + valid.GetValue(first_live) * Bytes, Shape(live_count, Bytes));
         TLOAD(dst, src);
         return;
     }
@@ -292,7 +320,8 @@ __aicore__ inline void vector_attention(const Packet& args, int token, int part,
     Mask valid;
     TASSIGN(valid, ValidBase);
     bool contiguous = false;
-    const bool live = load_visible_slots<Compressed>(args, valid, token, part, contiguous);
+    int first_live, live_count;
+    const bool live = load_visible_slots<Compressed>(args, valid, token, part, contiguous, first_live, live_count);
     Packed packed;
     Decoded decoded;
     NZ key_nz;
@@ -316,9 +345,9 @@ __aicore__ inline void vector_attention(const Packet& args, int token, int part,
 
     if (live) {
         if constexpr (Compressed) {
-            load_packed<320>(cache, valid, contiguous);
+            load_packed<320>(cache, valid, contiguous, first_live, live_count);
         } else {
-            load_packed<PackedStride>(cache, valid, contiguous);
+            load_packed<PackedStride>(cache, valid, contiguous, first_live, live_count);
         }
         set_flag(PIPE_S, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_S, PIPE_V, EVENT_ID0);

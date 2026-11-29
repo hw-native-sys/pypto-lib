@@ -32,7 +32,7 @@ using CodeRows = Tile<TileType::Vec, uint8_t, PanelsPerBlock, 32>;
 __tf__ __aicore__ void normalize_query(
     BfChunk::TileDType __in__ gain_arg, BfRow::TileDType __in__ input_arg,
     BfChunk::TileDType __out__ normalized_arg, PayloadChunk::TileDType __out__ payload_arg,
-    CodeRows::TileDType __out__ scale_arg, bool active, float eps, int start)
+    CodeRows::TileDType __out__ scale_arg, bool active, float eps, int start, bool store_bf16)
 {
     auto* gain = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(gain_arg);
     auto* input = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(input_arg);
@@ -77,7 +77,7 @@ __tf__ __aicore__ void normalize_query(
             vmul(value, value, inverse, full, MODE_ZEROING);
             vmul(value, value, weight, full, MODE_ZEROING);
             vcvt(bf, value, full, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(bf, normalized, col, PK_B32, full);
+            if (store_bf16) vsts(bf, normalized, col, PK_B32, full);
             RegTensor<int32_t> exponent;
             vbr(exponent, ScaleOne);
             if (active) {
@@ -119,7 +119,7 @@ __tf__ __aicore__ void normalize_query(
 }
 
 __aicore__ inline void pad_rows(__gm__ bfloat16_t* normalized, __gm__ F* payload, __gm__ uint8_t* scale,
-                                int rows, int part)
+                                int rows, int part, bool store_bf16 = true)
 {
     constexpr int Parts = 2;
     constexpr int Panels = Width / KTile / Parts;
@@ -140,7 +140,7 @@ __aicore__ inline void pad_rows(__gm__ bfloat16_t* normalized, __gm__ F* payload
         Byte bytes(end - first);
         TASSIGN(h, 0);
         TASSIGN(bytes, M * Width * sizeof(bfloat16_t));
-        TEXPANDS(h, static_cast<bfloat16_t>(0.0f));
+        if (store_bf16) TEXPANDS(h, static_cast<bfloat16_t>(0.0f));
         TEXPANDS(bytes, static_cast<uint8_t>(0));
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -148,7 +148,7 @@ __aicore__ inline void pad_rows(__gm__ bfloat16_t* normalized, __gm__ F* payload
             normalized + first * Width, HShape(end - first, Width));
         GlobalTensor<uint8_t, BShape, BaseShape2D<uint8_t, M, Width>> fp8(
             reinterpret_cast<__gm__ uint8_t*>(payload) + first * Width, BShape(end - first, Width));
-        TSTORE(dst, h);
+        if (store_bf16) TSTORE(dst, h);
         TSTORE(fp8, bytes);
     } else {
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -176,7 +176,7 @@ __aicore__ inline void stage_gain(mk1::StageArgs args)
 }
 #endif
 
-__aicore__ inline void run(mk1::StageArgs args, bool gain_ready = false)
+__aicore__ inline void run(mk1::StageArgs args, bool gain_ready = false, bool store_bf16 = true)
 {
 #ifdef __DAV_VEC__
     const int rows = args[6];
@@ -218,17 +218,17 @@ __aicore__ inline void run(mk1::StageArgs args, bool gain_ready = false)
             set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             normalize_query(gain.data(), source.data(), result.data(), payload.data(), codes.data(), row < active, eps,
-                            start);
+                            start, store_bf16);
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
             wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
             Chunk dst(norm + row * Width + start);
             Packed encoded(fp8 + row * Width + start);
-            TSTORE(dst, result);
+            if (store_bf16) TSTORE(dst, result);
             TSTORE(encoded, payload);
             pto_copy_ubuf_to_gm_align_v2(scale + start / KTile * 2 * M + 2 * row, (__ubuf__ uint8_t*)codes.data(),
                                          0, PanelsPerBlock, 2, 0, 2 * M, 32);
         } else {
-            pad_rows(norm, fp8, scale, rows, job - rows * Chunks);
+            pad_rows(norm, fp8, scale, rows, job - rows * Chunks, store_bf16);
         }
         if (job + workers < rows * Chunks) {
             // The next active panel reuses its input and gain storage.

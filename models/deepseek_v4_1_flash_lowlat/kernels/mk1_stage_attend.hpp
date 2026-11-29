@@ -63,7 +63,8 @@ __aicore__ inline void group_job(mk1::StageArgs args, int token, int group, int 
     }
 }
 
-// The spare triplets keep the three Q rows in separate L1 slots.
+// Each spare triplet handles two window partitions and one sparse
+// partition. The two window partitions use separate vector lanes.
 __aicore__ inline void spare_windows(mk1::StageArgs args, int first)
 {
     const PartitionArguments<false> view{args};
@@ -73,11 +74,11 @@ __aicore__ inline void spare_windows(mk1::StageArgs args, int first)
     PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE1>();
     partition<false, 0>(args, first, 0, true, 0, true);
     partition<false, 1>(args, first + 1, 0, true, 1, true);
-    partition<false, 0>(args, first + 2, 0, true, 2, true);
+    partition<true, 0>(args, first + 2, SparseParts - 1, true, 2, true);
 #elif defined(__DAV_VEC__)
     if (get_subblockid() == 0) {
         partition<false, 0>(args, first, 0, true);
-        partition<false, 0>(args, first + 2, 0, true);
+        partition<true, 0>(args, first + 2, SparseParts - 1, true);
     } else {
         partition<false, 1>(args, first + 1, 0, true);
     }
