@@ -74,6 +74,44 @@ __tf__ __aicore__ inline void residual_squares(
     }
 }
 
+template <int Columns>
+__tf__ __aicore__ inline void contract_residual_panel(
+    typename dsv41::comm::Residual<Columns>::TileDType __in__ residual,
+    dsv41::comm::PostCoeff::TileDType __in__ prior, int contracted, int partial)
+{
+    auto* x = (__ubuf__ float*)__cce_get_tile_ptr(residual);
+    auto* pre = (__ubuf__ float*)__cce_get_tile_ptr(prior);
+    __VEC_SCOPE__ {
+        mem_bar(VST_VLD);
+        const auto lanes = pset_b32(PAT_ALL);
+        RegTensor<float> squares;
+        vbr(squares, 0.0f);
+        for (uint16_t col = 0; col < Columns; col += 64) {
+            RegTensor<float> x0, x1, x2, x3, c;
+            vlds(x0, x, col, NORM);
+            vlds(x1, x, Columns + col, NORM);
+            vlds(x2, x, 2 * Columns + col, NORM);
+            vlds(x3, x, 3 * Columns + col, NORM);
+            vlds(c, pre, 0, BRC_B32);
+            vmul(x0, x0, c, lanes, MODE_ZEROING);
+            vlds(c, pre, 1, BRC_B32);
+            vmul(x1, x1, c, lanes, MODE_ZEROING);
+            vlds(c, pre, 2, BRC_B32);
+            vmul(x2, x2, c, lanes, MODE_ZEROING);
+            vlds(c, pre, 3, BRC_B32);
+            vmul(x3, x3, c, lanes, MODE_ZEROING);
+            vadd(x0, x0, x1, lanes, MODE_ZEROING);
+            vadd(x2, x2, x3, lanes, MODE_ZEROING);
+            vadd(x0, x0, x2, lanes, MODE_ZEROING);
+            vsts(x0, reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(contracted)), col, NORM_B32, lanes);
+            vmul(x0, x0, x0, lanes, MODE_ZEROING);
+            vadd(squares, squares, x0, lanes, MODE_ZEROING);
+        }
+        vcadd(squares, squares, lanes, MODE_ZEROING);
+        vsts(squares, reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(partial)), 0, NORM_B32, pset_b32(PAT_VL1));
+    }
+}
+
 template <int Columns, typename Acquire, typename Join, typename Retire>
 __aicore__ inline void process_mesh_panel(const MeshPanel& panel, int column, int worker,
                                          __gm__ uint64_t* stamp, Acquire acquire, Join join, Retire retire)
@@ -146,14 +184,28 @@ __aicore__ inline void process_mesh_panel(const MeshPanel& panel, int column, in
     for (int row = 0; row < Rows; ++row) {
         Bank bank(peers, row * Bank::Bytes);
         TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
-        reduce_post<Wire, Columns, Source::Mesh, false, true>(
+        reduce_post<Wire, Columns, Source::Mesh, false, false>(
             bank.result.data(), bank.own.data(), bank.remote.data(), bank.residual.data(),
-            bank.post.data(), bank.mix.data(), rank, peers,
-            Pre + row * 32, Contracted + row * Columns * sizeof(float), Partials + row * 32);
-        if (panel.next_squares != nullptr) {
+            bank.post.data(), bank.mix.data(), rank, peers);
+    }
+
+    if (panel.next_squares != nullptr) {
+        for (int row = 0; row < Rows; ++row) {
+            Bank bank(peers, row * Bank::Bytes);
+            TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
             TASSIGN(partial, HcParts + row * 32);
             residual_squares<Columns>(bank.result.data(), partial.data());
         }
+    }
+
+    // Separate the contraction so the post vector body holds fewer live registers.
+    for (int row = 0; row < Rows; ++row) {
+        Bank bank(peers, row * Bank::Bytes);
+        TASSIGN(bank.result, Result + row * Streams * Columns * sizeof(float));
+        PostCoeff prior;
+        TASSIGN(prior, Pre + row * 32);
+        contract_residual_panel<Columns>(bank.result.data(), prior.data(),
+            Contracted + row * Columns * sizeof(float), Partials + row * 32);
     }
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
