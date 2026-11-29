@@ -8,19 +8,23 @@
 # -----------------------------------------------------------------------------------------------------------
 """Grouped output projection and tensor-parallel reduction."""
 
-import pypto.language as pl
+from math import gcd
 import sys as _sys
+
+import pypto.language as pl
 import pypto.language.distributed as pld
 
 
 if __package__:
-    from .config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS
+    from .config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS, _parse_int_argv
+    from .decode_shapes import DECODE_BATCH, DECODE_SEQ, TP
+    from .fused_tp_epilogue import fused_exchange_hc
+    from .hc_post import hc_post as _clean_hc_post
 else:
-    from config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS
-if __package__:
-    from .decode_shapes import DECODE_BATCH, DECODE_SEQ
-else:
-    from decode_shapes import DECODE_BATCH, DECODE_SEQ
+    from config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS, _parse_int_argv
+    from decode_shapes import DECODE_BATCH, DECODE_SEQ, TP
+    from fused_tp_epilogue import fused_exchange_hc
+    from hc_post import hc_post as _clean_hc_post
 
 
 # model config
@@ -44,9 +48,8 @@ B_K_TILE = 256           # proj_b_mm cube K frag
 PROJ_B_MM_N_TILE = 256   # proj_b_mm cube N frag; writes grouped INT32 partials
 PROJ_B_ACT_N_TILE = 512  # proj_b_act vector N frag; keeps the O_GROUPS-way accumulate inside UB
 O_PROJ_GROUPED_PROJ_B_D_TILE = 512      # proj_b_mm D chunk per task; its N frags loop inside the task
-PROJ_B_ACT_T_TILE = 8    # proj_b_act inner token tile for the O_GROUPS-way INT32->FP32 accumulate
-PROJ_B_ACT_TASK_T_TILE = 8   # proj_b_act token block per task
-QUANT_TOKEN_TILE = 8
+# The grouped path processes whole tiles for every supported token count.
+QUANT_TOKEN_TILE = gcd(T, 8)
 
 
 
@@ -138,44 +141,31 @@ def o_proj_grouped(
     # proj_b_act sums the O_GROUPS INT32 partials -- each dequantized by its group's
     # per-row act scale -- then applies the per-channel weight scale -> BF16. Explicit
     # deps on all proj_b_mm tasks bridge manual_scope -> the return's auto-dep.
-    with pl.spmd((D // PROJ_B_ACT_N_TILE) * (T // PROJ_B_ACT_TASK_T_TILE), name_hint="proj_b_act",
+    with pl.spmd(D // PROJ_B_ACT_N_TILE, name_hint="proj_b_act",
                  deps=[proj_b_tids[i] for i in range(O_GROUPS)], allow_early_resolve=True) as _act_tid:
-        act_idx = pl.tile.get_block_idx()
-        nreg = act_idx // (T // PROJ_B_ACT_TASK_T_TILE)
-        tblk = act_idx - nreg * (T // PROJ_B_ACT_TASK_T_TILE)
+        nreg = pl.tile.get_block_idx()
         ob_n0 = nreg * PROJ_B_ACT_N_TILE
-        t0 = tblk * PROJ_B_ACT_TASK_T_TILE
         wb_scale = wo_b_scale[ob_n0 : ob_n0 + PROJ_B_ACT_N_TILE]
         wb_scale_chunk = pl.reshape(wb_scale, [1, PROJ_B_ACT_N_TILE])
-        for b_tb in pl.range(t0, t0 + PROJ_B_ACT_TASK_T_TILE, PROJ_B_ACT_T_TILE):
-            acc = pl.full([PROJ_B_ACT_T_TILE, PROJ_B_ACT_N_TILE], dtype=pl.FP32, value=0.0)
+        for b_tb in pl.range(0, T, QUANT_TOKEN_TILE):
+            acc = pl.full([QUANT_TOKEN_TILE, PROJ_B_ACT_N_TILE], dtype=pl.FP32, value=0.0)
             for act_g in pl.pipeline(O_GROUPS, stage=2):
                 p_col0 = act_g * D + ob_n0
-                p_g = partials[b_tb : b_tb + PROJ_B_ACT_T_TILE, p_col0 : p_col0 + PROJ_B_ACT_N_TILE]
-                g_scale_row = act_scale_dq[act_g : act_g + 1, b_tb : b_tb + PROJ_B_ACT_T_TILE]
-                g_scale = pl.reshape(g_scale_row, [PROJ_B_ACT_T_TILE, 1])
+                p_g = partials[b_tb : b_tb + QUANT_TOKEN_TILE, p_col0 : p_col0 + PROJ_B_ACT_N_TILE]
+                g_scale_row = act_scale_dq[act_g : act_g + 1, b_tb : b_tb + QUANT_TOKEN_TILE]
+                g_scale = pl.reshape(g_scale_row, [QUANT_TOKEN_TILE, 1])
                 p_g_f32 = pl.cast(p_g, target_type=pl.FP32, mode="none")
                 p_g_scaled = pl.row_expand_mul(p_g_f32, g_scale)
                 acc = pl.add(acc, p_g_scaled)
             out_t = pl.col_expand_mul(acc, wb_scale_chunk)
             out_bf16 = pl.cast(out_t, target_type=pl.BF16, mode="rint")
-            attn_out[b_tb : b_tb + PROJ_B_ACT_T_TILE, ob_n0 : ob_n0 + PROJ_B_ACT_N_TILE] = out_bf16
+            attn_out[b_tb : b_tb + QUANT_TOKEN_TILE, ob_n0 : ob_n0 + PROJ_B_ACT_N_TILE] = out_bf16
 
     return attn_out
 
 
 # ci: devices=2
 
-
-
-if __package__:
-    from .config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS, _parse_int_argv
-else:
-    from config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS, _parse_int_argv
-if __package__:
-    from .decode_shapes import DECODE_BATCH, DECODE_SEQ, TP
-else:
-    from decode_shapes import DECODE_BATCH, DECODE_SEQ, TP
 
 
 # model config
@@ -523,16 +513,6 @@ def o_proj_tp_core(
     return attn_out
 
 
-if __package__:
-    from .hc_post import hc_post as _clean_hc_post
-else:
-    from hc_post import hc_post as _clean_hc_post
-
-_OPROJ_HC = 4
-_OPROJ_HC_ROWS = 3
-_OPROJ_HC_BAND = 1024
-
-
 @pl.jit.inline
 def o_proj_hc_core(
     o_packed: pl.Tensor[[O_GROUPS * T, O_GROUP_IN], pl.BF16],
@@ -584,8 +564,6 @@ def _parallel_oproj_hc(
     partial_all = pl.create_tensor([GROUPS_PER_RANK * T_PAD, D], dtype=pl.INT32)
     part_f32 = pl.create_tensor([GROUPS_PER_RANK * T, D], dtype=pl.FP32)
     group_done = pl.array.create(GROUPS_PER_RANK, pl.TASK_ID)
-    barrier_out = pl.array.create(1, pl.TASK_ID)
-    lane_base = pl.cast(((oproj_epoch - 1) % 2) * REDUCE_LANE_ROWS, pl.INDEX)
     first_group = pl.cast(my_rank, pl.INDEX) * GROUPS_PER_RANK
     wo_b_scale_2d = pl.reshape(wo_b_scale, [1, D])
 
@@ -637,56 +615,9 @@ def _parallel_oproj_hc(
                     part_f32[scale_row:scale_row + T, dq0:dq0 + DEQUANT_N_TILE] = pl.col_expand_mul(p_act, channel)
             group_done[local_group] = dq_tid
 
-        with pl.spmd(N_RANKS, name_hint="oproj_publish", deps=[group_done], allow_early_resolve=True) as publish_tid:
-            peer = pl.tile.get_block_idx()
-            for publish_group in pl.range(GROUPS_PER_RANK):
-                src_row = publish_group * T
-                dst_row = lane_base + (first_group + publish_group) * T_PAD
-                pld.tensor.put(
-                    dst=reduce_window, peer=peer, src=part_f32,
-                    dst_offsets=[dst_row, 0], src_offsets=[src_row, 0], shape=[T, D],
-                    chunk_rows=T, chunk_cols=PUT_CHUNK_COLS, pipeline=PUT_PIPELINE,
-                )
-            pld.system.notify(target=reduce_signal, peer=peer, offsets=[my_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="oproj_barrier", deps=[publish_tid], allow_early_resolve=True) as barrier_tid:
-            for src in pl.range(N_RANKS):
-                pld.system.wait(signal=reduce_signal, offsets=[src, 0], expected=oproj_epoch, cmp=pld.WaitCmp.Ge)
-        barrier_out[0] = barrier_tid
-
-    oproj_residual_rows=pl.reshape(x_hc,[T*_OPROJ_HC,D])
-    oproj_hc_rows=pl.reshape(x_out,[T*_OPROJ_HC,D])
-    post_row=pl.reshape(post,[1,T*_OPROJ_HC])
-    comb_row=pl.reshape(comb,[1,T*_OPROJ_HC*_OPROJ_HC])
-    with pl.spmd((T//_OPROJ_HC_ROWS)*(D//_OPROJ_HC_BAND),name_hint="oproj_panel_reduce_and_hc",
-                 deps=[barrier_out[0]],allow_early_resolve=True):
-        block=pl.tile.get_block_idx()
-        t0=block//(D//_OPROJ_HC_BAND)*_OPROJ_HC_ROWS
-        d0=block%(D//_OPROJ_HC_BAND)*_OPROJ_HC_BAND
-        acc=pl.tile.full([_OPROJ_HC_ROWS,_OPROJ_HC_BAND],dtype=pl.FP32,value=0.0)
-        for group in pl.range(O_GROUPS):
-            part=pl.load(reduce_window,[lane_base+group*T_PAD+t0,d0],[_OPROJ_HC_ROWS,_OPROJ_HC_BAND])
-            acc=pl.add(acc,part)
-        narrowed=pl.cast(acc,target_type=pl.BF16,mode="rint")
-        reduced=pl.cast(narrowed,target_type=pl.FP32)
-        post_panel=pl.load(post_row,[0,0],[1,T*_OPROJ_HC])
-        comb_panel=pl.load(comb_row,[0,0],[1,T*_OPROJ_HC*_OPROJ_HC])
-        for row in pl.pipeline(_OPROJ_HC_ROWS,stage=2):
-            token=t0+row
-            vec=pl.tile.slice(reduced,[1,_OPROJ_HC_BAND],[row,0])
-            # One strided panel load, re-used for all four x_out channels.
-            residual_panel=pl.load(oproj_residual_rows,[token*_OPROJ_HC,d0],[_OPROJ_HC,_OPROJ_HC_BAND])
-            out_panel=pl.create_tile([_OPROJ_HC,_OPROJ_HC_BAND],dtype=pl.FP32)
-            for h in pl.unroll(_OPROJ_HC):
-                post_w=pl.tile.read(post_panel,[0,token*_OPROJ_HC+h])
-                mixed=pl.mul(vec,post_w)
-                for source in pl.unroll(_OPROJ_HC):
-                    before=pl.tile.slice(residual_panel,[1,_OPROJ_HC_BAND],[source,0])
-                    comb_w=pl.tile.read(comb_panel,[0,token*_OPROJ_HC*_OPROJ_HC+source*_OPROJ_HC+h])
-                    contribution=pl.mul(before,comb_w)
-                    mixed=pl.add(mixed,contribution)
-                out_panel[h:h+1,:]=mixed
-            pl.store(out_panel,[token*_OPROJ_HC,d0],oproj_hc_rows)
+    oproj_input_done = group_done[0]
+    fused_exchange_hc(part_f32, reduce_window, reduce_signal, x_hc, post, comb, x_out,
+                      my_rank, oproj_epoch, oproj_input_done, "oproj_exchange_hc_fused", True)
     return x_out
 
 

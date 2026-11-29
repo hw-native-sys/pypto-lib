@@ -415,8 +415,8 @@ def populate_local_draft_history(
 
 @pl.jit.inline(auto_scope=False)
 def target_cycle_banks(
-    s_control: pl.Tensor[[2, 16], pl.INT64],
-    s_emitted: pl.Tensor[[2, 6], pl.INT64],
+    s_control: pl.Tensor,
+    s_emitted: pl.Tensor,
     s_sampled_ids: pl.Tensor[[2, 6, 8], pl.INT32],
     s_dspark_target_hidden_out: pl.Tensor[[2, 6, 12288], pl.BF16],
     native_cycle: pl.Scalar[pl.INDEX],
@@ -426,9 +426,10 @@ def target_cycle_banks(
     s_control_bank: pl.Tensor[[16], pl.INT64] = pl.reshape(s_control_slice, [16])
     s_emitted_slice = s_emitted[native_cycle : native_cycle + 1, :]
     s_emitted_bank: pl.Tensor[[6], pl.INT64] = pl.reshape(s_emitted_slice, [6])
-    s_sampled_ids_slice = s_sampled_ids[native_cycle : native_cycle + 1, :, :]
+    scratch = native_cycle % 2
+    s_sampled_ids_slice = s_sampled_ids[scratch : scratch + 1, :, :]
     s_sampled_ids_bank: pl.Tensor[[6, 8], pl.INT32] = pl.reshape(s_sampled_ids_slice, [6, 8])
-    s_dspark_target_hidden_out_slice = s_dspark_target_hidden_out[native_cycle : native_cycle + 1, :, :]
+    s_dspark_target_hidden_out_slice = s_dspark_target_hidden_out[scratch : scratch + 1, :, :]
     s_dspark_target_hidden_out_bank: pl.Tensor[[6, 12288], pl.BF16] = pl.reshape(
         s_dspark_target_hidden_out_slice, [6, 12288]
     )
@@ -441,9 +442,10 @@ def markov_cycle_banks(
     m_confidence_probs: pl.Tensor[[2, 1, 5], pl.FP32],
     native_cycle: pl.Scalar[pl.INDEX],
 ) -> tuple[pl.Tensor[[1, 5], pl.INT32], pl.Tensor[[1, 5], pl.FP32]]:
-    m_draft_token_ids_slice = m_draft_token_ids[native_cycle : native_cycle + 1, :, :]
+    scratch = native_cycle % 2
+    m_draft_token_ids_slice = m_draft_token_ids[scratch : scratch + 1, :, :]
     m_draft_token_ids_bank: pl.Tensor[[1, 5], pl.INT32] = pl.reshape(m_draft_token_ids_slice, [1, 5])
-    m_confidence_probs_slice = m_confidence_probs[native_cycle : native_cycle + 1, :, :]
+    m_confidence_probs_slice = m_confidence_probs[scratch : scratch + 1, :, :]
     m_confidence_probs_bank: pl.Tensor[[1, 5], pl.FP32] = pl.reshape(m_confidence_probs_slice, [1, 5])
     return m_draft_token_ids_bank, m_confidence_probs_bank
 

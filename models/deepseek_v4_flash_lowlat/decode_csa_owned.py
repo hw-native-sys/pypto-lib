@@ -180,11 +180,11 @@ TOKEN_SHARDED = T == O_GROUPS
 
 
 if __package__:
-    from .c4_epilogues import merge_and_publish_owned_leaf, plan_from_remote_selection
+    from .c4_epilogues import exchange_and_plan
     from .decode_indexer import TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH, TOPK_RUN_SCORES, indexer_original_leaves
     from .decode_sparse_attn import C4_PLAN_COLS, CSA_CMP_TOPK, CSA_PADDED_TOPK, sparse_attn_csa_head_with_plan
 else:
-    from c4_epilogues import merge_and_publish_owned_leaf, plan_from_remote_selection
+    from c4_epilogues import exchange_and_plan
     from decode_indexer import TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH, TOPK_RUN_SCORES, indexer_original_leaves
     from decode_sparse_attn import C4_PLAN_COLS, CSA_CMP_TOPK, CSA_PADDED_TOPK, sparse_attn_csa_head_with_plan
 
@@ -194,7 +194,7 @@ def prepare_csa_metadata(freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.B
     step_sin = pl.create_tensor([T, HALF_ROPE], dtype=pl.FP32)
     cmp_cos = pl.create_tensor([T, HALF_ROPE], dtype=pl.FP32)
     cmp_sin = pl.create_tensor([T, HALF_ROPE], dtype=pl.FP32)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint='csa_rope_step'):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint='csa_rope_step', allow_early_resolve=True):
         for token in pl.range(T):
             position = pl.read(position_ids, [token])
             row = pl.cast(position, pl.INDEX)
@@ -346,7 +346,7 @@ def attention_csa_packed(
 
     ori_block_num = pl.tensor.dim(kv_cache, 0)
     kv_cache_flat = pl.reshape(kv_cache, [ori_block_num * BLOCK_SIZE, HEAD_DIM])
-    for wb_blk in pl.spmd((T + CSA_WB_TOKEN_TILE - 1) // CSA_WB_TOKEN_TILE, name_hint="csa_cache_writeback"):
+    for wb_blk in pl.spmd((T + CSA_WB_TOKEN_TILE - 1) // CSA_WB_TOKEN_TILE, name_hint="csa_cache_writeback", allow_early_resolve=True):
         wb_t0 = wb_blk * CSA_WB_TOKEN_TILE
         for write_dt in pl.range(CSA_WB_TOKEN_TILE):
             write_t = wb_t0 + write_dt
@@ -421,7 +421,7 @@ def attention_csa_packed(
             idx_slot_mapping_bsd,
             inner_state_slot_mapping_bsd,
             kv_seq_lens,
-            late_dep,
+            rms_tid,
             my_rank,
             idx_rope_swap_idx,
             True,
@@ -429,16 +429,8 @@ def attention_csa_packed(
         cmp_sorted=pl.create_tensor([T,CSA_CMP_TOPK],dtype=pl.INT32)
         csa_bias=pl.create_tensor([T,CSA_PADDED_TOPK],dtype=pl.FP32)
         per_query=pl.create_tensor([T,C4_PLAN_COLS],dtype=pl.INT32)
-        local_ids = pl.create_tensor([1, CSA_CMP_TOPK], dtype=pl.INT32)
-        wait_anchor = late_dep
-        if my_rank < T:
-            first_pair = pl.cast(my_rank, pl.INDEX) * TOPK_ARENA_ROWS
-            current_leaves = pl.slice(leaf_pairs, [TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], [first_pair, 0])
-            wait_anchor = merge_and_publish_owned_leaf(
-                current_leaves, local_ids, idx_owned_window, idx_owned_ready, my_rank, tok_epoch
-            )
-        plan_ready = plan_from_remote_selection(idx_owned_window, local_ids, idx_owned_ready, position_ids_bsd, window_swa_indices,
-                                                cmp_sorted, csa_bias, per_query, tok_epoch, my_rank, wait_anchor)
+        plan_ready = exchange_and_plan(idx_owned_window, leaf_pairs, idx_owned_ready, position_ids_bsd,
+                                       window_swa_indices, cmp_sorted, csa_bias, per_query, tok_epoch, my_rank, late_dep)
         packed_group_id=pl.cast(my_rank,pl.INT32)
         packed_positions_t1=pl.reshape(position_ids,[T,1])
         merge_tid=sparse_attn_csa_head_with_plan(

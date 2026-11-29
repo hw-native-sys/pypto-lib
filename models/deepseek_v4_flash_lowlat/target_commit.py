@@ -9,6 +9,10 @@
 
 import pypto.language as pl
 
+HISTORY_TILE = 1536
+HISTORY_WIDTH = 12288
+HISTORY_STRIPES = HISTORY_WIDTH // HISTORY_TILE
+
 
 @pl.jit.inline(auto_scope=False)
 def device_commit_inline(
@@ -16,9 +20,9 @@ def device_commit_inline(
     sampled_ids: pl.Tensor[[6, 8], pl.INT32],
     target_features: pl.Tensor[[6, 12288], pl.BF16],
     request_state: pl.Tensor[[4], pl.INT64],
-    history_ring: pl.InOut[pl.Tensor[[136, 12288], pl.BF16]],
-    control: pl.Out[pl.Tensor[[16], pl.INT64]],
-    emitted_ids: pl.Out[pl.Tensor[[6], pl.INT64]],
+    history_ring: pl.Tensor[[136, 12288], pl.BF16],
+    control: pl.Tensor[[16], pl.INT64],
+    emitted_ids: pl.Tensor[[6], pl.INT64],
 ):
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="greedy_accept_and_metadata") as decision:
         epoch = pl.read(request_state, [0])
@@ -62,17 +66,17 @@ def device_commit_inline(
         pl.write(control, [12], advance)
         if remaining == actual:
             pl.write(control, [13], pl.const(1, pl.INT64))
-    with pl.spmd(6 * 24, name_hint="commit_target_features_to_history", deps=[decision]) as copies:
+    with pl.spmd(6 * HISTORY_STRIPES, name_hint="commit_target_features_to_history", deps=[decision]) as copies:
         # The decision task publishes scalar metadata at its task boundary.
         pl.system.cacheinvalid()
         block = pl.tile.get_block_idx()
-        row = block // 24
-        column = (block % 24) * 512
+        row = block // HISTORY_STRIPES
+        column = (block % HISTORY_STRIPES) * HISTORY_TILE
         advance = pl.read(control, [4])
         start = pl.read(control, [11])
         if row < advance:
             destination = (start + row) % 128
-            feature = pl.load(target_features, [row, column], [1, 512])
+            feature = pl.load(target_features, [row, column], [1, HISTORY_TILE])
             pl.store(feature, [destination, column], history_ring)
     with pl.at(
         level=pl.Level.CORE_GROUP, name_hint="publish_history_commit_ack", deps=[copies]

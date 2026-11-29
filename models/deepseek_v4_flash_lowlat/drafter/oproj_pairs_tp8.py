@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Grouped output projection and tensor-parallel reduction."""
 
 """Drafter output projection transport preserving the original TP4 round points."""
 
@@ -39,33 +40,30 @@ def gather_and_round_pairs(
     lane's real retirement dependency. Epochs are positive and monotone here.
     """
     lane = pl.cast((epoch % 2) * LANE_ROWS,pl.INDEX)
-    with pl.spmd(GROUPS,name_hint="draft_tp8_publish_o_group",deps=[producer]) as sent:
+    counter_lane=(epoch-1)%2
+    expected=pl.cast(8*((epoch+1)//2),pl.INT32)
+    with pl.spmd(GROUPS,name_hint="draft_tp8_publish_o_group_fused", allow_early_resolve=True,deps=[producer]) as done:
         peer = pl.tile.get_block_idx()
         pld.tensor.put(dst=window,peer=peer,src=projected,
                        dst_offsets=[lane+rank*LIVE_ROWS,0],src_offsets=[0,0],
-                       shape=[LIVE_ROWS,D],chunk_rows=1,chunk_cols=BAND,pipeline=True)
-        pld.system.notify(target=signals,peer=peer,offsets=[rank,0],
-                          value=epoch,op=pld.NotifyOp.Set)
-    with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_o_groups_ready",deps=[sent]) as ready:
-        for group in pl.unroll(GROUPS):
-            pld.system.defer_wait(signal=signals,offsets=[group,0],expected=epoch,cmp=pld.WaitCmp.Ge)
-    with pl.spmd(LIVE_ROWS*(D//BAND),name_hint="draft_tp8_reduce_original_o_pairs",deps=[ready]) as done:
-        block = pl.tile.get_block_idx()
-        token = block // (D//BAND)
-        col = block % (D//BAND) * BAND
-        weight_scale = pl.load(common_weight_scale,[col],[BAND])
-        scale = pl.reshape(weight_scale,[1,BAND])
-        a = pl.load(window,[lane+token,col],[1,BAND])
-        b = pl.load(window,[lane+LIVE_ROWS+token,col],[1,BAND])
-        zero = pl.tile.full([1,BAND],dtype=pl.FP32,value=0.0)
-        p0 = pl.mul(pl.add(pl.add(zero,a),b),scale)
+                       shape=[LIVE_ROWS,D],chunk_rows=LIVE_ROWS,chunk_cols=D)
+        pld.system.notify(target=signals,peer=peer,offsets=[counter_lane,0],
+                          value=1,op=pld.NotifyOp.AtomicAdd)
+        pld.system.wait(signal=signals,offsets=[counter_lane,0],expected=expected,cmp=pld.WaitCmp.Ge)
+        col = peer * (D // GROUPS)
+        weight_scale = pl.load(common_weight_scale,[col],[(D // GROUPS)])
+        scale = pl.reshape(weight_scale,[1,(D // GROUPS)])
+        a = pl.load(window,[lane,col],[LIVE_ROWS,(D // GROUPS)])
+        b = pl.load(window,[lane+LIVE_ROWS,col],[LIVE_ROWS,(D // GROUPS)])
+        zero = pl.tile.full([LIVE_ROWS,(D // GROUPS)],dtype=pl.FP32,value=0.0)
+        p0 = pl.col_expand_mul(pl.add(pl.add(zero,a),b),scale)
         accum = pl.cast(pl.cast(p0,target_type=pl.BF16,mode="rint"),target_type=pl.FP32,mode="none")
         for pair in pl.range(1,PAIR_COUNT):
-            first = lane + 2*pair*LIVE_ROWS + token
-            left = pl.load(window,[first,col],[1,BAND])
-            right = pl.load(window,[first+LIVE_ROWS,col],[1,BAND])
-            pair_fp32 = pl.mul(pl.add(pl.add(zero,left),right),scale)
+            first = lane + 2*pair*LIVE_ROWS
+            left = pl.load(window,[first,col],[LIVE_ROWS,(D // GROUPS)])
+            right = pl.load(window,[first+LIVE_ROWS,col],[LIVE_ROWS,(D // GROUPS)])
+            pair_fp32 = pl.col_expand_mul(pl.add(pl.add(zero,left),right),scale)
             pair_bf16 = pl.cast(pair_fp32,target_type=pl.BF16,mode="rint")
             accum = pl.add(accum,pl.cast(pair_bf16,target_type=pl.FP32,mode="none"))
-        pl.store(pl.cast(accum,target_type=pl.BF16,mode="rint"),[token,col],combined)
+        pl.store(pl.cast(accum,target_type=pl.BF16,mode="rint"),[0,col],combined)
     return done

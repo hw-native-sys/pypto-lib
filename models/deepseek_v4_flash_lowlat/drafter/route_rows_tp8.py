@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Grouped output projection and tensor-parallel reduction."""
 
 """Materialize admitted Drafter routes and collect final BF16 output stripes."""
 
@@ -41,7 +42,7 @@ def pack_dense_route_rows(
 ) -> pl.Scalar[pl.TASK_ID]:
     """One task consumes the legacy stable route order and owns non-overlapping rows."""
     # Each instance owns a 64 B sector in each scalar metadata buffer.
-    with pl.spmd(ROWS//2,name_hint="draft_tp8_pack_gate_rows",deps=[gate_done]) as retired:
+    with pl.spmd(ROWS//2,name_hint="draft_tp8_pack_gate_rows", allow_early_resolve=True,deps=[gate_done]) as retired:
         base=pl.tile.get_block_idx()*2
         for part in pl.unroll(2):
             row=base+part
@@ -88,16 +89,13 @@ def replicate_drafter_output(
 ) -> pl.Scalar[pl.TASK_ID]:
     """Exchange only the already combined output, with no per-expert outputs."""
     lane=pl.cast((epoch % 2)*TP*QUERIES,pl.INDEX)
-    with pl.spmd(TP,name_hint="draft_tp8_publish_combined_stripe",deps=[source_ready]) as sent:
+    with pl.spmd(TP,name_hint="draft_tp8_publish_combined_stripe_fused", allow_early_resolve=True,deps=[source_ready]) as done:
         peer=pl.tile.get_block_idx()
         pld.tensor.put(dst=slots,peer=peer,src=stripe,dst_offsets=[lane+rank*QUERIES,0],
                        src_offsets=[0,0],shape=[QUERIES,STRIPE],chunk_rows=QUERIES,chunk_cols=STRIPE)
         pld.system.notify(target=signals,peer=peer,offsets=[rank,0],value=epoch,op=pld.NotifyOp.Set)
-    with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_combined_stripes_ready",deps=[sent]) as ready:
-        for owner in pl.unroll(TP):
-            pld.system.defer_wait(signal=signals,offsets=[owner,0],expected=epoch,cmp=pld.WaitCmp.Ge)
-    with pl.spmd(TP,name_hint="draft_tp8_materialize_combined_hidden",deps=[ready]) as done:
-        owner=pl.tile.get_block_idx()
+        owner = peer
+        pld.system.wait(signal=signals,offsets=[owner,0],expected=epoch,cmp=pld.WaitCmp.Ge)
         payload=pl.load(slots,[lane+owner*QUERIES,0],[QUERIES,STRIPE])
         pl.store(payload,[0,owner*STRIPE],result)
     return done

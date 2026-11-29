@@ -213,7 +213,7 @@ def combine_local(
     if active_tokens > T:
         active_tokens = pl.cast(T, pl.INDEX)
 
-    with pl.spmd(T, name_hint="shared_routed", allow_early_resolve=True):
+    with pl.spmd(T, name_hint="shared_routed", allow_early_resolve=True) as combined:
         t = pl.tile.get_block_idx()
         if t < active_tokens:
             sh_row = pl.cast(SH_SLOT * RECV_MAX + t, pl.INDEX)
@@ -224,6 +224,7 @@ def combine_local(
             ffn_partial[t : t + 1, :] = acc
         else:
             ffn_partial[t : t + 1, :] = pl.full([1, D], dtype=pl.FP32, value=0.0)
+    return combined
 
 
 # === All-reduce =============================================================
@@ -430,10 +431,12 @@ def moe(
 
 
 if __package__:
+    from .fused_tp_epilogue import fused_exchange_hc
     from .gate import gate_and_plan
     from .hc_pre import _hc_post_and_mix_inputs
     from .moe_same_wave import reduce_and_hc
 else:
+    from fused_tp_epilogue import fused_exchange_hc
     from gate import gate_and_plan
     from hc_pre import _hc_post_and_mix_inputs
     from moe_same_wave import reduce_and_hc
@@ -545,9 +548,15 @@ def moe_parallel_macro(
             routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
             routed_w2, routed_w2_scale, recv_y,
         )
-        combine_local(recv_y, order, ffn_partial, num_tokens)
-        lane_base, barrier = publish_and_wait(ffn_partial, reduce_window, reduce_signal, my_rank, moe_epoch)
-        reduce_and_hc(reduce_window, x_hc, post_ffn, comb_ffn, x_next, lane_base, barrier)
+        combined_tid = combine_local(recv_y, order, ffn_partial, num_tokens)
+        if T == 6 and N_RANKS == 8:
+            fused_exchange_hc(
+                ffn_partial, reduce_window, reduce_signal, x_hc, post_ffn, comb_ffn,
+                x_next, my_rank, moe_epoch, combined_tid, "moe_exchange_hc_fused", False,
+            )
+        else:
+            lane_base, barrier = publish_and_wait(ffn_partial, reduce_window, reduce_signal, my_rank, moe_epoch)
+            reduce_and_hc(reduce_window, x_hc, post_ffn, comb_ffn, x_next, lane_base, barrier)
     return x_next
 
 

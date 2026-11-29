@@ -153,7 +153,8 @@ DEMO = DeepSeekV4Config(
     max_batch_size=4,
 )
 
-CONTEXT_CAPACITY = _parse_int_argv("--max-seq-len", 1048576)
+DEFAULT_MAX_SEQ_LEN = 1_048_576
+CONTEXT_CAPACITY = _parse_int_argv("--max-seq-len", DEFAULT_MAX_SEQ_LEN)
 if CONTEXT_CAPACITY <= 0:
     raise ValueError(f"--max-seq-len must be a positive integer, got {CONTEXT_CAPACITY}")
 

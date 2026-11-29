@@ -12,6 +12,8 @@
 import pypto.language as pl
 import pypto.language.distributed as pld
 
+from .decode_prepare import pack_x_hc_rows
+from .tp_embedding import tp_lookup_embedding
 from .native_decode import (
     B,
     BLOCK_SIZE,
@@ -83,8 +85,6 @@ from .native_decode import (
     build_decode_metadata,
     clear_embedding_signals,
     decode_fwd,
-    pack_x_hc_rows,
-    tp_lookup_embedding,
 )
 
 

@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Grouped output projection and tensor-parallel reduction."""
 
 """Transfer quantized Drafter activations instead of large INT32 W2 partials."""
 
@@ -37,20 +38,15 @@ def gather_quantized_middle(
 ) -> pl.Scalar[pl.TASK_ID]:
     """All experts retain the one global scale used by the original activation."""
     lane=pl.cast((epoch % 2)*LANE_ROWS,pl.INDEX)
-    with pl.spmd(TP,name_hint="draft_tp8_publish_int8_middle",deps=[producer]) as sent:
+    with pl.spmd(TP,name_hint="draft_tp8_publish_int8_middle_fused", allow_early_resolve=True,deps=[producer]) as done:
         peer=pl.tile.get_block_idx()
         pld.tensor.put(dst=window,peer=peer,src=quant,dst_offsets=[lane+rank*ROWS,0],
                        src_offsets=[0,0],shape=[ROWS,QCOL],chunk_rows=ROWS,chunk_cols=QCOL)
         pld.system.notify(target=signals,peer=peer,offsets=[rank,0],value=epoch,op=pld.NotifyOp.Set)
-    with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_int8_middle_ready",deps=[sent]) as ready:
-        for owner in pl.unroll(TP):
-            pld.system.defer_wait(signal=signals,offsets=[owner,0],expected=epoch,cmp=pld.WaitCmp.Ge)
-    with pl.spmd(TP*(ROWS//ROW_TILE),name_hint="draft_tp8_unpack_int8_middle",deps=[ready]) as done:
-        block=pl.tile.get_block_idx()
-        owner=block//(ROWS//ROW_TILE)
-        row=block%(ROWS//ROW_TILE)*ROW_TILE
-        data=pl.load(window,[lane+owner*ROWS+row,0],[ROW_TILE,QCOL])
-        pl.store(data,[row,owner*QCOL],gathered)
+        owner = peer
+        pld.system.wait(signal=signals,offsets=[owner,0],expected=epoch,cmp=pld.WaitCmp.Ge)
+        data=pl.load(window,[lane+owner*ROWS,0],[ROWS,QCOL])
+        pl.store(data,[0,owner*QCOL],gathered)
     return done
 
 
@@ -63,7 +59,7 @@ def project_w2_output_columns(
     producer: pl.Scalar[pl.TASK_ID],
 ) -> pl.Scalar[pl.TASK_ID]:
     """One output-column shard, full K. A negative route slot is padding."""
-    with pl.spmd(CUBE_BLOCKS,name_hint="draft_tp8_w2_owned_columns",deps=[producer]) as done:
+    with pl.spmd(CUBE_BLOCKS,name_hint="draft_tp8_w2_owned_columns", allow_early_resolve=True,deps=[producer]) as done:
         pl.set_cache_policy(weights,pl.CachePolicy.BYPASS)
         block=pl.tile.get_block_idx()
         for item in pl.range(block,ROWS*(STRIPE//TILE),CUBE_BLOCKS):

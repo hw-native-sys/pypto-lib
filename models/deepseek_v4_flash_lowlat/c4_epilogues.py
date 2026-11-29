@@ -246,3 +246,73 @@ def plan_from_remote_selection(
         pl.tile.write(row, [0, 1], count)
         pl.store(row, [token, 0], descriptors)
     return initialized
+
+
+@pl.jit.inline(auto_scope=False)
+def exchange_and_plan(
+    ids_window: pld.DistributedTensor[[2 * QUERY_SLOTS, IDX_TOPK], pl.INT32],
+    leaves: pl.Tensor[[QUERY_SLOTS * TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], pl.FP32],
+    ready: pld.DistributedTensor[[2*QUERY_SLOTS, 32], pl.INT32],
+    positions: pl.Tensor[[1, QUERY_SLOTS], pl.INT32],
+    window: pl.Tensor[[QUERY_SLOTS, WIN], pl.INT32],
+    cmp_indices: pl.Tensor[[QUERY_SLOTS, CSA_CMP_TOPK], pl.INT32],
+    sparse_bias: pl.Tensor[[QUERY_SLOTS, CSA_PADDED_TOPK], pl.FP32],
+    descriptors: pl.Tensor[[QUERY_SLOTS, PADDED_PLAN_COLS], pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+    current_layer_ready: pl.Scalar[pl.TASK_ID],
+) -> pl.Scalar[pl.TASK_ID]:
+    """Use the same planning arithmetic and each receiving rank's own SWA map."""
+    lane = ((epoch - 1) % 2) * QUERY_SLOTS
+    with pl.spmd(7, name_hint="c4_exchange_plan_fused", deps=[current_layer_ready], allow_early_resolve=True) as initialized:
+        token = pl.tile.get_block_idx()
+        ids = pl.full([1,IDX_TOPK],dtype=pl.INT32,value=0)
+        if rank < QUERY_SLOTS:
+            base = pl.cast(rank,pl.INDEX) * TOPK_ARENA_ROWS
+            top = pl.mrgsort(leaves[base:base+1,:],leaves[base+1:base+2,:],
+                            leaves[base+2:base+3,:],leaves[base+3:base+4,:])
+            ids = pl.gather(top[:,:TOPK_PAIR_WIDTH],mask_pattern=pl.tile.MaskPattern.P1010,output_dtype=pl.INT32)
+            peer = pl.cast(token,pl.INT32)
+            if peer >= rank:
+                peer = pl.cast(peer + 1,pl.INT32)
+            pld.tensor.remote_store(ids,ids_window,peer,[lane+rank,0])
+            pld.system.notify(target=ready,peer=peer,offsets=[lane+rank,0],value=epoch,op=pld.NotifyOp.Set)
+        if token < QUERY_SLOTS:
+            position = pl.read(positions,[0,token])
+            if token == rank:
+                raw = pl.cast(ids,pl.FP32)
+            else:
+                pld.system.wait(signal=ready,offsets=[lane+token,0],expected=epoch,cmp=pld.WaitCmp.Ge)
+                raw = pl.cast(pl.slice(ids_window,[1,IDX_TOPK],[lane+token,0]),pl.FP32)
+            upper = pl.cast(pl.cast((position + 1) // CSA_COMPRESS_RATIO, pl.INT32), pl.FP32)
+            upper_row = pl.mul(pl.full([1, IDX_TOPK], dtype=pl.FP32, value=1.0), upper)
+            ge = pl.minimum(pl.maximum(pl.add(raw, CSA_CMP_GE_BIAS), 0.0), 1.0)
+            lt = pl.minimum(pl.maximum(pl.sub(upper_row, raw), 0.0), 1.0)
+            valid = pl.mul(ge, lt)
+            mapped = pl.sub(pl.mul(valid, pl.add(raw, 1.0)), 1.0)
+            cmp_indices[token:token + 1, :IDX_TOPK] = pl.cast(mapped, pl.INT32)
+
+            win = pl.cast(window[token:token+1,:], pl.FP32)
+            win_valid = pl.minimum(pl.maximum(pl.add(win, 1.0), 0.0), 1.0)
+            sparse_bias[token:token + 1, :WIN] = pl.mul(pl.sub(win_valid, 1.0), -NEG_INF)
+            sparse_bias[token:token + 1, WIN:CSA_TOPK] = pl.mul(
+                pl.minimum(mapped, 0.0), -NEG_INF,
+            )
+            if CSA_PADDED_TOPK > CSA_TOPK:
+                sparse_bias[token:token + 1, CSA_TOPK:CSA_PADDED_TOPK] = pl.full(
+                    [1, CSA_PADDED_TOPK-CSA_TOPK], pl.FP32, value=NEG_INF,
+                )
+
+            block_valid = pl.row_max(pl.reshape(valid, [CSA_CMP_TOPK // CSA_ATTN_K_TILE, CSA_ATTN_K_TILE]))
+            mask = pl.cast((1 << WIN_BLOCKS) - 1, pl.INT32)
+            count = pl.cast(WIN_BLOCKS, pl.INT32)
+            for block in pl.unroll(WIN_BLOCKS, CSA_SPARSE_BLOCKS):
+                bit = pl.cast(pl.read(block_valid, [block-WIN_BLOCKS, 0]), pl.INT32)
+                count = count + bit
+                weight = pl.cast(1 << block, pl.INT32)
+                mask = mask + bit * weight
+            row = pl.tile.full([1, PADDED_PLAN_COLS], dtype=pl.INT32, value=0)
+            pl.tile.write(row, [0, 0], mask)
+            pl.tile.write(row, [0, 1], count)
+            pl.store(row, [token, 0], descriptors)
+    return initialized

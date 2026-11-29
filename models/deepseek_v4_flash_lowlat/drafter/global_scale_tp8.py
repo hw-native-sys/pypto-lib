@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Grouped output projection and tensor-parallel reduction."""
 
 """Exact collectives for splitting a Drafter expert's intermediate channels."""
 
@@ -40,34 +41,34 @@ def globally_scaled_rows(
 ) -> pl.Scalar[pl.TASK_ID]:
     """Use one shared activation amax per original expert/token route row."""
     lane=pl.cast(((epoch-1)%2)*LANE_ROWS,pl.INDEX)
-    with pl.spmd(TP,name_hint="draft_tp8_publish_expert_amax",deps=[producer]) as pushed:
+    counter_lane=(epoch-1)%2
+    expected=pl.cast(8*((epoch+1)//2),pl.INT32)
+    with pl.spmd(TP,name_hint="draft_tp8_publish_expert_amax_fused", allow_early_resolve=True,deps=[producer]) as done:
         peer=pl.tile.get_block_idx()
         pld.tensor.put(dst=maxima,peer=peer,src=local,dst_offsets=[lane+rank*ROW_PAD,0],
                        src_offsets=[0,0],shape=[ROW_PAD,SCALE_COLS])
-        pld.system.notify(target=arrived,peer=peer,offsets=[rank,0],value=epoch,op=pld.NotifyOp.Set)
-    with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_amax_ready",deps=[pushed]) as ready:
-        for owner in pl.unroll(TP):
-            pld.system.defer_wait(signal=arrived,offsets=[owner,0],expected=epoch,cmp=pld.WaitCmp.Ge)
-    with pl.spmd(ROW_PAD//ROW_TILE,name_hint="draft_tp8_quant_global_scale",deps=[ready]) as done:
-        row0=pl.tile.get_block_idx()*ROW_TILE
-        full=pl.load(maxima,[lane+row0,0],[ROW_TILE,SCALE_COLS])
-        for owner in pl.range(1,TP):
-            other=pl.load(maxima,[lane+owner*ROW_PAD+row0,0],[ROW_TILE,SCALE_COLS])
-            full=pl.maximum(full,other)
-        row_amax=pl.tile.full([1,ROW_TILE],dtype=pl.FP32,value=0.0)
-        for row in pl.range(ROW_TILE):
-            pl.tile.write(row_amax,[0,row],pl.tile.read(full,[row,0]))
-        floor=pl.tile.full([1,ROW_TILE],dtype=pl.FP32,value=INT8_AMAX_EPS)
-        absolute_max=pl.maximum(row_amax,floor)
-        scale_max=pl.tile.full([1,ROW_TILE],dtype=pl.FP32,value=INT8_SCALE_MAX)
-        quant_scale=pl.div(scale_max,absolute_max)
-        dequant=pl.reshape(pl.recip(quant_scale),[ROW_TILE,1])
-        zeros=pl.tile.full([ROW_TILE,SCALE_COLS],dtype=pl.FP32,value=0.0)
-        pl.store(pl.row_expand(zeros,dequant),[row0,0],scale_columns)
-        scaled=pl.row_expand_mul(pl.load(middle,[row0,0],[ROW_TILE,LOCAL_INTERMEDIATE]),
-                                 pl.reshape(quant_scale,[ROW_TILE,1]))
-        q32=pl.cast(scaled,target_type=pl.INT32,mode="rint")
-        q16=pl.cast(q32,target_type=pl.FP16,mode="round")
-        q8=pl.cast(q16,target_type=pl.INT8,mode="trunc")
-        pl.store(q8,[row0,0],quant_input)
+        pld.system.notify(target=arrived,peer=peer,offsets=[counter_lane,0],value=1,op=pld.NotifyOp.AtomicAdd)
+        pld.system.wait(signal=arrived,offsets=[counter_lane,0],expected=expected,cmp=pld.WaitCmp.Ge)
+        if peer < ROW_PAD // ROW_TILE:
+            row0=peer*ROW_TILE
+            full=pl.load(maxima,[lane+row0,0],[ROW_TILE,SCALE_COLS])
+            for owner in pl.range(1,TP):
+                other=pl.load(maxima,[lane+owner*ROW_PAD+row0,0],[ROW_TILE,SCALE_COLS])
+                full=pl.maximum(full,other)
+            row_amax=pl.tile.full([1,ROW_TILE],dtype=pl.FP32,value=0.0)
+            for row in pl.range(ROW_TILE):
+                pl.tile.write(row_amax,[0,row],pl.tile.read(full,[row,0]))
+            floor=pl.tile.full([1,ROW_TILE],dtype=pl.FP32,value=INT8_AMAX_EPS)
+            absolute_max=pl.maximum(row_amax,floor)
+            scale_max=pl.tile.full([1,ROW_TILE],dtype=pl.FP32,value=INT8_SCALE_MAX)
+            quant_scale=pl.div(scale_max,absolute_max)
+            dequant=pl.reshape(pl.recip(quant_scale),[ROW_TILE,1])
+            zeros=pl.tile.full([ROW_TILE,SCALE_COLS],dtype=pl.FP32,value=0.0)
+            pl.store(pl.row_expand(zeros,dequant),[row0,0],scale_columns)
+            scaled=pl.row_expand_mul(pl.load(middle,[row0,0],[ROW_TILE,LOCAL_INTERMEDIATE]),
+                                     pl.reshape(quant_scale,[ROW_TILE,1]))
+            q32=pl.cast(scaled,target_type=pl.INT32,mode="rint")
+            q16=pl.cast(q32,target_type=pl.FP16,mode="round")
+            q8=pl.cast(q16,target_type=pl.INT8,mode="trunc")
+            pl.store(q8,[row0,0],quant_input)
     return done

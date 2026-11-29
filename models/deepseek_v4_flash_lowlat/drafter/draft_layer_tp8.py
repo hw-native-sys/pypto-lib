@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Grouped output projection and tensor-parallel reduction."""
 
 """One B=1 Drafter layer with real local heads and dense TP8 experts."""
 
@@ -158,6 +159,6 @@ def layer_tp8(
     expert_done=dense_ffn_from_gate(act,scale,route_ids,route_weight,w1,s1,w3,s3,w2,s2,ffn,
                       max_window,max_flags,q8_window,q8_flags,output_window,output_flags,rank,live,epoch,attn_done,LIMIT)
     hc_post_tp8_live(ffn,new_hc,ffn_post,ffn_comb,result,expert_done)
-    with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_layer_retire") as retired:
+    with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_layer_retire", allow_early_resolve=True) as retired:
         _retired=pl.read(result,[0,0,0])
     return result,retired

@@ -24,9 +24,9 @@ else:
     from decode_shapes import DECODE_CONFIG as M
     from config import INT8_SCALE_MAX, INT8_AMAX_EPS
 if __package__:
-    from .decode_shapes import DECODE_BATCH, DECODE_SEQ, BLOCK_SIZE, DECODE_ORI_BLOCK_NUM, KV_ORI_MAX_BLOCKS
+    from .decode_shapes import BLOCK_SIZE, DECODE_BATCH, DECODE_ORI_BLOCK_NUM, DECODE_SEQ, KV_ORI_MAX_BLOCKS, TP
 else:
-    from decode_shapes import DECODE_BATCH, DECODE_SEQ, BLOCK_SIZE, DECODE_ORI_BLOCK_NUM, KV_ORI_MAX_BLOCKS
+    from decode_shapes import BLOCK_SIZE, DECODE_BATCH, DECODE_ORI_BLOCK_NUM, DECODE_SEQ, KV_ORI_MAX_BLOCKS, TP
 
 
 # Dynamic shape variables.
@@ -62,6 +62,8 @@ ORI_BLOCK_NUM = DECODE_ORI_BLOCK_NUM
 
 # tiling
 H_TILE = 8               # == H_LOCAL: one card's head slice is one tile
+# TP8 verification splits its six tokens across two independent cohorts.
+COHORT_COUNT = 2 if B == 1 and S == 6 and TP == O_GROUPS and HEADS_PER_GROUP == H_TILE else 1
 SWA_QK_M_TILE = 8            # qk_pv real M rows == one card's heads
 # The cube addresses Acc in 16x16 fractal boxes, so an 8-head slice has to
 # occupy a 16-row box with 8 valid rows. That is the shard's tax: half of
@@ -167,158 +169,154 @@ def sparse_attn_swa_packed(
     # unsupported tmov, and a [H_TILE, HEAD_DIM] carry overflows the Vec buffer.
     q_flat = pl.reshape(q, [T * H, HEAD_DIM])
     head_base = pl.cast(my_rank, pl.INDEX) * SWA_H_LOCAL
-    o_packed_heads = pl.reshape(o_packed, [O_GROUPS * T * HEADS_PER_GROUP, HEAD_DIM])
-    sparse_blk_mi = pl.create_tensor([T * QK_M_BOX * SWA_SPARSE_BLOCKS, 1], dtype=pl.FP32)
-    sparse_blk_li = pl.create_tensor([T * QK_M_BOX * SWA_SPARSE_BLOCKS, 1], dtype=pl.FP32)
-    sparse_blk_oi = pl.create_tensor([T * QK_M_BOX * SWA_SPARSE_BLOCKS, HEAD_DIM], dtype=pl.FP32)
+    # Each merge reads its own partials and publishes its own token rows.
+    cohort_tokens = T // COHORT_COUNT
+    qk_blocks = T // COHORT_COUNT
+    merge_tids = pl.array.create(COHORT_COUNT, pl.TASK_ID)
+    for cohort in pl.range(COHORT_COUNT):
+        first_token = cohort * cohort_tokens
+        first_packed_row = pl.cast(my_rank, pl.INDEX) * T + first_token
+        packed_cohort = pl.slice(o_packed, [cohort_tokens, O_GROUP_IN], [first_packed_row, 0])
+        cohort_heads = cohort_tokens * HEADS_PER_GROUP
+        o_packed_heads = pl.reshape(packed_cohort, [cohort_heads, HEAD_DIM])
+        partial_rows = cohort_tokens * QK_M_BOX * SWA_SPARSE_BLOCKS
+        sparse_blk_mi = pl.create_tensor([partial_rows, 1], dtype=pl.FP32)
+        sparse_blk_li = pl.create_tensor([partial_rows, 1], dtype=pl.FP32)
+        sparse_blk_oi = pl.create_tensor([partial_rows, HEAD_DIM], dtype=pl.FP32)
 
-    with pl.spmd(T, name_hint="qk_pv", allow_early_resolve=True) as qk_tid:
-        qk_t = pl.tile.get_block_idx()
-        qk_token_base = qk_t * QK_M_BOX * SWA_SPARSE_BLOCKS
-        # A window is WIN consecutive positions and WIN == BLOCK_SIZE, so it is the
-        # tail of block P plus the head of block P+1. Assemble both runs into ONE
-        # contiguous L1 operand with two bulk DMAs: valid_shape carries the runtime
-        # split without touching the tile's allocation, so the cube still sees a
-        # single ATTN_K_TILE-column matmul and the KV never round-trips through GM.
-        qk_raw0 = pl.read(swa_indices, [qk_t, 0])
-        qk_slot0 = pl.max(qk_raw0, 0)
-        qk_r = qk_slot0 % BLOCK_SIZE
-        qk_head = WIN - qk_r
-        qk_raw1 = pl.read(swa_indices, [qk_t, qk_head % WIN])
-        qk_blk1 = pl.max(qk_raw1, 0)
-        qk_len = pl.min(pl.max(pl.read(swa_lens, [qk_t]), 0), WIN)
-        qk_kv = pl.create_l1([SWA_ATTN_K_TILE, HEAD_DIM], pl.BF16)
-        qk_src0 = pl.cast(qk_slot0, pl.INDEX)
-        qk_fast = pl.cast(0, pl.INT32)
-        if qk_raw0 >= 0:
-            if qk_len <= qk_head:
-                qk_fast = pl.cast(1, pl.INT32)
-            else:
-                if qk_raw1 >= 0:
+        with pl.spmd(qk_blocks, name_hint="qk_pv", allow_early_resolve=True) as qk_tid:
+            qk_local_t = pl.tile.get_block_idx()
+            qk_t = first_token + qk_local_t
+            qk_token_base = qk_local_t * QK_M_BOX * SWA_SPARSE_BLOCKS
+            # A window is WIN consecutive positions and WIN == BLOCK_SIZE, so it is the
+            # tail of block P plus the head of block P+1. Assemble both runs into ONE
+            # contiguous L1 operand with two bulk DMAs: valid_shape carries the runtime
+            # split without touching the tile's allocation, so the cube still sees a
+            # single ATTN_K_TILE-column matmul and the KV never round-trips through GM.
+            qk_raw0 = pl.read(swa_indices, [qk_t, 0])
+            qk_slot0 = pl.max(qk_raw0, 0)
+            qk_r = qk_slot0 % BLOCK_SIZE
+            qk_head = WIN - qk_r
+            qk_raw1 = pl.read(swa_indices, [qk_t, qk_head % WIN])
+            qk_blk1 = pl.max(qk_raw1, 0)
+            qk_len = pl.min(pl.max(pl.read(swa_lens, [qk_t]), 0), WIN)
+            qk_kv = pl.create_l1([SWA_ATTN_K_TILE, HEAD_DIM], pl.BF16)
+            qk_src0 = pl.cast(qk_slot0, pl.INDEX)
+            qk_fast = pl.cast(0, pl.INT32)
+            if qk_raw0 >= 0:
+                if qk_len <= qk_head:
                     qk_fast = pl.cast(1, pl.INT32)
-        if qk_fast == 1:
-            qk_kv = pl.gather_row(
-                qk_kv, ori_kv_flat, [0, 0], [qk_src0, 0], [SWA_ATTN_K_TILE, HEAD_DIM], valid_shape=[qk_head, HEAD_DIM]
-            )
-            if qk_r > 0:
-                qk_src1 = pl.cast(qk_blk1, pl.INDEX)
+                else:
+                    if qk_raw1 >= 0:
+                        qk_fast = pl.cast(1, pl.INT32)
+            if qk_fast == 1:
                 qk_kv = pl.gather_row(
-                    qk_kv, ori_kv_flat, [qk_head, 0], [qk_src1, 0],
-                    [SWA_ATTN_K_TILE, HEAD_DIM], valid_shape=[qk_r, HEAD_DIM],
+                    qk_kv, ori_kv_flat, [0, 0], [qk_src0, 0],
+                    [SWA_ATTN_K_TILE, HEAD_DIM], valid_shape=[qk_head, HEAD_DIM],
                 )
-            qk_tail = WIN - qk_len
-            if qk_tail > 0:
-                # Fill the masked tail from an initialized visible row.
-                for qk_fill in pl.range(qk_tail):
-                    qk_kv = pl.gather_row(qk_kv, ori_kv_flat, [qk_len + qk_fill, 0], [qk_src0, 0], [1, HEAD_DIM])
-        else:
-            # An unmapped page can occur inside the visible window. Gather the
-            # mapped rows individually and use a finite query row for masked
-            # positions so an unwritten cache row cannot introduce NaNs.
-            qk_filler = pl.cast(qk_t * H + head_base, pl.INDEX)
-            for qk_row in pl.range(WIN):
-                qk_index = pl.read(swa_indices, [qk_t, qk_row])
-                if qk_row < qk_len:
-                    if qk_index >= 0:
-                        qk_src = pl.cast(qk_index, pl.INDEX)
-                        qk_kv = pl.gather_row(qk_kv, ori_kv_flat, [qk_row, 0], [qk_src, 0], [1, HEAD_DIM])
+                if qk_r > 0:
+                    qk_src1 = pl.cast(qk_blk1, pl.INDEX)
+                    qk_kv = pl.gather_row(
+                        qk_kv, ori_kv_flat, [qk_head, 0], [qk_src1, 0],
+                        [SWA_ATTN_K_TILE, HEAD_DIM], valid_shape=[qk_r, HEAD_DIM],
+                    )
+                qk_tail = WIN - qk_len
+                if qk_tail > 0:
+                    # Fill the masked tail from an initialized visible row.
+                    for qk_fill in pl.range(qk_tail):
+                        qk_kv = pl.gather_row(qk_kv, ori_kv_flat, [qk_len + qk_fill, 0], [qk_src0, 0], [1, HEAD_DIM])
+            else:
+                # An unmapped page can occur inside the visible window. Gather the
+                # mapped rows individually and use a finite query row for masked
+                # positions so an unwritten cache row cannot introduce NaNs.
+                qk_filler = pl.cast(qk_t * H + head_base, pl.INDEX)
+                for qk_row in pl.range(WIN):
+                    qk_index = pl.read(swa_indices, [qk_t, qk_row])
+                    if qk_row < qk_len:
+                        if qk_index >= 0:
+                            qk_src = pl.cast(qk_index, pl.INDEX)
+                            qk_kv = pl.gather_row(qk_kv, ori_kv_flat, [qk_row, 0], [qk_src, 0], [1, HEAD_DIM])
+                        else:
+                            qk_kv = pl.gather_row(qk_kv, q_flat, [qk_row, 0], [qk_filler, 0], [1, HEAD_DIM])
                     else:
                         qk_kv = pl.gather_row(qk_kv, q_flat, [qk_row, 0], [qk_filler, 0], [1, HEAD_DIM])
-                else:
-                    qk_kv = pl.gather_row(qk_kv, q_flat, [qk_row, 0], [qk_filler, 0], [1, HEAD_DIM])
-        for qk_sb in pl.unroll(SWA_SPARSE_BLOCKS):
-            qk_s0 = qk_sb * SWA_ATTN_K_TILE
-            qk_bias_row = sparse_bias[qk_t : qk_t + 1, qk_s0 : qk_s0 + SWA_ATTN_K_TILE]
+            for qk_sb in pl.unroll(SWA_SPARSE_BLOCKS):
+                qk_s0 = qk_sb * SWA_ATTN_K_TILE
+                qk_bias_row = sparse_bias[qk_t : qk_t + 1, qk_s0 : qk_s0 + SWA_ATTN_K_TILE]
 
-            # One head batch per card now, so there is no second batch to reuse
-            # the resident KV tile against.
-            for qk_hb in pl.pipeline(SWA_H_LOCAL // SWA_QK_M_TILE, stage=2):
-                qk_h0 = qk_hb * SWA_QK_M_TILE
-                qk_head_row = qk_t * H + head_base + qk_h0
-                qk_q_tile = pl.slice(
-                    q_flat, [QK_M_BOX, HEAD_DIM], [qk_head_row, 0], valid_shape=[SWA_QK_M_TILE, HEAD_DIM]
-                )
-                qk_raw = pl.matmul(qk_q_tile, qk_kv, b_trans=True, out_dtype=pl.FP32)
-                qk_scaled = pl.mul(qk_raw, SOFTMAX_SCALE)
-                qk_scores = pl.col_expand_add(qk_scaled, qk_bias_row)
-                qk_mi = pl.row_max(qk_scores)
-                # Invalid lanes (NEG_INF bias, zero kv rows) exp to ~0; all-invalid
-                # blocks die in the merge alpha/beta -- no mask multiply needed.
-                qk_exp = pl.exp(pl.row_expand_sub(qk_scores, qk_mi))
-                qk_li = pl.row_sum(qk_exp)
-                qk_exp_bf16 = pl.cast(qk_exp, target_type=pl.BF16, mode="rint")
-                qk_oi = pl.matmul(qk_exp_bf16, qk_kv, out_dtype=pl.FP32)
-                # One head tile per card, so the whole (valid) accumulator stores
-                # straight out -- slicing it to 8 rows would ask the cube for a
-                # partial 16x16 box, which has no address.
-                qk_row = qk_token_base + qk_sb * QK_M_BOX
-                sparse_blk_mi[qk_row : qk_row + QK_M_BOX, 0:1] = qk_mi
-                sparse_blk_li[qk_row : qk_row + QK_M_BOX, 0:1] = qk_li
-                sparse_blk_oi[qk_row : qk_row + QK_M_BOX, 0:HEAD_DIM] = qk_oi
+                # One head batch per card now, so there is no second batch to reuse
+                # the resident KV tile against.
+                for qk_hb in pl.pipeline(SWA_H_LOCAL // SWA_QK_M_TILE, stage=2):
+                    qk_h0 = qk_hb * SWA_QK_M_TILE
+                    qk_head_row = qk_t * H + head_base + qk_h0
+                    qk_q_tile = pl.slice(
+                        q_flat, [QK_M_BOX, HEAD_DIM], [qk_head_row, 0], valid_shape=[SWA_QK_M_TILE, HEAD_DIM]
+                    )
+                    qk_raw = pl.matmul(qk_q_tile, qk_kv, b_trans=True, out_dtype=pl.FP32)
+                    qk_scaled = pl.mul(qk_raw, SOFTMAX_SCALE)
+                    qk_scores = pl.col_expand_add(qk_scaled, qk_bias_row)
+                    qk_mi = pl.row_max(qk_scores)
+                    # Invalid lanes (NEG_INF bias, zero kv rows) exp to ~0; all-invalid
+                    # blocks die in the merge alpha/beta -- no mask multiply needed.
+                    qk_exp = pl.exp(pl.row_expand_sub(qk_scores, qk_mi))
+                    qk_li = pl.row_sum(qk_exp)
+                    qk_exp_bf16 = pl.cast(qk_exp, target_type=pl.BF16, mode="rint")
+                    qk_oi = pl.matmul(qk_exp_bf16, qk_kv, out_dtype=pl.FP32)
+                    # One head tile per card, so the whole (valid) accumulator stores
+                    # straight out -- slicing it to 8 rows would ask the cube for a
+                    # partial 16x16 box, which has no address.
+                    qk_row = qk_token_base + qk_sb * QK_M_BOX
+                    sparse_blk_mi[qk_row : qk_row + QK_M_BOX, 0:1] = qk_mi
+                    sparse_blk_li[qk_row : qk_row + QK_M_BOX, 0:1] = qk_li
+                    sparse_blk_oi[qk_row : qk_row + QK_M_BOX, 0:HEAD_DIM] = qk_oi
 
-    # Flatten the one-block SWA merge over token/head tiles into a single
-    # 32-block grid, which fits in one AIV wave and avoids eight group-grid
-    # submissions. Each block writes two output-projection groups using the
-    # same contiguous per-group stores.
-    with pl.spmd(
-        T * (SWA_H_LOCAL // H_TILE), name_hint="merge_norm", deps=[qk_tid], allow_early_resolve=True
-    ) as merge_tid:
-        m_idx = pl.tile.get_block_idx()
-        m_t = m_idx // (SWA_H_LOCAL // H_TILE)
-        m_h_idx = m_idx - m_t * (SWA_H_LOCAL // H_TILE)
-        m_h0 = m_h_idx * H_TILE
-        m_blk_base = m_t * QK_M_BOX * SWA_SPARSE_BLOCKS + m_h0
-        m_mi = sparse_blk_mi[m_blk_base : m_blk_base + H_TILE, 0:1]
-        m_li = sparse_blk_li[m_blk_base : m_blk_base + H_TILE, 0:1]
-        m_oi = sparse_blk_oi[m_blk_base : m_blk_base + H_TILE, 0:HEAD_DIM]
+        # One AIV per token/head tile writes the cohort's projection rows.
+        merge_blocks = cohort_tokens * (SWA_H_LOCAL // H_TILE)
+        with pl.spmd(merge_blocks, name_hint="merge_norm", deps=[qk_tid], allow_early_resolve=True) as merge_tid:
+            m_idx = pl.tile.get_block_idx()
+            m_local_t = m_idx // (SWA_H_LOCAL // H_TILE)
+            m_h_idx = m_idx - m_local_t * (SWA_H_LOCAL // H_TILE)
+            m_h0 = m_h_idx * H_TILE
+            m_t = m_local_t + first_token
+            m_blk_base = m_local_t * QK_M_BOX * SWA_SPARSE_BLOCKS + m_h0
+            m_mi = sparse_blk_mi[m_blk_base : m_blk_base + H_TILE, 0:1]
+            m_li = sparse_blk_li[m_blk_base : m_blk_base + H_TILE, 0:1]
+            m_oi = sparse_blk_oi[m_blk_base : m_blk_base + H_TILE, 0:HEAD_DIM]
 
-        m_h_global = head_base + m_h0
-        n_sink = pl.reshape(attn_sink[m_h_global : m_h_global + H_TILE], [H_TILE, 1])
-        n_sink_delta = pl.sub(n_sink, m_mi)
-        n_sink_exp = pl.exp(n_sink_delta)
-        n_denom = pl.add(m_li, n_sink_exp)
-        n_normalized = pl.row_expand_div(m_oi, n_denom)
-        n_full = n_normalized[0:H_TILE, 0:HEAD_DIM]
-        n_bf16 = pl.cast(n_full, target_type=pl.BF16, mode="rint")
+            m_h_global = head_base + m_h0
+            n_sink = pl.reshape(attn_sink[m_h_global : m_h_global + H_TILE], [H_TILE, 1])
+            n_sink_delta = pl.sub(n_sink, m_mi)
+            n_sink_exp = pl.exp(n_sink_delta)
+            n_denom = pl.add(m_li, n_sink_exp)
+            n_normalized = pl.row_expand_div(m_oi, n_denom)
+            n_full = n_normalized[0:H_TILE, 0:HEAD_DIM]
+            n_bf16 = pl.cast(n_full, target_type=pl.BF16, mode="rint")
 
-        m_rope = n_full[:, NOPE_DIM:HEAD_DIM]
-        m_swapped = pl.gather(m_rope, dim=-1, index=rope_swap_idx[:, :])
-        m_cos_il = rope_cos_il[m_t : m_t + 1, 0:ROPE_DIM]
-        m_sin_signed = rope_sin_signed[m_t : m_t + 1, 0:ROPE_DIM]
-        m_rope_cos = pl.col_expand_mul(m_rope, m_cos_il)
-        m_swap_sin = pl.col_expand_mul(m_swapped, m_sin_signed)
-        m_rot = pl.add(m_rope_cos, m_swap_sin)
-        n_rope_bf16 = pl.cast(m_rot, target_type=pl.BF16, mode="rint")
+            m_rope = n_full[:, NOPE_DIM:HEAD_DIM]
+            m_swapped = pl.gather(m_rope, dim=-1, index=rope_swap_idx[:, :])
+            m_cos_il = rope_cos_il[m_t : m_t + 1, 0:ROPE_DIM]
+            m_sin_signed = rope_sin_signed[m_t : m_t + 1, 0:ROPE_DIM]
+            m_rope_cos = pl.col_expand_mul(m_rope, m_cos_il)
+            m_swap_sin = pl.col_expand_mul(m_swapped, m_sin_signed)
+            m_rot = pl.add(m_rope_cos, m_swap_sin)
+            n_rope_bf16 = pl.cast(m_rot, target_type=pl.BF16, mode="rint")
 
-        for m_sg in pl.unroll(H_TILE // HEADS_PER_GROUP):
-            m_src_h0 = m_sg * HEADS_PER_GROUP
-            n_pack_row = pl.cast(my_rank, pl.INDEX) * T + m_t
-            n_dst_head = n_pack_row * HEADS_PER_GROUP
-            o_packed_heads[n_dst_head : n_dst_head + HEADS_PER_GROUP, 0:NOPE_DIM] = n_bf16[
-                m_src_h0 : m_src_h0 + HEADS_PER_GROUP, 0:NOPE_DIM
-            ]
-            o_packed_heads[n_dst_head : n_dst_head + HEADS_PER_GROUP, NOPE_DIM:HEAD_DIM] = n_rope_bf16[
-                m_src_h0 : m_src_h0 + HEADS_PER_GROUP, 0:ROPE_DIM
-            ]
+            for m_sg in pl.unroll(H_TILE // HEADS_PER_GROUP):
+                m_src_h0 = m_sg * HEADS_PER_GROUP
+                n_pack_row = m_local_t
+                n_dst_head = n_pack_row * HEADS_PER_GROUP
+                o_packed_heads[n_dst_head : n_dst_head + HEADS_PER_GROUP, 0:NOPE_DIM] = n_bf16[
+                    m_src_h0 : m_src_h0 + HEADS_PER_GROUP, 0:NOPE_DIM
+                ]
+                o_packed_heads[n_dst_head : n_dst_head + HEADS_PER_GROUP, NOPE_DIM:HEAD_DIM] = n_rope_bf16[
+                    m_src_h0 : m_src_h0 + HEADS_PER_GROUP, 0:ROPE_DIM
+                ]
 
-    # ========================================================================
-    # Back-to-back grouped output projection (manual scope, PER-GROUP INT8 quant).
-    #
-    # Per-GROUP amax localizes the quant reduction to each O_LORA group (vs the
-    # per-ROW-amax form, where a full-8192-row reduction is a hard barrier between
-    # proj_a and proj_b), so the three stages PIPELINE per group with qwen3-style
-    # fine-grained deps: proj_b[*, g] waits only on quant[g], which waits only on
-    # proj_a[g, *] -- so proj_b's cube for group g runs while proj_a/quant of later
-    # groups are still in flight (a genuine proj_a<->proj_b back-to-back GEMM).
-    #
-    # manual_scope SUPPRESSES auto-dep, so every edge is explicit: proj_a[g]
-    # reads only its o_packed slab -> deps=[merge_tid]; quant[g] deps on group
-    # g's proj_a task; proj_b depends directly on quant[g] and writes a disjoint
-    # group partial. proj_b_act combines those partials with their group row scales,
-    # applies the per-channel weight scale, and is the consolidated attn_out writer.
-    # ========================================================================
-
-    return merge_tid
+        merge_tids[cohort] = merge_tid
+    attention_ready = merge_tids[0]
+    if COHORT_COUNT == 2:
+        attention_ready = pl.system.task_dummy(deps=[merge_tids])
+    return attention_ready
 
 
 @pl.jit
@@ -401,10 +399,6 @@ else:
 CMP_BLOCK_NUM_DYN = pl.dynamic('LOWLAT_TARGET_CMP_BLOCK_NUM_DYN')
 
 # model config
-if __package__:
-    from .decode_shapes import TP
-else:
-    from decode_shapes import TP
 
 IDX_TOPK = M.index_topk
 CSA_CMP_TOPK = IDX_TOPK
@@ -694,13 +688,15 @@ C4_PLAN_COLS = 32
 def _c4_ordered_qk_item(
     descriptors: pl.Tensor[[T, C4_PLAN_COLS], pl.INT32],
     ordinal: pl.Scalar[pl.INDEX],
+    first_token: pl.Scalar[pl.INDEX],
+    tokens: pl.Scalar[pl.INDEX],
 ) -> pl.Scalar[pl.INDEX]:
     """Read the original stable valid-first order from per-query descriptors."""
     total_valid = pl.cast(0, pl.INDEX)
-    for token in pl.unroll(T):
+    for token in pl.range(first_token, first_token + tokens):
         total_valid = total_valid + pl.cast(pl.read(descriptors, [token, 1]), pl.INDEX)
-    item = ordinal
-    if total_valid < T * CSA_SPARSE_BLOCKS:
+    item = first_token * CSA_SPARSE_BLOCKS + ordinal
+    if total_valid < tokens * CSA_SPARSE_BLOCKS:
         desired_valid = ordinal < total_valid
         valid_flag = pl.cast(1,pl.INT32)
         rest = ordinal
@@ -709,7 +705,7 @@ def _c4_ordered_qk_item(
             valid_flag = pl.cast(0,pl.INT32)
         count_before = pl.cast(0, pl.INDEX)
         selected = pl.cast(-1, pl.INDEX)
-        for token in pl.unroll(T):
+        for token in pl.range(first_token, first_token + tokens):
             tile_count = pl.cast(pl.read(descriptors, [token, 1]), pl.INDEX)
             if not desired_valid:
                 tile_count = CSA_SPARSE_BLOCKS - tile_count
@@ -718,7 +714,7 @@ def _c4_ordered_qk_item(
             count_before = count_before + tile_count
         if selected >= 0:
             selected_count = pl.cast(0, pl.INDEX)
-            for token in pl.unroll(T):
+            for token in pl.range(first_token, first_token + tokens):
                 if token < selected:
                     tile_count = pl.cast(pl.read(descriptors, [token, 1]), pl.INDEX)
                     if not desired_valid:
@@ -764,154 +760,168 @@ def sparse_attn_csa_head_with_plan(
     cmp_kv_flat = pl.reshape(cmp_kv, [cmp_block_num * CSA_CMP_STORAGE_BLOCK_SIZE, HEAD_DIM])
     q_flat = pl.reshape(q, [T * H, HEAD_DIM])
     head_base = pl.cast(my_rank, pl.INDEX) * HEAD_SHARD_LOCAL
-    sparse_blk_mi = pl.create_tensor([T * HEAD_SHARD_QK_M_BOX * CSA_SPARSE_BLOCKS, 1], dtype=pl.FP32)
-    sparse_blk_li = pl.create_tensor([T * HEAD_SHARD_QK_M_BOX * CSA_SPARSE_BLOCKS, 1], dtype=pl.FP32)
-    sparse_blk_oi = pl.create_tensor([T * HEAD_SHARD_QK_M_BOX * CSA_SPARSE_BLOCKS, HEAD_DIM], dtype=pl.FP32)
+    # Each merge reads its own partials and publishes its own token rows.
+    cohort_tokens = T // COHORT_COUNT
+    qk_blocks = NUM_QK_CORES // COHORT_COUNT
+    merge_tids = pl.array.create(COHORT_COUNT, pl.TASK_ID)
+    for cohort in pl.range(COHORT_COUNT):
+        first_token = cohort * cohort_tokens
+        first_packed_row = pl.cast(my_rank, pl.INDEX) * T + first_token
+        packed_cohort = pl.slice(o_packed, [cohort_tokens, O_GROUP_IN], [first_packed_row, 0])
+        partial_rows = cohort_tokens * HEAD_SHARD_QK_M_BOX * CSA_SPARSE_BLOCKS
+        sparse_blk_mi = pl.create_tensor([partial_rows, 1], dtype=pl.FP32)
+        sparse_blk_li = pl.create_tensor([partial_rows, 1], dtype=pl.FP32)
+        sparse_blk_oi = pl.create_tensor([partial_rows, HEAD_DIM], dtype=pl.FP32)
 
-    with pl.spmd(NUM_QK_CORES, name_hint="qk_pv", deps=[qk_plan_tid], allow_early_resolve=True) as qk_tid:
-        qk_core = pl.tile.get_block_idx()
-        qk_lane_iters = (HEAD_SHARD_QK_ITEMS - qk_core + NUM_QK_CORES - 1) // NUM_QK_CORES
-        for qk_it in pl.range(qk_lane_iters):
-            qk_flat = qk_core + qk_it * NUM_QK_CORES
-            qk_item = _c4_ordered_qk_item(descriptors,qk_flat)
-            qk_t = qk_item // CSA_SPARSE_BLOCKS
-            qk_sb = qk_item - qk_t * CSA_SPARSE_BLOCKS
-            qk_b = qk_t // S
-            qk_token_base = qk_t * HEAD_SHARD_QK_M_BOX * CSA_SPARSE_BLOCKS
-            qk_s0 = qk_sb * CSA_ATTN_K_TILE
-            qk_bias_row = sparse_bias[qk_t : qk_t + 1, qk_s0 : qk_s0 + CSA_ATTN_K_TILE]
-            qk_mask=pl.read(descriptors,[qk_t,0])
-            qk_block_valid=pl.cast(0,pl.INT32)
-            for bit in pl.unroll(CSA_SPARSE_BLOCKS):
-                if bit==qk_sb:
-                    qk_block_valid=pl.cast((qk_mask//(1<<bit))%2,pl.INT32)
-            if qk_block_valid > 0:
-                qk_kv = pl.create_l1([CSA_ATTN_K_TILE, HEAD_DIM], pl.BF16)
-                qk_win_rows = pl.min(pl.max(WIN - qk_s0, 0), CSA_ATTN_K_TILE)
-                if qk_win_rows > 0:
-                    qk_pos = pl.cast(pl.read(position_ids, [qk_t, 0]), pl.INDEX)
-                    qk_win_len = pl.min(qk_pos + 1, WIN)
-                    qk_win_start = qk_pos - qk_win_len + 1
-                    qk_run_rows = pl.min(pl.max(qk_win_len - qk_s0, 0), qk_win_rows)
-                    qk_head = (qk_win_start + qk_s0) % BLOCK_SIZE
-                    for qk_run in pl.unroll(SWA_RUNS):
-                        qk_run_lo = pl.max(qk_run * BLOCK_SIZE - qk_head, 0)
-                        qk_run_hi = pl.min((qk_run + 1) * BLOCK_SIZE - qk_head, qk_run_rows)
-                        if qk_run_hi > qk_run_lo:
-                            qk_run_raw = pl.read(window_swa_indices, [qk_t, qk_s0 + qk_run_lo])
-                            qk_run_src = pl.cast(pl.max(qk_run_raw, 0), pl.INDEX)
+        with pl.spmd(qk_blocks, name_hint="qk_pv", deps=[qk_plan_tid], allow_early_resolve=True) as qk_tid:
+            qk_core = pl.tile.get_block_idx()
+            cohort_items = cohort_tokens * CSA_SPARSE_BLOCKS
+            qk_lane_iters = (cohort_items - qk_core + qk_blocks - 1) // qk_blocks
+            for qk_it in pl.range(qk_lane_iters):
+                qk_flat = qk_core + qk_it * qk_blocks
+                qk_item = _c4_ordered_qk_item(descriptors, qk_flat, first_token, cohort_tokens)
+                qk_t = qk_item // CSA_SPARSE_BLOCKS
+                qk_sb = qk_item - qk_t * CSA_SPARSE_BLOCKS
+                qk_b = qk_t // S
+                qk_token_base = (qk_t - first_token) * HEAD_SHARD_QK_M_BOX * CSA_SPARSE_BLOCKS
+                qk_s0 = qk_sb * CSA_ATTN_K_TILE
+                qk_bias_row = sparse_bias[qk_t : qk_t + 1, qk_s0 : qk_s0 + CSA_ATTN_K_TILE]
+                qk_mask=pl.read(descriptors,[qk_t,0])
+                qk_block_valid=pl.cast(0,pl.INT32)
+                for bit in pl.unroll(CSA_SPARSE_BLOCKS):
+                    if bit==qk_sb:
+                        qk_block_valid=pl.cast((qk_mask//(1<<bit))%2,pl.INT32)
+                if qk_block_valid > 0:
+                    qk_kv = pl.create_l1([CSA_ATTN_K_TILE, HEAD_DIM], pl.BF16)
+                    qk_win_rows = pl.min(pl.max(WIN - qk_s0, 0), CSA_ATTN_K_TILE)
+                    if qk_win_rows > 0:
+                        qk_pos = pl.cast(pl.read(position_ids, [qk_t, 0]), pl.INDEX)
+                        qk_win_len = pl.min(qk_pos + 1, WIN)
+                        qk_win_start = qk_pos - qk_win_len + 1
+                        qk_run_rows = pl.min(pl.max(qk_win_len - qk_s0, 0), qk_win_rows)
+                        qk_head = (qk_win_start + qk_s0) % BLOCK_SIZE
+                        for qk_run in pl.unroll(SWA_RUNS):
+                            qk_run_lo = pl.max(qk_run * BLOCK_SIZE - qk_head, 0)
+                            qk_run_hi = pl.min((qk_run + 1) * BLOCK_SIZE - qk_head, qk_run_rows)
+                            if qk_run_hi > qk_run_lo:
+                                qk_run_raw = pl.read(window_swa_indices, [qk_t, qk_s0 + qk_run_lo])
+                                qk_run_src = pl.cast(pl.max(qk_run_raw, 0), pl.INDEX)
+                                qk_kv = pl.gather_row(
+                                    qk_kv,
+                                    ori_kv_flat,
+                                    [qk_run_lo, 0],
+                                    [qk_run_src, 0],
+                                    [CSA_ATTN_K_TILE, HEAD_DIM],
+                                    valid_shape=[qk_run_hi - qk_run_lo, HEAD_DIM],
+                                )
+                        qk_tail_n = qk_win_rows - qk_run_rows
+                        if qk_tail_n > 0:
                             qk_kv = pl.gather_row(
                                 qk_kv,
                                 ori_kv_flat,
-                                [qk_run_lo, 0],
-                                [qk_run_src, 0],
+                                [qk_run_rows, 0],
+                                [0, 0],
                                 [CSA_ATTN_K_TILE, HEAD_DIM],
-                                valid_shape=[qk_run_hi - qk_run_lo, HEAD_DIM],
+                                valid_shape=[qk_tail_n, HEAD_DIM],
                             )
-                    qk_tail_n = qk_win_rows - qk_run_rows
-                    if qk_tail_n > 0:
-                        qk_kv = pl.gather_row(
-                            qk_kv,
-                            ori_kv_flat,
-                            [qk_run_rows, 0],
-                            [0, 0],
-                            [CSA_ATTN_K_TILE, HEAD_DIM],
-                            valid_shape=[qk_tail_n, HEAD_DIM],
-                        )
-                for qk_r in pl.range(qk_win_rows, CSA_ATTN_K_TILE):
-                    qk_cmp_k = qk_s0 + qk_r - WIN
-                    if qk_cmp_k < CSA_CMP_TOPK:
-                        qk_ridx = pl.read(cmp_sparse_indices, [qk_t, qk_cmp_k])
-                        if qk_ridx >= 0:
-                            qk_slot = qk_ridx
-                            qk_cblk = pl.cast(
-                                pl.read(
-                                    cmp_block_table,
-                                    [qk_b, qk_slot // CSA_CMP_STORAGE_BLOCK_SIZE],
-                                ),
-                                pl.INDEX,
-                            )
-                            qk_csrc = qk_cblk * CSA_CMP_STORAGE_BLOCK_SIZE + qk_slot % CSA_CMP_STORAGE_BLOCK_SIZE
-                            qk_kv = pl.gather_row(qk_kv, cmp_kv_flat, [qk_r, 0], [qk_csrc, 0], [1, HEAD_DIM])
+                    for qk_r in pl.range(qk_win_rows, CSA_ATTN_K_TILE):
+                        qk_cmp_k = qk_s0 + qk_r - WIN
+                        if qk_cmp_k < CSA_CMP_TOPK:
+                            qk_ridx = pl.read(cmp_sparse_indices, [qk_t, qk_cmp_k])
+                            if qk_ridx >= 0:
+                                qk_slot = qk_ridx
+                                qk_cblk = pl.cast(
+                                    pl.read(
+                                        cmp_block_table,
+                                        [qk_b, qk_slot // CSA_CMP_STORAGE_BLOCK_SIZE],
+                                    ),
+                                    pl.INDEX,
+                                )
+                                qk_csrc = qk_cblk * CSA_CMP_STORAGE_BLOCK_SIZE + qk_slot % CSA_CMP_STORAGE_BLOCK_SIZE
+                                qk_kv = pl.gather_row(qk_kv, cmp_kv_flat, [qk_r, 0], [qk_csrc, 0], [1, HEAD_DIM])
+                            else:
+                                qk_kv = pl.gather_row(qk_kv, ori_kv_flat, [qk_r, 0], [0, 0], [1, HEAD_DIM])
                         else:
                             qk_kv = pl.gather_row(qk_kv, ori_kv_flat, [qk_r, 0], [0, 0], [1, HEAD_DIM])
-                    else:
-                        qk_kv = pl.gather_row(qk_kv, ori_kv_flat, [qk_r, 0], [0, 0], [1, HEAD_DIM])
 
-                for qk_hb in pl.pipeline(HEAD_SHARD_LOCAL // HEAD_SHARD_QK_M_TILE, stage=2):
-                    qk_h0 = qk_hb * HEAD_SHARD_QK_M_TILE
-                    qk_head_row = qk_t * H + head_base + qk_h0
-                    qk_q_tile = pl.slice(
-                        q_flat,
-                        [HEAD_SHARD_QK_M_BOX, HEAD_DIM],
-                        [qk_head_row, 0],
-                        valid_shape=[HEAD_SHARD_QK_M_TILE, HEAD_DIM],
-                    )
-                    qk_raw = pl.matmul(qk_q_tile, qk_kv, b_trans=True, out_dtype=pl.FP32)
-                    qk_scaled = pl.mul(qk_raw, SOFTMAX_SCALE)
-                    qk_scores = pl.col_expand_add(qk_scaled, qk_bias_row)
-                    qk_mi = pl.row_max(qk_scores)
-                    qk_exp = pl.exp(pl.row_expand_sub(qk_scores, qk_mi))
-                    qk_li = pl.row_sum(qk_exp)
-                    qk_exp_bf16 = pl.cast(qk_exp, target_type=pl.BF16, mode="rint")
-                    qk_oi = pl.matmul(qk_exp_bf16, qk_kv, out_dtype=pl.FP32)
+                    for qk_hb in pl.pipeline(HEAD_SHARD_LOCAL // HEAD_SHARD_QK_M_TILE, stage=2):
+                        qk_h0 = qk_hb * HEAD_SHARD_QK_M_TILE
+                        qk_head_row = qk_t * H + head_base + qk_h0
+                        qk_q_tile = pl.slice(
+                            q_flat,
+                            [HEAD_SHARD_QK_M_BOX, HEAD_DIM],
+                            [qk_head_row, 0],
+                            valid_shape=[HEAD_SHARD_QK_M_TILE, HEAD_DIM],
+                        )
+                        qk_raw = pl.matmul(qk_q_tile, qk_kv, b_trans=True, out_dtype=pl.FP32)
+                        qk_scaled = pl.mul(qk_raw, SOFTMAX_SCALE)
+                        qk_scores = pl.col_expand_add(qk_scaled, qk_bias_row)
+                        qk_mi = pl.row_max(qk_scores)
+                        qk_exp = pl.exp(pl.row_expand_sub(qk_scores, qk_mi))
+                        qk_li = pl.row_sum(qk_exp)
+                        qk_exp_bf16 = pl.cast(qk_exp, target_type=pl.BF16, mode="rint")
+                        qk_oi = pl.matmul(qk_exp_bf16, qk_kv, out_dtype=pl.FP32)
+                        qk_row = qk_token_base + qk_sb * HEAD_SHARD_QK_M_BOX
+                        sparse_blk_mi[qk_row : qk_row + HEAD_SHARD_QK_M_BOX, 0:1] = qk_mi
+                        sparse_blk_li[qk_row : qk_row + HEAD_SHARD_QK_M_BOX, 0:1] = qk_li
+                        sparse_blk_oi[qk_row : qk_row + HEAD_SHARD_QK_M_BOX, 0:HEAD_DIM] = qk_oi
+                else:
+                    qk_oi_zero = pl.full([HEAD_SHARD_QK_M_BOX, HEAD_DIM], dtype=pl.FP32, value=0.0)
                     qk_row = qk_token_base + qk_sb * HEAD_SHARD_QK_M_BOX
-                    sparse_blk_mi[qk_row : qk_row + HEAD_SHARD_QK_M_BOX, 0:1] = qk_mi
-                    sparse_blk_li[qk_row : qk_row + HEAD_SHARD_QK_M_BOX, 0:1] = qk_li
-                    sparse_blk_oi[qk_row : qk_row + HEAD_SHARD_QK_M_BOX, 0:HEAD_DIM] = qk_oi
-            else:
-                qk_oi_zero = pl.full([HEAD_SHARD_QK_M_BOX, HEAD_DIM], dtype=pl.FP32, value=0.0)
-                qk_row = qk_token_base + qk_sb * HEAD_SHARD_QK_M_BOX
-                for qk_hr in pl.range(HEAD_SHARD_QK_M_BOX):
-                    pl.write(sparse_blk_mi, [qk_row + qk_hr, 0], -3.0e38)
-                    pl.write(sparse_blk_li, [qk_row + qk_hr, 0], 0.0)
-                sparse_blk_oi[qk_row : qk_row + HEAD_SHARD_QK_M_BOX, 0:HEAD_DIM] = qk_oi_zero
+                    for qk_hr in pl.range(HEAD_SHARD_QK_M_BOX):
+                        pl.write(sparse_blk_mi, [qk_row + qk_hr, 0], -3.0e38)
+                        pl.write(sparse_blk_li, [qk_row + qk_hr, 0], 0.0)
+                    sparse_blk_oi[qk_row : qk_row + HEAD_SHARD_QK_M_BOX, 0:HEAD_DIM] = qk_oi_zero
 
-    with pl.spmd(
-        T * (HEAD_SHARD_LOCAL // H_TILE), name_hint="merge_norm", allow_early_resolve=True
-    ) as merge_tid:
-        m_idx = pl.tile.get_block_idx()
-        m_t = m_idx // (HEAD_SHARD_LOCAL // H_TILE)
-        m_h_idx = m_idx - m_t * (HEAD_SHARD_LOCAL // H_TILE)
-        m_h0 = m_h_idx * H_TILE
-        m_blk_base = m_idx * CSA_SPARSE_BLOCKS * HEAD_SHARD_QK_M_BOX
-        m_mi = sparse_blk_mi[m_blk_base : m_blk_base + H_TILE, 0:1]
-        m_li = sparse_blk_li[m_blk_base : m_blk_base + H_TILE, 0:1]
-        m_oi = sparse_blk_oi[m_blk_base : m_blk_base + H_TILE, 0:HEAD_DIM]
+        with pl.spmd(
+            cohort_tokens * (HEAD_SHARD_LOCAL // H_TILE), name_hint="merge_norm", deps=[qk_tid], allow_early_resolve=True
+        ) as merge_tid:
+            m_idx = pl.tile.get_block_idx()
+            m_local_t = m_idx // (HEAD_SHARD_LOCAL // H_TILE)
+            m_h_idx = m_idx - m_local_t * (HEAD_SHARD_LOCAL // H_TILE)
+            m_h0 = m_h_idx * H_TILE
+            m_t = m_local_t + first_token
+            m_blk_base = m_idx * CSA_SPARSE_BLOCKS * HEAD_SHARD_QK_M_BOX
+            m_mi = sparse_blk_mi[m_blk_base : m_blk_base + H_TILE, 0:1]
+            m_li = sparse_blk_li[m_blk_base : m_blk_base + H_TILE, 0:1]
+            m_oi = sparse_blk_oi[m_blk_base : m_blk_base + H_TILE, 0:HEAD_DIM]
 
-        for m_sb in pl.pipeline(1, CSA_SPARSE_BLOCKS, stage=2):
-            m_row = m_blk_base + m_sb * HEAD_SHARD_QK_M_BOX
-            m_cur_mi = sparse_blk_mi[m_row : m_row + H_TILE, 0:1]
-            m_cur_li = sparse_blk_li[m_row : m_row + H_TILE, 0:1]
-            m_cur_oi = sparse_blk_oi[m_row : m_row + H_TILE, 0:HEAD_DIM]
-            m_mi_new = pl.maximum(m_mi, m_cur_mi)
-            m_alpha = pl.exp(pl.sub(m_mi, m_mi_new))
-            m_beta = pl.exp(pl.sub(m_cur_mi, m_mi_new))
-            m_li = pl.add(pl.mul(m_alpha, m_li), pl.mul(m_beta, m_cur_li))
-            m_oi = pl.add(pl.row_expand_mul(m_oi, m_alpha), pl.row_expand_mul(m_cur_oi, m_beta))
-            m_mi = m_mi_new
+            for m_sb in pl.pipeline(1, CSA_SPARSE_BLOCKS, stage=2):
+                m_row = m_blk_base + m_sb * HEAD_SHARD_QK_M_BOX
+                m_cur_mi = sparse_blk_mi[m_row : m_row + H_TILE, 0:1]
+                m_cur_li = sparse_blk_li[m_row : m_row + H_TILE, 0:1]
+                m_cur_oi = sparse_blk_oi[m_row : m_row + H_TILE, 0:HEAD_DIM]
+                m_mi_new = pl.maximum(m_mi, m_cur_mi)
+                m_alpha = pl.exp(pl.sub(m_mi, m_mi_new))
+                m_beta = pl.exp(pl.sub(m_cur_mi, m_mi_new))
+                m_li = pl.add(pl.mul(m_alpha, m_li), pl.mul(m_beta, m_cur_li))
+                m_oi = pl.add(pl.row_expand_mul(m_oi, m_alpha), pl.row_expand_mul(m_cur_oi, m_beta))
+                m_mi = m_mi_new
 
-        m_h_global = head_base + m_h0
-        n_sink_bias = pl.reshape(attn_sink[m_h_global : m_h_global + H_TILE], [H_TILE, 1])
-        n_sink_tile = pl.add(pl.sub(m_mi, m_mi), n_sink_bias)
-        n_denom = pl.add(m_li, pl.exp(pl.sub(n_sink_tile, m_mi)))
-        n_full = pl.row_expand_div(m_oi, n_denom)[0:H_TILE, 0:HEAD_DIM]
-        n_bf16 = pl.cast(n_full, target_type=pl.BF16, mode="rint")
+            m_h_global = head_base + m_h0
+            n_sink_bias = pl.reshape(attn_sink[m_h_global : m_h_global + H_TILE], [H_TILE, 1])
+            n_sink_tile = pl.add(pl.sub(m_mi, m_mi), n_sink_bias)
+            n_denom = pl.add(m_li, pl.exp(pl.sub(n_sink_tile, m_mi)))
+            n_full = pl.row_expand_div(m_oi, n_denom)[0:H_TILE, 0:HEAD_DIM]
+            n_bf16 = pl.cast(n_full, target_type=pl.BF16, mode="rint")
 
-        m_rope = n_full[0:H_TILE, NOPE_DIM:HEAD_DIM]
-        m_cos_il = rope_cos_il[m_t : m_t + 1, 0:ROPE_DIM]
-        m_sin_signed = rope_sin_signed[m_t : m_t + 1, 0:ROPE_DIM]
-        m_swapped = pl.gather(m_rope, dim=-1, index=rope_swap_idx[0:H_TILE, 0:ROPE_DIM])
-        m_rot = pl.add(pl.col_expand_mul(m_rope, m_cos_il), pl.col_expand_mul(m_swapped, m_sin_signed))
-        n_rope_bf16 = pl.cast(m_rot, target_type=pl.BF16, mode="rint")
-        n_full_bf16 = pl.concat(n_bf16[:, :NOPE_DIM], n_rope_bf16)
+            m_rope = n_full[0:H_TILE, NOPE_DIM:HEAD_DIM]
+            m_cos_il = rope_cos_il[m_t : m_t + 1, 0:ROPE_DIM]
+            m_sin_signed = rope_sin_signed[m_t : m_t + 1, 0:ROPE_DIM]
+            m_swapped = pl.gather(m_rope, dim=-1, index=rope_swap_idx[0:H_TILE, 0:ROPE_DIM])
+            m_rot = pl.add(pl.col_expand_mul(m_rope, m_cos_il), pl.col_expand_mul(m_swapped, m_sin_signed))
+            n_rope_bf16 = pl.cast(m_rot, target_type=pl.BF16, mode="rint")
+            n_full_bf16 = pl.concat(n_bf16[:, :NOPE_DIM], n_rope_bf16)
 
-        for n_hi in pl.unroll(H_TILE):
-            n_pack_row = pl.cast(my_rank, pl.INDEX) * T + m_t
-            n_col = ((m_h0 + n_hi) % HEADS_PER_GROUP) * HEAD_DIM
-            o_packed[n_pack_row : n_pack_row + 1, n_col : n_col + HEAD_DIM] = n_full_bf16[n_hi : n_hi + 1, :]
-
-    return merge_tid
+            for n_hi in pl.unroll(H_TILE):
+                n_pack_row = m_local_t
+                n_col = ((m_h0 + n_hi) % HEADS_PER_GROUP) * HEAD_DIM
+                packed_cohort[n_pack_row : n_pack_row + 1, n_col : n_col + HEAD_DIM] = n_full_bf16[n_hi : n_hi + 1, :]
+        merge_tids[cohort] = merge_tid
+    attention_ready = merge_tids[0]
+    if COHORT_COUNT == 2:
+        attention_ready = pl.system.task_dummy(deps=[merge_tids])
+    return attention_ready
 
 
 @pl.jit.inline
@@ -1486,254 +1496,264 @@ def sparse_attn_hca_packed(
             pl.write(cmp_run_bases, [plan_b, plan_cb, 2], pl.cast(plan_split, pl.INT32))
     q_flat = pl.reshape(q, [T * H, HEAD_DIM])
     head_base = pl.cast(my_rank, pl.INDEX) * HCA_H_LOCAL
-    sparse_blk_mi = pl.create_tensor([T * QK_M_BOX * HCA_SPARSE_BLOCKS, 1], dtype=pl.FP32)
-    sparse_blk_li = pl.create_tensor([T * QK_M_BOX * HCA_SPARSE_BLOCKS, 1], dtype=pl.FP32)
-    sparse_blk_oi = pl.create_tensor([T * QK_M_BOX * HCA_SPARSE_BLOCKS, HEAD_DIM], dtype=pl.FP32)
+    # Each merge reads its own partials and publishes its own token rows.
+    cohort_tokens = T // COHORT_COUNT
+    qk_blocks = NUM_QK_CORES // COHORT_COUNT
+    merge_tids = pl.array.create(COHORT_COUNT, pl.TASK_ID)
+    for cohort in pl.range(COHORT_COUNT):
+        first_token = cohort * cohort_tokens
+        first_packed_row = pl.cast(my_rank, pl.INDEX) * T + first_token
+        packed_cohort = pl.slice(o_packed, [cohort_tokens, O_GROUP_IN], [first_packed_row, 0])
+        partial_rows = cohort_tokens * QK_M_BOX * HCA_SPARSE_BLOCKS
+        sparse_blk_mi = pl.create_tensor([partial_rows, 1], dtype=pl.FP32)
+        sparse_blk_li = pl.create_tensor([partial_rows, 1], dtype=pl.FP32)
+        sparse_blk_oi = pl.create_tensor([partial_rows, HEAD_DIM], dtype=pl.FP32)
 
-    with pl.spmd(NUM_QK_CORES, name_hint="qk_pv", allow_early_resolve=True) as qk_tid:
-        qk_core = pl.tile.get_block_idx()
-        for qk_b in pl.range(B):
-            if HCA_SPARSE_BLOCKS == 2:
-                qk_request_blocks = pl.cast(HCA_SPARSE_BLOCKS, pl.INDEX)
-            else:
-                qk_last_t = qk_b * S + S - 1
-                qk_last_len = pl.cast(pl.read(cmp_seq_lens, [qk_last_t]), pl.INDEX)
-                qk_request_blocks = 1 + (qk_last_len + HCA_ATTN_K_TILE - 1) // HCA_ATTN_K_TILE
-            qk_lane_iters = pl.max((S * qk_request_blocks - qk_core + NUM_QK_CORES - 1) // NUM_QK_CORES, 0)
-            for qk_it in pl.range(qk_lane_iters):
-                qk_work = qk_core + qk_it * NUM_QK_CORES
-                qk_t = qk_b * S + qk_work % S
-                qk_sb = qk_work // S
-                qk_cmp_len = pl.cast(pl.read(cmp_seq_lens, [qk_t]), pl.INDEX)
-                qk_live_blocks = 1 + (qk_cmp_len + HCA_ATTN_K_TILE - 1) // HCA_ATTN_K_TILE
-                qk_cmp_flag = pl.min(qk_sb, 1)
-                qk_window_len = pl.cast(pl.read(window_swa_lens, [qk_t]), pl.INDEX)
-                qk_cmp_rows = pl.min(HCA_ATTN_K_TILE, pl.max(qk_cmp_len - (qk_sb - 1) * HCA_ATTN_K_TILE, 0))
-                qk_valid = (
-                    pl.min(WIN, pl.max(qk_window_len, 0)) * (1 - qk_cmp_flag) + qk_cmp_rows * qk_cmp_flag
-                )
-                if qk_sb < qk_live_blocks:
-                    qk_token_base = qk_t * QK_M_BOX * HCA_SPARSE_BLOCKS
-                    qk_kv = pl.create_l1([HCA_ATTN_K_TILE, HEAD_DIM], pl.BF16)
-                    qk_columns = pl.create_tensor([1, HCA_ATTN_K_TILE], dtype=pl.FP32)
-                    qk_has_holes = pl.cast(0, pl.INT32)
-                    if qk_sb == 0:
-                        qk_slot0 = pl.max(pl.read(window_swa_indices, [qk_t, 0]), 0)
-                        qk_r = qk_slot0 % BLOCK_SIZE
-                        qk_head = WIN - qk_r
-                        qk_blk1 = pl.max(pl.read(window_swa_indices, [qk_t, qk_head % WIN]), 0)
-                        qk_len = pl.min(pl.max(pl.read(window_swa_lens, [qk_t]), 0), WIN)
-                        qk_src0 = pl.cast(qk_slot0, pl.INDEX)
-                        qk_kv = pl.gather_row(
-                            qk_kv,
-                            ori_kv_flat,
-                            [0, 0],
-                            [qk_src0, 0],
-                            [HCA_ATTN_K_TILE, HEAD_DIM],
-                            valid_shape=[qk_head, HEAD_DIM],
-                        )
-                        if qk_r > 0:
-                            qk_src1 = pl.cast(qk_blk1, pl.INDEX)
+        with pl.spmd(qk_blocks, name_hint="qk_pv", allow_early_resolve=True) as qk_tid:
+            qk_core = pl.tile.get_block_idx()
+            for qk_b in pl.range(B):
+                if HCA_SPARSE_BLOCKS == 2:
+                    qk_request_blocks = pl.cast(HCA_SPARSE_BLOCKS, pl.INDEX)
+                else:
+                    qk_last_t = qk_b * S + S - 1
+                    qk_last_len = pl.cast(pl.read(cmp_seq_lens, [qk_last_t]), pl.INDEX)
+                    qk_request_blocks = 1 + (qk_last_len + HCA_ATTN_K_TILE - 1) // HCA_ATTN_K_TILE
+                qk_tokens = S // COHORT_COUNT
+                qk_items = qk_tokens * qk_request_blocks
+                qk_lane_iters = pl.max((qk_items - qk_core + qk_blocks - 1) // qk_blocks, 0)
+                for qk_it in pl.range(qk_lane_iters):
+                    qk_work = qk_core + qk_it * qk_blocks
+                    qk_t = qk_b * S + first_token + qk_work % qk_tokens
+                    qk_sb = qk_work // qk_tokens
+                    qk_cmp_len = pl.cast(pl.read(cmp_seq_lens, [qk_t]), pl.INDEX)
+                    qk_live_blocks = 1 + (qk_cmp_len + HCA_ATTN_K_TILE - 1) // HCA_ATTN_K_TILE
+                    qk_cmp_flag = pl.min(qk_sb, 1)
+                    qk_window_len = pl.cast(pl.read(window_swa_lens, [qk_t]), pl.INDEX)
+                    qk_cmp_rows = pl.min(HCA_ATTN_K_TILE, pl.max(qk_cmp_len - (qk_sb - 1) * HCA_ATTN_K_TILE, 0))
+                    qk_valid = (
+                        pl.min(WIN, pl.max(qk_window_len, 0)) * (1 - qk_cmp_flag) + qk_cmp_rows * qk_cmp_flag
+                    )
+                    if qk_sb < qk_live_blocks:
+                        qk_token_base = (qk_t - first_token) * QK_M_BOX * HCA_SPARSE_BLOCKS
+                        qk_kv = pl.create_l1([HCA_ATTN_K_TILE, HEAD_DIM], pl.BF16)
+                        qk_columns = pl.create_tensor([1, HCA_ATTN_K_TILE], dtype=pl.FP32)
+                        qk_has_holes = pl.cast(0, pl.INT32)
+                        if qk_sb == 0:
+                            qk_slot0 = pl.max(pl.read(window_swa_indices, [qk_t, 0]), 0)
+                            qk_r = qk_slot0 % BLOCK_SIZE
+                            qk_head = WIN - qk_r
+                            qk_blk1 = pl.max(pl.read(window_swa_indices, [qk_t, qk_head % WIN]), 0)
+                            qk_len = pl.min(pl.max(pl.read(window_swa_lens, [qk_t]), 0), WIN)
+                            qk_src0 = pl.cast(qk_slot0, pl.INDEX)
                             qk_kv = pl.gather_row(
                                 qk_kv,
                                 ori_kv_flat,
-                                [qk_head, 0],
-                                [qk_src1, 0],
-                                [HCA_ATTN_K_TILE, HEAD_DIM],
-                                valid_shape=[qk_r, HEAD_DIM],
-                            )
-                        qk_tail = WIN - qk_len
-                        if qk_tail > 0:
-                            # Fill the cold-start tail from the oldest visible row.
-                            for qk_fill in pl.range(qk_tail):
-                                qk_kv = pl.gather_row(
-                                    qk_kv, ori_kv_flat, [qk_len + qk_fill, 0], [qk_src0, 0], [1, HEAD_DIM]
-                                )
-                    else:
-                        qk_col0 = (qk_sb - 1) * HCA_ATTN_K_TILE
-                        qk_base_i32 = pl.read(cmp_run_bases, [qk_b, qk_sb - 1, 0])
-                        if qk_base_i32 >= 0:
-                            qk_base = pl.cast(qk_base_i32, pl.INDEX)
-                            qk_cut = pl.cast(pl.read(cmp_run_bases, [qk_b, qk_sb - 1, 2]), pl.INDEX)
-                            run0_rows = pl.min(qk_cut, qk_valid)
-                            qk_kv = pl.gather_row(
-                                qk_kv,
-                                cmp_kv_flat,
                                 [0, 0],
-                                [qk_base, 0],
+                                [qk_src0, 0],
                                 [HCA_ATTN_K_TILE, HEAD_DIM],
-                                valid_shape=[run0_rows, HEAD_DIM],
+                                valid_shape=[qk_head, HEAD_DIM],
                             )
-                            if run0_rows < qk_valid:
-                                qk_base1 = pl.cast(pl.read(cmp_run_bases, [qk_b, qk_sb - 1, 1]), pl.INDEX)
-                                qk_kv = pl.gather_row(
-                                    qk_kv,
-                                    cmp_kv_flat,
-                                    [run0_rows, 0],
-                                    [qk_base1, 0],
-                                    [HCA_ATTN_K_TILE, HEAD_DIM],
-                                    valid_shape=[qk_valid - run0_rows, HEAD_DIM],
-                                )
-                            qk_pad_rows = HCA_ATTN_K_TILE - qk_valid
-                            if qk_pad_rows > 0:
-                                qk_pad_src0 = pl.cast(pl.read(window_swa_indices, [qk_t, 0]), pl.INDEX)
-                                qk_pad_head = pl.min(qk_pad_rows, BLOCK_SIZE - qk_pad_src0 % BLOCK_SIZE)
+                            if qk_r > 0:
+                                qk_src1 = pl.cast(qk_blk1, pl.INDEX)
                                 qk_kv = pl.gather_row(
                                     qk_kv,
                                     ori_kv_flat,
-                                    [qk_valid, 0],
-                                    [qk_pad_src0, 0],
+                                    [qk_head, 0],
+                                    [qk_src1, 0],
                                     [HCA_ATTN_K_TILE, HEAD_DIM],
-                                    valid_shape=[qk_pad_head, HEAD_DIM],
+                                    valid_shape=[qk_r, HEAD_DIM],
                                 )
-                                if qk_pad_rows > qk_pad_head:
-                                    qk_pad_src1 = pl.cast(
-                                        pl.read(window_swa_indices, [qk_t, qk_pad_head]), pl.INDEX
+                            qk_tail = WIN - qk_len
+                            if qk_tail > 0:
+                                # Fill the cold-start tail from the oldest visible row.
+                                for qk_fill in pl.range(qk_tail):
+                                    qk_kv = pl.gather_row(
+                                        qk_kv, ori_kv_flat, [qk_len + qk_fill, 0], [qk_src0, 0], [1, HEAD_DIM]
                                     )
+                        else:
+                            qk_col0 = (qk_sb - 1) * HCA_ATTN_K_TILE
+                            qk_base_i32 = pl.read(cmp_run_bases, [qk_b, qk_sb - 1, 0])
+                            if qk_base_i32 >= 0:
+                                qk_base = pl.cast(qk_base_i32, pl.INDEX)
+                                qk_cut = pl.cast(pl.read(cmp_run_bases, [qk_b, qk_sb - 1, 2]), pl.INDEX)
+                                run0_rows = pl.min(qk_cut, qk_valid)
+                                qk_kv = pl.gather_row(
+                                    qk_kv,
+                                    cmp_kv_flat,
+                                    [0, 0],
+                                    [qk_base, 0],
+                                    [HCA_ATTN_K_TILE, HEAD_DIM],
+                                    valid_shape=[run0_rows, HEAD_DIM],
+                                )
+                                if run0_rows < qk_valid:
+                                    qk_base1 = pl.cast(pl.read(cmp_run_bases, [qk_b, qk_sb - 1, 1]), pl.INDEX)
+                                    qk_kv = pl.gather_row(
+                                        qk_kv,
+                                        cmp_kv_flat,
+                                        [run0_rows, 0],
+                                        [qk_base1, 0],
+                                        [HCA_ATTN_K_TILE, HEAD_DIM],
+                                        valid_shape=[qk_valid - run0_rows, HEAD_DIM],
+                                    )
+                                qk_pad_rows = HCA_ATTN_K_TILE - qk_valid
+                                if qk_pad_rows > 0:
+                                    qk_pad_src0 = pl.cast(pl.read(window_swa_indices, [qk_t, 0]), pl.INDEX)
+                                    qk_pad_head = pl.min(qk_pad_rows, BLOCK_SIZE - qk_pad_src0 % BLOCK_SIZE)
                                     qk_kv = pl.gather_row(
                                         qk_kv,
                                         ori_kv_flat,
-                                        [qk_valid + qk_pad_head, 0],
-                                        [qk_pad_src1, 0],
+                                        [qk_valid, 0],
+                                        [qk_pad_src0, 0],
                                         [HCA_ATTN_K_TILE, HEAD_DIM],
-                                        valid_shape=[qk_pad_rows - qk_pad_head, HEAD_DIM],
+                                        valid_shape=[qk_pad_head, HEAD_DIM],
                                     )
-                        else:
-                            qk_columns[:, :] = pl.full([1, HCA_ATTN_K_TILE], dtype=pl.FP32, value=1.0)
-                            qk_first_src = pl.read(cmp_block_table, [qk_b, qk_col0])
-                            for qk_cr in pl.range(HCA_ATTN_K_TILE):
-                                qk_cs = qk_first_src
-                                if qk_cr < qk_valid:
-                                    qk_cs = pl.read(cmp_block_table, [qk_b, qk_col0 + qk_cr])
-                                if qk_cs >= 0 and qk_cs < cmp_block_num * HCA_CMP_STORAGE_BLOCK_SIZE:
-                                    qk_src = pl.cast(qk_cs, pl.INDEX)
-                                    qk_kv = pl.gather_row(
-                                        qk_kv, cmp_kv_flat, [qk_cr, 0], [qk_src, 0], [1, HEAD_DIM]
-                                    )
-                                else:
-                                    qk_safe_row = qk_t * H + head_base
-                                    qk_kv = pl.gather_row(
-                                        qk_kv, q_flat, [qk_cr, 0], [qk_safe_row, 0], [1, HEAD_DIM]
-                                    )
+                                    if qk_pad_rows > qk_pad_head:
+                                        qk_pad_src1 = pl.cast(
+                                            pl.read(window_swa_indices, [qk_t, qk_pad_head]), pl.INDEX
+                                        )
+                                        qk_kv = pl.gather_row(
+                                            qk_kv,
+                                            ori_kv_flat,
+                                            [qk_valid + qk_pad_head, 0],
+                                            [qk_pad_src1, 0],
+                                            [HCA_ATTN_K_TILE, HEAD_DIM],
+                                            valid_shape=[qk_pad_rows - qk_pad_head, HEAD_DIM],
+                                        )
+                            else:
+                                qk_columns[:, :] = pl.full([1, HCA_ATTN_K_TILE], dtype=pl.FP32, value=1.0)
+                                qk_first_src = pl.read(cmp_block_table, [qk_b, qk_col0])
+                                for qk_cr in pl.range(HCA_ATTN_K_TILE):
+                                    qk_cs = qk_first_src
                                     if qk_cr < qk_valid:
-                                        pl.write(qk_columns, [0, qk_cr], 0.0)
-                                        qk_has_holes = pl.cast(1, pl.INT32)
-                    for qk_hb in pl.pipeline(HCA_H_LOCAL // HCA_QK_M_TILE, stage=2):
-                        qk_h0 = qk_hb * HCA_QK_M_TILE
-                        qk_head_row = qk_t * H + head_base + qk_h0
-                        qk_q_tile = pl.slice(
-                            q_flat, [QK_M_BOX, HEAD_DIM], [qk_head_row, 0], valid_shape=[HCA_QK_M_TILE, HEAD_DIM]
-                        )
-                        qk_raw = pl.matmul(qk_q_tile, qk_kv, b_trans=True, out_dtype=pl.FP32)
-                        qk_scaled = pl.mul(qk_raw, SOFTMAX_SCALE)
-                        qk_scores_valid = pl.set_validshape(qk_scaled, HCA_QK_M_TILE, qk_valid)
-                        qk_scores_padded = pl.fillpad(qk_scores_valid, pad_value=pl.PadValue.min)
-                        qk_scores = pl.set_validshape(qk_scores_padded, HCA_QK_M_TILE, HCA_ATTN_K_TILE)
-                        qk_row = qk_token_base + qk_sb * QK_M_BOX
-                        if qk_has_holes != 0:
-                            qk_bias = pl.mul(pl.sub(qk_columns, 1.0), -NEG_INF)
-                            masked_scores = pl.col_expand_add(qk_scores, qk_bias)
-                            masked_mi = pl.row_max(masked_scores)
-                            masked_exp = pl.exp(pl.row_expand_sub(masked_scores, masked_mi))
-                            masked_exp = pl.col_expand_mul(masked_exp, qk_columns)
-                            masked_li = pl.row_sum(masked_exp)
-                            masked_prob = pl.cast(masked_exp, target_type=pl.BF16, mode="rint")
-                            masked_oi = pl.matmul(masked_prob, qk_kv, out_dtype=pl.FP32)
-                            sparse_blk_mi[qk_row : qk_row + QK_M_BOX, 0:1] = masked_mi
-                            sparse_blk_li[qk_row : qk_row + QK_M_BOX, 0:1] = masked_li
-                            sparse_blk_oi[qk_row : qk_row + QK_M_BOX, 0:HEAD_DIM] = masked_oi
-                        else:
-                            qk_mi = pl.row_max(qk_scores)
-                            qk_exp = pl.exp(pl.row_expand_sub(qk_scores, qk_mi))
-                            qk_li = pl.row_sum(qk_exp)
-                            qk_exp_bf16 = pl.cast(qk_exp, target_type=pl.BF16, mode="rint")
-                            qk_oi = pl.matmul(qk_exp_bf16, qk_kv, out_dtype=pl.FP32)
-                            sparse_blk_mi[qk_row : qk_row + QK_M_BOX, 0:1] = qk_mi
-                            sparse_blk_li[qk_row : qk_row + QK_M_BOX, 0:1] = qk_li
-                            sparse_blk_oi[qk_row : qk_row + QK_M_BOX, 0:HEAD_DIM] = qk_oi
+                                        qk_cs = pl.read(cmp_block_table, [qk_b, qk_col0 + qk_cr])
+                                    if qk_cs >= 0 and qk_cs < cmp_block_num * HCA_CMP_STORAGE_BLOCK_SIZE:
+                                        qk_src = pl.cast(qk_cs, pl.INDEX)
+                                        qk_kv = pl.gather_row(
+                                            qk_kv, cmp_kv_flat, [qk_cr, 0], [qk_src, 0], [1, HEAD_DIM]
+                                        )
+                                    else:
+                                        qk_safe_row = qk_t * H + head_base
+                                        qk_kv = pl.gather_row(
+                                            qk_kv, q_flat, [qk_cr, 0], [qk_safe_row, 0], [1, HEAD_DIM]
+                                        )
+                                        if qk_cr < qk_valid:
+                                            pl.write(qk_columns, [0, qk_cr], 0.0)
+                                            qk_has_holes = pl.cast(1, pl.INT32)
+                        for qk_hb in pl.pipeline(HCA_H_LOCAL // HCA_QK_M_TILE, stage=2):
+                            qk_h0 = qk_hb * HCA_QK_M_TILE
+                            qk_head_row = qk_t * H + head_base + qk_h0
+                            qk_q_tile = pl.slice(
+                                q_flat, [QK_M_BOX, HEAD_DIM], [qk_head_row, 0], valid_shape=[HCA_QK_M_TILE, HEAD_DIM]
+                            )
+                            qk_raw = pl.matmul(qk_q_tile, qk_kv, b_trans=True, out_dtype=pl.FP32)
+                            qk_scaled = pl.mul(qk_raw, SOFTMAX_SCALE)
+                            qk_scores_valid = pl.set_validshape(qk_scaled, HCA_QK_M_TILE, qk_valid)
+                            qk_scores_padded = pl.fillpad(qk_scores_valid, pad_value=pl.PadValue.min)
+                            qk_scores = pl.set_validshape(qk_scores_padded, HCA_QK_M_TILE, HCA_ATTN_K_TILE)
+                            qk_row = qk_token_base + qk_sb * QK_M_BOX
+                            if qk_has_holes != 0:
+                                qk_bias = pl.mul(pl.sub(qk_columns, 1.0), -NEG_INF)
+                                masked_scores = pl.col_expand_add(qk_scores, qk_bias)
+                                masked_mi = pl.row_max(masked_scores)
+                                masked_exp = pl.exp(pl.row_expand_sub(masked_scores, masked_mi))
+                                masked_exp = pl.col_expand_mul(masked_exp, qk_columns)
+                                masked_li = pl.row_sum(masked_exp)
+                                masked_prob = pl.cast(masked_exp, target_type=pl.BF16, mode="rint")
+                                masked_oi = pl.matmul(masked_prob, qk_kv, out_dtype=pl.FP32)
+                                sparse_blk_mi[qk_row : qk_row + QK_M_BOX, 0:1] = masked_mi
+                                sparse_blk_li[qk_row : qk_row + QK_M_BOX, 0:1] = masked_li
+                                sparse_blk_oi[qk_row : qk_row + QK_M_BOX, 0:HEAD_DIM] = masked_oi
+                            else:
+                                qk_mi = pl.row_max(qk_scores)
+                                qk_exp = pl.exp(pl.row_expand_sub(qk_scores, qk_mi))
+                                qk_li = pl.row_sum(qk_exp)
+                                qk_exp_bf16 = pl.cast(qk_exp, target_type=pl.BF16, mode="rint")
+                                qk_oi = pl.matmul(qk_exp_bf16, qk_kv, out_dtype=pl.FP32)
+                                sparse_blk_mi[qk_row : qk_row + QK_M_BOX, 0:1] = qk_mi
+                                sparse_blk_li[qk_row : qk_row + QK_M_BOX, 0:1] = qk_li
+                                sparse_blk_oi[qk_row : qk_row + QK_M_BOX, 0:HEAD_DIM] = qk_oi
 
-    # Online-softmax merge across sparse-K tiles, sink-norm, then fused inverse RoPE.
-    # One spmd block per (token, head-tile) -- T*(H//H_TILE) blocks -- so the merge
-    # fans out over that many AIVs instead of T blocks each running a serial head-tile
-    # loop. The inverse-RoPE rotation + rope-column pack is fused in (was a separate
-    # "rope" spmd reading an attn_rope_stage GM round-trip): the head-tile's fp32 rope
-    # segment is rotated in UB and packed straight into o_packed's rope columns.
-    # with-form spmd so the dispatch TaskId (merge_tid) can be an explicit dep of
-    # the manual-scope proj_a tasks below (which read merge_norm's o_packed cols).
-    with pl.spmd(T * (HCA_H_LOCAL // H_TILE), name_hint="merge_norm", allow_early_resolve=True) as merge_tid:
-        m_idx = pl.tile.get_block_idx()
-        m_t = m_idx // (HCA_H_LOCAL // H_TILE)
-        m_h_idx = m_idx - m_t * (HCA_H_LOCAL // H_TILE)
-        m_h0 = m_h_idx * H_TILE
-        m_blk_base = m_idx * HCA_SPARSE_BLOCKS * QK_M_BOX
-        m_mi = sparse_blk_mi[m_blk_base : m_blk_base + H_TILE, 0:1]
-        m_li = sparse_blk_li[m_blk_base : m_blk_base + H_TILE, 0:1]
-        m_oi = sparse_blk_oi[m_blk_base : m_blk_base + H_TILE, 0:HEAD_DIM]
+        # Online-softmax merge across sparse-K tiles, sink-norm, then fused inverse RoPE.
+        # One spmd block per (token, head-tile) -- T*(H//H_TILE) blocks -- so the merge
+        # fans out over that many AIVs instead of T blocks each running a serial head-tile
+        # loop. The inverse-RoPE rotation + rope-column pack is fused in (was a separate
+        # "rope" spmd reading an attn_rope_stage GM round-trip): the head-tile's fp32 rope
+        # segment is rotated in UB and packed straight into o_packed's rope columns.
+        merge_blocks = cohort_tokens * (HCA_H_LOCAL // H_TILE)
+        with pl.spmd(merge_blocks, name_hint="merge_norm", deps=[qk_tid], allow_early_resolve=True) as merge_tid:
+            m_idx = pl.tile.get_block_idx()
+            m_local_t = m_idx // (HCA_H_LOCAL // H_TILE)
+            m_h_idx = m_idx - m_local_t * (HCA_H_LOCAL // H_TILE)
+            m_h0 = m_h_idx * H_TILE
+            m_t = m_local_t + first_token
+            m_blk_base = m_idx * HCA_SPARSE_BLOCKS * QK_M_BOX
+            m_mi = sparse_blk_mi[m_blk_base : m_blk_base + H_TILE, 0:1]
+            m_li = sparse_blk_li[m_blk_base : m_blk_base + H_TILE, 0:1]
+            m_oi = sparse_blk_oi[m_blk_base : m_blk_base + H_TILE, 0:HEAD_DIM]
 
-        # Merge visible KV tiles in their original order.
-        m_cmp_len = pl.cast(pl.read(cmp_seq_lens, [m_t]), pl.INDEX)
-        m_live_blocks = 1 + (m_cmp_len + HCA_ATTN_K_TILE - 1) // HCA_ATTN_K_TILE
-        if HCA_SPARSE_BLOCKS == 2:
-            if m_cmp_len > 0:
-                m_row = m_blk_base + QK_M_BOX
-                m_cur_mi = sparse_blk_mi[m_row : m_row + H_TILE, 0:1]
-                m_cur_li = sparse_blk_li[m_row : m_row + H_TILE, 0:1]
-                m_cur_oi = sparse_blk_oi[m_row : m_row + H_TILE, 0:HEAD_DIM]
-                m_mi_new = pl.maximum(m_mi, m_cur_mi)
-                m_alpha = pl.exp(pl.sub(m_mi, m_mi_new))
-                m_beta = pl.exp(pl.sub(m_cur_mi, m_mi_new))
-                m_li = pl.add(pl.mul(m_alpha, m_li), pl.mul(m_beta, m_cur_li))
-                m_oi = pl.add(pl.row_expand_mul(m_oi, m_alpha), pl.row_expand_mul(m_cur_oi, m_beta))
-                m_mi = m_mi_new
+            # Merge visible KV tiles in their original order.
+            m_cmp_len = pl.cast(pl.read(cmp_seq_lens, [m_t]), pl.INDEX)
+            m_live_blocks = 1 + (m_cmp_len + HCA_ATTN_K_TILE - 1) // HCA_ATTN_K_TILE
+            if HCA_SPARSE_BLOCKS == 2:
+                if m_cmp_len > 0:
+                    m_row = m_blk_base + QK_M_BOX
+                    m_cur_mi = sparse_blk_mi[m_row : m_row + H_TILE, 0:1]
+                    m_cur_li = sparse_blk_li[m_row : m_row + H_TILE, 0:1]
+                    m_cur_oi = sparse_blk_oi[m_row : m_row + H_TILE, 0:HEAD_DIM]
+                    m_mi_new = pl.maximum(m_mi, m_cur_mi)
+                    m_alpha = pl.exp(pl.sub(m_mi, m_mi_new))
+                    m_beta = pl.exp(pl.sub(m_cur_mi, m_mi_new))
+                    m_li = pl.add(pl.mul(m_alpha, m_li), pl.mul(m_beta, m_cur_li))
+                    m_oi = pl.add(pl.row_expand_mul(m_oi, m_alpha), pl.row_expand_mul(m_cur_oi, m_beta))
+                    m_mi = m_mi_new
 
-        else:
-            for m_sb in pl.pipeline(1, m_live_blocks, stage=2):
-                m_row = m_blk_base + m_sb * QK_M_BOX
-                m_cur_mi = sparse_blk_mi[m_row : m_row + H_TILE, 0:1]
-                m_cur_li = sparse_blk_li[m_row : m_row + H_TILE, 0:1]
-                m_cur_oi = sparse_blk_oi[m_row : m_row + H_TILE, 0:HEAD_DIM]
-                m_mi_new = pl.maximum(m_mi, m_cur_mi)
-                m_alpha = pl.exp(pl.sub(m_mi, m_mi_new))
-                m_beta = pl.exp(pl.sub(m_cur_mi, m_mi_new))
-                m_li = pl.add(pl.mul(m_alpha, m_li), pl.mul(m_beta, m_cur_li))
-                m_oi = pl.add(pl.row_expand_mul(m_oi, m_alpha), pl.row_expand_mul(m_cur_oi, m_beta))
-                m_mi = m_mi_new
+            else:
+                for m_sb in pl.pipeline(1, m_live_blocks, stage=2):
+                    m_row = m_blk_base + m_sb * QK_M_BOX
+                    m_cur_mi = sparse_blk_mi[m_row : m_row + H_TILE, 0:1]
+                    m_cur_li = sparse_blk_li[m_row : m_row + H_TILE, 0:1]
+                    m_cur_oi = sparse_blk_oi[m_row : m_row + H_TILE, 0:HEAD_DIM]
+                    m_mi_new = pl.maximum(m_mi, m_cur_mi)
+                    m_alpha = pl.exp(pl.sub(m_mi, m_mi_new))
+                    m_beta = pl.exp(pl.sub(m_cur_mi, m_mi_new))
+                    m_li = pl.add(pl.mul(m_alpha, m_li), pl.mul(m_beta, m_cur_li))
+                    m_oi = pl.add(pl.row_expand_mul(m_oi, m_alpha), pl.row_expand_mul(m_cur_oi, m_beta))
+                    m_mi = m_mi_new
 
-        m_h_global = head_base + m_h0
-        n_sink_bias = pl.reshape(attn_sink[m_h_global : m_h_global + H_TILE], [H_TILE, 1])
-        n_sink_tile = pl.add(pl.sub(m_mi, m_mi), n_sink_bias)
-        n_denom = pl.add(m_li, pl.exp(pl.sub(n_sink_tile, m_mi)))
-        n_full = pl.row_expand_div(m_oi, n_denom)[0:H_TILE, 0:HEAD_DIM]
-        n_bf16 = pl.cast(n_full, target_type=pl.BF16, mode="rint")
+            m_h_global = head_base + m_h0
+            n_sink_bias = pl.reshape(attn_sink[m_h_global : m_h_global + H_TILE], [H_TILE, 1])
+            n_sink_tile = pl.add(pl.sub(m_mi, m_mi), n_sink_bias)
+            n_denom = pl.add(m_li, pl.exp(pl.sub(n_sink_tile, m_mi)))
+            n_full = pl.row_expand_div(m_oi, n_denom)[0:H_TILE, 0:HEAD_DIM]
+            n_bf16 = pl.cast(n_full, target_type=pl.BF16, mode="rint")
 
-        # Inverse RoPE on this head-tile's fp32 rope segment. cos_il / sign*sin are
-        # head-invariant for token m_t, so col_expand them over the H_TILE head rows;
-        # rope_swap_idx (j^1, prebuilt above) pairs the interleaved real/imag lanes.
-        # Rounded to bf16 (golden also rounds inverse-RoPE to bf16) and packed into
-        # o_packed's rope columns.
-        m_rope = n_full[0:H_TILE, NOPE_DIM:HEAD_DIM]
-        m_cos_il = rope_cos_il[m_t : m_t + 1, 0:ROPE_DIM]
-        m_sin_signed = rope_sin_signed[m_t : m_t + 1, 0:ROPE_DIM]
-        m_swapped = pl.gather(m_rope, dim=-1, index=rope_swap_idx[0:H_TILE, 0:ROPE_DIM])
-        m_rot = pl.add(pl.col_expand_mul(m_rope, m_cos_il), pl.col_expand_mul(m_swapped, m_sin_signed))
-        n_rope_bf16 = pl.cast(m_rot, target_type=pl.BF16, mode="rint")
-        n_full_bf16 = pl.concat(n_bf16[:, :NOPE_DIM], n_rope_bf16)
+            # Inverse RoPE on this head-tile's fp32 rope segment. cos_il / sign*sin are
+            # head-invariant for token m_t, so col_expand them over the H_TILE head rows;
+            # rope_swap_idx (j^1, prebuilt above) pairs the interleaved real/imag lanes.
+            # Rounded to bf16 (golden also rounds inverse-RoPE to bf16) and packed into
+            # o_packed's rope columns.
+            m_rope = n_full[0:H_TILE, NOPE_DIM:HEAD_DIM]
+            m_cos_il = rope_cos_il[m_t : m_t + 1, 0:ROPE_DIM]
+            m_sin_signed = rope_sin_signed[m_t : m_t + 1, 0:ROPE_DIM]
+            m_swapped = pl.gather(m_rope, dim=-1, index=rope_swap_idx[0:H_TILE, 0:ROPE_DIM])
+            m_rot = pl.add(pl.col_expand_mul(m_rope, m_cos_il), pl.col_expand_mul(m_swapped, m_sin_signed))
+            n_rope_bf16 = pl.cast(m_rot, target_type=pl.BF16, mode="rint")
+            n_full_bf16 = pl.concat(n_bf16[:, :NOPE_DIM], n_rope_bf16)
 
-        for n_hi in pl.unroll(H_TILE):
-            n_pack_row = pl.cast(my_rank, pl.INDEX) * T + m_t
-            n_col = ((m_h0 + n_hi) % HEADS_PER_GROUP) * HEAD_DIM
-            # one HEAD_DIM-wide store per head row instead of two: concat the nope and
-            # inverse-RoPE halves on chip so o_packed takes a single contiguous write.
-            o_packed[n_pack_row : n_pack_row + 1, n_col : n_col + HEAD_DIM] = n_full_bf16[n_hi : n_hi + 1, :]
+            for n_hi in pl.unroll(H_TILE):
+                n_pack_row = m_local_t
+                n_col = ((m_h0 + n_hi) % HEADS_PER_GROUP) * HEAD_DIM
+                # one HEAD_DIM-wide store per head row instead of two: concat the nope and
+                # inverse-RoPE halves on chip so o_packed takes a single contiguous write.
+                packed_cohort[n_pack_row : n_pack_row + 1, n_col : n_col + HEAD_DIM] = (
+                    n_full_bf16[n_hi : n_hi + 1, :]
+                )
 
-    # Back-to-back grouped output projection: proj_a[g] -> quant[g] -> proj_b[g]
-    # pipelines per group, because the PER-GROUP amax keeps the quant reduction
-    # inside one O_LORA group instead of barriering the whole row. manual_scope
-    # suppresses auto-dep, so every edge is explicit: proj_a waits on merge_norm,
-    # quant[g] on proj_a[g], proj_b[g] on quant[g]. proj_b_act combines the group
-    # partials and is the consolidated attn_out writer.
-
-    return merge_tid
+        merge_tids[cohort] = merge_tid
+    attention_ready = merge_tids[0]
+    if COHORT_COUNT == 2:
+        attention_ready = pl.system.task_dummy(deps=[merge_tids])
+    return attention_ready
 
 
 @pl.jit

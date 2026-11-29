@@ -7,10 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native banked D65/M12/S6 cycles on ranks0..3 and S6 on ranks4..7."""
+"""Native banked Drafter, Markov and target cycles on eight ranks."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+from .config import _parse_int_argv
 from .drafter.device_metadata import BANK_COUNT
 from .native_cycle_common import (
     full_cycle_reuse_gate, markov_cycle_banks, populate_local_draft_history, prepare_draft_markov8, target_cycle_banks,
@@ -24,6 +25,8 @@ from .target_state import prepare_device_inputs_after
 from .drafter.kv_tp8 import draft_kv_projection_tp8, draft_kv_norm_tp8
 from .markov.head8 import run_head8_steps
 from .target_state import eight_rank_reuse_gate
+
+PARENT_OUTPUT_ROWS = max(2, _parse_int_argv("--native-parent-depth", 2))
 
 NATIVE_S_FWD_ORI_BLOCK_NUM_DYN = pl.dynamic("NATIVE_S_FWD_ORI_BLOCK_NUM_DYN")
 NATIVE_S_FWD_HCA_STATE_BLOCK_NUM_DYN = pl.dynamic("NATIVE_S_FWD_HCA_STATE_BLOCK_NUM_DYN")
@@ -224,8 +227,8 @@ def l2_full_cycles(
     s_my_rank: pl.Scalar[pl.INT32],
     s_history_ring: pl.InOut[pl.Tensor[[136, 12288], pl.BF16]],
     s_request_state: pl.InOut[pl.Tensor[[4], pl.INT64]],
-    s_control: pl.Out[pl.Tensor[[2, 16], pl.INT64]],
-    s_emitted: pl.Out[pl.Tensor[[2, 6], pl.INT64]],
+    s_control: pl.Out[pl.Tensor[[PARENT_OUTPUT_ROWS, 16], pl.INT64]],
+    s_emitted: pl.Out[pl.Tensor[[PARENT_OUTPUT_ROWS, 6], pl.INT64]],
     s_cycle_arrival_signal: pld.DistributedTensor[[8, 32], pl.INT32],
     native_cycles: pl.Scalar[pl.INT32],
 ):
@@ -353,7 +356,7 @@ def l2_full_cycles(
             m8_pairs,
             m8_arrivals,
             s_bridge_epoch,
-            pl.cast(native_cycle, pl.INDEX),
+            pl.cast(native_cycle % 2, pl.INDEX),
             metadata_ready,
             s_history_ring,
             s_request_state,
@@ -606,8 +609,8 @@ def l2_s6_cycles_only(
     s_my_rank: pl.Scalar[pl.INT32],
     s_history_ring: pl.InOut[pl.Tensor[[136, 12288], pl.BF16]],
     s_request_state: pl.InOut[pl.Tensor[[4], pl.INT64]],
-    s_control: pl.Out[pl.Tensor[[2, 16], pl.INT64]],
-    s_emitted: pl.Out[pl.Tensor[[2, 6], pl.INT64]],
+    s_control: pl.Out[pl.Tensor[[PARENT_OUTPUT_ROWS, 16], pl.INT64]],
+    s_emitted: pl.Out[pl.Tensor[[PARENT_OUTPUT_ROWS, 6], pl.INT64]],
     s_cycle_arrival_signal: pld.DistributedTensor[[8, 32], pl.INT32],
     native_cycles: pl.Scalar[pl.INT32],
 ):
@@ -640,7 +643,7 @@ def l2_s6_cycles_only(
         m8_completion = run_head8_steps(m_lm_head_weight, m_hidden_window,
                                        m_markov_w1, m_markov_w2, local_ids, s_bridge_epoch,
                                        m8_seed, m8_ready, m8_pairs, m8_arrivals, s_my_rank,
-                                       pl.cast(native_cycle, pl.INDEX), metadata_ready)
+                                       pl.cast(native_cycle % 2, pl.INDEX), metadata_ready)
         (s_result, commit_ack, next_state_ready, s6_local_reuse_ready) = s6_prepared(
             s_embed_weight,
             s_hc_attn_fn,
@@ -906,8 +909,8 @@ def native_cycles(
     s_logit_row_indices: pl.Tensor[[8, 6], pl.INT32],
     s_history_ring: pl.InOut[pl.Tensor[[8, 136, 12288], pl.BF16]],
     s_request_state: pl.InOut[pl.Tensor[[8, 4], pl.INT64]],
-    s_control: pl.Out[pl.Tensor[[8, 2, 16], pl.INT64]],
-    s_emitted: pl.Out[pl.Tensor[[8, 2, 6], pl.INT64]],
+    s_control: pl.Out[pl.Tensor[[8, PARENT_OUTPUT_ROWS, 16], pl.INT64]],
+    s_emitted: pl.Out[pl.Tensor[[8, PARENT_OUTPUT_ROWS, 6], pl.INT64]],
     m_final_norm_weight: pl.Tensor[[8, 4096], pl.BF16],
     m_lm_head_weight: pl.Tensor[[8, 16384, 4096], pl.BF16],
     m_logit_row_indices: pl.Tensor[[8, 32], pl.INT32],

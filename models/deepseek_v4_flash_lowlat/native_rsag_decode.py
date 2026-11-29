@@ -11,6 +11,8 @@ import pypto.language as pl
 
 import pypto.language.distributed as pld
 
+from .mk2_source import AttentionArguments
+
 from .hc_head import hc_head
 
 from .lm_head import (
@@ -1686,3 +1688,12 @@ def s6_prepared(
         ]
     )
     return (result, commit_ack_tid, next_state_ready, s6_local_reuse_ready)
+
+
+def native_attention_arguments(
+    role: str, kernels: list[dict], source: str, *, aic_capacity: int, aiv_capacity: int,
+) -> AttentionArguments:
+    """Validate the ordered MK2 operands and views against the actual allocation."""
+    from .mk2_source import validate_launches
+
+    return validate_launches(role, kernels, source, aic_capacity=aic_capacity, aiv_capacity=aiv_capacity)

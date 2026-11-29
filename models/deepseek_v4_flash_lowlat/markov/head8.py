@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Grouped output projection and tensor-parallel reduction."""
 
 """Drafter base logits with the original K order and one vocabulary shard per rank."""
 
@@ -14,7 +15,7 @@ import pypto.language.distributed as pld
 
 from .tp8_score import (
     CHUNKS_PER_SHARD, DSPARK_MARKOV_RANK, PAIR_ROW, STEPS, VOCAB_CHUNK,
-    m8_fold_and_publish_chunks, m8_wait_fold_and_embed, score_shard_chunks,
+    m8_fused_local_step, score_shard_chunks,
 )
 
 
@@ -45,14 +46,14 @@ def publish_base_rows(
     """Call on the existing rank-zero request owner at the head producer."""
     selected = pl.create_tensor([ROWS,D],dtype=pl.BF16)
     seed = pl.create_tensor([1,8],dtype=pl.INT64)
-    with pl.spmd(ROWS,name_hint="head8_select_logit_rows",deps=[normalized_ready]) as data:
+    with pl.spmd(ROWS,name_hint="head8_select_logit_rows", allow_early_resolve=True,deps=[normalized_ready]) as data:
         row = pl.tile.get_block_idx()
         source = pl.read(logit_row_indices,[row])
         selected[row:row+1,:] = pl.full([1,D],dtype=pl.BF16,value=0.0)
         if source >= 0:
             used = pl.min(source,31)
             selected[row:row+1,:] = normalized_head[used:used+1,:]
-    with pl.at(level=pl.Level.CORE_GROUP,name_hint="head8_select_seed",deps=[normalized_ready]) as seeded:
+    with pl.at(level=pl.Level.CORE_GROUP,name_hint="head8_select_seed", allow_early_resolve=True,deps=[normalized_ready]) as seeded:
         token = pl.read(next_prefill,[0])
         if pl.read(num_sampled,[0]) > 0:
             token = pl.read(last_sampled,[0])
@@ -61,7 +62,7 @@ def publish_base_rows(
         pl.write(seed,[0,0],token)
         pl.system.cacheinvalid()
         pl.system.fence()
-    with pl.spmd(RANKS,name_hint="head8_publish_input",deps=[data,seeded]) as sent:
+    with pl.spmd(RANKS,name_hint="head8_publish_input", allow_early_resolve=True,deps=[data,seeded]) as sent:
         peer = pl.tile.get_block_idx()
         pld.tensor.put(dst=hidden_window,peer=peer,src=selected,dst_offsets=[slot*M_TILE,0],
                        src_offsets=[0,0],shape=[ROWS,D],chunk_rows=1,chunk_cols=1024,pipeline=True)
@@ -94,7 +95,7 @@ def base_logits_shard(
     features_ready: pl.Scalar[pl.TASK_ID],
     cube_blocks: pl.constexpr,
 ):
-    with pl.spmd(cube_blocks,name_hint="head8_vocab_local",deps=[features_ready]) as done:
+    with pl.spmd(cube_blocks,name_hint="head8_vocab_local", allow_early_resolve=True,deps=[features_ready]) as done:
         pl.set_cache_policy(weight,pl.CachePolicy.BYPASS)
         block=pl.tile.get_block_idx()
         for nt in pl.range(block,FULL,cube_blocks):
@@ -128,7 +129,7 @@ def m8_verify_local_steps(
         active = pl.const(64, pl.INT32)
         start = pl.const(0, pl.INT32)
     embedding_rows = pl.create_tensor([STEPS, DSPARK_MARKOV_RANK], dtype=pl.BF16)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_native_initial_embedding",
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_native_initial_embedding", allow_early_resolve=True,
                deps=[base_ready]) as previous:
         pl.system.cacheinvalid()
         token = pl.cast(pl.read(seed_window, [slot, 0]), pl.INDEX)
@@ -138,10 +139,8 @@ def m8_verify_local_steps(
         winners = pl.create_tensor([CHUNKS_PER_SHARD, PAIR_ROW], dtype=pl.FP32)
         scored = score_shard_chunks(embedding, local, w2, winners, active,
                                     start, pl.cast(step, pl.INT32), previous)
-        sent = m8_fold_and_publish_chunks(winners, active, candidates, arrivals,
-                                          phase_epoch, rank, slot, step, scored)
-        previous = m8_wait_fold_and_embed(candidates, arrivals, ids, w1, embedding_rows,
-                                          phase_epoch, slot, step, sent)
+        previous = m8_fused_local_step(winners, active, candidates, arrivals,
+                                        phase_epoch, rank, slot, step, scored, ids, w1, embedding_rows)
     return previous
 
 

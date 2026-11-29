@@ -984,18 +984,19 @@ def hc_pre_test(
     return x_mixed
 
 
-def _golden_a2a3_cube_linear(x_flat_2d, hc_fn):
+def _golden_a2a3_cube_linear(x_flat_2d, hc_fn, *, split_count=LINEAR_OK):
     """Emulate the A2/A3 f32 Cube MAD reduction used by the HC projection."""
     import torch
 
     cube_acc_k = 4
     group_block = 64
-    assert LINEAR_K_PER_SPLIT % cube_acc_k == 0
-    groups_per_split = LINEAR_K_PER_SPLIT // cube_acc_k
+    split_width = HC_DIM // split_count
+    assert split_width % cube_acc_k == 0
+    groups_per_split = split_width // cube_acc_k
     t_dim = x_flat_2d.shape[0]
-    x_groups = x_flat_2d.reshape(t_dim, 1, LINEAR_OK, groups_per_split, cube_acc_k)
-    w_groups = hc_fn.reshape(1, MIX_HC, LINEAR_OK, groups_per_split, cube_acc_k)
-    split_mixes = torch.zeros(t_dim, MIX_HC, LINEAR_OK, dtype=torch.float32)
+    x_groups = x_flat_2d.reshape(t_dim, 1, split_count, groups_per_split, cube_acc_k)
+    w_groups = hc_fn.reshape(1, MIX_HC, split_count, groups_per_split, cube_acc_k)
+    split_mixes = torch.zeros(t_dim, MIX_HC, split_count, dtype=torch.float32)
     for group0 in range(0, groups_per_split, group_block):
         x_block = x_groups[..., group0 : group0 + group_block, :].double()
         w_block = w_groups[..., group0 : group0 + group_block, :].double()
@@ -1003,7 +1004,7 @@ def _golden_a2a3_cube_linear(x_flat_2d, hc_fn):
         for group in range(group_dots.shape[-1]):
             split_mixes = (split_mixes.double() + group_dots[..., group]).float()
     mixes = torch.zeros(t_dim, MIX_HC, dtype=torch.float32)
-    for split in range(LINEAR_OK):
+    for split in range(split_count):
         mixes += split_mixes[..., split]
     return mixes
 

@@ -1171,6 +1171,7 @@ def native_cycles(
             cycle_count,
             device=rank,
         )
+
     for rank in pl.range(4, 8):
         s_reduce_window = pld.window(s_reduce_window_buffer, [256, 512], dtype=pl.FP32)
         s_reduce_signal = pld.window(s_reduce_signal_buffer, [8, 32], dtype=pl.INT32)
