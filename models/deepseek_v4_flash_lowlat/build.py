@@ -138,6 +138,8 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
     prefill_oproj_b_batched = option(prefill_oproj_b_batched)
     if type(max_seq_len) is not int or max_seq_len < 1:
         raise ValueError("Maximum sequence length must be a positive integer")
+    if profile in ("one", "two", "eight", "eight-eos") and max_seq_len != multicycle_source.MAX_SEQ_LEN:
+        raise ValueError(f"Native streaming profiles require max_seq_len={multicycle_source.MAX_SEQ_LEN}")
     if type(prefill_indexer_arenas) is not int or prefill_indexer_arenas not in (1, 2):
         raise ValueError("Prefill indexer arenas must be one or two")
     if profile != "prefill" and prefill_indexer_arenas != 1:

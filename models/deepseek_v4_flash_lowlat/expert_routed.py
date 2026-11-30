@@ -1041,6 +1041,7 @@ def benchmark_activation():
     p = argparse.ArgumentParser()
     p.add_argument("--variant", required=True, choices=["expert_routed", "expert_routed_persistent_balanced"])
     p.add_argument("--n-active", type=int, required=True, help="Active slots. Set PYPTO_BENCH=1 for timing.")
+    p.add_argument("--tp", type=int, default=TP, choices=(1, 2, 4, 8), help="Tensor-parallel degree.")
     p.add_argument("-d", "--device", type=int, default=0)
     p.add_argument("--dense", action="store_true", help="active slots are 0..n-1, as moe.route_group emits them")
     a = p.parse_args()

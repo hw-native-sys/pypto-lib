@@ -192,7 +192,7 @@ if __name__ == "__main__":
 
     B, S = MODES[args.mode]
     cases = [(rms_norm_test, B, S)]
-    if args.golden_data is None:
+    if args.golden_data is None and args.runtime_dir is None:
         cases.extend(((tiled_rms_norm_test, 1, 8), (tiled_rms_norm_test, 1, 9)))
 
     for function, B, S in cases:

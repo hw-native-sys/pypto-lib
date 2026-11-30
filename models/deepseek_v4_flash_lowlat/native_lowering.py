@@ -277,6 +277,11 @@ def _lower_c4(source):
         upstream = _unique(rf"{plan[3]}_deps\[{plan[3]}_deps_count\+\+\] = (\w+);",
                            plan[5], "C4 score predecessor")[1]
         old_args = re.findall(rf"{score[3]}\.add_(input|inout)\((\w+)\);", score[5])
+        score_buffer, = (arg for arg in old_args if arg[0] == "inout" and arg[1].startswith("score_flat"))
+        old_args.remove(score_buffer)
+        # The generated strided loop lists its carried output before its inputs.
+        # The native score entry consumes that output after the three leading inputs.
+        old_args.insert(3, score_buffer)
         if len(old_args) != 10 or old_args[1] != ("input", positions):
             raise ValueError(f"Generated score slot order differs at C4 site {ordinal}")
         tensor_args = [*old_args, ("inout", leaf), ("inout", owned), ("inout", ready),
@@ -771,6 +776,11 @@ def _lower_parent(source, eos):
 
 def lower_cycles(files, role, fingerprint):
     """Apply the audited Wave F and parent lowering to a fresh DSL generation."""
+    from .decode_shapes import CONTEXT_CAPACITY as generated_capacity
+    from .multicycle_source import MAX_SEQ_LEN as native_capacity
+
+    if generated_capacity != native_capacity:
+        raise ValueError(f"Native C4 kernels require max_seq_len={native_capacity}, got {generated_capacity}")
     if native_source.fingerprint() != fingerprint:
         raise ValueError("LowLat source changed during code generation")
     profile = PROFILES[role]

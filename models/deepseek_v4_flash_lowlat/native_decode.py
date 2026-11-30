@@ -838,6 +838,7 @@ def decode_fwd(
                 fwd_csa_out_rope_sin_signed,
                 fwd_csa_out_rope_swap_idx,
                 fwd_csa_idx_rope_swap_idx,
+                True,
             )
         with pl.scope():
             moe_for_native(
@@ -1261,6 +1262,7 @@ def decode_fwd(
             fwd_csa_out_rope_sin_signed,
             fwd_csa_out_rope_swap_idx,
             fwd_csa_idx_rope_swap_idx,
+            True,
         )
     with pl.scope():
         moe_for_native(

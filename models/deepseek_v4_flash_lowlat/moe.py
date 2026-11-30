@@ -41,9 +41,9 @@ if __package__:
 else:
     from expert_routed import WORK_SLOTS_PAD, expert_routed_persistent_planned
 if __package__:
-    from .gate import gate, ROUTE_ROW_PAD
+    from .gate import ROUTE_ROW_PAD, build_decode_route_tables, gate
 else:
-    from gate import gate, ROUTE_ROW_PAD
+    from gate import ROUTE_ROW_PAD, build_decode_route_tables, gate
 if __package__:
     from .hc_post import hc_post
 else:
@@ -129,50 +129,10 @@ def route_group(
 
     # Build routing metadata in UB and publish each table once.
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="route_group_scalar", allow_early_resolve=True) as scalar_tid:
-        expert_slot = pl.tile.full([1, N_EXPERTS], dtype=pl.INT32, value=-1)
-        slots = pl.tile.full([1, WORK_SLOTS_PAD], dtype=pl.INT32, value=0)
-        rows = pl.tile.full([1, WORK_SLOTS_PAD], dtype=pl.INT32, value=0)
-        experts = pl.tile.full([N_SLOTS_B, IDX_PAD], dtype=pl.INT32, value=0)
-        scales = pl.tile.full([N_SLOTS_B, RECV_MAX], dtype=pl.FP32, value=0.0)
-        route_weights = pl.tile.full([N_SLOTS_B, RECV_MAX], dtype=pl.FP32, value=0.0)
-        route_rows = pl.tile.full([N_ROUTES, IDX_PAD], dtype=pl.INT32, value=0)
-        route_ids = pl.load(indices, [0, 0], [T, ROUTE_ROW_PAD])
-        input_weights = pl.load(weights, [0, 0], [T, ROUTE_ROW_PAD])
-        for col in pl.range(IDX_PAD):
-            pl.tile.write(experts, [SH_SLOT, col], pl.cast(SHARED_EID, pl.INT32))
-
-        next_slot = pl.cast(0, pl.INDEX)
-        for token in pl.range(active_tokens):
-            token_scale = pl.read(x_norm_scale, [token, 0])
-            for k in pl.range(TOPK):
-                expert_id = pl.tile.read(route_ids, [token, k])
-                expert_col = pl.cast(expert_id, pl.INDEX)
-                slot = pl.tile.read(expert_slot, [0, expert_col])
-                if slot < 0:
-                    slot = pl.cast(next_slot, pl.INT32)
-                    pl.tile.write(expert_slot, [0, expert_col], slot)
-                    pl.tile.write(experts, [next_slot, 0], expert_id)
-                    pl.tile.write(slots, [0, next_slot], slot)
-                    next_slot = next_slot + 1
-                slot_row = pl.cast(slot, pl.INDEX)
-                count = pl.tile.read(rows, [0, slot_row])
-                count_col = pl.cast(count, pl.INDEX)
-                pl.tile.write(rows, [0, slot_row], pl.cast(count + 1, pl.INT32))
-                pl.tile.write(scales, [slot_row, count_col], token_scale)
-                pl.tile.write(route_weights, [slot_row, count_col], pl.tile.read(input_weights, [token, k]))
-                route = token * TOPK + k
-                pl.tile.write(route_rows, [route, 0], pl.cast(slot * RECV_MAX + count, pl.INT32))
-            # The shared expert takes this token ungated, at the same quant scale.
-            pl.tile.write(scales, [SH_SLOT, token], token_scale)
-            pl.tile.write(route_weights, [SH_SLOT, token], pl.cast(1.0, pl.FP32))
-        pl.tile.write(slots, [0, next_slot], pl.cast(SH_SLOT, pl.INT32))
-        pl.tile.write(rows, [0, next_slot], pl.cast(active_tokens, pl.INT32))
-        pl.store(slots, [0, 0], work_slot_2d)
-        pl.store(rows, [0, 0], work_rows_2d)
-        pl.store(experts, [0, 0], slot_expert)
-        pl.store(scales, [0, 0], recv_scale)
-        pl.store(route_weights, [0, 0], recv_w)
-        pl.store(route_rows, [0, 0], route_slot_row)
+        build_decode_route_tables(
+            indices, weights, x_norm_scale, active_tokens, work_slot_2d,
+            work_rows_2d, slot_expert, recv_scale, recv_w, route_slot_row,
+        )
 
     # One block per token -- it moves that token's TOPK routed rows -- plus one
     # for the shared expert. A 4 KB row is far too little to earn a block of its
@@ -1226,12 +1186,17 @@ if __name__ == "__main__":
     parser.add_argument("--enable-pmu", nargs="?", const=2, default=0, type=int, choices=[0, 1, 2, 4])
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
+    parser.add_argument("--variant", choices=("native", "legacy"),
+                        help="Fixture ABI. TP8/S6 defaults to native, including during replay.")
     args = parser.parse_args()
 
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) == N_RANKS, f"need exactly {N_RANKS} devices, got {device_ids}"
 
-    native = TP == 8 and T == 6 and args.golden_data is None and args.runtime_dir is None
+    supports_native = TP == 8 and T == 6
+    if args.variant == "native" and not supports_native:
+        parser.error("The native fixture requires --tp 8 --spec-tokens 5")
+    native = supports_native and args.variant != "legacy"
     result = run(
         fn=l3_moe_native if native else l3_moe,
         specs=build_tensor_specs(layer_id=args.layer_id, num_tokens=args.num_tokens, native=native),
@@ -1265,7 +1230,8 @@ if __name__ == "__main__":
 
     if (
         (args.sim or args.platform == "a2a3sim") and args.spec_tokens is None
-        and args.golden_data is None and not args.compile_only and not args.save_data
+        and args.golden_data is None and args.runtime_dir is None
+        and args.variant is None and not args.compile_only and not args.save_data
     ):
         import subprocess
         from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command

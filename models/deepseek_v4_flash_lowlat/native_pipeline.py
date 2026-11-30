@@ -345,8 +345,6 @@ def l2_full_cycles(
             m_final_norm_weight,
             m_lm_head_weight,
             m_logit_row_indices,
-            m_num_sampled,
-            m_next_prefill_tokens,
             m_markov_w1,
             m_markov_w2,
             m_confidence_head_weight,
@@ -924,6 +922,12 @@ def native_cycles(
     cycle_count: pl.constexpr = 2,
     native_w2_fingerprint: pl.constexpr = "generated",
 ):
+    """Run a streaming parent with one replicated request state across all ranks.
+
+    The first dispatch seeds each state shard with the same request snapshot.
+    Subsequent cycles receive rank zero's committed state before deriving
+    positions and KV lengths, so every rank makes the same CSA transport choice.
+    """
     m8_seed_buffer = pld.alloc_window_buffer([2, 8], dtype=pl.INT64)
     m8_ready_buffer = pld.alloc_window_buffer([2, 32], dtype=pl.INT32)
     m8_pairs_buffer = pld.alloc_window_buffer([80, 16], dtype=pl.FP32)

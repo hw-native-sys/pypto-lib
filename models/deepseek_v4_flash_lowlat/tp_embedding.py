@@ -32,7 +32,6 @@ D = M.hidden_size
 
 # tiling
 HIDDEN_TILE = 512
-SPMD_BLOCKS = 48
 
 
 @pl.jit.inline
@@ -43,8 +42,10 @@ def lookup_embedding(
 ) -> pl.Tensor[[T_DYN, D], pl.BF16]:
     token_count = pl.tensor.dim(input_ids, 0)
     work_items = token_count * (D // HIDDEN_TILE)
-    for block in pl.spmd(SPMD_BLOCKS, name_hint="lookup_embedding"):
-        for work_idx in pl.range(block, work_items, SPMD_BLOCKS):
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for block in pl.spmd(workers, name_hint="lookup_embedding"):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for work_idx in pl.range(block, work_items, stride):
             token_idx = work_idx // (D // HIDDEN_TILE)
             hidden_block = work_idx % (D // HIDDEN_TILE)
             hidden_offset = hidden_block * HIDDEN_TILE
@@ -237,6 +238,10 @@ def tp_embedding_hc_test(
     rank: pl.Scalar[pl.INT32],
 ):
     tp_lookup_embedding_hc(input_ids, embed_weight, x_hc, gather_window, gather_signal, rank)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="embed_hc_signal_clear"):
+        _completion = pl.read(x_hc, [0, 0, 0])
+        for rank in pl.range(N_RANKS):
+            pl.write(gather_signal, [rank, 0], pl.cast(0, pl.INT32))
     return x_hc
 
 

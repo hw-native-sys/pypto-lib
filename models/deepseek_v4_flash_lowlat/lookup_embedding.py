@@ -29,7 +29,6 @@ D = M.hidden_size
 
 # tiling
 HIDDEN_TILE = 512
-SPMD_BLOCKS = 48
 
 
 @pl.jit.inline
@@ -40,8 +39,10 @@ def lookup_embedding(
 ) -> pl.Tensor[[T_DYN, D], pl.BF16]:
     token_count = pl.tensor.dim(input_ids, 0)
     work_items = token_count * (D // HIDDEN_TILE)
-    for block in pl.spmd(SPMD_BLOCKS, name_hint="lookup_embedding"):
-        for work_idx in pl.range(block, work_items, SPMD_BLOCKS):
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for block in pl.spmd(workers, name_hint="lookup_embedding"):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for work_idx in pl.range(block, work_items, stride):
             token_idx = work_idx // (D // HIDDEN_TILE)
             hidden_block = work_idx % (D // HIDDEN_TILE)
             hidden_offset = hidden_block * HIDDEN_TILE

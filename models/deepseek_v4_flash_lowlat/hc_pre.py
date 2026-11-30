@@ -1183,7 +1183,7 @@ if __name__ == "__main__":
         else:
             token_counts = list(dict.fromkeys([B * S, 1, 6, 9, 17]))
         cases = [(hc_pre_test, tokens) for tokens in token_counts]
-        if args.golden_data is None and args.tokens in (None, 6):
+        if args.golden_data is None and args.runtime_dir is None and args.tokens in (None, 6):
             cases.append((hc_pre_ready_test, 6))
         for function, tokens in cases:
             print(f"--- {function.__name__} {mode_name}: T={tokens} ---")

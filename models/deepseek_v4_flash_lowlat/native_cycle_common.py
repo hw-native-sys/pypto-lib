@@ -281,8 +281,6 @@ def prepare_draft_markov8(
     m_final_norm_weight: pl.Tensor[[4096], pl.BF16],
     m_lm_head_weight: pl.Tensor[[16384, 4096], pl.BF16, pl.NZ],
     m_logit_row_indices: pl.Tensor[[32], pl.INT32],
-    m_num_sampled: pl.Tensor[[1], pl.INT32],
-    m_next_prefill_tokens: pl.Tensor[[1], pl.INT64],
     m_markov_w1: pl.Tensor[[129280, 256], pl.BF16],
     m_markov_w2: pl.Tensor[[16384, 256], pl.BF16],
     m_confidence_head_weight: pl.Tensor[[1, 4352], pl.FP32],
@@ -374,8 +372,8 @@ def prepare_draft_markov8(
     if s_my_rank == 0:
         normalized = pl.create_tensor([DSPARK_MOE_TOKENS, D], dtype=pl.BF16)
         norm_ready = normalize_head_hidden(d_ready_head, m_final_norm_weight, normalized, d_head_ready)
-        publish_base_rows(normalized, m_logit_row_indices, d_last_sampled, m_num_sampled,
-                          m_next_prefill_tokens, m8_epoch, m_hidden_window, m8_seed,
+        publish_base_rows(normalized, m_logit_row_indices, d_last_sampled,
+                          m8_epoch, m_hidden_window, m8_seed,
                           m8_ready, m8_slot, norm_ready)
     all_ids = pl.create_tensor([1, 5], dtype=pl.INT32)
     scored = run_head8_steps(m_lm_head_weight, m_hidden_window,

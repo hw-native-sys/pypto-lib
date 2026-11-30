@@ -1180,3 +1180,22 @@ if __name__ == "__main__":
             if result.error:
                 print(result.error)
             raise SystemExit(1)
+
+
+    if (
+        (args.sim or args.platform == "a2a3sim") and args.spec_tokens is None
+        and args.start_pos is None and args.runtime_dir is None and args.golden_data is None
+        and not args.compile_only and (OPROJ_N_RANKS != 8 or S != 6)
+    ):
+        import subprocess
+        from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command
+
+        child_args = [
+            "--platform", "a2a3sim", "--device", ",".join(map(str, range(8))),
+            "--tp", "8", "--spec-tokens", "5", "--start-pos", "127", "--max-seq-len", "512",
+        ]
+        if args.enable_chip_swimlane:
+            child_args.extend(("--enable-chip-swimlane", str(args.enable_chip_swimlane)))
+        if args.dump_passes:
+            child_args.append("--dump-passes")
+        subprocess.run(validation_subprocess_command(*child_args), check=True)

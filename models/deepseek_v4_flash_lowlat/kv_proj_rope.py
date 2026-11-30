@@ -89,48 +89,52 @@ def kv_projection_ordered_tile(
     kv_partials = pl.create_tensor([KV_OK * t_matmul, HEAD_DIM], dtype=pl.FP32)
 
     # KV projection consumes the caller's readiness dependency.
+    projection_tiles = (HEAD_DIM // KV_N_TILE) * KV_OK * kv_m_groups
+    projection_workers = pl.min(projection_tiles, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
     with pl.spmd(
-        (HEAD_DIM // KV_N_TILE) * KV_OK * kv_m_groups,
+        projection_workers,
         name_hint="kv_proj_matmul",
         deps=[late_dep],
     ) as _kv_tid:
         # Weight reads bypass L2.
         pl.set_cache_policy(wkv, pl.CachePolicy.BYPASS)
-        kbg = pl.tile.get_block_idx()
-        kv_col0 = (kbg // (KV_OK * kv_m_groups)) * KV_N_TILE
-        kv_split = (kbg // kv_m_groups) % KV_OK
-        kv_k_base = ((kbg // kv_m_groups) % KV_OK) * KV_SPLIT_K_TILE
-        kv_m_group = kbg % kv_m_groups
-        for dense_t0 in pl.range(
-            kv_m_group * KV_DENSE_M_TILE, kv_full_rows, kv_m_groups * KV_DENSE_M_TILE
-        ):
-            dense_x0 = tile_base + dense_t0
-            dense_acc = pl.create_tensor([KV_DENSE_M_TILE, KV_N_TILE], dtype=pl.FP32)
-            for dense_k in pl.pipeline(0, KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
-                dense_d0 = kv_k_base + dense_k * KV_K_TILE
-                dense_x = x_view[
-                    dense_x0 : dense_x0 + KV_DENSE_M_TILE, dense_d0 : dense_d0 + KV_K_TILE
-                ]
-                dense_w = wkv[dense_d0 : dense_d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                dense_acc = pl.matmul_acc(dense_acc, dense_x, dense_w, init_cond=(dense_k == 0))
-            split_row = kv_split * t_matmul + dense_t0
-            kv_partials[split_row : split_row + KV_DENSE_M_TILE, kv_col0 : kv_col0 + KV_N_TILE] = dense_acc
-        for t0 in pl.range(kv_full_rows + kv_m_group * KV_M_TILE, t_matmul, kv_m_groups * KV_M_TILE):
-            kv_acc = pl.create_tensor([KV_M_TILE, KV_N_TILE], dtype=pl.FP32)
-            for db in pl.pipeline(KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
-                d0 = kv_k_base + db * KV_K_TILE
-                kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
-                x_t0 = tile_base + t0
-                kv_x_chunk_bf16 = pl.slice(
-                    x_view,
-                    [KV_M_TILE, KV_K_TILE],
-                    [x_t0, d0],
-                    valid_shape=[kv_rows, KV_K_TILE],
-                )
-                wkv_chunk = wkv[d0 : d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk, init_cond=(db == 0))
-            split_row = kv_split * t_matmul + t0
-            kv_partials[split_row : split_row + KV_M_TILE, kv_col0 : kv_col0 + KV_N_TILE] = kv_acc
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for kbg in pl.range(worker, projection_tiles, stride):
+            kv_col0 = (kbg // (KV_OK * kv_m_groups)) * KV_N_TILE
+            kv_split = (kbg // kv_m_groups) % KV_OK
+            kv_k_base = ((kbg // kv_m_groups) % KV_OK) * KV_SPLIT_K_TILE
+            kv_m_group = kbg % kv_m_groups
+            for dense_t0 in pl.range(
+                kv_m_group * KV_DENSE_M_TILE, kv_full_rows, kv_m_groups * KV_DENSE_M_TILE
+            ):
+                dense_x0 = tile_base + dense_t0
+                dense_acc = pl.create_tensor([KV_DENSE_M_TILE, KV_N_TILE], dtype=pl.FP32)
+                for dense_k in pl.pipeline(0, KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
+                    dense_d0 = kv_k_base + dense_k * KV_K_TILE
+                    dense_x = x_view[
+                        dense_x0 : dense_x0 + KV_DENSE_M_TILE, dense_d0 : dense_d0 + KV_K_TILE
+                    ]
+                    dense_w = wkv[dense_d0 : dense_d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
+                    dense_acc = pl.matmul_acc(dense_acc, dense_x, dense_w, init_cond=(dense_k == 0))
+                split_row = kv_split * t_matmul + dense_t0
+                kv_partials[split_row : split_row + KV_DENSE_M_TILE, kv_col0 : kv_col0 + KV_N_TILE] = dense_acc
+            for t0 in pl.range(kv_full_rows + kv_m_group * KV_M_TILE, t_matmul, kv_m_groups * KV_M_TILE):
+                kv_acc = pl.create_tensor([KV_M_TILE, KV_N_TILE], dtype=pl.FP32)
+                for db in pl.pipeline(KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
+                    d0 = kv_k_base + db * KV_K_TILE
+                    kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
+                    x_t0 = tile_base + t0
+                    kv_x_chunk_bf16 = pl.slice(
+                        x_view,
+                        [KV_M_TILE, KV_K_TILE],
+                        [x_t0, d0],
+                        valid_shape=[kv_rows, KV_K_TILE],
+                    )
+                    wkv_chunk = wkv[d0 : d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
+                    kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk, init_cond=(db == 0))
+                split_row = kv_split * t_matmul + t0
+                kv_partials[split_row : split_row + KV_M_TILE, kv_col0 : kv_col0 + KV_N_TILE] = kv_acc
 
     # Fixed split order, with an explicit complete-producer edge.
     # Every valid/padded row of every split plane is written above.

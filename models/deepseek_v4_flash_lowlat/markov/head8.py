@@ -34,8 +34,6 @@ def publish_base_rows(
     normalized_head: pl.Tensor[[32, D], pl.BF16],
     logit_row_indices: pl.Tensor[[32], pl.INT32],
     last_sampled: pl.Tensor[[1], pl.INT64],
-    num_sampled: pl.Tensor[[1], pl.INT32],
-    next_prefill: pl.Tensor[[1], pl.INT64],
     phase_epoch: pl.Tensor[[1], pl.INT32],
     hidden_window: pld.DistributedTensor[[2*M_TILE, D], pl.BF16],
     seed_window: pld.DistributedTensor[[2, 8], pl.INT64],
@@ -54,9 +52,7 @@ def publish_base_rows(
             used = pl.min(source,31)
             selected[row:row+1,:] = normalized_head[used:used+1,:]
     with pl.at(level=pl.Level.CORE_GROUP,name_hint="head8_select_seed", allow_early_resolve=True,deps=[normalized_ready]) as seeded:
-        token = pl.read(next_prefill,[0])
-        if pl.read(num_sampled,[0]) > 0:
-            token = pl.read(last_sampled,[0])
+        token = pl.read(last_sampled, [0])
         for col in pl.range(8):
             pl.write(seed,[0,col],pl.const(0,pl.INT64))
         pl.write(seed,[0,0],token)

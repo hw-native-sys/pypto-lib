@@ -297,6 +297,66 @@ HC_MIX_PARTIAL_ROWS=pl.dynamic("WAVE15_HC_MIX_PARTIAL_ROWS")
 HC_MIX_RMS_ROWS=pl.dynamic("WAVE15_HC_MIX_RMS_ROWS")
 
 
+@pl.jit.inline(auto_scope=False)
+def build_decode_route_tables(
+    indices: pl.Tensor[[T, ROUTE_ROW_PAD], pl.INT32],
+    weights: pl.Tensor[[T, ROUTE_ROW_PAD], pl.FP32],
+    x_norm_scale: pl.Tensor[[T, 1], pl.FP32],
+    active_tokens: pl.Scalar[pl.INDEX],
+    work_slot_2d: pl.Tensor[[1, WORK_SLOTS_PAD], pl.INT32],
+    work_rows_2d: pl.Tensor[[1, WORK_SLOTS_PAD], pl.INT32],
+    slot_expert: pl.Tensor[[N_SLOTS_B, IDX_PAD], pl.INT32],
+    recv_scale: pl.Tensor[[N_SLOTS_B, RECV_MAX], pl.FP32],
+    recv_w: pl.Tensor[[N_SLOTS_B, RECV_MAX], pl.FP32],
+    route_slot_row: pl.Tensor[[N_ROUTES, IDX_PAD], pl.INT32],
+):
+    """Build the compact routed and shared expert tables in the caller's scope."""
+    expert_slot = pl.tile.full([1, N_EXPERTS], dtype=pl.INT32, value=-1)
+    slots = pl.tile.full([1, WORK_SLOTS_PAD], dtype=pl.INT32, value=0)
+    rows = pl.tile.full([1, WORK_SLOTS_PAD], dtype=pl.INT32, value=0)
+    experts = pl.tile.full([N_SLOTS_B, IDX_PAD], dtype=pl.INT32, value=0)
+    scales = pl.tile.full([N_SLOTS_B, RECV_MAX], dtype=pl.FP32, value=0.0)
+    route_weights = pl.tile.full([N_SLOTS_B, RECV_MAX], dtype=pl.FP32, value=0.0)
+    route_rows = pl.tile.full([N_ROUTES, IDX_PAD], dtype=pl.INT32, value=0)
+    route_ids = pl.load(indices, [0, 0], [T, ROUTE_ROW_PAD])
+    input_weights = pl.load(weights, [0, 0], [T, ROUTE_ROW_PAD])
+    for col in pl.range(IDX_PAD):
+        pl.tile.write(experts, [SH_SLOT, col], pl.cast(SHARED_EID, pl.INT32))
+
+    next_slot = pl.cast(0, pl.INDEX)
+    for token in pl.range(active_tokens):
+        token_scale = pl.read(x_norm_scale, [token, 0])
+        for k in pl.range(TOPK):
+            expert_id = pl.tile.read(route_ids, [token, k])
+            expert_col = pl.cast(expert_id, pl.INDEX)
+            slot = pl.tile.read(expert_slot, [0, expert_col])
+            if slot < 0:
+                slot = pl.cast(next_slot, pl.INT32)
+                pl.tile.write(expert_slot, [0, expert_col], slot)
+                pl.tile.write(experts, [next_slot, 0], expert_id)
+                pl.tile.write(slots, [0, next_slot], slot)
+                next_slot = next_slot + 1
+            slot_row = pl.cast(slot, pl.INDEX)
+            count = pl.tile.read(rows, [0, slot_row])
+            count_col = pl.cast(count, pl.INDEX)
+            pl.tile.write(rows, [0, slot_row], pl.cast(count + 1, pl.INT32))
+            pl.tile.write(scales, [slot_row, count_col], token_scale)
+            pl.tile.write(route_weights, [slot_row, count_col], pl.tile.read(input_weights, [token, k]))
+            route = token * TOPK + k
+            pl.tile.write(route_rows, [route, 0], pl.cast(slot * RECV_MAX + count, pl.INT32))
+        # The shared expert takes this token ungated, at the same quant scale.
+        pl.tile.write(scales, [SH_SLOT, token], token_scale)
+        pl.tile.write(route_weights, [SH_SLOT, token], pl.cast(1.0, pl.FP32))
+    pl.tile.write(slots, [0, next_slot], pl.cast(SH_SLOT, pl.INT32))
+    pl.tile.write(rows, [0, next_slot], pl.cast(active_tokens, pl.INT32))
+    pl.store(slots, [0, 0], work_slot_2d)
+    pl.store(rows, [0, 0], work_rows_2d)
+    pl.store(experts, [0, 0], slot_expert)
+    pl.store(scales, [0, 0], recv_scale)
+    pl.store(route_weights, [0, 0], recv_w)
+    pl.store(route_rows, [0, 0], route_slot_row)
+
+
 @pl.jit.inline
 def gate_and_plan(
     hcx: pl.Tensor[[T,4,D],pl.FP32],
@@ -550,50 +610,10 @@ def gate_and_plan(
                     recv_flat[dst:dst+1,:]=x_norm_i8[wave:wave+1,:]
         else:
             wait_for_sort_rows(local_ready, epoch)
-            expert_slot = pl.tile.full([1, N_EXPERTS], dtype=pl.INT32, value=-1)
-            slots = pl.tile.full([1, WORK_SLOTS_PAD], dtype=pl.INT32, value=0)
-            rows = pl.tile.full([1, WORK_SLOTS_PAD], dtype=pl.INT32, value=0)
-            experts = pl.tile.full([N_SLOTS_B, IDX_PAD], dtype=pl.INT32, value=0)
-            scales = pl.tile.full([N_SLOTS_B, RECV_MAX], dtype=pl.FP32, value=0.0)
-            route_weights = pl.tile.full([N_SLOTS_B, RECV_MAX], dtype=pl.FP32, value=0.0)
-            route_rows = pl.tile.full([N_ROUTES, IDX_PAD], dtype=pl.INT32, value=0)
-            route_ids = pl.load(indices, [0, 0], [T, ROUTE_ROW_PAD])
-            input_weights = pl.load(weights, [0, 0], [T, ROUTE_ROW_PAD])
-            for col in pl.range(IDX_PAD):
-                pl.tile.write(experts, [SH_SLOT, col], pl.cast(SHARED_EID, pl.INT32))
-
-            next_slot = pl.cast(0, pl.INDEX)
-            for token in pl.range(active_tokens):
-                token_scale = pl.read(x_norm_scale, [token, 0])
-                for k in pl.range(TOPK):
-                    expert_id = pl.tile.read(route_ids, [token, k])
-                    expert_col = pl.cast(expert_id, pl.INDEX)
-                    slot = pl.tile.read(expert_slot, [0, expert_col])
-                    if slot < 0:
-                        slot = pl.cast(next_slot, pl.INT32)
-                        pl.tile.write(expert_slot, [0, expert_col], slot)
-                        pl.tile.write(experts, [next_slot, 0], expert_id)
-                        pl.tile.write(slots, [0, next_slot], slot)
-                        next_slot = next_slot + 1
-                    slot_row = pl.cast(slot, pl.INDEX)
-                    count = pl.tile.read(rows, [0, slot_row])
-                    count_col = pl.cast(count, pl.INDEX)
-                    pl.tile.write(rows, [0, slot_row], pl.cast(count + 1, pl.INT32))
-                    pl.tile.write(scales, [slot_row, count_col], token_scale)
-                    pl.tile.write(route_weights, [slot_row, count_col], pl.tile.read(input_weights, [token, k]))
-                    route = token * TOPK + k
-                    pl.tile.write(route_rows, [route, 0], pl.cast(slot * RECV_MAX + count, pl.INT32))
-                # The shared expert takes this token ungated, at the same quant scale.
-                pl.tile.write(scales, [SH_SLOT, token], token_scale)
-                pl.tile.write(route_weights, [SH_SLOT, token], pl.cast(1.0, pl.FP32))
-            pl.tile.write(slots, [0, next_slot], pl.cast(SH_SLOT, pl.INT32))
-            pl.tile.write(rows, [0, next_slot], pl.cast(active_tokens, pl.INT32))
-            pl.store(slots, [0, 0], work_slot_2d)
-            pl.store(rows, [0, 0], work_rows_2d)
-            pl.store(experts, [0, 0], slot_expert)
-            pl.store(scales, [0, 0], recv_scale)
-            pl.store(route_weights, [0, 0], recv_w)
-            pl.store(route_rows, [0, 0], route_slot_row)
+            build_decode_route_tables(
+                indices, weights, x_norm_scale, active_tokens, work_slot_2d,
+                work_rows_2d, slot_expert, recv_scale, recv_w, route_slot_row,
+            )
             publish_group(local_ready,my_rank)
             shared=SH_SLOT*RECV_MAX
             recv_flat[shared:shared+T,:]=x_norm_i8[0:T,:]
@@ -838,4 +858,8 @@ if __name__ == "__main__":
                       "--layer-id", str(args.layer_id), "--spec-tokens", "5"]
         if args.sim:
             child_args.append("--sim")
+        if args.enable_chip_swimlane:
+            child_args.extend(("--enable-chip-swimlane", str(args.enable_chip_swimlane)))
+        if args.dump_passes:
+            child_args.append("--dump-passes")
         subprocess.run(validation_subprocess_command(*child_args), check=True)

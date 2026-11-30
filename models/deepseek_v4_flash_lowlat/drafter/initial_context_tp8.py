@@ -10,6 +10,7 @@
 """Real logical context and five initial query positions for TP8 Drafter."""
 
 import pypto.language as pl
+from .config import BLOCK_SIZE, KV_ORI_BLOCK_NUM, FLASH
 from .device_metadata import history_ring_to_window
 from .qkv_proj_rope import rope_prepare
 from .kv_tp8 import draft_kv_projection_tp8,draft_kv_norm_tp8
@@ -23,6 +24,7 @@ from .entry import (
 
 T=DSPARK_MOE_TOKENS
 ROWS=128
+HEAD_DIM = FLASH.head_dim
 
 
 @pl.jit.inline(auto_scope=False)
@@ -41,7 +43,7 @@ def prepare_context_tp8(
     context_slots: pl.Tensor[[3,512],pl.INT64],
     wkv: pl.Tensor[[3,D,512],pl.BF16],
     gamma_ckv: pl.Tensor[[3,512],pl.BF16],
-    kv_caches: pl.InOut[pl.Tensor[[3,512,32,1,512],pl.BF16]],
+    kv_caches: pl.InOut[pl.Tensor[[3, KV_ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM],pl.BF16]],
     initial_hidden: pl.Out[pl.Tensor[[T,HC_MULT,D],pl.FP32]],
     query_token_ids: pl.Out[pl.Tensor[[T],pl.INT64]],
     prior_cycle_gate: pl.Scalar[pl.TASK_ID],
@@ -126,7 +128,7 @@ def prepare_context_tp8(
         ctx_projected=draft_kv_projection_tp8(main_x,wkv_layer,context_raw,ctx_rows,ctx_start,ctx_rows,ctx_seed)
         draft_kv_norm_tp8(context_raw,g_ckv_layer,context_cos_il,context_sin_signed,
                           context_swap,context_kv,ctx_rows,ctx_start,ctx_rows,ctx_projected)
-        flat_cache=pl.reshape(output_cache,[512*32,512])
+        flat_cache=pl.reshape(output_cache, [KV_ORI_BLOCK_NUM * BLOCK_SIZE, HEAD_DIM])
         with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_context_kv_commit"):
             for ctx_row in pl.range(128):
                 address=pl.read(context_slots,[layer,ctx_row])

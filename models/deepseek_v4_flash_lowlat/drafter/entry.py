@@ -679,9 +679,10 @@ def _dspark_drafter(
 ):
     """Run one local-query shard of the DSA-CP drafter.
 
-    Every rank in the four-rank group must provide the same number of local
-    ``target_hidden`` rows. Group position and slot metadata must contain exactly
-    four times that row count in rank-major order; padded rows use slot ``-1``.
+    Every rank in the context-parallel group provides the same number of local
+    ``target_hidden`` rows. The logical metadata extent is
+    ``DSPARK_CP_SIZE * local_rows`` in rank-major order. A larger backing bank may
+    be reused, and padding within the logical extent uses slot ``-1``.
     The context and group-query RoPE rows use the same rank-major order as their
     position metadata; local-query RoPE rows follow the local query order.
     Physical slots use one group-global block namespace replicated on all ranks.

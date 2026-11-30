@@ -351,26 +351,16 @@ def _apply_top_k_row(
                 tile_boundary_count = tile_boundary_count + pl.cast(lane_count_fp32, pl.INT32)
 
             if boundary_kept + tile_boundary_count <= boundary_keep_count:
-                keep_mask = pl.cmp(mask_scores, boundary, cmp_type=5)
-                reject_mask = pl.cmp(mask_scores, boundary, cmp_type=2)
-                kept_scores = pl.mul(mask_scores, keep_mask)
-                rejected_scores = pl.mul(reject_mask, FP32_NEG_INF)
-                filtered_scores = pl.add(kept_scores, rejected_scores)
-                filtered_flat = pl.reshape(filtered_scores, [1, SAMPLE_ROW_WIDTH_TILE])
-                scaled_logits[row : row + 1, mask_start : mask_start + SAMPLE_ROW_WIDTH_TILE] = (
-                    filtered_flat
-                )
+                values = pl.load(scaled_logits, [row, mask_start], [1, SAMPLE_ROW_WIDTH_TILE])
+                keep = pl.tile.cmps(values, boundary, cmp_type=5)
+                filtered = pl.tile.select(keep, values, FP32_NEG_INF)
+                pl.store(filtered, [row, mask_start], scaled_logits)
                 boundary_kept = boundary_kept + tile_boundary_count
             elif boundary_kept >= boundary_keep_count:
-                keep_mask = pl.cmp(mask_scores, boundary, cmp_type=4)
-                reject_mask = pl.cmp(mask_scores, boundary, cmp_type=3)
-                kept_scores = pl.mul(mask_scores, keep_mask)
-                rejected_scores = pl.mul(reject_mask, FP32_NEG_INF)
-                filtered_scores = pl.add(kept_scores, rejected_scores)
-                filtered_flat = pl.reshape(filtered_scores, [1, SAMPLE_ROW_WIDTH_TILE])
-                scaled_logits[row : row + 1, mask_start : mask_start + SAMPLE_ROW_WIDTH_TILE] = (
-                    filtered_flat
-                )
+                values = pl.load(scaled_logits, [row, mask_start], [1, SAMPLE_ROW_WIDTH_TILE])
+                keep = pl.tile.cmps(values, boundary, cmp_type=4)
+                filtered = pl.tile.select(keep, values, FP32_NEG_INF)
+                pl.store(filtered, [row, mask_start], scaled_logits)
             else:
                 for mask_lane in pl.range(SAMPLE_ROW_WIDTH_TILE):
                     mask_row = mask_lane // 32
@@ -1114,6 +1104,9 @@ def build_tensor_specs_sampling(temperature=None, top_k=None):
         generator = torch.Generator().manual_seed(20260821)
         logits = torch.randn(SAMPLE_ROWS, VOCAB, generator=generator, dtype=torch.float32)
         logits[0, 7] = 20.0
+        if SAMPLE_ROWS > 1:
+            # Temperature 0.3 overflows this rejected lane to negative infinity.
+            logits[1, -1] = -3.0e38
         if SAMPLE_ROWS > 2:
             logits[2].zero_()
         if SAMPLE_ROWS > 3:
@@ -1494,7 +1487,8 @@ if __name__ == "__main__":
         single_device=('sampling',),
         automatic=('lm', 'sampling'),
         standalone_options={
-            "lm": {"--golden-data", "--tp", "--dp", "--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane"},
+            "lm": {"--tp", "--dp", "--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane"},
             "sampling": {"--temperature", "--top-k", "--enable-l2-swimlane"},
         },
+        default_options={"lm": {"--golden-data"}},
     )

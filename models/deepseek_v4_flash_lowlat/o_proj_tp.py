@@ -944,6 +944,12 @@ def o_proj_hc_test(
     upstream = pl.system.task_dummy(deps=[])
     o_proj_hc_core(o_packed, upstream, wo_a_shard, wo_b_shard, wo_b_scale,
                    x_hc, post, comb, x_out, reduce_window, reduce_signal, sync_signal, rank, pl.const(1, pl.INT32))
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="oproj_hc_signal_clear"):
+        _completion = pl.read(x_out, [0, 0, 0])
+        zero = pl.cast(0, pl.INT32)
+        for row in pl.range(N_RANKS):
+            pl.write(reduce_signal, [row, 0], zero)
+            pl.write(sync_signal, [row, 0], zero)
     return x_out
 
 

@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Decode KV compressors and their numerical references."""
 
+from functools import partial
+
 import pypto.language as pl
 
 
@@ -1490,7 +1492,8 @@ def golden_compressor_ratio128(tensors):
     tensors["cmp_kv_cache"][:] = cmp_kv_cache
 
 
-def compare_compressor_kv(actual, expected, *, inputs, **kwargs):
+def compare_compressor_kv(actual, expected, *, inputs, ratio=RATIO128_COMPRESS_RATIO,
+                          mapping_name="cmp_slot_mapping", **kwargs):
     """Leave pure-Out rows unconstrained only for an input-proved empty write set."""
     import torch
     from golden import ratio_allclose
@@ -1498,12 +1501,12 @@ def compare_compressor_kv(actual, expected, *, inputs, **kwargs):
     if actual.shape != expected.shape:
         return False, "Compressor KV output shapes differ"
     positions = inputs.get("position_ids")
-    mapping = inputs.get("cmp_slot_mapping")
+    mapping = inputs.get(mapping_name)
     if positions is None or mapping is None or tuple(positions.shape) != (B, S):
         return False, "Missing or incompatible compressor position/mapping inputs"
     if positions.shape != mapping.shape:
         return False, "Compressor position and slot-mapping shapes differ"
-    boundaries = (positions.cpu().to(torch.int64) + 1).remainder(RATIO128_COMPRESS_RATIO) == 0
+    boundaries = (positions.cpu().to(torch.int64) + 1).remainder(ratio) == 0
     writes = boundaries & (mapping.cpu() >= 0)
     if not bool(writes.any()):
         if not bool(torch.isnan(expected).all()):
@@ -2046,7 +2049,7 @@ def validate_ratio4():
             rtol=1e-3,
             atol=1e-3,
             compare_fn={
-                "kv":          ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0, ignore_nan=True),
+                "kv": partial(compare_compressor_kv, ratio=RATIO4_COMPRESS_RATIO),
                 "compress_state":    ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
                 "cmp_kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0),
             },
@@ -2159,7 +2162,7 @@ def validate_indexer():
             rtol=1e-3,
             atol=1e-3,
             compare_fn={
-                "kv":          ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0, ignore_nan=True),
+                "kv": partial(compare_compressor_kv, ratio=INDEXER_COMPRESS_RATIO, mapping_name="idx_slot_mapping"),
                 "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
                 **indexer_cache_compare_fn(),
             },
