@@ -10,18 +10,18 @@
 """V4.1 DSpark five-step Markov sampling."""
 
 import pypto.language as pl
-import pypto.language.distributed as pld
 import torch
 
 from config import (
-    B_DYN, DP_SIZE, MOE_TOKENS, DECODE_SEQ,
+    B_DYN, DP_SIZE, DECODE_SEQ,
     DSPARK_MARKOV_RANK, DSPARK_QUERY_WIDTH,
     EP_SIZE, FLASH, DECODE_BATCH,
     SUPPORTED_EP_SIZES, SUPPORTED_LM_HEAD_TP_SIZES, LM_HEAD_TP_SIZE,
 )
-from lm_head import VOCAB_PER_TP, clear_lm_head_signals, lm_head
-from rmsnorm import rms_norm
-from hc import hc_head
+from decode_metadata import (
+    STATE_ANCHOR, STATE_DRAFT_COUNT, STATE_GENERATION, STATE_LIMIT, STATE_META_WIDTH,
+    STATE_PROPOSAL_START, STATE_VALID,
+)
 from sample import (
     ARGMAX_BLOCK_TILE, ARGMAX_WIDTH_TILE, CATEGORICAL_WIDTH_TILE, PROPOSAL_STREAM, SAMPLING_EPS,
     PROPOSAL_BLOCKS_PER_PANEL, PROPOSAL_MASS_STRIDE, PROPOSAL_PANEL_WIDTH,
@@ -34,7 +34,6 @@ PROPOSAL_PARAMS_DYN = pl.dynamic("MARKOV_PROPOSAL_PARAMS")
 
 # model config
 D = FLASH.hidden_size
-HC_MULT = FLASH.hc_mult
 VOCAB = FLASH.vocab_size
 MARKOV_RANK = DSPARK_MARKOV_RANK
 
@@ -50,6 +49,7 @@ ONE_HOT_TILE = 1280
 DRAFT_STATE_STRIDE = 16
 PARTIAL_STRIDE = 16
 PARTIAL_TILE = 64 * PARTIAL_STRIDE
+PROPOSAL_OWNER_TILE = (DECODE_BATCH + 15) // 16 * 16
 
 if (D, MARKOV_RANK, DSPARK_QUERY_WIDTH) != (5120, 256, 5):
     raise ValueError("Markov recurrence requires hidden_size=5120, rank=256, and five steps")
@@ -121,47 +121,58 @@ def _store_markov_confidence(
 
 
 @pl.jit.incore(level=pl.Level.AIC)
-def _markov_greedy_cube(
-    logits: pl.Tensor,
-    embed: pl.Out[pl.Tensor],
-    w2: pl.Tensor,
-    partials: pl.Out[pl.Tensor],
+def _markov_proposal_cube(
+    base: pl.Tensor,
     hidden: pl.Tensor,
-    w1: pl.Tensor,
+    anchor_ids: pl.Tensor,
+    markov_w1: pl.Tensor,
+    markov_w2: pl.Tensor,
     confidence_weight: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    seeds: pl.Tensor,
+    first_positions: pl.Tensor,
+    embedding: pl.Out[pl.Tensor],
+    scores: pl.Out[pl.Tensor],
+    scores_grid: pl.Tensor,
+    filtered: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    row_stats: pl.Out[pl.Tensor],
+    partial_maxima: pl.Out[pl.Tensor],
+    masses: pl.Out[pl.Tensor],
     draft_state: pl.Out[pl.Tensor],
     confidence_state: pl.Out[pl.Tensor],
-    ids: pl.Out[pl.Tensor],
-    probs: pl.Out[pl.Tensor],
-    anchors: pl.Tensor,
-    distribution: pl.Out[pl.Tensor],
+    draft_ids: pl.Out[pl.Tensor],
+    confidences: pl.Out[pl.Tensor],
+    proposal_probs: pl.Out[pl.Tensor],
     route: pl.Tensor[[16], pl.INT32],
 ):
     pl.func_attr({"split_aiv": True})
-    peer = pl.system.import_peer_buffer(name="markov_bias", peer_func="_markov_greedy_vector")
+    peer = pl.system.import_peer_buffer(name="markov_bias", peer_func="_markov_proposal_vector")
     pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
     route_value = pl.read(route, [0])
     if route_value == 0:
         block = pl.tile.get_block_idx()
         blocks = pl.tile.get_block_num()
-        batch = pl.tensor.dim(anchors, 0)
+        batch = pl.tensor.dim(anchor_ids, 0)
         # Reuse the first two W2 panels across all five steps.
-        first_weight = pl.load(w2, [block * VOCAB_TILE, 0], [VOCAB_TILE, 256], target_memory=pl.Mem.Mat)
-        second_weight = pl.load(w2, [(block + blocks) * VOCAB_TILE, 0], [VOCAB_TILE, 256], target_memory=pl.Mem.Mat)
+        first_weight = pl.load(markov_w2, [block * VOCAB_TILE, 0], [VOCAB_TILE, 256], target_memory=pl.Mem.Mat)
+        second_weight = pl.load(markov_w2, [(block + blocks) * VOCAB_TILE, 0], [VOCAB_TILE, 256], target_memory=pl.Mem.Mat)
         pl.system.cacheinvalid()
         pl.system.fence()
         pl.system.syncall(core_type=pl.KernelType.MIX)
         pl.system.cacheinvalid()
         for step in pl.range(DSPARK_QUERY_WIDTH):
             for first in pl.range(0, batch, 16):
-                embed_l1 = pl.load(embed, [first, 0], [16, 256], target_memory=pl.Mem.Mat)
+                embed_l1 = pl.load(embedding, [first, 0], [16, 256], target_memory=pl.Mem.Mat)
                 full_left = pl.tile.extract(embed_l1, 0, 0, [16, 256], target_memory=pl.Mem.Left)
                 _send_markov_bias(full_left, first_weight)
                 _send_markov_bias(full_left, second_weight)
                 for wave in pl.pipeline((VOCAB // VOCAB_TILE + blocks - 1 - block) // blocks - 2, stage=2):
-                    panel = block + (wave + 2) * blocks
-                    col = panel * VOCAB_TILE
-                    panel_l1 = pl.load(w2, [col, 0], [VOCAB_TILE, 256], target_memory=pl.Mem.Mat)
+                    panel_index = block + (wave + 2) * blocks
+                    col = panel_index * VOCAB_TILE
+                    panel_l1 = pl.load(markov_w2, [col, 0], [VOCAB_TILE, 256], target_memory=pl.Mem.Mat)
                     _send_markov_bias(full_left, panel_l1)
             pl.system.cacheinvalid()
             pl.system.fence()
@@ -171,25 +182,146 @@ def _markov_greedy_cube(
         pl.system.fence()
         pl.system.syncall(core_type=pl.KernelType.MIX)
         pl.system.cacheinvalid()
-    return ids
+    else:
+        block = pl.tile.get_block_idx()
+        blocks = pl.tile.get_block_num()
+        padded = pl.tensor.dim(embedding, 0)
+        # Keep two vocabulary panels in L1 across the five dependent steps.
+        first_weight = pl.load(markov_w2, [block * VOCAB_TILE, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat)
+        second_weight = pl.load(markov_w2, [(block + blocks) * VOCAB_TILE, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat)
+        for step in pl.range(DSPARK_QUERY_WIDTH):
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+            pl.system.cacheinvalid()
+            for row in pl.range(0, padded, 16):
+                left = pl.load(embedding, [row, 0], [16, MARKOV_RANK], target_memory=pl.Mem.Mat)
+                left_l0 = pl.tile.extract(left, 0, 0, [16, MARKOV_RANK], target_memory=pl.Mem.Left)
+                _send_markov_bias(left_l0, first_weight)
+                _send_markov_bias(left_l0, second_weight)
+                for wave in pl.pipeline((VOCAB // VOCAB_TILE + blocks - 1 - block) // blocks - 2, stage=2):
+                    col = (block + (wave + 2) * blocks) * VOCAB_TILE
+                    panel = pl.load(markov_w2, [col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                    _send_markov_bias(left_l0, panel)
+        pl.system.cacheinvalid()
+        pl.system.fence()
+        pl.system.syncall(core_type=pl.KernelType.MIX)
+        pl.system.cacheinvalid()
+    return draft_ids
+
+
+@pl.jit.inline
+def _publish_markov_probabilities(
+    weights: pl.Tensor, stats: pl.Tensor, draft_state: pl.Tensor, probabilities: pl.Tensor,
+    temps: pl.Tensor, batch: pl.Scalar[pl.INDEX], worker: pl.Scalar[pl.INDEX],
+    workers: pl.Scalar[pl.INDEX], step: pl.Scalar[pl.INDEX],
+    probability_rows: pl.Tensor, publish_to_state: pl.constexpr,
+):
+    chunks = VOCAB // ARGMAX_BLOCK_TILE
+    # Each request owns a disjoint group of AIVs and assigns them disjoint vocabulary panels.
+    for request in pl.range(worker % pl.max(batch, 1), batch, workers):
+        output_row = pl.read(probability_rows, [request])
+        if output_row >= 0:
+            lanes = pl.max(1, (workers + batch - 1 - request) // batch)
+            first = worker // batch
+            if pl.read(temps, [request * DECODE_SEQ]) >= SAMPLING_EPS:
+                divisor = pl.read(stats, [request, 0])
+                for chunk in pl.range(first, chunks, lanes):
+                    col = chunk * ARGMAX_BLOCK_TILE
+                    raw = weights[request : request + 1, col : col + ARGMAX_BLOCK_TILE]
+                    values = pl.div(raw, divisor)
+                    dest = step * VOCAB + col
+                    if publish_to_state:
+                        words = pl.reinterpret_view(values, pl.INT32)
+                        state_column = STATE_PROPOSAL_START + dest
+                        probabilities[output_row : output_row + 1, state_column : state_column + ARGMAX_BLOCK_TILE] = words
+                    else:
+                        probabilities[output_row : output_row + 1, dest : dest + ARGMAX_BLOCK_TILE] = values
+            else:
+                token = pl.read(draft_state, [request, step * DRAFT_STATE_STRIDE])
+                for chunk in pl.range(first, chunks, lanes):
+                    col = chunk * ARGMAX_BLOCK_TILE
+                    values = pl.full([1, ARGMAX_BLOCK_TILE], dtype=pl.FP32, value=0.0)
+                    if token >= col and token < col + ARGMAX_BLOCK_TILE:
+                        pl.write(values, [0, token - col], 1.0)
+                    dest = step * VOCAB + col
+                    if publish_to_state:
+                        words = pl.reinterpret_view(values, pl.INT32)
+                        state_column = STATE_PROPOSAL_START + dest
+                        probabilities[output_row : output_row + 1, state_column : state_column + ARGMAX_BLOCK_TILE] = words
+                    else:
+                        probabilities[output_row : output_row + 1, dest : dest + ARGMAX_BLOCK_TILE] = values
+    return probabilities
+
+
+@pl.jit.inline(auto_scope=False)
+def _publish_markov_outputs(
+    draft_state: pl.Tensor,
+    confidence_state: pl.Tensor,
+    draft_ids: pl.Out[pl.Tensor],
+    confidences: pl.Out[pl.Tensor],
+    batch: pl.Scalar[pl.INDEX],
+    worker: pl.Scalar[pl.INDEX],
+    workers: pl.Scalar[pl.INDEX],
+):
+    """Pack the aligned per-step records into draft IDs and confidences."""
+    # Eight rows of five output words give disjoint aligned output ranges.
+    for first_row in pl.range(worker * 8, batch, workers * 8):
+        rows = pl.min(8, batch - first_row)
+        draft_tile = pl.load(draft_state, [first_row, 0], [8, 80], valid_shape=[rows, 80], target_memory=pl.Mem.Vec)
+        draft_rows_full = pl.tile.set_validshape(draft_tile, 8, 80)
+        draft_rows = pl.reshape(draft_rows_full, [640])
+        conf_tile = pl.load(confidence_state, [first_row, 0], [8, 80], valid_shape=[rows, 80], target_memory=pl.Mem.Vec)
+        confidence_rows_full = pl.tile.set_validshape(conf_tile, 8, 80)
+        confidence_rows = pl.reshape(confidence_rows_full, [640])
+        pack_i = pl.create_tile([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+        pack_c = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            pack_mask = pl.reg.active_mask(5, lanes=64)
+            lane_idx = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+            col_idx = pl.reg.muls(lane_idx, 16, pack_mask)
+            for publish_row in pl.hardware_loop(rows):
+                pack_offset = pl.reg.adds(col_idx, pl.cast(publish_row * 80, pl.UINT32), pack_mask)
+                draft_values = pl.reg.gather(draft_rows, pack_offset, pack_mask)
+                conf_values = pl.reg.gather(confidence_rows, pack_offset, pack_mask)
+                _draft = pl.reg.store(pack_i, publish_row * 8, draft_values, pack_mask)
+                _conf = pl.reg.store(pack_c, publish_row * 8, conf_values, pack_mask)
+        draft_ids = pl.store(pl.tile.set_validshape(pl.reshape(pack_i, [8, 8]), rows, 5), [first_row, 0], draft_ids)
+        confidences = pl.store(pl.tile.set_validshape(pl.reshape(pack_c, [8, 8]), rows, 5), [first_row, 0], confidences)
+    return draft_ids, confidences
 
 
 @pl.jit.incore(level=pl.Level.AIV)
-def _markov_greedy_vector(
-    logits: pl.Tensor,
-    embed: pl.Out[pl.Tensor],
-    w2: pl.Tensor,
-    partials: pl.Out[pl.Tensor],
+def _markov_proposal_vector(
+    base: pl.Tensor,
     hidden: pl.Tensor,
-    w1: pl.Tensor,
+    anchor_ids: pl.Tensor,
+    markov_w1: pl.Tensor,
+    markov_w2: pl.Tensor,
     confidence_weight: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    seeds: pl.Tensor,
+    first_positions: pl.Tensor,
+    embedding: pl.Out[pl.Tensor],
+    scores: pl.Out[pl.Tensor],
+    scores_grid: pl.Tensor,
+    filtered: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    row_stats: pl.Out[pl.Tensor],
+    partial_maxima: pl.Out[pl.Tensor],
+    partials: pl.Out[pl.Tensor],
+    masses: pl.Out[pl.Tensor],
     draft_state: pl.Out[pl.Tensor],
+    greedy_drafts: pl.Out[pl.Tensor],
     confidence_state: pl.Out[pl.Tensor],
-    ids: pl.Out[pl.Tensor],
-    probs: pl.Out[pl.Tensor],
-    anchors: pl.Tensor,
-    distribution: pl.Out[pl.Tensor],
+    draft_ids: pl.Out[pl.Tensor],
+    confidences: pl.Out[pl.Tensor],
+    proposal_probs: pl.InOut[pl.Tensor],
+    probability_rows: pl.Tensor,
     route: pl.Tensor[[16], pl.INT32],
+    publish_to_state: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     ring = pl.system.reserve_buffer(name="markov_bias", size=MARKOV_RING_BYTES)
@@ -200,12 +332,12 @@ def _markov_greedy_vector(
         blocks = pl.tile.get_block_num()
         lane = pl.tile.get_subblock_idx()
         worker = block * 2 + lane
-        batch = pl.tensor.dim(anchors, 0)
-        padded_rows = pl.tensor.dim(embed, 0)
+        batch = pl.tensor.dim(anchor_ids, 0)
+        padded_rows = pl.tensor.dim(embedding, 0)
         for row in pl.range(worker, padded_rows, blocks * 2):
-            token = pl.read(anchors, [pl.min(row, batch - 1)])
-            initial = pl.load(w1, [token, 0], [1, 256], target_memory=pl.Mem.Vec)
-            embed = pl.store(initial, [row, 0], embed)
+            anchor_token = pl.read(anchor_ids, [pl.min(row, batch - 1)])
+            initial = pl.load(markov_w1, [anchor_token, 0], [1, 256], target_memory=pl.Mem.Vec)
+            embedding = pl.store(initial, [row, 0], embedding)
         pl.system.barrier(pipe=pl.PipeType.ALL)
         pl.system.cacheinvalid()
         pl.system.fence()
@@ -215,7 +347,7 @@ def _markov_greedy_vector(
             # High-numbered lanes compute confidence from the preceding embedding.
             for row in pl.range(blocks * 2 - 1 - worker, batch, blocks * 2):
                 confidence_state = _store_markov_confidence(
-                    hidden, embed, confidence_weight,
+                    hidden, embedding, confidence_weight,
                     confidence_state, row, step,
                 )
             for first in pl.range(0, batch, 16):
@@ -235,19 +367,19 @@ def _markov_greedy_vector(
                     for panel in pl.range(block, VOCAB // VOCAB_TILE, blocks):
                         col = panel * VOCAB_TILE
                         logit_col = step * VOCAB + col
-                        base = pl.load(logits, [row0, logit_col], [8, VOCAB_TILE], valid_shape=[valid, VOCAB_TILE], target_memory=pl.Mem.Vec)
+                        base_tile = pl.load(base, [row0, logit_col], [8, VOCAB_TILE], valid_shape=[valid, VOCAB_TILE], target_memory=pl.Mem.Vec)
                         bias = pl.system.tpop_from_aic(shape=[8, VOCAB_TILE], dtype=pl.FP32, split=1, id=0)
-                        base_full = pl.tile.set_validshape(base, 8, VOCAB_TILE)
-                        summed = pl.add(base_full, bias)
+                        base_full = pl.tile.set_validshape(base_tile, 8, VOCAB_TILE)
+                        panel_sum = pl.add(base_full, bias)
                         pl.system.tfree_to_aic(bias, id=0)
-                        panel_scores = pl.reshape(summed, [8 * VOCAB_TILE])
-                        start = pl.cast(col, pl.INT32)
+                        panel_scores = pl.reshape(panel_sum, [8 * VOCAB_TILE])
+                        first_token_id = pl.cast(col, pl.INT32)
                         with pl.reg_scope():
                             score_mask = pl.reg.full_mask(lanes=64)
                             for score_row in pl.hardware_loop(valid):
                                 best = pl.reg.load(best_tile, score_row * 64, lanes=64)
                                 winner = pl.reg.load(id_tile, score_row * 64, lanes=64)
-                                token_col = pl.reg.index_gen(start, lanes=64, dtype=pl.INT32)
+                                token_col = pl.reg.index_gen(first_token_id, lanes=64, dtype=pl.INT32)
                                 for seg in pl.hardware_loop(VOCAB_TILE // 64):
                                     score = pl.reg.load(panel_scores, score_row * VOCAB_TILE + seg * 64, lanes=64)
                                     better = pl.reg.compare(score, best, score_mask, predicate="gt")
@@ -299,10 +431,10 @@ def _markov_greedy_vector(
                     active = pl.reg.active_mask(blocks, lanes=64)
                     winner_out = pl.reg.active_mask(16, lanes=64)
                     ix = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-                    offsets = pl.reg.muls(ix, PARTIAL_STRIDE, winner_mask)
-                    score_words = pl.reg.gather(block_results, offsets, active)
+                    partial_offsets = pl.reg.muls(ix, PARTIAL_STRIDE, winner_mask)
+                    score_words = pl.reg.gather(block_results, partial_offsets, active)
                     vals = pl.reg.interpret_cast(score_words, dtype=pl.FP32)
-                    id_offsets = pl.reg.adds(offsets, 8, winner_mask)
+                    id_offsets = pl.reg.adds(partial_offsets, 8, winner_mask)
                     candidates = pl.reg.gather(block_results, id_offsets, active)
                     high = pl.reg.reduce_max(vals, active)
                     global_max = pl.reg.broadcast(high, lanes=64, dtype=pl.FP32)
@@ -314,212 +446,44 @@ def _markov_greedy_vector(
                     _id = pl.reg.store(token_tile, 0, token_reg, winner_out)
                 token_view = pl.reshape(token_tile, [1, 64])
                 token_line = pl.tile.set_validshape(token_view, 1, 16)
-                draft_state = pl.store(token_line, [row, step * 16], draft_state)
+                greedy_drafts = pl.store(token_line, [row, step * 16], greedy_drafts)
                 if step + 1 < DSPARK_QUERY_WIDTH:
                     next_id = pl.tile.read(token_tile, [0])
-                    next_e = pl.load(w1, [next_id, 0], [1, 256], target_memory=pl.Mem.Vec)
-                    embed = pl.store(next_e, [row, 0], embed)
+                    next_e = pl.load(markov_w1, [next_id, 0], [1, 256], target_memory=pl.Mem.Vec)
+                    embedding = pl.store(next_e, [row, 0], embedding)
             pl.system.barrier(pipe=pl.PipeType.ALL)
             pl.system.cacheinvalid()
             pl.system.fence()
             pl.system.syncall(core_type=pl.KernelType.MIX)
             pl.system.cacheinvalid()
-        tiles_per_row = VOCAB // ONE_HOT_TILE
-        for chunk in pl.range(worker, batch * DSPARK_QUERY_WIDTH * tiles_per_row, blocks * 2):
-            row = chunk // (DSPARK_QUERY_WIDTH * tiles_per_row)
-            step_id = chunk // tiles_per_row % DSPARK_QUERY_WIDTH
-            col = chunk % tiles_per_row * ONE_HOT_TILE
-            chosen_id = pl.read(draft_state, [row, step_id * 16])
-            one_hot = pl.full([1, ONE_HOT_TILE], dtype=pl.FP32, value=0.0)
-            if chosen_id >= col and chosen_id < col + ONE_HOT_TILE:
-                pl.write(one_hot, [0, chosen_id - col], 1.0)
-            dst = step_id * VOCAB + col
-            distribution[row : row + 1, dst : dst + ONE_HOT_TILE] = one_hot
-        # Eight rows of five output words give disjoint aligned output ranges.
-        for first_row in pl.range(worker * 8, batch, blocks * 16):
-            rows = pl.min(8, batch - first_row)
-            draft_tile = pl.load(draft_state, [first_row, 0], [8, 80], valid_shape=[rows, 80], target_memory=pl.Mem.Vec)
-            draft_rows_full = pl.tile.set_validshape(draft_tile, 8, 80)
-            draft_rows = pl.reshape(draft_rows_full, [640])
-            conf_tile = pl.load(confidence_state, [first_row, 0], [8, 80], valid_shape=[rows, 80], target_memory=pl.Mem.Vec)
-            confidence_rows_full = pl.tile.set_validshape(conf_tile, 8, 80)
-            confidence_rows = pl.reshape(confidence_rows_full, [640])
-            pack_i = pl.create_tile([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-            pack_c = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-            with pl.reg_scope():
-                pack_mask = pl.reg.active_mask(5, lanes=64)
-                lane_idx = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-                col_idx = pl.reg.muls(lane_idx, 16, pack_mask)
-                for publish_row in pl.hardware_loop(rows):
-                    pack_offset = pl.reg.adds(col_idx, pl.cast(publish_row * 80, pl.UINT32), pack_mask)
-                    draft_values = pl.reg.gather(draft_rows, pack_offset, pack_mask)
-                    conf_values = pl.reg.gather(confidence_rows, pack_offset, pack_mask)
-                    _draft = pl.reg.store(pack_i, publish_row * 8, draft_values, pack_mask)
-                    _conf = pl.reg.store(pack_c, publish_row * 8, conf_values, pack_mask)
-            ids = pl.store(pl.tile.set_validshape(pl.reshape(pack_i, [8, 8]), rows, 5), [first_row, 0], ids)
-            probs = pl.store(pl.tile.set_validshape(pl.reshape(pack_c, [8, 8]), rows, 5), [first_row, 0], probs)
+        if pl.read(route, [1]) != 0:
+            tiles_per_row = VOCAB // ONE_HOT_TILE
+            for chunk in pl.range(worker, batch * DSPARK_QUERY_WIDTH * tiles_per_row, blocks * 2):
+                row = chunk // (DSPARK_QUERY_WIDTH * tiles_per_row)
+                output_row = pl.read(probability_rows, [row])
+                if output_row >= 0:
+                    step_id = chunk // tiles_per_row % DSPARK_QUERY_WIDTH
+                    col = chunk % tiles_per_row * ONE_HOT_TILE
+                    chosen_id = pl.read(greedy_drafts, [row, step_id * 16])
+                    one_hot = pl.full([1, ONE_HOT_TILE], dtype=pl.FP32, value=0.0)
+                    if chosen_id >= col and chosen_id < col + ONE_HOT_TILE:
+                        pl.write(one_hot, [0, chosen_id - col], 1.0)
+                    dst = step_id * VOCAB + col
+                    if publish_to_state:
+                        words = pl.reinterpret_view(one_hot, pl.INT32)
+                        state_column = STATE_PROPOSAL_START + dst
+                        proposal_probs[output_row : output_row + 1, state_column : state_column + ONE_HOT_TILE] = words
+                    else:
+                        proposal_probs[output_row : output_row + 1, dst : dst + ONE_HOT_TILE] = one_hot
+        draft_ids, confidences = _publish_markov_outputs(
+            greedy_drafts, confidence_state, draft_ids, confidences, batch, worker, blocks * 2,
+        )
         pl.system.barrier(pipe=pl.PipeType.ALL)
         pl.system.cacheinvalid()
         pl.system.fence()
         pl.system.syncall(core_type=pl.KernelType.MIX)
         pl.system.cacheinvalid()
-    return probs
-
-
-@pl.jit.incore(level=pl.Level.CORE_GROUP)
-def _markov_greedy_group(
-    logits: pl.Tensor,
-    embed: pl.Out[pl.Tensor],
-    w2: pl.Tensor,
-    partials: pl.Out[pl.Tensor],
-    hidden: pl.Tensor,
-    w1: pl.Tensor,
-    confidence_weight: pl.Tensor,
-    draft_state: pl.Out[pl.Tensor],
-    confidence_state: pl.Out[pl.Tensor],
-    ids: pl.Out[pl.Tensor],
-    probs: pl.Out[pl.Tensor],
-    anchors: pl.Tensor,
-    distribution: pl.Out[pl.Tensor],
-    route: pl.Tensor[[16], pl.INT32],
-):
-    ids = _markov_greedy_cube(
-        logits, embed, w2, partials,
-        hidden, w1, confidence_weight,
-        draft_state, confidence_state, ids, probs, anchors, distribution, route,
-    )
-    probs = _markov_greedy_vector(
-        logits, embed, w2, partials,
-        hidden, w1, confidence_weight,
-        draft_state, confidence_state, ids, probs, anchors, distribution, route,
-    )
-    return ids, probs, distribution
-
-
-@pl.jit.incore(level=pl.Level.AIC)
-def _markov_proposal_cube(
-    base: pl.Tensor,
-    hidden: pl.Tensor,
-    anchor_ids: pl.Tensor,
-    markov_w1: pl.Tensor,
-    markov_w2: pl.Tensor,
-    confidence_weight: pl.Tensor,
-    temperatures: pl.Tensor,
-    top_ks: pl.Tensor,
-    top_ps: pl.Tensor,
-    seeds: pl.Tensor,
-    first_positions: pl.Tensor,
-    embedding: pl.Out[pl.Tensor],
-    scores: pl.Out[pl.Tensor],
-    scores_grid: pl.Tensor,
-    filtered: pl.Out[pl.Tensor],
-    weights: pl.Out[pl.Tensor],
-    row_stats: pl.Out[pl.Tensor],
-    partial_maxima: pl.Out[pl.Tensor],
-    masses: pl.Out[pl.Tensor],
-    draft_state: pl.Out[pl.Tensor],
-    confidence_state: pl.Out[pl.Tensor],
-    draft_ids: pl.Out[pl.Tensor],
-    confidences: pl.Out[pl.Tensor],
-    proposal_probs: pl.Out[pl.Tensor],
-    route: pl.Tensor[[16], pl.INT32],
-):
-    pl.func_attr({"split_aiv": True})
-    peer = pl.system.import_peer_buffer(name="markov_score_bias", peer_func="_markov_proposal_vector")
-    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
-    route_value = pl.read(route, [0])
-    if route_value == 1:
-        block = pl.tile.get_block_idx()
-        blocks = pl.tile.get_block_num()
-        padded = pl.tensor.dim(embedding, 0)
-        # Keep two vocabulary panels in L1 across the five dependent steps.
-        first_weight = pl.load(markov_w2, [block * VOCAB_TILE, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat)
-        second_weight = pl.load(markov_w2, [(block + blocks) * VOCAB_TILE, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat)
-        for step in pl.range(DSPARK_QUERY_WIDTH):
-            pl.system.cacheinvalid()
-            pl.system.fence()
-            pl.system.syncall(core_type=pl.KernelType.MIX)
-            pl.system.cacheinvalid()
-            for row in pl.range(0, padded, 16):
-                left = pl.load(embedding, [row, 0], [16, MARKOV_RANK], target_memory=pl.Mem.Mat)
-                left_l0 = pl.tile.extract(left, 0, 0, [16, MARKOV_RANK], target_memory=pl.Mem.Left)
-                _send_markov_bias(left_l0, first_weight)
-                _send_markov_bias(left_l0, second_weight)
-                for wave in pl.pipeline((VOCAB // VOCAB_TILE + blocks - 1 - block) // blocks - 2, stage=2):
-                    col = (block + (wave + 2) * blocks) * VOCAB_TILE
-                    panel = pl.load(markov_w2, [col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    _send_markov_bias(left_l0, panel)
-        pl.system.cacheinvalid()
-        pl.system.fence()
-        pl.system.syncall(core_type=pl.KernelType.MIX)
-        pl.system.cacheinvalid()
-    return draft_ids
-
-
-@pl.jit.inline
-def _publish_markov_probabilities(
-    weights: pl.Tensor, stats: pl.Tensor, draft_state: pl.Tensor, probabilities: pl.Tensor,
-    temps: pl.Tensor, batch: pl.Scalar[pl.INDEX], worker: pl.Scalar[pl.INDEX],
-    workers: pl.Scalar[pl.INDEX], step: pl.Scalar[pl.INDEX],
-):
-    chunks = VOCAB // ARGMAX_BLOCK_TILE
-    # Each request owns a disjoint group of AIVs and assigns them disjoint vocabulary panels.
-    for request in pl.range(worker % pl.max(batch, 1), batch, workers):
-        lanes = pl.max(1, (workers + batch - 1 - request) // batch)
-        first = worker // batch
-        if pl.read(temps, [request * DECODE_SEQ]) >= SAMPLING_EPS:
-            divisor = pl.read(stats, [request, 0])
-            for chunk in pl.range(first, chunks, lanes):
-                col = chunk * ARGMAX_BLOCK_TILE
-                raw = weights[request : request + 1, col : col + ARGMAX_BLOCK_TILE]
-                values = pl.div(raw, divisor)
-                dest = step * VOCAB + col
-                probabilities[request : request + 1, dest : dest + ARGMAX_BLOCK_TILE] = values
-        else:
-            token = pl.read(draft_state, [request, step * DRAFT_STATE_STRIDE])
-            for chunk in pl.range(first, chunks, lanes):
-                col = chunk * ARGMAX_BLOCK_TILE
-                values = pl.full([1, ARGMAX_BLOCK_TILE], dtype=pl.FP32, value=0.0)
-                if token >= col and token < col + ARGMAX_BLOCK_TILE:
-                    pl.write(values, [0, token - col], 1.0)
-                dest = step * VOCAB + col
-                probabilities[request : request + 1, dest : dest + ARGMAX_BLOCK_TILE] = values
-    return probabilities
-
-
-@pl.jit.incore(level=pl.Level.AIV)
-def _markov_proposal_vector(
-    base: pl.Tensor,
-    hidden: pl.Tensor,
-    anchor_ids: pl.Tensor,
-    markov_w1: pl.Tensor,
-    markov_w2: pl.Tensor,
-    confidence_weight: pl.Tensor,
-    temperatures: pl.Tensor,
-    top_ks: pl.Tensor,
-    top_ps: pl.Tensor,
-    seeds: pl.Tensor,
-    first_positions: pl.Tensor,
-    embedding: pl.Out[pl.Tensor],
-    scores: pl.Out[pl.Tensor],
-    scores_grid: pl.Tensor,
-    filtered: pl.Out[pl.Tensor],
-    weights: pl.Out[pl.Tensor],
-    row_stats: pl.Out[pl.Tensor],
-    partial_maxima: pl.Out[pl.Tensor],
-    masses: pl.Out[pl.Tensor],
-    draft_state: pl.Out[pl.Tensor],
-    confidence_state: pl.Out[pl.Tensor],
-    draft_ids: pl.Out[pl.Tensor],
-    confidences: pl.Out[pl.Tensor],
-    proposal_probs: pl.Out[pl.Tensor],
-    route: pl.Tensor[[16], pl.INT32],
-):
-    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
-    ring = pl.system.reserve_buffer(name="markov_score_bias", size=MARKOV_RING_BYTES)
-    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
-    route_value = pl.read(route, [0])
-    if route_value == 1:
+    else:
         block = pl.tile.get_block_idx()
         blocks = pl.tile.get_block_num()
         lane = pl.tile.get_subblock_idx()
@@ -541,6 +505,7 @@ def _markov_proposal_vector(
             if step > 0:
                 _probs = _publish_markov_probabilities(
                     weights, row_stats, draft_state, proposal_probs, temperatures, batch, worker, workers, step - 1,
+                    probability_rows, publish_to_state,
                 )
             for request in pl.range(workers - 1 - worker, batch, workers):
                 _confidence = _store_markov_confidence(hidden, embedding, confidence_weight, confidence_state, request, step)
@@ -660,13 +625,11 @@ def _markov_proposal_vector(
         pl.system.cacheinvalid()
         _probs = _publish_markov_probabilities(
             weights, row_stats, draft_state, proposal_probs, temperatures, batch, worker, workers, DSPARK_QUERY_WIDTH - 1,
+            probability_rows, publish_to_state,
         )
-        # Compact five-word output rows share cache lines. Publish them from one AIV.
-        if worker == 0:
-            for request in pl.range(batch):
-                for step in pl.range(DSPARK_QUERY_WIDTH):
-                    pl.write(draft_ids, [request, step], pl.read(draft_state, [request, step * DRAFT_STATE_STRIDE]))
-                    pl.write(confidences, [request, step], pl.read(confidence_state, [request, step * 16]))
+        draft_ids, confidences = _publish_markov_outputs(
+            draft_state, confidence_state, draft_ids, confidences, batch, worker, workers,
+        )
     return proposal_probs
 
 
@@ -690,13 +653,17 @@ def _markov_proposal_group(
     weights: pl.Out[pl.Tensor],
     row_stats: pl.Out[pl.Tensor],
     partial_maxima: pl.Out[pl.Tensor],
+    partials: pl.Out[pl.Tensor],
     masses: pl.Out[pl.Tensor],
     draft_state: pl.Out[pl.Tensor],
+    greedy_drafts: pl.Out[pl.Tensor],
     confidence_state: pl.Out[pl.Tensor],
     draft_ids: pl.Out[pl.Tensor],
     confidences: pl.Out[pl.Tensor],
-    proposal_probs: pl.Out[pl.Tensor],
+    proposal_probs: pl.InOut[pl.Tensor],
+    probability_rows: pl.Tensor,
     route: pl.Tensor[[16], pl.INT32],
+    publish_to_state: pl.constexpr,
 ):
     draft_ids = _markov_proposal_cube(
         base, hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
@@ -706,7 +673,8 @@ def _markov_proposal_group(
     proposal_probs = _markov_proposal_vector(
         base, hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
         temperatures, top_ks, top_ps, seeds, first_positions, embedding, scores, scores_grid,
-        filtered, weights, row_stats, partial_maxima, masses, draft_state, confidence_state, draft_ids, confidences, proposal_probs, route,
+        filtered, weights, row_stats, partial_maxima, partials, masses, draft_state, greedy_drafts, confidence_state, draft_ids, confidences,
+        proposal_probs, probability_rows, route, publish_to_state,
     )
     return draft_ids, confidences, proposal_probs
 
@@ -727,50 +695,76 @@ def markov_propose(
     draft_ids: pl.Tensor,
     confidences: pl.Tensor,
     proposal_probs: pl.Tensor,
+    slot_ids: pl.Tensor,
+    generations: pl.Tensor,
+    proposal_owner: pl.Tensor,
+    publish_to_state: pl.constexpr,
 ):
     """Select the five-step sampler from the live requests' proposal temperatures."""
     batch = pl.tensor.dim(anchor_ids, 0)
     padded = (batch + 15) // 16 * 16
     hidden = pl.reshape(head_hidden, [batch * DSPARK_QUERY_WIDTH, D])
     base = pl.reshape(base_logits, [batch, DSPARK_QUERY_WIDTH * VOCAB])
-    ids_out = pl.reshape(draft_ids, [batch, DSPARK_QUERY_WIDTH])
-    conf_out = pl.reshape(confidences, [batch, DSPARK_QUERY_WIDTH])
-    dist_out = pl.reshape(proposal_probs, [batch, DSPARK_QUERY_WIDTH * VOCAB])
+    probability_rows = pl.create_tensor([batch], dtype=pl.INT32)
+    flat_owners = pl.reshape(proposal_owner, [1, batch])
     route = pl.create_tensor([16], dtype=pl.INT32)
     for _worker in pl.spmd(1, name_hint="markov_sampling_mode"):
         stochastic = pl.cast(0, pl.INT32)
+        need_probs = pl.cast(1, pl.INT32)
+        owners = pl.tile.full([1, PROPOSAL_OWNER_TILE], pl.INT32, -1)
+        if publish_to_state:
+            need_probs = pl.cast(0, pl.INT32)
         for request in pl.range(batch):
-            if pl.read(temperatures, [request * DECODE_SEQ]) >= SAMPLING_EPS:
+            first = request * DECODE_SEQ
+            if pl.read(temperatures, [first]) >= SAMPLING_EPS:
                 stochastic = pl.cast(1, pl.INT32)
+            output_row = pl.cast(request, pl.INT32)
+            if publish_to_state:
+                for step in pl.unroll(DSPARK_QUERY_WIDTH):
+                    if pl.read(temperatures, [first + step]) >= SAMPLING_EPS:
+                        need_probs = pl.cast(1, pl.INT32)
+                output_row = pl.cast(-1, pl.INT32)
+                slot = pl.read(slot_ids, [request])
+                if slot >= 0 and slot < batch:
+                    header = pl.load(proposal_probs, [slot, 0], [1, 8], [1, STATE_META_WIDTH])
+                    valid = pl.tile.read(header, [0, STATE_VALID])
+                    generation = pl.tile.read(header, [0, STATE_GENERATION])
+                    count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])
+                    anchor = pl.tile.read(header, [0, STATE_ANCHOR])
+                    limit = pl.tile.read(header, [0, STATE_LIMIT])
+                    expected = pl.read(generations, [request])
+                    owner = pl.tile.read(owners, [0, slot])
+                    if valid == 1 and generation == expected and count == 0 and owner < 0:
+                        if anchor + DSPARK_QUERY_WIDTH < limit:
+                            output_row = slot
+                            pl.tile.write(owners, [0, slot], pl.cast(request, pl.INT32))
+            pl.write(probability_rows, [request], output_row)
         pl.write(route, [0], stochastic)
-    greedy_embed = pl.create_tensor([padded, MARKOV_RANK], dtype=pl.BF16)
-    greedy_drafts = pl.create_tensor([batch, DSPARK_QUERY_WIDTH * 16], dtype=pl.INT32)
-    greedy_confidence = pl.create_tensor([batch, DSPARK_QUERY_WIDTH * 16], dtype=pl.FP32)
-    partial_width = pl.system.available_cluster_count() * PARTIAL_STRIDE
-    partials = pl.create_tensor([batch, partial_width], dtype=pl.INT32)
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_propose_greedy", sync_start=True):
-        ids_out, conf_out, dist_out = _markov_greedy_group(
-            base, greedy_embed, markov_w2, partials, hidden, markov_w1, confidence_weight,
-            greedy_drafts, greedy_confidence, ids_out, conf_out, anchor_ids, dist_out, route,
-        )
+        pl.write(route, [1], need_probs)
+        if publish_to_state:
+            pl.store(pl.set_validshape(owners, 1, batch), [0, 0], flat_owners)
+    clusters = pl.system.available_cluster_count()
+    partials = pl.create_tensor([batch, clusters * PARTIAL_STRIDE], dtype=pl.INT32)
     embedding = pl.create_tensor([padded, MARKOV_RANK], dtype=pl.BF16)
     draft_state = pl.create_tensor([batch, DSPARK_QUERY_WIDTH * DRAFT_STATE_STRIDE], dtype=pl.INT32)
+    greedy_drafts = pl.create_tensor([batch, DSPARK_QUERY_WIDTH * DRAFT_STATE_STRIDE], dtype=pl.INT32)
     confidence_state = pl.create_tensor([batch, DSPARK_QUERY_WIDTH * 16], dtype=pl.FP32)
     scores = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
     scores_grid = pl.reshape(scores, [batch * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
     filtered = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
     weights = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
-    clusters = pl.system.available_cluster_count()
     partial_maxima = pl.create_tensor([clusters, padded], dtype=pl.FP32)
     row_stats = pl.create_tensor([batch, 16], dtype=pl.FP32)
     masses = pl.create_tensor([batch, VOCAB // PROPOSAL_PANEL_WIDTH * PROPOSAL_MASS_STRIDE], dtype=pl.FP32)
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_propose", sync_start=True):
-        ids_out, conf_out, dist_out = _markov_proposal_group(
+    with pl.spmd(clusters, name_hint="markov_propose", sync_start=True):
+        sampled_ids, sampled_conf, sampled_probs = _markov_proposal_group(
             base, hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
             temperatures, top_ks, top_ps, seeds, first_positions, embedding, scores, scores_grid,
-            filtered, weights, row_stats, partial_maxima, masses, draft_state, confidence_state, ids_out, conf_out, dist_out, route,
+            filtered, weights, row_stats, partial_maxima, partials, masses, draft_state, greedy_drafts, confidence_state,
+            draft_ids, confidences, proposal_probs,
+            probability_rows, route, publish_to_state,
         )
-    return ids_out, conf_out, dist_out
+    return sampled_ids, sampled_conf, sampled_probs
 
 
 @pl.jit(auto_scope=False)
@@ -791,131 +785,13 @@ def markov_proposal_test(
     proposal_probs: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH * VOCAB], pl.FP32]],
 ):
     anchor_ids.bind_dynamic(0, B_DYN)
+    # Dense output uses request rows. The slot operands are unused in this specialization.
     return markov_propose(
         base_logits, head_hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
         temperatures, top_ks, top_ps, seeds, first_positions,
-        draft_ids, confidences, proposal_probs,
+        draft_ids, confidences, proposal_probs, first_positions, first_positions, first_positions,
+        publish_to_state=False,
     )
-
-
-@pl.jit(auto_scope=False)
-def l2_markov_output(
-    draft_x_hc: pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32],
-    draft_pre_mix: pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32],
-    head_hidden: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]],
-    final_norm_weight: pl.Tensor[[D], pl.BF16],
-    lm_head_weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
-    num_sampled: pl.Tensor[[B_DYN], pl.INT32],
-    last_sampled: pl.Tensor[[B_DYN], pl.INT64],
-    next_prefill_tokens: pl.Tensor[[B_DYN], pl.INT64],
-    anchor_ids: pl.Tensor[[B_DYN], pl.INT64],
-    markov_w1: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
-    markov_w2: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
-    confidence_weight: pl.Tensor[[1, D + MARKOV_RANK], pl.FP32],
-    temperatures: pl.Tensor[[DECODE_BATCH * DECODE_SEQ], pl.FP32],
-    top_ks: pl.Tensor[[DECODE_BATCH * DECODE_SEQ], pl.INT32],
-    top_ps: pl.Tensor[[DECODE_BATCH * DECODE_SEQ], pl.FP32],
-    seeds: pl.Tensor[[DECODE_BATCH * DECODE_SEQ], pl.INT32],
-    first_positions: pl.Tensor[[B_DYN], pl.INT32],
-    proposal_probs: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH * VOCAB], pl.FP32]],
-    draft_ids: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]],
-    confidences: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]],
-    hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
-    hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
-    logits_window: pld.DistributedTensor[[LOGIT_ROWS, VOCAB], pl.BF16],
-    logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
-    rank: pl.Scalar[pl.INT32],
-    logits_epoch: pl.Scalar[pl.INT32],
-):
-    """Project draft hidden states to full-vocabulary logits, then sample five IDs."""
-    first_positions.bind_dynamic(0, B_DYN)
-    proposal_probs.bind_dynamic(0, B_DYN)
-    head_hidden.bind_dynamic(0, B_DYN)
-    num_sampled.bind_dynamic(0, B_DYN)
-    last_sampled.bind_dynamic(0, B_DYN)
-    next_prefill_tokens.bind_dynamic(0, B_DYN)
-    draft_ids.bind_dynamic(0, B_DYN)
-    confidences.bind_dynamic(0, B_DYN)
-    batch = pl.tensor.dim(num_sampled, 0)
-    rows = batch * DSPARK_QUERY_WIDTH
-    flat_hidden = pl.reshape(head_hidden, [rows, D])
-    hc_head(draft_x_hc[:rows, :, :], draft_pre_mix[:rows, :], flat_hidden, worker_limit=64)
-    normalized = pl.create_tensor([rows, D], dtype=pl.BF16)
-    rms_norm(flat_hidden, final_norm_weight, normalized, rows, width=D, zero_tail=False)
-    row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
-    for _core in pl.spmd(1, name_hint="dspark_logit_rows"):
-        for row in pl.range(LOGIT_ROWS):
-            source = pl.cast(-1, pl.INT32)
-            if row < rows:
-                source = pl.cast(row, pl.INT32)
-            pl.write(row_indices, [row], source)
-    logits = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
-    lm_head(
-        normalized, lm_head_weight, row_indices, logits,
-        hidden_window, hidden_done, logits_window, logits_done,
-        rank, LOGIT_ROWS,
-    )
-    clear_lm_head_signals(logits, hidden_done, logits_done)
-    base_logits = pl.reshape(logits[:rows, :], [batch, DSPARK_QUERY_WIDTH, VOCAB])
-    return markov_propose(
-        base_logits, head_hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
-        temperatures, top_ks, top_ps, seeds, first_positions,
-        draft_ids, confidences, proposal_probs,
-    )
-
-
-@pl.jit.host
-def l3_markov_output(
-    draft_x_hc: pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT, D], pl.FP32],
-    draft_pre_mix: pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT], pl.FP32],
-    head_hidden: pl.Out[pl.Tensor[[EP_SIZE, B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]],
-    final_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
-    lm_head_weight: pl.Tensor[[EP_SIZE, D, VOCAB_PER_TP], pl.BF16],
-    num_sampled: pl.Tensor[[EP_SIZE, B_DYN], pl.INT32],
-    last_sampled: pl.Tensor[[EP_SIZE, B_DYN], pl.INT64],
-    next_prefill_tokens: pl.Tensor[[EP_SIZE, B_DYN], pl.INT64],
-    anchor_ids: pl.Tensor[[EP_SIZE, B_DYN], pl.INT64],
-    markov_w1: pl.Tensor[[EP_SIZE, VOCAB, MARKOV_RANK], pl.BF16],
-    markov_w2: pl.Tensor[[EP_SIZE, VOCAB, MARKOV_RANK], pl.BF16],
-    confidence_weight: pl.Tensor[[EP_SIZE, 1, D + MARKOV_RANK], pl.FP32],
-    temperatures: pl.Tensor[[EP_SIZE, DECODE_BATCH * DECODE_SEQ], pl.FP32],
-    top_ks: pl.Tensor[[EP_SIZE, DECODE_BATCH * DECODE_SEQ], pl.INT32],
-    top_ps: pl.Tensor[[EP_SIZE, DECODE_BATCH * DECODE_SEQ], pl.FP32],
-    seeds: pl.Tensor[[EP_SIZE, DECODE_BATCH * DECODE_SEQ], pl.INT32],
-    first_positions: pl.Tensor[[EP_SIZE, B_DYN], pl.INT32],
-    proposal_probs: pl.Out[pl.Tensor[[EP_SIZE, B_DYN, DSPARK_QUERY_WIDTH * VOCAB], pl.FP32]],
-    draft_ids: pl.Out[pl.Tensor[[EP_SIZE, B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]],
-    confidences: pl.Out[pl.Tensor[[EP_SIZE, B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]],
-    logits_epoch: pl.Scalar[pl.INT32],
-):
-    first_positions.bind_dynamic(1, B_DYN)
-    proposal_probs.bind_dynamic(1, B_DYN)
-    head_hidden.bind_dynamic(1, B_DYN)
-    num_sampled.bind_dynamic(1, B_DYN)
-    last_sampled.bind_dynamic(1, B_DYN)
-    next_prefill_tokens.bind_dynamic(1, B_DYN)
-    anchor_ids.bind_dynamic(1, B_DYN)
-    draft_ids.bind_dynamic(1, B_DYN)
-    confidences.bind_dynamic(1, B_DYN)
-    hidden_window_buf = pld.alloc_window_buffer([GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
-    hidden_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-    logits_window_buf = pld.alloc_window_buffer([LOGIT_ROWS, VOCAB], dtype=pl.BF16)
-    logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-    for rank in pl.range(pld.world_size()):
-        hidden_window = pld.window(hidden_window_buf, [GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
-        hidden_done = pld.window(hidden_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        logits_window = pld.window(logits_window_buf, [LOGIT_ROWS, VOCAB], dtype=pl.BF16)
-        logits_done = pld.window(logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        l2_markov_output(
-            draft_x_hc[rank], draft_pre_mix[rank], head_hidden[rank],
-            final_norm_weight[rank], lm_head_weight[rank],
-            num_sampled[rank], last_sampled[rank], next_prefill_tokens[rank], anchor_ids[rank],
-            markov_w1[rank], markov_w2[rank], confidence_weight[rank],
-            temperatures[rank], top_ks[rank], top_ps[rank], seeds[rank],
-            first_positions[rank], proposal_probs[rank], draft_ids[rank], confidences[rank],
-            hidden_window, hidden_done, logits_window, logits_done,
-            rank, logits_epoch, device=rank,
-        )
 
 
 def build_tensor_specs(batch=2):
