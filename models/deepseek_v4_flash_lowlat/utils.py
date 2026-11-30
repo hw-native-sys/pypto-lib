@@ -87,15 +87,22 @@ def run_operator_validations(
     if any(arg.partition("=")[0] in ("--golden-data", "--runtime-dir") for arg in remaining):
         selector.error("Operator-specific replay requires --operator when no case is selected")
 
+    import os
+
     device_parser = argparse.ArgumentParser(add_help=False)
     device_parser.add_argument("-d", "--device")
     options, forwarded = device_parser.parse_known_args(remaining)
     for name in automatic if automatic is not None else cases:
         args = remaining
-        if options.device is not None and name in single_device:
-            args = [*forwarded, "-d", options.device.split(",", 1)[0]]
+        env = None
+        if name in single_device:
+            if options.device is not None:
+                args = [*forwarded, "-d", options.device.split(",", 1)[0]]
+            if "PYPTO_CI_DEVICE_COUNT" in os.environ:
+                env = dict(os.environ)
+                env["PYPTO_CI_DEVICE_COUNT"] = "1"
         print(f"Validating {name}", flush=True)
-        subprocess.run(validation_subprocess_command("--operator", name, *args), check=True)
+        subprocess.run(validation_subprocess_command("--operator", name, *args), env=env, check=True)
 
 
 def validation_subprocess_command(*args):

@@ -1625,9 +1625,34 @@ def build_l3_tensor_specs(start_pos=None):
     wo_a = next(s for s in base if s.name == "wo_a").init_value()
     wo_b = next(s for s in base if s.name == "wo_b").init_value()
 
+    def remap_swa_rows(rows, shift):
+        if shift == 0:
+            return rows.clone()
+        row_i64 = rows.to(torch.int64)
+        valid = row_i64 >= 0
+        remapped = ((row_i64 // BLOCK_SIZE + shift) % ORI_BLOCK_NUM) * BLOCK_SIZE + (row_i64 % BLOCK_SIZE)
+        return torch.where(valid, remapped, row_i64).to(rows.dtype)
+
     def ranked(spec):
         init = spec.init_value
-        stacked = None if init is None else (lambda f=init: torch.stack([f()] * OPROJ_N_RANKS, dim=0))
+        if init is None:
+            stacked = None
+        elif spec.name == "kv_cache":
+            def stacked(f=init):
+                base_kv = f()
+                return torch.stack(
+                    [torch.roll(base_kv, shifts=r % ORI_BLOCK_NUM, dims=0) for r in range(OPROJ_N_RANKS)],
+                    dim=0,
+                )
+        elif spec.name in ("ori_slot_mapping", "window_swa_indices"):
+            def stacked(f=init):
+                base_rows = f()
+                return torch.stack(
+                    [remap_swa_rows(base_rows, r % ORI_BLOCK_NUM) for r in range(OPROJ_N_RANKS)],
+                    dim=0,
+                )
+        else:
+            stacked = lambda f=init: torch.stack([f()] * OPROJ_N_RANKS, dim=0)
         return TensorSpec(
             spec.name, [OPROJ_N_RANKS] + list(spec.shape), spec.dtype,
             init_value=stacked, resident=spec.resident)

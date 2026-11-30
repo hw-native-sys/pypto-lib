@@ -1484,6 +1484,8 @@ def validate_sampling():
 
     if args.temperature is not None and not 0.0 <= args.temperature <= -FP32_NEG_INF:
         parser.error(f"--temperature must be a non-negative finite FP32 value, got {args.temperature}")
+    if args.top_k is not None and not -(1 << 31) <= args.top_k <= (1 << 31) - 1:
+        parser.error(f"--top-k must fit in signed INT32, got {args.top_k}")
     result = run(
         fn=sample_test,
         specs=build_tensor_specs_sampling(args.temperature, args.top_k),
@@ -1648,6 +1650,8 @@ if __name__ == "__main__":
             "lm": {"--tp", "--dp", "--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane"},
             "sampling": {"--temperature", "--top-k", "--enable-l2-swimlane"},
         },
-        default_options={"lm": {"--golden-data"}},
-        abbreviated_options={"--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane", "--golden-data"},
+        default_options={"lm": {"--golden-data", "--save-data"}},
+        abbreviated_options={
+            "--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane", "--golden-data", "--save-data",
+        },
     )

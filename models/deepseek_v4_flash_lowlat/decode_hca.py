@@ -1258,7 +1258,11 @@ if __name__ == "__main__":
                 # Tightened from CANN's 1e-2 bar: the realistic layer-9 hc_attn gates keep
                 # x_out well-conditioned, so it holds 0% over 3e-3 (worst rdiff well under 1).
                 "x_out": ratio_reldiff(diff_thd=3e-3, pct_thd=0.008, max_diff_hd=1),
-                "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+                "kv_cache": mapped_pool_ratio_allclose(
+                    "ori_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T),
+                    block_size=BLOCK_SIZE, leading_rank_axis=True, pool_name="kv_cache",
+                    atol=1e-4, rtol=1.0 / 128,
+                ),
                 "cmp_kv": mapped_pool_ratio_allclose(
                     "cmp_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T),
                     block_size=CMP_STORAGE_BLOCK_SIZE, leading_rank_axis=True, pool_name="cmp_kv",

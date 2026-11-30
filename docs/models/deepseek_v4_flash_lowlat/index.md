@@ -21,8 +21,8 @@ remain request-owned and use dynamic pool dimensions. Configured capacity and
 successful code generation do not establish long-context device correctness or
 performance; each reported run must state its actual prompt and output lengths.
 
-The indexer uses one score/selection arena by default. The internal build option
-The prefill build defaults to two independent indexer arenas. Use
+The standalone indexer uses one score/selection arena by default.
+The prefill build defaults to two independent indexer arenas; use
 `--prefill-indexer-arenas 1` for a single arena. The choice is recorded in the
 generated prefill plan. The two bounded KV gather slots
 are independent of this choice. Two-arena experiments have no confirmed
@@ -87,11 +87,10 @@ old banks starting at anchor zero retain the same indexing. The interval must
 cover every submitted parent, including drained lookahead work. Reusing a
 program at a larger anchor does not require banks for all earlier positions.
 
-The combined experimental mechanism entry exposes 100 prefill parameters,
-including the projection and gate epoch metadata for each chunk.
-The earlier entry has 96 parameters. Bind the generated metadata and allocate
-its required resources; an old positional argument table cannot be reused.
-This prefill interface change does not change the native decode interfaces.
+The released prefill profile exposes 97 parameters, including the generated
+chunk metadata. Bind the generated metadata and allocate its required
+resources; an old positional argument table cannot be reused. This prefill
+interface does not change the native decode interfaces.
 
 Native single-query programs expose 81 parameters, and native streaming programs
 expose 153. They consume the group-sharded O-proj weights directly; the unused
@@ -99,10 +98,12 @@ replicated `wo_a` and `wo_b` inputs have been removed. Callers bind the actual
 generated metadata and regenerate older native artifacts. The standalone
 forward's golden-facing entry retains its full-weight reference inputs.
 
-The experimental prefill option `--prefill-oproj-b-batched` groups independent
-O-projection B output slabs in one grid while retaining the existing GEMM
-fragments and ordered epilogue. It defaults off and changes no decode path.
-See [Prefill](#prefill) for the caller contract.
+The prefill options `--prefill-oproj-a-batched` and `--prefill-oproj-b-batched`
+group independent O-projection A and B slabs in one grid while retaining the
+existing GEMM fragments and ordered epilogue. Both are enabled by default for
+prefill when omitted; use `--no-prefill-oproj-a-batched` or
+`--no-prefill-oproj-b-batched` to disable each. Neither changes any decode
+path. See [Prefill](#prefill) for the caller contract.
 
 ## Precision contract
 
@@ -580,11 +581,13 @@ This permits subsequent index scoring and gather to become ready before the
 preceding attention finishes. Generated dependencies establish eligibility;
 actual overlap and wall-time benefit still require device measurements.
 
-The opt-in `--prefill-oproj-a-batched` and
-`--prefill-oproj-b-batched` settings group independent projection blocks in
-one grid. Group quantization waits for all A fragments, and the ordered
-output epilogue waits for the full B grid. Each block writes a disjoint
-slab and uses the same projection arithmetic and scaling as the default.
+The prefill `--prefill-oproj-a-batched` and `--prefill-oproj-b-batched`
+settings are enabled by default when omitted and group independent projection
+blocks in one grid; disable either with `--no-prefill-oproj-a-batched` or
+`--no-prefill-oproj-b-batched`. Group quantization waits for all A fragments,
+and the ordered output epilogue waits for the full B grid. Each block writes
+a disjoint slab and uses the same projection arithmetic and scaling as the
+unbatched path.
 
 With `--prefill-moe-owner-reduce`, each rank sends contiguous token rows
 to their owner. The owner accumulates the eight FP32 contributions in

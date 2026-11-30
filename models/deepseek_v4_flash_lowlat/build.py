@@ -22,7 +22,19 @@ import sys
 import time
 from types import FunctionType, SimpleNamespace
 
-from . import multicycle_source, native_source
+from . import native_source
+
+DEFAULT_MAX_SEQ_LEN = 1_048_576
+_PROFILE_DEPTH = {
+    "single": 0,
+    "prefill": 0,
+    "one": 1,
+    "two": 2,
+    "eight": 8,
+    "eight-eos": 8,
+    "rsag": 2,
+}
+PROFILE_CHOICES = tuple(_PROFILE_DEPTH)
 
 
 @contextmanager
@@ -105,12 +117,12 @@ def _validate_target_capacity(metadata, profile, max_seq_len):
             raise RuntimeError(f"Generated target capacity differs for {prefix + name}: {actual.get(prefix + name)} != {shape}")
 
 
-def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=180, max_seq_len=1048576,
+def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=180, max_seq_len=DEFAULT_MAX_SEQ_LEN,
                     prefill_expert_layout="nd",
                     prefill_indexer_arenas=None, projection_degrees=None, prefill_moe_ready=None,
                     prefill_moe_wave_tokens=None, prefill_moe_owner_reduce=None, prefill_moe_expert_affinity=None, prefill_moe_batched_gather=None, prefill_moe_direct_post=None, prefill_moe_combine_rows=None, prefill_moe_fused_norm_quant=False, prefill_moe_gate_copy_rows=16, prefill_moe_parallel_route=None, prefill_moe_stage_view=None, prefill_moe_quant_grid=None, prefill_moe_owner_prepare=None, prefill_moe_share_gate=False, prefill_moe_local_route_state=None, prefill_oproj_b_batched=None, prefill_oproj_a_batched=None):
     """Compile one immutable source profile; device IDs describe topology only."""
-    if profile not in (*multicycle_source.PROFILES, "rsag"):
+    if profile not in PROFILE_CHOICES:
         raise ValueError("Unknown request-pipeline source profile")
     prefill = profile == "prefill"
     if prefill_expert_layout not in ("nd", "packed") or (not prefill and prefill_expert_layout != "nd"):
@@ -141,8 +153,8 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
     prefill_oproj_b_batched = option(prefill_oproj_b_batched)
     if type(max_seq_len) is not int or max_seq_len < 1:
         raise ValueError("Maximum sequence length must be a positive integer")
-    if profile in ("one", "two", "eight", "eight-eos") and max_seq_len != multicycle_source.MAX_SEQ_LEN:
-        raise ValueError(f"Native streaming profiles require max_seq_len={multicycle_source.MAX_SEQ_LEN}")
+    if profile in ("one", "two", "eight", "eight-eos") and max_seq_len != DEFAULT_MAX_SEQ_LEN:
+        raise ValueError(f"Native streaming profiles require max_seq_len={DEFAULT_MAX_SEQ_LEN}")
     if type(prefill_indexer_arenas) is not int or prefill_indexer_arenas not in (1, 2):
         raise ValueError("Prefill indexer arenas must be one or two")
     if profile != "prefill" and prefill_indexer_arenas != 1:
@@ -220,7 +232,7 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
     from pypto.jit import CacheConfig, configure_cache
     from pypto.runtime import ExecutionMode, RunConfig
 
-    depth = multicycle_source.PROFILES[profile].depth if profile != "rsag" else 2
+    depth = _PROFILE_DEPTH[profile]
     before = source_manifest()
     source_fingerprint = native_source.fingerprint()
     source_cache = Path(cache_root) / source_fingerprint
@@ -246,6 +258,12 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
             "--native-parent-depth",
             str(depth),
         ]
+        from . import multicycle_source
+
+        if profile != "rsag" and (
+            profile not in multicycle_source.PROFILES or multicycle_source.PROFILES[profile].depth != depth
+        ):
+            raise RuntimeError(f"Profile table mismatch for {profile}")
         if profile == "prefill":
             from .prefill_fwd import load_prefill_programs
 
@@ -368,10 +386,10 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=(*multicycle_source.PROFILES, "rsag"), required=True)
+    parser.add_argument("--profile", choices=PROFILE_CHOICES, required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--max-seq-len", type=int, default=1048576)
+    parser.add_argument("--max-seq-len", type=int, default=DEFAULT_MAX_SEQ_LEN)
     parser.add_argument("--prefill-expert-layout", choices=("nd", "packed"), default="nd",
                         help="Routed-expert weight storage for the prefill profile (default: nd)")
     parser.add_argument("--prefill-indexer-arenas", type=int, choices=(1, 2), default=None)
@@ -437,9 +455,8 @@ def main():
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k != "sources"}), flush=True)
-    if args.profile in multicycle_source.PROFILES and args.max_seq_len == multicycle_source.MAX_SEQ_LEN:
-        if report["public_abi_audit"] != "PASS":
-            raise SystemExit(1)
+    if report["public_abi_audit"] not in (None, "PASS"):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

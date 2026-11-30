@@ -8,6 +8,23 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4 Indexer KV Compressor (decode incremental, ratio=4 overlap)."""
 
+from functools import partial
+
+if __name__ == "__main__":
+    import sys
+
+    default_capacity = 16384
+    has_max_seq_len = any(
+        arg == "--max-seq-len" or arg.startswith("--max-seq-len=") for arg in sys.argv[1:]
+    )
+    is_replay = any(
+        arg in ("--golden-data", "--runtime-dir")
+        or arg.startswith("--golden-data=")
+        or arg.startswith("--runtime-dir=")
+        for arg in sys.argv[1:]
+    )
+    if not has_max_seq_len and not is_replay:
+        sys.argv.extend(("--max-seq-len", str(default_capacity)))
 
 if __package__:
     from .config import FLASH as M, FP32_NEG_INF, INT8_SCALE_MAX, INT8_AMAX_EPS
@@ -26,14 +43,20 @@ else:
     from decode_shapes import DECODE_BATCH, DECODE_SEQ, BLOCK_SIZE, C4A_COMPRESSOR_BLOCK_SIZE, DECODE_IDX_BLOCK_NUM, IDX_CACHE_MAX_BLOCKS
 if __package__:
     from .decode_compressors import (
-        compare_projected_kv,
+        build_tensor_specs_indexer,
+        compare_compressor_kv,
         compressor_test_indexer as compressor_test,
+        golden_compressor_indexer,
+        indexer_cache_compare_fn as shared_indexer_cache_compare_fn,
         indexer_compressor as indexer_compressor,
     )
 else:
     from decode_compressors import (
-        compare_projected_kv,
+        build_tensor_specs_indexer,
+        compare_compressor_kv,
         compressor_test_indexer as compressor_test,
+        golden_compressor_indexer,
+        indexer_cache_compare_fn as shared_indexer_cache_compare_fn,
         indexer_compressor as indexer_compressor,
     )
 
@@ -376,21 +399,33 @@ if __name__ == "__main__":
                              "default (unset) uses the canonical per-batch CSA set that includes the 8k point.")
     parser.add_argument("--enable-chip-swimlane", action="store_true", default=False)
     parser.add_argument("--runtime-dir", type=str, default=None)
+    parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--compile-only", action="store_true", default=False)
     if __package__:
-        from .config import CONTEXT_CAPACITY
+        from .decode_shapes import CONTEXT_CAPACITY
     else:
-        from config import CONTEXT_CAPACITY
+        from decode_shapes import CONTEXT_CAPACITY
 
-    parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
+    parser.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=CONTEXT_CAPACITY,
+        help="import-time context capacity (standalone default 16384; serving/replay default 1048576)",
+    )
     args = parser.parse_args()
+
+    is_replay = args.runtime_dir is not None or args.golden_data is not None
+    specs = build_tensor_specs(args.start_pos) if is_replay else build_tensor_specs_indexer(args.start_pos)
+    golden_fn = golden_compressor if is_replay else golden_compressor_indexer
+    cache_compare = indexer_cache_compare_fn() if is_replay else shared_indexer_cache_compare_fn()
 
     result = run(
         compile_only=args.compile_only,
         fn=compressor_test,
-        specs=build_tensor_specs(args.start_pos),
-        golden_fn=golden_compressor,
+        specs=specs,
+        golden_fn=golden_fn,
+        golden_data=args.golden_data,
         runtime_dir=args.runtime_dir,
         config=dict(
             dump_passes=args.dump_passes,
@@ -402,9 +437,9 @@ if __name__ == "__main__":
         rtol=1e-3,
         atol=1e-3,
         compare_fn={
-            "kv": compare_projected_kv,
+            "kv": partial(compare_compressor_kv, ratio=COMPRESS_RATIO, mapping_name="idx_slot_mapping"),
             "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
-            **indexer_cache_compare_fn(),
+            **cache_compare,
         },
     )
     if not result.passed:

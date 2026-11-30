@@ -10,6 +10,22 @@
 
 from functools import partial
 
+if __name__ == "__main__":
+    import sys
+
+    default_capacity = 16384
+    has_max_seq_len = any(
+        arg == "--max-seq-len" or arg.startswith("--max-seq-len=") for arg in sys.argv[1:]
+    )
+    is_replay = any(
+        arg in ("--golden-data", "--runtime-dir")
+        or arg.startswith("--golden-data=")
+        or arg.startswith("--runtime-dir=")
+        for arg in sys.argv[1:]
+    )
+    if not has_max_seq_len and not is_replay:
+        sys.argv.extend(("--max-seq-len", str(default_capacity)))
+
 import pypto.language as pl
 
 
@@ -2015,40 +2031,6 @@ def build_tensor_specs_indexer(start_pos=None):
     ]
 
 
-def compare_projected_kv(actual, expected, *, inputs, **kwargs):
-    """Validate all mapped outputs with a row-scale floor for BF16 Hadamard error."""
-    import torch
-    from golden import ratio_allclose
-
-    if actual.shape != expected.shape:
-        return False, "Indexer compressor KV output shapes differ"
-    positions = inputs["position_ids"].cpu()
-    mapping = inputs["idx_slot_mapping"].cpu()
-    written = ((positions + 1).remainder(INDEXER_COMPRESS_RATIO) == 0) & (mapping >= 0)
-    actual_rows = actual.cpu()[written]
-    expected_rows = expected.cpu()[written]
-    if not bool(written.any()):
-        if not bool(torch.isnan(expected).all()):
-            return False, "An empty indexer write set requires undefined golden output rows"
-        return True, ""
-    if not bool(torch.isfinite(actual_rows).all() and torch.isfinite(expected_rows).all()):
-        return False, "Mapped indexer compressor KV output rows must be finite"
-
-    # The BF16 input to Hadamard mixes rounding error across the whole row.
-    # An individual output can nearly cancel while the input still has
-    # ordinary BF16 rounding error. On A2/A3 the failing row had maximum
-    # absolute error 1.71e-4 and golden RMS at least 2.49e-2, giving a ratio
-    # below 0.0069. One BF16 relative step (1/128) covers that error while
-    # retaining a pointwise bound with zero outliers.
-    rms = expected_rows.square().mean(dim=-1, keepdim=True).sqrt()
-    scale = torch.maximum(expected_rows.abs(), rms)
-    budget = 1e-4 + (1.0 / 128) * scale
-    error = (actual_rows - expected_rows).abs() / budget
-    return ratio_allclose(atol=1.0, rtol=0.0, max_error_ratio=0.0)(
-        error, torch.zeros_like(error), inputs=inputs, **kwargs,
-    )
-
-
 def indexer_cache_compare_fn():
     """Apply numerical tolerances only to allocator-mapped cache rows."""
     from golden import mapped_pool_ratio_allclose
@@ -2087,7 +2069,12 @@ def validate_ratio4():
     else:
         from decode_shapes import CONTEXT_CAPACITY
 
-    parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
+    parser.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=CONTEXT_CAPACITY,
+        help="import-time context capacity (standalone default 16384; serving/replay default 1048576)",
+    )
     parser.add_argument("--spec-tokens", type=int, choices=range(8), default=S - 1)
     args = parser.parse_args()
 
@@ -2199,7 +2186,12 @@ def validate_indexer():
     else:
         from decode_shapes import CONTEXT_CAPACITY
 
-    parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
+    parser.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=CONTEXT_CAPACITY,
+        help="import-time context capacity (standalone default 16384; serving/replay default 1048576)",
+    )
     parser.add_argument("--golden-data", default=None)
     parser.add_argument("--spec-tokens", type=int, choices=range(8), default=S - 1)
     args = parser.parse_args()
@@ -2223,7 +2215,7 @@ def validate_indexer():
             rtol=1e-3,
             atol=1e-3,
             compare_fn={
-                "kv": compare_projected_kv,
+                "kv": partial(compare_compressor_kv, ratio=INDEXER_COMPRESS_RATIO, mapping_name="idx_slot_mapping"),
                 "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
                 **indexer_cache_compare_fn(),
             },
