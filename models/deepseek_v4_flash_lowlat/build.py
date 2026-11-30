@@ -32,7 +32,6 @@ _PROFILE_DEPTH = {
     "two": 2,
     "eight": 8,
     "eight-eos": 8,
-    "rsag": 2,
 }
 PROFILE_CHOICES = tuple(_PROFILE_DEPTH)
 
@@ -258,11 +257,11 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
             "--native-parent-depth",
             str(depth),
             "--native-static-launch",
-            str(int(bool(depth) and profile != "rsag")),
+            str(int(bool(depth))),
         ]
         from . import multicycle_source
 
-        if profile != "rsag" and (
+        if (
             profile not in multicycle_source.PROFILES or multicycle_source.PROFILES[profile].depth != depth
         ):
             raise RuntimeError(f"Profile table mismatch for {profile}")
@@ -279,9 +278,7 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
             function = module.l3_decode_fwd
             kwargs = {}
         else:
-            module = importlib.import_module(
-                ".native_rsag_pipeline" if profile == "rsag" else ".native_pipeline", __package__
-            )
+            module = importlib.import_module(".native_pipeline", __package__)
             function = module.native_cycles
             kwargs = dict(cycle_count=depth, native_w2_fingerprint=selected_source)
     finally:
@@ -293,11 +290,9 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
         codegen_only=True,
         distributed_config=DistributedConfig(device_ids=device_ids, aicpu_thread_num=4),
     )
-    if profile == "rsag":
-        context = native_source.use_native_w2(selected_source)
-    else:
-        from .native_lowering import use_native_lowering
-        context = use_native_lowering(profile, selected_source, prefill_expert_layout=prefill_expert_layout)
+    from .native_lowering import use_native_lowering
+
+    context = use_native_lowering(profile, selected_source, prefill_expert_layout=prefill_expert_layout)
     with context, ptoas_deadline(ptoas_timeout_seconds):
         compiled = function.compile(config=config, **kwargs)
     directory = artifact_directory(compiled)
@@ -310,26 +305,13 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
         raise RuntimeError("The actual public parameter contract changed")
     if profile != "prefill":
         _validate_target_capacity(metadata, profile, max_seq_len)
-    if profile != "rsag":
-        selection_name = "native-cycle-source-selection.json" if depth else "native-expert-source-selection.json"
-        selection = json.loads((directory / "report" / selection_name).read_text())
-        if selection["source_sha256"] != selected_source or selection["profile"] != profile:
-            raise RuntimeError("Cached program has a different native source selection")
-        for name, digest in selection["outputs"].items():
-            if hashlib.sha256((directory / name).read_bytes()).hexdigest() != digest:
-                raise RuntimeError(f"Cached LowLat source differs for {name}")
-    else:
-        selection = None
-        w2_selection = json.loads((directory / "report/native-w2-source-selection.json").read_text())
-        selected = w2_selection["selected"]
-        if w2_selection["source_sha256"] != selected_source or len(selected) not in (1, 2, 10):
-            raise RuntimeError("Cached program has a different native W2 source selection")
-        for item in selected:
-            original = directory / "report/original-native-source" / item["source"]
-            actual = (directory / item["source"]).read_text()
-            expected = native_source.replace_cube_source(original.read_text(), selected_source)
-            if actual != expected or hashlib.sha256(actual.encode()).hexdigest() != item["selected_source_sha256"]:
-                raise RuntimeError(f"Cached native W2 source differs for {item['source']}")
+    selection_name = "native-cycle-source-selection.json" if depth else "native-expert-source-selection.json"
+    selection = json.loads((directory / "report" / selection_name).read_text())
+    if selection["source_sha256"] != selected_source or selection["profile"] != profile:
+        raise RuntimeError("Cached program has a different native source selection")
+    for name, digest in selection["outputs"].items():
+        if hashlib.sha256((directory / name).read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"Cached LowLat source differs for {name}")
     public_abi_audit = None
     if profile in multicycle_source.PROFILES and max_seq_len == multicycle_source.MAX_SEQ_LEN:
         try:

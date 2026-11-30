@@ -6,12 +6,10 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-
-"""Preserve actual owner-zero selection in the eight-rank candidate."""
+"""Prepare request metadata and execute the three TP8 Drafter layers."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
-from .draft_entry_tp8 import draft_tp8_b1
 from .entry import (
     BANK_COUNT,
     BLOCK_SIZE,
@@ -30,7 +28,25 @@ from .entry import (
     TOPK,
     VOCAB,
     build_dspark_metadata,
+    MAIN_PROJ_T_TILE,
+    DSPARK_QUERY_WIDTH,
+    DSPARK_MOE_TOKENS,
+    DSPARK_NOISE_TOKEN_ID,
+    lookup_embedding,
+    rms_norm,
 )
+from .config import BLOCK_SIZE as CONTEXT_BLOCK_SIZE, KV_ORI_BLOCK_NUM, FLASH
+from .device_metadata import history_ring_to_window
+from .qkv_proj_rope import rope_prepare
+from .kv_tp8 import draft_kv_projection_tp8, draft_kv_norm_tp8
+from ..resident_layouts import DRAFTER_K_TILE as MAIN_PROJ_K_TILE, DRAFTER_N_TILE as MAIN_PROJ_N_TILE
+from .draft_layer_tp8 import layer_tp8, D as DRAFT_HIDDEN, HC, T as DRAFT_TOKENS, LIVE
+from .hc_pre import hc_head
+
+
+CONTEXT_TOKENS=DSPARK_MOE_TOKENS
+ROWS=128
+CONTEXT_HEAD_DIM = FLASH.head_dim
 
 
 @pl.jit.inline(auto_scope=False)
@@ -281,3 +297,247 @@ def device_drafter_tp8(
             pl.write(d_tp8_int8_flags,[owner,0],pl.const(0,pl.INT32))
             pl.write(d_tp8_output_flags,[owner,0],pl.const(0,pl.INT32))
     return full_head,ready,clean
+
+
+@pl.jit.inline(auto_scope=False)
+def prepare_context_tp8(
+    target_hidden: pl.Tensor[[ROWS,MAIN_IN],pl.BF16],
+    main_proj_weight: pl.Tensor[[D,MAIN_IN],pl.BF16],
+    main_norm_weight: pl.Tensor[[D],pl.BF16],
+    num_sampled: pl.Tensor[[1],pl.INT32],
+    last_sampled: pl.Tensor[[1],pl.INT64],
+    next_prefill_tokens: pl.Tensor[[1],pl.INT64],
+    embedding_weight: pl.Tensor[[129280,D],pl.BF16],
+    anchor_positions: pl.Tensor[[1],pl.INT32],
+    context_positions: pl.Tensor[[ROWS],pl.INT32],
+    context_cos: pl.Tensor[[ROWS,64],pl.BF16],
+    context_sin: pl.Tensor[[ROWS,64],pl.BF16],
+    context_slots: pl.Tensor[[3,512],pl.INT64],
+    wkv: pl.Tensor[[3,D,512],pl.BF16],
+    gamma_ckv: pl.Tensor[[3,512],pl.BF16],
+    kv_caches: pl.InOut[pl.Tensor[[3, KV_ORI_BLOCK_NUM, CONTEXT_BLOCK_SIZE, 1, CONTEXT_HEAD_DIM],pl.BF16]],
+    initial_hidden: pl.Out[pl.Tensor[[CONTEXT_TOKENS,HC_MULT,D],pl.FP32]],
+    query_token_ids: pl.Out[pl.Tensor[[CONTEXT_TOKENS],pl.INT64]],
+    prior_cycle_gate: pl.Scalar[pl.TASK_ID],
+):
+    # All eight ranks consume the original actual owner and query history.
+    target_tokens=pl.const(128,pl.INDEX)
+    active_tokens=pl.const(5,pl.INT32)
+    hidden_0_flat=pl.reshape(initial_hidden,[CONTEXT_TOKENS,HC_MULT*D])
+    target_tokens_padded = (target_tokens + MAIN_PROJ_T_TILE - 1) // MAIN_PROJ_T_TILE * MAIN_PROJ_T_TILE
+    projected = pl.create_tensor([target_tokens, D], dtype=pl.BF16)
+    main_x = pl.create_tensor([target_tokens, D], dtype=pl.BF16)
+    ordered_target_hidden = pl.create_tensor([target_tokens, MAIN_IN], dtype=pl.BF16)
+    ordered_target_hidden, history_ready_tid = history_ring_to_window(
+        target_hidden, anchor_positions, ordered_target_hidden, prior_cycle_gate
+    )
+    work_items = target_tokens_padded // MAIN_PROJ_T_TILE * (D // MAIN_PROJ_N_TILE)
+    worker_count = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+    for worker in pl.spmd(worker_count,
+        name_hint="dspark_main_proj",
+        allow_early_resolve=True,
+        deps=[history_ready_tid],
+    ):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for proj_idx in pl.range(worker, work_items, stride):
+            token_begin = proj_idx // (D // MAIN_PROJ_N_TILE) * MAIN_PROJ_T_TILE
+            hidden_begin = proj_idx % (D // MAIN_PROJ_N_TILE) * MAIN_PROJ_N_TILE
+            projection_rows = pl.min(MAIN_PROJ_T_TILE, target_tokens - token_begin)
+            hidden_k0 = pl.slice(
+                ordered_target_hidden,
+                [MAIN_PROJ_T_TILE, MAIN_PROJ_K_TILE],
+                [token_begin, 0],
+                valid_shape=[projection_rows, MAIN_PROJ_K_TILE],
+            )
+            weight_k0 = main_proj_weight[hidden_begin : hidden_begin + MAIN_PROJ_N_TILE, 0:MAIN_PROJ_K_TILE]
+            projection = pl.matmul(hidden_k0, weight_k0, b_trans=True, out_dtype=pl.FP32)
+            for reduce_begin in pl.pipeline(MAIN_PROJ_K_TILE, MAIN_IN, MAIN_PROJ_K_TILE, stage=2):
+                hidden_k = pl.slice(
+                    ordered_target_hidden,
+                    [MAIN_PROJ_T_TILE, MAIN_PROJ_K_TILE],
+                    [token_begin, reduce_begin],
+                    valid_shape=[projection_rows, MAIN_PROJ_K_TILE],
+                )
+                weight_k = main_proj_weight[
+                    hidden_begin : hidden_begin + MAIN_PROJ_N_TILE, reduce_begin : reduce_begin + MAIN_PROJ_K_TILE
+                ]
+                projection = pl.matmul_acc(projection, hidden_k, weight_k, b_trans=True)
+            projection_bf16 = pl.cast(projection, target_type=pl.BF16, mode="rint")
+            projection_valid = pl.set_validshape(projection_bf16, projection_rows, MAIN_PROJ_N_TILE)
+            projected[
+                token_begin : token_begin + MAIN_PROJ_T_TILE, hidden_begin : hidden_begin + MAIN_PROJ_N_TILE
+            ] = projection_valid
+    rms_norm(projected, main_norm_weight, main_x)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_query_ids", allow_early_resolve=True, deps=[prior_cycle_gate]):
+        for token in pl.range(DSPARK_MOE_TOKENS):
+            token_id = pl.cast(0, pl.INT64)
+            if token < active_tokens:
+                request = token // DSPARK_QUERY_WIDTH
+                query_offset = token % DSPARK_QUERY_WIDTH
+                token_id = pl.cast(DSPARK_NOISE_TOKEN_ID, pl.INT64)
+                if query_offset == 0:
+                    token_id = pl.read(next_prefill_tokens, [request])
+                    if pl.read(num_sampled, [request]) > 0:
+                        token_id = pl.read(last_sampled, [request])
+            pl.write(query_token_ids, [token], token_id)
+    lookup_hidden = pl.create_tensor([DSPARK_MOE_TOKENS, D], dtype=pl.BF16)
+    query_hc = pl.reshape(hidden_0_flat, [DSPARK_MOE_TOKENS, HC_MULT, D])
+    lookup_embedding(query_token_ids, embedding_weight, lookup_hidden, query_hc)
+
+    context_cos_il=pl.create_tensor([128,64],dtype=pl.FP32)
+    context_sin_signed=pl.create_tensor([128,64],dtype=pl.FP32)
+    context_swap=pl.create_tensor([128,64],dtype=pl.INT32)
+    rope_prepare(context_cos,context_sin,context_cos_il,context_sin_signed,context_swap)
+    ctx_start=pl.const(0,pl.INDEX)
+    ctx_rows=pl.const(128,pl.INDEX)
+    ctx_seed=pl.system.task_dummy(deps=[])
+    for layer in pl.unroll(3):
+        output_cache=kv_caches[layer]
+        wkv_layer: pl.Tensor[[4096,512],pl.BF16]=wkv[layer]
+        g_ckv_layer: pl.Tensor[[512],pl.BF16]=gamma_ckv[layer]
+        context_raw=pl.create_tensor([128,512],dtype=pl.FP32)
+        context_kv=pl.create_tensor([128,512],dtype=pl.BF16)
+        ctx_projected=draft_kv_projection_tp8(main_x,wkv_layer,context_raw,ctx_rows,ctx_start,ctx_rows,ctx_seed)
+        draft_kv_norm_tp8(context_raw,g_ckv_layer,context_cos_il,context_sin_signed,
+                          context_swap,context_kv,ctx_rows,ctx_start,ctx_rows,ctx_projected)
+        flat_cache=pl.reshape(output_cache, [KV_ORI_BLOCK_NUM * CONTEXT_BLOCK_SIZE, CONTEXT_HEAD_DIM])
+        with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_context_kv_commit", allow_early_resolve=True):
+            for ctx_row in pl.range(128):
+                address=pl.read(context_slots,[layer,ctx_row])
+                if address>=0:
+                    dest=pl.cast(address,pl.INDEX)
+                    flat_cache[dest:dest+1,:]=context_kv[ctx_row:ctx_row+1,:]
+    return initial_hidden,query_token_ids
+
+
+@pl.jit.inline(auto_scope=False)
+def draft_tp8_b1(
+    history: pl.Tensor[[128,12288],pl.BF16],
+    main_proj: pl.Tensor[[4096,12288],pl.BF16],
+    main_norm: pl.Tensor[[DRAFT_HIDDEN],pl.BF16],
+    num_sampled: pl.Tensor[[1],pl.INT32],
+    last_sampled: pl.Tensor[[1],pl.INT64],
+    next_prefill_tokens: pl.Tensor[[1],pl.INT64],
+    embedding: pl.Tensor[[129280,DRAFT_HIDDEN],pl.BF16],
+    anchor_pos: pl.Tensor[[1],pl.INT32],
+    context_pos: pl.Tensor[[128],pl.INT32],
+    context_cos: pl.Tensor[[128,64],pl.BF16],
+    context_sin: pl.Tensor[[128,64],pl.BF16],
+    context_slots: pl.Tensor[[3,512],pl.INT64],
+    query_cos: pl.Tensor[[LIVE,64],pl.BF16],
+    query_sin: pl.Tensor[[LIVE,64],pl.BF16],
+    query_pos: pl.Tensor[[LIVE],pl.INT32],
+    query_slots: pl.Tensor[[3,LIVE],pl.INT64],
+    kv_caches: pl.InOut[pl.Tensor[[3,512,32,1,512],pl.BF16]],
+    swa_indices: pl.Tensor[[3,1,192],pl.INT32],
+    swa_lens: pl.Tensor[[3,1],pl.INT32],
+    head_fn: pl.Tensor[[4,16384],pl.FP32],
+    head_scale: pl.Tensor[[1],pl.FP32],
+    head_base: pl.Tensor[[4],pl.FP32],
+    head: pl.Out[pl.Tensor[[1,LIVE,DRAFT_HIDDEN],pl.BF16]],
+    attention_hc_fn: pl.Tensor[[3, 24, 16384], pl.FP32],
+    attention_hc_scale: pl.Tensor[[3, 3], pl.FP32],
+    attention_hc_base: pl.Tensor[[3, 24], pl.FP32],
+    attention_norm: pl.Tensor[[3, DRAFT_HIDDEN], pl.BF16],
+    wq_a: pl.Tensor[[3, DRAFT_HIDDEN, 1024], pl.BF16, pl.NZ],
+    wq_b: pl.Tensor[[3, 1024, 4096], pl.INT8, pl.NZ],
+    wq_b_scale: pl.Tensor[[3, 4096], pl.FP32],
+    wkv: pl.Tensor[[3, DRAFT_HIDDEN, 512], pl.BF16],
+    gamma_cq: pl.Tensor[[3, 1024], pl.BF16],
+    gamma_ckv: pl.Tensor[[3, 512], pl.BF16],
+    sink: pl.Tensor[[3, 8], pl.FP32],
+    wo_a: pl.Tensor[[3, 1024, DRAFT_HIDDEN], pl.BF16, pl.NZ],
+    wo_b: pl.Tensor[[3, DRAFT_HIDDEN, 1024], pl.INT8, pl.NZ],
+    wo_scale: pl.Tensor[[3, DRAFT_HIDDEN], pl.FP32],
+    ffn_hc_fn: pl.Tensor[[3, 24, 16384], pl.FP32],
+    ffn_hc_scale: pl.Tensor[[3, 3], pl.FP32],
+    ffn_hc_base: pl.Tensor[[3, 24], pl.FP32],
+    ffn_norm: pl.Tensor[[3, DRAFT_HIDDEN], pl.BF16],
+    gate_w: pl.Tensor[[3, 256, DRAFT_HIDDEN], pl.FP32],
+    gate_bias: pl.Tensor[[3, 256], pl.FP32],
+    hash_routes: pl.Tensor[[3, 129280, 6], pl.INT32],
+    w1: pl.Tensor[[3, 257, 256, DRAFT_HIDDEN], pl.INT8, pl.NZ],
+    s1: pl.Tensor[[3, 257, 256], pl.FP32],
+    w3: pl.Tensor[[3, 257, 256, DRAFT_HIDDEN], pl.INT8, pl.NZ],
+    s3: pl.Tensor[[3, 257, 256], pl.FP32],
+    w2: pl.Tensor[[3, 257, 512, 2048], pl.INT8, pl.NZ],
+    s2: pl.Tensor[[3, 257, 512], pl.FP32],
+    o_window: pld.DistributedTensor[[80, DRAFT_HIDDEN], pl.FP32],
+    o_flags: pld.DistributedTensor[[8, 32], pl.INT32],
+    max_window: pld.DistributedTensor[[640, 8], pl.FP32],
+    max_flags: pld.DistributedTensor[[8, 32], pl.INT32],
+    q8_window: pld.DistributedTensor[[640, 256], pl.INT8],
+    q8_flags: pld.DistributedTensor[[8, 32], pl.INT32],
+    output_window: pld.DistributedTensor[[80, 512], pl.BF16],
+    output_flags: pld.DistributedTensor[[8, 32], pl.INT32],
+    initial_hidden: pl.Out[pl.Tensor[[DRAFT_TOKENS,HC,DRAFT_HIDDEN],pl.FP32]],
+    intermediate_hidden: pl.Out[pl.Tensor[[3,DRAFT_TOKENS,HC,DRAFT_HIDDEN],pl.FP32]],
+    rank: pl.Scalar[pl.INT32],
+    epoch_base: pl.Scalar[pl.INT32],
+    prior_cycle_gate: pl.Scalar[pl.TASK_ID],
+) -> tuple[pl.Tensor[[1,LIVE,DRAFT_HIDDEN],pl.BF16],pl.Scalar[pl.TASK_ID]]:
+    layer_in=initial_hidden
+    ids=pl.create_tensor([DRAFT_TOKENS],dtype=pl.INT64)
+    prepare_context_tp8(history,main_proj,main_norm,num_sampled,last_sampled,next_prefill_tokens,embedding,
+        anchor_pos,context_pos,context_cos,context_sin,context_slots,wkv,gamma_ckv,kv_caches,layer_in,ids,prior_cycle_gate)
+    prev=prior_cycle_gate
+    for index in pl.unroll(3):
+        layer_out=intermediate_hidden[index]
+        layer_in,prev=layer_tp8(
+            layer_in,
+            ids,
+            attention_hc_fn[index],
+            attention_hc_scale[index],
+            attention_hc_base[index],
+            attention_norm[index],
+            wq_a[index],
+            wq_b[index],
+            wq_b_scale[index],
+            wkv[index],
+            gamma_cq[index],
+            gamma_ckv[index],
+            query_cos,
+            query_sin,
+            query_pos,
+            query_slots[index],
+            kv_caches[index],
+            swa_indices[index],
+            swa_lens[index],
+            sink[index],
+            wo_a[index],
+            wo_b[index],
+            wo_scale[index],
+            ffn_hc_fn[index],
+            ffn_hc_scale[index],
+            ffn_hc_base[index],
+            ffn_norm[index],
+            gate_w[index],
+            gate_bias[index],
+            hash_routes[index],
+            w1[index],
+            s1[index],
+            w3[index],
+            s3[index],
+            w2[index],
+            s2[index],
+            layer_out,
+            o_window,
+            o_flags,
+            max_window,
+            max_flags,
+            q8_window,
+            q8_flags,
+            output_window,
+            output_flags,
+            pl.cast(40+index,pl.INT32),
+            rank,
+            epoch_base+pl.cast(index+1,pl.INT32),
+            prev,
+        )
+    padded_head=pl.create_tensor([DRAFT_TOKENS,DRAFT_HIDDEN],dtype=pl.BF16)
+    hc_head(layer_in,head_fn,head_scale,head_base,padded_head)
+    head_flat=pl.reshape(head,[LIVE,DRAFT_HIDDEN])
+    with pl.spmd(LIVE,name_hint="draft_tp8_real_head_rows", allow_early_resolve=True,deps=[prev]) as ready:
+        row=pl.tile.get_block_idx()
+        head_flat[row:row+1,:]=padded_head[row:row+1,:]
+    return head,ready

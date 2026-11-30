@@ -381,20 +381,20 @@ def _source(path: Path, inputs: dict[Path, str], active: tuple[Path, ...] = (),
 _CUBE_PHASES = (
     ("qk_swa_cube", "a_swa_cube", "b_swa_cube", "entry_swa_cube"),
     ("qk_swa_cube", "a_swa_cube", "b_swa_cube", "entry_swa_cube"),
-    ("qk_csa_cube", "a_csa_cube", "b_csa_cube", "entry_csa_cube"),
+    ("qk_csa_cube_body", "qk_csa_cube", "a_csa_cube_body", "a_csa_cube", "b_csa_cube", "entry_csa_cube"),
     ("qk_hca_cube", "a_hca_cube", "b_hca_cube", "entry_csa_cube"),
-    ("qk_csa_last_cube", "a_csa_last_cube", "b_csa_cube", "entry_csa_cube"),
+    ("qk_csa_cube_body", "qk_csa_last_cube", "a_csa_cube_body", "a_csa_last_cube", "b_csa_cube", "entry_csa_cube"),
 )
 _VECTOR_PHASES = (
     ("qk_swa_vector", "merge_swa_vector", "pad_swa_vector", "quant_swa_vector",
      "exchange_swa_vector", "hosted_sdma_swa_vector", "entry_swa_vector"),
     ("qk_swa_vector", "merge_swa_vector", "pad_swa_vector", "quant_swa_vector",
      "exchange_swa_first_vector", "hosted_sdma_swa_vector", "entry_swa_vector"),
-    ("qk_csa_vector", "merge_csa_vector", "pad_csa_vector", "quant_csa_vector",
+    ("qk_csa_vector_body", "qk_csa_vector", "merge_csa_vector_body", "merge_csa_vector", "pad_csa_vector", "quant_csa_vector",
      "exchange_csa_vector", "hosted_sdma_swa_vector", "entry_csa_vector"),
     ("qk_hca_vector", "merge_hca_vector", "pad_hca_vector", "quant_hca_vector",
      "exchange_hca_vector", "hosted_sdma_swa_vector", "entry_hca_vector"),
-    ("qk_csa_last_vector", "merge_csa_last_vector", "pad_csa_vector", "quant_csa_vector",
+    ("qk_csa_vector_body", "qk_csa_last_vector", "merge_csa_vector_body", "merge_csa_last_vector", "pad_csa_vector", "quant_csa_vector",
      "exchange_csa_last_vector", "entry_csa_last_vector"),
 )
 

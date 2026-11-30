@@ -17,9 +17,9 @@ from .attention_local_tp8 import attention_local_tp8
 from .config import FLASH
 from .dense_ffn_core_tp8 import dense_ffn_from_gate
 from .hc_pre import draft_hc_mix_attn_norm, hc_pre_gates
-from .local_oproj_tp8 import local_o_group
+from .attention_local_tp8 import local_o_group
 from .moe import gate_tp8
-from .oproj_pairs_tp8 import gather_and_round_pairs
+from .attention_local_tp8 import gather_and_round_pairs
 
 
 D=4096

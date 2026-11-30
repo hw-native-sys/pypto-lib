@@ -14,7 +14,7 @@ from .drafter.device_metadata import BANK_COUNT
 from .drafter.entry import drafter_inline
 from .markov.entry import markov_inline
 from .markov.entry import D, DSPARK_MOE_TOKENS, DSPARK_QUERY_PAD, normalize_head_hidden
-from .markov.tp8_score import m8_confidence_outputs
+from .markov.head8 import m8_confidence_outputs
 from .drafter.device_drafter_tp8 import device_drafter_tp8
 from .markov.head8 import publish_base_rows, run_head8_steps
 from .target_state import eight_rank_reuse_gate
