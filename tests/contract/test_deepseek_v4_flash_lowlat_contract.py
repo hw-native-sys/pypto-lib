@@ -9,6 +9,7 @@
 
 import ast
 from pathlib import Path
+import re
 
 import pytest
 
@@ -142,3 +143,62 @@ def test_mk2_projection_partial_is_owned_only_on_fallback(ordinal, batch):
     assert "oproj_dequant_args.set_dependencies(" in fallback
     assert "oproj_exchange_hc_fused_args.add_input(part_f32);" in fallback_exchange
     assert "oproj_exchange_hc_fused_args.set_dependencies(" in fallback_exchange
+
+
+@pytest.mark.parametrize(("ordinal", "anchor", "prior", "following", "rows", "blocks"), [
+    (0, "packed", 8, ("o_r_all", "o_i8_all", "scale_all", "partial_all"), 96, 3),
+    (1, "packed", 8, ("o_r_all", "o_i8_all", "scale_all", "partial_all"), 96, 3),
+    (2, "descriptors", 12, (), 1920, 12),
+    (3, "page_runs", 13, ("o_r_all", "o_i8_all"), 6240, 12),
+    (4, "descriptors", 12, (), 1920, 12),
+])
+def test_mk2_qk_scratch_follows_its_full_width_anchor(ordinal, anchor, prior, following, rows, blocks):
+    from models.deepseek_v4_flash_lowlat import native_lowering as lowering
+
+    before = [f"prior_{i}" for i in range(prior)]
+    neighbors = [*before, anchor, *following]
+    original = "    TaskOutputTensors alloc_1 = alloc_tensors(" + ", ".join(f"{n}_ci" for n in neighbors) + ");\n"
+    original += "".join(f"    const Tensor& {n} = alloc_1.get_ref({i});\n" for i, n in enumerate(neighbors))
+    if ordinal in (2, 4):
+        original += "    if (rank < 6) {\n        indexer_scratch();\n    }\n"
+    qk_entries = lowering._MK2_QK_SLOTS[ordinal]
+    mi, li, oi, fifo = "partial_mi", "partial_li", "partial_oi", "qk_pipe"
+    rope = ("sink", "rope_swap", "rope_cos", "rope_sin") if ordinal < 2 else (
+        "sink", "rope_cos", "rope_sin", "rope_swap",
+    )
+    merge_inputs = (mi, li, oi, "compressed_lens") if ordinal == 3 else (mi, li, oi)
+    fifo_per_block = 2048 if ordinal in (2, 4) else 8192
+    cohort = (
+        "    for (int64_t cohort_inline1 = 0; cohort_inline1 < 2; cohort_inline1 += 1) {\n"
+        "        const int half = cohort_inline1;\n"
+        f"        uint32_t {mi}_ci_shapes[2] = {{{rows // 2}, 1}};\n"
+        f"        uint32_t {fifo}_ci_shapes[1] = {{static_cast<uint32_t>(({fifo_per_block}) * ({blocks}))}};\n"
+    )
+    qk_scalars = ("cmp_blocks", "half", "head") if ordinal == 3 else ("half", "head")
+    dependency = "plan_ready" if ordinal in (2, 4) else None
+    tasks = _generated_call("qk_pv", qk_entries, scalars=qk_scalars, dependency=dependency)
+    tasks += _generated_call("merge_norm", (*merge_inputs, *rope))
+    original += cohort + "".join("    " + line for line in tasks.splitlines(keepends=True)) + "    }\n"
+    fallback = "    } else {\n        fallback_allocations();\n"
+    loop_end = len(original)
+    original += fallback
+    loop = re.search(r"(?m)^( +)for \(int64_t (cohort_inline\d+).+\n", original)
+    qk = lowering._call(original, "qk_pv", loop.end())
+    merge = lowering._call(original, "merge_norm", qk[1])
+    (first, last, capture), _, placement = lowering._mk2_attention_inputs(
+        original, ordinal, loop, loop_end, qk, merge, "packed",
+    )
+    assert "alloc_tensors" not in capture
+    assert f"mk2_upstream = {dependency or 'TaskId::invalid()'};" in capture
+    assert "mk2_pending = true;" in capture
+    result = lowering._place_mk2_qk_scratch(original[:first] + capture + original[last:], *placement)
+    fifo_elements = 196608 if ordinal == 3 else 49152
+    assert f"lowlat_qk_fifo_{ordinal}[] = {{{fifo_elements}}}" in result
+    assert f"lowlat_partial_rows_{ordinal}[] = {{{rows}, 1}}" in result
+    assert f"lowlat_qk_info_{ordinal}(lowlat_qk_fifo_{ordinal}, 1, DataType::FLOAT32, /*manual_dep=*/true)" in result
+    bindings = re.findall(r"const Tensor& (\w+) = \w+\.get_ref\(\d+\);", result)
+    assert bindings == [*before, anchor, mi, li, oi, fifo, *following]
+    assert result.index(f"const Tensor& {fifo}") < result.index("mk2_pending = true;")
+    if ordinal in (2, 4):
+        assert result.index(f"const Tensor& {fifo}") < result.index("indexer_scratch();")
+    assert result.endswith(fallback)

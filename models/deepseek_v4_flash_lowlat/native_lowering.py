@@ -389,7 +389,19 @@ def _tensor_batch(source, tensor):
     return allocation.start(), allocation.start() + len(expected), indent, name, entries
 
 
-def _mk2_attention_inputs(source, ordinal, loop, loop_end, qk, merge):
+def _place_mk2_qk_scratch(source, ordinal, anchor, definitions, scratch):
+    """Insert the full-width QK buffers after their owning allocation anchor."""
+    first, last, indent, allocation, entries = _tensor_batch(source, anchor)
+    split = next(i for i, (_, tensor) in enumerate(entries) if tensor == anchor) + 1
+    entries[split:split] = scratch
+    # Keep the generated batches within the compiler's 16-output packing width.
+    code = "".join(indent + line + "\n" for line in definitions)
+    code += _render_tensor_batch(indent, allocation, entries[:16])
+    code += _render_tensor_batch(indent, f"lowlat_qk_tail_{ordinal}", entries[16:])
+    return source[:first] + code + source[last:]
+
+
+def _mk2_attention_inputs(source, ordinal, loop, loop_end, qk, merge, packed):
     """Recover full-width operand views from one compiler-generated cohort loop."""
     names = _MK2_QK_SLOTS[ordinal]
     raw_args = re.findall(rf"{qk[3]}\.add_(?:input|inout)\((\w+)\);", qk[5])
@@ -425,17 +437,25 @@ def _mk2_attention_inputs(source, ordinal, loop, loop_end, qk, merge):
     if int(fifo_size[2]) != block_num:
         raise ValueError(f"Wrong MK2 cohort block count at site {ordinal}")
     indent = loop[1]
-    code = [
-        f"const uint32_t lowlat_partial_rows[] = {{{rows}, 1}};",
-        f"const uint32_t lowlat_partial_values[] = {{{rows}, 512}};",
-        f"const uint32_t lowlat_qk_fifo[] = {{{2 * int(fifo_size[1]) * block_num}}};",
-        "TensorCreateInfo lowlat_partial_info(lowlat_partial_rows, 2, DataType::FLOAT32);",
-        "TensorCreateInfo lowlat_values_info(lowlat_partial_values, 2, DataType::FLOAT32);",
-        "TensorCreateInfo lowlat_qk_info(lowlat_qk_fifo, 1, DataType::FLOAT32, /*manual_dep=*/true);",
-        "auto lowlat_qk = alloc_tensors(lowlat_partial_info, lowlat_partial_info, lowlat_values_info, lowlat_qk_info);",
+    anchor = packed if ordinal < 2 else bindings["page_runs" if ordinal == 3 else "descriptors"]
+    _, anchor_end, anchor_indent, _, _ = _tensor_batch(source, anchor)
+    between = source[anchor_end:loop.start()]
+    exit_scope = rf"(?m)^ {{0,{len(indent) - 1}}}\}}"
+    if anchor_end > loop.start() or anchor_indent != indent or re.search(exit_scope, between):
+        raise ValueError(f"MK2 site {ordinal} allocation and cohort are not in the same scope")
+
+    rshape, vshape, fshape = (f"lowlat_{name}_{ordinal}" for name in ("partial_rows", "partial_values", "qk_fifo"))
+    rinfo, vinfo, finfo = (f"lowlat_{name}_{ordinal}" for name in ("partial_info", "values_info", "qk_info"))
+    definitions = [
+        f"const uint32_t {rshape}[] = {{{rows}, 1}};",
+        f"const uint32_t {vshape}[] = {{{rows}, 512}};",
+        f"const uint32_t {fshape}[] = {{{2 * int(fifo_size[1]) * block_num}}};",
+        f"TensorCreateInfo {rinfo}({rshape}, 2, DataType::FLOAT32);",
+        f"TensorCreateInfo {vinfo}({vshape}, 2, DataType::FLOAT32);",
+        f"TensorCreateInfo {finfo}({fshape}, 1, DataType::FLOAT32, /*manual_dep=*/true);",
     ]
-    for index, name in enumerate((*partial_names, fifo)):
-        code.append(f"const Tensor& {name} = lowlat_qk.get_ref({index});")
+    scratch = list(zip((rinfo, rinfo, vinfo, finfo), (*partial_names, fifo), strict=True))
+    code = []
     for name, value in bindings.items():
         if name not in ("head_base", "group", "compressed_blocks"):
             code.append(f"mk2_{name} = {value};")
@@ -445,7 +465,7 @@ def _mk2_attention_inputs(source, ordinal, loop, loop_end, qk, merge):
     predecessor = upstream[0] if upstream else "TaskId::invalid()"
     code.extend((f"mk2_upstream = {predecessor};", "mk2_pending = true;"))
     replacement = loop.start(), loop_end, "".join(indent + line + "\n" for line in code)
-    return replacement, bindings.keys()
+    return replacement, bindings.keys(), (ordinal, anchor, definitions, scratch)
 
 
 def _mk2_projection_inputs(source, cursor):
@@ -553,6 +573,7 @@ def _lower_mk2(source, role):
     if len(loops) != len(tails):
         raise ValueError(f"Expected five generated attention cohorts, got {len(loops)}")
     edits = []
+    placements = []
     for ordinal, (loop, tail) in enumerate(zip(loops, tails, strict=True)):
         end = re.search(rf"(?m)^{loop[1]}\}}\n", source[loop.end():])
         if end is None:
@@ -562,13 +583,18 @@ def _lower_mk2(source, role):
         merge = _call(source, r"merge_norm(?:_\d+)?", qk[1])
         if not (loop.end() < qk[0] < merge[0] < merge[1] < end):
             raise ValueError(f"QK and Merge are not in the same generated cohort at site {ordinal}")
-        capture, attention_inputs = _mk2_attention_inputs(source, ordinal, loop, end, qk, merge)
-        edits.append(capture)
         projection, exchange, tensors = _mk2_projection_inputs(source, end)
+        capture, attention_inputs, placement = _mk2_attention_inputs(
+            source, ordinal, loop, end, qk, merge, tensors["packed_attention"],
+        )
+        placements.append(placement)
+        edits.append(capture)
         edits.extend(projection)
         edits.append(_mk2_launch(ordinal, tail, exchange, tensors, attention_inputs))
     for start, stop, insertion in sorted(edits, reverse=True):
         source = source[:start] + insertion + source[stop:]
+    for placement in placements:
+        source = _place_mk2_qk_scratch(source, *placement)
     tensor_names = {name for tail in tails for name, mode in tail.slots if mode in ("input", "inout")}
     scalar_names = {"head_base", "group", "compressed_blocks", "row_base"}
     declarations = [
