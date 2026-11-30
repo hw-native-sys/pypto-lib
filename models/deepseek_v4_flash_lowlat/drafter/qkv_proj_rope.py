@@ -331,7 +331,7 @@ def q_proj_qr(
                     )
                     qr_scale_quant_t = pl.reshape(qr_scale_quant_row, [T_TILE, 1])
                     qr_tile_scale_dq = pl.reshape(pl.recip(qr_scale_quant_row), [T_TILE, 1])
-                    qr_scale_pad_store = pl.assemble(qr_scale_pad_store, qr_tile_scale_dq, [tg, 0])
+                    qr_scale_pad_store[tg:tg + T_TILE, 0:1] = qr_tile_scale_dq
                     if valid_rows == T_TILE:
                         qr_scale_view[out_tg : out_tg + T_TILE, :] = qr_tile_scale_dq
                     else:

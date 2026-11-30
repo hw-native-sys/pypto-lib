@@ -222,7 +222,7 @@ def gate(
                 hs_denom = pl.row_sum(hs_reduce)
                 hs_weight_mat = pl.mul(pl.row_expand_div(hs_reduce, hs_denom), ROUTE_SCALE)
                 hs_indices_valid = pl.set_validshape(hs_idx_tile, GATE_T_TILE, TOPK)
-                indices = pl.assemble(indices, hs_indices_valid, [t1, 0])
+                indices[t1:t1 + GATE_T_TILE, 0:TOPK] = hs_indices_valid
                 weights = pl.assemble(weights, hs_weight_mat, [t1, 0])
         else:
             for ts_idx in pl.spmd(active_route_tiles, name_hint="route_sort", allow_early_resolve=True):
@@ -259,7 +259,7 @@ def gate(
                 nm_denom = pl.row_sum(nm_reduce)
                 nm_weight_mat = pl.mul(pl.row_expand_div(nm_reduce, nm_denom), ROUTE_SCALE)
                 nm_indices_valid = pl.set_validshape(topk_idx_tile, GATE_T_TILE, TOPK)
-                indices = pl.assemble(indices, nm_indices_valid, [t1, 0])
+                indices[t1:t1 + GATE_T_TILE, 0:TOPK] = nm_indices_valid
                 weights = pl.assemble(weights, nm_weight_mat, [t1, 0])
 
     return weights
