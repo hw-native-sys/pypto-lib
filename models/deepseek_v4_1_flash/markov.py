@@ -49,6 +49,7 @@ ONE_HOT_TILE = 1280
 DRAFT_STATE_STRIDE = 16
 PARTIAL_STRIDE = 16
 PARTIAL_TILE = 64 * PARTIAL_STRIDE
+PROPOSAL_OWNER_TILE = (DECODE_BATCH + 15) // 16 * 16
 
 if (D, MARKOV_RANK, DSPARK_QUERY_WIDTH) != (5120, 256, 5):
     raise ValueError("Markov recurrence requires hidden_size=5120, rank=256, and five steps")
@@ -710,7 +711,7 @@ def markov_propose(
     for _worker in pl.spmd(1, name_hint="markov_sampling_mode"):
         stochastic = pl.cast(0, pl.INT32)
         need_probs = pl.cast(1, pl.INT32)
-        owners = pl.tile.full([1, 16], pl.INT32, -1)
+        owners = pl.tile.full([1, PROPOSAL_OWNER_TILE], pl.INT32, -1)
         if publish_to_state:
             need_probs = pl.cast(0, pl.INT32)
         for request in pl.range(batch):
