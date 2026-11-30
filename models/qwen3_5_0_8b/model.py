@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Checkpoint loading and resident packed execution for Qwen3.5-0.8B."""
 import json
+from math import prod
 from pathlib import Path
 
 import torch
@@ -15,7 +16,7 @@ from pypto.pypto_core import passes
 from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
 from safetensors import safe_open
 
-from models.qwen3_5_0_8b.forward import OWNER_RUN_STRIDE, VOCAB, clear_owner, forward
+from models.qwen3_5_0_8b.forward import OWNER_RUN_STRIDE, VOCAB, clear_owner, fork_owner, forward
 from models.qwen3_5_0_8b.projection import ROW_TILE
 
 # tiling
@@ -83,7 +84,7 @@ def load_weights(path):
 class Model:
     def __init__(
         self, checkpoint, capacity, device=0, *, slots=1, page_size=32, num_pages=None,
-        graph=False, prefill_graph=False,
+        graph=False, prefill_graph=False, forkable=False, memory_utilization=None,
     ):
         if type(capacity) is not int or capacity < 1:
             raise ValueError("capacity must be positive")
@@ -105,6 +106,7 @@ class Model:
         with passes.PassContext([], runtime=passes.runtime_kind_from_name(runtime)):
             compiled = forward.compile(config=config)
             clear = clear_owner.compile(config=config)
+            fork = fork_owner.compile(config=config) if forkable else None
         self.graph = graph
         self.prefill_graph = prefill_graph
         if graph or prefill_graph:
@@ -115,14 +117,30 @@ class Model:
         try:
             self.program = self.worker.register(compiled)
             self.clear = self.worker.register(clear)
+            self.fork = self.worker.register(fork) if fork is not None else None
             self.weights = [self.upload(t) for t in load_weights(checkpoint)]
             inv = 1.0 / (10000000 ** (torch.arange(0, 64, 2).float() / 64))
             angles = torch.outer(torch.arange(capacity).float(), inv)
             self.weights.extend(self.upload(t.bfloat16()) for t in (angles.cos(), angles.sin()))
-            self.caches = [self.upload(torch.zeros(shape, dtype=dtype)) for shape, dtype in (
+            layout = (
                 ((18, slots, 4, 6144), torch.bfloat16), ((18, slots, 2048, 128), torch.float32),
                 ((6, 2, pages * page_size, 256), torch.bfloat16), ((6, 2, pages * page_size, 256), torch.bfloat16),
-            )]
+            )
+            if memory_utilization is not None:
+                import ctypes
+
+                free_bytes, total_bytes = ctypes.c_size_t(), ctypes.c_size_t()
+                query = ctypes.CDLL("libascendcl.so").aclrtGetMemInfo
+                query.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+                status = query(1, ctypes.byref(free_bytes), ctypes.byref(total_bytes))  # ACL_HBM_MEM
+                if status != 0:
+                    raise RuntimeError(f"Cannot query device HBM for Qwen cache allocation: {status}")
+                required = sum(prod(shape) * dtype.itemsize for shape, dtype in layout)
+                available = free_bytes.value - int(total_bytes.value * (1 - memory_utilization))
+                if required > available:
+                    raise ValueError(f"Qwen caches require {required} bytes, {available} available "
+                                     "within the HBM budget; reduce context or concurrency")
+            self.caches = [self.upload(torch.zeros(shape, dtype=dtype)) for shape, dtype in layout]
         except BaseException:
             self.close()
             raise
@@ -167,6 +185,38 @@ class Model:
             result = self.run_rows(tile, positions, owners, [count - 1], emit=emit, greedy=greedy,
                                    prefill=start == 0 or len(ids) > 1)
         return result
+
+    def prefill_packed(self, chunks, *, greedy=False):
+        """Consume (tokens, start, owner, emit) chunks, returning selected rows in request order."""
+        if not 1 <= len(chunks) <= ROW_TILE:
+            raise ValueError("A packed prefill group must contain 1..16 requests")
+        if len(chunks) == 1:
+            tokens, start, owner, emit = chunks[0]
+            return self.extend_slot(tokens, start, owner, greedy=greedy, emit_last=emit)
+        body = []
+        selected = []
+        owners_seen = set()
+        for tokens, start, owner, emit in chunks:
+            if len(tokens) == 0 or owner in owners_seen:
+                raise ValueError("Packed prompt chunks need distinct owners and at least one token")
+            owners_seen.add(owner)
+            rows = [(int(token), start + i, owner) for i, token in enumerate(tokens)]
+            if emit:
+                selected.append(rows.pop())
+            body.extend(rows)
+        packed = torch.tensor(body + selected, dtype=torch.int32).T.contiguous()
+        total = packed.shape[1]
+        # All selected rows must land in the same final projection tile.
+        tail = min(total, PREFILL_TILE)
+        if 0 < tail % ROW_TILE < len(selected):
+            tail -= tail % ROW_TILE
+        split = total - tail
+        for base in range(0, split, PREFILL_TILE):
+            part = packed[:, base:min(base + PREFILL_TILE, split)].contiguous()
+            self.run_rows(*part, [part.shape[1] - 1], emit=False, prefill=True)
+        output_rows = range(tail - len(selected), tail) if selected else [tail - 1]
+        return self.run_rows(*packed[:, split:].contiguous(), output_rows, greedy=greedy,
+                             emit=bool(selected), prefill=True)
 
     def run_rows(self, tokens, positions, owners, output_rows, *, emit=True, greedy=False, prefill=False):
         """Consume packed rows. Select logits or greedy tokens from the final 16-row tile."""

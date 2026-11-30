@@ -219,3 +219,20 @@ def clear_owner(
         for r in pl.range(0, 2048, STATE_TILE):
             state[layer, owner, r:r + STATE_TILE, :] = pl.full([STATE_TILE, 128], dtype=pl.FP32, value=0.0)
     return history, state
+
+
+@pl.jit
+def fork_owner(
+    history: pl.InOut[pl.Tensor[[18, SLOTS, 4, 6144], pl.BF16]],
+    state: pl.InOut[pl.Tensor[[18, SLOTS, 2048, 128], pl.FP32]],
+    source: pl.Scalar[pl.INDEX],
+    destination: pl.Scalar[pl.INDEX],
+):
+    history.bind_dynamic(1, SLOTS)
+    state.bind_dynamic(1, SLOTS)
+    for layer in pl.spmd(18, name_hint="fork_owner"):
+        for chunk in pl.range(0, 6144, HISTORY_TILE):
+            history[layer, destination, :, chunk:chunk + HISTORY_TILE] = history[layer, source, :, chunk:chunk + HISTORY_TILE]
+        for r in pl.range(0, 2048, STATE_TILE):
+            state[layer, destination, r:r + STATE_TILE, :] = state[layer, source, r:r + STATE_TILE, :]
+    return history, state
