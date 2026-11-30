@@ -6,6 +6,7 @@ tracked runnable set.
 
 | Directory | What it implements | `pypto-serving` PR CI in this repository |
 | --- | --- | --- |
+| [qwen3_5_0_8b](qwen3_5_0_8b/index.md) | Qwen3.5-0.8B BF16 checkpoint inference with recurrent state, grouped-query attention, packed decode and paged KV | No model-specific job |
 | [qwen3_14b](qwen3_14b/index.md) | Qwen3-14B BF16 prefill and decode with the serving contract, plus A8W8 and TurboQuant variants and the sampling components | One-card A2/A3 accuracy |
 | [deepseek_v4_flash_mtp](deepseek_v4_flash_mtp/index.md) | DeepSeek V4-Flash at MTP = 1, batch 4 per card: operators, layer and MTP compositions, prefill/decode full forwards | Eight-card accuracy |
 | [deepseek_v4_flash_dspark](deepseek_v4_flash_dspark/index.md) | V4-Flash with seven DSpark draft tokens and TP-sharded DSA-CP attention. At TP4, the group verifies up to 64 requests per step (16 per rank). | A3 eight-card EP8, K=7 accuracy |
