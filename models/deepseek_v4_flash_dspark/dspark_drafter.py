@@ -75,9 +75,8 @@ from hc_post import hc_post_prefill
 from hc_pre import hc_pre_norm
 from lookup_embedding import lookup_embedding
 from rmsnorm import rms_norm
-from moe import (
-    AUX_PAD,
-    IDX_PAD,
+from decode_moe import AUX_PAD, IDX_PAD, clear_moe_signals, make_moe
+from moe_common import (
     MOE_INTER,
     N_EXPERTS_GLOBAL,
     N_RANKS,
@@ -85,8 +84,6 @@ from moe import (
     RECV_MAX,
     TOPK,
     VOCAB,
-    clear_moe_signals,
-    make_moe,
 )
 from prefill_cp_token_allgather import (
     PREFILL_GROUP_CAP,

@@ -173,9 +173,11 @@
     },
     {
       "case_id": "dsv4-flash-dspark-decode-moe-ep16",
-      "entrypoint": "models/deepseek_v4_flash_dspark/moe.py",
+      "entrypoint": "models/deepseek_v4_flash_dspark/decode_moe.py",
       "device_count": 16,
       "arguments": [
+        "--rounds",
+        "1",
         "--ep",
         "16",
         "--experts-per-rank",
