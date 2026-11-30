@@ -79,7 +79,7 @@ WORLD_SIZE = TP_SIZE * DP_SIZE
 VOCAB_PER_TP = VOCAB // TP_SIZE
 
 # Each TP group projects 4 owners x 16 output rows.
-MAX_LOGIT_ROWS = 16
+MAX_LOGIT_ROWS = C.LOGIT_ROWS_PER_RANK
 TEST_TOKENS = 16  # standalone fixture: hidden rows per card
 GROUP_LOGIT_ROWS = TP_SIZE * MAX_LOGIT_ROWS
 
@@ -101,7 +101,7 @@ GREEDY_VOCAB_CHUNK = 256
 GREEDY_NUM_VOCAB_CHUNKS = VOCAB // GREEDY_VOCAB_CHUNK
 GREEDY_CHUNK_PAD = 512
 GREEDY_TOPK = 16
-SAMPLED_IDS_PAD = 8
+SAMPLED_IDS_PAD = C.SAMPLED_IDS_PAD
 
 # Combine blocks: one per vocabulary tile, including the tail. Workers can process
 # multiple blocks when the available AIV count is below the logical block count.
