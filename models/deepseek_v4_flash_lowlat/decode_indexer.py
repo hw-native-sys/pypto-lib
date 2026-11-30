@@ -484,87 +484,90 @@ def indexer(
 
         # A six-query request pairs adjacent rows against one resident KV group.
         # S8 scores the rank-owned row and other geometries keep single-query blocks.
-        for split in pl.spmd(
-            (QUERY_SLOTS // SCORE_QUERIES_PER_BLOCK) * REDUCE_NSPLIT,
+        work_items = (QUERY_SLOTS // SCORE_QUERIES_PER_BLOCK) * REDUCE_NSPLIT
+        worker_count = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        for worker in pl.spmd(worker_count,
             name_hint="score",
             allow_early_resolve=True,
             optimizations=[pl.cross_core_slot(slot_num=SCORE_SLOT_NUM)],
         ):
-            score_slot = (split // REDUCE_NSPLIT) * SCORE_QUERIES_PER_BLOCK
-            score_split = split % REDUCE_NSPLIT
-            t0 = score_slot
-            if TOKEN_SHARDED:
-                t0 = pl.cast(my_rank, pl.INDEX) * QUERY_SLOTS + score_slot
-            b = t0 // S
-            s0 = t0 - b * S
-            clen_b = pl.read(kv_seq_lens, [b]) // COMPRESS_RATIO
-            pos_k = pl.read(position_ids, [b, s0])
-            visible = pl.min(pl.min(clen_b, (pos_k + 1) // COMPRESS_RATIO), SCORE_LEN)
-            group_visible = visible
-            if SCORE_QUERIES_PER_BLOCK == 2:
-                next_pos = pl.read(position_ids, [b, s0 + 1])
-                next_visible = pl.min(pl.min(clen_b, (next_pos + 1) // COMPRESS_RATIO), SCORE_LEN)
-                group_visible = pl.max(visible, next_visible)
-            cblk_g = (group_visible + REDUCE_TILE - 1) // REDUCE_TILE
-            lane_iters = pl.max(cblk_g - score_split + REDUCE_NSPLIT - 1, 0) // REDUCE_NSPLIT
-            group_iters = (lane_iters + SCORE_PAGE_GROUP - 1) // SCORE_PAGE_GROUP
-            score_head0 = score_slot * IDX_N_HEADS
-            qr_chunk = pl.slice(
-                qr_hadamard_i8, [SCORE_QUERIES_PER_BLOCK * IDX_N_HEADS, IDX_HEAD_DIM], [score_head0, 0]
-            )
-            for g_local in pl.pipeline(0, group_iters, stage=2):
-                page0 = g_local * SCORE_PAGE_GROUP
-                kv_group = pl.create_l1([SCORE_GROUP_TILE, IDX_HEAD_DIM], pl.INT8)
-                for pg in pl.unroll(SCORE_PAGE_GROUP):
-                    page_idx = pl.min(page0 + pg, lane_iters - 1)
-                    cb = score_split + page_idx * REDUCE_NSPLIT
-                    idx_blk_id = pl.cast(
-                        pl.read(idx_block_table_flat, [b * IDX_CACHE_MAX_BLOCKS + cb]),
-                        pl.INDEX,
-                    )
-                    kv0 = idx_blk_id * IDX_STORAGE_BLOCK_SIZE
-                    kv_group = pl.gather_row(
-                        kv_group,
-                        kv_cache_i8_flat,
-                        [pg * REDUCE_TILE, 0],
-                        [kv0, 0],
-                        [REDUCE_TILE, IDX_HEAD_DIM],
-                    )
-                score_acc_red = pl.matmul(kv_group, qr_chunk, out_dtype=pl.INT32, b_trans=True)
-                for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
-                    score_acc_shard = pl.aiv_shard(score_acc_red)
-                    lane_page0 = page0 + pl.cast(aiv_id * SCORE_LANE_PAGES, pl.INDEX)
-                    for query_offset in pl.unroll(SCORE_QUERIES_PER_BLOCK):
-                        query = t0 + query_offset
-                        query_lane_iters = lane_iters
-                        head_offset = query_offset * IDX_N_HEADS
-                        query_acc = pl.slice(score_acc_shard, [SCORE_LANE_TILE, IDX_N_HEADS], [0, head_offset])
-                        if SCORE_QUERIES_PER_BLOCK == 2:
-                            query_pos = pl.read(position_ids, [b, s0 + query_offset])
-                            query_visible = pl.min(pl.min(clen_b, (query_pos + 1) // COMPRESS_RATIO), SCORE_LEN)
-                            query_pages = (query_visible + REDUCE_TILE - 1) // REDUCE_TILE
-                            query_lane_iters = pl.max(query_pages - score_split + REDUCE_NSPLIT - 1, 0) // REDUCE_NSPLIT
-                        qh_scale_c = pl.slice(qh_scale_flat, [1, IDX_N_HEADS], [0, score_head0 + head_offset])
-                        weights_c = pl.slice(weights_flat, [1, IDX_N_HEADS], [0, query * IDX_N_HEADS])
-                        score_tile_red = pl.cast(query_acc, target_type=pl.FP32, mode="none")
-                        score_tile_red = pl.col_expand_mul(score_tile_red, qh_scale_c)
-                        relu_score_red = pl.maximum(score_tile_red, 0.0)
-                        weighted_score_red = pl.col_expand_mul(relu_score_red, weights_c)
-                        weighted_score_line = pl.reshape(pl.row_sum(weighted_score_red), [1, SCORE_LANE_TILE])
-                        for lp in pl.unroll(SCORE_LANE_PAGES):
-                            if lane_page0 + lp < query_lane_iters:
-                                cb_lane = score_split + (lane_page0 + lp) * REDUCE_NSPLIT
-                                lane_blk_id = pl.cast(
-                                    pl.read(idx_block_table_flat, [b * IDX_CACHE_MAX_BLOCKS + cb_lane]),
-                                    pl.INDEX,
-                                )
-                                kv0_lane = lane_blk_id * IDX_STORAGE_BLOCK_SIZE
-                                kv_dq_page = kv_scale_flat[kv0_lane : kv0_lane + REDUCE_TILE, :]
-                                r0 = lp * REDUCE_TILE
-                                kv_dq_line = pl.reshape(kv_dq_page, [1, REDUCE_TILE])
-                                page_score_s = pl.mul(weighted_score_line[:, r0 : r0 + REDUCE_TILE], kv_dq_line)
-                                cache0 = cb_lane * REDUCE_TILE
-                                score_flat[query : query + 1, cache0 : cache0 + REDUCE_TILE] = page_score_s
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for split in pl.range(worker, work_items, stride):
+                score_slot = (split // REDUCE_NSPLIT) * SCORE_QUERIES_PER_BLOCK
+                score_split = split % REDUCE_NSPLIT
+                t0 = score_slot
+                if TOKEN_SHARDED:
+                    t0 = pl.cast(my_rank, pl.INDEX) * QUERY_SLOTS + score_slot
+                b = t0 // S
+                s0 = t0 - b * S
+                clen_b = pl.read(kv_seq_lens, [b]) // COMPRESS_RATIO
+                pos_k = pl.read(position_ids, [b, s0])
+                visible = pl.min(pl.min(clen_b, (pos_k + 1) // COMPRESS_RATIO), SCORE_LEN)
+                group_visible = visible
+                if SCORE_QUERIES_PER_BLOCK == 2:
+                    next_pos = pl.read(position_ids, [b, s0 + 1])
+                    next_visible = pl.min(pl.min(clen_b, (next_pos + 1) // COMPRESS_RATIO), SCORE_LEN)
+                    group_visible = pl.max(visible, next_visible)
+                cblk_g = (group_visible + REDUCE_TILE - 1) // REDUCE_TILE
+                lane_iters = pl.max(cblk_g - score_split + REDUCE_NSPLIT - 1, 0) // REDUCE_NSPLIT
+                group_iters = (lane_iters + SCORE_PAGE_GROUP - 1) // SCORE_PAGE_GROUP
+                score_head0 = score_slot * IDX_N_HEADS
+                qr_chunk = pl.slice(
+                    qr_hadamard_i8, [SCORE_QUERIES_PER_BLOCK * IDX_N_HEADS, IDX_HEAD_DIM], [score_head0, 0]
+                )
+                for g_local in pl.pipeline(0, group_iters, stage=2):
+                    page0 = g_local * SCORE_PAGE_GROUP
+                    kv_group = pl.create_l1([SCORE_GROUP_TILE, IDX_HEAD_DIM], pl.INT8)
+                    for pg in pl.unroll(SCORE_PAGE_GROUP):
+                        page_idx = pl.min(page0 + pg, lane_iters - 1)
+                        cb = score_split + page_idx * REDUCE_NSPLIT
+                        idx_blk_id = pl.cast(
+                            pl.read(idx_block_table_flat, [b * IDX_CACHE_MAX_BLOCKS + cb]),
+                            pl.INDEX,
+                        )
+                        kv0 = idx_blk_id * IDX_STORAGE_BLOCK_SIZE
+                        kv_group = pl.gather_row(
+                            kv_group,
+                            kv_cache_i8_flat,
+                            [pg * REDUCE_TILE, 0],
+                            [kv0, 0],
+                            [REDUCE_TILE, IDX_HEAD_DIM],
+                        )
+                    score_acc_red = pl.matmul(kv_group, qr_chunk, out_dtype=pl.INT32, b_trans=True)
+                    for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                        score_acc_shard = pl.aiv_shard(score_acc_red)
+                        lane_page0 = page0 + pl.cast(aiv_id * SCORE_LANE_PAGES, pl.INDEX)
+                        for query_offset in pl.unroll(SCORE_QUERIES_PER_BLOCK):
+                            query = t0 + query_offset
+                            query_lane_iters = lane_iters
+                            head_offset = query_offset * IDX_N_HEADS
+                            query_acc = pl.slice(score_acc_shard, [SCORE_LANE_TILE, IDX_N_HEADS], [0, head_offset])
+                            if SCORE_QUERIES_PER_BLOCK == 2:
+                                query_pos = pl.read(position_ids, [b, s0 + query_offset])
+                                query_visible = pl.min(pl.min(clen_b, (query_pos + 1) // COMPRESS_RATIO), SCORE_LEN)
+                                query_pages = (query_visible + REDUCE_TILE - 1) // REDUCE_TILE
+                                query_lane_iters = pl.max(query_pages - score_split + REDUCE_NSPLIT - 1, 0) // REDUCE_NSPLIT
+                            qh_scale_c = pl.slice(qh_scale_flat, [1, IDX_N_HEADS], [0, score_head0 + head_offset])
+                            weights_c = pl.slice(weights_flat, [1, IDX_N_HEADS], [0, query * IDX_N_HEADS])
+                            score_tile_red = pl.cast(query_acc, target_type=pl.FP32, mode="none")
+                            score_tile_red = pl.col_expand_mul(score_tile_red, qh_scale_c)
+                            relu_score_red = pl.maximum(score_tile_red, 0.0)
+                            weighted_score_red = pl.col_expand_mul(relu_score_red, weights_c)
+                            weighted_score_line = pl.reshape(pl.row_sum(weighted_score_red), [1, SCORE_LANE_TILE])
+                            for lp in pl.unroll(SCORE_LANE_PAGES):
+                                if lane_page0 + lp < query_lane_iters:
+                                    cb_lane = score_split + (lane_page0 + lp) * REDUCE_NSPLIT
+                                    lane_blk_id = pl.cast(
+                                        pl.read(idx_block_table_flat, [b * IDX_CACHE_MAX_BLOCKS + cb_lane]),
+                                        pl.INDEX,
+                                    )
+                                    kv0_lane = lane_blk_id * IDX_STORAGE_BLOCK_SIZE
+                                    kv_dq_page = kv_scale_flat[kv0_lane : kv0_lane + REDUCE_TILE, :]
+                                    r0 = lp * REDUCE_TILE
+                                    kv_dq_line = pl.reshape(kv_dq_page, [1, REDUCE_TILE])
+                                    page_score_s = pl.mul(weighted_score_line[:, r0 : r0 + REDUCE_TILE], kv_dq_line)
+                                    cache0 = cb_lane * REDUCE_TILE
+                                    score_flat[query : query + 1, cache0 : cache0 + REDUCE_TILE] = page_score_s
 
         topk_idxs_flat = pl.reshape(topk_idxs, [T, SCORE_LEN])
 
@@ -1293,87 +1296,90 @@ def indexer_original_leaves(
     else:
         # A six-query request pairs adjacent rows against one resident KV group.
         # S8 scores the rank-owned row and other geometries keep single-query blocks.
-        for split in pl.spmd(
-            (QUERY_SLOTS // SCORE_QUERIES_PER_BLOCK) * REDUCE_NSPLIT,
+        work_items = (QUERY_SLOTS // SCORE_QUERIES_PER_BLOCK) * REDUCE_NSPLIT
+        worker_count = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        for worker in pl.spmd(worker_count,
             name_hint="score",
             allow_early_resolve=True,
             optimizations=[pl.cross_core_slot(slot_num=SCORE_SLOT_NUM)],
         ):
-            score_slot = (split // REDUCE_NSPLIT) * SCORE_QUERIES_PER_BLOCK
-            score_split = split % REDUCE_NSPLIT
-            t0 = score_slot
-            if TOKEN_SHARDED:
-                t0 = pl.cast(my_rank, pl.INDEX) * QUERY_SLOTS + score_slot
-            b = t0 // S
-            s0 = t0 - b * S
-            clen_b = pl.read(kv_seq_lens, [b]) // COMPRESS_RATIO
-            pos_k = pl.read(position_ids, [b, s0])
-            visible = pl.min(pl.min(clen_b, (pos_k + 1) // COMPRESS_RATIO), SCORE_LEN)
-            group_visible = visible
-            if SCORE_QUERIES_PER_BLOCK == 2:
-                next_pos = pl.read(position_ids, [b, s0 + 1])
-                next_visible = pl.min(pl.min(clen_b, (next_pos + 1) // COMPRESS_RATIO), SCORE_LEN)
-                group_visible = pl.max(visible, next_visible)
-            cblk_g = (group_visible + REDUCE_TILE - 1) // REDUCE_TILE
-            lane_iters = pl.max(cblk_g - score_split + REDUCE_NSPLIT - 1, 0) // REDUCE_NSPLIT
-            group_iters = (lane_iters + SCORE_PAGE_GROUP - 1) // SCORE_PAGE_GROUP
-            score_head0 = score_slot * IDX_N_HEADS
-            qr_chunk = pl.slice(
-                qr_hadamard_i8, [SCORE_QUERIES_PER_BLOCK * IDX_N_HEADS, IDX_HEAD_DIM], [score_head0, 0]
-            )
-            for g_local in pl.pipeline(0, group_iters, stage=2):
-                page0 = g_local * SCORE_PAGE_GROUP
-                kv_group = pl.create_l1([SCORE_GROUP_TILE, IDX_HEAD_DIM], pl.INT8)
-                for pg in pl.unroll(SCORE_PAGE_GROUP):
-                    page_idx = pl.min(page0 + pg, lane_iters - 1)
-                    cb = score_split + page_idx * REDUCE_NSPLIT
-                    idx_blk_id = pl.cast(
-                        pl.read(idx_block_table_flat, [b * IDX_CACHE_MAX_BLOCKS + cb]),
-                        pl.INDEX,
-                    )
-                    kv0 = idx_blk_id * IDX_STORAGE_BLOCK_SIZE
-                    kv_group = pl.gather_row(
-                        kv_group,
-                        kv_cache_i8_flat,
-                        [pg * REDUCE_TILE, 0],
-                        [kv0, 0],
-                        [REDUCE_TILE, IDX_HEAD_DIM],
-                    )
-                score_acc_red = pl.matmul(kv_group, qr_chunk, out_dtype=pl.INT32, b_trans=True)
-                for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
-                    score_acc_shard = pl.aiv_shard(score_acc_red)
-                    lane_page0 = page0 + pl.cast(aiv_id * SCORE_LANE_PAGES, pl.INDEX)
-                    for query_offset in pl.unroll(SCORE_QUERIES_PER_BLOCK):
-                        query = t0 + query_offset
-                        query_lane_iters = lane_iters
-                        head_offset = query_offset * IDX_N_HEADS
-                        query_acc = pl.slice(score_acc_shard, [SCORE_LANE_TILE, IDX_N_HEADS], [0, head_offset])
-                        if SCORE_QUERIES_PER_BLOCK == 2:
-                            query_pos = pl.read(position_ids, [b, s0 + query_offset])
-                            query_visible = pl.min(pl.min(clen_b, (query_pos + 1) // COMPRESS_RATIO), SCORE_LEN)
-                            query_pages = (query_visible + REDUCE_TILE - 1) // REDUCE_TILE
-                            query_lane_iters = pl.max(query_pages - score_split + REDUCE_NSPLIT - 1, 0) // REDUCE_NSPLIT
-                        qh_scale_c = pl.slice(qh_scale_flat, [1, IDX_N_HEADS], [0, score_head0 + head_offset])
-                        weights_c = pl.slice(weights_flat, [1, IDX_N_HEADS], [0, query * IDX_N_HEADS])
-                        score_tile_red = pl.cast(query_acc, target_type=pl.FP32, mode="none")
-                        score_tile_red = pl.col_expand_mul(score_tile_red, qh_scale_c)
-                        relu_score_red = pl.maximum(score_tile_red, 0.0)
-                        weighted_score_red = pl.col_expand_mul(relu_score_red, weights_c)
-                        weighted_score_line = pl.reshape(pl.row_sum(weighted_score_red), [1, SCORE_LANE_TILE])
-                        for lp in pl.unroll(SCORE_LANE_PAGES):
-                            if lane_page0 + lp < query_lane_iters:
-                                cb_lane = score_split + (lane_page0 + lp) * REDUCE_NSPLIT
-                                lane_blk_id = pl.cast(
-                                    pl.read(idx_block_table_flat, [b * IDX_CACHE_MAX_BLOCKS + cb_lane]),
-                                    pl.INDEX,
-                                )
-                                kv0_lane = lane_blk_id * IDX_STORAGE_BLOCK_SIZE
-                                kv_dq_page = kv_scale_flat[kv0_lane : kv0_lane + REDUCE_TILE, :]
-                                r0 = lp * REDUCE_TILE
-                                kv_dq_line = pl.reshape(kv_dq_page, [1, REDUCE_TILE])
-                                page_score_s = pl.mul(weighted_score_line[:, r0 : r0 + REDUCE_TILE], kv_dq_line)
-                                cache0 = cb_lane * REDUCE_TILE
-                                score_flat[query : query + 1, cache0 : cache0 + REDUCE_TILE] = page_score_s
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for split in pl.range(worker, work_items, stride):
+                score_slot = (split // REDUCE_NSPLIT) * SCORE_QUERIES_PER_BLOCK
+                score_split = split % REDUCE_NSPLIT
+                t0 = score_slot
+                if TOKEN_SHARDED:
+                    t0 = pl.cast(my_rank, pl.INDEX) * QUERY_SLOTS + score_slot
+                b = t0 // S
+                s0 = t0 - b * S
+                clen_b = pl.read(kv_seq_lens, [b]) // COMPRESS_RATIO
+                pos_k = pl.read(position_ids, [b, s0])
+                visible = pl.min(pl.min(clen_b, (pos_k + 1) // COMPRESS_RATIO), SCORE_LEN)
+                group_visible = visible
+                if SCORE_QUERIES_PER_BLOCK == 2:
+                    next_pos = pl.read(position_ids, [b, s0 + 1])
+                    next_visible = pl.min(pl.min(clen_b, (next_pos + 1) // COMPRESS_RATIO), SCORE_LEN)
+                    group_visible = pl.max(visible, next_visible)
+                cblk_g = (group_visible + REDUCE_TILE - 1) // REDUCE_TILE
+                lane_iters = pl.max(cblk_g - score_split + REDUCE_NSPLIT - 1, 0) // REDUCE_NSPLIT
+                group_iters = (lane_iters + SCORE_PAGE_GROUP - 1) // SCORE_PAGE_GROUP
+                score_head0 = score_slot * IDX_N_HEADS
+                qr_chunk = pl.slice(
+                    qr_hadamard_i8, [SCORE_QUERIES_PER_BLOCK * IDX_N_HEADS, IDX_HEAD_DIM], [score_head0, 0]
+                )
+                for g_local in pl.pipeline(0, group_iters, stage=2):
+                    page0 = g_local * SCORE_PAGE_GROUP
+                    kv_group = pl.create_l1([SCORE_GROUP_TILE, IDX_HEAD_DIM], pl.INT8)
+                    for pg in pl.unroll(SCORE_PAGE_GROUP):
+                        page_idx = pl.min(page0 + pg, lane_iters - 1)
+                        cb = score_split + page_idx * REDUCE_NSPLIT
+                        idx_blk_id = pl.cast(
+                            pl.read(idx_block_table_flat, [b * IDX_CACHE_MAX_BLOCKS + cb]),
+                            pl.INDEX,
+                        )
+                        kv0 = idx_blk_id * IDX_STORAGE_BLOCK_SIZE
+                        kv_group = pl.gather_row(
+                            kv_group,
+                            kv_cache_i8_flat,
+                            [pg * REDUCE_TILE, 0],
+                            [kv0, 0],
+                            [REDUCE_TILE, IDX_HEAD_DIM],
+                        )
+                    score_acc_red = pl.matmul(kv_group, qr_chunk, out_dtype=pl.INT32, b_trans=True)
+                    for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                        score_acc_shard = pl.aiv_shard(score_acc_red)
+                        lane_page0 = page0 + pl.cast(aiv_id * SCORE_LANE_PAGES, pl.INDEX)
+                        for query_offset in pl.unroll(SCORE_QUERIES_PER_BLOCK):
+                            query = t0 + query_offset
+                            query_lane_iters = lane_iters
+                            head_offset = query_offset * IDX_N_HEADS
+                            query_acc = pl.slice(score_acc_shard, [SCORE_LANE_TILE, IDX_N_HEADS], [0, head_offset])
+                            if SCORE_QUERIES_PER_BLOCK == 2:
+                                query_pos = pl.read(position_ids, [b, s0 + query_offset])
+                                query_visible = pl.min(pl.min(clen_b, (query_pos + 1) // COMPRESS_RATIO), SCORE_LEN)
+                                query_pages = (query_visible + REDUCE_TILE - 1) // REDUCE_TILE
+                                query_lane_iters = pl.max(query_pages - score_split + REDUCE_NSPLIT - 1, 0) // REDUCE_NSPLIT
+                            qh_scale_c = pl.slice(qh_scale_flat, [1, IDX_N_HEADS], [0, score_head0 + head_offset])
+                            weights_c = pl.slice(weights_flat, [1, IDX_N_HEADS], [0, query * IDX_N_HEADS])
+                            score_tile_red = pl.cast(query_acc, target_type=pl.FP32, mode="none")
+                            score_tile_red = pl.col_expand_mul(score_tile_red, qh_scale_c)
+                            relu_score_red = pl.maximum(score_tile_red, 0.0)
+                            weighted_score_red = pl.col_expand_mul(relu_score_red, weights_c)
+                            weighted_score_line = pl.reshape(pl.row_sum(weighted_score_red), [1, SCORE_LANE_TILE])
+                            for lp in pl.unroll(SCORE_LANE_PAGES):
+                                if lane_page0 + lp < query_lane_iters:
+                                    cb_lane = score_split + (lane_page0 + lp) * REDUCE_NSPLIT
+                                    lane_blk_id = pl.cast(
+                                        pl.read(idx_block_table_flat, [b * IDX_CACHE_MAX_BLOCKS + cb_lane]),
+                                        pl.INDEX,
+                                    )
+                                    kv0_lane = lane_blk_id * IDX_STORAGE_BLOCK_SIZE
+                                    kv_dq_page = kv_scale_flat[kv0_lane : kv0_lane + REDUCE_TILE, :]
+                                    r0 = lp * REDUCE_TILE
+                                    kv_dq_line = pl.reshape(kv_dq_page, [1, REDUCE_TILE])
+                                    page_score_s = pl.mul(weighted_score_line[:, r0 : r0 + REDUCE_TILE], kv_dq_line)
+                                    cache0 = cb_lane * REDUCE_TILE
+                                    score_flat[query : query + 1, cache0 : cache0 + REDUCE_TILE] = page_score_s
 
         for leaf_block in pl.spmd(
             QUERY_SLOTS * TOPK_LEAF_BLOCKS, name_hint="topk_leaf", allow_early_resolve=True

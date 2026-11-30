@@ -1791,6 +1791,7 @@ if __name__ == "__main__":
 
     parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
     parser.add_argument("--tp", type=int, default=OPROJ_N_RANKS, choices=[1, 2, 4, 8])
+    parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
     args = parser.parse_args()
 
     import torch
@@ -1800,9 +1801,14 @@ if __name__ == "__main__":
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) >= OPROJ_N_RANKS, f"need at least {OPROJ_N_RANKS} devices, got {device_ids}"
 
+    owned_path = OPROJ_N_RANKS == 8 and S == 6 and B == 1
+    start = args.start_pos
+    if start is None and owned_path and args.golden_data is None and MAX_SEQ_LEN >= 17006:
+        start = 17000
+    print(f"CSA {'owned-ID' if owned_path and 16384 <= (start or 0) < 24570 else 'fallback'} fixture", flush=True)
     result = run(
         fn=l3_attention_csa,
-        specs=build_l3_tensor_specs(args.start_pos),
+        specs=build_l3_tensor_specs(start),
         golden_fn=golden_attention_csa_l3,
         golden_data=args.golden_data,
         save_data=args.save_data,
@@ -1827,3 +1833,18 @@ if __name__ == "__main__":
         if result.error:
             print(result.error)
         raise SystemExit(1)
+
+
+    if (
+        (args.sim or args.platform == "a2a3sim") and args.start_pos is None
+        and args.spec_tokens is None and args.golden_data is None
+        and not args.compile_only and not owned_path
+    ):
+        import subprocess
+        from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command
+
+        subprocess.run(validation_subprocess_command(
+            "--platform", "a2a3sim", "--device", ",".join(map(str, range(8))),
+            "--tp", "8", "--spec-tokens", "5", "--start-pos", "17000", "--max-seq-len", "32768",
+            "--seed", str(args.seed),
+        ), check=True)

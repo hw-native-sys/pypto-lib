@@ -1287,7 +1287,7 @@ def _prefill_cp_token_allgather_step(
                 )
 
     # Fixed readers own strided row tiles; release the window after every reader.
-    group_rows = PREFILL_CP_TOKEN_ALLGATHER_TP_SIZE * local_rows
+    group_rows = pl.min(PREFILL_CP_TOKEN_ALLGATHER_TP_SIZE * local_rows, pl.tensor.dim(group_out, 0))
     full_rows = (group_rows // READBACK_ROW_TILE) * READBACK_ROW_TILE
     with pl.spmd(
         READBACK_WORKERS,

@@ -245,15 +245,17 @@ def markov_head(
 
     vocab_dim = pl.tensor.dim(markov_w2, 0)
     work_items = (t_linear // T_TILE) * (vocab_dim // VOCAB_TILE)
+    workers = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
     with pl.spmd(
-        SPMD_BLOCKS,
+        workers,
         name_hint="markov_logits",
         deps=[embedding_tid],
     ) as logits_tid:
         # Weight reads bypass L2.
         pl.set_cache_policy(markov_w2, pl.CachePolicy.BYPASS)
         block = pl.tile.get_block_idx()
-        for work_idx in pl.range(block, work_items, SPMD_BLOCKS):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for work_idx in pl.range(block, work_items, stride):
             t0 = (work_idx // (vocab_dim // VOCAB_TILE)) * T_TILE
             vocab0 = (work_idx % (vocab_dim // VOCAB_TILE)) * VOCAB_TILE
             valid_rows = pl.min(T_TILE, t_dim - t0)

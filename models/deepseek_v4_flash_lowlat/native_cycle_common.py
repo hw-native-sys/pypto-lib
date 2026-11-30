@@ -398,18 +398,22 @@ def populate_local_draft_history(
     state_ready: pl.Scalar[pl.TASK_ID],
 ) -> pl.Scalar[pl.TASK_ID]:
     """Assemble the same committed rows locally after the existing state exchange."""
-    with pl.spmd(6*24,name_hint="draft_tp8_commit_peer_history",deps=[state_ready]) as retired:
+    work_items = 6 * 24
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint="draft_tp8_commit_peer_history", deps=[state_ready]) as retired:
         if rank != 0:
             pl.system.cacheinvalid()
-            item=pl.tile.get_block_idx()
-            row=item//24
-            col=item%24*512
-            previous=pl.read(input_state,[1])
-            committed=pl.read(next_state,[1])-previous
-            if row<committed:
-                idx=(previous+1+row)%128
-                feat=pl.load(target_taps,[row,col],[1,512])
-                pl.store(feat,[idx,col],ring)
+            worker = pl.tile.get_block_idx()
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            previous = pl.read(input_state, [1])
+            committed = pl.read(next_state, [1]) - previous
+            for item in pl.range(worker, work_items, stride):
+                row = item // 24
+                col = item % 24 * 512
+                if row < committed:
+                    idx = (previous + 1 + row) % 128
+                    feat = pl.load(target_taps, [row, col], [1, 512])
+                    pl.store(feat, [idx, col], ring)
     return retired
 
 

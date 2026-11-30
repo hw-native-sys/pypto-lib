@@ -747,6 +747,92 @@ def l3_moe(
         )
 
 
+@pl.jit
+def moe_native_test(
+    # model inputs
+    x_hc: pl.Tensor[[T, HC_MULT, D], pl.FP32],
+    hc_ffn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_ffn_scale: pl.Tensor[[3], pl.FP32],
+    hc_ffn_base: pl.Tensor[[MIX_HC], pl.FP32],
+    norm_w: pl.Tensor[[D], pl.BF16],
+    gate_w: pl.Tensor[[N_EXPERTS, D], pl.FP32],
+    gate_bias: pl.Tensor[[N_EXPERTS], pl.FP32],
+    tid2eid: pl.Tensor[[VOCAB, TOPK], pl.INT32],
+    input_ids: pl.Tensor[[T], pl.INT64],
+    # Expert SHARED_EID of each bank is the shared expert (see route_group).
+    routed_w1: pl.Tensor[[N_BANK, MOE_INTER, D], pl.INT8],
+    routed_w1_scale: pl.Tensor[[N_BANK, MOE_INTER], pl.FP32],
+    routed_w3: pl.Tensor[[N_BANK, MOE_INTER, D], pl.INT8],
+    routed_w3_scale: pl.Tensor[[N_BANK, MOE_INTER], pl.FP32],
+    routed_w2: pl.Tensor[[N_BANK, D, MOE_INTER], pl.INT8],
+    routed_w2_scale: pl.Tensor[[N_BANK, D], pl.FP32],
+    # final output
+    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    # windows
+    reduce_window: pld.DistributedTensor[[REDUCE_WINDOW_ROWS, D], pl.FP32],
+    reduce_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    local_ready: pld.DistributedTensor[[2, 32], pl.INT32],
+    # scalars last: runtime TaskArgs forbids a tensor arg after a scalar arg.
+    layer_id: pl.Scalar[pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+    my_rank: pl.Scalar[pl.INT32],
+    moe_epoch: pl.Scalar[pl.INT32],
+) -> pl.Tensor[[T, HC_MULT, D], pl.FP32]:
+    moe_for_native(
+        x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
+        norm_w, gate_w, gate_bias, tid2eid, input_ids,
+        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+        routed_w2, routed_w2_scale,
+        x_next,
+        reduce_window, reduce_signal, local_ready,
+        layer_id, num_tokens, my_rank, moe_epoch,
+    )
+    clear_native_moe_signals(x_next, reduce_signal, local_ready)
+    return x_next
+
+
+@pl.jit.host
+def l3_moe_native(
+    x_hc: pl.Tensor[[2, N_RANKS, T, HC_MULT, D], pl.FP32],
+    hc_ffn_fn: pl.Tensor[[N_RANKS, MIX_HC, HC_DIM], pl.FP32],
+    hc_ffn_scale: pl.Tensor[[N_RANKS, 3], pl.FP32],
+    hc_ffn_base: pl.Tensor[[N_RANKS, MIX_HC], pl.FP32],
+    norm_w: pl.Tensor[[N_RANKS, D], pl.BF16],
+    gate_w: pl.Tensor[[N_RANKS, N_EXPERTS, D], pl.FP32],
+    gate_bias: pl.Tensor[[N_RANKS, N_EXPERTS], pl.FP32],
+    tid2eid: pl.Tensor[[N_RANKS, VOCAB, TOPK], pl.INT32],
+    input_ids: pl.Tensor[[N_RANKS, T], pl.INT64],
+    routed_w1: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER, D], pl.INT8],
+    routed_w1_scale: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER], pl.FP32],
+    routed_w3: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER, D], pl.INT8],
+    routed_w3_scale: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER], pl.FP32],
+    routed_w2: pl.Tensor[[N_RANKS, N_BANK, D, MOE_INTER], pl.INT8],
+    routed_w2_scale: pl.Tensor[[N_RANKS, N_BANK, D], pl.FP32],
+    x_next: pl.Out[pl.Tensor[[2, N_RANKS, T, HC_MULT, D], pl.FP32]],
+    layer_id: pl.Scalar[pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    reduce_window_buf = pld.alloc_window_buffer([REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
+    reduce_signal_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
+
+    local_ready_buf = pld.alloc_window_buffer([2, 32], dtype=pl.INT32)
+    for forward in pl.range(2):
+        for r in pl.range(pld.world_size()):
+            reduce_window = pld.window(reduce_window_buf, [REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
+            reduce_signal = pld.window(reduce_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
+            local_ready = pld.window(local_ready_buf, [2, 32], dtype=pl.INT32)
+            moe_native_test(
+                x_hc[forward, r], hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r],
+                norm_w[r], gate_w[r], gate_bias[r], tid2eid[r], input_ids[r],
+                routed_w1[r], routed_w1_scale[r], routed_w3[r], routed_w3_scale[r],
+                routed_w2[r], routed_w2_scale[r],
+                x_next[forward, r],
+                reduce_window, reduce_signal, local_ready,
+                layer_id, num_tokens, r, pl.const(1, pl.INT32),
+                device=r,
+            )
+
+
 # === Golden + test ==========================================================
 def golden_moe(tensors):
     """Per-rank routing, integer expert partitions and ordered FP32 TP reduction."""
@@ -918,7 +1004,12 @@ def decode_route_rows():
         f"no routing draw below {T * TOPK} activated experts from seed {MOE_ROUTE_SEED}")
 
 
-def build_tensor_specs(layer_id=0, num_tokens=T):
+def golden_moe_validation(tensors):
+    for forward in range(2):
+        golden_moe(dict(tensors, x_hc=tensors["x_hc"][forward], x_next=tensors["x_next"][forward]))
+
+
+def build_tensor_specs(layer_id=0, num_tokens=T, *, native=False):
     import torch
     from golden import ScalarSpec, TensorSpec
 
@@ -947,7 +1038,10 @@ def build_tensor_specs(layer_id=0, num_tokens=T):
     x_hc_one = torch.randn(T, HC_MULT, D)
 
     def init_x_hc():
-        return replicate(x_hc_one)
+        first = replicate(x_hc_one)
+        if native:
+            return torch.stack((first, -first))
+        return first
 
     # Real layer-0 hc_ffn scale/base (fn synthetic at real magnitude). A synthetic
     # scale=0.5/base=0 leaves hc_pre post~=1 + near-uniform comb, cancelling the FFN output and
@@ -1053,8 +1147,9 @@ def build_tensor_specs(layer_id=0, num_tokens=T):
     rw3_i8, rw3_s = merge_bank(rw3_i8, sw3_i8), merge_bank(rw3_s, sw3_s)
     rw2_i8, rw2_s = merge_bank(rw2_i8, sw2_i8), merge_bank(rw2_s, sw2_s)
 
+    validation_shape = [2, N_RANKS, T, HC_MULT, D] if native else [N_RANKS, T, HC_MULT, D]
     specs = [
-        TensorSpec("x_hc", [N_RANKS, T, HC_MULT, D], torch.float32, init_value=init_x_hc),
+        TensorSpec("x_hc", validation_shape, torch.float32, init_value=init_x_hc),
         TensorSpec("hc_ffn_fn", [N_RANKS, MIX_HC, HC_DIM], torch.float32, init_value=init_hc_ffn_fn),
         TensorSpec("hc_ffn_scale", [N_RANKS, 3], torch.float32, init_value=init_hc_ffn_scale),
         TensorSpec("hc_ffn_base", [N_RANKS, MIX_HC], torch.float32, init_value=init_hc_ffn_base),
@@ -1069,7 +1164,7 @@ def build_tensor_specs(layer_id=0, num_tokens=T):
         TensorSpec("routed_w3_scale", [N_RANKS, N_BANK, MOE_INTER], torch.float32, init_value=lambda: rw3_s),
         TensorSpec("routed_w2", [N_RANKS, N_BANK, D, MOE_INTER], torch.int8, init_value=lambda: rw2_i8),
         TensorSpec("routed_w2_scale", [N_RANKS, N_BANK, D], torch.float32, init_value=lambda: rw2_s),
-        TensorSpec("x_next", [N_RANKS, T, HC_MULT, D], torch.float32),
+        TensorSpec("x_next", validation_shape, torch.float32),
         ScalarSpec("layer_id", torch.int32, layer_id),
         ScalarSpec("num_tokens", torch.int32, num_tokens),
     ]
@@ -1130,15 +1225,17 @@ if __name__ == "__main__":
                         help="runtime log threshold: debug, v0..v9, info, warn, error, null")
     parser.add_argument("--enable-pmu", nargs="?", const=2, default=0, type=int, choices=[0, 1, 2, 4])
     parser.add_argument("--dump-passes", action="store_true", default=False)
+    parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
     args = parser.parse_args()
 
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) == N_RANKS, f"need exactly {N_RANKS} devices, got {device_ids}"
 
+    native = TP == 8 and T == 6 and args.golden_data is None and args.runtime_dir is None
     result = run(
-        fn=l3_moe,
-        specs=build_tensor_specs(layer_id=args.layer_id, num_tokens=args.num_tokens),
-        golden_fn=golden_moe,
+        fn=l3_moe_native if native else l3_moe,
+        specs=build_tensor_specs(layer_id=args.layer_id, num_tokens=args.num_tokens, native=native),
+        golden_fn=golden_moe_validation if native else golden_moe,
         golden_data=args.golden_data,
         save_data=args.save_data,
         compile_only=args.compile_only,
@@ -1164,3 +1261,17 @@ if __name__ == "__main__":
         if result.error:
             print(result.error)
         raise SystemExit(1)
+
+
+    if (
+        (args.sim or args.platform == "a2a3sim") and args.spec_tokens is None
+        and args.golden_data is None and not args.compile_only and not args.save_data
+    ):
+        import subprocess
+        from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command
+
+        for layer in (0, 10):
+            subprocess.run(validation_subprocess_command(
+                "--platform", "a2a3sim", "--device", ",".join(map(str, range(8))),
+                "--tp", "8", "--spec-tokens", "5", "--layer-id", str(layer), "--num-tokens", "4",
+            ), check=True)

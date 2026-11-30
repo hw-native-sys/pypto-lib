@@ -3664,8 +3664,8 @@ static __aicore__ void c4_exchange_plan_fused(__gm__ float* v1, __gm__ int32_t* 
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     TSTORE(v206, v182);
     __gm__ int32_t* v207 = PTOAS__GLOBAL_TENSOR_DATA(v206);
-    PTOAS__DCCI_SINGLE_CACHE_LINE(v207);
     pipe_barrier(PIPE_ALL);
+    PTOAS__DCCI_SINGLE_CACHE_LINE(v207);
     dsb(DSB_DDR);
 
     ;
@@ -10670,8 +10670,8 @@ static __aicore__ void c4_exchange_plan_fused_0(__gm__ float* v1, __gm__ int32_t
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     TSTORE(v204, v181);
     __gm__ int32_t* v205 = PTOAS__GLOBAL_TENSOR_DATA(v204);
-    PTOAS__DCCI_SINGLE_CACHE_LINE(v205);
     pipe_barrier(PIPE_ALL);
+    PTOAS__DCCI_SINGLE_CACHE_LINE(v205);
     dsb(DSB_DDR);
 
     ;

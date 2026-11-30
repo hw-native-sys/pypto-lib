@@ -180,8 +180,9 @@ def _lower_mk1(source, role):
         if len(re.findall(r"rt_submit_(?:ai[cv]_)?task\(", body)) != 8:
             raise ValueError(f"Unsupported generated MK1 task sequence at site {axis}")
         args, layer, active, weights, exchange_defs = _mk1_operands(body, axis, bridge_ids, hca_layer)
-        dims = _stage_args(body, "hc_pre_linear_rms", "scalar")[0]
-        lines = [f"const int64_t {dims} = 6;"]
+        dims, = (arg for arg in _stage_args(body, "hc_pre_linear_rms", "scalar") if arg.startswith("t_dim_"))
+        dim_decl = _unique(rf"(?m)^ +(int64_t {dims} = 6;)$", body, "MK1 six-row extent")
+        lines = [dim_decl[1]]
         for name in (args["x"], args["gamma"], *weights, args["dst"]):
             lines.extend(_reshape(body, name))
         for matrix, (field, weight) in enumerate(zip(("w1", "w3", "w2"), weights, strict=True)):
@@ -262,7 +263,9 @@ def _lower_c4(source):
 
         leaf, = _call_args(topk, "inout")
         leaf_view, positions, swa = _call_args(plan, "input")
-        owned, ready, sorted_ids, bias, descriptors = _call_args(plan, "inout")
+        owned, ready, sorted_ids, bias, descriptors = (
+            name for name in _call_args(plan, "inout") if not name.startswith("send_rows")
+        )
         _unique(rf"(?m)^ +{leaf_view} = {leaf};$", source[topk[1]:plan[0]].split("} else {")[0],
                 "C4 leaf backing")
         plan_scalars = _call_args(plan, "scalar")
@@ -652,7 +655,9 @@ def _persistent_markov(source, selectors):
     winners, fifo = _args(body, score[1], "inout")
     chunks, step, vocab_start = _args(body, score[1], "scalar")
     scored_winners, epoch, w1 = _call_args(exchange, "input")
-    pairs, arrivals, ids, embeddings = _call_args(exchange, "inout")
+    pairs, arrivals, ids, embeddings = (
+        name for name in _call_args(exchange, "inout") if not name.startswith("send_rows")
+    )
     active, _, _, exchange_step, pairs_ctx, arrivals_ctx = _call_args(exchange, "scalar")
     if scored_winners != winners or active != chunks or step != start[3] or exchange_step != step:
         raise ValueError("Generated Markov score and exchange run in different loops")
@@ -802,6 +807,20 @@ def lower_cycles(files, role, fingerprint):
         if name in ("history_ring_unpack", "dspark_gather_kv", "lm_head_combine_gather",
                     "commit_target_features_to_history", "draft_tp8_commit_peer_history"):
             chip = _change_width(chip, fid, spec.blocks, 3 if name == "dspark_gather_kv" else 1)
+        if name == "history_ring_unpack" and old_modes == ("IN", "INOUT", "IN"):
+            call = _call(chip, "history_ring_unpack")
+            indent, args = call[2:4]
+            tensors = re.findall(rf"(?m)^{indent}{args}\.add_(?:inout|input)\([^)]+\);\n", call[5])
+            if len(tensors) != 3 or "ordered_target_hidden" not in tensors[1] or "ring" not in tensors[2]:
+                raise ValueError("Generated history unpack operands are unrecognized")
+            before = "".join(tensors)
+            after = tensors[0] + tensors[2] + tensors[1]
+            chip = _replace(chip, before, after, "history unpack operand order")
+            row_scalar = _unique(rf"(?m)^{indent}{args}\.add_scalar\(rows_\w+\);\n",
+                                 call[5], "history unpack row extent")[0]
+            chip = _replace(chip, row_scalar, "", "fixed native history row extent")
+            config = _directions(config, original, old_modes, spec.directions)
+            old_modes = spec.directions
         if old_modes != spec.directions:
             if not (name.startswith("markov_shard_bias_argmax_") or name.endswith("_eos")):
                 raise ValueError(f"Wave F ABI changed for {name}: {old_modes} != {spec.directions}")

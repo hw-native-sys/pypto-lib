@@ -875,6 +875,7 @@ if __name__ == "__main__":
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--tp", type=int, default=OPROJ_N_RANKS, choices=[1, 2, 4, 8])
     parser.add_argument("--max-seq-len", type=int, default=M.max_position_embeddings)
+    parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
     args = parser.parse_args()
 
     device_ids = [int(d) for d in args.device.split(",")]

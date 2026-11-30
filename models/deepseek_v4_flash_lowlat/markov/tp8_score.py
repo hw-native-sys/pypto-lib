@@ -299,74 +299,6 @@ def m8_publish_winner(
     return done
 
 
-@pl.jit.inline
-def m8_fold_and_publish_chunks(
-    winners: pl.Tensor[[CHUNKS_PER_SHARD, PAIR_ROW], pl.FP32],
-    active_chunks: pl.Scalar[pl.INT32],
-    candidates: pld.DistributedTensor[[2 * STEPS * RANKS, PAIR_ROW], pl.FP32],
-    arrivals: pld.DistributedTensor[[2 * STEPS * RANKS, 32], pl.INT32],
-    phase_epoch: pl.Tensor[[1], pl.INT32],
-    rank: pl.Scalar[pl.INT32],
-    slot: pl.Scalar[pl.INDEX],
-    step: pl.Scalar[pl.INDEX],
-    scored: pl.Scalar[pl.TASK_ID],
-):
-    """Each peer block folds the ordered chunk winners and sends its own row."""
-    owned = (slot * STEPS + step) * RANKS + rank
-    with pl.spmd(RANKS, name_hint="markov_native_fold_and_publish_peer", deps=[scored]) as sent:
-        peer = pl.tile.get_block_idx()
-        best_score = pl.read(winners, [0, 0])
-        best_id = pl.read(winners, [0, 1])
-        for chunk in pl.range(1, active_chunks):
-            score = pl.read(winners, [chunk, 0])
-            if score > best_score:
-                best_score = score
-                best_id = pl.read(winners, [chunk, 1])
-        row = pl.tile.full([1, PAIR_ROW], dtype=pl.FP32, value=0.0)
-        pl.tile.write(row, [0, 0], best_score)
-        pl.tile.write(row, [0, 1], best_id)
-        epoch = pl.read(phase_epoch, [0])
-        pld.tile.remote_store(row, candidates, peer, [owned, 0])
-        pld.system.notify(target=arrivals, peer=peer, offsets=[owned, 0],
-                          value=epoch, op=pld.NotifyOp.Set)
-    return sent
-
-
-@pl.jit.inline
-def m8_wait_fold_and_embed(
-    candidates: pld.DistributedTensor[[2 * STEPS * RANKS, PAIR_ROW], pl.FP32],
-    arrivals: pld.DistributedTensor[[2 * STEPS * RANKS, 32], pl.INT32],
-    ids: pl.Tensor[[1, STEPS], pl.INT32],
-    w1: pl.Tensor[[129280, DSPARK_MARKOV_RANK], pl.BF16],
-    embedding_rows: pl.Tensor[[STEPS, DSPARK_MARKOV_RANK], pl.BF16],
-    phase_epoch: pl.Tensor[[1], pl.INT32],
-    slot: pl.Scalar[pl.INDEX],
-    step: pl.Scalar[pl.INDEX],
-    sent: pl.Scalar[pl.TASK_ID],
-):
-    """Observe arrivals on one AIV, retain rank-first ties and load the next embedding."""
-    base = (slot * STEPS + step) * RANKS
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_native_wait_fold_and_embed",
-               deps=[sent], allow_early_resolve=True) as done:
-        epoch = pl.read(phase_epoch, [0])
-        for peer in pl.range(RANKS):
-            pld.system.wait(signal=arrivals, offsets=[base + peer, 0], expected=epoch, cmp=pld.WaitCmp.Ge)
-        pl.system.cacheinvalid()
-        best_score = pl.read(candidates, [base, 0])
-        best_id = pl.read(candidates, [base, 1])
-        for peer in pl.range(1, RANKS):
-            score = pl.read(candidates, [base + peer, 0])
-            if score > best_score:
-                best_score = score
-                best_id = pl.read(candidates, [base + peer, 1])
-        token = pl.cast(best_id, pl.INT32)
-        pl.write(ids, [0, step], token)
-        if step + 1 < STEPS:
-            location = pl.cast(token, pl.INDEX)
-            embedding_rows[step + 1:step + 2, :] = w1[location:location + 1, :]
-    return done
-
-
 @pl.jit.inline(auto_scope=False)
 def m8_fused_local_step(
     winners: pl.Tensor[[CHUNKS_PER_SHARD, PAIR_ROW], pl.FP32],
@@ -385,6 +317,7 @@ def m8_fused_local_step(
     """Each peer block folds the ordered chunk winners and sends its own row."""
     base = (slot * STEPS + step) * RANKS
     owned = base + rank
+    send_rows = pl.create_tensor([RANKS, PAIR_ROW], dtype=pl.FP32)
     with pl.spmd(RANKS, name_hint="markov_native_exchange_step", allow_early_resolve=True, deps=[scored]) as done:
         peer = pl.tile.get_block_idx()
         local_pairs = pl.load(winners,[0,0],[CHUNKS_PER_SHARD,PAIR_ROW])
@@ -399,7 +332,11 @@ def m8_fused_local_step(
         pl.tile.write(row, [0, 0], best_score)
         pl.tile.write(row, [0, 1], best_id)
         epoch = pl.read(phase_epoch, [0])
-        pld.tile.remote_store(row, candidates, peer, [owned, 0])
+        pl.store(row, [peer, 0], send_rows)
+        pld.tensor.put(
+            dst=candidates, peer=peer, src=send_rows, dst_offsets=[owned, 0],
+            src_offsets=[peer, 0], shape=[1, PAIR_ROW], chunk_rows=1, chunk_cols=PAIR_ROW,
+        )
         pld.system.notify(target=arrivals, peer=peer, offsets=[owned, 0],
                           value=epoch, op=pld.NotifyOp.Set)
         if peer == 0:

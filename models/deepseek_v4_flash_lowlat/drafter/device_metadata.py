@@ -173,18 +173,21 @@ def history_ring_to_window(
     ring.bind_dynamic(0, ROWS)
     ordered.bind_dynamic(0, ROWS)
     rows = pl.tensor.dim(ring, 0)
+    workers = pl.min(rows, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
     with pl.spmd(
-        rows, name_hint="history_ring_unpack", allow_early_resolve=True, deps=[prior_cycle_gate]
+        workers, name_hint="history_ring_unpack", allow_early_resolve=True, deps=[prior_cycle_gate]
     ) as ready_tid:
-        row = pl.tile.get_block_idx()
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
         position = pl.cast(pl.read(anchors, [0]), pl.INDEX)
         count = pl.min(position + 1, RING_ROWS)
         first = position + 1 - count
-        if row < count:
-            source_row = (first + row) % RING_ROWS
-            ordered[row : row + 1, 0:MAIN_IN] = ring[source_row : source_row + 1, 0:MAIN_IN]
-        else:
-            ordered[row : row + 1, 0:MAIN_IN] = pl.full([1, MAIN_IN], dtype=pl.BF16, value=0.0)
+        for row in pl.range(worker, rows, stride):
+            if row < count:
+                source_row = (first + row) % RING_ROWS
+                ordered[row : row + 1, 0:MAIN_IN] = ring[source_row : source_row + 1, 0:MAIN_IN]
+            else:
+                ordered[row : row + 1, 0:MAIN_IN] = pl.full([1, MAIN_IN], dtype=pl.BF16, value=0.0)
     return (ordered, ready_tid)
 
 

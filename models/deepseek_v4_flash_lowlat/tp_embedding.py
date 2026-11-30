@@ -101,16 +101,20 @@ def embed_shard_gather(
     vocab_base: pl.Scalar[pl.INT32],
 ):
     """Copy the rows this rank owns; rows it does not own are left untouched."""
-    for block in pl.spmd(T * (D // HIDDEN_TILE), name_hint="embed_shard_gather", allow_early_resolve=True):
-        token = block // (D // HIDDEN_TILE)
-        hidden_offset = (block % (D // HIDDEN_TILE)) * HIDDEN_TILE
-        token_id = pl.cast(pl.tensor.read(input_ids, [token]), pl.INT32)
-        local_id = token_id - vocab_base
-        if local_id >= 0:
-            if local_id < VOCAB_PER_TP:
-                shard_row = pl.cast(local_id, pl.INDEX)
-                shard_tile = embed_weight[shard_row : shard_row + 1, hidden_offset : hidden_offset + HIDDEN_TILE]
-                owned_rows[token : token + 1, hidden_offset : hidden_offset + HIDDEN_TILE] = shard_tile
+    work_items = T * (D // HIDDEN_TILE)
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint="embed_shard_gather", allow_early_resolve=True):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for block in pl.range(worker, work_items, stride):
+            token = block // (D // HIDDEN_TILE)
+            hidden_offset = (block % (D // HIDDEN_TILE)) * HIDDEN_TILE
+            token_id = pl.cast(pl.tensor.read(input_ids, [token]), pl.INT32)
+            local_id = token_id - vocab_base
+            if local_id >= 0:
+                if local_id < VOCAB_PER_TP:
+                    shard_row = pl.cast(local_id, pl.INDEX)
+                    shard_tile = embed_weight[shard_row : shard_row + 1, hidden_offset : hidden_offset + HIDDEN_TILE]
+                    owned_rows[token : token + 1, hidden_offset : hidden_offset + HIDDEN_TILE] = shard_tile
 
 
 @pl.jit.inline
@@ -132,12 +136,16 @@ def all_gather_embedding(input_ids: pl.Tensor[[T], pl.INT64], owned_rows: pl.Ten
             pld.system.notify(target=gather_signal, peer=peer, offsets=[my_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
         for src in pl.range(N_RANKS):
             pld.system.wait(signal=gather_signal, offsets=[src, 0], expected=gather_epoch, cmp=pld.WaitCmp.Ge)
-    with pl.spmd(T * (D // HIDDEN_TILE), name_hint='embed_readback', allow_early_resolve=True, deps=[barrier_tid]) as _readback_tid:
-        block = pl.tile.get_block_idx()
-        token = block // (D // HIDDEN_TILE)
-        hidden_offset = block % (D // HIDDEN_TILE) * HIDDEN_TILE
-        gathered = pl.load(gather_window, [token, hidden_offset], [1, HIDDEN_TILE])
-        pl.store(gathered, [token, hidden_offset], hidden_states)
+    work_items = T * (D // HIDDEN_TILE)
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint='embed_readback', allow_early_resolve=True, deps=[barrier_tid]) as _readback_tid:
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for block in pl.range(worker, work_items, stride):
+            token = block // (D // HIDDEN_TILE)
+            hidden_offset = block % (D // HIDDEN_TILE) * HIDDEN_TILE
+            gathered = pl.load(gather_window, [token, hidden_offset], [1, HIDDEN_TILE])
+            pl.store(gathered, [token, hidden_offset], hidden_states)
     if not defer_clear:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint='embed_signal_clear', deps=[_readback_tid]):
             zero = pl.cast(0, pl.INT32)
@@ -173,14 +181,18 @@ def tp_lookup_embedding_hc(
         for src in pl.range(N_RANKS):
             pld.system.wait(signal=gather_signal, offsets=[src, 0], expected=1, cmp=pld.WaitCmp.Ge)
     rows = pl.reshape(x_hc, [T * HC_MULT, D])
-    with pl.spmd(T * (D // HIDDEN_TILE), name_hint="embed_readback_hc",
+    work_items = T * (D // HIDDEN_TILE)
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint="embed_readback_hc",
                  deps=[arrived], allow_early_resolve=True):
-        block = pl.tile.get_block_idx()
-        token = block // (D // HIDDEN_TILE)
-        col = block % (D // HIDDEN_TILE) * HIDDEN_TILE
-        gathered = pl.cast(pl.load(gather_window, [token, col], [1, HIDDEN_TILE]), pl.FP32)
-        for hc in pl.range(HC_MULT):
-            pl.store(gathered, [token * HC_MULT + hc, col], rows)
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for block in pl.range(worker, work_items, stride):
+            token = block // (D // HIDDEN_TILE)
+            col = block % (D // HIDDEN_TILE) * HIDDEN_TILE
+            gathered = pl.cast(pl.load(gather_window, [token, col], [1, HIDDEN_TILE]), pl.FP32)
+            for hc in pl.range(HC_MULT):
+                pl.store(gathered, [token * HC_MULT + hc, col], rows)
     return x_hc
 
 
@@ -215,15 +227,31 @@ def tp_embedding_test(input_ids: pl.Tensor[[T], pl.INT64], embed_weight: pl.Tens
     return hidden_states
 
 
+@pl.jit
+def tp_embedding_hc_test(
+    input_ids: pl.Tensor[[T], pl.INT64],
+    embed_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
+    x_hc: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    gather_window: pld.DistributedTensor[[T, D], pl.BF16],
+    gather_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+):
+    tp_lookup_embedding_hc(input_ids, embed_weight, x_hc, gather_window, gather_signal, rank)
+    return x_hc
+
+
 @pl.jit.host
 def l3_tp_embedding(
     input_ids: pl.Tensor[[N_RANKS, T], pl.INT64],
     embed_weight: pl.Tensor[[N_RANKS, VOCAB_PER_TP, D], pl.BF16],
     hidden_states: pl.Out[pl.Tensor[[N_RANKS, T, D], pl.BF16]],
+    x_hc: pl.Out[pl.Tensor[[N_RANKS, T, HC_MULT, D], pl.FP32]],
 ):
     gather_window_buf = pld.alloc_window_buffer([T, D], dtype=pl.BF16)
     gather_signal_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
 
+    hc_window_buf = pld.alloc_window_buffer([T, D], dtype=pl.BF16)
+    hc_signal_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
     for r in pl.range(pld.world_size()):
         gather_window = pld.window(gather_window_buf, [T, D], dtype=pl.BF16)
         gather_signal = pld.window(gather_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
@@ -233,6 +261,12 @@ def l3_tp_embedding(
             r, pl.const(1, pl.INT32),
             device=r,
         )
+    for r in pl.range(pld.world_size()):
+        hc_window = pld.window(hc_window_buf, [T, D], dtype=pl.BF16)
+        hc_signal = pld.window(hc_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
+        tp_embedding_hc_test(input_ids[r], embed_weight[r], x_hc[r], hc_window, hc_signal, r, device=r)
+
+
 
 
 def golden_lookup_embedding_test(tensors):
@@ -265,6 +299,7 @@ def golden_tp_embedding(tensors):
     full_table = torch.cat([tensors["embed_weight"][r] for r in range(N_RANKS)], dim=0)
     rows = full_table.index_select(0, tensors["input_ids"][0].long())
     tensors["hidden_states"][:] = rows.unsqueeze(0).expand(N_RANKS, -1, -1)
+    tensors["x_hc"][:] = rows.float()[None, :, None, :].expand(N_RANKS, T, HC_MULT, D)
 
 
 def build_tensor_specs_tp():
@@ -287,6 +322,7 @@ def build_tensor_specs_tp():
         TensorSpec("input_ids", [N_RANKS, T], torch.int64, init_value=init_input_ids),
         TensorSpec("embed_weight", [N_RANKS, VOCAB_PER_TP, D], torch.bfloat16, init_value=init_embed_weight),
         TensorSpec("hidden_states", [N_RANKS, T, D], torch.bfloat16),
+        TensorSpec("x_hc", [N_RANKS, T, HC_MULT, D], torch.float32),
     ]
     for spec in specs:
         if spec.name == "embed_weight":

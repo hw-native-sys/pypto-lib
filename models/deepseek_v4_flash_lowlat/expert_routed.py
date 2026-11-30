@@ -450,18 +450,13 @@ def expert_routed_persistent_planned(
     w2_2d = pl.reshape(routed_w2, [N_BANK * D, MOE_INTER])
 
     with pl.scope():
-        # Keep the native whole-shard cohort; wide tiles use available clusters.
-        grid_count = NUM_CORES
-        if MOE_INTER > FUSED_N_TILE:
-            grid_count = pl.cast(pl.system.available_cluster_count(), pl.INDEX)
+        grid_count = pl.min(N_SLOTS_B, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
         with pl.spmd(
             grid_count, name_hint="exp_routed_balanced", sync_start=True,
             allow_early_resolve=True,
         ):
             core = pl.tile.get_block_idx()
-            num_cores = NUM_CORES
-            if MOE_INTER > FUSED_N_TILE:
-                num_cores = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            num_cores = pl.cast(pl.tile.get_block_num(), pl.INDEX)
 
             for w in pl.range(core, N_SLOTS_B, num_cores):
                 s = pl.cast(pl.read(work_slot, [w]), pl.INDEX)
@@ -1045,7 +1040,7 @@ def benchmark_activation():
 
     p = argparse.ArgumentParser()
     p.add_argument("--variant", required=True, choices=["expert_routed", "expert_routed_persistent_balanced"])
-    p.add_argument("--n-active", type=int, required=True)
+    p.add_argument("--n-active", type=int, required=True, help="Active slots. Set PYPTO_BENCH=1 for timing.")
     p.add_argument("-d", "--device", type=int, default=0)
     p.add_argument("--dense", action="store_true", help="active slots are 0..n-1, as moe.route_group emits them")
     a = p.parse_args()
@@ -1108,6 +1103,8 @@ def benchmark_activation():
         rtol=1e-3, atol=1e-3,
         compare_fn={"recv_y": compare_recv_y},
     )
+    if r.passed and r.bench is None:
+        print("Validation completed. Set PYPTO_BENCH=1 to measure kernel time.")
     raise SystemExit(0 if r.passed else 1)
 
 

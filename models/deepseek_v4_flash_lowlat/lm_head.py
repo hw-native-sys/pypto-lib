@@ -1494,7 +1494,7 @@ if __name__ == "__main__":
         single_device=('sampling',),
         automatic=('lm', 'sampling'),
         standalone_options={
-            "lm": {"--tp", "--dp", "--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane"},
+            "lm": {"--golden-data", "--tp", "--dp", "--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane"},
             "sampling": {"--temperature", "--top-k", "--enable-l2-swimlane"},
         },
     )

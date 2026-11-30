@@ -59,31 +59,35 @@ def _hc_post(
     y_flat = pl.reshape(y, [t_dim, HC_DIM])
 
     token_tiles = (t_dim + TOKEN_TILE - 1) // TOKEN_TILE
-    for block in pl.spmd(token_tiles * HC_D_BLOCKS, name_hint="hc_post"):
-        token_block = block // HC_D_BLOCKS
-        d0 = (block % HC_D_BLOCKS) * HC_D_TILE
-        t0 = token_block * TOKEN_TILE
-        for t in pl.pipeline(t0, t0 + TOKEN_TILE, stage=2):
-            if t < t_dim:
-                x_tile = pl.load(
-                    x, [t, d0], [1, HC_D_TILE], target_memory=pl.MemorySpace.Vec,
-                )
-                x_row = pl.cast(x_tile, target_type=pl.FP32)
-                # One GM load supplies every output's ordered residual sum.
-                residual_tile = pl.load(
-                    residual, [t, 0, d0], [1, HC_MULT, HC_D_TILE],
-                    target_memory=pl.MemorySpace.Vec,
-                )
-                residual_bank = pl.reshape(residual_tile, [HC_MULT, HC_D_TILE])
-                for out_h in pl.unroll(HC_MULT):
-                    post_w = pl.read(post, [t, out_h])
-                    y_row = pl.mul(x_row, post_w)
-                    for in_h in pl.unroll(HC_MULT):
-                        comb_w = pl.read(comb, [t, in_h * HC_MULT + out_h])
-                        res_row = pl.tile.slice(residual_bank, [1, HC_D_TILE], [in_h, 0])
-                        y_row = pl.add(y_row, pl.mul(res_row, comb_w))
-                    out_d0 = out_h * D + d0
-                    y_flat = pl.store(y_row, [t, out_d0], y_flat)
+    work_items = token_tiles * HC_D_BLOCKS
+    worker_count = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(worker_count, name_hint="hc_post"):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for block in pl.range(worker, work_items, stride):
+            token_block = block // HC_D_BLOCKS
+            d0 = (block % HC_D_BLOCKS) * HC_D_TILE
+            t0 = token_block * TOKEN_TILE
+            for t in pl.pipeline(t0, t0 + TOKEN_TILE, stage=2):
+                if t < t_dim:
+                    x_tile = pl.load(
+                        x, [t, d0], [1, HC_D_TILE], target_memory=pl.MemorySpace.Vec,
+                    )
+                    x_row = pl.cast(x_tile, target_type=pl.FP32)
+                    # One GM load supplies every output's ordered residual sum.
+                    residual_tile = pl.load(
+                        residual, [t, 0, d0], [1, HC_MULT, HC_D_TILE],
+                        target_memory=pl.MemorySpace.Vec,
+                    )
+                    residual_bank = pl.reshape(residual_tile, [HC_MULT, HC_D_TILE])
+                    for out_h in pl.unroll(HC_MULT):
+                        post_w = pl.read(post, [t, out_h])
+                        y_row = pl.mul(x_row, post_w)
+                        for in_h in pl.unroll(HC_MULT):
+                            comb_w = pl.read(comb, [t, in_h * HC_MULT + out_h])
+                            res_row = pl.tile.slice(residual_bank, [1, HC_D_TILE], [in_h, 0])
+                            y_row = pl.add(y_row, pl.mul(res_row, comb_w))
+                        out_d0 = out_h * D + d0
+                        pl.store(y_row, [t, out_d0], y_flat)
     return y
 
 

@@ -828,6 +828,16 @@ def golden_tp(tensors):
         )
 
 
+def golden_tp_hc(tensors):
+    from models.deepseek_v4_flash_lowlat.hc_post_common import golden_hc_post
+
+    wo_a, wo_b = projection_weights(tensors)
+    for rank in range(N_RANKS):
+        projection = _golden_o_proj(tensors["o_packed"][rank], wo_a, wo_b, tensors["wo_b_scale"][rank])
+        golden_hc_post(dict(x=projection, residual=tensors["x_hc"][rank], post=tensors["post"][rank],
+                            comb=tensors["comb"][rank], y=tensors["x_out"][rank]))
+
+
 def golden_tp_reuse(tensors):
     golden_tp(tensors)
     second = dict(tensors, o_packed=tensors["o_packed_epoch2"], attn_out=tensors["attn_out_epoch2"])
@@ -916,6 +926,65 @@ def build_reuse_tensor_specs():
     return specs
 
 
+@pl.jit
+def o_proj_hc_test(
+    o_packed: pl.Tensor[[O_GROUPS * T, O_GROUP_IN], pl.BF16],
+    wo_a_shard: pl.Tensor[[GROUPS_PER_RANK, O_LORA, O_GROUP_IN], pl.BF16],
+    wo_b_shard: pl.Tensor[[GROUPS_PER_RANK, D, O_LORA], pl.INT8],
+    wo_b_scale: pl.Tensor[[D], pl.FP32],
+    x_hc: pl.Tensor[[T, 4, D], pl.FP32],
+    post: pl.Tensor[[T, 4], pl.FP32],
+    comb: pl.Tensor[[T, 16], pl.FP32],
+    x_out: pl.Out[pl.Tensor[[T, 4, D], pl.FP32]],
+    reduce_window: pld.DistributedTensor[[REDUCE_WINDOW_ROWS, D], pl.FP32],
+    reduce_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    sync_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+):
+    upstream = pl.system.task_dummy(deps=[])
+    o_proj_hc_core(o_packed, upstream, wo_a_shard, wo_b_shard, wo_b_scale,
+                   x_hc, post, comb, x_out, reduce_window, reduce_signal, sync_signal, rank, pl.const(1, pl.INT32))
+    return x_out
+
+
+@pl.jit.host
+def l3_o_proj_hc(
+    o_packed: pl.Tensor[[N_RANKS, O_GROUPS * T, O_GROUP_IN], pl.BF16],
+    wo_a_shard: pl.Tensor[[N_RANKS, GROUPS_PER_RANK, O_LORA, O_GROUP_IN], pl.BF16],
+    wo_b_shard: pl.Tensor[[N_RANKS, GROUPS_PER_RANK, D, O_LORA], pl.INT8],
+    wo_b_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
+    x_hc: pl.Tensor[[N_RANKS, T, 4, D], pl.FP32],
+    post: pl.Tensor[[N_RANKS, T, 4], pl.FP32],
+    comb: pl.Tensor[[N_RANKS, T, 16], pl.FP32],
+    x_out: pl.Out[pl.Tensor[[N_RANKS, T, 4, D], pl.FP32]],
+):
+    windows = pld.alloc_window_buffer([REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
+    signals = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
+    sync = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
+    for rank in pl.range(pld.world_size()):
+        window = pld.window(windows, [REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
+        ready = pld.window(signals, [N_RANKS, 1], dtype=pl.INT32)
+        synced = pld.window(sync, [N_RANKS, 1], dtype=pl.INT32)
+        o_proj_hc_test(o_packed[rank], wo_a_shard[rank], wo_b_shard[rank], wo_b_scale[rank],
+                       x_hc[rank], post[rank], comb[rank], x_out[rank], window, ready, synced, rank, device=rank)
+
+
+def build_hc_tensor_specs():
+    import torch
+    from golden import TensorSpec
+
+    specs = [spec for spec in build_tensor_specs() if spec.name not in ("attn_out", "l2_evict", "l2_evict_sink")]
+    return specs + [
+        TensorSpec("x_hc", [N_RANKS, T, 4, D], torch.float32,
+                   init_value=lambda: torch.randn(N_RANKS, T, 4, D) * 0.25),
+        TensorSpec("post", [N_RANKS, T, 4], torch.float32,
+                   init_value=lambda: torch.rand(N_RANKS, T, 4)),
+        TensorSpec("comb", [N_RANKS, T, 16], torch.float32,
+                   init_value=lambda: torch.rand(N_RANKS, T, 16) * 0.25),
+        TensorSpec("x_out", [N_RANKS, T, 4, D], torch.float32),
+    ]
+
+
 if __name__ == "__main__":
     import argparse
     from golden import ratio_allclose, run
@@ -969,15 +1038,29 @@ if __name__ == "__main__":
     )
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--compile-only", action="store_true", default=False)
+    parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
+    parser.add_argument("--hc", action="store_true", help="Validate the TP8/S6 fused HC output.")
     args = parser.parse_args()
 
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) >= N_RANKS, f"need at least {N_RANKS} devices, got {device_ids}"
 
+    if args.hc and o_proj_hc_core is not _parallel_oproj_hc:
+        parser.error("--hc requires TP8/S6 with one quantization chunk and no pre-sync")
+    if args.hc:
+        function, specs, golden = l3_o_proj_hc, build_hc_tensor_specs, golden_tp_hc
+        outputs = ["x_out"]
+    elif args.single_epoch:
+        function, specs, golden = l3_o_proj_tp, build_tensor_specs, golden_tp
+        outputs = ["attn_out"]
+    else:
+        function, specs, golden = l3_o_proj_tp_reuse, build_reuse_tensor_specs, golden_tp_reuse
+        outputs = ["attn_out", "attn_out_epoch2"]
+
     result = run(
-        fn=l3_o_proj_tp if args.single_epoch else l3_o_proj_tp_reuse,
-        specs=build_tensor_specs() if args.single_epoch else build_reuse_tensor_specs(),
-        golden_fn=golden_tp if args.single_epoch else golden_tp_reuse,
+        fn=function,
+        specs=specs(),
+        golden_fn=golden,
         golden_data=args.golden_data,
         save_data=args.save_data,
         compile_only=args.compile_only,
@@ -991,9 +1074,23 @@ if __name__ == "__main__":
         ),
         rtol=1e-3,
         atol=1e-3,
-        compare_fn={name: ratio_allclose(atol=1e-4, rtol=1.0 / 128) for name in (["attn_out"] if args.single_epoch else ["attn_out", "attn_out_epoch2"])},
+        compare_fn={name: ratio_allclose(atol=1e-4, rtol=1.0 / 128) for name in outputs},
     )
     if not result.passed:
         if result.error:
             print(result.error)
         raise SystemExit(1)
+
+
+    if (
+        (args.sim or args.platform == "a2a3sim") and args.spec_tokens is None
+        and not args.hc and not args.single_epoch and args.golden_data is None
+        and not args.compile_only and not args.save_data
+    ):
+        import subprocess
+        from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command
+
+        subprocess.run(validation_subprocess_command(
+            "--platform", "a2a3sim", "--device", ",".join(map(str, range(8))),
+            "--tp", "8", "--spec-tokens", "5", "--hc",
+        ), check=True)

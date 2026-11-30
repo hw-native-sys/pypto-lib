@@ -2024,34 +2024,37 @@ def validate_ratio4():
         from decode_shapes import CONTEXT_CAPACITY
 
     parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
+    parser.add_argument("--spec-tokens", type=int, choices=range(8), default=S - 1)
     args = parser.parse_args()
 
-    result = run(
-        compile_only=args.compile_only,
-        fn=compressor_test_ratio4,
-        specs=build_tensor_specs_ratio4(args.start_pos),
-        golden_fn=golden_compressor_ratio4,
-        runtime_dir=args.runtime_dir,
-        golden_data=args.golden_data,
-        config=dict(
-            dump_passes=args.dump_passes,
-            backend_type=args.platform.removesuffix("sim"),
-            execution_mode=args.sim or args.platform.endswith("sim"),
-            device_id=args.device,
-            enable_chip_swimlane=args.enable_chip_swimlane,
-        ),
-        rtol=1e-3,
-        atol=1e-3,
-        compare_fn={
-            "kv":          ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0, ignore_nan=True),
-            "compress_state":    ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
-            "cmp_kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0),
-        },
-    )
-    if not result.passed:
-        if result.error:
-            print(result.error)
-        raise SystemExit(1)
+    starts = [None, 0] if args.start_pos is None and args.golden_data is None and args.runtime_dir is None and not args.compile_only else [args.start_pos]
+    for start_pos in starts:
+        result = run(
+            compile_only=args.compile_only,
+            fn=compressor_test_ratio4,
+            specs=build_tensor_specs_ratio4(start_pos),
+            golden_fn=golden_compressor_ratio4,
+            runtime_dir=args.runtime_dir,
+            golden_data=args.golden_data,
+            config=dict(
+                dump_passes=args.dump_passes,
+                backend_type=args.platform.removesuffix("sim"),
+                execution_mode=args.sim or args.platform.endswith("sim"),
+                device_id=args.device,
+                enable_chip_swimlane=args.enable_chip_swimlane,
+            ),
+            rtol=1e-3,
+            atol=1e-3,
+            compare_fn={
+                "kv":          ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0, ignore_nan=True),
+                "compress_state":    ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
+                "cmp_kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0),
+            },
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            raise SystemExit(1)
 
 
 
@@ -2073,35 +2076,41 @@ def validate_ratio128():
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--boundary-missing-slot-fixture", action="store_true", default=False)
+    parser.add_argument("--golden-data", default=None)
+    parser.add_argument("--runtime-dir", type=str, default=None)
     args = parser.parse_args()
 
-    result = run(
-        compile_only=args.compile_only,
-        fn=compressor_test_ratio128,
-        specs=(build_boundary_missing_slot_specs(args.start_pos) if args.boundary_missing_slot_fixture
-               else build_tensor_specs_ratio128(args.start_pos)),
-        golden_fn=golden_compressor_ratio128,
-        config=dict(
-            dump_passes=args.dump_passes,
-            backend_type=args.platform.removesuffix("sim"),
-            execution_mode=args.sim or args.platform.endswith("sim"),
-            device_id=args.device,
-            enable_chip_swimlane=args.enable_chip_swimlane,
-        ),
-        rtol=1e-3,
-        atol=1e-3,
-        # Precision reference: AscendC torch.ops.custom.compressor —
-        # ops-transformer/experimental/attention/compressor/tests/pytest/compressor_golden.py
-        compare_fn={
-            "kv":            compare_compressor_kv,
-            "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
-            "cmp_kv_cache":   ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0),
-        },
-    )
-    if not result.passed:
-        if result.error:
-            print(result.error)
-        raise SystemExit(1)
+    starts = [None, 0] if args.start_pos is None and args.golden_data is None and args.runtime_dir is None and not args.compile_only and not args.boundary_missing_slot_fixture else [args.start_pos]
+    for start_pos in starts:
+        result = run(
+            compile_only=args.compile_only,
+            fn=compressor_test_ratio128,
+            specs=(build_boundary_missing_slot_specs(args.start_pos) if args.boundary_missing_slot_fixture
+                   else build_tensor_specs_ratio128(start_pos)),
+            golden_data=args.golden_data,
+            runtime_dir=args.runtime_dir,
+            golden_fn=golden_compressor_ratio128,
+            config=dict(
+                dump_passes=args.dump_passes,
+                backend_type=args.platform.removesuffix("sim"),
+                execution_mode=args.sim or args.platform.endswith("sim"),
+                device_id=args.device,
+                enable_chip_swimlane=args.enable_chip_swimlane,
+            ),
+            rtol=1e-3,
+            atol=1e-3,
+            # Precision reference: AscendC torch.ops.custom.compressor —
+            # ops-transformer/experimental/attention/compressor/tests/pytest/compressor_golden.py
+            compare_fn={
+                "kv":            compare_compressor_kv,
+                "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
+                "cmp_kv_cache":   ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0),
+            },
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            raise SystemExit(1)
 
 
 
@@ -2127,43 +2136,55 @@ def validate_indexer():
         from decode_shapes import CONTEXT_CAPACITY
 
     parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
+    parser.add_argument("--golden-data", default=None)
+    parser.add_argument("--spec-tokens", type=int, choices=range(8), default=S - 1)
     args = parser.parse_args()
 
-    result = run(
-        compile_only=args.compile_only,
-        fn=compressor_test_indexer,
-        specs=build_tensor_specs_indexer(args.start_pos),
-        golden_fn=golden_compressor_indexer,
-        runtime_dir=args.runtime_dir,
-        config=dict(
-            dump_passes=args.dump_passes,
-            backend_type=args.platform.removesuffix("sim"),
-            execution_mode=args.sim or args.platform.endswith("sim"),
-            device_id=args.device,
-            enable_chip_swimlane=args.enable_chip_swimlane,
-        ),
-        rtol=1e-3,
-        atol=1e-3,
-        compare_fn={
-            "kv":          ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0, ignore_nan=True),
-            "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
-            **indexer_cache_compare_fn(),
-        },
-    )
-    if not result.passed:
-        if result.error:
-            print(result.error)
-        raise SystemExit(1)
+    starts = [None, 0] if args.start_pos is None and args.golden_data is None and args.runtime_dir is None and not args.compile_only else [args.start_pos]
+    for start_pos in starts:
+        result = run(
+            compile_only=args.compile_only,
+            fn=compressor_test_indexer,
+            specs=build_tensor_specs_indexer(start_pos),
+            golden_data=args.golden_data,
+            golden_fn=golden_compressor_indexer,
+            runtime_dir=args.runtime_dir,
+            config=dict(
+                dump_passes=args.dump_passes,
+                backend_type=args.platform.removesuffix("sim"),
+                execution_mode=args.sim or args.platform.endswith("sim"),
+                device_id=args.device,
+                enable_chip_swimlane=args.enable_chip_swimlane,
+            ),
+            rtol=1e-3,
+            atol=1e-3,
+            compare_fn={
+                "kv":          ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0, ignore_nan=True),
+                "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
+                **indexer_cache_compare_fn(),
+            },
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
+    import argparse
     from models.deepseek_v4_flash_lowlat.utils import run_operator_validations
 
+    replay = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    replay.add_argument("--operator", choices=("ratio4", "ratio128", "indexer"))
+    replay.add_argument("--runtime-dir")
+    replay_args, _ = replay.parse_known_args()
+    if replay_args.runtime_dir and replay_args.operator is None:
+        replay.error("--runtime-dir requires --operator because the artifact is operator-specific")
     run_operator_validations(
         {
             'ratio4': validate_ratio4,
             'ratio128': validate_ratio128,
             'indexer': validate_indexer,
         },
-        standalone_options={"ratio128": {"--boundary-missing-slot-fixture", "--spec-tokens", "--max-seq-len"}},
+        standalone_options={"ratio128": {"--boundary-missing-slot-fixture"}},
     )

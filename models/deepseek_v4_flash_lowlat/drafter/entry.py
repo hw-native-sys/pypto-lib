@@ -722,39 +722,42 @@ def _dspark_drafter(
     ordered_target_hidden, history_ready_tid = history_ring_to_window(
         target_hidden, anchor_positions, ordered_target_hidden, prior_cycle_gate
     )
-    for proj_idx in pl.spmd(
-        target_tokens_padded // MAIN_PROJ_T_TILE * (D // MAIN_PROJ_N_TILE),
+    work_items = target_tokens_padded // MAIN_PROJ_T_TILE * (D // MAIN_PROJ_N_TILE)
+    worker_count = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+    for worker in pl.spmd(worker_count,
         name_hint="dspark_main_proj",
         allow_early_resolve=True,
         deps=[history_ready_tid],
     ):
-        token_begin = proj_idx // (D // MAIN_PROJ_N_TILE) * MAIN_PROJ_T_TILE
-        hidden_begin = proj_idx % (D // MAIN_PROJ_N_TILE) * MAIN_PROJ_N_TILE
-        projection_rows = pl.min(MAIN_PROJ_T_TILE, target_tokens - token_begin)
-        hidden_k0 = pl.slice(
-            ordered_target_hidden,
-            [MAIN_PROJ_T_TILE, MAIN_PROJ_K_TILE],
-            [token_begin, 0],
-            valid_shape=[projection_rows, MAIN_PROJ_K_TILE],
-        )
-        weight_k0 = main_proj_weight[hidden_begin : hidden_begin + MAIN_PROJ_N_TILE, 0:MAIN_PROJ_K_TILE]
-        projection = pl.matmul(hidden_k0, weight_k0, b_trans=True, out_dtype=pl.FP32)
-        for reduce_begin in pl.pipeline(MAIN_PROJ_K_TILE, MAIN_IN, MAIN_PROJ_K_TILE, stage=2):
-            hidden_k = pl.slice(
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for proj_idx in pl.range(worker, work_items, stride):
+            token_begin = proj_idx // (D // MAIN_PROJ_N_TILE) * MAIN_PROJ_T_TILE
+            hidden_begin = proj_idx % (D // MAIN_PROJ_N_TILE) * MAIN_PROJ_N_TILE
+            projection_rows = pl.min(MAIN_PROJ_T_TILE, target_tokens - token_begin)
+            hidden_k0 = pl.slice(
                 ordered_target_hidden,
                 [MAIN_PROJ_T_TILE, MAIN_PROJ_K_TILE],
-                [token_begin, reduce_begin],
+                [token_begin, 0],
                 valid_shape=[projection_rows, MAIN_PROJ_K_TILE],
             )
-            weight_k = main_proj_weight[
-                hidden_begin : hidden_begin + MAIN_PROJ_N_TILE, reduce_begin : reduce_begin + MAIN_PROJ_K_TILE
-            ]
-            projection = pl.matmul_acc(projection, hidden_k, weight_k, b_trans=True)
-        projection_bf16 = pl.cast(projection, target_type=pl.BF16, mode="rint")
-        projection_valid = pl.set_validshape(projection_bf16, projection_rows, MAIN_PROJ_N_TILE)
-        projected[
-            token_begin : token_begin + MAIN_PROJ_T_TILE, hidden_begin : hidden_begin + MAIN_PROJ_N_TILE
-        ] = projection_valid
+            weight_k0 = main_proj_weight[hidden_begin : hidden_begin + MAIN_PROJ_N_TILE, 0:MAIN_PROJ_K_TILE]
+            projection = pl.matmul(hidden_k0, weight_k0, b_trans=True, out_dtype=pl.FP32)
+            for reduce_begin in pl.pipeline(MAIN_PROJ_K_TILE, MAIN_IN, MAIN_PROJ_K_TILE, stage=2):
+                hidden_k = pl.slice(
+                    ordered_target_hidden,
+                    [MAIN_PROJ_T_TILE, MAIN_PROJ_K_TILE],
+                    [token_begin, reduce_begin],
+                    valid_shape=[projection_rows, MAIN_PROJ_K_TILE],
+                )
+                weight_k = main_proj_weight[
+                    hidden_begin : hidden_begin + MAIN_PROJ_N_TILE, reduce_begin : reduce_begin + MAIN_PROJ_K_TILE
+                ]
+                projection = pl.matmul_acc(projection, hidden_k, weight_k, b_trans=True)
+            projection_bf16 = pl.cast(projection, target_type=pl.BF16, mode="rint")
+            projection_valid = pl.set_validshape(projection_bf16, projection_rows, MAIN_PROJ_N_TILE)
+            projected[
+                token_begin : token_begin + MAIN_PROJ_T_TILE, hidden_begin : hidden_begin + MAIN_PROJ_N_TILE
+            ] = projection_valid
     rms_norm(projected, main_norm_weight, main_x)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_query_ids", deps=[prior_cycle_gate]):
         for token in pl.range(DSPARK_MOE_TOKENS):
@@ -771,7 +774,12 @@ def _dspark_drafter(
     lookup_hidden = pl.create_tensor([DSPARK_MOE_TOKENS, D], dtype=pl.BF16)
     query_hc = pl.reshape(hidden_0_flat, [DSPARK_MOE_TOKENS, HC_MULT, D])
     lookup_embedding(query_token_ids, embedding_weight, lookup_hidden, query_hc)
-    group_context_tokens = pl.tensor.dim(context_group_position_ids, 0)
+    metadata_rows = pl.tensor.dim(context_group_position_ids, 0)
+    group_context_tokens = pl.min(metadata_rows, PREFILL_CP_SIZE * target_tokens)
+    gathered_positions = context_group_position_ids[:group_context_tokens]
+    gathered_slots = context_group_slot_mapping[:, :group_context_tokens]
+    gathered_cos = context_group_freqs_cos[:group_context_tokens, :]
+    gathered_sin = context_group_freqs_sin[:group_context_tokens, :]
     group_main_x = pl.create_tensor([group_context_tokens, D], dtype=pl.BF16)
     _gathered_context, hidden_gather_signal = prefill_cp_token_allgather_step(
         main_x,
@@ -786,10 +794,10 @@ def _dspark_drafter(
         group_main_x,
         wkv_0,
         gamma_ckv_0,
-        context_group_freqs_cos,
-        context_group_freqs_sin,
-        context_group_position_ids,
-        context_group_slot_mapping,
+        gathered_cos,
+        gathered_sin,
+        gathered_positions,
+        gathered_slots,
         pl.const(0, pl.INT32),
         kv_cache_0,
     )
@@ -797,10 +805,10 @@ def _dspark_drafter(
         group_main_x,
         wkv_1,
         gamma_ckv_1,
-        context_group_freqs_cos,
-        context_group_freqs_sin,
-        context_group_position_ids,
-        context_group_slot_mapping,
+        gathered_cos,
+        gathered_sin,
+        gathered_positions,
+        gathered_slots,
         pl.const(1, pl.INT32),
         kv_cache_1,
     )
@@ -808,10 +816,10 @@ def _dspark_drafter(
         group_main_x,
         wkv_2,
         gamma_ckv_2,
-        context_group_freqs_cos,
-        context_group_freqs_sin,
-        context_group_position_ids,
-        context_group_slot_mapping,
+        gathered_cos,
+        gathered_sin,
+        gathered_positions,
+        gathered_slots,
         pl.const(2, pl.INT32),
         kv_cache_2,
     )

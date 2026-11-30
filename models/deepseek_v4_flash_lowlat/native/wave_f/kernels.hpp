@@ -2857,15 +2857,15 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     int32_t __pypto_spmd_block_num = get_block_num(args);
 
     // Unpack tensor: ordered_target_hidden_inline34568__phi_v3
-    __gm__ Tensor* ordered_target_hidden_inline34568__phi_v3_tensor = reinterpret_cast<__gm__ Tensor*>(args[0]);
+    __gm__ Tensor* ordered_target_hidden_inline34568__phi_v3_tensor = reinterpret_cast<__gm__ Tensor*>(args[1]);
     __gm__ bfloat16_t* ordered_target_hidden_inline34568__phi_v3 = reinterpret_cast<__gm__ bfloat16_t*>(ordered_target_hidden_inline34568__phi_v3_tensor->buffer.addr) + ordered_target_hidden_inline34568__phi_v3_tensor->start_offset;
 
     // Unpack tensor: d_main_proj_weight__ssa_v0
-    __gm__ Tensor* d_main_proj_weight__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor*>(args[1]);
+    __gm__ Tensor* d_main_proj_weight__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor*>(args[2]);
     __gm__ bfloat16_t* d_main_proj_weight__ssa_v0 = reinterpret_cast<__gm__ bfloat16_t*>(d_main_proj_weight__ssa_v0_tensor->buffer.addr) + d_main_proj_weight__ssa_v0_tensor->start_offset;
 
     // Unpack tensor: projected_inline34566__ssa_v0
-    __gm__ Tensor* projected_inline34566__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor*>(args[2]);
+    __gm__ Tensor* projected_inline34566__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor*>(args[0]);
     __gm__ bfloat16_t* projected_inline34566__ssa_v0 = reinterpret_cast<__gm__ bfloat16_t*>(projected_inline34566__ssa_v0_tensor->buffer.addr) + projected_inline34566__ssa_v0_tensor->start_offset;
 
     // Unpack tensor: __gm_pipe_buffer
@@ -2879,7 +2879,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     __gm__ float* __gm_pipe_buffer = reinterpret_cast<__gm__ float*>(__gm_pipe_buffer_tensor->buffer.addr) + __gm_pipe_buffer_tensor->start_offset + __pypto_gm_block_offset;
 
     // Forward to ptoas-generated function
-    dspark_main_proj_aic(ordered_target_hidden_inline34568__phi_v3, d_main_proj_weight__ssa_v0, projected_inline34566__ssa_v0, __gm_pipe_buffer, __pypto_spmd_block_idx, __pypto_spmd_block_num);
+    for (int32_t tile = __pypto_spmd_block_idx; tile < 32; tile += __pypto_spmd_block_num) {
+        dspark_main_proj_aic(ordered_target_hidden_inline34568__phi_v3, d_main_proj_weight__ssa_v0,
+                            projected_inline34566__ssa_v0, __gm_pipe_buffer, tile, __pypto_spmd_block_num);
+    }
 }
 
 #endif // LOWLAT_UNIT_main_projection_nz
@@ -4198,8 +4201,8 @@ static __aicore__ void markov_native_exchange_step(__gm__ float* v1, __gm__ int3
   TSTORE(v114, v93);
   set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
   __gm__ float* v115 = PTOAS__GLOBAL_TENSOR_DATA(v114);
-  PTOAS__DCCI_SINGLE_CACHE_LINE(v115);
   pipe_barrier(PIPE_ALL);
+  PTOAS__DCCI_SINGLE_CACHE_LINE(v115);
   dsb(DSB_DDR);
   // pto: %16
   int64_t v116 = (v13)[v25];

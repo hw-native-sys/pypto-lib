@@ -87,38 +87,41 @@ def _hc_pre_gates(
     # zero-filled by valid_shape, never materialized.
     mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
     rms_partials = pl.create_tensor([(t_linear // T_TILE) * RMS_CHUNKS, T_TILE], dtype=pl.FP32)
-    for task in pl.spmd(
-        (t_linear // LINEAR_T_TILE) * LINEAR_OK, name_hint="hc_pre_linear_rms", allow_early_resolve=True
+    work_items = (t_linear // LINEAR_T_TILE) * LINEAR_OK
+    worker_count = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+    for worker in pl.spmd(worker_count, name_hint="hc_pre_linear_rms", allow_early_resolve=True
     ):
-        t0 = (task // LINEAR_OK) * LINEAR_T_TILE
-        linear_split = task % LINEAR_OK
-        k_base = linear_split * LINEAR_K_PER_SPLIT
-        t_rows = pl.min(
-            LINEAR_T_TILE, t_dim - t0
-        )  # last row-block spills past t_dim; valid_shape zero-fills the tail
-        acc = pl.create_tensor([LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32)
-        for kb in pl.pipeline(0, LINEAR_K_PER_SPLIT // LINEAR_K_TILE, stage=2):
-            k0 = k_base + kb * LINEAR_K_TILE
-            x_linear_chunk = pl.slice(
-                x_flat, [LINEAR_T_TILE, LINEAR_K_TILE], [t0, k0], valid_shape=[t_rows, LINEAR_K_TILE]
-            )
-            w_chunk = pl.slice(hc_fn, [MIX_PAD, LINEAR_K_TILE], [0, k0], valid_shape=[MIX_HC, LINEAR_K_TILE])
-            acc = pl.matmul_acc(acc, x_linear_chunk, w_chunk, b_trans=True, init_cond=(kb == 0))
-        partial_row0 = linear_split * t_linear + t0
-        mixes_partials[partial_row0 : partial_row0 + LINEAR_T_TILE, 0:MIX_PAD] = acc
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for task in pl.range(worker, work_items, stride):
+            t0 = (task // LINEAR_OK) * LINEAR_T_TILE
+            linear_split = task % LINEAR_OK
+            k_base = linear_split * LINEAR_K_PER_SPLIT
+            t_rows = pl.min(
+                LINEAR_T_TILE, t_dim - t0
+            )  # last row-block spills past t_dim; valid_shape zero-fills the tail
+            acc = pl.create_tensor([LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32)
+            for kb in pl.pipeline(0, LINEAR_K_PER_SPLIT // LINEAR_K_TILE, stage=2):
+                k0 = k_base + kb * LINEAR_K_TILE
+                x_linear_chunk = pl.slice(
+                    x_flat, [LINEAR_T_TILE, LINEAR_K_TILE], [t0, k0], valid_shape=[t_rows, LINEAR_K_TILE]
+                )
+                w_chunk = pl.slice(hc_fn, [MIX_PAD, LINEAR_K_TILE], [0, k0], valid_shape=[MIX_HC, LINEAR_K_TILE])
+                acc = pl.matmul_acc(acc, x_linear_chunk, w_chunk, b_trans=True, init_cond=(kb == 0))
+            partial_row0 = linear_split * t_linear + t0
+            mixes_partials[partial_row0 : partial_row0 + LINEAR_T_TILE, 0:MIX_PAD] = acc
 
-        for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
-            rms_t0 = t0 + pl.cast(lane, pl.INDEX) * T_TILE
-            rms_rows = pl.min(T_TILE, t_dim - rms_t0)
-            if rms_rows > 0:
-                rms_base = (rms_t0 // T_TILE) * RMS_CHUNKS + linear_split * RMS_CHUNKS_PER_SPLIT
-                for chunk in pl.range(RMS_CHUNKS_PER_SPLIT):
-                    rms_k = k_base + chunk * RMS_K_TILE
-                    rms_x = pl.slice(
-                        x_flat, [T_TILE, RMS_K_TILE], [rms_t0, rms_k], valid_shape=[rms_rows, RMS_K_TILE]
-                    )
-                    sq_row = pl.reshape(pl.row_sum(pl.mul(rms_x, rms_x)), [1, T_TILE])
-                    rms_partials[rms_base + chunk : rms_base + chunk + 1, 0:T_TILE] = sq_row
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                rms_t0 = t0 + pl.cast(lane, pl.INDEX) * T_TILE
+                rms_rows = pl.min(T_TILE, t_dim - rms_t0)
+                if rms_rows > 0:
+                    rms_base = (rms_t0 // T_TILE) * RMS_CHUNKS + linear_split * RMS_CHUNKS_PER_SPLIT
+                    for chunk in pl.range(RMS_CHUNKS_PER_SPLIT):
+                        rms_k = k_base + chunk * RMS_K_TILE
+                        rms_x = pl.slice(
+                            x_flat, [T_TILE, RMS_K_TILE], [rms_t0, rms_k], valid_shape=[rms_rows, RMS_K_TILE]
+                        )
+                        sq_row = pl.reshape(pl.row_sum(pl.mul(rms_x, rms_x)), [1, T_TILE])
+                        rms_partials[rms_base + chunk : rms_base + chunk + 1, 0:T_TILE] = sq_row
 
     # Reduce in ascending K order and keep the pre/post gate inputs on chip.
     mixes_raw = pl.create_tensor([t_linear, MIX_PAD], dtype=pl.FP32)
@@ -408,38 +411,41 @@ def _hc_post_and_mix_inputs(
     # zero-filled by valid_shape, never materialized.
     mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
     rms_partials = pl.create_tensor([(t_linear // T_TILE) * RMS_CHUNKS, T_TILE], dtype=pl.FP32)
-    for task in pl.spmd(
-        (t_linear // LINEAR_T_TILE) * LINEAR_OK, name_hint="hc_pre_linear_rms", allow_early_resolve=True
+    work_items = (t_linear // LINEAR_T_TILE) * LINEAR_OK
+    worker_count = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+    for worker in pl.spmd(worker_count, name_hint="hc_pre_linear_rms", allow_early_resolve=True
     ):
-        t0 = (task // LINEAR_OK) * LINEAR_T_TILE
-        linear_split = task % LINEAR_OK
-        k_base = linear_split * LINEAR_K_PER_SPLIT
-        t_rows = pl.min(
-            LINEAR_T_TILE, t_dim - t0
-        )  # last row-block spills past t_dim; valid_shape zero-fills the tail
-        acc = pl.create_tensor([LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32)
-        for kb in pl.pipeline(0, LINEAR_K_PER_SPLIT // LINEAR_K_TILE, stage=2):
-            k0 = k_base + kb * LINEAR_K_TILE
-            x_linear_chunk = pl.slice(
-                x_flat, [LINEAR_T_TILE, LINEAR_K_TILE], [t0, k0], valid_shape=[t_rows, LINEAR_K_TILE]
-            )
-            w_chunk = pl.slice(hc_fn, [MIX_PAD, LINEAR_K_TILE], [0, k0], valid_shape=[MIX_HC, LINEAR_K_TILE])
-            acc = pl.matmul_acc(acc, x_linear_chunk, w_chunk, b_trans=True, init_cond=(kb == 0))
-        partial_row0 = linear_split * t_linear + t0
-        mixes_partials[partial_row0 : partial_row0 + LINEAR_T_TILE, 0:MIX_PAD] = acc
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for task in pl.range(worker, work_items, stride):
+            t0 = (task // LINEAR_OK) * LINEAR_T_TILE
+            linear_split = task % LINEAR_OK
+            k_base = linear_split * LINEAR_K_PER_SPLIT
+            t_rows = pl.min(
+                LINEAR_T_TILE, t_dim - t0
+            )  # last row-block spills past t_dim; valid_shape zero-fills the tail
+            acc = pl.create_tensor([LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32)
+            for kb in pl.pipeline(0, LINEAR_K_PER_SPLIT // LINEAR_K_TILE, stage=2):
+                k0 = k_base + kb * LINEAR_K_TILE
+                x_linear_chunk = pl.slice(
+                    x_flat, [LINEAR_T_TILE, LINEAR_K_TILE], [t0, k0], valid_shape=[t_rows, LINEAR_K_TILE]
+                )
+                w_chunk = pl.slice(hc_fn, [MIX_PAD, LINEAR_K_TILE], [0, k0], valid_shape=[MIX_HC, LINEAR_K_TILE])
+                acc = pl.matmul_acc(acc, x_linear_chunk, w_chunk, b_trans=True, init_cond=(kb == 0))
+            partial_row0 = linear_split * t_linear + t0
+            mixes_partials[partial_row0 : partial_row0 + LINEAR_T_TILE, 0:MIX_PAD] = acc
 
-        for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
-            rms_t0 = t0 + pl.cast(lane, pl.INDEX) * T_TILE
-            rms_rows = pl.min(T_TILE, t_dim - rms_t0)
-            if rms_rows > 0:
-                rms_base = (rms_t0 // T_TILE) * RMS_CHUNKS + linear_split * RMS_CHUNKS_PER_SPLIT
-                for chunk in pl.range(RMS_CHUNKS_PER_SPLIT):
-                    rms_k = k_base + chunk * RMS_K_TILE
-                    rms_x = pl.slice(
-                        x_flat, [T_TILE, RMS_K_TILE], [rms_t0, rms_k], valid_shape=[rms_rows, RMS_K_TILE]
-                    )
-                    sq_row = pl.reshape(pl.row_sum(pl.mul(rms_x, rms_x)), [1, T_TILE])
-                    rms_partials[rms_base + chunk : rms_base + chunk + 1, 0:T_TILE] = sq_row
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                rms_t0 = t0 + pl.cast(lane, pl.INDEX) * T_TILE
+                rms_rows = pl.min(T_TILE, t_dim - rms_t0)
+                if rms_rows > 0:
+                    rms_base = (rms_t0 // T_TILE) * RMS_CHUNKS + linear_split * RMS_CHUNKS_PER_SPLIT
+                    for chunk in pl.range(RMS_CHUNKS_PER_SPLIT):
+                        rms_k = k_base + chunk * RMS_K_TILE
+                        rms_x = pl.slice(
+                            x_flat, [T_TILE, RMS_K_TILE], [rms_t0, rms_k], valid_shape=[rms_rows, RMS_K_TILE]
+                        )
+                        sq_row = pl.reshape(pl.row_sum(pl.mul(rms_x, rms_x)), [1, T_TILE])
+                        rms_partials[rms_base + chunk : rms_base + chunk + 1, 0:T_TILE] = sq_row
 
     # Reduce in ascending K order and keep the pre/post gate inputs on chip.
     for block in pl.spmd((t_dim + T_TILE - 1) // T_TILE, name_hint="hc_reduce_post_and_sinkhorn", allow_early_resolve=True):
@@ -984,6 +990,24 @@ def hc_pre_test(
     return x_mixed
 
 
+@pl.jit
+def hc_pre_ready_test(
+    x: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
+    hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_scale: pl.Tensor[[3], pl.FP32],
+    hc_base: pl.Tensor[[MIX_HC], pl.FP32],
+    x_mixed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    post: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
+    comb: pl.Out[pl.Tensor[[T_DYN, HC_MULT * HC_MULT], pl.FP32]],
+):
+    x.bind_dynamic(0, T_DYN)
+    x_mixed.bind_dynamic(0, T_DYN)
+    post.bind_dynamic(0, T_DYN)
+    comb.bind_dynamic(0, T_DYN)
+    hc_pre_ready_mix(x, hc_fn, hc_scale, hc_base, x_mixed, post, comb)
+    return x_mixed
+
+
 def _golden_a2a3_cube_linear(x_flat_2d, hc_fn, *, split_count=LINEAR_OK):
     """Emulate the A2/A3 f32 Cube MAD reduction used by the HC projection."""
     import torch
@@ -1158,10 +1182,13 @@ if __name__ == "__main__":
             token_counts = [B * S]
         else:
             token_counts = list(dict.fromkeys([B * S, 1, 6, 9, 17]))
-        for tokens in token_counts:
-            print(f"--- hc_pre {mode_name}: T={tokens} ---")
+        cases = [(hc_pre_test, tokens) for tokens in token_counts]
+        if args.golden_data is None and args.tokens in (None, 6):
+            cases.append((hc_pre_ready_test, 6))
+        for function, tokens in cases:
+            print(f"--- {function.__name__} {mode_name}: T={tokens} ---")
             result = run(
-                fn=hc_pre_test,
+                fn=function,
                 specs=build_tensor_specs(1, tokens),
                 golden_fn=golden_hc_pre,
                 runtime_dir=args.runtime_dir,

@@ -800,16 +800,18 @@ if __name__ == "__main__":
     parser.add_argument("--sim", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--layer-id", type=int, default=10)
-    parser.add_argument("--num-tokens", type=int, default=T)
+    parser.add_argument("--num-tokens", type=int, default=None)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=(0, 1, 2))
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--compile-only", action="store_true", default=False)
+    parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
     args = parser.parse_args()
 
+    num_tokens = T if args.num_tokens is None else args.num_tokens
     result = run(
         compile_only=args.compile_only,
         fn=gate_test,
-        specs=build_tensor_specs(layer_id=args.layer_id, num_tokens=args.num_tokens),
+        specs=build_tensor_specs(layer_id=args.layer_id, num_tokens=num_tokens),
         golden_fn=golden_gate_core,
         config=dict(
             dump_passes=args.dump_passes,
@@ -820,9 +822,20 @@ if __name__ == "__main__":
         ),
         rtol=1e-3,
         atol=1e-3,
-        compare_fn=gate_compare_fn(args.num_tokens, args.layer_id),
+        compare_fn=gate_compare_fn(num_tokens, args.layer_id),
     )
     if not result.passed:
         if result.error:
             print(result.error)
         raise SystemExit(1)
+
+
+    if args.spec_tokens is None and args.num_tokens is None and not args.compile_only and T != 6:
+        import subprocess
+        from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command
+
+        child_args = ["--platform", args.platform, "--device", str(args.device),
+                      "--layer-id", str(args.layer_id), "--spec-tokens", "5"]
+        if args.sim:
+            child_args.append("--sim")
+        subprocess.run(validation_subprocess_command(*child_args), check=True)

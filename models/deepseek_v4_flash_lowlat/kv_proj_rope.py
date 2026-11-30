@@ -135,16 +135,20 @@ def kv_projection_ordered_tile(
     # Fixed split order, with an explicit complete-producer edge.
     # Every valid/padded row of every split plane is written above.
     reduce_blocks = (t_matmul // KV_M_TILE) * (HEAD_DIM // KV_N_TILE)
-    with pl.spmd(reduce_blocks, name_hint="kv_split_ordered_sum", deps=[_kv_tid]) as raw_projection_reduced_tid:
-        reduce_block = pl.tile.get_block_idx()
-        reduce_t = (reduce_block // (HEAD_DIM // KV_N_TILE)) * KV_M_TILE
-        reduce_n = (reduce_block % (HEAD_DIM // KV_N_TILE)) * KV_N_TILE
-        reduced = pl.full([KV_M_TILE, KV_N_TILE], dtype=pl.FP32, value=0.0)
-        for split in pl.range(KV_OK):
-            partial_t = split * t_matmul + reduce_t
-            partial = kv_partials[partial_t : partial_t + KV_M_TILE, reduce_n : reduce_n + KV_N_TILE]
-            reduced = pl.add(reduced, partial)
-        kv_fp32[reduce_t : reduce_t + KV_M_TILE, reduce_n : reduce_n + KV_N_TILE] = reduced
+    work_items = reduce_blocks
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint="kv_split_ordered_sum", deps=[_kv_tid]) as raw_projection_reduced_tid:
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for reduce_block in pl.range(worker, work_items, stride):
+            reduce_t = (reduce_block // (HEAD_DIM // KV_N_TILE)) * KV_M_TILE
+            reduce_n = (reduce_block % (HEAD_DIM // KV_N_TILE)) * KV_N_TILE
+            reduced = pl.full([KV_M_TILE, KV_N_TILE], dtype=pl.FP32, value=0.0)
+            for split in pl.range(KV_OK):
+                partial_t = split * t_matmul + reduce_t
+                partial = kv_partials[partial_t : partial_t + KV_M_TILE, reduce_n : reduce_n + KV_N_TILE]
+                reduced = pl.add(reduced, partial)
+            kv_fp32[reduce_t : reduce_t + KV_M_TILE, reduce_n : reduce_n + KV_N_TILE] = reduced
 
     return raw_projection_reduced_tid
 

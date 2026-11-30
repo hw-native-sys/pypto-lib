@@ -46,7 +46,7 @@ MARKOV_ARGS = ("INOUT", "IN", "IN", "INOUT", "INOUT", "IN", "INOUT", "INOUT", "I
 WAVE_F_KERNELS = (
     Kernel("history_ring_unpack", "history_unpack.cpp", "aiv", ("IN", "IN", "INOUT"), 32),
     # The non-gang projection queues 32 logical tiles over the available Cubes.
-    Kernel("dspark_main_proj_aic", "main_projection_nz.cpp", "aic", ("IN", "IN", "INOUT", "INOUT"), PROJECTION_TILES),
+    Kernel("dspark_main_proj_aic", "main_projection_nz.cpp", "aic", ("INOUT", "IN", "IN", "INOUT"), PROJECTION_TILES),
     Kernel("dspark_gather_kv", "gather_kv.cpp", "aiv", ("IN", "INOUT", "IN", "IN"), 24),
     Kernel("draft_tp8_gate_up_channel_shards_aic", "gate_aic.cpp", "aic", GATE_ARGS, 24),
     Kernel("draft_tp8_gate_up_channel_shards_aiv", "gate_aiv.cpp", "aiv", GATE_ARGS, 24),

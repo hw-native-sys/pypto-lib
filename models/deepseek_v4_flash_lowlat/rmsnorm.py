@@ -18,8 +18,10 @@ import pypto.language as pl
 
 if __package__:
     from .config import FLASH as M
+    from .rmsnorm_common import rms_norm as tiled_rms_norm
 else:
     from config import FLASH as M
+    from models.deepseek_v4_flash_lowlat.rmsnorm_common import rms_norm as tiled_rms_norm
 if __package__:
     from .decode_shapes import DECODE_BATCH, DECODE_SEQ
 else:
@@ -121,6 +123,19 @@ def rms_norm_test(
     return x_normed
 
 
+@pl.jit
+def tiled_rms_norm_test(
+    x: pl.Tensor[[T_DYN, D], pl.BF16],
+    norm_w: pl.Tensor[[D], pl.BF16],
+    x_normed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+):
+    x.bind_dynamic(0, T_DYN)
+    x_normed.bind_dynamic(0, T_DYN)
+
+    tiled_rms_norm(x, norm_w, x_normed)
+    return x_normed
+
+
 def golden_rms_norm(x, norm_w):
     import torch
 
@@ -175,13 +190,15 @@ if __name__ == "__main__":
     parser.add_argument("--dump-passes", action="store_true", default=False)
     args = parser.parse_args()
 
-    modes_to_run = [args.mode]
+    B, S = MODES[args.mode]
+    cases = [(rms_norm_test, B, S)]
+    if args.golden_data is None:
+        cases.extend(((tiled_rms_norm_test, 1, 8), (tiled_rms_norm_test, 1, 9)))
 
-    for mode_name in modes_to_run:
-        B, S = MODES[mode_name]
-        print(f"--- rms_norm_test {mode_name}: B={B}, S={S} ---")
+    for function, B, S in cases:
+        print(f"--- {function.__name__}: B={B}, S={S} ---")
         result = run(
-            fn=rms_norm_test,
+            fn=function,
             specs=build_tensor_specs(B, S),
             golden_fn=golden_rms_norm_test,
             runtime_dir=args.runtime_dir,
