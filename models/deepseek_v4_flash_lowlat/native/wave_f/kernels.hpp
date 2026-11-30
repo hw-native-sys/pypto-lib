@@ -2082,8 +2082,11 @@ static __aicore__ void dspark_main_proj_aic(__gm__ bfloat16_t* v1, __gm__ bfloat
   GlobalTensor<bfloat16_t, pto::Shape<1, 1, 1, -1, -1>, pto::Stride<-1, -1, -1, -1, -1>, pto::Layout::ND> v38 = GlobalTensor<bfloat16_t, pto::Shape<1, 1, 1, -1, -1>, pto::Stride<-1, -1, -1, -1, -1>, pto::Layout::ND>(v2, v36, v37);
   const int32_t v39 = 0;
   auto v40 = TPipe<0, Direction::DIR_C2V, 65536, 2, 2, true>(v4, v7, v39);
-  // pto: %proj_idx_inline34571__ssa_v0
-  int64_t v41 = (int64_t) v5;
+
+  // One C2V producer cursor per worker, matching the Vector stride loop.
+  for (int32_t tile = v5; tile < v17; tile += v6) {
+    // pto: %proj_idx_inline34571__ssa_v0
+    int64_t v41 = (int64_t) tile;
   // pto: %27
   const int64_t v42 = 1;
   // pto: %27
@@ -2659,9 +2662,9 @@ static __aicore__ void dspark_main_proj_aic(__gm__ bfloat16_t* v1, __gm__ bfloat
   TPUSH<TPipe<0, Direction::DIR_C2V, 65536, 2, 2, true>, Tile<TileType::Acc, float, 128, 128, BLayout::ColMajor, -1, -1, SLayout::RowMajor, 1024, PadValue::Null, CompactMode::Normal>, TileSplitAxis::TILE_NO_SPLIT>(v40, v222);
   wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
   wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
-  #endif // __DAV_CUBE__
-
   ptoas_auto_sync_tail(PTOAutoSyncTailMode::kBarrierAll);
+  }
+  #endif // __DAV_CUBE__
   return;
 }
 
@@ -2879,10 +2882,9 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     __gm__ float* __gm_pipe_buffer = reinterpret_cast<__gm__ float*>(__gm_pipe_buffer_tensor->buffer.addr) + __gm_pipe_buffer_tensor->start_offset + __pypto_gm_block_offset;
 
     // Forward to ptoas-generated function
-    for (int32_t tile = __pypto_spmd_block_idx; tile < 32; tile += __pypto_spmd_block_num) {
-        dspark_main_proj_aic(ordered_target_hidden_inline34568__phi_v3, d_main_proj_weight__ssa_v0,
-                            projected_inline34566__ssa_v0, __gm_pipe_buffer, tile, __pypto_spmd_block_num);
-    }
+    dspark_main_proj_aic(ordered_target_hidden_inline34568__phi_v3, d_main_proj_weight__ssa_v0,
+                         projected_inline34566__ssa_v0, __gm_pipe_buffer,
+                         __pypto_spmd_block_idx, __pypto_spmd_block_num);
 }
 
 #endif // LOWLAT_UNIT_main_projection_nz
