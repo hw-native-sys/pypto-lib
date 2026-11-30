@@ -97,24 +97,32 @@ def dspark_attention(
     o_packed_heads: pl.Tensor[
         [O_GROUPS * LOCAL_T_PAD * HEADS_PER_GROUP, HEAD_DIM], pl.BF16
     ],
+    num_query_tokens: pl.Scalar[pl.INT32],
+    QUERY_REQUESTS: pl.constexpr = B,
 ):
+    query_capacity = QUERY_REQUESTS * S
+    query_tokens = pl.min(query_capacity, pl.max(pl.cast(num_query_tokens, pl.INDEX), 0))
+    query_requests = (query_tokens + S - 1) // S
+    query_x = x[0:query_capacity, :]
+    query_cos = freqs_cos_local[0:query_capacity, :]
+    query_sin = freqs_sin_local[0:query_capacity, :]
     kv_tokens = pl.tensor.dim(kv_position_ids, 0)
-    rope_cos_il = pl.create_tensor([T, ROPE_DIM], dtype=pl.FP32)
-    rope_sin_signed = pl.create_tensor([T, ROPE_DIM], dtype=pl.FP32)
-    rope_swap_idx = pl.create_tensor([T, ROPE_DIM], dtype=pl.INT32)
+    rope_cos_il = pl.create_tensor([query_capacity, ROPE_DIM], dtype=pl.FP32)
+    rope_sin_signed = pl.create_tensor([query_capacity, ROPE_DIM], dtype=pl.FP32)
+    rope_swap_idx = pl.create_tensor([query_capacity, ROPE_DIM], dtype=pl.INT32)
     rope_prepare(
-        freqs_cos_local,
-        freqs_sin_local,
+        query_cos,
+        query_sin,
         rope_cos_il,
         rope_sin_signed,
         rope_swap_idx,
     )
 
-    q = pl.create_tensor([T, H, HEAD_DIM], dtype=pl.BF16)
-    qr = pl.create_tensor([T, Q_LORA], dtype=pl.INT8)
-    qr_scale = pl.create_tensor([T, 1], dtype=pl.FP32)
+    q = pl.create_tensor([query_capacity, H, HEAD_DIM], dtype=pl.BF16)
+    qr = pl.create_tensor([query_capacity, Q_LORA], dtype=pl.INT8)
+    qr_scale = pl.create_tensor([query_capacity, 1], dtype=pl.FP32)
     q_proj_rope(
-        x, wq_a, wq_b, wq_b_scale, gamma_cq,
+        query_x, wq_a, wq_b, wq_b_scale, gamma_cq,
         rope_cos_il, rope_sin_signed, rope_swap_idx,
         q, qr, qr_scale,
     )
@@ -149,7 +157,7 @@ def dspark_attention(
     # gather below reads those rows back through swa_indices.
     ori_block_num = pl.tensor.dim(kv_cache, 0)
     kv_cache_flat = pl.reshape(kv_cache, [ori_block_num * BLOCK_SIZE, HEAD_DIM])
-    sparse_bias = pl.create_tensor([B, INDEX_WIDTH], dtype=pl.FP32)
+    sparse_bias = pl.create_tensor([QUERY_REQUESTS, INDEX_WIDTH], dtype=pl.FP32)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_kv_commit_valid_bias"):
         for write_t in pl.range(kv_tokens):
             write_row_i64 = pl.read(kv_slot_mapping, [write_t])
@@ -157,35 +165,41 @@ def dspark_attention(
                 write_row = pl.cast(write_row_i64, pl.INDEX)
                 kv_cache_flat[write_row : write_row + 1, 0:HEAD_DIM] = kv[write_t : write_t + 1, 0:HEAD_DIM]
         v_col = pl.cast(pl.arange(0, [1, INDEX_WIDTH], dtype=pl.INT32), target_type=pl.FP32)
-        for v_blk in pl.range(B // BIAS_B_TILE):
+        for v_blk in pl.range((query_requests + BIAS_B_TILE - 1) // BIAS_B_TILE):
             v_b0 = v_blk * BIAS_B_TILE
             v_col_m = pl.col_expand(pl.full([BIAS_B_TILE, INDEX_WIDTH], dtype=pl.FP32, value=0.0), v_col)
-            v_lens = pl.cast(pl.reshape(swa_lens[v_b0 : v_b0 + BIAS_B_TILE], [BIAS_B_TILE, 1]), target_type=pl.FP32)
+            v_rows = pl.min(BIAS_B_TILE, query_requests - v_b0)
+            v_lens_tile = pl.slice(swa_lens, [BIAS_B_TILE], [v_b0], valid_shape=[v_rows])
+            v_lens = pl.cast(pl.reshape(v_lens_tile, [BIAS_B_TILE, 1]), target_type=pl.FP32)
             v_valid = pl.minimum(pl.maximum(pl.neg(pl.row_expand_sub(v_col_m, v_lens)), 0.0), 1.0)
-            sparse_bias[v_b0 : v_b0 + BIAS_B_TILE, 0:INDEX_WIDTH] = pl.mul(pl.sub(v_valid, 1.0), -NEG_INF)
+            v_bias = pl.mul(pl.sub(v_valid, 1.0), -NEG_INF)
+            sparse_bias[v_b0 : v_b0 + BIAS_B_TILE, 0:INDEX_WIDTH] = pl.set_validshape(v_bias, v_rows, INDEX_WIDTH)
 
     # One index row per request: build_dspark_swa_indices repeats it across the
-    # block's query rows, so the gather runs B times, not T.
-    visible_kv = pl.create_tensor([B * INDEX_WIDTH, HEAD_DIM], dtype=pl.BF16)
-    for g_task in pl.spmd(B * SPARSE_BLOCKS, name_hint="dspark_gather_kv"):
-        g_b = g_task // SPARSE_BLOCKS
-        g_c0 = (g_task % SPARSE_BLOCKS) * ATTN_K_TILE
-        g_base = g_b * INDEX_WIDTH
-        if g_c0 < pl.read(swa_lens, [g_b]):
-            for g_c in pl.range(g_c0, g_c0 + ATTN_K_TILE):
-                g_slot_i32 = pl.read(swa_indices, [g_b, g_c])
-                g_dst = g_base + g_c
-                if g_slot_i32 >= 0:
-                    g_slot = pl.cast(g_slot_i32, pl.INDEX)
-                    visible_kv[g_dst : g_dst + 1, 0:HEAD_DIM] = kv_cache_flat[g_slot : g_slot + 1, 0:HEAD_DIM]
-                else:
-                    visible_kv[g_dst : g_dst + 1, 0:HEAD_DIM] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+    # block's query rows, so the gather runs B times, not query_tokens.
+    visible_kv = pl.create_tensor([QUERY_REQUESTS * INDEX_WIDTH, HEAD_DIM], dtype=pl.BF16)
+    gather_tasks = query_requests * SPARSE_BLOCKS
+    gather_workers = pl.min(gather_tasks, pl.system.available_aiv_count())
+    for gather_worker in pl.spmd(gather_workers, name_hint="dspark_gather_kv"):
+        for g_task in pl.range(gather_worker, gather_tasks, pl.tile.get_block_num()):
+            g_b = g_task // SPARSE_BLOCKS
+            g_c0 = (g_task % SPARSE_BLOCKS) * ATTN_K_TILE
+            g_base = g_b * INDEX_WIDTH
+            if g_c0 < pl.read(swa_lens, [g_b]):
+                for g_c in pl.range(g_c0, g_c0 + ATTN_K_TILE):
+                    g_slot_i32 = pl.read(swa_indices, [g_b, g_c])
+                    g_dst = g_base + g_c
+                    if g_slot_i32 >= 0:
+                        g_slot = pl.cast(g_slot_i32, pl.INDEX)
+                        visible_kv[g_dst : g_dst + 1, 0:HEAD_DIM] = kv_cache_flat[g_slot : g_slot + 1, 0:HEAD_DIM]
+                    else:
+                        visible_kv[g_dst : g_dst + 1, 0:HEAD_DIM] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
 
-    q_flat = pl.reshape(q, [T * H, HEAD_DIM])
+    q_flat = pl.reshape(q, [query_capacity * H, HEAD_DIM])
     # Save online-softmax state for the fused publish phase after QK/PV.
-    sparse_mi = pl.create_tensor([T * H, 1], dtype=pl.FP32)
-    sparse_li = pl.create_tensor([T * H, 1], dtype=pl.FP32)
-    sparse_oi = pl.create_tensor([T * H, HEAD_DIM], dtype=pl.FP32)
+    sparse_mi = pl.create_tensor([query_capacity * H, 1], dtype=pl.FP32)
+    sparse_li = pl.create_tensor([query_capacity * H, 1], dtype=pl.FP32)
+    sparse_oi = pl.create_tensor([query_capacity * H, HEAD_DIM], dtype=pl.FP32)
     attn_sink_col = pl.reshape(attn_sink, [H, 1])
     o_packed_flat = pl.reshape(
         o_packed_heads,
@@ -199,10 +213,12 @@ def dspark_attention(
     mi_transfer = pl.create_tensor([transfer_heads, 1], dtype=pl.FP32)
     li_transfer = pl.create_tensor([transfer_heads, 1], dtype=pl.FP32)
     ffts_workspace = pl.create_tensor([256], dtype=pl.INT64)
-    with pl.spmd(NUM_QK_CORES, name_hint="dspark_qk_pv") as qk_tid:
+    qk_workers = pl.min(NUM_QK_CORES, pl.system.available_cluster_count())
+    qk_workers = pl.min(qk_workers, pl.max(query_tokens, 1))
+    with pl.spmd(qk_workers, name_hint="dspark_qk_pv") as qk_tid:
         qk_core = pl.tile.get_block_idx()
         pl.system.set_ffts(ffts_workspace)
-        for qk_t in pl.range(qk_core, T, NUM_QK_CORES):
+        for qk_t in pl.range(qk_core, query_tokens, pl.tile.get_block_num()):
             qk_b = qk_t // S
             qk_q = pl.load(
                 q_flat, [qk_t * H, 0], [H, HEAD_DIM], target_memory=pl.MemorySpace.Mat,
@@ -337,7 +353,7 @@ def dspark_attention(
             merge_swap_flat = pl.row_expand_add(merge_swap_grid, merge_row_offsets)
             merge_swap_indices = pl.cast(merge_swap_flat, target_type=pl.INT32)
             merge_gather_tmp = pl.create_tile([H_TILE, ROPE_DIM], dtype=pl.INT32)
-            for merge_t in pl.range(qk_core, T, NUM_QK_CORES):
+            for merge_t in pl.range(qk_core, query_tokens, pl.tile.get_block_num()):
                 merge_cos = pl.load(rope_cos_il, [merge_t, 0], [1, ROPE_DIM])
                 merge_sin = pl.load(rope_sin_signed, [merge_t, 0], [1, ROPE_DIM])
                 for merge_tile in pl.unroll((H // 2) // H_TILE):
@@ -384,49 +400,51 @@ def dspark_attention(
     return kv_cache, o_packed_heads, qk_tid
 
 
-@pl.jit
-def dspark_attention_test(
-    x: pl.Tensor[[T, D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.BF16, pl.NZ],
-    wq_b: pl.Tensor[[Q_LORA, H * HEAD_DIM], pl.INT8, pl.NZ],
-    wq_b_scale: pl.Tensor[[H * HEAD_DIM], pl.FP32],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16],
-    gamma_cq: pl.Tensor[[Q_LORA], pl.BF16],
-    gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
-    freqs_cos_local: pl.Tensor[[T, ROPE_DIM], pl.BF16],
-    freqs_sin_local: pl.Tensor[[T, ROPE_DIM], pl.BF16],
-    freqs_cos: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.BF16],
-    freqs_sin: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.BF16],
-    position_ids: pl.Tensor[[T], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    slot_mapping: pl.Tensor[[T], pl.INT64],
-    swa_indices: pl.Tensor[[B, INDEX_WIDTH], pl.INT32],
-    swa_lens: pl.Tensor[[B], pl.INT32],
-    attn_sink: pl.Tensor[[H], pl.FP32],
-    o_packed_heads: pl.Out[
-        pl.Tensor[[O_GROUPS, LOCAL_T_PAD * HEADS_PER_GROUP, HEAD_DIM], pl.BF16]
-    ],
-):
-    freqs_cos.bind_dynamic(0, KV_T_DYN)
-    freqs_sin.bind_dynamic(0, KV_T_DYN)
-    kv_cache.bind_dynamic(0, ORI_BLOCK_NUM_DYN)
-    o_packed_flat = pl.reshape(
-        o_packed_heads,
-        [O_GROUPS * LOCAL_T_PAD * HEADS_PER_GROUP, HEAD_DIM],
-    )
-    kv_cache, o_packed_flat, _heads_ready = dspark_attention(
-        x,
-        x,
-        wq_a, wq_b, wq_b_scale, wkv, gamma_cq, gamma_ckv,
-        freqs_cos_local, freqs_sin_local, freqs_cos, freqs_sin,
-        position_ids, position_ids,
-        kv_cache, slot_mapping, swa_indices, swa_lens,
-        attn_sink, o_packed_flat,
-    )
-    return kv_cache, o_packed_heads
+def build_attention_test(query_requests, num_query_tokens):
+    @pl.jit
+    def dspark_attention_test(
+        x: pl.Tensor[[T, D], pl.BF16],
+        wq_a: pl.Tensor[[D, Q_LORA], pl.BF16, pl.NZ],
+        wq_b: pl.Tensor[[Q_LORA, H * HEAD_DIM], pl.INT8, pl.NZ],
+        wq_b_scale: pl.Tensor[[H * HEAD_DIM], pl.FP32],
+        wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16],
+        gamma_cq: pl.Tensor[[Q_LORA], pl.BF16],
+        gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
+        freqs_cos_local: pl.Tensor[[T, ROPE_DIM], pl.BF16],
+        freqs_sin_local: pl.Tensor[[T, ROPE_DIM], pl.BF16],
+        freqs_cos: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.BF16],
+        freqs_sin: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.BF16],
+        position_ids: pl.Tensor[[T], pl.INT32],
+        kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+        slot_mapping: pl.Tensor[[T], pl.INT64],
+        swa_indices: pl.Tensor[[B, INDEX_WIDTH], pl.INT32],
+        swa_lens: pl.Tensor[[B], pl.INT32],
+        attn_sink: pl.Tensor[[H], pl.FP32],
+        o_packed_heads: pl.Out[
+            pl.Tensor[[O_GROUPS, LOCAL_T_PAD * HEADS_PER_GROUP, HEAD_DIM], pl.BF16]
+        ],
+    ):
+        freqs_cos.bind_dynamic(0, KV_T_DYN)
+        freqs_sin.bind_dynamic(0, KV_T_DYN)
+        kv_cache.bind_dynamic(0, ORI_BLOCK_NUM_DYN)
+        o_packed_flat = pl.reshape(
+            o_packed_heads,
+            [O_GROUPS * LOCAL_T_PAD * HEADS_PER_GROUP, HEAD_DIM],
+        )
+        kv_cache, o_packed_flat, _heads_ready = dspark_attention(
+            x,
+            x,
+            wq_a, wq_b, wq_b_scale, wkv, gamma_cq, gamma_ckv,
+            freqs_cos_local, freqs_sin_local, freqs_cos, freqs_sin,
+            position_ids, position_ids,
+            kv_cache, slot_mapping, swa_indices, swa_lens,
+            attn_sink, o_packed_flat, pl.const(num_query_tokens, pl.INT32), query_requests,
+        )
+        return kv_cache, o_packed_heads
+    return dspark_attention_test
 
 
-def golden_dspark_attention(tensors):
+def golden_dspark_attention(tensors, *, num_query_tokens=T):
     import torch
     from qkv_proj_rope import golden_qkv_proj_rope
 
@@ -474,8 +492,9 @@ def golden_dspark_attention(tensors):
 
     sink = tensors["attn_sink"].float().view(H, 1)
     cols = torch.arange(INDEX_WIDTH)
-    attn_heads = torch.empty(T, H, HEAD_DIM, dtype=torch.float32)
-    for batch_idx in range(B):
+    query_tokens = num_query_tokens
+    attn_heads = torch.empty(query_tokens, H, HEAD_DIM, dtype=torch.float32)
+    for batch_idx in range((query_tokens + S - 1) // S):
         index_row = tensors["swa_indices"][batch_idx]
         visible_kv = torch.zeros(INDEX_WIDTH, HEAD_DIM, dtype=torch.float32)
         for col in range(INDEX_WIDTH):
@@ -483,8 +502,8 @@ def golden_dspark_attention(tensors):
             if slot >= 0:
                 visible_kv[col] = kv_cache_flat[slot].float()
         bias = torch.where(cols < int(tensors["swa_lens"][batch_idx].item()), 0.0, NEG_INF)
-        for seq_idx in range(S):
-            token_idx = batch_idx * S + seq_idx
+        first_token = batch_idx * S
+        for token_idx in range(first_token, min(first_token + S, query_tokens)):
             scores = torch.matmul(q[token_idx].float(), visible_kv.t()) * SOFTMAX_SCALE + bias
             score_max = scores.amax(dim=-1, keepdim=True)
             score_exp = torch.exp(scores - score_max)
@@ -494,8 +513,8 @@ def golden_dspark_attention(tensors):
     rope_pairs = attn_heads[..., NOPE_DIM:].unflatten(-1, (-1, 2))
     rope_even = rope_pairs[..., 0]
     rope_odd = rope_pairs[..., 1]
-    cos_half = rope_cos[:, :ROPE_HALF].float().unsqueeze(-2)
-    sin_half = rope_sin[:, :ROPE_HALF].float().unsqueeze(-2)
+    cos_half = rope_cos[:query_tokens, :ROPE_HALF].float().unsqueeze(-2)
+    sin_half = rope_sin[:query_tokens, :ROPE_HALF].float().unsqueeze(-2)
     inverse_even = rope_even * cos_half + rope_odd * sin_half
     inverse_odd = rope_odd * cos_half - rope_even * sin_half
     attn_heads[..., NOPE_DIM:] = torch.stack([inverse_even, inverse_odd], dim=-1).flatten(-2)
@@ -504,12 +523,12 @@ def golden_dspark_attention(tensors):
         O_GROUPS, LOCAL_T_PAD, HEADS_PER_GROUP, HEAD_DIM
     )
     grouped = attn_heads.to(torch.bfloat16).view(
-        T, O_GROUPS, HEADS_PER_GROUP, HEAD_DIM
+        query_tokens, O_GROUPS, HEADS_PER_GROUP, HEAD_DIM
     )
-    packed[:, :T] = grouped.permute(1, 0, 2, 3)
+    packed[:, :query_tokens] = grouped.permute(1, 0, 2, 3)
 
 
-def build_tensor_specs(start_pos=None):
+def build_tensor_specs(start_pos=None, *, num_query_tokens=T):
     import torch
     from golden import TensorSpec
     from utils import (
@@ -569,9 +588,11 @@ def build_tensor_specs(start_pos=None):
         return sin
 
     def init_slot_mapping():
-        return paged_slot_mapping(
+        slots = paged_slot_mapping(
             position_ids_from_starts(init_start_pos(), seq=S), init_block_table(), block_size=BLOCK_SIZE
         ).reshape(-1).contiguous()
+        slots[num_query_tokens:] = -1
+        return slots
 
     def init_swa_metadata():
         # build_dspark_swa_indices: window start clamped at 0, visible = window + block.
@@ -643,6 +664,8 @@ def build_tensor_specs(start_pos=None):
 
 if __name__ == "__main__":
     import argparse
+    from functools import partial
+
     from golden import ratio_allclose, run
 
     parser = argparse.ArgumentParser(description="DeepSeek-V4 DSpark drafter attention validation.")
@@ -653,36 +676,46 @@ if __name__ == "__main__":
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
     parser.add_argument("--save-data", action="store_true", help="Save inputs and golden outputs for replay.")
     parser.add_argument("--golden-data", type=str, default=None)
+    parser.add_argument("--case", choices=["full", "compact"], help="run only the selected validation case")
     parser.add_argument("--dump-passes", action="store_true", default=False)
+    parser.add_argument("--compile-only", action="store_true")
     args = parser.parse_args()
 
-    result = run(
-        fn=dspark_attention_test,
-        specs=build_tensor_specs(args.start_pos),
-        golden_fn=golden_dspark_attention,
-        save_data=args.save_data,
-        golden_data=args.golden_data,
-        config=dict(
-            dump_passes=args.dump_passes,
-            backend_type=args.backend_type,
-            execution_mode=args.execution_mode,
-            device_id=args.device,
-            enable_chip_swimlane=args.enable_chip_swimlane,
-        ),
-        rtol=1e-2,
-        atol=1e-2,
-        compare_fn={
-            "o_packed_heads": ratio_allclose(
-                atol=1e-2,
-                rtol=1e-2,
-                max_error_ratio=0.05,
-                valid_rows=T * HEADS_PER_GROUP,
-                valid_axis=1,
+    if args.case == "compact" and B < 4:
+        parser.error("the compact case requires capacity for four requests")
+    cases = [] if args.case == "compact" else [(B, T)]
+    if args.case == "compact" or (args.case is None and args.golden_data is None and B >= 4):
+        cases.append((4, S))
+    for query_requests, num_query_tokens in cases:
+        print(f"[RUN] attention with {num_query_tokens} queries and {query_requests} request slots")
+        result = run(
+            fn=build_attention_test(query_requests, num_query_tokens),
+            specs=build_tensor_specs(args.start_pos, num_query_tokens=num_query_tokens),
+            golden_fn=partial(golden_dspark_attention, num_query_tokens=num_query_tokens),
+            save_data=args.save_data,
+            golden_data=args.golden_data,
+            compile_only=args.compile_only,
+            config=dict(
+                dump_passes=args.dump_passes,
+                backend_type=args.backend_type,
+                execution_mode=args.execution_mode,
+                device_id=args.device,
+                enable_chip_swimlane=args.enable_chip_swimlane,
             ),
-            "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
-        },
-    )
-    if not result.passed:
-        if result.error:
-            print(result.error)
-        raise SystemExit(1)
+            rtol=1e-2,
+            atol=1e-2,
+            compare_fn={
+                "o_packed_heads": ratio_allclose(
+                    atol=1e-2,
+                    rtol=1e-2,
+                    max_error_ratio=0.05,
+                    valid_rows=num_query_tokens * HEADS_PER_GROUP,
+                    valid_axis=1,
+                ),
+                "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+            },
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            raise SystemExit(1)
