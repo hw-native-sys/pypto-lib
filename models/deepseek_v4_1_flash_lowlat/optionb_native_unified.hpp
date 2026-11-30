@@ -34,6 +34,7 @@ struct Lookahead {
     uint64_t upload_flag = 0;
     uint64_t upload_fault = 0;
     uint32_t upload_ticket = 0;
+    uint64_t owned_value_slot = 0;
 
     __aicore__ inline void prepare() const
     {
@@ -67,7 +68,13 @@ struct Lookahead {
                 }
             }
         }
-        dsv41::aux::engram_project::optionb_engram_project(reinterpret_cast<__gm__ int64_t *>(project));
+        auto* args = reinterpret_cast<__gm__ int64_t *>(project);
+        if (owned_value_slot) {
+            auto* value = reinterpret_cast<__gm__ bfloat16_t *>(owned_value_slot);
+            dsv41::aux::engram_project::project_with_value_slot(args, value);
+        } else {
+            dsv41::aux::engram_project::optionb_engram_project(args);
+        }
         if (projection_ticks) *projection_ticks += get_sys_cnt() - started;
 #endif
     }
@@ -137,6 +144,19 @@ struct WindowDuringSource {
     int block, rows;
     uint64_t score = 0;
 
+    __aicore__ inline void before_publish() const
+    {
+        // Index-key projection uses eight Cubes and no AIVs.
+        constexpr int IndexKeyCubes = 8;
+        constexpr int Groups = mk1_stage_attend::GroupsPerToken;
+        const int item = block - IndexKeyCubes;
+        if (item < 0 || item >= rows * Groups) return;
+#ifdef __DAV_VEC__
+        if (get_subblockid() != 0) return;
+#endif
+        mk1_stage_attend::group_job<0>(args, item / Groups, item % Groups, 0);
+    }
+
     __aicore__ inline void score_index() const
     {
 #if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_SOURCE_SCORE)
@@ -199,17 +219,14 @@ __aicore__ inline void bounded_attention(mk1::StageArgs args, int block, int row
     constexpr int MaxSparse = 16;
     constexpr int Heads = mk1_stage_attend::PartialHeads;
     const int row = block / Groups;
-    const bool move_window = parts == MaxSparse && rows == 6 && !only_sparse;
+    const bool use_spares = parts == MaxSparse && rows == 6;
     if (row >= rows) {
-        if (move_window) mk1_stage_attend::spare_windows(args, (block - rows * Groups) * 3);
+        if (use_spares) mk1_stage_attend::last_sparse_partitions(args, (block - rows * Groups) * 3);
         return;
     }
     const int group = block % Groups;
-    if (move_window && group == 0 && row % 3 != 2) {
-        mk1_stage_attend::full_sparse_stripe(args, row);
-        return;
-    }
-    const int jobs = 1 + (parts + Groups - 1 - group) / Groups - (move_window && group == 0);
+    const int local_parts = parts - use_spares;
+    const int jobs = 1 + (local_parts + Groups - 1 - group) / Groups;
 #ifdef __DAV_CUBE__
     for (int job = only_sparse ? 1 : 0; job < jobs; ++job) {
         if (job == 1 && only_sparse) mk1_stage_attend::partition<true, 1>(args, row, group, true);
@@ -290,6 +307,11 @@ __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, 
     }
     const bool staged_weights = block >= rows * mk1_stage_attend::GroupsPerToken;
     const bool only_sparse = bridge(WindowDuringSource{{attention, block, 32}, block, rows});
+#ifdef __DAV_CUBE__
+    const bool spare_with_sparse_jobs = staged_weights && parts == 16 && rows == 6;
+    static_assert(QueryBase + 3 * Heads * Dim * sizeof(B) <= dsv41::ProjectionSlot);
+    if (spare_with_sparse_jobs) mk1::ob_weights<1>(back, block);
+#endif
     if (sparse_ratio == 0) {
         const int row = block / mk1_stage_attend::GroupsPerToken;
 #ifdef __DAV_VEC__
@@ -303,7 +325,8 @@ __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, 
         bounded_attention({attention, block, 32}, block, rows, parts, only_sparse);
     }
 #ifdef __DAV_CUBE__
-    if (staged_weights) mk1::preload_output_weights(back, block);
+    if (spare_with_sparse_jobs) mk1::ob_weights<0, 1>(back, block);
+    else if (staged_weights) mk1::preload_output_weights(back, block);
 #endif
     join();
     mk1::back(back, block, mk1_stage_attend::PartialHeads, staged_weights, ResidentMerge{hc, parts}, rows, wire);

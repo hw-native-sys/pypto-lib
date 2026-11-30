@@ -97,9 +97,12 @@ struct DraftDuringAccept {
     __aicore__ inline void project(int block, int) const
     {
 #ifdef __DAV_CUBE__
-        if (packet && block < 24) {
+        if (packet) {
             const auto &a = *pointer<const DraftArgs>(packet);
-            draft_context_project::project(pointer<int64_t>(a.context_project[block / 8]));
+            if (block < 24) draft_context_project::project(pointer<int64_t>(a.context_project[block / 8]));
+            pipe_barrier(PIPE_ALL);
+            // The whole-cycle Draft packet and its Accept packet are bound together.
+            prime_attention(pointer<const ResidentLayerPacket>(a.layers)[0].base.mk1, block);
         }
 #endif
     }
@@ -148,6 +151,93 @@ __aicore__ inline void draft_exchange(const __gm__ DraftArgs &a, int block)
 }
 #endif
 
+#ifdef __DAV_VEC__
+using DraftEmbed = pto::Tile<pto::TileType::Vec, float, 1, 5120>;
+
+__tf__ __aicore__ inline void draft_embedding_squares(DraftEmbed::TileDType __in__ embedding,
+                                                     optionb_prepare::Reduced::TileDType __out__ output)
+{
+    auto *value = (__ubuf__ float *)__cce_get_tile_ptr(embedding);
+    auto *result = (__ubuf__ float *)__cce_get_tile_ptr(output);
+    __VEC_SCOPE__ {
+        const auto full = pset_b32(PAT_ALL);
+        RegTensor<float> sums, chunk, square, zero;
+        vbr(sums, 0.0f);
+        vbr(zero, 0.0f);
+        for (uint16_t col = 0; col < 5120; col += 64) {
+            vlds(chunk, value, col, NORM);
+            vmul(square, chunk, chunk, full, MODE_ZEROING);
+            vadd(sums, sums, square, full, MODE_ZEROING);
+        }
+        vcadd(sums, sums, full, MODE_ZEROING);
+        vsel(sums, sums, zero, pset_b32(PAT_VL1));
+        vsts(sums, result, 0, NORM_B32, pset_b32(PAT_VL32));
+    }
+}
+
+__aicore__ inline void prepare_draft_embedding(__gm__ int64_t *args, __gm__ const uint64_t *input, int row)
+{
+    using namespace pto;
+    constexpr int Width = 5120, Streams = 4, Vocab = 129280;
+    auto *ids = dsv41::data<uint32_t>(args, 0);
+    const int id = static_cast<int32_t>(__builtin_cce_ld_dev(ids + row, 0));
+    const int token = id < 0 ? 0 : id < Vocab ? id : Vocab - 1;
+    auto *weights = dsv41::data<bfloat16_t>(args, 2);
+    auto *residual = pointer<float>(input[0]) + row * Streams * Width;
+    auto *collapsed = pointer<float>(input[2]) + row * Width;
+    auto *statistics = pointer<float>(input[3]) + row * 32;
+    Tile<TileType::Vec, bfloat16_t, 1, Width> word;
+    DraftEmbed value;
+    optionb_prepare::Reduced sums;
+    TASSIGN(word, 0);
+    TASSIGN(value, Width * sizeof(bfloat16_t));
+    TASSIGN(sums, Width * (sizeof(bfloat16_t) + sizeof(float)));
+    dsv41::GM<bfloat16_t, 1, Width> source(weights + token * Width);
+    TLOAD(word, source);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    TCVT(value, word, RoundMode::CAST_NONE);
+    // The initial HC coefficient selects stream zero. All four streams start equal.
+    draft_embedding_squares(value.data(), sums.data());
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    for (int channel = 0; channel < Streams; ++channel) {
+        dsv41::GM<float, 1, Width> out(residual + channel * Width);
+        TSTORE(out, value);
+    }
+    dsv41::GM<float, 1, Width> z(collapsed);
+    dsv41::GM<float, 1, 32> stats(statistics);
+    TSTORE(z, value);
+    TSTORE(stats, sums);
+    pipe_barrier(PIPE_MTE3);
+    dsb(DSB_DDR);
+}
+#endif
+
+__aicore__ inline void run_draft_layer(const __gm__ ResidentLayerPacket &layer, int block, int role,
+                                      uint64_t notice, uint32_t epoch, uint64_t squares, uint64_t next,
+                                      bool first)
+{
+    constexpr int Rows = 5;
+    const auto &base = layer.base;
+    if (first) hc_fresh_squares(base.attention_hc, block, role);
+    __gm__ bfloat16_t *wire = nullptr;
+#ifdef __DAV_CUBE__
+    wire = mesh_wire<Rows>(base.attention_post);
+#endif
+    resident_attention(base.mk1, block, Rows, !first, 0, HcMergeHook{base.attention_hc, notice, epoch, !first},
+                       NoSourceBridge{}, first, wire);
+    release_wire();
+    mesh_resident<Rows, Rows>(base.attention_send, base.attention_post, layer.attention_norm, block, role,
+        notice, epoch, squares, 0, MeshPublish::BeforeResidual);
+    dsv41::mk2::resident_moe<128, Rows>(base.mk2, block, role, true,
+        HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, Lookahead{}, base.moe_post);
+    release_wire();
+    const auto publish = layer.next_norm ? MeshPublish::BeforeResidual : MeshPublish::Join;
+    mesh_resident<Rows, Rows>(base.moe_send, base.moe_post, layer.next_norm, block, role, notice, epoch + 1,
+                             layer.next_norm ? squares : 0, 0, publish, next);
+}
+
 __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int role,
                                 uint64_t &body, uint64_t &head, uint64_t &markov, uint64_t &context, uint64_t notice, uint32_t epoch, uint64_t squares)
 {
@@ -159,14 +249,12 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     const bool stream_first = mode == dsv41::DraftPropose;
     const auto start = get_sys_cnt();
     const auto *layers = pointer<const ResidentLayerPacket>(a.layers);
-#if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
-    prime_attention(layers[0].base.mk1, cluster);
-#endif
 #ifdef __DAV_VEC__
     if (role == 2 && cluster == 0) draft_identity::optionb_draft_identity(pointer<int64_t>(a.identity));
     if (role == 2 && cluster < 5) {
 #ifdef DSPARK_OPTIONB_WIDE_EMBED
-        embed_row(pointer<int64_t>(a.embed), cluster);
+        prepare_draft_embedding(pointer<int64_t>(a.embed),
+            pointer<const uint64_t>(layers[0].base.prepare_input), cluster);
 #else
         draft_embed::optionb_draft_embed(pointer<int64_t>(a.embed));
 #endif
@@ -231,13 +319,8 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     }
     for (int layer = 0; layer < 3; ++layer) {
         const uint64_t next = layers[layer].next_norm ? layers[layer + 1].base.mk1 : 0;
-#ifdef DSPARK_OPTIONB_EARLY_SETUP
-        const bool primed = layer == 0;
-#else
-        constexpr bool primed = false;
-#endif
-        resident_layer<5, 128>(layers[layer], cluster, role, notice, epoch + 2 * layer,
-                                  squares, NoSourceBridge{}, 0, 0, next, {}, primed);
+        run_draft_layer(layers[layer], cluster, role, notice, epoch + 2 * layer,
+                        squares, next, layer == 0);
     }
     const auto lm = get_sys_cnt();
     const auto& lm_args = *pointer<const dsv41::aux::LmHeadArgs>(a.head);

@@ -59,12 +59,12 @@ __aicore__ inline void prefetch(
     const auto stride = typename W::Stride(Transposed ? k : StageK<Pair>, Transposed ? NTile : pitch);
     W gw(weight + step, shape, stride);
     TLOAD(activation, gx);
-    TLOAD(panel, gw);
+    TLOAD<TLoadL2Hint::NotAllocKeep>(panel, gw);
     if constexpr (Pair) {
         Weight<Pair, Transposed> panel_gate;
         TASSIGN(panel_gate, slot * L1SlotBytes<Pair> + 2 * ActivationBytes<Pair>);
         W gg(gate + step, shape, stride);
-        TLOAD(panel_gate, gg);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(panel_gate, gg);
     }
     set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
 }

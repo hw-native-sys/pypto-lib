@@ -26,16 +26,34 @@ constexpr int ObChunk = 256;
 #ifdef __DAV_CUBE__
 using ObStage = ProjectionStage<ObTile, ObChunk, 0, ProjectionSlot>;
 
-__aicore__ inline void ob_weights(const int64_t* input, int block)
+// Keep O-B weights in the gap between O-A payloads and their scales.
+// The activation slots are reusable as soon as the O-A Cube finishes.
+constexpr int OaWeightEnd = M * NarrowProjectionK + 512 + NarrowProjectionK * KTile;
+constexpr int ObWeightBytes = ObChunk * ObTile;
+constexpr int OaScaleBegin = ProjectionSlot - 4096;
+static_assert(OaWeightEnd + ObWeightBytes + ObChunk / Group * ObTile <= OaScaleBegin);
+
+__aicore__ inline void bind_ob(ObStage& stage, int slot, bool shares_oa)
+{
+    stage.bind(slot);
+    if (shares_oa) {
+        const int offset = slot * ProjectionSlot + OaWeightEnd;
+        TASSIGN(stage.weight, offset);
+        TASSIGN(stage.weight_scale, offset + ObWeightBytes);
+    }
+}
+
+template <int First = 0, int Last = OWidth / ObChunk>
+__aicore__ inline void ob_weights(const int64_t* input, int block, bool shares_oa = false)
 {
     const StageArgs args{input, block, Clusters};
     auto* weight = mk1::data<F>(args, 14);
     auto* scale = mk1::data<S>(args, 15);
     const int col = block * ObTile;
     ObStage stage;
-    for (int slot = 0; slot < OWidth / ObChunk; ++slot) {
+    for (int slot = First; slot < Last; ++slot) {
         const int k = slot * ObChunk;
-        stage.bind(slot);
+        bind_ob(stage, slot, shares_oa);
         using Matrix = GM<F, ObChunk, ObTile, Layout::NZ>;
         using Scale = GM<S, ObChunk / Group, ObTile, Layout::MX_B_NN>;
         Matrix block_w(weight + col * OWidth + k * 32, {ObChunk, ObTile}, {OWidth, OHidden});
@@ -46,7 +64,8 @@ __aicore__ inline void ob_weights(const int64_t* input, int block)
     }
 }
 
-__aicore__ inline void ob_compute(const int64_t* input, int block, int rows, __gm__ bfloat16_t* wire)
+__aicore__ inline void ob_compute(const int64_t* input, int block, int rows, __gm__ bfloat16_t* wire,
+                                  bool shares_oa = false)
 {
     const StageArgs args{input, block, Clusters};
     auto* data = mk1::data<F>(args, 12);
@@ -58,7 +77,7 @@ __aicore__ inline void ob_compute(const int64_t* input, int block, int rows, __g
     cube.start();
     for (int slot = 0; slot < OWidth / ObChunk; ++slot) {
         const int offset = slot * ObChunk;
-        stage.bind(slot);
+        bind_ob(stage, slot, shares_oa);
         using Matrix = GM<F, M, ObChunk>;
         using Scale = GM<S, M, ObChunk / Group, Layout::MX_A_ZZ>;
         Matrix a(data + offset, {M, ObChunk}, {M, OWidth});
@@ -67,7 +86,20 @@ __aicore__ inline void ob_compute(const int64_t* input, int block, int rows, __g
         TLOAD(stage.activation_scale, sa);
         set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
     }
-    for (int slot = 0; slot < OWidth / ObChunk; ++slot) stage.compute(acc, cube, slot);
+    for (int slot = 0; slot < OWidth / ObChunk; ++slot) {
+        if (shares_oa) {
+            bind_ob(stage, slot, true);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+            constexpr int CubeK = ProjectionL0K;
+            static_assert(ObChunk % CubeK == 0);
+            for (int inner = 0; inner < ObChunk; inner += CubeK) {
+                cube.multiply<ObTile, ObChunk, CubeK>(acc, stage.activation, stage.activation_scale,
+                                                      stage.weight, stage.weight_scale, inner, inner);
+            }
+        } else {
+            stage.compute(acc, cube, slot);
+        }
+    }
     cube.drain();
     if (wire) {
         // Keep the 16-row L0C pitch and limit Fixpipe's GM extent to the live rows.
@@ -120,6 +152,8 @@ __aicore__ inline void back(const int64_t* input, int block, int partial_heads =
 #elif defined(__DAV_CUBE__)
     hook(block, 0);
     if (!weights_ready) preload_output_weights(input, block);
+    const bool shares_oa = MergeHook::JoinOaProducers && block < OaOwners;
+    if (shares_oa) ob_weights(input, block, true);
     wait_intra_block(PIPE_S, MergeReady);
     wait_intra_block(PIPE_S, MergeReady + 16);
     pto::SYNCALL<pto::SyncCoreType::AICOnly>();
@@ -140,7 +174,7 @@ __aicore__ inline void back(const int64_t* input, int block, int partial_heads =
             }
         }
 #elif defined(__DAV_CUBE__)
-        ob_weights(input, block);
+        if (!shares_oa) ob_weights(input, block);
 #endif
     }
     if constexpr (MergeHook::JoinOaProducers) {
@@ -154,7 +188,7 @@ __aicore__ inline void back(const int64_t* input, int block, int partial_heads =
     }
 
 #ifdef __DAV_CUBE__
-    ob_compute(input, block, rows, wire);
+    ob_compute(input, block, rows, wire, shares_oa);
 #endif
 }
 }

@@ -63,44 +63,23 @@ __aicore__ inline void group_job(mk1::StageArgs args, int token, int group, int 
     }
 }
 
-// Each spare triplet handles two window partitions and one sparse
-// partition. The two window partitions use separate vector lanes.
-__aicore__ inline void spare_windows(mk1::StageArgs args, int first)
+// Each spare Cube handles the last sparse partition of three rows.
+__aicore__ inline void last_sparse_partitions(mk1::StageArgs args, int first)
 {
-    const PartitionArguments<false> view{args};
 #ifdef __DAV_CUBE__
+    const PartitionArguments<true> view{args};
     for (int job = 0; job < 3; ++job)
         stage_attention_query(view, first + job, job);
     PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE1>();
-    partition<false, 0>(args, first, 0, true, 0, true);
-    partition<false, 1>(args, first + 1, 0, true, 1, true);
+    partition<true, 0>(args, first, SparseParts - 1, true, 0, true);
+    partition<true, 1>(args, first + 1, SparseParts - 1, true, 1, true);
     partition<true, 0>(args, first + 2, SparseParts - 1, true, 2, true);
 #elif defined(__DAV_VEC__)
     if (get_subblockid() == 0) {
-        partition<false, 0>(args, first, 0, true);
+        partition<true, 0>(args, first, SparseParts - 1, true);
         partition<true, 0>(args, first + 2, SparseParts - 1, true);
     } else {
-        partition<false, 1>(args, first + 1, 0, true);
-    }
-#endif
-}
-
-__aicore__ inline void full_sparse_stripe(mk1::StageArgs args, int row)
-{
-#ifdef __DAV_VEC__
-    if (get_subblockid() == 0) {
-#endif
-        partition<true, 0>(args, row, 0, true);
-#ifdef __DAV_CUBE__
-        partition<true, 1>(args, row, 5, false);
-#endif
-        partition<true, 0>(args, row, 10, false);
-#ifdef __DAV_VEC__
-    } else {
-        partition<true, 1>(args, row, 5, false);
-#endif
-        partition<true, 1>(args, row, 15, false);
-#ifdef __DAV_VEC__
+        partition<true, 1>(args, first + 1, SparseParts - 1, true);
     }
 #endif
 }

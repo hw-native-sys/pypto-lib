@@ -51,17 +51,18 @@ constexpr int PrimedRawSlots = 2;
 __aicore__ inline bool prime_w2_weights(__gm__ int64_t* args, int block)
 {
     auto* counts = data<int32_t>(args, 5);
-    const int slots = args[11], packed_width = args[12];
-    if (packed_width != 160 || counts[slots] != 4 || block % 8 < 4) return false;
+    const int slots = args[11], packed_width = args[12], k = args[9];
+    if (packed_width != 160 || k < PrimedRawSlots * StreamK || counts[slots] < 1 ||
+        (counts[slots] == 4 && block % 8 < 4)) return false;
     const int first = data<int32_t>(args, 4)[0];
-    const int k = args[9], width = args[10];
+    const int width = args[10];
     auto* weight = data<uint8_t>(args, 2) + (first * width + block * packed_width) * (k / 2);
     for (int slot = 0; slot < PrimedRawSlots; ++slot)
         load_down_panel<160, 160>(weight, slot * StreamK, slot);
     return true;
 }
 
-template <int NT>
+template <int NT, int Depth = L1Slots>
 __aicore__ inline int stream_experts(const DownProjection& p, int col, bool primed)
 {
     const int steps = p.k / StreamK;
@@ -72,16 +73,17 @@ __aicore__ inline int stream_experts(const DownProjection& p, int col, bool prim
     for (int step = 0; step < total; ++step) {
         const int next = step + RawSlots;
         auto* panel = next < total ? expert_panel(p, next / steps, col) : nullptr;
-        nz_down_insert<NT>(panel, (next % steps) * StreamK, step, step + 1 == total);
+        nz_down_insert<NT, NT, Depth>(panel, (next % steps) * StreamK, step, step + 1 == total);
     }
     return total;
 }
 #endif
 
-#ifdef __DAV_CUBE__
 constexpr int ResidentDownK = 2304;
 
-template <int NT>
+#ifdef __DAV_CUBE__
+
+template <int NT, int Depth = L1Slots>
 struct ExpertOperands {
     ActivationStage activation;
     AScaleStage activation_scale;
@@ -92,9 +94,11 @@ struct ExpertOperands {
         constexpr int ActivationBytes = M * ResidentDownK;
         constexpr int WeightScaleBytes = ScaleStageK / Group * NT;
         constexpr int ActivationScaleBytes = M * ScaleStageK / Group;
-        constexpr int Scales = ActivationL1 + 2 * ActivationBytes;
+        constexpr int WeightsEnd = WeightL1 + Depth * WeightStageK * NT;
+        constexpr int Operands = WeightsEnd > ActivationL1 ? WeightsEnd : ActivationL1;
+        constexpr int Scales = Operands + 2 * ActivationBytes;
         static_assert(Scales + 2 * (WeightScaleBytes + ActivationScaleBytes) <= 512 * 1024);
-        TASSIGN(activation, ActivationL1 + bank * ActivationBytes);
+        TASSIGN(activation, Operands + bank * ActivationBytes);
         TASSIGN(weight_scale, Scales + bank * WeightScaleBytes);
         TASSIGN(activation_scale, Scales + 2 * WeightScaleBytes + bank * ActivationScaleBytes);
         activation.SetValidCol(ResidentDownK);
@@ -117,25 +121,25 @@ struct ExpertOperands {
     }
 };
 
-template <int NT>
+template <int NT, int Depth = L1Slots>
 __aicore__ inline void prefetch_expert(const DownProjection& p, int slot, int col)
 {
     const int bank = slot % 2;
     const auto ready = static_cast<event_t>(EVENT_ID4 + bank);
     if (slot >= 2) wait_flag(PIPE_MTE1, PIPE_MTE2, ready);
-    ExpertOperands<NT> next;
+    ExpertOperands<NT, Depth> next;
     next.bind(bank);
     next.load(p, slot, col);
     set_flag(PIPE_MTE2, PIPE_MTE1, ready);
 }
 
-template <int NT>
+template <int NT, int Depth = L1Slots>
 __aicore__ inline void project_preloaded(Acc<NT>& acc, const DownProjection& p, int slot)
 {
     constexpr int Steps = ResidentDownK / StreamK;
     const int bank = slot % 2;
     const auto ready = static_cast<event_t>(EVENT_ID4 + bank);
-    ExpertOperands<NT> live;
+    ExpertOperands<NT, Depth> live;
     live.bind(bank);
     // These tile views are reconstructed after the load, so restore their K extents.
     live.activation_scale.SetValidCol(ResidentDownK / Group);
@@ -143,19 +147,22 @@ __aicore__ inline void project_preloaded(Acc<NT>& acc, const DownProjection& p, 
     wait_flag(PIPE_MTE2, PIPE_MTE1, ready);
     for (int step = 0; step < Steps; ++step) {
         const bool last = slot + 1 == p.active && step + 1 == Steps;
-        stream_stage<NT, StreamK>(acc, live.activation, live.activation_scale, live.weight_scale,
+        stream_stage<NT, StreamK, Depth>(acc, live.activation, live.activation_scale, live.weight_scale,
                                    step * StreamK, slot * Steps + step, last);
     }
     if (slot + 2 < p.active) set_flag(PIPE_MTE1, PIPE_MTE2, ready);
 }
 #endif
 
-template <int NT>
+template <int NT, int Depth = L1Slots>
 __aicore__ inline void project_panel(const DownProjection& p, int col, const int* row_offsets,
                                       bool overlap_operands, bool primed = false, bool routes_acquired = false)
 {
     constexpr int Cols = NT == KTile ? NT : NT / 2;
     constexpr int RowBytes = Cols * sizeof(float);
+    constexpr int Ready = PartialsReady + (Depth > L1Slots ? 2 : 0);
+    constexpr int Written = OutputWritten + (Depth > L1Slots ? 2 : 0);
+    static_assert(FreeEvent + 2 * (Depth - 1) < Ready);
 #ifdef __DAV_CUBE__
     using Result = Tile<TileType::Vec, float, M, Cols>;
     constexpr bool DoubleBuffer = NT == 160;
@@ -165,7 +172,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     if (overlap) {
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-        prefetch_expert<NT>(p, 0, col);
+        prefetch_expert<NT, Depth>(p, 0, col);
     }
     for (int slot = 0; slot < p.active; ++slot) {
         const int bank = DoubleBuffer ? slot % 2 : 0;
@@ -176,8 +183,8 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
             else wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
         }
         if (overlap) {
-            if (slot + 1 < p.active) prefetch_expert<NT>(p, slot + 1, col);
-            project_preloaded(acc, p, slot);
+            if (slot + 1 < p.active) prefetch_expert<NT, Depth>(p, slot + 1, col);
+            project_preloaded<NT, Depth>(acc, p, slot);
             if (slot + 1 == p.active) {
                 wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
                 wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
@@ -210,10 +217,10 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
         if (p.active > 0) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
         if (p.active > 1) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
     }
-    set_intra_block(PIPE_FIX, PartialsReady);
-    if constexpr (NT > KTile) set_intra_block(PIPE_FIX, PartialsReady + LaneEventOffset);
-    wait_intra_block(PIPE_FIX, OutputWritten);
-    if constexpr (NT > KTile) wait_intra_block(PIPE_FIX, OutputWritten + LaneEventOffset);
+    set_intra_block(PIPE_FIX, Ready);
+    if constexpr (NT > KTile) set_intra_block(PIPE_FIX, Ready + LaneEventOffset);
+    wait_intra_block(PIPE_FIX, Written);
+    if constexpr (NT > KTile) wait_intra_block(PIPE_FIX, Written + LaneEventOffset);
     pipe_barrier(PIPE_ALL);
 #elif defined(__DAV_VEC__)
     constexpr int SharedUb = PartialsUb + (MaxRoutes + M) * RowBytes;
@@ -222,9 +229,9 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     using Row = Tile<TileType::Vec, float, 1, Cols>;
     using Output = Tile<TileType::Vec, float, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
     using Packed = Tile<TileType::Vec, bfloat16_t, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
-    const int steps = stream_experts<NT>(p, col, primed);
+    const int steps = stream_experts<NT, Depth>(p, col, primed);
     constexpr bool PrefetchShared = NT == 160;
-    if constexpr (!PrefetchShared) nz_down_retire(steps);
+    if constexpr (!PrefetchShared) nz_down_retire<Depth>(steps);
     const int lane = get_subblockid();
     if (NT == KTile && lane != 0) return;
 
@@ -237,13 +244,13 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
         // SharedUb follows the entire partials arena, so shared-output DMA can
         // overlap the last routed projection and the weight-stream retire.
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
-        nz_down_retire(steps);
+        nz_down_retire<Depth>(steps);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
     } else {
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     }
-    wait_intra_block(PIPE_V, PartialsReady);
+    wait_intra_block(PIPE_V, Ready);
     for (int row = 0; row < p.rows; ++row) {
         Row acc;
         TASSIGN(acc, SharedUb + row * RowBytes);
@@ -271,7 +278,10 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
         GM<float, DYNAMIC, Cols> out(p.out + offset, {p.rows, Cols}, {p.rows, p.width});
         TSTORE(out, tile);
     }
-    set_intra_block(PIPE_MTE3, OutputWritten);
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    dsb(DSB_DDR);
+    set_intra_block(PIPE_S, Written);
     if (routes_acquired) pipe_barrier(PIPE_MTE3);
     else pipe_barrier(PIPE_ALL);
 #endif
@@ -319,7 +329,13 @@ __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_op
     }
 
     if (packed_width == 160) {
-        project_panel<160>(p, get_block_idx(args) * packed_width, row_offsets, overlap_operands, primed, routes_acquired);
+        constexpr int E4DownStages = 4;
+        const int col = get_block_idx(args) * packed_width;
+        if (overlap_operands && p.k == ResidentDownK && p.active == 4) {
+            project_panel<160, E4DownStages>(p, col, row_offsets, true, primed, routes_acquired);
+        } else {
+            project_panel<160>(p, col, row_offsets, overlap_operands, primed, routes_acquired);
+        }
         return;
     }
 

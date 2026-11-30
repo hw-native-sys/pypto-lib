@@ -294,6 +294,20 @@ __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool cont
         TLOAD(dst, src);
         return;
     }
+    if constexpr (Bytes == 320) {
+        // A full sparse partition often has scattered IDs. The fixed DMA
+        // shape avoids decoding a dynamic Tensor stride for each key.
+        if (live_count == Keys) {
+            using Row = Tile<TileType::Vec, uint8_t, 1, PackedStride, BLayout::RowMajor, 1, Bytes>;
+            for (int row = 0; row < Keys; ++row) {
+                Row dst;
+                TASSIGN(dst, PackedBase + row * PackedStride);
+                GM<uint8_t, 1, Bytes> src(cache + valid.GetValue(row) * Bytes);
+                TLOAD(dst, src);
+            }
+            return;
+        }
+    }
     for (int row = 0; row < Keys;) {
         const int slot = valid.GetValue(row);
         if (slot < 0) {

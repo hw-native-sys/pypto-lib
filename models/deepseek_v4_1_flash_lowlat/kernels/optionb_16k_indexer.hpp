@@ -18,9 +18,10 @@ constexpr int ScoreWords = 2 * Pool;
 constexpr int LongPoolPrefix = 320;
 constexpr int ScanPage = 128;
 constexpr int PrefixWords = ScanPage + 8;
+constexpr int ScanProducers = 2 * ScanSplits;
 constexpr int ProducerWords = ScanSplits * Top;
-constexpr int CoarseTileWords = 2 * LongKeys / Coarse;
-static_assert(ProducerWords + 2 * LongPoolPrefix <= ScoreWords);
+constexpr int CoarseTileWords = LongKeys / Coarse;
+static_assert(ProducerWords + LongPoolPrefix <= ScoreWords);
 constexpr int LongAnchorMin = 4096;
 constexpr int LongAnchorMax = 18432;
 
@@ -59,7 +60,7 @@ struct LongScan {
 
 __aicore__ inline __gm__ uint32_t* scan_runs(const __gm__ SourceArgs& args, int row)
 {
-    // Five ranked producer runs and the coarse tile maxima occupy the
+    // The ranked producer runs and the coarse tile maxima occupy the
     // unused local coarse inbox row until the respective row reducers run.
     return pointer<uint32_t>(args.coarse.inbox) +
         ((args.coarse.phase * MaxRanks + args.coarse.rank) * ScanRows + row) * ScoreWords;
@@ -250,8 +251,9 @@ struct LongKeyPlan {
         wait_flag(PIPE_V, PIPE_MTE3, event);
         auto* packed = (__ubuf__ uint8_t*)raw.data();
         auto* scales = (__ubuf__ uint8_t*)codes.data();
-        auto* k = reinterpret_cast<__cbuf__ uint8_t*>(KeyPayloadL1 + slot * LongKeys * 64);
-        auto* mx = reinterpret_cast<__cbuf__ uint8_t*>(KeyScalesL1 + slot * LongKeys * 4);
+        const int l1_slot = slot + get_subblockid() * StagingLanes;
+        auto* k = reinterpret_cast<__cbuf__ uint8_t*>(KeyPayloadL1 + l1_slot * LongKeys * 64);
+        auto* mx = reinterpret_cast<__cbuf__ uint8_t*>(KeyScalesL1 + l1_slot * LongKeys * 4);
         copy_ubuf_to_cbuf(k, packed, 0, LongKeys, 1, RawStride / 32 - 1, 0);
         copy_ubuf_to_cbuf(k + LongKeys * 32, packed + 32, 0, LongKeys, 1, RawStride / 32 - 1, 0);
         copy_ubuf_to_cbuf(mx, scales, 0, 1, LongKeys * 4 / 32, 0, 0);
@@ -267,11 +269,11 @@ __aicore__ inline void score_long(
 
 __aicore__ inline void run_long_scan(const __gm__ SourceArgs& args, int cluster)
 {
-    if (cluster >= ScanSplits * ScanRows || role() == 2) return;
+    if (cluster >= ScanSplits * ScanRows) return;
     const int row = cluster % ScanRows;
     auto* scan = pointer<int64_t>(args.scan);
     const LongScan shape(scan, row);
-    const int span = (shape.tiles + ScanSplits - 1) / ScanSplits;
+    const int span = (shape.tiles + ScanProducers - 1) / ScanProducers;
     const int split = cluster / ScanRows;
     // Spread one extra tile to each of the first remainder owners.
     const int base = shape.tiles / ScanSplits;
@@ -279,14 +281,20 @@ __aicore__ inline void run_long_scan(const __gm__ SourceArgs& args, int cluster)
     const int begin = split * base + (split < remainder ? split : remainder);
     const int end = begin + base + (split < remainder);
     if (begin >= end) return;
+    const int middle = begin + (end - begin + 1) / 2;
 #ifdef __DAV_CUBE__
     constexpr int BlockTile = LongKeys / Coarse * MaxRanks;
     const int first = shape.rank_first + begin * BlockTile;
     const int last = shape.rank_first + end * BlockTile;
-    score_tiles<LongKeys, true>(scan, row, first, last, MaxRanks);
+    score_tiles<LongKeys, true, true>(scan, row, first, last, MaxRanks, middle - begin);
 #elif defined(__DAV_VEC__)
-    score_long(scan, shape, begin, end, scan_runs(args, row), split, span,
-               args.coarse_enabled != 0);
+    const int first_producers = shape.tiles < ScanSplits ? shape.tiles : ScanSplits;
+    if (get_subblockid() == 0) {
+        score_long(scan, shape, begin, middle, scan_runs(args, row), split, span, args.coarse_enabled != 0);
+    } else {
+        score_long(scan, shape, middle, end, scan_runs(args, row), first_producers + split, span,
+                   args.coarse_enabled != 0);
+    }
 #endif
 }
 
@@ -477,13 +485,14 @@ __tf__ __aicore__ inline void reduce_coarse_tile(
     int rank_first, int blocks, int newest)
 {
     auto* input = (__ubuf__ uint32_t*)__cce_get_tile_ptr(records);
-    auto* dst = (__ubuf__ int32_t*)__cce_get_tile_ptr(output);
+    auto* dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(output);
     __VEC_SCOPE__ {
         const MaskReg half = pset_b32(PAT_VL8);
-        RegTensor<int32_t> lanes, invalid;
+        RegTensor<int32_t> lanes;
+        RegTensor<uint32_t> invalid;
         RegTensor<uint32_t> low;
         vbr(low, 0xffffu);
-        vbr(invalid, -1);
+        vbr(invalid, 0xffffffffu);
         vci(lanes, 0, INC_ORDER);
         RegTensor<int32_t> id, position;
         RegTensor<uint32_t> best;
@@ -512,11 +521,12 @@ __tf__ __aicore__ inline void reduce_coarse_tile(
         vdup(best, 0x7f7f0000u, inf, MODE_MERGING);
         vdup(best, 0x7f800000u, latest, MODE_MERGING);
         por(kept, kept, latest, half);
-        vsel(id, id, invalid, kept);
         vshrs(best, best, 16, half, MODE_ZEROING);
-        RegTensor<int32_t> pair, unused;
-        vintlv(pair, unused, id, (RegTensor<int32_t>&)best);
-        vsts(pair, dst, 0, NORM_B32, pset_b32(PAT_VL16));
+        RegTensor<uint32_t> words;
+        vshls(words, (RegTensor<uint32_t>&)id, 16, half, MODE_ZEROING);
+        vor(words, words, best, half, MODE_ZEROING);
+        vsel(words, words, invalid, kept);
+        vsts(words, dst, 0, NORM_B32, half);
     }
 }
 
@@ -620,7 +630,7 @@ __aicore__ inline void score_long(
     TSTORE(producer, merged);
     if (coarse) {
         const int words = (end - begin) * CoarseTileWords;
-        using Slice = Tile<TileType::Vec, uint32_t, 1, 2 * LongPoolPrefix, BLayout::RowMajor, 1, DYNAMIC>;
+        using Slice = Tile<TileType::Vec, uint32_t, 1, LongPoolPrefix, BLayout::RowMajor, 1, DYNAMIC>;
         Slice results(words);
         TASSIGN(results, CoarseUb);
         GM<uint32_t, 1, DYNAMIC> dst(runs + ProducerWords + begin * CoarseTileWords, {1, words}, {1, words});
@@ -631,7 +641,7 @@ __aicore__ inline void score_long(
 template <int Run = LongKeys>
 __aicore__ inline void merge_producers(ScoreSort& sort, int width)
 {
-    if (width == Run) sort.sort<Run>(sort_width(8 * Run));
+    if (width == Run) sort.sort<Run>(sort_width(16 * Run));
     else if constexpr (Run < Top) merge_producers<2 * Run>(sort, width);
 }
 
@@ -651,10 +661,10 @@ __aicore__ inline void select_long_fine(const __gm__ SourceArgs& args, int row, 
         pad_candidates<Top>(output.data());
         TEXPANDS(ranked, 0xffffffffu);
     } else {
-        const int span = (tiles + ScanSplits - 1) / ScanSplits;
+        const int span = (tiles + ScanProducers - 1) / ScanProducers;
         const int run = producer_width(span);
-        const int splits = tiles < ScanSplits ? tiles : ScanSplits;
-        const int keep = 8 * run < Top ? 8 * run : Top;
+        const int splits = tiles < ScanProducers ? tiles : ScanProducers;
+        constexpr int keep = Top;
         TEXPANDS(sort.records, 0xffffffffu);
         PtoSetWaitFlag<PIPE_V, PIPE_MTE2>();
         using Input = Tile<TileType::Vec, uint32_t, 1, ProducerWords, BLayout::RowMajor, 1, DYNAMIC>;
@@ -689,25 +699,42 @@ __aicore__ inline void select_long_fine(const __gm__ SourceArgs& args, int row, 
     TSTORE(dst, page);
 }
 
-__aicore__ inline void select_long_pool(const __gm__ SourceArgs& args, int row, LongScan shape)
+__aicore__ inline void pad_long_pool(const __gm__ SourceArgs& args, int row, LongScan shape)
 {
-    CandidateRow<LongPoolPrefix> output;
-    TASSIGN(output, 0);
-    pad_candidates<LongPoolPrefix>(output.data());
-    if (shape.tiles) {
-        const int words = shape.tiles * CoarseTileWords;
-        using Input = Tile<TileType::Vec, int32_t, 1, 2 * LongPoolPrefix, BLayout::RowMajor, 1, DYNAMIC>;
-        Input maxima(words);
-        TASSIGN(maxima, 0);
-        auto* start = reinterpret_cast<__gm__ int32_t*>(scan_runs(args, row) + ProducerWords);
-        GM<int32_t, 1, DYNAMIC> source(start, {1, words}, {1, words});
-        PtoSetWaitFlag<PIPE_V, PIPE_MTE2>();
-        TLOAD(maxima, source);
-        PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE3>();
-    } else {
-        PtoSetWaitFlag<PIPE_V, PIPE_MTE3>();
-    }
-    store_candidates<LongPoolPrefix>(output, pointer<int32_t>(args.local_pool) + row * 2 * Pool);
+    const int words = shape.tiles * CoarseTileWords;
+    const int padding = LongPoolPrefix - words;
+    using Slice = Tile<TileType::Vec, uint32_t, 1, LongPoolPrefix, BLayout::RowMajor, 1, DYNAMIC>;
+    Slice pad(padding);
+    TASSIGN(pad, 0);
+    TEXPANDS(pad, 0xffffffffu);
+    PtoSetWaitFlag<PIPE_V, PIPE_MTE3>();
+    GM<uint32_t, 1, DYNAMIC> tail(scan_runs(args, row) + ProducerWords + words, {1, padding}, {1, padding});
+    TSTORE(tail, pad);
+}
+
+__aicore__ inline __gm__ uint32_t* long_pool_slot(const __gm__ Mesh& mesh, int sender, int row)
+{
+    return pointer<uint32_t>(mesh.inbox) +
+        ((mesh.phase * MaxRanks + sender) * ScanRows + row) * ScoreWords + ProducerWords;
+}
+
+__aicore__ inline void send_long_pool(const __gm__ Mesh& mesh, int link)
+{
+    if (link >= mesh.ranks - 1) return;
+    const int peer = link + (link >= mesh.rank);
+    using Shape = TileShape2D<uint32_t, ScanRows, LongPoolPrefix>;
+    using Stride = pto::Stride<1, 1, 1, ScoreWords, 1>;
+    using Transfer = GlobalTensor<uint32_t, Shape, Stride>;
+    auto* slot = long_pool_slot(mesh, mesh.rank, 0);
+    Transfer src(slot);
+    Transfer dst(peer_address(slot, mesh, peer));
+    Tile<TileType::Vec, uint32_t, ScanRows, LongPoolPrefix> wire;
+    TASSIGN(wire, 0);
+    pto::comm::TPUT(dst, src, wire);
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+    GlobalRow<1> ready(peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer));
+    pto::comm::TNOTIFY(ready, mesh.epoch, pto::comm::NotifyOp::Set);
 }
 
 using PageRecords = Tile<TileType::Vec, uint32_t, 1, ScanPage>;
@@ -909,28 +936,79 @@ __aicore__ inline void merge_long_prefix(__gm__ int64_t* args, const __gm__ Mesh
     TSTORE(dst, result);
 }
 
-template <int Prefix>
-__tf__ __aicore__ inline void pack_peer_scores(
-    typename WordTile<2 * MaxRanks * Prefix>::TileDType __in__ pairs, ScoreRecords::TileDType __out__ records)
+__tf__ __aicore__ void validate_dense_pool(
+    ScoreRecords::TileDType __in__ records, typename WordTile<8>::TileDType __out__ summary, int row, int count)
 {
-    auto* input = (__ubuf__ uint32_t*)__cce_get_tile_ptr(pairs);
-    auto* dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(records);
+    auto* src = (__ubuf__ uint32_t*)__cce_get_tile_ptr(records);
+    auto* out = (__ubuf__ int32_t*)__cce_get_tile_ptr(summary);
     __VEC_SCOPE__ {
-        const MaskReg half = pset_b32(PAT_VL32);
-        RegTensor<uint32_t> invalid, mask;
-        vbr(invalid, 0xffffffffu);
-        vbr(mask, 0xffffu);
-        for (uint16_t offset = 0; offset < MaxRanks * Prefix; offset += 32) {
-            RegTensor<uint32_t> pairs, ids, scores;
-            vlds(pairs, input, 2 * offset, NORM);
-            vdintlv(ids, scores, pairs, pairs);
-            MaskReg live;
-            vcmps_le(live, ids, 32767u, half);
-            vshls(ids, ids, 16, half, MODE_ZEROING);
-            vand(scores, scores, mask, half, MODE_ZEROING);
-            vor(scores, ids, scores, half, MODE_ZEROING);
-            vsel(scores, scores, invalid, live);
-            vsts(scores, dst, offset, NORM_B32, half);
+        const MaskReg lanes = pset_b32(PAT_VL32), one = pset_b32(PAT_VL1);
+        RegTensor<int32_t> lane, missing, worst;
+        RegTensor<uint32_t> peer_mask, score_mask, sign_bit, id_max;
+        vci(lane, 0, INC_ORDER);
+        vbr(missing, 0);
+        vbr(worst, 0x7fffffff);
+        vbr(peer_mask, MaxRanks - 1);
+        vbr(score_mask, 0xffffu);
+        vbr(sign_bit, 0x8000u);
+        vbr(id_max, 32767u);
+        for (uint16_t offset = 0; offset < count; offset += 32) {
+            RegTensor<int32_t> id, peer;
+            RegTensor<uint32_t> offset_in_peer, index, packed, observed, raw, sign, magnitude;
+            vadds(id, lane, offset, lanes, MODE_ZEROING);
+            MaskReg active, mismatch;
+            vcmps_lt(active, id, count, lanes);
+            vadds(peer, id, MaxRanks - row, lanes, MODE_ZEROING);
+            vand((RegTensor<uint32_t>&)peer, (RegTensor<uint32_t>&)peer, peer_mask, lanes, MODE_ZEROING);
+            vmuls(peer, peer, LongPoolPrefix, lanes, MODE_ZEROING);
+            vshrs(offset_in_peer, (RegTensor<uint32_t>&)id, 3, lanes, MODE_ZEROING);
+            vadd(index, (RegTensor<uint32_t>&)peer, offset_in_peer, lanes, MODE_ZEROING);
+            vgather2(packed, src, index, active);
+            vshrs(observed, packed, 16, lanes, MODE_ZEROING);
+            vcmp_ne(mismatch, observed, (RegTensor<uint32_t>&)id, active);
+            vdup(missing, 1, mismatch, MODE_MERGING);
+
+            vand(raw, packed, score_mask, lanes, MODE_ZEROING);
+            vand(sign, raw, sign_bit, lanes, MODE_ZEROING);
+            vxor(magnitude, raw, sign, lanes, MODE_ZEROING);
+            MaskReg positive, zero;
+            vcmps_eq(positive, sign, 0u, lanes);
+            vcmps_eq(zero, magnitude, 0u, lanes);
+            por(positive, positive, zero, lanes);
+            RegTensor<uint32_t> pos, neg, ordered, tie;
+            vadd(pos, magnitude, sign_bit, lanes, MODE_ZEROING);
+            vsub(neg, score_mask, raw, lanes, MODE_ZEROING);
+            vsel(ordered, pos, neg, positive);
+            vshls(ordered, ordered, 15, lanes, MODE_ZEROING);
+            vsub(tie, id_max, (RegTensor<uint32_t>&)id, lanes, MODE_ZEROING);
+            vor(ordered, ordered, tie, lanes, MODE_ZEROING);
+            vmin(worst, worst, (RegTensor<int32_t>&)ordered, active, MODE_MERGING);
+        }
+        vcmax(missing, missing, lanes);
+        vcmin(worst, worst, lanes);
+        vsts(missing, out, 0, ONEPT_B32, one);
+        vsts(worst, out, 1, ONEPT_B32, one);
+    }
+}
+
+__tf__ __aicore__ void dense_pool_ids(typename WordTile<Pool>::TileDType __out__ result, int count, int omitted)
+{
+    auto* dst = (__ubuf__ int32_t*)__cce_get_tile_ptr(result);
+    __VEC_SCOPE__ {
+        const MaskReg lanes = pset_b32(PAT_ALL);
+        RegTensor<int32_t> lane, invalid, one;
+        vci(lane, 0, INC_ORDER);
+        vbr(invalid, -1);
+        vbr(one, 1);
+        for (uint16_t offset = 0; offset < Pool; offset += 64) {
+            RegTensor<int32_t> id;
+            vadds(id, lane, offset, lanes, MODE_ZEROING);
+            MaskReg live, shift;
+            vcmps_lt(live, id, count, lanes);
+            vcmps_ge(shift, id, omitted, live);
+            vadd(id, id, one, shift, MODE_MERGING);
+            vsel(id, id, invalid, live);
+            vsts(id, dst, offset, NORM_B32, lanes);
         }
     }
 }
@@ -940,38 +1018,45 @@ __aicore__ inline void merge_long_pool(__gm__ int64_t* args, const __gm__ Mesh& 
     constexpr int Keep = Pool, Prefix = LongPoolPrefix;
     auto* request = phase2_data<int32_t>(args, 1);
     auto* output = phase2_data<int32_t>(args, 3) + row * Keep;
-    const int rows = args[6];
     WordTile<Keep> result;
     TASSIGN(result, SelectedUb);
     if (row < request[1]) {
         ScoreSort sort;
-        auto* own = phase2_data<int32_t>(args, 0);
-        auto* inbox = pointer<int32_t>(mesh.inbox) + mesh.phase * MaxRanks * rows * 2 * Keep;
-        constexpr int WireUb = SelectedUb + Keep * sizeof(int32_t);
-        WordTile<2 * MaxRanks * Prefix> wire;
-        TASSIGN(wire, WireUb);
+        TEXPANDS(sort.records, 0xffffffffu);
+        PtoSetWaitFlag<PIPE_V, PIPE_MTE2>();
         for (int peer = 0; peer < MaxRanks; ++peer) {
             if (peer != mesh.rank && !wait_peer(mesh, mesh.phase, peer, row + 8)) return;
-            WordTile<2 * Prefix> line;
-            TASSIGN(line, WireUb + peer * 2 * Prefix * sizeof(int32_t));
-            auto* slot = peer == mesh.rank ? own + row * 2 * Keep : inbox + (peer * rows + row) * 2 * Keep;
-            GlobalRow<2 * Prefix> from(slot);
+            Tile<TileType::Vec, uint32_t, 1, Prefix> line;
+            TASSIGN(line, peer * Prefix * sizeof(uint32_t));
+            GM<uint32_t, 1, Prefix> from(long_pool_slot(mesh, peer, row));
             TLOAD(line, from);
         }
-        if constexpr (MaxRanks * Prefix < ScoreWords) TEXPANDS(sort.records, 0xffffffffu);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        pack_peer_scores<Prefix>(wire.data(), sort.records.data());
-        sort.sort(ScoreWords);
-        unpack_ranked<Keep, false>(sort.records.data(), sort.a.data(), result.data());
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        WordTile<Keep> keys;
-        WordTile<2 * Keep> a, b;
-        TASSIGN(keys, 2 * ScoreBytes);
-        TASSIGN(a, 3 * ScoreBytes);
-        TASSIGN(b, 5 * ScoreBytes);
-        sort_selected<Keep>(result.data(), keys.data(), a.data(), b.data(), Keep);
+        PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
+        bool dense = false;
+        const int blocks = (request[0] + row + Coarse) / Coarse;
+        if (blocks > 0 && blocks <= Keep + 1) {
+            WordTile<8> summary;
+            TASSIGN(summary, SelectedUb + Keep * sizeof(int32_t));
+            validate_dense_pool(sort.records.data(), summary.data(), row, blocks);
+            PtoSetWaitFlag<PIPE_V, PIPE_S>();
+            if (summary.GetValue(0) == 0) {
+                const int loser = blocks > Keep ? 32767 - (summary.GetValue(1) & 32767) : blocks;
+                dense_pool_ids(result.data(), blocks > Keep ? Keep : blocks, loser);
+                dense = true;
+            }
+        }
+        if (!dense) {
+            sort.sort(ScoreWords);
+            unpack_ranked<Keep, false>(sort.records.data(), sort.a.data(), result.data());
+            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            WordTile<Keep> keys;
+            WordTile<2 * Keep> a, b;
+            TASSIGN(keys, 2 * ScoreBytes);
+            TASSIGN(a, 3 * ScoreBytes);
+            TASSIGN(b, 5 * ScoreBytes);
+            sort_selected<Keep>(result.data(), keys.data(), a.data(), b.data(), Keep);
+        }
     } else {
         TEXPANDS(result, -1);
     }
@@ -986,7 +1071,7 @@ __aicore__ inline void finish_long_scan(const __gm__ SourceArgs& args, int row)
     if (row >= ScanRows) return;
     const LongScan shape(pointer<int64_t>(args.scan), row);
     if (role() == 1) select_long_fine(args, row, shape.tiles);
-    else if (args.coarse_enabled != 0) select_long_pool(args, row, shape);
+    else if (args.coarse_enabled != 0) pad_long_pool(args, row, shape);
 }
 #endif
 

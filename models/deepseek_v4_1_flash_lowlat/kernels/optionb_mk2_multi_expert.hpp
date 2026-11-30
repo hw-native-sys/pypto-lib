@@ -21,8 +21,10 @@ struct Geometry {
     static constexpr int OutputBase = Columns == 320
         ? VectorSlots * PackedBytes + Stages * ConvertedBytes : ResultBase;
     static constexpr int Scale1 = Scale0L1 + InputK / Group * Columns;
-    static constexpr int Weights = 128 * 1024;
-    static constexpr int Activation = Weights + 2 * ResidentStages * K * Columns;
+    static constexpr int Depth = Columns == 320 ? E4ResidentStages : ResidentStages;
+    static constexpr int Weights = Depth == E4ResidentStages
+        ? Scale1 + InputK / Group * Columns : 128 * 1024;
+    static constexpr int Activation = Weights + 2 * Depth * K * Columns;
     static constexpr int Left = Columns == 320 ? 128 : Columns / 2;
     static constexpr int Right = Columns - Left;
     static_assert(Scale1 + InputK / Group * Columns <= Weights);
@@ -112,7 +114,7 @@ __aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint
     }
     for (int step = 0; step < Steps; ++step) {
         const int slot = step % VectorSlots;
-        const int stage = step % ResidentStages;
+        const int stage = step % Layout::Depth;
         const int converted_slot = step % Stages;
         const auto raw_event = static_cast<event_t>(PairedLoads ? slot / 2 : slot);
         const auto converted_event = static_cast<event_t>(converted_slot);
@@ -133,14 +135,14 @@ __aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint
         }
         set_flag(PIPE_V, PIPE_MTE3, converted_event);
         wait_flag(PIPE_V, PIPE_MTE3, converted_event);
-        if (step >= ResidentStages) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
+        if (step >= Layout::Depth) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
         MatNZ<F, K, Columns> l1;
-        TASSIGN(l1, Layout::Weights + (lane * ResidentStages + stage) * K * Columns);
+        TASSIGN(l1, Layout::Weights + (lane * Layout::Depth + stage) * K * Columns);
         TINSERT(l1, converted, 0, 0);
         set_intra_block(PIPE_MTE3, ReadyEvent + 2 * stage);
         set_flag(PIPE_MTE3, PIPE_V, converted_event);
     }
-    for (int stage = 0; stage < ResidentStages; ++stage)
+    for (int stage = 0; stage < Layout::Depth; ++stage)
         wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
     for (int slot = 0; slot < Stages; ++slot)
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
@@ -154,29 +156,65 @@ template <int Columns>
 __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bool primed)
 {
     using Layout = Geometry<Columns>;
-    ActivationStage activation;
-    AScaleStage a_scale;
-    BScaleStage<Columns> scale1, scale3;
+    constexpr int FirstK = 1024;
+    constexpr int RestK = InputK - FirstK;
+    constexpr int FirstG = FirstK / Group;
+    constexpr int RestG = RestK / Group;
+    constexpr int Q = InputK / Group;
+    using ActFirst = Tile<TileType::Mat, F, M, FirstK, BLayout::ColMajor, M, FirstK, SLayout::RowMajor, 512>;
+    using ActRest = Tile<TileType::Mat, F, M, RestK, BLayout::ColMajor, M, RestK, SLayout::RowMajor, 512>;
+    using AsFirst = Tile<TileType::Mat, S, M, FirstG, BLayout::RowMajor, M, FirstG, SLayout::RowMajor, 32>;
+    using AsRest = Tile<TileType::Mat, S, M, RestG, BLayout::RowMajor, M, RestG, SLayout::RowMajor, 32>;
+    using BsFirst = Tile<TileType::Mat, S, FirstG, Columns, BLayout::ColMajor, FirstG, Columns, SLayout::ColMajor, 32>;
+    using BsRest = Tile<TileType::Mat, S, RestG, Columns, BLayout::ColMajor, RestG, Columns, SLayout::ColMajor, 32>;
+    ActFirst act_first;
+    ActRest act_rest;
+    AsFirst as_first;
+    AsRest as_rest;
+    BsFirst s1_first, s3_first;
+    BsRest s1_rest, s3_rest;
     Acc<Columns> gate, up;
-    TASSIGN(activation, Layout::Activation);
-    TASSIGN(a_scale, 0);
-    TASSIGN(scale1, Scale0L1);
-    TASSIGN(scale3, Layout::Scale1);
+    TASSIGN(act_first, Layout::Activation);
+    TASSIGN(act_rest, Layout::Activation + M * FirstK);
+    TASSIGN(as_first, 0);
+    TASSIGN(as_rest, M * FirstG);
+    TASSIGN(s1_first, Scale0L1);
+    TASSIGN(s1_rest, Scale0L1 + FirstG * Columns);
+    TASSIGN(s3_first, Layout::Scale1);
+    TASSIGN(s3_rest, Layout::Scale1 + FirstG * Columns);
     TASSIGN(gate, 0);
     TASSIGN(up, M * Columns * sizeof(float));
-    activation.SetValidCol(InputK);
     auto* input = data<F>(args, 0);
     auto* codes = data<S>(args, 1);
-    if (!primed) {
-        GM<F, M, InputK> source(input, {M, InputK}, {M, InputK});
-        TLOAD(activation, source);
+    const int expert_codes = panel.expert * Q * n;
+    auto* ws1 = data<S>(args, 3) + expert_codes + panel.column * Q;
+    auto* ws3 = data<S>(args, 5) + expert_codes + panel.column * Q;
+    {
+        if (!primed) {
+            GM<F, M, FirstK> src0(input, {M, FirstK}, {M, InputK});
+            GM<S, M, FirstG, pto::Layout::MX_A_ZZ> as0(codes, {M, FirstG}, {M, Q});
+            TLOAD(act_first, src0);
+            TLOAD(as_first, as0);
+        }
+        GM<S, FirstG, Columns, pto::Layout::MX_B_NN> b10(ws1, {FirstG, Columns}, {Q, n});
+        GM<S, FirstG, Columns, pto::Layout::MX_B_NN> b30(ws3, {FirstG, Columns}, {Q, n});
+        TLOAD<TLoadL2Hint::NotAllocKeep>(s1_first, b10);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(s3_first, b30);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     }
-    const int expert_codes = panel.expert * (InputK / Group) * n;
-    load_scale_stage<Columns>(a_scale, scale1, codes, data<S>(args, 3) + expert_codes,
-                              InputK, n, panel.column, 0, !primed, true);
-    load_scale_stage<Columns>(a_scale, scale3, codes, data<S>(args, 5) + expert_codes,
-                              InputK, n, panel.column, 0, false, true);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    {
+        if (!primed) {
+            GM<F, M, RestK> src1(input + FirstK, {M, RestK}, {M, InputK});
+            GM<S, M, RestG, pto::Layout::MX_A_ZZ> as1(codes + FirstG * M, {M, RestG}, {M, Q});
+            TLOAD(act_rest, src1);
+            TLOAD(as_rest, as1);
+        }
+        GM<S, RestG, Columns, pto::Layout::MX_B_NN> b11(ws1 + FirstG * 16, {RestG, Columns}, {Q, n});
+        GM<S, RestG, Columns, pto::Layout::MX_B_NN> b31(ws3 + FirstG * 16, {RestG, Columns}, {Q, n});
+        TLOAD<TLoadL2Hint::NotAllocKeep>(s1_rest, b11);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(s3_rest, b31);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
+    }
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     constexpr int CubeK = KTile;
     constexpr int BankBytes = L0SlotBytes;
@@ -184,13 +222,16 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     for (int step = 0; step < Steps; ++step) {
-        const int stage = step % ResidentStages;
+        if (step * K == FirstK) wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
+        const int stage = step % Layout::Depth;
         MatNZ<F, K, Columns> w1, w3;
         TASSIGN(w1, Layout::Weights + stage * K * Columns);
-        TASSIGN(w3, Layout::Weights + (ResidentStages + stage) * K * Columns);
+        TASSIGN(w3, Layout::Weights + (Layout::Depth + stage) * K * Columns);
         wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage);
         for (int local = 0; local < K; local += CubeK) {
             const int k = step * K + local;
+            const bool in_first = k < FirstK;
+            const int k_off = in_first ? k : k - FirstK;
             TileLeft<F, M, CubeK> lhs;
             TileLeftScale<S, M, CubeK / Group> lhs_codes;
             TileRight<F, CubeK, Columns> rhs1, rhs3;
@@ -204,10 +245,16 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
             // The intervening W1 uses the other L0A bank and retires
             // the previous W3 read before this bank is reused.
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-            TEXTRACT(lhs, activation, 0, k);
-            TEXTRACT(lhs_codes, a_scale, 0, k / Group);
+            if (in_first) {
+                TEXTRACT(lhs, act_first, 0, k_off);
+                TEXTRACT(lhs_codes, as_first, 0, k_off / Group);
+            } else {
+                TEXTRACT(lhs, act_rest, 0, k_off);
+                TEXTRACT(lhs_codes, as_rest, 0, k_off / Group);
+            }
             TEXTRACT(rhs1, w1, local, 0);
-            TEXTRACT(rhs1_codes, scale1, k / Group, 0);
+            if (in_first) TEXTRACT(rhs1_codes, s1_first, k_off / Group, 0);
+            else TEXTRACT(rhs1_codes, s1_rest, k_off / Group, 0);
             if (local + CubeK == K) set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage);
             set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
             wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
@@ -218,7 +265,8 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
             if (local == 0) wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage + LaneEventOffset);
             TEXTRACT(rhs3, w3, local, 0);
-            TEXTRACT(rhs3_codes, scale3, k / Group, 0);
+            if (in_first) TEXTRACT(rhs3_codes, s3_first, k_off / Group, 0);
+            else TEXTRACT(rhs3_codes, s3_rest, k_off / Group, 0);
             set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
             wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
             if (k == 0) TMATMUL_MX(up, lhs, lhs_codes, rhs3, rhs3_codes);
@@ -243,12 +291,21 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_intra_block(PIPE_FIX, ResultConsumed);
     wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
-    TEXTRACT<Left, Acc<Columns>, AccToVecMode::SingleModeVec0>(first_left, gate, 0, 0);
-    TEXTRACT<Left, Acc<Columns>, AccToVecMode::SingleModeVec0>(second_left, up, 0, 0);
-    TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(first_right, gate, 0, Layout::Left);
-    TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(second_right, up, 0, Layout::Left);
-    set_intra_block(PIPE_FIX, ResultReady);
-    set_intra_block(PIPE_FIX, ResultReady + LaneEventOffset);
+    if constexpr (Layout::Right > Layout::Left) {
+        TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(first_right, gate, 0, Layout::Left);
+        TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(second_right, up, 0, Layout::Left);
+        set_intra_block(PIPE_FIX, ResultReady + LaneEventOffset);
+        TEXTRACT<Left, Acc<Columns>, AccToVecMode::SingleModeVec0>(first_left, gate, 0, 0);
+        TEXTRACT<Left, Acc<Columns>, AccToVecMode::SingleModeVec0>(second_left, up, 0, 0);
+        set_intra_block(PIPE_FIX, ResultReady);
+    } else {
+        TEXTRACT<Left, Acc<Columns>, AccToVecMode::SingleModeVec0>(first_left, gate, 0, 0);
+        TEXTRACT<Left, Acc<Columns>, AccToVecMode::SingleModeVec0>(second_left, up, 0, 0);
+        TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(first_right, gate, 0, Layout::Left);
+        TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(second_right, up, 0, Layout::Left);
+        set_intra_block(PIPE_FIX, ResultReady);
+        set_intra_block(PIPE_FIX, ResultReady + LaneEventOffset);
+    }
     wait_intra_block(PIPE_FIX, ResultConsumed);
     wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
     pipe_barrier(PIPE_FIX);

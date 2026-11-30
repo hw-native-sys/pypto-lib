@@ -113,23 +113,21 @@ def generate_includes(artifact, output):
     if body.count(slot) != 1:
         raise ValueError("The source bridge no longer exposes its entry boundary")
     body = body.replace(slot, slot + "    window.score_index();\n")
+    body = body.replace("source_pair::project_latent<true>", "source_pair::project_latent<true, true>")
+    body = body.replace("source_pair::project_latent<false>", "source_pair::project_latent<false, true>")
+    publish = "        source_projection::mk_aux_source_projection(pointer<int64_t>(args.index_projection));\n#endif\n"
+    if body.count(publish) != 1:
+        raise ValueError("The source bridge no longer exposes the index projection boundary")
+    body = body.replace(publish, publish + "        window.before_publish();\n")
     scan_join = "    join();\n\n" + exchange
     if body.count(scan_join) != 1:
         raise ValueError("The source bridge no longer exposes the scan join")
-    body = body.replace(scan_join, "    window(false, args.coarse_enabled != 0);\n"
+    body = body.replace(scan_join, "    if (args.reindex != 0) window(false, args.coarse_enabled != 0);\n"
                         "    join();\n    window(true, args.coarse_enabled != 0);\n" + exchange)
     (output / "optionb_native_generated_source.hpp").write_text("namespace dsv41::aux {\n" + body + "}\n")
-    merge = (Path(__file__).parent / "kernels" / "mk1_stage_merge.hpp").read_text()
-    signature = "__aicore__ inline void run(mk1::StageArgs args)"
-    reducer = "compressed_stats + cmp * AttentionStatsWidth, sink[head], padded, extra,"
-    body = merge[merge.index(signature):merge.rindex("}")]
-    if body.count(reducer) != 1:
-        raise ValueError("The MK1 reducer no longer exposes its sparse-part count")
-    body = body.replace(signature, "__aicore__ inline void run_limited(mk1::StageArgs args, int sparse_parts)")
-    body = body.replace(reducer, reducer.replace("padded, extra,", "padded, sparse_parts,"))
-    body = body.replace("GlobalRow<", "::dsv41::GM<").replace("GM<float, KTile / 2>", "GM<float, 1, KTile / 2>")
-    body = body.replace("GM<F, Cols>", "GM<F, 1, Cols>")
-    (output / "optionb_native_generated_merge.hpp").write_text("namespace mk1_stage_merge {\n" + body + "}\n")
+    (output / "optionb_native_generated_merge.hpp").write_text(
+        "// mk1_stage_merge::run_limited is defined directly in kernels/mk1_stage_merge.hpp.\n"
+    )
     for group, (namespace, functions) in GROUPS.items():
         lines = ["#include <cstdint>", "#include <pto/pto-inst.hpp>",
                  '#include "tensor.h"', '#include "intrinsic.h"']

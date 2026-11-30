@@ -23,10 +23,10 @@ __aicore__ inline void load_down_panel(__gm__ uint8_t* panel, int offset, int sl
         TASSIGN(packed, slot * bytes);
         GM<uint8_t, 1, bytes> source(panel + offset * N / 2 + get_subblockid() * bytes,
                                      {1, bytes}, {1, bytes});
-        TLOAD(packed, source);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(packed, source);
         set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
     } else if constexpr (N == PackedN) {
-        stream_load<N, StreamK>(panel, offset, slot);
+        stream_load<N, StreamK, TLoadL2Hint::NotAllocKeep>(panel, offset, slot);
     } else {
         constexpr int Half = StreamK / 2;
         constexpr int Pitch = StreamK * N / 4;
@@ -36,12 +36,12 @@ __aicore__ inline void load_down_panel(__gm__ uint8_t* panel, int offset, int sl
         Raw raw;
         TASSIGN(raw, slot * Pitch);
         Dense source(panel + (offset + get_subblockid() * Half) * PackedN / 2);
-        TLOAD(raw, source);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(raw, source);
         set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
     }
 }
 
-template <int N, int PackedN = N>
+template <int N, int PackedN = N, int Depth = L1Slots>
 __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int step, bool last)
 {
     constexpr int Half = StreamK / 2;
@@ -50,9 +50,10 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     using Raw = Tile<TileType::Vec, uint8_t, 1, RawPitch>;
     using NZ = Tile<TileType::Vec, F, Half, N, BLayout::ColMajor, Half, N,
                     SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
+    constexpr int ConvertedSlots = 2;
     const int raw_slot = step % RawSlots;
-    const int converted_slot = step % 2;
-    const int weight_slot = (step / 2) % L1Slots;
+    const int converted_slot = step % ConvertedSlots;
+    const int weight_slot = (step / 2) % Depth;
     const int weight_offset = (step % 2) * StreamK;
     const auto raw_event = static_cast<event_t>(raw_slot);
     const auto converted_event = static_cast<event_t>(converted_slot);
@@ -63,8 +64,8 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     TASSIGN(converted, RawSlots * RawPitch + converted_slot * ConvertedPitch);
     TASSIGN(lut, NzLutUb);
     wait_flag(PIPE_MTE2, PIPE_V, raw_event);
-    if (step >= L1Slots) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
-    expand_nz_fp4<Half, N, 4, NZ, Raw>(converted.data(), raw.data(), lut.data());
+    if (step >= ConvertedSlots) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
+    expand_nz_fp4<Half, N, 4, NZ, Raw, true>(converted.data(), raw.data(), lut.data());
     if (next != nullptr) {
         set_flag(PIPE_V, PIPE_MTE2, raw_event);
         wait_flag(PIPE_V, PIPE_MTE2, raw_event);
@@ -72,7 +73,7 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     }
     set_flag(PIPE_V, PIPE_MTE3, converted_event);
     wait_flag(PIPE_V, PIPE_MTE3, converted_event);
-    if (weight_offset == 0 && step >= 2 * L1Slots)
+    if (weight_offset == 0 && step >= 2 * Depth)
         wait_intra_block(PIPE_MTE3, FreeEvent + 2 * weight_slot);
     MatNZ<F, WeightStageK, N> dst;
     TASSIGN(dst, WeightL1 + weight_slot * WeightStageK * N);
@@ -81,13 +82,15 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     set_flag(PIPE_MTE3, PIPE_V, converted_event);
 }
 
+template <int Depth = L1Slots>
 __aicore__ inline void nz_down_retire(int steps)
 {
     const int stages = (steps + 1) / 2;
-    for (int i = 0; i < L1Slots && i < stages; ++i)
-        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * ((stages - 1 - i) % L1Slots));
-    for (int i = 0; i < L1Slots && i < steps; ++i)
-        wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>((steps - 1 - i) % L1Slots));
+    for (int i = 0; i < Depth && i < stages; ++i)
+        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * ((stages - 1 - i) % Depth));
+    constexpr int ConvertedSlots = 2;
+    for (int i = 0; i < ConvertedSlots && i < steps; ++i)
+        wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>((steps - 1 - i) % ConvertedSlots));
 }
 
 }  // namespace dsv41::mk2

@@ -95,7 +95,7 @@ __aicore__ inline void nz_up_load_pair(__gm__ uint8_t* weight, int step, int slo
     set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
 }
 
-template <int N>
+template <int N, int Depth>
 __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int packed, int lane, bool primed)
 {
     using namespace dsv41::mk2;
@@ -121,7 +121,7 @@ __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int 
     }
     for (int step = 0; step < Steps; ++step) {
         const int raw_slot = step % RawRing;
-        const int stage = step % ResidentStages;
+        const int stage = step % Depth;
         const int converted_slot = step % Stages;
         const auto raw_event = static_cast<event_t>(Paired ? raw_slot / 2 : raw_slot);
         const auto converted_event = static_cast<event_t>(converted_slot);
@@ -143,20 +143,20 @@ __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int 
         }
         set_flag(PIPE_V, PIPE_MTE3, converted_event);
         wait_flag(PIPE_V, PIPE_MTE3, converted_event);
-        if (step >= ResidentStages) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
+        if (step >= Depth) wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
         MatNZ<F, K, N> l1;
-        TASSIGN(l1, WeightBase + (lane * ResidentStages + stage) * WeightStride);
+        TASSIGN(l1, WeightBase + (lane * Depth + stage) * WeightStride);
         TINSERT(l1, converted, 0, 0);
         set_intra_block(PIPE_MTE3, ReadyEvent + 2 * stage);
         set_flag(PIPE_MTE3, PIPE_V, converted_event);
     }
-    for (int stage = 0; stage < ResidentStages; ++stage)
+    for (int stage = 0; stage < Depth; ++stage)
         wait_intra_block(PIPE_MTE3, FreeEvent + 2 * stage);
     for (int slot = 0; slot < Stages; ++slot)
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
 }
 
-template <int N>
+template <int N, int Depth = ResidentStages>
 __aicore__ void nz_up_tile(__gm__ int64_t* args, int expert, int slot, int n, int col, int rows, int expert_next, int col_next, bool primed)
 {
     using dsv41::mk2::NzK;
@@ -171,7 +171,7 @@ __aicore__ void nz_up_tile(__gm__ int64_t* args, int expert, int slot, int n, in
                                  (col_next - packed_next) * (NzK / 2);
         next = base + next_address;
     }
-    nz_up_weights<N>(base + address, next, 256, lane, primed);
+    nz_up_weights<N, Depth>(base + address, next, 256, lane, primed);
     constexpr int Cols = N / 2;
     const int index = slot * M * n;
     activate_rows<Cols>(data<int32_t>(args, 8) + slot * M, data<float>(args, 9) + slot * M,
@@ -233,9 +233,9 @@ __aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
         } else {
             const int col = 1280 + (joint - 4) * 256;
 #ifdef __DAV_VEC__
-            nz_up_tile<256>(args, ids[slot], slot, n, col, counts[slot], -1, 0, false);
+            nz_up_tile<256, E4ResidentStages>(args, ids[slot], slot, n, col, counts[slot], -1, 0, false);
 #else
-            project<256, ResidentStages>(args, ids[slot], slot, n, col, counts[slot], n, col, 256);
+            project<256, E4ResidentStages>(args, ids[slot], slot, n, col, counts[slot], n, col, 256);
 #endif
         }
         return;

@@ -47,7 +47,7 @@ __aicore__ inline int stream_steps(int k)
 }
 
 #ifdef __DAV_VEC__
-template <int NT, int KK>
+template <int NT, int KK, TLoadL2Hint Hint = TLoadL2Hint::NotAllocKeep>
 __aicore__ inline void stream_load(__gm__ uint8_t* b, int offset, int slot)
 {
     constexpr int Half = KK / 2;
@@ -57,7 +57,7 @@ __aicore__ inline void stream_load(__gm__ uint8_t* b, int offset, int slot)
     Raw packed;
     TASSIGN(packed, slot * RawPitch);
     Dense source(b + offset * NT / 2 + get_subblockid() * Half * NT / 2);
-    TLOAD(packed, source);
+    TLOAD<Hint>(packed, source);
     set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
 }
 
@@ -214,11 +214,11 @@ __aicore__ inline void stream_multiply(
     set_flag(PIPE_M, PIPE_MTE1, event);
 }
 
-template <int NT, int KK>
+template <int NT, int KK, int Depth = L1Slots>
 __aicore__ inline void stream_stage(Acc<NT> &out, ActivationStage &activation,
                                   AScaleStage &as, BScaleStage<NT> &bs, int offset, int step, bool last)
 {
-    const int b_slot = (step / 2) % L1Slots;
+    const int b_slot = (step / 2) % Depth;
     MatNZ<F, WeightStageK, NT> weight;
     TASSIGN(weight, WeightL1 + b_slot * WeightStageK * NT);
     if (step % 2 == 0) {

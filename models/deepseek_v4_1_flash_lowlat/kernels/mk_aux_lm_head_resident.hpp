@@ -404,8 +404,9 @@ __aicore__ inline void target_vocab_join(const __gm__ LmHeadArgs& head)
         else send<PairWords>(mesh, input, mesh.phase, block);
     } else if (block < head.rows) {
         auto winner = load_winner(pointer<int32_t>(args.local) + 2 * block, true);
+        const unsigned ready = available_vocab_peers(mesh, mesh.phase, block);
         for (int peer = 0; peer < mesh.ranks; ++peer) {
-            if (peer == mesh.rank || !wait_peer(mesh, mesh.phase, peer, block)) continue;
+            if (!(ready & (1u << peer))) continue;
             const auto candidate = load_winner(payload_slot<PairWords>(mesh, mesh.phase, peer) + 2 * block, true);
             if (candidate.score > winner.score || (candidate.score == winner.score && candidate.token < winner.token)) {
                 winner = candidate;

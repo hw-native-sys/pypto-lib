@@ -39,9 +39,9 @@ constexpr int KeyPayloadL1 = 16384;
 constexpr int KeyScalesL1 = 32768;
 
 #ifdef __DAV_CUBE__
-template <int Keys = TokenTile, bool Local = false>
+template <int Keys = TokenTile, bool Local = false, bool BothVectors = false>
 __aicore__ inline void score_tiles(
-    __gm__ int64_t* args, int row, int first, int last, int stride)
+    __gm__ int64_t* args, int row, int first, int last, int stride, int first_lane_tiles = 0)
 {
     auto* payload = phase2_data<F4>(args, 0) + row * Heads * Dim / 2;
     auto* qscale = phase2_data<S>(args, 1) + row * Heads * 4;
@@ -78,13 +78,15 @@ __aicore__ inline void score_tiles(
     TASSIGN(dot, 0);
     int step = 0;
     for (int block = first; block < last; block += (Keys / Coarse) * stride, ++step) {
-        const int slot = step % StagingLanes;
+        const bool second = BothVectors && step >= first_lane_tiles;
+        const int slot = (step - (second ? first_lane_tiles : 0)) % StagingLanes;
+        const int l1_slot = slot + (second ? StagingLanes : 0);
         auto* payload_stage = stage + slot * StageBytes;
         TASSIGN(result, Received + slot * Heads * Keys * sizeof(bfloat16_t));
         if constexpr (Local) {
-            TASSIGN(k, KeyPayloadL1 + slot * Keys * 64);
-            TASSIGN(ks, KeyScalesL1 + slot * Keys * 4);
-            wait_intra_block(PIPE_MTE1, DataReady + slot);
+            TASSIGN(k, KeyPayloadL1 + l1_slot * Keys * 64);
+            TASSIGN(ks, KeyScalesL1 + l1_slot * Keys * 4);
+            wait_intra_block(PIPE_MTE1, DataReady + slot + (second ? 16 : 0));
         } else {
             wait_intra_block(PIPE_MTE2, DataReady + slot);
             GM<F4, Dim, Keys, Layout::DN> payload_mem(reinterpret_cast<__gm__ F4*>(payload_stage));
@@ -111,9 +113,14 @@ __aicore__ inline void score_tiles(
         }
         set_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
         wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
-        TMOV<STPhase::Final, Output, TileAcc<float, Heads, Keys>, AccToVecMode::SingleModeVec0,
-             ReluPreMode::NormalRelu>(result, dot);
-        set_intra_block(PIPE_FIX, ScoresReady + slot);
+        if (second) {
+            TMOV<STPhase::Final, Output, TileAcc<float, Heads, Keys>, AccToVecMode::SingleModeVec1,
+                 ReluPreMode::NormalRelu>(result, dot);
+        } else {
+            TMOV<STPhase::Final, Output, TileAcc<float, Heads, Keys>, AccToVecMode::SingleModeVec0,
+                 ReluPreMode::NormalRelu>(result, dot);
+        }
+        set_intra_block(PIPE_FIX, ScoresReady + slot + (second ? 16 : 0));
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
     }

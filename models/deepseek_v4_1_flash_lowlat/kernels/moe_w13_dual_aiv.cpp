@@ -16,15 +16,16 @@ constexpr int InputK = 5120;
 constexpr int RawRing = 4;
 constexpr int Stages = 2;
 constexpr int ResidentStages = 3;
-static_assert(ReadyEvent + 2 * (ResidentStages - 1) + 1 < 6);
+constexpr int E4ResidentStages = 4;
 constexpr int WeightStride = 32768;
 constexpr int Scale0L1 = 4096;
 constexpr int Scale1L1 = Scale0L1 + InputK / Group * 256;
 constexpr int WeightBase = 128 * 1024;
 constexpr int ActivationBase = WeightBase + 2 * Stages * WeightStride;
 constexpr int ResultBase = 132096;
-constexpr int ResultReady = 6;
-constexpr int ResultConsumed = 8;
+constexpr int ResultReady = 8;
+constexpr int ResultConsumed = 10;
+static_assert(FreeEvent + 2 * (E4ResidentStages - 1) < ResultReady);
 static_assert(Scale1L1 + InputK / Group * 256 <= WeightBase);
 static_assert(ActivationBase + M * InputK <= 512 * 1024);
 
@@ -96,8 +97,8 @@ __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weigh
     constexpr int BfUp = BfGate + M * KTile * sizeof(bfloat16_t);
     constexpr int RouteUb = BfUp + M * KTile * sizeof(bfloat16_t);
     constexpr int PayloadUb = RouteUb + M * sizeof(float);
-    constexpr int ScaleUb = PayloadUb + M * KTile;
-    static_assert(ScaleUb + M * Groups <= 192 * 1024);
+    constexpr int PanelBytes = M * (KTile + Groups);
+    static_assert(PayloadUb + 2 * PanelBytes <= 192 * 1024 - 512);
     using Input = Tile<TileType::Vec, float, 1, KTile>;
     using BfRow = Tile<TileType::Vec, bfloat16_t, 1, KTile>;
     using WeightRow = Tile<TileType::Vec, float, 1, M>;
@@ -109,8 +110,6 @@ __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weigh
     TASSIGN(route, RouteUb);
     TASSIGN(gate, BfGate);
     TASSIGN(up, BfUp);
-    TASSIGN(quant, PayloadUb);
-    TASSIGN(codes, ScaleUb);
     dcci(tokens, SINGLE_CACHE_LINE);
     GM<float, 1, M> route_in(weights, {1, M}, {1, M});
     TLOAD(route, route_in);
@@ -132,25 +131,31 @@ __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weigh
             TCVT(gate_row, gate_in, RoundMode::CAST_RINT);
             TCVT(up_row, up_in, RoundMode::CAST_RINT);
         }
+        const auto event = static_cast<event_t>(EVENT_ID4 + (local / KTile) % 2);
+        const int output_ub = PayloadUb + (local / KTile) % 2 * PanelBytes;
+        if (local >= 2 * KTile) wait_flag(PIPE_MTE3, PIPE_V, event);
+        TASSIGN(quant, output_ub);
+        TASSIGN(codes, output_ub + M * KTile);
         if (live < M) {
             Padding zero(M - live);
-            TASSIGN(zero, PayloadUb + live * KTile);
+            TASSIGN(zero, output_ub + live * KTile);
             TEXPANDS(zero, static_cast<uint8_t>(0));
             TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
         }
         if (live > 0)
             quantize_panel<true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(),
                                             live, columns < KTile ? columns : KTile);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+        set_flag(PIPE_V, PIPE_MTE3, event);
+        wait_flag(PIPE_V, PIPE_MTE3, event);
         GM<F, M, KTile> out(payload + col + local, {M, KTile}, {M, n});
         GM<uint8_t, 1, M * Groups> scale_out(scales + (col + local) / Group * M,
                                             {1, M * Groups}, {1, M * Groups});
         TSTORE(out, quant);
         TSTORE(scale_out, codes);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+        set_flag(PIPE_MTE3, PIPE_V, event);
     }
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+    if constexpr (Cols >= 2 * KTile) wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
     set_intra_block(PIPE_MTE3, ResultConsumed);
     pipe_barrier(PIPE_MTE3);
 }
@@ -164,25 +169,60 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
     constexpr int K = Slice<NT>;
     constexpr int Steps = InputK / K;
     constexpr int Cols = NT == KTile ? NT : NT / 2;
-    ActivationStage activation;
-    AScaleStage a_scale;
-    BScaleStage<NT> first_scale, second_scale;
+    constexpr int FirstK = 1024;
+    constexpr int RestK = InputK - FirstK;
+    constexpr int FirstG = FirstK / Group;
+    constexpr int RestG = RestK / Group;
+    constexpr int Q = InputK / Group;
     constexpr int ActivationStart = WeightBase + 2 * L1Stages * WeightStride;
     static_assert(ActivationStart + M * InputK <= 512 * 1024);
-    TASSIGN(activation, ActivationStart);
-    TASSIGN(a_scale, 0);
-    TASSIGN(first_scale, Scale0L1);
-    TASSIGN(second_scale, Scale1L1);
-    activation.SetValidCol(InputK);
-    GM<F, M, InputK> src(input, {M, InputK}, {M, InputK});
-    TLOAD(activation, src);
-    load_scale_stage<NT>(a_scale, first_scale, input_scale, w1_scale, InputK, n, col, 0, true, true);
-    load_scale_stage<NT>(a_scale, second_scale, input_scale, w3_scale, InputK, n, col, 0, false, true);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    using ActFirst = Tile<TileType::Mat, F, M, FirstK, BLayout::ColMajor, M, FirstK, SLayout::RowMajor, 512>;
+    using ActRest = Tile<TileType::Mat, F, M, RestK, BLayout::ColMajor, M, RestK, SLayout::RowMajor, 512>;
+    using AsFirst = Tile<TileType::Mat, S, M, FirstG, BLayout::RowMajor, M, FirstG, SLayout::RowMajor, 32>;
+    using AsRest = Tile<TileType::Mat, S, M, RestG, BLayout::RowMajor, M, RestG, SLayout::RowMajor, 32>;
+    using BsFirst = Tile<TileType::Mat, S, FirstG, NT, BLayout::ColMajor, FirstG, NT, SLayout::ColMajor, 32>;
+    using BsRest = Tile<TileType::Mat, S, RestG, NT, BLayout::ColMajor, RestG, NT, SLayout::ColMajor, 32>;
+    ActFirst act_first;
+    ActRest act_rest;
+    AsFirst as_first;
+    AsRest as_rest;
+    BsFirst s1_first, s3_first;
+    BsRest s1_rest, s3_rest;
+    TASSIGN(act_first, ActivationStart);
+    TASSIGN(act_rest, ActivationStart + M * FirstK);
+    TASSIGN(as_first, 0);
+    TASSIGN(as_rest, M * FirstG);
+    TASSIGN(s1_first, Scale0L1);
+    TASSIGN(s1_rest, Scale0L1 + FirstG * NT);
+    TASSIGN(s3_first, Scale1L1);
+    TASSIGN(s3_rest, Scale1L1 + FirstG * NT);
+    {
+        GM<F, M, FirstK> src0(input, {M, FirstK}, {M, InputK});
+        GM<S, M, FirstG, Layout::MX_A_ZZ> as0(input_scale, {M, FirstG}, {M, Q});
+        GM<S, FirstG, NT, Layout::MX_B_NN> b10(w1_scale + col * Q, {FirstG, NT}, {Q, n});
+        GM<S, FirstG, NT, Layout::MX_B_NN> b30(w3_scale + col * Q, {FirstG, NT}, {Q, n});
+        TLOAD(act_first, src0);
+        TLOAD(as_first, as0);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(s1_first, b10);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(s3_first, b30);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    }
+    {
+        GM<F, M, RestK> src1(input + FirstK, {M, RestK}, {M, InputK});
+        GM<S, M, RestG, Layout::MX_A_ZZ> as1(input_scale + FirstG * M, {M, RestG}, {M, Q});
+        GM<S, RestG, NT, Layout::MX_B_NN> b11(w1_scale + col * Q + FirstG * 16, {RestG, NT}, {Q, n});
+        GM<S, RestG, NT, Layout::MX_B_NN> b31(w3_scale + col * Q + FirstG * 16, {RestG, NT}, {Q, n});
+        TLOAD(act_rest, src1);
+        TLOAD(as_rest, as1);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(s1_rest, b11);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(s3_rest, b31);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
+    }
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     for (int step = 0; step < Steps; ++step) {
+        if (step * K == FirstK) wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
         const int stage = step % L1Stages;
         MatNZ<F, K, NT> first, second;
         TASSIGN(first, WeightBase + stage * WeightStride);
@@ -192,12 +232,19 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
             TileLeft<F, M, StreamL0K> a;
             TileLeftScale<S, M, StreamL0K / Group> sa;
             const int k = step * K + local;
+            const bool in_first = k < FirstK;
+            const int k_off = in_first ? k : k - FirstK;
             TASSIGN(a, ((k / StreamL0K) % 2) * L0Pitch);
             TASSIGN(sa, GetScaleAddr(a.data()));
             // The previous W1 completion also retires W3's use of this A bank.
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-            TEXTRACT(a, activation, 0, k);
-            TEXTRACT(sa, a_scale, 0, k / Group);
+            if (in_first) {
+                TEXTRACT(a, act_first, 0, k_off);
+                TEXTRACT(sa, as_first, 0, k_off / Group);
+            } else {
+                TEXTRACT(a, act_rest, 0, k_off);
+                TEXTRACT(sa, as_rest, 0, k_off / Group);
+            }
             TileRight<F, StreamL0K, NT> b1, b3;
             TileRightScale<S, StreamL0K / Group, NT> s1, s3;
             TASSIGN(b1, 0);
@@ -205,7 +252,8 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
             TASSIGN(s1, GetScaleAddr(b1.data()));
             TASSIGN(s3, GetScaleAddr(b3.data()));
             TEXTRACT(b1, first, local, 0);
-            TEXTRACT(s1, first_scale, k / Group, 0);
+            if (in_first) TEXTRACT(s1, s1_first, k_off / Group, 0);
+            else TEXTRACT(s1, s1_rest, k_off / Group, 0);
             // Each AIV can refill its L1 stage as soon as Cube has extracted that operand.
             if (local + StreamL0K == K) set_intra_block(PIPE_MTE1, FreeEvent + 2 * stage);
             set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
@@ -217,7 +265,8 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
             // W1 can already be multiplying while the second AIV inserts W3.
             if (local == 0) wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * stage + LaneEventOffset);
             TEXTRACT(b3, second, local, 0);
-            TEXTRACT(s3, second_scale, k / Group, 0);
+            if (in_first) TEXTRACT(s3, s3_first, k_off / Group, 0);
+            else TEXTRACT(s3, s3_rest, k_off / Group, 0);
             set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
             wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
             if (k == 0) TMATMUL_MX(up, a, sa, b3, s3);

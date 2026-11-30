@@ -154,7 +154,7 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
     using namespace dsv41::aux;
     const auto start = get_sys_cnt();
 #ifdef __DAV_CUBE__
-    if (slabs) lm_projection::prime<true, false>(pointer<int64_t>(head.projection), slabs);
+    if (slabs) lm_projection::prime<true, true>(pointer<int64_t>(head.projection), slabs);
     else lm_projection::prime<false, false>(pointer<int64_t>(head.projection), 0);
 #elif defined(__DAV_VEC__)
     if (role == 1 && block < dsv41::M) lm_rms::mk_aux_lm_rms(pointer<int64_t>(head.norm));
@@ -167,7 +167,7 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
         draft_rms_ahead::optionb_draft_rms_ahead(pointer<int64_t>(a.main_rms_all));
     }
 #endif
-    if (slabs) lm_projection::run_streamed<true, false>(pointer<int64_t>(head.projection), true, slabs);
+    if (slabs) lm_projection::run_streamed<true, true>(pointer<int64_t>(head.projection), true, slabs);
     else lm_projection::run_streamed<false, false>(pointer<int64_t>(head.projection), true, 0);
     wait_vocab_workers();
     target_vocab_join(head);
@@ -267,21 +267,12 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
             source->fine.epoch = source->coarse.epoch = epochs[16] + cluster;
             dcci(&source->fine, SINGLE_CACHE_LINE);
             dcci(&source->coarse.epoch, SINGLE_CACHE_LINE);
-        } else if (cluster < 10) {
-            dcci(epochs + 32, SINGLE_CACHE_LINE);
-            const uint32_t bank = cluster - 8;
-            auto *engram = pointer<dsv41::aux::EngramArgs>(layers[bank ? 14 : 1].engram);
-            const uint32_t epoch = epochs[32] + bank;
-            engram->values.epoch = engram->statistics.epoch = epoch;
-            engram->values.phase = engram->statistics.phase = (epoch - 1) % 2;
-            dcci(&engram->values, SINGLE_CACHE_LINE);
-            dcci(&engram->statistics.epoch, SINGLE_CACHE_LINE);
         } else if (cluster == 10) {
             dcci(epochs + 48, SINGLE_CACHE_LINE);
             auto *head = pointer<dsv41::aux::LmHeadArgs>(packet->head);
             head->mesh.epoch = epochs[48];
             dcci(&head->mesh, SINGLE_CACHE_LINE);
-        } else if (packet->draft) {
+        } else if (cluster == 11 && packet->draft) {
 #ifndef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
             dcci(epochs + 64, SINGLE_CACHE_LINE);
 #endif
@@ -330,6 +321,13 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     uint64_t source = 0, engram = 0, taps = 0, engram_lookup = 0, engram_projection = 0;
     TargetPhaseTimes timing{};
     auto *profile = decode_receipt && cluster == 0 && role == 1 ? &timing : nullptr;
+#ifdef __DAV_VEC__
+    // Cycle preparation retires the AIV writers of this immutable snapshot.
+    auto* engram_epoch_word = pointer<uint32_t>(packet->epoch_snapshot) + 32;
+    const uint32_t engram_epoch = __builtin_cce_ld_dev(engram_epoch_word, 0);
+#else
+    constexpr uint32_t engram_epoch = 0;  // Cubes participate only in the joins.
+#endif
 #pragma clang loop unroll(disable)
     for (uint32_t i = 0; i < 40; ++i) {
         const auto &layer = layers[i];
@@ -345,10 +343,10 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
 #endif
             const auto &engram_args = *pointer<const dsv41::aux::EngramArgs>(layer.engram);
             if constexpr (Persistent) {
-                if (layer.layer.base.prepare_input) dsv41::aux::run_engram<true>(engram_args);
-                else dsv41::aux::run_engram(engram_args);
+                if (layer.layer.base.prepare_input) dsv41::aux::run_engram<true>(engram_args, engram_epoch + engram_args.bank);
+                else dsv41::aux::run_engram(engram_args, engram_epoch + engram_args.bank);
             } else {
-                dsv41::aux::run_engram(engram_args);
+                dsv41::aux::run_engram(engram_args, engram_epoch + engram_args.bank);
             }
             if (measure) engram += get_sys_cnt() - start;
         }
@@ -358,6 +356,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
             ahead = {input.lookup, input.quantize, input.project, static_cast<uint32_t>(input.bank),
                      measure ? &engram_lookup : nullptr,
                      measure ? &engram_projection : nullptr};
+            ahead.owned_value_slot = input.owned_value_slot;
             if (i == 0 && upload_flag) {
                 ahead.upload_flag = upload_flag;
                 ahead.upload_ticket = upload_ticket;

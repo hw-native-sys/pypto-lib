@@ -34,7 +34,7 @@ __aicore__ inline void prefetch(
     GM<bfloat16_t, M, TileK> gx(x + offset, {M, TileK}, {M, K});
     GM<bfloat16_t, TileK, N, Layout::DN> gw(weight + offset, {TileK, N}, {K, N});
     if constexpr (LoadActivation) TLOAD(a, gx);
-    if constexpr (LoadWeight) TLOAD(b, gw);
+    if constexpr (LoadWeight) TLOAD<TLoadL2Hint::NotAllocKeep>(b, gw);
     if constexpr (LoadActivation) set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
 }
 

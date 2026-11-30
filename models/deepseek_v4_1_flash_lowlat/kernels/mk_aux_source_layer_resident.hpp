@@ -32,7 +32,8 @@ struct LatentStage {
     static constexpr int K = 1024;
     static constexpr int ActivationBytes = M * K * sizeof(bfloat16_t);
     static constexpr int SlotBytes = (M + Columns) * K * sizeof(bfloat16_t);
-    static_assert(4 * SlotBytes <= 512 * 1024);
+    static constexpr int Slots = Columns == 64 ? 3 : 4;
+    static_assert(Slots * SlotBytes <= 512 * 1024);
     using Activation = MatNZ<bfloat16_t, M, K>;
     using Weight = std::conditional_t<Transposed,
         Tile<TileType::Mat, bfloat16_t, K, Columns, BLayout::RowMajor, K, Columns, SLayout::ColMajor>,
@@ -57,7 +58,7 @@ struct LatentStage {
         W w(panel + (Transposed ? offset : offset * n), {K, Columns},
             {Transposed ? k : K, Transposed ? Columns : n});
         TLOAD(activation, x);
-        TLOAD(weight, w);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(weight, w);
         set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
     }
 };
@@ -70,7 +71,7 @@ __aicore__ inline void latent_panel(__gm__ bfloat16_t* activation, __gm__ bfloat
     constexpr int K = 5120;
     constexpr int KStep = 256;
     constexpr int Stages = K / Stage::K;
-    constexpr int Slots = 4;
+    constexpr int Slots = Stage::Slots;
     constexpr int L0Activation = M * KStep * sizeof(bfloat16_t);
     constexpr int L0Weight = Columns * KStep * sizeof(bfloat16_t);
     auto* panel = weight + (Transposed ? col * K : col);
@@ -114,7 +115,20 @@ __aicore__ inline void latent_panel(__gm__ bfloat16_t* activation, __gm__ bfloat
     store_acc<float, Columns>(output, result + col, n);
 }
 
-template <bool Paired>
+template <int Columns, bool Paired>
+__aicore__ inline void latent_cover(__gm__ int64_t* args, int col, bool gate, int k, int n)
+{
+    auto* activation = data<bfloat16_t>(args, 0);
+    auto* weight = data<bfloat16_t>(args, gate ? 2 : 1);
+    auto* output = data<float>(args, Paired ? (gate ? 4 : 3) : 2);
+    if (transposed_weight(args, 1, k, n)) {
+        latent_panel<Columns, true>(activation, weight, output, n, col);
+    } else {
+        latent_panel<Columns, false>(activation, weight, output, n, col);
+    }
+}
+
+template <bool Paired, bool SeparateScore = false>
 __aicore__ inline void project_latent(__gm__ int64_t* args, int block)
 {
     const int k = args[Paired ? 5 : 3];
@@ -124,17 +138,25 @@ __aicore__ inline void project_latent(__gm__ int64_t* args, int block)
         else source_projection::mk_aux_source_projection(args);
         return;
     }
-    constexpr int Columns = Paired ? 32 : 16;
-    const bool gate = Paired && block >= 512 / Columns;
-    const int col = (block % (512 / Columns)) * Columns;
-    const int weight_arg = gate ? 2 : 1;
-    auto* activation = data<bfloat16_t>(args, 0);
-    auto* weight = data<bfloat16_t>(args, weight_arg);
-    auto* output = data<float>(args, Paired ? (gate ? 4 : 3) : 2);
-    if (transposed_weight(args, 1, k, n))
-        latent_panel<Columns, true>(activation, weight, output, n, col);
-    else
-        latent_panel<Columns, false>(activation, weight, output, n, col);
+    if constexpr (SeparateScore) {
+        // The two high triplets own score projection. A wider latent panel
+        // on each of two other Cubes covers the omitted column intervals.
+        if (block >= 30) return;
+        if constexpr (Paired) {
+            const bool gate = block >= 15;
+            const int panel = block % 15;
+            if (panel == 0) latent_cover<64, true>(args, 0, gate, k, n);
+            else latent_cover<32, true>(args, 32 * (panel + 1), gate, k, n);
+        } else {
+            if (block < 2) latent_cover<32, false>(args, 32 * block, false, k, n);
+            else latent_cover<16, false>(args, 16 * (block + 2), false, k, n);
+        }
+    } else {
+        constexpr int Columns = Paired ? 32 : 16;
+        const bool gate = Paired && block >= 512 / Columns;
+        const int col = (block % (512 / Columns)) * Columns;
+        latent_cover<Columns, Paired>(args, col, gate, k, n);
+    }
 }
 }
 namespace dsv41::aux::source_projection {
@@ -1385,8 +1407,7 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
                     else send_index<8192>(args.fine, args.local_top, args.rows * 1024, block);
                 } else if (args.coarse_enabled != 0) {
                     if (long_scan)
-                        send_compact<2048, source_scan::LongPoolPrefix>(
-                            args.coarse, args.local_pool, args.rows, block - MaxRanks);
+                        source_scan::send_long_pool(args.coarse, block - MaxRanks);
                     else
                         send_index<8192>(args.coarse, args.local_pool, args.rows * 4096, block - MaxRanks);
                 }

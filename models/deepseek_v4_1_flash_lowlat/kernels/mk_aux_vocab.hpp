@@ -121,6 +121,29 @@ __aicore__ inline void send_winner_value(const __gm__ Mesh& mesh, VocabWinner wi
     dsb(DSB_DDR);
 }
 
+__aicore__ inline unsigned available_vocab_peers(const __gm__ Mesh& mesh, int phase, int worker)
+{
+    const unsigned remote = ((1u << mesh.ranks) - 1u) & ~(1u << mesh.rank);
+    unsigned pending = remote;
+    const auto deadline = get_sys_cnt() + MeshTimeoutTicks;
+    while (pending && get_sys_cnt() < deadline) {
+        unsigned check = pending;
+        while (check) {
+            const int peer = __builtin_ctz(check);
+            const unsigned bit = 1u << peer;
+            check &= ~bit;
+            auto* flag = reinterpret_cast<__gm__ uint32_t*>(flag_slot(mesh, phase, peer));
+            if (__builtin_cce_ld_dev(flag, 0) == mesh.epoch) pending &= ~bit;
+        }
+    }
+    if (pending) {
+        auto* fault = pointer<uint32_t>(mesh.fault) + worker * SignalWords;
+        __builtin_cce_st_dev(1 + __builtin_ctz(pending), fault, 0);
+    }
+    dsb(DSB_DDR);
+    return remote & ~pending;
+}
+
 __aicore__ inline VocabWinner receive_single_row(const __gm__ Mesh& mesh, VocabWinner winner, int phase)
 {
     for (int peer = 0; peer < mesh.ranks; ++peer) {

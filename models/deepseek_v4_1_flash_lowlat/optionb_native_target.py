@@ -221,6 +221,12 @@ class NativeTarget(NativeSegments):
     def _engram(self, lid):
         q, p, w = self.rank.views, self.rank.persistent, self.work
         bank = ENGRAM.index(lid)
+        for name, shape in (
+            ("e_value", (96, 640)), ("e_stats", (16, 48)),
+            ("e_vsig", (32, 32)), ("e_ssig", (16, 32)),
+        ):
+            if self.rank.windows[name].shape != shape:
+                raise ValueError(f"Invalid resident Engram window {name}")
         prefix = ("payload_inline11360", "scales_inline11361", "projected_inline11340",
                   "sq_inline11350") if bank == 0 else (
                   "payload_inline11426", "scales_inline11427", "projected_inline11406",
@@ -245,12 +251,14 @@ class NativeTarget(NativeSegments):
                                 w["engram_local"], w["engram_xsq"], rank))
         gate = self.packets.add((epoch, w["engram_xsq"], w["engram_local"], self.rank.windows["e_stats"],
                                  w["engram_gates"], context))
+        value_window = self.rank.windows["e_value"]
+        owned_value_slot = value_window.at((bank * 8 + rank) * 6).address
         apply = self.packets.add((epoch, original, w["engram_gates"], projected, self.rank.windows["e_value"],
                                   updated, 64, rank, context))
         mesh_v = self._raw_mesh("e_value", "e_vsig", w["engram_fault"].at(0), bank + 1, bank)
         mesh_s = self._raw_mesh("e_stats", "e_ssig", w["engram_fault"].at(1), bank + 1, bank)
         return self.packets.add((*mesh_v, *mesh_s, a, quant, proj, sq, dot, gate, apply,
-                                 w["engram_local"].address, w["engram_stats"].address, bank))
+                                 w["engram_local"].address, w["engram_stats"].address, bank, owned_value_slot))
 
     def _target_layer(self, lid):
         fields = self._layer(lid, unified=True)

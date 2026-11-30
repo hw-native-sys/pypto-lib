@@ -64,7 +64,7 @@ __aicore__ inline void load(__gm__ float* x, __gm__ float* weight, int rows, int
     using BStride = BaseShape2D<float, K, N, Layout::DN>;
     GlobalTensor<float, BShape, BStride, Layout::DN> bg(weight + k);
     TLOAD(a, ag);
-    TLOAD(b, bg);
+    TLOAD<TLoadL2Hint::NotAllocKeep>(b, bg);
 #if defined(__CPU_SIM)
     round_hf32(a);
     round_hf32(b);
