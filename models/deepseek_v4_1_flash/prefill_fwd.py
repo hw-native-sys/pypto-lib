@@ -2094,8 +2094,9 @@ if __name__ == "__main__":
             tap_rows = target_hidden[:, :, tap * D : (tap + 1) * D]
             if not torch.equal(tap_rows, expected_tap):
                 raise AssertionError(f"DSpark prefill layer {layer} tap differs from the zero-weight reference")
-        from quant import unpack_quantized_cache
+        from quant import quantize_mxfp8_cache, unpack_quantized_cache
 
+        _, expected_scales = quantize_mxfp8_cache(torch.zeros((1, HEAD_DIM), dtype=torch.bfloat16))
         cache = result.tensors["draft_window_cache"].reshape(RANKS, DSPARK_DRAFT_LAYERS, -1, WINDOW_CACHE_BYTES)
         slots = specs[DSPARK_PREFILL_TENSORS.index("draft_context_slots")].init_value
         for rank, count in enumerate(active_rows):
@@ -2104,7 +2105,7 @@ if __name__ == "__main__":
                 written = torch.zeros(cache.shape[2], dtype=torch.bool)
                 written[rows[rows >= 0]] = True
                 payload, scales = unpack_quantized_cache(cache[rank, layer, written], False)
-                if torch.any(payload.float() != 0) or not torch.isfinite(scales).all():
+                if torch.any(payload.float() != 0) or not torch.equal(scales, expected_scales.expand_as(scales)):
                     raise AssertionError(f"rank {rank} drafter layer {layer} context KV differs from the zero-weight reference")
                 if torch.any(cache[rank, layer, ~written] != DRAFT_CACHE_SENTINEL):
                     raise AssertionError(f"rank {rank} drafter layer {layer} changed an unmapped cache row")

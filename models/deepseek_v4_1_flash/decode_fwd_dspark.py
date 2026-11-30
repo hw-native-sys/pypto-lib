@@ -963,6 +963,17 @@ if __name__ == "__main__":
             active = values[:, :args.active_requests]
             if not (active == ROWS).all() or values[:, args.active_requests:].any():
                 raise AssertionError(f"{name} differs from the full-width fixture: {values.tolist()}")
+        accepted_ids = result.tensors["accepted_ids"]
+        active_ids = accepted_ids[:, :args.active_requests]
+        draft_ids = result.tensors["draft_ids"][:, :args.active_requests]
+        live_rows = args.active_requests * ROWS
+        bonus_ids = result.tensors["target_sampled_ids"][:, ROWS - 1 : live_rows : ROWS, 0]
+        if not ((active_ids >= 0) & (active_ids < VOCAB)).all():
+            raise AssertionError("Active requests contain an invalid accepted token ID")
+        if not (active_ids[:, :, :-1] == draft_ids).all() or not (active_ids[:, :, -1] == bonus_ids).all():
+            raise AssertionError("Accepted token IDs differ from the drafts and the target bonus token")
+        if not (accepted_ids[:, args.active_requests:] == -1).all():
+            raise AssertionError("Inactive requests must have accepted token IDs set to -1")
         print(f"[DSPARK] Validated {args.active_requests * ROWS} verification rows and accepted tokens per rank.",
               flush=True)
     if not result.passed:
