@@ -272,10 +272,10 @@ __aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
         const int next = job + 1;
         const bool more = i + 1 < count && next < active * 3;
 #ifdef __DAV_VEC__
-        nz_up_tile<256>(args, ids[slot], slot, n, column, counts[slot], more ? ids[next / 3] : -1,
+        nz_up_tile<256, E4ResidentStages>(args, ids[slot], slot, n, column, counts[slot], more ? ids[next / 3] : -1,
                         wide * 384 + next % 3 * 256, i != 0);
 #else
-        project<256, ResidentStages>(args, ids[slot], slot, n, column, counts[slot], n, column, 256, true, more);
+        project<256, E4ResidentStages>(args, ids[slot], slot, n, column, counts[slot], n, column, 256, true, more);
 #endif
     }
 }
