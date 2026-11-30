@@ -1080,7 +1080,7 @@ def _sparse_gather_raw(cache: pl.Tensor, index_tensor: pl.Tensor, token: pl.Scal
             strided = pl.cast(index, pl.INDEX) == pl.cast(first, pl.INDEX) + i * step
     if strided:
         source = pl.tensor.view(cache, [SPARSE_RAW_ROWS, row_bytes], offsets=[pl.cast(first, pl.INDEX), 0], steps=[step, 1])
-        raw = pl.tile.load(source, [0, 0], [SPARSE_RAW_ROWS, row_bytes])
+        raw = pl.tile.gather_row(raw, source, [0, 0], [0, 0], [SPARSE_RAW_ROWS, row_bytes])
     else:
         for row in pl.range(0, SPARSE_RAW_ROWS, 2):
             a = pl.tensor.read(index_tensor, [token, key_offset + row])
@@ -1099,16 +1099,17 @@ def _sparse_gather_raw(cache: pl.Tensor, index_tensor: pl.Tensor, token: pl.Scal
 
 
 @pl.jit.inline(auto_scope=False)
-def _sparse_decode_chunk(raw: pl.Tile[[SPARSE_DECODE_ROWS, row_bytes], pl.UINT8, pl.Mem.Vec],
+def _sparse_decode_chunk(raw: pl.Tile[[SPARSE_DECODE_ROWS, row_bytes], pl.UINT8, pl.Mem.Vec],  # noqa: F821 - constexpr-dependent Tile shape
                          ids: pl.Tile[[1, SPARSE_PART_TILE], pl.INT32, pl.Mem.Vec],
                          key_offset: pl.Scalar[pl.INDEX], fp4: pl.constexpr, row_bytes: pl.constexpr):
     """Reference decode_nz: UNPK4 + native VCVT + scale/mask + direct NZ VSSTB."""
     raw_flat = pl.tile.reshape(raw, [SPARSE_DECODE_ROWS * row_bytes])
     scale_flat = pl.tile.reshape(pl.tile.reinterpret_view(raw, pl.UINT16), [SPARSE_DECODE_ROWS * row_bytes // 2])
     ids_flat = pl.tile.reshape(ids, [SPARSE_PART_TILE])
-    storage: pl.Tile[[SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, pl.MemRef("sparse_decode_nz"), pl.Mem.Vec] = pl.tile.create(
+    nz: pl.Tile[[SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, pl.MemRef("sparse_decode_nz"), pl.Mem.Vec,
+                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512,
+                            compact=pl.CompactMode.row_plus_one)] = pl.tile.create(
         [SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Vec)
-    flat = pl.tile.reshape(storage, [SPARSE_DECODE_ROWS * HEAD_DIM])
     with pl.reg_scope(native=True, auto_sync=False):
         all8 = pl.reg.full_mask(lanes=256)
         all16 = pl.reg.full_mask(lanes=128)
@@ -1138,11 +1139,8 @@ def _sparse_decode_chunk(raw: pl.Tile[[SPARSE_DECODE_ROWS, row_bytes], pl.UINT8,
                 scaled = pl.reg.mul(packed, scales, all16)
                 selected = pl.reg.select(valid, pl.reg.interpret_cast(scaled, dtype=pl.UINT32), zero)
                 value = pl.reg.interpret_cast(selected, dtype=pl.BF16)
-                destination = row * 16 + chunk * SPARSE_DECODE_ROWS * 128
-                _write = pl.reg.store(flat, destination, value, all16, block_stride=SPARSE_DECODE_ROWS, post_update=True)
-    nz: pl.Tile[[SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, pl.MemRef("sparse_decode_nz"), pl.Mem.Vec,
-                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create(
-        [SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Vec)
+                destination = row * 16 + chunk * (SPARSE_DECODE_ROWS + 1) * 128
+                _write = pl.reg.store(nz, destination, value, all16, block_stride=SPARSE_DECODE_ROWS + 1, post_update=True)
     return nz
 
 
@@ -1165,13 +1163,14 @@ def _sparse_publish_kv(cache: pl.Tensor, ids: pl.Tile[[1, SPARSE_PART_TILE], pl.
 @pl.jit.inline(auto_scope=False)
 def _sparse_online_softmax(score: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.FP32, pl.Mem.Vec], ids: pl.Tile[[1, SPARSE_PART_TILE], pl.INT32, pl.Mem.Vec], old_max: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], old_den: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], correction: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec]):
     """Two register passes of the online softmax, with the original BF16 P boundary."""
-    weight_storage: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_weights"), pl.Mem.Vec] = pl.tile.create(
+    nz: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_weights"), pl.Mem.Vec,
+                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512,
+                            compact=pl.CompactMode.row_plus_one)] = pl.tile.create(
         [SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Vec)
     maximum = old_max
     denominator = old_den
     ids_flat = pl.tile.reshape(ids, [SPARSE_PART_TILE])
     scores = pl.tile.reshape(score, [SPARSE_LANE_HEADS * SPARSE_PART_TILE])
-    weights = pl.tile.reshape(weight_storage, [SPARSE_LANE_HEADS * SPARSE_PART_TILE])
     max_flat = pl.tile.reshape(maximum, [64])
     den_flat = pl.tile.reshape(denominator, [64])
     alpha_flat = pl.tile.reshape(correction, [64])
@@ -1221,14 +1220,11 @@ def _sparse_online_softmax(score: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE],
             bf_lo = pl.reg.convert(prob_lo, full, dtype=pl.BF16, lanes=128, part="PART_EVEN", rounding="R", saturate=False)
             bf_hi = pl.reg.convert(prob_hi, full, dtype=pl.BF16, lanes=128, part="PART_EVEN", rounding="R", saturate=False)
             pack, unused = pl.reg.dintlv(bf_lo, bf_hi)
-            _write_p = pl.reg.store(weights, row * 16, pack, all16, block_stride=SPARSE_LANE_HEADS, post_update=True)
+            _write_p = pl.reg.store(nz, row * 16, pack, all16, block_stride=SPARSE_LANE_HEADS + 1, post_update=True)
         pl.reg.mem_bar("VST_VLD")
         new_l = pl.reg.load(den_flat, 0, lanes=64)
         total = pl.reg.add(pl.reg.mul(old_l, alpha, heads), new_l, heads)
         _total = pl.reg.store(den_flat, 0, total, heads)
-    nz: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_weights"), pl.Mem.Vec,
-                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create(
-        [SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Vec)
     return nz
 
 
