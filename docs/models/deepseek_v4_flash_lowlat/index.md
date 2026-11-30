@@ -98,12 +98,14 @@ replicated `wo_a` and `wo_b` inputs have been removed. Callers bind the actual
 generated metadata and regenerate older native artifacts. The standalone
 forward's golden-facing entry retains its full-weight reference inputs.
 
-The prefill options `--prefill-oproj-a-batched` and `--prefill-oproj-b-batched`
-group independent O-projection A and B slabs in one grid while retaining the
-existing GEMM fragments and ordered epilogue. Both are enabled by default for
-prefill when omitted; use `--no-prefill-oproj-a-batched` or
-`--no-prefill-oproj-b-batched` to disable each. Neither changes any decode
-path. See [Prefill](#prefill) for the caller contract.
+The `build.py` prefill build enables `--prefill-oproj-a-batched` and
+`--prefill-oproj-b-batched` by default when omitted, grouping independent
+O-projection A and B slabs in one grid while retaining the existing GEMM
+fragments and ordered epilogue. Use `--no-prefill-oproj-a-batched` or
+`--no-prefill-oproj-b-batched` to disable each in the build; direct
+`load_prefill_programs()` calls default `oproj_a_batched` and `oproj_b_batched`
+to `False` when omitted. Neither changes any decode path. See
+[Prefill](#prefill) for the caller contract.
 
 ## Precision contract
 
@@ -581,13 +583,14 @@ This permits subsequent index scoring and gather to become ready before the
 preceding attention finishes. Generated dependencies establish eligibility;
 actual overlap and wall-time benefit still require device measurements.
 
-The prefill `--prefill-oproj-a-batched` and `--prefill-oproj-b-batched`
-settings are enabled by default when omitted and group independent projection
-blocks in one grid; disable either with `--no-prefill-oproj-a-batched` or
-`--no-prefill-oproj-b-batched`. Group quantization waits for all A fragments,
-and the ordered output epilogue waits for the full B grid. Each block writes
-a disjoint slab and uses the same projection arithmetic and scaling as the
-unbatched path.
+In the `build.py` prefill build, `--prefill-oproj-a-batched` and
+`--prefill-oproj-b-batched` are enabled by default when omitted and group
+independent projection blocks in one grid; disable either with
+`--no-prefill-oproj-a-batched` or `--no-prefill-oproj-b-batched` (direct
+`load_prefill_programs()` calls default both flags to `False` when omitted).
+Group quantization waits for all A fragments, and the ordered output epilogue
+waits for the full B grid. Each block writes a disjoint slab and uses the same
+projection arithmetic and scaling as the unbatched path.
 
 With `--prefill-moe-owner-reduce`, each rank sends contiguous token rows
 to their owner. The owner accumulates the eight FP32 contributions in

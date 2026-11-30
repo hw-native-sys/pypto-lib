@@ -43,6 +43,7 @@ else:
     from decode_shapes import DECODE_BATCH, DECODE_SEQ, BLOCK_SIZE, C4A_COMPRESSOR_BLOCK_SIZE, DECODE_IDX_BLOCK_NUM, IDX_CACHE_MAX_BLOCKS
 if __package__:
     from .decode_compressors import (
+        _legal_boundary_starts,
         build_tensor_specs_indexer,
         compare_compressor_kv,
         compressor_test_indexer as compressor_test,
@@ -52,6 +53,7 @@ if __package__:
     )
 else:
     from decode_compressors import (
+        _legal_boundary_starts,
         build_tensor_specs_indexer,
         compare_compressor_kv,
         compressor_test_indexer as compressor_test,
@@ -296,10 +298,12 @@ def build_tensor_specs(start_pos=None):
         )
 
     def init_default_start_pos():
-        # Canonical CSA start-position set (ratio-4 compressor + indexer + sliding-window + 8k).
-        return csa_decode_start_set(
+        # Canonical CSA start-position set (ratio-4 compressor + indexer + sliding-window + 8k),
+        # legalized for reduced-capacity replay when MAX_SEQ_LEN < 8192 + S.
+        starts = csa_decode_start_set(
             batch=B, seq=S, compress_ratio=COMPRESS_RATIO, state_block_size=COMPRESS_STATE_BLOCK_SIZE
         )
+        return _legal_boundary_starts(starts, COMPRESS_RATIO)
 
     def init_start_pos():
         return resolve_start_positions(
