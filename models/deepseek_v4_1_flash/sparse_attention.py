@@ -9,6 +9,8 @@
 # ci: no-sim
 """Gather sparse attention over packed FP8/FP4 caches with an attention sink."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
 import pypto.language as pl
@@ -695,15 +697,747 @@ def gather_sparse_attention(
     """Select the window-only or compressed schedule using the caller's key count."""
     if compressed_keys == 0:
         attended = attend_window(query, window_indices, window, sink, output, num_tokens)
-    else:
+    elif LOCAL_H == 64 and compressed_keys == INDEX_TOPK:
         attended = _attend_compressed(
+            query, window_indices, window, compressed_indices, compressed, sink, output, num_tokens, compressed_keys,
+        )
+    else:
+        attended = _attend_compressed_cpp(
             query, window_indices, window, compressed_indices, compressed, sink, output, num_tokens, compressed_keys,
         )
     return attended
 
 
+# CCE-aligned compressed sparse attention.
+SPARSE_PART_TILE = 128
+SPARSE_LANE_KEYS = 64
+SPARSE_RAW_ROWS = 32
+SPARSE_DECODE_ROWS = 16
+SPARSE_LANE_HEADS = LOCAL_H // 2
+SPARSE_PV_COLS = 256
+SPARSE_KV_SLOTS = 3
+SPARSE_WINDOW_ROWS_DYN = pl.DynVar("sparse_window_rows")
+SPARSE_COMPRESSED_ROWS_DYN = pl.DynVar("sparse_compressed_rows")
+SPARSE_QUERY_ROWS_DYN = pl.DynVar("sparse_query_rows")
+
+
 @pl.jit.inline(auto_scope=False)
-def _attend_compressed(
+def _sparse_signal_both(event: pl.Scalar[pl.INDEX], pipe: pl.constexpr):
+    pl.system.set_intra_block(pl.cast(event, pl.INT32), pipe=pipe)
+    pl.system.set_intra_block(pl.cast(event + 16, pl.INT32), pipe=pipe)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_wait_both(event: pl.Scalar[pl.INDEX], pipe: pl.constexpr):
+    pl.system.wait_intra_block(pl.cast(event, pl.INT32), pipe=pipe)
+    pl.system.wait_intra_block(pl.cast(event + 16, pl.INT32), pipe=pipe)
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _sparse_compressed_cube(
+    query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
+    output: pl.Out[pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    num_tokens: pl.Scalar[pl.INT32], parts: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True})
+    p: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_p"), pl.Mem.Mat] = pl.tile.create(
+        [LOCAL_H, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Mat)
+    score: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.FP32, pl.MemRef("compressed_score"), pl.Mem.Vec] = pl.tile.create(
+        [SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    pv_lo: pl.Tile[[2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, pl.MemRef("compressed_pv_lo"), pl.Mem.Vec] = pl.tile.create(
+        [2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, target_memory=pl.Mem.Vec)
+    pv_hi: pl.Tile[[2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, pl.MemRef("compressed_pv_hi"), pl.Mem.Vec] = pl.tile.create(
+        [2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, target_memory=pl.Mem.Vec)
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    queries = (num_tokens - worker + workers - 1) // workers
+    if queries > 0:
+        for event in pl.range(8):
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, event)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+        for i in pl.range(SPARSE_KV_SLOTS):
+            _sparse_signal_both(i, pl.PipeType.MTE1)
+        _sparse_signal_both(3, pl.PipeType.MTE1)
+        for qindex in pl.range(queries):
+            token = worker + qindex * workers
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+            q = pl.tile.load(query, [token * LOCAL_H, 0], [LOCAL_H, HEAD_DIM], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
+            for part in pl.range(parts):
+                ordinal = qindex * parts + part
+                slot = ordinal % SPARSE_KV_SLOTS
+                kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[slot], pl.Mem.Mat] = pl.tile.create(
+                    [SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+                _sparse_wait_both(slot + 4, pl.PipeType.MTE1)
+                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+                key = pl.tile.transpose_view(kv)
+                stage = 0 % 4
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage)
+                left: pl.Tile[[LOCAL_H, 64], pl.BF16, pl.MemRef("qk_left", slots=4)[stage], pl.Mem.Left] = pl.tile.extract(
+                    q, 0, 0 * 64, [LOCAL_H, 64], target_memory=pl.Mem.Left)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage + 4)
+                right: pl.Tile[[64, SPARSE_PART_TILE], pl.BF16, pl.MemRef("sparse_right", slots=4)[stage], pl.Mem.Right] = pl.tile.extract(
+                    key, 0 * 64, 0, [64, SPARSE_PART_TILE], target_memory=pl.Mem.Right)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage + 4)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage + 4)
+                acc: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.FP32, pl.MemRef("qk_acc"), pl.Mem.Acc] = pl.tile.matmul(left, right, acc_phase=pl.AccPhase.Partial)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0 % 4)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0 % 4 + 4)
+                for chunk in pl.unroll(1, 7):
+                    stage = chunk % 4
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage)
+                    left: pl.Tile[[LOCAL_H, 64], pl.BF16, pl.MemRef("qk_left", slots=4)[stage], pl.Mem.Left] = pl.tile.extract(
+                        q, 0, chunk * 64, [LOCAL_H, 64], target_memory=pl.Mem.Left)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage + 4)
+                    right: pl.Tile[[64, SPARSE_PART_TILE], pl.BF16, pl.MemRef("sparse_right", slots=4)[stage], pl.Mem.Right] = pl.tile.extract(
+                        key, chunk * 64, 0, [64, SPARSE_PART_TILE], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage + 4)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage + 4)
+                    acc = pl.tile.matmul_acc(acc, left, right, acc_phase=pl.AccPhase.Partial)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, chunk % 4)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, chunk % 4 + 4)
+                stage = 7 % 4
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage)
+                left: pl.Tile[[LOCAL_H, 64], pl.BF16, pl.MemRef("qk_left", slots=4)[stage], pl.Mem.Left] = pl.tile.extract(
+                    q, 0, 7 * 64, [LOCAL_H, 64], target_memory=pl.Mem.Left)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage + 4)
+                right: pl.Tile[[64, SPARSE_PART_TILE], pl.BF16, pl.MemRef("sparse_right", slots=4)[stage], pl.Mem.Right] = pl.tile.extract(
+                    key, 7 * 64, 0, [64, SPARSE_PART_TILE], target_memory=pl.Mem.Right)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage + 4)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage + 4)
+                acc = pl.tile.matmul_acc(acc, left, right, acc_phase=pl.AccPhase.Final)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 7 % 4)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 7 % 4 + 4)
+                _sparse_wait_both(12, pl.PipeType.FIX)
+                pl.system.tpush_to_aiv(acc, split=1, dst=score, st_phase=pl.STPhase.Final)
+                _sparse_signal_both(13, pl.PipeType.FIX)
+                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+                if ordinal > 0:
+                    previous = (ordinal - 1) % SPARSE_KV_SLOTS
+                    previous_kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[previous], pl.Mem.Mat] = pl.tile.create(
+                        [SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+                    _sparse_wait_both(7, pl.PipeType.MTE1)
+                    p_stage = (ordinal - 1) % 4
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, p_stage)
+                    pv_weights: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.MemRef("qk_left", slots=4)[p_stage], pl.Mem.Left] = pl.tile.extract(p, 0, 0, [LOCAL_H, SPARSE_PART_TILE], target_memory=pl.Mem.Left)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, p_stage)
+                    _sparse_signal_both(3, pl.PipeType.MTE1)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, p_stage)
+                    pv_rows = SPARSE_LANE_HEADS
+                    if (ordinal - 1) % parts == 0:
+                        pv_rows = 0
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+                    pv_value_0: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[0], pl.Mem.Right] = pl.tile.extract(
+                        previous_kv, 0, 0, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 4)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 4)
+                    pl.system.get_buf(14, pipe=pl.PipeType.M)
+                    pv_acc_0: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[0], pl.Mem.Acc] = pl.tile.matmul(pv_weights, pv_value_0)
+                    pl.system.rls_buf(14, pipe=pl.PipeType.M)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+                    _sparse_wait_both(8, pl.PipeType.FIX)
+                    pl.system.get_buf(14, pipe=pl.PipeType.FIX)
+                    pl.system.tpush_to_aiv(pv_acc_0, split=1, dst=pv_lo, offset=[pv_rows, 0])
+                    pl.system.rls_buf(14, pipe=pl.PipeType.FIX)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5)
+                    pv_value_1: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[1], pl.Mem.Right] = pl.tile.extract(
+                        previous_kv, 0, 64, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 5)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 5)
+                    pl.system.get_buf(15, pipe=pl.PipeType.M)
+                    pv_acc_1: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[1], pl.Mem.Acc] = pl.tile.matmul(pv_weights, pv_value_1)
+                    pl.system.rls_buf(15, pipe=pl.PipeType.M)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5)
+                    pl.system.get_buf(15, pipe=pl.PipeType.FIX)
+                    pl.system.tpush_to_aiv(pv_acc_1, split=1, dst=pv_lo, offset=[pv_rows, 64])
+                    pl.system.rls_buf(15, pipe=pl.PipeType.FIX)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 6)
+                    pv_value_2: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[2], pl.Mem.Right] = pl.tile.extract(
+                        previous_kv, 0, 128, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 6)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 6)
+                    pl.system.get_buf(16, pipe=pl.PipeType.M)
+                    pv_acc_2: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[2], pl.Mem.Acc] = pl.tile.matmul(pv_weights, pv_value_2)
+                    pl.system.rls_buf(16, pipe=pl.PipeType.M)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 6)
+                    pl.system.get_buf(16, pipe=pl.PipeType.FIX)
+                    pl.system.tpush_to_aiv(pv_acc_2, split=1, dst=pv_lo, offset=[pv_rows, 128])
+                    pl.system.rls_buf(16, pipe=pl.PipeType.FIX)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 7)
+                    pv_value_3: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[3], pl.Mem.Right] = pl.tile.extract(
+                        previous_kv, 0, 192, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 7)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 7)
+                    pl.system.get_buf(17, pipe=pl.PipeType.M)
+                    pv_acc_3: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[3], pl.Mem.Acc] = pl.tile.matmul(pv_weights, pv_value_3)
+                    pl.system.rls_buf(17, pipe=pl.PipeType.M)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 7)
+                    pl.system.get_buf(17, pipe=pl.PipeType.FIX)
+                    pl.system.tpush_to_aiv(pv_acc_3, split=1, dst=pv_lo, offset=[pv_rows, 192])
+                    pl.system.rls_buf(17, pipe=pl.PipeType.FIX)
+                    _sparse_signal_both(10, pl.PipeType.FIX)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+                    pv_value_4: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[0], pl.Mem.Right] = pl.tile.extract(
+                        previous_kv, 0, 256, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 4)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 4)
+                    pl.system.get_buf(18, pipe=pl.PipeType.M)
+                    pv_acc_4: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[4], pl.Mem.Acc] = pl.tile.matmul(pv_weights, pv_value_4)
+                    pl.system.rls_buf(18, pipe=pl.PipeType.M)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+                    _sparse_wait_both(9, pl.PipeType.FIX)
+                    pl.system.get_buf(18, pipe=pl.PipeType.FIX)
+                    pl.system.tpush_to_aiv(pv_acc_4, split=1, dst=pv_hi, offset=[pv_rows, 0])
+                    pl.system.rls_buf(18, pipe=pl.PipeType.FIX)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5)
+                    pv_value_5: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[1], pl.Mem.Right] = pl.tile.extract(
+                        previous_kv, 0, 320, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 5)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 5)
+                    pl.system.get_buf(19, pipe=pl.PipeType.M)
+                    pv_acc_5: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[5], pl.Mem.Acc] = pl.tile.matmul(pv_weights, pv_value_5)
+                    pl.system.rls_buf(19, pipe=pl.PipeType.M)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5)
+                    pl.system.get_buf(19, pipe=pl.PipeType.FIX)
+                    pl.system.tpush_to_aiv(pv_acc_5, split=1, dst=pv_hi, offset=[pv_rows, 64])
+                    pl.system.rls_buf(19, pipe=pl.PipeType.FIX)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 6)
+                    pv_value_6: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[2], pl.Mem.Right] = pl.tile.extract(
+                        previous_kv, 0, 384, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 6)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 6)
+                    pl.system.get_buf(20, pipe=pl.PipeType.M)
+                    pv_acc_6: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[6], pl.Mem.Acc] = pl.tile.matmul(pv_weights, pv_value_6)
+                    pl.system.rls_buf(20, pipe=pl.PipeType.M)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 6)
+                    pl.system.get_buf(20, pipe=pl.PipeType.FIX)
+                    pl.system.tpush_to_aiv(pv_acc_6, split=1, dst=pv_hi, offset=[pv_rows, 128])
+                    pl.system.rls_buf(20, pipe=pl.PipeType.FIX)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 7)
+                    pv_value_7: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[3], pl.Mem.Right] = pl.tile.extract(
+                        previous_kv, 0, 448, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 7)
+                    _sparse_signal_both(previous, pl.PipeType.MTE1)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 7)
+                    pl.system.get_buf(21, pipe=pl.PipeType.M)
+                    pv_acc_7: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[7], pl.Mem.Acc] = pl.tile.matmul(pv_weights, pv_value_7)
+                    pl.system.rls_buf(21, pipe=pl.PipeType.M)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 7)
+                    pl.system.get_buf(21, pipe=pl.PipeType.FIX)
+                    pl.system.tpush_to_aiv(pv_acc_7, split=1, dst=pv_hi, offset=[pv_rows, 192])
+                    pl.system.rls_buf(21, pipe=pl.PipeType.FIX)
+                    _sparse_signal_both(11, pl.PipeType.FIX)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, p_stage)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+        last = (queries * parts - 1) % SPARSE_KV_SLOTS
+        last_kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[last], pl.Mem.Mat] = pl.tile.create(
+            [SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+        _sparse_wait_both(7, pl.PipeType.MTE1)
+        final_p_stage = (queries * parts - 1) % 4
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, final_p_stage)
+        final_p: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.MemRef("qk_left", slots=4)[final_p_stage], pl.Mem.Left] = pl.tile.extract(p, 0, 0, [LOCAL_H, SPARSE_PART_TILE], target_memory=pl.Mem.Left)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, final_p_stage)
+        _sparse_signal_both(3, pl.PipeType.MTE1)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, final_p_stage)
+        pv_rows = SPARSE_LANE_HEADS
+        if parts == 1:
+            pv_rows = 0
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+        pv_value_0: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[0], pl.Mem.Right] = pl.tile.extract(
+            last_kv, 0, 0, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 4)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 4)
+        pl.system.get_buf(14, pipe=pl.PipeType.M)
+        pv_acc_0: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[0], pl.Mem.Acc] = pl.tile.matmul(final_p, pv_value_0)
+        pl.system.rls_buf(14, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+        _sparse_wait_both(8, pl.PipeType.FIX)
+        pl.system.get_buf(14, pipe=pl.PipeType.FIX)
+        pl.system.tpush_to_aiv(pv_acc_0, split=1, dst=pv_lo, offset=[pv_rows, 0])
+        pl.system.rls_buf(14, pipe=pl.PipeType.FIX)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5)
+        pv_value_1: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[1], pl.Mem.Right] = pl.tile.extract(
+            last_kv, 0, 64, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 5)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 5)
+        pl.system.get_buf(15, pipe=pl.PipeType.M)
+        pv_acc_1: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[1], pl.Mem.Acc] = pl.tile.matmul(final_p, pv_value_1)
+        pl.system.rls_buf(15, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5)
+        pl.system.get_buf(15, pipe=pl.PipeType.FIX)
+        pl.system.tpush_to_aiv(pv_acc_1, split=1, dst=pv_lo, offset=[pv_rows, 64])
+        pl.system.rls_buf(15, pipe=pl.PipeType.FIX)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 6)
+        pv_value_2: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[2], pl.Mem.Right] = pl.tile.extract(
+            last_kv, 0, 128, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 6)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 6)
+        pl.system.get_buf(16, pipe=pl.PipeType.M)
+        pv_acc_2: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[2], pl.Mem.Acc] = pl.tile.matmul(final_p, pv_value_2)
+        pl.system.rls_buf(16, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 6)
+        pl.system.get_buf(16, pipe=pl.PipeType.FIX)
+        pl.system.tpush_to_aiv(pv_acc_2, split=1, dst=pv_lo, offset=[pv_rows, 128])
+        pl.system.rls_buf(16, pipe=pl.PipeType.FIX)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 7)
+        pv_value_3: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[3], pl.Mem.Right] = pl.tile.extract(
+            last_kv, 0, 192, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 7)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 7)
+        pl.system.get_buf(17, pipe=pl.PipeType.M)
+        pv_acc_3: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[3], pl.Mem.Acc] = pl.tile.matmul(final_p, pv_value_3)
+        pl.system.rls_buf(17, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 7)
+        pl.system.get_buf(17, pipe=pl.PipeType.FIX)
+        pl.system.tpush_to_aiv(pv_acc_3, split=1, dst=pv_lo, offset=[pv_rows, 192])
+        pl.system.rls_buf(17, pipe=pl.PipeType.FIX)
+        _sparse_signal_both(10, pl.PipeType.FIX)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+        pv_value_4: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[0], pl.Mem.Right] = pl.tile.extract(
+            last_kv, 0, 256, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 4)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 4)
+        pl.system.get_buf(18, pipe=pl.PipeType.M)
+        pv_acc_4: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[4], pl.Mem.Acc] = pl.tile.matmul(final_p, pv_value_4)
+        pl.system.rls_buf(18, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+        _sparse_wait_both(9, pl.PipeType.FIX)
+        pl.system.get_buf(18, pipe=pl.PipeType.FIX)
+        pl.system.tpush_to_aiv(pv_acc_4, split=1, dst=pv_hi, offset=[pv_rows, 0])
+        pl.system.rls_buf(18, pipe=pl.PipeType.FIX)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5)
+        pv_value_5: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[1], pl.Mem.Right] = pl.tile.extract(
+            last_kv, 0, 320, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 5)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 5)
+        pl.system.get_buf(19, pipe=pl.PipeType.M)
+        pv_acc_5: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[5], pl.Mem.Acc] = pl.tile.matmul(final_p, pv_value_5)
+        pl.system.rls_buf(19, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5)
+        pl.system.get_buf(19, pipe=pl.PipeType.FIX)
+        pl.system.tpush_to_aiv(pv_acc_5, split=1, dst=pv_hi, offset=[pv_rows, 64])
+        pl.system.rls_buf(19, pipe=pl.PipeType.FIX)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 6)
+        pv_value_6: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[2], pl.Mem.Right] = pl.tile.extract(
+            last_kv, 0, 384, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 6)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 6)
+        pl.system.get_buf(20, pipe=pl.PipeType.M)
+        pv_acc_6: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[6], pl.Mem.Acc] = pl.tile.matmul(final_p, pv_value_6)
+        pl.system.rls_buf(20, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 6)
+        pl.system.get_buf(20, pipe=pl.PipeType.FIX)
+        pl.system.tpush_to_aiv(pv_acc_6, split=1, dst=pv_hi, offset=[pv_rows, 128])
+        pl.system.rls_buf(20, pipe=pl.PipeType.FIX)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 7)
+        pv_value_7: pl.Tile[[SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=4)[3], pl.Mem.Right] = pl.tile.extract(
+            last_kv, 0, 448, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 7)
+        _sparse_signal_both(last, pl.PipeType.MTE1)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 7)
+        pl.system.get_buf(21, pipe=pl.PipeType.M)
+        pv_acc_7: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[7], pl.Mem.Acc] = pl.tile.matmul(final_p, pv_value_7)
+        pl.system.rls_buf(21, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 7)
+        pl.system.get_buf(21, pipe=pl.PipeType.FIX)
+        pl.system.tpush_to_aiv(pv_acc_7, split=1, dst=pv_hi, offset=[pv_rows, 192])
+        pl.system.rls_buf(21, pipe=pl.PipeType.FIX)
+        _sparse_signal_both(11, pl.PipeType.FIX)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, final_p_stage)
+        for event in pl.range(8):
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, event)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+        _sparse_wait_both(12, pl.PipeType.FIX)
+        _sparse_wait_both(8, pl.PipeType.FIX)
+        _sparse_wait_both(9, pl.PipeType.FIX)
+        _sparse_wait_both(15, pl.PipeType.MTE1)
+        _sparse_signal_both(14, pl.PipeType.FIX)
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_gather_raw(cache: pl.Tensor, index_tensor: pl.Tensor, token: pl.Scalar[pl.INDEX], key_offset: pl.Scalar[pl.INDEX], row_bytes: pl.constexpr):
+    """Combine arithmetic index runs; masked rows use a harmless in-bounds source."""
+    raw = pl.tile.create([SPARSE_RAW_ROWS, row_bytes], pl.UINT8, target_memory=pl.Mem.Vec)
+    first = pl.tensor.read(index_tensor, [token, key_offset])
+    second = pl.tensor.read(index_tensor, [token, key_offset + 1])
+    step = pl.cast(second, pl.INDEX) - pl.cast(first, pl.INDEX)
+    strided = first >= 0 and step > 0
+    for i in pl.range(2, SPARSE_RAW_ROWS):
+        if strided:
+            index = pl.tensor.read(index_tensor, [token, key_offset + i])
+            strided = pl.cast(index, pl.INDEX) == pl.cast(first, pl.INDEX) + i * step
+    if strided:
+        source = pl.tensor.view(cache, [SPARSE_RAW_ROWS, row_bytes], offsets=[pl.cast(first, pl.INDEX), 0], steps=[step, 1])
+        raw = pl.tile.load(source, [0, 0], [SPARSE_RAW_ROWS, row_bytes])
+    else:
+        for row in pl.range(0, SPARSE_RAW_ROWS, 2):
+            a = pl.tensor.read(index_tensor, [token, key_offset + row])
+            b = pl.tensor.read(index_tensor, [token, key_offset + row + 1])
+            lo = pl.min(a, b)
+            hi = pl.max(a, b)
+            if lo >= 0 and hi > lo:
+                source_pair = pl.tensor.view(cache, [2, row_bytes], offsets=[pl.cast(lo, pl.INDEX), 0], steps=[pl.cast(hi - lo, pl.INDEX), 1])
+                raw = pl.tile.gather_row(raw, source_pair, [row, 0], [0, 0], [2, row_bytes])
+            else:
+                if a >= 0:
+                    raw = pl.tile.gather_row(raw, cache, [row, 0], [pl.cast(a, pl.INDEX), 0], [1, row_bytes])
+                if b >= 0:
+                    raw = pl.tile.gather_row(raw, cache, [row + 1, 0], [pl.cast(b, pl.INDEX), 0], [1, row_bytes])
+    return raw
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_decode_chunk(raw: pl.Tile[[SPARSE_DECODE_ROWS, row_bytes], pl.UINT8, pl.Mem.Vec],
+                         ids: pl.Tile[[1, SPARSE_PART_TILE], pl.INT32, pl.Mem.Vec],
+                         key_offset: pl.Scalar[pl.INDEX], fp4: pl.constexpr, row_bytes: pl.constexpr):
+    """Reference decode_nz: UNPK4 + native VCVT + scale/mask + direct NZ VSSTB."""
+    raw_flat = pl.tile.reshape(raw, [SPARSE_DECODE_ROWS * row_bytes])
+    scale_flat = pl.tile.reshape(pl.tile.reinterpret_view(raw, pl.UINT16), [SPARSE_DECODE_ROWS * row_bytes // 2])
+    ids_flat = pl.tile.reshape(ids, [SPARSE_PART_TILE])
+    storage: pl.Tile[[SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, pl.MemRef("sparse_decode_nz"), pl.Mem.Vec] = pl.tile.create(
+        [SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Vec)
+    flat = pl.tile.reshape(storage, [SPARSE_DECODE_ROWS * HEAD_DIM])
+    with pl.reg_scope(native=True, auto_sync=False):
+        all8 = pl.reg.full_mask(lanes=256)
+        all16 = pl.reg.full_mask(lanes=128)
+        all32 = pl.reg.full_mask(lanes=64)
+        zero = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+        if not fp4:
+            positions = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+            group = pl.reg.shift_rights(positions, 5, all16)
+        for row in pl.hardware_loop(SPARSE_DECODE_ROWS):
+            index = pl.reg.load(ids_flat, key_offset + row, dtype=pl.INT32, lanes=64, dist="BRC_B32")
+            valid = pl.reg.compares(index, 0, all32, predicate="ge")
+            for chunk in pl.hardware_loop(4):
+                if fp4:
+                    native4 = pl.reg.load(raw_flat, row * row_bytes + chunk * 64, dtype=pl.FP4E2M1X2, lanes=256, dist="UNPK4")
+                    packed = pl.reg.convert(native4, all8, dtype=pl.BF16, lanes=128, part="PART_P0")
+                    scales = pl.reg.load(scale_flat, row * (row_bytes // 2) + 128 + chunk * 8, dtype=pl.BF16, lanes=128, dist="E2B_B16")
+                else:
+                    native0 = pl.reg.load(raw_flat, row * row_bytes + chunk * 128, dtype=pl.FP8E4M3FN, lanes=256, dist="UNPK4")
+                    native1 = pl.reg.load(raw_flat, row * row_bytes + chunk * 128 + 64, dtype=pl.FP8E4M3FN, lanes=256, dist="UNPK4")
+                    x0 = pl.reg.convert(native0, all8, dtype=pl.FP32, lanes=64, part="PART_P0")
+                    x1 = pl.reg.convert(native1, all8, dtype=pl.FP32, lanes=64, part="PART_P0")
+                    b0 = pl.reg.convert(x0, all32, dtype=pl.BF16, lanes=128, part="PART_EVEN", rounding="R", saturate=False)
+                    b1 = pl.reg.convert(x1, all32, dtype=pl.BF16, lanes=128, part="PART_EVEN", rounding="R", saturate=False)
+                    packed, unused = pl.reg.dintlv(b0, b1)
+                    groups = pl.reg.gather(scale_flat, group, all16, row * (row_bytes // 2) + 256 + chunk * 4)
+                    scales = pl.reg.interpret_cast(groups, dtype=pl.BF16)
+                scaled = pl.reg.mul(packed, scales, all16)
+                selected = pl.reg.select(valid, pl.reg.interpret_cast(scaled, dtype=pl.UINT32), zero)
+                value = pl.reg.interpret_cast(selected, dtype=pl.BF16)
+                destination = row * 16 + chunk * SPARSE_DECODE_ROWS * 128
+                _write = pl.reg.store(flat, destination, value, all16, block_stride=SPARSE_DECODE_ROWS, post_update=True)
+    nz: pl.Tile[[SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, pl.MemRef("sparse_decode_nz"), pl.Mem.Vec,
+                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create(
+        [SPARSE_DECODE_ROWS, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Vec)
+    return nz
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_publish_kv(cache: pl.Tensor, ids: pl.Tile[[1, SPARSE_PART_TILE], pl.INT32, pl.Mem.Vec],
+                       index_tensor: pl.Tensor, token: pl.Scalar[pl.INDEX], index_column: pl.Scalar[pl.INDEX],
+                       kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+                       lane: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
+    for chunk in pl.range(SPARSE_LANE_KEYS // SPARSE_RAW_ROWS):
+        offset = lane * SPARSE_LANE_KEYS + chunk * SPARSE_RAW_ROWS
+        if fp4:
+            raw4 = _sparse_gather_raw(cache, index_tensor, token, index_column + offset, COMPRESSED_CACHE_BYTES)
+            for half4 in pl.unroll(2):
+                packed4 = pl.tile.slice(raw4, [SPARSE_DECODE_ROWS, COMPRESSED_CACHE_BYTES], [half4 * SPARSE_DECODE_ROWS, 0])
+                decoded4 = _sparse_decode_chunk(packed4, ids, offset + half4 * SPARSE_DECODE_ROWS, True, COMPRESSED_CACHE_BYTES)
+                kv = pl.tile.assemble(kv, decoded4, [offset + half4 * SPARSE_DECODE_ROWS, 0])
+        else:
+            raw8 = _sparse_gather_raw(cache, index_tensor, token, index_column + offset, WINDOW_CACHE_BYTES)
+            for half8 in pl.unroll(2):
+                packed8 = pl.tile.slice(raw8, [SPARSE_DECODE_ROWS, WINDOW_CACHE_BYTES], [half8 * SPARSE_DECODE_ROWS, 0])
+                decoded8 = _sparse_decode_chunk(packed8, ids, offset + half8 * SPARSE_DECODE_ROWS, False, WINDOW_CACHE_BYTES)
+                kv = pl.tile.assemble(kv, decoded8, [offset + half8 * SPARSE_DECODE_ROWS, 0])
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_online_softmax(score: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.FP32, pl.Mem.Vec], ids: pl.Tile[[1, SPARSE_PART_TILE], pl.INT32, pl.Mem.Vec], old_max: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], old_den: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], correction: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec]):
+    """Two register passes of the online softmax, with the original BF16 P boundary."""
+    weight_storage: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_weights"), pl.Mem.Vec] = pl.tile.create(
+        [SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Vec)
+    maximum = old_max
+    denominator = old_den
+    ids_flat = pl.tile.reshape(ids, [SPARSE_PART_TILE])
+    scores = pl.tile.reshape(score, [SPARSE_LANE_HEADS * SPARSE_PART_TILE])
+    weights = pl.tile.reshape(weight_storage, [SPARSE_LANE_HEADS * SPARSE_PART_TILE])
+    max_flat = pl.tile.reshape(maximum, [64])
+    den_flat = pl.tile.reshape(denominator, [64])
+    alpha_flat = pl.tile.reshape(correction, [64])
+    prior_max = pl.tile.reshape(old_max, [64])
+    prior_den = pl.tile.reshape(old_den, [64])
+    with pl.reg_scope(native=True, auto_sync=False):
+        full = pl.reg.full_mask(lanes=64)
+        heads = pl.reg.active_mask(SPARSE_LANE_HEADS, lanes=64)
+        one = pl.reg.active_mask(1, lanes=64)
+        all16 = pl.reg.full_mask(lanes=128)
+        first_lane = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+        valid_lo = pl.reg.compares(pl.reg.load(ids_flat, 0, lanes=64), 0, full, predicate="ge")
+        valid_hi = pl.reg.compares(pl.reg.load(ids_flat, 64, lanes=64), 0, full, predicate="ge")
+        invalid = pl.reg.broadcast(-1e30, lanes=64, dtype=pl.FP32)
+        old_m = pl.reg.load(prior_max, 0, lanes=64)
+        old_l = pl.reg.load(prior_den, 0, lanes=64)
+        pl.reg.mem_bar("VLD_VST")
+        for row in pl.hardware_loop(SPARSE_LANE_HEADS):
+            lo = pl.reg.muls(pl.reg.load(scores, row * SPARSE_PART_TILE, lanes=64), SCALE, full)
+            hi = pl.reg.muls(pl.reg.load(scores, row * SPARSE_PART_TILE + 64, lanes=64), SCALE, full)
+            lo = pl.reg.select(valid_lo, lo, invalid)
+            hi = pl.reg.select(valid_hi, hi, invalid)
+            row_max = pl.reg.reduce_max(pl.reg.maximum(lo, hi, full), full)
+            row_max = pl.reg.gather_lanes(row_max, first_lane)
+            old = pl.reg.load(prior_max, row, lanes=64, dist="BRC_B32")
+            next_max = pl.reg.maximum(row_max, old, full)
+            _write_max = pl.reg.store(max_flat, row, next_max, one, dist="ONEPT_B32")
+        pl.reg.mem_bar("VST_VLD")
+        next_m = pl.reg.load(max_flat, 0, lanes=64)
+        alpha = pl.reg.exp(pl.reg.sub(old_m, next_m, heads), heads)
+        _write_alpha = pl.reg.store(alpha_flat, 0, alpha, heads)
+        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        for row in pl.hardware_loop(SPARSE_LANE_HEADS):
+            lo = pl.reg.muls(pl.reg.load(scores, row * SPARSE_PART_TILE, lanes=64), SCALE, full)
+            hi = pl.reg.muls(pl.reg.load(scores, row * SPARSE_PART_TILE + 64, lanes=64), SCALE, full)
+            lo = pl.reg.select(valid_lo, lo, invalid)
+            hi = pl.reg.select(valid_hi, hi, invalid)
+            mx = pl.reg.load(max_flat, row, lanes=64, dist="BRC_B32")
+            prob_lo = pl.reg.exp(pl.reg.sub(lo, mx, full), full)
+            prob_hi = pl.reg.exp(pl.reg.sub(hi, mx, full), full)
+            prob_lo = pl.reg.select(valid_lo, prob_lo, zero)
+            prob_hi = pl.reg.select(valid_hi, prob_hi, zero)
+            sum_lo = pl.reg.reduce_sum(prob_lo, full, reassoc=True)
+            sum_hi = pl.reg.reduce_sum(prob_hi, full, reassoc=True)
+            tile_sum = pl.reg.add(sum_lo, sum_hi, one)
+            _write_den = pl.reg.store(den_flat, row, tile_sum, one, dist="ONEPT_B32")
+            bf_lo = pl.reg.convert(prob_lo, full, dtype=pl.BF16, lanes=128, part="PART_EVEN", rounding="R", saturate=False)
+            bf_hi = pl.reg.convert(prob_hi, full, dtype=pl.BF16, lanes=128, part="PART_EVEN", rounding="R", saturate=False)
+            pack, unused = pl.reg.dintlv(bf_lo, bf_hi)
+            _write_p = pl.reg.store(weights, row * 16, pack, all16, block_stride=SPARSE_LANE_HEADS, post_update=True)
+        pl.reg.mem_bar("VST_VLD")
+        new_l = pl.reg.load(den_flat, 0, lanes=64)
+        total = pl.reg.add(pl.reg.mul(old_l, alpha, heads), new_l, heads)
+        _total = pl.reg.store(den_flat, 0, total, heads)
+    nz: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_weights"), pl.Mem.Vec,
+                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create(
+        [SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Vec)
+    return nz
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_normalize(maximum: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], denominator: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], sink: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], multiplier: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec]):
+    mf = pl.tile.reshape(maximum, [64])
+    df = pl.tile.reshape(denominator, [64])
+    sf = pl.tile.reshape(sink, [64])
+    nf = pl.tile.reshape(multiplier, [64])
+    with pl.reg_scope(native=True, auto_sync=False):
+        mask = pl.reg.active_mask(SPARSE_LANE_HEADS, lanes=64)
+        m = pl.reg.load(mf, 0, lanes=64)
+        d = pl.reg.load(df, 0, lanes=64)
+        s = pl.reg.load(sf, 0, lanes=64)
+        highest = pl.reg.maximum(m, s, mask)
+        corr = pl.reg.exp(pl.reg.sub(m, highest, mask), mask)
+        d = pl.reg.mul(d, corr, mask)
+        s = pl.reg.exp(pl.reg.sub(s, highest, mask), mask)
+        denom = pl.reg.add(d, s, mask)
+        norm = pl.reg.div(corr, denom, mask)
+        _write = pl.reg.store(nf, 0, norm, mask)
+    return multiplier
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_update_channel(mailbox: pl.Tile[[2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, pl.Mem.Vec], alpha: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], norm: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+                           output: pl.Tensor, row_start: pl.Scalar[pl.INDEX], col_start: pl.constexpr,
+                           first: pl.Scalar[pl.BOOL], last: pl.Scalar[pl.BOOL], channel: pl.constexpr):
+    """Online PV accumulation and final sink normalization in a single VF."""
+    pl.system.wait_intra_block(10 + channel, pipe=pl.PipeType.V)
+    pl.tile.mark_remote_written(mailbox)
+    previous = pl.tile.slice(mailbox, [SPARSE_LANE_HEADS, SPARSE_PV_COLS], [0, 0])
+    current = pl.tile.slice(mailbox, [SPARSE_LANE_HEADS, SPARSE_PV_COLS], [SPARSE_LANE_HEADS, 0])
+    curr = pl.tile.reshape(current, [SPARSE_LANE_HEADS * SPARSE_PV_COLS])
+    prev = pl.tile.reshape(previous, [SPARSE_LANE_HEADS * SPARSE_PV_COLS])
+    af = pl.tile.reshape(alpha, [64])
+    nf = pl.tile.reshape(norm, [64])
+    if last:
+        bf16_storage = pl.tile.reinterpret_view(current, pl.BF16)
+        half_storage = pl.tile.slice(bf16_storage, [SPARSE_LANE_HEADS // 2, SPARSE_PV_COLS * 2], [0, 0])
+        result = pl.tile.reshape(half_storage, [SPARSE_LANE_HEADS, SPARSE_PV_COLS])
+        rf = pl.tile.reshape(result, [SPARSE_LANE_HEADS * SPARSE_PV_COLS])
+        with pl.reg_scope(native=True, auto_sync=False):
+            all32 = pl.reg.full_mask(lanes=64)
+            for row in pl.hardware_loop(SPARSE_LANE_HEADS):
+                norm_reg = pl.reg.load(nf, row, lanes=64, dist="BRC_B32")
+                corr = pl.reg.load(af, row, lanes=64, dist="BRC_B32")
+                for col in pl.hardware_loop(4):
+                    offset = row * SPARSE_PV_COLS + col * 64
+                    value = pl.reg.load(curr, offset, lanes=64)
+                    old = pl.reg.load(prev, offset, lanes=64)
+                    value = pl.reg.add(pl.reg.mul(old, corr, all32), value, all32)
+                    value = pl.reg.mul(value, norm_reg, all32)
+                    converted = pl.reg.convert(value, all32, dtype=pl.BF16, lanes=128, part="PART_EVEN", rounding="R", saturate=False)
+                    _write = pl.reg.store(rf, offset, converted, all32, dist="PK_B32")
+        pl.tile.store(result, [row_start, col_start], output)
+    elif not first:
+        with pl.reg_scope(native=True, auto_sync=False):
+            acc_all32 = pl.reg.full_mask(lanes=64)
+            for acc_row in pl.hardware_loop(SPARSE_LANE_HEADS):
+                acc_corr = pl.reg.load(af, acc_row, lanes=64, dist="BRC_B32")
+                for acc_col in pl.hardware_loop(4):
+                    acc_offset = acc_row * SPARSE_PV_COLS + acc_col * 64
+                    acc_value = pl.reg.load(curr, acc_offset, lanes=64)
+                    acc_old = pl.reg.load(prev, acc_offset, lanes=64)
+                    acc_value = pl.reg.add(pl.reg.mul(acc_old, acc_corr, acc_all32), acc_value, acc_all32)
+                    _write_acc = pl.reg.store(prev, acc_offset, acc_value, acc_all32)
+    pl.system.set_intra_block(8 + channel, pipe=pl.PipeType.V)
+    return mailbox
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _sparse_compressed_vector(
+    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_indices: pl.Tensor[[T_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
+    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
+    output: pl.Out[pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    num_tokens: pl.Scalar[pl.INT32], parts: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE, "dual_aiv_dispatch": True})
+    p: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_p"), pl.Mem.Mat] = pl.tile.create(
+        [LOCAL_H, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Mat)
+    score: pl.Tile[[SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.FP32, pl.MemRef("compressed_score"), pl.Mem.Vec] = pl.tile.create(
+        [SPARSE_LANE_HEADS, SPARSE_PART_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    pv_lo: pl.Tile[[2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, pl.MemRef("compressed_pv_lo"), pl.Mem.Vec] = pl.tile.create(
+        [2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, target_memory=pl.Mem.Vec)
+    pv_hi: pl.Tile[[2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, pl.MemRef("compressed_pv_hi"), pl.Mem.Vec] = pl.tile.create(
+        [2 * SPARSE_LANE_HEADS, SPARSE_PV_COLS], pl.FP32, target_memory=pl.Mem.Vec)
+    lane = pl.tile.get_subblock_idx()
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    queries = (num_tokens - worker + workers - 1) // workers
+    tiles = queries * parts
+    if tiles > 0:
+        pl.system.set_intra_block(12, pipe=pl.PipeType.V)
+        pl.system.set_intra_block(8, pipe=pl.PipeType.V)
+        pl.system.set_intra_block(9, pipe=pl.PipeType.V)
+        sink_tile = pl.tile.full([1, 64], pl.FP32, 0.0)
+        sink_tile = pl.tile.gather_row(sink_tile, sink, [0, 0], [0, lane * SPARSE_LANE_HEADS], [1, SPARSE_LANE_HEADS])
+        maximum = pl.tile.full([1, 64], pl.FP32, -1e30)
+        denominator = pl.tile.full([1, 64], pl.FP32, 0.0)
+        alpha = pl.tile.full([1, 64], pl.FP32, 0.0)
+        norm = pl.tile.full([1, 64], pl.FP32, 0.0)
+        sm_ids = pl.tile.full([1, SPARSE_PART_TILE], pl.INT32, -1)
+        maximum_flat = pl.tile.reshape(maximum, [64])
+        denominator_flat = pl.tile.reshape(denominator, [64])
+        alpha_flat = pl.tile.reshape(alpha, [64])
+        for tick in pl.range(tiles + 2):
+            if tick < tiles:
+                slot = tick % SPARSE_KV_SLOTS
+                token = worker + (tick // parts) * workers
+                part = tick % parts
+                kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[slot], pl.Mem.Mat] = pl.tile.create(
+                    [SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+                pl.system.wait_intra_block(pl.cast(slot, pl.INT32), pipe=pl.PipeType.MTE3)
+                if part == 0:
+                    ids = pl.tile.load(window_indices, [token, 0], [1, SPARSE_PART_TILE])
+                    kv = _sparse_publish_kv(window, ids, window_indices, token, 0, kv, lane, False)
+                else:
+                    ids = pl.tile.load(compressed_indices, [token, (part - 1) * SPARSE_PART_TILE], [1, SPARSE_PART_TILE])
+                    kv = _sparse_publish_kv(compressed, ids, compressed_indices, token, (part - 1) * SPARSE_PART_TILE, kv, lane, True)
+                pl.system.set_intra_block(pl.cast(slot + 4, pl.INT32), pipe=pl.PipeType.MTE3)
+            if tick > 1:
+                ordinal = tick - 2
+                token = worker + (ordinal // parts) * workers
+                first = ordinal % parts == 0
+                last = ordinal % parts == parts - 1
+                row_start = token * LOCAL_H + lane * SPARSE_LANE_HEADS
+                _lo = _sparse_update_channel(pv_lo, alpha, norm, output, row_start, 0, first, last, 0)
+                _hi = _sparse_update_channel(pv_hi, alpha, norm, output, row_start, SPARSE_PV_COLS, first, last, 1)
+            if tick > 0 and tick - 1 < tiles:
+                part = (tick - 1) % parts
+                token = worker + ((tick - 1) // parts) * workers
+                if part == 0:
+                    _window_sm_ids = pl.tile.gather_row(sm_ids, window_indices, [0, 0], [token, 0], [1, SPARSE_PART_TILE])
+                    with pl.reg_scope():
+                        state_mask = pl.reg.full_mask(lanes=SPARSE_LANE_HEADS)
+                        seed_m = pl.reg.broadcast(-1e30, lanes=SPARSE_LANE_HEADS, dtype=pl.FP32)
+                        seed_l = pl.reg.broadcast(0.0, lanes=SPARSE_LANE_HEADS, dtype=pl.FP32)
+                        _seed_m = pl.reg.store(maximum_flat, 0, seed_m, state_mask)
+                        _seed_l = pl.reg.store(denominator_flat, 0, seed_l, state_mask)
+                else:
+                    _compressed_sm_ids = pl.tile.gather_row(sm_ids, compressed_indices, [0, 0], [token, (part - 1) * SPARSE_PART_TILE], [1, SPARSE_PART_TILE])
+                pl.system.wait_intra_block(13, pipe=pl.PipeType.V)
+                pl.tile.mark_remote_written(score)
+                weights = _sparse_online_softmax(score, sm_ids, maximum, denominator, alpha)
+                pl.system.set_intra_block(12, pipe=pl.PipeType.V)
+                pl.system.wait_intra_block(3, pipe=pl.PipeType.MTE3)
+                p = pl.tile.assemble(p, weights, [lane * SPARSE_LANE_HEADS, 0])
+                pl.system.set_intra_block(7, pipe=pl.PipeType.MTE3)
+                if part == parts - 1:
+                    _norm = _sparse_normalize(maximum, denominator, sink_tile, norm)
+        pl.system.wait_intra_block(3, pipe=pl.PipeType.MTE3)
+        for slot in pl.range(SPARSE_KV_SLOTS):
+            pl.system.wait_intra_block(pl.cast(slot, pl.INT32), pipe=pl.PipeType.MTE3)
+        pl.system.barrier(pipe=pl.PipeType.ALL)
+        pl.system.set_intra_block(15, pipe=pl.PipeType.MTE3)
+        pl.system.wait_intra_block(14, pipe=pl.PipeType.V)
+    return output
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _sparse_compressed_group(
+    query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
+    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_indices: pl.Tensor[[T_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
+    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
+    output: pl.Out[pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    num_tokens: pl.Scalar[pl.INT32], parts: pl.constexpr,
+):
+    output = _sparse_compressed_cube(query, output, num_tokens, parts)
+    output = _sparse_compressed_vector(window, compressed, window_indices, compressed_indices, sink, output, num_tokens, parts)
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _attend_compressed(query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor,
+                       compressed_indices: pl.Tensor, compressed: pl.Tensor, sink: pl.Tensor,
+                       output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr):
+    query = query[:num_tokens, :]
+    output = output[:num_tokens, :]
+    tokens = pl.tensor.dim(query, 0)
+    query = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
+    output = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
+    window_indices = window_indices[:num_tokens, :]
+    compressed_indices = compressed_indices[:num_tokens, :]
+    window_rows = pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1)
+    compressed_rows = pl.tensor.dim(compressed, 0) * pl.tensor.dim(compressed, 1)
+    window = pl.reshape(window, [window_rows, WINDOW_CACHE_BYTES])
+    compressed = pl.reshape(compressed, [compressed_rows, COMPRESSED_CACHE_BYTES])
+    sink = pl.reshape(sink, [1, LOCAL_H])
+    workers = pl.max(1, pl.min(num_tokens, SPARSE_VF_WORKER_TILE))
+    workers = pl.min(workers, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="sparse_compressed") as attended:
+        _sparse_compressed_group(query, window, compressed, window_indices, compressed_indices, sink, output,
+                                 num_tokens, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE)
+    return attended
+
+
+@pl.jit.inline(auto_scope=False)
+def _attend_compressed_cpp(
     query: pl.Tensor,
     window_indices: pl.Tensor,
     window: pl.Tensor,
