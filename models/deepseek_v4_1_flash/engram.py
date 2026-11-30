@@ -132,52 +132,48 @@ def engram_lookup(
     """Look up one layer's rows in a single AIV SPMD."""
     lookups = pl.tensor.dim(output, 0)
     if lookups > 0:
-        workers = pl.min(lookups, pl.system.available_aiv_count())
-        for worker in pl.spmd(workers, name_hint="engram_lookup"):
+        for index in pl.spmd(lookups, name_hint="engram_lookup"):
             rank = pld.rank(pld.get_comm_ctx(table))
             first_id = layer * lookups
             first_payload = layer * shard_rows
             zero = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
-            for (index,) in pl.while_(init_values=(worker,)):
-                pl.cond(index < lookups)
-                row = pl.read(ids, [first_id + index, 0])
-                if row >= 0:
-                    owner = row // shard_rows
-                    source = first_payload + row % shard_rows
-                    if owner == rank:
-                        payload = pl.load(table, [source, 0], [1, HEAD_DIM])
-                        scale_codes = pl.load(scales, [source, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32])
-                    else:
-                        payload = pld.tile.remote_load(table, peer=owner, offsets=[source, 0], shape=[1, HEAD_DIM])
-                        scale_codes = pld.tile.remote_load(
-                            scales, peer=owner, offsets=[source, 0], shape=[1, SCALE_TILE],
-                            valid_shape=[1, HEAD_DIM // 32],
-                        )
-                    # Decode group-32 E8M0 scales and apply them to the FP8 row.
-                    padded = pl.fillpad(scale_codes, pad_value=pl.PadValue.zero)
-                    all_codes = pl.set_validshape(padded, 1, SCALE_TILE)
-                    code_fp16 = pl.cast(all_codes, pl.FP16)
-                    codes = pl.cast(code_fp16, pl.INT32, mode="trunc")
-                    bits = pl.shls(codes, 23)
-                    is_subnormal = pl.tile.cmps(codes, 0, cmp_type=0)
-                    bits = pl.tile.select(is_subnormal, 0x00400000, bits)
-                    is_nan = pl.tile.cmps(codes, 255, cmp_type=0)
-                    bits = pl.tile.select(is_nan, 0x7FC00000, bits)
-                    row_scales = pl.reinterpret_view(bits, pl.FP32)
-                    columns = pl.tile.arange(0, [1, HEAD_DIM], dtype=pl.INT32)
-                    groups = pl.shrs(columns, 5)
-                    temporary = pl.create_tile([1, HEAD_DIM], dtype=pl.FP32)
-                    expanded = pl.tile.gather(row_scales, groups, temporary)
-                    signed = pl.reinterpret_view(payload, pl.INT8)
-                    fp8 = pl.reinterpret_view(signed, pl.FP8E4M3FN)
-                    bf16 = pl.cast(fp8, pl.BF16)
-                    values = pl.cast(bf16, pl.FP32)
-                    dequantized = pl.mul(values, expanded)
-                    decoded = pl.cast(dequantized, pl.BF16, mode="rint")
-                    output = pl.store(decoded, [index, 0], output)
+            row = pl.read(ids, [first_id + index, 0])
+            if row >= 0:
+                owner = row // shard_rows
+                source = first_payload + row % shard_rows
+                if owner == rank:
+                    payload = pl.load(table, [source, 0], [1, HEAD_DIM])
+                    scale_codes = pl.load(scales, [source, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32])
                 else:
-                    output = pl.store(zero, [index, 0], output)
-                next_index = pl.yield_(index + pl.tile.get_block_num())
+                    payload = pld.tile.remote_load(table, peer=owner, offsets=[source, 0], shape=[1, HEAD_DIM])
+                    scale_codes = pld.tile.remote_load(
+                        scales, peer=owner, offsets=[source, 0], shape=[1, SCALE_TILE],
+                        valid_shape=[1, HEAD_DIM // 32],
+                    )
+                # Decode group-32 E8M0 scales and apply them to the FP8 row.
+                padded = pl.fillpad(scale_codes, pad_value=pl.PadValue.zero)
+                all_codes = pl.set_validshape(padded, 1, SCALE_TILE)
+                code_fp16 = pl.cast(all_codes, pl.FP16)
+                codes = pl.cast(code_fp16, pl.INT32, mode="trunc")
+                bits = pl.shls(codes, 23)
+                is_subnormal = pl.tile.cmps(codes, 0, cmp_type=0)
+                bits = pl.tile.select(is_subnormal, 0x00400000, bits)
+                is_nan = pl.tile.cmps(codes, 255, cmp_type=0)
+                bits = pl.tile.select(is_nan, 0x7FC00000, bits)
+                row_scales = pl.reinterpret_view(bits, pl.FP32)
+                columns = pl.tile.arange(0, [1, HEAD_DIM], dtype=pl.INT32)
+                groups = pl.shrs(columns, 5)
+                temporary = pl.create_tile([1, HEAD_DIM], dtype=pl.FP32)
+                expanded = pl.tile.gather(row_scales, groups, temporary)
+                signed = pl.reinterpret_view(payload, pl.INT8)
+                fp8 = pl.reinterpret_view(signed, pl.FP8E4M3FN)
+                bf16 = pl.cast(fp8, pl.BF16)
+                values = pl.cast(bf16, pl.FP32)
+                dequantized = pl.mul(values, expanded)
+                decoded = pl.cast(dequantized, pl.BF16, mode="rint")
+                output = pl.store(decoded, [index, 0], output)
+            else:
+                output = pl.store(zero, [index, 0], output)
     return output
 
 
