@@ -36,3 +36,29 @@ def test_owned_csa_wires_deferred_projection_and_early_exchange() -> None:
             parameters = [arg.arg for arg in (*signature.posonlyargs, *signature.args)]
             dependency = call.args[parameters.index(parameter)]
         assert isinstance(dependency, ast.Name) and dependency.id == predecessor, name
+
+
+def test_dma_exchange_keeps_original_on_unsafe_post_wait_access() -> None:
+    from models.deepseek_v4_flash_lowlat.native_lowering import _select_dma_exchanges
+
+    name = "c4_exchange_plan_fused"
+    selectors = {name: (72, ("IN", "INOUT", "INOUT", "IN", "INOUT", "IN", "INOUT", "INOUT"))}
+    location = 'loc("exchange.py":1:1)'
+    for operation, reason in (
+        ("%scalar = pto.load %ptr[%index] : !pto.ptr<i32>", "Scalar GM load reachable after TWAIT"),
+        ("pto.unknown_side_effect", "Unknown PTO operation"),
+    ):
+        ir = f'''module attributes {{pto.target_arch = "a2a3"}} {{
+  func.func @{name}(%ptr: !pto.ptr<i32>, %index: index) attributes {{pto.kernel_kind = "vector"}} {{
+    pto.comm.twait(%ptr, %index) {location}
+    pto.cmo.cacheinvalid all #pto.address_space<gm> {location}
+    {operation}
+    return
+  }}
+}}
+'''
+        files = {f"ptoas/{name}.pto": ir, f"kernels/aiv/{name}.cpp": "original source"}
+        selected, audit = _select_dma_exchanges(files, "", selectors)
+        assert selected == {}
+        assert audit[name]["status"] == "kept_original"
+        assert reason in audit[name]["reason"]

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 import importlib
 import json
+from pathlib import Path
 import re
 
 from . import mk1_source, mk2_source, native_source, wave_f_source
@@ -776,7 +777,7 @@ def _lower_parent(source, eos):
     return source
 
 
-def lower_cycles(files, role, fingerprint):
+def lower_cycles(files, role, fingerprint, *, output_dir=None):
     """Apply the audited Wave F and parent lowering to a fresh DSL generation."""
     from .decode_shapes import CONTEXT_CAPACITY as generated_capacity
     from .multicycle_source import MAX_SEQ_LEN as native_capacity
@@ -881,6 +882,12 @@ def lower_cycles(files, role, fingerprint):
     )
     outputs[chip_name] = chip
     outputs[config_name] = config
+    if role in ("eight", "eight-eos"):
+        dma, dma_audit = _select_dma_exchanges(files, leaf, selectors, output_dir=output_dir)
+        outputs.update(dma)
+        for path in dma:
+            outputs[leaf + "report/original-dma-source/" + Path(path).name] = files[path]
+        outputs["report/native-dma-acquire-selection.json"] = json.dumps(dma_audit, indent=2) + "\n"
     result = {**files, **outputs}
     result["report/native-cycle-source-selection.json"] = json.dumps({
         "profile": role,
@@ -891,6 +898,253 @@ def lower_cycles(files, role, fingerprint):
         "unlowered": [],
     }, indent=2) + "\n"
     return result
+
+
+_DMA_EXCHANGES = (
+    ("draft_tp8_publish_combined_stripe_fused", ("", "_0", "_1"), False),
+    ("draft_tp8_publish_int8_middle_fused", ("", "_0", "_1"), False),
+    ("draft_tp8_publish_o_group_fused", ("", "_0", "_1"), True),
+    ("draft_tp8_publish_expert_amax_fused", ("", "_0", "_1"), True),
+    ("c4_exchange_plan_fused", ("", "_0"), False),
+)
+_DMA_ABI = {
+    "draft_tp8_publish_combined_stripe_fused": ("INOUT", "IN", "INOUT", "INOUT"),
+    "draft_tp8_publish_int8_middle_fused": ("INOUT", "IN", "INOUT", "INOUT"),
+    "draft_tp8_publish_o_group_fused": ("INOUT", "IN", "INOUT", "IN", "INOUT"),
+    "draft_tp8_publish_expert_amax_fused": ("INOUT", "IN", "INOUT", "INOUT", "IN", "INOUT"),
+    "c4_exchange_plan_fused": ("IN", "INOUT", "INOUT", "IN", "INOUT", "IN", "INOUT", "INOUT"),
+}
+
+# Certificates bind the audited pinned IR, generated implementation and entry wrapper.
+# Only source locations and generated SSA spellings are canonicalized.
+_DMA_CERTIFICATES = {
+    # draft_tp8_publish_combined_stripe_fused
+    ("fe5e8d6c562637bd9f33d63094b75860d3c9a73a52dbe320d397a6fcfc627d9c",
+     "abaa33206a312e54deba62a1201dc501f990fd7ff98c1c3bc2e261a3bc79eed6"),
+    # draft_tp8_publish_combined_stripe_fused_0
+    ("0c6754b45766f458157891933c251673dafe56992d11f4c8f08e6227ed743ff4",
+     "c2aa3d0963e0a5c7df73129f037f9af27b4824e863e581469cc17e2441fd0a57"),
+    # draft_tp8_publish_combined_stripe_fused_1
+    ("6d8145edeb74fd07fcec13656854c9de1ccf10872d3ecffe43cbe2c7e183d8df",
+     "5dd02ba097205d73c45dc813a4227bbb62359c2dba122055f519bb49cc023df0"),
+    # draft_tp8_publish_int8_middle_fused
+    ("9d691861c1895ce81badbea0b428cd2e9cd6d05cae3a5aee954fbb062d6b4468",
+     "8dfbaad641a22188b8ed2e21cb57ee4852a6e8ebd9035cb000ed958f3deb0c21"),
+    # draft_tp8_publish_int8_middle_fused_0
+    ("57198f356d6f92dab69fd6a3a06f0448cc4a504a078d8b4ef8fcc39b30e9b85b",
+     "3adec8531d162b77c68673af896669227437e8f7ed6a3aec1d222beef4c22834"),
+    # draft_tp8_publish_int8_middle_fused_1
+    ("f70ecd7cb6847268dd74c4d5121ba449629672ba7d14d2283c9b7810e384761e",
+     "2f780b3c2f6f3d3663e95786d40242ea25c839aff445c3d58d87cb19266ff6ae"),
+    # draft_tp8_publish_o_group_fused
+    ("2d12fa806a34c77597b919cdb5eb75702714d12556c61525c401a988157723ce",
+     "869c3ac9053447a86ab216f410a10253cb1099f131910442479def2e8903bd83"),
+    # draft_tp8_publish_o_group_fused_0
+    ("e306f1f6e86616746cd0675b759bf1ad814f51d3b1044d67d13e445da099a334",
+     "b9503a24d70517e3670b1ae394accb19c0521219b5c05363b6b7c0eb77b5f2d3"),
+    # draft_tp8_publish_o_group_fused_1
+    ("9f63fc6dc7a1fb08186d4665586d879538ec094ffa6d48d5eab07f952ae30153",
+     "028636a761bc263cd2bd4a74501936747b88e95c3a9fc8650eb0ad1cb6bda6e3"),
+    # draft_tp8_publish_expert_amax_fused
+    ("574bdee7287e897e4499ade0e07c270091dc51691941a5bdfe4357410b145dad",
+     "02d791c716a5f30052f6d80c7bdf07ef91fd11445fe037a91d42f71f081076b0"),
+    # draft_tp8_publish_expert_amax_fused_0
+    ("f58917a71cd43863af1cfa8eeedf30b539029a03cf3ffa4d1a3eb081e6450fa5",
+     "adbeb1d3f9cc1b05017ff151c1d03fc88125b22bc04501991f6114b770a8a2c3"),
+    # draft_tp8_publish_expert_amax_fused_1
+    ("ce587634533976d9431d5f120b7705b14e52ce496aae73dec0f4b6f48896b96c",
+     "aa1ad8abf66615b27ab1e4d9e8799ac38a7d206abd448c4a7709efccd77ce324"),
+    # c4_exchange_plan_fused
+    ("c8e58072636f6d20a947bfc78d400ecea4a37a650b75cc9c4ad74917d32bf015",
+     "017330fe55090714bede661de2cbc153cf9ee825c59f5fcdbc50be4a92c4c9e9"),
+    # c4_exchange_plan_fused_0
+    ("ace22c40534f9ba67774eb29db0f8e620f0de1924b2c4509bd3f8b7d94ec204b",
+     "e981032abe53369763587577f9eb84b947138bec3135d93fa5fb1d2c198b720a"),
+}
+
+_DMA_PTO_OPERATIONS = frozenset("""
+    arith.addi arith.cmpi arith.constant arith.divsi arith.floordivsi arith.fptosi
+    arith.index_cast arith.maxsi arith.muli arith.sitofp arith.subi arith.trunci
+    pto.addptr pto.alloc_tile pto.barrier pto.cmo.cacheinvalid pto.comm.tnotify
+    pto.comm.tput pto.comm.twait pto.fence.barrier_all pto.load pto.make_tensor_view
+    pto.partition_view pto.subview pto.tadd pto.tadds pto.tcolexpandmul pto.tcvt
+    pto.tdiv pto.texpands pto.tgather pto.tgetval pto.tload pto.tmax pto.tmaxs
+    pto.tmins pto.tmrgsort pto.tmul pto.tmuls pto.trecip pto.trowexpand
+    pto.trowexpandmul pto.trowmax pto.tsetval pto.tstore pto.tsub pto.tsubs
+    return scf.for scf.if scf.yield
+""".split())
+_PTO_LOCATION = re.compile(r' loc\("(?:[^"\\]|\\.)*":\d+:\d+\)$')
+_PTO_OPERATION = re.compile(r"(?:%[\w.$#]+(?:\s*,\s*%[\w.$#]+)*\s+=\s+)?([\w.]+)(?=\s|\(|$)")
+_CPP_TOKEN = re.compile(
+    r'(?P<comment>//[^\n]*|/\*.*?\*/)|"(?:[^"\\]|\\.)*"|[A-Za-z_]\w*|::|[^\s]', re.S,
+)
+_WHOLE_GM_ACQUIRE = "pto.cmo.cacheinvalid all #pto.address_space<gm>"
+_WHOLE_GM_CMO = tuple("dcci ( ( __gm__ void * ) 0 , cache_line_t :: ENTIRE_DATA_CACHE ) ;".split())
+
+
+def _dma_pto_proof(name, source, atomic_add):
+    """Check the structured PTO region, including branch exits and loop backedges."""
+    blocks = []
+    seen_wait = False
+    acquire = None
+    counts = {op: 0 for op in ("wait", "notify", "dma_read", "return")}
+    canonical = []
+    symbols = {}
+
+    def rename(match):
+        return symbols.setdefault(match[0], f"%v{len(symbols)}")
+
+    for raw in source.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("//"):
+            continue
+        loc = _PTO_LOCATION.search(line)
+        location = loc[0] if loc else None
+        statement = line[:loc.start()] if loc else line
+        canonical.append(re.sub(r"%[\w.$#]+", rename, statement))
+        if acquire is not None:
+            if statement != _WHOLE_GM_ACQUIRE or (tuple(blocks), location) != acquire:
+                raise ValueError("Wait does not own the immediate compiler acquire")
+            acquire = None
+            continue
+        if statement == 'module attributes {pto.target_arch = "a2a3"} {' and not blocks and len(canonical) == 1:
+            blocks.append("module")
+        elif statement.startswith(f"func.func @{name}(") and statement.endswith("{") and blocks == ["module"]:
+            if len(canonical) != 2 or "vector" not in statement:
+                raise ValueError("Expected the sole generated vector entry")
+            blocks.append("entry")
+        elif statement == "} else {" and blocks and blocks[-1] == "scf.if":
+            blocks[-1] = "else"
+        elif statement == "}" and blocks:
+            blocks.pop()
+        else:
+            match = _PTO_OPERATION.match(statement)
+            op = match[1] if match else ""
+            if len(blocks) < 2:
+                raise ValueError("Operation outside the audited PTO entry")
+            if op == "pto.store":
+                raise ValueError("Scalar GM store in the exchange")
+            if op not in _DMA_PTO_OPERATIONS:
+                raise ValueError(f"Unknown PTO operation: {op or statement}")
+            if op == "pto.load" and seen_wait:
+                raise ValueError("Scalar GM load reachable after TWAIT")
+            if op == "pto.comm.twait":
+                if "scf.for" in blocks or not location:
+                    raise ValueError("Wait in a loop or without acquire provenance")
+                counts["wait"] += 1
+                seen_wait = True
+                acquire = (tuple(blocks), location)
+            elif op == "pto.comm.tnotify":
+                mode = "atomic_add" if atomic_add else "set"
+                if seen_wait or f"#pto<notify_op {mode}>" not in statement:
+                    raise ValueError("Unexpected notify phase or store mode")
+                counts["notify"] += 1
+            elif statement == _WHOLE_GM_ACQUIRE:
+                raise ValueError("Unpaired whole-GM cache operation")
+            elif op == "pto.tload" and seen_wait:
+                counts["dma_read"] += 1
+            elif op == "return":
+                if blocks != ["module", "entry"]:
+                    raise ValueError("Unsupported return inside a region")
+                counts["return"] += 1
+            if op in ("scf.if", "scf.for"):
+                if not statement.endswith("{"):
+                    raise ValueError("Unsupported PTO region")
+                blocks.append(op)
+    if blocks or acquire is not None or not counts["dma_read"] or any(counts[k] != 1 for k in ("wait", "notify", "return")):
+        raise ValueError("Incomplete single-wait DMA exchange")
+    return sha256("\n".join(canonical).encode()).hexdigest()
+
+
+def _dma_cpp_tokens(source):
+    return tuple(token for token in _CPP_TOKEN.finditer(source) if token.lastgroup != "comment")
+
+
+def _dma_cpp_digest(tokens, source):
+    symbols = {}
+    previous_end = 0
+    lines = []
+    for match in tokens:
+        if not lines or "\n" in source[previous_end:match.start()]:
+            lines.append([])
+        previous_end = match.end()
+        word = match[0]
+        if re.search(r"_inline\d+|__ssa_v\d+|__rv_v\d+", word) and re.fullmatch(r"[A-Za-z_]\w*", word):
+            word = symbols.setdefault(word, f"$v{len(symbols)}")
+        lines[-1].append(word)
+    return sha256("\n".join(" ".join(line) for line in lines).encode()).hexdigest()
+
+
+def _cpp_comm_statement(tokens, operation):
+    """Locate a complete qualified communication call in the compiler output."""
+    names = tuple(token[0] for token in tokens)
+    prefix = ("pto", "::", "comm", "::", operation, "(")
+    starts = tuple(i for i in range(len(tokens)) if names[i:i + len(prefix)] == prefix)
+    if len(starts) != 1:
+        raise ValueError(f"Expected one C++ {operation} statement")
+    start, = starts
+    depth = 1
+    for pos in range(start + len(prefix), len(tokens)):
+        depth += (names[pos] == "(") - (names[pos] == ")")
+        if depth == 0:
+            if names[pos + 1:pos + 2] != (";",):
+                break
+            return start, pos + 2
+    raise ValueError(f"Unterminated C++ {operation} statement")
+
+
+def _lower_dma_exchange(name, pto_source, cpp_source, atomic_add):
+    pto_sha = _dma_pto_proof(name, pto_source, atomic_add)
+    tokens = _dma_cpp_tokens(cpp_source)
+    cpp_sha = _dma_cpp_digest(tokens, cpp_source)
+    if (pto_sha, cpp_sha) not in _DMA_CERTIFICATES:
+        raise ValueError(f"Unreviewed pinned PTO/C++ pair: {pto_sha}/{cpp_sha}")
+    _, end_wait = _cpp_comm_statement(tokens, "TWAIT")
+    acquire = tokens[end_wait:end_wait + len(_WHOLE_GM_CMO)]
+    if tuple(token[0] for token in acquire) != _WHOLE_GM_CMO:
+        raise ValueError("Missing C++ acquire immediately after TWAIT")
+    begin_notify, end_notify = _cpp_comm_statement(tokens, "TNOTIFY")
+    if end_notify >= end_wait:
+        raise ValueError("Notify must precede the receive phase")
+    edits = [(acquire[0].start(), acquire[-1].end(), "")]
+    if atomic_add:
+        mode = tokens[end_notify - 3][0]
+        declaration = ("pto", "::", "comm", "::", "NotifyOp", mode, "=", "pto", "::",
+                       "comm", "::", "NotifyOp", "::", "AtomicAdd", ";")
+        words = tuple(token[0] for token in tokens[:begin_notify])
+        if words[-len(declaration):] != declaration:
+            raise ValueError("C++ AtomicAdd mode differs from PTO")
+        end = tokens[end_notify - 1].end()
+        line = cpp_source.rfind("\n", 0, tokens[begin_notify].start()) + 1
+        indent = cpp_source[line:tokens[begin_notify].start()]
+        edits.append((end, end, f"\n{indent}pto::SetAtomicNone();"))
+    lowered = cpp_source
+    for first, last, text in sorted(edits, reverse=True):
+        lowered = lowered[:first] + text + lowered[last:]
+    return lowered, {"pto_sha256": pto_sha, "cpp_sha256": cpp_sha, "acquire_removed": 1,
+                     "atomic_none_after_notify": int(atomic_add)}
+
+
+def _select_dma_exchanges(files, leaf, selectors, *, output_dir=None):
+    """Select only exchange sources whose complete pinned proof still matches."""
+    chosen, audit = {}, {}
+    for family, suffixes, atomic_add in _DMA_EXCHANGES:
+        for suffix in suffixes:
+            name = family + suffix
+            ir_path = leaf + f"ptoas/{name}.pto"
+            cpp_path = leaf + f"kernels/aiv/{name}.cpp"
+            try:
+                if selectors[name][1] != _DMA_ABI[family]:
+                    raise ValueError("The registered tensor directions differ from the audited exchange ABI")
+                # PTOAS writes its actual input to the current codegen directory.
+                pto = (output_dir / ir_path).read_text() if output_dir is not None else files[ir_path]
+                lowered, proof = _lower_dma_exchange(name, pto, files[cpp_path], atomic_add)
+            except (KeyError, OSError, ValueError) as exc:
+                audit[name] = {"status": "kept_original", "reason": str(exc)}
+            else:
+                chosen[cpp_path] = lowered
+                audit[name] = {"status": "lowered", **proof}
+    return chosen, audit
 
 
 _EXPERT_ROLE_ENTRY = {"single": "l2_decode_fwd", "prefill": "prefill_tp8_fwd"}
@@ -1034,11 +1288,11 @@ def use_native_lowering(role, fingerprint, *, prefill_expert_layout="nd"):
     """Scope a deterministic LowLat source conversion to one DSL compilation."""
     module = importlib.import_module("pypto.ir.compile")
     generate = module.generate
-    def lower(*args, **kwargs):
-        files = generate(*args, **kwargs)
+    def lower(transformed_program, output_dir, *args, **kwargs):
+        files = generate(transformed_program, output_dir, *args, **kwargs)
         if role in _EXPERT_ROLE_ENTRY:
             return lower_experts(files, role, fingerprint, prefill_expert_layout=prefill_expert_layout)
-        return lower_cycles(files, role, fingerprint)
+        return lower_cycles(files, role, fingerprint, output_dir=Path(output_dir))
 
     module.generate = lower
     try:
