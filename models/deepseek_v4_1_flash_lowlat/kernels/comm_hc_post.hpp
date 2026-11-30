@@ -145,6 +145,159 @@ __tf__ __aicore__ void reduce_post(
     }
 }
 
+template <typename Wire, int Columns, bool SelfInInbox, int RankCount, bool SplitPair>
+__tf__ __aicore__ void reduce_post_fused(
+    typename Residual<Columns>::TileDType __out__ output,
+    typename WirePanel<Wire, Columns>::TileDType __in__ partial,
+    typename Inbox<Wire, Columns>::TileDType __in__ inbox,
+    typename Residual<Columns>::TileDType __in__ residual,
+    PostCoeff::TileDType __in__ post,
+    Mix::TileDType __in__ mix,
+    PostCoeff::TileDType __in__ prior,
+    int contracted_ub, int rms_part_ub, int hc_part_ub,
+    int rank, int tp, bool do_hc_sq)
+{
+    auto* out = (__ubuf__ float*)__cce_get_tile_ptr(output);
+    auto* own = (__ubuf__ Wire*)__cce_get_tile_ptr(partial);
+    auto* remote = (__ubuf__ Wire*)__cce_get_tile_ptr(inbox);
+    auto* x = (__ubuf__ float*)__cce_get_tile_ptr(residual);
+    auto* p = (__ubuf__ float*)__cce_get_tile_ptr(post);
+    auto* c = (__ubuf__ float*)__cce_get_tile_ptr(mix);
+    auto* pre = (__ubuf__ float*)__cce_get_tile_ptr(prior);
+    auto* contracted = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(contracted_ub));
+    auto* rms_part = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(rms_part_ub));
+    auto* hc_part = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(hc_part_ub));
+    auto* rms_tail = rms_part + static_cast<int>(SplitPair);
+    auto* hc_tail = hc_part + static_cast<int>(SplitPair);
+    __VEC_SCOPE__ {
+        const MaskReg full = pset_b32(PAT_ALL);
+        const MaskReg one_lane = pset_b32(PAT_VL1);
+        RegTensor<float> rms_sq;
+        vbr(rms_sq, 0.0f);
+        constexpr int Chunks = Columns / 64;
+        for (uint16_t at = 0; at < Chunks; ++at) {
+            const int col = at * 64;
+            RegTensor<float> value, x0, x1, x2, x3, coefficient, product, result, z01, z23;
+            if constexpr (SelfInInbox && RankCount > 0) {
+                #pragma unroll
+                for (uint16_t source = 0; source < RankCount; ++source) {
+                    RegTensor<float> next;
+                    const int offset = source * Columns + col;
+                    if constexpr (std::is_same_v<Wire, float>) {
+                        vlds(next, remote, offset, NORM);
+                    } else {
+                        RegTensor<bfloat16_t> packed;
+                        vlds(packed, remote, offset, UNPK_B16);
+                        vcvt(next, packed, full, PART_EVEN);
+                    }
+                    if (source == 0) value = next;
+                    else vadd(value, value, next, full, MODE_ZEROING);
+                }
+            } else {
+                RegTensor<float> self;
+                if constexpr (!SelfInInbox) {
+                    if constexpr (std::is_same_v<Wire, float>) {
+                        vlds(self, own, col, NORM);
+                    } else {
+                        RegTensor<bfloat16_t> packed;
+                        vlds(packed, own, col, UNPK_B16);
+                        vcvt(self, packed, full, PART_EVEN);
+                    }
+                    value = self;
+                }
+                const int ranks = RankCount > 0 ? RankCount : tp;
+                for (uint16_t source = 0; source < ranks; ++source) {
+                    RegTensor<float> next;
+                    if (SelfInInbox || source != rank) {
+                        const int offset = source * Columns + col;
+                        if constexpr (std::is_same_v<Wire, float>) {
+                            vlds(next, remote, offset, NORM);
+                        } else {
+                            RegTensor<bfloat16_t> packed;
+                            vlds(packed, remote, offset, UNPK_B16);
+                            vcvt(next, packed, full, PART_EVEN);
+                        }
+                    } else {
+                        next = self;
+                    }
+                    if (source == 0) value = next;
+                    else vadd(value, value, next, full, MODE_ZEROING);
+                }
+            }
+            {
+                RegTensor<bfloat16_t> narrowed;
+                vcvt(narrowed, value, full, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(value, narrowed, full, PART_EVEN);
+            }
+            vlds(x0, x, col, NORM);
+            vlds(x1, x, Columns + col, NORM);
+            vlds(x2, x, 2 * Columns + col, NORM);
+            vlds(x3, x, 3 * Columns + col, NORM);
+            #pragma unroll
+            for (uint16_t stream = 0; stream < Streams; ++stream) {
+                vlds(coefficient, p, stream, BRC_B32);
+                vmul(result, value, coefficient, full, MODE_ZEROING);
+                vlds(coefficient, c, stream, BRC_B32);
+                vmul(product, x0, coefficient, full, MODE_ZEROING);
+                vadd(result, result, product, full, MODE_ZEROING);
+                vlds(coefficient, c, Streams + stream, BRC_B32);
+                vmul(product, x1, coefficient, full, MODE_ZEROING);
+                vadd(result, result, product, full, MODE_ZEROING);
+                vlds(coefficient, c, 2 * Streams + stream, BRC_B32);
+                vmul(product, x2, coefficient, full, MODE_ZEROING);
+                vadd(result, result, product, full, MODE_ZEROING);
+                vlds(coefficient, c, 3 * Streams + stream, BRC_B32);
+                vmul(product, x3, coefficient, full, MODE_ZEROING);
+                vadd(result, result, product, full, MODE_ZEROING);
+                vsts(result, out, stream * Columns + col, NORM_B32, full);
+                vlds(coefficient, pre, stream, BRC_B32);
+                vmul(product, result, coefficient, full, MODE_ZEROING);
+                if (stream == 0) z01 = product;
+                else if (stream == 1) vadd(z01, z01, product, full, MODE_ZEROING);
+                else if (stream == 2) z23 = product;
+                else vadd(z23, z23, product, full, MODE_ZEROING);
+            }
+            vadd(z01, z01, z23, full, MODE_ZEROING);
+            vsts(z01, contracted, col, NORM_B32, full);
+            vmul(z01, z01, z01, full, MODE_ZEROING);
+            vadd(rms_sq, rms_sq, z01, full, MODE_ZEROING);
+            if constexpr (SplitPair) {
+                if (at == 0) {
+                    vcadd(rms_sq, rms_sq, full, MODE_ZEROING);
+                    vsts(rms_sq, rms_part, 0, ONEPT_B32, one_lane);
+                    vbr(rms_sq, 0.0f);
+                }
+            }
+        }
+        vcadd(rms_sq, rms_sq, full, MODE_ZEROING);
+        vsts(rms_sq, rms_tail, 0, ONEPT_B32, one_lane);
+        if (do_hc_sq) {
+            // Keep each baseline column panel's stream-major FP32 FMA chain.
+            mem_bar(VST_VLD);
+            RegTensor<float> hc_first, hc_rest;
+            if constexpr (SplitPair) vbr(hc_first, 0.0f);
+            vbr(hc_rest, 0.0f);
+            for (uint16_t stream = 0; stream < Streams; ++stream) {
+                RegTensor<float> value;
+                if constexpr (SplitPair) {
+                    vlds(value, out, stream * Columns, NORM);
+                    vmula(hc_first, value, value, full, MODE_ZEROING);
+                }
+                for (uint16_t at = SplitPair ? 1 : 0; at < Chunks; ++at) {
+                    vlds(value, out, stream * Columns + at * 64, NORM);
+                    vmula(hc_rest, value, value, full, MODE_ZEROING);
+                }
+            }
+            if constexpr (SplitPair) {
+                vcadd(hc_first, hc_first, full, MODE_ZEROING);
+                vsts(hc_first, hc_part, 0, ONEPT_B32, one_lane);
+            }
+            vcadd(hc_rest, hc_rest, full, MODE_ZEROING);
+            vsts(hc_rest, hc_tail, 0, ONEPT_B32, one_lane);
+        }
+    }
+}
+
 template <typename Wire, int Columns>
 struct PostBank {
     static constexpr int PanelBytes = Columns * sizeof(Wire);

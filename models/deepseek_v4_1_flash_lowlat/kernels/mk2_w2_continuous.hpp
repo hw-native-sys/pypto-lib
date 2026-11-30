@@ -154,7 +154,7 @@ __aicore__ inline void project_preloaded(Acc<NT>& acc, const DownProjection& p, 
 }
 #endif
 
-template <int NT, int Depth = L1Slots>
+template <int NT, int Depth = L1Slots, bool ReleaseOnAiv = false>
 __aicore__ inline void project_panel(const DownProjection& p, int col, const int* row_offsets,
                                       bool overlap_operands, bool primed = false, bool routes_acquired = false)
 {
@@ -219,8 +219,10 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     }
     set_intra_block(PIPE_FIX, Ready);
     if constexpr (NT > KTile) set_intra_block(PIPE_FIX, Ready + LaneEventOffset);
-    wait_intra_block(PIPE_FIX, Written);
-    if constexpr (NT > KTile) wait_intra_block(PIPE_FIX, Written + LaneEventOffset);
+    if constexpr (!ReleaseOnAiv) {
+        wait_intra_block(PIPE_FIX, Written);
+        if constexpr (NT > KTile) wait_intra_block(PIPE_FIX, Written + LaneEventOffset);
+    }
     pipe_barrier(PIPE_ALL);
 #elif defined(__DAV_VEC__)
     constexpr int SharedUb = PartialsUb + (MaxRoutes + M) * RowBytes;
@@ -281,7 +283,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     dsb(DSB_DDR);
-    set_intra_block(PIPE_S, Written);
+    if constexpr (!ReleaseOnAiv) set_intra_block(PIPE_S, Written);
     if (routes_acquired) pipe_barrier(PIPE_MTE3);
     else pipe_barrier(PIPE_ALL);
 #endif
@@ -297,7 +299,7 @@ __aicore__ inline __gm__ T* down_descriptor(__gm__ int64_t* args, int index)
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
-template <bool Bound = false>
+template <bool Bound = false, bool ReleaseOnAiv = false>
 __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_operands = true,
                                            bool primed = false, bool routes_acquired = false,
                                            __gm__ bfloat16_t* wire = nullptr)
@@ -332,9 +334,9 @@ __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_op
         constexpr int E4DownStages = 4;
         const int col = get_block_idx(args) * packed_width;
         if (overlap_operands && p.k == ResidentDownK && p.active == 4) {
-            project_panel<160, E4DownStages>(p, col, row_offsets, true, primed, routes_acquired);
+            project_panel<160, E4DownStages, ReleaseOnAiv>(p, col, row_offsets, true, primed, routes_acquired);
         } else {
-            project_panel<160>(p, col, row_offsets, overlap_operands, primed, routes_acquired);
+            project_panel<160, L1Slots, ReleaseOnAiv>(p, col, row_offsets, overlap_operands, primed, routes_acquired);
         }
         return;
     }

@@ -59,7 +59,7 @@ __aicore__ __attribute__((always_inline)) inline void copy_rows(
 #endif
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight, int packet_rows = 0,
-                                      int guard_rows = 0, bool direct = false)
+                                      int guard_rows = 0, bool direct = false, int explicit_job = -1)
 {
 #ifdef __DAV_VEC__
     auto* local = optionb::mesh_data<float>(args, 0);
@@ -86,7 +86,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight, int pa
     const int rank_pitch = (rows + guard_rows) * pitch;
     const int own_offset = (lane * ranks + rank) * rank_pitch;
     if (direct) local = inbox + own_offset;
-    for (int job = worker; job < (ranks - 1) * shards; job += get_block_num(args)) {
+    const int total_jobs = (ranks - 1) * shards;
+    const int start_job = explicit_job >= 0 ? explicit_job : worker;
+    const int stride = explicit_job >= 0 ? total_jobs : get_block_num(args);
+    for (int job = start_job; job < total_jobs; job += stride) {
         const int link = job / shards;
         const int shard = job % shards;
         const int peer = link + (link >= rank);

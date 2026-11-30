@@ -45,6 +45,13 @@ constexpr int ValidBase = 2048;
 constexpr int KeyPositionBase = ValidBase + Keys * sizeof(int32_t);
 constexpr int PackedBase = 4096;
 constexpr int DecodedBase = PackedBase + Keys * PackedStride;
+constexpr int KeyNzBase = 54272;
+constexpr int ProbBase = 90112;
+constexpr int ProbNzBase = 91136;
+constexpr int StatBase = 92672;
+// Second UB key bank fits completely in free high UB [96KB..184KB) for cross-job prefetch.
+constexpr int KeyBankStride = 94208;
+static_assert(KeyNzBase + KeyBankStride + (Keys + 1) * Dim * sizeof(B) <= 192 * 1024);
 
 template <typename T, int R, int C, Layout L = Layout::ND>
 using GM = GlobalTensor<T, TileShape2D<T, R, C, L>, BaseShape2D<T, R, C, L>, L>;
@@ -147,10 +154,11 @@ __tf__ __aicore__ inline void mask_slots(
     }
 }
 
-template <bool Compressed, typename Packet>
+template <bool Compressed, int Bank = 0, typename Packet>
 __aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int token, int part,
                                              bool& contiguous, int& first_live, int& live_count)
 {
+    constexpr int BankOff = Bank * KeyBankStride;
     const int capacity = args[16];
     constexpr bool window = !Compressed;
     constexpr bool causal = window;
@@ -161,8 +169,8 @@ __aicore__ inline bool load_visible_slots(const Packet& args, Mask& valid, int t
     TLOAD(valid, slots);
     Mask keys;
     Active active;
-    TASSIGN(keys, KeyPositionBase);
-    TASSIGN(active, KeyPositionBase + Keys * sizeof(int32_t));
+    TASSIGN(keys, KeyPositionBase + BankOff);
+    TASSIGN(active, KeyPositionBase + Keys * sizeof(int32_t) + BankOff);
     if (causal) {
         GM<int32_t, 1, Keys> source(attend_data<int32_t>(args, 3) + first);
         TLOAD(keys, source);
@@ -281,17 +289,19 @@ __tf__ __aicore__ inline void softmax(
     }
 }
 
-template <int Bytes>
+template <int Bytes, int Bank = 0>
 __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool contiguous, int first_live, int live_count)
 {
+    constexpr int BankOff = Bank * KeyBankStride;
     using Records = Tile<TileType::Vec, uint8_t, Keys, PackedStride, BLayout::RowMajor, DYNAMIC, Bytes>;
     using Shape = TileShape2D<uint8_t, DYNAMIC, Bytes>;
     using Stride = pto::Stride<1, 1, 1, Bytes, 1>;
     if (contiguous) {
         Records dst(live_count);
-        TASSIGN(dst, PackedBase + first_live * PackedStride);
+        TASSIGN(dst, PackedBase + BankOff + first_live * PackedStride);
         GlobalTensor<uint8_t, Shape, Stride> src(cache + valid.GetValue(first_live) * Bytes, Shape(live_count, Bytes));
-        TLOAD(dst, src);
+        if constexpr (Bytes == 320) TLOAD<TLoadL2Hint::NotAllocKeep>(dst, src);
+        else TLOAD(dst, src);
         return;
     }
     if constexpr (Bytes == 320) {
@@ -301,9 +311,9 @@ __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool cont
             using Row = Tile<TileType::Vec, uint8_t, 1, PackedStride, BLayout::RowMajor, 1, Bytes>;
             for (int row = 0; row < Keys; ++row) {
                 Row dst;
-                TASSIGN(dst, PackedBase + row * PackedStride);
+                TASSIGN(dst, PackedBase + BankOff + row * PackedStride);
                 GM<uint8_t, 1, Bytes> src(cache + valid.GetValue(row) * Bytes);
-                TLOAD(dst, src);
+                TLOAD<TLoadL2Hint::NotAllocKeep>(dst, src);
             }
             return;
         }
@@ -319,64 +329,87 @@ __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool cont
             ++length;
         }
         Records dst(length);
-        TASSIGN(dst, PackedBase + row * PackedStride);
+        TASSIGN(dst, PackedBase + BankOff + row * PackedStride);
         GlobalTensor<uint8_t, Shape, Stride> src(cache + slot * Bytes, Shape(length, Bytes));
-        TLOAD(dst, src);
+        if constexpr (Bytes == 320) TLOAD<TLoadL2Hint::NotAllocKeep>(dst, src);
+        else TLOAD(dst, src);
         row += length;
     }
 }
 
-template <int Slot, int StoredHeads, bool Compressed, typename Packet>
-__aicore__ inline void vector_attention(const Packet& args, int token, int part, int out_row)
+template <bool Compressed, int Bank, typename Packet>
+__aicore__ inline bool issue_key_load(const Packet& args, int token, int part)
 {
+    constexpr int BankOff = Bank * KeyBankStride;
     auto* cache = attend_data<uint8_t>(args, 1);
-    auto* statistics = attend_data<float>(args, 9) + out_row * StatWidth;
     Mask valid;
-    TASSIGN(valid, ValidBase);
+    TASSIGN(valid, ValidBase + BankOff);
     bool contiguous = false;
-    int first_live, live_count;
-    const bool live = load_visible_slots<Compressed>(args, valid, token, part, contiguous, first_live, live_count);
+    int first_live = 0, live_count = 0;
+    const bool live = load_visible_slots<Compressed, Bank>(args, valid, token, part, contiguous, first_live, live_count);
+    if (live) {
+        if constexpr (Compressed) {
+            load_packed<320, Bank>(cache, valid, contiguous, first_live, live_count);
+        } else {
+            load_packed<PackedStride, Bank>(cache, valid, contiguous, first_live, live_count);
+        }
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EVENT_ID2 + Bank));
+    }
+    return live;
+}
+
+template <bool Compressed, int Bank>
+__aicore__ inline void decode_key(bool live)
+{
+    constexpr int BankOff = Bank * KeyBankStride;
+    Mask valid;
     Packed packed;
     Decoded decoded;
     NZ key_nz;
-    Score scores;
-    Prob prob;
-    ProbNZ prob_nz;
-    Stat stat;
-    using KeyMat = Mat<Keys, Dim>;
-    using ProbMat = Mat<Heads, Keys>;
-    KeyMat key_mat;
-    ProbMat prob_mat;
-    TASSIGN(scores, 0);
-    TASSIGN(packed, PackedBase);
-    TASSIGN(decoded, DecodedBase);
-    TASSIGN(key_nz, 54272);
-    TASSIGN(prob, 90112);
-    TASSIGN(prob_nz, 91136);
-    TASSIGN(stat, 92672);
-    TASSIGN(key_mat, KeySlot<Slot>);
-    TASSIGN(prob_mat, ProbSlot<Slot>);
-
+    TASSIGN(valid, ValidBase + BankOff);
+    TASSIGN(packed, PackedBase + BankOff);
+    TASSIGN(decoded, DecodedBase + BankOff);
+    TASSIGN(key_nz, KeyNzBase + BankOff);
     if (live) {
-        if constexpr (Compressed) {
-            load_packed<320>(cache, valid, contiguous, first_live, live_count);
-        } else {
-            load_packed<PackedStride>(cache, valid, contiguous, first_live, live_count);
-        }
-        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EVENT_ID2 + Bank));
         unpack<Compressed>(decoded.data(), packed.data(), valid.data());
     } else {
-        // Zero operands give empty partitions the same event sequence as live ones.
         TEXPANDS(decoded, static_cast<B>(0));
     }
     TMOV(key_nz, decoded);
+}
+
+template <int Slot, int Bank>
+__aicore__ inline void insert_key()
+{
+    constexpr int BankOff = Bank * KeyBankStride;
+    NZ key_nz;
+    Mat<Keys, Dim> key_mat;
+    TASSIGN(key_nz, KeyNzBase + BankOff);
+    TASSIGN(key_mat, KeySlot<Slot>);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     TINSERT(key_mat, key_nz, 0, 0);
     set_intra_block(PIPE_MTE3, KeyReady + Slot);
+}
+
+template <int Slot, int StoredHeads, int Bank, typename Packet>
+__aicore__ inline void emit_softmax_and_stats(const Packet& args, int out_row, bool live)
+{
+    constexpr int BankOff = Bank * KeyBankStride;
+    auto* statistics = attend_data<float>(args, 9) + out_row * StatWidth;
+    Mask valid;
+    Score scores;
+    Prob prob;
+    ProbNZ prob_nz;
+    Stat stat;
+    Mat<Heads, Keys> prob_mat;
+    TASSIGN(valid, ValidBase + BankOff);
+    TASSIGN(scores, 0);
+    TASSIGN(prob, ProbBase);
+    TASSIGN(prob_nz, ProbNzBase);
+    TASSIGN(stat, StatBase);
+    TASSIGN(prob_mat, ProbSlot<Slot>);
     wait_intra_block(PIPE_V, ScoreReady + Slot);
     if (live) {
         softmax(scores.data(), valid.data(), prob.data(), stat.data());
@@ -390,11 +423,48 @@ __aicore__ inline void vector_attention(const Packet& args, int token, int part,
     TINSERT(prob_mat, prob_nz, 0, 0);
     set_intra_block(PIPE_MTE3, ProbReady + Slot);
     Tile<TileType::Vec, float, StoredHeads, StatWidth> stored;
-    TASSIGN(stored, 92672);
+    TASSIGN(stored, StatBase);
     GM<float, StoredHeads, StatWidth> stat_mem(statistics);
     TSTORE(stat_mem, stored);
+}
+
+template <int Slot, int StoredHeads, bool Compressed, typename Packet>
+__aicore__ inline void vector_attention(const Packet& args, int token, int part, int out_row)
+{
+    const bool live = issue_key_load<Compressed, 0>(args, token, part);
+    decode_key<Compressed, 0>(live);
+    insert_key<Slot, 0>();
+    emit_softmax_and_stats<Slot, StoredHeads, 0>(args, out_row, live);
     wait_intra_block(PIPE_MTE3, GatherFree + Slot);
     // UB buffers are reused by the next job on this lane.
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+}
+
+// Overlap Job 1's scattered HBM key gathers with Job 0's Cube QK^T and Job 1's FP4 unpack+NZ
+// with Job 0's Cube PV using ping-pong UB banks [2KB..90KB) and [96KB..184KB).
+template <int Slot, int StoredHeads, bool FirstCompressed, bool SecondCompressed, typename Packet0, typename Packet1>
+__aicore__ inline void vector_attention_pair(
+    const Packet0& args0, int token0, int part0, int out_row0,
+    const Packet1& args1, int token1, int part1, int out_row1)
+{
+    const bool live0 = issue_key_load<FirstCompressed, 0>(args0, token0, part0);
+    decode_key<FirstCompressed, 0>(live0);
+    insert_key<Slot, 0>();
+    // Launch Job 1's 32 scattered HBM gathers immediately while Cube runs Job 0 QK^T.
+    const bool live1 = issue_key_load<SecondCompressed, 1>(args1, token1, part1);
+    emit_softmax_and_stats<Slot, StoredHeads, 0>(args0, out_row0, live0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+    // Decode Job 1's FP4 keys + NZ convert in Bank 1 while Cube runs Job 0 PV.
+    decode_key<SecondCompressed, 1>(live1);
+    wait_intra_block(PIPE_MTE3, GatherFree + Slot);
+    // L1 key slot is now free and Bank 1 key_nz is already ready -> immediate TINSERT.
+    insert_key<Slot, 1>();
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+    emit_softmax_and_stats<Slot, StoredHeads, 1>(args1, out_row1, live1);
+    wait_intra_block(PIPE_MTE3, GatherFree + Slot);
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
@@ -415,8 +485,13 @@ __aicore__ inline void stage_attention_query(const Packet& args, int token, int 
 
 template <int Slot, int StoredHeads, typename Packet>
 __aicore__ inline void cube_attention(const Packet& args, int token, int out_row, bool load_query,
-                                      int query_slot = 0, bool prestaged = false)
+                                      int query_slot = 0, bool prestaged = false,
+                                      bool wait_prev_slot = false, bool set_next_slot = false,
+                                      bool defer_final_fix = false)
 {
+    constexpr int LocBase = Slot * Heads * Dim * sizeof(float);
+    constexpr int LobBase = Slot * KeyBytes;
+    constexpr int LoaProbBase = Heads * Dim * sizeof(B) + Slot * ProbBytes;
     auto* result = attend_data<float>(args, 8) + out_row * Dim;
     Mat<Heads, Dim> q;
     TASSIGN(q, QueryBase + query_slot * Heads * Dim * sizeof(B));
@@ -433,12 +508,14 @@ __aicore__ inline void cube_attention(const Packet& args, int token, int out_row
     TransposedKey key;
     TileRight<B, Dim, Keys> right;
     TASSIGN(key, KeySlot<Slot>);
-    TASSIGN(right, 0);
+    TASSIGN(right, LobBase);
+    if (wait_prev_slot) wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EVENT_ID4 + Slot));
     TMOV(right, key);
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    if (wait_prev_slot) wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EVENT_ID2 + Slot));
     TileAcc<float, Heads, Keys> dot;
-    TASSIGN(dot, 0);
+    TASSIGN(dot, LocBase);
     TMATMUL<AccPhase::Final>(dot, left, right);
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
@@ -455,11 +532,11 @@ __aicore__ inline void cube_attention(const Packet& args, int token, int out_row
     TileRight<B, Keys, Dim> value;
     TileAcc<float, Heads, Dim> weighted;
     TASSIGN(p, ProbSlot<Slot>);
-    // The query remains at L0A base while the value product uses this slot.
-    TASSIGN(prob, Heads * Dim * sizeof(B));
+    // The query remains at L0A base while the value product uses per-slot L0A/L0B/L0C banks.
+    TASSIGN(prob, LoaProbBase);
     TASSIGN(v, KeySlot<Slot>);
-    TASSIGN(value, 0);
-    TASSIGN(weighted, 0);
+    TASSIGN(value, LobBase);
+    TASSIGN(weighted, LocBase);
     TMOV(prob, p);
     TEXTRACT(value, v, 0, 0);
     // The vector lane may refill L1 once MTE1 has taken the operands.
@@ -468,15 +545,20 @@ __aicore__ inline void cube_attention(const Packet& args, int token, int out_row
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     TMATMUL<AccPhase::Final>(weighted, prob, value);
+    if (set_next_slot) set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EVENT_ID4 + Slot));
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     GM<float, StoredHeads, Dim> out(result);
     TileAcc<float, Heads, Dim, StoredHeads, Dim> stored;
-    TASSIGN(stored, 0);
+    TASSIGN(stored, LocBase);
     TSTORE<STPhase::Final>(out, stored);
-    // Retire the output before the next job overwrites L0C.
-    set_flag(PIPE_FIX, PIPE_S, EVENT_ID1);
-    wait_flag(PIPE_FIX, PIPE_S, EVENT_ID1);
+    if (set_next_slot) {
+        set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EVENT_ID2 + Slot));
+    } else if (!defer_final_fix) {
+        // Retire the output before the next job overwrites L0C.
+        set_flag(PIPE_FIX, PIPE_S, EVENT_ID1);
+        wait_flag(PIPE_FIX, PIPE_S, EVENT_ID1);
+    }
 }
 #endif
 }  // namespace

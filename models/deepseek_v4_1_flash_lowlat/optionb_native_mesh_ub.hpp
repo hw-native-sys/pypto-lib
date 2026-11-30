@@ -125,8 +125,8 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
 {
     uint64_t ticks = 0;
 #ifdef __DAV_VEC__
-    if (role == 2 && block < 14)
-        optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), true, PacketRows, MeshGuardRows, MeshSelfSlot);
+    if (role == 2 && (block & 1) == 0 && block < 28)
+        optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), true, PacketRows, MeshGuardRows, MeshSelfSlot, block >> 1);
     auto *args = reinterpret_cast<__gm__ int64_t *>(post);
     auto *fault = mesh_data<uint32_t>(args, 15);
     if (!hc_overlap::await(notice, epoch * hc_overlap::CreditsPerEpoch)) {

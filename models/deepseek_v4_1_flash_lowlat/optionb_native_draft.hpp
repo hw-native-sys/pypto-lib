@@ -232,7 +232,7 @@ __aicore__ inline void run_draft_layer(const __gm__ ResidentLayerPacket &layer, 
         notice, epoch, squares, 0, MeshPublish::BeforeResidual);
     dsv41::mk2::resident_moe<128, Rows>(base.mk2, block, role, true,
         HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, Lookahead{}, base.moe_post);
-    release_wire();
+    release_wire_aiv();
     const auto publish = layer.next_norm ? MeshPublish::BeforeResidual : MeshPublish::Join;
     mesh_resident<Rows, Rows>(base.moe_send, base.moe_post, layer.next_norm, block, role, notice, epoch + 1,
                              layer.next_norm ? squares : 0, 0, publish, next);

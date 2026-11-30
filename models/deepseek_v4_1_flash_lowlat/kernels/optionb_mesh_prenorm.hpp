@@ -216,7 +216,7 @@ __aicore__ inline void load_statistics(const ResidentRms& rms, int scratch)
 }
 
 // Keep contracted columns and the shared row partials in UB across the RMS join.
-template <int Columns, int Count, int First, bool Last>
+template <int Columns, int Count, int First, bool Last, bool CodesPrimed = false>
 __aicore__ inline void emit_resident(
     const ResidentRms& rms, int column, int contracted, int scratch, int statistics)
 {
@@ -230,7 +230,7 @@ __aicore__ inline void emit_resident(
     TASSIGN(gain, scratch);
     ScalePanel<Columns> codes;
     TASSIGN(codes, scratch + Scales);
-    TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
+    if constexpr (!CodesPrimed) TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
     RmsRow<float, Columns> input;
     RmsRow<float, ArrivalSlots> partial;
     RmsRow<bfloat16_t, Columns> norm_ptr;

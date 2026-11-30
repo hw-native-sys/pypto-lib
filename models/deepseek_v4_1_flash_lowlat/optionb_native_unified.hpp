@@ -228,19 +228,45 @@ __aicore__ inline void bounded_attention(mk1::StageArgs args, int block, int row
     const int local_parts = parts - use_spares;
     const int jobs = 1 + (local_parts + Groups - 1 - group) / Groups;
 #ifdef __DAV_CUBE__
-    for (int job = only_sparse ? 1 : 0; job < jobs; ++job) {
-        if (job == 1 && only_sparse) mk1_stage_attend::partition<true, 1>(args, row, group, true);
-        else if (job % 2 == 0) mk1_stage_attend::group_job<0>(args, row, group, job);
-        else mk1_stage_attend::group_job<1>(args, row, group, job);
+    const int first_job = only_sparse ? 1 : 0;
+    for (int job = first_job; job < jobs; ++job) {
+        const bool wait_prev = (job - 2 >= first_job);
+        const bool set_next = (job + 2 < jobs);
+        if (job == 1 && only_sparse)
+            mk1_stage_attend::partition<true, 1>(args, row, group, true, 0, false, wait_prev, set_next, true);
+        else if (job % 2 == 0)
+            mk1_stage_attend::group_job<0>(args, row, group, job, wait_prev, set_next, true);
+        else
+            mk1_stage_attend::group_job<1>(args, row, group, job, wait_prev, set_next, true);
+    }
+    if (first_job < jobs) {
+        set_flag(PIPE_FIX, PIPE_S, EVENT_ID1);
+        wait_flag(PIPE_FIX, PIPE_S, EVENT_ID1);
     }
 #else
     const int lane = get_subblockid();
     if (lane == 0) {
-        for (int job = only_sparse ? 2 : 0; job < jobs; job += 2)
-            mk1_stage_attend::group_job<0>(args, row, group, job);
+        if (!only_sparse && jobs >= 3) {
+            mk1_stage_attend::partition_pair<false, true, 0>(args, row, group, row, group + Groups);
+            for (int job = 4; job < jobs; job += 2)
+                mk1_stage_attend::group_job<0>(args, row, group, job);
+        } else if (only_sparse && jobs >= 5) {
+            mk1_stage_attend::partition_pair<true, true, 0>(args, row, group + Groups, row, group + 3 * Groups);
+            for (int job = 6; job < jobs; job += 2)
+                mk1_stage_attend::group_job<0>(args, row, group, job);
+        } else {
+            for (int job = only_sparse ? 2 : 0; job < jobs; job += 2)
+                mk1_stage_attend::group_job<0>(args, row, group, job);
+        }
     } else {
-        for (int job = 1; job < jobs; job += 2)
-            mk1_stage_attend::group_job<1>(args, row, group, job);
+        if (jobs >= 4) {
+            mk1_stage_attend::partition_pair<true, true, 1>(args, row, group, row, group + 2 * Groups);
+            for (int job = 5; job < jobs; job += 2)
+                mk1_stage_attend::group_job<1>(args, row, group, job);
+        } else {
+            for (int job = 1; job < jobs; job += 2)
+                mk1_stage_attend::group_job<1>(args, row, group, job);
+        }
     }
 #ifndef DSPARK_OPTIONB_COMPACT_MERGE
     // The Merge ABI retains its committed 16-part stride. Give every
@@ -527,7 +553,7 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
 #ifdef __DAV_VEC__
     wire = optionb::mesh_wire<MeshRows>(mesh_post);
 #endif
-    w2_continuous_entry<true>(stage_args(stage.routed_down), true, w2_primed, !split, wire);
+    w2_continuous_entry<true, true>(stage_args(stage.routed_down), true, w2_primed, !split, wire);
 }
 
 } // namespace dsv41::mk2
@@ -545,6 +571,13 @@ __aicore__ inline void release_wire()
     set_intra_block(PIPE_S, WireReady + 16);
 #else
     wait_intra_block(PIPE_S, WireReady);
+#endif
+}
+
+__aicore__ inline void release_wire_aiv()
+{
+#ifdef __DAV_VEC__
+    pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
 #endif
 }
 
@@ -601,7 +634,7 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     const auto mk2_begin = timing ? get_sys_cnt() : 0;
     dsv41::mk2::resident_moe<Experts, MeshRows>(base.mk2, block, role, publish_mk2_input,
         HcMergeHook{base.ffn_hc, notice, epoch + 1, true}, ahead, base.moe_post);
-    release_wire();
+    release_wire_aiv();
     const auto mesh1_begin = timing ? get_sys_cnt() : 0;
 
 #ifdef __DAV_CUBE__

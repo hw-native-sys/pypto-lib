@@ -39,27 +39,48 @@ struct PartitionArguments {
 };
 
 template <bool Compressed, int Slot>
-__aicore__ inline void partition(mk1::StageArgs args, int token, int part, bool first, int query_slot = 0, bool prestaged = false)
+__aicore__ inline void partition(mk1::StageArgs args, int token, int part, bool first, int query_slot = 0,
+                                 bool prestaged = false, bool wait_prev_slot = false,
+                                 bool set_next_slot = false, bool defer_final_fix = false)
 {
     constexpr int Parts = Compressed ? SparseParts : WindowParts;
     const int output = (token * Parts + part) * PartialHeads;
     const PartitionArguments<Compressed> view{args};
 #ifdef __DAV_CUBE__
-    cube_attention<Slot, PartialHeads>(view, token, output, first, query_slot, prestaged);
+    cube_attention<Slot, PartialHeads>(view, token, output, first, query_slot, prestaged,
+                                       wait_prev_slot, set_next_slot, defer_final_fix);
 #elif defined(__DAV_VEC__)
     vector_attention<Slot, PartialHeads, Compressed>(view, token, part, output);
 #endif
 }
 
+#ifdef __DAV_VEC__
+template <bool FirstCompressed, bool SecondCompressed, int Slot>
+__aicore__ inline void partition_pair(mk1::StageArgs args, int token0, int part0, int token1, int part1)
+{
+    constexpr int Parts0 = FirstCompressed ? SparseParts : WindowParts;
+    constexpr int Parts1 = SecondCompressed ? SparseParts : WindowParts;
+    const int out0 = (token0 * Parts0 + part0) * PartialHeads;
+    const int out1 = (token1 * Parts1 + part1) * PartialHeads;
+    const PartitionArguments<FirstCompressed> view0{args};
+    const PartitionArguments<SecondCompressed> view1{args};
+    vector_attention_pair<Slot, PartialHeads, FirstCompressed, SecondCompressed>(
+        view0, token0, part0, out0, view1, token1, part1, out1);
+}
+#endif
+
 template <int Slot>
-__aicore__ inline void group_job(mk1::StageArgs args, int token, int group, int job)
+__aicore__ inline void group_job(mk1::StageArgs args, int token, int group, int job,
+                                 bool wait_prev_slot = false, bool set_next_slot = false,
+                                 bool defer_final_fix = false)
 {
     // Each group gets one window partition and a disjoint stripe of sparse
     // partitions. Write every partial at its original Merge index.
     if (job == 0) {
-        partition<false, Slot>(args, token, group, true);
+        partition<false, Slot>(args, token, group, true, 0, false, wait_prev_slot, set_next_slot, defer_final_fix);
     } else {
-        partition<true, Slot>(args, token, group + (job - 1) * GroupsPerToken, false);
+        partition<true, Slot>(args, token, group + (job - 1) * GroupsPerToken, false, 0, false,
+                              wait_prev_slot, set_next_slot, defer_final_fix);
     }
 }
 
@@ -71,13 +92,12 @@ __aicore__ inline void last_sparse_partitions(mk1::StageArgs args, int first)
     for (int job = 0; job < 3; ++job)
         stage_attention_query(view, first + job, job);
     PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE1>();
-    partition<true, 0>(args, first, SparseParts - 1, true, 0, true);
-    partition<true, 1>(args, first + 1, SparseParts - 1, true, 1, true);
-    partition<true, 0>(args, first + 2, SparseParts - 1, true, 2, true);
+    partition<true, 0>(args, first, SparseParts - 1, true, 0, true, false, true, true);
+    partition<true, 1>(args, first + 1, SparseParts - 1, true, 1, true, false, false, true);
+    partition<true, 0>(args, first + 2, SparseParts - 1, true, 2, true, true, false, false);
 #elif defined(__DAV_VEC__)
     if (get_subblockid() == 0) {
-        partition<true, 0>(args, first, SparseParts - 1, true);
-        partition<true, 0>(args, first + 2, SparseParts - 1, true);
+        partition_pair<true, true, 0>(args, first, SparseParts - 1, first + 2, SparseParts - 1);
     } else {
         partition<true, 1>(args, first + 1, SparseParts - 1, true);
     }
