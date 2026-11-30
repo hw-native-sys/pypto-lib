@@ -34,6 +34,11 @@ from prefill_indexer import model_prefill_indexer
 
 
 # model config
+
+
+prefill_indexer = prefill_indexer_for_capacity(MAX_BATCH_PER_DP)
+
+
 LOCAL_H = M.num_attention_heads // TP_SIZE
 LOCAL_O_GROUPS = M.o_groups // TP_SIZE
 LOCAL_O_WIDTH = M.o_groups // TP_SIZE * M.o_lora_rank
