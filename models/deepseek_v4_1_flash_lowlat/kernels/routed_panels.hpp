@@ -18,6 +18,8 @@ constexpr int ScaleStageK = 5120;
 constexpr int RawSlots = 4;
 constexpr int L1Slots = 2;
 constexpr int WeightStageK = 2 * StreamK;
+template <int NT>
+constexpr int DownWeightStageK = NT == 160 ? StreamK : WeightStageK;
 constexpr int WeightL1 = 65536;
 constexpr int ActivationL1 = WeightL1 + L1Slots * WeightStageK * 256;
 constexpr int L0Pitch = 32768;
@@ -168,7 +170,7 @@ using BScaleStage = Tile<TileType::Mat, S, ScaleStageK / Group, NT, BLayout::Col
 using AScaleStage = Tile<TileType::Mat, S, M, ScaleStageK / Group, BLayout::RowMajor,
                          M, DYNAMIC, SLayout::RowMajor, 32>;
 
-template <int NT>
+template <int NT, TLoadL2Hint WeightHint = TLoadL2Hint::NormalFirstVictim>
 __aicore__ inline void load_scale_stage(
     AScaleStage &a, BScaleStage<NT> &b, __gm__ S* as, __gm__ S* bs, int k, int n, int col, int offset,
     bool load_a, bool load_b)
@@ -183,12 +185,12 @@ __aicore__ inline void load_scale_stage(
     AScaleGM ag(as + begin * M, typename AScaleGM::Shape(M, valid), typename AScaleGM::Stride(M, q));
     BScaleGM bg(bs + col * q + begin * 16, typename BScaleGM::Shape(valid, NT), typename BScaleGM::Stride(q, n));
     if (load_a) TLOAD(a, ag);
-    if (load_b) TLOAD(b, bg);
+    if (load_b) TLOAD<WeightHint>(b, bg);
 }
 
-template <int NT, int K0>
+template <int NT, int K0, int StageK>
 __aicore__ inline void stream_multiply(
-    Acc<NT> &out, ActivationStage &activation, MatNZ<F, WeightStageK, NT> &weight,
+    Acc<NT> &out, ActivationStage &activation, MatNZ<F, StageK, NT> &weight,
     AScaleStage &as, BScaleStage<NT> &bs, int local, int offset, int step)
 {
     TileLeft<F, M, K0> a;
@@ -204,7 +206,7 @@ __aicore__ inline void stream_multiply(
     TASSIGN(sb, GetScaleAddr(b.data()));
     const int scale_offset = (offset % ScaleStageK + local) / Group;
     TEXTRACT(a, activation, 0, offset % ScaleStageK + local);
-    TEXTRACT(b, weight, step % 2 * StreamK + local, 0);
+    TEXTRACT(b, weight, step % (StageK / StreamK) * StreamK + local, 0);
     TEXTRACT(sa, as, 0, scale_offset);
     TEXTRACT(sb, bs, scale_offset, 0);
     set_flag(PIPE_MTE1, PIPE_M, event);
@@ -214,28 +216,29 @@ __aicore__ inline void stream_multiply(
     set_flag(PIPE_M, PIPE_MTE1, event);
 }
 
-template <int NT, int KK, int Depth = L1Slots>
+template <int NT, int KK, int Depth = L1Slots, int StageK = WeightStageK>
 __aicore__ inline void stream_stage(Acc<NT> &out, ActivationStage &activation,
                                   AScaleStage &as, BScaleStage<NT> &bs, int offset, int step, bool last)
 {
-    const int b_slot = (step / 2) % Depth;
-    MatNZ<F, WeightStageK, NT> weight;
-    TASSIGN(weight, WeightL1 + b_slot * WeightStageK * NT);
-    if (step % 2 == 0) {
+    constexpr int Slices = StageK / StreamK;
+    const int b_slot = (step / Slices) % Depth;
+    MatNZ<F, StageK, NT> weight;
+    TASSIGN(weight, WeightL1 + b_slot * StageK * NT);
+    if (step % Slices == 0) {
         for (int lane = 0; lane < 2; ++lane)
             wait_intra_block(PIPE_MTE1, ReadyEvent + 2 * b_slot + lane * LaneEventOffset);
     }
     constexpr int K0 = KK < StreamL0K ? KK : StreamL0K;
     for (int local = 0; local < KK; local += K0) {
-        stream_multiply<NT, K0>(out, activation, weight, as, bs, local, offset, step);
+        stream_multiply<NT, K0, StageK>(out, activation, weight, as, bs, local, offset, step);
     }
-    if (step % 2 != 0 || last) {
+    if (step % Slices == Slices - 1 || last) {
         for (int lane = 0; lane < 2; ++lane)
             set_intra_block(PIPE_MTE1, FreeEvent + 2 * b_slot + lane * LaneEventOffset);
     }
 }
 
-template <int NT>
+template <int NT, int Depth = L1Slots, int StageK = WeightStageK>
 __aicore__ inline void stream_projection_acc(
     Acc<NT> &acc, __gm__ F* a, __gm__ S* as, __gm__ S* bs, int k, int n, int col,
     bool reuse_a = false, bool reuse_b = false, int first_step = 0, bool drain = true)
@@ -272,9 +275,9 @@ __aicore__ inline void stream_projection_acc(
         }
         int kk = panel_width(k - offset);
         const bool last = drain && offset + kk == k;
-        if (kk == StreamK) stream_stage<NT, StreamK>(acc, activation, a_scale, b_scale, offset, step, last);
-        else if (kk == StreamL0K) stream_stage<NT, StreamL0K>(acc, activation, a_scale, b_scale, offset, step, last);
-        else stream_stage<NT, KTile>(acc, activation, a_scale, b_scale, offset, step, last);
+        if (kk == StreamK) stream_stage<NT, StreamK, Depth, StageK>(acc, activation, a_scale, b_scale, offset, step, last);
+        else if (kk == StreamL0K) stream_stage<NT, StreamL0K, Depth, StageK>(acc, activation, a_scale, b_scale, offset, step, last);
+        else stream_stage<NT, KTile, Depth, StageK>(acc, activation, a_scale, b_scale, offset, step, last);
         offset += kk;
     }
     if (drain)

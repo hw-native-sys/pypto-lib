@@ -53,8 +53,10 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     constexpr int ConvertedSlots = 2;
     const int raw_slot = step % RawSlots;
     const int converted_slot = step % ConvertedSlots;
-    const int weight_slot = (step / 2) % Depth;
-    const int weight_offset = (step % 2) * StreamK;
+    constexpr int StageK = DownWeightStageK<N>;
+    constexpr int Slices = StageK / StreamK;
+    const int weight_slot = (step / Slices) % Depth;
+    const int weight_offset = (step % Slices) * StreamK;
     const auto raw_event = static_cast<event_t>(raw_slot);
     const auto converted_event = static_cast<event_t>(converted_slot);
     Raw raw;
@@ -73,19 +75,20 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     }
     set_flag(PIPE_V, PIPE_MTE3, converted_event);
     wait_flag(PIPE_V, PIPE_MTE3, converted_event);
-    if (weight_offset == 0 && step >= 2 * Depth)
+    if (weight_offset == 0 && step >= Slices * Depth)
         wait_intra_block(PIPE_MTE3, FreeEvent + 2 * weight_slot);
-    MatNZ<F, WeightStageK, N> dst;
-    TASSIGN(dst, WeightL1 + weight_slot * WeightStageK * N);
+    MatNZ<F, StageK, N> dst;
+    TASSIGN(dst, WeightL1 + weight_slot * StageK * N);
     TINSERT(dst, converted, weight_offset + get_subblockid() * Half, 0);
-    if (weight_offset != 0 || last) set_intra_block(PIPE_MTE3, ReadyEvent + 2 * weight_slot);
+    if (weight_offset == StageK - StreamK || last) set_intra_block(PIPE_MTE3, ReadyEvent + 2 * weight_slot);
     set_flag(PIPE_MTE3, PIPE_V, converted_event);
 }
 
-template <int Depth = L1Slots>
+template <int N, int Depth = L1Slots>
 __aicore__ inline void nz_down_retire(int steps)
 {
-    const int stages = (steps + 1) / 2;
+    constexpr int Slices = DownWeightStageK<N> / StreamK;
+    const int stages = (steps + Slices - 1) / Slices;
     for (int i = 0; i < Depth && i < stages; ++i)
         wait_intra_block(PIPE_MTE3, FreeEvent + 2 * ((stages - 1 - i) % Depth));
     constexpr int ConvertedSlots = 2;

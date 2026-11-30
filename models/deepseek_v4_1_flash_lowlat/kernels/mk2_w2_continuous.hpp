@@ -21,6 +21,7 @@ constexpr int PackedPanel = 256;
 constexpr int PartialsUb = RawSlots * StreamK * PackedPanel / 4 + 2 * (StreamK / 2 + 1) * PackedPanel;
 constexpr int PartialsReady = 6;
 constexpr int OutputWritten = 8;
+constexpr int PackedDownStages = 4;
 
 struct DownProjection {
     __gm__ F* input;
@@ -94,8 +95,8 @@ struct ExpertOperands {
         constexpr int ActivationBytes = M * ResidentDownK;
         constexpr int WeightScaleBytes = ScaleStageK / Group * NT;
         constexpr int ActivationScaleBytes = M * ScaleStageK / Group;
-        constexpr int WeightsEnd = WeightL1 + Depth * WeightStageK * NT;
-        constexpr int Operands = WeightsEnd > ActivationL1 ? WeightsEnd : ActivationL1;
+        constexpr int WeightsEnd = WeightL1 + Depth * DownWeightStageK<NT> * NT;
+        constexpr int Operands = NT == 160 ? WeightsEnd : ActivationL1;
         constexpr int Scales = Operands + 2 * ActivationBytes;
         static_assert(Scales + 2 * (WeightScaleBytes + ActivationScaleBytes) <= 512 * 1024);
         TASSIGN(activation, Operands + bank * ActivationBytes);
@@ -116,7 +117,8 @@ struct ExpertOperands {
         TASSIGN(live, reinterpret_cast<uint64_t>(activation.data()));
         GM<F, DYNAMIC, ResidentDownK> src(input, {rows, ResidentDownK}, {M, ResidentDownK});
         TLOAD(live, src);
-        load_scale_stage<NT>(activation_scale, weight_scale, scales, weights, ResidentDownK, p.width,
+        constexpr auto WeightHint = NT == 160 ? TLoadL2Hint::NotAllocKeep : TLoadL2Hint::NormalFirstVictim;
+        load_scale_stage<NT, WeightHint>(activation_scale, weight_scale, scales, weights, ResidentDownK, p.width,
                              col, 0, true, true);
     }
 };
@@ -147,8 +149,8 @@ __aicore__ inline void project_preloaded(Acc<NT>& acc, const DownProjection& p, 
     wait_flag(PIPE_MTE2, PIPE_MTE1, ready);
     for (int step = 0; step < Steps; ++step) {
         const bool last = slot + 1 == p.active && step + 1 == Steps;
-        stream_stage<NT, StreamK, Depth>(acc, live.activation, live.activation_scale, live.weight_scale,
-                                   step * StreamK, slot * Steps + step, last);
+        stream_stage<NT, StreamK, Depth, DownWeightStageK<NT>>(
+            acc, live.activation, live.activation_scale, live.weight_scale, step * StreamK, slot * Steps + step, last);
     }
     if (slot + 2 < p.active) set_flag(PIPE_MTE1, PIPE_MTE2, ready);
 }
@@ -196,7 +198,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
             auto* weight_scale = p.weight_scale + expert * (p.k / Group) * p.width;
             const int first_step = slot * (p.k / StreamK);
             const bool final = slot + 1 == p.active;
-            stream_projection_acc(acc, input, input_scale, weight_scale, p.k, p.width, col,
+            stream_projection_acc<NT, Depth, DownWeightStageK<NT>>(acc, input, input_scale, weight_scale, p.k, p.width, col,
                                   false, false, first_step, final);
             // Retire L1 operand reads before the next expert reloads activation and scales.
             set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
@@ -213,12 +215,12 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
         else set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
         if constexpr (!DoubleBuffer) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     }
+    set_intra_block(PIPE_FIX, Ready);
+    if constexpr (NT > KTile) set_intra_block(PIPE_FIX, Ready + LaneEventOffset);
     if constexpr (DoubleBuffer) {
         if (p.active > 0) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
         if (p.active > 1) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
     }
-    set_intra_block(PIPE_FIX, Ready);
-    if constexpr (NT > KTile) set_intra_block(PIPE_FIX, Ready + LaneEventOffset);
     if constexpr (!ReleaseOnAiv) {
         wait_intra_block(PIPE_FIX, Written);
         if constexpr (NT > KTile) wait_intra_block(PIPE_FIX, Written + LaneEventOffset);
@@ -233,7 +235,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     using Packed = Tile<TileType::Vec, bfloat16_t, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
     const int steps = stream_experts<NT, Depth>(p, col, primed);
     constexpr bool PrefetchShared = NT == 160;
-    if constexpr (!PrefetchShared) nz_down_retire<Depth>(steps);
+    if constexpr (!PrefetchShared) nz_down_retire<NT, Depth>(steps);
     const int lane = get_subblockid();
     if (NT == KTile && lane != 0) return;
 
@@ -246,7 +248,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
         // SharedUb follows the entire partials arena, so shared-output DMA can
         // overlap the last routed projection and the weight-stream retire.
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
-        nz_down_retire<Depth>(steps);
+        nz_down_retire<NT, Depth>(steps);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
     } else {
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -331,13 +333,9 @@ __aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_op
     }
 
     if (packed_width == 160) {
-        constexpr int E4DownStages = 4;
         const int col = get_block_idx(args) * packed_width;
-        if (overlap_operands && p.k == ResidentDownK && p.active == 4) {
-            project_panel<160, E4DownStages, ReleaseOnAiv>(p, col, row_offsets, true, primed, routes_acquired);
-        } else {
-            project_panel<160, L1Slots, ReleaseOnAiv>(p, col, row_offsets, overlap_operands, primed, routes_acquired);
-        }
+        project_panel<160, PackedDownStages, ReleaseOnAiv>(p, col, row_offsets,
+                                                          overlap_operands, primed, routes_acquired);
         return;
     }
 
