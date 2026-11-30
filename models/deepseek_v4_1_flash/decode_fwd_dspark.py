@@ -2109,7 +2109,7 @@ def build_tensor_specs(active_requests=1, *, propose_first=False):
         "draft_main_norm_weight": 1.0,
         "markov_final_norm_weight": 1.0,
         "final_norm_weight": 1.0,
-        "sampling_temperatures": torch.tensor([0.7, 0.0] * (DECODE_BATCH // 2)).repeat_interleave(DECODE_SEQ).repeat(EP_SIZE, 1),
+        "sampling_temperatures": 0.0,
         "sampling_seeds": torch.arange(DECODE_BATCH, dtype=torch.int32).repeat_interleave(DECODE_SEQ).repeat(EP_SIZE, 1),
         "sampling_positions": torch.arange(DECODE_SEQ, dtype=torch.int32).repeat(DECODE_BATCH).repeat(EP_SIZE, 1),
         "attention_num_tokens": active_requests * ROWS,
