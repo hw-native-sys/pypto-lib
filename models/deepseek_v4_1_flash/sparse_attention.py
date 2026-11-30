@@ -719,6 +719,8 @@ SPARSE_KV_SLOTS = 3
 SPARSE_WINDOW_ROWS_DYN = pl.DynVar("sparse_window_rows")
 SPARSE_COMPRESSED_ROWS_DYN = pl.DynVar("sparse_compressed_rows")
 SPARSE_QUERY_ROWS_DYN = pl.DynVar("sparse_query_rows")
+SPARSE_WINDOW_INDEX_ROWS_DYN = pl.DynVar("sparse_window_index_rows")
+SPARSE_COMPRESSED_INDEX_ROWS_DYN = pl.DynVar("sparse_compressed_index_rows")
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1148,21 +1150,15 @@ def _sparse_decode_chunk(raw: pl.Tile[[SPARSE_DECODE_ROWS, row_bytes], pl.UINT8,
 def _sparse_publish_kv(cache: pl.Tensor, ids: pl.Tile[[1, SPARSE_PART_TILE], pl.INT32, pl.Mem.Vec],
                        index_tensor: pl.Tensor, token: pl.Scalar[pl.INDEX], index_column: pl.Scalar[pl.INDEX],
                        kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
-                       lane: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
+                       lane: pl.Scalar[pl.INDEX], fp4: pl.constexpr, row_bytes: pl.constexpr):
+    # Specialize the physical cache row width with the encoding at the call site.
     for chunk in pl.range(SPARSE_LANE_KEYS // SPARSE_RAW_ROWS):
         offset = lane * SPARSE_LANE_KEYS + chunk * SPARSE_RAW_ROWS
-        if fp4:
-            raw4 = _sparse_gather_raw(cache, index_tensor, token, index_column + offset, COMPRESSED_CACHE_BYTES)
-            for half4 in pl.unroll(2):
-                packed4 = pl.tile.slice(raw4, [SPARSE_DECODE_ROWS, COMPRESSED_CACHE_BYTES], [half4 * SPARSE_DECODE_ROWS, 0])
-                decoded4 = _sparse_decode_chunk(packed4, ids, offset + half4 * SPARSE_DECODE_ROWS, True, COMPRESSED_CACHE_BYTES)
-                kv = pl.tile.assemble(kv, decoded4, [offset + half4 * SPARSE_DECODE_ROWS, 0])
-        else:
-            raw8 = _sparse_gather_raw(cache, index_tensor, token, index_column + offset, WINDOW_CACHE_BYTES)
-            for half8 in pl.unroll(2):
-                packed8 = pl.tile.slice(raw8, [SPARSE_DECODE_ROWS, WINDOW_CACHE_BYTES], [half8 * SPARSE_DECODE_ROWS, 0])
-                decoded8 = _sparse_decode_chunk(packed8, ids, offset + half8 * SPARSE_DECODE_ROWS, False, WINDOW_CACHE_BYTES)
-                kv = pl.tile.assemble(kv, decoded8, [offset + half8 * SPARSE_DECODE_ROWS, 0])
+        raw = _sparse_gather_raw(cache, index_tensor, token, index_column + offset, row_bytes)
+        for half in pl.unroll(2):
+            packed = pl.tile.slice(raw, [SPARSE_DECODE_ROWS, row_bytes], [half * SPARSE_DECODE_ROWS, 0])
+            decoded = _sparse_decode_chunk(packed, ids, offset + half * SPARSE_DECODE_ROWS, fp4, row_bytes)
+            kv = pl.tile.assemble(kv, decoded, [offset + half * SPARSE_DECODE_ROWS, 0])
     return kv
 
 
@@ -1308,8 +1304,8 @@ def _sparse_update_channel(mailbox: pl.Tile[[2 * SPARSE_LANE_HEADS, SPARSE_PV_CO
 def _sparse_compressed_vector(
     window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
     compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
-    window_indices: pl.Tensor[[T_DYN, WINDOW_KEYS], pl.INT32],
-    compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
+    window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
     output: pl.Out[pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32], parts: pl.constexpr,
@@ -1352,10 +1348,10 @@ def _sparse_compressed_vector(
                 pl.system.wait_intra_block(pl.cast(slot, pl.INT32), pipe=pl.PipeType.MTE3)
                 if part == 0:
                     ids = pl.tile.load(window_indices, [token, 0], [1, SPARSE_PART_TILE])
-                    kv = _sparse_publish_kv(window, ids, window_indices, token, 0, kv, lane, False)
+                    kv = _sparse_publish_kv(window, ids, window_indices, token, 0, kv, lane, False, WINDOW_CACHE_BYTES)
                 else:
                     ids = pl.tile.load(compressed_indices, [token, (part - 1) * SPARSE_PART_TILE], [1, SPARSE_PART_TILE])
-                    kv = _sparse_publish_kv(compressed, ids, compressed_indices, token, (part - 1) * SPARSE_PART_TILE, kv, lane, True)
+                    kv = _sparse_publish_kv(compressed, ids, compressed_indices, token, (part - 1) * SPARSE_PART_TILE, kv, lane, True, COMPRESSED_CACHE_BYTES)
                 pl.system.set_intra_block(pl.cast(slot + 4, pl.INT32), pipe=pl.PipeType.MTE3)
             if tick > 1:
                 ordinal = tick - 2
@@ -1401,8 +1397,8 @@ def _sparse_compressed_group(
     query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
     window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
     compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
-    window_indices: pl.Tensor[[T_DYN, WINDOW_KEYS], pl.INT32],
-    compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
+    window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
     output: pl.Out[pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32], parts: pl.constexpr,
