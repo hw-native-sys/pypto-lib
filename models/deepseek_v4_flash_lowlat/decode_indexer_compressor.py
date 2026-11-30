@@ -303,7 +303,12 @@ def build_tensor_specs(start_pos=None):
         starts = csa_decode_start_set(
             batch=B, seq=S, compress_ratio=COMPRESS_RATIO, state_block_size=COMPRESS_STATE_BLOCK_SIZE
         )
-        return _legal_boundary_starts(starts, COMPRESS_RATIO)
+        return _legal_boundary_starts(
+            starts,
+            COMPRESS_RATIO,
+            max_seq_len=MAX_SEQ_LEN,
+            seq=S,
+        )
 
     def init_start_pos():
         return resolve_start_positions(

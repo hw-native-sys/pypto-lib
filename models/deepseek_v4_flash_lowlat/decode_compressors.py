@@ -1229,14 +1229,19 @@ def seed_compressor_fixture_history(state, table, positions, *, ratio, overlap):
     return state
 
 
-def _legal_boundary_starts(starts, ratio):
-    """Keep legal curated starts and ensure a complete compression boundary fits."""
+def _legal_boundary_starts(starts, ratio, *, max_seq_len=None, seq=None):
+    """Keep legal curated starts and ensure a complete compression boundary fits when clipped."""
     import torch
 
-    latest = MAX_SEQ_LEN - S
-    boundary_start = max(0, min(ratio - 1, latest)) if MAX_SEQ_LEN >= ratio else 0
-    starts = torch.where((starts >= 0) & (starts <= latest), starts, boundary_start)
-    if MAX_SEQ_LEN >= ratio and not bool((((starts + S) // ratio) > (starts // ratio)).any()):
+    capacity = MAX_SEQ_LEN if max_seq_len is None else int(max_seq_len)
+    seq_len = S if seq is None else int(seq)
+    latest = capacity - seq_len
+    legal = (starts >= 0) & (starts <= latest)
+    if bool(legal.all()):
+        return starts
+    boundary_start = max(0, min(ratio - 1, latest)) if capacity >= ratio else 0
+    starts = torch.where(legal, starts, boundary_start)
+    if capacity >= ratio and not bool((((starts + seq_len) // ratio) > (starts // ratio)).any()):
         starts[0] = boundary_start
     return starts
 
