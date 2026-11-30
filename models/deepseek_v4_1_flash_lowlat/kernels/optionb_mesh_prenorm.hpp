@@ -95,7 +95,7 @@ using RowsGM = GlobalTensor<T, TileShape2D<T, DYNAMIC, W>, BaseShape2D<T, DYNAMI
 template <int Columns>
 using ScalePanel = RmsRow<uint8_t, Columns / KTile * M * Groups>;
 
-template <int Columns, int Count = MaxRows, int First = 0>
+template <int Columns>
 __tf__ __aicore__ void normalize_rows(
     typename RmsRow<bfloat16_t, Columns>::TileDType __in__ gain_arg,
     typename RmsRow<float, Columns>::TileDType __in__ collapsed_arg,
@@ -103,7 +103,7 @@ __tf__ __aicore__ void normalize_rows(
     typename RmsRow<bfloat16_t, Columns>::TileDType __out__ normalized_arg,
     typename RmsRow<F, Columns>::TileDType __out__ payload_arg,
     typename ScalePanel<Columns>::TileDType __out__ scale_arg, uint16_t active,
-    float eps)
+    float eps, uint16_t count, uint16_t first)
 {
     auto* gain = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(gain_arg);
     auto* collapsed = (__ubuf__ float*)__cce_get_tile_ptr(collapsed_arg);
@@ -117,7 +117,7 @@ __tf__ __aicore__ void normalize_rows(
         MaskReg upper;
         pnot(upper, lower, full);
         const MaskReg one_code = pset_b16(PAT_VL1);
-        for (uint16_t row = 0; row < Count; ++row) {
+        for (uint16_t row = 0; row < count; ++row) {
             RegTensor<float> sum, one, inverse;
             const MaskReg valid = pset_b32(PAT_ALL);
             vlds(sum, partials, row * ArrivalSlots, NORM);
@@ -144,7 +144,7 @@ __tf__ __aicore__ void normalize_rows(
                 {
                     RegTensor<int32_t> exponent;
                     vbr(exponent, ScaleOne);
-                    if (First + row < active) {
+                    if (first + row < active) {
                         vcvt(value, bf, full, PART_EVEN);
                         RegTensor<float> abs_value, lo, hi, max_value;
                         vabs(abs_value, value, full);
@@ -215,8 +215,9 @@ __aicore__ inline void load_statistics(const ResidentRms& rms, int scratch)
     TLOAD(sums, statistics);
 }
 
-// Each writer has one isolated 128-byte slot in its half of the collapsed-input buffer.
-constexpr int SquareSlotWords = 32;
+// Each writer has one isolated 64-byte slot in its half of the collapsed-input buffer.
+constexpr int SquareSlotShift = 4;
+constexpr int SquareSlotWords = 1 << SquareSlotShift;
 constexpr int SquareHalfWords = 32 * SquareSlotWords;
 static_assert(2 * SquareHalfWords <= MaxRows * Width);
 
@@ -229,13 +230,13 @@ using PackedSquares = RmsRow<float, ((Count * Parts + 7) / 8) * 8>;
 template <int Count, int Parts>
 __tf__ __aicore__ void pack_squares(
     typename PackedSquares<Count, Parts>::TileDType __out__ packed_arg,
-    RmsRow<float, 8>::TileDType __in__ strided_arg)
+    RmsRow<float, 8>::TileDType __in__ strided_arg, uint16_t count = Count)
 {
     auto* packed = (__ubuf__ uint32_t*)__cce_get_tile_ptr(packed_arg);
     auto* strided = (__ubuf__ uint32_t*)__cce_get_tile_ptr(strided_arg);
     __VEC_SCOPE__ {
         const auto full = pset_b32(PAT_ALL);
-        uint32_t live_words = Count * Parts;
+        uint32_t live_words = count * Parts;
         uint32_t tile_words = PackedSquares<Count, Parts>::Cols;
         const auto live = plt_b32(live_words, POST_UPDATE);
         const auto valid = plt_b32(tile_words, POST_UPDATE);
@@ -257,7 +258,7 @@ __tf__ __aicore__ void pack_squares(
 template <int Count, int Parts>
 __tf__ __aicore__ void unpack_squares(
     RmsRow<float, ArrivalSlots>::TileDType __out__ statistics_arg,
-    typename SquareSlots<Parts>::TileDType __in__ slots_arg)
+    typename SquareSlots<Parts>::TileDType __in__ slots_arg, uint16_t count = Count)
 {
     auto* statistics = (__ubuf__ uint32_t*)__cce_get_tile_ptr(statistics_arg);
     auto* slots = (__ubuf__ uint32_t*)__cce_get_tile_ptr(slots_arg);
@@ -268,9 +269,9 @@ __tf__ __aicore__ void unpack_squares(
         vshrs(slot, lane, Parts == 2 ? 1u : 2u, full, MODE_ZEROING);
         vbr(part, static_cast<uint32_t>(Parts - 1));
         vand(part, lane, part, full, MODE_ZEROING);
-        vshls(slot, slot, 5u, full, MODE_ZEROING);
+        vshls(slot, slot, static_cast<uint32_t>(SquareSlotShift), full, MODE_ZEROING);
         vadd(slot, slot, part, full, MODE_ZEROING);
-        for (uint16_t row = 0; row < Count; ++row) {
+        for (uint16_t row = 0; row < count; ++row) {
             RegTensor<uint32_t> sums;
             vgather2(sums, slots + row * Parts, slot, full);
             vsts(sums, statistics, row * ArrivalSlots, NORM_B32, full);
@@ -278,21 +279,42 @@ __tf__ __aicore__ void unpack_squares(
     }
 }
 
-// Keep contracted columns and the shared row partials in UB across the RMS join.
-template <int Columns, int Count, int First, bool Last, bool CodesPrimed = false>
-__aicore__ inline void emit_resident(
-    const ResidentRms& rms, int column, int contracted, int scratch, int statistics)
+template <int Columns, int Capacity>
+struct ResidentScratch {
+    static constexpr int Norm = Columns * sizeof(bfloat16_t) + Capacity * ArrivalSlots * sizeof(float);
+    static constexpr int Payload = Norm + MaxRows * Columns * sizeof(bfloat16_t);
+    static constexpr int Scales = Payload + MaxRows * Columns;
+    static constexpr int End = Scales + Columns / KTile * M * Groups;
+};
+
+template <int Columns>
+__aicore__ inline void store_resident_scales(
+    const ResidentRms& rms, int column, ScalePanel<Columns>& codes, int count, int first, bool last)
 {
-    constexpr int PadRows = Last && First + Count < MaxRows ? MaxRows - First - Count : 0;
-    constexpr int StoreRows = Count + PadRows;
-    constexpr int Norm = Columns * sizeof(bfloat16_t) + Count * ArrivalSlots * sizeof(float);
-    constexpr int Payload = Norm + StoreRows * Columns * sizeof(bfloat16_t);
-    constexpr int Scales = Payload + StoreRows * Columns;
-    constexpr int ScaleBytes = Columns / KTile * M * Groups;
+    auto* scale = rms.scales + (column / KTile) * M * Groups;
+    if (first == 0 && last) {
+        RowGM<uint8_t, Columns / KTile * M * Groups> all_codes(scale);
+        TSTORE(all_codes, codes);
+    } else {
+        const int bytes = (last ? M - first : count) * Groups;
+        pto_copy_ubuf_to_gm_align_v2(scale + first * Groups, (__ubuf__ uint8_t*)codes.data(),
+            0, Columns / KTile, bytes, 0, M * Groups, M * Groups);
+    }
+}
+
+// Keep contracted columns and the shared row partials in UB across the RMS join.
+template <int Columns, int Capacity, bool CodesPrimed = false>
+__aicore__ inline void emit_resident(
+    const ResidentRms& rms, int column, int contracted, int scratch, int statistics,
+    int count, int first, bool last)
+{
+    using Layout = ResidentScratch<Columns, Capacity>;
+    const int store_rows = last ? MaxRows - first : count;
+    const int pad_rows = store_rows - count;
     RmsRow<bfloat16_t, Columns> gain;
     TASSIGN(gain, scratch);
     ScalePanel<Columns> codes;
-    TASSIGN(codes, scratch + Scales);
+    TASSIGN(codes, scratch + Layout::Scales);
     if constexpr (!CodesPrimed) TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
     RmsRow<float, Columns> input;
     RmsRow<float, ArrivalSlots> partial;
@@ -300,44 +322,32 @@ __aicore__ inline void emit_resident(
     RmsRow<F, Columns> quant_ptr;
     TASSIGN(input, contracted);
     TASSIGN(partial, statistics);
-    TASSIGN(norm_ptr, scratch + Norm);
-    TASSIGN(quant_ptr, scratch + Payload);
-    if constexpr (PadRows != 0) {
-        // Draft omits its sixth wire row. Keep the shared M16 input padded.
-        Rows<bfloat16_t, PadRows, Columns> norm_pad(PadRows);
-        Rows<uint8_t, PadRows, Columns> payload_pad(PadRows);
-        TASSIGN(norm_pad, scratch + Norm + Count * Columns * sizeof(bfloat16_t));
-        TASSIGN(payload_pad, scratch + Payload + Count * Columns);
+    TASSIGN(norm_ptr, scratch + Layout::Norm);
+    TASSIGN(quant_ptr, scratch + Layout::Payload);
+    if (pad_rows > 0) {
+        Rows<bfloat16_t, MaxRows, Columns> norm_pad(pad_rows);
+        Rows<uint8_t, MaxRows, Columns> payload_pad(pad_rows);
+        TASSIGN(norm_pad, scratch + Layout::Norm + count * Columns * sizeof(bfloat16_t));
+        TASSIGN(payload_pad, scratch + Layout::Payload + count * Columns);
         TEXPANDS(norm_pad, static_cast<bfloat16_t>(0.0f));
         TEXPANDS(payload_pad, static_cast<uint8_t>(0));
     }
-    normalize_rows<Columns, Count, First>(gain.data(), input.data(), partial.data(), norm_ptr.data(),
-        quant_ptr.data(), codes.data(), rms.active, rms.epsilon);
-    // MK1 input preparation zeros rows MaxRows through M - 1 of these shared buffers.
+    normalize_rows<Columns>(gain.data(), input.data(), partial.data(), norm_ptr.data(),
+        quant_ptr.data(), codes.data(), rms.active, rms.epsilon, count, first);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    Rows<bfloat16_t, StoreRows, Columns> normalized(StoreRows);
-    Rows<F, StoreRows, Columns> quantized(StoreRows);
-    TASSIGN(normalized, scratch + Norm);
-    TASSIGN(quantized, scratch + Payload);
-    const int offset = First * Width + column;
+    Rows<bfloat16_t, MaxRows, Columns> normalized(store_rows);
+    Rows<F, MaxRows, Columns> quantized(store_rows);
+    TASSIGN(normalized, scratch + Layout::Norm);
+    TASSIGN(quantized, scratch + Layout::Payload);
+    const int offset = first * Width + column;
     if (rms.normalized) {
-        RowsGM<bfloat16_t, Columns> destination(rms.normalized + offset, {StoreRows, Columns}, {StoreRows, Width});
+        RowsGM<bfloat16_t, Columns> destination(rms.normalized + offset, {store_rows, Columns}, {store_rows, Width});
         TSTORE(destination, normalized);
     }
-    RowsGM<F, Columns> payload(rms.payload + offset, {StoreRows, Columns}, {StoreRows, Width});
+    RowsGM<F, Columns> payload(rms.payload + offset, {store_rows, Columns}, {store_rows, Width});
     TSTORE(payload, quantized);
-    auto* scale = rms.scales + (column / KTile) * M * Groups;
-    if constexpr (First == 0 && Last) {
-        RowGM<uint8_t, ScaleBytes> all_codes(scale);
-        TSTORE(all_codes, codes);
-    } else {
-        // The halves own disjoint byte ranges of each MX scale tile. The
-        // second half also writes its trailing ScaleOne padding.
-        constexpr int Bytes = (Last ? M - First : Count) * Groups;
-        pto_copy_ubuf_to_gm_align_v2(scale + First * Groups, (__ubuf__ uint8_t*)codes.data(),
-            0, Columns / KTile, Bytes, 0, M * Groups, M * Groups);
-    }
+    store_resident_scales<Columns>(rms, column, codes, count, first, last);
 }
 
 }  // namespace resident

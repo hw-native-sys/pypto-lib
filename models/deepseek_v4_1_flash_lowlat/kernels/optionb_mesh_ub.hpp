@@ -259,14 +259,14 @@ struct PanelWork {
     template <bool Last>
     __aicore__ inline void normalize(int statistics = Statistics) const
     {
-        mesh_prenorm::resident::emit_resident<Columns, Count, First, Last>(
-            panel.rms, column, Contracted, Scratch, statistics);
+        mesh_prenorm::resident::emit_resident<Columns, Count>(
+            panel.rms, column, Contracted, Scratch, statistics, Count, First, Last);
     }
 
     template <typename Tap>
     __aicore__ inline void capture(const Tap& tap) const
     {
-        if (tap.address) tap.template capture<Columns, Count, First>(column, Result, TapScratch);
+        if (tap.address) tap.template capture<Columns>(column, Result, TapScratch, Count, First);
     }
 };
 
@@ -329,71 +329,72 @@ __aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
     retire();
 }
 
-template <int Columns, int Count, int First, int RankRows, bool SelfInInbox, bool SplitPair, int Base>
+template <int Columns, int Capacity, bool SelfInInbox, bool SplitPair, int Base>
 struct FusedPanelWork {
     using Wire = bfloat16_t;
     using OwnRow = comm::WirePanel<Wire, Columns>;
     using RemoteRow = comm::Inbox<Wire, Columns>;
     using ResRow = comm::Residual<Columns>;
-    using ResAll = pto::Tile<pto::TileType::Vec, float, Count * comm::Streams, Columns>;
-    using ResAllGM = pto::GlobalTensor<float, pto::TileShape2D<float, Count * comm::Streams, Columns>,
-                                       pto::BaseShape2D<float, Count * comm::Streams, comm::Width>>;
-    using CoeffAll = pto::Tile<pto::TileType::Vec, float, 1, 16, pto::BLayout::RowMajor, 1, Count * comm::Streams>;
-    using MixAll = pto::Tile<pto::TileType::Vec, float, 1, 64, pto::BLayout::RowMajor, 1, Count * comm::Streams * comm::Streams>;
+    using ResAll = mesh_prenorm::resident::Rows<float, Capacity * comm::Streams, Columns>;
+    using ResAllGM = mesh_prenorm::resident::RowsGM<float, Columns>;
+    using Layout = mesh_prenorm::resident::ResidentScratch<Columns, Capacity>;
     using Partial = mesh_prenorm::resident::RmsRow<float, 8>;
 
     static constexpr int PartialWords = Columns == 320 ? 4 : SplitPair ? 2 : 1;
-    static constexpr int OwnBytes = SelfInInbox ? 256 : Count * Columns * sizeof(Wire);
+    static constexpr int OwnBytes = SelfInInbox ? 256 : Capacity * Columns * sizeof(Wire);
     static constexpr int RemoteRowBytes = comm::MaxRanks * Columns * sizeof(Wire);
     static constexpr int ResRowBytes = comm::Streams * Columns * sizeof(float);
     static constexpr int OwnOff = Base;
     static constexpr int RemoteOff = OwnOff + OwnBytes;
-    static constexpr int ResidualOff = RemoteOff + Count * RemoteRowBytes;
-    static constexpr int PostOff = ResidualOff + Count * ResRowBytes;
-    static constexpr int MixOff = PostOff + Count * 32 + 64;
-    static constexpr int PreOff = MixOff + Count * 64 + 64;
-    static constexpr int Contracted = PreOff + Count * 32 + 64;
-    static constexpr int Partials = Contracted + Count * Columns * sizeof(float);
-    static constexpr int HcParts = Partials + Count * 32;
-    static constexpr int Result = HcParts + Count * 32;
-    static constexpr int Scratch = Result + Count * ResRowBytes;
+    static constexpr int ResidualOff = RemoteOff + Capacity * RemoteRowBytes;
+    static constexpr int PostOff = ResidualOff + Capacity * ResRowBytes;
+    static constexpr int MixOff = PostOff + Capacity * 32 + 64;
+    static constexpr int PreOff = MixOff + Capacity * 64 + 64;
+    static constexpr int Contracted = PreOff + Capacity * 32 + 64;
+    static constexpr int Partials = Contracted + Capacity * Columns * sizeof(float);
+    static constexpr int HcParts = Partials + Capacity * 32;
+    static constexpr int Result = HcParts + Capacity * 32;
+    static constexpr int Scratch = Result + Capacity * ResRowBytes;
     static constexpr int Statistics = Scratch + Columns * sizeof(bfloat16_t);
     static constexpr int TapScratch = Scratch + 12 * 1024;
     static constexpr int End = Scratch + 16 * 1024;
     static_assert(End <= 192 * 1024);
     static_assert(TapScratch + 6 * Columns <= End);
-    static_assert(!SplitPair || (Count <= 3 && TapScratch +
+    static_assert(!SplitPair || (Capacity <= 3 && TapScratch +
         mesh_prenorm::resident::SquareSlots<PartialWords>::Cols * sizeof(float) <= End));
-    static constexpr int PadRows = First != 0 ? mesh_prenorm::resident::MaxRows - First - Count : 0;
-    static_assert(TapScratch >= Statistics + Count * mesh_prenorm::resident::ArrivalSlots * sizeof(float) +
-        (Count + PadRows) * Columns * (sizeof(bfloat16_t) + sizeof(uint8_t)) + Columns / KTile * M * Groups);
+    static_assert(Scratch + Layout::End <= TapScratch);
 
     const MeshPanel& panel;
     int column;
     int worker;
+    int count;
+    int first;
+    int rank_rows;
+    bool last;
 
     __aicore__ inline void load_local() const
     {
         using namespace pto;
         using namespace comm;
         if constexpr (!SelfInInbox) {
-            using WireAll = Tile<TileType::Vec, Wire, Count, Columns>;
-            using WireAllGM = GlobalTensor<Wire, TileShape2D<Wire, Count, Columns>, BaseShape2D<Wire, Count, Width>>;
-            WireAll own;
+            using WireAll = mesh_prenorm::resident::Rows<Wire, Capacity, Columns>;
+            using WireAllGM = mesh_prenorm::resident::RowsGM<Wire, Columns>;
+            WireAll own(count);
             TASSIGN(own, OwnOff);
-            WireAllGM src(panel.local + First * Width + column);
+            WireAllGM src(panel.local + first * Width + column, {count, Columns}, {count, Width});
             TLOAD(own, src);
         }
-        ResAll res;
+        ResAll res(count * Streams);
         TASSIGN(res, ResidualOff);
-        ResAllGM res_gm(panel.residual + First * Streams * Width + column);
+        ResAllGM res_gm(panel.residual + first * Streams * Width + column,
+                        {count * Streams, Columns}, {count * Streams, Width});
         TLOAD(res, res_gm);
 
         using GainGM = GlobalTensor<float, TileShape2D<float, 1, Streams>, BaseShape2D<float, 1, Streams>>;
         using MixGM = GlobalTensor<float, TileShape2D<float, 1, Streams * Streams>,
                                    BaseShape2D<float, 1, Streams * Streams>>;
-        for (int row = 0; row < Count; ++row) {
-            const int physical = First + row;
+        for (int row = 0; row < count; ++row) {
+            const int physical = first + row;
             PostCoeff post_t, pre_t;
             Mix mix_t;
             TASSIGN(post_t, PostOff + row * 32);
@@ -411,9 +412,11 @@ struct FusedPanelWork {
     __aicore__ inline void store_residual() const
     {
         using namespace pto;
-        ResAll x;
+        ResAll x(count * comm::Streams);
         TASSIGN(x, Result);
-        ResAllGM dest(panel.output + First * comm::Streams * comm::Width + column);
+        const int rows = count * comm::Streams;
+        ResAllGM dest(panel.output + first * comm::Streams * comm::Width + column,
+                      {rows, Columns}, {rows, comm::Width});
         TSTORE(dest, x);
     }
 
@@ -423,11 +426,11 @@ struct FusedPanelWork {
         using namespace comm;
         using PeerGM = GlobalTensor<Wire, TileShape2D<Wire, DYNAMIC, Columns>,
                                    BaseShape2D<Wire, DYNAMIC, DYNAMIC>>;
-        for (int row = 0; row < Count; ++row) {
+        for (int row = 0; row < count; ++row) {
             RemoteRow remote(panel.peers);
             TASSIGN(remote, RemoteOff + row * RemoteRowBytes);
-            PeerGM source(panel.inbox + (panel.slot * panel.peers * RankRows + First + row) * Width + column,
-                          {panel.peers, Columns}, {panel.peers, RankRows * Width});
+            PeerGM source(panel.inbox + (panel.slot * panel.peers * rank_rows + first + row) * Width + column,
+                          {panel.peers, Columns}, {panel.peers, rank_rows * Width});
             TLOAD<TLoadL2Hint::NotAllocDrop>(remote, source);
         }
     }
@@ -437,7 +440,7 @@ struct FusedPanelWork {
         using namespace pto;
         using namespace comm;
         const bool do_hc = panel.next_squares != nullptr;
-        for (int row = 0; row < Count; ++row) {
+        for (int row = 0; row < count; ++row) {
             PostCoeff post_t, pre_t;
             Mix mix_t;
             TASSIGN(post_t, PostOff + row * 32);
@@ -465,11 +468,12 @@ struct FusedPanelWork {
 
         if constexpr (SplitPair) {
             using namespace mesh_prenorm::resident;
-            PackedSquares<Count, PartialWords> packed;
+            PackedSquares<Capacity, PartialWords> packed;
+            static_assert(decltype(packed)::Cols <= SquareSlotWords);
             Partial partial;
             TASSIGN(packed, TapScratch);
             TASSIGN(partial, Partials);
-            pack_squares<Count, PartialWords>(packed.data(), partial.data());
+            pack_squares<Capacity, PartialWords>(packed.data(), partial.data(), count);
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
             wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
             mesh_prenorm::resident::RowGM<float, decltype(packed)::Cols> slot(square_half() + worker / PartialWords * SquareSlotWords);
@@ -486,8 +490,8 @@ struct FusedPanelWork {
         constexpr int Workers = mesh_prenorm::resident::ArrivalSlots;
         Partial partial;
         TASSIGN(partial, source);
-        pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(output + First * Workers + worker),
-            (__ubuf__ uint8_t*)partial.data(), 0, Count, PartialWords * sizeof(float), 0, Workers * sizeof(float), 32);
+        pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(output + first * Workers + worker),
+            (__ubuf__ uint8_t*)partial.data(), 0, count, PartialWords * sizeof(float), 0, Workers * sizeof(float), 32);
     }
 
     __aicore__ inline void store_hc_partials() const
@@ -509,7 +513,11 @@ struct FusedPanelWork {
             RowGM<float, decltype(slots)::Cols> source(square_half());
             TLOAD(slots, source);
         } else {
-            mesh_prenorm::resident::load_statistics<Count, First>(panel.rms, Statistics);
+            Rows<float, Capacity, ArrivalSlots> sums(count);
+            TASSIGN(sums, Statistics);
+            RowsGM<float, ArrivalSlots> source(panel.rms.squares + first * ArrivalSlots,
+                                                {count, ArrivalSlots}, {count, ArrivalSlots});
+            TLOAD(sums, source);
         }
     }
 
@@ -521,7 +529,7 @@ struct FusedPanelWork {
             RmsRow<float, ArrivalSlots> statistics;
             TASSIGN(slots, TapScratch);
             TASSIGN(statistics, Statistics);
-            unpack_squares<Count, PartialWords>(statistics.data(), slots.data());
+            unpack_squares<Capacity, PartialWords>(statistics.data(), slots.data(), count);
             // The next VF loads the gathered words from UB.
             set_flag(PIPE_V, PIPE_S, EVENT_ID0);
             wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
@@ -530,43 +538,35 @@ struct FusedPanelWork {
 
     __aicore__ inline __gm__ float* square_half() const
     {
-        return panel.rms_slots + (First == 0 ? 0 : mesh_prenorm::resident::SquareHalfWords);
+        return panel.rms_slots + (first == 0 ? 0 : mesh_prenorm::resident::SquareHalfWords);
     }
 
-    template <bool Last>
     __aicore__ inline void prime_codes() const
     {
-        constexpr int PadRows = Last && First + Count < mesh_prenorm::resident::MaxRows
-            ? mesh_prenorm::resident::MaxRows - First - Count : 0;
-        constexpr int StoreRows = Count + PadRows;
-        constexpr int Norm = Columns * sizeof(bfloat16_t) + Count * mesh_prenorm::resident::ArrivalSlots * sizeof(float);
-        constexpr int Payload = Norm + StoreRows * Columns * sizeof(bfloat16_t);
-        constexpr int Scales = Payload + StoreRows * Columns;
         mesh_prenorm::resident::ScalePanel<Columns> codes;
-        TASSIGN(codes, Scratch + Scales);
+        TASSIGN(codes, Scratch + Layout::Scales);
         pto::TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
     }
 
-    template <bool Last>
     __aicore__ inline void normalize() const
     {
-        mesh_prenorm::resident::emit_resident<Columns, Count, First, Last, true>(
-            panel.rms, column, Contracted, Scratch, Statistics);
+        mesh_prenorm::resident::emit_resident<Columns, Capacity, true>(
+            panel.rms, column, Contracted, Scratch, Statistics, count, first, last);
     }
 
     template <typename Tap>
     __aicore__ inline void capture(const Tap& tap) const
     {
-        if (tap.address) tap.template capture<Columns, Count, First>(column, Result, TapScratch);
+        if (tap.address) tap.template capture<Columns>(column, Result, TapScratch, count, first);
     }
 };
 
-template <int Count, int First, int RankRows, bool SelfInInbox, bool Last, int Columns, bool SplitPair,
-          typename Acquire, typename Tap, typename Retire>
-__aicore__ inline void run_fused(const MeshPanel& panel, int col, int worker,
-                                 Acquire acquire, const Tap& tap, Retire retire)
+template <int Columns, int Capacity, bool SelfInInbox, bool SplitPair, typename Acquire, typename Tap, typename Retire>
+__aicore__ __attribute__((noinline)) void run_fused(const MeshPanel& panel, int col, int worker,
+    int count, int first, int rank_rows, bool last, Acquire acquire, const Tap& tap, Retire retire)
 {
-    FusedPanelWork<Columns, Count, First, RankRows, SelfInInbox, SplitPair, 0> work{panel, col, worker};
+    FusedPanelWork<Columns, Capacity, SelfInInbox, SplitPair, 0> work{
+        panel, col, worker, count, first, rank_rows, last};
     work.load_local();
     work.preload_gain();
     acquire();
@@ -579,11 +579,11 @@ __aicore__ inline void run_fused(const MeshPanel& panel, int col, int worker,
     work.capture(tap);
     pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
     work.load_statistics();
-    work.template prime_codes<Last>();
+    work.prime_codes();
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     work.unpack_statistics();
-    work.template normalize<Last>();
+    work.normalize();
     if (panel.publish_before_residual) mesh_publication::publish_rms();
     if constexpr (SplitPair) work.store_hc_partials();
     if (panel.publish_before_residual) work.store_residual();
@@ -598,15 +598,15 @@ __aicore__ inline void run(const MeshPanel& panel, int worker, Acquire acquire, 
     const int lane = worker % 4;
     if constexpr (Split) {
         if (lane == 0)
-            run_fused<Count, First, RankRows, SelfInInbox, Last, 128, true>(panel, base, worker, acquire, tap, retire);
+            run_fused<128, 3, SelfInInbox, true>(panel, base, worker, Count, First, RankRows, Last, acquire, tap, retire);
         else
-            run_fused<Count, First, RankRows, SelfInInbox, Last, 192, true>(panel, base + 128, worker, acquire, tap, retire);
+            run_fused<192, 3, SelfInInbox, true>(panel, base + 128, worker, Count, First, RankRows, Last, acquire, tap, retire);
     } else {
         if (lane == 3)
-            run_fused<Count, First, RankRows, SelfInInbox, Last, 128, false>(panel, base + 192, worker, acquire, tap, retire);
+            run_fused<128, Count, SelfInInbox, false>(panel, base + 192, worker, Count, First, RankRows, Last, acquire, tap, retire);
         else
-            run_fused<Count, First, RankRows, SelfInInbox, Last, 64, false>(
-                panel, base + lane * 64, worker, acquire, tap, retire);
+            run_fused<64, Count, SelfInInbox, false>(
+                panel, base + lane * 64, worker, Count, First, RankRows, Last, acquire, tap, retire);
     }
 }
 #endif
