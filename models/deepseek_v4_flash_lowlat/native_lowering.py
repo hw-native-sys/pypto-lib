@@ -365,6 +365,30 @@ def _call_args(call, mode):
     return _args(call[5], call[3], mode)
 
 
+def _render_tensor_batch(indent, allocation, entries):
+    if not entries:
+        return ""
+    arguments = ", ".join(info for info, _ in entries)
+    lines = [f"TaskOutputTensors {allocation} = alloc_tensors({arguments});"]
+    lines.extend(f"const Tensor& {tensor} = {allocation}.get_ref({index});"
+                 for index, (_, tensor) in enumerate(entries))
+    return "".join(indent + line + "\n" for line in lines)
+
+
+def _tensor_batch(source, tensor):
+    """Find a generated allocation together with its ordered tensor bindings."""
+    allocation = _unique(
+        rf"(?m)^( +)TaskOutputTensors (\w+) = alloc_tensors\(((?:\w+, )*{tensor}_ci(?:, \w+)*)\);\n",
+        source, f"{tensor} allocation",
+    )
+    indent, name, arguments = allocation.groups()
+    entries = [(info, info.removesuffix("_ci")) for info in arguments.split(", ")]
+    expected = _render_tensor_batch(indent, name, entries)
+    if not source.startswith(expected, allocation.start()):
+        raise ValueError(f"Unexpected generated output bindings for {tensor}")
+    return allocation.start(), allocation.start() + len(expected), indent, name, entries
+
+
 def _mk2_attention_inputs(source, ordinal, loop, loop_end, qk, merge):
     """Recover full-width operand views from one compiler-generated cohort loop."""
     names = _MK2_QK_SLOTS[ordinal]
@@ -443,6 +467,11 @@ def _mk2_projection_inputs(source, cursor):
     partial, post, comb, residual = _call_args(exchange, "input")
     if _call_args(dequant, "inout") != [partial]:
         raise ValueError("The fused projection exchange must consume its dequantized partial")
+    first, last, indent, allocation, entries = _tensor_batch(source, partial)
+    if last > pad[0] or len(re.findall(rf"\b{partial}\b", source)) != 3:
+        raise ValueError("The fallback projection partial has unexpected uses")
+    remaining = [entry for entry in entries if entry[1] != partial]
+    eager = first, last, _render_tensor_batch(indent, allocation, remaining)
     tensors = dict(packed_attention=packed, wo_a=wo_a, proj_a=proj_a, proj_a_i8=proj_a_i8,
                    activation_scale=activation, wo_b=wo_b, proj_b_i32=proj_b,
                    reduce_window=window, reduce_signal=signal, hc_post=post,
@@ -453,13 +482,31 @@ def _mk2_projection_inputs(source, cursor):
     stop = _unique(r"(?m)^ +group_done_\w+\[0\] = \w+;\n",
                    source[dequant[1]:exchange[0]], "projection exit")
     end = dequant[1] + stop.end()
+    scope_indent = exchange[2]
+    scopes = tuple(re.finditer(rf"(?m)^{scope_indent}SIMPLER_SCOPE\(ScopeMode::MANUAL\) \{{\n",
+                               source[cursor:pad[0]]))
+    if not scopes or pad[2] != scope_indent + "    ":
+        raise ValueError("The projection fallback must share its outer scope with the exchange")
+    scope = cursor + scopes[-1].start()
+    close = re.search(rf"(?m)^{scope_indent}}}\n", source[scope:exchange[0]])
+    if close is None or scope + close.start() < end:
+        raise ValueError("The projection fallback scope closes before dequantization")
+    # Allocate in the exchange's runtime scope so the backing survives the
+    # nested manual scope that submits projection and dequantization.
+    fallback = (
+        f"{scope_indent}Tensor {partial} = ext_d_main_proj_weight;\n"
+        f"{scope_indent}if (!mk2_pending) {{\n"
+        f"{scope_indent}    auto lowlat_part_f32 = alloc_tensors({partial}_ci);\n"
+        f"{scope_indent}    {partial} = lowlat_part_f32.get_ref(0);\n"
+        f"{scope_indent}}}\n"
+    )
     captures = "".join(pad[2] + "    " + f"mk2_{name} = {value};\n" for name, value in capture.items())
     captures += f"{pad[2]}    mk2_row_base = {base};\n"
     old = source[pad[0]:end]
     replacement = f"{pad[2]}if (mk2_pending) {{\n{captures}{pad[2]}}} else {{\n"
     replacement += "".join("    " + line if line.strip() else line for line in old.splitlines(keepends=True))
     replacement += f"{pad[2]}}}\n"
-    return (pad[0], end, replacement), exchange, tensors
+    return [eager, (scope, scope, fallback), (pad[0], end, replacement)], exchange, tensors
 
 
 def _mk2_launch(ordinal, tail, exchange, tensors, attention_inputs):
@@ -518,7 +565,7 @@ def _lower_mk2(source, role):
         capture, attention_inputs = _mk2_attention_inputs(source, ordinal, loop, end, qk, merge)
         edits.append(capture)
         projection, exchange, tensors = _mk2_projection_inputs(source, end)
-        edits.append(projection)
+        edits.extend(projection)
         edits.append(_mk2_launch(ordinal, tail, exchange, tensors, attention_inputs))
     for start, stop, insertion in sorted(edits, reverse=True):
         source = source[:start] + insertion + source[stop:]
