@@ -26,6 +26,7 @@ QUERY_WIDTH = INDEX_H * INDEX_DIM
 INDEX_Q_M_TILE = 80
 INDEX_Q_WIDE_M_TILE = 128
 INDEX_Q_K_TILE = 128
+IDX_Q_RECEIVER_READY = 14
 
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
@@ -172,6 +173,10 @@ def _project_index_query_tiles(
     b_scale = pl.tensor.view(b_scale_backing, [Q_LORA // 32, QUERY_WIDTH], layout=pl.MX_B_NN)
     workers = pl.min(worker_limit, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="idx_q_fused_reg", deps=[ready]) as completed:
+        # Each Vector lane grants its initial UB slot when it owns the worker.
+        pl.system.set_intra_block(IDX_Q_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+        pl.system.wait_intra_block(IDX_Q_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+        pl.system.wait_intra_block(IDX_Q_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
         worker = pl.tile.get_block_idx()
         block_num = pl.tile.get_block_num()
         waves = (INDEX_H // 2 + block_num - 1) // block_num

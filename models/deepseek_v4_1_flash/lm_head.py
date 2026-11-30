@@ -63,6 +63,7 @@ GROUP_LOGIT_ROWS = LM_HEAD_TP_SIZE * MAX_LOGIT_ROWS
 # tiling
 LM_HEAD_M_TILE = 80
 LM_HEAD_N_TILE = 256
+LM_HEAD_RECEIVER_READY = 14
 LM_HEAD_K_TILE = 128
 LM_HEAD_PUSH_M_TILE = 192
 LM_HEAD_PUSH_WIDE_M_TILE = 224
@@ -228,6 +229,10 @@ def _lm_head_project_push(
             ptoas_plan_memory=multi_row_tiles,
             ptoas_buffer_id_sync=True,
         )
+        # Each Vector lane grants its initial UB slot when it owns the worker.
+        pl.system.set_intra_block(LM_HEAD_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+        pl.system.wait_intra_block(LM_HEAD_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+        pl.system.wait_intra_block(LM_HEAD_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
         full_panels = VOCAB_PER_TP // LM_HEAD_N_TILE
         worker = pl.tile.get_block_idx()
         group_rows = LM_HEAD_TP_SIZE * selected_rows
