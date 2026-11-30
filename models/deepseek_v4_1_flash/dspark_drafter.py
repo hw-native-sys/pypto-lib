@@ -467,8 +467,7 @@ def dspark_metadata(
                         if pos > 0 and pos + DSPARK_QUERY_WIDTH < limit:
                             first = pos
                             if layer == 0:
-                                tokens = pl.load(state_tokens, [request_slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
-                                anchor_token = pl.tile.read(tokens, [0, 0])
+                                anchor_token = pl.read(state_tokens, [request_slot, 0])
                 if layer == 0:
                     anchor_tile = pl.tile.create([1, 4], dtype=pl.INT64)
                     pl.tile.write(anchor_tile, [0, 0], anchor_token)
