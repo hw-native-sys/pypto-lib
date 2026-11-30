@@ -389,7 +389,7 @@ def attention_csa_packed(
             idx_slot_mapping_bsd,
             inner_state_slot_mapping_bsd,
             kv_seq_lens,
-            rms_tid,
+            late_dep,
             my_rank,
             idx_rope_swap_idx,
             True,
@@ -399,7 +399,7 @@ def attention_csa_packed(
         csa_bias=pl.create_tensor([T,CSA_PADDED_TOPK],dtype=pl.FP32)
         per_query=pl.create_tensor([T,C4_PLAN_COLS],dtype=pl.INT32)
         plan_ready = exchange_and_plan(idx_owned_window, leaf_pairs, idx_owned_ready, position_ids_bsd,
-                                       window_swa_indices, cmp_sorted, csa_bias, per_query, tok_epoch, my_rank, late_dep)
+                                       window_swa_indices, cmp_sorted, csa_bias, per_query, tok_epoch, my_rank, rms_tid)
         packed_group_id=pl.cast(my_rank,pl.INT32)
         packed_positions_t1=pl.reshape(position_ids,[T,1])
         merge_tid=sparse_attn_csa_head_with_plan(
