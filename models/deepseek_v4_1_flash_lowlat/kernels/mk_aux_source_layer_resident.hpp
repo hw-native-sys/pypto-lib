@@ -936,22 +936,12 @@ __aicore__ inline void publish_source_rows(const __gm__ SourceArgs& args, int bl
 template <int MaxWords>
 __aicore__ inline void send_index(const __gm__ Mesh& mesh, uint64_t local, int words, int link)
 {
+    static_assert(MaxWords == AuxPayloadWords);
     if (link >= mesh.ranks - 1) return;
     const int peer = link + (link >= mesh.rank);
-    using Data = GM<int32_t, 1, DYNAMIC>;
-    auto* row = pointer<int32_t>(mesh.inbox) + (mesh.phase * mesh.ranks + mesh.rank) * words;
-    auto* destination = peer_address(row, mesh, peer);
-    Data src(pointer<int32_t>(local), {1, words}, {1, words});
-    Data dst(destination, {1, words}, {1, words});
-    // The 2048-candidate pool can exceed one UB stage at larger row counts.
-    using Buffer = Tile<TileType::Vec, int32_t, 1, MaxWords, BLayout::RowMajor, 1, DYNAMIC>;
-    Buffer wire(words < MaxWords ? words : MaxWords);
-    TASSIGN(wire, 0);
-    pto::comm::TPUT(dst, src, wire);
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
-    GM<int32_t, 1, 1> ready(peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer));
-    pto::comm::TNOTIFY(ready, mesh.epoch, pto::comm::NotifyOp::Set);
+    auto* own = pointer<uint32_t>(mesh.inbox) + (mesh.phase * mesh.ranks + mesh.rank) * words;
+    auto* flag = peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer);
+    send_aux_rows(peer_address(own, mesh, peer), pointer<uint32_t>(local), flag, mesh.epoch, 1, words, words, words);
 }
 // Rank-strided scanning owns complete groups of eight logical keys.
 __aicore__ inline int compact_peer_blocks(const __gm__ SourceArgs& args)
@@ -1028,19 +1018,9 @@ __aicore__ inline void send_bitmap(const __gm__ Mesh& mesh, int rows, int link)
 {
     if (link >= mesh.ranks - 1) return;
     const int peer = link + (link >= mesh.rank);
-    using Shape = TileShape2D<uint32_t, DYNAMIC, Words>;
-    using Data = GlobalTensor<uint32_t, Shape, pto::Stride<1, 1, 1, 2 * Keep, 1>>;
-    using TileRows = Tile<TileType::Vec, uint32_t, M, Words, BLayout::RowMajor, DYNAMIC, Words>;
     auto* own = bitmap_slot<Keep>(mesh, mesh.rank, rows);
-    Data src(own, Shape(rows, Words));
-    Data dst(peer_address(own, mesh, peer), Shape(rows, Words));
-    TileRows stage(rows);
-    TASSIGN(stage, 0);
-    pto::comm::TPUT(dst, src, stage);
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
-    GM<int32_t, 1, 1> ready(peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer));
-    pto::comm::TNOTIFY(ready, mesh.epoch, pto::comm::NotifyOp::Set);
+    auto* flag = peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer);
+    send_aux_rows(peer_address(own, mesh, peer), own, flag, mesh.epoch, rows, Words, 2 * Keep, 2 * Keep);
 }
 
 template <int Words>
@@ -1113,7 +1093,7 @@ __aicore__ inline void merge_bitmap(__gm__ int64_t* args, const __gm__ Mesh& mes
         using Mask = Tile<TileType::Vec, uint32_t, 1, Words>;
         using GmMask = GlobalTensor<uint32_t, TileShape2D<uint32_t, 1, Words>, BaseShape2D<uint32_t, 1, Words>>;
         for (int peer = 0; peer < MaxRanks; ++peer) {
-            if (peer != mesh.rank && !wait_peer(mesh, mesh.phase, peer, row + (Keep == 512 ? 0 : 8))) return;
+            if (peer != mesh.rank && !wait_aux_peer(mesh, mesh.phase, peer, row + (Keep == 512 ? 0 : 8))) return;
             Mask part;
             TASSIGN(part, peer * Words * sizeof(uint32_t));
             GmMask source(bitmap_slot<Keep>(mesh, peer, rows, row));
@@ -1172,20 +1152,10 @@ __aicore__ inline void send_compact(const __gm__ Mesh& mesh, uint64_t local, int
 {
     if (link >= mesh.ranks - 1) return;
     const int peer = link + (link >= mesh.rank);
-    using Shape = TileShape2D<int32_t, DYNAMIC, 2 * Prefix>;
-    using Stride = pto::Stride<1, 1, 1, 2 * Keep, 1>;
-    using Data = GlobalTensor<int32_t, Shape, Stride>;
-    using Buffer = Tile<TileType::Vec, int32_t, M, 2 * Prefix, BLayout::RowMajor, DYNAMIC, 2 * Prefix>;
-    auto* row = pointer<int32_t>(mesh.inbox) + (mesh.phase * mesh.ranks + mesh.rank) * rows * 2 * Keep;
-    Data src(pointer<int32_t>(local), Shape(rows, 2 * Prefix));
-    Data dst(peer_address(row, mesh, peer), Shape(rows, 2 * Prefix));
-    Buffer wire(rows);
-    TASSIGN(wire, 0);
-    pto::comm::TPUT(dst, src, wire);
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
-    GM<int32_t, 1, 1> ready(peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer));
-    pto::comm::TNOTIFY(ready, mesh.epoch, pto::comm::NotifyOp::Set);
+    auto* own = pointer<uint32_t>(mesh.inbox) + (mesh.phase * mesh.ranks + mesh.rank) * rows * 2 * Keep;
+    auto* flag = peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer);
+    send_aux_rows(peer_address(own, mesh, peer), pointer<uint32_t>(local), flag, mesh.epoch,
+                  rows, 2 * Prefix, 2 * Keep, 2 * Keep);
 }
 
 template <int Keep, int Prefix>
@@ -1217,7 +1187,7 @@ __aicore__ inline void merge_compact(__gm__ int64_t* args, const __gm__ Mesh& me
         TLOAD(input, own);
         for (int peer = 0; peer < MaxRanks; ++peer) {
             if (peer == mesh.rank) continue;
-            if (!wait_peer(mesh, mesh.phase, peer, row + (Keep == 512 ? 0 : 8))) return;
+            if (!wait_aux_peer(mesh, mesh.phase, peer, row + (Keep == 512 ? 0 : 8))) return;
             TASSIGN(input, peer * 2 * Prefix * sizeof(int32_t));
             GlobalRow<2 * Prefix> src(inbox + (peer * rows + row) * 2 * Keep);
             TLOAD(input, src);
@@ -1273,7 +1243,7 @@ __aicore__ inline void merge_peer_rows(__gm__ int64_t* args, const __gm__ Mesh& 
 {
     bool ready = true;
     for (int peer = 0; peer < mesh.ranks; ++peer) {
-        if (peer != mesh.rank && !wait_peer(mesh, mesh.phase, peer, row + (Keep == 512 ? 0 : 8)))
+        if (peer != mesh.rank && !wait_aux_peer(mesh, mesh.phase, peer, row + (Keep == 512 ? 0 : 8)))
             ready = false;
     }
     if (!ready) return;

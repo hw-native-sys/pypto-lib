@@ -400,8 +400,7 @@ __aicore__ inline void target_vocab_join(const __gm__ LmHeadArgs& head)
     wait_vocab_workers();
     if (lane == 1) {
         auto* input = pointer<int32_t>(args.local);
-        if (head.rows == 1) send_one_pair(mesh, input, mesh.phase, block);
-        else send<PairWords>(mesh, input, mesh.phase, block);
+        send_aux<PairWords>(mesh, input, mesh.phase, block, head.rows == 1 ? 2 : PairWords);
     } else if (block < head.rows) {
         auto winner = load_winner(pointer<int32_t>(args.local) + 2 * block, true);
         const unsigned ready = available_vocab_peers(mesh, mesh.phase, block);

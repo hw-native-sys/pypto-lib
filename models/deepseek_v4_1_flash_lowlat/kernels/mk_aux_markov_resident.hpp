@@ -332,6 +332,39 @@ __aicore__ inline void confidence_from_predecessor(const __gm__ MarkovArgs& args
     __builtin_cce_st_dev(__builtin_bit_cast(uint32_t, probability), out, 0);
 }
 
+// The winner already resides in scalar registers. Stage only its two valid words.
+__aicore__ __attribute__((noinline)) void send_markov_winner(
+    const __gm__ Mesh& mesh, VocabWinner winner, int phase, int link)
+{
+    if (link >= mesh.ranks - 1) return;
+    const int peer = link + (link >= mesh.rank);
+    auto* dst = peer_address(payload_slot<PairWords>(mesh, phase, mesh.rank), mesh, peer);
+    Tile<TileType::Vec, uint32_t, 1, 8> pair;
+    AuxSignal signal;
+    TASSIGN(pair, 0);
+    auto* payload = (__ubuf__ uint32_t*)pair.data();
+    payload[0] = __builtin_bit_cast(uint32_t, winner.score);
+    payload[1] = static_cast<uint32_t>(winner.token);
+    stage_aux_signal(signal, mesh.epoch);
+    PtoSetWaitFlag<PIPE_S, PIPE_MTE3>();
+    constexpr uint8_t Clean = static_cast<uint8_t>(TStoreL2Hint::NotAllocClean);
+    pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint32_t*>(dst), payload, 0, 1, 8, Clean, 0, 32);
+    order_aux_signals();
+    store_aux_signal(signal, peer_address(flag_slot(mesh, phase, mesh.rank), mesh, peer));
+    retire_aux_stores();
+}
+
+__aicore__ inline VocabWinner receive_markov_winner(const __gm__ Mesh& mesh, VocabWinner winner, int phase)
+{
+    for (int peer = 0; peer < mesh.ranks; ++peer) {
+        if (peer == mesh.rank || !wait_aux_peer(mesh, phase, peer, 0)) continue;
+        const auto candidate = load_winner(payload_slot<PairWords>(mesh, phase, peer), true);
+        if (candidate.score > winner.score ||
+            (candidate.score == winner.score && candidate.token < winner.token)) winner = candidate;
+    }
+    return winner;
+}
+
 __aicore__ inline void overlap_markov_join(const __gm__ MarkovArgs& args, int step)
 {
     const int block = get_block_idx();
@@ -352,12 +385,12 @@ __aicore__ inline void overlap_markov_join(const __gm__ MarkovArgs& args, int st
             dcci(id, SINGLE_CACHE_LINE);
             __builtin_cce_st_dev(winner_bits(local), pointer<uint64_t>(select.local), 0);
         }
-        send_winner_value(mesh, local, phase, block);
+        send_markov_winner(mesh, local, phase, block);
     }
     // The predecessor table row stays valid while the receiver publishes the next embedding.
     if (role() == 2 && block == 1) confidence_from_predecessor(args, step);
     if (role() == 2 && block == 0) {
-        const auto winner = receive_single_row(mesh, fold_vocab_row(packet), phase);
+        const auto winner = receive_markov_winner(mesh, fold_vocab_row(packet), phase);
         auto* score = pointer<float>(select.winner_scores);
         auto* id = pointer<int32_t>(select.winner_ids);
         *score = winner.score;

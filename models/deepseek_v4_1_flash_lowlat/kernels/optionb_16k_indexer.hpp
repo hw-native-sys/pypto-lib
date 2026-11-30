@@ -722,19 +722,10 @@ __aicore__ inline void send_long_pool(const __gm__ Mesh& mesh, int link)
 {
     if (link >= mesh.ranks - 1) return;
     const int peer = link + (link >= mesh.rank);
-    using Shape = TileShape2D<uint32_t, ScanRows, LongPoolPrefix>;
-    using Stride = pto::Stride<1, 1, 1, ScoreWords, 1>;
-    using Transfer = GlobalTensor<uint32_t, Shape, Stride>;
-    auto* slot = long_pool_slot(mesh, mesh.rank, 0);
-    Transfer src(slot);
-    Transfer dst(peer_address(slot, mesh, peer));
-    Tile<TileType::Vec, uint32_t, ScanRows, LongPoolPrefix> wire;
-    TASSIGN(wire, 0);
-    pto::comm::TPUT(dst, src, wire);
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
-    GlobalRow<1> ready(peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer));
-    pto::comm::TNOTIFY(ready, mesh.epoch, pto::comm::NotifyOp::Set);
+    auto* own = long_pool_slot(mesh, mesh.rank, 0);
+    auto* flag = peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer);
+    send_aux_rows(peer_address(own, mesh, peer), own, flag, mesh.epoch,
+                  ScanRows, LongPoolPrefix, ScoreWords, ScoreWords);
 }
 
 using PageRecords = Tile<TileType::Vec, uint32_t, 1, ScanPage>;
@@ -744,18 +735,10 @@ __aicore__ inline void send_long_prefix(const __gm__ Mesh& mesh, int link)
 {
     if (link >= mesh.ranks - 1) return;
     const int peer = link + (link >= mesh.rank);
-    using Shape = TileShape2D<uint32_t, ScanRows, PrefixWords>;
-    using Stride = pto::Stride<1, 1, 1, 2 * Top, 1>;
-    using Transfer = GlobalTensor<uint32_t, Shape, Stride>;
-    Transfer source(fine_slot(mesh, mesh.rank, 0));
-    Transfer destination(peer_address(fine_slot(mesh, mesh.rank, 0), mesh, peer));
-    Tile<TileType::Vec, uint32_t, ScanRows, PrefixWords> wire;
-    TASSIGN(wire, 0);
-    pto::comm::TPUT(destination, source, wire);
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
-    GlobalRow<1> ready(peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer));
-    pto::comm::TNOTIFY(ready, mesh.epoch, pto::comm::NotifyOp::Set);
+    auto* own = fine_slot(mesh, mesh.rank, 0);
+    auto* flag = peer_address(flag_slot(mesh, mesh.phase, mesh.rank), mesh, peer);
+    send_aux_rows(peer_address(own, mesh, peer), own, flag, mesh.epoch,
+                  ScanRows, PrefixWords, 2 * Top, 2 * Top);
 }
 
 __tf__ __aicore__ inline void rank_pending(
@@ -876,7 +859,7 @@ __aicore__ inline void merge_long_prefix(__gm__ int64_t* args, const __gm__ Mesh
         TASSIGN(bounds, BoundsUb);
         TASSIGN(retained, RetainedUb);
         for (int peer = 0; peer < MaxRanks; ++peer) {
-            if (peer != mesh.rank && !wait_peer(mesh, mesh.phase, peer, row)) return;
+            if (peer != mesh.rank && !wait_aux_peer(mesh, mesh.phase, peer, row)) return;
             load_ranked_page(fine_slot(mesh, peer, row), peer * ScanPage * sizeof(uint32_t), BoundsUb + peer * 8 * sizeof(uint32_t), true);
         }
         PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
@@ -1025,7 +1008,7 @@ __aicore__ inline void merge_long_pool(__gm__ int64_t* args, const __gm__ Mesh& 
         TEXPANDS(sort.records, 0xffffffffu);
         PtoSetWaitFlag<PIPE_V, PIPE_MTE2>();
         for (int peer = 0; peer < MaxRanks; ++peer) {
-            if (peer != mesh.rank && !wait_peer(mesh, mesh.phase, peer, row + 8)) return;
+            if (peer != mesh.rank && !wait_aux_peer(mesh, mesh.phase, peer, row + 8)) return;
             Tile<TileType::Vec, uint32_t, 1, Prefix> line;
             TASSIGN(line, peer * Prefix * sizeof(uint32_t));
             GM<uint32_t, 1, Prefix> from(long_pool_slot(mesh, peer, row));

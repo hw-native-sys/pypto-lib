@@ -110,9 +110,10 @@ struct DraftDuringAccept {
 #endif
 
 #if defined(__DAV_VEC__) && defined(DSPARK_OPTIONB_DRAFT_LOOKAHEAD)
-__aicore__ inline void draft_exchange(const __gm__ DraftArgs &a, int block)
+__aicore__ __attribute__((noinline)) void draft_exchange(const __gm__ DraftArgs &a, int block)
 {
     using namespace pto;
+    using namespace dsv41::aux;
     constexpr int Rows = 6, Shard = 640, Width = 5120;
     constexpr int Words = Rows * Shard * sizeof(bfloat16_t) / sizeof(int32_t);
     const auto &mesh = a.main;
@@ -121,7 +122,7 @@ __aicore__ inline void draft_exchange(const __gm__ DraftArgs &a, int block)
     auto *own = pointer<bfloat16_t>(a.main_partial);
     auto *slot = dsv41::aux::payload_slot<Words>(mesh, mesh.phase, peer);
     const bool local = peer == mesh.rank;
-    if (!local && !dsv41::aux::wait_peer(mesh, mesh.phase, peer, block)) return;
+    if (!local && !dsv41::aux::wait_aux_peer(mesh, mesh.phase, peer, block)) return;
     auto *source = local ? own : reinterpret_cast<__gm__ bfloat16_t *>(dsv41::aux::peer_address(slot, mesh, peer));
 
     Tile<TileType::Vec, bfloat16_t, Rows, Shard> tile;
@@ -138,16 +139,16 @@ __aicore__ inline void draft_exchange(const __gm__ DraftArgs &a, int block)
         dsv41::GM<bfloat16_t, Rows, Shard> published(reinterpret_cast<__gm__ bfloat16_t *>(slot),
                                                     {Rows, Shard}, {Rows, Shard});
         TSTORE<TStoreL2Hint::NotAllocClean>(published, tile);
-        pipe_barrier(PIPE_MTE3);
-        dsb(DSB_DDR);
-        auto *flag = dsv41::aux::flag_slot(mesh, mesh.phase, mesh.rank);
-        for (int receiver = 0; receiver < mesh.ranks; ++receiver) {
-            if (receiver == mesh.rank) continue;
-            dsv41::GM<int32_t, 1, 1> ready(dsv41::aux::peer_address(flag, mesh, receiver));
-            pto::comm::TNOTIFY(ready, mesh.epoch, pto::comm::NotifyOp::Set);
+        AuxSignal signal;
+        stage_aux_signal(signal, mesh.epoch);
+        order_aux_signals();
+        auto* flag = flag_slot(mesh, mesh.phase, mesh.rank);
+        for (int link = 0; link < mesh.ranks - 1; ++link) {
+            const int receiver = link + (link >= mesh.rank);
+            store_aux_signal(signal, peer_address(flag, mesh, receiver));
         }
     }
-    pipe_barrier(PIPE_MTE3);
+    retire_aux_stores();
 }
 #endif
 
@@ -268,9 +269,9 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     join();
 #ifdef __DAV_VEC__
     if (role == 2)
-        dsv41::aux::send<1920>(a.main, pointer<int32_t>(a.main_partial), a.main.phase, cluster);
+        dsv41::aux::send_aux<1920>(a.main, pointer<int32_t>(a.main_partial), a.main.phase, cluster);
     if (role == 1 && cluster < 8) {
-        if (cluster == a.main.rank || dsv41::aux::wait_peer(a.main, a.main.phase, cluster, cluster))
+        if (cluster == a.main.rank || dsv41::aux::wait_aux_peer(a.main, a.main.phase, cluster, cluster))
             draft_gather::optionb_draft_gather(pointer<int64_t>(a.main_gather));
     }
 #endif
