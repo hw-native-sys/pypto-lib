@@ -11,14 +11,22 @@ import pypto.language as pl
 
 from models.qwen3_5_0_8b.projection import HIDDEN, projection
 
-CAPACITY = pl.dynamic("capacity")
+# tiling
+KV_TILE = 16
+
 input_projection = projection(HIDDEN, 5120)
 output_projection = projection(2048, HIDDEN)
 
 
 @pl.jit.inline
-def norm_rope(x: pl.Tensor, gamma: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, positions: pl.Tensor,
-              out: pl.Out[pl.Tensor]):
+def norm_rope(
+    x: pl.Tensor,
+    gamma: pl.Tensor,
+    cos: pl.Tensor,
+    sin: pl.Tensor,
+    positions: pl.Tensor,
+    out: pl.Tensor,
+):
     length = pl.tensor.dim(positions, 0)
     for t in pl.spmd(length, name_hint="norm_rope"):
         pos = pl.cast(pl.read(positions, [t]), pl.INDEX)
@@ -50,9 +58,20 @@ def norm_rope(x: pl.Tensor, gamma: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, po
 
 
 @pl.jit.inline
-def attention_rows(packed: pl.Tensor, q_norm: pl.Tensor, k_norm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-                   positions: pl.Tensor, owners: pl.Tensor, table: pl.Tensor, page_size: pl.Scalar[pl.INDEX],
-                   keys: pl.InOut[pl.Tensor], values: pl.InOut[pl.Tensor], dest: pl.Out[pl.Tensor]):
+def attention_rows(
+    packed: pl.Tensor,
+    q_norm: pl.Tensor,
+    k_norm: pl.Tensor,
+    cos: pl.Tensor,
+    sin: pl.Tensor,
+    positions: pl.Tensor,
+    owners: pl.Tensor,
+    table: pl.Tensor,
+    page_size: pl.Scalar[pl.INDEX],
+    keys: pl.Tensor,
+    values: pl.Tensor,
+    dest: pl.Tensor,
+):
     length = pl.tensor.dim(positions, 0)
     q_input = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
     k_input = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
@@ -61,9 +80,11 @@ def attention_rows(packed: pl.Tensor, q_norm: pl.Tensor, k_norm: pl.Tensor, cos:
             q_input[t, h:h + 1, :] = packed[t:t + 1, h * 512:h * 512 + 256]
             c = 4096 + h // 4 * 256
             k_input[t, h:h + 1, :] = packed[t:t + 1, c:c + 256]
+
     q = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
-    k = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
     q = norm_rope(q_input, q_norm, cos, sin, positions, q)
+
+    k = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
     k = norm_rope(k_input, k_norm, cos, sin, positions, k)
     for publish_t in pl.spmd(length, name_hint="publish_kv"):
         publish_pos = pl.cast(pl.read(positions, [publish_t]), pl.INDEX)
@@ -73,7 +94,8 @@ def attention_rows(packed: pl.Tensor, q_norm: pl.Tensor, k_norm: pl.Tensor, cos:
             publish_row = publish_page * page_size + publish_pos % page_size
             publish_c = 4608 + publish_h * 256
             keys[publish_h, publish_row:publish_row + 1, :] = k[publish_t, publish_h * 4:publish_h * 4 + 1, :]
-            values[publish_h, publish_row:publish_row + 1, :] = packed[publish_t:publish_t + 1, publish_c:publish_c + 256]
+            publish_value = packed[publish_t:publish_t + 1, publish_c:publish_c + 256]
+            values[publish_h, publish_row:publish_row + 1, :] = publish_value
     for worker in pl.spmd(16, name_hint="group_attention"):
         for group in pl.range(worker, length * 8, 16):
             token_row = group // 8
@@ -82,19 +104,19 @@ def attention_rows(packed: pl.Tensor, q_norm: pl.Tensor, k_norm: pl.Tensor, cos:
             owner = pl.cast(pl.read(owners, [token_row]), pl.INDEX)
             pos = pl.cast(pl.read(positions, [token_row]), pl.INDEX)
             query = pl.cast(q[token_row, head:head + 1, :], target_type=pl.FP32)
-            den0 = pl.full([1, 16], dtype=pl.FP32, value=0.0)
-            peak0 = pl.full([1, 16], dtype=pl.FP32, value=-3.402823e38)
-            for block, (den, peak) in pl.range(pos // 16 + 1, init_values=(den0, peak0)):
-                base = block * 16
+            den0 = pl.full([1, KV_TILE], dtype=pl.FP32, value=0.0)
+            peak0 = pl.full([1, KV_TILE], dtype=pl.FP32, value=-3.402823e38)
+            for block, (den, peak) in pl.range(pos // KV_TILE + 1, init_values=(den0, peak0)):
+                base = block * KV_TILE
                 page = pl.cast(pl.read(table, [owner, base // page_size]), pl.INDEX)
                 row = page * page_size + base % page_size
-                key = pl.cast(keys[kv_head, row:row + 16, :], target_type=pl.FP32)
-                dot = pl.reshape(pl.row_sum(pl.col_expand_mul(key, query)), [1, 16])
+                key = pl.cast(keys[kv_head, row:row + KV_TILE, :], target_type=pl.FP32)
+                dot = pl.reshape(pl.row_sum(pl.col_expand_mul(key, query)), [1, KV_TILE])
                 rounded = pl.cast(dot, target_type=pl.BF16, mode="rint")
                 scores = pl.mul(pl.cast(rounded, target_type=pl.FP32), 0.0625)
-                valid = pl.min(16, pos + 1 - base)
+                valid = pl.min(KV_TILE, pos + 1 - base)
                 for lane, (d, m) in pl.range(valid, init_values=(den, peak)):
-                    one = pl.full([1, 16], dtype=pl.FP32, value=1.0)
+                    one = pl.full([1, KV_TILE], dtype=pl.FP32, value=1.0)
                     score = pl.mul(one, pl.read(scores, [0, lane]))
                     next_m = pl.maximum(m, score)
                     prev = pl.exp(pl.sub(m, next_m))
@@ -103,19 +125,19 @@ def attention_rows(packed: pl.Tensor, q_norm: pl.Tensor, k_norm: pl.Tensor, cos:
                 denominator, last_peak = pl.yield_(block_d, block_m)
             inverse = pl.recip(denominator)
             zero = pl.full([1, 256], dtype=pl.FP32, value=0.0)
-            for block, (acc,) in pl.range(pos // 16 + 1, init_values=(zero,)):
-                base = block * 16
+            for block, (acc,) in pl.range(pos // KV_TILE + 1, init_values=(zero,)):
+                base = block * KV_TILE
                 page = pl.cast(pl.read(table, [owner, base // page_size]), pl.INDEX)
                 row = page * page_size + base % page_size
-                key = pl.cast(keys[kv_head, row:row + 16, :], target_type=pl.FP32)
-                value = pl.cast(values[kv_head, row:row + 16, :], target_type=pl.FP32)
-                dot = pl.reshape(pl.row_sum(pl.col_expand_mul(key, query)), [1, 16])
+                key = pl.cast(keys[kv_head, row:row + KV_TILE, :], target_type=pl.FP32)
+                value = pl.cast(values[kv_head, row:row + KV_TILE, :], target_type=pl.FP32)
+                dot = pl.reshape(pl.row_sum(pl.col_expand_mul(key, query)), [1, KV_TILE])
                 rounded = pl.cast(dot, target_type=pl.BF16, mode="rint")
                 scores = pl.mul(pl.cast(rounded, target_type=pl.FP32), 0.0625)
                 prob = pl.mul(pl.exp(pl.sub(scores, last_peak)), inverse)
                 weights = pl.cast(pl.cast(prob, target_type=pl.BF16, mode="rint"), target_type=pl.FP32)
-                weighted = pl.row_expand_mul(value, pl.reshape(weights, [16, 1]))
-                valid = pl.min(16, pos + 1 - base)
+                weighted = pl.row_expand_mul(value, pl.reshape(weights, [KV_TILE, 1]))
+                valid = pl.min(KV_TILE, pos + 1 - base)
                 for lane, (total,) in pl.range(valid, init_values=(acc,)):
                     partial, = pl.yield_(pl.add(total, weighted[lane:lane + 1, :]))
                 output, = pl.yield_(partial)
@@ -124,16 +146,19 @@ def attention_rows(packed: pl.Tensor, q_norm: pl.Tensor, k_norm: pl.Tensor, cos:
             sigmoid = pl.cast(pl.recip(pl.add(pl.exp(pl.neg(gate)), 1.0)), target_type=pl.BF16, mode="rint")
             bf = pl.cast(output, target_type=pl.BF16, mode="rint")
             gated = pl.mul(pl.cast(bf, target_type=pl.FP32), pl.cast(sigmoid, target_type=pl.FP32))
-            dest[token_row:token_row + 1, head * 256:head * 256 + 256] = pl.cast(gated, target_type=pl.BF16, mode="rint")
+            dest[token_row:token_row + 1, head * 256:head * 256 + 256] = pl.cast(gated, pl.BF16, mode="rint")
     return dest, keys, values
 
 
 @pl.jit
 def check_attention(
     packed: pl.Tensor[[16, 5120], pl.BF16],
-    q_norm: pl.Tensor[[1, 256], pl.FP32], k_norm: pl.Tensor[[1, 256], pl.FP32],
-    cos: pl.Tensor[[16, 32], pl.BF16], sin: pl.Tensor[[16, 32], pl.BF16],
-    positions: pl.Tensor[[16], pl.INT32], owners: pl.Tensor[[16], pl.INT32],
+    q_norm: pl.Tensor[[1, 256], pl.FP32],
+    k_norm: pl.Tensor[[1, 256], pl.FP32],
+    cos: pl.Tensor[[16, 32], pl.BF16],
+    sin: pl.Tensor[[16, 32], pl.BF16],
+    positions: pl.Tensor[[16], pl.INT32],
+    owners: pl.Tensor[[16], pl.INT32],
     table: pl.Tensor[[2, 1], pl.INT32],
     keys: pl.InOut[pl.Tensor[[2, 32, 256], pl.BF16]],
     values: pl.InOut[pl.Tensor[[2, 32, 256], pl.BF16]],
@@ -191,8 +216,13 @@ if __name__ == "__main__":
         TensorSpec("values", [2, 32, 256], torch.bfloat16, torch.zeros),
         TensorSpec("out", [16, 2048], torch.bfloat16),
     ]
-    result = run(fn=check_attention, specs=specs, golden_fn=reference,
-                 config=dict(backend_type="a2a3", execution_mode=False, device_id=args.device),
-                 atol=0.016, rtol=0.008)
+    result = run(
+        fn=check_attention,
+        specs=specs,
+        golden_fn=reference,
+        config=dict(backend_type="a2a3", execution_mode=False, device_id=args.device),
+        atol=0.016,
+        rtol=0.008,
+    )
     if not result.passed:
         raise SystemExit(result.error or 1)

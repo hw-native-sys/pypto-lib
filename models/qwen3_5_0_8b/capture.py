@@ -13,7 +13,7 @@ from pathlib import Path
 
 import simpler_setup
 import torch
-import torch_npu  # noqa: F401 - registers the NPU torch device
+from torch_npu import npu
 from pypto.runtime._execution_mode import claim_kernel_mode
 
 try:
@@ -53,7 +53,7 @@ class CaptureWorker:
     def __init__(self, device):
         claim_kernel_mode()
         self.device = torch.device(f"npu:{device}")
-        torch.npu.set_device(self.device)
+        npu.set_device(self.device)
         torch.empty(1, device=self.device)
         assets = Path(simpler_setup.__file__).resolve().parent / "_assets/build/lib/a2a3"
         self.session = _qwen_capture.Session(device, str(assets))
@@ -86,7 +86,7 @@ class CaptureWorker:
         def dispatch(*args, graph_slot=-1, result=None):
             # Call-site scalars shape the compiled host graph. HOST tensor values
             # are consumed during preparation. DEVICE tensor contents can change on replay.
-            torch.npu.set_device(self.device)
+            npu.set_device(self.device)
             host_bindings = []
             shapes = []
             scalars = []
@@ -126,7 +126,7 @@ class CaptureWorker:
                     elif index < len(tensors) - 2:
                         buf.copy_(arg)
                 bindings.append((buf.data_ptr(), tuple(buf.shape), self.available_dtypes[buf.dtype], host))
-            torch.npu.synchronize(self.device)
+            npu.synchronize(self.device)
             if record or not capture:
                 self.session.submit(cid, bindings, scalars, graph_slot)
             if capture:

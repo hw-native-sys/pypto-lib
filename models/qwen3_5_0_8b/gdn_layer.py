@@ -12,17 +12,26 @@ import pypto.language as pl
 from models.qwen3_5_0_8b.gated_delta import recurrent
 from models.qwen3_5_0_8b.projection import HIDDEN, projection
 
+# model config
 CHANNELS = 6144
 GDN_WIDTH = 2048
 PACKED = 8224
+
 in_projection = projection(HIDDEN, PACKED)
 out_projection = projection(GDN_WIDTH, HIDDEN)
 
 
 @pl.jit.inline
-def gdn_sequence(packed: pl.Tensor, taps: pl.Tensor, rate: pl.Tensor, bias: pl.Tensor,
-              norm_weight: pl.Tensor, history: pl.InOut[pl.Tensor], state: pl.InOut[pl.Tensor],
-              dest: pl.Out[pl.Tensor]):
+def gdn_sequence(
+    packed: pl.Tensor,
+    taps: pl.Tensor,
+    rate: pl.Tensor,
+    bias: pl.Tensor,
+    norm_weight: pl.Tensor,
+    history: pl.Tensor,
+    state: pl.Tensor,
+    dest: pl.Tensor,
+):
     length = pl.tensor.dim(packed, 0)
     mixed = pl.create_tensor([length, 48, 128], dtype=pl.BF16)
     for head in pl.spmd(16, name_hint="causal_conv"):
@@ -41,8 +50,10 @@ def gdn_sequence(packed: pl.Tensor, taps: pl.Tensor, rate: pl.Tensor, bias: pl.T
                 val = pl.add(acc, pl.mul(pl.cast(current, target_type=pl.FP32), last))
                 rounded = pl.cast(val, target_type=pl.BF16, mode="rint")
                 f = pl.cast(rounded, target_type=pl.FP32)
-                mixed[t, row:row + 1, :] = pl.cast(pl.div(f, pl.add(pl.exp(pl.neg(f)), 1.0)), target_type=pl.BF16, mode="rint")
+                activated = pl.div(f, pl.add(pl.exp(pl.neg(f)), 1.0))
+                mixed[t, row:row + 1, :] = pl.cast(activated, target_type=pl.BF16, mode="rint")
                 history[3:4, c:c + 128] = current
+
     q = pl.create_tensor([length, 16, 128], dtype=pl.FP32)
     k = pl.create_tensor([length, 16, 128], dtype=pl.FP32)
     v = pl.create_tensor([length, 16, 128], dtype=pl.BF16)
@@ -53,6 +64,7 @@ def gdn_sequence(packed: pl.Tensor, taps: pl.Tensor, rate: pl.Tensor, bias: pl.T
         q[t, :, :] = qk_unit[0:16, :]
         k[t, :, :] = qk_unit[16:32, :]
         v[t, :, :] = mixed[t, 32:48, :]
+
     beta = pl.create_tensor([length, 16], dtype=pl.FP32)
     decay = pl.create_tensor([length, 16], dtype=pl.FP32)
     for t in pl.spmd(length, name_hint="delta_controls"):
@@ -63,6 +75,7 @@ def gdn_sequence(packed: pl.Tensor, taps: pl.Tensor, rate: pl.Tensor, bias: pl.T
         shifted = pl.add(a, bias[:, :])
         softplus = pl.maximum(pl.log(pl.add(pl.exp(pl.minimum(shifted, 20.0)), 1.0)), shifted)
         decay[t:t + 1, :] = pl.exp(pl.mul(softplus, rate[:, :]))
+
     core = pl.create_tensor([length, 16, 128], dtype=pl.FP32)
     state, core = recurrent(q, k, v, decay, beta, state, core)
     for t in pl.spmd(length, name_hint="gated_rms"):

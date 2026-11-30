@@ -15,10 +15,11 @@ from pypto.pypto_core import passes
 from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
 from safetensors import safe_open
 
-from models.qwen3_5_0_8b.forward import VOCAB, ROWS, clear_owner, forward
+from models.qwen3_5_0_8b.forward import OWNER_RUN_STRIDE, VOCAB, clear_owner, forward
+from models.qwen3_5_0_8b.projection import ROW_TILE
 
-
-PREFILL_CHUNK = 128
+# tiling
+PREFILL_TILE = 128
 
 
 def load_weights(path):
@@ -80,7 +81,10 @@ def load_weights(path):
 
 
 class Model:
-    def __init__(self, checkpoint, capacity, device=0, *, slots=1, page_size=32, num_pages=None, graph=False, prefill_graph=False):
+    def __init__(
+        self, checkpoint, capacity, device=0, *, slots=1, page_size=32, num_pages=None,
+        graph=False, prefill_graph=False,
+    ):
         if type(capacity) is not int or capacity < 1:
             raise ValueError("capacity must be positive")
         if type(slots) is not int or slots < 1 or type(page_size) is not int or page_size < 16 or page_size % 16:
@@ -154,8 +158,8 @@ class Model:
         if not 0 <= start <= self.capacity - len(ids) or torch.any((ids < 0) | (ids >= VOCAB)):
             raise ValueError("Token or position outside model bounds")
         ids = ids.to(torch.int32).contiguous()
-        for offset in range(0, len(ids), PREFILL_CHUNK):
-            tile = ids[offset:offset + PREFILL_CHUNK]
+        for offset in range(0, len(ids), PREFILL_TILE):
+            tile = ids[offset:offset + PREFILL_TILE]
             count = len(tile)
             positions = torch.arange(start + offset, start + offset + count, dtype=torch.int32)
             owners = torch.full((count,), owner, dtype=torch.int32)
@@ -170,7 +174,7 @@ class Model:
             raise RuntimeError("Cache state is indeterminate after an execution failure")
         count = len(tokens)
         for vector, bound in ((tokens, VOCAB), (positions, self.capacity), (owners, self.slots)):
-            if (not 1 <= count <= PREFILL_CHUNK or vector.shape != (count,) or vector.dtype != torch.int32
+            if (not 1 <= count <= PREFILL_TILE or vector.shape != (count,) or vector.dtype != torch.int32
                     or vector.device.type != "cpu" or not vector.is_contiguous()
                     or torch.any((vector < 0) | (vector >= bound))):
                 raise ValueError("Invalid packed token, position or owner vector")
@@ -181,7 +185,7 @@ class Model:
             if torch.any((grouped[:-1] == grouped[1:]) & (ordered[:-1] >= ordered[1:])):
                 raise ValueError("Positions must increase within each cache owner")
         rows = torch.as_tensor(output_rows)
-        last_tile = (count - 1) // ROWS * ROWS
+        last_tile = (count - 1) // ROW_TILE * ROW_TILE
         if (rows.ndim != 1 or rows.dtype not in (torch.int32, torch.int64) or not 1 <= len(rows) <= count
                 or torch.any((rows < last_tile) | (rows >= count))):
             raise ValueError("Invalid output rows")
@@ -197,14 +201,14 @@ class Model:
         if not shared_owner:
             packed = [0] * count
             owner_ids = owners.tolist()
-            for start in range(0, count, ROWS):
-                end = min(start + ROWS, count)
+            for start in range(0, count, ROW_TILE):
+                end = min(start + ROW_TILE, count)
                 i = start
                 while i < end:
                     j = i + 1
                     while j < end and owner_ids[j] == owner_ids[i]:
                         j += 1
-                    packed[i] = owner_ids[i] * (ROWS + 1) + j - i
+                    packed[i] = owner_ids[i] * OWNER_RUN_STRIDE + j - i
                     i = j
             host_owners = torch.tensor(packed, dtype=torch.int32)
         try:

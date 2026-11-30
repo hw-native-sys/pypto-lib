@@ -9,9 +9,14 @@
 """Qwen3.5-0.8B FP32 recurrent attention over a sequence of normalized Q/K vectors."""
 import pypto.language as pl
 
+# Dynamic shape variables.
+TOKENS = pl.dynamic("tokens")
+
+# model config
 HEADS = 16
 DIM = 128
-TOKENS = pl.dynamic("tokens")
+
+# tiling
 VALUE_TILE = 64
 
 
@@ -22,8 +27,8 @@ def recurrent(
     v: pl.Tensor[[TOKENS, HEADS, DIM], pl.BF16],
     decay: pl.Tensor[[TOKENS, HEADS], pl.FP32],
     beta: pl.Tensor[[TOKENS, HEADS], pl.FP32],
-    state: pl.InOut[pl.Tensor[[HEADS * DIM, DIM], pl.FP32]],
-    out: pl.Out[pl.Tensor[[TOKENS, HEADS, DIM], pl.FP32]],
+    state: pl.Tensor[[HEADS * DIM, DIM], pl.FP32],
+    out: pl.Tensor[[TOKENS, HEADS, DIM], pl.FP32],
 ):
     tokens = pl.tensor.dim(q, 0)
     queries = pl.reshape(q, [tokens * HEADS, DIM])
@@ -64,11 +69,17 @@ def gated_delta(
     state: pl.InOut[pl.Tensor[[HEADS * DIM, DIM], pl.FP32]],
     out: pl.Out[pl.Tensor[[TOKENS, HEADS, DIM], pl.FP32]],
 ):
+    q.bind_dynamic(0, TOKENS)
+    k.bind_dynamic(0, TOKENS)
+    v.bind_dynamic(0, TOKENS)
+    decay.bind_dynamic(0, TOKENS)
+    beta.bind_dynamic(0, TOKENS)
+    out.bind_dynamic(0, TOKENS)
+
     return recurrent(q, k, v, decay, beta, state, out)
 
 
 def reference(data):
-
     state = data["state"].reshape(HEADS, DIM, DIM)
     for t, query in enumerate(data["q"]):
         key = data["k"][t, :, :, None]
@@ -100,7 +111,13 @@ if __name__ == "__main__":
             TensorSpec("state", [HEADS * DIM, DIM], torch.float32, torch.randn),
             TensorSpec("out", shape, torch.float32),
         ]
-        result = run(fn=gated_delta, specs=specs, golden_fn=reference,
-                     config=dict(backend_type="a2a3", execution_mode=False, device_id=args.device), atol=1e-5, rtol=1e-5)
+        result = run(
+            fn=gated_delta,
+            specs=specs,
+            golden_fn=reference,
+            config=dict(backend_type="a2a3", execution_mode=False, device_id=args.device),
+            atol=1e-5,
+            rtol=1e-5,
+        )
         if not result.passed:
             raise SystemExit(result.error or 1)
