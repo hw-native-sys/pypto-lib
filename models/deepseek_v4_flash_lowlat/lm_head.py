@@ -492,7 +492,10 @@ def sample_from_greedy_partials(
         for row in pl.range(worker, work_items, worker_stride):
             temperature = pl.read(sampling_temperatures, [row])
             if temperature < SAMPLING_EPS:
-                best_score = pl.cast(FP32_NEG_INF, pl.FP32)
+                negative_infinity = pl.reinterpret_view(
+                    pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=FP32_NEG_INF_BITS), pl.FP32,
+                )
+                best_score = pl.read(negative_infinity, [0, 0])
                 best_index = pl.cast(GREEDY_INDEX_SENTINEL, pl.INT32)
                 for part in pl.range(greedy_parts):
                     part_row = part * SAMPLE_ROWS + row
