@@ -106,12 +106,15 @@ def _validate_target_capacity(metadata, profile, max_seq_len):
 
 
 def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=180, max_seq_len=1048576,
+                    prefill_expert_layout="nd",
                     prefill_indexer_arenas=None, projection_degrees=None, prefill_moe_ready=None,
                     prefill_moe_wave_tokens=None, prefill_moe_owner_reduce=None, prefill_moe_expert_affinity=None, prefill_moe_batched_gather=None, prefill_moe_direct_post=None, prefill_moe_combine_rows=None, prefill_moe_fused_norm_quant=False, prefill_moe_gate_copy_rows=16, prefill_moe_parallel_route=None, prefill_moe_stage_view=None, prefill_moe_quant_grid=None, prefill_moe_owner_prepare=None, prefill_moe_share_gate=False, prefill_moe_local_route_state=None, prefill_oproj_b_batched=None, prefill_oproj_a_batched=None):
     """Compile one immutable source profile; device IDs describe topology only."""
     if profile not in (*multicycle_source.PROFILES, "rsag"):
         raise ValueError("Unknown request-pipeline source profile")
     prefill = profile == "prefill"
+    if prefill_expert_layout not in ("nd", "packed") or (not prefill and prefill_expert_layout != "nd"):
+        raise ValueError("The packed prefill expert layout requires the prefill profile")
 
     def option(value, enabled=True):
         return prefill and enabled if value is None else value
@@ -221,7 +224,8 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
     before = source_manifest()
     source_fingerprint = native_source.fingerprint()
     source_cache = Path(cache_root) / source_fingerprint
-    configure_cache(CacheConfig(enabled=True, root=source_cache, readonly=False, extra_fingerprint=source_fingerprint))
+    configure_cache(CacheConfig(enabled=True, root=source_cache, readonly=False,
+                                extra_fingerprint=f"{source_fingerprint}:{profile}:{prefill_expert_layout}"))
     selected_source = source_fingerprint
     saved_argv = sys.argv
     try:
@@ -273,7 +277,7 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
         context = native_source.use_native_w2(selected_source)
     else:
         from .native_lowering import use_native_lowering
-        context = use_native_lowering(profile, selected_source)
+        context = use_native_lowering(profile, selected_source, prefill_expert_layout=prefill_expert_layout)
     with context, ptoas_deadline(ptoas_timeout_seconds):
         compiled = function.compile(config=config, **kwargs)
     directory = artifact_directory(compiled)
@@ -296,6 +300,16 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
                 raise RuntimeError(f"Cached LowLat source differs for {name}")
     else:
         selection = None
+        w2_selection = json.loads((directory / "report/native-w2-source-selection.json").read_text())
+        selected = w2_selection["selected"]
+        if w2_selection["source_sha256"] != selected_source or len(selected) not in (1, 2, 10):
+            raise RuntimeError("Cached program has a different native W2 source selection")
+        for item in selected:
+            original = directory / "report/original-native-source" / item["source"]
+            actual = (directory / item["source"]).read_text()
+            expected = native_source.replace_cube_source(original.read_text(), selected_source)
+            if actual != expected or hashlib.sha256(actual.encode()).hexdigest() != item["selected_source_sha256"]:
+                raise RuntimeError(f"Cached native W2 source differs for {item['source']}")
     public_abi_audit = None
     if profile in multicycle_source.PROFILES and max_seq_len == multicycle_source.MAX_SEQ_LEN:
         try:
@@ -358,6 +372,8 @@ def main():
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--max-seq-len", type=int, default=1048576)
+    parser.add_argument("--prefill-expert-layout", choices=("nd", "packed"), default="nd",
+                        help="Routed-expert weight storage for the prefill profile (default: nd)")
     parser.add_argument("--prefill-indexer-arenas", type=int, choices=(1, 2), default=None)
     parser.add_argument("--devices", default="0,1,2,3,4,5,6,7")
     parser.add_argument(
@@ -396,6 +412,7 @@ def main():
         device_ids=devices,
         ptoas_timeout_seconds=args.ptoas_timeout_seconds,
         max_seq_len=args.max_seq_len,
+        prefill_expert_layout=args.prefill_expert_layout,
         prefill_indexer_arenas=args.prefill_indexer_arenas,
         prefill_moe_ready=args.prefill_moe_ready,
         prefill_moe_wave_tokens=args.prefill_moe_wave_tokens,

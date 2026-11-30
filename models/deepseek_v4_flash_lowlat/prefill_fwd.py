@@ -10,6 +10,7 @@
 
 from contextlib import contextmanager
 import importlib
+import json
 from math import prod
 from pathlib import Path
 import sys
@@ -436,7 +437,28 @@ def _submit_chunk(worker, program, metadata, bindings, group_tokens, terminal, c
         "target_hidden", "x_out", "logits", "sampled_ids")}}
 
 
-def submit_prefill(worker, programs, metadata, bindings, *, group_tokens, terminal, config=None):
+def _check_prefill_expert_layout(program, supplied):
+    """Check expert storage before binding tensors with the same shape and dtype."""
+    from .resident_layouts import PREFILL_EXPERT_LAYOUT_MARKER, TARGET_EXPERT_LAYOUT
+
+    required = "nd"
+    if program is not None:
+        artifact = Path(program.output_dir)
+        host = artifact / "orchestration/host_orch.py"
+        for line in host.read_text().splitlines():
+            if line.startswith(PREFILL_EXPERT_LAYOUT_MARKER):
+                required = line.removeprefix(PREFILL_EXPERT_LAYOUT_MARKER)
+                break
+        else:
+            report = artifact / "report/native-expert-source-selection.json"
+            if report.is_file() and "resident_expert_nz" in json.loads(report.read_text())["lowered"]:
+                required = TARGET_EXPERT_LAYOUT
+    if required not in ("nd", TARGET_EXPERT_LAYOUT) or supplied != required:
+        raise ValueError(f"Prefill requires routed-expert weight layout {required!r}, got {supplied!r}")
+
+
+def submit_prefill(worker, programs, metadata, bindings, *, group_tokens, terminal, config=None,
+                   expert_weight_layout="nd"):
     """Run 43 TP8 layers using already registered programs on the same Worker.
 
     The chunk path waits once after all layers. The serial baseline waits at
@@ -448,6 +470,7 @@ def submit_prefill(worker, programs, metadata, bindings, *, group_tokens, termin
     required = {"swa", "csa", "hca", "moe", "tap", "head"}
     if set(programs) != set(metadata) or set(programs) not in (required, {"chunk"}):
         raise ValueError("Actual TP8 chunk or six-component programs and metadata are required")
+    _check_prefill_expert_layout(programs.get("chunk"), expert_weight_layout)
     if type(group_tokens) is not int or not 1 <= group_tokens <= 8192 or type(terminal) is not bool:
         raise ValueError("Invalid prefill token count or terminal flag")
     x_hc = bindings["x_hc"]

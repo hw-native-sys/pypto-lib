@@ -17,6 +17,7 @@ import re
 from . import mk1_source, mk2_source, native_source, wave_f_source
 from .native_kernels import echo_sources
 from .multicycle_source import PROFILES
+from .resident_layouts import PREFILL_EXPERT_LAYOUT_MARKER, TARGET_EXPERT_LAYOUT
 
 
 def _unique(pattern, text, label):
@@ -869,6 +870,14 @@ def lower_cycles(files, role, fingerprint):
                         '#include "dispatch.hpp"\n#include "request_carry.hpp"\n', "ECHO header")
         outputs[leaf + "orchestration/request_carry.hpp"] = native["orchestration/request_carry.hpp"]
     outputs[leaf + "orchestration/dispatch.hpp"] = native["orchestration/dispatch.hpp"]
+    entry = 'void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {\n'
+    chip = _replace(
+        chip, entry,
+        entry + '    if (rt_available_cluster_count() < 24) {\n'
+        '        throw std::runtime_error("Native MK2 requires at least 24 mixed clusters");\n'
+        '    }\n',
+        "MK2 allocation admission",
+    )
     outputs[chip_name] = chip
     outputs[config_name] = config
     result = {**files, **outputs}
@@ -993,7 +1002,7 @@ static Tensor packed_layer_weight(
     return _replace(updated, 'extern "C" {', helper + '\nextern "C" {', "expert orchestration entry")
 
 
-def lower_experts(files, role, fingerprint):
+def lower_experts(files, role, fingerprint, *, prefill_expert_layout="nd"):
     """Select the resident expert encoding for the single and prefill entries."""
     if native_source.fingerprint() != fingerprint:
         raise ValueError("LowLat source changed during code generation")
@@ -1001,27 +1010,34 @@ def lower_experts(files, role, fingerprint):
     leaf = f"next_levels/{entry}/"
     cube = leaf + "kernels/aic/exp_routed_balanced_aic.cpp"
     chip = leaf + f"orchestration/{entry}.cpp"
-    outputs = {cube: _lower_expert_cube(files[cube]), chip: _lower_expert_views(files[chip])}
+    packed = role == "single" or prefill_expert_layout == "packed"
+    outputs = {cube: _lower_expert_cube(files[cube]), chip: _lower_expert_views(files[chip])} if packed else {}
+    layout = TARGET_EXPERT_LAYOUT if packed else "nd"
+    if role == "prefill":
+        host = "orchestration/host_orch.py"
+        outputs[host] = files[host] + f"\n{PREFILL_EXPERT_LAYOUT_MARKER}{layout}\n"
     result = {**files, **outputs}
     result["report/native-expert-source-selection.json"] = json.dumps({
         "profile": role,
         "source_sha256": fingerprint,
         "outputs": {name: sha256(value.encode()).hexdigest() for name, value in outputs.items()},
-        "lowered": ["resident_expert_nz"],
+        "lowered": ["resident_expert_nz"] if packed else [],
+        "expert_weight_layout": layout,
         "unlowered": [],
     }, indent=2) + "\n"
     return result
 
 
 @contextmanager
-def use_native_lowering(role, fingerprint):
+def use_native_lowering(role, fingerprint, *, prefill_expert_layout="nd"):
     """Scope a deterministic LowLat source conversion to one DSL compilation."""
     module = importlib.import_module("pypto.ir.compile")
     generate = module.generate
-    select = lower_experts if role in _EXPERT_ROLE_ENTRY else lower_cycles
-
     def lower(*args, **kwargs):
-        return select(generate(*args, **kwargs), role, fingerprint)
+        files = generate(*args, **kwargs)
+        if role in _EXPERT_ROLE_ENTRY:
+            return lower_experts(files, role, fingerprint, prefill_expert_layout=prefill_expert_layout)
+        return lower_cycles(files, role, fingerprint)
 
     module.generate = lower
     try:

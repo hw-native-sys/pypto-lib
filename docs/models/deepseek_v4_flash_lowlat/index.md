@@ -22,8 +22,9 @@ successful code generation do not establish long-context device correctness or
 performance; each reported run must state its actual prompt and output lengths.
 
 The indexer uses one score/selection arena by default. The internal build option
-`--prefill-indexer-arenas 2` enables an experimental pair of independent arenas;
-it is recorded in the generated prefill plan. The two bounded KV gather slots
+The prefill build defaults to two independent indexer arenas. Use
+`--prefill-indexer-arenas 1` for a single arena. The choice is recorded in the
+generated prefill plan. The two bounded KV gather slots
 are independent of this choice. Two-arena experiments have no confirmed
 end-to-end speedup in the representative 16K scope; each generated artifact
 requires its own correctness and performance qualification. Histogram selection
@@ -45,7 +46,7 @@ The prefill build option `--prefill-moe-stage-view` lets a complete MoE wave
 consume a read-only slice of the attention output in place. The HC RMS and
 linear projections wait for the original wave credit. A final partial wave
 retains its bounded stage buffer and zero fills inactive rows. The option
-defaults off and applies only to prefill.
+defaults on for the prefill build. Use `--no-prefill-moe-stage-view` to disable it.
 
 The opt-in build option `--prefill-moe-ready` permits two bounded prefill MoE
 slabs to advance ahead of ordered TP publication and uses core-releasing peer
@@ -484,7 +485,14 @@ attention queries. Bind the decode Worker's existing TP8 weight banks, original
 quantization scales, and cache allocations. The chunk entry reshapes contiguous
 layer banks through borrowed device views and never uploads another weight set.
 Query LoRA, query expansion, indexer-gate and vocabulary projections keep the
-decode banks' ND storage. The prefill kernels read those views directly. Bind the resident banks in ND layout.
+decode banks' ND storage. The prefill kernels read those views directly. The
+ordinary prefill build and the direct DSL entry read separate ND routed-expert
+banks. To build against packed resident experts, pass
+`--prefill-expert-layout packed` and bind the corresponding
+`target-expert-nz-w1-w3-w2-interleaved-v1` banks. Pass that layout name as
+`expert_weight_layout` to `submit_prefill`, which checks it before dispatch.
+Only the routed-expert weights change layout. The public shapes and argument
+count remain the same.
 `load_prefill_programs(mode="serial")` loads the six component entries for the
 same TP8 numerical baseline.
 
@@ -809,12 +817,13 @@ device lookup remain inside prepared-request timing. This optional input path
 does not change the prefill compute program or establish a performance gain
 without full output/cache and ordinary request checks.
 
-The opt-in `--prefill-moe-combine-rows 4` or `8` batches independent token rows
+The default `--prefill-moe-combine-rows 8` batches independent token rows
 inside each prefill ordered-combine task. Each row still starts from its shared
 expert output, then adds route outputs in the original order. The row accumulator
 and BF16-to-FP32 conversion retain their original shapes and operations; no
 expert GEMM, quantization, routing, TP reduction, or decode geometry changes.
-The default is one row per task. CPU and native checks alone do not qualify a
+Use `--prefill-moe-combine-rows 1` or `4` to select smaller batches.
+CPU and native checks alone do not qualify a
 latency benefit; full bytewise and ordinary request measurements are required.
 
 A prepared TP8 AgentX 16K comparison with two 8K chunks, one warm request and

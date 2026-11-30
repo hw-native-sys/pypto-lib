@@ -1672,7 +1672,7 @@ def golden_attention_csa_l3(tensors):
 if __name__ == "__main__":
     import argparse
     from models.deepseek_v4_flash_lowlat.utils import is_a2a3_sim
-    from golden import mapped_pool_ratio_allclose, ratio_allclose, ratio_reldiff, run
+    from golden import mapped_pool_ratio_allclose, ratio_reldiff, run
     from pypto.ir.distributed_compiled_program import DistributedConfig
 
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -1768,7 +1768,10 @@ if __name__ == "__main__":
         rtol=1e-2,
         compare_fn={
             "x_out": compare_attention,
-            "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+            "kv_cache": mapped_pool_ratio_allclose(
+                "ori_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=BLOCK_SIZE,
+                leading_rank_axis=True, pool_name="kv_cache", atol=1e-4, rtol=1.0 / 128,
+            ),
             "cmp_kv": mapped_pool_ratio_allclose(
                 "cmp_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=CMP_STORAGE_BLOCK_SIZE,
                 leading_rank_axis=True, pool_name="cmp_kv", atol=1e-4, rtol=1.0 / 128,

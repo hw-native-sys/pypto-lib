@@ -472,6 +472,24 @@ def gumbel_sample(
 
 
 @pl.jit.inline
+def _stochastic_sample_row(
+    logits: pl.Tensor,
+    processed_logits: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    seeds: pl.Tensor,
+    positions: pl.Tensor,
+    row: pl.Scalar[pl.INDEX],
+):
+    _apply_temperature_row(logits, temperatures, processed_logits, row)
+    _apply_top_k_row(processed_logits, temperatures, top_ks, row)
+    seed = pl.cast(pl.read(seeds, [row]), pl.INDEX)
+    position = pl.cast(pl.read(positions, [row]), pl.INDEX)
+    key = pl.cast((seed + position * POSITION_MULTIPLIER) % RANDOM_KEY_MODULUS, pl.INT32)
+    return _sample_filtered_logits(processed_logits, row, pl.cast(1, pl.INT32), key)
+
+
+@pl.jit.inline
 def sample_from_greedy_partials(
     logits: pl.Tensor,
     sampling_temperatures: pl.Tensor,
@@ -509,16 +527,10 @@ def sample_from_greedy_partials(
                 if best_index == GREEDY_INDEX_SENTINEL:
                     best_index = pl.cast(0, pl.INT32)
             else:
-                _apply_temperature_row(logits, sampling_temperatures, processed_logits, row)
-                _apply_top_k_row(processed_logits, sampling_temperatures, sampling_top_ks, row)
-                random_flag = pl.cast(1, pl.INT32)
-                seed = pl.read(sampling_seeds, [row])
-                position = pl.read(sampling_positions, [row])
-                seed_index = pl.cast(seed, pl.INDEX)
-                position_index = pl.cast(position, pl.INDEX)
-                random_key_index = seed_index + position_index * POSITION_MULTIPLIER
-                random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
-                best_index = _sample_filtered_logits(processed_logits, row, random_flag, random_key)
+                best_index = _stochastic_sample_row(
+                    logits, processed_logits, sampling_temperatures, sampling_top_ks,
+                    sampling_seeds, sampling_positions, row,
+                )
             sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
             sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
             pl.write(sampled_row, [0, 0], best_index)
@@ -548,16 +560,10 @@ def sample(
             if temperature < SAMPLING_EPS:
                 best_index = _greedy_sample_logits(logits_grid, row)
             else:
-                _apply_temperature_row(logits, sampling_temperatures, processed_logits, row)
-                _apply_top_k_row(processed_logits, sampling_temperatures, sampling_top_ks, row)
-                random_flag = pl.cast(1, pl.INT32)
-                seed = pl.read(sampling_seeds, [row])
-                position = pl.read(sampling_positions, [row])
-                seed_index = pl.cast(seed, pl.INDEX)
-                position_index = pl.cast(position, pl.INDEX)
-                random_key_index = seed_index + position_index * POSITION_MULTIPLIER
-                random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
-                best_index = _sample_filtered_logits(processed_logits, row, random_flag, random_key)
+                best_index = _stochastic_sample_row(
+                    logits, processed_logits, sampling_temperatures, sampling_top_ks,
+                    sampling_seeds, sampling_positions, row,
+                )
             sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
             sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
             pl.write(sampled_row, [0, 0], best_index)
@@ -649,7 +655,6 @@ WORLD_SIZE = TP_SIZE * DP_SIZE
 VOCAB_PER_TP = VOCAB // TP_SIZE
 # AIV lanes per AICore; owners shard across them to keep every push and notify single.
 AIV_LANES = 2
-OWNER_PAIRS = TP_SIZE // AIV_LANES
 OWNERS_PER_LANE = TP_SIZE // AIV_LANES
 FUSED_LM_HEAD_CORES = 24
 DONE_VALUE = 1
@@ -796,7 +801,7 @@ def _lm_head_with_greedy_partials(
                     owner_hiddens[dst_row : dst_row + MAX_LOGIT_ROWS, gk0 : gk0 + HIDDEN_GATHER_TILE] = owner_tile
 
     # Mixed cube + comm kernel: the cube projects a vocab tile, pl.aiv_shard carries
-    # that accumulator across the C->V edge, and pld.tensor.remote_store pushes each
+    # that accumulator across the C->V edge, and pld.tensor.put pushes each
     # owner's rows to that peer's window, so a tile goes on the wire while the cube
     # projects the next. The ragged last tile rides the same loop as a padded tile.
     logits_shards = pl.create_tensor([MATMUL_GROUP_ROWS, SHARDS_VOCAB], dtype=pl.FP32)
@@ -847,32 +852,24 @@ def _lm_head_with_greedy_partials(
                         for owner_slot in pl.range(OWNERS_PER_LANE):
                             owner_tp = aiv_id * OWNERS_PER_LANE + owner_slot
                             src_r0 = aiv_id * SHARD_ROWS + owner_slot * MAX_LOGIT_ROWS
-                            # valid_shape rather than a narrower box: the box has to stay
-                            # static for the tile type, and a full-width push of the ragged
-                            # tile would run past this rank's slice of the shared window
-                            # into the next rank's. pl.min is inlined instead of reusing
-                            # mm_valid_n because a named cube-side scalar cannot be
-                            # materialized inside the AIV function.
-                            pld.tensor.remote_store(
-                                pl.slice(
-                                    logits_shards,
-                                    [MAX_LOGIT_ROWS, FUSED_VOCAB_TILE],
-                                    [src_r0, mm_o0],
-                                    valid_shape=[
-                                        MAX_LOGIT_ROWS,
-                                        pl.min(VOCAB_PER_TP - mm_o0, FUSED_VOCAB_TILE),
-                                    ],
-                                ),
-                                logits_window,
-                                group_base + owner_tp,
-                                [0, vocab_base + mm_o0],
-                            )
+                            if mm_o0 + FUSED_VOCAB_TILE <= VOCAB_PER_TP:
+                                pld.tensor.put(
+                                    dst=logits_window, peer=group_base + owner_tp, src=logits_shards,
+                                    dst_offsets=[0, vocab_base + mm_o0], src_offsets=[src_r0, mm_o0],
+                                    shape=[MAX_LOGIT_ROWS, FUSED_VOCAB_TILE],
+                                )
+                            elif VOCAB_LAST_TILE != 0:
+                                pld.tensor.put(
+                                    dst=logits_window, peer=group_base + owner_tp, src=logits_shards,
+                                    dst_offsets=[0, vocab_base + mm_o0], src_offsets=[src_r0, mm_o0],
+                                    shape=[MAX_LOGIT_ROWS, VOCAB_LAST_TILE],
+                                )
 
             # Notify folded into the push: each block signals every peer after its own
             # stores, so a peer sees FUSED_LM_HEAD_CORES notifies per source per epoch.
             for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-                for notify_pair in pl.range(OWNER_PAIRS):
-                    owner_tp = notify_pair * AIV_LANES + aiv_id
+                for owner_slot in pl.range(OWNERS_PER_LANE):
+                    owner_tp = aiv_id * OWNERS_PER_LANE + owner_slot
                     if owner_tp != tp_rank:
                         pld.system.notify(
                             target=logits_done,
@@ -1393,13 +1390,13 @@ def build_tensor_specs_lm(num_tokens=TEST_TOKENS):
             "sampling_seeds",
             [WORLD_SIZE, MAX_LOGIT_ROWS],
             torch.int32,
-            init_value=lambda: torch.zeros(WORLD_SIZE, MAX_LOGIT_ROWS, dtype=torch.int32),
+            init_value=lambda: (271 + torch.arange(MAX_LOGIT_ROWS, dtype=torch.int32)).repeat(WORLD_SIZE, 1),
         ),
         TensorSpec(
             "sampling_positions",
             [WORLD_SIZE, MAX_LOGIT_ROWS],
             torch.int32,
-            init_value=lambda: torch.zeros(WORLD_SIZE, MAX_LOGIT_ROWS, dtype=torch.int32),
+            init_value=lambda: (37 + 3 * torch.arange(MAX_LOGIT_ROWS, dtype=torch.int32)).repeat(WORLD_SIZE, 1),
         ),
         TensorSpec(
             "logits",

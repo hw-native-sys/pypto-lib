@@ -1124,7 +1124,7 @@ def golden_attention_hca_l3(tensors):
 def compare_hca_compress_state(actual, expected, *, inputs, actual_outputs, expected_outputs, **kwargs):
     """Check state projection after separately validating the BF16 norm boundary."""
     import torch
-    from golden import mapped_pool_ratio_allclose
+    from golden import mapped_pool_ratio_allclose, ratio_allclose
 
     if __package__:
         from .decode_compressors import project_ratio128_state
@@ -1137,6 +1137,11 @@ def compare_hca_compress_state(actual, expected, *, inputs, actual_outputs, expe
     expected = expected.cpu()
     normalized = actual_outputs["x_normed"].cpu()
     golden_normalized = expected_outputs["x_normed"].cpu()
+    compare_norm = ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0)
+    passed, detail = compare_norm(normalized, golden_normalized, inputs=inputs, actual_outputs=actual_outputs,
+                                  expected_outputs=expected_outputs, **kwargs)
+    if not passed:
+        return False, "Invalid normalizer output for compressor projection: " + detail
     reference = expected.clone()
     mapping = inputs["state_slot_mapping"].cpu()
     rows = reference.shape[1] * reference.shape[2]
@@ -1259,7 +1264,7 @@ if __name__ == "__main__":
                     block_size=CMP_STORAGE_BLOCK_SIZE, leading_rank_axis=True, pool_name="cmp_kv",
                     atol=1e-4, rtol=1.0 / 128,
                 ),
-                "x_normed": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+                "x_normed": ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0.0),
                 "compress_state": compare_hca_compress_state,
             },
             rtol=1e-2,

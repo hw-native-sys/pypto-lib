@@ -22,6 +22,7 @@ import torch
 from .config import FLASH
 
 TARGET_EXPERT_LAYOUT = "target-expert-nz-w1-w3-w2-interleaved-v1"
+PREFILL_EXPERT_LAYOUT_MARKER = "# lowlat-prefill-expert-layout: "
 ATTENTION_LAYOUT = "5-weight-static-attention-contiguous-nz-v1"
 DRAFTER_MAIN_LAYOUT = "drafter-main-nz-bf16-n128-k512"
 DRAFTER_KV_LAYOUT = "ND"
