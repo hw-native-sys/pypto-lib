@@ -971,7 +971,7 @@ def dspark_rejection_sample(
     filtered_logits = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
     probabilities = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
     residual_weights = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
-    for worker in pl.spmd(workers, name_hint="dspark_verify_rows"):
+    for worker in pl.spmd(workers, name_hint="dspark_rejection_sample"):
         for row in pl.range(worker, rows, workers):
             slot = pl.read(row_proposals, [row, 1])
             temperature = pl.read(temperatures, [row])

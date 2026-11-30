@@ -129,7 +129,7 @@ shards, and return results to the row owners.
 | Decode attention | Corresponding `decode_swa.py`, `decode_c1a_*` and `decode_c2a_*` files |
 | Layer composition | [`prefill_layer.py`](../../../models/deepseek_v4_1_flash/prefill_layer.py), [`decode_layer.py`](../../../models/deepseek_v4_1_flash/decode_layer.py) |
 | Text forward | [`prefill_fwd.py`](../../../models/deepseek_v4_1_flash/prefill_fwd.py), [`decode_fwd.py`](../../../models/deepseek_v4_1_flash/decode_fwd.py) |
-| Speculative decoding | [`decode_fwd_dspark.py`](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py), `dspark_drafter.py`, `dspark_init.py`, `decode_metadata.py`, `dspark_attn.py`, and `markov.py` |
+| DSpark forward | [`l3_prefill_fwd_dspark`](../../../models/deepseek_v4_1_flash/prefill_fwd.py) and [`l3_decode_fwd_dspark`](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) |
 | Shared operators | `hc.py`, `qkv_proj_rope.py`, `compressor.py`, `sparse_attention.py`, `o_proj.py`, `engram.py`, `lm_head.py`, and `sample.py` |
 
 MegaMoE uploads routed FP4 weights in ZN order with per-expert DN scales.
@@ -143,9 +143,14 @@ The DSpark `--packed-routed-weights` switch selects the compiled parameter
 shape. Both parameter shapes use the same resident MegaMoE weight bytes.
 Recompile old MegaMoE artifacts before replaying them with this upload path.
 
-Set `--active-requests` to populate between one request (the default) and
-the configured per-rank capacity in the DSpark fixture. Each request uses
-six target rows and five draft rows.
+`prefill_fwd.py` defaults to `l3_prefill_fwd_dspark`, which writes the prompt's
+draft KV. Use `l3_prefill_fwd` for target-only prefill. Before the first
+`l3_decode_fwd_dspark` call, initialize the decode slot with the sampled token
+as its anchor and an empty draft block.
+
+The DSpark decode fixture defaults to one request per rank. Use
+`--active-requests 12 --start-pos 8192` for 72 verification rows per rank with
+an 8K prefix.
 
 The six standalone decode attention entries accept explicit request starts and
 query lengths through `--start-pos` and `--query-lens`. Both lists have one
@@ -173,8 +178,8 @@ Use allocated devices for execution and consult each entry's `--help` for its
 options. See the [compile/runtime workflow](../../run-and-validate/compile-runtime-workflow.md)
 and [golden harness](../../run-and-validate/golden-harness.md) for artifact and
 comparison behavior. Standalone operators compare against Torch references.
-The prefill, decode, DSpark decode, and drafter smoke entries use `golden.run`
-without a numerical golden. Multi-stage initialization is owned by `dspark_init.py`.
+The prefill, decode, and DSpark decode smoke entries use `golden.run`
+without a full numerical golden.
 Forward smoke fixtures exercise composition and execution; they do not establish
 checkpoint-level generation accuracy or a complete numerical forward golden.
 The configured context ceiling and supported parallel-size choices are not a
