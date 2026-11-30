@@ -13,6 +13,8 @@ namespace wide_w13 {
 constexpr int K = 128;
 constexpr int Steps = InputK / K;
 constexpr int PackedColumns = 256;
+// This flag is consumed before Fixpipe can overwrite the conversion buffers.
+constexpr int WeightsRetired = ResultConsumed;
 template <int Columns>
 struct Geometry {
     static constexpr int PackedBytes = K * Columns / 2;
@@ -147,13 +149,13 @@ __aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint
     for (int slot = 0; slot < Stages; ++slot)
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
     // Retire both conversion slots before releasing Fixpipe.
-    set_intra_block(PIPE_MTE3, ResultConsumed);
+    set_intra_block(PIPE_MTE3, WeightsRetired);
 }
 #endif
 
 #ifdef __DAV_CUBE__
 template <int Columns>
-__aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bool primed)
+__aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bool primed, bool wait_for_reuse)
 {
     using Layout = Geometry<Columns>;
     constexpr int FirstK = 1024;
@@ -289,8 +291,8 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
     TASSIGN(second_right, Layout::OutputBase + M * Layout::Right * sizeof(float));
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    wait_intra_block(PIPE_FIX, ResultConsumed);
-    wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
+    wait_intra_block(PIPE_FIX, WeightsRetired);
+    wait_intra_block(PIPE_FIX, WeightsRetired + LaneEventOffset);
     if constexpr (Layout::Right > Layout::Left) {
         TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(first_right, gate, 0, Layout::Left);
         TEXTRACT<Right, Acc<Columns>, AccToVecMode::SingleModeVec1>(second_right, up, 0, Layout::Left);
@@ -306,15 +308,17 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
         set_intra_block(PIPE_FIX, ResultReady);
         set_intra_block(PIPE_FIX, ResultReady + LaneEventOffset);
     }
-    wait_intra_block(PIPE_FIX, ResultConsumed);
-    wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
+    if (wait_for_reuse) {
+        wait_intra_block(PIPE_FIX, ResultConsumed);
+        wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
+    }
     pipe_barrier(PIPE_FIX);
 }
 #endif
 
 template <int Columns>
 __aicore__ inline void wide_panel(__gm__ int64_t* args, Panel panel, Panel next, int n,
-                                  int rows, bool primed)
+                                  int rows, bool primed, bool wait_for_reuse)
 {
 #ifdef __DAV_VEC__
     const int lane = get_subblockid();
@@ -329,11 +333,11 @@ __aicore__ inline void wide_panel(__gm__ int64_t* args, Panel panel, Panel next,
     auto* payload = data<F>(args, 10) + offset;
     auto* scales = data<uint8_t>(args, 11) + offset / Group;
     if (lane == 0)
-        activate_rows<Layout::Left, Layout::OutputBase>(tokens, weights, payload, scales, n, panel.column, rows, n);
+        activate_rows<Layout::Left, Layout::OutputBase>(tokens, weights, payload, scales, n, panel.column, rows, n, true, wait_for_reuse);
     else
-        activate_rows<Layout::Right, Layout::OutputBase>(tokens, weights, payload, scales, n, panel.column + Layout::Left, rows, n);
+        activate_rows<Layout::Right, Layout::OutputBase>(tokens, weights, payload, scales, n, panel.column + Layout::Left, rows, n, true, wait_for_reuse);
 #else
-    wide_project<Columns>(args, panel, n, primed);
+    wide_project<Columns>(args, panel, n, primed, wait_for_reuse);
 #endif
 }
 } // namespace wide_w13

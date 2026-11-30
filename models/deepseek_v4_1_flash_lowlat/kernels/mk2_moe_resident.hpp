@@ -172,11 +172,12 @@ __aicore__ void nz_up_tile(__gm__ int64_t* args, int expert, int slot, int n, in
         next = base + next_address;
     }
     nz_up_weights<N, Depth>(base + address, next, 256, lane, primed);
+    const bool live_only = n == dsv41::mk2::RoutedWidth;
     constexpr int Cols = N / 2;
     const int index = slot * M * n;
     activate_rows<Cols>(data<int32_t>(args, 8) + slot * M, data<float>(args, 9) + slot * M,
         data<F>(args, 10) + index, data<uint8_t>(args, 11) + index / Group,
-        n, col + lane * Cols, rows, n);
+        n, col + lane * Cols, rows, n, live_only, !live_only || expert_next >= 0);
 }
 
 __aicore__ void nz_up_entry(__gm__ int64_t* args, int active)
@@ -217,7 +218,7 @@ __aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
 #if defined(__DAV_VEC__)
         nz_up_entry(args, active);
 #else
-        project_routed_panels<ResidentStages>(args, active);
+        project_routed_panels<ResidentStages>(args, active, n == dsv41::mk2::RoutedWidth);
 #endif
         return;
     }
@@ -229,19 +230,28 @@ __aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
         const int joint = worker % 8;
         if (joint < 4) {
             wide_w13::wide_panel<320>(args, {ids[slot], slot, joint * 320},
-                                           {-1,0,0}, n, counts[slot], false);
+                                           {-1,0,0}, n, counts[slot], false, false);
         } else {
             const int col = 1280 + (joint - 4) * 256;
 #ifdef __DAV_VEC__
             nz_up_tile<256, E4ResidentStages>(args, ids[slot], slot, n, col, counts[slot], -1, 0, false);
 #else
-            project<256, E4ResidentStages>(args, ids[slot], slot, n, col, counts[slot], n, col, 256);
+            project<256, E4ResidentStages>(args, ids[slot], slot, n, col, counts[slot], n, col, 256, true, false);
 #endif
         }
         return;
     }
     const int wide = active == 8 || active >= 11 ? 4 : 6;
     const int total_wide = active * wide;
+    // Mixed schedules can reuse the result area for a narrow panel.
+    int first = worker, count = 1;
+    if (active >= 11) {
+        const int doubles = total_wide - workers;
+        const int singles = workers - doubles;
+        first = worker < doubles ? 2 * singles + worker : 2 * (worker - doubles);
+        count = worker < doubles ? 1 : 2;
+    }
+    const bool has_narrow = wide != 6 && first < active * 3;
     for (int job = worker; job < total_wide; job += workers) {
         const int slot = job / wide;
         const int next = job + workers;
@@ -249,19 +259,12 @@ __aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
         const wide_w13::Panel future{
             next < total_wide ? ids[next / wide] : -1, next / wide, next % wide * 384,
         };
-        wide_w13::wide_panel<384>(args, panel, future, n, counts[slot], job >= workers);
+        wide_w13::wide_panel<384>(args, panel, future, n, counts[slot], job >= workers, next < total_wide || has_narrow);
     }
     if (wide == 6) return;
 
     // For the mixed schedule, triplets with one wide panel can take two
     // narrow panels. Triplets with two wide panels take at most one.
-    const int doubles = total_wide - workers;
-    const int singles = workers - doubles;
-    int first = worker, count = 1;
-    if (active >= 11) {
-        first = worker < doubles ? 2 * singles + worker : 2 * (worker - doubles);
-        count = worker < doubles ? 1 : 2;
-    }
     for (int i = 0; i < count && first + i < active * 3; ++i) {
         const int job = first + i;
         const int slot = job / 3;
@@ -272,7 +275,7 @@ __aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
         nz_up_tile<256>(args, ids[slot], slot, n, column, counts[slot], more ? ids[next / 3] : -1,
                         wide * 384 + next % 3 * 256, i != 0);
 #else
-        project<256, ResidentStages>(args, ids[slot], slot, n, column, counts[slot], n, column, 256);
+        project<256, ResidentStages>(args, ids[slot], slot, n, column, counts[slot], n, column, 256, true, more);
 #endif
     }
 }

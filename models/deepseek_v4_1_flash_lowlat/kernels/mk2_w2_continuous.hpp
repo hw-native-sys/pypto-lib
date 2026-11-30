@@ -170,7 +170,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     constexpr bool DoubleBuffer = NT == 160;
     constexpr int AccumulatorBytes = M * NT * sizeof(float);
     Acc<NT> acc;
-    const bool overlap = overlap_operands && p.k == ResidentDownK && p.active > 1;
+    const bool overlap = overlap_operands && p.k == ResidentDownK && p.active > 0;
     if (overlap) {
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);

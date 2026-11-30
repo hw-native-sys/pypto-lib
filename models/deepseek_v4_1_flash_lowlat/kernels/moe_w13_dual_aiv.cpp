@@ -88,75 +88,102 @@ __aicore__ inline void stream_weights(__gm__ uint8_t* weight, int packed, int la
     }
 }
 
+__aicore__ __attribute__((noinline)) void activate_panel(__ubuf__ float* gate, __ubuf__ int32_t* tokens,
+    __ubuf__ float* weights, __ubuf__ uint8_t* payload, __ubuf__ uint16_t* codes,
+    uint16_t rows, uint16_t cols, int valid)
+{
+    auto* up = gate + M * cols;
+    const uint16_t panels = cols / KTile;
+    // Match the FP32-to-BF16 TCVT control state for register rounding.
+    const uint64_t ctrl = get_ctrl();
+    set_ctrl(sbitset0(sbitset1(ctrl, pto::SAT_MODE_BIT_60), pto::SAT_MODE_BIT_59));
+    __VEC_SCOPE__ {
+        mem_bar(VST_VST);
+        const MaskReg full = pset_b32(PAT_ALL);
+        const MaskReg lower = pset_b32(PAT_VL32);
+        MaskReg upper;
+        pnot(upper, lower, full);
+        const MaskReg one = pset_b16(PAT_VL1);
+        RegTensor<int32_t> scale_one, max_recip_exponent;
+        vdup(scale_one, ScaleOne, full, MODE_ZEROING);
+        vdup(max_recip_exponent, 254, full, MODE_ZEROING);
+        for (uint16_t row = 0; row < rows; ++row) {
+            const int source = tokens[row] * cols;
+            RegTensor<float> weight;
+            vlds(weight, weights, row, BRC_B32);
+            for (uint16_t panel = 0; panel < panels; ++panel) {
+                const int local = panel * KTile;
+                RegTensor<float> g, u;
+                RegTensor<bfloat16_t> rounded;
+                vlds(g, gate, source + local, NORM);
+                vlds(u, up, source + local, NORM);
+                vcvt(rounded, g, full, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(g, rounded, full, PART_EVEN);
+                vcvt(rounded, u, full, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(u, rounded, full, PART_EVEN);
+                swiglu(g, u, weight, full);
+                encode_activation_group(g, payload, codes, row * cols + local, panel * M + row,
+                                        valid - local, false, full, lower, upper, one,
+                                        scale_one, max_recip_exponent);
+            }
+        }
+    }
+    set_ctrl(ctrl);
+}
+
 template <int Cols, int OutputBase = ResultBase>
 __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weights, __gm__ F* payload,
-                                     __gm__ uint8_t* scales, int n, int col, int rows, int valid)
+                                     __gm__ uint8_t* scales, int n, int col, int rows, int valid,
+                                     bool live_only, bool wait_for_reuse)
 {
     constexpr int Up = OutputBase + M * Cols * sizeof(float);
-    constexpr int BfGate = Up + M * Cols * sizeof(float);
-    constexpr int BfUp = BfGate + M * KTile * sizeof(bfloat16_t);
-    constexpr int RouteUb = BfUp + M * KTile * sizeof(bfloat16_t);
-    constexpr int PayloadUb = RouteUb + M * sizeof(float);
-    constexpr int PanelBytes = M * (KTile + Groups);
-    static_assert(PayloadUb + 2 * PanelBytes <= 192 * 1024 - 512);
-    using Input = Tile<TileType::Vec, float, 1, KTile>;
-    using BfRow = Tile<TileType::Vec, bfloat16_t, 1, KTile>;
+    constexpr int RouteUb = Up + M * Cols * sizeof(float);
+    constexpr int TokensUb = RouteUb + M * sizeof(float);
+    constexpr int PayloadUb = TokensUb + M * sizeof(int32_t);
+    constexpr int CodesUb = PayloadUb + M * Cols;
+    constexpr int ScaleBytes = M * Cols / Group;
+    static_assert(CodesUb + ScaleBytes <= 192 * 1024 - 512);
+    using Payload = Tile<TileType::Vec, F, M, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
+    using Padding = Tile<TileType::Vec, uint8_t, M, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
+    using Codes = Tile<TileType::Vec, uint8_t, 1, ScaleBytes>;
     using WeightRow = Tile<TileType::Vec, float, 1, M>;
-    using Padding = Tile<TileType::Vec, uint8_t, M, KTile, BLayout::RowMajor, DYNAMIC, KTile>;
+    using TokenRow = Tile<TileType::Vec, int32_t, 1, M>;
+    const int stored = live_only && rows > 0 ? rows : M;
+    Payload quant(stored);
+    Codes codes;
     WeightRow route;
-    Vec64<bfloat16_t> gate, up;
-    Vec64<F> quant;
-    ScalePair codes;
+    TokenRow indices;
+    TASSIGN(quant, PayloadUb);
+    TASSIGN(codes, CodesUb);
     TASSIGN(route, RouteUb);
-    TASSIGN(gate, BfGate);
-    TASSIGN(up, BfUp);
-    dcci(tokens, SINGLE_CACHE_LINE);
+    TASSIGN(indices, TokensUb);
     GM<float, 1, M> route_in(weights, {1, M}, {1, M});
+    GM<int32_t, 1, M> token_in(tokens, {1, M}, {1, M});
     TLOAD(route, route_in);
+    TLOAD(indices, token_in);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+    if (rows < M) TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
+    if (rows < stored) {
+        Padding zero(stored - rows);
+        TASSIGN(zero, PayloadUb + rows * Cols);
+        TEXPANDS(zero, static_cast<uint8_t>(0));
+    }
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
     wait_intra_block(PIPE_V, ResultReady);
-    for (int local = 0; local < Cols; local += KTile) {
-        const int columns = valid - col - local;
-        const int live = columns > 0 ? rows : 0;
-        for (int row = 0; row < live; ++row) {
-            Input gate_in, up_in;
-            BfRow gate_row, up_row;
-            const int source = (tokens[row] * Cols + local) * sizeof(float);
-            const int target = row * KTile * sizeof(bfloat16_t);
-            TASSIGN(gate_in, OutputBase + source);
-            TASSIGN(up_in, Up + source);
-            TASSIGN(gate_row, BfGate + target);
-            TASSIGN(up_row, BfUp + target);
-            TCVT(gate_row, gate_in, RoundMode::CAST_RINT);
-            TCVT(up_row, up_in, RoundMode::CAST_RINT);
-        }
-        const auto event = static_cast<event_t>(EVENT_ID4 + (local / KTile) % 2);
-        const int output_ub = PayloadUb + (local / KTile) % 2 * PanelBytes;
-        if (local >= 2 * KTile) wait_flag(PIPE_MTE3, PIPE_V, event);
-        TASSIGN(quant, output_ub);
-        TASSIGN(codes, output_ub + M * KTile);
-        if (live < M) {
-            Padding zero(M - live);
-            TASSIGN(zero, output_ub + live * KTile);
-            TEXPANDS(zero, static_cast<uint8_t>(0));
-            TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
-        }
-        if (live > 0)
-            quantize_panel<true, true>(quant.data(), codes.data(), gate.data(), up.data(), route.data(),
-                                            live, columns < KTile ? columns : KTile);
-        set_flag(PIPE_V, PIPE_MTE3, event);
-        wait_flag(PIPE_V, PIPE_MTE3, event);
-        GM<F, M, KTile> out(payload + col + local, {M, KTile}, {M, n});
-        GM<uint8_t, 1, M * Groups> scale_out(scales + (col + local) / Group * M,
-                                            {1, M * Groups}, {1, M * Groups});
-        TSTORE(out, quant);
-        TSTORE(scale_out, codes);
-        set_flag(PIPE_MTE3, PIPE_V, event);
+    activate_panel(reinterpret_cast<__ubuf__ float*>(OutputBase), reinterpret_cast<__ubuf__ int32_t*>(TokensUb),
+                   reinterpret_cast<__ubuf__ float*>(RouteUb), reinterpret_cast<__ubuf__ uint8_t*>(PayloadUb),
+                   reinterpret_cast<__ubuf__ uint16_t*>(CodesUb), rows, Cols, valid - col);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+    GM<F, DYNAMIC, Cols> out(payload + col, {stored, Cols}, {M, n});
+    GM<uint8_t, 1, ScaleBytes> scale_out(scales + col / Group * M, {1, ScaleBytes}, {1, ScaleBytes});
+    TSTORE(out, quant);
+    TSTORE(scale_out, codes);
+    if (wait_for_reuse) {
+        set_intra_block(PIPE_MTE3, ResultConsumed);
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
-    if constexpr (Cols >= 2 * KTile) wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
-    set_intra_block(PIPE_MTE3, ResultConsumed);
     pipe_barrier(PIPE_MTE3);
 }
 #endif
@@ -164,7 +191,7 @@ __aicore__ inline void activate_rows(__gm__ int32_t* tokens, __gm__ float* weigh
 #ifdef __DAV_CUBE__
 template <int NT, int L1Stages>
 __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input, __gm__ S* input_scale,
-                                    __gm__ S* w1_scale, __gm__ S* w3_scale, int n, int col)
+                                    __gm__ S* w1_scale, __gm__ S* w3_scale, int n, int col, bool wait_for_reuse)
 {
     constexpr int K = Slice<NT>;
     constexpr int Steps = InputK / K;
@@ -293,15 +320,18 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
         set_intra_block(PIPE_FIX, ResultReady + LaneEventOffset);
     }
     set_intra_block(PIPE_FIX, ResultReady);
-    wait_intra_block(PIPE_FIX, ResultConsumed);
-    if constexpr (NT > KTile) wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
+    if (wait_for_reuse) {
+        wait_intra_block(PIPE_FIX, ResultConsumed);
+        if constexpr (NT > KTile) wait_intra_block(PIPE_FIX, ResultConsumed + LaneEventOffset);
+    }
     pipe_barrier(PIPE_FIX);
 }
 #endif
 
 template <int NT, int L1Stages = Stages>
 __aicore__ inline void project(__gm__ int64_t* args, int expert, int slot, int n, int col, int rows,
-                                int valid, int packed_col, int packed)
+                                int valid, int packed_col, int packed,
+                                bool live_only, bool wait_for_reuse)
 {
 #ifdef __DAV_CUBE__
     Acc<NT> gate, up;
@@ -309,7 +339,7 @@ __aicore__ inline void project(__gm__ int64_t* args, int expert, int slot, int n
     TASSIGN(up, M * NT * sizeof(float));
     const int expert_scale = expert * (InputK / Group) * n;
     project_pair<NT, L1Stages>(gate, up, data<F>(args, 0), data<S>(args, 1), data<S>(args, 3) + expert_scale,
-                 data<S>(args, 5) + expert_scale, n, col);
+                 data<S>(args, 5) + expert_scale, n, col, wait_for_reuse);
 #elif defined(__DAV_VEC__)
     const int lane = get_subblockid();
     const int address = (expert * n + packed_col) * (InputK / 2) + (col - packed_col) / 2;
@@ -322,13 +352,13 @@ __aicore__ inline void project(__gm__ int64_t* args, int expert, int slot, int n
     const int index = slot * M * n;
     activate_rows<Cols>(data<int32_t>(args, 8) + slot * M, data<float>(args, 9) + slot * M,
                         data<F>(args, 10) + index, data<uint8_t>(args, 11) + index / Group,
-                        n, col + lane * Cols, rows, valid);
+                        n, col + lane * Cols, rows, valid, live_only, wait_for_reuse);
 #endif
 }
 }  // namespace
 
 template <int L1Stages>
-__aicore__ inline void project_routed_panels(__gm__ int64_t* args, int active)
+__aicore__ inline void project_routed_panels(__gm__ int64_t* args, int active, bool resident = false)
 {
     auto* ids = data<int32_t>(args, 6);
     auto* counts = data<int32_t>(args, 7);
@@ -348,9 +378,13 @@ __aicore__ inline void project_routed_panels(__gm__ int64_t* args, int active)
         if (n - packed_col == 192 && col == n - 64) packed_col = col;
         const int packed = panel_width(n - packed_col);
         const int cols = tile < packed ? tile : packed;
-        if (cols == 256) project<256, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
-        else if (cols == 128) project<128, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
-        else project<64, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed);
+        const bool reuse = !resident || item + workers < active * panels;
+        if (cols == 256)
+            project<256, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed, resident, reuse);
+        else if (cols == 128)
+            project<128, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed, resident, reuse);
+        else
+            project<64, L1Stages>(args, ids[slot], slot, n, col, counts[slot], valid, packed_col, packed, resident, reuse);
     }
 }
 
