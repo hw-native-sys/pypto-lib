@@ -305,7 +305,10 @@ def _lower_c4(source):
         lines.extend(f"{args}.add_scalar({value});" for value in scalars)
         cube = _C4_FIDS[0]
         vec = _C4_FIDS[ordinal + 1]
-        lines.extend((f"{args}.launch_spec.set_block_num(24);",
+        blocks = f"c4_blocks_{ordinal}"
+        lines.extend((f"const int {blocks} = std::min<int>(24, rt_available_cluster_count());",
+                      f"if ({blocks} < 4) throw std::runtime_error(\"Native CSA requires at least four mixed clusters\");",
+                      f"{args}.launch_spec.set_block_num({blocks});",
                       f"{args}.launch_spec.set_require_sync_start(true);",
                       f"{args}.set_allow_early_resolve(true);",
                       f"if ({upstream}.is_valid()) {args}.set_dependencies(&{upstream}, 1);",

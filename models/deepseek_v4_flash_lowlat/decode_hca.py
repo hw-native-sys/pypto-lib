@@ -1121,7 +1121,7 @@ def golden_attention_hca_l3(tensors):
                 tensors[k][r] = v
 
 
-def compare_hca_compress_state(actual, expected, *, inputs, actual_outputs, **kwargs):
+def compare_hca_compress_state(actual, expected, *, inputs, actual_outputs, expected_outputs, **kwargs):
     """Check state projection after separately validating the BF16 norm boundary."""
     import torch
     from golden import mapped_pool_ratio_allclose
@@ -1131,33 +1131,49 @@ def compare_hca_compress_state(actual, expected, *, inputs, actual_outputs, **kw
     else:
         from decode_compressors import project_ratio128_state
 
+    if actual.shape != expected.shape:
+        return False, "HCA compressor state shapes differ"
+    actual = actual.cpu()
+    expected = expected.cpu()
     normalized = actual_outputs["x_normed"].cpu()
-    reference = expected.cpu().clone()
+    golden_normalized = expected_outputs["x_normed"].cpu()
+    reference = expected.clone()
     mapping = inputs["state_slot_mapping"].cpu()
     rows = reference.shape[1] * reference.shape[2]
     if bool((mapping >= rows).any()):
         return False, "HCA state mapping exceeds the allocated pool"
     for rank in range(OPROJ_N_RANKS):
         valid = mapping[rank] >= 0
+        slots = mapping[rank, valid]
+        wkv = inputs["cmp_wkv"][rank].cpu()
+        wgate = inputs["cmp_wgate"][rank].cpu()
         kv, score = project_ratio128_state(
-            normalized[rank, valid], inputs["cmp_wkv"][rank].cpu(), inputs["cmp_wgate"][rank].cpu(),
+            normalized[rank, valid], wkv, wgate,
             inputs["cmp_ape"][rank].cpu(), inputs["position_ids"][rank].cpu()[valid],
         )
-        reference[rank].flatten(0, 1)[mapping[rank, valid]] = torch.cat((kv, score), dim=-1)
+        projection = torch.cat((kv, score), dim=-1)
+        reference[rank].flatten(0, 1)[slots] = projection
 
-    # The independent budget allows half a BF16 spacing at unit scale
-    # to reach the FP32 projection. The observed-operand check stays strict.
-    mapped_args = dict(
+        # Bound how much of the independently checked BF16 norm error can reach
+        # each FP32 channel by summing the absolute weighted input differences.
+        norm_delta = (normalized[rank, valid].float() - golden_normalized[rank, valid].float()).abs()
+        projection_budget = torch.cat((norm_delta @ wkv.float().abs().t(),
+                                       norm_delta @ wgate.float().abs().t()), dim=-1)
+        projection_budget += 1e-3 + 1e-3 * projection.abs()
+        observed = actual[rank].flatten(0, 1)[slots]
+        golden = expected[rank].flatten(0, 1)[slots]
+        within_budget = (observed - golden).abs() <= projection_budget
+        if not bool(within_budget.all()):
+            row, channel = within_budget.logical_not().nonzero()[0].tolist()
+            return False, f"Independent compressor state budget exceeded at rank {rank}, slot {slots[row]}, channel {channel}"
+
+    conditional = mapped_pool_ratio_allclose(
+        "state_slot_mapping", atol=1e-3,
         mapping_shape=(OPROJ_N_RANKS, T), block_size=COMPRESS_STATE_BLOCK_SIZE,
         leading_rank_axis=True, pool_name="compress_state", rtol=1e-3, max_error_ratio=0,
     )
-    compare_kwargs = dict(inputs=inputs, actual_outputs=actual_outputs, **kwargs)
-    independent = mapped_pool_ratio_allclose("state_slot_mapping", atol=1 / 256, **mapped_args)
-    passed, detail = independent(actual, expected, **compare_kwargs)
-    if not passed:
-        return False, "Independent compressor state comparison: " + detail
-    conditional = mapped_pool_ratio_allclose("state_slot_mapping", atol=1e-3, **mapped_args)
-    return conditional(actual, reference, **compare_kwargs)
+    return conditional(actual, reference, inputs=inputs, actual_outputs=actual_outputs,
+                       expected_outputs=expected_outputs, **kwargs)
 
 
 if __name__ == "__main__":

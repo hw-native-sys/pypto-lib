@@ -725,7 +725,10 @@ def compare_projected_kv(actual, expected, *, inputs, **kwargs):
 
     # The BF16 input to Hadamard mixes rounding error across the whole row.
     # An individual output can nearly cancel while the input still has
-    # ordinary BF16 rounding error. Keep a strict bound on every output.
+    # ordinary BF16 rounding error. On A2/A3 the failing row had maximum
+    # absolute error 1.71e-4 and golden RMS at least 2.49e-2, giving a ratio
+    # below 0.0069. One BF16 relative step (1/128) covers that error while
+    # retaining a pointwise bound with zero outliers.
     rms = expected_rows.square().mean(dim=-1, keepdim=True).sqrt()
     scale = torch.maximum(expected_rows.abs(), rms)
     budget = 1e-4 + (1.0 / 128) * scale

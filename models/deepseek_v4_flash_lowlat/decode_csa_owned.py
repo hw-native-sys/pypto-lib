@@ -13,9 +13,12 @@
 # Validate the CLI geometry before the indexer specialization imports it.
 if __name__ == "__main__":
     import sys
-    from models.deepseek_v4_flash_lowlat.config import FLASH, _parse_int_argv
+    from models.deepseek_v4_flash_lowlat.config import _parse_int_argv
 
-    capacity = _parse_int_argv("--max-seq-len", FLASH.max_position_embeddings)
+    default_capacity = 32768
+    if not any(arg == "--max-seq-len" or arg.startswith("--max-seq-len=") for arg in sys.argv[1:]):
+        sys.argv.extend(("--max-seq-len", str(default_capacity)))
+    capacity = _parse_int_argv("--max-seq-len", default_capacity)
     score_rows = capacity // 4
     if score_rows != 4096 and (score_rows < 8192 or score_rows % 8192):
         sys.exit("Owned CSA requires a 4096-entry indexer score row or a multiple of 8192 entries "
@@ -1692,7 +1695,7 @@ if __name__ == "__main__":
     else:
         from decode_shapes import CONTEXT_CAPACITY
 
-    parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
+    parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="validation context capacity (default 32768)")
     parser.add_argument("--tp", type=int, default=OPROJ_N_RANKS, choices=[1, 2, 4, 8])
     parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
     args = parser.parse_args()
@@ -1735,6 +1738,18 @@ if __name__ == "__main__":
             visible = torch.minimum(end, (positions + 1) // COMPRESS_RATIO)
             use_owned_ids = bool(((visible > 2 * TOPK_RUN_SCORES) & (visible <= 3 * TOPK_RUN_SCORES)).all())
         print(f"CSA {'owned-ID' if use_owned_ids else 'fallback'} fixture", flush=True)
+    compare_attention_row = ratio_reldiff(diff_thd=3e-3, pct_thd=0.05, max_diff_hd=1)
+
+    def compare_attention(actual, expected, **kwargs):
+        if actual.shape != expected.shape:
+            return False, "CSA attention output shapes differ"
+        for rank in range(actual.shape[0]):
+            for token in range(actual.shape[1]):
+                passed, detail = compare_attention_row(actual[rank, token], expected[rank, token], **kwargs)
+                if not passed:
+                    return False, f"CSA attention rank {rank}, token {token}: {detail}"
+        return True, ""
+
     result = run(
         fn=l3_attention_csa,
         specs=specs,
@@ -1752,9 +1767,7 @@ if __name__ == "__main__":
         atol=1e-2,
         rtol=1e-2,
         compare_fn={
-            # Use the 5% bad-point allowance also used by the MoE layer fixture.
-            # Keep the existing point threshold and worst-point cap.
-            "x_out": ratio_reldiff(diff_thd=3e-3, pct_thd=0.05, max_diff_hd=1),
+            "x_out": compare_attention,
             "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
             "cmp_kv": mapped_pool_ratio_allclose(
                 "cmp_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=CMP_STORAGE_BLOCK_SIZE,
@@ -1787,13 +1800,18 @@ if __name__ == "__main__":
     if (
         is_a2a3_sim(args.platform, args.sim) and args.start_pos is None
         and args.spec_tokens is None and args.golden_data is None
-        and not args.compile_only and not owned_path
+        and not args.compile_only and not args.save_data and not owned_path
     ):
         import subprocess
         from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command
 
-        subprocess.run(validation_subprocess_command(
+        child_args = [
             "--platform", "a2a3sim", "--device", ",".join(map(str, range(8))),
             "--tp", "8", "--spec-tokens", "5", "--start-pos", "17000", "--max-seq-len", "32768",
             "--seed", str(args.seed),
-        ), check=True)
+        ]
+        if args.enable_chip_swimlane:
+            child_args.extend(("--enable-chip-swimlane", str(args.enable_chip_swimlane)))
+        if args.dump_passes:
+            child_args.append("--dump-passes")
+        subprocess.run(validation_subprocess_command(*child_args), check=True)

@@ -318,7 +318,7 @@ def _hc_pre_gates(
 
 
 @pl.jit.inline
-def hc_pre(
+def hc_pre_generic(
     x: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
     hc_scale: pl.Tensor[[3], pl.FP32],
@@ -716,6 +716,8 @@ else:
 if _NATIVE_ROWS == 6:
     hc_pre = hc_pre_ready_mix
     hc_pre_norm = hc_pre_norm_ready_mix
+else:
+    hc_pre = hc_pre_generic
 
 
 @pl.jit.inline
@@ -1022,7 +1024,7 @@ def hc_pre_test(
     x_mixed.bind_dynamic(0, T_DYN)
     post.bind_dynamic(0, T_DYN)
     comb.bind_dynamic(0, T_DYN)
-    hc_pre(x, hc_fn, hc_scale, hc_base, x_mixed, post, comb)
+    hc_pre_generic(x, hc_fn, hc_scale, hc_base, x_mixed, post, comb)
     return x_mixed
 
 

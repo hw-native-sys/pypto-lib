@@ -503,6 +503,8 @@ def sample_from_greedy_partials(
                         best_index = part_index
                     elif part_score == best_score:
                         best_index = pl.min(best_index, part_index)
+                if best_index == GREEDY_INDEX_SENTINEL:
+                    best_index = pl.cast(0, pl.INT32)
             else:
                 _apply_temperature_row(logits, sampling_temperatures, processed_logits, row)
                 _apply_top_k_row(processed_logits, sampling_temperatures, sampling_top_ks, row)
@@ -901,10 +903,12 @@ def _lm_head_with_greedy_partials(
         worker = pl.tile.get_block_idx()
         worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
         for gblk in pl.range(worker, work_items, worker_stride):
-            running_scores = pl.tile.full(
-                [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.FP32, value=-3.4028234663852886e38
+            running_scores = pl.reinterpret_view(
+                pl.tile.full([COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=FP32_NEG_INF_BITS), pl.FP32,
             )
-            running_indices = pl.tile.full([COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=1073741824)
+            running_indices = pl.tile.full(
+                [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=GREEDY_INDEX_SENTINEL,
+            )
             for src_tp in pl.range(TP_SIZE):
                 src_vocab_base = src_tp * VOCAB_PER_TP
                 for stripe in pl.range((N_LOGITS_COMM_TILES + LOGITS_COMM_BLOCKS - 1) // LOGITS_COMM_BLOCKS):
@@ -1645,5 +1649,5 @@ if __name__ == "__main__":
             "sampling": {"--temperature", "--top-k", "--enable-l2-swimlane"},
         },
         default_options={"lm": {"--golden-data"}},
-        abbreviated_options={"--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane"},
+        abbreviated_options={"--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane", "--golden-data"},
     )

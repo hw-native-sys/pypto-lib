@@ -4498,13 +4498,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
     // Unpack tensor: __gm_pipe_buffer
     __gm__ Tensor* __gm_pipe_buffer_tensor = reinterpret_cast<__gm__ Tensor*>(args[9]);
-    // SPMD: shard GM pipe workspace by logical block_idx to avoid overlap.
-    int64_t __pypto_gm_block_num = static_cast<int64_t>(__pypto_spmd_block_num);
-    if (__pypto_gm_block_num <= 0) __pypto_gm_block_num = 1;
-    int64_t __pypto_gm_total_elems = static_cast<int64_t>(__gm_pipe_buffer_tensor->shapes[0]);
-    int64_t __pypto_gm_elems_per_block = __pypto_gm_total_elems / __pypto_gm_block_num;
-    int64_t __pypto_gm_block_offset = static_cast<int64_t>(__pypto_spmd_block_idx) * __pypto_gm_elems_per_block;
-    __gm__ float* __gm_pipe_buffer = reinterpret_cast<__gm__ float*>(__gm_pipe_buffer_tensor->buffer.addr) + __gm_pipe_buffer_tensor->start_offset + __pypto_gm_block_offset;
+    constexpr int64_t kScoreSplits = 24;
+    // Preserve the fixed, aligned workspace for each logical score split.
+    const int64_t pipe_per_split = __gm_pipe_buffer_tensor->shapes[0] / kScoreSplits;
+    __gm__ float* pipe_base = reinterpret_cast<__gm__ float*>(__gm_pipe_buffer_tensor->buffer.addr) + __gm_pipe_buffer_tensor->start_offset;
 
     // Unpack scalar: s_my_rank__ssa_v0
     union { uint64_t u64; int32_t val; } s_my_rank__ssa_v0_conv;
@@ -4514,8 +4511,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     // Extract dynamic dim: idx_block_num_inline39908__ssa_v0
     int64_t idx_block_num_inline39908__ssa_v0 = (static_cast<int64_t>(kv_cache_i8_flat_inline39909__ssa_v0_tensor->shapes[0]) / 32);
 
-    // Forward to ptoas-generated function
-    score_aiv(s_kv_seq_lens__ssa_v0, position_ids_bsd_inline39131__ssa_v0, qr_hadamard_i8_inline39772__phi_v4, score_flat_inline39912__ssa_v0, idx_block_table_flat_inline39911__ssa_v0, kv_cache_i8_flat_inline39909__ssa_v0, qh_scale_flat_inline39913__ssa_v0, weights_flat_inline39914__ssa_v0, kv_scale_flat_inline39910__ssa_v0, __gm_pipe_buffer, s_my_rank__ssa_v0, idx_block_num_inline39908__ssa_v0, __pypto_spmd_block_idx, __pypto_spmd_block_num, __pypto_spmd_subblock_idx);
+    for (int32_t split = __pypto_spmd_block_idx; split < kScoreSplits; split += __pypto_spmd_block_num) {
+        __gm__ float* pipe = pipe_base + split * pipe_per_split;
+        score_aiv(s_kv_seq_lens__ssa_v0, position_ids_bsd_inline39131__ssa_v0, qr_hadamard_i8_inline39772__phi_v4, score_flat_inline39912__ssa_v0, idx_block_table_flat_inline39911__ssa_v0, kv_cache_i8_flat_inline39909__ssa_v0, qh_scale_flat_inline39913__ssa_v0, weights_flat_inline39914__ssa_v0, kv_scale_flat_inline39910__ssa_v0, pipe, s_my_rank__ssa_v0, idx_block_num_inline39908__ssa_v0, split, kScoreSplits, __pypto_spmd_subblock_idx);
+    }
 
 #if defined(__DAV_VEC__)
     const int owner = static_cast<int>(args[17]);
@@ -6994,13 +6993,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
     // Unpack tensor: __gm_pipe_buffer
     __gm__ Tensor* __gm_pipe_buffer_tensor = reinterpret_cast<__gm__ Tensor*>(args[9]);
-    // SPMD: shard GM pipe workspace by logical block_idx to avoid overlap.
-    int64_t __pypto_gm_block_num = static_cast<int64_t>(__pypto_spmd_block_num);
-    if (__pypto_gm_block_num <= 0) __pypto_gm_block_num = 1;
-    int64_t __pypto_gm_total_elems = static_cast<int64_t>(__gm_pipe_buffer_tensor->shapes[0]);
-    int64_t __pypto_gm_elems_per_block = __pypto_gm_total_elems / __pypto_gm_block_num;
-    int64_t __pypto_gm_block_offset = static_cast<int64_t>(__pypto_spmd_block_idx) * __pypto_gm_elems_per_block;
-    __gm__ float* __gm_pipe_buffer = reinterpret_cast<__gm__ float*>(__gm_pipe_buffer_tensor->buffer.addr) + __gm_pipe_buffer_tensor->start_offset + __pypto_gm_block_offset;
+    constexpr int64_t kScoreSplits = 24;
+    // Preserve the fixed, aligned workspace for each logical score split.
+    const int64_t pipe_per_split = __gm_pipe_buffer_tensor->shapes[0] / kScoreSplits;
+    __gm__ float* pipe_base = reinterpret_cast<__gm__ float*>(__gm_pipe_buffer_tensor->buffer.addr) + __gm_pipe_buffer_tensor->start_offset;
 
     // Unpack scalar: s_my_rank__ssa_v0
     union { uint64_t u64; int32_t val; } s_my_rank__ssa_v0_conv;
@@ -7010,8 +7006,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     // Extract dynamic dim: idx_block_num_inline39908__ssa_v0
     int64_t idx_block_num_inline39908__ssa_v0 = (static_cast<int64_t>(kv_cache_i8_flat_inline39909__ssa_v0_tensor->shapes[0]) / 32);
 
-    // Forward to ptoas-generated function
-    score_aic(s_kv_seq_lens__ssa_v0, position_ids_bsd_inline39131__ssa_v0, qr_hadamard_i8_inline39772__phi_v4, score_flat_inline39912__ssa_v0, idx_block_table_flat_inline39911__ssa_v0, kv_cache_i8_flat_inline39909__ssa_v0, qh_scale_flat_inline39913__ssa_v0, weights_flat_inline39914__ssa_v0, kv_scale_flat_inline39910__ssa_v0, __gm_pipe_buffer, s_my_rank__ssa_v0, idx_block_num_inline39908__ssa_v0, __pypto_spmd_block_idx, __pypto_spmd_block_num);
+    for (int32_t split = __pypto_spmd_block_idx; split < kScoreSplits; split += __pypto_spmd_block_num) {
+        __gm__ float* pipe = pipe_base + split * pipe_per_split;
+        score_aic(s_kv_seq_lens__ssa_v0, position_ids_bsd_inline39131__ssa_v0, qr_hadamard_i8_inline39772__phi_v4, score_flat_inline39912__ssa_v0, idx_block_table_flat_inline39911__ssa_v0, kv_cache_i8_flat_inline39909__ssa_v0, qh_scale_flat_inline39913__ssa_v0, weights_flat_inline39914__ssa_v0, kv_scale_flat_inline39910__ssa_v0, pipe, s_my_rank__ssa_v0, idx_block_num_inline39908__ssa_v0, split, kScoreSplits);
+    }
 }
 
 #endif // LOWLAT_UNIT_score_leaf_c4_cube
@@ -11501,13 +11499,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
     // Unpack tensor: __gm_pipe_buffer
     __gm__ Tensor* __gm_pipe_buffer_tensor = reinterpret_cast<__gm__ Tensor*>(args[9]);
-    // SPMD: shard GM pipe workspace by logical block_idx to avoid overlap.
-    int64_t __pypto_gm_block_num = static_cast<int64_t>(__pypto_spmd_block_num);
-    if (__pypto_gm_block_num <= 0) __pypto_gm_block_num = 1;
-    int64_t __pypto_gm_total_elems = static_cast<int64_t>(__gm_pipe_buffer_tensor->shapes[0]);
-    int64_t __pypto_gm_elems_per_block = __pypto_gm_total_elems / __pypto_gm_block_num;
-    int64_t __pypto_gm_block_offset = static_cast<int64_t>(__pypto_spmd_block_idx) * __pypto_gm_elems_per_block;
-    __gm__ float* __gm_pipe_buffer = reinterpret_cast<__gm__ float*>(__gm_pipe_buffer_tensor->buffer.addr) + __gm_pipe_buffer_tensor->start_offset + __pypto_gm_block_offset;
+    constexpr int64_t kScoreSplits = 24;
+    // Preserve the fixed, aligned workspace for each logical score split.
+    const int64_t pipe_per_split = __gm_pipe_buffer_tensor->shapes[0] / kScoreSplits;
+    __gm__ float* pipe_base = reinterpret_cast<__gm__ float*>(__gm_pipe_buffer_tensor->buffer.addr) + __gm_pipe_buffer_tensor->start_offset;
 
     // Unpack scalar: s_my_rank__ssa_v0
     union { uint64_t u64; int32_t val; } s_my_rank__ssa_v0_conv;
@@ -11517,8 +11512,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     // Extract dynamic dim: idx_block_num_inline39908__ssa_v0
     int64_t idx_block_num_inline39908__ssa_v0 = (static_cast<int64_t>(kv_cache_i8_flat_inline39909__ssa_v0_tensor->shapes[0]) / 32);
 
-    // Forward to ptoas-generated function
-    score_aiv(s_kv_seq_lens__ssa_v0, position_ids_bsd_inline39131__ssa_v0, qr_hadamard_i8_inline39772__phi_v4, score_flat_inline39912__ssa_v0, idx_block_table_flat_inline39911__ssa_v0, kv_cache_i8_flat_inline39909__ssa_v0, qh_scale_flat_inline39913__ssa_v0, weights_flat_inline39914__ssa_v0, kv_scale_flat_inline39910__ssa_v0, __gm_pipe_buffer, s_my_rank__ssa_v0, idx_block_num_inline39908__ssa_v0, __pypto_spmd_block_idx, __pypto_spmd_block_num, __pypto_spmd_subblock_idx);
+    for (int32_t split = __pypto_spmd_block_idx; split < kScoreSplits; split += __pypto_spmd_block_num) {
+        __gm__ float* pipe = pipe_base + split * pipe_per_split;
+        score_aiv(s_kv_seq_lens__ssa_v0, position_ids_bsd_inline39131__ssa_v0, qr_hadamard_i8_inline39772__phi_v4, score_flat_inline39912__ssa_v0, idx_block_table_flat_inline39911__ssa_v0, kv_cache_i8_flat_inline39909__ssa_v0, qh_scale_flat_inline39913__ssa_v0, weights_flat_inline39914__ssa_v0, kv_scale_flat_inline39910__ssa_v0, pipe, s_my_rank__ssa_v0, idx_block_num_inline39908__ssa_v0, split, kScoreSplits, __pypto_spmd_subblock_idx);
+    }
 
 #if defined(__DAV_VEC__)
     const int owner = static_cast<int>(args[17]);

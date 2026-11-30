@@ -2946,6 +2946,7 @@ static __aicore__ inline void PTOAS__DCCI_SINGLE_CACHE_LINE(Ptr ptr) {
   dcci((__gm__ void*)ptr, cache_line_t::SINGLE_CACHE_LINE);
 }
 
+template <bool full_grid>
 static __aicore__ void markov_shard_bias_argmax_aic(__gm__ bfloat16_t* v1, __gm__ bfloat16_t* v2, __gm__ float* v3, __gm__ float* v4, __gm__ float* v5, int32_t v6, int64_t v7, int32_t v8, int64_t v9, int32_t v10, int32_t v11) {
   using T = float;
 
@@ -2971,8 +2972,6 @@ static __aicore__ void markov_shard_bias_argmax_aic(__gm__ bfloat16_t* v1, __gm_
   const int64_t v21 = 16;
   // pto: %c0_index
   const int64_t v22 = 0;
-  // pto: %c24_index
-  const int64_t v23 = 24;
   // pto: %c128_index
   const int64_t v24 = 128;
   // pto: %embedding_inline36017__ssa_v0_view
@@ -3031,7 +3030,12 @@ static __aicore__ void markov_shard_bias_argmax_aic(__gm__ bfloat16_t* v1, __gm_
   set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
   // pto: %active_inline36011__phi_v2_idx
   wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-  for (int64_t v49 = (int64_t) v10; v49 < ((int64_t) v6); v49 += v23) {
+  // Three weight tiles fit in L1 alongside the embedding. If a reduced grid
+  // assigns more chunks per block, reload one tile at a time on every step.
+  const int64_t stride = full_grid ? 24 : v11;
+  const bool retain_weights = full_grid || v6 <= 3 * v11;
+  uint64_t weight_slot = 0;
+  for (int64_t v49 = (int64_t) v10; v49 < ((int64_t) v6); v49 += stride, ++weight_slot) {
     // pto: %3
     ;
     int64_t v50 = (int64_t) ((uint64_t) v49 * (uint64_t) v18);
@@ -3040,7 +3044,11 @@ static __aicore__ void markov_shard_bias_argmax_aic(__gm__ bfloat16_t* v1, __gm_
     Tile<TileType::Mat, bfloat16_t, 256, 256, BLayout::ColMajor, -1, -1, SLayout::RowMajor, 512, PadValue::Null, CompactMode::Null> v51 = Tile<TileType::Mat, bfloat16_t, 256, 256, BLayout::ColMajor, -1, -1, SLayout::RowMajor, 512, PadValue::Null, CompactMode::Null>(v18, v18);
     // pto: %weight_inline36025__tile
     ;
-    uint64_t v52 = v14 + static_cast<uint64_t>((v49-v10)/24)*131072;
+    uint64_t weight_offset = retain_weights ? weight_slot * 131072 : 0;
+    if constexpr (full_grid) {
+      weight_offset = static_cast<uint64_t>((v49 - v10) / 24) * 131072;
+    }
+    uint64_t v52 = v14 + weight_offset;
     TASSIGN(v51, v52);
     // pto: %4
     ;
@@ -3070,7 +3078,7 @@ static __aicore__ void markov_shard_bias_argmax_aic(__gm__ bfloat16_t* v1, __gm_
     GlobalTensor<bfloat16_t, pto::Shape<1, 1, 1, 256, 256>, pto::Stride<65536, 65536, 65536, 256, 1>, pto::Layout::ND> v63(nullptr);
     v63 = v59;
     TASSIGN(v63, v62);
-    if (v7==0) TLOAD(v51, v63);
+    if (v7 == 0 || !retain_weights) TLOAD(v51, v63);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
     // pto: %weight_inline36025__tile_t
     ;
@@ -3193,8 +3201,6 @@ static __aicore__ void markov_shard_bias_argmax_aiv(__gm__ bfloat16_t* v1, __gm_
   const int64_t v19 = 5;
   // pto: %c16_index
   const int64_t v20 = 16;
-  // pto: %c24_index
-  const int64_t v21 = 24;
   // pto: %c8_index
   const int64_t v22 = 8;
   // pto: %c0_index
@@ -3223,7 +3229,7 @@ static __aicore__ void markov_shard_bias_argmax_aiv(__gm__ bfloat16_t* v1, __gm_
   // pto: %active_inline36011__phi_v2_idx
   set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
   set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-  for (int64_t v35 = (int64_t) v9; v35 < ((int64_t) v6); v35 += v21) {
+  for (int64_t v35 = (int64_t) v9; v35 < ((int64_t) v6); v35 += v10) {
     // pto: %2
     ;
     int64_t v36 = (int64_t) ((uint64_t) v35 * (uint64_t) v17);
@@ -3391,30 +3397,36 @@ static __aicore__ inline __gm__ T* mbuf(__gm__ int64_t* args, int i) {
     return reinterpret_cast<__gm__ T*>(t->buffer.addr)+t->start_offset;
 }
 
-extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t* args) {
-    set_atomic_none();
-#if defined(__DAV_CUBE__)
-    set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
-#endif
-    const int block=get_block_idx(args);
-    const int blocks=get_block_num(args);
-    const int lane=block*2+get_sub_block_id(args);
+template <bool full_grid>
+static __aicore__ inline void run_markov_cube(__gm__ int64_t* args, int block, int blocks) {
     const int active=static_cast<int32_t>(args[10]);
     const int shard=static_cast<int32_t>(args[11]);
-    const int rank=static_cast<int32_t>(args[12]);
-    const int64_t bank=static_cast<int64_t>(args[13]);
     auto * embedding=mbuf<bfloat16_t>(args,0);
     auto * winners=mbuf<float>(args,3);
     auto * fifo=mbuf<float>(args,4)+block*8192;
     for (int step=0;step<5;++step) {
-        const int64_t base=(bank*5+step)*8;
-        markov_shard_bias_argmax_aic(embedding+256*step,mbuf<bfloat16_t>(args,1),
+        markov_shard_bias_argmax_aic<full_grid>(embedding+256*step,mbuf<bfloat16_t>(args,1),
             mbuf<float>(args,2),winners,fifo,active, step, shard, get_l2_cache_offset(args), block, blocks);
         SYNCALL<SyncCoreType::Mix>();
 
         if (step<4) {
             SYNCALL<SyncCoreType::Mix>();
         }
+    }
+}
+
+extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t* args) {
+    set_atomic_none();
+#if defined(__DAV_CUBE__)
+    set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
+#endif
+    const int block = get_block_idx(args);
+    const int blocks = get_block_num(args);
+    // Keep the full-grid stride and L1 weight reuse compile-time constant.
+    if (blocks == 24) {
+        run_markov_cube<true>(args, block, blocks);
+    } else {
+        run_markov_cube<false>(args, block, blocks);
     }
 }
 
@@ -3510,8 +3522,6 @@ static __aicore__ void markov_shard_bias_argmax_aic(__gm__ bfloat16_t* v1, __gm_
   const int64_t v21 = 16;
   // pto: %c0_index
   const int64_t v22 = 0;
-  // pto: %c24_index
-  const int64_t v23 = 24;
   // pto: %c128_index
   const int64_t v24 = 128;
   // pto: %embedding_inline36017__ssa_v0_view
@@ -3570,7 +3580,7 @@ static __aicore__ void markov_shard_bias_argmax_aic(__gm__ bfloat16_t* v1, __gm_
   set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
   // pto: %active_inline36011__phi_v2_idx
   wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-  for (int64_t v49 = (int64_t) v10; v49 < ((int64_t) v6); v49 += v23) {
+  for (int64_t v49 = (int64_t) v10; v49 < ((int64_t) v6); v49 += v11) {
     // pto: %3
     ;
     int64_t v50 = (int64_t) ((uint64_t) v49 * (uint64_t) v18);
@@ -3709,6 +3719,7 @@ static __aicore__ void markov_shard_bias_argmax_aic(__gm__ bfloat16_t* v1, __gm_
   return;
 }
 
+template <bool full_grid>
 static __aicore__ void markov_shard_bias_argmax_aiv(__gm__ bfloat16_t* v1, __gm__ bfloat16_t* v2, __gm__ float* v3, __gm__ float* v4, __gm__ float* v5, int32_t v6, int64_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11) {
   using T = float;
 
@@ -3732,8 +3743,6 @@ static __aicore__ void markov_shard_bias_argmax_aiv(__gm__ bfloat16_t* v1, __gm_
   const int64_t v19 = 5;
   // pto: %c16_index
   const int64_t v20 = 16;
-  // pto: %c24_index
-  const int64_t v21 = 24;
   // pto: %c8_index
   const int64_t v22 = 8;
   // pto: %c0_index
@@ -3762,7 +3771,8 @@ static __aicore__ void markov_shard_bias_argmax_aiv(__gm__ bfloat16_t* v1, __gm_
   // pto: %active_inline36011__phi_v2_idx
   set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
   set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-  for (int64_t v35 = (int64_t) v9; v35 < ((int64_t) v6); v35 += v21) {
+  const int64_t stride = full_grid ? 24 : v10;
+  for (int64_t v35 = (int64_t) v9; v35 < ((int64_t) v6); v35 += stride) {
     // pto: %2
     ;
     int64_t v36 = (int64_t) ((uint64_t) v35 * (uint64_t) v17);
@@ -4448,13 +4458,8 @@ static __aicore__ inline __gm__ T* mbuf(__gm__ int64_t* args, int i) {
     return reinterpret_cast<__gm__ T*>(t->buffer.addr)+t->start_offset;
 }
 
-extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t* args) {
-    set_atomic_none();
-#if defined(__DAV_CUBE__)
-    set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
-#endif
-    const int block=get_block_idx(args);
-    const int blocks=get_block_num(args);
+template <bool full_grid>
+static __aicore__ inline void run_markov_vector(__gm__ int64_t* args, int block, int blocks) {
     const int lane=block*2+get_sub_block_id(args);
     const int active=static_cast<int32_t>(args[10]);
     const int shard=static_cast<int32_t>(args[11]);
@@ -4465,7 +4470,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     auto * fifo=mbuf<float>(args,4)+block*8192;
     for (int step=0;step<5;++step) {
         const int64_t base=(bank*5+step)*8;
-        markov_shard_bias_argmax_aiv(embedding+256*step,mbuf<bfloat16_t>(args,1),
+        markov_shard_bias_argmax_aiv<full_grid>(embedding+256*step,mbuf<bfloat16_t>(args,1),
             mbuf<float>(args,2),winners,fifo,active, step, shard, block, blocks, get_sub_block_id(args));
         SYNCALL<SyncCoreType::Mix>();
 
@@ -4479,6 +4484,20 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
         if (step<4) {
             SYNCALL<SyncCoreType::Mix>();
         }
+    }
+}
+
+extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t* args) {
+    set_atomic_none();
+#if defined(__DAV_CUBE__)
+    set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
+#endif
+    const int block = get_block_idx(args);
+    const int blocks = get_block_num(args);
+    if (blocks == 24) {
+        run_markov_vector<true>(args, block, blocks);
+    } else {
+        run_markov_vector<false>(args, block, blocks);
     }
 }
 
