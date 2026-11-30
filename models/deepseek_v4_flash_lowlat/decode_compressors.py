@@ -1246,6 +1246,15 @@ def _legal_boundary_starts(starts, ratio, *, max_seq_len=None, seq=None):
     return starts
 
 
+def _fresh_validation_starts(ratio):
+    """Return fresh-run start positions, adding a boundary-crossing case when S < ratio."""
+    starts = [None, 0]
+    boundary = ratio - 1
+    if S < ratio and boundary + S <= MAX_SEQ_LEN:
+        starts.append(boundary)
+    return starts
+
+
 def build_tensor_specs_ratio4(start_pos=None):
     import torch  # type: ignore[import]
 
@@ -2083,7 +2092,7 @@ def validate_ratio4():
     parser.add_argument("--spec-tokens", type=int, choices=range(8), default=S - 1)
     args = parser.parse_args()
 
-    starts = [None, 0] if args.start_pos is None and args.golden_data is None and args.runtime_dir is None and not args.compile_only else [args.start_pos]
+    starts = _fresh_validation_starts(RATIO4_COMPRESS_RATIO) if args.start_pos is None and args.golden_data is None and args.runtime_dir is None and not args.compile_only else [args.start_pos]
     for start_pos in starts:
         result = run(
             compile_only=args.compile_only,
@@ -2201,7 +2210,7 @@ def validate_indexer():
     parser.add_argument("--spec-tokens", type=int, choices=range(8), default=S - 1)
     args = parser.parse_args()
 
-    starts = [None, 0] if args.start_pos is None and args.golden_data is None and args.runtime_dir is None and not args.compile_only else [args.start_pos]
+    starts = _fresh_validation_starts(INDEXER_COMPRESS_RATIO) if args.start_pos is None and args.golden_data is None and args.runtime_dir is None and not args.compile_only else [args.start_pos]
     for start_pos in starts:
         result = run(
             compile_only=args.compile_only,
