@@ -1164,6 +1164,37 @@ def _alloc_empty_stacked_tensor(rt: Any, spec: TensorSpec) -> Any:
         raise
 
 
+def _stacked_nz_argument(rt: Any, storage: Any) -> Any:
+    """Bind packed NZ storage with logical dimensions and whole-rank blocked views."""
+    from pypto.runtime import StackedDeviceTensor
+
+    ranks, column_blocks, row_blocks, block_rows, block_cols = storage.full_shape
+    matrix = (row_blocks * block_rows, column_blocks * block_cols)
+    tail = storage.full_shape[1:]
+
+    def shard_views(shape):
+        return tuple(
+            rt.view_tensor(shard, shape, worker_id=worker_id)
+            for shard, worker_id in zip(storage.shards, storage.worker_ids, strict=True)
+        )
+
+    blocked = shard_views((1, *tail))
+
+    class StackedNZArgument(StackedDeviceTensor):
+        def __getitem__(self, key):
+            # NZ host orchestration keeps the batch axis in a whole-rank slice.
+            if isinstance(key, tuple) and len(key) == 5 and isinstance(key[0], slice):
+                start, stop, step = key[0].indices(ranks)
+                if stop == start + 1 and step == 1 and all(
+                    isinstance(axis, slice) and axis.indices(size) == (0, size, 1)
+                    for axis, size in zip(key[1:], tail, strict=True)
+                ):
+                    return blocked[start]
+            return super().__getitem__(key)
+
+    return StackedNZArgument(shard_views(matrix), (ranks, *matrix), storage.worker_ids)
+
+
 def _readback_resident_outputs(
     rt: Any,
     resident_specs: list[TensorSpec],
@@ -1374,7 +1405,14 @@ def _run_l3_resident(
                         resident_handles.append((s.name, handle, False, wid))
                 # Resident weights replace their host buffer in the arg list;
                 # everything else stays per-call IO / scalars.
-                resident_args = {name: handle for name, handle, _, _ in resident_handles}
+                nz_names = {
+                    _strip_ssa_suffix(info.name) for info in param_infos
+                    if getattr(info, "layout", None) == "NZ" and len(info.shape or ()) == 5
+                }
+                resident_args = {
+                    name: _stacked_nz_argument(rt, handle) if stacked and name in nz_names else handle
+                    for name, handle, stacked, _ in resident_handles
+                }
 
                 def _dispatch_args(benchmark_dispatch_index: int | None) -> list[Any]:
                     regular_args = _ordered_args(
