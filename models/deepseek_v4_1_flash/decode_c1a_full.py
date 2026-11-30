@@ -96,7 +96,7 @@ def _prepare_c1a_full_attention(
     normalized_input, qb_payload, qb_scales = _decode_attention_prefix(
         x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, wq_a_scale,
         q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix,
+        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix, qa_rows=num_tokens,
     )
     x_norm = pl.reshape(normalized_input, [tokens, D])
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)

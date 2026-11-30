@@ -111,6 +111,7 @@ def _decode_attention_prefix(
     query: pl.Tensor,
     post_mix: pl.Tensor,
     residual_mix: pl.Tensor,
+    qa_rows: pl.Scalar[pl.INDEX],
 ):
     """Run HC and QKV/window publication; return normalized input and QB activations."""
     x_norm = pl.create_tensor([x_hc.shape[0], D], dtype=pl.BF16)
@@ -126,7 +127,7 @@ def _decode_attention_prefix(
         wq_a, wq_a_scale, q_norm_weight,
         wq_b, wq_b_scale,
         rope_cos, rope_sin,
-        qr, query,
+        pl.slice(qr, [qa_rows, Q_LORA], [0, 0]), query,
         num_tokens, qa_worker_limit=32, qb_worker_limit=32,
         padded_rows=proj_payload_padded_rows,
         qa_row_tile=80, qb_row_tile=80,
@@ -206,7 +207,7 @@ def decode_sparse_attention(
     _prefix = _decode_attention_prefix(
         x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, wq_a_scale,
         q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix,
+        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix, qa_rows=attention_rows,
     )
     _decode_attention_output(
         query, window_indices, window_cache, compressed_indices, compressed_cache, attn_sink,

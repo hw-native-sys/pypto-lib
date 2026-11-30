@@ -519,7 +519,7 @@ def dspark_attn(
     _prefix = _decode_attention_prefix(
         x_hc, incoming_pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a,
         wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache, attention_pre_mix, num_tokens, q, post_mix, residual_mix,
+        window_slots, window_cache, attention_pre_mix, num_tokens, q, post_mix, residual_mix, qa_rows=attention_rows,
     )
     attention_output = pl.create_tensor([attention_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens, attention_rows)

@@ -912,7 +912,11 @@ def q_proj_rope(
         [((payload.shape[0] + qb_row_tile - 1) // qb_row_tile) * qb_row_tile, Q_LORA], dtype=pl.BF16,
     )
     if payload.shape[0] == PROJ_M_TILE:
-        projected = proj_q_a_pypto(payload, wq_a, scales, wq_a_scale, projection_buffer, PROJ_M_TILE, qa_worker_limit)
+        # The latent view selects the decode tile while Q and KV share an M80 input buffer.
+        if query_latent.shape[0] <= 16:
+            projected = proj_q_a_pypto(payload, wq_a, scales, wq_a_scale, projection_buffer, 16, qa_worker_limit)
+        else:
+            projected = proj_q_a_pypto(payload, wq_a, scales, wq_a_scale, projection_buffer, PROJ_M_TILE, qa_worker_limit)
     else:
         projected = proj_q_a(
             payload, wq_a, scales, wq_a_scale, projection_buffer, num_tokens, qa_tile, qa_worker_limit,
