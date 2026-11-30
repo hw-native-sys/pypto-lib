@@ -55,6 +55,45 @@ __aicore__ __attribute__((always_inline)) inline void copy_rows(
     dsb(DSB_DDR);
 }
 
+constexpr int MeshWireWords = 2560;
+constexpr int MeshSignalPitch = 32;
+
+__aicore__ __attribute__((noinline)) void send_resident_shard(
+    __gm__ float* target, __gm__ float* source, __gm__ int32_t* flag, int count, int epoch)
+{
+    constexpr int MaxRows = 3;
+    constexpr int SignalWords = 8;
+    static_assert(SignalWords < MeshSignalPitch);
+    using Payload = Tile<TileType::Vec, float, MaxRows, MeshWireWords, BLayout::RowMajor, DYNAMIC, MeshWireWords>;
+    using Signal = Tile<TileType::Vec, int32_t, 1, SignalWords>;
+    Payload ping(count);
+    Signal ready;
+    TASSIGN(ping, 0);
+    TASSIGN(ready, MaxRows * MeshWireWords * sizeof(float));
+    GM<float, DYNAMIC, MeshWireWords> src(source, {count, MeshWireWords}, {count, MeshWireWords});
+    GM<float, DYNAMIC, MeshWireWords> dst(target, {count, MeshWireWords}, {count, MeshWireWords});
+    GM<int32_t, 1, SignalWords> signal_dst(flag);
+    TLOAD(ping, src);
+    auto* signal = (__ubuf__ int32_t*)ready.data();
+    signal[0] = epoch;
+    for (int word = 1; word < SignalWords; ++word) signal[word] = 0;
+    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    TSTORE<TStoreL2Hint::NotAllocClean>(dst, ping);
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    dsb(DSB_DDR);
+    // The scalar fence must complete before MTE3 can publish the peer epoch.
+    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
+    TSTORE<TStoreL2Hint::NotAllocClean>(signal_dst, ready);
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
+    dsb(DSB_DDR);
+}
+
 }  // namespace
 #endif
 
@@ -96,13 +135,17 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight, int pa
         const int first = shard * rows / shards;
         const int count = (shard + 1) * rows / shards - first;
         auto* target = peer_view(inbox, inbox_ctx, peer) + own_offset + first * pitch;
+        auto* flag = peer_view(signal, signal_ctx, peer) + (lane * 3 * ranks + shard * ranks + rank) * MeshSignalPitch;
+        if (tight && direct && shards == 2 && words == MeshWireWords && (rows == 5 || rows == 6)) {
+            send_resident_shard(target, local + first * words, flag, count, epoch);
+            continue;
+        }
 #ifdef OPTIONB_WIDE_SEND
         if (words == 2560) copy_rows<6, 2560, 2560>(target, local + first * words, count, count, pitch);
 #else
         if (words == 2560) copy_rows<M, 1280, 2560>(target, local + first * words, count, count, pitch);
 #endif
         else copy_rows<1, 5120, 5120>(target, local + first * words, count, 1, pitch);
-        auto* flag = peer_view(signal, signal_ctx, peer) + (lane * 3 * ranks + shard * ranks + rank) * 32;
         notify(flag, epoch);
     }
 #endif

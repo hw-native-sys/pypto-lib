@@ -167,8 +167,10 @@ __tf__ __aicore__ void reduce_post_fused(
     auto* contracted = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(contracted_ub));
     auto* rms_part = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(rms_part_ub));
     auto* hc_part = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(hc_part_ub));
-    auto* rms_tail = rms_part + static_cast<int>(SplitPair);
-    auto* hc_tail = hc_part + static_cast<int>(SplitPair);
+    static_assert(Columns != 320 || SplitPair);
+    constexpr int Tail = Columns == 320 ? 3 : static_cast<int>(SplitPair);
+    auto* rms_tail = rms_part + Tail;
+    auto* hc_tail = hc_part + Tail;
     __VEC_SCOPE__ {
         const MaskReg full = pset_b32(PAT_ALL);
         const MaskReg one_lane = pset_b32(PAT_VL1);
@@ -262,9 +264,9 @@ __tf__ __aicore__ void reduce_post_fused(
             vmul(z01, z01, z01, full, MODE_ZEROING);
             vadd(rms_sq, rms_sq, z01, full, MODE_ZEROING);
             if constexpr (SplitPair) {
-                if (at == 0) {
+                if (at < Tail) {
                     vcadd(rms_sq, rms_sq, full, MODE_ZEROING);
-                    vsts(rms_sq, rms_part, 0, ONEPT_B32, one_lane);
+                    vsts(rms_sq, rms_part + at, 0, ONEPT_B32, one_lane);
                     vbr(rms_sq, 0.0f);
                 }
             }
@@ -274,26 +276,44 @@ __tf__ __aicore__ void reduce_post_fused(
         if (do_hc_sq) {
             // Keep each baseline column panel's stream-major FP32 FMA chain.
             mem_bar(VST_VLD);
-            RegTensor<float> hc_first, hc_rest;
-            if constexpr (SplitPair) vbr(hc_first, 0.0f);
-            vbr(hc_rest, 0.0f);
-            for (uint16_t stream = 0; stream < Streams; ++stream) {
-                RegTensor<float> value;
+            if constexpr (Columns == 320) {
+                for (uint16_t part = 0; part < 4; ++part) {
+                    RegTensor<float> acc, value;
+                    vbr(acc, 0.0f);
+                    for (uint16_t stream = 0; stream < Streams; ++stream) {
+                        const int offset = stream * Columns + part * 64;
+                        vlds(value, out, offset, NORM);
+                        vmula(acc, value, value, full, MODE_ZEROING);
+                        if (part == 3) {
+                            vlds(value, out, offset + 64, NORM);
+                            vmula(acc, value, value, full, MODE_ZEROING);
+                        }
+                    }
+                    vcadd(acc, acc, full, MODE_ZEROING);
+                    vsts(acc, hc_part + part, 0, ONEPT_B32, one_lane);
+                }
+            } else {
+                RegTensor<float> hc_first, hc_rest;
+                if constexpr (SplitPair) vbr(hc_first, 0.0f);
+                vbr(hc_rest, 0.0f);
+                for (uint16_t stream = 0; stream < Streams; ++stream) {
+                    RegTensor<float> value;
+                    if constexpr (SplitPair) {
+                        vlds(value, out, stream * Columns, NORM);
+                        vmula(hc_first, value, value, full, MODE_ZEROING);
+                    }
+                    for (uint16_t at = SplitPair ? 1 : 0; at < Chunks; ++at) {
+                        vlds(value, out, stream * Columns + at * 64, NORM);
+                        vmula(hc_rest, value, value, full, MODE_ZEROING);
+                    }
+                }
                 if constexpr (SplitPair) {
-                    vlds(value, out, stream * Columns, NORM);
-                    vmula(hc_first, value, value, full, MODE_ZEROING);
+                    vcadd(hc_first, hc_first, full, MODE_ZEROING);
+                    vsts(hc_first, hc_part, 0, ONEPT_B32, one_lane);
                 }
-                for (uint16_t at = SplitPair ? 1 : 0; at < Chunks; ++at) {
-                    vlds(value, out, stream * Columns + at * 64, NORM);
-                    vmula(hc_rest, value, value, full, MODE_ZEROING);
-                }
+                vcadd(hc_rest, hc_rest, full, MODE_ZEROING);
+                vsts(hc_rest, hc_tail, 0, ONEPT_B32, one_lane);
             }
-            if constexpr (SplitPair) {
-                vcadd(hc_first, hc_first, full, MODE_ZEROING);
-                vsts(hc_first, hc_part, 0, ONEPT_B32, one_lane);
-            }
-            vcadd(hc_rest, hc_rest, full, MODE_ZEROING);
-            vsts(hc_rest, hc_tail, 0, ONEPT_B32, one_lane);
         }
     }
 }

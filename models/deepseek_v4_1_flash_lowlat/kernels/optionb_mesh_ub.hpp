@@ -48,6 +48,7 @@ struct MeshPanel {
     int slot;
     // A full-MIX join in MK1 or MK2 gates the next residual consumer.
     bool publish_before_residual = false;
+    __gm__ float* rms_slots = nullptr;
 };
 
 __aicore__ inline void signal_acquired_shard()
@@ -341,6 +342,7 @@ struct FusedPanelWork {
     using MixAll = pto::Tile<pto::TileType::Vec, float, 1, 64, pto::BLayout::RowMajor, 1, Count * comm::Streams * comm::Streams>;
     using Partial = mesh_prenorm::resident::RmsRow<float, 8>;
 
+    static constexpr int PartialWords = Columns == 320 ? 4 : SplitPair ? 2 : 1;
     static constexpr int OwnBytes = SelfInInbox ? 256 : Count * Columns * sizeof(Wire);
     static constexpr int RemoteRowBytes = comm::MaxRanks * Columns * sizeof(Wire);
     static constexpr int ResRowBytes = comm::Streams * Columns * sizeof(float);
@@ -359,6 +361,12 @@ struct FusedPanelWork {
     static constexpr int TapScratch = Scratch + 12 * 1024;
     static constexpr int End = Scratch + 16 * 1024;
     static_assert(End <= 192 * 1024);
+    static_assert(TapScratch + 6 * Columns <= End);
+    static_assert(!SplitPair || (Count <= 3 && TapScratch +
+        mesh_prenorm::resident::SquareSlots<PartialWords>::Cols * sizeof(float) <= End));
+    static constexpr int PadRows = First != 0 ? mesh_prenorm::resident::MaxRows - First - Count : 0;
+    static_assert(TapScratch >= Statistics + Count * mesh_prenorm::resident::ArrivalSlots * sizeof(float) +
+        (Count + PadRows) * Columns * (sizeof(bfloat16_t) + sizeof(uint8_t)) + Columns / KTile * M * Groups);
 
     const MeshPanel& panel;
     int column;
@@ -428,7 +436,6 @@ struct FusedPanelWork {
     {
         using namespace pto;
         using namespace comm;
-        constexpr int Workers = mesh_prenorm::resident::ArrivalSlots;
         const bool do_hc = panel.next_squares != nullptr;
         for (int row = 0; row < Count; ++row) {
             PostCoeff post_t, pre_t;
@@ -456,17 +463,36 @@ struct FusedPanelWork {
         if (!panel.publish_before_residual) store_residual();
         if (!panel.rms.payload) return;
 
-        constexpr int PartialBytes = (SplitPair ? 2 : 1) * sizeof(float);
-        const int index = First * Workers + worker;
-        Partial partial;
-        TASSIGN(partial, Partials);
-        pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(panel.rms.squares + index),
-            (__ubuf__ uint8_t*)partial.data(), 0, Count, PartialBytes, 0, Workers * sizeof(float), 32);
-        if (do_hc) {
-            TASSIGN(partial, HcParts);
-            pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(panel.next_squares + index),
-                (__ubuf__ uint8_t*)partial.data(), 0, Count, PartialBytes, 0, Workers * sizeof(float), 32);
+        if constexpr (SplitPair) {
+            using namespace mesh_prenorm::resident;
+            PackedSquares<Count, PartialWords> packed;
+            Partial partial;
+            TASSIGN(packed, TapScratch);
+            TASSIGN(partial, Partials);
+            pack_squares<Count, PartialWords>(packed.data(), partial.data());
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            mesh_prenorm::resident::RowGM<float, decltype(packed)::Cols> slot(square_half() + worker / PartialWords * SquareSlotWords);
+            TSTORE(slot, packed);
+        } else {
+            store_partials(panel.rms.squares, Partials);
+            store_hc_partials();
         }
+    }
+
+    __aicore__ inline void store_partials(__gm__ float* output, int source) const
+    {
+        using namespace pto;
+        constexpr int Workers = mesh_prenorm::resident::ArrivalSlots;
+        Partial partial;
+        TASSIGN(partial, source);
+        pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(output + First * Workers + worker),
+            (__ubuf__ uint8_t*)partial.data(), 0, Count, PartialWords * sizeof(float), 0, Workers * sizeof(float), 32);
+    }
+
+    __aicore__ inline void store_hc_partials() const
+    {
+        if (panel.next_squares) store_partials(panel.next_squares, HcParts);
     }
 
     __aicore__ inline void preload_gain() const
@@ -476,7 +502,35 @@ struct FusedPanelWork {
 
     __aicore__ inline void load_statistics() const
     {
-        mesh_prenorm::resident::load_statistics<Count, First>(panel.rms, Statistics);
+        using namespace mesh_prenorm::resident;
+        if constexpr (SplitPair) {
+            SquareSlots<PartialWords> slots;
+            TASSIGN(slots, TapScratch);
+            RowGM<float, decltype(slots)::Cols> source(square_half());
+            TLOAD(slots, source);
+        } else {
+            mesh_prenorm::resident::load_statistics<Count, First>(panel.rms, Statistics);
+        }
+    }
+
+    __aicore__ inline void unpack_statistics() const
+    {
+        if constexpr (SplitPair) {
+            using namespace mesh_prenorm::resident;
+            SquareSlots<PartialWords> slots;
+            RmsRow<float, ArrivalSlots> statistics;
+            TASSIGN(slots, TapScratch);
+            TASSIGN(statistics, Statistics);
+            unpack_squares<Count, PartialWords>(statistics.data(), slots.data());
+            // The next VF loads the gathered words from UB.
+            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        }
+    }
+
+    __aicore__ inline __gm__ float* square_half() const
+    {
+        return panel.rms_slots + (First == 0 ? 0 : mesh_prenorm::resident::SquareHalfWords);
     }
 
     template <bool Last>
@@ -528,11 +582,11 @@ __aicore__ inline void run_fused(const MeshPanel& panel, int col, int worker,
     work.template prime_codes<Last>();
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    work.unpack_statistics();
     work.template normalize<Last>();
-    if (panel.publish_before_residual) {
-        mesh_publication::publish_rms();
-        work.store_residual();
-    }
+    if (panel.publish_before_residual) mesh_publication::publish_rms();
+    if constexpr (SplitPair) work.store_hc_partials();
+    if (panel.publish_before_residual) work.store_residual();
     retire();
 }
 

@@ -125,48 +125,58 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
 {
     uint64_t ticks = 0;
 #ifdef __DAV_VEC__
-    if (role == 2 && (block & 1) == 0 && block < 28)
+    const bool send_lane = role == 2 && (block & 1) == 0;
+    if (send_lane && block < 28)
         optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), true, PacketRows, MeshGuardRows, MeshSelfSlot, block >> 1);
-    auto *args = reinterpret_cast<__gm__ int64_t *>(post);
-    auto *fault = mesh_data<uint32_t>(args, 15);
-    if (!hc_overlap::await(notice, epoch * hc_overlap::CreditsPerEpoch)) {
-        fault[block] = 0xbeef;
-        dcci(fault + block, SINGLE_CACHE_LINE);
-    }
-    const int expected = mesh_expected(args);
-    const int rank = args[11], peers = args[12], slot = mesh_slot(args, expected);
-    using dsv41::data;
-    dsv41::mesh_prenorm::resident::ResidentRms rms{};
-    if (normalize) {
-        auto *norm = reinterpret_cast<__gm__ int64_t *>(normalize);
-        const bool skip_bf16 = norm[10] != 0;
-        rms = {
-            mesh_data<float>(args, 10), data<bfloat16_t>(norm, 2), skip_bf16 ? nullptr : data<bfloat16_t>(norm, 4),
-            data<dsv41::F>(norm, 5), data<uint8_t>(norm, 6),
-            static_cast<uint16_t>(*data<int32_t>(norm, 3)), *reinterpret_cast<__gm__ float *>(norm + 9),
-        };
-    }
-    const dsv41::mesh_ub::MeshPanel panel{
-        mesh_data<bfloat16_t>(args, 0), mesh_data<bfloat16_t>(args, 1),
-        mesh_data<float>(args, 3), mesh_data<float>(args, 8), mesh_data<float>(args, 4),
-        mesh_data<float>(args, 5), mesh_data<float>(args, 7),
-        reinterpret_cast<__gm__ float *>(squares), rms, rank, peers, slot, publish == MeshPublish::BeforeResidual,
-    };
-    constexpr int RankRows = PacketRows + MeshGuardRows;
-    const AcquireShard acquire{mesh_data<int32_t>(args, 2), fault, rank, peers, slot, expected, block, role - 1};
-    const MeshTap capture{tap, ticks};
-    const int worker = block * 2;
-    if constexpr (MeshSplitReceive) {
-        constexpr int Half = PacketRows / 2;
-        if (role == 1)
-            dsv41::mesh_ub::run<Half, 0, RankRows, MeshSelfSlot, false, true>(
-                panel, worker, acquire, capture, RetireMesh{});
-        else
-            dsv41::mesh_ub::run<PostRows - Half, Half, RankRows, MeshSelfSlot, true, true>(
-                panel, worker, acquire, capture, RetireMesh{});
+    if (send_lane) {
+        dsv41::mesh_ub::signal_acquired_shard();
+        if (normalize) {
+            pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+            if (publish == MeshPublish::BeforeResidual) dsv41::mesh_publication::publish_rms();
+        }
     } else {
-        dsv41::mesh_ub::run<PostRows, 0, RankRows, MeshSelfSlot, true, false>(
-            panel, worker + role - 1, acquire, capture, RetireMesh{});
+        auto *args = reinterpret_cast<__gm__ int64_t *>(post);
+        auto *fault = mesh_data<uint32_t>(args, 15);
+        if (!hc_overlap::await(notice, epoch * hc_overlap::CreditsPerEpoch)) {
+            fault[block] = 0xbeef;
+            dcci(fault + block, SINGLE_CACHE_LINE);
+        }
+        const int expected = mesh_expected(args);
+        const int rank = args[11], peers = args[12], slot = mesh_slot(args, expected);
+        using dsv41::data;
+        dsv41::mesh_prenorm::resident::ResidentRms rms{};
+        if (normalize) {
+            auto *norm = reinterpret_cast<__gm__ int64_t *>(normalize);
+            const bool skip_bf16 = norm[10] != 0;
+            rms = {
+                mesh_data<float>(args, 10), data<bfloat16_t>(norm, 2), skip_bf16 ? nullptr : data<bfloat16_t>(norm, 4),
+                data<dsv41::F>(norm, 5), data<uint8_t>(norm, 6),
+                static_cast<uint16_t>(*data<int32_t>(norm, 3)), *reinterpret_cast<__gm__ float *>(norm + 9),
+            };
+        }
+        const dsv41::mesh_ub::MeshPanel panel{
+            mesh_data<bfloat16_t>(args, 0), mesh_data<bfloat16_t>(args, 1),
+            mesh_data<float>(args, 3), mesh_data<float>(args, 8), mesh_data<float>(args, 4),
+            mesh_data<float>(args, 5), mesh_data<float>(args, 7),
+            reinterpret_cast<__gm__ float *>(squares), rms, rank, peers, slot, publish == MeshPublish::BeforeResidual,
+            normalize ? mesh_data<float>(args, 9) : nullptr,
+        };
+        constexpr int RankRows = PacketRows + MeshGuardRows;
+        const AcquireShard acquire{mesh_data<int32_t>(args, 2), fault, rank, peers, slot, expected, block, role - 1};
+        const MeshTap capture{tap, ticks};
+        const int worker = block * 2;
+        if constexpr (MeshSplitReceive) {
+            constexpr int Half = PacketRows / 2;
+            if (role == 1)
+                dsv41::mesh_ub::run<Half, 0, RankRows, MeshSelfSlot, false, true>(
+                    panel, worker, acquire, capture, RetireMesh{});
+            else
+                dsv41::mesh_ub::run_fused<PostRows - Half, Half, RankRows, MeshSelfSlot, true, 320, true>(
+                    panel, (block >> 1) * 320, (block >> 1) * 4, acquire, capture, RetireMesh{});
+        } else {
+            dsv41::mesh_ub::run<PostRows, 0, RankRows, MeshSelfSlot, true, false>(
+                panel, worker + role - 1, acquire, capture, RetireMesh{});
+        }
     }
 #else
     // Keep the Cube rendezvous before the next consumer reuses intra-block events.

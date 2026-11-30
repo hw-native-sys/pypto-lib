@@ -215,6 +215,69 @@ __aicore__ inline void load_statistics(const ResidentRms& rms, int scratch)
     TLOAD(sums, statistics);
 }
 
+// Each writer has one isolated 128-byte slot in its half of the collapsed-input buffer.
+constexpr int SquareSlotWords = 32;
+constexpr int SquareHalfWords = 32 * SquareSlotWords;
+static_assert(2 * SquareHalfWords <= MaxRows * Width);
+
+template <int Parts>
+using SquareSlots = RmsRow<float, ArrivalSlots / Parts * SquareSlotWords>;
+
+template <int Count, int Parts>
+using PackedSquares = RmsRow<float, ((Count * Parts + 7) / 8) * 8>;
+
+template <int Count, int Parts>
+__tf__ __aicore__ void pack_squares(
+    typename PackedSquares<Count, Parts>::TileDType __out__ packed_arg,
+    RmsRow<float, 8>::TileDType __in__ strided_arg)
+{
+    auto* packed = (__ubuf__ uint32_t*)__cce_get_tile_ptr(packed_arg);
+    auto* strided = (__ubuf__ uint32_t*)__cce_get_tile_ptr(strided_arg);
+    __VEC_SCOPE__ {
+        const auto full = pset_b32(PAT_ALL);
+        uint32_t live_words = Count * Parts;
+        uint32_t tile_words = PackedSquares<Count, Parts>::Cols;
+        const auto live = plt_b32(live_words, POST_UPDATE);
+        const auto valid = plt_b32(tile_words, POST_UPDATE);
+        RegTensor<uint32_t> lane, row, part, sums, zero;
+        vci((vector_s32&)lane, 0, INC_ORDER);
+        vshrs(row, lane, Parts == 2 ? 1u : 2u, full, MODE_ZEROING);
+        vbr(part, static_cast<uint32_t>(Parts - 1));
+        vand(part, lane, part, full, MODE_ZEROING);
+        vshls(row, row, 3u, full, MODE_ZEROING);
+        vadd(row, row, part, full, MODE_ZEROING);
+        mem_bar(VST_VLD);
+        vgather2(sums, strided, row, live);
+        vbr(zero, 0u);
+        vsel(sums, sums, zero, live);
+        vsts(sums, packed, 0, NORM_B32, valid);
+    }
+}
+
+template <int Count, int Parts>
+__tf__ __aicore__ void unpack_squares(
+    RmsRow<float, ArrivalSlots>::TileDType __out__ statistics_arg,
+    typename SquareSlots<Parts>::TileDType __in__ slots_arg)
+{
+    auto* statistics = (__ubuf__ uint32_t*)__cce_get_tile_ptr(statistics_arg);
+    auto* slots = (__ubuf__ uint32_t*)__cce_get_tile_ptr(slots_arg);
+    __VEC_SCOPE__ {
+        const auto full = pset_b32(PAT_ALL);
+        RegTensor<uint32_t> lane, slot, part;
+        vci((vector_s32&)lane, 0, INC_ORDER);
+        vshrs(slot, lane, Parts == 2 ? 1u : 2u, full, MODE_ZEROING);
+        vbr(part, static_cast<uint32_t>(Parts - 1));
+        vand(part, lane, part, full, MODE_ZEROING);
+        vshls(slot, slot, 5u, full, MODE_ZEROING);
+        vadd(slot, slot, part, full, MODE_ZEROING);
+        for (uint16_t row = 0; row < Count; ++row) {
+            RegTensor<uint32_t> sums;
+            vgather2(sums, slots + row * Parts, slot, full);
+            vsts(sums, statistics, row * ArrivalSlots, NORM_B32, full);
+        }
+    }
+}
+
 // Keep contracted columns and the shared row partials in UB across the RMS join.
 template <int Columns, int Count, int First, bool Last, bool CodesPrimed = false>
 __aicore__ inline void emit_resident(
