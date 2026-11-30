@@ -70,7 +70,7 @@ namespace mk2_routed_up {
 
 #if defined(__DAV_VEC__)
 template <int N>
-__aicore__ void nz_up_load(__gm__ uint8_t* weight, int packed, int step, int slot)
+__aicore__ __attribute__((noinline)) void nz_up_load(__gm__ uint8_t* weight, int packed, int step, int slot)
 {
     constexpr int K = Slice<N>;
     constexpr int Phases = K / dsv41::mk2::NzK;
@@ -85,7 +85,7 @@ __aicore__ void nz_up_load(__gm__ uint8_t* weight, int packed, int step, int slo
 }
 
 // A full 256-column panel holds its two consecutive K128 slices contiguously.
-__aicore__ inline void nz_up_load_pair(__gm__ uint8_t* weight, int step, int slot)
+__aicore__ __attribute__((noinline)) void nz_up_load_pair(__gm__ uint8_t* weight, int step, int slot)
 {
     constexpr int Bytes = 2 * dsv41::mk2::NzK * 256 / 2;
     Tile<TileType::Vec, uint8_t, 1, Bytes> raw;
@@ -96,31 +96,35 @@ __aicore__ inline void nz_up_load_pair(__gm__ uint8_t* weight, int step, int slo
 }
 
 template <int N, int Depth>
-__aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int packed, int lane, bool primed)
+__aicore__ __attribute__((noinline)) void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int packed, int lane, bool primed)
 {
     using namespace dsv41::mk2;
     constexpr int K = Slice<N>;
     constexpr int Steps = InputK / K;
+    constexpr int Ring = N == PairedColumns ? PairedRawRing : RawRing;
     constexpr int RawPitch = K * N / 2;
     constexpr int ConvertedPitch = (K + 1) * N;
-    constexpr int ConvertedBase = RawRing * RawPitch;
-    static_assert(ConvertedBase + Stages * ConvertedPitch <= W13LutStart);
+    constexpr int ConvertedBase = Ring * RawPitch;
+    static_assert(ConvertedBase + Stages * ConvertedPitch <= ResidentResultBase<N, Depth>);
+    static_assert(ResidentResultBase<N, Depth> < W13LutStart);
     using Raw = Tile<TileType::Vec, uint8_t, K, N / 2>;
     using NZ = Tile<TileType::Vec, F, K, N, BLayout::ColMajor, K, N,
                     SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
     NzLut lut;
     TASSIGN(lut, NzLutUb);
     constexpr bool Paired = N == 256;
-    static_assert(RawRing % 2 == 0 && Steps % 2 == 0);
-    if (!primed) {
+    static_assert(Ring % 2 == 0 && Steps % 2 == 0);
+    // Cross-panel prefetch keeps slot order only for an integral number of rings.
+    constexpr bool CarryPriming = Steps % Ring == 0;
+    if (!CarryPriming || !primed) {
         if constexpr (Paired) {
-            for (int slot = 0; slot < RawRing / 2; ++slot) nz_up_load_pair(weight, 2 * slot, slot);
+            for (int slot = 0; slot < Ring / 2; ++slot) nz_up_load_pair(weight, 2 * slot, slot);
         } else {
-            for (int slot = 0; slot < RawRing; ++slot) nz_up_load<N>(weight, packed, slot, slot);
+            for (int slot = 0; slot < Ring; ++slot) nz_up_load<N>(weight, packed, slot, slot);
         }
     }
     for (int step = 0; step < Steps; ++step) {
-        const int raw_slot = step % RawRing;
+        const int raw_slot = step % Ring;
         const int stage = step % Depth;
         const int converted_slot = step % Stages;
         const auto raw_event = static_cast<event_t>(Paired ? raw_slot / 2 : raw_slot);
@@ -132,8 +136,8 @@ __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int 
         if (!Paired || step % 2 == 0) wait_flag(PIPE_MTE2, PIPE_V, raw_event);
         if (step >= Stages) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
         expand_nz_fp4<K, N, 8, NZ, Raw, true>(converted.data(), raw.data(), lut.data());
-        const int future = step + RawRing;
-        if ((!Paired || step % 2 == 1) && (future < Steps || next != nullptr)) {
+        const int future = step + Ring;
+        if ((!Paired || step % 2 == 1) && (future < Steps || (CarryPriming && next != nullptr))) {
             set_flag(PIPE_V, PIPE_MTE2, raw_event);
             wait_flag(PIPE_V, PIPE_MTE2, raw_event);
             auto* source = future < Steps ? weight : next;
@@ -156,7 +160,7 @@ __aicore__ void nz_up_weights(__gm__ uint8_t* weight, __gm__ uint8_t* next, int 
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot));
 }
 
-template <int N, int Depth = ResidentStages>
+template <int N, int Depth = N == PairedColumns ? E4ResidentStages : ResidentStages>
 __aicore__ void nz_up_tile(__gm__ int64_t* args, int expert, int slot, int n, int col, int rows, int expert_next, int col_next, bool primed)
 {
     using dsv41::mk2::NzK;
@@ -175,56 +179,52 @@ __aicore__ void nz_up_tile(__gm__ int64_t* args, int expert, int slot, int n, in
     const bool live_only = n == dsv41::mk2::RoutedWidth;
     constexpr int Cols = N / 2;
     const int index = slot * M * n;
-    activate_rows<Cols>(data<int32_t>(args, 8) + slot * M, data<float>(args, 9) + slot * M,
+    activate_rows<Cols, ResidentResultBase<N, Depth>>(data<int32_t>(args, 8) + slot * M, data<float>(args, 9) + slot * M,
         data<F>(args, 10) + index, data<uint8_t>(args, 11) + index / Group,
         n, col + lane * Cols, rows, n, live_only, !live_only || expert_next >= 0);
 }
 
-__aicore__ void nz_up_entry(__gm__ int64_t* args, int active)
-{
-    auto* ids = data<int32_t>(args, 6);
-    auto* counts = data<int32_t>(args, 7);
-    const int n = args[12];
-    acquire_route_ids(ids, active);
-    acquire_route_ids(counts, active);
-    const int workers = get_block_num(args);
-    const int tile = active * (n / 128) <= workers ? 128 : 256;
-    const int panels = n / tile;
-    for (int item = get_block_idx(args); item < active * panels; item += workers) {
-        const int slot = item / panels;
-        const int col = item % panels * tile;
-        const int next = item + workers;
-        const int expert_next = next < active * panels ? ids[next / panels] : -1;
-        const int col_next = next % panels * tile;
-        const bool primed = item >= workers;
-        if (tile == 128)
-            nz_up_tile<128>(args, ids[slot], slot, n, col, counts[slot], expert_next, col_next, primed);
-        else
-            nz_up_tile<256>(args, ids[slot], slot, n, col, counts[slot], expert_next, col_next, primed);
-    }
-}
 #endif
 
 #include "optionb_mk2_multi_expert.hpp"
 
 __aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
 {
+    // routed_up binds the resident width in both of its packet extents.
+    constexpr int n = dsv41::mk2::RoutedWidth;
+    static_assert(n % 256 == 0);
     auto* ids = data<int32_t>(args, 6);
     auto* counts = data<int32_t>(args, 7);
-    const int n = args[12];
     const int workers = get_block_num(args);
-    if (n != dsv41::mk2::RoutedWidth || workers != dsv41::mk2::Clusters ||
-        (active != 4 && active != 5 && active != 8 && active != 11)) {
-#if defined(__DAV_VEC__)
-        nz_up_entry(args, active);
-#else
-        project_routed_panels<ResidentStages>(args, active, n == dsv41::mk2::RoutedWidth);
-#endif
-        return;
-    }
     acquire_route_ids(ids, active);
     acquire_route_ids(counts, active);
     const int worker = get_block_idx(args);
+    if (workers != dsv41::mk2::Clusters || (active != 4 && active != 5 && active != 8 && active != 11)) {
+        const bool narrow = active * (n / 128) <= workers;
+        const int tile = narrow ? 128 : 256;
+        const int panels = n / tile;
+        const int jobs = active * panels;
+        for (int item = worker; item < jobs; item += workers) {
+            const int slot = item / panels, col = item % panels * tile;
+            const int next = item + workers;
+            const bool more = next < jobs;
+#ifdef __DAV_VEC__
+            const int expert = more ? ids[next / panels] : -1;
+            const int col_next = next % panels * tile;
+            const bool primed = item >= workers;
+            if (narrow) nz_up_tile<128>(args, ids[slot], slot, n, col, counts[slot], expert, col_next, primed);
+            else nz_up_tile<256>(args, ids[slot], slot, n, col, counts[slot], expert, col_next, primed);
+#else
+            const int packed_col = col / 256 * 256;
+            if (narrow) {
+                project<128, ResidentStages>(args, ids[slot], slot, n, col, counts[slot], n, packed_col, 256, true, more);
+            } else {
+                project<256, E4ResidentStages>(args, ids[slot], slot, n, col, counts[slot], n, packed_col, 256, true, more);
+            }
+#endif
+        }
+        return;
+    }
     if (active == 4) {
         const int slot = worker / 8;
         const int joint = worker % 8;

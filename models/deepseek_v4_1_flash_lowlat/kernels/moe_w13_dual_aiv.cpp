@@ -23,6 +23,14 @@ constexpr int Scale1L1 = Scale0L1 + InputK / Group * 256;
 constexpr int WeightBase = 128 * 1024;
 constexpr int ActivationBase = WeightBase + 2 * Stages * WeightStride;
 constexpr int ResultBase = 132096;
+constexpr int PairedRawRing = 6;
+constexpr int PairedColumns = 256;
+constexpr int PairedK = 128;
+constexpr int PairedResultBase =
+    PairedRawRing * PairedK * PairedColumns / 2 + Stages * (PairedK + 1) * PairedColumns;
+
+template <int Columns, int Depth>
+constexpr int ResidentResultBase = Columns == PairedColumns && Depth == E4ResidentStages ? PairedResultBase : ResultBase;
 constexpr int ResultReady = 8;
 constexpr int ResultConsumed = 10;
 static_assert(FreeEvent + 2 * (E4ResidentStages - 1) < ResultReady);
@@ -308,8 +316,9 @@ __aicore__ inline void project_pair(Acc<NT>& gate, Acc<NT>& up, __gm__ F* input,
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
     using Result = Tile<TileType::Vec, float, M, Cols>;
     Result first, second;
-    TASSIGN(first, ResultBase);
-    TASSIGN(second, ResultBase + M * Cols * sizeof(float));
+    constexpr int OutputBase = ResidentResultBase<NT, L1Stages>;
+    TASSIGN(first, OutputBase);
+    TASSIGN(second, OutputBase + M * Cols * sizeof(float));
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     TEXTRACT<Result, Acc<NT>, AccToVecMode::SingleModeVec0>(first, gate, 0, 0);

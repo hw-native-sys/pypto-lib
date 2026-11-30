@@ -92,7 +92,7 @@ __aicore__ inline void load_pair(__gm__ uint8_t* weights, int column, int step, 
 }
 
 template <int Columns>
-__aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint8_t* next_weight,
+__aicore__ __attribute__((noinline)) void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint8_t* next_weight,
                                     int next_col, int lane, bool primed)
 {
     using namespace dsv41::mk2;
@@ -128,7 +128,7 @@ __aicore__ inline void stream_panel(__gm__ uint8_t* weight, int col, __gm__ uint
         if (step >= Stages) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
         expand_nz_fp4<K, Columns, 8, Converted, Raw, true>(converted.data(), raw.data(), lut.data());
         const int future = step + VectorSlots;
-        if ((!PairedLoads || step % 2 == 1) && (future < Steps || next_weight)) {
+        if ((!PairedLoads || step % 2 == 1) && (future < Steps || (!PairedLoads && next_weight))) {
             set_flag(PIPE_V, PIPE_MTE2, raw_event);
             wait_flag(PIPE_V, PIPE_MTE2, raw_event);
             if constexpr (PairedLoads) load_pair<Columns>(weight, col, future - 1, slot / 2);

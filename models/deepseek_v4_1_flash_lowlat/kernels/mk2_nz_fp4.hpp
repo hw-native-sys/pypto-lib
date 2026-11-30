@@ -65,20 +65,29 @@ __tf__ __aicore__ inline void expand_nz_fp4(typename Output::TileDType __out__ o
                 const uint32_t src_base = (phase * N / NzPanel + panel) * Fractals * NzHalfBytes;
                 const uint32_t dst_base = panel * OutputPitch + phase * NzK * NzPanel;
                 for (uint16_t group = 0; group < Fractals / Unroll; ++group) {
+                    constexpr uint16_t LoadAhead = Dual && K == 128 && (N == 256 || N == 320) ? 2 : 1;
 #pragma unroll
-                    for (uint16_t u = 0; u < Unroll; ++u) {
-                        RegTensor<uint8_t> packed, high_index, first, second;
-                        const uint32_t offset = (group * Unroll + u) * NzHalfBytes;
-                        vlds(packed, src, src_base + offset, NORM);
-                        vselr(first, table, packed);
-                        if constexpr (Dual) {
-                            vselr(second, high_table, packed);
-                        } else {
-                            vshrs(high_index, packed, static_cast<uint16_t>(4), mask, MODE_ZEROING);
-                            vselr(second, table, high_index);
+                    for (uint16_t u = 0; u < Unroll; u += LoadAhead) {
+                        RegTensor<uint8_t> packed[LoadAhead];
+#pragma unroll
+                        for (uint16_t i = 0; i < LoadAhead; ++i) {
+                            const uint32_t offset = (group * Unroll + u + i) * NzHalfBytes;
+                            vlds(packed[i], src, src_base + offset, NORM);
                         }
-                        vsts(first, dst, dst_base + 2 * offset, NORM_B8, mask);
-                        vsts(second, dst, dst_base + 2 * offset + NzHalfBytes, NORM_B8, mask);
+#pragma unroll
+                        for (uint16_t i = 0; i < LoadAhead; ++i) {
+                            RegTensor<uint8_t> high_index, first, second;
+                            const uint32_t offset = (group * Unroll + u + i) * NzHalfBytes;
+                            vselr(first, table, packed[i]);
+                            if constexpr (Dual) {
+                                vselr(second, high_table, packed[i]);
+                            } else {
+                                vshrs(high_index, packed[i], static_cast<uint16_t>(4), mask, MODE_ZEROING);
+                                vselr(second, table, high_index);
+                            }
+                            vsts(first, dst, dst_base + 2 * offset, NORM_B8, mask);
+                            vsts(second, dst, dst_base + 2 * offset + NzHalfBytes, NORM_B8, mask);
+                        }
                     }
                 }
             }
