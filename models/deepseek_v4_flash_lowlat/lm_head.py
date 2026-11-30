@@ -183,8 +183,9 @@ def _greedy_sample_logits(
 ):
     """Select the first maximum token id from one full-vocabulary logits row."""
     row_base = row * (VOCAB // GREEDY_ROW_WIDTH_TILE)
-    running_max = pl.full(
-        [GREEDY_BLOCK_ROWS_TILE, GREEDY_ROW_WIDTH_TILE], dtype=pl.FP32, value=FP32_NEG_INF
+    running_max = pl.reinterpret_view(
+        pl.full([GREEDY_BLOCK_ROWS_TILE, GREEDY_ROW_WIDTH_TILE], dtype=pl.INT32, value=FP32_NEG_INF_BITS),
+        pl.FP32,
     )
     running_base = pl.full([GREEDY_BLOCK_ROWS_TILE, GREEDY_ROW_WIDTH_TILE], dtype=pl.INT32, value=0)
     for block in pl.range(VOCAB // GREEDY_ROW_WIDTH_TILE // GREEDY_BLOCK_ROWS_TILE):
@@ -200,7 +201,8 @@ def _greedy_sample_logits(
     lane_maxima = pl.row_max(running_max)
     lane_zeros = pl.full([GREEDY_BLOCK_ROWS_TILE, GREEDY_ROW_WIDTH_TILE], dtype=pl.FP32, value=0.0)
     lane_broadcast = pl.row_expand_add(lane_zeros, lane_maxima)
-    best_value = pl.read(pl.col_max(lane_broadcast), [0, 0])
+    maximum = pl.col_max(lane_broadcast)
+    best_value = pl.read(maximum, [0, 0])
 
     ramp_zeros = pl.full([GREEDY_BLOCK_ROWS_TILE, GREEDY_ROW_WIDTH_TILE], dtype=pl.INT32, value=0)
     column_ids = pl.arange(0, [1, GREEDY_ROW_WIDTH_TILE], dtype=pl.INT32)
@@ -218,6 +220,8 @@ def _greedy_sample_logits(
         lane_term = pl.cast(lane * GREEDY_ROW_WIDTH_TILE, pl.INT32)
         lane_best = pl.read(lane_indices, [lane, 0]) + lane_term
         best_index = pl.min(best_index, lane_best)
+    if pl.read(pl.reinterpret_view(maximum, pl.INT32), [0, 0]) == FP32_NEG_INF_BITS:
+        best_index = pl.cast(0, pl.INT32)
     return best_index
 
 
@@ -244,8 +248,12 @@ def apply_temperature(
 ):
     """Apply per-row temperature in an independent vocab-tiled stage."""
     sample_rows = pl.tensor.dim(logits, 0)
-    for row in pl.spmd(sample_rows, name_hint="sample_apply_temperature", allow_early_resolve=True):
-        _apply_temperature_row(logits, temperatures, scaled_logits, row)
+    work_items = sample_rows
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='sample_apply_temperature', allow_early_resolve=True):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for row in pl.range(worker, work_items, worker_stride):
+            _apply_temperature_row(logits, temperatures, scaled_logits, row)
     return scaled_logits
 
 
@@ -418,8 +426,12 @@ def apply_top_k(
 ):
     """Mask logits below each row's top-k boundary in an independent stage."""
     sample_rows = pl.tensor.dim(scaled_logits, 0)
-    for row in pl.spmd(sample_rows, name_hint="sample_apply_top_k", allow_early_resolve=True):
-        _apply_top_k_row(scaled_logits, temperatures, top_ks, row)
+    work_items = sample_rows
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='sample_apply_top_k', allow_early_resolve=True):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for row in pl.range(worker, work_items, worker_stride):
+            _apply_top_k_row(scaled_logits, temperatures, top_ks, row)
     return scaled_logits
 
 
@@ -435,23 +447,27 @@ def gumbel_sample(
     """Run direct-logits greedy or filtered-logits Gumbel-max sampling."""
     sample_rows = pl.tensor.dim(filtered_logits, 0)
     logits_grid = pl.reshape(logits, [SAMPLE_ROWS * (VOCAB // GREEDY_ROW_WIDTH_TILE), GREEDY_ROW_WIDTH_TILE])
-    for row in pl.spmd(sample_rows, name_hint="sample_gumbel_argmax"):
-        temperature = pl.read(temperatures, [row])
-        if temperature < SAMPLING_EPS:
-            best_index = _greedy_sample_logits(logits_grid, row)
-        else:
-            random_flag = pl.cast(1, pl.INT32)
-            seed = pl.read(seeds, [row])
-            position = pl.read(positions, [row])
-            seed_index = pl.cast(seed, pl.INDEX)
-            position_index = pl.cast(position, pl.INDEX)
-            random_key_index = seed_index + position_index * POSITION_MULTIPLIER
-            random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
-            best_index = _sample_filtered_logits(filtered_logits, row, random_flag, random_key)
-        sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
-        sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
-        pl.write(sampled_row, [0, 0], best_index)
-        sampled_ids[row : row + 1, :] = sampled_row
+    work_items = sample_rows
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='sample_gumbel_argmax'):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for row in pl.range(worker, work_items, worker_stride):
+            temperature = pl.read(temperatures, [row])
+            if temperature < SAMPLING_EPS:
+                best_index = _greedy_sample_logits(logits_grid, row)
+            else:
+                random_flag = pl.cast(1, pl.INT32)
+                seed = pl.read(seeds, [row])
+                position = pl.read(positions, [row])
+                seed_index = pl.cast(seed, pl.INDEX)
+                position_index = pl.cast(position, pl.INDEX)
+                random_key_index = seed_index + position_index * POSITION_MULTIPLIER
+                random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
+                best_index = _sample_filtered_logits(filtered_logits, row, random_flag, random_key)
+            sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
+            sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+            pl.write(sampled_row, [0, 0], best_index)
+            sampled_ids[row : row + 1, :] = sampled_row
     return sampled_ids
 
 
@@ -469,35 +485,39 @@ def sample_from_greedy_partials(
     """Sample each row with its temperature and top-k work in the same task."""
     processed_logits = pl.create_tensor([SAMPLE_ROWS, VOCAB], dtype=pl.FP32)
     greedy_parts = pl.tensor.dim(greedy_scores, 0) // SAMPLE_ROWS
-    for row in pl.spmd(SAMPLE_ROWS, name_hint="sample_draw"):
-        temperature = pl.read(sampling_temperatures, [row])
-        if temperature < SAMPLING_EPS:
-            best_score = pl.cast(FP32_NEG_INF, pl.FP32)
-            best_index = pl.cast(GREEDY_INDEX_SENTINEL, pl.INT32)
-            for part in pl.range(greedy_parts):
-                part_row = part * SAMPLE_ROWS + row
-                part_score = pl.read(greedy_scores, [part_row, 0])
-                part_index = pl.read(greedy_indices, [part_row, 0])
-                if part_score > best_score:
-                    best_score = part_score
-                    best_index = part_index
-                elif part_score == best_score:
-                    best_index = pl.min(best_index, part_index)
-        else:
-            _apply_temperature_row(logits, sampling_temperatures, processed_logits, row)
-            _apply_top_k_row(processed_logits, sampling_temperatures, sampling_top_ks, row)
-            random_flag = pl.cast(1, pl.INT32)
-            seed = pl.read(sampling_seeds, [row])
-            position = pl.read(sampling_positions, [row])
-            seed_index = pl.cast(seed, pl.INDEX)
-            position_index = pl.cast(position, pl.INDEX)
-            random_key_index = seed_index + position_index * POSITION_MULTIPLIER
-            random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
-            best_index = _sample_filtered_logits(processed_logits, row, random_flag, random_key)
-        sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
-        sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
-        pl.write(sampled_row, [0, 0], best_index)
-        sampled_ids[row : row + 1, :] = sampled_row
+    work_items = SAMPLE_ROWS
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='sample_draw'):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for row in pl.range(worker, work_items, worker_stride):
+            temperature = pl.read(sampling_temperatures, [row])
+            if temperature < SAMPLING_EPS:
+                best_score = pl.cast(FP32_NEG_INF, pl.FP32)
+                best_index = pl.cast(GREEDY_INDEX_SENTINEL, pl.INT32)
+                for part in pl.range(greedy_parts):
+                    part_row = part * SAMPLE_ROWS + row
+                    part_score = pl.read(greedy_scores, [part_row, 0])
+                    part_index = pl.read(greedy_indices, [part_row, 0])
+                    if part_score > best_score:
+                        best_score = part_score
+                        best_index = part_index
+                    elif part_score == best_score:
+                        best_index = pl.min(best_index, part_index)
+            else:
+                _apply_temperature_row(logits, sampling_temperatures, processed_logits, row)
+                _apply_top_k_row(processed_logits, sampling_temperatures, sampling_top_ks, row)
+                random_flag = pl.cast(1, pl.INT32)
+                seed = pl.read(sampling_seeds, [row])
+                position = pl.read(sampling_positions, [row])
+                seed_index = pl.cast(seed, pl.INDEX)
+                position_index = pl.cast(position, pl.INDEX)
+                random_key_index = seed_index + position_index * POSITION_MULTIPLIER
+                random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
+                best_index = _sample_filtered_logits(processed_logits, row, random_flag, random_key)
+            sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
+            sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+            pl.write(sampled_row, [0, 0], best_index)
+            sampled_ids[row : row + 1, :] = sampled_row
     return sampled_ids
 
 
@@ -514,25 +534,29 @@ def sample(
     """Sample each row with its temperature and top-k work in the same task."""
     processed_logits = pl.create_tensor([SAMPLE_ROWS, VOCAB], dtype=pl.FP32)
     logits_grid = pl.reshape(logits, [SAMPLE_ROWS * (VOCAB // GREEDY_ROW_WIDTH_TILE), GREEDY_ROW_WIDTH_TILE])
-    for row in pl.spmd(SAMPLE_ROWS, name_hint="sample_draw"):
-        temperature = pl.read(sampling_temperatures, [row])
-        if temperature < SAMPLING_EPS:
-            best_index = _greedy_sample_logits(logits_grid, row)
-        else:
-            _apply_temperature_row(logits, sampling_temperatures, processed_logits, row)
-            _apply_top_k_row(processed_logits, sampling_temperatures, sampling_top_ks, row)
-            random_flag = pl.cast(1, pl.INT32)
-            seed = pl.read(sampling_seeds, [row])
-            position = pl.read(sampling_positions, [row])
-            seed_index = pl.cast(seed, pl.INDEX)
-            position_index = pl.cast(position, pl.INDEX)
-            random_key_index = seed_index + position_index * POSITION_MULTIPLIER
-            random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
-            best_index = _sample_filtered_logits(processed_logits, row, random_flag, random_key)
-        sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
-        sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
-        pl.write(sampled_row, [0, 0], best_index)
-        sampled_ids[row : row + 1, :] = sampled_row
+    work_items = SAMPLE_ROWS
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='sample_draw'):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for row in pl.range(worker, work_items, worker_stride):
+            temperature = pl.read(sampling_temperatures, [row])
+            if temperature < SAMPLING_EPS:
+                best_index = _greedy_sample_logits(logits_grid, row)
+            else:
+                _apply_temperature_row(logits, sampling_temperatures, processed_logits, row)
+                _apply_top_k_row(processed_logits, sampling_temperatures, sampling_top_ks, row)
+                random_flag = pl.cast(1, pl.INT32)
+                seed = pl.read(sampling_seeds, [row])
+                position = pl.read(sampling_positions, [row])
+                seed_index = pl.cast(seed, pl.INDEX)
+                position_index = pl.cast(position, pl.INDEX)
+                random_key_index = seed_index + position_index * POSITION_MULTIPLIER
+                random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
+                best_index = _sample_filtered_logits(processed_logits, row, random_flag, random_key)
+            sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
+            sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+            pl.write(sampled_row, [0, 0], best_index)
+            sampled_ids[row : row + 1, :] = sampled_row
     return sampled_ids
 
 
@@ -561,15 +585,20 @@ def sample_overflow_test(
     filtered = pl.create_tensor([SAMPLE_ROWS, VOCAB], dtype=pl.FP32)
     apply_temperature(logits, temperatures, filtered)
     apply_top_k(filtered, temperatures, top_ks)
-    for row in pl.spmd(SAMPLE_ROWS, name_hint="inspect_overflow_filter"):
-        bits = pl.reinterpret_view(pl.slice(filtered, [1, 16], [row, 0]), pl.INT32)
-        result = pl.full([1, 8], dtype=pl.INT32, value=0)
-        pl.write(result, [0, 0], pl.cast(pl.read(bits, [0, 7]) != FP32_NEG_INF_BITS, pl.INT32))
-        pl.write(result, [0, 1], pl.cast(pl.read(bits, [0, 9]) != FP32_NEG_INF_BITS, pl.INT32))
-        next_bits = pl.reinterpret_view(pl.slice(filtered, [1, 16], [row, SAMPLE_ROW_WIDTH_TILE]), pl.INT32)
-        pl.write(result, [0, 2], pl.cast(pl.read(next_bits, [0, 7]) != FP32_NEG_INF_BITS, pl.INT32))
-        pl.write(result, [0, 3], pl.cast(pl.read(next_bits, [0, 9]) != FP32_NEG_INF_BITS, pl.INT32))
-        retained[row:row + 1, :] = result
+    work_items = SAMPLE_ROWS
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='inspect_overflow_filter'):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for row in pl.range(worker, work_items, worker_stride):
+            result = pl.full([1, 8], dtype=pl.INT32, value=0)
+            if pl.read(temperatures, [row]) >= SAMPLING_EPS:
+                bits = pl.reinterpret_view(pl.slice(filtered, [1, 16], [row, 0]), pl.INT32)
+                pl.write(result, [0, 0], pl.cast(pl.read(bits, [0, 7]) != FP32_NEG_INF_BITS, pl.INT32))
+                pl.write(result, [0, 1], pl.cast(pl.read(bits, [0, 9]) != FP32_NEG_INF_BITS, pl.INT32))
+                next_bits = pl.reinterpret_view(pl.slice(filtered, [1, 16], [row, SAMPLE_ROW_WIDTH_TILE]), pl.INT32)
+                pl.write(result, [0, 2], pl.cast(pl.read(next_bits, [0, 7]) != FP32_NEG_INF_BITS, pl.INT32))
+                pl.write(result, [0, 3], pl.cast(pl.read(next_bits, [0, 9]) != FP32_NEG_INF_BITS, pl.INT32))
+            retained[row:row + 1, :] = result
     gumbel_sample(logits, filtered, temperatures, seeds, positions, sampled_ids)
     return sampled_ids
 
@@ -683,40 +712,44 @@ def _lm_head_with_greedy_partials(
     # Publish this card's logit rows into every group member's window slot: the
     # window holds one slot per group member and each card writes only its own,
     # `tp_rank * MAX_LOGIT_ROWS`. One block per logit row, one [1, D] put per peer.
-    for row in pl.spmd(MAX_LOGIT_ROWS, name_hint="lm_head_dispatch_push", allow_early_resolve=True):
-        hidden_rows = pl.tensor.dim(hidden_states, 0)
-        source_row_raw = pl.read(logit_row_indices, [row])
-        # Clamp so the load address is always inside hidden_states even if a
-        # caller hands over a stale index; the -1 guard below decides whether
-        # the row is actually used.
-        safe_raw = pl.max(pl.min(source_row_raw, hidden_rows - 1), 0)
-        # Full-width [1, D] tile: the block owns the whole row.
-        selected_hidden[row : row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
-        if source_row_raw >= 0:
-            source_row = pl.cast(safe_raw, target_type=pl.INDEX)
-            selected_hidden[row : row + 1, :] = hidden_states[source_row : source_row + 1, :]
+    work_items = MAX_LOGIT_ROWS
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='lm_head_dispatch_push', allow_early_resolve=True):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for row in pl.range(worker, work_items, worker_stride):
+            hidden_rows = pl.tensor.dim(hidden_states, 0)
+            source_row_raw = pl.read(logit_row_indices, [row])
+            # Clamp so the load address is always inside hidden_states even if a
+            # caller hands over a stale index; the -1 guard below decides whether
+            # the row is actually used.
+            safe_raw = pl.max(pl.min(source_row_raw, hidden_rows - 1), 0)
+            # Full-width [1, D] tile: the block owns the whole row.
+            selected_hidden[row : row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+            if source_row_raw >= 0:
+                source_row = pl.cast(safe_raw, target_type=pl.INDEX)
+                selected_hidden[row : row + 1, :] = hidden_states[source_row : source_row + 1, :]
 
-        # Self-target rides the same put; put drains before the notify issues.
-        for peer_tp in pl.range(TP_SIZE):
-            pld.tensor.put(
-                dst=hidden_window,
-                peer=group_base + peer_tp,
-                src=selected_hidden,
-                dst_offsets=[tp_rank * MAX_LOGIT_ROWS + row, 0],
-                src_offsets=[row, 0],
-                shape=[1, D],
-            )
-
-        # Notify folded into the push: MAX_LOGIT_ROWS notifies per source per epoch.
-        for peer_tp in pl.range(TP_SIZE):
-            if peer_tp != tp_rank:
-                pld.system.notify(
-                    target=hidden_done,
+            # Self-target rides the same put; put drains before the notify issues.
+            for peer_tp in pl.range(TP_SIZE):
+                pld.tensor.put(
+                    dst=hidden_window,
                     peer=group_base + peer_tp,
-                    offsets=[tp_rank, 0],
-                    value=1,
-                    op=pld.NotifyOp.AtomicAdd,
+                    src=selected_hidden,
+                    dst_offsets=[tp_rank * MAX_LOGIT_ROWS + row, 0],
+                    src_offsets=[row, 0],
+                    shape=[1, D],
                 )
+
+            # Notify folded into the push: MAX_LOGIT_ROWS notifies per source per epoch.
+            for peer_tp in pl.range(TP_SIZE):
+                if peer_tp != tp_rank:
+                    pld.system.notify(
+                        target=hidden_done,
+                        peer=group_base + peer_tp,
+                        offsets=[tp_rank, 0],
+                        value=1,
+                        op=pld.NotifyOp.AtomicAdd,
+                    )
 
     # Anchor the blocking wait to the local hidden-state producer.
     with pl.at(
@@ -734,115 +767,115 @@ def _lm_head_with_greedy_partials(
 
     # Window -> matmul operand: a local copy split over k-tiles. Keeps the matmul's
     # auto-dep on owner_hiddens.
-    with pl.spmd(
-        D // HIDDEN_GATHER_TILE,
-        name_hint="lm_head_dispatch_gather",
-        allow_early_resolve=True,
-        deps=[_dwait_tid],
-    ) as _dgather_tid:
-        gkb = pl.tile.get_block_idx()
-        gk0 = gkb * HIDDEN_GATHER_TILE
-        if MATMUL_GROUP_ROWS == GROUP_LOGIT_ROWS:
-            owner_hiddens[0:GROUP_LOGIT_ROWS, gk0 : gk0 + HIDDEN_GATHER_TILE] = hidden_window[
-                :, gk0 : gk0 + HIDDEN_GATHER_TILE
-            ]
-        else:
-            owner_hiddens[:, gk0 : gk0 + HIDDEN_GATHER_TILE] = pl.full(
-                [MATMUL_GROUP_ROWS, HIDDEN_GATHER_TILE], dtype=pl.BF16, value=0.0
-            )
-            for owner in pl.range(TP_SIZE):
-                src_row = owner * MAX_LOGIT_ROWS
-                dst_lane = owner // OWNERS_PER_LANE
-                dst_slot = owner % OWNERS_PER_LANE
-                dst_row = dst_lane * SHARD_ROWS + dst_slot * MAX_LOGIT_ROWS
-                owner_tile = hidden_window[src_row : src_row + MAX_LOGIT_ROWS, gk0 : gk0 + HIDDEN_GATHER_TILE]
-                owner_hiddens[dst_row : dst_row + MAX_LOGIT_ROWS, gk0 : gk0 + HIDDEN_GATHER_TILE] = owner_tile
+    work_items = D // HIDDEN_GATHER_TILE
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint='lm_head_dispatch_gather', allow_early_resolve=True, deps=[_dwait_tid]) as _dgather_tid:
+        worker = pl.tile.get_block_idx()
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for gkb in pl.range(worker, work_items, worker_stride):
+            gk0 = gkb * HIDDEN_GATHER_TILE
+            if MATMUL_GROUP_ROWS == GROUP_LOGIT_ROWS:
+                owner_hiddens[0:GROUP_LOGIT_ROWS, gk0 : gk0 + HIDDEN_GATHER_TILE] = hidden_window[
+                    :, gk0 : gk0 + HIDDEN_GATHER_TILE
+                ]
+            else:
+                owner_hiddens[:, gk0 : gk0 + HIDDEN_GATHER_TILE] = pl.full(
+                    [MATMUL_GROUP_ROWS, HIDDEN_GATHER_TILE], dtype=pl.BF16, value=0.0
+                )
+                for owner in pl.range(TP_SIZE):
+                    src_row = owner * MAX_LOGIT_ROWS
+                    dst_lane = owner // OWNERS_PER_LANE
+                    dst_slot = owner % OWNERS_PER_LANE
+                    dst_row = dst_lane * SHARD_ROWS + dst_slot * MAX_LOGIT_ROWS
+                    owner_tile = hidden_window[src_row : src_row + MAX_LOGIT_ROWS, gk0 : gk0 + HIDDEN_GATHER_TILE]
+                    owner_hiddens[dst_row : dst_row + MAX_LOGIT_ROWS, gk0 : gk0 + HIDDEN_GATHER_TILE] = owner_tile
 
     # Mixed cube + comm kernel: the cube projects a vocab tile, pl.aiv_shard carries
     # that accumulator across the C->V edge, and pld.tensor.remote_store pushes each
     # owner's rows to that peer's window, so a tile goes on the wire while the cube
     # projects the next. The ragged last tile rides the same loop as a padded tile.
     logits_shards = pl.create_tensor([MATMUL_GROUP_ROWS, SHARDS_VOCAB], dtype=pl.FP32)
-    with pl.spmd(
-        FUSED_LM_HEAD_CORES,
-        name_hint="lm_head_matmul_push",
-        allow_early_resolve=True,
-        optimizations=[pl.cross_core_slot(slot_num=2)],
-    ) as _push_tid:
-        lm_core = pl.tile.get_block_idx()
-        vocab_base = tp_rank * VOCAB_PER_TP
-        for mm_ob in pl.range(lm_core, VOCAB_TILES, FUSED_LM_HEAD_CORES):
-            mm_o0 = mm_ob * FUSED_VOCAB_TILE
-            # Real width of this tile: the full tile everywhere except the ragged
-            # last one, where the weight rows run out early. The box stays static
-            # so the accumulator keeps one shape for every iteration.
-            mm_valid_n = pl.min(VOCAB_PER_TP - mm_o0, FUSED_VOCAB_TILE)
-            # M is the full group extent -- one matmul per vocab tile.
-            mm_acc = pl.create_tensor([MATMUL_GROUP_ROWS, FUSED_VOCAB_TILE], dtype=pl.FP32)
-            for mm_kb in pl.pipeline(0, D // FUSED_K_TILE, stage=2):
-                mm_k0 = mm_kb * FUSED_K_TILE
-                mm_hidden_tile = owner_hiddens[:, mm_k0 : mm_k0 + FUSED_K_TILE]
-                mm_weight_tile = pl.slice(
-                    lm_head_weight,
-                    [FUSED_VOCAB_TILE, FUSED_K_TILE],
-                    [mm_o0, mm_k0],
-                    valid_shape=[mm_valid_n, FUSED_K_TILE],
-                )
-                mm_acc = pl.matmul_acc(
-                    mm_acc, mm_hidden_tile, mm_weight_tile, b_trans=True, init_cond=(mm_kb == 0)
-                )
+    work_items = FUSED_LM_HEAD_CORES
+    workers = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint='lm_head_matmul_push', allow_early_resolve=True, optimizations=[pl.cross_core_slot(slot_num=2)]) as _push_tid:
+        worker = pl.tile.get_block_idx()
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for lm_core in pl.range(worker, work_items, worker_stride):
+            vocab_base = tp_rank * VOCAB_PER_TP
+            for stripe in pl.range((VOCAB_TILES + FUSED_LM_HEAD_CORES - 1) // FUSED_LM_HEAD_CORES):
+                mm_ob = lm_core + stripe * FUSED_LM_HEAD_CORES
+                if mm_ob < VOCAB_TILES:
+                    mm_o0 = mm_ob * FUSED_VOCAB_TILE
+                    # Real width of this tile: the full tile everywhere except the ragged
+                    # last one, where the weight rows run out early. The box stays static
+                    # so the accumulator keeps one shape for every iteration.
+                    mm_valid_n = pl.min(VOCAB_PER_TP - mm_o0, FUSED_VOCAB_TILE)
+                    # M is the full group extent -- one matmul per vocab tile.
+                    mm_acc = pl.create_tensor([MATMUL_GROUP_ROWS, FUSED_VOCAB_TILE], dtype=pl.FP32)
+                    for mm_kb in pl.pipeline(0, D // FUSED_K_TILE, stage=2):
+                        mm_k0 = mm_kb * FUSED_K_TILE
+                        mm_hidden_tile = owner_hiddens[:, mm_k0 : mm_k0 + FUSED_K_TILE]
+                        mm_weight_tile = pl.slice(
+                            lm_head_weight,
+                            [FUSED_VOCAB_TILE, FUSED_K_TILE],
+                            [mm_o0, mm_k0],
+                            valid_shape=[mm_valid_n, FUSED_K_TILE],
+                        )
+                        mm_acc = pl.matmul_acc(
+                            mm_acc, mm_hidden_tile, mm_weight_tile, b_trans=True, init_cond=(mm_kb == 0)
+                        )
 
-            # Columns must be fully valid across the C->V crossing: the boundary
-            # transports the full box and rejects a runtime-valued column extent.
-            # The ragged tile's padding is cut off by the push below.
-            mm_acc = pl.set_validshape(mm_acc, MATMUL_GROUP_ROWS, FUSED_VOCAB_TILE)
+                    # Columns must be fully valid across the C->V crossing: the boundary
+                    # transports the full box and rejects a runtime-valued column extent.
+                    # The ragged tile's padding is cut off by the push below.
+                    mm_acc = pl.set_validshape(mm_acc, MATMUL_GROUP_ROWS, FUSED_VOCAB_TILE)
 
-            # WORKAROUND -- revert once a subview of a pl.aiv_shard result is legal
-            # (filed against ptoas). The shard cannot be sliced, so it is stored whole
-            # to GM and the per-owner pushes read slices back out.
-            # Race-free by construction: UP_DOWN gives each lane a disjoint row band
-            # that it both writes and reads, guarded by the SHARD_ROWS assert above.
-            for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                mm_shard = pl.aiv_shard(mm_acc)
-                lane_r0 = aiv_id * SHARD_ROWS
-                logits_shards[lane_r0 : lane_r0 + SHARD_ROWS, mm_o0 : mm_o0 + FUSED_VOCAB_TILE] = mm_shard
-                for owner_slot in pl.range(OWNERS_PER_LANE):
-                    owner_tp = aiv_id * OWNERS_PER_LANE + owner_slot
-                    src_r0 = aiv_id * SHARD_ROWS + owner_slot * MAX_LOGIT_ROWS
-                    # valid_shape rather than a narrower box: the box has to stay
-                    # static for the tile type, and a full-width push of the ragged
-                    # tile would run past this rank's slice of the shared window
-                    # into the next rank's. pl.min is inlined instead of reusing
-                    # mm_valid_n because a named cube-side scalar cannot be
-                    # materialized inside the AIV function.
-                    pld.tensor.remote_store(
-                        pl.slice(
-                            logits_shards,
-                            [MAX_LOGIT_ROWS, FUSED_VOCAB_TILE],
-                            [src_r0, mm_o0],
-                            valid_shape=[
-                                MAX_LOGIT_ROWS,
-                                pl.min(VOCAB_PER_TP - mm_o0, FUSED_VOCAB_TILE),
-                            ],
-                        ),
-                        logits_window,
-                        group_base + owner_tp,
-                        [0, vocab_base + mm_o0],
-                    )
+                    # WORKAROUND -- revert once a subview of a pl.aiv_shard result is legal
+                    # (filed against ptoas). The shard cannot be sliced, so it is stored whole
+                    # to GM and the per-owner pushes read slices back out.
+                    # Race-free by construction: UP_DOWN gives each lane a disjoint row band
+                    # that it both writes and reads, guarded by the SHARD_ROWS assert above.
+                    for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                        mm_shard = pl.aiv_shard(mm_acc)
+                        lane_r0 = aiv_id * SHARD_ROWS
+                        logits_shards[lane_r0 : lane_r0 + SHARD_ROWS, mm_o0 : mm_o0 + FUSED_VOCAB_TILE] = mm_shard
+                        for owner_slot in pl.range(OWNERS_PER_LANE):
+                            owner_tp = aiv_id * OWNERS_PER_LANE + owner_slot
+                            src_r0 = aiv_id * SHARD_ROWS + owner_slot * MAX_LOGIT_ROWS
+                            # valid_shape rather than a narrower box: the box has to stay
+                            # static for the tile type, and a full-width push of the ragged
+                            # tile would run past this rank's slice of the shared window
+                            # into the next rank's. pl.min is inlined instead of reusing
+                            # mm_valid_n because a named cube-side scalar cannot be
+                            # materialized inside the AIV function.
+                            pld.tensor.remote_store(
+                                pl.slice(
+                                    logits_shards,
+                                    [MAX_LOGIT_ROWS, FUSED_VOCAB_TILE],
+                                    [src_r0, mm_o0],
+                                    valid_shape=[
+                                        MAX_LOGIT_ROWS,
+                                        pl.min(VOCAB_PER_TP - mm_o0, FUSED_VOCAB_TILE),
+                                    ],
+                                ),
+                                logits_window,
+                                group_base + owner_tp,
+                                [0, vocab_base + mm_o0],
+                            )
 
-        # Notify folded into the push: each block signals every peer after its own
-        # stores, so a peer sees FUSED_LM_HEAD_CORES notifies per source per epoch.
-        for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-            for notify_pair in pl.range(OWNER_PAIRS):
-                owner_tp = notify_pair * AIV_LANES + aiv_id
-                if owner_tp != tp_rank:
-                    pld.system.notify(
-                        target=logits_done,
-                        peer=group_base + owner_tp,
-                        offsets=[tp_rank, 0],
-                        value=1,
-                        op=pld.NotifyOp.AtomicAdd,
-                    )
+            # Notify folded into the push: each block signals every peer after its own
+            # stores, so a peer sees FUSED_LM_HEAD_CORES notifies per source per epoch.
+            for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                for notify_pair in pl.range(OWNER_PAIRS):
+                    owner_tp = notify_pair * AIV_LANES + aiv_id
+                    if owner_tp != tp_rank:
+                        pld.system.notify(
+                            target=logits_done,
+                            peer=group_base + owner_tp,
+                            offsets=[tp_rank, 0],
+                            value=1,
+                            op=pld.NotifyOp.AtomicAdd,
+                        )
 
     # Keep the blocking wait behind the local logits push.
     with pl.at(
@@ -862,88 +895,92 @@ def _lm_head_with_greedy_partials(
 
     # Assemble full-vocabulary logits, same vocab-tile split. deps on _cwait_tid for
     # the peers' stores; our own tiles ride the local RAW edge on logits_window.
-    with pl.spmd(
-        LOGITS_COMM_BLOCKS, name_hint="lm_head_combine_gather", allow_early_resolve=True, deps=[_cwait_tid]
-    ) as _gather_tid:
-        gblk = pl.tile.get_block_idx()
-        running_scores = pl.tile.full(
-            [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.FP32, value=-3.4028234663852886e38
-        )
-        running_indices = pl.tile.full([COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=1073741824)
-        for src_tp in pl.range(TP_SIZE):
-            src_vocab_base = src_tp * VOCAB_PER_TP
-            for ob in pl.range(gblk, N_LOGITS_COMM_TILES, LOGITS_COMM_BLOCKS):
-                o0 = ob * LOGITS_COMM_TILE
-                lo = src_vocab_base + o0
-                scores = pl.load(
-                    logits_window,
-                    [0, lo],
-                    [COMBINE_ROW_TILE, LOGITS_COMM_TILE],
-                    valid_shape=[MAX_LOGIT_ROWS, LOGITS_COMM_TILE],
-                )
-                pl.store(scores, [0, lo], logits)
-                scores = pl.fillpad(scores, pad_value=pl.PadValue.zero)
-                scores = pl.set_validshape(scores, COMBINE_ROW_TILE, LOGITS_COMM_TILE)
-                reduce_tmp = pl.create_tile(
-                    [COMBINE_ROW_TILE, LOGITS_COMM_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
-                )
-                tile_maxima = pl.row_max(scores, reduce_tmp)
-                tile_indices = pl.row_argmax(scores, reduce_tmp)
-                score_zeros = pl.tile.full([COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.FP32, value=0.0)
-                index_zeros = pl.tile.full([COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
-                candidate_scores = pl.row_expand_add(score_zeros, tile_maxima)
-                candidate_indices = pl.add(
-                    pl.row_expand_add(index_zeros, tile_indices), pl.cast(lo, pl.INT32)
-                )
-                newer = pl.cmp(candidate_scores, running_scores, cmp_type=4)
-                select_tmp = pl.create_tile(
-                    [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
-                )
-                running_indices = pl.sel(newer, candidate_indices, running_indices, select_tmp)
-                running_scores = pl.maximum(running_scores, candidate_scores)
+    work_items = LOGITS_COMM_BLOCKS
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint='lm_head_combine_gather', allow_early_resolve=True, deps=[_cwait_tid]) as _gather_tid:
+        worker = pl.tile.get_block_idx()
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for gblk in pl.range(worker, work_items, worker_stride):
+            running_scores = pl.tile.full(
+                [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.FP32, value=-3.4028234663852886e38
+            )
+            running_indices = pl.tile.full([COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=1073741824)
+            for src_tp in pl.range(TP_SIZE):
+                src_vocab_base = src_tp * VOCAB_PER_TP
+                for stripe in pl.range((N_LOGITS_COMM_TILES + LOGITS_COMM_BLOCKS - 1) // LOGITS_COMM_BLOCKS):
+                    ob = gblk + stripe * LOGITS_COMM_BLOCKS
+                    if ob < N_LOGITS_COMM_TILES:
+                        o0 = ob * LOGITS_COMM_TILE
+                        lo = src_vocab_base + o0
+                        scores = pl.load(
+                            logits_window,
+                            [0, lo],
+                            [COMBINE_ROW_TILE, LOGITS_COMM_TILE],
+                            valid_shape=[MAX_LOGIT_ROWS, LOGITS_COMM_TILE],
+                        )
+                        pl.store(scores, [0, lo], logits)
+                        scores = pl.fillpad(scores, pad_value=pl.PadValue.zero)
+                        scores = pl.set_validshape(scores, COMBINE_ROW_TILE, LOGITS_COMM_TILE)
+                        reduce_tmp = pl.create_tile(
+                            [COMBINE_ROW_TILE, LOGITS_COMM_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                        )
+                        tile_maxima = pl.row_max(scores, reduce_tmp)
+                        tile_indices = pl.row_argmax(scores, reduce_tmp)
+                        score_zeros = pl.tile.full([COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.FP32, value=0.0)
+                        index_zeros = pl.tile.full([COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+                        candidate_scores = pl.row_expand_add(score_zeros, tile_maxima)
+                        candidate_indices = pl.add(
+                            pl.row_expand_add(index_zeros, tile_indices), pl.cast(lo, pl.INT32)
+                        )
+                        newer = pl.cmp(candidate_scores, running_scores, cmp_type=4)
+                        select_tmp = pl.create_tile(
+                            [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
+                        )
+                        running_indices = pl.sel(newer, candidate_indices, running_indices, select_tmp)
+                        running_scores = pl.maximum(running_scores, candidate_scores)
 
-            if LOGITS_COMM_TAIL != 0:
-                if gblk == LOGITS_TAIL_BLOCK:
-                    tail_o0 = N_LOGITS_COMM_TILES * LOGITS_COMM_TILE
-                    tl = src_vocab_base + tail_o0
-                    tail_scores = pl.load(
-                        logits_window,
-                        [0, tl],
-                        [COMBINE_ROW_TILE, LOGITS_COMM_TAIL],
-                        valid_shape=[MAX_LOGIT_ROWS, LOGITS_COMM_TAIL],
-                    )
-                    pl.store(tail_scores, [0, tl], logits)
-                    tail_scores = pl.fillpad(tail_scores, pad_value=pl.PadValue.zero)
-                    tail_scores = pl.set_validshape(tail_scores, COMBINE_ROW_TILE, LOGITS_COMM_TAIL)
-                    tail_reduce_tmp = pl.create_tile(
-                        [COMBINE_ROW_TILE, LOGITS_COMM_TAIL], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
-                    )
-                    tail_tile_maxima = pl.row_max(tail_scores, tail_reduce_tmp)
-                    tail_tile_indices = pl.row_argmax(tail_scores, tail_reduce_tmp)
-                    tail_score_zeros = pl.tile.full(
-                        [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.FP32, value=0.0
-                    )
-                    tail_index_zeros = pl.tile.full(
-                        [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0
-                    )
-                    tail_candidate_scores = pl.row_expand_add(tail_score_zeros, tail_tile_maxima)
-                    tail_candidate_indices = pl.add(
-                        pl.row_expand_add(tail_index_zeros, tail_tile_indices), pl.cast(tl, pl.INT32)
-                    )
-                    tail_newer = pl.cmp(tail_candidate_scores, running_scores, cmp_type=4)
-                    tail_select_tmp = pl.create_tile(
-                        [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
-                    )
-                    running_indices = pl.sel(
-                        tail_newer, tail_candidate_indices, running_indices, tail_select_tmp
-                    )
-                    running_scores = pl.maximum(running_scores, tail_candidate_scores)
+                if LOGITS_COMM_TAIL != 0:
+                    if gblk == LOGITS_TAIL_BLOCK:
+                        tail_o0 = N_LOGITS_COMM_TILES * LOGITS_COMM_TILE
+                        tl = src_vocab_base + tail_o0
+                        tail_scores = pl.load(
+                            logits_window,
+                            [0, tl],
+                            [COMBINE_ROW_TILE, LOGITS_COMM_TAIL],
+                            valid_shape=[MAX_LOGIT_ROWS, LOGITS_COMM_TAIL],
+                        )
+                        pl.store(tail_scores, [0, tl], logits)
+                        tail_scores = pl.fillpad(tail_scores, pad_value=pl.PadValue.zero)
+                        tail_scores = pl.set_validshape(tail_scores, COMBINE_ROW_TILE, LOGITS_COMM_TAIL)
+                        tail_reduce_tmp = pl.create_tile(
+                            [COMBINE_ROW_TILE, LOGITS_COMM_TAIL], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                        )
+                        tail_tile_maxima = pl.row_max(tail_scores, tail_reduce_tmp)
+                        tail_tile_indices = pl.row_argmax(tail_scores, tail_reduce_tmp)
+                        tail_score_zeros = pl.tile.full(
+                            [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.FP32, value=0.0
+                        )
+                        tail_index_zeros = pl.tile.full(
+                            [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0
+                        )
+                        tail_candidate_scores = pl.row_expand_add(tail_score_zeros, tail_tile_maxima)
+                        tail_candidate_indices = pl.add(
+                            pl.row_expand_add(tail_index_zeros, tail_tile_indices), pl.cast(tl, pl.INT32)
+                        )
+                        tail_newer = pl.cmp(tail_candidate_scores, running_scores, cmp_type=4)
+                        tail_select_tmp = pl.create_tile(
+                            [COMBINE_ROW_TILE, SAMPLED_IDS_PAD], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
+                        )
+                        running_indices = pl.sel(
+                            tail_newer, tail_candidate_indices, running_indices, tail_select_tmp
+                        )
+                        running_scores = pl.maximum(running_scores, tail_candidate_scores)
 
-        partial_row = gblk * MAX_LOGIT_ROWS
-        running_scores = pl.set_validshape(running_scores, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD)
-        pl.store(running_scores, [partial_row, 0], greedy_scores)
-        running_indices = pl.set_validshape(running_indices, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD)
-        pl.store(running_indices, [partial_row, 0], greedy_indices)
+            partial_row = gblk * MAX_LOGIT_ROWS
+            running_scores = pl.set_validshape(running_scores, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD)
+            pl.store(running_scores, [partial_row, 0], greedy_scores)
+            running_indices = pl.set_validshape(running_indices, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD)
+            pl.store(running_indices, [partial_row, 0], greedy_indices)
 
     # Every local wait has observed all current-round peer notifies before the
     # logits gather can complete. Clear only this rank's counters so a retained
@@ -1169,7 +1206,8 @@ def build_tensor_specs_sampling(temperature=None, top_k=None):
             logits[3].fill_(-1.0)
             logits[3, [17, 60000, VOCAB - 1]] = 1.0
         if SAMPLE_ROWS > 4:
-            logits[4, 42] = 20.0
+            logits[4].fill_(-1.0)
+            logits[4, [7, 6471]] = 20.0
         if SAMPLE_ROWS > 5:
             logits[5, 0:1200] = 10.0
         if SAMPLE_ROWS > 6:
@@ -1469,34 +1507,43 @@ def validate_sampling():
 
         def overflow_logits():
             logits = torch.full((SAMPLE_ROWS, VOCAB), -3.0e38, dtype=torch.float32)
-            logits[0::4] = 0.0
-            logits[0::4, 7] = 3.0e38
-            logits[0::4, 9] = 3.0e38
-            logits[1::4, 9] = -torch.finfo(torch.float32).max / 2
-            logits[3::4] = 0.0
+            logits[0::5] = 0.0
+            logits[0::5, 7] = 3.0e38
+            logits[0::5, 9] = 3.0e38
+            logits[1::5, 9] = -torch.finfo(torch.float32).max / 2
+            logits[3::5] = 0.0
             for start in (0, SAMPLE_ROW_WIDTH_TILE):
-                logits[3::4, start + 7] = 3.0e38
-                logits[3::4, start + 9] = torch.finfo(torch.float32).max / 2
+                logits[3::5, start + 7] = 3.0e38
+                logits[3::5, start + 9] = torch.finfo(torch.float32).max / 2
+            logits[4::5].fill_(-torch.inf)
+            logits[4::5, 7] = -torch.finfo(torch.float32).max
             return logits
 
         def overflow_top_ks():
             top_ks = torch.ones(SAMPLE_ROWS, dtype=torch.int32)
-            top_ks[3::4] = 2
+            top_ks[3::5] = 2
             return top_ks
+
+        def overflow_temperatures():
+            temperatures = torch.full((SAMPLE_ROWS,), 0.5, dtype=torch.float32)
+            temperatures[4::5] = 0.0
+            return temperatures
 
         def golden_overflow(tensors):
             tensors["sampled_ids"].zero_()
-            tensors["sampled_ids"][0::4, 0] = 7
-            tensors["sampled_ids"][1::4, 0] = 9
-            tensors["sampled_ids"][3::4, 0] = 7
+            tensors["sampled_ids"][0::5, 0] = 7
+            tensors["sampled_ids"][1::5, 0] = 9
+            tensors["sampled_ids"][3::5, 0] = 7
+            tensors["sampled_ids"][4::5, 0] = 7
             tensors["retained"].zero_()
-            tensors["retained"][0::4, 0] = 1
-            tensors["retained"][1::4, 1] = 1
-            tensors["retained"][3::4, 0] = 1
-            tensors["retained"][3::4, 2] = 1
+            tensors["retained"][0::5, 0] = 1
+            tensors["retained"][1::5, 1] = 1
+            tensors["retained"][3::5, 0] = 1
+            tensors["retained"][3::5, 2] = 1
 
         specs = build_tensor_specs_sampling(temperature=0.5, top_k=1)
-        overrides = {"logits": overflow_logits, "top_ks": overflow_top_ks}
+        overrides = {"logits": overflow_logits, "top_ks": overflow_top_ks,
+                     "temperatures": overflow_temperatures}
         specs = [replace(spec, init_value=overrides[spec.name]) if spec.name in overrides else spec for spec in specs]
         result = run(
             fn=sample_overflow_test,
@@ -1598,4 +1645,5 @@ if __name__ == "__main__":
             "sampling": {"--temperature", "--top-k", "--enable-l2-swimlane"},
         },
         default_options={"lm": {"--golden-data"}},
+        abbreviated_options={"--num-tokens", "--runtime-dir", "--dump-passes", "--enable-chip-swimlane"},
     )

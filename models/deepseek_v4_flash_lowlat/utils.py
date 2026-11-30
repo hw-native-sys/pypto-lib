@@ -38,6 +38,7 @@ else:
 
 def run_operator_validations(
     cases, *, single_device=(), automatic=None, standalone_options=None, default_options=None,
+    abbreviated_options=(),
 ):
     """Preserve standalone component cases and route the CI device assignment."""
     import argparse
@@ -49,8 +50,17 @@ def run_operator_validations(
     )
     selector.add_argument("--operator", choices=tuple(cases), help="Select one standalone validation case")
     selected, remaining = selector.parse_known_args()
+    default_options = default_options or {}
+    if abbreviated_options:
+        known = set().union(*(standalone_options or {}).values(), *default_options.values())
+        for index, arg in enumerate(remaining):
+            name, delimiter, value = arg.partition("=")
+            if not name.startswith("--") or name in known:
+                continue
+            matches = [flag for flag in known if flag.startswith(name)]
+            if len(matches) == 1 and matches[0] in abbreviated_options:
+                remaining[index] = matches[0] + delimiter + value
     if selected.operator is None and standalone_options:
-        default_options = default_options or {}
         option_names = {arg.partition("=")[0] for arg in remaining if arg.startswith("--")}
         known = set().union(*standalone_options.values(), *default_options.values())
         recognized = option_names & known
@@ -74,6 +84,8 @@ def run_operator_validations(
     if any(arg in ("-h", "--help") for arg in remaining):
         selector.print_help()
         return
+    if any(arg.partition("=")[0] in ("--golden-data", "--runtime-dir") for arg in remaining):
+        selector.error("Operator-specific replay requires --operator when no case is selected")
 
     device_parser = argparse.ArgumentParser(add_help=False)
     device_parser.add_argument("-d", "--device")

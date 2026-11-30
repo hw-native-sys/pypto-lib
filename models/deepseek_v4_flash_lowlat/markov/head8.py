@@ -45,13 +45,16 @@ def publish_base_rows(
     """Call on the existing rank-zero request owner at the head producer."""
     selected = pl.create_tensor([ROWS,D],dtype=pl.BF16)
     seed = pl.create_tensor([1,8],dtype=pl.INT64)
-    with pl.spmd(ROWS,name_hint="head8_select_logit_rows", allow_early_resolve=True,deps=[normalized_ready]) as data:
-        row = pl.tile.get_block_idx()
-        source = pl.read(logit_row_indices,[row])
-        selected[row:row+1,:] = pl.full([1,D],dtype=pl.BF16,value=0.0)
-        if source >= 0:
-            used = pl.min(pl.cast(source, pl.INDEX), written_rows - 1)
-            selected[row:row+1,:] = normalized_head[used:used+1,:]
+    workers = pl.min(ROWS, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers,name_hint="head8_select_logit_rows", allow_early_resolve=True,deps=[normalized_ready]) as data:
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for row in pl.range(worker, ROWS, stride):
+            source = pl.read(logit_row_indices,[row])
+            selected[row:row+1,:] = pl.full([1,D],dtype=pl.BF16,value=0.0)
+            if source >= 0:
+                used = pl.min(pl.cast(source, pl.INDEX), written_rows - 1)
+                selected[row:row+1,:] = normalized_head[used:used+1,:]
     with pl.at(level=pl.Level.CORE_GROUP,name_hint="head8_select_seed", allow_early_resolve=True,deps=[normalized_ready]) as seeded:
         token = pl.read(last_sampled, [0])
         for col in pl.range(8):
@@ -59,14 +62,17 @@ def publish_base_rows(
         pl.write(seed,[0,0],token)
         pl.system.cacheinvalid()
         pl.system.fence()
-    with pl.spmd(RANKS,name_hint="head8_publish_input", allow_early_resolve=True,deps=[data,seeded]) as sent:
-        peer = pl.tile.get_block_idx()
-        pld.tensor.put(dst=hidden_window,peer=peer,src=selected,dst_offsets=[slot*M_TILE,0],
-                       src_offsets=[0,0],shape=[ROWS,D],chunk_rows=1,chunk_cols=1024,pipeline=True)
-        pld.tensor.put(dst=seed_window,peer=peer,src=seed,dst_offsets=[slot,0],
-                       src_offsets=[0,0],shape=[1,8])
-        pld.system.notify(target=ready_epoch,peer=peer,offsets=[slot,0],
-                          value=pl.read(phase_epoch,[0]),op=pld.NotifyOp.Set)
+    workers = pl.min(RANKS, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers,name_hint="head8_publish_input", allow_early_resolve=True,deps=[data,seeded]) as sent:
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for peer in pl.range(worker, RANKS, stride):
+            pld.tensor.put(dst=hidden_window,peer=peer,src=selected,dst_offsets=[slot*M_TILE,0],
+                           src_offsets=[0,0],shape=[ROWS,D],chunk_rows=1,chunk_cols=1024,pipeline=True)
+            pld.tensor.put(dst=seed_window,peer=peer,src=seed,dst_offsets=[slot,0],
+                           src_offsets=[0,0],shape=[1,8])
+            pld.system.notify(target=ready_epoch,peer=peer,offsets=[slot,0],
+                              value=pl.read(phase_epoch,[0]),op=pld.NotifyOp.Set)
     return sent
 
 
@@ -137,8 +143,10 @@ def m8_verify_local_steps(
     for step in pl.range(STEPS):
         embedding = embedding_rows[step:step + 1, :]
         winners = pl.create_tensor([CHUNKS_PER_SHARD, PAIR_ROW], dtype=pl.FP32)
+        # The native parent reserves its audited FIFO width. Its dispatch
+        # independently caps the physical launch and the kernel uses that stride.
         scored = score_shard_chunks(embedding, local, w2, winners, active,
-                                    start, pl.cast(step, pl.INT32), previous)
+                                    start, pl.cast(step, pl.INT32), previous, True)
         previous = m8_fused_local_step(winners, active, candidates, arrivals,
                                         phase_epoch, rank, slot, step, scored, ids, w1, embedding_rows)
     return previous

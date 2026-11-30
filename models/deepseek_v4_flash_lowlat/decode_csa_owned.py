@@ -10,6 +10,18 @@
 """CSA decode with per-rank token shards and output-projection group banks."""
 
 
+# Validate the CLI geometry before the indexer specialization imports it.
+if __name__ == "__main__":
+    import sys
+    from models.deepseek_v4_flash_lowlat.config import FLASH, _parse_int_argv
+
+    capacity = _parse_int_argv("--max-seq-len", FLASH.max_position_embeddings)
+    score_rows = capacity // 4
+    if score_rows != 4096 and (score_rows < 8192 or score_rows % 8192):
+        sys.exit("Owned CSA requires a 4096-entry indexer score row or a multiple of 8192 entries "
+                 "(use --max-seq-len 16384 or a multiple of 32768).")
+
+
 if __package__:
     from .qkv_proj_rope import prepare_qkv_rope_metadata
 else:
@@ -215,6 +227,47 @@ def prepare_csa_metadata(freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.B
     prepare_indexer_rope_indices(idx_rope_swap_idx)
 
 
+@pl.jit.inline(auto_scope=False)
+def csa_owned_choice(
+    positions: pl.Tensor[[T], pl.INT32],
+    kv_lengths: pl.Tensor[[B], pl.INT32],
+):
+    eligible = pl.cast(0, pl.INT32)
+    if B == 1 and S == 6 and GROUPS_PER_RANK == 1 and INDEXER_SCORE_LEN > 4096:
+        eligible = pl.cast(1, pl.INT32)
+        end = pl.read(kv_lengths, [0]) // COMPRESS_RATIO
+        for row in pl.unroll(T):
+            visible = pl.min(end, (pl.read(positions, [row]) + 1) // COMPRESS_RATIO)
+            if visible <= 2 * TOPK_RUN_SCORES or visible > 3 * TOPK_RUN_SCORES:
+                eligible = pl.cast(0, pl.INT32)
+    return eligible
+
+
+@pl.jit.inline(auto_scope=False)
+def validate_csa_transport(
+    local_choice: pl.Scalar[pl.INT32],
+    signals: pld.DistributedTensor[[12, 32], pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+):
+    # Column 16 is a separate cache line from the owned-ID arrivals in column 0.
+    choice = pl.create_tensor([1], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="publish_csa_test_choice") as sent:
+        for peer in pl.range(OPROJ_N_RANKS):
+            pld.system.notify(target=signals, peer=peer, offsets=[rank, 16],
+                              value=local_choice + 1, op=pld.NotifyOp.Set)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="wait_csa_test_choices", deps=[sent]) as ready:
+        for peer in pl.range(OPROJ_N_RANKS):
+            pld.system.defer_wait(signal=signals, offsets=[peer, 16], expected=1, cmp=pld.WaitCmp.Ge)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="read_csa_test_choice", deps=[ready]):
+        pl.system.cacheinvalid()
+        all_eligible = pl.cast(1, pl.INT32)
+        for peer in pl.range(OPROJ_N_RANKS):
+            if pl.read(signals, [peer, 16]) != 2:
+                all_eligible = pl.cast(0, pl.INT32)
+        pl.write(choice, [0], all_eligible)
+    return choice
+
+
 @pl.jit.inline
 def attention_csa_packed(
     x_hc: pl.Tensor[[T, HC_MULT, D], pl.FP32],
@@ -289,6 +342,7 @@ def attention_csa_packed(
     out_rope_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
     out_rope_swap_idx: pl.Tensor[[CSA_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
     idx_rope_swap_idx: pl.Tensor[[IDX_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
+    packed_choice: pl.Scalar[pl.INT32],
     fixed_native_score: pl.constexpr,
 ) -> pl.Scalar[pl.TASK_ID]:
     (x_normed, q, qr, qr_scale, position_ids_bsd, idx_slot_mapping_bsd, inner_state_slot_mapping_bsd, idx_kv_unused, rms_tid, late_dep, q_push_tid) = prepare_csa_packed(
@@ -301,15 +355,7 @@ def attention_csa_packed(
         post_t, comb_t, q_window, q_signal, my_rank, tok_epoch,
         q_rope_cos_il, q_rope_sin_signed, q_rope_swap_idx, True,
     )
-    packed_ok=pl.cast(0,pl.INT32)
-    if B==1 and S==6 and GROUPS_PER_RANK==1 and INDEXER_SCORE_LEN>4096:
-        packed_ok=pl.cast(1,pl.INT32)
-        end=pl.read(kv_seq_lens,[0])//4
-        for row in pl.unroll(T):
-            v=pl.min(end,(pl.read(position_ids_bsd,[0,row])+1)//4)
-            if v<=2*TOPK_RUN_SCORES or v>3*TOPK_RUN_SCORES:
-                packed_ok=pl.cast(0,pl.INT32)
-    if packed_ok!=0:
+    if B == 1 and S == 6 and GROUPS_PER_RANK == 1 and INDEXER_SCORE_LEN > 4096 and packed_choice != 0:
         leaf_pairs=pl.create_tensor([T*TOPK_ARENA_ROWS,TOPK_PAIR_WIDTH],dtype=pl.FP32)
         original_score=pl.create_tensor([B,S,INDEXER_SCORE_LEN],dtype=pl.FP32)
         indexer_original_leaves(
@@ -451,6 +497,7 @@ def attention_csa(
     out_rope_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
     out_rope_swap_idx: pl.Tensor[[CSA_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
     idx_rope_swap_idx: pl.Tensor[[IDX_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
+    packed_choice: pl.Scalar[pl.INT32],
     fixed_native_score: pl.constexpr,
 ):
     """CSA layer whose attention is token-sharded and projection group-sharded.
@@ -530,6 +577,7 @@ def attention_csa(
         out_rope_sin_signed,
         out_rope_swap_idx,
         idx_rope_swap_idx,
+        packed_choice,
         fixed_native_score,
     )
     o_proj_hc_core(
@@ -677,6 +725,11 @@ def attention_csa_test(
         out_rope_swap_idx,
         idx_rope_swap_idx,
     )
+    packed_choice = pl.cast(0, pl.INT32)
+    if B == 1 and S == 6 and GROUPS_PER_RANK == 1 and INDEXER_SCORE_LEN > 4096:
+        local_choice = csa_owned_choice(position_ids, kv_seq_lens)
+        agreed = validate_csa_transport(local_choice, idx_owned_ready, my_rank)
+        packed_choice = pl.read(agreed, [0])
     attention_csa(
         x_hc,
         gate_w,
@@ -749,9 +802,15 @@ def attention_csa_test(
         out_rope_sin_signed,
         out_rope_swap_idx,
         idx_rope_swap_idx,
+        packed_choice,
         False,
     )
     clear_csa_oproj_signals(x_out, reduce_signal, sync_signal, q_signal, o_signal, idx_owned_ready)
+    if B == 1 and S == 6 and GROUPS_PER_RANK == 1 and INDEXER_SCORE_LEN > 4096:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_csa_test_choices"):
+            _completed = pl.read(x_out, [0, 0, 0])
+            for peer in pl.range(OPROJ_N_RANKS):
+                pl.write(idx_owned_ready, [peer, 16], pl.const(0, pl.INT32))
     return x_out
 
 
@@ -1620,9 +1679,6 @@ if __name__ == "__main__":
                         default=",".join(str(i) for i in range(OPROJ_N_RANKS)),
                         help=f"comma-separated device ids; need at least {OPROJ_N_RANKS}")
     parser.add_argument("--start-pos", type=int, default=None)
-    parser.add_argument("--pre-sync", action="store_true", default=False,
-                        help="Emit a leading barrier so host dispatch skew is absorbed "
-                             "before the measured layer instead of inside the reduce.")
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0,
                         choices=(0, 1, 2, 4))
     parser.add_argument("--golden-data", type=str, default=None)

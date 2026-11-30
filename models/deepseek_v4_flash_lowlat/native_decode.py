@@ -75,6 +75,7 @@ from .decode_csa_owned import (
     clear_csa_oproj_signals,
     TOK_Q_ROWS,
     TOK_O_COLS,
+    csa_owned_choice,
 )
 from .config import FLASH as MODEL_CONFIG, _parse_int_argv
 from .decode_prepare import N_CACHE_GROUPS, build_decode_metadata
@@ -83,7 +84,7 @@ from .tp_embedding import (
     clear_embedding_signals,
     tp_lookup_embedding_hc,
 )
-from .target_state import device_input_bridge
+from .target_state import device_input_bridge_with_choice
 from .target_state import device_commit_inline
 from .target_state import publish_next_request_state
 from .moe import (
@@ -264,6 +265,7 @@ def decode_fwd(
     lm_head_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
     num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
+    csa_transport: pl.Tensor[[1], pl.INT32],
 ):
     swa_cos_profile: pl.Tensor[[1, MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16] = pl.slice(
         freqs_cos, [1, MAX_SEQ_LEN, ROPE_HEAD_DIM], [0, 0, 0]
@@ -838,6 +840,7 @@ def decode_fwd(
                 fwd_csa_out_rope_sin_signed,
                 fwd_csa_out_rope_swap_idx,
                 fwd_csa_idx_rope_swap_idx,
+                pl.read(csa_transport, [0]),
                 True,
             )
         with pl.scope():
@@ -1262,6 +1265,7 @@ def decode_fwd(
             fwd_csa_out_rope_sin_signed,
             fwd_csa_out_rope_swap_idx,
             fwd_csa_idx_rope_swap_idx,
+            pl.read(csa_transport, [0]),
             True,
         )
     with pl.scope():
@@ -1460,7 +1464,11 @@ def s6_prepared(
     request_snapshot: pl.Tensor[[4], pl.INT64],
 ):
     bridge_local_ids = pl.create_tensor([T], dtype=pl.INT64)
-    bridge_local_ids, bridge_input_ready = device_input_bridge(
+    local_csa_choice = pl.cast(0, pl.INT32)
+    if my_rank == 0:
+        local_csa_choice = csa_owned_choice(position_ids, kv_seq_lens)
+    shared_csa_choice = pl.create_tensor([1], dtype=pl.INT32)
+    bridge_local_ids, bridge_input_ready = device_input_bridge_with_choice(
         input_ids,
         bridge_markov_ids,
         bridge_epoch,
@@ -1470,6 +1478,7 @@ def s6_prepared(
         bridge_ready_signal,
         my_rank,
         pl.const(N_RANKS, pl.INT32),
+        local_csa_choice, shared_csa_choice,
     )
     ori_slot_mapping = pl.create_tensor([T], dtype=pl.INT64)
     swa_slot_mapping = pl.create_tensor([T], dtype=pl.INT64)
@@ -1610,6 +1619,7 @@ def s6_prepared(
         lm_head_logits_done,
         num_tokens_per_owner,
         my_rank,
+        shared_csa_choice,
     )
     commit_ack_tid = bridge_input_ready
     if my_rank == 0:
@@ -1817,6 +1827,9 @@ def l2_decode_fwd(
     )
     x_hc = pl.create_tensor([T, HC_MULT, D], dtype=pl.FP32)
     tp_lookup_embedding_hc(input_ids, embed_weight, x_hc, embed_window, embed_signal, my_rank)
+    fallback_transport = pl.create_tensor([1], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="init_csa_fallback_choice"):
+        pl.write(fallback_transport, [0], pl.const(0, pl.INT32))
     result, _moe_cleanup, _oproj_cleanup, _lm_cleanup = decode_fwd(
         hc_attn_fn,
         hc_attn_scale,
@@ -1922,6 +1935,7 @@ def l2_decode_fwd(
         lm_head_logits_done,
         num_tokens_per_owner,
         my_rank,
+        fallback_transport,
     )
     clear_embedding_signals(result, embed_signal)
     return result

@@ -16,7 +16,7 @@ from .target_commit import device_commit_inline as device_commit_inline
 
 
 @pl.jit.inline(auto_scope=False)
-def device_input_bridge(
+def device_input_bridge_with_choice(
     anchor_input: pl.Tensor[[6], pl.INT64],
     markov_ids: pl.Tensor[[5], pl.INT32],
     expected_epoch: pl.Tensor[[1], pl.INT32],
@@ -26,6 +26,8 @@ def device_input_bridge(
     ready_signal: pld.DistributedTensor[[1], pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     peers: pl.Scalar[pl.INT32],
+    csa_choice: pl.Scalar[pl.INT32],
+    observed_choice: pl.Tensor[[1], pl.INT32],
 ):
     packed = pl.create_tensor([8], dtype=pl.INT64)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="bridge_compose_publish") as publish_tid:
@@ -36,7 +38,7 @@ def device_input_bridge(
                 token = pl.read(markov_ids, [k])
                 pl.write(packed, [k + 1], pl.cast(token, pl.INT64))
             pl.write(packed, [6], pl.cast(epoch, pl.INT64))
-            pl.write(packed, [7], pl.cast(0, pl.INT64))
+            pl.write(packed, [7], pl.cast(csa_choice, pl.INT64))
             # Scalar GM stores use D-cache; publish before MTE2 TPUT reads.
             pl.system.cacheinvalid()
             pl.system.fence()
@@ -58,7 +60,27 @@ def device_input_bridge(
         for token in pl.range(6):
             pl.write(prepared_ids, [token], pl.read(ids_window, [token]))
         pl.write(observed_epoch, [0], pl.cast(pl.read(ids_window, [6]), pl.INT32))
+        pl.write(observed_choice, [0], pl.cast(pl.read(ids_window, [7]), pl.INT32))
     return prepared_ids, ready_tid
+
+
+@pl.jit.inline(auto_scope=False)
+def device_input_bridge(
+    anchor_input: pl.Tensor[[6], pl.INT64],
+    markov_ids: pl.Tensor[[5], pl.INT32],
+    expected_epoch: pl.Tensor[[1], pl.INT32],
+    prepared_ids: pl.Tensor[[6], pl.INT64],
+    observed_epoch: pl.Tensor[[1], pl.INT32],
+    ids_window: pld.DistributedTensor[[8], pl.INT64],
+    ready_signal: pld.DistributedTensor[[1], pl.INT32],
+    my_rank: pl.Scalar[pl.INT32],
+    peers: pl.Scalar[pl.INT32],
+):
+    choice = pl.create_tensor([1], dtype=pl.INT32)
+    return device_input_bridge_with_choice(
+        anchor_input, markov_ids, expected_epoch, prepared_ids, observed_epoch,
+        ids_window, ready_signal, my_rank, peers, pl.const(0, pl.INT32), choice,
+    )
 
 
 @pl.jit.inline(auto_scope=False)

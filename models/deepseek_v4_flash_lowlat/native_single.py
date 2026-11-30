@@ -357,6 +357,7 @@ def l2_decode_fwd(
         lm_head_logits_done,
         num_tokens_per_owner,
         my_rank,
+        position_ids,  # The single-token specialization cannot select owned CSA.
     )
     clear_embedding_signals(result, embed_signal)
     return result

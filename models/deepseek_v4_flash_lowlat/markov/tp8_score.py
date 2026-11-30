@@ -36,17 +36,22 @@ def score_shard_chunks(
     vocab_start: pl.Scalar[pl.INT32],
     step: pl.Scalar[pl.INT32],
     base_ready: pl.Scalar[pl.TASK_ID],
+    fixed_native_scratch: pl.constexpr,
 ):
     """Replace a full vocabulary scan with 63 or 64 exact chunk maxima."""
+    workers = pl.const(BLOCKS, pl.INDEX)
+    if not fixed_native_scratch:
+        workers = pl.min(workers, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
     with pl.spmd(
-        BLOCKS, name_hint="markov_shard_bias_argmax", allow_early_resolve=True, deps=[base_ready],
+        workers, name_hint="markov_shard_bias_argmax", allow_early_resolve=True, deps=[base_ready],
         optimizations=[pl.cross_core_slot(slot_num=2)],
     ) as scored:
         pl.set_cache_policy(w2, pl.CachePolicy.BYPASS)
         part = pl.tile.get_block_idx()
         embed = pl.slice(embedding, [MARKOV_M_TILE, DSPARK_MARKOV_RANK], [0, 0],
                          valid_shape=[1, DSPARK_MARKOV_RANK])
-        for chunk in pl.range(part, active_chunks, BLOCKS):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for chunk in pl.range(part, active_chunks, stride):
             start = chunk * VOCAB_CHUNK
             weight = pl.slice(w2, [VOCAB_CHUNK, DSPARK_MARKOV_RANK], [start, 0])
             bias = pl.matmul(embed, weight, b_trans=True, out_dtype=pl.FP32)
@@ -80,7 +85,7 @@ def score_shard(
     """Replace a full vocabulary scan with 63 or 64 exact chunk maxima."""
     winners = pl.create_tensor([CHUNKS_PER_SHARD, PAIR_ROW], dtype=pl.FP32)
     scored = score_shard_chunks(embedding, base_logits, w2, winners, active_chunks,
-                                vocab_start, step, base_ready)
+                                vocab_start, step, base_ready, False)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="markov_shard_fold", deps=[scored]) as local_ready:
         best_score = pl.read(winners, [0, 0])
         best_id = pl.read(winners, [0, 1])

@@ -183,16 +183,20 @@ def prepare_hca_metadata(freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.B
                 rope_cos_t[t:t + 1, 0:ROPE_HEAD_DIM] = pl.cast(step_cos_row, target_type=pl.BF16, mode='rint')
                 rope_sin_t[t:t + 1, 0:ROPE_HEAD_DIM] = pl.cast(step_sin_row, target_type=pl.BF16, mode='rint')
     rope_interleave(cmp_cos, cmp_sin, cmp_cos_il, cmp_sin_signed, ROWS=-1)
-    for length_block in pl.spmd((T + HCA_LENGTH_TOKEN_TILE - 1) // HCA_LENGTH_TOKEN_TILE, name_hint='hca_lengths', allow_early_resolve=True):
-        length_t0 = length_block * HCA_LENGTH_TOKEN_TILE
-        for length_dt in pl.range(HCA_LENGTH_TOKEN_TILE):
-            length_t = length_t0 + length_dt
-            if length_t < T:
-                length_b = length_t // S
-                length_pos = pl.read(position_ids, [length_t])
-                length_kv = pl.read(kv_seq_lens, [length_b])
-                length_valid = pl.min(HCA_TOPK_LIMIT, pl.min((length_pos + 1) // COMPRESS_RATIO, length_kv // COMPRESS_RATIO))
-                pl.write(cmp_seq_lens, [length_t], pl.cast(pl.max(length_valid, 0), pl.INT32))
+    work_items = (T + HCA_LENGTH_TOKEN_TILE - 1) // HCA_LENGTH_TOKEN_TILE
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='hca_lengths', allow_early_resolve=True):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for length_block in pl.range(worker, work_items, worker_stride):
+            length_t0 = length_block * HCA_LENGTH_TOKEN_TILE
+            for length_dt in pl.range(HCA_LENGTH_TOKEN_TILE):
+                length_t = length_t0 + length_dt
+                if length_t < T:
+                    length_b = length_t // S
+                    length_pos = pl.read(position_ids, [length_t])
+                    length_kv = pl.read(kv_seq_lens, [length_b])
+                    length_valid = pl.min(HCA_TOPK_LIMIT, pl.min((length_pos + 1) // COMPRESS_RATIO, length_kv // COMPRESS_RATIO))
+                    pl.write(cmp_seq_lens, [length_t], pl.cast(pl.max(length_valid, 0), pl.INT32))
     prepare_qkv_rope_metadata(rope_cos_t, rope_sin_t, q_rope_cos_il, q_rope_sin_signed, q_rope_swap_idx)
     prepare_hca_output_rope(rope_cos_t, rope_sin_t, out_rope_cos_il, out_rope_sin_signed, out_rope_swap_idx)
 
@@ -297,21 +301,21 @@ def attention_hca(
 
     ori_block_num = pl.tensor.dim(kv_cache, 0)
     kv_cache_flat = pl.reshape(kv_cache, [ori_block_num * BLOCK_SIZE, HEAD_DIM])
-    for wb_blk in pl.spmd(
-        (T + HCA_WB_TOKEN_TILE - 1) // HCA_WB_TOKEN_TILE,
-        name_hint="hca_cache_writeback",
-        allow_early_resolve=True,
-    ):
-        wb_t0 = wb_blk * HCA_WB_TOKEN_TILE
-        for write_dt in pl.range(HCA_WB_TOKEN_TILE):
-            write_t = wb_t0 + write_dt
-            if write_t < T:
-                write_row_i64 = pl.read(ori_slot_mapping, [write_t])
-                if write_row_i64 >= 0:
-                    write_row = pl.cast(write_row_i64, pl.INDEX)
-                    kv_cache_flat[write_row : write_row + 1, 0:HEAD_DIM] = kv[
-                        write_t : write_t + 1, 0:HEAD_DIM
-                    ]
+    work_items = (T + HCA_WB_TOKEN_TILE - 1) // HCA_WB_TOKEN_TILE
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint='hca_cache_writeback', allow_early_resolve=True):
+        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for wb_blk in pl.range(worker, work_items, worker_stride):
+            wb_t0 = wb_blk * HCA_WB_TOKEN_TILE
+            for write_dt in pl.range(HCA_WB_TOKEN_TILE):
+                write_t = wb_t0 + write_dt
+                if write_t < T:
+                    write_row_i64 = pl.read(ori_slot_mapping, [write_t])
+                    if write_row_i64 >= 0:
+                        write_row = pl.cast(write_row_i64, pl.INDEX)
+                        kv_cache_flat[write_row : write_row + 1, 0:HEAD_DIM] = kv[
+                            write_t : write_t + 1, 0:HEAD_DIM
+                        ]
 
     x_normed_bsd = pl.reshape(x_normed, [B, S, D])
     cmp_kv_proj = pl.create_tensor([B, S, HEAD_DIM], dtype=pl.FP32)
@@ -412,7 +416,7 @@ def attention_hca_test(
     ]],
     compress_state_block_table: pl.Tensor[[B, COMPRESS_STATE_MAX_BLOCKS], pl.INT32],
     kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
+    cmp_kv: pl.InOut[pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[B, CMP_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[T], pl.INT64],
     window_swa_indices: pl.Tensor[[T, WIN], pl.INT32],
@@ -542,7 +546,7 @@ def l3_attention_hca(
     ]],
     compress_state_block_table: pl.Tensor[[OPROJ_N_RANKS, B, COMPRESS_STATE_MAX_BLOCKS], pl.INT32],
     kv_cache: pl.InOut[pl.Tensor[[OPROJ_N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.Tensor[[OPROJ_N_RANKS, CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
+    cmp_kv: pl.InOut[pl.Tensor[[OPROJ_N_RANKS, CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[OPROJ_N_RANKS, B, CMP_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[OPROJ_N_RANKS, T], pl.INT64],
     window_swa_indices: pl.Tensor[[OPROJ_N_RANKS, T, WIN], pl.INT32],
@@ -1141,10 +1145,19 @@ def compare_hca_compress_state(actual, expected, *, inputs, actual_outputs, **kw
         )
         reference[rank].flatten(0, 1)[mapping[rank, valid]] = torch.cat((kv, score), dim=-1)
 
-    return mapped_pool_ratio_allclose(
-        "state_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=COMPRESS_STATE_BLOCK_SIZE,
-        leading_rank_axis=True, pool_name="compress_state", atol=1e-3, rtol=1e-3, max_error_ratio=0,
-    )(actual, reference, inputs=inputs, actual_outputs=actual_outputs, **kwargs)
+    # The independent budget allows half a BF16 spacing at unit scale
+    # to reach the FP32 projection. The observed-operand check stays strict.
+    mapped_args = dict(
+        mapping_shape=(OPROJ_N_RANKS, T), block_size=COMPRESS_STATE_BLOCK_SIZE,
+        leading_rank_axis=True, pool_name="compress_state", rtol=1e-3, max_error_ratio=0,
+    )
+    compare_kwargs = dict(inputs=inputs, actual_outputs=actual_outputs, **kwargs)
+    independent = mapped_pool_ratio_allclose("state_slot_mapping", atol=1 / 256, **mapped_args)
+    passed, detail = independent(actual, expected, **compare_kwargs)
+    if not passed:
+        return False, "Independent compressor state comparison: " + detail
+    conditional = mapped_pool_ratio_allclose("state_slot_mapping", atol=1e-3, **mapped_args)
+    return conditional(actual, reference, **compare_kwargs)
 
 
 if __name__ == "__main__":
@@ -1153,7 +1166,7 @@ if __name__ == "__main__":
 
     import torch
     from models.deepseek_v4_flash_lowlat.utils import is_a2a3_sim
-    from golden import ratio_allclose, ratio_reldiff, run
+    from golden import mapped_pool_ratio_allclose, ratio_allclose, ratio_reldiff, run
     from pypto.ir.distributed_compiled_program import DistributedConfig
 
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -1187,8 +1200,8 @@ if __name__ == "__main__":
         snapshot = Path(args.golden_data)
         outputs = snapshot / "out"
         if outputs.is_dir() and any(not (outputs / f"{name}.pt").is_file()
-                                    for name in ("compress_state", "x_normed")):
-            parser.error("This snapshot lacks the compressor state or normalized input. "
+                                    for name in ("compress_state", "x_normed", "cmp_kv")):
+            parser.error("This snapshot lacks an HCA validation output. "
                          "Regenerate it with the same shape and start position using --save-data.")
 
     torch.manual_seed(args.seed)
@@ -1225,6 +1238,11 @@ if __name__ == "__main__":
                 # x_out well-conditioned, so it holds 0% over 3e-3 (worst rdiff well under 1).
                 "x_out": ratio_reldiff(diff_thd=3e-3, pct_thd=0.008, max_diff_hd=1),
                 "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+                "cmp_kv": mapped_pool_ratio_allclose(
+                    "cmp_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T),
+                    block_size=CMP_STORAGE_BLOCK_SIZE, leading_rank_axis=True, pool_name="cmp_kv",
+                    atol=1e-4, rtol=1.0 / 128,
+                ),
                 "x_normed": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
                 "compress_state": compare_hca_compress_state,
             },

@@ -9,6 +9,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <stdexcept>
+
 #include <cstdint>
 
 #include "orchestration_api.h"
@@ -52,7 +55,12 @@ inline TaskId submit_markov(MixedKernels kernels, const MarkovOperands& tensors,
     args.add_scalar(bank);
     args.add_scalar(pairs_ctx);
     args.add_scalar(arrivals_ctx);
-    args.launch_spec.set_block_num(kCubeBlocks);
+    const int workers = std::min<int>(kCubeBlocks, rt_available_cluster_count());
+    // The eight peer publishers require four mixed clusters.
+    if (workers < 4) {
+        throw std::runtime_error("Native Markov requires at least four mixed clusters");
+    }
+    args.launch_spec.set_block_num(workers);
     args.launch_spec.set_require_sync_start(true);
     args.set_allow_early_resolve(true);
     args.set_dependencies(&initial_embedding, 1);
