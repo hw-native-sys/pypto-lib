@@ -82,7 +82,7 @@ def _lookup_embedding(
     token_count = pl.tensor.dim(input_ids, 0)
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
     work_items = token_count * (D // HIDDEN_TILE)
-    for block in pl.spmd(SPMD_BLOCKS, name_hint="lookup_embedding"):
+    for block in pl.spmd(SPMD_BLOCKS, name_hint="lookup_embedding", allow_early_resolve=True):
         for work_idx in pl.range(block, work_items, SPMD_BLOCKS):
             token_idx = work_idx // (D // HIDDEN_TILE)
             hidden_block = work_idx % (D // HIDDEN_TILE)
@@ -257,7 +257,7 @@ def build_dspark_metadata(
 ):
     batch = pl.tensor.dim(anchor_positions, 0)
     active_tokens = batch * DSPARK_QUERY_WIDTH
-    for metadata_core in pl.spmd(1, name_hint="dspark_query_metadata", deps=[prior_cycle_gate]):
+    for metadata_core in pl.spmd(1, name_hint="dspark_query_metadata", allow_early_resolve=True, deps=[prior_cycle_gate]):
         for token in pl.range(metadata_core, DSPARK_QUERY_TOKENS):
             pl.write(query_positions, [token], pl.cast(0, pl.INT32))
             if token < active_tokens:
@@ -279,7 +279,7 @@ def build_dspark_metadata(
             for lens_layer in pl.range(DSPARK_DRAFT_LAYERS):
                 pl.write(swa_lens, [lens_layer, lens_request], lens_visible_len)
 
-    for request in pl.spmd(DSPARK_MAX_BATCH, name_hint="dspark_visible_metadata", deps=[prior_cycle_gate]):
+    for request in pl.spmd(DSPARK_MAX_BATCH, name_hint="dspark_visible_metadata", allow_early_resolve=True, deps=[prior_cycle_gate]):
         start_position = pl.cast(0, pl.INT32)
         visible_len = pl.cast(0, pl.INT32)
         if request < batch:

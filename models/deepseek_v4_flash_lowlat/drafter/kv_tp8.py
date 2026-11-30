@@ -54,7 +54,7 @@ def draft_kv_projection_tp8(
     # KV projection consumes the caller's readiness dependency.
     with pl.spmd(
         (HEAD_DIM // KV_N_TILE) * KV_OK * kv_m_groups,
-        name_hint="kv_proj_matmul",
+        name_hint="kv_proj_matmul", allow_early_resolve=True,
         deps=[late_dep],
     ) as _kv_tid:
         # Weight reads bypass L2.
@@ -98,7 +98,7 @@ def draft_kv_projection_tp8(
     # Fixed split order, with an explicit complete-producer edge.
     # Every valid/padded row of every split plane is written above.
     reduce_blocks = (t_matmul // KV_M_TILE) * (HEAD_DIM // KV_N_TILE)
-    with pl.spmd(reduce_blocks, name_hint="kv_split_ordered_sum", deps=[_kv_tid]) as raw_projection_reduced_tid:
+    with pl.spmd(reduce_blocks, name_hint="kv_split_ordered_sum", allow_early_resolve=True, deps=[_kv_tid]) as raw_projection_reduced_tid:
         reduce_block = pl.tile.get_block_idx()
         reduce_t = (reduce_block // (HEAD_DIM // KV_N_TILE)) * KV_M_TILE
         reduce_n = (reduce_block % (HEAD_DIM // KV_N_TILE)) * KV_N_TILE
@@ -132,7 +132,7 @@ def draft_kv_norm_tp8(
     # [KV_RMS_T_TILE, HEAD_DIM] row block. NOPE columns [0:NOPE_DIM) and rope columns
     # [NOPE_DIM:HEAD_DIM) are disjoint, so each task writes a conflict-free row block.
     kv_token_tiles = (tile_rows + KV_RMS_T_TILE - 1) // KV_RMS_T_TILE
-    with pl.spmd(kv_token_tiles, name_hint="kv_rms_norm_rope", deps=[consumer_ready], sync_start=True) as raw_norm_consumed_tid:
+    with pl.spmd(kv_token_tiles, name_hint="kv_rms_norm_rope", allow_early_resolve=True, deps=[consumer_ready], sync_start=True) as raw_norm_consumed_tid:
         tg_idx = pl.tile.get_block_idx()
         tg = tg_idx * KV_RMS_T_TILE
         valid_rows = pl.min(KV_RMS_T_TILE, tile_rows - tg)

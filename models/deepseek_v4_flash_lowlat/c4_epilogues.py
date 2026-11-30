@@ -177,7 +177,6 @@ def exchange_and_plan(
 ) -> pl.Scalar[pl.TASK_ID]:
     """Use the same planning arithmetic and each receiving rank's own SWA map."""
     lane = ((epoch - 1) % 2) * QUERY_SLOTS
-    send_rows = pl.create_tensor([7, IDX_TOPK], dtype=pl.INT32)
     with pl.spmd(7, name_hint="c4_exchange_plan_fused", deps=[current_layer_ready], allow_early_resolve=True) as initialized:
         token = pl.tile.get_block_idx()
         ids = pl.full([1,IDX_TOPK],dtype=pl.INT32,value=0)
@@ -189,11 +188,8 @@ def exchange_and_plan(
             peer = pl.cast(token,pl.INT32)
             if peer >= rank:
                 peer = pl.cast(peer + 1,pl.INT32)
-            send_rows[token:token + 1, :] = ids
-            pld.tensor.put(
-                dst=ids_window, peer=peer, src=send_rows, dst_offsets=[lane + rank, 0],
-                src_offsets=[token, 0], shape=[1, IDX_TOPK], chunk_rows=1, chunk_cols=IDX_TOPK,
-            )
+            pld.tensor.remote_store(ids, ids_window, peer, [lane + rank, 0])
+            pl.system.fence()
             pld.system.notify(target=ready,peer=peer,offsets=[lane+rank,0],value=epoch,op=pld.NotifyOp.Set)
         if token < QUERY_SLOTS:
             position = pl.read(positions,[0,token])

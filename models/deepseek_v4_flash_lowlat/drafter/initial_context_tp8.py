@@ -96,7 +96,7 @@ def prepare_context_tp8(
                 token_begin : token_begin + MAIN_PROJ_T_TILE, hidden_begin : hidden_begin + MAIN_PROJ_N_TILE
             ] = projection_valid
     rms_norm(projected, main_norm_weight, main_x)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_query_ids", deps=[prior_cycle_gate]):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_query_ids", allow_early_resolve=True, deps=[prior_cycle_gate]):
         for token in pl.range(DSPARK_MOE_TOKENS):
             token_id = pl.cast(0, pl.INT64)
             if token < active_tokens:
@@ -129,7 +129,7 @@ def prepare_context_tp8(
         draft_kv_norm_tp8(context_raw,g_ckv_layer,context_cos_il,context_sin_signed,
                           context_swap,context_kv,ctx_rows,ctx_start,ctx_rows,ctx_projected)
         flat_cache=pl.reshape(output_cache, [KV_ORI_BLOCK_NUM * BLOCK_SIZE, HEAD_DIM])
-        with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_context_kv_commit"):
+        with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_context_kv_commit", allow_early_resolve=True):
             for ctx_row in pl.range(128):
                 address=pl.read(context_slots,[layer,ctx_row])
                 if address>=0:

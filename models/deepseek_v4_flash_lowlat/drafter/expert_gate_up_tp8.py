@@ -33,7 +33,7 @@ def project_expert_gate_up(
     producer: pl.Scalar[pl.TASK_ID],
 ) -> pl.Scalar[pl.TASK_ID]:
     """Retain every admitted route, including repeated expert IDs."""
-    with pl.spmd(CUBE_BLOCKS,name_hint="draft_tp8_gate_up_channel_shards",deps=[producer]) as ready:
+    with pl.spmd(CUBE_BLOCKS,name_hint="draft_tp8_gate_up_channel_shards", allow_early_resolve=True,deps=[producer]) as ready:
         block=pl.tile.get_block_idx()
         pl.set_cache_policy(w1,pl.CachePolicy.BYPASS)
         pl.set_cache_policy(w3,pl.CachePolicy.BYPASS)
@@ -74,7 +74,7 @@ def activate_expert_gate_up(
 ) -> pl.Scalar[pl.TASK_ID]:
     """Apply the unchanged Drafter scaling, clipping and SwiGLU order."""
     # Two adjacent maxima rows share a cache line and a single writer.
-    with pl.spmd(ROWS // 2,name_hint="draft_tp8_swiglu_and_amax",deps=[computed]) as ready:
+    with pl.spmd(ROWS // 2,name_hint="draft_tp8_swiglu_and_amax", allow_early_resolve=True,deps=[computed]) as ready:
         row0 = pl.tile.get_block_idx() * 2
         payload = pl.tile.full([2,8],dtype=pl.FP32,value=0.0)
         max_input = pl.create_tile([8,INTER],dtype=pl.FP32)

@@ -13,6 +13,7 @@
 import pypto.language as pl
 import pypto.language.distributed as pld
 
+from ..decode_shapes import NATIVE_STATIC_LAUNCH
 from .tp8_score import (
     CHUNKS_PER_SHARD, DSPARK_MARKOV_RANK, PAIR_ROW, STEPS, VOCAB_CHUNK,
     m8_fused_local_step, score_shard_chunks,
@@ -27,6 +28,41 @@ N_TILE = 256
 VOCAB_SHARD = 16384
 FULL = VOCAB_SHARD // N_TILE
 RANKS = 8
+
+
+@pl.jit.inline(auto_scope=False)
+def _select_base_row(
+    row: pl.Scalar[pl.INDEX],
+    normalized_head: pl.Tensor[[32, D], pl.BF16],
+    logit_row_indices: pl.Tensor[[32], pl.INT32],
+    written_rows: pl.Scalar[pl.INDEX],
+    selected: pl.Tensor[[ROWS, D], pl.BF16],
+):
+    source = pl.read(logit_row_indices,[row])
+    selected[row:row+1,:] = pl.full([1,D],dtype=pl.BF16,value=0.0)
+    if source >= 0:
+        used = pl.min(pl.cast(source, pl.INDEX), written_rows - 1)
+        selected[row:row+1,:] = normalized_head[used:used+1,:]
+
+
+
+@pl.jit.inline(auto_scope=False)
+def _publish_base_peer(
+    peer: pl.Scalar[pl.INDEX],
+    selected: pl.Tensor[[ROWS, D], pl.BF16],
+    seed: pl.Tensor[[1, 8], pl.INT64],
+    hidden_window: pld.DistributedTensor[[2 * M_TILE, D], pl.BF16],
+    seed_window: pld.DistributedTensor[[2, 8], pl.INT64],
+    ready_epoch: pld.DistributedTensor[[2, 32], pl.INT32],
+    phase_epoch: pl.Tensor[[1], pl.INT32],
+    slot: pl.Scalar[pl.INDEX],
+):
+    pld.tensor.put(dst=hidden_window,peer=peer,src=selected,dst_offsets=[slot*M_TILE,0],
+                   src_offsets=[0,0],shape=[ROWS,D],chunk_rows=1,chunk_cols=1024,pipeline=True)
+    pld.tensor.put(dst=seed_window,peer=peer,src=seed,dst_offsets=[slot,0],
+                   src_offsets=[0,0],shape=[1,8])
+    pld.system.notify(target=ready_epoch,peer=peer,offsets=[slot,0],
+                      value=pl.read(phase_epoch,[0]),op=pld.NotifyOp.Set)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -45,16 +81,17 @@ def publish_base_rows(
     """Call on the existing rank-zero request owner at the head producer."""
     selected = pl.create_tensor([ROWS,D],dtype=pl.BF16)
     seed = pl.create_tensor([1,8],dtype=pl.INT64)
-    workers = pl.min(ROWS, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
-    with pl.spmd(workers,name_hint="head8_select_logit_rows", allow_early_resolve=True,deps=[normalized_ready]) as data:
+    workers = pl.const(ROWS, pl.INDEX)
+    if not NATIVE_STATIC_LAUNCH:
+        workers = pl.min(ROWS, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint="head8_select_logit_rows", allow_early_resolve=True, deps=[normalized_ready]) as data:
         worker = pl.tile.get_block_idx()
-        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
-        for row in pl.range(worker, ROWS, stride):
-            source = pl.read(logit_row_indices,[row])
-            selected[row:row+1,:] = pl.full([1,D],dtype=pl.BF16,value=0.0)
-            if source >= 0:
-                used = pl.min(pl.cast(source, pl.INDEX), written_rows - 1)
-                selected[row:row+1,:] = normalized_head[used:used+1,:]
+        if NATIVE_STATIC_LAUNCH:
+            _select_base_row(worker, normalized_head, logit_row_indices, written_rows, selected)
+        else:
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for row in pl.range(worker, ROWS, stride):
+                _select_base_row(row, normalized_head, logit_row_indices, written_rows, selected)
     with pl.at(level=pl.Level.CORE_GROUP,name_hint="head8_select_seed", allow_early_resolve=True,deps=[normalized_ready]) as seeded:
         token = pl.read(last_sampled, [0])
         for col in pl.range(8):
@@ -62,17 +99,19 @@ def publish_base_rows(
         pl.write(seed,[0,0],token)
         pl.system.cacheinvalid()
         pl.system.fence()
-    workers = pl.min(RANKS, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
-    with pl.spmd(workers,name_hint="head8_publish_input", allow_early_resolve=True,deps=[data,seeded]) as sent:
+    workers = pl.const(RANKS, pl.INDEX)
+    if not NATIVE_STATIC_LAUNCH:
+        workers = pl.min(RANKS, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint="head8_publish_input", allow_early_resolve=True, deps=[data, seeded]) as sent:
         worker = pl.tile.get_block_idx()
-        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
-        for peer in pl.range(worker, RANKS, stride):
-            pld.tensor.put(dst=hidden_window,peer=peer,src=selected,dst_offsets=[slot*M_TILE,0],
-                           src_offsets=[0,0],shape=[ROWS,D],chunk_rows=1,chunk_cols=1024,pipeline=True)
-            pld.tensor.put(dst=seed_window,peer=peer,src=seed,dst_offsets=[slot,0],
-                           src_offsets=[0,0],shape=[1,8])
-            pld.system.notify(target=ready_epoch,peer=peer,offsets=[slot,0],
-                              value=pl.read(phase_epoch,[0]),op=pld.NotifyOp.Set)
+        if NATIVE_STATIC_LAUNCH:
+            _publish_base_peer(worker, selected, seed, hidden_window, seed_window, ready_epoch, phase_epoch, slot)
+        else:
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for peer in pl.range(worker, RANKS, stride):
+                _publish_base_peer(
+                    peer, selected, seed, hidden_window, seed_window, ready_epoch, phase_epoch, slot,
+                )
     return sent
 
 

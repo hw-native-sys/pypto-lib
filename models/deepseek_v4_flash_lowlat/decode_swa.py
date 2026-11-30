@@ -144,7 +144,7 @@ def prepare_swa_metadata(
     out_rope_sin_signed: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]],
     out_rope_swap_idx: pl.Out[pl.Tensor[[SWA_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32]],
 ):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="swa_rope_step"):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="swa_rope_step", allow_early_resolve=True):
         for b in pl.range(B):
             for s_idx in pl.range(S):
                 t = b * S + s_idx

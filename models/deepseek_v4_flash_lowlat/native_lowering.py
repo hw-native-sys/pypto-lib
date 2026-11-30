@@ -264,9 +264,7 @@ def _lower_c4(source):
 
         leaf, = _call_args(topk, "inout")
         leaf_view, positions, swa = _call_args(plan, "input")
-        owned, ready, sorted_ids, bias, descriptors = (
-            name for name in _call_args(plan, "inout") if not name.startswith("send_rows")
-        )
+        owned, ready, sorted_ids, bias, descriptors = _call_args(plan, "inout")
         _unique(rf"(?m)^ +{leaf_view} = {leaf};$", source[topk[1]:plan[0]].split("} else {")[0],
                 "C4 leaf backing")
         plan_scalars = _call_args(plan, "scalar")
@@ -875,6 +873,9 @@ def lower_cycles(files, role, fingerprint):
         chip, entry,
         entry + '    if (rt_available_cluster_count() < 24) {\n'
         '        throw std::runtime_error("Native MK2 requires at least 24 mixed clusters");\n'
+        '    }\n'
+        '    if (rt_available_aiv_count() < 8) {\n'
+        '        throw std::runtime_error("Native decode requires at least eight standalone AIVs");\n'
         '    }\n',
         "MK2 allocation admission",
     )

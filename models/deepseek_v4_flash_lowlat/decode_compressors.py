@@ -789,7 +789,7 @@ def indexer_compressor(
 
     # Deferred behind the caller's rms_norm dummy barrier: qkv's qr_proj_matmul is the
     # critical path and must win the cores when rms_norm retires.
-    with pl.spmd(BS_PAD * INDEXER_OUT_DIM // (MM_B_TILE * PROJ_OUT_TILE), name_hint="kv_score_proj", deps=[late_dep]):
+    with pl.spmd(BS_PAD * INDEXER_OUT_DIM // (MM_B_TILE * PROJ_OUT_TILE), name_hint="kv_score_proj", allow_early_resolve=True, deps=[late_dep]):
         idx = pl.tile.get_block_idx()
         global_row0 = (idx // (INDEXER_OUT_DIM // PROJ_OUT_TILE)) * MM_B_TILE
         o0 = (idx % (INDEXER_OUT_DIM // PROJ_OUT_TILE)) * PROJ_OUT_TILE
@@ -899,7 +899,7 @@ def indexer_compressor(
 
     normed_kv = pl.create_tensor([INDEXER_RMS_PAD_ROWS, INDEXER_HEAD_DIM], dtype=pl.BF16)
     norm_w_2d = pl.reshape(norm_w, [1, INDEXER_HEAD_DIM])
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="rmsnorm_rope", deps=[pool_tid]):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="rmsnorm_rope", allow_early_resolve=True, deps=[pool_tid]):
         # single 16-row block: B real rows at rows 0..B-1, rows B..15 are pad.
         # cos/sin arrive interleave-duplicated and sign-folded, so these land at the
         # full ROPE_HEAD_DIM width and feed the rotation with no in-scope dup-gather.

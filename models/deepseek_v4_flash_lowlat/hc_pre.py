@@ -399,6 +399,141 @@ def hc_pre_norm(
     return norm_tid
 
 
+@pl.jit.inline(auto_scope=False)
+def _reduce_post_and_sinkhorn_tile(
+    block: pl.Scalar[pl.INDEX],
+    t_dim: pl.Scalar[pl.INDEX],
+    t_linear: pl.Scalar[pl.INDEX],
+    hc_base: pl.Tensor[[MIX_HC], pl.FP32],
+    hc_base_2d: pl.Tensor[[1, MIX_HC], pl.FP32],
+    scale1: pl.Scalar[pl.FP32],
+    scale2: pl.Scalar[pl.FP32],
+    mixes_partials: pl.Tensor,
+    rms_partials: pl.Tensor,
+    post: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    comb: pl.Tensor[[T_DYN, HC_MULT * HC_MULT], pl.FP32],
+):
+    t0 = block * T_TILE
+    mixes_total = mixes_partials[t0 : t0 + T_TILE, 0:MIX_PAD]
+    for linear_split in pl.range(1, LINEAR_OK):
+        partial_t0 = linear_split * t_linear + t0
+        partial_tile = mixes_partials[partial_t0 : partial_t0 + T_TILE, 0:MIX_PAD]
+        mixes_total = pl.add(mixes_total, partial_tile)
+
+    # Both gates use an aligned HC_PAD tile. Only the live post columns are stored.
+    post_rows = pl.min(T_TILE, t_dim - t0)
+    # Fold the original 512-element row sums in ascending K order.
+    rms_chunks = pl.slice(rms_partials, [RMS_CHUNKS, T_TILE], [block * RMS_CHUNKS, 0])
+    sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
+    for chunk in pl.range(RMS_CHUNKS):
+        sq_sum = pl.add(sq_sum, pl.slice(rms_chunks, [1, T_TILE], [chunk, 0]))
+    sq_mean = pl.add(pl.mul(sq_sum, HC_DIM_INV), NORM_EPS)
+    inv_col = pl.reshape(pl.rsqrt(sq_mean, high_precision=True), [T_TILE, 1])
+
+    post_base = pl.reshape(hc_base[HC_MULT : HC_MULT + HC_PAD], [1, HC_PAD])
+    # The post gate starts four FP32 columns into the reduction tile.
+    # A2/A3 UB extracts require the source column offset to be 32-byte aligned.
+    post_cols = pl.cast(pl.arange(HC_MULT, [1, HC_PAD], dtype=pl.INT32), target_type=pl.FP32)
+    post_grid = pl.col_expand(pl.full([T_TILE, HC_PAD], dtype=pl.FP32, value=0.0), post_cols)
+    post_indices = pl.cast(post_grid, target_type=pl.INT32)
+    post_input = pl.gather(mixes_total, dim=-1, index=post_indices)
+    post_norm = pl.row_expand_mul(post_input, inv_col)
+    post_scaled = pl.mul(post_norm, scale1)
+    post_logits = pl.add(post_scaled, pl.col_expand(post_scaled, post_base))
+    post_sig = pl.recip(pl.add(pl.exp(pl.neg(post_logits)), 1.0))
+    post_pad = pl.mul(post_sig, 2.0)
+    post[t0 : t0 + T_TILE, 0:HC_MULT] = pl.slice(
+        post_pad, [T_TILE, HC_PAD], [0, 0], valid_shape=[post_rows, HC_MULT]
+    )
+
+
+    # The post and comb use the same eight-row owner and ordered reductions.
+    comb_rows = post_rows
+    inv_col_t = inv_col
+    comb_off = HC_MULT * 2
+    cols0 = pl.arange(pl.cast(comb_off, pl.INT32), [1, HC_PAD], dtype=pl.INT32)
+    cols_f32 = pl.cast(cols0, target_type=pl.FP32)
+    grid0 = pl.col_expand(pl.full([COMB_T_TILE, HC_PAD], dtype=pl.FP32, value=0.0), cols_f32)
+    indices0 = pl.cast(pl.add(grid0, 0.0), target_type=pl.INT32)
+    mix_g0 = pl.set_validshape(pl.gather(mixes_total, dim=-1, index=indices0), COMB_T_TILE, HC_MULT)
+    indices1 = pl.cast(pl.add(grid0, 4.0), target_type=pl.INT32)
+    mix_g1 = pl.set_validshape(pl.gather(mixes_total, dim=-1, index=indices1), COMB_T_TILE, HC_MULT)
+    indices2 = pl.cast(pl.add(grid0, 8.0), target_type=pl.INT32)
+    mix_g2 = pl.set_validshape(pl.gather(mixes_total, dim=-1, index=indices2), COMB_T_TILE, HC_MULT)
+    indices3 = pl.cast(pl.add(grid0, 12.0), target_type=pl.INT32)
+    mix_g3 = pl.set_validshape(pl.gather(mixes_total, dim=-1, index=indices3), COMB_T_TILE, HC_MULT)
+    cb0 = pl.slice(hc_base_2d, [1, HC_PAD], [0, comb_off + 0 * HC_MULT], valid_shape=[1, HC_MULT])
+    cb1 = pl.slice(hc_base_2d, [1, HC_PAD], [0, comb_off + 1 * HC_MULT], valid_shape=[1, HC_MULT])
+    cb2 = pl.slice(hc_base_2d, [1, HC_PAD], [0, comb_off + 2 * HC_MULT], valid_shape=[1, HC_MULT])
+    cb3 = pl.slice(hc_base_2d, [1, HC_PAD], [0, comb_off + 3 * HC_MULT], valid_shape=[1, HC_MULT])
+    row0 = pl.add(pl.mul(pl.row_expand_mul(mix_g0, inv_col_t), scale2), pl.col_expand(mix_g0, cb0))
+    row1 = pl.add(pl.mul(pl.row_expand_mul(mix_g1, inv_col_t), scale2), pl.col_expand(mix_g1, cb1))
+    row2 = pl.add(pl.mul(pl.row_expand_mul(mix_g2, inv_col_t), scale2), pl.col_expand(mix_g2, cb2))
+    row3 = pl.add(pl.mul(pl.row_expand_mul(mix_g3, inv_col_t), scale2), pl.col_expand(mix_g3, cb3))
+    row0_p = pl.fillpad(row0, pad_value=pl.PadValue.min)
+    row1_p = pl.fillpad(row1, pad_value=pl.PadValue.min)
+    row2_p = pl.fillpad(row2, pad_value=pl.PadValue.min)
+    row3_p = pl.fillpad(row3, pad_value=pl.PadValue.min)
+
+    row0_max = pl.row_max(row0_p)
+    row1_max = pl.row_max(row1_p)
+    row2_max = pl.row_max(row2_p)
+    row3_max = pl.row_max(row3_p)
+    row0_exp = pl.exp(pl.row_expand_sub(row0_p, row0_max))
+    row1_exp = pl.exp(pl.row_expand_sub(row1_p, row1_max))
+    row2_exp = pl.exp(pl.row_expand_sub(row2_p, row2_max))
+    row3_exp = pl.exp(pl.row_expand_sub(row3_p, row3_max))
+    row0_sum = pl.row_sum(row0_exp)
+    row1_sum = pl.row_sum(row1_exp)
+    row2_sum = pl.row_sum(row2_exp)
+    row3_sum = pl.row_sum(row3_exp)
+    row0_soft = pl.add(pl.row_expand_div(row0_exp, row0_sum), HC_EPS)
+    row1_soft = pl.add(pl.row_expand_div(row1_exp, row1_sum), HC_EPS)
+    row2_soft = pl.add(pl.row_expand_div(row2_exp, row2_sum), HC_EPS)
+    row3_soft = pl.add(pl.row_expand_div(row3_exp, row3_sum), HC_EPS)
+
+    row0_valid = pl.set_validshape(row0_soft, COMB_T_TILE, HC_MULT)
+    row1_valid = pl.set_validshape(row1_soft, COMB_T_TILE, HC_MULT)
+    row2_valid = pl.set_validshape(row2_soft, COMB_T_TILE, HC_MULT)
+    row3_valid = pl.set_validshape(row3_soft, COMB_T_TILE, HC_MULT)
+    row0_eff = pl.fillpad(row0_valid, pad_value=pl.PadValue.zero)
+    row1_eff = pl.fillpad(row1_valid, pad_value=pl.PadValue.zero)
+    row2_eff = pl.fillpad(row2_valid, pad_value=pl.PadValue.zero)
+    row3_eff = pl.fillpad(row3_valid, pad_value=pl.PadValue.zero)
+
+    col_sum = pl.add(pl.add(row0_eff, row1_eff), pl.add(row2_eff, row3_eff))
+    col_sum = pl.add(col_sum, HC_EPS)
+    row0_cur = pl.div(row0_eff, col_sum)
+    row1_cur = pl.div(row1_eff, col_sum)
+    row2_cur = pl.div(row2_eff, col_sum)
+    row3_cur = pl.div(row3_eff, col_sum)
+
+    for _sk_it in pl.pipeline(HC_SINKHORN_ITER - 1, stage=2):
+        row0_rowsum = pl.add(pl.row_sum(row0_cur), HC_EPS)
+        row1_rowsum = pl.add(pl.row_sum(row1_cur), HC_EPS)
+        row2_rowsum = pl.add(pl.row_sum(row2_cur), HC_EPS)
+        row3_rowsum = pl.add(pl.row_sum(row3_cur), HC_EPS)
+        row0_norm = pl.row_expand_div(row0_cur, row0_rowsum)
+        row1_norm = pl.row_expand_div(row1_cur, row1_rowsum)
+        row2_norm = pl.row_expand_div(row2_cur, row2_rowsum)
+        row3_norm = pl.row_expand_div(row3_cur, row3_rowsum)
+        col_sum = pl.add(pl.add(row0_norm, row1_norm), pl.add(row2_norm, row3_norm))
+        col_sum = pl.add(col_sum, HC_EPS)
+        row0_cur = pl.div(row0_norm, col_sum)
+        row1_cur = pl.div(row1_norm, col_sum)
+        row2_cur = pl.div(row2_norm, col_sum)
+        row3_cur = pl.div(row3_norm, col_sum)
+
+    row0_out = pl.set_validshape(row0_cur, comb_rows, HC_MULT)
+    row1_out = pl.set_validshape(row1_cur, comb_rows, HC_MULT)
+    row2_out = pl.set_validshape(row2_cur, comb_rows, HC_MULT)
+    row3_out = pl.set_validshape(row3_cur, comb_rows, HC_MULT)
+    comb[t0:t0 + COMB_T_TILE, 0 * HC_MULT:(0 + 1) * HC_MULT] = row0_out
+    comb[t0:t0 + COMB_T_TILE, 1 * HC_MULT:(1 + 1) * HC_MULT] = row1_out
+    comb[t0:t0 + COMB_T_TILE, 2 * HC_MULT:(2 + 1) * HC_MULT] = row2_out
+    comb[t0:t0 + COMB_T_TILE, 3 * HC_MULT:(3 + 1) * HC_MULT] = row3_out
+
+
 @pl.jit.inline
 def _hc_post_and_mix_inputs(
     x: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
@@ -423,11 +558,17 @@ def _hc_post_and_mix_inputs(
     mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
     rms_partials = pl.create_tensor([(t_linear // T_TILE) * RMS_CHUNKS, T_TILE], dtype=pl.FP32)
     work_items = (t_linear // LINEAR_T_TILE) * LINEAR_OK
-    worker_count = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+    worker_count = pl.const(LINEAR_OK, pl.INDEX)
+    if not NATIVE_STATIC_LAUNCH:
+        worker_count = pl.min(work_items, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
     for worker in pl.spmd(worker_count, name_hint="hc_pre_linear_rms", allow_early_resolve=True
     ):
-        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
-        for task in pl.range(worker, work_items, stride):
+        stride = pl.const(1, pl.INDEX)
+        stop = worker + 1
+        if not NATIVE_STATIC_LAUNCH:
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            stop = work_items
+        for task in pl.range(worker, stop, stride):
             t0 = (task // LINEAR_OK) * LINEAR_T_TILE
             linear_split = task % LINEAR_OK
             k_base = linear_split * LINEAR_K_PER_SPLIT
@@ -460,129 +601,22 @@ def _hc_post_and_mix_inputs(
 
     # Reduce in ascending K order and keep the pre/post gate inputs on chip.
     work_items = (t_dim + T_TILE - 1) // T_TILE
-    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    workers = pl.const(1, pl.INDEX)
+    if not NATIVE_STATIC_LAUNCH:
+        workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
     for worker in pl.spmd(workers, name_hint='hc_reduce_post_and_sinkhorn', allow_early_resolve=True):
-        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
-        for block in pl.range(worker, work_items, stride):
-            t0 = block * T_TILE
-            mixes_total = mixes_partials[t0 : t0 + T_TILE, 0:MIX_PAD]
-            for linear_split in pl.range(1, LINEAR_OK):
-                partial_t0 = linear_split * t_linear + t0
-                partial_tile = mixes_partials[partial_t0 : partial_t0 + T_TILE, 0:MIX_PAD]
-                mixes_total = pl.add(mixes_total, partial_tile)
-
-            # Both gates use an aligned HC_PAD tile. Only the live post columns are stored.
-            post_rows = pl.min(T_TILE, t_dim - t0)
-            # Fold the original 512-element row sums in ascending K order.
-            rms_chunks = pl.slice(rms_partials, [RMS_CHUNKS, T_TILE], [block * RMS_CHUNKS, 0])
-            sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
-            for chunk in pl.range(RMS_CHUNKS):
-                sq_sum = pl.add(sq_sum, pl.slice(rms_chunks, [1, T_TILE], [chunk, 0]))
-            sq_mean = pl.add(pl.mul(sq_sum, HC_DIM_INV), NORM_EPS)
-            inv_col = pl.reshape(pl.rsqrt(sq_mean, high_precision=True), [T_TILE, 1])
-
-            post_base = pl.reshape(hc_base[HC_MULT : HC_MULT + HC_PAD], [1, HC_PAD])
-            # The post gate starts four FP32 columns into the reduction tile.
-            # A2/A3 UB extracts require the source column offset to be 32-byte aligned.
-            post_cols = pl.cast(pl.arange(HC_MULT, [1, HC_PAD], dtype=pl.INT32), target_type=pl.FP32)
-            post_grid = pl.col_expand(pl.full([T_TILE, HC_PAD], dtype=pl.FP32, value=0.0), post_cols)
-            post_indices = pl.cast(post_grid, target_type=pl.INT32)
-            post_input = pl.gather(mixes_total, dim=-1, index=post_indices)
-            post_norm = pl.row_expand_mul(post_input, inv_col)
-            post_scaled = pl.mul(post_norm, scale1)
-            post_logits = pl.add(post_scaled, pl.col_expand(post_scaled, post_base))
-            post_sig = pl.recip(pl.add(pl.exp(pl.neg(post_logits)), 1.0))
-            post_pad = pl.mul(post_sig, 2.0)
-            post[t0 : t0 + T_TILE, 0:HC_MULT] = pl.slice(
-                post_pad, [T_TILE, HC_PAD], [0, 0], valid_shape=[post_rows, HC_MULT]
+        if NATIVE_STATIC_LAUNCH:
+            _reduce_post_and_sinkhorn_tile(
+                worker, t_dim, t_linear, hc_base, hc_base_2d, scale1,
+                scale2, mixes_partials, rms_partials, post, comb,
             )
-
-
-            # The post and comb use the same eight-row owner and ordered reductions.
-            comb_rows = post_rows
-            inv_col_t = inv_col
-            comb_off = HC_MULT * 2
-            cols0 = pl.arange(pl.cast(comb_off, pl.INT32), [1, HC_PAD], dtype=pl.INT32)
-            cols_f32 = pl.cast(cols0, target_type=pl.FP32)
-            grid0 = pl.col_expand(pl.full([COMB_T_TILE, HC_PAD], dtype=pl.FP32, value=0.0), cols_f32)
-            indices0 = pl.cast(pl.add(grid0, 0.0), target_type=pl.INT32)
-            mix_g0 = pl.set_validshape(pl.gather(mixes_total, dim=-1, index=indices0), COMB_T_TILE, HC_MULT)
-            indices1 = pl.cast(pl.add(grid0, 4.0), target_type=pl.INT32)
-            mix_g1 = pl.set_validshape(pl.gather(mixes_total, dim=-1, index=indices1), COMB_T_TILE, HC_MULT)
-            indices2 = pl.cast(pl.add(grid0, 8.0), target_type=pl.INT32)
-            mix_g2 = pl.set_validshape(pl.gather(mixes_total, dim=-1, index=indices2), COMB_T_TILE, HC_MULT)
-            indices3 = pl.cast(pl.add(grid0, 12.0), target_type=pl.INT32)
-            mix_g3 = pl.set_validshape(pl.gather(mixes_total, dim=-1, index=indices3), COMB_T_TILE, HC_MULT)
-            cb0 = pl.slice(hc_base_2d, [1, HC_PAD], [0, comb_off + 0 * HC_MULT], valid_shape=[1, HC_MULT])
-            cb1 = pl.slice(hc_base_2d, [1, HC_PAD], [0, comb_off + 1 * HC_MULT], valid_shape=[1, HC_MULT])
-            cb2 = pl.slice(hc_base_2d, [1, HC_PAD], [0, comb_off + 2 * HC_MULT], valid_shape=[1, HC_MULT])
-            cb3 = pl.slice(hc_base_2d, [1, HC_PAD], [0, comb_off + 3 * HC_MULT], valid_shape=[1, HC_MULT])
-            row0 = pl.add(pl.mul(pl.row_expand_mul(mix_g0, inv_col_t), scale2), pl.col_expand(mix_g0, cb0))
-            row1 = pl.add(pl.mul(pl.row_expand_mul(mix_g1, inv_col_t), scale2), pl.col_expand(mix_g1, cb1))
-            row2 = pl.add(pl.mul(pl.row_expand_mul(mix_g2, inv_col_t), scale2), pl.col_expand(mix_g2, cb2))
-            row3 = pl.add(pl.mul(pl.row_expand_mul(mix_g3, inv_col_t), scale2), pl.col_expand(mix_g3, cb3))
-            row0_p = pl.fillpad(row0, pad_value=pl.PadValue.min)
-            row1_p = pl.fillpad(row1, pad_value=pl.PadValue.min)
-            row2_p = pl.fillpad(row2, pad_value=pl.PadValue.min)
-            row3_p = pl.fillpad(row3, pad_value=pl.PadValue.min)
-
-            row0_max = pl.row_max(row0_p)
-            row1_max = pl.row_max(row1_p)
-            row2_max = pl.row_max(row2_p)
-            row3_max = pl.row_max(row3_p)
-            row0_exp = pl.exp(pl.row_expand_sub(row0_p, row0_max))
-            row1_exp = pl.exp(pl.row_expand_sub(row1_p, row1_max))
-            row2_exp = pl.exp(pl.row_expand_sub(row2_p, row2_max))
-            row3_exp = pl.exp(pl.row_expand_sub(row3_p, row3_max))
-            row0_sum = pl.row_sum(row0_exp)
-            row1_sum = pl.row_sum(row1_exp)
-            row2_sum = pl.row_sum(row2_exp)
-            row3_sum = pl.row_sum(row3_exp)
-            row0_soft = pl.add(pl.row_expand_div(row0_exp, row0_sum), HC_EPS)
-            row1_soft = pl.add(pl.row_expand_div(row1_exp, row1_sum), HC_EPS)
-            row2_soft = pl.add(pl.row_expand_div(row2_exp, row2_sum), HC_EPS)
-            row3_soft = pl.add(pl.row_expand_div(row3_exp, row3_sum), HC_EPS)
-
-            row0_valid = pl.set_validshape(row0_soft, COMB_T_TILE, HC_MULT)
-            row1_valid = pl.set_validshape(row1_soft, COMB_T_TILE, HC_MULT)
-            row2_valid = pl.set_validshape(row2_soft, COMB_T_TILE, HC_MULT)
-            row3_valid = pl.set_validshape(row3_soft, COMB_T_TILE, HC_MULT)
-            row0_eff = pl.fillpad(row0_valid, pad_value=pl.PadValue.zero)
-            row1_eff = pl.fillpad(row1_valid, pad_value=pl.PadValue.zero)
-            row2_eff = pl.fillpad(row2_valid, pad_value=pl.PadValue.zero)
-            row3_eff = pl.fillpad(row3_valid, pad_value=pl.PadValue.zero)
-
-            col_sum = pl.add(pl.add(row0_eff, row1_eff), pl.add(row2_eff, row3_eff))
-            col_sum = pl.add(col_sum, HC_EPS)
-            row0_cur = pl.div(row0_eff, col_sum)
-            row1_cur = pl.div(row1_eff, col_sum)
-            row2_cur = pl.div(row2_eff, col_sum)
-            row3_cur = pl.div(row3_eff, col_sum)
-
-            for _sk_it in pl.pipeline(HC_SINKHORN_ITER - 1, stage=2):
-                row0_rowsum = pl.add(pl.row_sum(row0_cur), HC_EPS)
-                row1_rowsum = pl.add(pl.row_sum(row1_cur), HC_EPS)
-                row2_rowsum = pl.add(pl.row_sum(row2_cur), HC_EPS)
-                row3_rowsum = pl.add(pl.row_sum(row3_cur), HC_EPS)
-                row0_norm = pl.row_expand_div(row0_cur, row0_rowsum)
-                row1_norm = pl.row_expand_div(row1_cur, row1_rowsum)
-                row2_norm = pl.row_expand_div(row2_cur, row2_rowsum)
-                row3_norm = pl.row_expand_div(row3_cur, row3_rowsum)
-                col_sum = pl.add(pl.add(row0_norm, row1_norm), pl.add(row2_norm, row3_norm))
-                col_sum = pl.add(col_sum, HC_EPS)
-                row0_cur = pl.div(row0_norm, col_sum)
-                row1_cur = pl.div(row1_norm, col_sum)
-                row2_cur = pl.div(row2_norm, col_sum)
-                row3_cur = pl.div(row3_norm, col_sum)
-
-            row0_out = pl.set_validshape(row0_cur, comb_rows, HC_MULT)
-            row1_out = pl.set_validshape(row1_cur, comb_rows, HC_MULT)
-            row2_out = pl.set_validshape(row2_cur, comb_rows, HC_MULT)
-            row3_out = pl.set_validshape(row3_cur, comb_rows, HC_MULT)
-            comb[t0:t0 + COMB_T_TILE, 0 * HC_MULT:(0 + 1) * HC_MULT] = row0_out
-            comb[t0:t0 + COMB_T_TILE, 1 * HC_MULT:(1 + 1) * HC_MULT] = row1_out
-            comb[t0:t0 + COMB_T_TILE, 2 * HC_MULT:(2 + 1) * HC_MULT] = row2_out
-            comb[t0:t0 + COMB_T_TILE, 3 * HC_MULT:(3 + 1) * HC_MULT] = row3_out
+        else:
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for block in pl.range(worker, work_items, stride):
+                _reduce_post_and_sinkhorn_tile(
+                    block, t_dim, t_linear, hc_base, hc_base_2d, scale1,
+                    scale2, mixes_partials, rms_partials, post, comb,
+                )
 
     return mixes_partials, rms_partials, t_linear
 
@@ -650,6 +684,54 @@ def hc_pre_ready_mix(
     return x_mixed
 
 
+@pl.jit.inline(auto_scope=False)
+def _mix_and_norm_row(
+    tok: pl.Scalar[pl.INDEX],
+    t_linear: pl.Scalar[pl.INDEX],
+    x_flat: pl.Tensor,
+    hc_scale: pl.Tensor[[3], pl.FP32],
+    hc_base: pl.Tensor[[MIX_HC], pl.FP32],
+    norm_w_view: pl.Tensor[[1, D], pl.BF16],
+    mixes_partials: pl.Tensor,
+    rms_partials: pl.Tensor,
+    x_normed: pl.Tensor[[T_DYN, D], pl.BF16],
+):
+    t0 = tok // T_TILE * T_TILE
+    gate_block = t0 // T_TILE
+    mixes_total = mixes_partials[t0:t0 + T_TILE, 0:HC_PAD]
+    for split in pl.range(1, LINEAR_OK):
+        offset = split * t_linear + t0
+        mixes_total = pl.add(mixes_total, mixes_partials[offset:offset + T_TILE, 0:HC_PAD])
+    rms_chunks = pl.slice(rms_partials, [RMS_CHUNKS, T_TILE], [gate_block * RMS_CHUNKS, 0])
+    sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
+    for chunk in pl.range(RMS_CHUNKS):
+        sq_sum = pl.add(sq_sum, pl.slice(rms_chunks, [1, T_TILE], [chunk, 0]))
+    sq_mean = pl.add(pl.mul(sq_sum, HC_DIM_INV), NORM_EPS)
+    inv_col = pl.reshape(pl.rsqrt(sq_mean, high_precision=True), [T_TILE, 1])
+    scale0 = pl.read(hc_scale, [0])
+    pre_base = pl.reshape(hc_base[0:HC_PAD], [1, HC_PAD])
+    pre_input = mixes_total[0:T_TILE, 0:HC_PAD]
+    pre_norm = pl.row_expand_mul(pre_input, inv_col)
+    pre_scaled = pl.mul(pre_norm, scale0)
+    pre_logits = pl.add(pre_scaled, pl.col_expand(pre_scaled, pre_base))
+    pre_sig = pl.recip(pl.add(pl.exp(pl.neg(pre_logits)), 1.0))
+    pre_val = pl.add(pre_sig, HC_EPS)
+    pre0 = pl.read(pre_val, [tok-t0, 0])
+    pre1 = pl.read(pre_val, [tok-t0, 1])
+    pre2 = pl.read(pre_val, [tok-t0, 2])
+    pre3 = pl.read(pre_val, [tok-t0, 3])
+    y0 = pl.mul(pl.tile.load(x_flat, [tok, 0], [1, D]), pre0)
+    y1 = pl.mul(pl.tile.load(x_flat, [tok, D], [1, D]), pre1)
+    pair01 = pl.add(y0, y1)
+    y2 = pl.mul(pl.tile.load(x_flat, [tok, 2 * D], [1, D]), pre2)
+    y3 = pl.mul(pl.tile.load(x_flat, [tok, 3 * D], [1, D]), pre3)
+    y = pl.add(pair01, pl.add(y2, y3))
+    mixed_bf16 = pl.cast(y, target_type=pl.BF16, mode="rint")
+    w_bf16 = pl.tile.load(norm_w_view, [0, 0], [1, D])
+    normed = rms_norm_row(mixed_bf16, w_bf16)
+    pl.tile.store(normed, [tok, 0], x_normed, shapes=[1, D])
+
+
 @pl.jit.inline
 def hc_pre_norm_ready_mix(
     x: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
@@ -666,52 +748,30 @@ def hc_pre_norm_ready_mix(
     t_dim = pl.tensor.dim(x, 0)
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
     norm_w_view = pl.reshape(norm_w, [1, D])
-    workers = pl.min(t_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    workers = pl.const(_NATIVE_ROWS, pl.INDEX)
+    if not NATIVE_STATIC_LAUNCH:
+        workers = pl.min(t_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
     with pl.spmd(workers, name_hint="hc_mix_attn_norm_from_partials", allow_early_resolve=True) as norm_tid:
         worker = pl.tile.get_block_idx()
-        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
-        for tok in pl.range(worker, t_dim, stride):
-            t0 = tok // T_TILE * T_TILE
-            gate_block = t0 // T_TILE
-            mixes_total = mixes_partials[t0:t0 + T_TILE, 0:HC_PAD]
-            for split in pl.range(1, LINEAR_OK):
-                offset = split * t_linear + t0
-                mixes_total = pl.add(mixes_total, mixes_partials[offset:offset + T_TILE, 0:HC_PAD])
-            rms_chunks = pl.slice(rms_partials, [RMS_CHUNKS, T_TILE], [gate_block * RMS_CHUNKS, 0])
-            sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
-            for chunk in pl.range(RMS_CHUNKS):
-                sq_sum = pl.add(sq_sum, pl.slice(rms_chunks, [1, T_TILE], [chunk, 0]))
-            sq_mean = pl.add(pl.mul(sq_sum, HC_DIM_INV), NORM_EPS)
-            inv_col = pl.reshape(pl.rsqrt(sq_mean, high_precision=True), [T_TILE, 1])
-            scale0 = pl.read(hc_scale, [0])
-            pre_base = pl.reshape(hc_base[0:HC_PAD], [1, HC_PAD])
-            pre_input = mixes_total[0:T_TILE, 0:HC_PAD]
-            pre_norm = pl.row_expand_mul(pre_input, inv_col)
-            pre_scaled = pl.mul(pre_norm, scale0)
-            pre_logits = pl.add(pre_scaled, pl.col_expand(pre_scaled, pre_base))
-            pre_sig = pl.recip(pl.add(pl.exp(pl.neg(pre_logits)), 1.0))
-            pre_val = pl.add(pre_sig, HC_EPS)
-            pre0 = pl.read(pre_val, [tok-t0, 0])
-            pre1 = pl.read(pre_val, [tok-t0, 1])
-            pre2 = pl.read(pre_val, [tok-t0, 2])
-            pre3 = pl.read(pre_val, [tok-t0, 3])
-            y0 = pl.mul(pl.tile.load(x_flat, [tok, 0], [1, D]), pre0)
-            y1 = pl.mul(pl.tile.load(x_flat, [tok, D], [1, D]), pre1)
-            pair01 = pl.add(y0, y1)
-            y2 = pl.mul(pl.tile.load(x_flat, [tok, 2 * D], [1, D]), pre2)
-            y3 = pl.mul(pl.tile.load(x_flat, [tok, 3 * D], [1, D]), pre3)
-            y = pl.add(pair01, pl.add(y2, y3))
-            mixed_bf16 = pl.cast(y, target_type=pl.BF16, mode="rint")
-            w_bf16 = pl.tile.load(norm_w_view, [0, 0], [1, D])
-            normed = rms_norm_row(mixed_bf16, w_bf16)
-            pl.tile.store(normed, [tok, 0], x_normed, shapes=[1, D])
+        if NATIVE_STATIC_LAUNCH:
+            _mix_and_norm_row(
+                worker, t_linear, x_flat, hc_scale, hc_base,
+                norm_w_view, mixes_partials, rms_partials, x_normed,
+            )
+        else:
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for tok in pl.range(worker, t_dim, stride):
+                _mix_and_norm_row(
+                    tok, t_linear, x_flat, hc_scale, hc_base,
+                    norm_w_view, mixes_partials, rms_partials, x_normed,
+                )
     return norm_tid
 
 
 if __package__:
-    from .decode_shapes import DECODE_TOKENS as _NATIVE_ROWS
+    from .decode_shapes import DECODE_TOKENS as _NATIVE_ROWS, NATIVE_STATIC_LAUNCH
 else:
-    from decode_shapes import DECODE_TOKENS as _NATIVE_ROWS
+    from decode_shapes import DECODE_TOKENS as _NATIVE_ROWS, NATIVE_STATIC_LAUNCH
 
 if _NATIVE_ROWS == 6:
     hc_pre = hc_pre_ready_mix

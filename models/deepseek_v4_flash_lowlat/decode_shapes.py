@@ -29,6 +29,7 @@ if not 0 <= DSPARK_SPEC_TOKENS <= 7:
     raise ValueError("--spec-tokens must be in [0, 7]")
 DECODE_SEQ = 1 + DSPARK_SPEC_TOKENS  # S: tokens the target model verifies per step
 DECODE_TOKENS = DECODE_BATCH * DECODE_SEQ
+NATIVE_STATIC_LAUNCH = bool(_parse_int_argv("--native-static-launch", 0))
 
 # Parallelism constants. TP shards the MoE intermediate dim and the embedding /
 # LM-head vocab. Attention uses head-group sharding and CSA token sharding;

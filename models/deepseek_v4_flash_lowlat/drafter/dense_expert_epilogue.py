@@ -35,7 +35,7 @@ def round_expert_stripe(
     Slots 0..29 are query-major, with stable route order. Slots 30..34
     contain shared results. Rows 35..39 are allocation padding.
     """
-    with pl.spmd(B1_QUERY * (COLS // BAND), name_hint="draft_tp8_w2_round_combine",
+    with pl.spmd(B1_QUERY * (COLS // BAND), name_hint="draft_tp8_w2_round_combine", allow_early_resolve=True,
                  deps=[producer]) as done:
         block = pl.tile.get_block_idx()
         token = block // (COLS // BAND)

@@ -161,11 +161,29 @@ OPROJ_FIRST_EPOCH = OTP.FIRST_EPOCH
 
 
 
+@pl.jit.inline(auto_scope=False)
+def _write_hca_lengths(
+    length_block: pl.Scalar[pl.INDEX],
+    position_ids: pl.Tensor[[T], pl.INT32],
+    kv_seq_lens: pl.Tensor[[B], pl.INT32],
+    cmp_seq_lens: pl.Tensor[[T], pl.INT32],
+):
+    length_t0 = length_block * HCA_LENGTH_TOKEN_TILE
+    for length_dt in pl.range(HCA_LENGTH_TOKEN_TILE):
+        length_t = length_t0 + length_dt
+        if length_t < T:
+            length_b = length_t // S
+            length_pos = pl.read(position_ids, [length_t])
+            length_kv = pl.read(kv_seq_lens, [length_b])
+            length_valid = pl.min(HCA_TOPK_LIMIT, pl.min((length_pos + 1) // COMPRESS_RATIO, length_kv // COMPRESS_RATIO))
+            pl.write(cmp_seq_lens, [length_t], pl.cast(pl.max(length_valid, 0), pl.INT32))
+
+
 @pl.jit.inline
 def prepare_hca_metadata(freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16], freqs_sin: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16], position_ids: pl.Tensor[[T], pl.INT32], kv_seq_lens: pl.Tensor[[B], pl.INT32], rope_cos_t: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16]], rope_sin_t: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16]], cmp_cos_il: pl.Out[pl.Tensor[[B, ROPE_HEAD_DIM], pl.FP32]], cmp_sin_signed: pl.Out[pl.Tensor[[B, ROPE_HEAD_DIM], pl.FP32]], cmp_seq_lens: pl.Out[pl.Tensor[[T], pl.INT32]], q_rope_cos_il: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], q_rope_sin_signed: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], q_rope_swap_idx: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.INT32]], out_rope_cos_il: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], out_rope_sin_signed: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], out_rope_swap_idx: pl.Out[pl.Tensor[[HCA_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32]]):
     cmp_cos = pl.create_tensor([B, ROPE_HEAD_DIM // 2], dtype=pl.FP32)
     cmp_sin = pl.create_tensor([B, ROPE_HEAD_DIM // 2], dtype=pl.FP32)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint='hca_rope'):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint='hca_rope', allow_early_resolve=True):
         for b in pl.range(B):
             first_t = b * S
             first_pos_b = pl.read(position_ids, [first_t])
@@ -183,22 +201,37 @@ def prepare_hca_metadata(freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.B
                 rope_cos_t[t:t + 1, 0:ROPE_HEAD_DIM] = pl.cast(step_cos_row, target_type=pl.BF16, mode='rint')
                 rope_sin_t[t:t + 1, 0:ROPE_HEAD_DIM] = pl.cast(step_sin_row, target_type=pl.BF16, mode='rint')
     rope_interleave(cmp_cos, cmp_sin, cmp_cos_il, cmp_sin_signed, ROWS=-1)
-    work_items = (T + HCA_LENGTH_TOKEN_TILE - 1) // HCA_LENGTH_TOKEN_TILE
-    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
-    for worker in pl.spmd(workers, name_hint='hca_lengths', allow_early_resolve=True):
-        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
-        for length_block in pl.range(worker, work_items, worker_stride):
-            length_t0 = length_block * HCA_LENGTH_TOKEN_TILE
-            for length_dt in pl.range(HCA_LENGTH_TOKEN_TILE):
-                length_t = length_t0 + length_dt
-                if length_t < T:
-                    length_b = length_t // S
-                    length_pos = pl.read(position_ids, [length_t])
-                    length_kv = pl.read(kv_seq_lens, [length_b])
-                    length_valid = pl.min(HCA_TOPK_LIMIT, pl.min((length_pos + 1) // COMPRESS_RATIO, length_kv // COMPRESS_RATIO))
-                    pl.write(cmp_seq_lens, [length_t], pl.cast(pl.max(length_valid, 0), pl.INT32))
+    if T <= HCA_LENGTH_TOKEN_TILE:
+        for worker in pl.spmd(1, name_hint="hca_lengths", allow_early_resolve=True):
+            _write_hca_lengths(pl.const(0, pl.INDEX), position_ids, kv_seq_lens, cmp_seq_lens)
+    else:
+        work_items = (T + HCA_LENGTH_TOKEN_TILE - 1) // HCA_LENGTH_TOKEN_TILE
+        workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for worker in pl.spmd(workers, name_hint='hca_lengths', allow_early_resolve=True):
+            worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for length_block in pl.range(worker, work_items, worker_stride):
+                _write_hca_lengths(length_block, position_ids, kv_seq_lens, cmp_seq_lens)
     prepare_qkv_rope_metadata(rope_cos_t, rope_sin_t, q_rope_cos_il, q_rope_sin_signed, q_rope_swap_idx)
     prepare_hca_output_rope(rope_cos_t, rope_sin_t, out_rope_cos_il, out_rope_sin_signed, out_rope_swap_idx)
+
+
+@pl.jit.inline(auto_scope=False)
+def _write_hca_cache_block(
+    wb_blk: pl.Scalar[pl.INDEX],
+    ori_slot_mapping: pl.Tensor[[T], pl.INT64],
+    kv: pl.Tensor[[T, HEAD_DIM], pl.BF16],
+    kv_cache_flat: pl.Tensor,
+):
+    wb_t0 = wb_blk * HCA_WB_TOKEN_TILE
+    for write_dt in pl.range(HCA_WB_TOKEN_TILE):
+        write_t = wb_t0 + write_dt
+        if write_t < T:
+            write_row_i64 = pl.read(ori_slot_mapping, [write_t])
+            if write_row_i64 >= 0:
+                write_row = pl.cast(write_row_i64, pl.INDEX)
+                kv_cache_flat[write_row : write_row + 1, 0:HEAD_DIM] = kv[
+                    write_t : write_t + 1, 0:HEAD_DIM
+                ]
 
 
 @pl.jit.inline
@@ -301,21 +334,16 @@ def attention_hca(
 
     ori_block_num = pl.tensor.dim(kv_cache, 0)
     kv_cache_flat = pl.reshape(kv_cache, [ori_block_num * BLOCK_SIZE, HEAD_DIM])
-    work_items = (T + HCA_WB_TOKEN_TILE - 1) // HCA_WB_TOKEN_TILE
-    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
-    for worker in pl.spmd(workers, name_hint='hca_cache_writeback', allow_early_resolve=True):
-        worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
-        for wb_blk in pl.range(worker, work_items, worker_stride):
-            wb_t0 = wb_blk * HCA_WB_TOKEN_TILE
-            for write_dt in pl.range(HCA_WB_TOKEN_TILE):
-                write_t = wb_t0 + write_dt
-                if write_t < T:
-                    write_row_i64 = pl.read(ori_slot_mapping, [write_t])
-                    if write_row_i64 >= 0:
-                        write_row = pl.cast(write_row_i64, pl.INDEX)
-                        kv_cache_flat[write_row : write_row + 1, 0:HEAD_DIM] = kv[
-                            write_t : write_t + 1, 0:HEAD_DIM
-                        ]
+    if T <= HCA_WB_TOKEN_TILE:
+        for worker in pl.spmd(1, name_hint="hca_cache_writeback", allow_early_resolve=True):
+            _write_hca_cache_block(pl.const(0, pl.INDEX), ori_slot_mapping, kv, kv_cache_flat)
+    else:
+        work_items = (T + HCA_WB_TOKEN_TILE - 1) // HCA_WB_TOKEN_TILE
+        workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for worker in pl.spmd(workers, name_hint='hca_cache_writeback', allow_early_resolve=True):
+            worker_stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for wb_blk in pl.range(worker, work_items, worker_stride):
+                _write_hca_cache_block(wb_blk, ori_slot_mapping, kv, kv_cache_flat)
 
     x_normed_bsd = pl.reshape(x_normed, [B, S, D])
     cmp_kv_proj = pl.create_tensor([B, S, HEAD_DIM], dtype=pl.FP32)

@@ -32,7 +32,7 @@ def local_o_group(
 ) -> pl.Scalar[pl.TASK_ID]:
     """Produce FP32 scaled INT32 products before the common channel multiplier."""
     activation=pl.create_tensor([M_TILE,O_LORA],dtype=pl.FP32)
-    with pl.spmd(O_LORA//A_N,name_hint="draft_tp8_o_group_a",deps=[input_ready]) as a_done:
+    with pl.spmd(O_LORA//A_N,name_hint="draft_tp8_o_group_a", allow_early_resolve=True,deps=[input_ready]) as a_done:
         first_col=pl.tile.get_block_idx()*A_N
         pl.set_cache_policy(wo_a,pl.CachePolicy.BYPASS)
         first_dot=pl.create_tensor([M_TILE,A_N],dtype=pl.FP32)
@@ -43,7 +43,7 @@ def local_o_group(
         activation[0:M_TILE,first_col:first_col+A_N]=first_dot
     q8=pl.create_tensor([M_TILE,O_LORA],dtype=pl.INT8)
     scale=pl.create_tensor([1,Q_ROWS],dtype=pl.FP32)
-    with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_o_group_quant",deps=[a_done]) as q_done:
+    with pl.at(level=pl.Level.CORE_GROUP,name_hint="draft_tp8_o_group_quant", allow_early_resolve=True,deps=[a_done]) as q_done:
         quant_x=pl.load(activation,[0,0],[Q_ROWS,O_LORA],valid_shape=[T,O_LORA])
         masked=pl.fillpad(quant_x,pad_value=pl.PadValue.zero)
         maximum_tmp=pl.create_tile([Q_ROWS,O_LORA],dtype=pl.FP32)
@@ -58,7 +58,7 @@ def local_o_group(
         pl.store(pl.set_validshape(y8,T,O_LORA),[0,0],q8)
 
     partial=pl.create_tensor([M_TILE,D],dtype=pl.INT32)
-    with pl.spmd(D//B_N,name_hint="draft_tp8_o_group_b",deps=[q_done]) as b_done:
+    with pl.spmd(D//B_N,name_hint="draft_tp8_o_group_b", allow_early_resolve=True,deps=[q_done]) as b_done:
         second_col=pl.tile.get_block_idx()*B_N
         pl.set_cache_policy(wo_b,pl.CachePolicy.BYPASS)
         second_dot=pl.create_tensor([M_TILE,B_N],dtype=pl.INT32)
@@ -68,7 +68,7 @@ def local_o_group(
             second_dot=pl.matmul_acc(second_dot,second_x,second_w,b_trans=True,init_cond=second_k0==0)
         partial[0:M_TILE,second_col:second_col+B_N]=second_dot
 
-    with pl.spmd(D//512,name_hint="draft_tp8_o_group_dequant",deps=[b_done]) as done:
+    with pl.spmd(D//512,name_hint="draft_tp8_o_group_dequant", allow_early_resolve=True,deps=[b_done]) as done:
         dequant_col=pl.tile.get_block_idx()*512
         act=pl.reshape(pl.load(scale,[0,0],[1,Q_ROWS]),[Q_ROWS,1])
         inner=pl.load(partial,[0,dequant_col],[Q_ROWS,512])

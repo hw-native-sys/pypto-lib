@@ -694,7 +694,7 @@ def normalize_head_hidden(
     hidden_blocks = D // HIDDEN_TILE
     with pl.spmd(
         (DSPARK_MOE_TOKENS // RMS_M_TILE) * hidden_blocks,
-        name_hint="dspark_hidden_zero",
+        name_hint="dspark_hidden_zero", allow_early_resolve=True,
         deps=[head_ready_tid],
     ) as hidden_zero_tid:
         zero_task = pl.tile.get_block_idx()
@@ -706,7 +706,7 @@ def normalize_head_hidden(
         ] = pl.full([RMS_M_TILE, HIDDEN_TILE], dtype=pl.BF16, value=0.0)
     with pl.at(
         level=pl.Level.CORE_GROUP,
-        name_hint="dspark_hidden_pad",
+        name_hint="dspark_hidden_pad", allow_early_resolve=True,
         deps=[hidden_zero_tid],
     ) as hidden_pad_tid:
         for token in pl.range(active_tokens):

@@ -601,7 +601,7 @@ def indexer(
         weights_partial = pl.create_tensor([WEIGHTS_OK * MM_ROW_TILE, IDX_N_HEADS], dtype=pl.FP32)
         # Deferred behind the caller's rms_norm dummy barrier: qkv's qr_proj_matmul is the
         # critical path and must win the cores when rms_norm retires.
-        with pl.spmd(WEIGHTS_OK, name_hint="weights_proj", deps=[late_dep]):
+        with pl.spmd(WEIGHTS_OK, name_hint="weights_proj", allow_early_resolve=True, deps=[late_dep]):
             kb = pl.tile.get_block_idx()
             k_base = kb * WEIGHTS_K_SLICE
             weights_acc = pl.create_tensor([MM_ROW_TILE, IDX_N_HEADS], dtype=pl.FP32)
@@ -955,7 +955,7 @@ def indexer_original_leaves(
             one_weights_partial = pl.create_tensor([WEIGHTS_OK * MM_ROW_TILE, IDX_N_HEADS], dtype=pl.FP32)
             # Deferred behind the caller's rms_norm dummy barrier: qkv's qr_proj_matmul is the
             # critical path and must win the cores when rms_norm retires.
-            with pl.spmd(WEIGHTS_OK, name_hint="weights_proj", deps=[late_dep]):
+            with pl.spmd(WEIGHTS_OK, name_hint="weights_proj", allow_early_resolve=True, deps=[late_dep]):
                 one_kb = pl.tile.get_block_idx()
                 one_k_base = one_kb * WEIGHTS_K_SLICE
                 one_weights_acc = pl.create_tensor([MM_ROW_TILE, IDX_N_HEADS], dtype=pl.FP32)
@@ -1108,7 +1108,7 @@ def indexer_original_leaves(
         weights_partial = pl.create_tensor([WEIGHTS_OK * MM_ROW_TILE, IDX_N_HEADS], dtype=pl.FP32)
         # Deferred behind the caller's rms_norm dummy barrier: qkv's qr_proj_matmul is the
         # critical path and must win the cores when rms_norm retires.
-        with pl.spmd(WEIGHTS_OK, name_hint="weights_proj", deps=[late_dep]):
+        with pl.spmd(WEIGHTS_OK, name_hint="weights_proj", allow_early_resolve=True, deps=[late_dep]):
             kb = pl.tile.get_block_idx()
             k_base = kb * WEIGHTS_K_SLICE
             weights_acc = pl.create_tensor([MM_ROW_TILE, IDX_N_HEADS], dtype=pl.FP32)

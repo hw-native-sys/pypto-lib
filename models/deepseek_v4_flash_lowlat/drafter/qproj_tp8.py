@@ -44,7 +44,7 @@ def q_proj_q_matmul_tp8(
     qproj_full_rows = (tile_rows // QPROJ_M_TILE) * QPROJ_M_TILE
     with pl.spmd(
         QPROJ_TP8_WORKERS,
-        name_hint="qproj_matmul",
+        name_hint="qproj_matmul", allow_early_resolve=True,
         deps=[qproj_dep],
     ) as qproj_tid:
         # Weight reads bypass L2.

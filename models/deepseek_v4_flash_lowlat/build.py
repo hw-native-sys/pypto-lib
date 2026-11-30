@@ -257,6 +257,8 @@ def compile_program(profile, *, cache_root, device_ids, ptoas_timeout_seconds=18
             "43",
             "--native-parent-depth",
             str(depth),
+            "--native-static-launch",
+            str(int(bool(depth) and profile != "rsag")),
         ]
         from . import multicycle_source
 

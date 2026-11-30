@@ -60,7 +60,7 @@ def select_owner_zero_metadata(
 ):
     """Select the owner-zero prefix on-device, preserving the public bank strides."""
     first_anchor = pl.cast(pl.read(query_pos_bank,[0,0]),pl.INDEX)-1
-    with pl.at(level=pl.Level.CORE_GROUP,name_hint="drafter_state_scalars",deps=[prior_cycle_gate]):
+    with pl.at(level=pl.Level.CORE_GROUP,name_hint="drafter_state_scalars", allow_early_resolve=True,deps=[prior_cycle_gate]):
         pl.write(num_sampled,[0],pl.cast(1,pl.INT32))
         pl.write(last_sampled,[0],pl.read(request_state,[3]))
         pl.write(next_prefill_tokens,[0],pl.cast(0,pl.INT64))

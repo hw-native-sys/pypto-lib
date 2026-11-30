@@ -216,7 +216,7 @@ def attention_local_tp8(
     sparse_bias = pl.create_tensor([B, INDEX_WIDTH], dtype=pl.FP32)
     sink_matrix=pl.create_tensor([1,16],dtype=pl.FP32)
     actual_sink=pl.reshape(attn_sink,[1,8])
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_kv_commit_valid_bias"):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_kv_commit_valid_bias", allow_early_resolve=True):
         pl.store(pl.load(actual_sink,[0,0],[1,8]),[0,0],sink_matrix)
         pl.store(pl.tile.full([1,8],dtype=pl.FP32,value=0.0),[0,8],sink_matrix)
         for write_t in pl.range(kv_tokens):
@@ -245,7 +245,7 @@ def attention_local_tp8(
     # One index row per request: build_dspark_swa_indices repeats it across the
     # block's query rows, so the gather runs B times, not T.
     visible_kv = pl.create_tensor([B * INDEX_WIDTH, HEAD_DIM], dtype=pl.BF16)
-    for g_task in pl.spmd(B * SPARSE_BLOCKS, name_hint="dspark_gather_kv"):
+    for g_task in pl.spmd(B * SPARSE_BLOCKS, name_hint="dspark_gather_kv", allow_early_resolve=True):
         g_b = g_task // SPARSE_BLOCKS
         g_c0 = (g_task % SPARSE_BLOCKS) * ATTN_K_TILE
         g_base = g_b * INDEX_WIDTH
@@ -265,7 +265,7 @@ def attention_local_tp8(
     q_flat=pl.reshape(q,[T*8,HEAD_DIM])
     q_pad=pl.create_tensor([T*16,HEAD_DIM],dtype=pl.BF16)
     sink=pl.reshape(sink_matrix,[16])
-    with pl.spmd(T,name_hint="draft_tp8_pad_local_q"):
+    with pl.spmd(T,name_hint="draft_tp8_pad_local_q", allow_early_resolve=True):
         token=pl.tile.get_block_idx()
         start=token*16
         source=token*8

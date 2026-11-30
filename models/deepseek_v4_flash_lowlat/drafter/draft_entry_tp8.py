@@ -144,7 +144,7 @@ def draft_tp8_b1(
     padded_head=pl.create_tensor([T,D],dtype=pl.BF16)
     hc_head(layer_in,head_fn,head_scale,head_base,padded_head)
     head_flat=pl.reshape(head,[LIVE,D])
-    with pl.spmd(LIVE,name_hint="draft_tp8_real_head_rows",deps=[prev]) as ready:
+    with pl.spmd(LIVE,name_hint="draft_tp8_real_head_rows", allow_early_resolve=True,deps=[prev]) as ready:
         row=pl.tile.get_block_idx()
         head_flat[row:row+1,:]=padded_head[row:row+1,:]
     return head,ready

@@ -572,7 +572,7 @@ def _hc_head(
     if linear_full_rows > 0:
         with pl.spmd(
             linear_full_rows // LINEAR_T_TILE,
-            name_hint="hc_head_linear",
+            name_hint="hc_head_linear", allow_early_resolve=True,
         ) as _linear_tid:
             # Weight reads bypass L2.
             pl.set_cache_policy(hc_head_fn, pl.CachePolicy.BYPASS)

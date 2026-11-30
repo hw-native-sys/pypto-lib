@@ -249,7 +249,7 @@ def q_proj_qr(
             # QR_OK-fold into cube blocks that atomic-add their K partials into a zero-seeded
             # output. Seeded on-core, not through create_tensor init_value=0.
             qr_fp32 = pl.create_tensor([qr_t_matmul, Q_LORA], dtype=pl.FP32)
-            with pl.at(level=pl.Level.CORE_GROUP, name_hint="qr_proj_seed"):
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="qr_proj_seed", allow_early_resolve=True):
                 for ts0 in pl.range(0, qr_t_matmul, QR_M_TILE):
                     for nseed0 in pl.range(0, Q_LORA, QR_N_TILE):
                         qr_seed = pl.full([QR_M_TILE, QR_N_TILE], dtype=pl.FP32, value=0.0)
