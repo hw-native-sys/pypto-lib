@@ -25,6 +25,14 @@ constexpr int ActivationL1 = WeightL1 + L1Slots * WeightStageK * 256;
 constexpr int L0Pitch = 32768;
 constexpr int FreeEvent = 1;
 constexpr int ReadyEvent = 0;
+constexpr int PackedDownStages = 6;
+
+// The sixth stage skips the A5 SYNCALL IDs (11 through 14).
+template <int Depth>
+__aicore__ inline constexpr int down_weight_free_event(int slot)
+{
+    return Depth == PackedDownStages && slot == PackedDownStages - 1 ? 15 : FreeEvent + 2 * slot;
+}
 static_assert(StreamL0K * 256 <= L0Pitch);
 static_assert(4096 + ScaleStageK * 256 / Group <= WeightL1);
 static_assert(ActivationL1 + M * ScaleStageK <= 512 * 1024);
@@ -234,7 +242,7 @@ __aicore__ inline void stream_stage(Acc<NT> &out, ActivationStage &activation,
     }
     if (step % Slices == Slices - 1 || last) {
         for (int lane = 0; lane < 2; ++lane)
-            set_intra_block(PIPE_MTE1, FreeEvent + 2 * b_slot + lane * LaneEventOffset);
+            set_intra_block(PIPE_MTE1, down_weight_free_event<Depth>(b_slot) + lane * LaneEventOffset);
     }
 }
 

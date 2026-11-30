@@ -21,7 +21,6 @@ constexpr int PackedPanel = 256;
 constexpr int PartialsUb = RawSlots * StreamK * PackedPanel / 4 + 2 * (StreamK / 2 + 1) * PackedPanel;
 constexpr int PartialsReady = 6;
 constexpr int OutputWritten = 8;
-constexpr int PackedDownStages = 4;
 
 struct DownProjection {
     __gm__ F* input;
@@ -69,10 +68,12 @@ __aicore__ inline int stream_experts(const DownProjection& p, int col, bool prim
     const int steps = p.k / StreamK;
     const int total = steps * p.active;
     if (total == 0) return 0;
-    for (int slot = primed ? PrimedRawSlots : 0; slot < RawSlots; ++slot)
-        load_down_panel<NT, NT>(expert_panel(p, 0, col), slot * StreamK, slot);
+    constexpr int Ring = DownRingSlots<NT>;
+    static_assert(PrimedRawSlots <= Ring && Ring <= 8);
+    for (int slot = primed ? PrimedRawSlots : 0; slot < Ring && slot < total; ++slot)
+        load_down_panel<NT, NT>(expert_panel(p, slot / steps, col), (slot % steps) * StreamK, slot);
     for (int step = 0; step < total; ++step) {
-        const int next = step + RawSlots;
+        const int next = step + Ring;
         auto* panel = next < total ? expert_panel(p, next / steps, col) : nullptr;
         nz_down_insert<NT, NT, Depth>(panel, (next % steps) * StreamK, step, step + 1 == total);
     }
@@ -162,9 +163,16 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
 {
     constexpr int Cols = NT == KTile ? NT : NT / 2;
     constexpr int RowBytes = Cols * sizeof(float);
-    constexpr int Ready = PartialsReady + (Depth > L1Slots ? 2 : 0);
-    constexpr int Written = OutputWritten + (Depth > L1Slots ? 2 : 0);
-    static_assert(FreeEvent + 2 * (Depth - 1) < Ready);
+    constexpr bool PackedStream = NT == 160 && Depth == PackedDownStages;
+    // Reuse a weight-ready ID for Cube's result signal only after Cube has consumed all
+    // weight-ready flags. The optional AIV acknowledgement follows its drain of all free flags.
+    constexpr int Ready = PackedStream ? ReadyEvent : PartialsReady;
+    constexpr int Written = PackedStream ? FreeEvent : OutputWritten;
+    static_assert(Ready < LaneEventOffset && Written < LaneEventOffset);
+    static_assert(!PackedStream || ReadyEvent + 2 * (Depth - 1) < pto::SYNC_AIC_FLAG);
+    static_assert(!PackedStream || (down_weight_free_event<Depth>(Depth - 1) == pto::SYNC_AIV_ONLY_ALL + 1 &&
+                                    down_weight_free_event<Depth>(Depth - 1) < LaneEventOffset));
+    static_assert(PackedStream || FreeEvent + 2 * (Depth - 1) < Ready);
 #ifdef __DAV_CUBE__
     using Result = Tile<TileType::Vec, float, M, Cols>;
     constexpr bool DoubleBuffer = NT == 160;
@@ -229,7 +237,9 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
 #elif defined(__DAV_VEC__)
     constexpr int SharedUb = PartialsUb + (MaxRoutes + M) * RowBytes;
     constexpr int PackedUb = SharedUb + MaxRows * RowBytes;
-    static_assert(PackedUb + MaxRows * Cols * sizeof(bfloat16_t) <= 192 * 1024);
+    static_assert(DownRingSlots<NT> * StreamK * NT / 4 +
+                  2 * (StreamK / 2 + 1) * NT <= PartialsUb);
+    static_assert(PackedUb + MaxRows * Cols * sizeof(bfloat16_t) <= W13LutStart);
     using Row = Tile<TileType::Vec, float, 1, Cols>;
     using Output = Tile<TileType::Vec, float, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
     using Packed = Tile<TileType::Vec, bfloat16_t, MaxRows, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
@@ -247,9 +257,9 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     if constexpr (PrefetchShared) {
         // SharedUb follows the entire partials arena, so shared-output DMA can
         // overlap the last routed projection and the weight-stream retire.
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
         nz_down_retire<NT, Depth>(steps);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
     } else {
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -302,7 +312,7 @@ __aicore__ inline __gm__ T* down_descriptor(__gm__ int64_t* args, int index)
 }
 
 template <bool Bound = false, bool ReleaseOnAiv = false>
-__aicore__ inline void w2_continuous_entry(__gm__ int64_t* args, bool overlap_operands = true,
+__aicore__ __attribute__((noinline)) void w2_continuous_entry(__gm__ int64_t* args, bool overlap_operands = true,
                                            bool primed = false, bool routes_acquired = false,
                                            __gm__ bfloat16_t* wire = nullptr)
 {

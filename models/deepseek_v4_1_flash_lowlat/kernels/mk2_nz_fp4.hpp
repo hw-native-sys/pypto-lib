@@ -65,7 +65,8 @@ __tf__ __aicore__ inline void expand_nz_fp4(typename Output::TileDType __out__ o
                 const uint32_t src_base = (phase * N / NzPanel + panel) * Fractals * NzHalfBytes;
                 const uint32_t dst_base = panel * OutputPitch + phase * NzK * NzPanel;
                 for (uint16_t group = 0; group < Fractals / Unroll; ++group) {
-                    constexpr uint16_t LoadAhead = Dual && K == 128 && (N == 256 || N == 320) ? 2 : 1;
+                    constexpr uint16_t LoadAhead = Dual && K == 128 &&
+                        (N == 256 || N == 320 || (N == 160 && Unroll == 4)) ? 2 : 1;
 #pragma unroll
                     for (uint16_t u = 0; u < Unroll; u += LoadAhead) {
                         RegTensor<uint8_t> packed[LoadAhead];

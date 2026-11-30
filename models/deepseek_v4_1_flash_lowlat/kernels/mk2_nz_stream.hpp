@@ -12,8 +12,12 @@
 #include "mk2_nz_fp4.hpp"
 #include "routed_panels.hpp"
 
-#if defined(__DAV_VEC__)
 namespace dsv41::mk2 {
+constexpr int DownRawSlots = 6;
+template <int N>
+constexpr int DownRingSlots = N == 160 ? DownRawSlots : RawSlots;
+
+#if defined(__DAV_VEC__)
 template <int N, int PackedN>
 __aicore__ inline void load_down_panel(__gm__ uint8_t* panel, int offset, int slot)
 {
@@ -51,7 +55,7 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     using NZ = Tile<TileType::Vec, F, Half, N, BLayout::ColMajor, Half, N,
                     SLayout::RowMajor, 512, PadValue::Null, CompactMode::RowPlusOne>;
     constexpr int ConvertedSlots = 2;
-    const int raw_slot = step % RawSlots;
+    const int raw_slot = step % DownRingSlots<N>;
     const int converted_slot = step % ConvertedSlots;
     constexpr int StageK = DownWeightStageK<N>;
     constexpr int Slices = StageK / StreamK;
@@ -63,7 +67,7 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     NZ converted;
     NzLut lut;
     TASSIGN(raw, raw_slot * RawPitch);
-    TASSIGN(converted, RawSlots * RawPitch + converted_slot * ConvertedPitch);
+    TASSIGN(converted, DownRingSlots<N> * RawPitch + converted_slot * ConvertedPitch);
     TASSIGN(lut, NzLutUb);
     wait_flag(PIPE_MTE2, PIPE_V, raw_event);
     if (step >= ConvertedSlots) wait_flag(PIPE_MTE3, PIPE_V, converted_event);
@@ -76,7 +80,7 @@ __aicore__ inline void nz_down_insert(__gm__ uint8_t* next, int next_offset, int
     set_flag(PIPE_V, PIPE_MTE3, converted_event);
     wait_flag(PIPE_V, PIPE_MTE3, converted_event);
     if (weight_offset == 0 && step >= Slices * Depth)
-        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * weight_slot);
+        wait_intra_block(PIPE_MTE3, down_weight_free_event<Depth>(weight_slot));
     MatNZ<F, StageK, N> dst;
     TASSIGN(dst, WeightL1 + weight_slot * StageK * N);
     TINSERT(dst, converted, weight_offset + get_subblockid() * Half, 0);
@@ -90,11 +94,11 @@ __aicore__ inline void nz_down_retire(int steps)
     constexpr int Slices = DownWeightStageK<N> / StreamK;
     const int stages = (steps + Slices - 1) / Slices;
     for (int i = 0; i < Depth && i < stages; ++i)
-        wait_intra_block(PIPE_MTE3, FreeEvent + 2 * ((stages - 1 - i) % Depth));
+        wait_intra_block(PIPE_MTE3, down_weight_free_event<Depth>((stages - 1 - i) % Depth));
     constexpr int ConvertedSlots = 2;
     for (int i = 0; i < ConvertedSlots && i < steps; ++i)
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>((steps - 1 - i) % ConvertedSlots));
 }
 
-}  // namespace dsv41::mk2
 #endif
+}  // namespace dsv41::mk2
