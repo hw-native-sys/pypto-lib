@@ -75,12 +75,12 @@ REINDEX_INPUT_NAMES = COMMON_INPUT_NAMES + (
 @pl.jit.inline(auto_scope=False)
 def prefill_c1a_reindex_attention(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.INT8, pl.NZ],
+    wq_a: pl.Tensor[[D, Q_LORA], QA_KV_DTYPE, pl.NZ],
     wq_a_scale: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND],
     q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
     wq_b_scale: pl.Tensor[[1, LOCAL_H * HEAD_DIM], pl.FP32, pl.ND],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.INT8, pl.NZ],
+    wkv: pl.Tensor[[D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
     wkv_scale: pl.Tensor[[1, HEAD_DIM], pl.FP32, pl.ND],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
@@ -126,7 +126,7 @@ def prefill_c1a_reindex_attention(
     if num_tokens > 0:
         query_latent = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
         query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        proj_payload, proj_scales = quantize_projection_activation(x, num_tokens, D, True, True)
+        proj_payload, proj_scales = prepare_qkv_input(x, wq_a_scale, num_tokens)
         _, query, qb_payload, qb_scales = q_proj_rope(
             proj_payload, proj_scales,
             wq_a, wq_a_scale, q_norm_weight,
