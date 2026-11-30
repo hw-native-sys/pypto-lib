@@ -117,6 +117,8 @@ __tf__ __aicore__ void normalize_rows(
         MaskReg upper;
         pnot(upper, lower, full);
         const MaskReg one_code = pset_b16(PAT_VL1);
+        // Order the preceding square gather's UB stores before the RMS loads.
+        mem_bar(VST_VLD);
         for (uint16_t row = 0; row < count; ++row) {
             RegTensor<float> sum, one, inverse;
             const MaskReg valid = pset_b32(PAT_ALL);
@@ -215,8 +217,8 @@ __aicore__ inline void load_statistics(const ResidentRms& rms, int scratch)
     TLOAD(sums, statistics);
 }
 
-// Each writer has one isolated 64-byte slot in its half of the collapsed-input buffer.
-constexpr int SquareSlotShift = 4;
+// Each writer has one aligned 32-byte slot in its half of the collapsed-input buffer.
+constexpr int SquareSlotShift = 3;
 constexpr int SquareSlotWords = 1 << SquareSlotShift;
 constexpr int SquareHalfWords = 32 * SquareSlotWords;
 static_assert(2 * SquareHalfWords <= MaxRows * Width);

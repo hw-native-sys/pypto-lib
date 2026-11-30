@@ -461,22 +461,25 @@ struct FusedPanelWork {
                 HcParts + row * 32,
                 panel.rank, panel.peers, do_hc);
         }
+        using namespace mesh_prenorm::resident;
+        PackedSquares<Capacity, PartialWords> packed;
+        if constexpr (SplitPair) {
+            static_assert(decltype(packed)::Cols <= SquareSlotWords);
+            TASSIGN(packed, TapScratch);
+            if (panel.rms.payload) {
+                Partial partial;
+                TASSIGN(partial, Partials);
+                pack_squares<Capacity, PartialWords>(packed.data(), partial.data(), count);
+            }
+        }
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         if (!panel.publish_before_residual) store_residual();
         if (!panel.rms.payload) return;
 
         if constexpr (SplitPair) {
-            using namespace mesh_prenorm::resident;
-            PackedSquares<Capacity, PartialWords> packed;
-            static_assert(decltype(packed)::Cols <= SquareSlotWords);
-            Partial partial;
-            TASSIGN(packed, TapScratch);
-            TASSIGN(partial, Partials);
-            pack_squares<Capacity, PartialWords>(packed.data(), partial.data(), count);
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            mesh_prenorm::resident::RowGM<float, decltype(packed)::Cols> slot(square_half() + worker / PartialWords * SquareSlotWords);
+            mesh_prenorm::resident::RowGM<float, decltype(packed)::Cols> slot(
+                square_half() + worker / PartialWords * SquareSlotWords);
             TSTORE(slot, packed);
         } else {
             store_partials(panel.rms.squares, Partials);
@@ -530,9 +533,6 @@ struct FusedPanelWork {
             TASSIGN(slots, TapScratch);
             TASSIGN(statistics, Statistics);
             unpack_squares<Capacity, PartialWords>(statistics.data(), slots.data(), count);
-            // The next VF loads the gathered words from UB.
-            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
         }
     }
 
