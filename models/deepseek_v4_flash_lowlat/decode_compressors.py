@@ -1375,6 +1375,18 @@ def build_tensor_specs_ratio4(start_pos=None):
     ]
 
 
+def project_ratio128_state(x, wkv, wgate, ape, positions):
+    """Project BF16 compressor operands into the two FP32 state planes."""
+    if __package__:
+        from .utils import bf16_matmul_fp32
+    else:
+        from utils import bf16_matmul_fp32
+
+    kv = bf16_matmul_fp32(x, wkv.t())
+    score = bf16_matmul_fp32(x, wgate.t())
+    return kv, score + ape[positions.long() % RATIO128_COMPRESS_RATIO]
+
+
 def golden_compressor_ratio128(tensors):
     """Torch reference for Compressor.forward (decode branch, ratio=128 non-overlap).
 
@@ -1382,11 +1394,6 @@ def golden_compressor_ratio128(tensors):
     each addressed via the corresponding block_table.
     """
     import torch
-
-    if __package__:
-        from .utils import bf16_matmul_fp32
-    else:
-        from utils import bf16_matmul_fp32
 
     # Rows this golden never writes stay NaN: ignored by the kv comparator.
     tensors["kv"].fill_(float("nan"))
@@ -1436,8 +1443,7 @@ def golden_compressor_ratio128(tensors):
     bsz, _, _ = x.shape
     ratio, rd = RATIO128_COMPRESS_RATIO, ROPE_HEAD_DIM
 
-    kv = bf16_matmul_fp32(x, wkv.t())  # [B, S, OUT_DIM]  (wkv stored [OUT_DIM, D] for b_trans)
-    score = bf16_matmul_fp32(x, wgate.t())  # [B, S, OUT_DIM]
+    kv, score = project_ratio128_state(x, wkv, wgate, ape, position_ids)
     pooled = torch.zeros(bsz, 1, RATIO128_HEAD_DIM, dtype=torch.float32, device=x.device)
     should_compress_rows = torch.zeros(bsz, dtype=torch.bool, device=x.device)
 
@@ -1445,8 +1451,6 @@ def golden_compressor_ratio128(tensors):
         boundary_s = None
         for s in range(S):
             pos = int(position_ids[b, s].item())
-            token_ape_row = pos % ratio
-            score[b, s, :] = score[b, s, :] + ape[token_ape_row]
             if (pos + 1) % ratio == 0:
                 boundary_s = s
 
@@ -1507,7 +1511,7 @@ def golden_compressor_ratio128(tensors):
 
 def compare_compressor_kv(actual, expected, *, inputs, ratio=RATIO128_COMPRESS_RATIO,
                           mapping_name="cmp_slot_mapping", **kwargs):
-    """Leave pure-Out rows unconstrained only for an input-proved empty write set."""
+    """Compare every mapped pure-output row, including the ratio-128 row-zero output."""
     import torch
     from golden import ratio_allclose
 
@@ -1521,12 +1525,20 @@ def compare_compressor_kv(actual, expected, *, inputs, ratio=RATIO128_COMPRESS_R
         return False, "Compressor position and slot-mapping shapes differ"
     boundaries = (positions.cpu().to(torch.int64) + 1).remainder(ratio) == 0
     writes = boundaries & (mapping.cpu() >= 0)
+    if ratio == RATIO128_COMPRESS_RATIO:
+        # The ratio-128 kernel publishes its pooled result at output row zero.
+        rows = writes.any(dim=1)
+        expected_rows = expected.cpu()[rows, 0]
+        actual_rows = actual.cpu()[rows, 0]
+    else:
+        expected_rows = expected.cpu()[writes]
+        actual_rows = actual.cpu()[writes]
     if not bool(writes.any()):
         if not bool(torch.isnan(expected).all()):
             return False, "Empty compressor write set must leave the pure-Out golden undefined"
         return True, ""
-    return ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0, ignore_nan=True)(
-        actual, expected, inputs=inputs, **kwargs,
+    return ratio_allclose(atol=1e-4, rtol=1.0 / 128, max_error_ratio=0)(
+        actual_rows, expected_rows, inputs=inputs, **kwargs,
     )
 
 
@@ -1694,7 +1706,7 @@ def build_boundary_missing_slot_specs(start_pos=None):
     import torch
 
     if start_pos is None:
-        start_pos = RATIO128_COMPRESS_RATIO - max(1, S // 2)
+        start_pos = min(RATIO128_COMPRESS_RATIO - max(1, S // 2), MAX_SEQ_LEN - S)
     specs = build_tensor_specs_ratio128(start_pos)
     by_name = {spec.name: spec for spec in specs}
     positions = by_name["position_ids"].init_value()

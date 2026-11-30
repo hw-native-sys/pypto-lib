@@ -92,11 +92,14 @@ def base_logits_shard(
     features_ready: pl.Scalar[pl.TASK_ID],
     cube_blocks: pl.constexpr,
 ):
-    with pl.spmd(cube_blocks,name_hint="head8_vocab_local", allow_early_resolve=True,deps=[features_ready]) as done:
+    workers = pl.min(cube_blocks, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+    with pl.spmd(workers,name_hint="head8_vocab_local", allow_early_resolve=True,deps=[features_ready]) as done:
         pl.set_cache_policy(weight,pl.CachePolicy.BYPASS)
         block=pl.tile.get_block_idx()
-        for nt in pl.range(block,FULL,cube_blocks):
-            n0=nt*N_TILE
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for nt in pl.range(block, FULL, stride):
+            # Make the nonnegative NZ slice offset explicit for the compiler.
+            n0 = pl.max(nt, 0) * N_TILE
             acc=pl.create_tensor([M_TILE,N_TILE],dtype=pl.FP32)
             for kt in pl.pipeline(D//K_TILE,stage=2):
                 k0=kt*K_TILE

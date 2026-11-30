@@ -614,10 +614,10 @@ def attention_csa_test(
     ]],
     inner_compress_state_block_table: pl.Tensor[[B, INNER_STATE_MAX_BLOCKS], pl.INT32],
     kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
+    cmp_kv: pl.InOut[pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[B, CMP_MAX_BLOCKS], pl.INT32],
-    idx_kv_cache: pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8],
-    idx_kv_scale: pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32],
+    idx_kv_cache: pl.InOut[pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
+    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
     idx_block_table: pl.Tensor[[B, IDX_CACHE_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[T], pl.INT64],
     window_swa_indices: pl.Tensor[[T, WIN], pl.INT32],
@@ -792,12 +792,12 @@ def l3_attention_csa(
     ]],
     inner_compress_state_block_table: pl.Tensor[[OPROJ_N_RANKS, B, INNER_STATE_MAX_BLOCKS], pl.INT32],
     kv_cache: pl.InOut[pl.Tensor[[OPROJ_N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.Tensor[[OPROJ_N_RANKS, CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
+    cmp_kv: pl.InOut[pl.Tensor[[OPROJ_N_RANKS, CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[OPROJ_N_RANKS, B, CMP_MAX_BLOCKS], pl.INT32],
-    idx_kv_cache: pl.Tensor[
+    idx_kv_cache: pl.InOut[pl.Tensor[
         [OPROJ_N_RANKS, IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8
-    ],
-    idx_kv_scale: pl.Tensor[[OPROJ_N_RANKS, IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32],
+    ]],
+    idx_kv_scale: pl.InOut[pl.Tensor[[OPROJ_N_RANKS, IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
     idx_block_table: pl.Tensor[[OPROJ_N_RANKS, B, IDX_CACHE_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[OPROJ_N_RANKS, T], pl.INT64],
     window_swa_indices: pl.Tensor[[OPROJ_N_RANKS, T, WIN], pl.INT32],
@@ -1648,6 +1648,13 @@ if __name__ == "__main__":
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) >= OPROJ_N_RANKS, f"need at least {OPROJ_N_RANKS} devices, got {device_ids}"
 
+    if args.golden_data and not args.compile_only:
+        from pathlib import Path
+
+        outputs = Path(args.golden_data) / "out"
+        if outputs.is_dir() and any(not (outputs / (name + ".pt")).is_file()
+                                    for name in ("cmp_kv", "idx_kv_cache", "idx_kv_scale")):
+            parser.error("This snapshot predates persistent cache validation. Regenerate it with --save-data.")
     owned_path = OPROJ_N_RANKS == 8 and S == 6 and B == 1
     if owned_path and args.golden_data is not None and not args.compile_only:
         from pathlib import Path
@@ -1662,10 +1669,19 @@ if __name__ == "__main__":
     start = args.start_pos
     if start is None and owned_path and args.golden_data is None and MAX_SEQ_LEN >= 17006:
         start = 17000
-    print(f"CSA {'owned-ID' if owned_path and 16384 <= (start or 0) < 24570 else 'fallback'} fixture", flush=True)
+    specs = build_l3_tensor_specs(start)
+    if args.golden_data is None:
+        use_owned_ids = False
+        if owned_path and GROUPS_PER_RANK == 1 and INDEXER_SCORE_LEN > 4096:
+            metadata = {spec.name: spec for spec in specs}
+            positions = metadata["position_ids"].init_value()
+            end = metadata["kv_seq_lens"].init_value() // COMPRESS_RATIO
+            visible = torch.minimum(end, (positions + 1) // COMPRESS_RATIO)
+            use_owned_ids = bool(((visible > 2 * TOPK_RUN_SCORES) & (visible <= 3 * TOPK_RUN_SCORES)).all())
+        print(f"CSA {'owned-ID' if use_owned_ids else 'fallback'} fixture", flush=True)
     result = run(
         fn=l3_attention_csa,
-        specs=build_l3_tensor_specs(start),
+        specs=specs,
         golden_fn=golden_attention_csa_l3,
         golden_data=args.golden_data,
         save_data=args.save_data,
@@ -1684,6 +1700,18 @@ if __name__ == "__main__":
             # Keep the existing point threshold and worst-point cap.
             "x_out": ratio_reldiff(diff_thd=3e-3, pct_thd=0.05, max_diff_hd=1),
             "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+            "cmp_kv": mapped_pool_ratio_allclose(
+                "cmp_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=CMP_STORAGE_BLOCK_SIZE,
+                leading_rank_axis=True, pool_name="cmp_kv", atol=1e-4, rtol=1.0 / 128,
+            ),
+            "idx_kv_cache": mapped_pool_ratio_allclose(
+                "idx_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=CMP_STORAGE_BLOCK_SIZE,
+                leading_rank_axis=True, pool_name="idx_kv_cache", atol=1, rtol=0, max_error_ratio=0,
+            ),
+            "idx_kv_scale": mapped_pool_ratio_allclose(
+                "idx_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=CMP_STORAGE_BLOCK_SIZE,
+                leading_rank_axis=True, pool_name="idx_kv_scale", atol=1e-4, rtol=1.0 / 128,
+            ),
             "compress_state": mapped_pool_ratio_allclose(
                 "state_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=MAIN_STATE_BLOCK_SIZE,
                 leading_rank_axis=True, pool_name="compress_state", atol=1e-3, rtol=1e-3, max_error_ratio=0.0,

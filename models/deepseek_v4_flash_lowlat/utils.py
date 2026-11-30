@@ -44,7 +44,9 @@ def run_operator_validations(
     import subprocess
     import sys
 
-    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector = argparse.ArgumentParser(
+        add_help=False, allow_abbrev=False, epilog="Use --operator <case> --help to see the selected case's options.",
+    )
     selector.add_argument("--operator", choices=tuple(cases), help="Select one standalone validation case")
     selected, remaining = selector.parse_known_args()
     if selected.operator is None and standalone_options:

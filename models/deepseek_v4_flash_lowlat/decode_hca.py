@@ -364,7 +364,7 @@ def attention_hca(
         oproj_epoch,
     )
 
-    return x_out
+    return x_out, x_normed
 
 
 @pl.jit.inline
@@ -426,6 +426,7 @@ def attention_hca_test(
     wo_b_shard: pl.Tensor[[GROUPS_PER_RANK, D, O_LORA], pl.INT8],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
     x_out: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    x_normed: pl.Out[pl.Tensor[[T, D], pl.BF16]],
     reduce_window: pld.DistributedTensor[[OPROJ_REDUCE_ROWS, D], pl.FP32],
     reduce_signal: pld.DistributedTensor[[OPROJ_N_RANKS, 1], pl.INT32],
     sync_signal: pld.DistributedTensor[[OPROJ_N_RANKS, 1], pl.INT32],
@@ -460,7 +461,7 @@ def attention_hca_test(
         out_rope_sin_signed,
         out_rope_swap_idx,
     )
-    attention_hca(
+    _, normalized = attention_hca(
         x_hc,
         gate_w,
         hc_attn_fn,
@@ -511,6 +512,7 @@ def attention_hca_test(
         out_rope_sin_signed,
         out_rope_swap_idx,
     )
+    x_normed[:, :] = normalized
     clear_hca_oproj_signals(x_out, reduce_signal, sync_signal)
     return x_out
 
@@ -554,6 +556,7 @@ def l3_attention_hca(
     wo_b_shard: pl.Tensor[[OPROJ_N_RANKS, GROUPS_PER_RANK, D, O_LORA], pl.INT8],
     wo_b_scale: pl.Tensor[[OPROJ_N_RANKS, D], pl.FP32],
     x_out: pl.Out[pl.Tensor[[OPROJ_N_RANKS, T, HC_MULT, D], pl.FP32]],
+    x_normed: pl.Out[pl.Tensor[[OPROJ_N_RANKS, T, D], pl.BF16]],
 ):
     """One orchestration per card, sharing the reduce and signal windows."""
     reduce_window_buf = pld.alloc_window_buffer([OPROJ_REDUCE_ROWS, D], dtype=pl.FP32)
@@ -563,7 +566,7 @@ def l3_attention_hca(
         reduce_window = pld.window(reduce_window_buf, [OPROJ_REDUCE_ROWS, D], dtype=pl.FP32)
         reduce_signal = pld.window(reduce_signal_buf, [OPROJ_N_RANKS, 1], dtype=pl.INT32)
         sync_signal = pld.window(sync_signal_buf, [OPROJ_N_RANKS, 1], dtype=pl.INT32)
-        attention_hca_test(x_hc[r], gate_w[r], hc_attn_fn[r], hc_attn_scale[r], hc_attn_base[r], attn_norm_w[r], wq_a[r], wq_b[r], wq_b_scale[r], wkv[r], gamma_cq[r], gamma_ckv[r], freqs_cos[r], freqs_sin[r], cmp_wkv[r], cmp_wgate[r], cmp_ape[r], cmp_norm_w[r], compress_state[r], compress_state_block_table[r], kv_cache[r], cmp_kv[r], cmp_block_table[r], ori_slot_mapping[r], window_swa_indices[r], window_swa_lens[r], cmp_slot_mapping[r], state_slot_mapping[r], position_ids[r], kv_seq_lens[r], attn_sink[r], wo_a_shard[r], wo_b_shard[r], wo_b_scale[r], x_out[r], reduce_window, reduce_signal, sync_signal, r, OPROJ_FIRST_EPOCH, device=r)
+        attention_hca_test(x_hc[r], gate_w[r], hc_attn_fn[r], hc_attn_scale[r], hc_attn_base[r], attn_norm_w[r], wq_a[r], wq_b[r], wq_b_scale[r], wkv[r], gamma_cq[r], gamma_ckv[r], freqs_cos[r], freqs_sin[r], cmp_wkv[r], cmp_wgate[r], cmp_ape[r], cmp_norm_w[r], compress_state[r], compress_state_block_table[r], kv_cache[r], cmp_kv[r], cmp_block_table[r], ori_slot_mapping[r], window_swa_indices[r], window_swa_lens[r], cmp_slot_mapping[r], state_slot_mapping[r], position_ids[r], kv_seq_lens[r], attn_sink[r], wo_a_shard[r], wo_b_shard[r], wo_b_scale[r], x_out[r], x_normed[r], reduce_window, reduce_signal, sync_signal, r, OPROJ_FIRST_EPOCH, device=r)
 
 
 def golden_attention_hca(tensors):
@@ -635,6 +638,8 @@ def golden_attention_hca(tensors):
     qr = torch.zeros(T, Q_LORA, dtype=torch.int8)
     qr_scale = torch.zeros(T, 1, dtype=torch.float32)
     x_normed = golden_rms_norm(x_mixed, tensors["attn_norm_w"])
+    if "x_normed" in tensors:
+        tensors["x_normed"].copy_(x_normed)
     golden_qkv_proj_rope(
         {
             "x": x_normed,
@@ -1092,6 +1097,7 @@ def build_l3_tensor_specs(start_pos=None):
                 resident="stacked"))
         else:
             out.append(ranked(spec))
+    out.append(TensorSpec("x_normed", [OPROJ_N_RANKS, T, D], torch.bfloat16))
     return out
 
 
@@ -1111,9 +1117,41 @@ def golden_attention_hca_l3(tensors):
                 tensors[k][r] = v
 
 
+def compare_hca_compress_state(actual, expected, *, inputs, actual_outputs, **kwargs):
+    """Check state projection after separately validating the BF16 norm boundary."""
+    import torch
+    from golden import mapped_pool_ratio_allclose
+
+    if __package__:
+        from .decode_compressors import project_ratio128_state
+    else:
+        from decode_compressors import project_ratio128_state
+
+    normalized = actual_outputs["x_normed"].cpu()
+    reference = expected.cpu().clone()
+    mapping = inputs["state_slot_mapping"].cpu()
+    rows = reference.shape[1] * reference.shape[2]
+    if bool((mapping >= rows).any()):
+        return False, "HCA state mapping exceeds the allocated pool"
+    for rank in range(OPROJ_N_RANKS):
+        valid = mapping[rank] >= 0
+        kv, score = project_ratio128_state(
+            normalized[rank, valid], inputs["cmp_wkv"][rank].cpu(), inputs["cmp_wgate"][rank].cpu(),
+            inputs["cmp_ape"][rank].cpu(), inputs["position_ids"][rank].cpu()[valid],
+        )
+        reference[rank].flatten(0, 1)[mapping[rank, valid]] = torch.cat((kv, score), dim=-1)
+
+    return mapped_pool_ratio_allclose(
+        "state_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=COMPRESS_STATE_BLOCK_SIZE,
+        leading_rank_axis=True, pool_name="compress_state", atol=1e-3, rtol=1e-3, max_error_ratio=0,
+    )(actual, reference, inputs=inputs, actual_outputs=actual_outputs, **kwargs)
+
+
 if __name__ == "__main__":
     import argparse
     from pathlib import Path
+
+    import torch
     from models.deepseek_v4_flash_lowlat.utils import is_a2a3_sim
     from golden import ratio_allclose, ratio_reldiff, run
     from pypto.ir.distributed_compiled_program import DistributedConfig
@@ -1130,6 +1168,7 @@ if __name__ == "__main__":
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=(0, 1, 2))
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--golden-data", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=0, help="Seed for generated validation inputs.")
     parser.add_argument("--save-data", action="store_true",
                         help="Capture fresh inputs and expected outputs, including the updated compressor state.")
     parser.add_argument("--dump-passes", action="store_true", default=False)
@@ -1144,11 +1183,15 @@ if __name__ == "__main__":
     parser.add_argument("--tp", type=int, default=OPROJ_N_RANKS, choices=[1, 2, 4, 8])
     parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
     args = parser.parse_args()
-    if args.golden_data:
+    if args.golden_data and not args.compile_only:
         snapshot = Path(args.golden_data)
-        if (snapshot / "out").is_dir() and not (snapshot / "out" / "compress_state.pt").is_file():
-            parser.error("This snapshot predates compressor-state validation. Regenerate it with the same "
-                         "shape and start position using --save-data on a fresh run.")
+        outputs = snapshot / "out"
+        if outputs.is_dir() and any(not (outputs / f"{name}.pt").is_file()
+                                    for name in ("compress_state", "x_normed")):
+            parser.error("This snapshot lacks the compressor state or normalized input. "
+                         "Regenerate it with the same shape and start position using --save-data.")
+
+    torch.manual_seed(args.seed)
 
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) >= OPROJ_N_RANKS, f"need at least {OPROJ_N_RANKS} devices, got {device_ids}"
@@ -1182,7 +1225,8 @@ if __name__ == "__main__":
                 # x_out well-conditioned, so it holds 0% over 3e-3 (worst rdiff well under 1).
                 "x_out": ratio_reldiff(diff_thd=3e-3, pct_thd=0.008, max_diff_hd=1),
                 "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
-                "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
+                "x_normed": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+                "compress_state": compare_hca_compress_state,
             },
             rtol=1e-2,
         )
@@ -1203,6 +1247,7 @@ if __name__ == "__main__":
         child_args = [
             "--platform", "a2a3sim", "--device", ",".join(map(str, range(8))),
             "--tp", "8", "--spec-tokens", "5", "--start-pos", "127", "--max-seq-len", "512",
+            "--seed", str(args.seed),
         ]
         if args.enable_chip_swimlane:
             child_args.extend(("--enable-chip-swimlane", str(args.enable_chip_swimlane)))

@@ -566,6 +566,9 @@ def sample_overflow_test(
         result = pl.full([1, 8], dtype=pl.INT32, value=0)
         pl.write(result, [0, 0], pl.cast(pl.read(bits, [0, 7]) != FP32_NEG_INF_BITS, pl.INT32))
         pl.write(result, [0, 1], pl.cast(pl.read(bits, [0, 9]) != FP32_NEG_INF_BITS, pl.INT32))
+        next_bits = pl.reinterpret_view(pl.slice(filtered, [1, 16], [row, SAMPLE_ROW_WIDTH_TILE]), pl.INT32)
+        pl.write(result, [0, 2], pl.cast(pl.read(next_bits, [0, 7]) != FP32_NEG_INF_BITS, pl.INT32))
+        pl.write(result, [0, 3], pl.cast(pl.read(next_bits, [0, 9]) != FP32_NEG_INF_BITS, pl.INT32))
         retained[row:row + 1, :] = result
     gumbel_sample(logits, filtered, temperatures, seeds, positions, sampled_ids)
     return sampled_ids
@@ -1420,7 +1423,6 @@ def compare_sampled_ids(actual, _expected, *, actual_outputs, inputs=None, **_):
 
 def validate_sampling():
     import argparse
-    from math import isfinite
 
     from golden import run
 
@@ -1438,8 +1440,8 @@ def validate_sampling():
     parser.add_argument("--golden-data", type=str, default=None)
     args = parser.parse_args()
 
-    if args.temperature is not None and (not isfinite(args.temperature) or args.temperature < 0.0):
-        parser.error(f"--temperature must be finite and non-negative, got {args.temperature}")
+    if args.temperature is not None and not 0.0 <= args.temperature <= -FP32_NEG_INF:
+        parser.error(f"--temperature must be a non-negative finite FP32 value, got {args.temperature}")
     result = run(
         fn=sample_test,
         specs=build_tensor_specs_sampling(args.temperature, args.top_k),
@@ -1467,22 +1469,35 @@ def validate_sampling():
 
         def overflow_logits():
             logits = torch.full((SAMPLE_ROWS, VOCAB), -3.0e38, dtype=torch.float32)
-            logits[0::3] = 0.0
-            logits[0::3, 7] = 3.0e38
-            logits[0::3, 9] = 3.0e38
-            logits[1::3, 9] = -torch.finfo(torch.float32).max / 2
+            logits[0::4] = 0.0
+            logits[0::4, 7] = 3.0e38
+            logits[0::4, 9] = 3.0e38
+            logits[1::4, 9] = -torch.finfo(torch.float32).max / 2
+            logits[3::4] = 0.0
+            for start in (0, SAMPLE_ROW_WIDTH_TILE):
+                logits[3::4, start + 7] = 3.0e38
+                logits[3::4, start + 9] = torch.finfo(torch.float32).max / 2
             return logits
+
+        def overflow_top_ks():
+            top_ks = torch.ones(SAMPLE_ROWS, dtype=torch.int32)
+            top_ks[3::4] = 2
+            return top_ks
 
         def golden_overflow(tensors):
             tensors["sampled_ids"].zero_()
-            tensors["sampled_ids"][0::3, 0] = 7
-            tensors["sampled_ids"][1::3, 0] = 9
+            tensors["sampled_ids"][0::4, 0] = 7
+            tensors["sampled_ids"][1::4, 0] = 9
+            tensors["sampled_ids"][3::4, 0] = 7
             tensors["retained"].zero_()
-            tensors["retained"][0::3, 0] = 1
-            tensors["retained"][1::3, 1] = 1
+            tensors["retained"][0::4, 0] = 1
+            tensors["retained"][1::4, 1] = 1
+            tensors["retained"][3::4, 0] = 1
+            tensors["retained"][3::4, 2] = 1
 
         specs = build_tensor_specs_sampling(temperature=0.5, top_k=1)
-        specs[0] = replace(specs[0], init_value=overflow_logits)
+        overrides = {"logits": overflow_logits, "top_ks": overflow_top_ks}
+        specs = [replace(spec, init_value=overrides[spec.name]) if spec.name in overrides else spec for spec in specs]
         result = run(
             fn=sample_overflow_test,
             specs=[*specs, TensorSpec("retained", [SAMPLE_ROWS, 8], torch.int32)],

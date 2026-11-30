@@ -326,30 +326,32 @@ def hc_pre(
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
 
     # mix_x: x_mixed = sum_h pre[:,h]*x[:,h,:], fanned over D/D_SPMD blocks per token tile.
-    for blk in pl.spmd(
-        ((t_dim + T_TILE - 1) // T_TILE) * (D // D_SPMD), name_hint="mix_x", allow_early_resolve=True
-    ):
-        t0 = (blk // (D // D_SPMD)) * T_TILE
-        d_base = (blk % (D // D_SPMD)) * D_SPMD
-        mix_rows = pl.min(T_TILE, t_dim - t0)
-        pre_tile_t = pl.transpose(pre_val_store[t0 : t0 + T_TILE, 0:HC_PAD], axis1=0, axis2=1)
-        pre0 = pl.reshape(pre_tile_t[0:1, 0:T_TILE], [T_TILE, 1])
-        pre1 = pl.reshape(pre_tile_t[1:2, 0:T_TILE], [T_TILE, 1])
-        pre2 = pl.reshape(pre_tile_t[2:3, 0:T_TILE], [T_TILE, 1])
-        pre3 = pl.reshape(pre_tile_t[3:4, 0:T_TILE], [T_TILE, 1])
-        for db in pl.pipeline(D_SPMD // D_TILE, stage=2):
-            d0 = d_base + db * D_TILE
-            x0 = pl.slice(x_flat, [T_TILE, D_TILE], [t0, 0 * D + d0], valid_shape=[mix_rows, D_TILE])
-            x1 = pl.slice(x_flat, [T_TILE, D_TILE], [t0, 1 * D + d0], valid_shape=[mix_rows, D_TILE])
-            x2 = pl.slice(x_flat, [T_TILE, D_TILE], [t0, 2 * D + d0], valid_shape=[mix_rows, D_TILE])
-            x3 = pl.slice(x_flat, [T_TILE, D_TILE], [t0, 3 * D + d0], valid_shape=[mix_rows, D_TILE])
-            y0 = pl.row_expand_mul(x0, pre0)
-            y1 = pl.row_expand_mul(x1, pre1)
-            y2 = pl.row_expand_mul(x2, pre2)
-            y3 = pl.row_expand_mul(x3, pre3)
-            y_tile = pl.add(pl.add(y0, y1), pl.add(y2, y3))
-            y_bf16 = pl.cast(y_tile, target_type=pl.BF16, mode="rint")
-            x_mixed[t0 : t0 + T_TILE, d0 : d0 + D_TILE] = pl.set_validshape(y_bf16, mix_rows, D_TILE)
+    work_items = ((t_dim + T_TILE - 1) // T_TILE) * (D // D_SPMD)
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint="mix_x", allow_early_resolve=True):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for blk in pl.range(worker, work_items, stride):
+            t0 = (blk // (D // D_SPMD)) * T_TILE
+            d_base = (blk % (D // D_SPMD)) * D_SPMD
+            mix_rows = pl.min(T_TILE, t_dim - t0)
+            pre_tile_t = pl.transpose(pre_val_store[t0 : t0 + T_TILE, 0:HC_PAD], axis1=0, axis2=1)
+            pre0 = pl.reshape(pre_tile_t[0:1, 0:T_TILE], [T_TILE, 1])
+            pre1 = pl.reshape(pre_tile_t[1:2, 0:T_TILE], [T_TILE, 1])
+            pre2 = pl.reshape(pre_tile_t[2:3, 0:T_TILE], [T_TILE, 1])
+            pre3 = pl.reshape(pre_tile_t[3:4, 0:T_TILE], [T_TILE, 1])
+            for db in pl.pipeline(D_SPMD // D_TILE, stage=2):
+                d0 = d_base + db * D_TILE
+                x0 = pl.slice(x_flat, [T_TILE, D_TILE], [t0, 0 * D + d0], valid_shape=[mix_rows, D_TILE])
+                x1 = pl.slice(x_flat, [T_TILE, D_TILE], [t0, 1 * D + d0], valid_shape=[mix_rows, D_TILE])
+                x2 = pl.slice(x_flat, [T_TILE, D_TILE], [t0, 2 * D + d0], valid_shape=[mix_rows, D_TILE])
+                x3 = pl.slice(x_flat, [T_TILE, D_TILE], [t0, 3 * D + d0], valid_shape=[mix_rows, D_TILE])
+                y0 = pl.row_expand_mul(x0, pre0)
+                y1 = pl.row_expand_mul(x1, pre1)
+                y2 = pl.row_expand_mul(x2, pre2)
+                y3 = pl.row_expand_mul(x3, pre3)
+                y_tile = pl.add(pl.add(y0, y1), pl.add(y2, y3))
+                y_bf16 = pl.cast(y_tile, target_type=pl.BF16, mode="rint")
+                x_mixed[t0 : t0 + T_TILE, d0 : d0 + D_TILE] = pl.set_validshape(y_bf16, mix_rows, D_TILE)
     return x_mixed
 
 
@@ -1208,6 +1210,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--enable-chip-swimlane", action="store_true", default=False)
     parser.add_argument("--runtime-dir", type=str, default=None)
+    parser.add_argument("--variant", choices=("generic", "norm"),
+                        help="Use norm for the six-row normalized artifact or snapshot.")
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--dump-passes", action="store_true", default=False)
@@ -1217,14 +1221,18 @@ if __name__ == "__main__":
     modes_to_run = [args.mode]
     for mode_name in modes_to_run:
         B, S = MODES[mode_name]
-        if args.tokens is not None:
+        if args.variant == "norm":
+            token_counts = [args.tokens if args.tokens is not None else 6]
+        elif args.tokens is not None:
             token_counts = [args.tokens]
-        elif args.golden_data is not None:
+        elif args.golden_data is not None or args.runtime_dir is not None:
             token_counts = [B * S]
         else:
             token_counts = list(dict.fromkeys([B * S, 1, 6, 9, 17]))
-        cases = [(hc_pre_test, tokens) for tokens in token_counts]
-        if args.golden_data is None and args.runtime_dir is None and args.tokens in (None, 6):
+        selected = hc_pre_norm_test if args.variant == "norm" else hc_pre_test
+        cases = [(selected, tokens) for tokens in token_counts]
+        if (args.variant is None and args.golden_data is None and args.runtime_dir is None
+                and args.tokens in (None, 6)):
             cases.extend(((hc_pre_ready_test, 6), (hc_pre_norm_test, 6)))
         for function, tokens in cases:
             normalized = function is hc_pre_norm_test
