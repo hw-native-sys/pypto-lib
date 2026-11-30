@@ -1134,6 +1134,7 @@ def decode_layer_compare_fn():
 
 if __name__ == "__main__":
     import argparse
+    import torch
     from golden import run
 
     parser = argparse.ArgumentParser()
@@ -1147,6 +1148,7 @@ if __name__ == "__main__":
     parser.add_argument("--start-pos", type=int, default=DECODE_START_POS,
                         help="Fixture-only start_pos for all batches; default is the 8k target position.")
     parser.add_argument("--layer-id", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=0, help="Seed for generated validation inputs.")
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0,
                         choices=(0, 1, 2, 3, 4))
     parser.add_argument("--compile-only", action="store_true", default=False)
@@ -1163,6 +1165,8 @@ if __name__ == "__main__":
 
     parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
     args = parser.parse_args()
+    torch.manual_seed(args.seed)
+    print(f"Decode layer fixture seed: {args.seed}", flush=True)
 
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) >= N_RANKS, f"need at least {N_RANKS} devices, got {device_ids}"

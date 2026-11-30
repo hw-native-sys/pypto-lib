@@ -855,10 +855,11 @@ def golden_attention_swa_l3(tensors):
 
 if __name__ == "__main__":
     import argparse
+    from models.deepseek_v4_flash_lowlat.utils import is_a2a3_sim
     from golden import ratio_allclose, ratio_reldiff, run
     from pypto.ir.distributed_compiled_program import DistributedConfig
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("-p", "--platform", type=str, default="a2a3",
                         choices=["a2a3", "a2a3sim", "a5", "a5sim"])
     parser.add_argument("-d", "--device", type=str,
@@ -911,7 +912,7 @@ if __name__ == "__main__":
 
 
     if (
-        (args.sim or args.platform == "a2a3sim") and args.spec_tokens is None
+        is_a2a3_sim(args.platform, args.sim) and args.spec_tokens is None
         and args.start_pos is None and args.runtime_dir is None and args.golden_data is None
         and not args.compile_only and (OPROJ_N_RANKS != 8 or S != 6)
     ):

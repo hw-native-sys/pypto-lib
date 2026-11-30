@@ -33,6 +33,8 @@ SAMPLED_IDS_PAD = 8
 SAMPLE_ROW_WIDTH_TILE = 256
 SAMPLE_BLOCK_ROWS_TILE = 8
 SAMPLE_CANDIDATES_TILE = 512
+FP32_INF_KEY = 0x7F800000
+FP32_NEG_INF_BITS = -0x00800000
 GREEDY_ROW_WIDTH_TILE = 808
 GREEDY_BLOCK_ROWS_TILE = 8
 TOPK_ROW_WIDTH_TILE = 640
@@ -100,8 +102,9 @@ def _sample_filtered_logits(
     random_key: pl.Scalar[pl.INT32],
 ):
     """Sample one preprocessed logits row with greedy decoding or Gumbel-max."""
-    candidate_maxima = pl.full(
-        [SAMPLE_BLOCK_ROWS_TILE, SAMPLE_CANDIDATES_TILE], dtype=pl.FP32, value=FP32_NEG_INF
+    candidate_maxima = pl.reinterpret_view(
+        pl.full([SAMPLE_BLOCK_ROWS_TILE, SAMPLE_CANDIDATES_TILE], dtype=pl.INT32, value=FP32_NEG_INF_BITS),
+        pl.FP32,
     )
     candidate_token_ids = pl.full([1, SAMPLE_CANDIDATES_TILE], dtype=pl.INT32, value=0)
     for block in pl.range(VOCAB // SAMPLE_ROW_WIDTH_TILE // SAMPLE_BLOCK_ROWS_TILE):
@@ -163,7 +166,14 @@ def _sample_filtered_logits(
         pl.write(candidate_token_ids, [0, candidate], token_id)
 
     winning_candidate = pl.read(pl.row_argmax(candidate_maxima), [0, 0])
-    return pl.read(candidate_token_ids, [0, pl.cast(winning_candidate, pl.INDEX)])
+    winner = pl.cast(winning_candidate, pl.INDEX)
+    winner_bits = pl.read(pl.reinterpret_view(candidate_maxima, pl.INT32), [0, winner])
+    selected = pl.cast(0, pl.INT32)
+    if winner_bits != FP32_NEG_INF_BITS:
+        selected = pl.read(candidate_token_ids, [0, winner])
+    # If every retained score is -inf, token 0 is a member of the lowest-ID
+    # top-k tie. Select it directly instead of admitting a masked argmax lane.
+    return selected
 
 
 @pl.jit.inline
@@ -247,9 +257,10 @@ def _apply_top_k_row(
     temperature = pl.read(temperatures, [row])
     top_k = pl.read(top_ks, [row])
     if temperature >= SAMPLING_EPS and top_k > 0 and top_k < VOCAB:
-        # Signed IEEE magnitude keys preserve finite FP32 order, including zero ties.
-        search_lower = pl.cast(-2139095039, pl.INT64)
-        search_upper = pl.cast(2139095039, pl.INT64)
+        # Search finite pivots and resolve a positive-infinity boundary from
+        # the count strictly above the largest finite pivot.
+        search_lower = pl.cast(-FP32_INF_KEY, pl.INT64)
+        search_upper = pl.cast(FP32_INF_KEY - 1, pl.INT64)
         tail_start = VOCAB // TOPK_ROW_WIDTH_TILE // SAMPLE_BLOCK_ROWS_TILE * SAMPLE_BLOCK_ROWS_TILE * TOPK_ROW_WIDTH_TILE
         tail_flat = pl.slice(
             scaled_logits,
@@ -338,12 +349,21 @@ def _apply_top_k_row(
             greater_boundary_count = greater_boundary_count + greater_tail_count
 
         boundary_keep_count = top_k - greater_boundary_count
+        positive_overflow_boundary = search_lower == FP32_INF_KEY - 1 and greater_boundary_count >= top_k
+        if positive_overflow_boundary:
+            boundary_keep_count = top_k
         boundary_kept = pl.cast(0, pl.INT32)
+        rejected = pl.tile.reinterpret_view(
+            pl.tile.full([1, SAMPLE_ROW_WIDTH_TILE], dtype=pl.INT32, value=FP32_NEG_INF_BITS), pl.FP32,
+        )
+        rejected_value = pl.tile.read(rejected, [0, 0])
         for mask_tile in pl.range(VOCAB // SAMPLE_ROW_WIDTH_TILE):
             mask_start = mask_tile * SAMPLE_ROW_WIDTH_TILE
             mask_scores_flat = pl.slice(scaled_logits, [1, SAMPLE_ROW_WIDTH_TILE], [row, mask_start])
             mask_scores = pl.reshape(mask_scores_flat, [SAMPLE_BLOCK_ROWS_TILE, 32])
             boundary_mask = pl.cmp(mask_scores, boundary, cmp_type=0)
+            if positive_overflow_boundary:
+                boundary_mask = pl.cmp(mask_scores, boundary, cmp_type=4)
             boundary_rows = pl.row_sum(boundary_mask)
             tile_boundary_count = pl.cast(0, pl.INT32)
             for boundary_lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
@@ -353,26 +373,36 @@ def _apply_top_k_row(
             if boundary_kept + tile_boundary_count <= boundary_keep_count:
                 values = pl.load(scaled_logits, [row, mask_start], [1, SAMPLE_ROW_WIDTH_TILE])
                 keep = pl.tile.cmps(values, boundary, cmp_type=5)
-                filtered = pl.tile.select(keep, values, FP32_NEG_INF)
+                if positive_overflow_boundary:
+                    keep = pl.tile.cmps(values, boundary, cmp_type=4)
+                filtered = pl.tile.select(keep, values, rejected)
                 pl.store(filtered, [row, mask_start], scaled_logits)
                 boundary_kept = boundary_kept + tile_boundary_count
             elif boundary_kept >= boundary_keep_count:
-                values = pl.load(scaled_logits, [row, mask_start], [1, SAMPLE_ROW_WIDTH_TILE])
-                keep = pl.tile.cmps(values, boundary, cmp_type=4)
-                filtered = pl.tile.select(keep, values, FP32_NEG_INF)
-                pl.store(filtered, [row, mask_start], scaled_logits)
+                if positive_overflow_boundary:
+                    pl.store(rejected, [row, mask_start], scaled_logits)
+                else:
+                    values = pl.load(scaled_logits, [row, mask_start], [1, SAMPLE_ROW_WIDTH_TILE])
+                    keep = pl.tile.cmps(values, boundary, cmp_type=4)
+                    filtered = pl.tile.select(keep, values, rejected)
+                    pl.store(filtered, [row, mask_start], scaled_logits)
             else:
                 for mask_lane in pl.range(SAMPLE_ROW_WIDTH_TILE):
                     mask_row = mask_lane // 32
                     mask_column = mask_lane % 32
                     token_score = pl.read(mask_scores, [mask_row, mask_column])
-                    if token_score < boundary:
-                        pl.write(mask_scores, [mask_row, mask_column], FP32_NEG_INF)
+                    if positive_overflow_boundary:
+                        if token_score > boundary and boundary_kept < boundary_keep_count:
+                            boundary_kept = boundary_kept + pl.cast(1, pl.INT32)
+                        else:
+                            pl.write(mask_scores, [mask_row, mask_column], rejected_value)
+                    elif token_score < boundary:
+                        pl.write(mask_scores, [mask_row, mask_column], rejected_value)
                     elif token_score == boundary:
                         if boundary_kept < boundary_keep_count:
                             boundary_kept = boundary_kept + pl.cast(1, pl.INT32)
                         else:
-                            pl.write(mask_scores, [mask_row, mask_column], FP32_NEG_INF)
+                            pl.write(mask_scores, [mask_row, mask_column], rejected_value)
                 filtered_flat = pl.reshape(mask_scores, [1, SAMPLE_ROW_WIDTH_TILE])
                 scaled_logits[row : row + 1, mask_start : mask_start + SAMPLE_ROW_WIDTH_TILE] = (
                     filtered_flat
@@ -516,6 +546,29 @@ def sample_test(
     sampled_ids: pl.Out[pl.Tensor[[SAMPLE_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
 ):
     return sample(logits, temperatures, top_ks, seeds, positions, sampled_ids)
+
+
+@pl.jit
+def sample_overflow_test(
+    logits: pl.Tensor[[SAMPLE_ROWS, VOCAB], pl.FP32],
+    temperatures: pl.Tensor[[SAMPLE_ROWS], pl.FP32],
+    top_ks: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
+    seeds: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
+    positions: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
+    sampled_ids: pl.Out[pl.Tensor[[SAMPLE_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    retained: pl.Out[pl.Tensor[[SAMPLE_ROWS, 8], pl.INT32]],
+):
+    filtered = pl.create_tensor([SAMPLE_ROWS, VOCAB], dtype=pl.FP32)
+    apply_temperature(logits, temperatures, filtered)
+    apply_top_k(filtered, temperatures, top_ks)
+    for row in pl.spmd(SAMPLE_ROWS, name_hint="inspect_overflow_filter"):
+        bits = pl.reinterpret_view(pl.slice(filtered, [1, 16], [row, 0]), pl.INT32)
+        result = pl.full([1, 8], dtype=pl.INT32, value=0)
+        pl.write(result, [0, 0], pl.cast(pl.read(bits, [0, 7]) != FP32_NEG_INF_BITS, pl.INT32))
+        pl.write(result, [0, 1], pl.cast(pl.read(bits, [0, 9]) != FP32_NEG_INF_BITS, pl.INT32))
+        retained[row:row + 1, :] = result
+    gumbel_sample(logits, filtered, temperatures, seeds, positions, sampled_ids)
+    return sampled_ids
 
 
 # ci: devices=2
@@ -1185,10 +1238,10 @@ def golden_sample(tensors):
                 boundary_keep = top_k - int(torch.sum(greater_mask))
                 keep_mask = greater_mask.clone()
                 keep_mask[boundary_indices[:boundary_keep]] = True
-                filtered_logits = torch.full_like(scaled_logits, -torch.inf)
-                filtered_logits[keep_mask] = scaled_logits[keep_mask]
-                scaled_logits = filtered_logits
-            selected = torch.argmax(scaled_logits + noise)
+                candidates = torch.nonzero(keep_mask).flatten()
+                selected = candidates[torch.argmax(scaled_logits[candidates] + noise[candidates])]
+            else:
+                selected = torch.argmax(scaled_logits + noise)
         tensors["sampled_ids"][row, 0] = selected.to(torch.int32)
 
 
@@ -1407,6 +1460,45 @@ def validate_sampling():
         if result.error:
             print(result.error)
         raise SystemExit(1)
+    if args.temperature is None and args.top_k is None and not args.golden_data and not args.save_data:
+        from dataclasses import replace
+        import torch
+        from golden import TensorSpec
+
+        def overflow_logits():
+            logits = torch.full((SAMPLE_ROWS, VOCAB), -3.0e38, dtype=torch.float32)
+            logits[0::3] = 0.0
+            logits[0::3, 7] = 3.0e38
+            logits[0::3, 9] = 3.0e38
+            logits[1::3, 9] = -torch.finfo(torch.float32).max / 2
+            return logits
+
+        def golden_overflow(tensors):
+            tensors["sampled_ids"].zero_()
+            tensors["sampled_ids"][0::3, 0] = 7
+            tensors["sampled_ids"][1::3, 0] = 9
+            tensors["retained"].zero_()
+            tensors["retained"][0::3, 0] = 1
+            tensors["retained"][1::3, 1] = 1
+
+        specs = build_tensor_specs_sampling(temperature=0.5, top_k=1)
+        specs[0] = replace(specs[0], init_value=overflow_logits)
+        result = run(
+            fn=sample_overflow_test,
+            specs=[*specs, TensorSpec("retained", [SAMPLE_ROWS, 8], torch.int32)],
+            golden_fn=golden_overflow,
+            compile_only=args.compile_only,
+            config=dict(
+                backend_type=args.platform.removesuffix("sim"),
+                execution_mode=args.sim or args.platform.endswith("sim"),
+                device_id=args.device,
+                enable_chip_swimlane=int(args.enable_l2_swimlane),
+            ),
+            rtol=0,
+            atol=0,
+        )
+        if not result.passed:
+            raise SystemExit(result.error or 1)
 
 
 

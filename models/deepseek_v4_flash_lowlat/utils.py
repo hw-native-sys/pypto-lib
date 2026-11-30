@@ -44,20 +44,18 @@ def run_operator_validations(
     import subprocess
     import sys
 
-    selector = argparse.ArgumentParser(add_help=False)
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     selector.add_argument("--operator", choices=tuple(cases), help="Select one standalone validation case")
     selected, remaining = selector.parse_known_args()
     if selected.operator is None and standalone_options:
         default_options = default_options or {}
         option_names = {arg.partition("=")[0] for arg in remaining if arg.startswith("--")}
         known = set().union(*standalone_options.values(), *default_options.values())
-        recognized = set()
-        for name in option_names:
-            matches = [flag for flag in known if flag.startswith(name)]
-            if name in known:
-                recognized.add(name)
-            elif len(matches) == 1:
-                recognized.add(matches[0])
+        recognized = option_names & known
+        for name in sorted(option_names - known):
+            matches = sorted(flag for flag in known if flag.startswith(name))
+            if matches:
+                selector.error(f"Use a full option name instead of {name}: {', '.join(matches)}")
         requested = [name for name, flags in standalone_options.items() if recognized.intersection(flags)]
         if len(requested) > 1:
             selector.error("Options refer to different standalone operators")
@@ -93,6 +91,11 @@ def validation_subprocess_command(*args):
     main_spec = getattr(sys.modules["__main__"], "__spec__", None)
     entry = [sys.argv[0]] if main_spec is None else ["-m", main_spec.name]
     return [sys.executable, *entry, *args]
+
+
+def is_a2a3_sim(platform: str, sim: bool) -> bool:
+    """Match both CLI spellings of the A2/A3 simulator."""
+    return platform == "a2a3sim" or (platform == "a2a3" and sim)
 
 
 # Validation default; runtime operators receive actual request positions.

@@ -40,6 +40,7 @@ def publish_base_rows(
     ready_epoch: pld.DistributedTensor[[2, 32], pl.INT32],
     slot: pl.Scalar[pl.INDEX],
     normalized_ready: pl.Scalar[pl.TASK_ID],
+    written_rows: pl.Scalar[pl.INDEX],
 ):
     """Call on the existing rank-zero request owner at the head producer."""
     selected = pl.create_tensor([ROWS,D],dtype=pl.BF16)
@@ -49,7 +50,7 @@ def publish_base_rows(
         source = pl.read(logit_row_indices,[row])
         selected[row:row+1,:] = pl.full([1,D],dtype=pl.BF16,value=0.0)
         if source >= 0:
-            used = pl.min(source,31)
+            used = pl.min(pl.cast(source, pl.INDEX), written_rows - 1)
             selected[row:row+1,:] = normalized_head[used:used+1,:]
     with pl.at(level=pl.Level.CORE_GROUP,name_hint="head8_select_seed", allow_early_resolve=True,deps=[normalized_ready]) as seeded:
         token = pl.read(last_sampled, [0])

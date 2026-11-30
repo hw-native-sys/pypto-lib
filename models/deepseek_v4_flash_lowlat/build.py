@@ -420,6 +420,9 @@ def main():
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k != "sources"}), flush=True)
+    if args.profile in multicycle_source.PROFILES and args.max_seq_len == multicycle_source.MAX_SEQ_LEN:
+        if report["public_abi_audit"] != "PASS":
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

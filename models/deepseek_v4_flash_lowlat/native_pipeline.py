@@ -924,10 +924,13 @@ def native_cycles(
 ):
     """Run a streaming parent with one replicated request state across all ranks.
 
-    The first dispatch seeds each state shard with the same request snapshot.
+    Callers must populate all eight request-state shards with the same snapshot
+    before the first dispatch.
     Subsequent cycles receive rank zero's committed state before deriving
     positions and KV lengths, so every rank makes the same CSA transport choice.
     """
+    pl.static_assert(1 <= cycle_count, "cycle_count must be positive")
+    pl.static_assert(cycle_count <= PARENT_OUTPUT_ROWS, "cycle_count exceeds the parent output rows")
     m8_seed_buffer = pld.alloc_window_buffer([2, 8], dtype=pl.INT64)
     m8_ready_buffer = pld.alloc_window_buffer([2, 32], dtype=pl.INT32)
     m8_pairs_buffer = pld.alloc_window_buffer([80, 16], dtype=pl.FP32)

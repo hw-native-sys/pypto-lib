@@ -13,7 +13,7 @@ import pypto.language.distributed as pld
 from .drafter.device_metadata import BANK_COUNT
 from .drafter.entry import drafter_inline
 from .markov.entry import markov_inline
-from .markov.entry import D, DSPARK_MOE_TOKENS, normalize_head_hidden
+from .markov.entry import D, DSPARK_MOE_TOKENS, DSPARK_QUERY_PAD, normalize_head_hidden
 from .markov.tp8_score import m8_confidence_outputs
 from .drafter.device_drafter_tp8 import device_drafter_tp8
 from .markov.head8 import publish_base_rows, run_head8_steps
@@ -372,9 +372,10 @@ def prepare_draft_markov8(
     if s_my_rank == 0:
         normalized = pl.create_tensor([DSPARK_MOE_TOKENS, D], dtype=pl.BF16)
         norm_ready = normalize_head_hidden(d_ready_head, m_final_norm_weight, normalized, d_head_ready)
+        written_rows = pl.tensor.dim(d_ready_head, 0) * DSPARK_QUERY_PAD
         publish_base_rows(normalized, m_logit_row_indices, d_last_sampled,
                           m8_epoch, m_hidden_window, m8_seed,
-                          m8_ready, m8_slot, norm_ready)
+                          m8_ready, m8_slot, norm_ready, written_rows)
     all_ids = pl.create_tensor([1, 5], dtype=pl.INT32)
     scored = run_head8_steps(m_lm_head_weight, m_hidden_window,
                               m_markov_w1, m_markov_w2, all_ids, m8_epoch,

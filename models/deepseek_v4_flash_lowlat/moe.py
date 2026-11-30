@@ -478,6 +478,7 @@ def moe_parallel_macro(
     my_rank: pl.Scalar[pl.INT32],
     # 1-based MoE call id for the shared reduce window (distinct from layer_id).
     moe_epoch: pl.Scalar[pl.INT32],
+    local_epoch: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[T, HC_MULT, D], pl.FP32]:
     post_ffn = pl.create_tensor([T,HC_MULT], dtype=pl.FP32, manual_dep=True)
     comb_ffn = pl.create_tensor([T,HC_MULT*HC_MULT], dtype=pl.FP32)
@@ -499,7 +500,7 @@ def moe_parallel_macro(
     gate_and_plan(x_hc,hc_ffn_scale,hc_ffn_base,mixes_partials,rms_partials,t_linear,
                   norm_w,gate_w,gate_bias,layer_id,num_tokens,tid2eid,input_ids,
                   token_x, normal_scale, indices, weights, recv_scale, recv_w, work_slot,
-                  work_rows, slot_expert, order, recv_x, local_ready, my_rank, moe_epoch)
+                  work_rows, slot_expert, order, recv_x, local_ready, my_rank, local_epoch)
     with pl.scope():
         recv_y = pl.create_tensor([N_SLOTS_B,RECV_MAX,D], dtype=pl.BF16)
         ffn_partial = pl.create_tensor([T,D], dtype=pl.FP32)
@@ -618,7 +619,7 @@ def _native_macro_moe(
             x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_w, gate_w, gate_bias,
             tid2eid, input_ids, routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
             routed_w2, routed_w2_scale, x_next, reduce_window, reduce_signal,
-            local_ready, layer_id, num_tokens, my_rank, moe_epoch,
+            local_ready, layer_id, num_tokens, my_rank, moe_epoch, moe_epoch,
     )
 
 
@@ -728,6 +729,7 @@ def moe_native_test(
     routed_w2_scale: pl.Tensor[[N_BANK, D], pl.FP32],
     # final output
     x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    cleanup_counters: pl.Out[pl.Tensor[[16], pl.INT32]],
     # windows
     reduce_window: pld.DistributedTensor[[REDUCE_WINDOW_ROWS, D], pl.FP32],
     reduce_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
@@ -738,7 +740,7 @@ def moe_native_test(
     my_rank: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[T, HC_MULT, D], pl.FP32]:
-    moe_for_native(
+    moe_parallel_macro(
         x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
         norm_w, gate_w, gate_bias, tid2eid, input_ids,
         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
@@ -746,8 +748,17 @@ def moe_native_test(
         x_next,
         reduce_window, reduce_signal, local_ready,
         layer_id, num_tokens, my_rank, moe_epoch,
+        # Each isolated local routing window starts with zero arrivals.
+        pl.const(1, pl.INT32),
     )
-    clear_native_moe_signals(x_next, reduce_signal, local_ready)
+    cleaned = clear_native_moe_signals(x_next, reduce_signal, local_ready)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="check_native_moe_cleanup", deps=[cleaned]):
+        for lane in pl.range(N_RANKS):
+            pl.write(cleanup_counters, [lane], pl.read(reduce_signal, [lane, 0]))
+        for lane in pl.range(2):
+            pl.write(cleanup_counters, [N_RANKS + lane], pl.read(local_ready, [lane, 0]))
+        for lane in pl.range(N_RANKS + 2, 16):
+            pl.write(cleanup_counters, [lane], pl.const(0, pl.INT32))
     return x_next
 
 
@@ -769,26 +780,35 @@ def l3_moe_native(
     routed_w2: pl.Tensor[[N_RANKS, N_BANK, D, MOE_INTER], pl.INT8],
     routed_w2_scale: pl.Tensor[[N_RANKS, N_BANK, D], pl.FP32],
     x_next: pl.Out[pl.Tensor[[2, N_RANKS, T, HC_MULT, D], pl.FP32]],
+    cleanup_counters: pl.Out[pl.Tensor[[2, N_RANKS, 16], pl.INT32]],
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    reduce_window_buf = pld.alloc_window_buffer([REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
-    reduce_signal_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
-
-    local_ready_buf = pld.alloc_window_buffer([2, 32], dtype=pl.INT32)
-    for forward in pl.range(2):
+    # The forwards cover both lanes with independent payload and signal buffers.
+    reduce_zero = pld.alloc_window_buffer([REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
+    signal_zero = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
+    ready_zero = pld.alloc_window_buffer([2, 32], dtype=pl.INT32)
+    reduce_one = pld.alloc_window_buffer([REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
+    signal_one = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
+    ready_one = pld.alloc_window_buffer([2, 32], dtype=pl.INT32)
+    for forward in pl.unroll(2):
         for r in pl.range(pld.world_size()):
-            reduce_window = pld.window(reduce_window_buf, [REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
-            reduce_signal = pld.window(reduce_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-            local_ready = pld.window(local_ready_buf, [2, 32], dtype=pl.INT32)
+            if forward == 0:
+                reduce_window = pld.window(reduce_zero, [REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
+                reduce_signal = pld.window(signal_zero, [N_RANKS, 1], dtype=pl.INT32)
+                local_ready = pld.window(ready_zero, [2, 32], dtype=pl.INT32)
+            else:
+                reduce_window = pld.window(reduce_one, [REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
+                reduce_signal = pld.window(signal_one, [N_RANKS, 1], dtype=pl.INT32)
+                local_ready = pld.window(ready_one, [2, 32], dtype=pl.INT32)
             moe_native_test(
                 x_hc[forward, r], hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r],
                 norm_w[r], gate_w[r], gate_bias[r], tid2eid[r], input_ids[r],
                 routed_w1[r], routed_w1_scale[r], routed_w3[r], routed_w3_scale[r],
                 routed_w2[r], routed_w2_scale[r],
-                x_next[forward, r],
+                x_next[forward, r], cleanup_counters[forward, r],
                 reduce_window, reduce_signal, local_ready,
-                layer_id, num_tokens, r, pl.const(1, pl.INT32),
+                layer_id, num_tokens, r, pl.cast(forward + 1, pl.INT32),
                 device=r,
             )
 
@@ -967,6 +987,7 @@ def decode_route_rows():
 def golden_moe_validation(tensors):
     for forward in range(2):
         golden_moe(dict(tensors, x_hc=tensors["x_hc"][forward], x_next=tensors["x_next"][forward]))
+    tensors["cleanup_counters"].zero_()
 
 
 def build_tensor_specs(layer_id=0, num_tokens=T, *, native=False):
@@ -1125,6 +1146,7 @@ def build_tensor_specs(layer_id=0, num_tokens=T, *, native=False):
         TensorSpec("routed_w2", [N_RANKS, N_BANK, D, MOE_INTER], torch.int8, init_value=lambda: rw2_i8),
         TensorSpec("routed_w2_scale", [N_RANKS, N_BANK, D], torch.float32, init_value=lambda: rw2_s),
         TensorSpec("x_next", validation_shape, torch.float32),
+        *([TensorSpec("cleanup_counters", [2, N_RANKS, 16], torch.int32)] if native else []),
         ScalarSpec("layer_id", torch.int32, layer_id),
         ScalarSpec("num_tokens", torch.int32, num_tokens),
     ]
@@ -1160,10 +1182,12 @@ def build_tensor_specs(layer_id=0, num_tokens=T, *, native=False):
 
 if __name__ == "__main__":
     import argparse
+    from pathlib import Path
+    from models.deepseek_v4_flash_lowlat.utils import is_a2a3_sim
 
     from golden import ratio_reldiff, run
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("-p", "--platform", type=str, default="a2a3",
                         choices=["a2a3", "a2a3sim", "a5", "a5sim"])
     parser.add_argument("--tp", type=int, default=TP, choices=[1, 2, 4, 8],
@@ -1197,6 +1221,11 @@ if __name__ == "__main__":
     if args.variant == "native" and not supports_native:
         parser.error("The native fixture requires --tp 8 --spec-tokens 5")
     native = supports_native and args.variant != "legacy"
+    if native and args.golden_data:
+        outputs = Path(args.golden_data) / "out"
+        if outputs.is_dir() and not (outputs / "cleanup_counters.pt").is_file():
+            parser.error("This native snapshot predates cleanup validation. Regenerate it with --save-data "
+                         "or select --variant legacy for a one-forward snapshot.")
     result = run(
         fn=l3_moe_native if native else l3_moe,
         specs=build_tensor_specs(layer_id=args.layer_id, num_tokens=args.num_tokens, native=native),
@@ -1229,7 +1258,7 @@ if __name__ == "__main__":
 
 
     if (
-        (args.sim or args.platform == "a2a3sim") and args.spec_tokens is None
+        is_a2a3_sim(args.platform, args.sim) and args.spec_tokens is None
         and args.golden_data is None and args.runtime_dir is None
         and args.variant is None and not args.compile_only and not args.save_data
     ):

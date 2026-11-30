@@ -1113,10 +1113,12 @@ def golden_attention_hca_l3(tensors):
 
 if __name__ == "__main__":
     import argparse
+    from pathlib import Path
+    from models.deepseek_v4_flash_lowlat.utils import is_a2a3_sim
     from golden import ratio_allclose, ratio_reldiff, run
     from pypto.ir.distributed_compiled_program import DistributedConfig
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("-p", "--platform", type=str, default="a2a3",
                         choices=["a2a3", "a2a3sim", "a5", "a5sim"])
     parser.add_argument("-d", "--device", type=str,
@@ -1128,6 +1130,8 @@ if __name__ == "__main__":
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=(0, 1, 2))
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--golden-data", type=str, default=None)
+    parser.add_argument("--save-data", action="store_true",
+                        help="Capture fresh inputs and expected outputs, including the updated compressor state.")
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--sim", action="store_true")
     parser.add_argument("--compile-only", action="store_true", default=False)
@@ -1140,6 +1144,11 @@ if __name__ == "__main__":
     parser.add_argument("--tp", type=int, default=OPROJ_N_RANKS, choices=[1, 2, 4, 8])
     parser.add_argument("--spec-tokens", type=int, choices=range(8), default=None)
     args = parser.parse_args()
+    if args.golden_data:
+        snapshot = Path(args.golden_data)
+        if (snapshot / "out").is_dir() and not (snapshot / "out" / "compress_state.pt").is_file():
+            parser.error("This snapshot predates compressor-state validation. Regenerate it with the same "
+                         "shape and start position using --save-data on a fresh run.")
 
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) >= OPROJ_N_RANKS, f"need at least {OPROJ_N_RANKS} devices, got {device_ids}"
@@ -1159,6 +1168,7 @@ if __name__ == "__main__":
             golden_fn=golden_attention_hca_l3,
             runtime_dir=args.runtime_dir,
             golden_data=args.golden_data,
+            save_data=args.save_data,
             config=dict(
                 dump_passes=args.dump_passes,
                 distributed_config=DistributedConfig(device_ids=device_ids[:OPROJ_N_RANKS], num_sub_workers=0),
@@ -1183,9 +1193,9 @@ if __name__ == "__main__":
 
 
     if (
-        (args.sim or args.platform == "a2a3sim") and args.spec_tokens is None
+        is_a2a3_sim(args.platform, args.sim) and args.spec_tokens is None
         and args.start_pos is None and args.runtime_dir is None and args.golden_data is None
-        and not args.compile_only and (OPROJ_N_RANKS != 8 or S != 6)
+        and not args.compile_only and not args.save_data and (OPROJ_N_RANKS != 8 or S != 6)
     ):
         import subprocess
         from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command

@@ -369,22 +369,25 @@ def hc_pre_norm(
     t_dim = pl.tensor.dim(x, 0)
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
     norm_w_view = pl.reshape(norm_w, [1, D])
-    with pl.spmd(t_dim, name_hint="hc_mix_attn_norm", allow_early_resolve=True) as norm_tid:
-        tok = pl.tile.get_block_idx()
-        pre0 = pl.read(pre_val_store, [tok, 0])
-        pre1 = pl.read(pre_val_store, [tok, 1])
-        pre2 = pl.read(pre_val_store, [tok, 2])
-        pre3 = pl.read(pre_val_store, [tok, 3])
-        y0 = pl.mul(pl.tile.load(x_flat, [tok, 0], [1, D]), pre0)
-        y1 = pl.mul(pl.tile.load(x_flat, [tok, D], [1, D]), pre1)
-        pair01 = pl.add(y0, y1)
-        y2 = pl.mul(pl.tile.load(x_flat, [tok, 2 * D], [1, D]), pre2)
-        y3 = pl.mul(pl.tile.load(x_flat, [tok, 3 * D], [1, D]), pre3)
-        y = pl.add(pair01, pl.add(y2, y3))
-        mixed_bf16 = pl.cast(y, target_type=pl.BF16, mode="rint")
-        w_bf16 = pl.tile.load(norm_w_view, [0, 0], [1, D])
-        normed = rms_norm_row(mixed_bf16, w_bf16)
-        pl.tile.store(normed, [tok, 0], x_normed, shapes=[1, D])
+    workers = pl.min(t_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint="hc_mix_attn_norm", allow_early_resolve=True) as norm_tid:
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for tok in pl.range(worker, t_dim, stride):
+            pre0 = pl.read(pre_val_store, [tok, 0])
+            pre1 = pl.read(pre_val_store, [tok, 1])
+            pre2 = pl.read(pre_val_store, [tok, 2])
+            pre3 = pl.read(pre_val_store, [tok, 3])
+            y0 = pl.mul(pl.tile.load(x_flat, [tok, 0], [1, D]), pre0)
+            y1 = pl.mul(pl.tile.load(x_flat, [tok, D], [1, D]), pre1)
+            pair01 = pl.add(y0, y1)
+            y2 = pl.mul(pl.tile.load(x_flat, [tok, 2 * D], [1, D]), pre2)
+            y3 = pl.mul(pl.tile.load(x_flat, [tok, 3 * D], [1, D]), pre3)
+            y = pl.add(pair01, pl.add(y2, y3))
+            mixed_bf16 = pl.cast(y, target_type=pl.BF16, mode="rint")
+            w_bf16 = pl.tile.load(norm_w_view, [0, 0], [1, D])
+            normed = rms_norm_row(mixed_bf16, w_bf16)
+            pl.tile.store(normed, [tok, 0], x_normed, shapes=[1, D])
     return norm_tid
 
 
@@ -649,42 +652,45 @@ def hc_pre_norm_ready_mix(
     t_dim = pl.tensor.dim(x, 0)
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
     norm_w_view = pl.reshape(norm_w, [1, D])
-    with pl.spmd(t_dim, name_hint="hc_mix_attn_norm_from_partials", allow_early_resolve=True) as norm_tid:
-        tok = pl.tile.get_block_idx()
-        t0 = tok // T_TILE * T_TILE
-        gate_block = t0 // T_TILE
-        mixes_total = mixes_partials[t0:t0 + T_TILE, 0:HC_PAD]
-        for split in pl.range(1, LINEAR_OK):
-            offset = split * t_linear + t0
-            mixes_total = pl.add(mixes_total, mixes_partials[offset:offset + T_TILE, 0:HC_PAD])
-        rms_chunks = pl.slice(rms_partials, [RMS_CHUNKS, T_TILE], [gate_block * RMS_CHUNKS, 0])
-        sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
-        for chunk in pl.range(RMS_CHUNKS):
-            sq_sum = pl.add(sq_sum, pl.slice(rms_chunks, [1, T_TILE], [chunk, 0]))
-        sq_mean = pl.add(pl.mul(sq_sum, HC_DIM_INV), NORM_EPS)
-        inv_col = pl.reshape(pl.rsqrt(sq_mean, high_precision=True), [T_TILE, 1])
-        scale0 = pl.read(hc_scale, [0])
-        pre_base = pl.reshape(hc_base[0:HC_PAD], [1, HC_PAD])
-        pre_input = mixes_total[0:T_TILE, 0:HC_PAD]
-        pre_norm = pl.row_expand_mul(pre_input, inv_col)
-        pre_scaled = pl.mul(pre_norm, scale0)
-        pre_logits = pl.add(pre_scaled, pl.col_expand(pre_scaled, pre_base))
-        pre_sig = pl.recip(pl.add(pl.exp(pl.neg(pre_logits)), 1.0))
-        pre_val = pl.add(pre_sig, HC_EPS)
-        pre0 = pl.read(pre_val, [tok-t0, 0])
-        pre1 = pl.read(pre_val, [tok-t0, 1])
-        pre2 = pl.read(pre_val, [tok-t0, 2])
-        pre3 = pl.read(pre_val, [tok-t0, 3])
-        y0 = pl.mul(pl.tile.load(x_flat, [tok, 0], [1, D]), pre0)
-        y1 = pl.mul(pl.tile.load(x_flat, [tok, D], [1, D]), pre1)
-        pair01 = pl.add(y0, y1)
-        y2 = pl.mul(pl.tile.load(x_flat, [tok, 2 * D], [1, D]), pre2)
-        y3 = pl.mul(pl.tile.load(x_flat, [tok, 3 * D], [1, D]), pre3)
-        y = pl.add(pair01, pl.add(y2, y3))
-        mixed_bf16 = pl.cast(y, target_type=pl.BF16, mode="rint")
-        w_bf16 = pl.tile.load(norm_w_view, [0, 0], [1, D])
-        normed = rms_norm_row(mixed_bf16, w_bf16)
-        pl.tile.store(normed, [tok, 0], x_normed, shapes=[1, D])
+    workers = pl.min(t_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    with pl.spmd(workers, name_hint="hc_mix_attn_norm_from_partials", allow_early_resolve=True) as norm_tid:
+        worker = pl.tile.get_block_idx()
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for tok in pl.range(worker, t_dim, stride):
+            t0 = tok // T_TILE * T_TILE
+            gate_block = t0 // T_TILE
+            mixes_total = mixes_partials[t0:t0 + T_TILE, 0:HC_PAD]
+            for split in pl.range(1, LINEAR_OK):
+                offset = split * t_linear + t0
+                mixes_total = pl.add(mixes_total, mixes_partials[offset:offset + T_TILE, 0:HC_PAD])
+            rms_chunks = pl.slice(rms_partials, [RMS_CHUNKS, T_TILE], [gate_block * RMS_CHUNKS, 0])
+            sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
+            for chunk in pl.range(RMS_CHUNKS):
+                sq_sum = pl.add(sq_sum, pl.slice(rms_chunks, [1, T_TILE], [chunk, 0]))
+            sq_mean = pl.add(pl.mul(sq_sum, HC_DIM_INV), NORM_EPS)
+            inv_col = pl.reshape(pl.rsqrt(sq_mean, high_precision=True), [T_TILE, 1])
+            scale0 = pl.read(hc_scale, [0])
+            pre_base = pl.reshape(hc_base[0:HC_PAD], [1, HC_PAD])
+            pre_input = mixes_total[0:T_TILE, 0:HC_PAD]
+            pre_norm = pl.row_expand_mul(pre_input, inv_col)
+            pre_scaled = pl.mul(pre_norm, scale0)
+            pre_logits = pl.add(pre_scaled, pl.col_expand(pre_scaled, pre_base))
+            pre_sig = pl.recip(pl.add(pl.exp(pl.neg(pre_logits)), 1.0))
+            pre_val = pl.add(pre_sig, HC_EPS)
+            pre0 = pl.read(pre_val, [tok-t0, 0])
+            pre1 = pl.read(pre_val, [tok-t0, 1])
+            pre2 = pl.read(pre_val, [tok-t0, 2])
+            pre3 = pl.read(pre_val, [tok-t0, 3])
+            y0 = pl.mul(pl.tile.load(x_flat, [tok, 0], [1, D]), pre0)
+            y1 = pl.mul(pl.tile.load(x_flat, [tok, D], [1, D]), pre1)
+            pair01 = pl.add(y0, y1)
+            y2 = pl.mul(pl.tile.load(x_flat, [tok, 2 * D], [1, D]), pre2)
+            y3 = pl.mul(pl.tile.load(x_flat, [tok, 3 * D], [1, D]), pre3)
+            y = pl.add(pair01, pl.add(y2, y3))
+            mixed_bf16 = pl.cast(y, target_type=pl.BF16, mode="rint")
+            w_bf16 = pl.tile.load(norm_w_view, [0, 0], [1, D])
+            normed = rms_norm_row(mixed_bf16, w_bf16)
+            pl.tile.store(normed, [tok, 0], x_normed, shapes=[1, D])
     return norm_tid
 
 
@@ -1008,6 +1014,25 @@ def hc_pre_ready_test(
     return x_mixed
 
 
+@pl.jit
+def hc_pre_norm_test(
+    x: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
+    hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_scale: pl.Tensor[[3], pl.FP32],
+    hc_base: pl.Tensor[[MIX_HC], pl.FP32],
+    norm_w: pl.Tensor[[D], pl.BF16],
+    x_normed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    post: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
+    comb: pl.Out[pl.Tensor[[T_DYN, HC_MULT * HC_MULT], pl.FP32]],
+):
+    x.bind_dynamic(0, T_DYN)
+    x_normed.bind_dynamic(0, T_DYN)
+    post.bind_dynamic(0, T_DYN)
+    comb.bind_dynamic(0, T_DYN)
+    hc_pre_norm_ready_mix(x, hc_fn, hc_scale, hc_base, norm_w, x_normed, post, comb)
+    return x_normed
+
+
 def _golden_a2a3_cube_linear(x_flat_2d, hc_fn, *, split_count=LINEAR_OK):
     """Emulate the A2/A3 f32 Cube MAD reduction used by the HC projection."""
     import torch
@@ -1091,7 +1116,16 @@ def golden_hc_pre(tensors):
     tensors["comb"][:] = comb_t.reshape(t_dim, HC_MULT * HC_MULT)
 
 
-def build_tensor_specs(B, S):
+def golden_hc_pre_norm(tensors):
+    import torch
+    from models.deepseek_v4_flash_lowlat.rmsnorm import golden_rms_norm
+
+    x_mixed = torch.empty_like(tensors["x_normed"])
+    golden_hc_pre(dict(tensors, x_mixed=x_mixed))
+    tensors["x_normed"][:] = golden_rms_norm(x_mixed, tensors["norm_w"])
+
+
+def build_tensor_specs(B, S, *, normalized=False):
     import torch
     from golden import TensorSpec
 
@@ -1136,12 +1170,19 @@ def build_tensor_specs(B, S):
             ]
         )
 
+    if normalized:
+        row_outputs = [
+            TensorSpec("norm_w", [D], torch.bfloat16, init_value=lambda: torch.linspace(0.75, 1.25, D)),
+            TensorSpec("x_normed", [T, D], torch.bfloat16),
+        ]
+    else:
+        row_outputs = [TensorSpec("x_mixed", [T, D], torch.bfloat16)]
     return [
         TensorSpec("x", [T, HC_MULT, D], torch.float32, init_value=init_x),
         TensorSpec("hc_fn", [MIX_HC, HC_DIM], torch.float32, init_value=init_hc_fn),
         TensorSpec("hc_scale", [3], torch.float32, init_value=init_hc_scale),
         TensorSpec("hc_base", [MIX_HC], torch.float32, init_value=init_hc_base),
-        TensorSpec("x_mixed", [T, D], torch.bfloat16),
+        *row_outputs,
         TensorSpec("post", [T, HC_MULT], torch.float32),
         TensorSpec("comb", [T, HC_MULT * HC_MULT], torch.float32),
     ]
@@ -1184,13 +1225,14 @@ if __name__ == "__main__":
             token_counts = list(dict.fromkeys([B * S, 1, 6, 9, 17]))
         cases = [(hc_pre_test, tokens) for tokens in token_counts]
         if args.golden_data is None and args.runtime_dir is None and args.tokens in (None, 6):
-            cases.append((hc_pre_ready_test, 6))
+            cases.extend(((hc_pre_ready_test, 6), (hc_pre_norm_test, 6)))
         for function, tokens in cases:
+            normalized = function is hc_pre_norm_test
             print(f"--- {function.__name__} {mode_name}: T={tokens} ---")
             result = run(
                 fn=function,
-                specs=build_tensor_specs(1, tokens),
-                golden_fn=golden_hc_pre,
+                specs=build_tensor_specs(1, tokens, normalized=normalized),
+                golden_fn=golden_hc_pre_norm if normalized else golden_hc_pre,
                 runtime_dir=args.runtime_dir,
                 golden_data=args.golden_data,
                 config=dict(
@@ -1203,7 +1245,7 @@ if __name__ == "__main__":
                 rtol=0.001,
                 atol=0.001,
                 compare_fn={
-                    "x_mixed": ratio_allclose(atol=0.0001, rtol=1.0 / 128),
+                    ("x_normed" if normalized else "x_mixed"): ratio_allclose(atol=0.0001, rtol=1.0 / 128),
                     "post": ratio_allclose(atol=2.5e-05, rtol=0.005),
                     "comb": ratio_allclose(atol=2.5e-05, rtol=0.005),
                 },

@@ -318,69 +318,71 @@ def select_indexer_leaves(
     leaf_pairs: pl.Tensor[[QUERY_SLOTS * TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], pl.FP32],
     my_rank: pl.Scalar[pl.INT32],
 ):
-    for leaf_block in pl.spmd(
-        QUERY_SLOTS * TOPK_LEAF_BLOCKS, name_hint="topk_leaf", allow_early_resolve=True
-    ):
-        leaf_slot = leaf_block // TOPK_LEAF_BLOCKS
-        leaf_lane = leaf_block % TOPK_LEAF_BLOCKS
-        leaf_arena0 = leaf_slot * TOPK_ARENA_ROWS
-        t = leaf_slot
-        if TOKEN_SHARDED:
-            t = pl.cast(my_rank, pl.INDEX) * QUERY_SLOTS + leaf_slot
-        batch_idx = t // S
-        token_s = t - batch_idx * S
-        cache_len_b = pl.read(kv_seq_lens, [batch_idx]) // COMPRESS_RATIO
-        pos_t = pl.read(position_ids, [batch_idx, token_s])
-        visible_len_t = pl.min(pl.min(cache_len_b, (pos_t + 1) // COMPRESS_RATIO), SCORE_LEN)
-        leaf_count = (visible_len_t + TOPK_LEAF_LEN - 1) // TOPK_LEAF_LEN
-        if visible_len_t > IDX_TOPK and leaf_count == 1 and leaf_lane < TOPK_RUN_COUNT:
-            # The existing arena holds the four candidate lists for the single leaf.
-            run_begin = leaf_lane * TOPK_RUN_SCORES
-            run_valid = pl.max(0, pl.min(TOPK_RUN_SCORES, visible_len_t - run_begin))
-            run_scores = pl.full([1, TOPK_RUN_SCORES], dtype=pl.FP32, value=FP32_NEG_INF)
-            if run_valid > 0:
-                run_raw = pl.slice(score_flat, [1, TOPK_RUN_SCORES], [t, run_begin])
-                run_masked = pl.fillpad(pl.set_validshape(run_raw, 1, run_valid), pad_value=pl.PadValue.min)
-                run_scores = pl.maximum(run_masked, FP32_NEG_INF)
-            run_idx = pl.arange(0, [1, TOPK_RUN_SCORES], dtype=pl.INT32)
-            run_idx = pl.add(run_idx, pl.cast(run_begin, target_type=pl.INT32))
-            run_sorted = pl.sort32(run_scores, pl.reinterpret_view(run_idx, pl.UINT32))
-            run_sorted = pl.mrgsort(run_sorted, block_len=64)
-            run_sorted = pl.mrgsort(run_sorted, block_len=256)
-            run_sorted = pl.mrgsort(run_sorted, block_len=1024)
-            run_row = leaf_arena0 + leaf_lane
-            leaf_pairs[run_row:run_row + 1, 0:TOPK_PAIR_WIDTH] = run_sorted[:, 0:TOPK_PAIR_WIDTH]
-        if leaf_count > 1:
-            for leaf in pl.range(leaf_lane, leaf_count, TOPK_LEAF_BLOCKS):
-                leaf_begin = leaf * TOPK_LEAF_LEN
-                leaf_valid = pl.min(TOPK_LEAF_LEN, visible_len_t - leaf_begin)
-                leaf_raw = score_flat[t : t + 1, leaf_begin : leaf_begin + TOPK_LEAF_LEN]
-                leaf_scores = pl.fillpad(
-                    pl.set_validshape(leaf_raw, 1, leaf_valid),
-                    pad_value=pl.PadValue.min,
-                )
-                leaf_scores = pl.maximum(leaf_scores, FP32_NEG_INF)
-                leaf_idx = pl.reinterpret_view(
-                    pl.add(
-                        pl.arange(0, [1, TOPK_LEAF_LEN], dtype=pl.INT32),
-                        pl.cast(leaf_begin, target_type=pl.INT32),
-                    ),
-                    pl.UINT32,
-                )
-                leaf_sorted = pl.sort32(leaf_scores, leaf_idx)
-                leaf_sorted = pl.mrgsort(leaf_sorted, block_len=64)
-                leaf_sorted = pl.mrgsort(leaf_sorted, block_len=256)
-                leaf_sorted = pl.mrgsort(leaf_sorted, block_len=1024)
-                # Four sorted 2048-score runs; each run's top IDX_TOPK pairs lead it.
-                leaf_merged = pl.mrgsort(
-                    leaf_sorted[:, 0:TOPK_PAIR_WIDTH],
-                    leaf_sorted[:, TOPK_RUN_LANES : TOPK_RUN_LANES + TOPK_PAIR_WIDTH],
-                    leaf_sorted[:, 2 * TOPK_RUN_LANES : 2 * TOPK_RUN_LANES + TOPK_PAIR_WIDTH],
-                    leaf_sorted[:, 3 * TOPK_RUN_LANES : 3 * TOPK_RUN_LANES + TOPK_PAIR_WIDTH],
-                )
-                leaf_pairs[leaf_arena0 + leaf : leaf_arena0 + leaf + 1, 0:TOPK_PAIR_WIDTH] = (
-                    leaf_merged[:, 0:TOPK_PAIR_WIDTH]
-                )
+    work_items = QUERY_SLOTS * TOPK_LEAF_BLOCKS
+    workers = pl.min(work_items, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+    for worker in pl.spmd(workers, name_hint="topk_leaf", allow_early_resolve=True):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for leaf_block in pl.range(worker, work_items, stride):
+            leaf_slot = leaf_block // TOPK_LEAF_BLOCKS
+            leaf_lane = leaf_block % TOPK_LEAF_BLOCKS
+            leaf_arena0 = leaf_slot * TOPK_ARENA_ROWS
+            t = leaf_slot
+            if TOKEN_SHARDED:
+                t = pl.cast(my_rank, pl.INDEX) * QUERY_SLOTS + leaf_slot
+            batch_idx = t // S
+            token_s = t - batch_idx * S
+            cache_len_b = pl.read(kv_seq_lens, [batch_idx]) // COMPRESS_RATIO
+            pos_t = pl.read(position_ids, [batch_idx, token_s])
+            visible_len_t = pl.min(pl.min(cache_len_b, (pos_t + 1) // COMPRESS_RATIO), SCORE_LEN)
+            leaf_count = (visible_len_t + TOPK_LEAF_LEN - 1) // TOPK_LEAF_LEN
+            if visible_len_t > IDX_TOPK and leaf_count == 1 and leaf_lane < TOPK_RUN_COUNT:
+                # The existing arena holds the four candidate lists for the single leaf.
+                run_begin = leaf_lane * TOPK_RUN_SCORES
+                run_valid = pl.max(0, pl.min(TOPK_RUN_SCORES, visible_len_t - run_begin))
+                run_scores = pl.full([1, TOPK_RUN_SCORES], dtype=pl.FP32, value=FP32_NEG_INF)
+                if run_valid > 0:
+                    run_raw = pl.slice(score_flat, [1, TOPK_RUN_SCORES], [t, run_begin])
+                    run_masked = pl.fillpad(pl.set_validshape(run_raw, 1, run_valid), pad_value=pl.PadValue.min)
+                    run_scores = pl.maximum(run_masked, FP32_NEG_INF)
+                run_idx = pl.arange(0, [1, TOPK_RUN_SCORES], dtype=pl.INT32)
+                run_idx = pl.add(run_idx, pl.cast(run_begin, target_type=pl.INT32))
+                run_sorted = pl.sort32(run_scores, pl.reinterpret_view(run_idx, pl.UINT32))
+                run_sorted = pl.mrgsort(run_sorted, block_len=64)
+                run_sorted = pl.mrgsort(run_sorted, block_len=256)
+                run_sorted = pl.mrgsort(run_sorted, block_len=1024)
+                run_row = leaf_arena0 + leaf_lane
+                leaf_pairs[run_row:run_row + 1, 0:TOPK_PAIR_WIDTH] = run_sorted[:, 0:TOPK_PAIR_WIDTH]
+            if leaf_count > 1:
+                for leaf in pl.range(leaf_lane, leaf_count, TOPK_LEAF_BLOCKS):
+                    leaf_begin = leaf * TOPK_LEAF_LEN
+                    leaf_valid = pl.min(TOPK_LEAF_LEN, visible_len_t - leaf_begin)
+                    leaf_raw = score_flat[t : t + 1, leaf_begin : leaf_begin + TOPK_LEAF_LEN]
+                    leaf_scores = pl.fillpad(
+                        pl.set_validshape(leaf_raw, 1, leaf_valid),
+                        pad_value=pl.PadValue.min,
+                    )
+                    leaf_scores = pl.maximum(leaf_scores, FP32_NEG_INF)
+                    leaf_idx = pl.reinterpret_view(
+                        pl.add(
+                            pl.arange(0, [1, TOPK_LEAF_LEN], dtype=pl.INT32),
+                            pl.cast(leaf_begin, target_type=pl.INT32),
+                        ),
+                        pl.UINT32,
+                    )
+                    leaf_sorted = pl.sort32(leaf_scores, leaf_idx)
+                    leaf_sorted = pl.mrgsort(leaf_sorted, block_len=64)
+                    leaf_sorted = pl.mrgsort(leaf_sorted, block_len=256)
+                    leaf_sorted = pl.mrgsort(leaf_sorted, block_len=1024)
+                    # Four sorted 2048-score runs; each run's top IDX_TOPK pairs lead it.
+                    leaf_merged = pl.mrgsort(
+                        leaf_sorted[:, 0:TOPK_PAIR_WIDTH],
+                        leaf_sorted[:, TOPK_RUN_LANES : TOPK_RUN_LANES + TOPK_PAIR_WIDTH],
+                        leaf_sorted[:, 2 * TOPK_RUN_LANES : 2 * TOPK_RUN_LANES + TOPK_PAIR_WIDTH],
+                        leaf_sorted[:, 3 * TOPK_RUN_LANES : 3 * TOPK_RUN_LANES + TOPK_PAIR_WIDTH],
+                    )
+                    leaf_pairs[leaf_arena0 + leaf : leaf_arena0 + leaf + 1, 0:TOPK_PAIR_WIDTH] = (
+                        leaf_merged[:, 0:TOPK_PAIR_WIDTH]
+                    )
 
 
 @pl.jit.inline

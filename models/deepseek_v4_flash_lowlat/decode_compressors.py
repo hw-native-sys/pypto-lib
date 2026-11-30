@@ -1213,6 +1213,18 @@ def seed_compressor_fixture_history(state, table, positions, *, ratio, overlap):
     return state
 
 
+def _legal_boundary_starts(starts, ratio):
+    """Keep legal curated starts and ensure a complete compression boundary fits."""
+    import torch
+
+    latest = MAX_SEQ_LEN - S
+    boundary_start = max(0, min(ratio - 1, latest)) if MAX_SEQ_LEN >= ratio else 0
+    starts = torch.where((starts >= 0) & (starts <= latest), starts, boundary_start)
+    if MAX_SEQ_LEN >= ratio and not bool((((starts + S) // ratio) > (starts // ratio)).any()):
+        starts[0] = boundary_start
+    return starts
+
+
 def build_tensor_specs_ratio4(start_pos=None):
     import torch  # type: ignore[import]
 
@@ -1297,9 +1309,10 @@ def build_tensor_specs_ratio4(start_pos=None):
 
     def init_default_start_pos():
         # Canonical CSA start-position set (ratio-4 compressor + indexer + sliding-window + 8k).
-        return csa_decode_start_set(
+        starts = csa_decode_start_set(
             batch=B, seq=S, compress_ratio=RATIO4_COMPRESS_RATIO, state_block_size=RATIO4_COMPRESS_STATE_BLOCK_SIZE
         )
+        return _legal_boundary_starts(starts, RATIO4_COMPRESS_RATIO)
 
     def init_start_pos():
         return resolve_start_positions(
@@ -1607,12 +1620,13 @@ def build_tensor_specs_ratio128(start_pos=None):
         # At B=1 only the 8k point survives, and [8192, 8192 + S) holds no compress
         # boundary, so the entry would write nothing it validates. Pull the 8k point
         # back half a step so its S tokens straddle the 8192 boundary.
-        return hca_decode_start_set(
+        starts = hca_decode_start_set(
             batch=B,
             compress_ratio=RATIO128_COMPRESS_RATIO,
             state_block_size=RATIO128_COMPRESS_STATE_BLOCK_SIZE,
             long_pos=DECODE_START_POS - max(1, S // 2),
         )
+        return _legal_boundary_starts(starts, RATIO128_COMPRESS_RATIO)
 
     def init_start_pos():
         return resolve_start_positions(
@@ -1916,9 +1930,10 @@ def build_tensor_specs_indexer(start_pos=None):
 
     def init_default_start_pos():
         # Canonical CSA start-position set (ratio-4 compressor + indexer + sliding-window + 8k).
-        return csa_decode_start_set(
+        starts = csa_decode_start_set(
             batch=B, seq=S, compress_ratio=INDEXER_COMPRESS_RATIO, state_block_size=INDEXER_COMPRESS_STATE_BLOCK_SIZE
         )
+        return _legal_boundary_starts(starts, INDEXER_COMPRESS_RATIO)
 
     def init_start_pos():
         return resolve_start_positions(
@@ -2008,7 +2023,7 @@ def validate_ratio4():
     import argparse
     from golden import ratio_allclose, run
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("-p", "--platform", type=str, default="a2a3",
                         choices=["a2a3", "a2a3sim", "a5", "a5sim"])
     parser.add_argument("--sim", action="store_true")
@@ -2121,7 +2136,7 @@ def validate_indexer():
     import argparse
     from golden import ratio_allclose, run
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("-p", "--platform", type=str, default="a2a3",
                         choices=["a2a3", "a2a3sim", "a5", "a5sim"])
     parser.add_argument("--sim", action="store_true")
@@ -2180,9 +2195,10 @@ if __name__ == "__main__":
     replay = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     replay.add_argument("--operator", choices=("ratio4", "ratio128", "indexer"))
     replay.add_argument("--runtime-dir")
+    replay.add_argument("--golden-data")
     replay_args, _ = replay.parse_known_args()
-    if replay_args.runtime_dir and replay_args.operator is None:
-        replay.error("--runtime-dir requires --operator because the artifact is operator-specific")
+    if replay_args.operator is None and (replay_args.runtime_dir or replay_args.golden_data):
+        replay.error("--runtime-dir and --golden-data require --operator for operator-specific replay")
     run_operator_validations(
         {
             'ratio4': validate_ratio4,

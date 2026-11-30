@@ -609,9 +609,9 @@ def attention_csa_test(
     inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
     inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
     inner_norm_w: pl.Tensor[[IDX_HEAD_DIM], pl.BF16],
-    inner_compress_state: pl.Tensor[
+    inner_compress_state: pl.InOut[pl.Tensor[
         [INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32
-    ],
+    ]],
     inner_compress_state_block_table: pl.Tensor[[B, INNER_STATE_MAX_BLOCKS], pl.INT32],
     kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
@@ -787,9 +787,9 @@ def l3_attention_csa(
     inner_wgate: pl.Tensor[[OPROJ_N_RANKS, INNER_OUT_DIM, D], pl.BF16],
     inner_ape: pl.Tensor[[OPROJ_N_RANKS, COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
     inner_norm_w: pl.Tensor[[OPROJ_N_RANKS, IDX_HEAD_DIM], pl.BF16],
-    inner_compress_state: pl.Tensor[
+    inner_compress_state: pl.InOut[pl.Tensor[
         [OPROJ_N_RANKS, INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32
-    ],
+    ]],
     inner_compress_state_block_table: pl.Tensor[[OPROJ_N_RANKS, B, INNER_STATE_MAX_BLOCKS], pl.INT32],
     kv_cache: pl.InOut[pl.Tensor[[OPROJ_N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_kv: pl.Tensor[[OPROJ_N_RANKS, CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
@@ -1609,10 +1609,11 @@ def golden_attention_csa_l3(tensors):
 
 if __name__ == "__main__":
     import argparse
-    from golden import ratio_allclose, ratio_reldiff, run
+    from models.deepseek_v4_flash_lowlat.utils import is_a2a3_sim
+    from golden import mapped_pool_ratio_allclose, ratio_allclose, ratio_reldiff, run
     from pypto.ir.distributed_compiled_program import DistributedConfig
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("-p", "--platform", type=str, default="a2a3",
                         choices=["a2a3", "a2a3sim", "a5", "a5sim"])
     parser.add_argument("-d", "--device", type=str,
@@ -1683,7 +1684,14 @@ if __name__ == "__main__":
             # Keep the existing point threshold and worst-point cap.
             "x_out": ratio_reldiff(diff_thd=3e-3, pct_thd=0.05, max_diff_hd=1),
             "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
-            "compress_state": ratio_allclose(atol=1e-3, rtol=1e-3, max_error_ratio=0.0),
+            "compress_state": mapped_pool_ratio_allclose(
+                "state_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=MAIN_STATE_BLOCK_SIZE,
+                leading_rank_axis=True, pool_name="compress_state", atol=1e-3, rtol=1e-3, max_error_ratio=0.0,
+            ),
+            "inner_compress_state": mapped_pool_ratio_allclose(
+                "inner_state_slot_mapping", mapping_shape=(OPROJ_N_RANKS, T), block_size=INNER_STATE_BLOCK_SIZE,
+                leading_rank_axis=True, pool_name="inner_compress_state", atol=1e-3, rtol=1e-3, max_error_ratio=0.0,
+            ),
         },
     )
     if not result.passed:
@@ -1693,7 +1701,7 @@ if __name__ == "__main__":
 
 
     if (
-        (args.sim or args.platform == "a2a3sim") and args.start_pos is None
+        is_a2a3_sim(args.platform, args.sim) and args.start_pos is None
         and args.spec_tokens is None and args.golden_data is None
         and not args.compile_only and not owned_path
     ):
