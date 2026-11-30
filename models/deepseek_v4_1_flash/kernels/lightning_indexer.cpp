@@ -2650,6 +2650,13 @@ __simd_vf__ inline void topk_select_candidates(
         filtered_count[0] = source_count;
 }
 
+// The pool publisher owns complete-row IDs. Preserve DeepSelect's BF16 NaN
+// guard when a caller supplies scores directly to the mixed-length pool API.
+__simd_vf__ inline void check_pool_scores(__ubuf__ bfloat16_t* values, uint32_t count,
+                                         __ubuf__ uint32_t* nan_count) {
+    topk_accumulate_nan_count(values, count, nan_count, true);
+}
+
 // Prepare the output directly when the number of valid elements does not exceed top-k.
 template <bool kReturnValue>
 __simd_vf__ inline void topk_prepare_short_row(__ubuf__ bfloat16_t* source,
@@ -2772,7 +2779,7 @@ __simd_vf__ inline void topk_compact_sorted_indices(__ubuf__ int32_t* selected, 
 }
 
 template <typename Config, bool kSortedIndex, typename value_t,
-          typename output_idx_t, typename OutputStore = TopkOutputStore>
+          typename output_idx_t, bool kCompleteRows, typename OutputStore = TopkOutputStore>
 __aicore__ inline void topk_select_run(uint32_t valid_len, uint32_t topk, __gm__ value_t* row_in,
                                        __gm__ value_t* row_out_value,
                                        __gm__ output_idx_t* row_out_index, bool return_value,
@@ -2843,15 +2850,19 @@ __aicore__ inline void topk_select_run(uint32_t valid_len, uint32_t topk, __gm__
             set_flag(PIPE_MTE2, PIPE_V, load_events[0]);
             wait_flag(PIPE_MTE2, PIPE_V, load_events[0]);
         }
-        ub_output_index = reinterpret_cast<__ubuf__ int32_t*>(ub_topk_index_low);
-        if (return_value)
-            topk_prepare_short_row<true>(
-                ub_input, ub_topk_value, ub_output_index, valid_len, topk, value_oob_fill_bits,
-                static_cast<int32_t>(idx_oob_fill), ub_nan_count);
-        else
-            topk_prepare_short_row<false>(
-                ub_input, ub_topk_value, ub_output_index, valid_len, topk, value_oob_fill_bits,
-                static_cast<int32_t>(idx_oob_fill), ub_nan_count);
+        if constexpr (kCompleteRows) {
+            ub_output_index = reinterpret_cast<__ubuf__ int32_t*>(ub_topk_index_low);
+            if (return_value)
+                topk_prepare_short_row<true>(
+                    ub_input, ub_topk_value, ub_output_index, valid_len, topk, value_oob_fill_bits,
+                    static_cast<int32_t>(idx_oob_fill), ub_nan_count);
+            else
+                topk_prepare_short_row<false>(
+                    ub_input, ub_topk_value, ub_output_index, valid_len, topk, value_oob_fill_bits,
+                    static_cast<int32_t>(idx_oob_fill), ub_nan_count);
+        } else {
+            check_pool_scores(ub_input, valid_len, ub_nan_count);
+        }
         if (valid_len != 0)
             set_flag(PIPE_V, PIPE_MTE2, load_events[0]);
     } else {
@@ -2952,6 +2963,13 @@ __aicore__ inline void topk_select_run(uint32_t valid_len, uint32_t topk, __gm__
         printf("[topk_select] NaN detected at batch index %u\n", get_block_idx());
         trap();
     }
+    if constexpr (!kCompleteRows) {
+        if (valid_len <= topk) {
+            for (uint32_t stage = 0; stage < kNumStages; ++stage)
+                wait_flag(PIPE_V, PIPE_MTE2, load_events[stage]);
+            return;
+        }
+    }
     const bool restore_index = valid_len > topk;
     const bool sort_index =
         topk > 1 && valid_len > topk && ceil_div(valid_len, kShufflePageSize) > kWarmupPages;
@@ -3036,7 +3054,7 @@ __aicore__ inline void topk_select_run(uint32_t valid_len, uint32_t topk, __gm__
 
 // PyPTO attention and candidate-pool writeback.
 namespace {
-enum Argument { kScoresArg, kLengthsArg, kIndicesArg, kTableArg, kRequestsArg, kCountsArg, kModeArg, kActiveArg, kSortedArg, kPageRowsArg };
+enum Argument { kScoresArg, kLengthsArg, kIndicesArg, kTableArg, kRequestsArg, kModeArg, kActiveArg, kSortedArg, kPageRowsArg };
 template <typename T>
 __aicore__ inline __gm__ T* tensor_data(__gm__ int64_t* args, int slot) {
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[slot]);
@@ -3076,17 +3094,6 @@ __simd_vf__ inline void map_indices(__ubuf__ uint32_t* indices, __ubuf__ uint32_
     }
 }
 
-__simd_vf__ inline void fill_indices(__ubuf__ int32_t* output, uint32_t count, int32_t value) {
-    vector_int32_t filled;
-    auto all = asc_create_mask_b32(PAT_ALL);
-    asc_duplicate_scalar(filled, value, all);
-    for (uint32_t begin = 0; begin < count; begin += 64) {
-        uint32_t remaining = count - begin;
-        auto valid = asc_update_mask_b32(remaining);
-        asc_storealign(output + begin, filled, valid);
-    }
-}
-
 __aicore__ inline void store_indices(__gm__ int32_t* target, __ubuf__ int32_t* source,
                                     uint32_t count) {
     if (count == 0) return;
@@ -3094,31 +3101,6 @@ __aicore__ inline void store_indices(__gm__ int32_t* target, __ubuf__ int32_t* s
         target, source, 0, 1, count * sizeof(int32_t),
         static_cast<uint8_t>(ST_L2CacheType::L2_CACHE_HINT_NORMAL_FV),
         count * sizeof(int32_t), count * sizeof(int32_t));
-}
-
-__aicore__ inline void store_count(__gm__ int32_t* target, uint32_t count) {
-    set_flag(PIPE_V, PIPE_S, event_t(6));
-    wait_flag(PIPE_V, PIPE_S, event_t(6));
-    auto scratch = reinterpret_cast<__ubuf__ int32_t*>(0);
-    fill_indices(scratch, 1, count);
-    set_flag(PIPE_V, PIPE_MTE3, event_t(1));
-    wait_flag(PIPE_V, PIPE_MTE3, event_t(1));
-    store_indices(target, scratch, 1);
-    set_flag(PIPE_MTE3, PIPE_V, event_t(1));
-    wait_flag(PIPE_MTE3, PIPE_V, event_t(1));
-}
-
-__aicore__ inline void clear_pool(__gm__ int32_t* target, int64_t capacity) {
-    auto scratch = reinterpret_cast<__ubuf__ int32_t*>(0);
-    fill_indices(scratch, 2048, -1);
-    set_flag(PIPE_V, PIPE_MTE3, event_t(1));
-    wait_flag(PIPE_V, PIPE_MTE3, event_t(1));
-    for (int64_t begin = 0; begin < capacity; begin += 2048) {
-        uint32_t count = capacity - begin < 2048 ? capacity - begin : 2048;
-        store_indices(target + begin, scratch, count);
-    }
-    set_flag(PIPE_MTE3, PIPE_V, event_t(1));
-    wait_flag(PIPE_MTE3, PIPE_V, event_t(1));
 }
 
 template <bool kAttentionOutput>
@@ -3155,24 +3137,18 @@ struct DirectOutputStore {
                         reinterpret_cast<__ubuf__ uint32_t*>(table_row), visible, page_rows);
             set_flag(PIPE_V, PIPE_MTE3, event_t(7));
             wait_flag(PIPE_V, PIPE_MTE3, event_t(7));
-            store_indices(target, source, topk);
-        } else {
-            auto pool = reinterpret_cast<__gm__ Tensor*>(args[kIndicesArg]);
-            store_indices(target, source, topk);
-            store_count(tensor_row<int32_t>(args, kCountsArg, row), visible < topk ? visible : topk);
-            if (pool->shapes[1] > topk) clear_pool(target + topk, pool->shapes[1] - topk);
         }
+        store_indices(target, source, topk);
     }
 };
 
 template <typename Policy, bool kAttentionOutput, bool kSortedIndex>
-static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* args, uint32_t topk) {
+static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* args, uint32_t topk, int64_t active) {
     using namespace topk_select_ascend;
     auto scores_tensor = reinterpret_cast<__gm__ Tensor*>(args[kScoresArg]);
     auto indices_tensor = reinterpret_cast<__gm__ Tensor*>(args[kIndicesArg]);
     auto scores = tensor_data<bfloat16_t>(args, kScoresArg);
     auto indices = tensor_data<int32_t>(args, kIndicesArg);
-    const int64_t active = args[kActiveArg];
     const int64_t tokens = scores_tensor->shapes[0];
     const int64_t score_stride = scores_tensor->strides[0];
     const int64_t index_stride = indices_tensor->strides[0];
@@ -3181,6 +3157,8 @@ static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* arg
         int64_t visible = row < active ? read_scalar(tensor_row<int32_t>(args, kLengthsArg, row)) : 0;
         if constexpr (!kAttentionOutput) {
             visible = (visible + 7) / 8;
+            // PyPTO owns complete rows and the suffix beyond the ranked prefix.
+            if (visible <= 0 || topk == 0) continue;
         }
         int32_t request = -1;
         if constexpr (kAttentionOutput) {
@@ -3212,10 +3190,10 @@ static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* arg
         }
         DirectOutputStore<kAttentionOutput> store{args, row, static_cast<uint32_t>(visible), request, prefetched_table};
         if (visible <= Policy::pivot) {
-            topk_select_run<typename Policy::LowerConfig, kSortedIndex, bfloat16_t, int32_t>(
+            topk_select_run<typename Policy::LowerConfig, kSortedIndex, bfloat16_t, int32_t, kAttentionOutput>(
                 visible, topk, row_scores, nullptr, row_indices, false, nullptr, -1, 0, store);
         } else {
-            topk_select_run<typename Policy::UpperConfig, kSortedIndex, bfloat16_t, int32_t>(
+            topk_select_run<typename Policy::UpperConfig, kSortedIndex, bfloat16_t, int32_t, kAttentionOutput>(
                 visible, topk, row_scores, nullptr, row_indices, false, nullptr, -1, 0, store);
         }
         asc_sync();
@@ -3577,17 +3555,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         prepare_metadata(args);
         return;
     }
-    if (args[kModeArg] == kAttention) {
-        if (args[kSortedArg]) select_rows<topk_select_ascend::Topk512Config, true, true>(args, 512);
-        else select_rows<topk_select_ascend::Topk512Config, true, false>(args, 512);
-        return;
-    }
-    if (args[kModeArg] == kPool) {
+    if (args[3] == kPool) {
         using namespace topk_select_ascend;
         const int64_t capacity = reinterpret_cast<__gm__ Tensor*>(args[kIndicesArg])->shapes[1];
-        if (capacity <= 512) select_rows<Topk512Config, false, true>(args, capacity);
-        else if (capacity <= 1024) select_rows<Topk1024Config, false, true>(args, capacity);
-        else select_rows<Topk4096Config, false, true>(args, capacity < 2048 ? capacity : 2048);
+        const int64_t active = args[4];
+        if (capacity <= 512) select_rows<Topk512Config, false, true>(args, capacity, active);
+        else if (capacity <= 1024) select_rows<Topk1024Config, false, true>(args, capacity, active);
+        else select_rows<Topk4096Config, false, true>(args, capacity < 2048 ? capacity : 2048, active);
+        return;
+    }
+    if (args[kModeArg] == kAttention) {
+        if (args[kSortedArg]) select_rows<topk_select_ascend::Topk512Config, true, true>(args, 512, args[kActiveArg]);
+        else select_rows<topk_select_ascend::Topk512Config, true, false>(args, 512, args[kActiveArg]);
         return;
     }
 #endif

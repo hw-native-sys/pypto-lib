@@ -327,7 +327,7 @@ __aicore__ inline TileTask make_task(__gm__ int64_t* args, const WorkPlan& plan,
         return task;
     }
     const int position = Balanced ? plan.begin + ordinal : ordinal;
-    const int query = parts == 1 ? position : (parts == 5 ? position / 5 : position / parts);
+    const int query = position / parts;
     TileTask task;
     task.ordinal = ordinal;
     task.part = position - query * parts;
@@ -1154,7 +1154,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         else attend_cube<0, true>(args);
     } else {
         if (parts == 5) attend_cube<5, false>(args);
-        else if (parts == 1) attend_cube<1, false>(args);
         else attend_cube<0, false>(args);
     }
 #endif
@@ -1194,7 +1193,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         }
     } else {
         if (parts == 5) attend_vector<5, false>(args);
-        else if (parts == 1) attend_vector<1, false>(args);
         else attend_vector<0, false>(args);
     }
 #endif
