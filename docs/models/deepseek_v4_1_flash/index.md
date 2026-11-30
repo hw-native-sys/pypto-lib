@@ -145,8 +145,16 @@ Recompile old MegaMoE artifacts before replaying them with this upload path.
 
 `prefill_fwd.py` defaults to `l3_prefill_fwd_dspark`, which writes the prompt's
 draft KV. Use `l3_prefill_fwd` for target-only prefill. Before the first
-`l3_decode_fwd_dspark` call, initialize the decode slot with the sampled token
-as its anchor and an empty draft block.
+`l3_decode_fwd_dspark` call, initialize each live request's slot on its rank.
+
+- Set `slot_ids[request]` to the slot and match `generations[request]` to
+  `state_meta[slot, STATE_GENERATION]`. Set the slot ID to `-1` for inactive
+  requests.
+- Store the token sampled by prefill in `state_tokens[slot, 0]`. Set
+  `STATE_ANCHOR` and `STATE_COMMITTED` to the committed prompt length, which
+  is also the sampled token's zero-based position.
+- Set `STATE_LIMIT` to the exclusive position limit and `STATE_DRAFT_COUNT`
+  to `0`, then set `STATE_VALID` to `1`.
 
 The DSpark decode fixture defaults to one request per rank. Use
 `--active-requests 12 --start-pos 8192` for 72 verification rows per rank with

@@ -55,10 +55,13 @@ if _shape_options.runtime_dir and (
     _shape_options.draft_weight_bank_size is None or _shape_options.packed_routed_weights is None
 ):
     _replay_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir)
-    _draft_prefix = "draft_" if "draft_wq_a" in _replay_shapes else ""
-    if _draft_prefix + "main_proj_weight" in _replay_shapes:
-        _default_bank_size = _replay_shapes[_draft_prefix + "wq_a"][1]
-        _default_packed = _replay_shapes[_draft_prefix + "routed_w1"][-1] == FP4_PANEL_ROWS * MX_PACKED_LANE_COLS
+    _draft_prefix = "draft_" if "draft_main_proj_weight" in _replay_shapes else ""
+    _replay_wq_a = _replay_shapes.get(_draft_prefix + "wq_a")
+    _replay_routed_w1 = _replay_shapes.get(_draft_prefix + "routed_w1")
+    if _replay_wq_a is not None:
+        _default_bank_size = _replay_wq_a[1]
+    if _replay_routed_w1 is not None:
+        _default_packed = _replay_routed_w1[-1] == FP4_PANEL_ROWS * MX_PACKED_LANE_COLS
 if _shape_options.draft_experts_per_rank <= 0 or EP_SIZE * _shape_options.draft_experts_per_rank < DSPARK_NUM_EXPERTS_PER_TOK:
     _shape_parser.error("--draft-experts-per-rank must give at least draft TopK routed experts")
 
