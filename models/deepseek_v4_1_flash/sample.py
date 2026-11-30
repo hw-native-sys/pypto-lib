@@ -81,9 +81,9 @@ def _greedy_sample_logits(
 ):
     """Select the first maximum token id from one full-vocabulary logits row."""
     row_base = row * (VOCAB // ARGMAX_WIDTH_TILE)
-    running_max = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
+    running_max = logits_grid[row_base : row_base + ARGMAX_ROWS_TILE, 0:ARGMAX_WIDTH_TILE]
     running_base = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.INT32, value=0)
-    for block in pl.range(VOCAB // ARGMAX_WIDTH_TILE // ARGMAX_ROWS_TILE):
+    for block in pl.range(1, VOCAB // ARGMAX_WIDTH_TILE // ARGMAX_ROWS_TILE):
         block_row = row_base + block * ARGMAX_ROWS_TILE
         scores = logits_grid[block_row : block_row + ARGMAX_ROWS_TILE, 0:ARGMAX_WIDTH_TILE]
         is_newer = pl.cmp(scores, running_max, cmp_type=4)
@@ -876,11 +876,10 @@ def _dspark_uniform(
 
 
 @pl.jit.inline
-def sample_markov_proposal_row(
+def _select_markov_proposal_token(
     logits_grid: pl.Tensor,
     masses: pl.Tensor,
     weights: pl.Tensor,
-    proposal_probs: pl.Tensor,
     temperatures: pl.Tensor,
     seeds: pl.Tensor,
     first_positions: pl.Tensor,
@@ -888,7 +887,7 @@ def sample_markov_proposal_row(
     step: pl.Scalar[pl.INDEX],
     rows_per_request: pl.constexpr,
 ):
-    """Draw using vocabulary-ordered masses; normalize in the original FP32 reduction order."""
+    """Draw using vocabulary-ordered block masses and the proposal RNG stream."""
     row = request * rows_per_request
     temperature = pl.read(temperatures, [row])
     position = pl.cast(pl.read(first_positions, [request]) + step, pl.INT32)
@@ -935,30 +934,22 @@ def sample_markov_proposal_row(
                     if local_threshold < cumulative:
                         selected = last
         token = pl.max(selected, last)
-
-        sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-        for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-            raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
-            sums = pl.add(sums, pl.reshape(raw, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE]))
-        partial_sums = pl.row_sum(sums)
-        normalizer = pl.cast(0.0, pl.FP32)
-        for lane in pl.range(ARGMAX_ROWS_TILE):
-            normalizer = normalizer + pl.read(partial_sums, [lane, 0])
-        for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-            raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
-            probs = pl.div(raw, normalizer)
-            dest = step * VOCAB + start
-            proposal_probs[request : request + 1, dest : dest + ARGMAX_BLOCK_TILE] = probs
     else:
         token = _greedy_sample_logits(logits_grid, request)
-        # A5 lowers arange to scalar stores; a one-hot row only needs one nonzero write.
-        for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-            probs = pl.full([1, ARGMAX_BLOCK_TILE], dtype=pl.FP32, value=0.0)
-            if token >= start and token < start + ARGMAX_BLOCK_TILE:
-                pl.write(probs, [0, token - start], 1.0)
-            dest = step * VOCAB + start
-            proposal_probs[request : request + 1, dest : dest + ARGMAX_BLOCK_TILE] = probs
     return token
+
+
+@pl.jit.inline
+def _markov_normalizer(weights: pl.Tensor, request: pl.Scalar[pl.INDEX]):
+    sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
+    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
+        sums = pl.add(sums, pl.reshape(raw, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE]))
+    partial_sums = pl.row_sum(sums)
+    normalizer = pl.cast(0.0, pl.FP32)
+    for lane in pl.range(ARGMAX_ROWS_TILE):
+        normalizer = normalizer + pl.read(partial_sums, [lane, 0])
+    return normalizer
 
 
 @pl.jit.inline
