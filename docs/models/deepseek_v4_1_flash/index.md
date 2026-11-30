@@ -29,7 +29,7 @@ operator define its executable storage and layout contracts.
 | MoE | 384 routed experts, top-6 routing, one shared expert; intermediate width 2,304 |
 | Hyper-connections | 4 streams; persistent hidden state is FP32 |
 | Context ceiling | 1,048,576 positions, with 128-token cache pages |
-| Engram | Layers 1 and 14; forward consumes host-gathered embedding rows |
+| Engram | At layers 1 and 14, prefill and decode use hash IDs to fetch FP8 embedding rows and their E8M0 scales from the owning rank's host-memory shards, then dequantize the rows on device. |
 | DSpark | 5 speculative tokens plus one verification row per request. The per-rank decode capacity is 12 requests, or 72 local verification rows. |
 
 Quantized projection paths use MXFP8 weights and activations; routed expert
@@ -64,10 +64,8 @@ last query row per request. The reusable `decode_fwd` and its L3 entry
 run only the backbone, retaining final HC state and DSpark target taps. DSpark
 composes the output head and sampling after that backbone. `lm_head` writes
 FP32 logits in place; the prefill rows (both the forward tail and the resident
-generation head) and the DSpark target rows sample through `sample`
-(`sample.py`), which takes per-row temperature, top-k, and top-p filters with
-Gumbel-max randomness — zero temperature reproduces greedy decoding — while
-the DSpark draft rows use `markov_sample`. Engram contributes at its configured
+generation head) sample through `sample` (`sample.py`). DSpark uses
+device-side rejection sampling for target verification. Engram contributes at its configured
 layers. A layer follows this structure:
 
 ```text
@@ -86,6 +84,12 @@ The output projection uses the fused O-B + HC-post implementation in
 Attention entries own chunk scheduling and dependencies around that shared
 implementation. MoE dispatches local token rows to EP expert owners and combines
 the results back into the local HC state.
+
+DSpark K=5 uses rejection sampling. Callers retain the INT32
+`state_meta` tensor with `REJECTION_STATE_META_WIDTH` columns per request
+slot across bootstrap and decode. The state includes five full-vocabulary
+FP32 proposal distributions. The first draft block uses the same proposal
+sampler as subsequent decode iterations.
 
 ## Parallel configuration
 
@@ -128,10 +132,16 @@ shards, and return results to the row owners.
 | Speculative decoding | [`decode_fwd_dspark.py`](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py), `dspark_drafter.py`, `dspark_init.py`, `decode_metadata.py`, `dspark_attn.py`, and `markov.py` |
 | Shared operators | `hc.py`, `qkv_proj_rope.py`, `compressor.py`, `sparse_attention.py`, `o_proj.py`, `engram.py`, `lm_head.py`, and `sample.py` |
 
-The standalone decode MoE and direct DSpark entries can pack routed FP4
-weights before resident upload. For DSpark, use
-`--no-packed-routed-weights` to compile with the ordinary layout.
-`--runtime-dir` replays the weight layout recorded in the compiled artifact.
+MegaMoE uploads routed FP4 weights in ZN order with per-expert DN scales.
+The upload adds six to finite supported weight exponents to compensate the
+FP4-to-FP8 expansion; 255 is preserved and codes 249–254 are rejected.
+Shared FP8 weights use NZ with MX_B_NN scales. The split expert kernels keep
+their existing input layout. Native checkpoint loading converts directly from
+the checkpoint bytes before execution.
+
+The DSpark `--packed-routed-weights` switch selects the compiled parameter
+shape. Both parameter shapes use the same resident MegaMoE weight bytes.
+Recompile old MegaMoE artifacts before replaying them with this upload path.
 
 Set `--active-requests` to populate between one request (the default) and
 the configured per-rank capacity in the DSpark fixture. Each request uses

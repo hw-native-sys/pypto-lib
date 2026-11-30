@@ -1337,8 +1337,8 @@ class TestPlatformResolution:
     @pytest.mark.parametrize(
         "platform, expected_name",
         [
-            ("a2a3", "Ascend910B"),
-            ("a2a3sim", "Ascend910B"),
+            ("a2a3", "Ascend910"),
+            ("a2a3sim", "Ascend910"),
             ("a5", "Ascend950"),
             ("a5sim", "Ascend950"),
         ],
@@ -1365,7 +1365,7 @@ class TestPlatformResolution:
         assert config == dict(backend_type=backend, execution_mode=sim, device_id=3)
         assert cfg.platform == backend + ("sim" if sim else "")
         assert cfg.device_id == 3
-        expected_backend = BackendType.Ascend950 if backend == "a5" else BackendType.Ascend910B
+        expected_backend = BackendType.Ascend950 if backend == "a5" else BackendType.Ascend910
         expected_mode = ExecutionMode.SIM if sim else ExecutionMode.ONBOARD
         assert cfg.backend_type == expected_backend
         assert cfg.execution_mode == expected_mode
@@ -3129,6 +3129,26 @@ class TestBenchLoopSizes:
 class TestBenchReports:
     """The ``[RUN]`` benchmark report lines."""
 
+    def test_host_graph_reports_aicore_wall_across_dispatches(self, capsys):
+        stats = _FakeStats()
+
+        def invocation(pid, inv, duration):
+            result = _FakeInv(pid, inv, 0.0)
+            result.spans = (types.SimpleNamespace(name="chip.run.runner_run.aicore_wall", dur_us=duration),)
+            return result
+
+        stats.rounds_dispatches = (
+            {10: [invocation(10, 0, 15.0), invocation(10, 1, 25.0)], 11: [invocation(11, 0, 80.0)]},
+            {10: [invocation(10, 2, 19.0), invocation(10, 3, 27.0)], 11: [invocation(11, 1, 90.0)]},
+        )
+        stats.invocations = tuple(inv for row in stats.rounds_dispatches for invs in row.values() for inv in invs)
+        _report_bench(stats, types.SimpleNamespace(), l3=True, resident=True)
+        out = capsys.readouterr().out
+        assert "aicore_wall_us (2 rounds) min=80.00 median=85.00" in out
+        assert "rank 10: aicore_wall_us min=40.00 median=43.00" in out
+        assert "rank 10 raw n=4 aicore_wall_us=[15.0, 25.0, 19.0, 27.0]" in out
+        assert "eff_us" not in out
+
     def test_raw_samples_omitted_without_invocations(self, capsys):
         _report_raw_samples(types.SimpleNamespace(invocations=()))
         assert capsys.readouterr().out == ""
@@ -3246,12 +3266,51 @@ def test_explicit_target_config_matches_legacy_platform(platform):
     from pypto.runtime import ExecutionMode
 
     explicit = normalize_config({
-        "backend_type": BackendType.Ascend950 if platform.startswith("a5") else BackendType.Ascend910B,
+        "backend_type": BackendType.Ascend950 if platform.startswith("a5") else BackendType.Ascend910,
         "execution_mode": ExecutionMode.SIM if platform.endswith("sim") else ExecutionMode.ONBOARD,
     })
     legacy = normalize_config({"platform": platform})
     assert explicit.platform == legacy.platform
     assert explicit.compile_kwargs() == legacy.compile_kwargs()
+
+
+def test_jit_entry_compiles_external_distributed_params_from_signature(monkeypatch):
+    from golden.runner import _jit_entry
+
+    class _FakeDistributedTensor:
+        pass
+
+    fake_lang = types.ModuleType("pypto.language")
+    fake_lang.RUNTIME = object()
+    fake_dist = types.ModuleType("pypto.language.distributed")
+    fake_typing = types.ModuleType("pypto.language.distributed.typing")
+    fake_typing.DistributedTensor = _FakeDistributedTensor
+    fake_dist.typing = fake_typing
+    fake_lang.distributed = fake_dist
+    monkeypatch.setitem(sys.modules, "pypto.language", fake_lang)
+    monkeypatch.setitem(sys.modules, "pypto.language.distributed", fake_dist)
+    monkeypatch.setitem(sys.modules, "pypto.language.distributed.typing", fake_typing)
+
+    def _fn(x, win: _FakeDistributedTensor(), step):  # noqa: B008
+        del x, win, step
+
+    calls = []
+
+    class _FakeJit:
+        _func = staticmethod(_fn)
+
+        def compile(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return "compiled"
+
+    specs = [
+        TensorSpec("x", [2, 4], torch.bfloat16),
+        ScalarSpec("step", torch.int32, 7),
+    ]
+    compile_step, prologue, _ = _jit_entry(_FakeJit(), specs)
+    compile_scalars = prologue([specs[1]], None)
+    assert compile_step("cfg", compile_scalars) == "compiled"
+    assert calls == [((), {"config": "cfg", "step": 7})]
 
 
 if __name__ == "__main__":

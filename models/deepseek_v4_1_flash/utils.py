@@ -14,6 +14,15 @@ import config as C
 from config import BLOCK_SIZE, FLASH as M
 
 
+def forward_replay_weight_shapes(runtime_dir):
+    """Read tensor shapes from a saved distributed forward before specializing its inputs."""
+    from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
+
+    compiled = DistributedCompiledProgram.from_dir(runtime_dir)
+    parameters, _, _ = compiled._get_metadata()
+    return {p.name.removesuffix("__ssa_v0"): tuple(p.shape) for p in parameters if p.shape is not None}
+
+
 def parse_decode_startpos(value):
     """Parse one absolute starting position per request."""
     import argparse
@@ -70,8 +79,8 @@ def parse_prefill_groups(value):
         raise argparse.ArgumentTypeError("use comma-separated integers and semicolons between DP groups") from error
 
 
-def prefill_index_validation_cases(args, ratio):
-    """Exercise score-dependent TopK in the default C1A/C2A full validation."""
+def prefill_index_validation_cases(args, ratio, *, reindex=False):
+    """Exercise score-dependent TopK in the default prefill index validations."""
     import copy
     import os
     import sys
@@ -85,8 +94,23 @@ def prefill_index_validation_cases(args, ratio):
         return [args]
 
     scored = copy.copy(args)
+    if reindex:
+        # The first request has 65 candidate blocks and the last has one.
+        scored.query_lens = [[1, 7]]
+        scored.start_pos = [[2 * M.index_topk, 0]]
+        return [args, scored]
     scored.query_lens = [[8]]
     scored.start_pos = [[ratio * (M.index_topk + 32)]]
+    if ratio == 2:
+        single = copy.copy(scored)
+        single.query_lens = [[1]]
+        # The first C2A chunk maps keys. The four live rows in the next chunk score.
+        mixed = copy.copy(args)
+        mapping_rows = ratio * M.index_topk
+        mixed.tokens = 2 * mapping_rows
+        mixed.query_lens = [[mapping_rows + 4]]
+        mixed.start_pos = [[0]]
+        return [args, scored, single, mixed]
     return [args, scored]
 
 

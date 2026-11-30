@@ -63,6 +63,7 @@ GROUP_LOGIT_ROWS = LM_HEAD_TP_SIZE * MAX_LOGIT_ROWS
 # tiling
 LM_HEAD_M_TILE = 80
 LM_HEAD_N_TILE = 256
+LM_HEAD_RECEIVER_READY = 14
 LM_HEAD_K_TILE = 128
 LM_HEAD_PUSH_M_TILE = 192
 LM_HEAD_PUSH_WIDE_M_TILE = 224
@@ -228,6 +229,10 @@ def _lm_head_project_push(
             ptoas_plan_memory=multi_row_tiles,
             ptoas_buffer_id_sync=True,
         )
+        # Each Vector lane grants its initial UB slot when it owns the worker.
+        pl.system.set_intra_block(LM_HEAD_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+        pl.system.wait_intra_block(LM_HEAD_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+        pl.system.wait_intra_block(LM_HEAD_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
         full_panels = VOCAB_PER_TP // LM_HEAD_N_TILE
         worker = pl.tile.get_block_idx()
         group_rows = LM_HEAD_TP_SIZE * selected_rows
@@ -501,24 +506,25 @@ def lm_head_project(
     hidden_states: pl.Tensor,
     lm_head_weight: pl.Tensor[[D, VOCAB], pl.BF16, pl.NZ],
     logits: pl.Tensor,
+    row_tile: pl.constexpr = LM_HEAD_M_TILE,
 ):
     """Project vocabulary logits with BF16 rounding and FP32 output."""
     rows = pl.tensor.dim(logits, 0)
     hidden_rows = pl.tensor.dim(hidden_states, 0)
-    blocks = (rows + LM_HEAD_M_TILE - 1) // LM_HEAD_M_TILE * (VOCAB // LM_HEAD_N_TILE)
+    blocks = (rows + row_tile - 1) // row_tile * (VOCAB // LM_HEAD_N_TILE)
     with pl.spmd(32, name_hint="lm_head_matmul", optimizations=[pl.cross_core_slot(slot_num=1)]):
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, blocks, 32):
-            row = block // (VOCAB // LM_HEAD_N_TILE) * LM_HEAD_M_TILE
+            row = block // (VOCAB // LM_HEAD_N_TILE) * row_tile
             column = block % (VOCAB // LM_HEAD_N_TILE) * LM_HEAD_N_TILE
-            output_rows = pl.min(LM_HEAD_M_TILE, rows - row)
-            source_rows = pl.max(pl.min(LM_HEAD_M_TILE, hidden_rows - row), 0)
-            acc = pl.tile.create([LM_HEAD_M_TILE, LM_HEAD_N_TILE], dtype=pl.FP32)
+            output_rows = pl.min(row_tile, rows - row)
+            source_rows = pl.max(pl.min(row_tile, hidden_rows - row), 0)
+            acc = pl.tile.create([row_tile, LM_HEAD_N_TILE], dtype=pl.FP32)
             for k in pl.pipeline(0, D, LM_HEAD_K_TILE, stage=2):
-                a = pl.load(hidden_states, [row, k], [LM_HEAD_M_TILE, LM_HEAD_K_TILE], valid_shape=[source_rows, LM_HEAD_K_TILE])
+                a = pl.load(hidden_states, [row, k], [row_tile, LM_HEAD_K_TILE], valid_shape=[source_rows, LM_HEAD_K_TILE])
                 a = pl.fillpad(a, pad_value=pl.PadValue.zero)
-                a = pl.set_validshape(a, LM_HEAD_M_TILE, LM_HEAD_K_TILE)
-                w = pl.load(lm_head_weight, [k, column], [LM_HEAD_K_TILE, LM_HEAD_N_TILE], target_memory=pl.MemorySpace.Mat)
+                a = pl.set_validshape(a, row_tile, LM_HEAD_K_TILE)
+                w = pl.load(lm_head_weight, [k, column], [LM_HEAD_K_TILE, LM_HEAD_N_TILE], target_memory=pl.MemorySpace.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 acc = pl.matmul_acc(acc, a, w, init_cond=(k == 0))
             rounded = pl.cast(acc, pl.BF16, mode="rint")
             result = pl.cast(rounded, pl.FP32)
@@ -555,7 +561,7 @@ def lm_head(
                 selected = hidden_states[source:source + 1, :]
             selected_hidden[row:row + 1, :] = selected
     if LM_HEAD_TP_SIZE == 1:
-        lm_head_project(selected_hidden, lm_head_weight, logits)
+        lm_head_project(selected_hidden, lm_head_weight, logits, row_tile=16 if num_rows <= 16 else LM_HEAD_M_TILE)
     else:
         pl.static_assert(num_rows % HIDDEN_OWNER_ROW_TILE == 0, "LM-head owner rows must fill complete interleaved stripes")
         row_tiles = selected_rows // HIDDEN_OWNER_ROW_TILE
@@ -845,6 +851,7 @@ if __name__ == "__main__":
         parser.error(f"--num-tokens must be between 0 and {MAX_LOGIT_ROWS}")
 
     result = run(
+        a5_default_runtime="host_build_graph",
         fn=l3_lm_head,
         specs=build_tensor_specs(args.num_tokens),
         golden_fn=golden_lm_head,

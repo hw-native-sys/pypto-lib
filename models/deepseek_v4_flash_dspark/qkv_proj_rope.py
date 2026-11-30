@@ -65,9 +65,9 @@ KV_M_TILE = MATMUL_T_TILE  # kv_proj token (M) tile; decode pads from 8 real row
 KV_DENSE_M_TILE = 64
 KV_N_TILE = 256  # kv_proj HEAD_DIM (N) per matmul
 KV_K_TILE = 256  # kv_proj D (K) reduction tile   | divides KV_SPLIT_K_TILE
-KV_OK = 4  # kv_proj split-K factor         | D//KV_OK cores share each N-group
+KV_OK = 2  # kv_proj split-K factor         | D//KV_OK cores share each N-group
 KV_OM = 3  # maximum kv_proj split-M factor
-KV_SPLIT_K_TILE = D // KV_OK  # kv_proj K per split (=1024)
+KV_SPLIT_K_TILE = D // KV_OK  # kv_proj K per split (=2048)
 QPROJ_M_TILE = 128  # dense qproj token tile
 # qproj_matmul runs on persistent workers, one per physical AIC.
 QPROJ_WORKERS = 20
@@ -285,6 +285,25 @@ def rope_prepare(
                     rope_swap_idx_view,
                 )
 
+
+
+@pl.jit.inline(auto_scope=False)
+def prepare_prefill_query_rope(
+    freqs_cos: pl.Tensor[[ROPE_T_DYN, ROPE_DIM], pl.BF16],
+    freqs_sin: pl.Tensor[[ROPE_T_DYN, ROPE_DIM], pl.BF16],
+    local_base: pl.Scalar[pl.INDEX],
+    rows: pl.Scalar[pl.INDEX],
+    active: pl.Scalar[pl.INT32],
+):
+    """Prepare forward RoPE for one rank's physical token interval."""
+    q_cos = pl.create_tensor([rows, ROPE_DIM], dtype=pl.FP32)
+    q_sin = pl.create_tensor([rows, ROPE_DIM], dtype=pl.FP32)
+    q_swap = pl.create_tensor([rows, ROPE_DIM], dtype=pl.INT32)
+    if active > 0:
+        local_cos = pl.slice(freqs_cos, [rows, ROPE_DIM], [local_base, 0])
+        local_sin = pl.slice(freqs_sin, [rows, ROPE_DIM], [local_base, 0])
+        rope_prepare(local_cos, local_sin, q_cos, q_sin, q_swap)
+    return q_cos, q_sin, q_swap
 
 
 @pl.jit.inline(auto_scope=False)

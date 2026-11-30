@@ -13,12 +13,14 @@ Public entry point: :func:`run`.
 """
 
 import ast
+import inspect
+import math
 import os
 import re
 import statistics
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -181,7 +183,7 @@ def normalize_config(config: Any | None) -> Any:
     if isinstance(fields.get("backend_type"), str):
         from pypto.backend import BackendType
 
-        backends = {"a2a3": BackendType.Ascend910B, "a5": BackendType.Ascend950}
+        backends = {"a2a3": BackendType.Ascend910, "a5": BackendType.Ascend950}
         backend = fields["backend_type"]
         if backend not in backends:
             raise ValueError(f"Invalid backend_type {backend!r}. Expected one of {sorted(backends)}.")
@@ -680,18 +682,17 @@ def _benchmark_and_report(
 
 
 def _report_bench(stats: Any, compiled: Any, *, l3: bool, resident: bool) -> None:
-    """Print one benchmark run's report block.
-
-    Includes the ``effective_us`` headline, raw samples, tagged task slots,
-    and L3's per-rank table and context line. The headline goes first and is
-    the only line spelling the metric out; every breakdown line says ``eff_us``, so one
-    glance down a 60-line multi-card dump finds the headline number. Structured
-    performance consumers use the returned benchmark data rather than this text.
-    """
-    _report_effective(stats)
-    if l3:
-        _report_l3_per_rank(stats)
-    _report_raw_samples(stats)
+    """Print the benchmark headline, rank samples, tagged tasks and run context."""
+    use_aicore = not any(inv.effective_us > 0 for inv in stats.invocations) and any(
+        _aicore_wall_us(inv) for inv in stats.invocations
+    )
+    if use_aicore:
+        _report_aicore_wall(stats, l3=l3)
+    else:
+        _report_effective(stats)
+        if l3:
+            _report_l3_per_rank(stats)
+    _report_raw_samples(stats, use_aicore=use_aicore)
     _report_task_slots(stats)
     if l3:
         _report_l3_detail(stats, compiled, resident=resident)
@@ -753,19 +754,18 @@ def _report_task_slots(stats: Any) -> None:
             prev = slot
 
 
-def _eff_summary(samples: Any) -> tuple[int, str] | None:
+def _eff_summary(samples: Any, *, digits: int = 1) -> tuple[int, str] | None:
     """``(n, "min=... median=... mean=... max=...")``, or ``None`` for no timing.
 
-    The one place Effective samples are aggregated. Zeros are dropped first — a
-    round with no orch/sched span reads 0 — so *n* is the surviving count, not
-    ``len(samples)``.
+    Zero denotes a missing timing sample. The returned count covers the
+    positive samples used for the summary.
     """
     eff = [e for e in samples if e > 0.0]
     if not eff:
         return None
     return len(eff), (
-        f"min={min(eff):.1f} median={statistics.median(eff):.1f} "
-        f"mean={statistics.fmean(eff):.1f} max={max(eff):.1f}"
+        f"min={min(eff):.{digits}f} median={statistics.median(eff):.{digits}f} "
+        f"mean={statistics.fmean(eff):.{digits}f} max={max(eff):.{digits}f}"
     )
 
 
@@ -796,8 +796,34 @@ def _report_effective(stats: Any) -> None:
     print(f"[RUN]   effective_us ({rounds} rounds) {line}", flush=True)
 
 
-def _report_raw_samples(stats: Any) -> None:
-    """Print every measured dispatch's raw Effective sample, per rank.
+def _aicore_wall_us(invocation: Any) -> float | None:
+    """Read the A5 business-kernel window from the runtime's measured launch."""
+    return next((span.dur_us for span in invocation.spans if span.name == "chip.run.runner_run.aicore_wall"), None)
+
+
+def _report_aicore_wall(stats: Any, *, l3: bool) -> None:
+    """Sum dispatches per rank and round, then report the max-rank series."""
+    rows = stats.rounds_dispatches if l3 else [{inv.pid: [inv]} for inv in stats.invocations]
+    totals: dict[int, list[float]] = {}
+    if len(rows) == stats.rounds and not (stats.fallback_flattened or getattr(stats, "unstable_dispatch_slots", False)):
+        for row in rows:
+            for pid, invocations in row.items():
+                durations = [_aicore_wall_us(inv) or 0.0 for inv in invocations]
+                total = sum(durations) if all(math.isfinite(duration) and duration > 0 for duration in durations) else 0.0
+                totals.setdefault(pid, []).append(total)
+
+    if not totals or any(len(values) != stats.rounds or min(values) <= 0 for values in totals.values()):
+        print("[RUN]   aicore_wall_us unavailable: incomplete rank or dispatch timing", flush=True)
+        return
+    summary = _eff_summary(map(max, zip(*totals.values(), strict=True)), digits=2)
+    print(f"[RUN]   aicore_wall_us ({stats.rounds} rounds) {summary[1]}", flush=True)
+    if l3:
+        for pid, values in sorted(totals.items()):
+            print(f"[RUN]     rank {pid}: aicore_wall_us {_eff_summary(values, digits=2)[1]}", flush=True)
+
+
+def _report_raw_samples(stats: Any, *, use_aicore: bool = False) -> None:
+    """Print every measured dispatch's raw sample for the reported metric, per rank.
 
     Reads :attr:`BenchmarkStats.invocations` — the flat per-dispatch list —
     rather than the per-round grid, so it works for L2 (one rank, one dispatch per round),
@@ -805,8 +831,7 @@ def _report_raw_samples(stats: Any) -> None:
     the summary lines are the least trustworthy.
 
     Samples are in ``inv`` order (warmup already dropped), so the sequence shows
-    drift directly. The lines carry a ``raw`` token and ``eff_us``, matching the
-    breakdown-line spelling described in :func:`_report_bench`.
+    drift directly. AICore wall blocks identify their metric in the header.
     """
     if not stats.invocations:
         return
@@ -816,12 +841,16 @@ def _report_raw_samples(stats: Any) -> None:
     head = (
         f"[RUN]   raw samples: ranks={len(by_pid)} rounds={stats.rounds} warmup={stats.warmup}"
     )
-    if stats.fallback_flattened:
+    if stats.fallback_flattened or (use_aicore and getattr(stats, "unstable_dispatch_slots", False)):
         head += " fallback_flattened=1"
+    if use_aicore:
+        head += " metric=aicore_wall_us"
     print(head, flush=True)
+    field = "aicore_wall_us" if use_aicore else "eff_us"
     for pid in sorted(by_pid):
-        eff = [round(iv.effective_us, 1) for iv in by_pid[pid]]
-        print(f"[RUN]     rank {pid} raw n={len(eff)} eff_us={eff}", flush=True)
+        samples = ([round(_aicore_wall_us(iv) or 0.0, 3) for iv in by_pid[pid]] if use_aicore
+                   else [round(iv.effective_us, 1) for iv in by_pid[pid]])
+        print(f"[RUN]     rank {pid} raw n={len(samples)} {field}={samples}", flush=True)
 
 
 def _report_l3_detail(stats: Any, compiled: Any, *, resident: bool) -> None:
@@ -1092,8 +1121,9 @@ def _validate_compiled_spec_abi(
         return
 
     param_infos, _, _ = metadata
-    _check_param_abi(param_infos, specs)
-    _stamp_directions(specs, param_infos)
+    regular_infos = [info for info in param_infos if not getattr(info, "is_distributed", False)]
+    _check_param_abi(regular_infos, specs)
+    _stamp_directions(specs, regular_infos)
 
 
 def _l3_pure_out_names(compiled: Any) -> set[str]:
@@ -1202,6 +1232,7 @@ def _run_l3_resident(
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
+    readback_outputs: bool = False,
 ) -> Any:
     """Dispatch an L3 program keeping resident weights device-resident.
 
@@ -1271,12 +1302,18 @@ def _run_l3_resident(
         # across rounds and let kernels clear their own signal windows. The
         # ordinary validation path stays one-shot unless the caller asks for
         # retained domains or repeated dispatches.
+        metadata_getter = getattr(compiled, "_get_metadata", None)
+        metadata = metadata_getter() if callable(metadata_getter) else None
+        param_infos = metadata[0] if isinstance(metadata, tuple) and len(metadata) == 3 else ()
+        external_windows = [
+            info for info in param_infos if getattr(info, "is_distributed", False)
+        ]
         prepare_kwargs: dict[str, Any] = {}
         if bench:
             prepare_kwargs.update(persistent=True, reset_persistent_windows=False)
         elif persistent:
             prepare_kwargs.update(persistent=True, reset_persistent_windows=reset_persistent_windows)
-        if window_sources is not None:
+        if window_sources is not None and not external_windows:
             prepare_kwargs["window_sources"] = window_sources
         if prepare_kwargs:
             # Prewarm the runtime arena with the same ring sizing the dispatch uses.
@@ -1287,7 +1324,29 @@ def _run_l3_resident(
             # (name, handle, is_stacked, worker_id) — is_stacked picks the matching
             # free below; worker_id is the card a whole-tensor buffer was allocated on.
             resident_handles: list[tuple[str, Any, bool, int]] = []
+            external_domain = None
+            external_tensors: dict[str, Any] = {}
             try:
+                if external_windows:
+                    if window_sources is None:
+                        raise ValueError("external Host windows require window_sources")
+                    from pypto.runtime import DomainBufferSpec  # noqa: PLC0415
+
+                    world_size = len(rt.dc.device_ids)
+                    buffers = [
+                        DomainBufferSpec(_strip_ssa_suffix(info.name), tuple(info.shape), info.dtype)
+                        for info in external_windows
+                    ]
+                    external_domain = rt.create_comm_domain(
+                        members=tuple(range(world_size)),
+                        buffers=buffers,
+                        memory_source="host",
+                        workspace_engines=(),
+                        window_sources=window_sources,
+                    )
+                    external_tensors = {
+                        buf.name: external_domain.tensor(buf.name) for buf in buffers
+                    }
                 for s in resident_specs:
                     if s.resident == "stacked":
                         # Leading-dim sharded: shard i of a [world_size, *tail] weight
@@ -1318,15 +1377,29 @@ def _run_l3_resident(
                 resident_args = {name: handle for name, handle, _, _ in resident_handles}
 
                 def _dispatch_args(benchmark_dispatch_index: int | None) -> list[Any]:
-                    return _ordered_args(
+                    regular_args = _ordered_args(
                         specs, tensors, scalar_specs_eff,
                         ctypes_scalars=False,
                         benchmark_dispatch_index=benchmark_dispatch_index,
                         overrides=resident_args,
                     )
+                    if not external_windows:
+                        return regular_args
+                    regular_iter = iter(regular_args)
+                    return [
+                        external_tensors[_strip_ssa_suffix(info.name)]
+                        if getattr(info, "is_distributed", False)
+                        else next(regular_iter)
+                        for info in param_infos
+                    ]
 
                 dispatch_fn(rt, _dispatch_args, resident_handles)
             finally:
+                if external_domain is not None:
+                    try:
+                        external_domain.release()
+                    except Exception as e:  # noqa: BLE001 — best-effort cleanup
+                        print(f"[RUN] warning: failed to release external comm domain: {e}", flush=True)
                 # Free every resident tensor; a failure on one must not leak the rest.
                 for name, handle, is_stacked, wid in resident_handles:
                     try:
@@ -1338,7 +1411,7 @@ def _run_l3_resident(
                         print(f"[RUN] warning: failed to free resident tensor {name}: {e}", flush=True)
 
     def _validate_once(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
-        if golden_outputs is None:
+        if golden_outputs is None and not readback_outputs:
             return
         # A resident spec that is also an output is a read-write state buffer
         # (e.g. a KV cache): updated in place on-device and skipping the
@@ -1347,15 +1420,10 @@ def _run_l3_resident(
         # its handles are still live — so _validate compares what the kernel
         # actually produced (one end-of-run D2H, not a per-dispatch one).
         _readback_resident_outputs(rt, resident_specs, resident_handles, tensors)
-        _validate(
-            tensor_specs,
-            tensors,
-            golden_outputs,
-            rtol,
-            atol,
-            compare_fn,
-            scalar_specs_eff,
-        )
+        if golden_outputs is not None:
+            _validate(
+                tensor_specs, tensors, golden_outputs, rtol, atol, compare_fn, scalar_specs_eff,
+            )
 
     # Non-benchmark: one validation dispatch, no capture.
     if not bench:
@@ -1598,6 +1666,7 @@ def _run_pipeline(
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
+    prepare_device_dispatch: Callable | None = None,
 ) -> RunResult:
     """Compile / run / validate body behind :func:`run`.
 
@@ -1675,6 +1744,8 @@ def _run_pipeline(
         print(f"[RUN] PASS ({total:.2f}s)", flush=True)
         return RunResult(passed=True, execution_time=total, work_dir=work_dir)
 
+    device_dispatch = prepare_device_dispatch(compiled, cfg) if prepare_device_dispatch is not None else None
+
     # A data_dir saved by a program with no golden_fn holds in/ but no out/.
     # Replaying it reuses the inputs; there is simply nothing to validate.
     inputs_only_replay = (
@@ -1701,7 +1772,7 @@ def _run_pipeline(
             work_dir, data_dir, golden_fn, save_data,
         )
 
-    benchmark_enabled = _bench_enabled()
+    benchmark_enabled = device_dispatch is None and _bench_enabled()
     stepped = sorted(n for n, s in scalar_specs_eff.items() if s.has_benchmark_step)
     if benchmark_enabled and runtime_dir is not None and stepped:
         print(
@@ -1730,7 +1801,7 @@ def _run_pipeline(
     # any benchmark rounds (validation + benchmark are handled inside; return
     # early). A Host-window entry needs the prepared worker even with no
     # resident specs because the one-shot dispatch cannot bind window sources.
-    if any(s.is_resident for s in tensor_specs) or window_sources is not None:
+    if device_dispatch is None and (any(s.is_resident for s in tensor_specs) or window_sources is not None):
         if window_sources is not None and not _is_l3(compiled):
             return _fail("window_sources require an L3 distributed program")
         with _Stage("runtime"):
@@ -1748,7 +1819,14 @@ def _run_pipeline(
         return _pass(bench)
 
     with _Stage("runtime"):
-        _dispatch(compiled, specs, tensors, scalar_specs_eff, cfg)
+        if device_dispatch is not None:
+            device_dispatch(
+                compiled, specs, tensors, scalar_specs_eff, cfg,
+                readback_outputs=golden_outputs is not None or return_tensors, window_sources=window_sources,
+                persistent=persistent, reset_persistent_windows=reset_persistent_windows,
+            )
+        else:
+            _dispatch(compiled, specs, tensors, scalar_specs_eff, cfg)
 
     # Validate the dedicated correctness dispatch before benchmark launches
     # mutate output or inout tensors in place.
@@ -1790,6 +1868,29 @@ def _program_entry(
     return _compile, None, "Program compile"
 
 
+def _has_distributed_param(fn: Any) -> bool:
+    """Return whether ``fn`` declares any external ``DistributedTensor`` parameter."""
+    func = getattr(fn, "_func", fn)
+    if not callable(func):
+        return False
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    try:
+        from pypto.language.distributed.typing import DistributedTensor  # noqa: PLC0415
+    except ImportError:
+        return False
+    for param in sig.parameters.values():
+        ann = param.annotation
+        if ann is inspect.Parameter.empty:
+            continue
+        inner = getattr(ann, "inner", ann)
+        if isinstance(inner, DistributedTensor) or inner is DistributedTensor:
+            return True
+    return False
+
+
 def _jit_entry(
     fn: Any, specs: list[TensorSpec | ScalarSpec]
 ) -> tuple[
@@ -1818,13 +1919,13 @@ def _jit_entry(
 
     def _compile(cfg: Any, compile_scalars: dict[str, ScalarSpec]) -> Any:
         scalar_specs = [s for s in specs if isinstance(s, ScalarSpec)]
-        if any(spec.compile_runtime for spec in scalar_specs):
+        if any(spec.compile_runtime for spec in scalar_specs) or _has_distributed_param(fn):
             import pypto.language as pl
 
-            # pl.RUNTIME is accepted only by annotation-driven signature
-            # compilation: omit every tensor sample and provide all scalar
-            # parameters by name. Unmarked scalars retain their literal
-            # specialization semantics.
+            # pl.RUNTIME and external DistributedTensor parameters require
+            # annotation-driven signature compilation: omit every tensor sample
+            # and provide all scalar parameters by name. Unmarked scalars retain
+            # their literal specialization semantics.
             scalar_compile_args = {
                 spec.name: (
                     pl.RUNTIME
@@ -1941,7 +2042,12 @@ def run(
     # ir.Program, which does not.
     entry = _jit_entry if callable(getattr(fn, "compile", None)) else _program_entry
     compile_step, prologue, compile_label = entry(fn, specs)
-    with _log_level_scope(config):
+    preparation = nullcontext()
+    if count := os.environ.get("PYPTO_CI_DEVICE_COUNT"):
+        from ci_device import prepare_dispatch
+
+        preparation = prepare_dispatch(int(count))
+    with _log_level_scope(config), preparation as prepare_device_dispatch:
         return _run_pipeline(
             specs,
             compile_step=compile_step,
@@ -1961,4 +2067,5 @@ def run(
             persistent=persistent,
             reset_persistent_windows=reset_persistent_windows,
             return_tensors=return_tensors,
+            prepare_device_dispatch=prepare_device_dispatch,
         )

@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
-"""Greedy and temperature/top-k/top-p/Gumbel sampling for DeepSeek-V4.1 logits."""
+"""Greedy, stochastic, and rejection sampling for DeepSeek-V4.1 logits."""
 
 import sys
 
@@ -28,6 +28,7 @@ def _parse_int_argv(name, default=None):
 
 # model config
 VOCAB = M.vocab_size
+VERIFY_ROWS_DYN = pl.dynamic("VERIFY_ROWS")
 SAMPLED_IDS_PAD = 8
 
 # Standalone validation shape.
@@ -48,6 +49,11 @@ FILTER_WIDTH_TILE = 1280
 TOPK_ROW_WIDTH_TILE = 640
 PROBE_WIDTH_TILE = SAMPLE_BLOCK_ROWS_TILE * TOPK_ROW_WIDTH_TILE
 FILTER_LANE_TILE = FILTER_WIDTH_TILE // SAMPLE_BLOCK_ROWS_TILE
+CATEGORICAL_WIDTH_TILE = 256
+# One aligned FP32 line stores five consecutive block masses; the rest is padding.
+PROPOSAL_BLOCKS_PER_PANEL = 5
+PROPOSAL_MASS_STRIDE = 8
+PROPOSAL_PANEL_WIDTH = PROPOSAL_BLOCKS_PER_PANEL * CATEGORICAL_WIDTH_TILE
 ARGMAX_BLOCK_TILE = ARGMAX_ROWS_TILE * ARGMAX_WIDTH_TILE
 
 # Boundary searches over FP32 bit patterns.
@@ -75,9 +81,9 @@ def _greedy_sample_logits(
 ):
     """Select the first maximum token id from one full-vocabulary logits row."""
     row_base = row * (VOCAB // ARGMAX_WIDTH_TILE)
-    running_max = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
+    running_max = logits_grid[row_base : row_base + ARGMAX_ROWS_TILE, 0:ARGMAX_WIDTH_TILE]
     running_base = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.INT32, value=0)
-    for block in pl.range(VOCAB // ARGMAX_WIDTH_TILE // ARGMAX_ROWS_TILE):
+    for block in pl.range(1, VOCAB // ARGMAX_WIDTH_TILE // ARGMAX_ROWS_TILE):
         block_row = row_base + block * ARGMAX_ROWS_TILE
         scores = logits_grid[block_row : block_row + ARGMAX_ROWS_TILE, 0:ARGMAX_WIDTH_TILE]
         is_newer = pl.cmp(scores, running_max, cmp_type=4)
@@ -240,6 +246,7 @@ def _apply_top_k_row(
     scaled_logits: pl.Tensor,
     top_k: pl.Scalar[pl.INT32],
     row: pl.Scalar[pl.INDEX],
+    fast_verify: pl.constexpr = False,
 ):
     # Signed IEEE magnitude keys preserve finite FP32 order, including zero ties.
     search_lower = pl.cast(-2139095039, pl.INT64)
@@ -250,34 +257,39 @@ def _apply_top_k_row(
     tail_scores = pl.reshape(tail_flat, [tail_rows, TOPK_ROW_WIDTH_TILE])
     tail_padded = pl.full([SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
     tail_padded[:tail_rows, :] = tail_scores
+    cutoff_found = pl.cast(0, pl.INT32)
     for search_step in pl.range(TOPK_SEARCH_STEPS):
-        midpoint = search_lower + (search_upper - search_lower + pl.cast(1, pl.INT64)) // pl.cast(2, pl.INT64)
-        pivot_bits_scalar = pl.cast(midpoint, pl.INT32)
-        if midpoint < 0:
-            pivot_bits_scalar = pl.cast(-midpoint - pl.cast(2147483648, pl.INT64), pl.INT32)
-        pivot_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
-        pl.write(pivot_bits, [0, 0], pivot_bits_scalar)
-        pivot_values = pl.reinterpret_view(pivot_bits, pl.FP32)
-        pivot = pl.read(pivot_values, [0, 0])
-        tail_mask = pl.cmp(tail_padded, pivot, cmp_type=5)
-        tail_counts = pl.row_sum(tail_mask)
-        counts = pl.mul(tail_counts, 0.0)
-        for count_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
-            count_start = count_block * PROBE_WIDTH_TILE
-            count_flat = scaled_logits[row : row + 1, count_start : count_start + PROBE_WIDTH_TILE]
-            count_scores = pl.reshape(count_flat, [SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE])
-            count_mask = pl.cmp(count_scores, pivot, cmp_type=5)
-            count_rows = pl.row_sum(count_mask)
-            counts = pl.add(counts, count_rows)
-        count = pl.cast(0, pl.INT32)
-        for lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-            count = count + pl.cast(pl.read(counts, [lane, 0]), pl.INT32)
-        for lane in pl.range(tail_rows):
-            count = count + pl.cast(pl.read(tail_counts, [lane, 0]), pl.INT32)
-        if count >= top_k:
-            search_lower = midpoint
-        else:
-            search_upper = midpoint - pl.cast(1, pl.INT64)
+        if cutoff_found == 0:
+            midpoint = search_lower + (search_upper - search_lower + pl.cast(1, pl.INT64)) // pl.cast(2, pl.INT64)
+            pivot_bits_scalar = pl.cast(midpoint, pl.INT32)
+            if midpoint < 0:
+                pivot_bits_scalar = pl.cast(-midpoint - pl.cast(2147483648, pl.INT64), pl.INT32)
+            pivot_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
+            pl.write(pivot_bits, [0, 0], pivot_bits_scalar)
+            pivot_values = pl.reinterpret_view(pivot_bits, pl.FP32)
+            pivot = pl.read(pivot_values, [0, 0])
+            tail_mask = pl.cmp(tail_padded, pivot, cmp_type=5)
+            tail_counts = pl.row_sum(tail_mask)
+            counts = pl.mul(tail_counts, 0.0)
+            for count_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
+                count_start = count_block * PROBE_WIDTH_TILE
+                count_flat = scaled_logits[row : row + 1, count_start : count_start + PROBE_WIDTH_TILE]
+                count_scores = pl.reshape(count_flat, [SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE])
+                count_mask = pl.cmp(count_scores, pivot, cmp_type=5)
+                count_rows = pl.row_sum(count_mask)
+                counts = pl.add(counts, count_rows)
+            count = pl.cast(0, pl.INT32)
+            for lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
+                count = count + pl.cast(pl.read(counts, [lane, 0]), pl.INT32)
+            for lane in pl.range(tail_rows):
+                count = count + pl.cast(pl.read(tail_counts, [lane, 0]), pl.INT32)
+            if count >= top_k:
+                search_lower = midpoint
+            else:
+                search_upper = midpoint - pl.cast(1, pl.INT64)
+            if fast_verify:
+                if count == top_k:
+                    cutoff_found = pl.cast(1, pl.INT32)
 
     boundary_bits_scalar = pl.cast(search_lower, pl.INT32)
     if search_lower < 0:
@@ -384,11 +396,27 @@ def _top_p_mass(
 
 
 @pl.jit.inline
+def _next_probability_below(probabilities: pl.Tensor, row: pl.Scalar[pl.INDEX], upper: pl.Scalar[pl.FP32]):
+    maxima = pl.full([SAMPLE_BLOCK_ROWS_TILE, TEMPERATURE_WIDTH_TILE], dtype=pl.FP32, value=0.0)
+    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        flat = probabilities[row : row + 1, start : start + ARGMAX_BLOCK_TILE]
+        scores = pl.reshape(flat, [SAMPLE_BLOCK_ROWS_TILE, TEMPERATURE_WIDTH_TILE])
+        below = pl.mul(scores, pl.cmp(scores, upper, cmp_type=2))
+        maxima = pl.maximum(maxima, below)
+    peak_lanes = pl.row_max(maxima)
+    peak = pl.cast(0.0, pl.FP32)
+    for lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
+        peak = pl.max(peak, pl.read(peak_lanes, [lane, 0]))
+    return peak
+
+
+@pl.jit.inline
 def _apply_top_p_row(
     scaled_logits: pl.Tensor,
     top_p: pl.Scalar[pl.FP32],
     probabilities: pl.Tensor,
     row: pl.Scalar[pl.INDEX],
+    fast_verify: pl.constexpr = False,
 ):
     row_max = pl.cast(FP32_NEG_INF, pl.FP32)
     for max_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
@@ -453,17 +481,33 @@ def _apply_top_p_row(
         # Nucleus boundary: largest probability value whose tail mass still reaches top_p.
         search_lower = pl.cast(0, pl.INT64)
         search_upper = pl.cast(TOPP_ABOVE_ONE_BITS, pl.INT64)
-        for search_step in pl.range(TOPP_SEARCH_STEPS):
-            midpoint = search_lower + (search_upper - search_lower + pl.cast(1, pl.INT64)) // pl.cast(2, pl.INT64)
-            pivot_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
-            pl.write(pivot_bits, [0, 0], pl.cast(midpoint, pl.INT32))
-            pivot_values = pl.reinterpret_view(pivot_bits, pl.FP32)
-            pivot = pl.read(pivot_values, [0, 0])
-            probe_mass = _top_p_mass(probabilities, row, pivot)
-            if probe_mass >= top_p:
-                search_lower = midpoint
-            else:
-                search_upper = midpoint - pl.cast(1, pl.INT64)
+        boundary_found = pl.cast(0, pl.INT32)
+        if fast_verify:
+            # Start with the two greatest distinct FP32 probabilities. If the
+            # crossing occurs there, the exact boundary is already known.
+            peak = _row_max(probabilities, row)
+            peak_mass = _top_p_mass(probabilities, row, peak)
+            if peak_mass < top_p:
+                peak = _next_probability_below(probabilities, row, peak)
+                peak_mass = _top_p_mass(probabilities, row, peak)
+            if peak > 0.0 and peak_mass >= top_p:
+                known = pl.full([8, 8], dtype=pl.FP32, value=0.0)
+                pl.write(known, [0, 0], peak)
+                bits = pl.reinterpret_view(known, pl.INT32)
+                search_lower = pl.cast(pl.read(bits, [0, 0]), pl.INT64)
+                boundary_found = pl.cast(1, pl.INT32)
+        if boundary_found == 0:
+            for search_step in pl.range(TOPP_SEARCH_STEPS):
+                midpoint = search_lower + (search_upper - search_lower + pl.cast(1, pl.INT64)) // pl.cast(2, pl.INT64)
+                pivot_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
+                pl.write(pivot_bits, [0, 0], pl.cast(midpoint, pl.INT32))
+                pivot_values = pl.reinterpret_view(pivot_bits, pl.FP32)
+                pivot = pl.read(pivot_values, [0, 0])
+                probe_mass = _top_p_mass(probabilities, row, pivot)
+                if probe_mass >= top_p:
+                    search_lower = midpoint
+                else:
+                    search_upper = midpoint - pl.cast(1, pl.INT64)
 
         if search_lower > 0:
             boundary_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
@@ -526,6 +570,34 @@ def _apply_top_p_row(
 
 
 @pl.jit.inline
+def _filter_logits(
+    logits: pl.Tensor,
+    row: pl.Scalar[pl.INDEX],
+    filtered_logits: pl.Tensor,
+    scratch_row: pl.Scalar[pl.INDEX],
+    probabilities: pl.Tensor,
+    row_max: pl.Scalar[pl.FP32],
+    temperature: pl.Scalar[pl.FP32],
+    top_k: pl.Scalar[pl.INT32],
+    top_p: pl.Scalar[pl.FP32],
+    nucleus_first: pl.constexpr,
+    fast_verify: pl.constexpr = False,
+):
+    _scale_logits(logits, row, filtered_logits, scratch_row, row_max, temperature)
+    if nucleus_first:
+        if top_p > 0.0 and top_p < 1.0:
+            _apply_top_p_row(filtered_logits, top_p, probabilities, scratch_row, fast_verify)
+        if top_k > 0 and top_k < VOCAB:
+            _apply_top_k_row(filtered_logits, top_k, scratch_row, fast_verify)
+    else:
+        if top_k > 0 and top_k < VOCAB:
+            _apply_top_k_row(filtered_logits, top_k, scratch_row, fast_verify)
+        if top_p > 0.0 and top_p < 1.0:
+            _apply_top_p_row(filtered_logits, top_p, probabilities, scratch_row, fast_verify)
+    return filtered_logits
+
+
+@pl.jit.inline
 def _sample_row(
     logits: pl.Tensor,
     logits_grid: pl.Tensor,
@@ -554,11 +626,10 @@ def _sample_row(
         use_top_k = top_k > 0 and top_k < VOCAB
         use_top_p = top_p > 0.0 and top_p < 1.0
         if use_top_k or use_top_p:
-            _scale_logits(logits, row, filtered_logits, scratch_row, row_max, temperature)
-            if use_top_k:
-                _apply_top_k_row(filtered_logits, top_k, scratch_row)
-            if use_top_p:
-                _apply_top_p_row(filtered_logits, top_p, probabilities, scratch_row)
+            _filter_logits(
+                logits, row, filtered_logits, scratch_row, probabilities,
+                row_max, temperature, top_k, top_p, False, False,
+            )
             zero = pl.cast(0.0, pl.FP32)
             one = pl.cast(1.0, pl.FP32)
             best_index = _gumbel_argmax(filtered_logits, scratch_row, random_key, zero, one)
@@ -610,6 +681,360 @@ def sample_test(
     sampled_ids: pl.Out[pl.Tensor[[SAMPLE_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
 ):
     return sample(logits, temperatures, top_ks, top_ps, seeds, positions, sampled_ids)
+
+
+@pl.jit.inline
+def _store_exp_weights(
+    filtered_logits: pl.Tensor,
+    weights_out: pl.Tensor,
+    worker: pl.Scalar[pl.INDEX],
+):
+    sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
+    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        score = filtered_logits[worker : worker + 1, start : start + ARGMAX_BLOCK_TILE]
+        exp_score = pl.exp(score)
+        weights_out[worker : worker + 1, start : start + ARGMAX_BLOCK_TILE] = exp_score
+        weights = pl.reshape(exp_score, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE])
+        sums = pl.add(sums, weights)
+    partial_sums = pl.row_sum(sums)
+    normalizer = pl.cast(0.0, pl.FP32)
+    for lane in pl.range(ARGMAX_ROWS_TILE):
+        normalizer = normalizer + pl.read(partial_sums, [lane, 0])
+
+    return normalizer
+
+
+@pl.jit.inline
+def _verify_unfiltered_weights(
+    logits: pl.Tensor,
+    weights_out: pl.Tensor,
+    worker: pl.Scalar[pl.INDEX],
+    src_row: pl.Scalar[pl.INDEX],
+    row_max: pl.Scalar[pl.FP32],
+    temperature: pl.Scalar[pl.FP32],
+):
+    sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
+    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        score = logits[src_row : src_row + 1, start : start + ARGMAX_BLOCK_TILE]
+        scaled = pl.div(pl.sub(score, row_max), temperature)
+        exp_score = pl.exp(scaled)
+        weights_out[worker : worker + 1, start : start + ARGMAX_BLOCK_TILE] = exp_score
+        weights = pl.reshape(exp_score, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE])
+        sums = pl.add(sums, weights)
+    partial_sums = pl.row_sum(sums)
+    normalizer = pl.cast(0.0, pl.FP32)
+    for lane in pl.range(ARGMAX_ROWS_TILE):
+        normalizer = normalizer + pl.read(partial_sums, [lane, 0])
+
+    return normalizer
+
+
+@pl.jit.inline
+def _categorical_sample(
+    weights: pl.Tensor,
+    row: pl.Scalar[pl.INDEX],
+    uniform: pl.Scalar[pl.FP32],
+):
+    # Cache each mass in UB so the CDF search reuses the original FP32 sums.
+    block_masses = pl.full([1, (VOCAB // CATEGORICAL_WIDTH_TILE + 7) // 8 * 8], dtype=pl.FP32, value=0.0)
+    total = pl.cast(0.0, pl.FP32)
+    # Batch 5 original tiles per DMA. The 32-lane row reductions and both
+    # FP32 accumulation orders remain identical to the scalar-tile sampler.
+    for base in pl.range(0, VOCAB, 5 * CATEGORICAL_WIDTH_TILE):
+        group = weights[row : row + 1, base : base + 5 * CATEGORICAL_WIDTH_TILE]
+        partials = pl.row_sum(pl.reshape(group, [5 * 8, CATEGORICAL_WIDTH_TILE // 8]))
+        for block in pl.range(5):
+            mass = pl.cast(0.0, pl.FP32)
+            for lane in pl.range(8):
+                mass = mass + pl.read(partials, [block * 8 + lane, 0])
+            pl.write(block_masses, [0, base // CATEGORICAL_WIDTH_TILE + block], mass)
+            total = total + mass
+
+    threshold = uniform * total
+    cumulative = pl.cast(0.0, pl.FP32)
+    selected_tile = pl.cast(-1, pl.INDEX)
+    last_tile = pl.cast(0, pl.INDEX)
+    local_threshold = pl.cast(0.0, pl.FP32)
+    for start in pl.range(0, VOCAB, CATEGORICAL_WIDTH_TILE):
+        if selected_tile < 0:
+            mass = pl.read(block_masses, [0, start // CATEGORICAL_WIDTH_TILE])
+            if mass > 0.0:
+                last_tile = start
+                if threshold < cumulative + mass:
+                    selected_tile = start
+                    local_threshold = threshold - cumulative
+            cumulative = cumulative + mass
+
+    start = last_tile
+    if selected_tile >= 0:
+        start = selected_tile
+    else:
+        local_threshold = total
+    tile = weights[row : row + 1, start : start + CATEGORICAL_WIDTH_TILE]
+    cumulative = pl.cast(0.0, pl.FP32)
+    selected = pl.cast(-1, pl.INT32)
+    last = pl.cast(start, pl.INT32)
+    for lane in pl.range(CATEGORICAL_WIDTH_TILE):
+        if selected < 0:
+            weight = pl.read(tile, [0, lane])
+            cumulative = cumulative + weight
+            if weight > 0.0:
+                last = pl.cast(start + lane, pl.INT32)
+                if local_threshold < cumulative:
+                    selected = last
+    return pl.max(selected, last)
+
+
+@pl.jit.inline
+def _verify_stochastic_row(
+    normalizer: pl.Scalar[pl.FP32],
+    correction_logits: pl.Tensor,
+    worker: pl.Scalar[pl.INDEX],
+    proposal: pl.Scalar[pl.INT32],
+    uniform: pl.Scalar[pl.FP32],
+    correction_uniform: pl.Scalar[pl.FP32],
+    proposal_state: pl.Tensor,
+    slot: pl.Scalar[pl.INDEX],
+    proposal_start: pl.Scalar[pl.INDEX],
+):
+    selected = proposal
+    accepted = pl.cast(0, pl.INT32)
+    column = pl.cast(proposal, pl.INDEX)
+    block_start = column // 8 * 8
+    block_offset = column % 8
+    draft_word = pl.load(proposal_state, [slot, proposal_start + block_start], [1, 8])
+    draft_tile = pl.reinterpret_view(draft_word, pl.FP32)
+    draft_scaled = normalizer * pl.read(draft_tile, [0, block_offset])
+    # Reload vector-written scratch through the tile pipeline.
+    target_tile = pl.load(correction_logits, [worker, block_start], [1, 8])
+    target_weight = pl.read(target_tile, [0, block_offset])
+    if uniform * draft_scaled < target_weight:
+        accepted = pl.cast(1, pl.INT32)
+    else:
+        for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+            target_block = pl.load(
+                correction_logits, [worker, start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
+            )
+            target = pl.reshape(target_block, [ARGMAX_BLOCK_TILE])
+            draft_start = proposal_start + start
+            words = pl.load(
+                proposal_state, [slot, draft_start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
+            )
+            draft = pl.reshape(pl.reinterpret_view(words, pl.FP32), [ARGMAX_BLOCK_TILE])
+            out = pl.create_tile([ARGMAX_BLOCK_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                full = pl.reg.full_mask(lanes=64)
+                divisor = pl.reg.broadcast(normalizer, lanes=64, dtype=pl.FP32)
+                for i in pl.hardware_loop(ARGMAX_BLOCK_TILE // 64):
+                    p_weight = pl.reg.load(target, i * 64, lanes=64)
+                    q = pl.reg.load(draft, i * 64, lanes=64)
+                    q_weight = pl.reg.mul(q, divisor, full)
+                    diff = pl.reg.sub(p_weight, q_weight, full)
+                    pos = pl.reg.maximums(diff, 0.0, full)
+                    _stored = pl.reg.store(out, i * 64, pos, full)
+            pl.store(pl.reshape(out, [1, ARGMAX_BLOCK_TILE]), [worker, start], correction_logits)
+        selected = _categorical_sample(correction_logits, worker, correction_uniform)
+    return selected, accepted
+
+
+# Counter domains for Markov proposals, acceptance, and residual sampling.
+PROPOSAL_STREAM = 0x1D7EBC31
+ACCEPT_STREAM = 0x3569B3A9
+CORRECTION_STREAM = 0x7114A26D
+TARGET_STREAM = 0x5823A79D
+
+
+@pl.jit.inline
+def dspark_random_key(
+    seed: pl.Scalar[pl.INT32],
+    position: pl.Scalar[pl.INT32],
+    stream: pl.constexpr,
+):
+    mask = pl.cast(0xFFFFFFFF, pl.INT64)
+    shift = pl.cast(16, pl.INT64)
+    multiplier = pl.cast(HASH_MULTIPLIER, pl.INT64)
+    stride = pl.cast(POSITION_MULTIPLIER, pl.INT64)
+    seed_word = pl.cast(seed, pl.INT64)
+    position_word = pl.cast(position, pl.INT64)
+    stream_word = pl.cast(stream, pl.INT64)
+    word = (seed_word + position_word * stride + stream_word) & mask
+    word = ((word ^ (word >> shift)) * multiplier) & mask
+    word = ((word ^ (word >> shift)) * multiplier) & mask
+    positive_mask = pl.cast(0x7FFFFFFF, pl.INT64)
+    return pl.cast((word ^ (word >> shift)) & positive_mask, pl.INT32)
+
+
+@pl.jit.inline
+def _dspark_uniform(
+    seed: pl.Scalar[pl.INT32],
+    position: pl.Scalar[pl.INT32],
+    stream: pl.constexpr,
+):
+    key = dspark_random_key(seed, position, stream)
+    bits = pl.cast(key >> pl.cast(8, pl.INT32), pl.INT32)
+    return (pl.cast(bits, pl.FP32) + 0.5) * UINT23_SCALE
+
+
+@pl.jit.inline
+def _select_markov_proposal_token(
+    logits_grid: pl.Tensor,
+    masses: pl.Tensor,
+    weights: pl.Tensor,
+    temperatures: pl.Tensor,
+    seeds: pl.Tensor,
+    first_positions: pl.Tensor,
+    request: pl.Scalar[pl.INDEX],
+    step: pl.Scalar[pl.INDEX],
+    rows_per_request: pl.constexpr,
+):
+    """Draw using vocabulary-ordered block masses and the proposal RNG stream."""
+    row = request * rows_per_request
+    temperature = pl.read(temperatures, [row])
+    position = pl.cast(pl.read(first_positions, [request]) + step, pl.INT32)
+    if temperature >= SAMPLING_EPS:
+        seed = pl.read(seeds, [row])
+        uniform = _dspark_uniform(seed, position, PROPOSAL_STREAM)
+        block_masses = masses[request : request + 1, 0 : VOCAB // PROPOSAL_PANEL_WIDTH * PROPOSAL_MASS_STRIDE]
+        total = pl.cast(0.0, pl.FP32)
+        for chunk in pl.range(VOCAB // PROPOSAL_PANEL_WIDTH):
+            for block in pl.range(PROPOSAL_BLOCKS_PER_PANEL):
+                total = total + pl.read(block_masses, [0, chunk * PROPOSAL_MASS_STRIDE + block])
+        threshold = uniform * total
+        cumulative = pl.cast(0.0, pl.FP32)
+        selected_tile = pl.cast(-1, pl.INDEX)
+        last_tile = pl.cast(0, pl.INDEX)
+        local_threshold = pl.cast(0.0, pl.FP32)
+        for chunk in pl.range(VOCAB // PROPOSAL_PANEL_WIDTH):
+            for block in pl.range(PROPOSAL_BLOCKS_PER_PANEL):
+                if selected_tile < 0:
+                    mass = pl.read(block_masses, [0, chunk * PROPOSAL_MASS_STRIDE + block])
+                    if mass > 0.0:
+                        start = (chunk * PROPOSAL_BLOCKS_PER_PANEL + block) * CATEGORICAL_WIDTH_TILE
+                        last_tile = start
+                        if threshold < cumulative + mass:
+                            selected_tile = start
+                            local_threshold = threshold - cumulative
+                    cumulative = cumulative + mass
+
+        start = last_tile
+        if selected_tile >= 0:
+            start = selected_tile
+        else:
+            local_threshold = total
+        tile = weights[request : request + 1, start : start + CATEGORICAL_WIDTH_TILE]
+        cumulative = pl.cast(0.0, pl.FP32)
+        selected = pl.cast(-1, pl.INT32)
+        last = pl.cast(start, pl.INT32)
+        for lane in pl.range(CATEGORICAL_WIDTH_TILE):
+            if selected < 0:
+                weight = pl.read(tile, [0, lane])
+                cumulative = cumulative + weight
+                if weight > 0.0:
+                    last = pl.cast(start + lane, pl.INT32)
+                    if local_threshold < cumulative:
+                        selected = last
+        token = pl.max(selected, last)
+    else:
+        token = _greedy_sample_logits(logits_grid, request)
+    return token
+
+
+@pl.jit.inline
+def _markov_normalizer(weights: pl.Tensor, request: pl.Scalar[pl.INDEX]):
+    sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
+    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
+        sums = pl.add(sums, pl.reshape(raw, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE]))
+    partial_sums = pl.row_sum(sums)
+    normalizer = pl.cast(0.0, pl.FP32)
+    for lane in pl.range(ARGMAX_ROWS_TILE):
+        normalizer = normalizer + pl.read(partial_sums, [lane, 0])
+    return normalizer
+
+
+@pl.jit.inline
+def dspark_rejection_sample(
+    logits: pl.Tensor,
+    row_proposals: pl.Tensor,
+    proposal_state: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    seeds: pl.Tensor,
+    positions: pl.Tensor,
+    decisions: pl.Tensor,
+):
+    rows = pl.tensor.dim(logits, 0)
+    worker_limit = pl.min(SAMPLE_WORKERS_TILE, pl.system.available_aiv_count())
+    workers = pl.min(rows, worker_limit)
+    logits_grid = pl.reshape(logits, [rows * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
+    filtered_logits = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
+    probabilities = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
+    residual_weights = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
+    for worker in pl.spmd(workers, name_hint="dspark_verify_rows"):
+        for row in pl.range(worker, rows, workers):
+            slot = pl.read(row_proposals, [row, 1])
+            temperature = pl.read(temperatures, [row])
+            decision_flag = pl.cast(0, pl.INT32)
+            if temperature >= SAMPLING_EPS:
+                row_max = _row_max(logits, row)
+                top_k = pl.read(top_ks, [row])
+                top_p = pl.read(top_ps, [row])
+                if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
+                    _filter_logits(
+                        logits, row, filtered_logits, worker, probabilities,
+                        row_max, temperature, top_k, top_p, True, True,
+                    )
+                    normalizer = _store_exp_weights(filtered_logits, residual_weights, worker)
+                else:
+                    normalizer = _verify_unfiltered_weights(
+                        logits, residual_weights, worker, row, row_max, temperature,
+                    )
+                seed = pl.read(seeds, [row])
+                position = pl.read(positions, [row])
+                if slot >= 0:
+                    proposal = pl.read(row_proposals, [row, 0])
+                    uniform = _dspark_uniform(seed, position, ACCEPT_STREAM)
+                    correction_uniform = _dspark_uniform(seed, position, CORRECTION_STREAM)
+                    proposal_start = pl.cast(pl.read(row_proposals, [row, 2]), pl.INDEX)
+                    token, accepted = _verify_stochastic_row(
+                        normalizer, residual_weights, worker, proposal, uniform,
+                        correction_uniform, proposal_state, pl.cast(slot, pl.INDEX), proposal_start,
+                    )
+                    decision_flag = pl.cast(accepted * 2 - 1, pl.INT32)
+                else:
+                    uniform = _dspark_uniform(seed, position, TARGET_STREAM)
+                    token = _categorical_sample(residual_weights, worker, uniform)
+            else:
+                token = _greedy_sample_logits(logits_grid, row)
+                if slot >= 0:
+                    proposal = pl.read(row_proposals, [row, 0])
+                    decision_flag = pl.cast(-1, pl.INT32)
+                    if token == proposal:
+                        decision_flag = pl.cast(1, pl.INT32)
+            decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+            pl.write(decision, [0, 0], token)
+            pl.write(decision, [0, 1], decision_flag)
+            decisions[row : row + 1, :] = decision
+    return decisions
+
+
+@pl.jit(auto_scope=False)
+def rejection_sample_test(
+    logits: pl.Tensor[[VERIFY_ROWS_DYN, VOCAB], pl.FP32],
+    row_proposals: pl.Tensor[[VERIFY_ROWS_DYN, SAMPLED_IDS_PAD], pl.INT32],
+    proposal_state: pl.Tensor[[VERIFY_ROWS_DYN, VOCAB], pl.INT32],
+    temperatures: pl.Tensor[[VERIFY_ROWS_DYN], pl.FP32],
+    top_ks: pl.Tensor[[VERIFY_ROWS_DYN], pl.INT32],
+    top_ps: pl.Tensor[[VERIFY_ROWS_DYN], pl.FP32],
+    seeds: pl.Tensor[[VERIFY_ROWS_DYN], pl.INT32],
+    positions: pl.Tensor[[VERIFY_ROWS_DYN], pl.INT32],
+    decisions: pl.Out[pl.Tensor[[VERIFY_ROWS_DYN, SAMPLED_IDS_PAD], pl.INT32]],
+):
+    logits.bind_dynamic(0, VERIFY_ROWS_DYN)
+    return dspark_rejection_sample(
+        logits, row_proposals, proposal_state, temperatures, top_ks, top_ps, seeds, positions, decisions,
+    )
 
 
 def _gumbel_noise(seed, position):
@@ -748,6 +1173,132 @@ def golden_sample(tensors):
         tensors["sampled_ids"][row, 0] = selected.to(torch.int32)
 
 
+def build_rejection_specs():
+    import torch
+
+    from golden import TensorSpec
+
+    def repeat(values, dtype):
+        return torch.tensor(values, dtype=dtype).repeat((SAMPLE_ROWS + len(values) - 1) // len(values))[:SAMPLE_ROWS]
+
+    def target_logits():
+        logits = torch.full((SAMPLE_ROWS, VOCAB), -1000.0)
+        logits[:, 7] = torch.log(torch.tensor(0.25))
+        logits[:, 23] = torch.log(torch.tensor(0.75))
+        logits[8::12, 23] = torch.log(torch.tensor(0.125))
+        logits[8::12, VOCAB - 1] = torch.log(torch.tensor(0.625))
+        # Cut through equal positive probabilities on opposite sides of the vocabulary.
+        for rows in (slice(12, None, 24), slice(13, None, 24)):
+            logits[rows, 7] = torch.log(torch.tensor(0.5))
+            logits[rows, 23] = torch.log(torch.tensor(0.25))
+            logits[rows, VOCAB - 1] = logits[rows, 23]
+        return logits
+
+    proposals = torch.full((SAMPLE_ROWS, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
+    proposals[:, 0] = repeat([7, 7, 99, -1, 23, 7, 7, 7, 7, 23, 23, -1], torch.int32)
+    proposals[:, 1] = repeat([23, 23, 7, -1, -1, -1, 23, 23, 99, 7, 7, -1], torch.int32)
+    proposal_probs = torch.zeros((SAMPLE_ROWS, VOCAB), dtype=torch.float32)
+    for row in range(SAMPLE_ROWS):
+        token, other = proposals[row, :2].tolist()
+        if other >= 0:
+            proposal_probs[row, token] = 0.6
+            proposal_probs[row, other] = 0.3
+            proposal_probs[row, 101] = 0.1
+            proposals[row, 1] = row
+            proposals[row, 2] = 0
+    temperatures = repeat([1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0], torch.float32)
+    top_ks = repeat([0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 1, 0], torch.int32)
+    top_ps = repeat([1, 1, 0.7, 1, 1, 1, 1, 1, 0.7, 1, 1, 1], torch.float32)
+    # The higher-ID member of the tie must be rejected by either filter.
+    for first, k, p in ((12, 2, 1.0), (13, 0, 0.7)):
+        for row in range(first, SAMPLE_ROWS, 24):
+            proposals[row, :3] = torch.tensor([VOCAB - 1, row, 0])
+            proposal_probs[row].zero_()
+            proposal_probs[row, VOCAB - 1] = 0.0001
+            proposal_probs[row, 1] = 0.9999
+            temperatures[row], top_ks[row], top_ps[row] = 1.0, k, p
+    seeds = torch.arange(SAMPLE_ROWS, dtype=torch.int32) - 3
+    positions = torch.arange(SAMPLE_ROWS, dtype=torch.int32) + 65531
+    return [
+        TensorSpec("logits", [SAMPLE_ROWS, VOCAB], torch.float32, init_value=target_logits),
+        TensorSpec("row_proposals", [SAMPLE_ROWS, SAMPLED_IDS_PAD], torch.int32, init_value=proposals),
+        TensorSpec("proposal_state", [SAMPLE_ROWS, VOCAB], torch.int32, init_value=proposal_probs.view(torch.int32)),
+        TensorSpec("temperatures", [SAMPLE_ROWS], torch.float32, init_value=temperatures),
+        TensorSpec("top_ks", [SAMPLE_ROWS], torch.int32, init_value=top_ks),
+        TensorSpec("top_ps", [SAMPLE_ROWS], torch.float32, init_value=top_ps),
+        TensorSpec("seeds", [SAMPLE_ROWS], torch.int32, init_value=seeds),
+        TensorSpec("positions", [SAMPLE_ROWS], torch.int32, init_value=positions),
+        TensorSpec("decisions", [SAMPLE_ROWS, SAMPLED_IDS_PAD], torch.int32),
+    ]
+
+
+def golden_rejection_sample(tensors):
+    import torch
+
+    decisions = tensors["decisions"]
+    decisions.zero_()
+    for row in range(SAMPLE_ROWS):
+        proposal, slot = tensors["row_proposals"][row, :2].tolist()
+        temperature = float(tensors["temperatures"][row])
+        logits = tensors["logits"][row]
+        if temperature < SAMPLING_EPS:
+            token = int(logits.argmax())
+            decisions[row, 0] = token
+            if slot >= 0:
+                decisions[row, 1] = 1 if token == proposal else -1
+            continue
+        top_k = int(tensors["top_ks"][row])
+        top_p = float(tensors["top_ps"][row])
+        target = golden_dspark_probs(logits, temperature, top_k, top_p)
+        seed = int(tensors["seeds"][row])
+        position = int(tensors["positions"][row])
+        if slot < 0:
+            decisions[row, 0] = golden_categorical(target, seed, position, TARGET_STREAM)
+            continue
+        uniform = golden_dspark_uniform(seed, position, ACCEPT_STREAM)
+        draft = tensors["proposal_state"][slot].view(torch.float32)
+        accepted = uniform * float(draft[proposal]) < float(target[proposal])
+        token = proposal
+        if not accepted:
+            weights = (target - draft).clamp_min(0)
+            token = golden_categorical(weights, seed, position, CORRECTION_STREAM)
+        decisions[row, 0] = token
+        decisions[row, 1] = 1 if accepted else -1
+
+
+def golden_dspark_probs(logits, temperature, top_k, top_p):
+    import torch
+
+    scores, indices = torch.sort(logits / temperature, descending=True, stable=True)
+    if 0.0 < top_p < 1.0:
+        probs = scores.softmax(0)
+        scores[probs.cumsum(0) - probs >= top_p] = -torch.inf
+    if 0 < top_k < logits.numel():
+        scores[top_k:] = -torch.inf
+    result = torch.zeros_like(scores)
+    result[indices] = scores.softmax(0)
+    return result
+
+
+def golden_dspark_uniform(seed, position, stream):
+    return ((_golden_dspark_key(seed, position, stream) >> 8) + 0.5) * UINT23_SCALE
+
+
+def golden_categorical(weights, seed, position, stream):
+    import torch
+
+    cumulative = weights.double().cumsum(0)
+    threshold = golden_dspark_uniform(seed, position, stream) * cumulative[-1]
+    return int(torch.searchsorted(cumulative, threshold, right=True))
+
+
+def _golden_dspark_key(seed, position, stream):
+    word = (seed + position * POSITION_MULTIPLIER + stream) & 0xFFFFFFFF
+    for _ in range(2):
+        word = ((word ^ (word >> 16)) * HASH_MULTIPLIER) & 0xFFFFFFFF
+    return (word ^ (word >> 16)) & 0x7FFFFFFF
+
+
 if __name__ == "__main__":
     import argparse
     import math
@@ -765,6 +1316,7 @@ if __name__ == "__main__":
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--top-p", type=float, default=None)
     parser.add_argument("--dspark-fixture", action="store_true", help="Use the DSpark decode smoke sampling parameters")
+    parser.add_argument("--rejection", action="store_true", help="Validate DSpark rejection sampling")
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
     args = parser.parse_args()
@@ -780,24 +1332,38 @@ if __name__ == "__main__":
         parser.error(f"--temperature must be non-negative, got {args.temperature}")
     if args.top_p is not None and not 0.0 < args.top_p <= 1.0:
         parser.error(f"--top-p must be in (0, 1], got {args.top_p}; 1.0 disables nucleus filtering")
-    result = run(
-        fn=sample_test,
-        specs=build_tensor_specs(args.temperature, args.top_k, args.top_p, dspark_fixture=args.dspark_fixture),
-        golden_fn=golden_sample,
-        golden_data=args.golden_data,
-        save_data=args.save_data,
-        compile_only=args.compile_only,
-        runtime_dir=args.runtime_dir,
-        config=dict(
-            backend_type=args.platform,
-            execution_mode=False,
-            device_id=args.device,
-            enable_chip_swimlane=args.enable_chip_swimlane,
-        ),
-        rtol=0,
-        atol=0,
-    )
-    if not result.passed:
-        if result.error:
-            print(result.error)
-        raise SystemExit(1)
+    cases = []
+    if not args.rejection:
+        specs = build_tensor_specs(args.temperature, args.top_k, args.top_p, dspark_fixture=args.dspark_fixture)
+        cases.append((sample_test, specs, golden_sample))
+    elif args.dspark_fixture or any(value is not None for value in overrides):
+        parser.error("--rejection uses its own sampling fixture")
+
+    uses_custom_inputs = args.dspark_fixture or any(value is not None for value in overrides)
+    uses_artifact = args.runtime_dir or args.golden_data or args.save_data
+    if args.rejection or not (uses_custom_inputs or uses_artifact):
+        cases.append((rejection_sample_test, build_rejection_specs(), golden_rejection_sample))
+
+    for fn, specs, golden_fn in cases:
+        result = run(
+            a5_default_runtime="host_build_graph",
+            fn=fn,
+            specs=specs,
+            golden_fn=golden_fn,
+            golden_data=args.golden_data,
+            save_data=args.save_data,
+            compile_only=args.compile_only,
+            runtime_dir=args.runtime_dir,
+            config=dict(
+                backend_type=args.platform,
+                execution_mode=False,
+                device_id=args.device,
+                enable_chip_swimlane=args.enable_chip_swimlane,
+            ),
+            rtol=0,
+            atol=0,
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            raise SystemExit(1)

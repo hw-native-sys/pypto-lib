@@ -6,22 +6,5 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-#pragma once
-#include <pto/pto-inst.hpp>
-
-namespace native_lifecycle {
-__aicore__ inline void enter_dual_aiv() {
-    pipe_barrier(PIPE_ALL);
-#if defined(__DAV_CUBE__)
-    set_intra_block(PIPE_FIX, 8); set_intra_block(PIPE_FIX, 24);
-    wait_intra_block(PIPE_FIX, 9); wait_intra_block(PIPE_FIX, 25);
-    set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
-#elif defined(__DAV_VEC__)
-    wait_intra_block(PIPE_V, 8);
-    set_intra_block(PIPE_V, 9);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
-#endif
-}
-} // namespace native_lifecycle
+#define SPARSE_COMPACT_PLAN
+#include "sparse_gather_vf.cpp"

@@ -49,14 +49,14 @@ from config import FLASH as M, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
 from gate import gate, route_tokens
 from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
 from mega_moe import (
-    FP4_PANEL_ROWS, _resident_down_weight, _resident_gate_up_half,
-    specialize_mega_moe, use_packed_decode_weights, workspace_bytes,
+    FP4_PANEL_ROWS, forward_routed_weight_spec,
+    specialize_decode_mega_moe, specialize_mega_moe, use_packed_decode_weights, workspace_bytes,
 )
 from expert_routed import (
     ROUTED_CUBE_WORKER_TILE, ROUTED_VECTOR_WORKER_TILE, dispatch,
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, expert_routed_scatter,
 )
-from hc import hc_head_norm_store, hc_project, hc_sinkhorn, hc_post
+from hc import PRE_NORM_STORE_T_TILE, hc_pre_moe, hc_sinkhorn, hc_post
 
 
 # model config
@@ -270,8 +270,9 @@ def split_moe(
     post_mix = pl.create_tensor([t, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
     x_norm = pl.create_tensor([t, D], dtype=pl.BF16)
-    hc_head_norm_store(x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, worker_limit=64)
-    inv_rms, partials = hc_project(x_hc, hc_ffn_fn, rms_worker_limit=64)
+    inv_rms, partials = hc_pre_moe(
+        x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE,
+    )
     hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
 
     # MoE transport and routed-result scope.
@@ -336,7 +337,17 @@ def split_moe(
 
 def make_decode_moe(local_experts, topk, packed_routed_weights=False):
     """Wire HC and routing to the fused experts specialized for this entry."""
-    fused_experts = specialize_mega_moe(local_experts, topk, packed_routed_weights)
+    # On the four-local-expert EP8 drafter, six rows of HC collapse share each AIV tile.
+    collapse_row_tile = 6 if (EP_SIZE, MOE_TOKENS, topk, local_experts) == (8, 384, 3, 4) else PRE_NORM_STORE_T_TILE
+    # Larger decode capacities use the independently scheduled HC post.
+    fuse_hc_post = MOE_TOKENS <= 80
+    if fuse_hc_post:
+        publish_input, fused_hc = specialize_decode_mega_moe(local_experts, topk, packed_routed_weights)
+        fused_experts = None
+    else:
+        publish_input = None
+        fused_hc = None
+        fused_experts = specialize_mega_moe(local_experts, topk, packed_routed_weights, separate_input=True)
 
     @pl.jit.inline(auto_scope=False)
     def moe(
@@ -372,8 +383,9 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
         post_mix = pl.create_tensor([t, HC_MULT], dtype=pl.FP32)
         residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
         x_norm = pl.create_tensor([t, D], dtype=pl.BF16)
-        hc_head_norm_store(x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, worker_limit=64)
-        inv_rms, partials = hc_project(x_hc, hc_ffn_fn, rms_worker_limit=64)
+        inv_rms, partials = hc_pre_moe(
+            x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, collapse_row_tile,
+        )
         hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
 
         # MoE transport and routed-result scope.
@@ -390,13 +402,24 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
                 dispatch_indices = indices
 
             sublayer = pl.create_tensor([t, D], dtype=pl.BF16)
-            fused_experts(
-                dispatch_indices, x_norm, weights, sublayer,
-                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                moe_workspace, num_tokens,
-            )
-            hc_post(sublayer, x_hc, post_mix, residual_mix, x_next, deps=None, dep_count=0)
+            if fuse_hc_post:
+                with pl.spmd(pl.system.available_aiv_count(), name_hint="moe_publish_input"):
+                    publish_input(x_norm, sublayer, moe_workspace, num_tokens)
+                with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="moe_fused"):
+                    sublayer, moe_workspace, x_next = fused_hc(
+                        dispatch_indices, x_norm, weights,
+                        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                        shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+                        sublayer, moe_workspace, num_tokens, x_hc, post_mix, residual_mix, x_next,
+                    )
+            else:
+                fused_experts(
+                    dispatch_indices, x_norm, weights, sublayer,
+                    routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                    shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+                    moe_workspace, num_tokens,
+                )
+                hc_post(sublayer, x_hc, post_mix, residual_mix, x_next, deps=None, dep_count=0)
         return x_next
 
     return moe
@@ -648,21 +671,24 @@ def build_moe_specs(num_tokens=MOE_TOKENS, *, initialize=True):
         value = values.get(name)
         init = None if value is None else partial(torch.clone, value)
         resident = None if name in nonresident else "stacked"
-        pack = None
-        if PACK_ROUTED_WEIGHTS and name in ("routed_w1", "routed_w3"):
-            pack = partial(_resident_gate_up_half, half=int(name == "routed_w3"))
-        elif PACK_ROUTED_WEIGHTS and name == "routed_w2":
-            pack = _resident_down_weight
         shape = shapes[name]
-        upload_shape = [*shape[:-2], shape[-2] // PANEL_ROWS, WEIGHT_PANEL_BYTES] if pack else None
-        specs.append(TensorSpec(name, shape, dtype, init_value=init, resident=resident,
-                                pack_for_upload=pack, upload_shape=upload_shape))
+        if name.startswith(("routed_", "shared_")):
+            if PACK_ROUTED_WEIGHTS and name in ("routed_w1", "routed_w2", "routed_w3"):
+                shape = [*shape[:-2], shape[-2] // PANEL_ROWS, WEIGHT_PANEL_BYTES]
+            spec = forward_routed_weight_spec(name, shape, dtype, init, PACK_ROUTED_WEIGHTS,
+                                              local_experts=N_LOCAL_EXPERTS)
+            spec.resident = resident
+            specs.append(spec)
+        else:
+            specs.append(TensorSpec(name, shape, dtype, init_value=init, resident=resident))
     return specs
 
 
 def golden_moe(tensors):
     """Compose the validated HC references around the MoE reference."""
     import torch
+    from mega_moe import golden_weight_views
+    tensors = golden_weight_views(tensors)
     from hc import golden_hc_mixes, golden_hc_collapse, golden_hc_norm, golden_hc_post
     from gate import golden_gate_normalized_core
     from expert_shared import golden_expert_shared

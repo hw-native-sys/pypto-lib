@@ -7,21 +7,16 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
+# ci: devices=2
 """V4.1 Engram Host FP8 lookup, dequantization, projection and residual gating."""
 
 import argparse
-from bisect import bisect_right
-from contextlib import ExitStack
-import io
-import json
-import math
-import os
-from pathlib import Path
+from contextlib import contextmanager
+from tempfile import TemporaryFile
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
-from pypto.runtime import StackedDeviceTensor
 
 from config import EP_SIZE, FLASH as M, RANKS_DYN, T_DYN
 
@@ -54,11 +49,8 @@ SCALE_TILE = 32
 
 # Host-window shape.
 _shape_parser = argparse.ArgumentParser(add_help=False)
-_shape_parser.add_argument("--checkpoint")
-_shape_parser.add_argument("--engram-table-rows", type=int)
+_shape_parser.add_argument("--engram-table-rows", type=int, default=4096)
 _shape_options = _shape_parser.parse_known_args()[0]
-if _shape_options.engram_table_rows is None:
-    _shape_options.engram_table_rows = max(M.engram_num_embeddings) if _shape_options.checkpoint else 4096
 if _shape_options.engram_table_rows <= 0:
     _shape_parser.error("--engram-table-rows must be positive")
 ENGRAM_ROWS = (_shape_options.engram_table_rows + EP_SIZE - 1) // EP_SIZE * EP_SIZE
@@ -66,14 +58,13 @@ ENGRAM_SHARD_ROWS = ENGRAM_ROWS // EP_SIZE
 
 # Validation fixture.
 TEST_SHARD_ROWS = 64
-TEST_TABLE_ROWS = 8 * TEST_SHARD_ROWS
 
 
 @pl.jit.inline(auto_scope=False)
 def engram_lookup(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    scales: pl.Tensor,
+    scales: pld.DistributedTensor,
     output: pl.Tensor,
     layer: pl.Scalar[pl.INDEX],
     shard_rows: pl.constexpr,
@@ -83,11 +74,9 @@ def engram_lookup(
     if lookups > 0:
         workers = pl.min(lookups, pl.system.available_aiv_count())
         for worker in pl.spmd(workers, name_hint="engram_lookup"):
-            rows_per_layer = pl.tensor.dim(scales, 0) // 2
             rank = pld.rank(pld.get_comm_ctx(table))
             first_id = layer * lookups
             first_payload = layer * shard_rows
-            first_scale = layer * rows_per_layer
             zero = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
             for (index,) in pl.while_(init_values=(worker,)):
                 pl.cond(index < lookups)
@@ -97,10 +86,13 @@ def engram_lookup(
                     source = first_payload + row % shard_rows
                     if owner == rank:
                         payload = pl.load(table, [source, 0], [1, HEAD_DIM])
+                        scale_codes = pl.load(scales, [source, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32])
                     else:
                         payload = pld.tile.remote_load(table, peer=owner, offsets=[source, 0], shape=[1, HEAD_DIM])
-                    scale_row = first_scale + row
-                    scale_codes = pl.load(scales, [scale_row, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32])
+                        scale_codes = pld.tile.remote_load(
+                            scales, peer=owner, offsets=[source, 0], shape=[1, SCALE_TILE],
+                            valid_shape=[1, HEAD_DIM // 32],
+                        )
                     # Decode group-32 E8M0 scales and apply them to the FP8 row.
                     padded = pl.fillpad(scale_codes, pad_value=pl.PadValue.zero)
                     all_codes = pl.set_validshape(padded, 1, SCALE_TILE)
@@ -167,47 +159,35 @@ def engram_proj(
                     sa_l1 = pl.load(activation_scale, [m0, 0], [row_tile, scale_groups], target_memory=pl.Mem.Mat)
                     sb_l1 = pl.load(packed_weight_scale, [0, n0], [scale_groups, n_tile], target_memory=pl.Mem.Mat)
                     acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-                    # Load the initial K256 panels into L1.
+                    # Load the initial activation panels into L1.
                     a_even = pl.load(payload, [m0, 0], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat)
-                    b_even = pl.load(weight, [0, n0], [PROJECTION_K_TILE, n_tile], target_memory=pl.Mem.Mat)
                     a_odd = pl.load(
                         payload, [m0, PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
-                    )
-                    b_odd = pl.load(
-                        weight, [PROJECTION_K_TILE, n0], [PROJECTION_K_TILE, n_tile], target_memory=pl.Mem.Mat,
                     )
                     if four_l1_slots:
                         a_third = pl.load(
                             payload, [m0, 2 * PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
                         )
-                        b_third = pl.load(
-                            weight, [2 * PROJECTION_K_TILE, n0], [PROJECTION_K_TILE, n_tile], target_memory=pl.Mem.Mat,
-                        )
                         a_fourth = pl.load(
                             payload, [m0, 3 * PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
-                        )
-                        b_fourth = pl.load(
-                            weight, [3 * PROJECTION_K_TILE, n0], [PROJECTION_K_TILE, n_tile], target_memory=pl.Mem.Mat,
                         )
                     for k_base in pl.range(0, ENGRAM_K, l1_slots * PROJECTION_K_TILE):
                         for panel in pl.unroll(l1_slots):
                             if panel == 0:
                                 a_l1 = a_even
-                                b_l1 = b_even
                             elif panel == 1:
                                 a_l1 = a_odd
-                                b_l1 = b_odd
                             else:
                                 if four_l1_slots:
                                     if panel == 2:
                                         a_l1 = a_third
-                                        b_l1 = b_third
                                     else:
                                         a_l1 = a_fourth
-                                        b_l1 = b_fourth
                                 else:
                                     a_l1 = a_odd
-                                    b_l1 = b_odd
+                            panel_k = k_base + panel * PROJECTION_K_TILE
+                            b_l1 = pl.load(weight, [panel_k, n0], [PROJECTION_K_TILE, n_tile],
+                                           target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                             # The A5 scale address is the payload byte address shifted right by four.
                             # Scale slots 0 and 2 match the two payload slots because each scale
                             # tile uses one thirty-second of the corresponding FP8 payload bytes.
@@ -260,30 +240,18 @@ def engram_proj(
                                     a_even = pl.tile.gather_row(
                                         a_even, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
                                     )
-                                    b_even = pl.tile.gather_row(
-                                        b_even, weight, [0, 0], [next_k, n0], [PROJECTION_K_TILE, n_tile],
-                                    )
                                 elif panel == 1:
                                     a_odd = pl.tile.gather_row(
                                         a_odd, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
-                                    )
-                                    b_odd = pl.tile.gather_row(
-                                        b_odd, weight, [0, 0], [next_k, n0], [PROJECTION_K_TILE, n_tile],
                                     )
                                 elif four_l1_slots:
                                     if panel == 2:
                                         a_third = pl.tile.gather_row(
                                             a_third, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
                                         )
-                                        b_third = pl.tile.gather_row(
-                                            b_third, weight, [0, 0], [next_k, n0], [PROJECTION_K_TILE, n_tile],
-                                        )
                                     else:
                                         a_fourth = pl.tile.gather_row(
                                             a_fourth, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
-                                        )
-                                        b_fourth = pl.tile.gather_row(
-                                            b_fourth, weight, [0, 0], [next_k, n0], [PROJECTION_K_TILE, n_tile],
                                         )
                     valid_acc = pl.set_validshape(acc, pl.min(row_tile, tokens - m0), n_tile)
                     kv = pl.store(valid_acc, [m0, n0], kv)
@@ -553,7 +521,7 @@ def _engram_gate_unmasked(
 def engram(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    scales: pl.Tensor,
+    scales: pld.DistributedTensor,
     layer: pl.Scalar[pl.INDEX],
     shard_rows: pl.constexpr,
     wkv_weight: pl.Tensor[[ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
@@ -600,273 +568,17 @@ def engram(
     return result
 
 
-def write_forward_engram_layout(directory):
-    """Record compile-time Host-window layout beside the integrated forward artifact."""
-    layout = {
-        "abi_version": 1, "ranks": EP_SIZE, "rows_per_layer": ENGRAM_ROWS,
-    }
-    path = Path(directory) / "engram_layout.json"
-    path.write_text(json.dumps(layout, indent=2) + "\n")
-
-
-def validate_forward_engram_layout(directory, ranks, rows):
-    """Reject artifacts compiled for different Host-window ownership or table extents."""
-    path = Path(directory) / "engram_layout.json"
-    expected = {"abi_version": 1, "ranks": ranks, "rows_per_layer": rows}
-    if not path.is_file() or json.loads(path.read_text()) != expected:
-        raise ValueError("forward Engram layout is missing or mismatched; recompile with matching --ep and --engram-table-rows")
-
-
-class EngramPayloadSource(io.RawIOBase):
-    """Expose checkpoint slices and zero padding as one seekable Host-window source."""
-
-    def __init__(self, segments):
-        super().__init__()
-        self._files = ExitStack()
-        self._segments = []
-        self._ends = []
-        self._position = 0
-        total = 0
-        try:
-            for path, offset, count in segments:
-                if offset < 0 or count < 0:
-                    raise ValueError("Engram source ranges must be nonnegative")
-                if count:
-                    file = None if path is None else self._files.enter_context(Path(path).open("rb"))
-                    self._segments.append((file, offset, count))
-                    total += count
-                    self._ends.append(total)
-        except BaseException:
-            self.close()
-            raise
-        self._size = total
-
-    def readable(self):
-        return not self.closed
-
-    def seekable(self):
-        return not self.closed
-
-    def tell(self):
-        if self.closed:
-            raise ValueError("Engram source is closed")
-        return self._position
-
-    def seek(self, offset, whence=io.SEEK_SET):
-        if self.closed:
-            raise ValueError("Engram source is closed")
-        if whence == io.SEEK_CUR:
-            offset += self._position
-        elif whence == io.SEEK_END:
-            offset += self._size
-        elif whence != io.SEEK_SET:
-            raise ValueError("invalid Engram seek origin")
-        if offset < 0:
-            raise ValueError("negative Engram source position")
-        self._position = offset
-        return offset
-
-    def readinto(self, buffer):
-        if self.closed:
-            raise ValueError("Engram source is closed")
-        destination = memoryview(buffer).cast("B")
-        copied = 0
-        while copied < len(destination) and self._position < self._size:
-            segment = bisect_right(self._ends, self._position)
-            start = 0 if segment == 0 else self._ends[segment - 1]
-            file, offset, length = self._segments[segment]
-            local = self._position - start
-            count = min(length - local, len(destination) - copied)
-            target = destination[copied:copied + count]
-            if file is None:
-                target[:] = bytes(count)
-            else:
-                file.seek(offset + local)
-                count = file.readinto(target)
-                if not count:
-                    raise EOFError("truncated Engram checkpoint payload")
-            copied += count
-            self._position += count
-        return copied
-
-    def close(self):
-        self._files.close()
-        super().close()
-
-
-class EngramHostTables:
-    """Own streamed ENP Host shards and complete Device-resident scale replicas."""
-
-    def __init__(self, checkpoint, ranks, *, num_embeddings=M.engram_num_embeddings, program_count=1):
-        if ranks not in (2, 4, 8):
-            raise ValueError("Engram ENP offload requires two, four, or eight ranks")
-        if program_count < 1:
-            raise ValueError("Engram Host-window program count must be positive")
-        self.ranks = ranks
-        self.payload_spans = []
-        self.scale_spans = []
-        if len(num_embeddings) != len(M.engram_layer_ids) or any(rows <= 0 for rows in num_embeddings):
-            raise ValueError("Engram table sizes must contain one positive row count per layer")
-        for slot, layer in enumerate(M.engram_layer_ids):
-            prefix = f"layers.{layer}.engram.embed."
-            payload = checkpoint.tensor_span(prefix + "weight")
-            scale = checkpoint.tensor_span(prefix + "scale")
-            if payload[2] != (num_embeddings[slot], HEAD_DIM) or payload[3] != torch.float8_e4m3fn:
-                raise ValueError(f"unsupported Engram payload layout: {prefix}weight")
-            if scale[2] != (payload[2][0], HEAD_DIM // 32) or scale[3] != torch.float8_e8m0fnu:
-                raise ValueError(f"unsupported Engram scale layout: {prefix}scale")
-            self.payload_spans.append(payload)
-            self.scale_spans.append(scale)
-        self.rows_per_layer = (max(span[2][0] for span in self.payload_spans) + ranks - 1) // ranks * ranks
-        self.shard_rows = self.rows_per_layer // ranks
-        self.program_count = program_count
-        self.host_payload_bytes_per_program = ranks * 2 * self.shard_rows * HEAD_DIM
-        self.host_payload_bytes = program_count * self.host_payload_bytes_per_program
-        self.device_scale_bytes_per_rank = 2 * self.rows_per_layer * (HEAD_DIM // 32)
-        self.upload_buffer = torch.empty(64 * 1024**2, dtype=torch.uint8).share_memory_()
-        self.sources = []
-
-    def __enter__(self):
-        try:
-            available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-        except (AttributeError, OSError, ValueError):
-            available = None
-        if available is not None and self.host_payload_bytes > available:
-            raise MemoryError(
-                f"ENP requires {self.host_payload_bytes} Host payload bytes, "
-                f"only {available} are available"
-            )
-        try:
-            for rank in range(self.ranks):
-                row = rank * self.shard_rows
-                segments = []
-                for path, offset, shape, _dtype in self.payload_spans:
-                    count = max(0, min(self.shard_rows, shape[0] - row))
-                    segments.append((path, offset + row * HEAD_DIM, count * HEAD_DIM))
-                    segments.append((None, 0, (self.shard_rows - count) * HEAD_DIM))
-                self.sources.append(EngramPayloadSource(segments))
-        except BaseException:
-            self.__exit__(None, None, None)
-            raise
-        return self
-
-    def __exit__(self, *_exception):
-        for source in self.sources:
-            source.close()
-        self.sources.clear()
-
-    def upload_scales(self, runtime):
-        """Upload each native scale byte once to every rank using bounded shared scratch."""
-        shape = (2 * self.rows_per_layer, HEAD_DIM // 32)
-        shards = [runtime.alloc_tensor(shape, torch.uint8, worker_id=rank) for rank in range(self.ranks)]
-        target = memoryview(self.upload_buffer.numpy()).cast("B")
-        for layer, (path, offset, source_shape, _dtype) in enumerate(self.scale_spans):
-            live = source_shape[0] * (HEAD_DIM // 32)
-            layer_bytes = self.rows_per_layer * (HEAD_DIM // 32)
-            with path.open("rb") as file:
-                file.seek(offset)
-                for begin in range(0, layer_bytes, len(target)):
-                    count = min(len(target), layer_bytes - begin)
-                    valid = max(0, min(count, live - begin))
-                    if valid:
-                        read = file.readinto(target[:valid])
-                        if read != valid:
-                            raise EOFError("truncated Engram scale table")
-                    if valid < count:
-                        target[valid:count] = bytes(count - valid)
-                    for rank, shard in enumerate(shards):
-                        offset = layer * layer_bytes + begin
-                        runtime.copy_to(
-                            shard.data_ptr, self.upload_buffer.data_ptr(), count, dst_offset=offset, worker_id=rank,
-                        )
-        stack_shape = (self.ranks, *shape)
-        return StackedDeviceTensor(shards, stack_shape, tuple(range(self.ranks)))
-
-
-class HostEngram:
-    """Normalize tokenizer text and hash the compressed token history of each request."""
-
-    def __init__(self, tokenizer):
-        import numpy as np
-        from tokenizers import Regex, normalizers
-
-        sentinel = "\ue000"
-        normalizer = normalizers.Sequence([
-            normalizers.NFKC(), normalizers.NFD(), normalizers.StripAccents(), normalizers.Lowercase(),
-            normalizers.Replace(Regex(r"[ \t\r\n]+"), " "), normalizers.Replace(Regex(r"^ $"), sentinel),
-            normalizers.Strip(), normalizers.Replace(sentinel, " "),
-        ])
-        keys = {}
-        token_map = []
-        for token in range(tokenizer.get_vocab_size(with_added_tokens=True)):
-            text = tokenizer.decode([token], skip_special_tokens=False)
-            key = tokenizer.id_to_token(token) if "\ufffd" in text else normalizer.normalize_str(text) or text
-            token_map.append(keys.setdefault(key, len(keys)))
-        if len(keys) != M.engram_compressed_vocab_size:
-            raise ValueError(f"Engram compressed vocabulary has {len(keys)} entries")
-        primes, seen = [], set()
-        for layer in M.engram_layer_ids:
-            buckets = []
-            for _ in range(M.engram_max_ngram_size - 1):
-                candidate = M.engram_vocab_size - 1
-                for _ in range(M.engram_n_heads):
-                    candidate += 1
-                    while candidate in seen or any(candidate % d == 0 for d in range(2, math.isqrt(candidate) + 1)):
-                        candidate += 1
-                    seen.add(candidate)
-                    buckets.append(candidate)
-            primes.append(buckets)
-        if tuple(map(sum, primes)) != M.engram_num_embeddings:
-            raise ValueError("Engram prime buckets do not match checkpoint table sizes")
-        bound = max(1, (np.iinfo(np.int64).max // len(keys)) // 2)
-        self.multipliers = torch.stack([
-            torch.from_numpy(np.random.default_rng(10007 * layer).integers(
-                0, bound, size=M.engram_max_ngram_size, dtype=np.int64,
-            ) * 2 + 1)
-            for layer in M.engram_layer_ids
-        ])
-        self.token_map = torch.tensor(token_map, dtype=torch.int64, device="cpu")
-        self.pad_id = token_map[M.engram_pad_token_id]
-        self.primes = torch.tensor(primes, dtype=torch.int64, device="cpu")
-        self.offsets = self.primes.cumsum(-1) - self.primes
-        self.history = {}
-
-    def hash_ids(self, token_ids, start_pos=0, *, request_id=0, token_mask=None):
-        """Return [layer, token, hash column] IDs and commit the current text history."""
-        ids = torch.as_tensor(token_ids, device="cpu")
-        if ids.numel() and ids.dtype not in (torch.int32, torch.int64):
-            raise ValueError("Engram token IDs must have an integer dtype")
-        ids = ids.long()
-        if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
-            raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
-        history = self.history.get(request_id, torch.empty(0, dtype=torch.int64))
-        if isinstance(start_pos, bool) or not isinstance(start_pos, int) or not 0 <= start_pos <= history.numel():
-            raise ValueError("Engram continuation requires all preceding token history")
-        current = self.token_map[ids]
-        if token_mask is not None:
-            mask = torch.as_tensor(token_mask, device="cpu")
-            if mask.dtype != torch.bool or mask.shape != ids.shape:
-                raise ValueError("Engram token_mask must be a boolean vector matching token IDs")
-            current = torch.where(mask, current, -1)
-        compressed = torch.cat((history[:start_pos], current))
-        positions = torch.arange(start_pos, compressed.numel())
-        lookback = []
-        blocked = torch.zeros_like(positions, dtype=torch.bool)
-        for shift in range(M.engram_max_ngram_size):
-            source = (positions - shift).clamp_min(0)
-            values = compressed[source]
-            blocked |= (positions < shift) | (values == -1)
-            lookback.append(torch.where(blocked, self.pad_id, values))
-        tokens = torch.stack(lookback, dim=-1)
-        products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
-        rolling, hashes = products[..., 0], []
-        for shift in range(1, M.engram_max_ngram_size):
-            rolling = torch.bitwise_xor(rolling, products[..., shift])
-            begin = (shift - 1) * M.engram_n_heads
-            primes = self.primes[:, begin:begin + M.engram_n_heads].unsqueeze(1)
-            hashes.append(rolling.unsqueeze(-1) % primes)
-        self.history[request_id] = compressed
-        return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
+@contextmanager
+def zero_engram_window_sources(rank_count, shard_rows, *, compile_only=False, scale_key="engram_scales"):
+    """Bind a sparse zero-filled payload and scale shard to each smoke rank."""
+    if compile_only:
+        yield None
+        return
+    rows = len(M.engram_layer_ids) * shard_rows
+    with TemporaryFile() as payload, TemporaryFile() as scales:
+        payload.truncate(rows * HEAD_DIM)
+        scales.truncate(rows * (HEAD_DIM // 32))
+        yield {"engram_payload": [payload] * rank_count, scale_key: [scales] * rank_count}
 
 
 def build_random_engram_ids(ranks, capacity, active_tokens, table_rows):
@@ -1094,7 +806,7 @@ def engram_gate_pairs(
 def l2_engram(
     ids: pl.Tensor[[TEST_LOOKUPS_DYN, 1], pl.INT32],
     table: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pl.Tensor[[2 * TEST_TABLE_ROWS, HEAD_DIM // 32], pl.UINT8],
+    scales: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM // 32], pl.UINT8],
     wkv: pl.Tensor[[ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[ENGRAM_K // 32, KV_OUT], pl.FP8E8M0],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
@@ -1112,7 +824,6 @@ def l2_engram(
 @pl.jit.host
 def l3_engram(
     ids: pl.Tensor[[RANKS_DYN, TEST_LOOKUPS_DYN, 1], pl.INT32],
-    scales: pl.Tensor[[2 * TEST_TABLE_ROWS, HEAD_DIM // 32], pl.UINT8],
     wkv: pl.Tensor[[ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[ENGRAM_K // 32, KV_OUT], pl.FP8E8M0],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
@@ -1123,8 +834,12 @@ def l3_engram(
     buffer = pld.alloc_window_buffer(
         [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="payload",
     )
+    scale_buffer = pld.alloc_window_buffer(
+        [2 * TEST_SHARD_ROWS, HEAD_DIM // 32], dtype=pl.UINT8, memory_source="host", init="scales",
+    )
     for rank in pl.range(pld.world_size()):
         table = pld.window(buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
+        scales = pld.window(scale_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM // 32], dtype=pl.UINT8)
         l2_engram(ids[rank], table, scales, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
 
 
@@ -1137,7 +852,7 @@ def build_tensor_specs(ranks, tokens):
     ids = build_random_engram_ids(ranks, tokens, max(1, tokens - 1), ranks * TEST_SHARD_ROWS)
     payload_shape = (ranks, 2 * TEST_SHARD_ROWS, HEAD_DIM)
     payload = torch.randint(-16, 17, payload_shape, generator=generator).to(torch.float8_e4m3fn).view(torch.uint8)
-    scale_shape = (2 * TEST_TABLE_ROWS, HEAD_DIM // 32)
+    scale_shape = (ranks, 2 * TEST_SHARD_ROWS, HEAD_DIM // 32)
     scales = torch.randint(124, 131, scale_shape, generator=generator, dtype=torch.uint8)
     channels = torch.arange(0, ENGRAM_K, HEAD_DIM)
     # One nonzero weight channel per K panel.
@@ -1155,17 +870,16 @@ def build_tensor_specs(ranks, tokens):
 
     specs = [
         TensorSpec("ids", list(ids.shape), ids.dtype, init_value=ids),
-        TensorSpec("scales", list(scales.shape), scales.dtype, init_value=scales),
         TensorSpec("wkv", [ENGRAM_K, KV_OUT], torch.float8_e4m3fn, init_value=init_wkv),
         TensorSpec("wkv_scale", list(packed_scales.shape), packed_scales.dtype, init_value=packed_scales),
         TensorSpec("weight", [HC_MULT, D], torch.float32, init_value=1.0),
         TensorSpec("x", [ranks, 2, tokens, HC_MULT, D], torch.float32, init_value=init_x),
         TensorSpec("out", [ranks, 2, tokens, HC_MULT, D], torch.float32),
     ]
-    return specs, payload
+    return specs, payload, scales
 
 
-def golden_engram(tensors, *, payload):
+def golden_engram(tensors, *, payload, scales):
     """Compute the full Engram residual from the same sharded Host table."""
     from gemm import _quantize_mxfp8_activation
     from quant import unpack_mx_b_scale
@@ -1179,7 +893,7 @@ def golden_engram(tensors, *, payload):
     owner = selected // TEST_SHARD_ROWS
     address = layers * TEST_SHARD_ROWS + selected % TEST_SHARD_ROWS
     rows = payload[owner, address].view(torch.float8_e4m3fn).float()
-    codes = tensors["scales"][layers * TEST_TABLE_ROWS + selected].int() - 127
+    codes = scales[owner, address].int() - 127
     lookup = torch.zeros(*row_ids.shape, HEAD_DIM, dtype=torch.bfloat16)
     lookup[valid] = torch.ldexp(rows, codes.repeat_interleave(32, dim=-1)).bfloat16()
 
@@ -1207,7 +921,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 full Engram validation")
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
-    parser.add_argument("-d", "--device", default="0", help="comma-separated IDs for 1, 2, 4, or 8 devices")
+    parser.add_argument("-d", "--device", default="0,1", help="comma-separated IDs for 1, 2, 4, or 8 devices")
     parser.add_argument("--tokens", type=int, default=8, help="token rows per layer and rank")
     parser.add_argument("--runtime-dir", help="reuse a CPU-prebuilt runtime")
     parser.add_argument("--golden-data", help="reuse frozen input/reference tensors")
@@ -1224,11 +938,11 @@ if __name__ == "__main__":
     if args.tokens <= 0:
         parser.error("--tokens must be positive")
 
-    specs, payload = build_tensor_specs(len(device_ids), args.tokens)
+    specs, payload, scales = build_tensor_specs(len(device_ids), args.tokens)
     result = run(
         fn=l3_engram,
         specs=specs,
-        golden_fn=partial(golden_engram, payload=payload),
+        golden_fn=partial(golden_engram, payload=payload, scales=scales),
         config={
             "backend_type": "a5",
             "execution_mode": False,
@@ -1240,7 +954,10 @@ if __name__ == "__main__":
         runtime_dir=args.runtime_dir,
         golden_data=args.golden_data,
         save_data=args.save_data,
-        window_sources=None if args.compile_only else {"payload": list(payload.unbind(0))},
+        window_sources=None if args.compile_only else {
+            "payload": list(payload.unbind(0)),
+            "scales": list(scales.unbind(0)),
+        },
         persistent=True,
         reset_persistent_windows=False,
         compare_fn={"out": ratio_allclose(atol=1e-3, rtol=1e-2)},
