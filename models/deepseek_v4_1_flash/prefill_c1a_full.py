@@ -27,7 +27,7 @@ from hc import (
     make_hc_inputs, golden_hc_head_norm, golden_hc_mixes, golden_hc_post, hc_head_norm, hc_project,
     hc_sinkhorn, zero_bf16_padding,
 )
-from o_proj import PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post, retire_prefill_signals
+from o_proj import PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post, retire_prefill_signals
 from prefill_cp_allgather import prefill_cp_input_allgather
 from prefill_indexer import (
     index_pool_block_capacity, golden_prefill_indexer, golden_index_key, golden_select_candidate_block_pool,
@@ -43,7 +43,7 @@ from quant import (
     quantize_mxfp4_cache, dequantize_mxfp4_cache, packed_cache_compare,
 )
 from rope_tables import precompute_rope_tables
-from sparse_attention import gather_sparse_attention
+from sparse_attention import gather_sparse_attention_mxfp8
 from utils import prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages
 from utils import prefill_head_tail_rows, paged_slots
 
@@ -224,7 +224,9 @@ def prefill_c1a_full(
                 q_latent, q,
                 active, 256, 256, 64, 24, 128, 256, 128, 20,
             )
-            attn_out = pl.create_tensor([q_input_payload_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+            attn_padded_rows = (active + 31) // 32 * 32
+            attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+            attn_scales = pl.create_tensor([attn_padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
             _index_ready = prefill_indexer(
                 qb_payload, qb_scales,
                 chunk_hidden, q_latent, chunk_request_ids, chunk_compressed_lens,
@@ -233,15 +235,19 @@ def prefill_c1a_full(
                 chunk_pool_block_ids, chunk_pool_block_counts, chunk_topk_indices, active, chunk_done,
                 pool=False, c2a=False,
             )
-            gather_sparse_attention(
+            gather_sparse_attention_mxfp8(
                 q, chunk_window_indices, window_cache, chunk_topk_indices, compressed_cache,
-                attn_sink, attn_out, active, compressed_keys=INDEX_TOPK,
+                attn_sink, attn_payload, attn_scales, chunk_rope_cos, chunk_rope_sin, attn_padded_rows, active, compressed_keys=INDEX_TOPK,
             )
-            _chunk_output, projection_done = o_proj_hc_post(
-                attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
+            oa_payload, oa_scales = o_proj_a_mxfp8(
+                attn_payload, attn_scales, wo_a, wo_a_scale, active, active, attn_padded_rows,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_PROJ_MAX_WORKERS,
+            )
+            _chunk_output, projection_done = o_proj_b_mxfp8_hc_post(
+                oa_payload, oa_scales, wo_b, wo_b_scale,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
-                residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+                residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :],
+                PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
             # Bound outstanding projection and index work across consecutive chunks.
@@ -623,7 +629,9 @@ def prefill_c1a_full_cp(
                 q_latent, q,
                 active, 256, 256, 64, 24, 128, 256, 128, 24,
             )
-            attn_out = pl.create_tensor([chunk_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+            attn_padded_rows = (active + 31) // 32 * 32
+            attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+            attn_scales = pl.create_tensor([attn_padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
             index_inputs_ready = pl.system.task_dummy(deps=[stage_tid, compressed_ready])
             _index_ready = prefill_indexer(
                 qb_payload, qb_scales,
@@ -633,15 +641,19 @@ def prefill_c1a_full_cp(
                 chunk_pool_block_ids, chunk_pool_block_counts, chunk_topk_indices, active, index_inputs_ready,
                 pool=False, c2a=False,
             )
-            gather_sparse_attention(
+            gather_sparse_attention_mxfp8(
                 q, chunk_window_indices, window_cache, chunk_topk_indices, compressed_cache,
-                attn_sink, attn_out, active, compressed_keys=INDEX_TOPK,
+                attn_sink, attn_payload, attn_scales, chunk_rope_cos, chunk_rope_sin, attn_padded_rows, active, compressed_keys=INDEX_TOPK,
             )
-            _chunk_output, projection_done = o_proj_hc_post(
-                attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
+            oa_payload, oa_scales = o_proj_a_mxfp8(
+                attn_payload, attn_scales, wo_a, wo_a_scale, active, active, attn_padded_rows,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_PROJ_MAX_WORKERS,
+            )
+            _chunk_output, projection_done = o_proj_b_mxfp8_hc_post(
+                oa_payload, oa_scales, wo_b, wo_b_scale,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
-                residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+                residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :],
+                PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
             with pl.spmd(WORKER_TILE, name_hint="prefill_c1a_full_cp_collect", deps=[projection_done]) as collect_tid:
