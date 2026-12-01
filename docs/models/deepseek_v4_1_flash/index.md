@@ -173,7 +173,12 @@ For prefill attention, `--tokens` is capacity per DP group, before CP partitioni
 `--start-pos '127,0;256'` supplies their respective preceding lengths.
 Commas separate requests and semicolons separate DP groups. `--requests` provides
 a balanced split when explicit query lengths are omitted. The forward entry
-uses `--capacity` for its DP capacity.
+uses `--capacity` for the number of input tokens per DP group in a chunk.
+For chunked forward prefill, reserve the per-request history with `max_seq_len`
+in `build_tensor_specs` (`--max-seq-len` on the command line). Keep this value
+and the request-slot order fixed for the prepared worker so later chunks see
+the same RoPE rows and physical KV pages. The bound includes the prefix and
+all tokens appended during the session.
 
 For example, these commands generate SWA artifacts without executing devices:
 
