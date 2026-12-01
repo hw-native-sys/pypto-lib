@@ -25,6 +25,7 @@ from quant import (
 
 # Dynamic shape variables.
 SWA_HEAD_ROWS_DYN = pl.DynVar("swa_head_rows")
+SWA_OUTPUT_HEAD_ROWS_DYN = pl.DynVar("swa_output_head_rows")
 SWA_CACHE_ROWS_DYN = pl.DynVar("swa_cache_rows")
 SWA_DECODE_ROWS_DYN = pl.DynVar("swa_decode_rows")
 
@@ -212,7 +213,7 @@ def _swa_query_group(
 @pl.jit.incore(level=pl.Level.AIC)
 def _sparse_swa_cube(
     query: pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16],
-    output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    output: pl.Out[pl.Tensor[[SWA_OUTPUT_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
     workers: pl.Scalar[pl.INT32],
 ):
@@ -437,7 +438,7 @@ def _sparse_swa_vector(
     indices: pl.Tensor[[T_DYN, WINDOW_KEYS], pl.INT32],
     window: pl.Tensor[[SWA_CACHE_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
-    output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    output: pl.Out[pl.Tensor[[SWA_OUTPUT_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
     workers: pl.Scalar[pl.INT32],
 ):
@@ -644,7 +645,7 @@ def _sparse_swa_group(
     indices: pl.Tensor[[T_DYN, WINDOW_KEYS], pl.INT32],
     window: pl.Tensor[[SWA_CACHE_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
-    output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    output: pl.Out[pl.Tensor[[SWA_OUTPUT_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
     workers: pl.Scalar[pl.INT32],
 ):
@@ -665,9 +666,8 @@ def attend_window(
     """Run one mixed-core SWA task over the active query rows."""
     rows = pl.tensor.dim(window, 0) * WINDOW_KEYS
     flat_window = pl.reshape(window, [rows, WINDOW_CACHE_BYTES])
-    tokens = pl.tensor.dim(query, 0)
-    flat_query = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
-    flat_output = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
+    flat_query = pl.reshape(query, [pl.tensor.dim(query, 0) * LOCAL_H, HEAD_DIM])
+    flat_output = pl.reshape(output, [pl.tensor.dim(output, 0) * LOCAL_H, HEAD_DIM])
     sink_row = pl.reshape(sink, [1, LOCAL_H])
     workers = pl.system.available_cluster_count()
     with pl.spmd(workers, name_hint="sparse_swa_fused") as attended:
