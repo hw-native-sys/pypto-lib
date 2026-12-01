@@ -202,3 +202,97 @@ def test_mk2_qk_scratch_follows_its_full_width_anchor(ordinal, anchor, prior, fo
     if ordinal in (2, 4):
         assert result.index(f"const Tensor& {fifo}") < result.index("indexer_scratch();")
     assert result.endswith(fallback)
+
+
+def test_persistent_markov_drops_only_the_obsolete_send_rows_slot():
+    from models.deepseek_v4_flash_lowlat.native_lowering import _persistent_markov
+
+    source = """        TaskId markov__rv_v2 = last;
+        for (int64_t step_inline1 = 0; step_inline1 < 5; step_inline1 += 1) {
+            uint32_t send_rows_inline2_ci_shapes[2] = {8, 16};
+            TensorCreateInfo send_rows_inline2_ci(send_rows_inline2_ci_shapes, 2, DataType::FLOAT32);
+            TaskOutputTensors alloc_45 = alloc_tensors(winners_ci, fifo_ci, send_rows_inline2_ci);
+            const Tensor& winners = alloc_45.get_ref(0);
+            const Tensor& fifo = alloc_45.get_ref(1);
+            const Tensor& send_rows_inline2 = alloc_45.get_ref(2);
+"""
+    score = _generated_call("markov_shard_bias_argmax", ("input", "weights", "logits"), ("winners", "fifo"),
+                            ("chunks", "step_inline1", "vocab_start"))
+    score = score.replace("// Task 1: markov_shard_bias_argmax",
+                          "// Group markov_shard_bias_argmax: MixedKernels")
+    exchange = _generated_call("markov_native_exchange_step", ("winners", "epoch", "w1"),
+                               ("pairs", "send_rows_inline2", "arrivals", "ids", "embeddings"),
+                               ("chunks", "rank", "bank", "step_inline1", "pairs_ctx", "arrivals_ctx"))
+    source += "".join("        " + line for line in (score + exchange).splitlines(keepends=True))
+    source += "        }\n        TaskId markov_done = markov__rv_v2;\n"
+    result = _persistent_markov(source, {"markov_shard_bias_argmax_aic": (82, ()),
+                                        "markov_shard_bias_argmax_aiv": (83, ())})
+    assert "send_rows" not in result and "alloc_45.get_ref(2)" not in result
+    assert "alloc_45 = alloc_tensors(winners_ci, fifo_ci);" in result
+    assert "winners = alloc_45.get_ref(0);" in result and "fifo = alloc_45.get_ref(1);" in result
+    assert "native_cycle % 2, pairs_ctx, arrivals_ctx, last);" in result
+
+
+@pytest.mark.parametrize("workers", [1, 16, 24, 32])
+def test_drafter_fifo_view_fits_all_supported_launch_widths(workers):
+    from models.deepseek_v4_flash_lowlat.native_lowering import _place_drafter_main_fifo
+
+    dims = ["projected", "main_x", "ordered_target_hidden_inline1", "lookup_hidden_inline2"]
+    dims += [f"context_{i}" for i in range(12)]
+    source = "        TaskOutputTensors alloc_1 = alloc_tensors(" + ", ".join(f"{n}_ci" for n in dims) + ");\n"
+    source += "".join(f"        const Tensor& {n} = alloc_1.get_ref({i});\n" for i, n in enumerate(dims))
+    source += """        int32_t available = rt_available_cluster_count();
+        int64_t worker_count_inline3 = std::min<int64_t>(static_cast<int64_t>(available), 32);
+        if ((0 < worker_count_inline3)) {
+            uint32_t gm_pipe_buffer_0_ci_shapes[1] = {static_cast<uint32_t>((32768) * (worker_count_inline3))};
+            TensorCreateInfo gm_pipe_buffer_0_ci(gm_pipe_buffer_0_ci_shapes, 1, DataType::FLOAT32, /*manual_dep=*/true);
+            TaskOutputTensors alloc_20 = alloc_tensors(gm_pipe_buffer_0_ci);
+            const Tensor& gm_pipe_buffer_0 = alloc_20.get_ref(0);
+"""
+    launch = _generated_call("dspark_main_proj", inouts=("projected", "gm_pipe_buffer_0"),
+                             dependency="history_ready")
+    source += "".join("        " + line for line in launch.splitlines(keepends=True)) + "        }\n"
+    result = _place_drafter_main_fifo(source)
+    head, view = result.split("        if ((0 < worker_count_inline3)) {")
+    assert "ordered_target_hidden_inline1_ci, lowlat_drafter_fifo_info);" in head
+    assert "alloc_1b = alloc_tensors(lookup_hidden_inline2_ci, " in head
+    assert "lowlat_drafter_fifo = alloc_1a.get_ref(3);" in head
+    assert "context_11 = alloc_1b.get_ref(12);" in head
+    assert "alloc_tensors" not in view and "alloc_20" not in result
+    assert "lowlat_drafter_fifo_offset[] = {0}" in view and "/*manual_dep=*/true" in view
+    extent, = re.findall(r"lowlat_drafter_fifo_shape\[\] = \{32 \* (\d+)\}", head)
+    per_worker, = re.findall(r"\(\((\d+)\) \* \(worker_count_inline3\)\)", view)
+    assert int(extent) == int(per_worker) == 32768
+    assert int(per_worker) * workers <= int(extent) * 32
+    assert "dspark_main_proj_args_deps_count++] = history_ready;" in view
+
+
+def test_csa_choice_bridge_and_scalar_reads_share_only_the_current_cycle():
+    from models.deepseek_v4_flash_lowlat.native_lowering import _place_csa_choice
+
+    choice = "shared_csa_choice_inline1"
+    source = """    for (int64_t native_cycle = 0; native_cycle < native_cycles; native_cycle += 1) {
+        uint32_t shared_csa_choice_inline1_ci_shapes[1] = {1};
+        TensorCreateInfo shared_csa_choice_inline1_ci(shared_csa_choice_inline1_ci_shapes, 1, DataType::INT32);
+        TaskOutputTensors alloc_15 = alloc_tensors(before_ci, shared_csa_choice_inline1_ci, after_ci);
+        const Tensor& before = alloc_15.get_ref(0);
+        const Tensor& shared_csa_choice_inline1 = alloc_15.get_ref(1);
+        const Tensor& after = alloc_15.get_ref(2);
+"""
+    bridge = _generated_call("bridge_readback", inouts=("local_ids", choice), dependency="peer_visible")
+    source += "".join("    " + line for line in bridge.splitlines(keepends=True))
+    for read in ("normal", "tail"):
+        source += f"        uint32_t {read}_index[1] = {{0}};\n"
+        source += f"        int32_t {read} = get_tensor_data<int32_t>({choice}, 1, {read}_index);\n"
+    result = _place_csa_choice(source + "    }\n")
+    before, loop = result.split("    for (int64_t native_cycle")
+    assert "lowlat_csa_choice_shape[] = {static_cast<uint32_t>(native_cycles), 1}" in before
+    assert "alloc_15 = alloc_tensors(before_ci, after_ci);" in loop
+    assert "after = alloc_15.get_ref(1);" in loop
+    assert f"const Tensor {choice} = lowlat_csa_choices.view(" in loop
+    assert "lowlat_csa_choice_offset[] = {static_cast<uint32_t>(native_cycle), 0}" in loop
+    assert ".reshape(lowlat_csa_choice_scalar, 1);" in loop
+    assert f"bridge_readback_args.add_inout({choice});" in loop
+    assert loop.count(f"get_tensor_data<int32_t>({choice}, 1,") == 2
+    slots = [range(i * 4, i * 4 + 4) for i in range(8)]
+    assert len({byte for slot in slots for byte in slot}) == 32

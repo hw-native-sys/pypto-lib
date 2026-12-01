@@ -736,14 +736,19 @@ def _persistent_markov(source, selectors):
     winners, fifo = _args(body, score[1], "inout")
     chunks, step, vocab_start = _args(body, score[1], "scalar")
     scored_winners, epoch, w1 = _call_args(exchange, "input")
-    pairs, arrivals, ids, embeddings = (
-        name for name in _call_args(exchange, "inout") if not name.startswith("send_rows")
-    )
+    writes = _call_args(exchange, "inout")
+    send_rows, = (name for name in writes if name.startswith("send_rows_inline"))
+    pairs, arrivals, ids, embeddings = (name for name in writes if name != send_rows)
     active, _, _, exchange_step, pairs_ctx, arrivals_ctx = _call_args(exchange, "scalar")
     if scored_winners != winners or active != chunks or step != start[3] or exchange_step != step:
         raise ValueError("Generated Markov score and exchange run in different loops")
     alloc = _unique(r"(?m)^ +const Tensor& " + re.escape(fifo) + r" = .*?;\n", body, "Markov FIFO")
     allocation = "".join(line[4:] for line in body[:alloc.end()].splitlines(keepends=True))
+    allocation = _drop_create_info(allocation, send_rows, 2, "8, 16", "FLOAT32")
+    allocation = _replace(
+        allocation, f"alloc_tensors({winners}_ci, {fifo}_ci, {send_rows}_ci);",
+        f"alloc_tensors({winners}_ci, {fifo}_ci);", "Markov output batch",
+    )
     cube, _ = selectors["markov_shard_bias_argmax_aic"]
     vector, _ = selectors["markov_shard_bias_argmax_aiv"]
     replacement = f"""{allocation}        const lowlat::wave_f::MarkovOperands markov_tensors{{
@@ -755,6 +760,93 @@ def _persistent_markov(source, selectors):
             native_cycle % 2, {pairs_ctx}, {arrivals_ctx}, {start[2]});
 """
     return source[:start.start()] + replacement + source[end.start():]
+
+
+def _drop_create_info(source, tensor, rank, shape, dtype):
+    """Remove a compiler-generated shape and create-info declaration."""
+    spec = f"{tensor}_ci"
+    declaration = _unique(
+        rf"(?m)^( +)uint32_t {spec}_shapes\[{rank}\] = \{{{shape}\}};\n"
+        rf"\1TensorCreateInfo {spec}\({spec}_shapes, {rank}, DataType::{dtype}\);\n",
+        source, f"{tensor} create info",
+    )
+    return source[:declaration.start()] + source[declaration.end():]
+
+
+def _place_drafter_main_fifo(source):
+    """Reserve the full projection FIFO beside ordered history in each cycle."""
+    projection = _call(source, "dspark_main_proj")
+    _, fifo = _call_args(projection, "inout")
+    ordered = _unique(r"(?m)^        const Tensor& (ordered_target_hidden_inline\d+) = \w+\.get_ref\(\d+\);$",
+                      source[:projection[0]], "ordered history allocation")[1]
+    first, last, indent, name, entries = _tensor_batch(source, ordered)
+    split = next(i for i, (_, tensor) in enumerate(entries) if tensor == ordered) + 1
+    if split >= len(entries) or not entries[split][1].startswith("lookup_hidden_inline"):
+        raise ValueError("Drafter FIFO must precede the lookup allocation")
+    fifo_start, fifo_end, fifo_indent, _, fifo_entries = _tensor_batch(source, fifo)
+    if fifo_end > projection[0] or fifo_entries != [(f"{fifo}_ci", fifo)]:
+        raise ValueError("Expected the guarded standalone Drafter projection FIFO")
+    guarded = _unique(
+        rf"(?m)^{indent}if \(\(0 < (worker_count_inline\d+)\)\) \{{\n"
+        rf"{fifo_indent}uint32_t {fifo}_ci_shapes\[1\] = "
+        rf"\{{static_cast<uint32_t>\(\(32768\) \* \(\1\)\)\}};\n",
+        source[last:projection[0]], "Drafter FIFO worker guard",
+    )
+    worker = guarded[1]
+    _unique(rf"(?m)^ +int64_t {worker} = std::min<int64_t>\(static_cast<int64_t>\(\w+\), 32\);$",
+            source[last:projection[0]], "capped Drafter cluster count")
+    if fifo_indent != indent + "    ":
+        raise ValueError("Drafter FIFO must be local to the worker guard")
+    guard_end = last + guarded.end()
+    descriptor = (f"{fifo_indent}TensorCreateInfo {fifo}_ci("
+                  f"{fifo}_ci_shapes, 1, DataType::FLOAT32, /*manual_dep=*/true);\n")
+    if source[guard_end:fifo_start] != descriptor:
+        raise ValueError("Unexpected Drafter FIFO descriptor or intervening statement")
+    view = (
+        f"{fifo_indent}const uint32_t lowlat_drafter_fifo_offset[] = {{0}};\n"
+        f"{fifo_indent}const Tensor {fifo} = lowlat_drafter_fifo.view(\n"
+        f"{fifo_indent}    {fifo}_ci_shapes, lowlat_drafter_fifo_offset, /*manual_dep=*/true);\n"
+    )
+    source = source[:guard_end] + view + source[fifo_end:]
+    backing = (
+        f"{indent}const uint32_t lowlat_drafter_fifo_shape[] = {{32 * 32768}};\n"
+        f"{indent}TensorCreateInfo lowlat_drafter_fifo_info(\n"
+        f"{indent}    lowlat_drafter_fifo_shape, 1, DataType::FLOAT32, /*manual_dep=*/true);\n"
+    )
+    backing += _render_tensor_batch(indent, f"{name}a", [*entries[:split], (
+        "lowlat_drafter_fifo_info", "lowlat_drafter_fifo",
+    )])
+    backing += _render_tensor_batch(indent, f"{name}b", entries[split:])
+    return source[:first] + backing + source[last:]
+
+
+def _place_csa_choice(source):
+    """Bind the bridge writer and both scalar readers to one slot per cycle."""
+    bridge = _call(source, "bridge_readback")
+    choice, = (name for name in _call_args(bridge, "inout") if name.startswith("shared_csa_choice_inline"))
+    reads = re.findall(rf"get_tensor_data<int32_t>\({choice}, 1, (\w+)\);", source[bridge[1]:])
+    if len(reads) != 2 or len(re.findall(rf"\b{choice}\b", source)) != 4:
+        raise ValueError("Expected the bridge choice and two CSA scalar reads")
+    for index in reads:
+        _unique(rf"(?m)^ +uint32_t {index}\[1\] = \{{0\}};$", source, "CSA choice slot index")
+    source = _drop_create_info(source, choice, 1, "1", "INT32")
+    first, last, indent, name, entries = _tensor_batch(source, choice)
+    batch = _render_tensor_batch(indent, name, [entry for entry in entries if entry[1] != choice])
+    source = source[:first] + batch + source[last:]
+    loop = _unique(r"(?m)^    for \(int64_t native_cycle = 0; native_cycle < native_cycles; native_cycle \+= 1\) \{\n",
+                   source, "native cycle scratch loop")
+    if indent != "        " or first < loop.end():
+        raise ValueError("CSA choice must belong to the native cycle")
+    return source[:loop.start()] + """    const uint32_t lowlat_csa_choice_shape[] = {static_cast<uint32_t>(native_cycles), 1};
+    TensorCreateInfo lowlat_csa_choice_info(lowlat_csa_choice_shape, 2, DataType::INT32);
+    auto lowlat_csa_choice_alloc = alloc_tensors(lowlat_csa_choice_info);
+    const Tensor& lowlat_csa_choices = lowlat_csa_choice_alloc.get_ref(0);
+""" + loop[0] + f"""        const uint32_t lowlat_csa_choice_row[] = {{1, 1}};
+        const uint32_t lowlat_csa_choice_offset[] = {{static_cast<uint32_t>(native_cycle), 0}};
+        const uint32_t lowlat_csa_choice_scalar[] = {{1}};
+        const Tensor {choice} = lowlat_csa_choices.view(lowlat_csa_choice_row, lowlat_csa_choice_offset)
+            .reshape(lowlat_csa_choice_scalar, 1);
+""" + source[loop.end():]
 
 
 def _gate_pack_overlap(source):
@@ -879,6 +971,7 @@ def lower_cycles(files, role, fingerprint, *, output_dir=None):
     if echo:
         host, chip, config = _lower_echo_host(host, chip, config)
         chip = _lower_echo_prefetch(chip)
+    chip = _place_csa_choice(_place_drafter_main_fifo(chip))
     native = wave_f_source.sources(eos=profile.eos)
     outputs = {}
     for spec in wave_f_source.kernels(eos=profile.eos):
