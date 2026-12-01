@@ -18,8 +18,11 @@ from config import (
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
 from sparse_attention import attend_window
-from qkv_proj_rope import qkv_quant, q_proj_rope, kv_proj, window_publish
-from o_proj import o_proj_hc_post, retire_prefill_signals
+from qkv_proj_rope import (
+    PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
+    PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj_rope, qkv_quant, window_publish,
+)
+from o_proj import PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post, retire_prefill_signals
 from hc import hc_head_norm, hc_project, hc_sinkhorn, zero_bf16_padding
 from prefill_cp_allgather import prefill_cp_input_allgather
 
@@ -99,15 +102,10 @@ def prefill_swa(
             kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
-            kv_input_payload, kv_input_scales,
-            wkv, wkv_scale,
-            kv_projection, kv_token_count, worker_limit=8, row_tile=256,
+            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(
-            kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin,
-            kv_write_slots, window_cache,
-            kv_token_count,
-        )
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         active = kv_token_count
         padded_query_rows = (active + 255) // 256 * 256
         active_rope_cos = pl.slice(kv_rope_cos, [active, ROPE_DIM // 2], [0, 0])
@@ -123,9 +121,7 @@ def prefill_swa(
             wq_b, wq_b_scale,
             active_rope_cos, active_rope_sin,
             q_latent, q,
-            active, qa_worker_limit=24, qb_worker_limit=32,
-            padded_rows=padded_query_rows,
-            qa_row_tile=256, qb_row_tile=128,
+            active, 256, 256, 64, 24, 128, 256, 128, 32,
         )
         # Keep the full query and attention output in separate scope-depth rings.
         with pl.scope():
@@ -135,7 +131,7 @@ def prefill_swa(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, active_rope_cos, active_rope_sin,
                 hc_input[0:active, :, :], post_mix[0:active, :],
                 residual_mix[0:active, :, :], hc_output[0:active, :, :], active,
-                oa_row_tile=128, ob_row_tile=128,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
     if kv_token_count < q_capacity:
@@ -339,15 +335,10 @@ def prefill_swa_cp(
             kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
-            kv_input_payload, kv_input_scales,
-            wkv, wkv_scale,
-            kv_projection, kv_token_count, worker_limit=8, row_tile=256,
+            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(
-            kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin,
-            kv_write_slots, window_cache,
-            kv_token_count,
-        )
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         q_projection_payload, q_projection_scales, q_projection_padded_rows = qkv_quant(
             q_hidden, q_token_count, row_tile=256,
         )
@@ -380,9 +371,7 @@ def prefill_swa_cp(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, qa_worker_limit=24, qb_worker_limit=32,
-                padded_rows=q_input_payload_padded_rows,
-                qa_row_tile=256, qb_row_tile=128,
+                active, 256, 256, 64, 24, 128, 256, 128, 32,
             )
             attn_out = pl.create_tensor([Q_TILE, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             attend_window(q, chunk_window_indices, window_cache, attn_sink, attn_out, active)
@@ -390,7 +379,7 @@ def prefill_swa_cp(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
                 residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                oa_row_tile=128, ob_row_tile=128,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
             chunk_done = projection_done

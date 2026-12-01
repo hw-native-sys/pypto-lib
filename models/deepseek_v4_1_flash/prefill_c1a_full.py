@@ -27,14 +27,17 @@ from hc import (
     make_hc_inputs, golden_hc_head_norm, golden_hc_mixes, golden_hc_post, hc_head_norm, hc_project,
     hc_sinkhorn, zero_bf16_padding,
 )
-from o_proj import o_proj_hc_post, retire_prefill_signals
+from o_proj import PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post, retire_prefill_signals
 from prefill_cp_allgather import prefill_cp_input_allgather
 from prefill_indexer import (
     index_pool_block_capacity, golden_prefill_indexer, golden_index_key, golden_select_candidate_block_pool,
     compare_compressed_topk,
     prefill_indexer, publish_c1a_index_key,
 )
-from qkv_proj_rope import qkv_quant, q_proj_rope, kv_proj, window_publish
+from qkv_proj_rope import (
+    PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
+    PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj_rope, qkv_quant, window_publish,
+)
 from quant import (
     pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache, unpack_quantized_cache,
     quantize_mxfp4_cache, dequantize_mxfp4_cache, packed_cache_compare,
@@ -182,15 +185,10 @@ def prefill_c1a_full(
             kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
-            kv_input_payload, kv_input_scales,
-            wkv, wkv_scale,
-            kv_projection, kv_token_count, worker_limit=8, row_tile=256,
+            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(
-            kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin,
-            kv_write_slots, window_cache,
-            kv_token_count,
-        )
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         if publish_compressed:
             prefill_publish_decoder(
                 kv_hidden, w_compressor_kv, w_compressor_norm, w_index_k, w_index_norm,
@@ -224,9 +222,7 @@ def prefill_c1a_full(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, qa_worker_limit=24, qb_worker_limit=20,
-                padded_rows=q_input_payload_padded_rows,
-                qa_row_tile=256, qb_row_tile=128,
+                active, 256, 256, 64, 24, 128, 256, 128, 20,
             )
             attn_out = pl.create_tensor([q_input_payload_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             _index_ready = prefill_indexer(
@@ -245,7 +241,7 @@ def prefill_c1a_full(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
                 residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                oa_row_tile=128, ob_row_tile=128,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
             # Bound outstanding projection and index work across consecutive chunks.
@@ -572,15 +568,10 @@ def prefill_c1a_full_cp(
             kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
-            kv_input_payload, kv_input_scales,
-            wkv, wkv_scale,
-            kv_projection, kv_token_count, worker_limit=8, row_tile=256,
+            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(
-            kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin,
-            kv_write_slots, window_cache,
-            kv_token_count,
-        )
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         compressed_ready = gathered
         if publish_compressed:
             compressed_ready = prefill_publish_decoder(
@@ -630,9 +621,7 @@ def prefill_c1a_full_cp(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, qa_worker_limit=24, qb_worker_limit=24,
-                padded_rows=q_input_payload_padded_rows,
-                qa_row_tile=256, qb_row_tile=128,
+                active, 256, 256, 64, 24, 128, 256, 128, 24,
             )
             attn_out = pl.create_tensor([chunk_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             index_inputs_ready = pl.system.task_dummy(deps=[stage_tid, compressed_ready])
@@ -652,7 +641,7 @@ def prefill_c1a_full_cp(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
                 residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                oa_row_tile=128, ob_row_tile=128,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
             with pl.spmd(WORKER_TILE, name_hint="prefill_c1a_full_cp_collect", deps=[projection_done]) as collect_tid:

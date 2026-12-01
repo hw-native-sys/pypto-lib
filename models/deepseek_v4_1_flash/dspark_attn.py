@@ -21,8 +21,8 @@ from config import (
     WINDOW_CACHE_BYTES,
 )
 from hc import hc_head_norm, hc_project, hc_sinkhorn
-from o_proj import o_proj_hc_post
-from qkv_proj_rope import qkv_quant, q_proj_rope, kv_proj, window_publish
+from o_proj import DSPARK_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post
+from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE, qkv_quant, q_proj_rope, kv_proj, window_publish
 from qkv_proj_rope import golden_rope_interleave
 from quant import quantize_mxfp8_cache
 from rmsnorm import golden_rms_norm
@@ -429,20 +429,22 @@ def dspark_context_kv(
     rope_sin: pl.Tensor,
     context_slots: pl.Tensor,
     window_cache: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
+    tokens: pl.Scalar[pl.INT32],
+    m_tile: pl.constexpr,
 ):
     """Project shared quantized context inputs through one layer's own weights."""
-    tokens = pl.tensor.dim(context_slots, 0)
-    projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    kv_proj(
-        kv_input_payload, kv_input_scales,
-        wkv, wkv_scale,
-        projected, num_tokens, worker_limit=32, row_tile=80,
-    )
+    capacity = pl.tensor.dim(context_slots, 0)
+    projected = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+    if m_tile == KV_BALANCED_M_TILE and pl.system.available_cluster_count() < 32:
+        projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
+                            m_tile=PROJ_M_TILE, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
+    else:
+        projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
+                            m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
     window_publish(
         projected, kv_norm_weight, rope_cos, rope_sin,
         context_slots, window_cache,
-        num_tokens,
+        tokens,
     )
     return window_cache
 
@@ -469,7 +471,7 @@ def dspark_context_kv_test(
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
     dspark_context_kv(
         kv_input_payload, kv_input_scales, wkv, wkv_scale,
-        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], num_tokens,
+        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], num_tokens, PROJ_M_TILE,
     )
     return window_cache
 
@@ -522,15 +524,13 @@ def dspark_attn(
         wq_b, wq_b_scale,
         rope_cos, rope_sin,
         qr, q,
-        num_tokens, qa_worker_limit=32, qb_worker_limit=32,
-        padded_rows=proj_rows,
-        qa_row_tile=80, qb_row_tile=80,
+        num_tokens, 80, 64, 256, 32, 80, 256, 128, 32,
     )
     kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
     kv_proj(
         proj_payload, proj_scales,
         wkv, wkv_scale,
-        kv_projection, num_tokens, worker_limit=32, row_tile=80,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
@@ -543,7 +543,7 @@ def dspark_attn(
     o_proj_hc_post(
         attention_output, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, attention_hidden, num_tokens,
-        oa_row_tile=80, ob_row_tile=128,
+        DSPARK_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DSPARK_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
     )
 
     return attention_hidden, attention_pre_mix, window_cache
