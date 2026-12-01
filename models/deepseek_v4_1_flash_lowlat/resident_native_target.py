@@ -52,8 +52,17 @@ class NativeTarget(NativeSegments):
 
     def __init__(
         self, rank, library, weights, *, cycles=1, whole=True, lm_slabs=None, split_w13=False, host_engram=False,
-        replica_factor=1, draft_replica_factor=1, routed_pack=None, w2_carrier=None,
+        replica_factor=None, draft_replica_factor=1, routed_pack=None, w2_carrier=None,
+        replica_policy=None, replica_map=None,
     ):
+        """Bind the serving rank's placement before uploading any layer weights.
+
+        A direct map is a CPU int32 tensor with one entry per Target expert.
+        Each entry carries the primary and secondary ranks in bits 0 to 5
+        and a one-based local weight slot in bits 6 and up. A zero slot marks
+        a nonresident expert. All ranks must agree on the owner bits.
+        A callable policy takes the rank ID and returns a map in this format.
+        """
         if host_engram and not whole:
             raise ValueError("Host Engram requires a native target with the decode state pipeline")
         self.host_engram = host_engram
@@ -73,15 +82,32 @@ class NativeTarget(NativeSegments):
         self.whole = whole
         self.lm_slabs = lm_slabs or {}
         self.split_w13 = split_w13
+        has_override = replica_map is not None or replica_policy is not None
+        if replica_map is not None and replica_policy is not None:
+            raise ValueError("Pass either replica_policy or replica_map")
+        if replica_factor is None:
+            replica_factor = 2 if has_override else 1
         if replica_factor not in (1, 2) or draft_replica_factor not in (1, 8):
             raise ValueError("Native MoE supports Target replication 1 or 2 and Draft replication 1 or 8")
+        if has_override and replica_factor != 2:
+            raise ValueError("A Target replica override requires replica_factor=2")
         self.replica_factor = replica_factor
         self.draft_replica_factor = draft_replica_factor
         self.replicated = replica_factor != 1 or draft_replica_factor != 1
         if self.replicated and (not whole or rank.world != 8 or split_w13 or routed_pack is None):
             raise ValueError("Replicated MoE requires the whole EP8 cycle, a routed pack, and whole-expert W13")
         self.routed_pack, self.w2_carrier = routed_pack, w2_carrier
-        self.target_experts, self.target_replica_map = moe.target_replica_layout(rank.rank) if replica_factor == 2 else ((), None)
+        self.target_experts, self.target_replica_map = (), None
+        if replica_factor == 2:
+            if replica_map is None:
+                if replica_policy is None or isinstance(replica_policy, str):
+                    from .resident_replica_policy import resolve_policy
+
+                    replica_policy = resolve_policy(replica_policy)
+                if not callable(replica_policy):
+                    raise ValueError("replica_policy must be a policy name or a callable accepting the rank ID")
+                replica_map = replica_policy(rank.rank)
+            self.target_experts, self.target_replica_map = moe.validate_replica_map(rank.rank, replica_map)
         if split_w13:
             for layer in weights.values():
                 w1, w3 = layer["w1"], layer["w3"]

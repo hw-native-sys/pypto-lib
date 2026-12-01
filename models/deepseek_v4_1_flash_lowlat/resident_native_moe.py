@@ -22,20 +22,38 @@ ROUTE_SCALE = struct.unpack("<I", struct.pack("<f", 1.5))[0]
 ROUTED_FIELDS = ("w1", "s1", "w3", "s3", "w2_160", "s2")
 
 
-def target_replica_layout(rank):
-    """Return the local weight order and the device's global routing map."""
-    primary = [expert // 48 for expert in range(384)]
-    secondary = [(owner + 1 + expert % 7) % 8 for expert, owner in enumerate(primary)]
-    # Move one secondary from each surplus rank to rank seven.
-    secondary[330:336] = [7] * 6
-    experts = tuple(expert for owners in (primary, secondary)
-                    for expert, owner in enumerate(owners) if owner == rank)
-    local_slots = {expert: slot for slot, expert in enumerate(experts)}
+def pack_replica_map(primary, secondary, local_order):
+    """Encode the two owner ranks and local weight order for the device ABI."""
+    local_slots = {expert: slot for slot, expert in enumerate(local_order, start=1)}
     # The low six bits give the two owners. Zero in the upper bits means nonresident.
-    mapping = torch.tensor([p | (s << 3) | ((local_slots.get(expert, -1) + 1) << 6)
-                            for expert, (p, s) in enumerate(zip(primary, secondary, strict=True))],
-                           dtype=torch.int32)
-    return experts, mapping
+    return torch.tensor(
+        [p | (s << 3) | (local_slots.get(expert, 0) << 6)
+         for expert, (p, s) in enumerate(zip(primary, secondary, strict=True))],
+        dtype=torch.int32, device="cpu",
+    )
+
+
+def validate_replica_map(rank, mapping):
+    """Snapshot a rank-local routing map and derive the HBM weight slot order."""
+    if not 0 <= rank < 8:
+        raise ValueError("Target replica_map requires an EP8 rank ID in [0, 8)")
+    if (
+        not isinstance(mapping, torch.Tensor) or mapping.device.type != "cpu"
+        or mapping.dtype != torch.int32 or mapping.shape != (384,) or mapping.layout != torch.strided
+    ):
+        raise ValueError("Target replica_map must be a CPU int32 tensor with 384 entries")
+    mapping = mapping.contiguous().clone()
+    slots = []
+    for expert, encoding in enumerate(mapping.tolist()):
+        primary, secondary, slot = encoding & 7, (encoding >> 3) & 7, encoding >> 6
+        if encoding < 0 or primary == secondary or (slot != 0) != (rank in (primary, secondary)):
+            raise ValueError(f"Invalid owners or local slot for Target expert {expert}")
+        if slot:
+            slots.append((slot, expert))
+    slots.sort()
+    if not slots or any(slot != expected for expected, (slot, _) in enumerate(slots, start=1)):
+        raise ValueError("Target replica_map must provide unique contiguous local weight slots starting at one")
+    return tuple(expert for _, expert in slots), mapping
 
 
 def upload_replicated_routed(rank, checkpoint, carrier, layer, expert_ids):
