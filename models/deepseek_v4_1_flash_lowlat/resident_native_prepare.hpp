@@ -9,10 +9,10 @@
 #pragma once
 
 #ifdef __DAV_VEC__
-namespace optionb_prepare {
+namespace resident_prepare {
 #define get_block_idx(args) get_block_idx()
 #define get_block_num(args) get_block_num()
-#define kernel_entry optionb_stock_collapse_rms_quant
+#define kernel_entry resident_stock_collapse_rms_quant
 #include "kernels/hc_collapse_rms_quant.cpp"
 #undef kernel_entry
 #undef get_block_num
@@ -89,5 +89,5 @@ __aicore__ inline void run(__gm__ const uint64_t *packet, int row)
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
 }
-}  // namespace optionb_prepare
+}  // namespace resident_prepare
 #endif

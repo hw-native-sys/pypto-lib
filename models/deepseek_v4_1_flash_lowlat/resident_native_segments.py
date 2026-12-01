@@ -16,8 +16,8 @@ import time
 
 import torch
 
-from . import optionb_native_moe
-from .optionb_native_runtime import DTYPE, View
+from . import resident_native_moe
+from .resident_native_runtime import DTYPE, View
 
 ROWS, WIDTH = 6, 5120
 SOURCES = (2, 8, 14, 20, 24, 28, 32, 36)
@@ -297,7 +297,7 @@ class NativeSegments:
                                   draft=draft, unified=unified)
         hc1 = self._hc(w["attn_x"], layer("ffn_linear"), layer("ffn_coeff_scale"), layer("ffn_coeff_bias"), pre_next, rows, cached=unified)
         if unified:
-            mk2 = optionb_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft,
+            mk2 = resident_native_moe.bind(self.packets, w, q, layer, weights, active, rows, draft,
                                           self.rank.rank, self.split_w13,
                                           replica_factor=self.draft_replica_factor if draft else self.replica_factor,
                                           replica_map=w.get("target_replica_map") if not draft else None)

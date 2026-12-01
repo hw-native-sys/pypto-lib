@@ -19,36 +19,36 @@
 #define get_block_idx(args) get_block_idx()
 #define get_block_num(args) 16
 #if defined(__DAV_CUBE__)
-namespace optionb_hc_linear {
-#define kernel_entry optionb_hc_linear_entry
+namespace resident_hc_linear {
+#define kernel_entry resident_hc_linear_entry
 #include "kernels/hc_linear.cpp"
 #undef kernel_entry
 }
 #elif defined(__DAV_VEC__)
-namespace optionb_hc_rms {
-#define kernel_entry optionb_hc_rms_entry
+namespace resident_hc_rms {
+#define kernel_entry resident_hc_rms_entry
 #include "kernels/hc_stream_rms.cpp"
 #undef kernel_entry
 }
 #undef get_block_num
 #define get_block_num(args) 6
-namespace optionb_hc_coeff {
-#define kernel_entry optionb_hc_coeff_entry
+namespace resident_hc_coeff {
+#define kernel_entry resident_hc_coeff_entry
 #include "kernels/hc_sinkhorn.cpp"
 #undef kernel_entry
 }
-namespace optionb_hc_cached_coeff {
-#define kernel_entry optionb_hc_cached_coeff_entry
-#include "optionb_native_generated_hc_cached.hpp"
+namespace resident_hc_cached_coeff {
+#define kernel_entry resident_hc_cached_coeff_entry
+#include "resident_native_generated_hc_cached.hpp"
 #undef kernel_entry
 }
 #endif
 #undef get_block_num
 #undef get_block_idx
 
-#include "kernels/optionb_hc_overlapped.hpp"
+#include "kernels/resident_hc_overlapped.hpp"
 
-namespace optionb {
+namespace resident {
 
 struct HcProjectionPacket {
     uint64_t linear_args;
@@ -60,17 +60,17 @@ __aicore__ inline void hc_projection(const __gm__ HcProjectionPacket &args, int 
 {
 #ifdef __DAV_CUBE__
     if (cluster < 16)
-        optionb_hc_linear::optionb_hc_linear_entry(reinterpret_cast<__gm__ int64_t *>(args.linear_args));
+        resident_hc_linear::resident_hc_linear_entry(reinterpret_cast<__gm__ int64_t *>(args.linear_args));
 #elif defined(__DAV_VEC__)
     if (role == 1 && cluster < 16)
-        optionb_hc_rms::optionb_hc_rms_entry(reinterpret_cast<__gm__ int64_t *>(args.stream_rms_args));
+        resident_hc_rms::resident_hc_rms_entry(reinterpret_cast<__gm__ int64_t *>(args.stream_rms_args));
 #endif
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
     pto::SYNCALL<pto::SyncCoreType::Mix>();
 #ifdef __DAV_VEC__
     if (role == 1 && cluster < 6)
-        optionb_hc_coeff::optionb_hc_coeff_entry(reinterpret_cast<__gm__ int64_t *>(args.coefficient_args));
+        resident_hc_coeff::resident_hc_coeff_entry(reinterpret_cast<__gm__ int64_t *>(args.coefficient_args));
 #endif
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
@@ -83,7 +83,7 @@ __aicore__ inline void hc_fresh_squares(uint64_t address, int block, int role)
 #ifdef __DAV_VEC__
     if (role == 1 && block < 16) {
         const auto &p = *reinterpret_cast<__gm__ const HcProjectionPacket *>(address);
-        optionb_hc_rms::optionb_hc_rms_entry(reinterpret_cast<__gm__ int64_t *>(p.stream_rms_args));
+        resident_hc_rms::resident_hc_rms_entry(reinterpret_cast<__gm__ int64_t *>(p.stream_rms_args));
     }
 #endif
 }
@@ -97,8 +97,8 @@ struct HcProjectWork {
         // on some Cube lanes. Each HC load lives between that panel and its scales.
         constexpr int HcL1Base = 48 * 1024;
         constexpr int ProjectionSlot = 128 * 1024;
-        static_assert(HcL1Base + optionb_hc_linear::L1_SLOT_BYTES <= ProjectionSlot - 4096);
-        optionb_hc_linear::project(reinterpret_cast<__gm__ int64_t *>(p.linear_args),
+        static_assert(HcL1Base + resident_hc_linear::L1_SLOT_BYTES <= ProjectionSlot - 4096);
+        resident_hc_linear::project(reinterpret_cast<__gm__ int64_t *>(p.linear_args),
                                   hc_overlap::ProjectionGroups, HcL1Base, ProjectionSlot);
 #endif
     }
@@ -111,8 +111,8 @@ struct HcFactorWork {
     {
 #ifdef __DAV_VEC__
         auto *coeff = reinterpret_cast<__gm__ int64_t *>(p.coefficient_args);
-        if (cached) optionb_hc_cached_coeff::optionb_hc_cached_coeff_entry(coeff);
-        else optionb_hc_coeff::optionb_hc_coeff_entry(coeff);
+        if (cached) resident_hc_cached_coeff::resident_hc_cached_coeff_entry(coeff);
+        else resident_hc_coeff::resident_hc_coeff_entry(coeff);
 #endif
     }
 };
@@ -129,5 +129,5 @@ struct HcMergeHook {
         hc_overlap::compute(notice, epoch, block, role, HcProjectWork{p}, HcFactorWork{p, cached});
     }
 };
-}  // namespace optionb
+}  // namespace resident
 #endif

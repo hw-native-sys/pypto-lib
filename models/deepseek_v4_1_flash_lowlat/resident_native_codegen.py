@@ -28,7 +28,7 @@ GROUPS = {
         ("cycle_identity", "embed_identity_mix", PHYSICAL, 1),
         ("cycle_tap", "target_hidden_tap", PHYSICAL, 6),
     )),
-    "draft": ("optionb", (
+    "draft": ("resident", (
         ("draft_gather", "draft_main_gather", PHYSICAL, 8),
         ("draft_rms", "draft_main_full_rms", PHYSICAL, 16),
         ("draft_rms_ahead", "draft_main_full_rms", "(get_block_idx() - 16)", 16),
@@ -47,8 +47,8 @@ def generate_includes(artifact, output):
     token = "constexpr int RmsPanels = 20;"
     if hc.count(token) != 1:
         raise ValueError("The HC reducer no longer exposes the expected square-panel count")
-    (output / "optionb_native_generated_hc_cached.hpp").write_text(
-        hc.replace(token, "#ifdef DSPARK_OPTIONB_UB_MESH\nconstexpr int RmsPanels = 64;\n"
+    (output / "resident_native_generated_hc_cached.hpp").write_text(
+        hc.replace(token, "#ifdef DSPARK_RESIDENT_UB_MESH\nconstexpr int RmsPanels = 64;\n"
                    "#else\nconstexpr int RmsPanels = 32;\n#endif")
     )
     prepare = (Path(__file__).parent / "kernels" / "dspark_prepare.cpp").read_text()
@@ -83,22 +83,22 @@ def generate_includes(artifact, output):
         }
 """ + split_hash[stop:]
     split_hash = split_hash.replace("engram + hash_row * HashColumns)", "engram + hash_row * HashColumns + group)")
-    prepare = (prepare[:first] + "#ifdef DSPARK_OPTIONB_FAST_PREPARE\n" + split_hash +
+    prepare = (prepare[:first] + "#ifdef DSPARK_RESIDENT_FAST_PREPARE\n" + split_hash +
                "#else\n" + original_hash + "#endif\n" + prepare[last:])
     first = prepare.index("    for (int job = block; job < 6 * M;")
-    last = prepare.index("#ifdef DSPARK_OPTIONB_FAST_PREPARE", first)
+    last = prepare.index("#ifdef DSPARK_RESIDENT_FAST_PREPARE", first)
     rope = prepare[first:last]
     live_rope = rope.replace("job < 6 * M", "job < 6 * rows")
     live_rope = live_rope.replace("job % M", "job % rows").replace("job / M", "job / rows")
     live_rope = live_rope.replace("job * Rope", "(pack * M + row) * Rope")
     live_rope = live_rope.replace("(job - 2 * M) * Rope", "((pack - 2) * M + row) * Rope")
-    prepare = prepare[:first] + "#ifdef DSPARK_OPTIONB_SHORT_ROPE\n" + live_rope + "#else\n" + rope + "#endif\n" + prepare[last:]
-    (output / "optionb_native_generated_prepare.hpp").write_text(prepare)
-    mesh = (Path(__file__).parent / "kernels" / "optionb_mesh_ub.hpp").read_text()
+    prepare = prepare[:first] + "#ifdef DSPARK_RESIDENT_SHORT_ROPE\n" + live_rope + "#else\n" + rope + "#endif\n" + prepare[last:]
+    (output / "resident_native_generated_prepare.hpp").write_text(prepare)
+    mesh = (Path(__file__).parent / "kernels" / "resident_mesh_ub.hpp").read_text()
     residual_store = "    TSTORE(dest, x);\n"
     if mesh.count(residual_store) != 1:
         raise ValueError("The UB Mesh residual publication changed")
-    (output / "optionb_native_generated_mesh_ub.hpp").write_text(
+    (output / "resident_native_generated_mesh_ub.hpp").write_text(
         mesh.replace(residual_store, residual_store + "    if (!panel.rms.normalized) return;\n")
     )
     source_layer = (Path(__file__).parent / "kernels" / "mk_aux_source_layer_resident.hpp").read_text()
@@ -124,8 +124,8 @@ def generate_includes(artifact, output):
         raise ValueError("The source bridge no longer exposes the scan join")
     body = body.replace(scan_join, "    if (args.reindex != 0) window(false, args.coarse_enabled != 0);\n"
                         "    join();\n    window(true, args.coarse_enabled != 0);\n" + exchange)
-    (output / "optionb_native_generated_source.hpp").write_text("namespace dsv41::aux {\n" + body + "}\n")
-    (output / "optionb_native_generated_merge.hpp").write_text(
+    (output / "resident_native_generated_source.hpp").write_text("namespace dsv41::aux {\n" + body + "}\n")
+    (output / "resident_native_generated_merge.hpp").write_text(
         "// mk1_stage_merge::run_limited is defined directly in kernels/mk1_stage_merge.hpp.\n"
     )
     for group, (namespace, functions) in GROUPS.items():
@@ -136,10 +136,10 @@ def generate_includes(artifact, output):
             if "void kernel_entry(__gm__ int64_t* args)" not in path.read_text():
                 raise ValueError(f"Unexpected stock InCore entry for {name}")
             lines.extend((f"#define get_block_idx(args) ({block})", f"#define get_block_num(args) {workers}",
-                          f"namespace {namespace}::{symbol} {{", f"#define kernel_entry optionb_{symbol}",
+                          f"namespace {namespace}::{symbol} {{", f"#define kernel_entry resident_{symbol}",
                           f'#include "{path}"', "#undef kernel_entry", "}",
                           "#undef get_block_idx", "#undef get_block_num"))
-        (output / f"optionb_native_generated_{group}.hpp").write_text("\n".join(lines) + "\n")
+        (output / f"resident_native_generated_{group}.hpp").write_text("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":

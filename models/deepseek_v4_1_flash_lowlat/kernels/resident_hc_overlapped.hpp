@@ -17,7 +17,7 @@
 #include <cstdint>
 #include "intrinsic.h"
 
-namespace optionb::hc_overlap {
+namespace resident::hc_overlap {
 
 constexpr int ProjectionGroups = 32;
 constexpr int FactorGroups = 6;
@@ -67,4 +67,4 @@ __aicore__ inline void compute(uint64_t notice, uint32_t epoch, int block, int r
 #endif
 }
 
-}  // namespace optionb::hc_overlap
+}  // namespace resident::hc_overlap

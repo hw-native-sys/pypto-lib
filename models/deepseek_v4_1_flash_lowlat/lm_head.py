@@ -28,8 +28,8 @@ VOCAB_SUMMARIES = 64
 SOURCE = KERNELS / "lm_vocab.cpp"
 
 
-def optionb_aux_headers() -> dict[str, Path]:
-    """Select the native auxiliary device bodies for the Option B linker."""
+def resident_aux_headers() -> dict[str, Path]:
+    """Select the native auxiliary device bodies for the resident linker."""
     if os.getenv("DSPARK_NATIVE_AUX", "0") != "1":
         return {}
     return {

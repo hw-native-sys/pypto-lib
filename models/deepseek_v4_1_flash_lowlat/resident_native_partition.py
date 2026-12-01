@@ -112,13 +112,13 @@ def partition(source: str, host: str, *, full_target=False):
 
     for short, (runtime_name, entry, output) in carry.items():
         def expr(index, field=short):
-            return f"optionb_carry_view({ref('carry_' + field)}, {index})"
+            return f"resident_carry_view({ref('carry_' + field)}, {index})"
 
         if short in ("x", "pre"):
             match = _only(rf"^    const Tensor& {entry} = alloc_[01]\.get_ref\(\d+\);$", top)
             top = top.replace(match[0], f"    const Tensor {entry} = {expr('0')};", 1)
         alias = _only(rf"^    Tensor {runtime_name} = \w+;$", top)
-        top = top.replace(alias[0], f"    Tensor {runtime_name} = {expr('optionb_begin')};", 1)
+        top = top.replace(alias[0], f"    Tensor {runtime_name} = {expr('resident_begin')};", 1)
         out = _only(rf"^        const Tensor& {output} = alloc_\d+\.get_ref\(\d+\);$", layers)
         layers = layers.replace(out[0], f"        const Tensor {output} = {expr(layer_var + ' + 1')};", 1)
 
@@ -128,7 +128,7 @@ def partition(source: str, host: str, *, full_target=False):
     prefix = top[prefix_start:]
     if re.search(r"task_\d+_outs\.get_ref", prefix):
         raise ValueError("Prefix depends on dynamically allocated task outputs")
-    prefix = re.sub(r"= (rt_submit_\w+\([^;]*\));", r"= optionb_initialize ? \1 : TaskOutputTensors{};", prefix)
+    prefix = re.sub(r"= (rt_submit_\w+\([^;]*\));", r"= resident_initialize ? \1 : TaskOutputTensors{};", prefix)
     top = top[:prefix_start] + prefix
 
     # Those producers settled in the earlier launch. Their persistent buffers
@@ -143,32 +143,32 @@ def partition(source: str, host: str, *, full_target=False):
     # The epoch base and acceptance-log slot stay in caller-owned storage
     # throughout the phases that belong to this cycle.
     scalar_declarations = """
-    const int64_t optionb_begin = orch_args.scalar<int64_t>(27);
-    const int64_t optionb_end = orch_args.scalar<int64_t>(28);
-    const bool optionb_initialize = orch_args.scalar<int64_t>(29) != 0;
-    const bool optionb_finish = orch_args.scalar<int64_t>(30) != 0;
-    if (optionb_begin < 0 || optionb_end > 40 || optionb_begin > optionb_end ||
-        (optionb_initialize && optionb_begin != 0) || (optionb_finish && optionb_end != 40)) return;
+    const int64_t resident_begin = orch_args.scalar<int64_t>(27);
+    const int64_t resident_end = orch_args.scalar<int64_t>(28);
+    const bool resident_initialize = orch_args.scalar<int64_t>(29) != 0;
+    const bool resident_finish = orch_args.scalar<int64_t>(30) != 0;
+    if (resident_begin < 0 || resident_end > 40 || resident_begin > resident_end ||
+        (resident_initialize && resident_begin != 0) || (resident_finish && resident_end != 40)) return;
 """
     if full_target:
         scalar_declarations += """
-    const int64_t optionb_aux = orch_args.scalar<int64_t>(31);
-    if (optionb_aux == 1 && (optionb_begin != 1 || optionb_end != 2)) return;
-    if (optionb_aux == 2 && (optionb_begin != 37 || !optionb_finish)) return;
+    const int64_t resident_aux = orch_args.scalar<int64_t>(31);
+    if (resident_aux == 1 && (resident_begin != 1 || resident_end != 2)) return;
+    if (resident_aux == 2 && (resident_begin != 37 || !resident_finish)) return;
 """
         # Engram before native layer 1 consumes carry_x[1]. Publish it to a
         # separate bank so the stock projection never aliases its source.
         geometry = _only(r"^ +uint32_t (updated_inline\d+)_ci_shapes\[3\] = \{16, 4, 5120\};$", layers)
         updated = geometry[1]
         value = _only(rf"^ +const Tensor& {updated} = alloc_\d+\.get_ref\(0\);$", layers)
-        replace = value[0].split(" = ", 1)[0] + f" = optionb_aux == 1 ? {ref('engram_x')} : " + value[0].split(" = ", 1)[1]
+        replace = value[0].split(" = ", 1)[0] + f" = resident_aux == 1 ? {ref('engram_x')} : " + value[0].split(" = ", 1)[1]
         layers = layers.replace(value[0], replace, 1)
         taps = _only(r"^        Tensor taps__phi_v\d+ = ext_norm;$", layers)
-        layers = layers[:taps.start()] + "        if (optionb_aux == 1) return;\n" + layers[taps.start():]
+        layers = layers[:taps.start()] + "        if (resident_aux == 1) return;\n" + layers[taps.start():]
         index = _only(r"^        int64_t index_source_inline\d+ = ", layers)
-        next_x = f"optionb_carry_view({ref('carry_x')}, {layer_var} + 1)"
-        next_pre = f"optionb_carry_view({ref('carry_pre')}, {layer_var} + 1)"
-        after_tap = f"""        if (optionb_aux == 2) {{
+        next_x = f"resident_carry_view({ref('carry_x')}, {layer_var} + 1)"
+        next_pre = f"resident_carry_view({ref('carry_pre')}, {layer_var} + 1)"
+        after_tap = f"""        if (resident_aux == 2) {{
             {carry['x'][0]} = {next_x};
             {carry['pre'][0]} = {next_pre};
             continue;
@@ -183,7 +183,7 @@ def partition(source: str, host: str, *, full_target=False):
         raise ValueError("Unrecognized scalar ABI")
     top = top.replace(expected[0], f".expected_arg_count = {len(external) + len(persistent) + 31 + full_target},", 1)
     helper = """
-static Tensor optionb_carry_view(const Tensor &bank, uint32_t slot) {
+static Tensor resident_carry_view(const Tensor &bank, uint32_t slot) {
     const uint64_t offset = bank.start_offset + static_cast<uint64_t>(slot) * bank.strides[0];
     const uint64_t address = bank.buffer.addr + offset * get_element_size(bank.dtype);
     return simpler::hbg::make_tensor_external(
@@ -192,10 +192,10 @@ static Tensor optionb_carry_view(const Tensor &bank, uint32_t slot) {
 
 """
     top = top.replace('extern "C" {', helper + 'extern "C" {', 1)
-    loop = f"    for (int64_t {layer_var} = optionb_begin; {layer_var} < optionb_end; ++{layer_var}) {{"
+    loop = f"    for (int64_t {layer_var} = resident_begin; {layer_var} < resident_end; ++{layer_var}) {{"
     # Retain the stock last-publication fence even when the LM tail is deferred.
     last_send = _only(r"^    Tensor output_inline\d+ = z_inline\d+;$", end)
-    source = top + loop + layers + end[:last_send.start()] + "    if (!optionb_finish) return;\n\n" + end[last_send.start():]
+    source = top + loop + layers + end[:last_send.start()] + "    if (!resident_finish) return;\n\n" + end[last_send.start():]
     layout = {
         "full_target": full_target,
         "tensors": [name[4:] for name, _ in external[:-len(STOCK_WINDOWS)]],
@@ -219,7 +219,7 @@ def build(artifact, output, *, full_target=False):
     host = (artifact / "orchestration" / "host_orch.py").read_text()
     new_source, layout = partition(source, host, full_target=full_target)
     output.mkdir(exist_ok=True, parents=True)
-    path = output / "optionb_stock_phase.cpp"
+    path = output / "resident_stock_phase.cpp"
     path.write_text(new_source)
     record = read_prebuilt(artifact, "a5", BuildKind.DISTRIBUTED)["dspark_cycle_rank"]
     orchestration = record["orchestration"]

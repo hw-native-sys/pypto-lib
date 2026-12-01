@@ -8,22 +8,22 @@
 
 #pragma once
 
-#include "optionb_native_unified.hpp"
+#include "resident_native_unified.hpp"
 #include "kernels/mk_aux_markov_resident.hpp"
 #include "kernels/phase2_codec.hpp"
 
 #ifdef __DAV_VEC__
-#include "optionb_native_generated_draft.hpp"
+#include "resident_native_generated_draft.hpp"
 #endif
 
-namespace optionb {
+namespace resident {
 using dsv41::aux::pointer;
 
 #ifdef __DAV_VEC__
 #define get_block_idx(args) (get_block_idx() % 6)
 #define get_block_num(args) 6
 namespace draft_publish {
-#define kernel_entry optionb_draft_publish
+#define kernel_entry resident_draft_publish
 #include "kernels/window_publish.cpp"
 #undef kernel_entry
 }
@@ -31,7 +31,7 @@ namespace draft_publish {
 #undef get_block_num
 #endif
 
-#if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_DRAFT_LOOKAHEAD)
+#if defined(__DAV_CUBE__) && defined(DSPARK_RESIDENT_DRAFT_LOOKAHEAD)
 namespace draft_context_project {
 using ::dsv41::GM;
 #define get_block_idx(args) (get_block_idx() % 8)
@@ -44,7 +44,7 @@ using ::dsv41::GM;
 }
 #endif
 
-#if defined(__DAV_VEC__) && defined(DSPARK_OPTIONB_DRAFT_LOOKAHEAD)
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_DRAFT_LOOKAHEAD)
 namespace draft_context_quant {
 using ::dsv41::GM;
 #define get_block_idx(args) (2 * get_block_idx() + get_subblockid() - 1)
@@ -80,7 +80,7 @@ struct DraftArgs {
 };
 static_assert(sizeof(DraftArgs) == 224);
 
-#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+#ifdef DSPARK_RESIDENT_DRAFT_LOOKAHEAD
 struct DraftDuringAccept {
     uint64_t packet;
 
@@ -109,7 +109,7 @@ struct DraftDuringAccept {
 };
 #endif
 
-#if defined(__DAV_VEC__) && defined(DSPARK_OPTIONB_DRAFT_LOOKAHEAD)
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_DRAFT_LOOKAHEAD)
 __aicore__ __attribute__((noinline)) void draft_exchange(const __gm__ DraftArgs &a, int block)
 {
     using namespace pto;
@@ -156,7 +156,7 @@ __aicore__ __attribute__((noinline)) void draft_exchange(const __gm__ DraftArgs 
 using DraftEmbed = pto::Tile<pto::TileType::Vec, float, 1, 5120>;
 
 __tf__ __aicore__ inline void draft_embedding_squares(DraftEmbed::TileDType __in__ embedding,
-                                                     optionb_prepare::Reduced::TileDType __out__ output)
+                                                     resident_prepare::Reduced::TileDType __out__ output)
 {
     auto *value = (__ubuf__ float *)__cce_get_tile_ptr(embedding);
     auto *result = (__ubuf__ float *)__cce_get_tile_ptr(output);
@@ -189,7 +189,7 @@ __aicore__ inline void prepare_draft_embedding(__gm__ int64_t *args, __gm__ cons
     auto *statistics = pointer<float>(input[3]) + row * 32;
     Tile<TileType::Vec, bfloat16_t, 1, Width> word;
     DraftEmbed value;
-    optionb_prepare::Reduced sums;
+    resident_prepare::Reduced sums;
     TASSIGN(word, 0);
     TASSIGN(value, Width * sizeof(bfloat16_t));
     TASSIGN(sums, Width * (sizeof(bfloat16_t) + sizeof(float)));
@@ -251,13 +251,13 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     const auto start = get_sys_cnt();
     const auto *layers = pointer<const ResidentLayerPacket>(a.layers);
 #ifdef __DAV_VEC__
-    if (role == 2 && cluster == 0) draft_identity::optionb_draft_identity(pointer<int64_t>(a.identity));
+    if (role == 2 && cluster == 0) draft_identity::resident_draft_identity(pointer<int64_t>(a.identity));
     if (role == 2 && cluster < 5) {
-#ifdef DSPARK_OPTIONB_WIDE_EMBED
+#ifdef DSPARK_RESIDENT_WIDE_EMBED
         prepare_draft_embedding(pointer<int64_t>(a.embed),
             pointer<const uint64_t>(layers[0].base.prepare_input), cluster);
 #else
-        draft_embed::optionb_draft_embed(pointer<int64_t>(a.embed));
+        draft_embed::resident_draft_embed(pointer<int64_t>(a.embed));
 #endif
     }
     if (stream_first && role == 2 && cluster == 0) {
@@ -265,30 +265,30 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
         dsv41::aux::markov_embed(markov_args, 0);
     }
 #endif
-#ifndef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+#ifndef DSPARK_RESIDENT_DRAFT_LOOKAHEAD
     join();
 #ifdef __DAV_VEC__
     if (role == 2)
         dsv41::aux::send_aux<1920>(a.main, pointer<int32_t>(a.main_partial), a.main.phase, cluster);
     if (role == 1 && cluster < 8) {
         if (cluster == a.main.rank || dsv41::aux::wait_aux_peer(a.main, a.main.phase, cluster, cluster))
-            draft_gather::optionb_draft_gather(pointer<int64_t>(a.main_gather));
+            draft_gather::resident_draft_gather(pointer<int64_t>(a.main_gather));
     }
 #endif
     join();
 #ifdef __DAV_VEC__
-    if (role == 1 && cluster < 16) draft_rms::optionb_draft_rms(pointer<int64_t>(a.main_rms));
+    if (role == 1 && cluster < 16) draft_rms::resident_draft_rms(pointer<int64_t>(a.main_rms));
 #endif
     join();
 #ifdef __DAV_VEC__
-    dsv41::aux::engram_quant_parallel::optionb_engram_quant_parallel(pointer<int64_t>(a.context_quant));
+    dsv41::aux::engram_quant_parallel::resident_engram_quant_parallel(pointer<int64_t>(a.context_quant));
 #endif
     join();
 #endif
-#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+#ifdef DSPARK_RESIDENT_DRAFT_LOOKAHEAD
 #ifdef __DAV_VEC__
     if (cluster < 18 && role == 1)
-        draft_publish::optionb_draft_publish(pointer<int64_t>(a.context_publish[cluster / 6]));
+        draft_publish::resident_draft_publish(pointer<int64_t>(a.context_publish[cluster / 6]));
 #endif
     if (mode == dsv41::DraftSeedContext) {
         join();
@@ -304,11 +304,11 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     for (int layer = 0; layer <= 3; ++layer) {
 #ifdef __DAV_CUBE__
         if (layer < 3)
-            dsv41::aux::engram_project::optionb_engram_project(pointer<int64_t>(a.context_project[layer]));
+            dsv41::aux::engram_project::resident_engram_project(pointer<int64_t>(a.context_project[layer]));
 #endif
 #ifdef __DAV_VEC__
         if (layer > 0 && role == 1 && cluster < 6)
-            draft_publish::optionb_draft_publish(pointer<int64_t>(a.context_publish[layer - 1]));
+            draft_publish::resident_draft_publish(pointer<int64_t>(a.context_publish[layer - 1]));
 #endif
         join();
     }
@@ -337,4 +337,4 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
     head = sampling - lm;
     markov = get_sys_cnt() - sampling;
 }
-} // namespace optionb
+} // namespace resident

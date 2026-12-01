@@ -11,7 +11,7 @@
 #include "kernels/activation_mxfp8_m16.hpp"
 
 #ifdef __DAV_VEC__
-namespace optionb::engram_lookup {
+namespace resident::engram_lookup {
 using namespace dsv41;
 using F8Row = Tile<TileType::Vec, F, 1, KTile>;
 using BfRow = Tile<TileType::Vec, bfloat16_t, 1, KTile>;
@@ -110,5 +110,5 @@ __aicore__ inline void run(__gm__ int64_t *lookup, __gm__ int64_t *quant, int ba
         pipe_barrier(PIPE_ALL);
     }
 }
-} // namespace optionb::engram_lookup
+} // namespace resident::engram_lookup
 #endif

@@ -10,7 +10,7 @@
 #pragma once
 
 #include "mk2_moe_abi.hpp"
-#include "optionb_mesh_prenorm.hpp"
+#include "resident_mesh_prenorm.hpp"
 #include "activation_mxfp8_m16.hpp"
 #include "expert_routed_kernels_m16.hpp"
 
@@ -186,7 +186,7 @@ __aicore__ void nz_up_tile(__gm__ int64_t* args, int expert, int slot, int n, in
 
 #endif
 
-#include "optionb_mk2_multi_expert.hpp"
+#include "resident_mk2_multi_expert.hpp"
 
 __aicore__ inline void run_routed_panels(__gm__ int64_t* args, int active)
 {
@@ -506,7 +506,7 @@ namespace dsv41::mk2 {
 
 // All 32 MIX triplets call this entry in the same layer order. The caller
 // owns 30 descriptor slots followed by generation and rank scalars.
-__aicore__ inline void run_optionb_mk2(__gm__ int64_t* arguments, int block, int role)
+__aicore__ inline void run_resident_mk2(__gm__ int64_t* arguments, int block, int role)
 {
     Lane lane(arguments, block, role);
     run_mk2(lane, role);
@@ -515,7 +515,7 @@ __aicore__ inline void run_optionb_mk2(__gm__ int64_t* arguments, int block, int
 // With prenorm_ready, the caller provides the normalized BF16, MXFP8 and
 // scale views. Use wait_for_prenorm if the vector lanes publish those stores
 // through mesh_publication; otherwise fence the input before entering MK2.
-__aicore__ inline void run_optionb_mk2(const Mk2Args& launch, int block, int role)
+__aicore__ inline void run_resident_mk2(const Mk2Args& launch, int block, int role)
 {
     Lane lane(launch.descriptors, block, role, launch.packets_ready);
     run_mk2(lane, role, &launch);

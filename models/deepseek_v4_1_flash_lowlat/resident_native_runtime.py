@@ -52,7 +52,7 @@ DTYPE = {
 
 def enabled() -> bool:
     """The stock entry and its cache key remain separate."""
-    return os.getenv("DSPARK_OPTIONB_NATIVE", "0") == "1"
+    return os.getenv("DSPARK_RESIDENT_NATIVE", "0") == "1"
 
 
 class ResidentRank:

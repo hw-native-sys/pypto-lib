@@ -16,11 +16,11 @@ import struct
 
 import torch
 
-from . import optionb_native_draft as draft
-from . import optionb_native_moe as moe
-from .optionb_native_engram import BANK_BYTES, BANKS, PAYLOAD_BYTES, NativeEngram
-from .optionb_native_runtime import DTYPE, View
-from .optionb_native_segments import NativeSegments, SOURCES, _named
+from . import resident_native_draft as draft
+from . import resident_native_moe as moe
+from .resident_native_engram import BANK_BYTES, BANKS, PAYLOAD_BYTES, NativeEngram
+from .resident_native_runtime import DTYPE, View
+from .resident_native_segments import NativeSegments, SOURCES, _named
 
 EPS = struct.unpack("<I", struct.pack("<f", 1e-20))[0]
 ENGRAM = (1, 14)

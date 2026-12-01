@@ -32,7 +32,7 @@ from models.deepseek_v4_1_flash_lowlat.expert_shared import SHARED_W13_CLUSTERS,
 from models.deepseek_v4_1_flash_lowlat.gate import GATE_SCORE_CLUSTERS, ROUTE_STRIDE, gate_route, gate_scores
 from models.deepseek_v4_1_flash_lowlat.hc import POST_TILE, SPLIT_RMS, collective_post, hc_project
 from models.deepseek_v4_1_flash_lowlat.projection import KERNELS, rms_input_buffers, rms_quant, rms_quant_prepared
-from models.deepseek_v4_1_flash_lowlat.utils import FP8, _pack_optionb_mk2_payload
+from models.deepseek_v4_1_flash_lowlat.utils import FP8, _pack_resident_mk2_payload
 from models.deepseek_v4_1_flash_lowlat.validation import validate
 
 DIRECT_BF16 = int(MESH_DIRECT_BF16)
@@ -43,8 +43,8 @@ MOE_SHARED_CLUSTERS = SHARED_W13_CLUSTERS // 2 if PARALLEL_GATE_SHARED else SHAR
 W2_SOURCE = KERNELS / "moe_w2_combine.cpp"
 
 
-class OptionBMk2(NamedTuple):
-    """Device header and packed MXFP4 payloads for one Option B layer and rank."""
+class ResidentMk2(NamedTuple):
+    """Device header and packed MXFP4 payloads for one resident layer and rank."""
 
     device_header: Path
     w1: torch.Tensor
@@ -52,7 +52,7 @@ class OptionBMk2(NamedTuple):
     w2: torch.Tensor
 
 
-def prepare_optionb_mk2(w1: torch.Tensor, w3: torch.Tensor, w2: torch.Tensor) -> OptionBMk2 | None:
+def prepare_resident_mk2(w1: torch.Tensor, w3: torch.Tensor, w2: torch.Tensor) -> ResidentMk2 | None:
     """Prepare stock panel-packed EP8 weights for the opt-in native layer ABI.
 
     Bind the returned payloads to the W1, W3 and W2 slots in ``mk2_args``.
@@ -62,13 +62,13 @@ def prepare_optionb_mk2(w1: torch.Tensor, w3: torch.Tensor, w2: torch.Tensor) ->
     if os.getenv("DSPARK_MK2", "0") != "1":
         return None
     if any(weight.ndim != 2 for weight in (w1, w3, w2)) or not (w1.shape[0] == w3.shape[0] == w2.shape[0]):
-        raise ValueError("Option B MK2 routed payloads must share the same expert axis")
+        raise ValueError("resident MK2 routed payloads must share the same expert axis")
     inter = 2304
-    return OptionBMk2(
+    return ResidentMk2(
         KERNELS / "mk2_moe_resident.hpp",
-        _pack_optionb_mk2_payload(w1, D, inter, inter),
-        _pack_optionb_mk2_payload(w3, D, inter, inter),
-        _pack_optionb_mk2_payload(w2, inter, D, D // 8),
+        _pack_resident_mk2_payload(w1, D, inter, inter),
+        _pack_resident_mk2_payload(w3, D, inter, inter),
+        _pack_resident_mk2_payload(w2, inter, D, D // 8),
     )
 
 

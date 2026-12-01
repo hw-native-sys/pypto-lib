@@ -55,27 +55,27 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
     constexpr int PartialOffset = CollapsedOffset + MaxRows * Columns * sizeof(float);
     constexpr int ResultOffset = PartialOffset + MaxRows * 32;
     static_assert(ResultOffset + MaxRows * Streams * Columns * sizeof(float) <= 192 * 1024);
-    auto* local = reinterpret_cast<__gm__ Wire*>(optionb::mesh_data<float>(args, 0));
-    auto* inbox = reinterpret_cast<__gm__ Wire*>(optionb::mesh_data<float>(args, 1));
-    auto* signals = optionb::mesh_data<int32_t>(args, 2);
-    auto* x = optionb::mesh_data<float>(args, 3);
-    auto* post = optionb::mesh_data<float>(args, 4);
-    auto* mix = optionb::mesh_data<float>(args, 5);
-    auto* epoch = optionb::mesh_data<int32_t>(args, 6);
-    auto* output = optionb::mesh_data<float>(args, 7);
-    auto* pre = optionb::mesh_data<float>(args, 8);
-    auto* collapsed = optionb::mesh_data<float>(args, 9);
-    auto* partials = optionb::mesh_data<float>(args, 10);
+    auto* local = reinterpret_cast<__gm__ Wire*>(resident::mesh_data<float>(args, 0));
+    auto* inbox = reinterpret_cast<__gm__ Wire*>(resident::mesh_data<float>(args, 1));
+    auto* signals = resident::mesh_data<int32_t>(args, 2);
+    auto* x = resident::mesh_data<float>(args, 3);
+    auto* post = resident::mesh_data<float>(args, 4);
+    auto* mix = resident::mesh_data<float>(args, 5);
+    auto* epoch = resident::mesh_data<int32_t>(args, 6);
+    auto* output = resident::mesh_data<float>(args, 7);
+    auto* pre = resident::mesh_data<float>(args, 8);
+    auto* collapsed = resident::mesh_data<float>(args, 9);
+    auto* partials = resident::mesh_data<float>(args, 10);
     const int rank = args[11], tp = args[12], rows = args[13], offset = args[14];
     const int worker = get_block_idx(args), col = worker * Columns;
-#if defined(OPTIONB_FAST) && !defined(OPTIONB_DEVICE_EPOCH)
+#if defined(RESIDENT_FAST) && !defined(RESIDENT_DEVICE_EPOCH)
     const int expected = args[17];
 #else
     dcci(epoch, SINGLE_CACHE_LINE);
     const int expected = epoch[0] + offset;
 #endif
     const int lane = (expected - 1) % args[16];
-#if defined(OPTIONB_SPLIT_AIV)
+#if defined(RESIDENT_SPLIT_AIV)
     const int total_rows = rows;
     const int half = rows / 2;
     const int first = (role == 2) * half;
@@ -107,7 +107,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
     // These epochs belong to the existing asynchronous inter-card send task.
     // Each block consumes its own slice and has no dependency on another receive block.
     unsigned pending = ((1u << tp) - 1) & ~(1u << rank);
-#ifdef OPTIONB_PROFILE
+#ifdef RESIDENT_PROFILE
     const uint64_t poll_begin = get_sys_cnt();
 #endif
     const uint64_t deadline = get_sys_cnt() + 8000000;
@@ -121,7 +121,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
                 dcci(flag, SINGLE_CACHE_LINE);
                 if (*reinterpret_cast<__gm__ volatile int32_t *>(flag) == expected) break;
                 if (get_sys_cnt() >= deadline) {
-                    auto *status = optionb::mesh_data<uint32_t>(args, 15);
+                    auto *status = resident::mesh_data<uint32_t>(args, 15);
                     status[worker] = 1u << peer;
                     dcci(status + worker, SINGLE_CACHE_LINE);
                     break;
@@ -133,7 +133,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
     } else {
         while (pending != 0) {
             if (get_sys_cnt() >= deadline) {
-                auto *status = optionb::mesh_data<uint32_t>(args, 15);
+                auto *status = resident::mesh_data<uint32_t>(args, 15);
                 status[worker] = pending;
                 dcci(status + worker, SINGLE_CACHE_LINE);
                 dsb(DSB_DDR);
@@ -144,7 +144,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
                 const unsigned bit = 1u << peer;
                 if ((pending & bit) == 0) continue;
                 auto* peer_data = inbox + ((lane * tp + peer) * total_rows + first) * pitch;
-#ifdef OPTIONB_SEND_SHARDS
+#ifdef RESIDENT_SEND_SHARDS
                 const int shard = role == 2;
 #else
                 constexpr int shard = 0;
@@ -152,21 +152,21 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
                 auto* flag = signals + ((lane * 3 + shard) * tp + peer) * SignalPitch;
                 dcci(flag, SINGLE_CACHE_LINE);
                 if (*reinterpret_cast<__gm__ volatile int32_t*>(flag) != expected) continue;
-#ifndef OPTIONB_BULK
+#ifndef RESIDENT_BULK
                 // The scalar signal and payload use separate peer addresses.
                 // Invalidate the receiver's old parity-slot cache lines after
                 // consuming the exact epoch, then avoid filling them during MTE2.
-#ifdef OPTIONB_PROFILE
+#ifdef RESIDENT_PROFILE
                 const uint64_t acquire_begin = get_sys_cnt();
 #endif
-#ifndef OPTIONB_SKIP_DCCI
+#ifndef RESIDENT_SKIP_DCCI
                 for (int row = 0; row < local_rows; ++row) {
                     auto *panel = peer_data + row * pitch + col;
                     for (int c = 0; c < Columns; c += 32) dcci(panel + c, SINGLE_CACHE_LINE);
                 }
 #endif
                 dsb(DSB_DDR);
-#ifdef OPTIONB_PROFILE
+#ifdef RESIDENT_PROFILE
                 invalidation += get_sys_cnt() - acquire_begin;
                 const uint64_t load_begin = get_sys_cnt();
 #endif
@@ -176,7 +176,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
                     RowGM<Wire, Columns> source(peer_data + row * pitch + col);
                     TLOAD<TLoadL2Hint::NotAllocDrop>(tile, source);
                 }
-#ifdef OPTIONB_PROFILE
+#ifdef RESIDENT_PROFILE
                 issues += get_sys_cnt() - load_begin;
 #endif
 #endif
@@ -185,11 +185,11 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
             pending &= ~ready;
         }
     }
-#ifdef OPTIONB_PROFILE
+#ifdef RESIDENT_PROFILE
     const uint64_t post_begin = get_sys_cnt();
     poll = post_begin - poll_begin - invalidation - issues;
 #endif
-#ifdef OPTIONB_BULK
+#ifdef RESIDENT_BULK
     dsb(DSB_DDR);
     using PeerRows = GlobalTensor<Wire, TileShape2D<Wire, DYNAMIC, Columns>, BaseShape2D<Wire, DYNAMIC, DYNAMIC>>;
     for (int row = 0; row < local_rows; ++row) {
@@ -270,7 +270,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
         tap_ticks = get_sys_cnt() - started;
     }
     pipe_barrier(PIPE_MTE3);
-#ifdef OPTIONB_PROFILE
+#ifdef RESIDENT_PROFILE
     stamp[2] = poll;
     stamp[3] = invalidation;
     stamp[4] = get_sys_cnt() - post_begin + issues;

@@ -8,19 +8,19 @@
 
 #pragma once
 
-#include "optionb_native_device.hpp"
-#ifdef DSPARK_OPTIONB_UB_MESH
-#include "optionb_native_mesh_ub.hpp"
+#include "resident_native_device.hpp"
+#ifdef DSPARK_RESIDENT_UB_MESH
+#include "resident_native_mesh_ub.hpp"
 #endif
-#ifdef DSPARK_OPTIONB_COMPACT_MERGE
-#include "optionb_native_generated_merge.hpp"
+#ifdef DSPARK_RESIDENT_COMPACT_MERGE
+#include "resident_native_generated_merge.hpp"
 #endif
 
-namespace optionb {
+namespace resident {
 
 #ifdef __DAV_CUBE__
 namespace index_score {
-extern "C" __aicore__ void optionb_index_score(__gm__ int64_t *args);
+extern "C" __aicore__ void resident_index_score(__gm__ int64_t *args);
 }
 #endif
 
@@ -45,7 +45,7 @@ struct Lookahead {
         if (lookup) {
             engram_lookup::run(reinterpret_cast<__gm__ int64_t *>(lookup), quant_args, bank);
         } else {
-            dsv41::aux::engram_quant_parallel::optionb_engram_quant_parallel(quant_args);
+            dsv41::aux::engram_quant_parallel::resident_engram_quant_parallel(quant_args);
         }
         if (lookup_ticks) *lookup_ticks += get_sys_cnt() - started;
 #endif
@@ -73,7 +73,7 @@ struct Lookahead {
             auto* value = reinterpret_cast<__gm__ bfloat16_t *>(owned_value_slot);
             dsv41::aux::engram_project::project_with_value_slot(args, value);
         } else {
-            dsv41::aux::engram_project::optionb_engram_project(args);
+            dsv41::aux::engram_project::resident_engram_project(args);
         }
         if (projection_ticks) *projection_ticks += get_sys_cnt() - started;
 #endif
@@ -99,7 +99,7 @@ __aicore__ inline void prefetched_front(const int64_t *in, int block, bool publi
     const int64_t projection[] = {in[5], in[6], in[7], in[8], in[9], in[10],
         in[11], in[12], in[13], in[3], in[14], in[15], in[16], in[17], in[18], in[19]};
     const mk1::StageArgs args{projection, block, 32};
-#ifdef DSPARK_OPTIONB_UB_MESH
+#ifdef DSPARK_RESIDENT_UB_MESH
     if (published) dsv41::mesh_publication::acquire_rms();
 #endif
     mk1::qa_packed(args, block);
@@ -159,7 +159,7 @@ struct WindowDuringSource {
 
     __aicore__ inline void score_index() const
     {
-#if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_SOURCE_SCORE)
+#if defined(__DAV_CUBE__) && defined(DSPARK_RESIDENT_SOURCE_SCORE)
         if (block >= 30) {
             dsv41::aux::source_projection::score_panel(reinterpret_cast<__gm__ int64_t*>(score), block - 30);
         }
@@ -205,7 +205,7 @@ struct ResidentMerge {
     __aicore__ inline void operator()(int block, int role) const { hc(block, role); }
     __aicore__ inline void merge(mk1::StageArgs args) const
     {
-#ifdef DSPARK_OPTIONB_COMPACT_MERGE
+#ifdef DSPARK_RESIDENT_COMPACT_MERGE
         mk1_stage_merge::run_limited(args, sparse_parts);
 #else
         mk1_stage_merge::run(args);
@@ -268,7 +268,7 @@ __aicore__ inline void bounded_attention(mk1::StageArgs args, int block, int row
                 mk1_stage_attend::group_job<1>(args, row, group, job);
         }
     }
-#ifndef DSPARK_OPTIONB_COMPACT_MERGE
+#ifndef DSPARK_RESIDENT_COMPACT_MERGE
     // The Merge ABI retains its committed 16-part stride. Give every
     // unvisited partition zero mass and let Merge mask its numerator.
     pipe_barrier(PIPE_ALL);
@@ -301,7 +301,7 @@ __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, 
         prefetched_front(in, block, true, source_qnorm(bridge));
     } else if (primed) {
         mk1::prepare_front_input(in, block);
-#ifdef DSPARK_OPTIONB_UB_MESH
+#ifdef DSPARK_RESIDENT_UB_MESH
 #ifdef __DAV_VEC__
         dsv41::mesh_publication::publish_rms();
 #endif
@@ -358,7 +358,7 @@ __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, 
     mk1::back(back, block, mk1_stage_attend::PartialHeads, staged_weights, ResidentMerge{hc, parts}, rows, wire);
 }
 
-} // namespace optionb
+} // namespace resident
 
 namespace dsv41::mk2 {
 
@@ -475,7 +475,7 @@ __aicore__ inline void route_resident_rows(Lane &lane, int role, const __gm__ Re
 // Caller-owned packets preserve the draft geometry and the live HC schedule.
 template <int RoutedExperts, int MeshRows>
 __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int block, int role, bool wait_for_prenorm,
-                                    const optionb::HcMergeHook &hc, const optionb::Lookahead &ahead,
+                                    const resident::HcMergeHook &hc, const resident::Lookahead &ahead,
                                     uint64_t mesh_post)
 {
     auto &stage = *reinterpret_cast<__gm__ const ResidentMoeStages *>(packet);
@@ -501,7 +501,7 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
     init_nz_lut<true>(lut.data());
 #endif
     ahead.prepare();
-    optionb::join();
+    resident::join();
     const int replica_factor = stage.replica_factor;
     const bool replicated = replica_factor > 1;
     // Stock EP8 has a short grouping phase, so start HC before the row handoff.
@@ -517,14 +517,14 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
     if (replicated) hc(block, role);
     // The route writers and the HC factor AIVs publish to different consumers.
     if (replicated && full) join_route_stage(block, role);
-    else optionb::join();
+    else resident::join();
     const int active = route_count(lane);
     if (full && active == 0) {
 #ifdef __DAV_VEC__
-        if constexpr (optionb::MeshSelfSlot) {
+        if constexpr (resident::MeshSelfSlot) {
             if (role == 1) {
                 auto *post = stage_args(mesh_post);
-                const int slot = optionb::mesh_slot(post, optionb::mesh_expected(post));
+                const int slot = resident::mesh_slot(post, resident::mesh_expected(post));
                 const int64_t original = args[Wire];
                 args[Wire] = post[18 + slot];
                 shared_only(lane, role);
@@ -548,17 +548,17 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(
             args[SharedPayload], args[SharedScales], args[SharedW2], args[SharedS2], args[SharedOutput], Width));
 #endif
-    optionb::join();
+    resident::join();
     __gm__ bfloat16_t *wire = nullptr;
 #ifdef __DAV_VEC__
-    wire = optionb::mesh_wire<MeshRows>(mesh_post);
+    wire = resident::mesh_wire<MeshRows>(mesh_post);
 #endif
     w2_continuous_entry<true, true>(stage_args(stage.routed_down), true, w2_primed, !split, wire);
 }
 
 } // namespace dsv41::mk2
 
-namespace optionb {
+namespace resident {
 
 __aicore__ inline void release_wire()
 {
@@ -603,7 +603,7 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     if (!prepared) {
 #ifdef __DAV_VEC__
         if (role == 1 && block < Rows) {
-            optionb_prepare::run(reinterpret_cast<__gm__ const uint64_t *>(base.prepare_input), block);
+            resident_prepare::run(reinterpret_cast<__gm__ const uint64_t *>(base.prepare_input), block);
         }
 #endif
         join();
@@ -618,12 +618,12 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     release_wire();
     const auto mesh0_begin = timing ? get_sys_cnt() : 0;
 
-#if defined(DSPARK_OPTIONB_UB_MESH) && defined(DSPARK_OPTIONB_MK2_PUBLISH)
+#if defined(DSPARK_RESIDENT_UB_MESH) && defined(DSPARK_RESIDENT_MK2_PUBLISH)
     constexpr bool publish_mk2_input = true;
 #else
     constexpr bool publish_mk2_input = false;
 #endif
-#ifdef DSPARK_OPTIONB_UB_MESH
+#ifdef DSPARK_RESIDENT_UB_MESH
     constexpr auto mesh0_publish = publish_mk2_input ? MeshPublish::BeforeResidual : MeshPublish::Join;
     mesh_resident<MeshRows, PostRows>(base.attention_send, base.attention_post, layer.attention_norm,
                   block, role, notice, epoch, squares, 0, mesh0_publish);
@@ -639,12 +639,12 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
 
 #ifdef __DAV_CUBE__
     if (ahead.project) ahead.project_input();
-#if !defined(DSPARK_OPTIONB_UB_MESH) || !defined(DSPARK_OPTIONB_LATE_WEIGHT)
+#if !defined(DSPARK_RESIDENT_UB_MESH) || !defined(DSPARK_RESIDENT_LATE_WEIGHT)
     else prime_attention(next, block);
 #endif
 #endif
-#ifdef DSPARK_OPTIONB_UB_MESH
-#ifdef DSPARK_OPTIONB_OMIT_UNUSED_RMS
+#ifdef DSPARK_RESIDENT_UB_MESH
+#ifdef DSPARK_RESIDENT_OMIT_UNUSED_RMS
     const uint64_t norm_next = layer.next_norm;
 #else
     const uint64_t norm_next = layer.next_norm ? layer.next_norm : layer.attention_norm;
@@ -666,4 +666,4 @@ __aicore__ inline uint64_t resident_layer(const __gm__ ResidentLayerPacket &laye
     return tap_ticks;
 }
 
-} // namespace optionb
+} // namespace resident

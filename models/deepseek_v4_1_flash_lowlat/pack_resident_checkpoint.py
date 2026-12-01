@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Losslessly pack official FP4 routed experts for the native Option B EP8 ABI."""
+"""Losslessly pack official FP4 routed experts for the native resident EP8 ABI."""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -19,7 +19,7 @@ from pathlib import Path
 
 import torch
 
-from .utils import _pack_optionb_mk2_payload, pack_b_scales, pack_routed_panels, unpack_b_scales
+from .utils import _pack_resident_mk2_payload, pack_b_scales, pack_routed_panels, unpack_b_scales
 
 WORLD = 8
 WIDTH = 5120
@@ -121,7 +121,7 @@ def write_layer(job, root, output, manifest_path):
                 raw = shards.get(path + ".weight", (width, inner // 2), "I8")
                 codes = shards.get(path + ".scale", (width, inner // 32), "F8_E8M0")
                 stock = pack_routed_panels(checkpoint_to_kn(raw), band)
-                native = _pack_optionb_mk2_payload(stock.unsqueeze(0), inner, width, band)[0]
+                native = _pack_resident_mk2_payload(stock.unsqueeze(0), inner, width, band)[0]
                 packed_scales = pack_b_scales(codes.t())
                 verify_roundtrip(raw, native, codes, packed_scales, inner, width, band)
                 payload = memoryview(native.numpy()).cast("B")

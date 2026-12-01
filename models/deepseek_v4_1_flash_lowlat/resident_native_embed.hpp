@@ -9,7 +9,7 @@
 #pragma once
 
 #ifdef __DAV_VEC__
-namespace optionb {
+namespace resident {
 __aicore__ inline void embed_row(__gm__ int64_t *args, int row)
 {
     using namespace pto;
@@ -36,5 +36,5 @@ __aicore__ inline void embed_row(__gm__ int64_t *args, int row)
     }
     pipe_barrier(PIPE_MTE3);
 }
-} // namespace optionb
+} // namespace resident
 #endif

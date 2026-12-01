@@ -38,13 +38,13 @@ __aicore__ __attribute__((always_inline)) inline void copy_rows(
     using View = GM<float, DYNAMIC, Words>;
     Chunk ping(stages, ChunkCols);
     TASSIGN(ping, 0);
-#ifndef OPTIONB_WIDE_SEND
+#ifndef RESIDENT_WIDE_SEND
     Chunk pong(stages, ChunkCols);
     TASSIGN(pong, ChunkRows * ChunkCols * sizeof(float));
 #endif
     View src(source, {count, Words}, {count, Words});
     View dst(target, {count, Words}, {count, pitch});
-#ifdef OPTIONB_WIDE_SEND
+#ifdef RESIDENT_WIDE_SEND
     pto::comm::TPUT(dst, src, ping);
 #else
     pto::comm::TPUT(dst, src, ping, pong);
@@ -101,22 +101,22 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight, int pa
                                       int guard_rows = 0, bool direct = false, int explicit_job = -1)
 {
 #ifdef __DAV_VEC__
-    auto* local = optionb::mesh_data<float>(args, 0);
-    auto* inbox = optionb::mesh_data<float>(args, 1);
-    auto* signal = optionb::mesh_data<int32_t>(args, 2);
-    auto* base = optionb::mesh_data<int32_t>(args, 3);
+    auto* local = resident::mesh_data<float>(args, 0);
+    auto* inbox = resident::mesh_data<float>(args, 1);
+    auto* signal = resident::mesh_data<int32_t>(args, 2);
+    auto* base = resident::mesh_data<int32_t>(args, 3);
     const int rank = args[4], ranks = args[5], rows = packet_rows ? packet_rows : args[6], shards = args[7];
     const int words = args[8];
     auto* inbox_ctx = reinterpret_cast<__gm__ int64_t*>(args[10]);
     auto* signal_ctx = reinterpret_cast<__gm__ int64_t*>(args[11]);
-#if defined(OPTIONB_FAST) && !defined(OPTIONB_DEVICE_EPOCH)
+#if defined(RESIDENT_FAST) && !defined(RESIDENT_DEVICE_EPOCH)
     const int epoch = args[13];
 #else
     dcci(base, SINGLE_CACHE_LINE);
     const int epoch = base[0] + static_cast<int>(args[9]);
 #endif
     const int lane = (epoch - 1) % args[12];
-#ifdef OPTIONB_EVEN_SEND
+#ifdef RESIDENT_EVEN_SEND
     const int worker = get_block_idx(args) / 2;
 #else
     const int worker = get_block_idx(args);
@@ -140,7 +140,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight, int pa
             send_resident_shard(target, local + first * words, flag, count, epoch);
             continue;
         }
-#ifdef OPTIONB_WIDE_SEND
+#ifdef RESIDENT_WIDE_SEND
         if (words == 2560) copy_rows<6, 2560, 2560>(target, local + first * words, count, count, pitch);
 #else
         if (words == 2560) copy_rows<M, 1280, 2560>(target, local + first * words, count, count, pitch);

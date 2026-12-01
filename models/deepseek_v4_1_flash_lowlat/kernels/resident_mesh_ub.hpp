@@ -10,7 +10,7 @@
 #pragma once
 
 #include "comm_hc_post.hpp"
-#include "optionb_mesh_prenorm.hpp"
+#include "resident_mesh_prenorm.hpp"
 
 namespace dsv41::mesh_ub {
 

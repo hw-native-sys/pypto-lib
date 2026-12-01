@@ -11,7 +11,7 @@
 
 import torch
 
-from .optionb_native_runtime import DTYPE, View
+from .resident_native_runtime import DTYPE, View
 
 D, MAIN_WIDTH, LOCAL_WIDTH = 5120, 15360, 640
 DRAFT_LAYERS, STEPS = 3, 5

@@ -9,14 +9,14 @@
 #pragma once
 
 #include "mk_aux_shared.hpp"
-#include "../optionb_native_engram_lookup.hpp"
+#include "../resident_native_engram_lookup.hpp"
 
 #ifdef __DAV_CUBE__
 #define get_block_idx(args) get_block_idx()
 #define get_block_num(args) get_block_num()
 namespace dsv41::aux::engram_project {
 using ::dsv41::GM;
-#define kernel_entry optionb_engram_project
+#define kernel_entry resident_engram_project
 #include "mxfp8_projection_m16.cpp"
 #undef kernel_entry
 
@@ -52,7 +52,7 @@ __aicore__ inline void project_with_value_slot(__gm__ int64_t* args, __gm__ bflo
 #define get_block_idx(args) get_block_idx()
 #define get_block_num(args) get_block_num()
 namespace dsv41::aux::engram_quant {
-#define kernel_entry optionb_engram_quant
+#define kernel_entry resident_engram_quant
 #include "activation_mxfp8_m16.cpp"
 #undef kernel_entry
 }
@@ -61,13 +61,13 @@ namespace dsv41::aux::engram_quant {
 #define get_block_idx(args) (2 * get_block_idx() + get_subblockid())
 #define get_block_num(args) 64
 namespace dsv41::aux::engram_quant_parallel {
-#define kernel_entry optionb_engram_quant_parallel
+#define kernel_entry resident_engram_quant_parallel
 #include "activation_mxfp8_m16.cpp"
 #undef kernel_entry
 }
 #undef get_block_idx
 #undef get_block_num
-#include "optionb_native_generated_engram.hpp"
+#include "resident_native_generated_engram.hpp"
 #endif
 
 namespace dsv41::aux {
@@ -186,7 +186,7 @@ __aicore__ inline void send_stats(const __gm__ EngramArgs& a, Epoch epoch, int p
     pto::comm::TNOTIFY(ready, epoch.number, pto::comm::NotifyOp::Set);
 }
 
-#ifdef DSPARK_OPTIONB_FAST_ENGRAM
+#ifdef DSPARK_RESIDENT_FAST_ENGRAM
 constexpr int Step = 128, SumColumns = 8;
 using Hidden = Tile<TileType::Vec, float, 1, Width>;
 using Square = Tile<TileType::Vec, float, 1, Step>;
@@ -273,7 +273,7 @@ __aicore__ inline void dot(const __gm__ EngramArgs &a, int item)
     __builtin_cce_st_dev(xbits, dsv41::data<uint32_t>(args, 5) + 16 * item, 0);
 }
 
-#endif  // DSPARK_OPTIONB_FAST_ENGRAM
+#endif  // DSPARK_RESIDENT_FAST_ENGRAM
 
 __aicore__ inline void gate(const __gm__ EngramArgs& a, Epoch epoch, int item, bool ready)
 {
@@ -375,15 +375,15 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a, uint32_t epoch_num
     using namespace engram_resident;
     const Epoch epoch{epoch_number, static_cast<int>((epoch_number - 1) % 2)};
     if (lane == 1 && block < 24) {
-#ifdef DSPARK_OPTIONB_FAST_ENGRAM
+#ifdef DSPARK_RESIDENT_FAST_ENGRAM
         dot(a, block);
 #else
-        engram_squares::optionb_engram_squares(pointer<int64_t>(a.squares));
+        engram_squares::resident_engram_squares(pointer<int64_t>(a.squares));
         set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         dsb(DSB_DDR);
-        engram_dot::optionb_engram_dot(pointer<int64_t>(a.dot));
-#ifdef DSPARK_OPTIONB_PACK_ENGRAM_STATS
+        engram_dot::resident_engram_dot(pointer<int64_t>(a.dot));
+#ifdef DSPARK_RESIDENT_PACK_ENGRAM_STATS
         auto *from = pointer<uint32_t>(a.local_stats) + 16 * block;
         const auto low = static_cast<uint32_t>(__builtin_cce_ld_dev(from, 0));
         const auto high = static_cast<uint32_t>(__builtin_cce_ld_dev(from + 1, 0));
@@ -395,7 +395,7 @@ __aicore__ inline void run_engram(const __gm__ EngramArgs &a, uint32_t epoch_num
     const bool value_sent = lane == 2 && send_value(a, epoch, block);
 #endif
     join();
-#if !defined(DSPARK_OPTIONB_PACK_ENGRAM_STATS) && !defined(DSPARK_OPTIONB_FAST_ENGRAM)
+#if !defined(DSPARK_RESIDENT_PACK_ENGRAM_STATS) && !defined(DSPARK_RESIDENT_FAST_ENGRAM)
 #ifdef __DAV_VEC__
     if (lane == 1 && block == 0) {
         auto *from = pointer<int32_t>(a.local_stats);

@@ -6,9 +6,9 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-#include "optionb_host_engram.hpp"
-#include "optionb_native_device.hpp"
-#include "optionb_native_target.hpp"
+#include "resident_host_engram.hpp"
+#include "resident_native_device.hpp"
+#include "resident_native_target.hpp"
 #include "percounter_launch_barrier.h"
 #include "tensor.h"
 
@@ -21,17 +21,17 @@
 #include <thread>
 #include <time.h>
 
-extern "C" void launch_optionb_cycle(const optionb::SegmentPacket *, void *);
-extern "C" void launch_optionb_dispatch(const optionb::SegmentPacket *, void *, void *, uint32_t, int32_t);
+extern "C" void launch_resident_cycle(const resident::SegmentPacket *, void *);
+extern "C" void launch_resident_dispatch(const resident::SegmentPacket *, void *, void *, uint32_t, int32_t);
 
-extern "C" uint64_t align_and_launch(int device, const optionb::SegmentPacket *args, void *stream)
+extern "C" uint64_t align_and_launch(int device, const resident::SegmentPacket *args, void *stream)
 {
     if (!simpler::a5::wait_for_percounter_launch_group(device)) {
         return 0;
     }
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
-    launch_optionb_cycle(args, stream);
+    launch_resident_cycle(args, stream);
     return static_cast<uint64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
 }
 
@@ -42,7 +42,7 @@ extern "C" uint64_t abi_tensor_size()
 
 extern "C" int native_mesh_partials()
 {
-#ifdef DSPARK_OPTIONB_UB_MESH
+#ifdef DSPARK_RESIDENT_UB_MESH
     return 64;
 #else
     return 32;
@@ -51,7 +51,7 @@ extern "C" int native_mesh_partials()
 
 extern "C" int native_target_packet_version()
 {
-    return optionb::TargetVersion;
+    return resident::TargetVersion;
 }
 
 extern "C" int native_moe_replication()
@@ -105,35 +105,35 @@ extern "C" int free_hc_notice(aclrtCntNotify handle, uint32_t id)
     return rc != 0 ? rc : destroy;
 }
 
-extern "C" void *open_host_engram(const optionb::host::TableSpan *tables, const int64_t *vocabulary,
+extern "C" void *open_host_engram(const resident::host::TableSpan *tables, const int64_t *vocabulary,
                                  const int64_t *multipliers, const int64_t *buckets, int64_t pad)
 {
     try {
-        return new optionb::host::Engram(tables, vocabulary, multipliers, buckets, pad);
+        return new resident::host::Engram(tables, vocabulary, multipliers, buckets, pad);
     } catch (const std::exception &error) {
         fprintf(stderr, "Native Engram: %s\n", error.what());
         return nullptr;
     }
 }
 
-extern "C" void close_host_engram(optionb::host::Engram *engram)
+extern "C" void close_host_engram(resident::host::Engram *engram)
 {
     delete engram;
 }
 
-extern "C" int gather_host_engram(const optionb::host::Engram *engram, const int32_t *tokens, int rows,
+extern "C" int gather_host_engram(const resident::host::Engram *engram, const int32_t *tokens, int rows,
                                   const int32_t *prior, int prior_count, uint8_t *output, uint64_t *hashes)
 {
     return engram->gather(tokens, rows, prior, prior_count, output, hashes) ? 0 : -1;
 }
 
 namespace {
-constexpr int StageBytes = optionb::host::Banks * optionb::host::BankBytes;
+constexpr int StageBytes = resident::host::Banks * resident::host::BankBytes;
 struct alignas(64) SharedEngram {
     uint32_t ticket;
     int32_t status, rows, prior_count;
-    int32_t tokens[optionb::host::ProbeRows];
-    int32_t prior[optionb::host::History];
+    int32_t tokens[resident::host::ProbeRows];
+    int32_t prior[resident::host::History];
     uint32_t retired;
     alignas(64) uint8_t packed[StageBytes];
 };
@@ -166,7 +166,7 @@ private:
 
 class ParallelGather {
 public:
-    ParallelGather(const optionb::host::Engram &engram, int rank, bool idle = false) : engram_(engram), idle_(idle)
+    ParallelGather(const resident::host::Engram &engram, int rank, bool idle = false) : engram_(engram), idle_(idle)
     {
         if (rank != 0) return;
         try {
@@ -192,8 +192,8 @@ public:
     bool gather(const int32_t *tokens, int rows, const int32_t *prior, int prior_count, uint8_t *output)
     {
         if (rows == 1) return engram_.gather(tokens, rows, prior, prior_count, output, nullptr);
-        if (rows < 1 || rows > optionb::host::ProbeRows) return false;
-        optionb::host::Engram::initialize_output(output, rows);
+        if (rows < 1 || rows > resident::host::ProbeRows) return false;
+        resident::host::Engram::initialize_output(output, rows);
         tokens_ = tokens;
         prior_ = prior;
         output_ = output;
@@ -218,8 +218,8 @@ private:
 
     void work(int partition)
     {
-        const int row = partition % optionb::host::ProbeRows;
-        const int bank = partition / optionb::host::ProbeRows;
+        const int row = partition % resident::host::ProbeRows;
+        const int bank = partition / resident::host::ProbeRows;
         unsigned generation = 0, spins = 0;
         while (true) {
             const auto ticket = generation_.load(std::memory_order_acquire);
@@ -254,8 +254,8 @@ private:
             if (worker.joinable()) worker.join();
     }
 
-    const optionb::host::Engram &engram_;
-    std::array<std::thread, optionb::host::ProbeRows * optionb::host::Banks> workers_;
+    const resident::host::Engram &engram_;
+    std::array<std::thread, resident::host::ProbeRows * resident::host::Banks> workers_;
     const int32_t *tokens_ = nullptr, *prior_ = nullptr;
     uint8_t *output_ = nullptr;
     int rows_ = 0, prior_count_ = 0;
@@ -274,11 +274,11 @@ public:
         kernel = kernel_stream;
         upload = upload_stream;
         const auto page = sysconf(_SC_PAGESIZE);
-        if (page < static_cast<long>(2 * sizeof(optionb::DispatchSlot))) return -7;
+        if (page < static_cast<long>(2 * sizeof(resident::DispatchSlot))) return -7;
         bytes = static_cast<size_t>(page);
         auto *address = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (address == MAP_FAILED) return -7;
-        slots = static_cast<optionb::DispatchSlot *>(address);
+        slots = static_cast<resident::DispatchSlot *>(address);
         int rc = aclrtHostRegisterV2(slots, bytes, ACL_HOST_REG_MAPPED);
         if (rc != 0) return rc;
         registered = true;
@@ -316,7 +316,7 @@ public:
     }
 
     static constexpr size_t slot_bytes = StageBytes + 64;
-    optionb::DispatchSlot *slots = nullptr;
+    resident::DispatchSlot *slots = nullptr;
     uint8_t *packed = nullptr;
     void *mapped = nullptr;
     bool launched = false;
@@ -331,7 +331,7 @@ private:
 
 struct HostCycle {
     uint8_t *engram = nullptr;
-    optionb::DecodeReceipt *receipt = nullptr;
+    resident::DecodeReceipt *receipt = nullptr;
     aclrtStream upload = nullptr;
     std::unique_ptr<DispatchBuffers> dispatch;
     std::unique_ptr<ParallelGather> gather;
@@ -349,7 +349,7 @@ struct HostCycle {
 };
 
 struct HostDecodeSample {
-    optionb::DecodeReceipt device;
+    resident::DecodeReceipt device;
     uint64_t host_begin_ns;
     uint64_t host_end_ns;
     uint64_t gather_ns;
@@ -373,8 +373,8 @@ extern "C" void *open_host_cycle()
     if (aclrtMallocHost(&engram, StageBytes + 64)) return nullptr;
     cycle->engram = static_cast<uint8_t *>(engram);
     void *receipt;
-    if (aclrtMallocHost(&receipt, sizeof(optionb::DecodeReceipt))) return nullptr;
-    cycle->receipt = static_cast<optionb::DecodeReceipt *>(receipt);
+    if (aclrtMallocHost(&receipt, sizeof(resident::DecodeReceipt))) return nullptr;
+    cycle->receipt = static_cast<resident::DecodeReceipt *>(receipt);
     if (aclrtCreateStream(&cycle->upload)) return nullptr;
     std::memset(cycle->engram + StageBytes, 0, 64);
     return cycle.release();
@@ -385,22 +385,22 @@ extern "C" void close_host_cycle(HostCycle *cycle)
     delete cycle;
 }
 
-extern "C" int stage_native_engram(HostCycle *cycle, const optionb::host::Engram *engram,
+extern "C" int stage_native_engram(HostCycle *cycle, const resident::host::Engram *engram,
                                    const int32_t *tokens, int rows, const int32_t *prior, int prior_count,
                                    void *device_engram)
 {
-    constexpr int Bytes = optionb::host::Banks * optionb::host::BankBytes;
+    constexpr int Bytes = resident::host::Banks * resident::host::BankBytes;
     if (!engram->gather(tokens, rows, prior, prior_count, cycle->engram, nullptr)) return -1;
     return aclrtMemcpy(device_engram, Bytes, cycle->engram, Bytes, ACL_MEMCPY_HOST_TO_DEVICE);
 }
 
 extern "C" int run_native_decode_staged(
-    HostCycle *cycle, const optionb::host::Engram *engram, int device, const optionb::SegmentPacket *packet,
+    HostCycle *cycle, const resident::host::Engram *engram, int device, const resident::SegmentPacket *packet,
     aclrtStream stream, void *device_engram, const void *device_receipt, int32_t position, int32_t anchor, int32_t eos,
     const int32_t *initial_history, int budget, int32_t *output, int *emitted, HostDecodeSample *samples, int *cycles,
     const char *shared_path, int rank, void *upload_flag)
 {
-    using namespace optionb::host;
+    using namespace resident::host;
     constexpr int Bytes = Banks * BankBytes;
     if (position < 0 || budget < 0 || (eos >= Vocabulary)) return -2;
     std::array<int32_t, History> prior{};
@@ -422,7 +422,7 @@ extern "C" int run_native_decode_staged(
             return -6;
         }
     }
-    optionb::DecodeReceipt next{};
+    resident::DecodeReceipt next{};
     next.position = position;
     next.anchor = anchor;
     next.live = 1;
@@ -471,7 +471,7 @@ extern "C" int run_native_decode_staged(
         if (status) return status;
         if (!simpler::a5::wait_for_percounter_launch_group(device)) return -3;
         const auto launched = monotonic_ns();
-        launch_optionb_cycle(packet, stream);
+        launch_resident_cycle(packet, stream);
         const int copy = aclrtMemcpyAsync(cycle->receipt, sizeof(next), device_receipt, sizeof(next),
                                          ACL_MEMCPY_DEVICE_TO_HOST, stream);
         // Drain any successfully queued command before the pinned arena can be reused or freed.
@@ -514,7 +514,7 @@ bool wait_for_word(const uint32_t &word, uint32_t value, uint64_t deadline)
 }
 } // namespace
 
-extern "C" int prepare_native_dispatch(HostCycle *cycle, const optionb::host::Engram *engram,
+extern "C" int prepare_native_dispatch(HostCycle *cycle, const resident::host::Engram *engram,
                                         aclrtStream stream, int rank)
 {
     auto dispatch = std::make_unique<DispatchBuffers>();
@@ -530,12 +530,12 @@ extern "C" int prepare_native_dispatch(HostCycle *cycle, const optionb::host::En
 }
 
 extern "C" int run_native_decode_persistent(
-    HostCycle *cycle, const optionb::host::Engram *engram, int device, const optionb::SegmentPacket *packet,
+    HostCycle *cycle, const resident::host::Engram *engram, int device, const resident::SegmentPacket *packet,
     aclrtStream stream, void *device_engram, const void *, int32_t position, int32_t anchor, int32_t eos,
     const int32_t *initial_history, int budget, int32_t *output, int *emitted, HostDecodeSample *samples, int *cycles,
     const char *shared_path, int rank, void *upload_flag)
 {
-    using namespace optionb::host;
+    using namespace resident::host;
     if (position < 0 || budget < 0 || budget > std::numeric_limits<int32_t>::max() - position
         || eos >= Vocabulary || rank < 0 || rank >= 8) return -2;
     if (budget == 0) return 0;
@@ -562,7 +562,7 @@ extern "C" int run_native_decode_persistent(
     std::array<int32_t, History> prior{};
     int prior_count = std::min(position, History);
     std::copy_n(initial_history, prior_count, prior.begin());
-    optionb::DecodeReceipt next{};
+    resident::DecodeReceipt next{};
     next.position = position;
     next.anchor = anchor;
     next.live = 1;
@@ -609,9 +609,9 @@ extern "C" int run_native_decode_persistent(
         std::memcpy(notice, &ticket, sizeof(ticket));
         status = aclrtMemcpyAsync(upload_flag, 64, notice, 64, ACL_MEMCPY_HOST_TO_DEVICE, cycle->upload);
         if (status) return status;
-        if (cycle_index % optionb::DispatchBatch == 0) {
+        if (cycle_index % resident::DispatchBatch == 0) {
             if (!simpler::a5::wait_for_percounter_launch_group(device)) return -3;
-            launch_optionb_dispatch(packet, stream, dispatch.mapped, cycle_index + 1, limit);
+            launch_resident_dispatch(packet, stream, dispatch.mapped, cycle_index + 1, limit);
             dispatch.launched = true;
         }
         const auto submitted = monotonic_ns();
@@ -637,7 +637,7 @@ extern "C" int run_native_decode_persistent(
         const int append = std::min(next.accepted, History);
         std::copy_n(tokens.begin() + next.accepted - append, append, prior.begin() + retained);
         prior_count = retained + append;
-        if (*cycles % optionb::DispatchBatch == 0) {
+        if (*cycles % resident::DispatchBatch == 0) {
             status = dispatch.drain_kernel();
             if (status) return status;
         }

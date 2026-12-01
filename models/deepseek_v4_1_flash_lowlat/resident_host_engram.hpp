@@ -27,7 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace optionb::host {
+namespace resident::host {
 
 inline constexpr int Banks = 2;
 inline constexpr int ProbeRows = 6;
@@ -254,4 +254,4 @@ private:
     std::array<std::array<uint64_t, Heads>, Banks> buckets_, offsets_;
 };
 
-} // namespace optionb::host
+} // namespace resident::host

@@ -8,11 +8,11 @@
 
 #pragma once
 
-#include "optionb_native_device.hpp"
+#include "resident_native_device.hpp"
 
-#include "optionb_native_decode.hpp"
+#include "resident_native_decode.hpp"
 
-namespace optionb {
+namespace resident {
 constexpr uint32_t TargetVersion = 4;
 constexpr uint32_t CompactTargetVersion = 5;
 constexpr uint32_t DecodeTargetVersion = 6;
@@ -62,7 +62,7 @@ inline constexpr int DispatchBatch = 64;
 
 static_assert(sizeof(DecodeTargetPacket) == 144);
 static_assert(sizeof(TargetLayer) == 128 && sizeof(TargetPacket) == 128);
-} // namespace optionb
+} // namespace resident
 
 #ifdef __CCE_AICORE__
 #ifdef __DAV_VEC__
@@ -72,15 +72,15 @@ using GlobalRow = GM<int32_t, 1, Width>;
 }
 #endif
 #include "kernels/mk_aux_source_layer_resident.hpp"
-#ifdef DSPARK_OPTIONB_SOURCE_OVERLAP
-#include "optionb_native_generated_source.hpp"
+#ifdef DSPARK_RESIDENT_SOURCE_OVERLAP
+#include "resident_native_generated_source.hpp"
 #endif
 #include "kernels/mk_aux_lm_head_resident.hpp"
 #include "kernels/mk_aux_engram_resident.hpp"
 #include "kernels/mk_aux_accept_resident.hpp"
-#include "optionb_native_draft.hpp"
+#include "resident_native_draft.hpp"
 
-namespace optionb {
+namespace resident {
 using dsv41::aux::pointer;
 
 #ifdef __DAV_CUBE__
@@ -88,11 +88,11 @@ using dsv41::aux::pointer;
 #define get_block_num(args) get_block_num()
 namespace index_project {
 using ::dsv41::GM;
-#define kernel_entry optionb_index_project
+#define kernel_entry resident_index_project
 #include "kernels/mxfp8_projection_m16.cpp"
 #undef kernel_entry
 }
-#ifdef DSPARK_OPTIONB_SOURCE_SCORE
+#ifdef DSPARK_RESIDENT_SOURCE_SCORE
 #pragma push_macro("get_block_idx")
 #pragma push_macro("get_block_num")
 #undef get_block_idx
@@ -101,11 +101,11 @@ using ::dsv41::GM;
 #define get_block_num(args) 1
 #endif
 namespace index_score {
-#define kernel_entry optionb_index_score
+#define kernel_entry resident_index_score
 #include "kernels/bf16_proj_fast.cpp"
 #undef kernel_entry
 }
-#ifdef DSPARK_OPTIONB_SOURCE_SCORE
+#ifdef DSPARK_RESIDENT_SOURCE_SCORE
 #pragma pop_macro("get_block_num")
 #pragma pop_macro("get_block_idx")
 #endif
@@ -123,15 +123,15 @@ struct SourceBridge {
         if (!layer.source) return false;
         const auto started = measure ? get_sys_cnt() : 0;
 #ifdef __DAV_CUBE__
-        index_project::optionb_index_project(pointer<int64_t>(layer.source_query));
-#if !defined(DSPARK_OPTIONB_SOURCE_SCORE)
-        index_score::optionb_index_score(pointer<int64_t>(layer.source_score));
+        index_project::resident_index_project(pointer<int64_t>(layer.source_query));
+#if !defined(DSPARK_RESIDENT_SOURCE_SCORE)
+        index_score::resident_index_score(pointer<int64_t>(layer.source_score));
 #endif
 #endif
         join();
         const auto &args = *pointer<const dsv41::aux::SourceArgs>(layer.source);
-#ifdef DSPARK_OPTIONB_SOURCE_OVERLAP
-#ifdef DSPARK_OPTIONB_SOURCE_SCORE
+#ifdef DSPARK_RESIDENT_SOURCE_OVERLAP
+#ifdef DSPARK_RESIDENT_SOURCE_SCORE
         window.score = layer.source_score;
 #endif
         dsv41::aux::run_source_overlapped(args, window);
@@ -139,7 +139,7 @@ struct SourceBridge {
         dsv41::aux::run_source_layer(args);
 #endif
         if (measure) source_ticks += get_sys_cnt() - started;
-#ifdef DSPARK_OPTIONB_SOURCE_OVERLAP
+#ifdef DSPARK_RESIDENT_SOURCE_OVERLAP
         return true;
 #else
         return false;
@@ -147,7 +147,7 @@ struct SourceBridge {
     }
 };
 
-#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+#ifdef DSPARK_RESIDENT_DRAFT_LOOKAHEAD
 __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArgs &head,
                                               uint64_t slabs, uint64_t draft, int block, int role)
 {
@@ -160,11 +160,11 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
     if (role == 1 && block < dsv41::M) lm_rms::mk_aux_lm_rms(pointer<int64_t>(head.norm));
     if (role == 2 && draft) draft_exchange(*pointer<const DraftArgs>(draft), block);
 #endif
-    optionb::join();
+    resident::join();
 #ifdef __DAV_VEC__
     if (draft && role == 2 && block >= 16 && block < 22) {
         const auto &a = *pointer<const DraftArgs>(draft);
-        draft_rms_ahead::optionb_draft_rms_ahead(pointer<int64_t>(a.main_rms_all));
+        draft_rms_ahead::resident_draft_rms_ahead(pointer<int64_t>(a.main_rms_all));
     }
 #endif
     if (slabs) lm_projection::run_streamed<true, true>(pointer<int64_t>(head.projection), true, slabs);
@@ -228,7 +228,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     constexpr bool measure = !Persistent;
 #endif
     const auto begin = measure ? get_sys_cnt() : 0;
-#if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
+#if defined(__DAV_CUBE__) && defined(DSPARK_RESIDENT_EARLY_SETUP)
     prime_attention(layers[0].layer.base.mk1, cluster);
 #endif
 #ifdef __DAV_VEC__
@@ -239,7 +239,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
                      hc_overlap::CreditsPerEpoch + 1;
             dcci(epoch, SINGLE_CACHE_LINE);
         }
-#ifndef DSPARK_OPTIONB_EARLY_SETUP
+#ifndef DSPARK_RESIDENT_EARLY_SETUP
         auto *src = pointer<int32_t>(packet->epoch_source);
         auto *dst = pointer<int32_t>(packet->epoch_snapshot);
         for (int i = 0; i < 7; ++i) {
@@ -249,7 +249,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
         }
 #endif
     }
-#ifdef DSPARK_OPTIONB_EARLY_SETUP
+#ifdef DSPARK_RESIDENT_EARLY_SETUP
     if (role == 2 && cluster >= 12 && cluster < 19) {
         const int offset = (cluster - 12) * 16;
         auto *src = pointer<uint32_t>(packet->epoch_source) + offset;
@@ -273,12 +273,12 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
             head->mesh.epoch = epochs[48];
             dcci(&head->mesh, SINGLE_CACHE_LINE);
         } else if (cluster == 11 && packet->draft) {
-#ifndef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+#ifndef DSPARK_RESIDENT_DRAFT_LOOKAHEAD
             dcci(epochs + 64, SINGLE_CACHE_LINE);
 #endif
             dcci(epochs + 96, SINGLE_CACHE_LINE);
             auto *draft = pointer<DraftArgs>(packet->draft);
-#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+#ifdef DSPARK_RESIDENT_DRAFT_LOOKAHEAD
             dcci(&draft->main.epoch, SINGLE_CACHE_LINE);
             ++draft->main.epoch;
 #else
@@ -331,14 +331,14 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
 #pragma clang loop unroll(disable)
     for (uint32_t i = 0; i < 40; ++i) {
         const auto &layer = layers[i];
-#ifdef DSPARK_OPTIONB_EARLY_SETUP
+#ifdef DSPARK_RESIDENT_EARLY_SETUP
         const bool primed = i == 0 || layer.engram;
 #else
         constexpr bool primed = false;
 #endif
         if (layer.engram) {
             const auto start = measure ? get_sys_cnt() : 0;
-#if defined(__DAV_CUBE__) && defined(DSPARK_OPTIONB_EARLY_SETUP)
+#if defined(__DAV_CUBE__) && defined(DSPARK_RESIDENT_EARLY_SETUP)
             prime_attention(layer.layer.base.mk1, cluster);
 #endif
             const auto &engram_args = *pointer<const dsv41::aux::EngramArgs>(layer.engram);
@@ -372,7 +372,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
             primed, profile);
     }
     const auto head = measure ? get_sys_cnt() : 0;
-#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+#ifdef DSPARK_RESIDENT_DRAFT_LOOKAHEAD
     target_head_with_draft(*pointer<const dsv41::aux::LmHeadArgs>(packet->head), packet->head_slabs,
                            packet->draft, cluster, role);
 #else
@@ -380,7 +380,7 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
 #endif
     const auto sampled = measure ? get_sys_cnt() : 0;
     if (packet->acceptance) {
-#ifdef DSPARK_OPTIONB_DRAFT_LOOKAHEAD
+#ifdef DSPARK_RESIDENT_DRAFT_LOOKAHEAD
         dsv41::aux::run_accept(*pointer<const dsv41::aux::AcceptArgs>(packet->acceptance), cluster, role,
                                DraftDuringAccept{packet->draft});
 #else
@@ -427,5 +427,5 @@ __aicore__ __attribute__((noinline)) void run_target(const __gm__ TargetPacket *
     dcci(out + 8, SINGLE_CACHE_LINE);
     dsb(DSB_DDR);
 }
-} // namespace optionb
+} // namespace resident
 #endif

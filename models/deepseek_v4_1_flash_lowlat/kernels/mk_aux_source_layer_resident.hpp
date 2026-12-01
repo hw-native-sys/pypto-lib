@@ -1263,7 +1263,7 @@ __aicore__ inline void merge_peer_rows(__gm__ int64_t* args, const __gm__ Mesh& 
 
 } // namespace dsv41::aux
 
-#include "optionb_16k_indexer.hpp"
+#include "resident_16k_indexer.hpp"
 
 namespace dsv41::aux {
 

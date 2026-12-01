@@ -11,7 +11,7 @@
 #include "mk_aux_shared.hpp"
 
 #ifdef __DAV_VEC__
-namespace optionb_state {
+namespace resident_state {
 namespace dsv41 {
 using ::dsv41::flush_row;
 using ::dsv41::phase2_data;
@@ -20,8 +20,8 @@ using ::dsv41::phase2_data;
 #define get_block_idx(args) (2 * get_block_idx() + get_subblockid())
 #define get_block_num(args) 64
 namespace prepare_impl {
-#define kernel_entry optionb_prepare_state
-#include "optionb_native_generated_prepare.hpp"
+#define kernel_entry resident_prepare_state
+#include "resident_native_generated_prepare.hpp"
 #undef kernel_entry
 
 // Host-staged Engram binds packed bytes directly to the projection, so
@@ -99,21 +99,21 @@ __aicore__ inline void prepare_host_staged(__gm__ int64_t *args)
 #undef get_block_num
 #define get_block_num(args) 64
 namespace promote_impl {
-#define kernel_entry optionb_promote
+#define kernel_entry resident_promote
 #include "dspark_promote.cpp"
 #undef kernel_entry
 }
 #undef get_block_num
 #undef get_block_idx
 namespace accept_impl {
-#define kernel_entry optionb_accept
+#define kernel_entry resident_accept
 #include "dspark_accept.cpp"
 #undef kernel_entry
 }
-} // namespace optionb_state
-#include "optionb_native_generated_state.hpp"
-#ifdef DSPARK_OPTIONB_WIDE_EMBED
-#include "../optionb_native_embed.hpp"
+} // namespace resident_state
+#include "resident_native_generated_state.hpp"
+#ifdef DSPARK_RESIDENT_WIDE_EMBED
+#include "../resident_native_embed.hpp"
 #endif
 #endif
 
@@ -127,9 +127,9 @@ template <bool HostStaged = false>
 __aicore__ inline void cycle_prepare(uint64_t prepare, uint64_t embed, uint64_t identity, int cluster, int role)
 {
 #ifdef __DAV_VEC__
-    if constexpr (HostStaged) ::optionb_state::prepare_impl::prepare_host_staged(pointer<int64_t>(prepare));
-    else ::optionb_state::prepare_impl::optionb_prepare_state(pointer<int64_t>(prepare));
-    if (cluster == 0 && role == 2) cycle_identity::optionb_cycle_identity(pointer<int64_t>(identity));
+    if constexpr (HostStaged) ::resident_state::prepare_impl::prepare_host_staged(pointer<int64_t>(prepare));
+    else ::resident_state::prepare_impl::resident_prepare_state(pointer<int64_t>(prepare));
+    if (cluster == 0 && role == 2) cycle_identity::resident_cycle_identity(pointer<int64_t>(identity));
 #endif
     if constexpr (HostStaged) {
 #ifdef __DAV_VEC__
@@ -141,10 +141,10 @@ __aicore__ inline void cycle_prepare(uint64_t prepare, uint64_t embed, uint64_t 
     }
 #ifdef __DAV_VEC__
     if (cluster < 6 && role == 1) {
-#ifdef DSPARK_OPTIONB_WIDE_EMBED
-        optionb::embed_row(pointer<int64_t>(embed), cluster);
+#ifdef DSPARK_RESIDENT_WIDE_EMBED
+        resident::embed_row(pointer<int64_t>(embed), cluster);
 #else
-        cycle_embed::optionb_cycle_embed(pointer<int64_t>(embed));
+        cycle_embed::resident_cycle_embed(pointer<int64_t>(embed));
 #endif
         dsb(DSB_DDR);
     }
@@ -155,7 +155,7 @@ __aicore__ inline void cycle_prepare(uint64_t prepare, uint64_t embed, uint64_t 
 __aicore__ inline void capture_tap(uint64_t packet, int cluster, int role)
 {
 #ifdef __DAV_VEC__
-    if (cluster < 6 && role == 1) cycle_tap::optionb_cycle_tap(pointer<int64_t>(packet));
+    if (cluster < 6 && role == 1) cycle_tap::resident_cycle_tap(pointer<int64_t>(packet));
 #endif
     join();
 }
@@ -169,7 +169,7 @@ template <typename DraftWork = NoDraftWork>
 __aicore__ inline void run_accept(const __gm__ AcceptArgs &args, int cluster, int role, DraftWork draft = {})
 {
 #ifdef __DAV_VEC__
-    if (cluster == 0 && role == 1) ::optionb_state::accept_impl::optionb_accept(pointer<int64_t>(args.accept));
+    if (cluster == 0 && role == 1) ::resident_state::accept_impl::resident_accept(pointer<int64_t>(args.accept));
     else draft.prepare(cluster, role);
 #endif
     join();
@@ -177,7 +177,7 @@ __aicore__ inline void run_accept(const __gm__ AcceptArgs &args, int cluster, in
     draft.project(cluster, role);
 #endif
 #ifdef __DAV_VEC__
-    ::optionb_state::promote_impl::optionb_promote(pointer<int64_t>(args.promote));
+    ::resident_state::promote_impl::resident_promote(pointer<int64_t>(args.promote));
 #endif
     join();
 }
@@ -198,7 +198,7 @@ struct CommitArgs {
 __aicore__ inline void commit_cycle(const __gm__ CommitArgs &args, int cluster, int role)
 {
 #ifdef __DAV_VEC__
-#ifdef DSPARK_OPTIONB_EARLY_SETUP
+#ifdef DSPARK_RESIDENT_EARLY_SETUP
     if (role == 1 && cluster < 5) {
         auto *state = pointer<uint32_t>(args.state);
         auto *control = pointer<uint32_t>(args.control);

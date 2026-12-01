@@ -8,9 +8,9 @@
 
 #pragma once
 
-#include "kernels/optionb_mesh_ub.hpp"
+#include "kernels/resident_mesh_ub.hpp"
 
-namespace optionb {
+namespace resident {
 
 inline constexpr bool MeshSelfSlot = true;
 inline constexpr bool MeshSplitReceive = true;
@@ -127,7 +127,7 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
 #ifdef __DAV_VEC__
     const bool sends = role == 2 && (block & 1) == 0 && block < 28;
     if (sends)
-        optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), true, PacketRows, MeshGuardRows,
+        resident_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), true, PacketRows, MeshGuardRows,
                             MeshSelfSlot, block >> 1);
     auto *args = reinterpret_cast<__gm__ int64_t *>(post);
     auto *fault = mesh_data<uint32_t>(args, 15);
@@ -177,7 +177,7 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     // Each AIV continues directly after publishing its own shard arrival.
     if constexpr (MeshSplitReceive) dsv41::mesh_ub::await_acquired_shards();
     else dsv41::mesh_ub::release_acquired_shards();
-#ifdef DSPARK_OPTIONB_LATE_WEIGHT
+#ifdef DSPARK_RESIDENT_LATE_WEIGHT
     if (next_qkv) prime_attention(next_qkv, block);
 #endif
 #endif
@@ -186,4 +186,4 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
     }
     return ticks;
 }
-} // namespace optionb
+} // namespace resident

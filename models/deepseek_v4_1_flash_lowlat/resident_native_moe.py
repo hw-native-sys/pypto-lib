@@ -13,9 +13,9 @@ import struct
 
 import torch
 
-from .pack_optionb_checkpoint import map_routed_layer
-from .utils import _pack_optionb_mk2_payload
-from .optionb_native_runtime import DTYPE
+from .pack_resident_checkpoint import map_routed_layer
+from .utils import _pack_resident_mk2_payload
+from .resident_native_runtime import DTYPE
 
 WIDTH, ROUTED, SHARED, ROUTES = 5120, 2304, 320, 36
 ROUTE_SCALE = struct.unpack("<I", struct.pack("<f", 1.5))[0]
@@ -61,7 +61,7 @@ def upload_replicated_routed(rank, checkpoint, carrier, layer, expert_ids):
 
 def pack_w2(weight):
     """Pack raw MXFP4 W2 into 32 contiguous 160-column panels."""
-    return _pack_optionb_mk2_payload(weight, ROUTED, WIDTH, WIDTH // 32)
+    return _pack_resident_mk2_payload(weight, ROUTED, WIDTH, WIDTH // 32)
 
 
 def workspace(rank):

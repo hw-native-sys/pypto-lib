@@ -10,24 +10,24 @@
 
 #include <stdint.h>
 
-#ifndef DSPARK_OPTIONB_STOCK_MESH
-#define DSPARK_OPTIONB_UB_MESH 1
+#ifndef DSPARK_RESIDENT_STOCK_MESH
+#define DSPARK_RESIDENT_UB_MESH 1
 #endif
-#define DSPARK_OPTIONB_SOURCE_OVERLAP 1
-#define DSPARK_OPTIONB_DRAFT_LOOKAHEAD 1
-#define DSPARK_OPTIONB_FAST_PREPARE 1
-#define DSPARK_OPTIONB_PACK_ENGRAM_STATS 1
-#define DSPARK_OPTIONB_COMPACT_MERGE 1
-#define DSPARK_OPTIONB_LATE_WEIGHT 1
-#define DSPARK_OPTIONB_MK2_PUBLISH 1
-#define DSPARK_OPTIONB_EARLY_SETUP 1
-#define DSPARK_OPTIONB_FAST_ENGRAM 1
-#define DSPARK_OPTIONB_WIDE_EMBED 1
-#define DSPARK_OPTIONB_SOURCE_SCORE 1
-#define DSPARK_OPTIONB_OMIT_UNUSED_RMS 1
-#define DSPARK_OPTIONB_SHORT_ROPE 1
+#define DSPARK_RESIDENT_SOURCE_OVERLAP 1
+#define DSPARK_RESIDENT_DRAFT_LOOKAHEAD 1
+#define DSPARK_RESIDENT_FAST_PREPARE 1
+#define DSPARK_RESIDENT_PACK_ENGRAM_STATS 1
+#define DSPARK_RESIDENT_COMPACT_MERGE 1
+#define DSPARK_RESIDENT_LATE_WEIGHT 1
+#define DSPARK_RESIDENT_MK2_PUBLISH 1
+#define DSPARK_RESIDENT_EARLY_SETUP 1
+#define DSPARK_RESIDENT_FAST_ENGRAM 1
+#define DSPARK_RESIDENT_WIDE_EMBED 1
+#define DSPARK_RESIDENT_SOURCE_SCORE 1
+#define DSPARK_RESIDENT_OMIT_UNUSED_RMS 1
+#define DSPARK_RESIDENT_SHORT_ROPE 1
 
-namespace optionb {
+namespace resident {
 struct LayerPacket {
     uint64_t mk1;
     uint64_t mk2;
@@ -53,46 +53,46 @@ struct SegmentPacket {
     uint32_t count;
 };
 static_assert(sizeof(LayerPacket) == 72 && sizeof(SegmentPacket) == 24);
-}  // namespace optionb
+}  // namespace resident
 
 #ifdef __CCE_AICORE__
 #include "kernels/mxfp8_projection_m16.hpp"
-#include "optionb_native_hc.hpp"
-#include "optionb_native_prepare.hpp"
+#include "resident_native_hc.hpp"
+#include "resident_native_prepare.hpp"
 #define MK2_NATIVE
 #include "kernels/mk2_moe_resident.hpp"
 #undef MK2_NATIVE
 #define DSPARK_MK1 1
 #include "kernels/mk1_attn_resident.hpp"
-#include "kernels/optionb_mesh_prenorm.hpp"
+#include "kernels/resident_mesh_prenorm.hpp"
 
-namespace optionb {
+namespace resident {
 template <typename T>
 __aicore__ inline __gm__ T *mesh_data(__gm__ int64_t *args, int index)
 {
     return reinterpret_cast<__gm__ T *>(args[index]);
 }
-}  // namespace optionb
+}  // namespace resident
 
-#define OPTIONB_FAST
-#define OPTIONB_DEVICE_EPOCH
-#define OPTIONB_SPLIT_AIV
-#define OPTIONB_WIDE_SEND
-#define OPTIONB_SKIP_DCCI
-#define OPTIONB_SEND_SHARDS
-#define OPTIONB_BULK
+#define RESIDENT_FAST
+#define RESIDENT_DEVICE_EPOCH
+#define RESIDENT_SPLIT_AIV
+#define RESIDENT_WIDE_SEND
+#define RESIDENT_SKIP_DCCI
+#define RESIDENT_SEND_SHARDS
+#define RESIDENT_BULK
 #define get_block_idx(args) get_block_idx()
 #define get_block_num(args) get_block_num()
 #ifdef __DAV_VEC__
-#define kernel_entry optionb_mesh_sender
-#include "optionb_native_mesh_send.hpp"
+#define kernel_entry resident_mesh_sender
+#include "resident_native_mesh_send.hpp"
 #undef kernel_entry
-#include "optionb_native_mesh_post.hpp"
+#include "resident_native_mesh_post.hpp"
 #endif
 #undef get_block_idx
 #undef get_block_num
 
-namespace optionb {
+namespace resident {
 __aicore__ inline void join()
 {
     pipe_barrier(PIPE_ALL);
@@ -106,7 +106,7 @@ __aicore__ __attribute__((noinline)) uint64_t mesh(uint64_t send, uint64_t post,
     uint64_t tap_ticks = 0;
 #ifdef __DAV_VEC__
     if (role == 2 && cluster < 14)
-        optionb_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), notice != 0);
+        resident_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), notice != 0);
     auto *args = reinterpret_cast<__gm__ int64_t *>(post);
     if (notice && role == 1 && cluster == 0 && !hc_overlap::await(notice, epoch * hc_overlap::CreditsPerEpoch)) {
         auto *fault = mesh_data<uint32_t>(args, 15);
@@ -155,7 +155,7 @@ struct LayerTicks {
 struct TargetMoe {
     __aicore__ inline void operator()(__gm__ int64_t *packet, int cluster, int role) const
     {
-        dsv41::mk2::run_optionb_mk2(packet, cluster, role);
+        dsv41::mk2::run_resident_mk2(packet, cluster, role);
     }
 };
 
@@ -167,7 +167,7 @@ __aicore__ inline LayerTicks run_layer(const __gm__ LayerPacket &layer, int clus
     if (layer.prepare_input) {
 #ifdef __DAV_VEC__
         if (role == 1 && cluster < rows) {
-            optionb_prepare::run(reinterpret_cast<__gm__ const uint64_t *>(layer.prepare_input), cluster);
+            resident_prepare::run(reinterpret_cast<__gm__ const uint64_t *>(layer.prepare_input), cluster);
         }
 #endif
         join();
@@ -226,7 +226,7 @@ __aicore__ __attribute__((noinline)) void run_segment(__gm__ const SegmentPacket
     dcci(receipt, SINGLE_CACHE_LINE);
     dsb(DSB_DDR);
 }
-}  // namespace optionb
+}  // namespace resident
 
 #ifdef __DAV_VEC__
 #include "kernels/mk_aux_shared.hpp"

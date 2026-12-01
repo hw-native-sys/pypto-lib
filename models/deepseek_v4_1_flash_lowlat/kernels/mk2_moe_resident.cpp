@@ -7,5 +7,5 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
-// Keep the existing Option B translation units compatible with the device header.
+// Keep the existing resident translation units compatible with the device header.
 #include "mk2_moe_resident.hpp"

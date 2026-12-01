@@ -145,11 +145,11 @@ def pack_routed_panels(payload, band_width):
     return torch.cat(panels, dim=-1)
 
 
-def _pack_optionb_mk2_payload(source: torch.Tensor, k: int, width: int, band: int) -> torch.Tensor:
+def _pack_resident_mk2_payload(source: torch.Tensor, k: int, width: int, band: int) -> torch.Tensor:
     if source.device.type != "cpu" or source.dtype != torch.uint8 or source.ndim != 2:
-        raise ValueError("Option B MK2 expects a CPU uint8 [experts, packed bytes] payload")
+        raise ValueError("resident MK2 expects a CPU uint8 [experts, packed bytes] payload")
     if source.shape[1] != k * width // 2:
-        raise ValueError("Option B MK2 payload has the wrong packed size")
+        raise ValueError("resident MK2 payload has the wrong packed size")
     experts = source.shape[0]
     packed = torch.empty_like(source, memory_format=torch.contiguous_format)
     for begin in range(0, width, band):

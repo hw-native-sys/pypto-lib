@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-namespace optionb {
+namespace resident {
 
 struct DecodeReceipt {
     uint64_t device_begin;
@@ -36,4 +36,4 @@ struct DecodeReceipt {
 
 static_assert(sizeof(DecodeReceipt) == 128);
 
-} // namespace optionb
+} // namespace resident

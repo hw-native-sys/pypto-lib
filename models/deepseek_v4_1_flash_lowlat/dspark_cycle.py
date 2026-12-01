@@ -482,9 +482,9 @@ def check(g):
         assert state.valid == valid
 
 
-def optionb_cycle_plan(full_target=False):
+def resident_cycle_plan(full_target=False):
     """Return ordered stock and native phases at the DSpark layer boundaries."""
-    from models.deepseek_v4_1_flash_lowlat.optionb_native_segments import TARGET
+    from models.deepseek_v4_1_flash_lowlat.resident_native_segments import TARGET
 
     if not full_target:
         return (
@@ -499,17 +499,17 @@ def optionb_cycle_plan(full_target=False):
     return tuple(plan)
 
 
-def run_optionb_cycle_rank(rank, layout, stock_phase, native, *, before_launch, cycle=None, validate_receipts=True):
+def run_resident_cycle_rank(rank, layout, stock_phase, native, *, before_launch, cycle=None, validate_receipts=True):
     """Run the opt-in hybrid cycle on the same HBM and IPC windows as stock.
 
     Each stock phase and native MIX grid settles before ownership passes to
     the next phase. The callback coordinates launch entry across the ranks.
     """
-    from models.deepseek_v4_1_flash_lowlat.optionb_native_runtime import enabled
+    from models.deepseek_v4_1_flash_lowlat.resident_native_runtime import enabled
 
     if not enabled():
-        raise RuntimeError("Set DSPARK_OPTIONB_NATIVE=1 to run a hybrid DSpark cycle")
-    plan = optionb_cycle_plan(layout.get("full_target", False))
+        raise RuntimeError("Set DSPARK_RESIDENT_NATIVE=1 to run a hybrid DSpark cycle")
+    plan = resident_cycle_plan(layout.get("full_target", False))
     stamps = []
     if validate_receipts:
         native.reset()
@@ -524,13 +524,13 @@ def run_optionb_cycle_rank(rank, layout, stock_phase, native, *, before_launch, 
     return stamps, receipts
 
 
-def run_optionb_native_cycle(native, cycle=0, *, enqueue=False):
+def run_resident_native_cycle(native, cycle=0, *, enqueue=False):
     """Launch one complete EP8 Direct-BF16 cycle over resident rank state."""
-    from models.deepseek_v4_1_flash_lowlat.optionb_native_runtime import enabled
-    from models.deepseek_v4_1_flash_lowlat.optionb_native_target import TARGET_RANGE
+    from models.deepseek_v4_1_flash_lowlat.resident_native_runtime import enabled
+    from models.deepseek_v4_1_flash_lowlat.resident_native_target import TARGET_RANGE
 
     if not enabled() or not native.whole:
-        raise RuntimeError("The complete resident cycle requires DSPARK_OPTIONB_NATIVE=1")
+        raise RuntimeError("The complete resident cycle requires DSPARK_RESIDENT_NATIVE=1")
     if enqueue:
         return native.enqueue(TARGET_RANGE, cycle)
     return native.run(TARGET_RANGE, cycle)
