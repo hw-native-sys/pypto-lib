@@ -253,7 +253,7 @@ def _gate_select_routes_block(
 ):
     """Select routes for the rows assigned to this AIV block."""
     worker = pl.tile.get_block_idx()
-    blocks = (active_tokens + GATE_T_TILE - 1) // GATE_T_TILE
+    blocks = (T_PAD + GATE_T_TILE - 1) // GATE_T_TILE
     for block in pl.range(worker, blocks, pl.tile.get_block_num()):
         row = block * GATE_T_TILE
         valid_rows = pl.min(GATE_T_TILE, active_tokens - row)
@@ -459,7 +459,8 @@ def _gate_project(xg_buf: pl.Tensor, gate_w: pl.Tensor, active_tokens: pl.Scalar
     column_tiles = (n_experts + n_tile - 1) // n_tile
     logits = pl.create_tensor([T_PAD, column_tiles * n_tile], dtype=pl.FP32)
     tasks = row_tiles * column_tiles
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="gate_project"):
+    workers = pl.system.available_cluster_count()
+    with pl.spmd(workers, name_hint="gate_project"):
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, tasks, pl.tile.get_block_num()):
             row = block // column_tiles * GATE_M_TILE

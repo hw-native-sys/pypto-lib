@@ -65,7 +65,7 @@ def hc_sinkhorn(
     pre_mix: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
 ):
     """Normalize six HC matrices per worker, keeping all four rows in registers."""
-    tokens = post_mix.shape[0]
+    tokens = pl.tensor.dim(pre_mix, 0)
     padded_rows = pl.tensor.dim(inv_rms, 0)
     inverse_flat = pl.reshape(inv_rms, [1, padded_rows])
     scale_flat = pl.reshape(scale, [1, 3])
@@ -319,11 +319,10 @@ def hc_sinkhorn(
 def hc_project(x_hc: pl.Tensor, function: pl.Tensor, rms_worker_limit: pl.constexpr):
     """Compute FP32 inverse RMS and split-K HC projection coefficients."""
     t_dim = pl.tensor.dim(x_hc, 0)
+    t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
 
-    inv_rms = pl.create_tensor(
-        [((x_hc.shape[0] + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE, 1], dtype=pl.FP32,
-    )
+    inv_rms = pl.create_tensor([t_linear, 1], dtype=pl.FP32)
     rms_blocks = (t_dim + T_TILE - 1) // T_TILE
     rms_workers = pl.max(pl.min(rms_blocks, rms_worker_limit), 1)
     for worker in pl.spmd(rms_workers, name_hint="hc_rms"):
@@ -358,9 +357,7 @@ def hc_linear(
     t_dim = pl.tensor.dim(x_hc, 0)
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
-    mixes_partials = pl.create_tensor(
-        [LINEAR_OK * ((x_hc.shape[0] + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32,
-    )
+    mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
     tasks = ((t_dim + row_tile - 1) // row_tile) * LINEAR_OK
     workers = pl.system.available_cluster_count()
     for worker in pl.spmd(workers, name_hint="hc_linear"):
@@ -418,9 +415,8 @@ def _hc_collapse_rows(
     """Normalize the BF16 collapse and optionally emit the raw collapse and the FP32 input inverse RMS."""
     tokens = pl.tensor.dim(x_hc, 0)
     if outputs == _NORM_COLLAPSED_AND_INV_RMS:
-        inv_rms = pl.create_tensor(
-            [((x_hc.shape[0] + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE, 1], dtype=pl.FP32,
-        )
+        padded = (tokens + LINEAR_T_TILE - 1) // LINEAR_T_TILE * LINEAR_T_TILE
+        inv_rms = pl.create_tensor([padded, 1], dtype=pl.FP32)
     x_flat = pl.reshape(x_hc, [tokens, HC_DIM])
     mix_flat = pl.reshape(pre_mix, [1, tokens * HC_MULT])
     with pl.spmd(

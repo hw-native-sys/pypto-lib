@@ -108,13 +108,29 @@ weight offsets, KV boundaries, residual outputs and completion dependencies.
 Batch windows serialize access to the shared paged-attention scratch buffers.
 K/V parameters are `InOut` throughout the decode call chain.
 
+The decode Q/K/V, output, Gate/Up and Down projections accumulate FP32
+split-K contributions atomically into explicitly seeded destinations. Atomic arrival order can change floating-point rounding,
+including the greedy token for a near-tied logit pair. FP32 residual carry,
+KV layout, Graph parameter directions and the prefill implementation retain
+their existing contracts.
+
 `--layer-graph` selects production forward validation. A single-step forward
-(`--validate-fwd` or `--layer-graph`) restores the same initial KV before each
-replay and fails on any FP32 logits byte difference or greedy token ID mismatch.
-The default is three invocations; `--repeat-runs` controls that count. The
-independent layer-stack reference then starts from the same initial KV.
+(`--validate-fwd` or `--layer-graph`) restores initial KV before each replay,
+requires finite FP32 logits and validates every replay against the first
+with the existing forward tolerance (`rtol=atol=0.05`, no outliers). Sampled
+IDs must match each replay's logits argmax; a different greedy ID is accepted
+only when its reference logit is within that tolerance of the reference maximum.
+It reports logits-byte and greedy-ID changes relative to the first replay. The default is three invocations;
+`--repeat-runs` controls that count. `--strict-repeatability` additionally fails
+on any such change; it is a diagnostic requirement that atomic split-K does
+not guarantee. The independent layer-stack reference starts from the same
+initial KV and checks every saved replay against its logits with the same
+numeric and bounded greedy criteria. Existing golden tolerances, KV updated-slot and untouched-byte
+checks, and fixed serving token references are unchanged. Replay observation
+alone does not establish numerical accuracy or task quality.
+
 `--decode-steps` runs a separate context-growth timing mode when greater than
-one and does not perform the same-state repeatability check.
+one and does not perform same-state replay observation.
 
 Graph compilation requires a PyPTO version containing the boundary alias and
 run-invariant resource-query fixes in [PyPTO #3560](https://github.com/hw-native-sys/pypto/pull/3560).

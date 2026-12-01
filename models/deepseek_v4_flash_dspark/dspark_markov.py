@@ -14,7 +14,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 from pypto.ir import DistributedConfig
 
-from config import DECODE_SEQ, MOE_TOKENS, FLASH as M
+from config import DECODE_SEQ, FP32_NEG_INF, MOE_TOKENS, FLASH as M
 from lm_head import (
     DONE_VALUE,
     GROUP_LOGIT_ROWS,
@@ -75,8 +75,9 @@ MARKOV_ID_PAD = (DSPARK_QUERY_WIDTH + 15) // 16 * 16
 CONFIDENCE_PAD = 8
 GREEDY_ARGMAX_ROWS = 8
 GREEDY_SEGMENT_WIDTH = gcd(VOCAB // GREEDY_ARGMAX_ROWS, 808)
-GREEDY_SEGMENTS = VOCAB // GREEDY_SEGMENT_WIDTH
 GREEDY_TILE = GREEDY_ARGMAX_ROWS * GREEDY_SEGMENT_WIDTH
+GREEDY_PARTIAL_TILE = 16
+GREEDY_REDUCE_TILE = (VOCAB // GREEDY_TILE + 7) // 8 * 8
 MARKOV_PANEL_TILE = gcd(VOCAB, 640)
 MARKOV_PANELS = VOCAB // MARKOV_PANEL_TILE
 MARKOV_PANEL_STRIDE = (MARKOV_PANELS + 7) // 8 * 8
@@ -422,42 +423,58 @@ def first_markov_step(
     confidence_scratch, confidence_tid = markov_confidence(
         head_hidden, markov_embedding, confidence_head_weight, confidence_scratch, batch, step, markov_embedding_tid,
     )
-    with pl.spmd(
-        pl.min(batch, AIV_WORKERS),
-        name_hint="dspark_markov_greedy",
-        deps=[base_logits_ready_tid, confidence_tid, markov_logits_tid],
-    ) as greedy_tid:
-        for request in pl.range(pl.tile.get_block_idx(), batch, AIV_WORKERS):
-            source_row = request * DSPARK_QUERY_WIDTH + step
-            # All eight reduction rows hold neighbouring vocabulary segments.
-            segment_maxima = pl.full([GREEDY_ARGMAX_ROWS, GREEDY_SEGMENTS], dtype=pl.FP32, value=0.0)
-            segment_ids = pl.full([1, GREEDY_SEGMENTS], dtype=pl.INT32, value=0)
-            for tile in pl.range(VOCAB // GREEDY_TILE):
-                vocab_offset = tile * GREEDY_TILE
-                base = pl.slice(base_logits, [1, GREEDY_TILE], [pl.cast(source_row, pl.INDEX), vocab_offset])
-                bias = markov_bias[request : request + 1, vocab_offset : vocab_offset + GREEDY_TILE]
-                scores = pl.reshape(pl.add(base, bias), [GREEDY_ARGMAX_ROWS, GREEDY_SEGMENT_WIDTH])
-                segment = tile * GREEDY_ARGMAX_ROWS
-                segment_maxima[0:1, segment : segment + GREEDY_ARGMAX_ROWS] = pl.reshape(
-                    pl.row_max(scores), [1, GREEDY_ARGMAX_ROWS]
-                )
-                segment_ids[0:1, segment : segment + GREEDY_ARGMAX_ROWS] = pl.reshape(
-                    pl.row_argmax(scores), [1, GREEDY_ARGMAX_ROWS]
-                )
 
-            # The first winning segment followed by its first maximum gives the global tie-break.
-            winning_segment = pl.read(pl.row_argmax(segment_maxima), [0, 0])
-            local_token = pl.read(segment_ids, [0, pl.cast(winning_segment, pl.INDEX)])
-            winning_token = pl.cast(winning_segment * GREEDY_SEGMENT_WIDTH, pl.INT32) + local_token
-            token_row = draft_token_scratch[
-                request : request + 1,
-                0:MARKOV_ID_PAD,
-            ]
+    partial_count = batch * (VOCAB // GREEDY_TILE)
+    partials = pl.create_tensor([partial_count, GREEDY_PARTIAL_TILE], dtype=pl.FP32)
+    base_rows = pl.tensor.dim(base_logits, 0)
+    base_grid = pl.reshape(base_logits, [base_rows * (VOCAB // GREEDY_SEGMENT_WIDTH), GREEDY_SEGMENT_WIDTH])
+    bias_grid = pl.reshape(markov_bias, [batch * (VOCAB // GREEDY_SEGMENT_WIDTH), GREEDY_SEGMENT_WIDTH])
+    available_aivs = pl.system.available_aiv_count()
+    with pl.spmd(
+        pl.min(partial_count, available_aivs), name_hint="dspark_markov_greedy_partials",
+        deps=[base_logits_ready_tid, markov_logits_tid],
+    ) as partials_tid:
+        for partial_idx in pl.range(pl.tile.get_block_idx(), partial_count, pl.tile.get_block_num()):
+            partial_request = partial_idx // (VOCAB // GREEDY_TILE)
+            partial_shard = partial_idx % (VOCAB // GREEDY_TILE)
+            source_row = partial_request * DSPARK_QUERY_WIDTH + step
+            base_begin = source_row * (VOCAB // GREEDY_SEGMENT_WIDTH) + partial_shard * GREEDY_ARGMAX_ROWS
+            bias_begin = partial_request * (VOCAB // GREEDY_SEGMENT_WIDTH) + partial_shard * GREEDY_ARGMAX_ROWS
+            base_tile = base_grid[base_begin:base_begin + GREEDY_ARGMAX_ROWS, :]
+            bias_tile = bias_grid[bias_begin:bias_begin + GREEDY_ARGMAX_ROWS, :]
+            scores = pl.add(base_tile, bias_tile)
+            row_winners = pl.row_argmax(scores)
+            row_scores = pl.full([GREEDY_ARGMAX_ROWS, GREEDY_ARGMAX_ROWS], dtype=pl.FP32, value=FP32_NEG_INF)
+            row_maxima = pl.row_max(scores)
+            row_scores[0:1, :] = pl.reshape(row_maxima, [1, GREEDY_ARGMAX_ROWS])
+            winning_row = pl.cast(pl.read(pl.row_argmax(row_scores), [0, 0]), pl.INDEX)
+            winning_column = pl.read(row_winners, [winning_row, 0])
+            winning_score = pl.read(row_scores, [0, winning_row])
+            partial_token = partial_shard * GREEDY_TILE + winning_row * GREEDY_SEGMENT_WIDTH + winning_column
+            # One aligned row per shard. FP32 represents every vocabulary token ID exactly.
+            partial_row = pl.full([1, GREEDY_PARTIAL_TILE], dtype=pl.FP32, value=0.0)
+            pl.write(partial_row, [0, 0], winning_score)
+            partial_token_i32 = pl.cast(partial_token, pl.INT32)
+            pl.write(partial_row, [0, 1], pl.cast(partial_token_i32, pl.FP32))
+            partials[partial_idx:partial_idx + 1, :] = partial_row
+
+    with pl.spmd(
+        pl.min(batch, available_aivs), name_hint="dspark_markov_greedy",
+        deps=[partials_tid, confidence_tid],
+    ) as greedy_tid:
+        for request in pl.range(pl.tile.get_block_idx(), batch, pl.tile.get_block_num()):
+            shard_scores = pl.full([GREEDY_ARGMAX_ROWS, GREEDY_REDUCE_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
+            for shard in pl.range(VOCAB // GREEDY_TILE):
+                partial = request * (VOCAB // GREEDY_TILE) + shard
+                pl.write(shard_scores, [0, shard], pl.read(partials, [partial, 0]))
+            winning_shard = pl.read(pl.row_argmax(shard_scores), [0, 0])
+            winning_token = pl.cast(0, pl.INT32)
+            if winning_shard < VOCAB // GREEDY_TILE:
+                winning_partial = request * (VOCAB // GREEDY_TILE) + winning_shard
+                winning_token = pl.cast(pl.read(partials, [pl.cast(winning_partial, pl.INDEX), 1]), pl.INT32)
+            token_row = draft_token_scratch[request:request + 1, 0:MARKOV_ID_PAD]
             pl.write(token_row, [0, pl.cast(step, pl.INDEX)], winning_token)
-            draft_token_scratch[
-                request : request + 1,
-                0:MARKOV_ID_PAD,
-            ] = token_row
+            draft_token_scratch[request:request + 1, 0:MARKOV_ID_PAD] = token_row
 
     return greedy_tid
 
@@ -648,6 +665,7 @@ def _distributed_markov_sample(
     logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
+    ROW_CAPACITY: pl.constexpr,
 ):
     head_hidden.bind_dynamic(0, B_DYN)
     num_sampled.bind_dynamic(0, B_DYN)
@@ -675,9 +693,10 @@ def _distributed_markov_sample(
         tp_rank,
         DONE_VALUE,
         final_norm_tid,
-        DRAFT_HEAD_ROWS,
-        DRAFT_HEAD_ROW_TILE,
-        DRAFT_HEAD_GATHER_ROWS,
+        ROW_CAPACITY,
+        ROW_CAPACITY if ROW_CAPACITY < DRAFT_HEAD_ROWS else DRAFT_HEAD_ROW_TILE,
+        gcd(TP_SIZE * ROW_CAPACITY, 64) if ROW_CAPACITY < DRAFT_HEAD_ROWS else DRAFT_HEAD_GATHER_ROWS,
+        ROW_CAPACITY < DRAFT_HEAD_ROWS,
     )
     draft_token_ids, confidence_probs = sample_from_base_logits(
         head_hidden,
@@ -769,6 +788,7 @@ def l3_distributed_markov_sample(
             logits_done,
             rank // TP_SIZE * TP_SIZE,
             rank % TP_SIZE,
+            DRAFT_HEAD_ROWS,
             device=rank,
         )
 

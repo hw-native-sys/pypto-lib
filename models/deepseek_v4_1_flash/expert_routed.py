@@ -1323,7 +1323,11 @@ def _expert_routed_output(
                         recip_bits = pl.reg.shift_lefts(recip_exp, 23, active)
                         recip = pl.reg.interpret_cast(recip_bits, dtype=pl.FP32)
                         normalized = pl.reg.mul(values, recip, active)
-                        encoded = pl.reg.convert(normalized, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+                        # Explicitly clamp to [-448, 448] until A5 CTRL[60] honors saturate=True
+                        # (hw-native-sys/pypto#3603).
+                        normalized = pl.reg.maximums(normalized, -SWIGLU_FP8_MAX, active)
+                        normalized = pl.reg.minimums(normalized, SWIGLU_FP8_MAX, active)
+                        encoded = pl.reg.convert(normalized, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
                         payload_code = pl.reg.interpret_cast(encoded, dtype=pl.INT8)
                         payload_alias = pl.reg.store(payload_flat, offset, value=payload_code)
                         picked = pl.reg.gather_lanes(exponent, code_pick)

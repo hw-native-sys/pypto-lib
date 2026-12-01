@@ -9,21 +9,24 @@
 # ci: no-sim
 """C1A reuse decode attention with HC."""
 
-
 from quant import packed_cache_compare
 
 import pypto.language as pl
 
 
-from config import MOE_TOKENS, CACHE_ROWS_DYN
+from config import CACHE_ROWS_DYN
 from config import (
     FLASH as M, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES,
     COMPRESSED_CACHE_BYTES,
 )
 from hc import hc_head_norm, hc_project, hc_sinkhorn
-from o_proj import o_proj_hc_post
-from qkv_proj_rope import kv_proj, q_proj_rope, qkv_quant, window_publish
-from sparse_attention import DECODE_SHORT_ROWS, gather_decode_attention
+from qkv_proj_rope import (
+    DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE,
+    qkv_quant, q_proj_rope, kv_proj, window_publish,
+)
+from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post
+from sparse_attention import gather_sparse_attention
+
 
 
 # model config
@@ -40,6 +43,7 @@ HC_MULT = M.hc_mult
 HC_DIM = M.hc_dim
 MIX_HC = M.mix_hc
 INDEX_TOPK = M.index_topk
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -74,199 +78,46 @@ def decode_c1a_reuse(
     next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    """Run C1A reuse with shape-dependent scheduling."""
-    return decode_sparse_attention(
-        x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
-        kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        rope_cos, rope_sin, window_slots, window_indices, window_cache,
-        compressed_cache, compressed_indices, output, next_pre_mix, num_tokens,
-        compressed_keys=INDEX_TOPK,
-        attention_rows=pl.tensor.dim(x_hc, 0),
-    )
-
-
-@pl.jit.inline(auto_scope=False)
-def _decode_attention_prefix(
-    x_hc: pl.Tensor,
-    pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[3], pl.FP32],
-    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[T_DYN], pl.INT64],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    num_tokens: pl.Scalar[pl.INT32],
-    query: pl.Tensor,
-    post_mix: pl.Tensor,
-    residual_mix: pl.Tensor,
-    qa_rows: pl.Scalar[pl.INDEX],
-):
-    """Run HC and QKV/window publication; return normalized input and QB activations."""
-    x_norm = pl.create_tensor([x_hc.shape[0], D], dtype=pl.BF16)
-    x_norm = hc_head_norm(x_hc, pre_mix, attn_norm_weight, x_norm, worker_limit=64)
+    tokens = pl.tensor.dim(x_hc, 0)
+    x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    hc_head_norm(x_hc, pre_mix, attn_norm_weight, x_norm, worker_limit=64)
     inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64)
+    post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
+    residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
 
-    qr = pl.create_tensor([x_hc.shape[0], Q_LORA], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([x_hc.shape[0], HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=80)
-    qb_payload, qb_scales = q_proj_rope(
+    qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
+    query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
+    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
+    q_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
         wq_b, wq_b_scale,
         rope_cos, rope_sin,
-        pl.slice(qr, [qa_rows, Q_LORA], [0, 0]), query,
-        num_tokens, qa_worker_limit=32, qb_worker_limit=32,
-        padded_rows=proj_payload_padded_rows,
-        qa_row_tile=80, qb_row_tile=80,
+        qr, query,
+        num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
+        DECODE_Q_M_TILE, 256, 128, 32,
     )
-    kv_projection = kv_proj(
+    kv_proj(
         proj_payload, proj_scales,
         wkv, wkv_scale,
-        kv_projection, num_tokens, worker_limit=32, row_tile=80,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
         num_tokens,
     )
-    return x_norm, qb_payload, qb_scales
-
-
-@pl.jit.inline(auto_scope=False)
-def _decode_attention_output(
-    query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor,
-    compressed_indices: pl.Tensor, compressed: pl.Tensor, sink: pl.Tensor,
-    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor,
-    wo_b_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    rope_cos: pl.Tensor, rope_sin: pl.Tensor, residual: pl.Tensor,
-    post_mix: pl.Tensor, residual_mix: pl.Tensor, output: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr, attention_rows: pl.Scalar[pl.INDEX],
-):
-    """Attend to the selected cache rows and project back into the residual streams."""
-    attn_out = pl.create_tensor([attention_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    gather_decode_attention(
-        query, window_indices, window, compressed_indices, compressed, sink, attn_out, num_tokens,
-        compressed_keys=compressed_keys, rows=attention_rows,
+    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    gather_sparse_attention(
+        query, window_indices, window_cache, compressed_indices, compressed_cache,
+        attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
     )
-    projected_output = pl.reshape(output, [query.shape[0], HC_MULT, D])
-    _hidden, _ready = o_proj_hc_post(
-        attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos[:attention_rows, :], rope_sin[:attention_rows, :],
-        residual, post_mix, residual_mix, projected_output, num_tokens, oa_row_tile=80, ob_row_tile=128,
-    )
-
-
-@pl.jit.inline(auto_scope=False)
-def decode_sparse_attention_graph(
-    x_hc: pl.Tensor,
-    pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[3], pl.FP32],
-    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[T_DYN], pl.INT64],
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed_cache: pl.Tensor,
-    compressed_indices: pl.Tensor,
-    output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    num_tokens: pl.Scalar[pl.INT32],
-    compressed_keys: pl.constexpr,
-):
-    """Record the attention schedule for the active row count."""
-    if num_tokens <= DECODE_SHORT_ROWS:
-        with pl.graph("decode_sparse_attention_short"):
-            decode_sparse_attention(
-                pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D]), pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base,
-                attn_norm_weight, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
-                attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin, window_slots, window_indices,
-                window_cache, compressed_cache, compressed_indices, output, next_pre_mix, num_tokens,
-                compressed_keys, DECODE_SHORT_ROWS,
-            )
-    else:
-        with pl.graph("decode_sparse_attention"):
-            decode_sparse_attention(
-                pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D]), pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base,
-                attn_norm_weight, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
-                attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin, window_slots, window_indices,
-                window_cache, compressed_cache, compressed_indices, output, next_pre_mix, num_tokens,
-                compressed_keys, MOE_TOKENS,
-            )
-
-
-@pl.jit.inline(auto_scope=False)
-def decode_sparse_attention(
-    x_hc: pl.Tensor,
-    pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[3], pl.FP32],
-    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[T_DYN], pl.INT64],
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed_cache: pl.Tensor,
-    compressed_indices: pl.Tensor,
-    output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    num_tokens: pl.Scalar[pl.INT32],
-    compressed_keys: pl.constexpr, attention_rows: pl.Scalar[pl.INDEX],
-):
-    post_mix = pl.create_tensor([x_hc.shape[0], HC_MULT], dtype=pl.FP32)
-    residual_mix = pl.create_tensor([x_hc.shape[0], HC_MULT, HC_MULT], dtype=pl.FP32)
-    query = pl.create_tensor([x_hc.shape[0], LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    _prefix = _decode_attention_prefix(
-        x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, wq_a_scale,
-        q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix, qa_rows=attention_rows,
-    )
-    _decode_attention_output(
-        query, window_indices, window_cache, compressed_indices, compressed_cache, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
-        x_hc, post_mix, residual_mix, output, num_tokens, compressed_keys, attention_rows,
+    o_proj_hc_post(
+        attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+        x_hc, post_mix, residual_mix, output, num_tokens,
+        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
     )
     return output
 

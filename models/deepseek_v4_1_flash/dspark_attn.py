@@ -16,23 +16,19 @@ import torch
 
 from quant import packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
 
-from decode_c1a_reuse import _decode_attention_prefix
 from config import (
     DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
-    BLOCK_SIZE, WINDOW_CACHE_BYTES,
+    WINDOW_CACHE_BYTES,
 )
-from o_proj import o_proj_hc_post
-from qkv_proj_rope import (
-    KV_N_TILE, PROJ_M_TILE, _proj_kv_tile_pypto, golden_rope_interleave, norm_rope_publish,
-)
+from hc import hc_head_norm, hc_project, hc_sinkhorn
+from o_proj import DSPARK_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post
+from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE, qkv_quant, q_proj_rope, kv_proj, window_publish
+from qkv_proj_rope import golden_rope_interleave
 from quant import quantize_mxfp8_cache
 from rmsnorm import golden_rms_norm
 
 
 # Dynamic shape variables.
-QUERY_HEAD_ROWS = pl.dynamic("DSPARK_QUERY_HEAD_ROWS")
-OUTPUT_HEAD_ROWS = pl.dynamic("DSPARK_OUTPUT_HEAD_ROWS")
-CACHE_ROWS = pl.dynamic("DSPARK_WINDOW_CACHE_ROWS")
 CONTEXT_T_DYN = pl.dynamic("DSPARK_CONTEXT_T_DYN")
 CONTEXT_PAYLOAD_T_DYN = pl.dynamic("DSPARK_CONTEXT_PAYLOAD_T_DYN")
 CONTEXT_SCALE_T_DYN = pl.dynamic("DSPARK_CONTEXT_SCALE_T_DYN")
@@ -59,11 +55,11 @@ QUERY_HEAD_TILE = 64
 
 @pl.jit.incore(level=pl.Level.AIC)
 def dspark_cube(
-    q: pl.Tensor[[QUERY_HEAD_ROWS, HEAD_DIM], pl.BF16],
-    cache: pl.Tensor[[CACHE_ROWS, WINDOW_CACHE_BYTES], pl.UINT8],
-    ids: pl.Tensor[[MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
-    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
-    out: pl.Out[pl.Tensor[[OUTPUT_HEAD_ROWS, HEAD_DIM], pl.BF16]],
+    q: pl.Tensor,
+    cache: pl.Tensor,
+    ids: pl.Tensor,
+    sink: pl.Tensor,
+    out: pl.Out[pl.Tensor],
     n: pl.Scalar[pl.INT32],
     heads: pl.Scalar[pl.INT32],
 ):
@@ -78,7 +74,7 @@ def dspark_cube(
     pl.system.aic_initialize_pipe(v_peer, dir_mask=1, slot_size=65536, slot_num=1, id=3)
     # Each mixed worker owns a cyclic sequence of query tokens.
     worker = pl.tile.get_block_idx()
-    stride = pl.tile.get_block_num()
+    stride = pl.max(1, pl.min(n, 32))
     for token in pl.range(worker, n, stride):
         query = pl.tile.load(q, [token * QUERY_HEAD_TILE, 0], [QUERY_HEAD_TILE, HEAD_DIM], target_memory=pl.Mem.Mat)
         # Keep all three K64 panels in L1 through their corresponding PV products.
@@ -200,11 +196,11 @@ def _dspark_publish_kv(
 
 @pl.jit.incore(level=pl.Level.AIV)
 def dspark_vector(
-    q: pl.Tensor[[QUERY_HEAD_ROWS, HEAD_DIM], pl.BF16],
-    cache: pl.Tensor[[CACHE_ROWS, WINDOW_CACHE_BYTES], pl.UINT8],
-    ids: pl.Tensor[[MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
-    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
-    out: pl.Out[pl.Tensor[[OUTPUT_HEAD_ROWS, HEAD_DIM], pl.BF16]],
+    q: pl.Tensor,
+    cache: pl.Tensor,
+    ids: pl.Tensor,
+    sink: pl.Tensor,
+    out: pl.Out[pl.Tensor],
     n: pl.Scalar[pl.INT32],
     heads: pl.Scalar[pl.INT32],
 ):
@@ -219,7 +215,7 @@ def dspark_vector(
     pl.system.aiv_initialize_pipe(v_buf, dir_mask=1, slot_size=65536, slot_num=1, id=3)
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
-    stride = pl.tile.get_block_num()
+    stride = pl.max(1, pl.min(n, 32))
     # Convert the 128 nonnegative E4M3FN encodings once per worker.
     pairs = pl.tile.create([1, 64], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
     code_pairs = pl.reshape(pairs, [64])
@@ -381,11 +377,11 @@ def dspark_vector(
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def dspark_group(
-    q: pl.Tensor[[QUERY_HEAD_ROWS, HEAD_DIM], pl.BF16],
-    cache: pl.Tensor[[CACHE_ROWS, WINDOW_CACHE_BYTES], pl.UINT8],
-    ids: pl.Tensor[[MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
-    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
-    out: pl.Out[pl.Tensor[[OUTPUT_HEAD_ROWS, HEAD_DIM], pl.BF16]],
+    q: pl.Tensor,
+    cache: pl.Tensor,
+    ids: pl.Tensor,
+    sink: pl.Tensor,
+    out: pl.Out[pl.Tensor],
     n: pl.Scalar[pl.INT32],
     heads: pl.Scalar[pl.INT32],
 ):
@@ -400,13 +396,12 @@ def dspark_attention(
     cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     indices: pl.Tensor[[MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
     sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    output: pl.Tensor,
+    output: pl.Tensor[[MOE_TOKENS, LOCAL_H * HEAD_DIM], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
-    rows: pl.Scalar[pl.INDEX],
 ):
     if LOCAL_H < QUERY_HEAD_TILE:
         padded_query = pl.create_tensor([MOE_TOKENS, QUERY_HEAD_TILE * HEAD_DIM], dtype=pl.BF16)
-        for row in pl.spmd(rows, name_hint="dspark_pad_heads"):
+        for row in pl.spmd(num_tokens, name_hint="dspark_pad_heads"):
             padded = pl.full([1, QUERY_HEAD_TILE * HEAD_DIM], dtype=pl.BF16, value=0.0)
             active_query = query[row : row + 1, :]
             padded[:, :LOCAL_H * HEAD_DIM] = active_query
@@ -416,9 +411,9 @@ def dspark_attention(
         query_heads = pl.reshape(query, [MOE_TOKENS * QUERY_HEAD_TILE, HEAD_DIM])
     cache_row_count = pl.tensor.dim(cache, 0) * 128
     cache_rows = pl.reshape(cache, [cache_row_count, WINDOW_CACHE_BYTES])
-    output_heads = pl.reshape(output, [pl.tensor.dim(output, 0) * LOCAL_H, HEAD_DIM])
+    output_heads = pl.reshape(output, [MOE_TOKENS * LOCAL_H, HEAD_DIM])
     sink_heads = pl.reshape(sink, [1, LOCAL_H])
-    workers = pl.system.available_cluster_count()
+    workers = pl.max(1, pl.min(num_tokens, 32))
     with pl.spmd(workers, name_hint="dspark_attention"):
         dspark_group(query_heads, cache_rows, indices, sink_heads, output_heads, num_tokens, LOCAL_H)
 
@@ -434,23 +429,23 @@ def dspark_context_kv(
     rope_sin: pl.Tensor,
     context_slots: pl.Tensor,
     window_cache: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
+    tokens: pl.Scalar[pl.INT32],
+    m_tile: pl.constexpr,
 ):
     """Project shared quantized context inputs through one layer's own weights."""
-    tokens = pl.tensor.dim(context_slots, 0)
-    projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    cache_rows = pl.tensor.dim(window_cache, 0) * BLOCK_SIZE
-    flat_cache = pl.reshape(window_cache, [cache_rows, WINDOW_CACHE_BYTES])
-    scale_bytes = kv_input_scales[0]
-    with pl.graph("dspark_draft_context_kv"):
-        _proj_kv_tile_pypto(
-            kv_input_payload, wkv, scale_bytes, wkv_scale, projected, num_tokens,
-            worker_limit=32, m_tile=PROJ_M_TILE, n_tile=KV_N_TILE, k_tile=256, prefetch_four_panels=False,
-        )
-        with pl.spmd(pl.system.available_aiv_count(), name_hint="norm_rope_pub_win"):
-            _published = norm_rope_publish(
-                projected, kv_norm_weight, rope_cos, rope_sin, context_slots, flat_cache, num_tokens,
-            )
+    capacity = pl.tensor.dim(context_slots, 0)
+    projected = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+    if m_tile == KV_BALANCED_M_TILE and pl.system.available_cluster_count() < 32:
+        projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
+                            m_tile=PROJ_M_TILE, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
+    else:
+        projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
+                            m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
+    window_publish(
+        projected, kv_norm_weight, rope_cos, rope_sin,
+        context_slots, window_cache,
+        tokens,
+    )
     return window_cache
 
 
@@ -476,7 +471,7 @@ def dspark_context_kv_test(
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
     dspark_context_kv(
         kv_input_payload, kv_input_scales, wkv, wkv_scale,
-        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], num_tokens,
+        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], num_tokens, PROJ_M_TILE,
     )
     return window_cache
 
@@ -510,25 +505,48 @@ def dspark_attn(
     attention_pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
     attention_hidden: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
-    attention_rows: pl.Scalar[pl.INDEX],
 ):
     """Run HC pre-mix, query attention, output projection, and HC post."""
+    window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
+    normalized_attention = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
+    hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, normalized_attention, worker_limit=64)
+    inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64)
+
     post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
+    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
+    proj_payload, proj_scales, proj_rows = qkv_quant(normalized_attention, num_tokens, row_tile=80)
+    qr = pl.create_tensor([MOE_TOKENS, Q_LORA], dtype=pl.BF16)
     q = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    _prefix = _decode_attention_prefix(
-        x_hc, incoming_pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a,
-        wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache, attention_pre_mix, num_tokens, q, post_mix, residual_mix, qa_rows=attention_rows,
+    q_proj_rope(
+        proj_payload, proj_scales,
+        wq_a, wq_a_scale, q_norm_weight,
+        wq_b, wq_b_scale,
+        rope_cos, rope_sin,
+        qr, q,
+        num_tokens, 80, 64, 256, 32, 80, 256, 128, 32,
     )
-    attention_output = pl.create_tensor([attention_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens, attention_rows)
+    kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
+    kv_proj(
+        proj_payload, proj_scales,
+        wkv, wkv_scale,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
+    )
+    window_publish(
+        kv_projection, kv_norm_weight, rope_cos, rope_sin,
+        window_slots, window_cache,
+        num_tokens,
+    )
+    attention_output = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens)
 
-    hidden, _ready = o_proj_hc_post(
-        attention_output, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos[:attention_rows, :], rope_sin[:attention_rows, :],
-        x_hc, post_mix, residual_mix, attention_hidden, num_tokens, oa_row_tile=80, ob_row_tile=128,
+    o_proj_hc_post(
+        attention_output, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+        x_hc, post_mix, residual_mix, attention_hidden, num_tokens,
+        DSPARK_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DSPARK_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
     )
-    return hidden, attention_pre_mix, window_cache
+
+    return attention_hidden, attention_pre_mix, window_cache
 
 
 @pl.jit(auto_scope=False)
@@ -562,7 +580,6 @@ def l2_dspark_attn(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     """Dispatch the production DSpark attention composition."""
-    window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     return dspark_attn(
         x_hc, incoming_pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
@@ -571,7 +588,7 @@ def l2_dspark_attn(
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         rope_cos, rope_sin, window_slots, window_indices, window_cache,
         attention_pre_mix, attention_hidden,
-        num_tokens, MOE_TOKENS,
+        num_tokens,
     )
 
 

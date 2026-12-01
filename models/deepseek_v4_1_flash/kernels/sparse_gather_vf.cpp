@@ -1128,19 +1128,6 @@ void simulate_attention(__gm__ int64_t* args) {
     }
 }
 #endif
-
-#if !defined(SPARSE_COMPACT_PLAN) && !defined(__CPU_SIM)
-__aicore__ inline bool split_queries(__gm__ int64_t* args, int parts) {
-    const int mode = args[ARG_BALANCED];
-    if (mode >= 0) return mode != 0;
-    // A recorded gather decides on each launch from the live rows and assigned blocks.
-    const int workers = get_block_num(args);
-    const int tokens = args[ARG_TOKENS];
-    const int whole_waves = ((tokens + workers - 1) / workers) * parts;
-    const int split_waves = (tokens * parts + workers - 1) / workers;
-    return whole_waves - split_waves >= 3;
-}
-#endif
 }  // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
@@ -1162,7 +1149,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         attend_cube<5, false>(args);
     }
 #else
-    if (split_queries(args, parts)) {
+    if (args[ARG_BALANCED]) {
         if (parts == 5) attend_cube<5, true>(args);
         else attend_cube<0, true>(args);
     } else {
@@ -1187,7 +1174,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         attend_vector<5, false>(args);
     }
 #else
-    if (split_queries(args, parts)) {
+    if (args[ARG_BALANCED]) {
         if (parts == 5) attend_vector<5, true>(args);
         else attend_vector<0, true>(args);
         const int boundary = get_block_idx(args) + 1;

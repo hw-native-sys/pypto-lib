@@ -212,6 +212,7 @@ def project_lm_head_rows(
     OUTPUT_ROWS: pl.constexpr,
     ROW_TILE: pl.constexpr,
     GATHER_ROWS: pl.constexpr,
+    SKIP_EMPTY_OWNERS: pl.constexpr,
 ) -> tuple[
     pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
     pl.Scalar[pl.TASK_ID],
@@ -220,6 +221,9 @@ def project_lm_head_rows(
     # Scratch is allocated just outside the scope that first writes it: a
     # create_tensor inside a pl.at yields a tile, not a GM tensor view.
     selected_hidden = pl.create_tensor([OUTPUT_ROWS, D], dtype=pl.BF16)
+    if SKIP_EMPTY_OWNERS:
+        owner_header = pl.create_tensor([1, 16], dtype=pl.BF16)
+        owner_flags = pl.create_tensor([TP_SIZE], dtype=pl.INT32)
 
     # Publish this card's logit rows into every group member's window slot: the
     # window holds one slot per group member and each card writes only its own,
@@ -249,8 +253,25 @@ def project_lm_head_rows(
                 source_row = pl.cast(safe_raw, target_type=pl.INDEX)
                 selected_hidden[row : row + 1, :] = hidden_states[source_row : source_row + 1, :]
 
+        if SKIP_EMPTY_OWNERS:
+            if blk == OUTPUT_ROWS // PUSH_ROW_TILE - 1:
+                has_logit = pl.cast(0, pl.INT32)
+                for header_i in pl.range(OUTPUT_ROWS):
+                    if pl.read(logit_row_indices, [header_i]) >= 0:
+                        has_logit = pl.cast(1, pl.INT32)
+                header = pl.full([1, 16], dtype=pl.FP32, value=0.0)
+                pl.write(header, [0, 0], pl.cast(has_logit, pl.FP32))
+                owner_header[0:1, :] = pl.cast(header, pl.BF16)
+
         # Self-target rides the same put; put drains before the notify issues.
         for peer_tp in pl.range(TP_SIZE):
+            if SKIP_EMPTY_OWNERS:
+                if blk == OUTPUT_ROWS // PUSH_ROW_TILE - 1:
+                    header_row = TP_SIZE * OUTPUT_ROWS + tp_rank
+                    pld.tensor.put(
+                        dst=hidden_window, peer=group_base + peer_tp, src=owner_header,
+                        dst_offsets=[header_row, 0], src_offsets=[0, 0], shape=[1, 16],
+                    )
             pld.tensor.put(
                 dst=hidden_window,
                 peer=group_base + peer_tp,
@@ -286,6 +307,14 @@ def project_lm_head_rows(
                     cmp=pld.WaitCmp.Ge,
                 )
 
+        if SKIP_EMPTY_OWNERS:
+            for flag_owner in pl.range(TP_SIZE):
+                flag_row = TP_SIZE * OUTPUT_ROWS + flag_owner
+                flag_bits = pl.load(hidden_window, [flag_row, 0], [1, 16])
+                flag_words = pl.reinterpret_view(flag_bits, pl.INT32)
+                flag = pl.read(flag_words, [0, 0])
+                pl.write(owner_flags, [flag_owner], flag)
+
     # Window -> matmul operand: a local copy split over k-tiles. Keeps the matmul's
     # auto-dep on owner_hiddens.
     owner_hiddens, _dgather_tid = gather_head_hidden(
@@ -311,23 +340,36 @@ def project_lm_head_rows(
             mm_o0 = mm_ob * FUSED_VOCAB_TILE
             for mm_rb in pl.range((TP_SIZE * OUTPUT_ROWS) // ROW_TILE):
                 mm_r0 = mm_rb * ROW_TILE
-                mm_acc = pl.create_tensor([ROW_TILE, FUSED_VOCAB_TILE], dtype=pl.FP32)
-                for mm_kb in pl.pipeline(0, D // FUSED_K_TILE, stage=2):
-                    mm_k0 = mm_kb * FUSED_K_TILE
-                    mm_hidden_tile = owner_hiddens[mm_r0 : mm_r0 + ROW_TILE, mm_k0 : mm_k0 + FUSED_K_TILE]
-                    mm_weight_tile = lm_head_weight[mm_o0 : mm_o0 + FUSED_VOCAB_TILE, mm_k0 : mm_k0 + FUSED_K_TILE]
-                    mm_acc = pl.matmul_acc(mm_acc, mm_hidden_tile, mm_weight_tile, b_trans=True, init_cond=(mm_kb == 0))
+                mm_owner = mm_r0 // OUTPUT_ROWS
+                mm_active = pl.cast(1, pl.INT32)
+                if SKIP_EMPTY_OWNERS:
+                    mm_active = pl.read(owner_flags, [mm_owner])
+                if mm_active != 0:
+                    mm_acc = pl.create_tensor([ROW_TILE, FUSED_VOCAB_TILE], dtype=pl.FP32)
+                    for mm_kb in pl.pipeline(0, D // FUSED_K_TILE, stage=2):
+                        mm_k0 = mm_kb * FUSED_K_TILE
+                        mm_hidden_tile = owner_hiddens[mm_r0 : mm_r0 + ROW_TILE, mm_k0 : mm_k0 + FUSED_K_TILE]
+                        mm_weight_tile = lm_head_weight[mm_o0 : mm_o0 + FUSED_VOCAB_TILE, mm_k0 : mm_k0 + FUSED_K_TILE]
+                        mm_acc = pl.matmul_acc(mm_acc, mm_hidden_tile, mm_weight_tile, b_trans=True, init_cond=(mm_kb == 0))
 
-                # Map the lane's first row to its owner and local row offset.
-                for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                    mm_shard = pl.aiv_shard(mm_acc)
-                    group_row = mm_r0 + aiv_id * lane_rows
-                    owner_tp = group_row // OUTPUT_ROWS
-                    owner_r0 = group_row % OUTPUT_ROWS
-                    if aiv_id * lane_rows < ROW_TILE:
+                    # Map the lane's first row to its owner and local row offset.
+                    for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                        mm_shard = pl.aiv_shard(mm_acc)
+                        group_row = mm_r0 + aiv_id * lane_rows
+                        owner_tp = group_row // OUTPUT_ROWS
+                        owner_r0 = group_row % OUTPUT_ROWS
+                        if aiv_id * lane_rows < ROW_TILE:
+                            pld.tensor.remote_store(
+                                mm_shard, logits_window, group_base + owner_tp,
+                                [owner_r0, vocab_base + mm_o0],
+                            )
+                else:
+                    for empty_lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                        empty_logits = pl.full([lane_rows, FUSED_VOCAB_TILE], dtype=pl.FP32, value=0.0)
+                        empty_row = mm_r0 % OUTPUT_ROWS + empty_lane * lane_rows
                         pld.tensor.remote_store(
-                            mm_shard, logits_window, group_base + owner_tp,
-                            [owner_r0, vocab_base + mm_o0],
+                            empty_logits, logits_window, group_base + mm_owner,
+                            [empty_row, vocab_base + mm_o0],
                         )
 
         # Ragged tail: its own matmul on one block; the accumulator is already
@@ -338,27 +380,40 @@ def project_lm_head_rows(
                 mm_tail_o0 = VOCAB_FULL_TILES * FUSED_VOCAB_TILE
                 for tail_rb in pl.range((TP_SIZE * OUTPUT_ROWS) // ROW_TILE):
                     tail_r0 = tail_rb * ROW_TILE
-                    tail_acc = pl.create_tensor([ROW_TILE, VOCAB_TAIL], dtype=pl.FP32)
-                    for tail_kb in pl.pipeline(0, D // FUSED_K_TILE, stage=2):
-                        tail_k0 = tail_kb * FUSED_K_TILE
-                        tail_hidden_tile = owner_hiddens[
-                            tail_r0 : tail_r0 + ROW_TILE, tail_k0 : tail_k0 + FUSED_K_TILE
-                        ]
-                        tail_weight_tile = lm_head_weight[
-                            mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL,
-                            tail_k0 : tail_k0 + FUSED_K_TILE,
-                        ]
-                        tail_acc = pl.matmul_acc(tail_acc, tail_hidden_tile, tail_weight_tile, b_trans=True, init_cond=(tail_kb == 0))
+                    tail_owner = tail_r0 // OUTPUT_ROWS
+                    tail_active = pl.cast(1, pl.INT32)
+                    if SKIP_EMPTY_OWNERS:
+                        tail_active = pl.read(owner_flags, [tail_owner])
+                    if tail_active != 0:
+                        tail_acc = pl.create_tensor([ROW_TILE, VOCAB_TAIL], dtype=pl.FP32)
+                        for tail_kb in pl.pipeline(0, D // FUSED_K_TILE, stage=2):
+                            tail_k0 = tail_kb * FUSED_K_TILE
+                            tail_hidden_tile = owner_hiddens[
+                                tail_r0 : tail_r0 + ROW_TILE, tail_k0 : tail_k0 + FUSED_K_TILE
+                            ]
+                            tail_weight_tile = lm_head_weight[
+                                mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL,
+                                tail_k0 : tail_k0 + FUSED_K_TILE,
+                            ]
+                            tail_acc = pl.matmul_acc(tail_acc, tail_hidden_tile, tail_weight_tile, b_trans=True, init_cond=(tail_kb == 0))
 
-                    for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                        tail_shard = pl.aiv_shard(tail_acc)
-                        group_row = tail_r0 + aiv_id * lane_rows
-                        owner_tp = group_row // OUTPUT_ROWS
-                        owner_r0 = group_row % OUTPUT_ROWS
-                        if aiv_id * lane_rows < ROW_TILE:
+                        for aiv_id in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                            tail_shard = pl.aiv_shard(tail_acc)
+                            group_row = tail_r0 + aiv_id * lane_rows
+                            owner_tp = group_row // OUTPUT_ROWS
+                            owner_r0 = group_row % OUTPUT_ROWS
+                            if aiv_id * lane_rows < ROW_TILE:
+                                pld.tensor.remote_store(
+                                    tail_shard, logits_window, group_base + owner_tp,
+                                    [owner_r0, vocab_base + mm_tail_o0],
+                                )
+                    else:
+                        for empty_lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                            empty_tail_logits = pl.full([lane_rows, VOCAB_TAIL], dtype=pl.FP32, value=0.0)
+                            empty_tail_row = tail_r0 % OUTPUT_ROWS + empty_lane * lane_rows
                             pld.tensor.remote_store(
-                                tail_shard, logits_window, group_base + owner_tp,
-                                [owner_r0, vocab_base + mm_tail_o0],
+                                empty_tail_logits, logits_window, group_base + tail_owner,
+                                [empty_tail_row, vocab_base + mm_tail_o0],
                             )
 
         # Notify folded into the push: each block signals every peer after its own
@@ -464,7 +519,7 @@ def lm_head(
         hidden_states, lm_head_weight, logit_row_indices, logits,
         hidden_window, hidden_done, logits_window, logits_done,
         group_base, tp_rank, done_epoch, hidden_ready_tid,
-        MAX_LOGIT_ROWS, MM_ROW_TILE, HIDDEN_GATHER_ROW_TILE,
+        MAX_LOGIT_ROWS, MM_ROW_TILE, HIDDEN_GATHER_ROW_TILE, False,
     )
 
 

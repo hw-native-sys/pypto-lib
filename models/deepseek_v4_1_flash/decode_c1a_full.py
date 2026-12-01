@@ -15,12 +15,17 @@ import pypto.language as pl
 
 from quant import pack_quantized_cache, unpack_quantized_cache
 
+from qkv_proj_rope import (
+    DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE,
+    qkv_quant, q_proj_rope, kv_proj, window_publish,
+)
 from decode_indexer import (
     c1a_index, golden_select_qli, prepare_score_metadata, select_qli,
     publish_index_rows, project_index_key,
 )
-from sparse_attention import DECODE_SHORT_ROWS
-from decode_c1a_reuse import _decode_attention_output, _decode_attention_prefix
+from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post
+from sparse_attention import gather_sparse_attention
+from hc import hc_project, hc_sinkhorn, hc_head_norm
 from config import CACHE_ROWS_DYN
 from config import (
     INDEX_CACHE_GROUP, FLASH as M, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN,
@@ -44,6 +49,7 @@ MIX_HC = M.mix_hc
 INDEX_H = M.index_n_heads
 INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -95,17 +101,37 @@ def decode_c1a_full(
     next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
 ):
+    metadata = prepare_score_metadata(request_ids, compressed_lens, num_tokens)
     tokens = pl.tensor.dim(x_hc, 0)
+    x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    hc_head_norm(x_hc, pre_mix, attn_norm_weight, x_norm, worker_limit=64)
+    inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
+    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
+    qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    metadata = prepare_score_metadata(request_ids, compressed_lens, num_tokens)
-    normalized_input, qb_payload, qb_scales = _decode_attention_prefix(
-        x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, wq_a_scale,
-        q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix, qa_rows=num_tokens,
+    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
+    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
+    qb_payload, qb_scales = q_proj_rope(
+        proj_payload, proj_scales,
+        wq_a, wq_a_scale, q_norm_weight,
+        wq_b, wq_b_scale,
+        rope_cos, rope_sin,
+        qr, query,
+        num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
+        DECODE_Q_M_TILE, 256, 128, 32,
     )
-    x_norm = pl.reshape(normalized_input, [tokens, D])
+    kv_proj(
+        proj_payload, proj_scales,
+        wkv, wkv_scale,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
+    )
+    window_publish(
+        kv_projection, kv_norm_weight, rope_cos, rope_sin,
+        window_slots, window_cache,
+        num_tokens,
+    )
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
         x_norm, compressor_wkv, projected, num_tokens,
@@ -136,14 +162,15 @@ def decode_c1a_full(
         topk_indices, pool_block_ids, pool_block_counts,
         num_tokens, True, False,
     )
-    attention_rows = tokens
-    if num_tokens <= DECODE_SHORT_ROWS:
-        attention_rows = pl.min(tokens, DECODE_SHORT_ROWS)
-    _decode_attention_output(
-        query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
-        x_hc, post_mix, residual_mix, output, num_tokens, compressed_keys=INDEX_TOPK,
-        attention_rows=attention_rows,
+    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    gather_sparse_attention(
+        query, window_indices, window_cache, topk_indices, compressed_cache,
+        attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
+    )
+    o_proj_hc_post(
+        attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+        x_hc, post_mix, residual_mix, output, num_tokens,
+        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
     )
     return output
 

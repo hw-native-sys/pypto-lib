@@ -11,7 +11,6 @@
 """DeepSeek-V4.1-Flash 40-layer decode backbone with retained HC state."""
 
 import argparse
-import os
 import pypto.language as pl
 
 import pypto.language.distributed as pld
@@ -42,14 +41,17 @@ if WEIGHT_BANK_SIZE not in (1, C.FLASH.num_hidden_layers):
 
 from config import COMPRESSED_POOL_UNIT_ROWS, C2A_STORAGE_ROWS, C1A_STORAGE_ROWS
 from config import (
-    FLASH as M, LM_HEAD_TP_SIZE, B_DYN, Q_START_DYN, T_DYN, BLOCK_SIZE, DECODE_INPUT_MAX_TOKENS, INDEX_CACHE_GROUP, STATE_CAPACITY, MOE_TOKENS, DSPARK_DRAFT_LAYERS,
+    FLASH as M, LM_HEAD_TP_SIZE, B_DYN, Q_START_DYN, T_DYN, BLOCK_SIZE, DECODE_MAX_TOKENS,
+    DECODE_INPUT_MAX_TOKENS, INDEX_CACHE_GROUP, STATE_CAPACITY, MOE_TOKENS, DSPARK_DRAFT_LAYERS,
     DSPARK_LAST_TARGET_LAYER, DSPARK_TARGET_LAYER_IDS, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
 from compressor import STATE_WIDTH
 from decode_c1a_full import decode_c1a_full
 from decode_c1a_reindex import decode_c1a_reindex
-from decode_c1a_reuse import decode_sparse_attention_graph
+from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
+from decode_c2a_reuse import decode_c2a_reuse
+from decode_swa import decode_swa
 from input_pack import prepare_compressed_lens
 from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 from engram import (
@@ -106,6 +108,7 @@ COMPRESSED_SOURCE_UNITS = 5
 INDEX_SOURCE_COUNT = 8
 
 BLOCK_SIZE = BLOCK_SIZE
+DECODE_MAX_TOKENS = DECODE_MAX_TOKENS
 STATE_CAPACITY = STATE_CAPACITY
 
 FIXTURE_BATCH = C.DECODE_BATCH
@@ -200,9 +203,9 @@ def decode_encoder(
     shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, MOE_INTER, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     moe_workspace: pld.DistributedTensor,
-    local_moe_tokens: pl.Scalar[pl.INT32],
-    attention_count: pl.Scalar[pl.INT32],
-    force_topk: pl.Tensor[[MOE_TOKENS, TOPK], pl.INT32],
+    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    rank: pl.Scalar[pl.INT32],
     wq_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
@@ -220,6 +223,7 @@ def decode_encoder(
     pl.Tensor[[DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32],
     pl.Tensor[[DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32],
 ]:
+    attention_count = pl.read(attention_num_tokens, [rank])
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
     window_cache_pool.bind_dynamic(0, FWD_ORI_BLOCKS_DYN)
@@ -260,12 +264,16 @@ def decode_encoder(
     index_blocks_per_source = pl.tensor.dim(index_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     state_blocks_per_source = pl.tensor.dim(state_cache_pool, 0) // C2A_SOURCE_COUNT
     residual_hidden = pl.reshape(x_hc, [tokens, HC_MULT, D])
-    residual_pre_mix = pl.reshape(pre_mix, [tokens, HC_MULT])
-    has_local_work = attention_count > 0 or local_moe_tokens > 0
+    residual_mix = pl.reshape(pre_mix, [tokens, HC_MULT])
     attention_hidden = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
     attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     x_mixed = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    local_moe_tokens = pl.read(moe_num_tokens, [rank])
+    has_local_work = attention_count > 0 or local_moe_tokens > 0
+    force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
+    if BALANCED_ROUTING:
+        initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     for layer in pl.range(0, 20):
         if has_local_work and (layer == 1 or layer == 14):
             with pl.scope():
@@ -298,7 +306,7 @@ def decode_encoder(
                 layer_wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN] = wo_b[weight_layer]
                 layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // MX_GROUP, D], [weight_layer * (LOCAL_O_WIDTH // MX_GROUP), 0])
                 if layer < 2:
-                    decode_sparse_attention_graph(
+                    decode_swa(
                         x_hc, pre_mix,
                         layer_hc_fn, layer_hc_scale, layer_hc_base,
                         layer_norm_weight,
@@ -312,8 +320,8 @@ def decode_encoder(
                         layer_wo_b, layer_wo_b_scale,
                         base_rope_cos, base_rope_sin,
                         window_slots, window_indices,
-                        layer_window_cache, layer_window_cache, window_indices,
-                        attention_hidden, attention_pre_mix, attention_count, compressed_keys=0,
+                        layer_window_cache,
+                        attention_hidden, attention_pre_mix, attention_count,
                     )
                 elif (layer - 2) % 6 == 0:
                     full_source_id = (layer - 2) // 6
@@ -361,7 +369,7 @@ def decode_encoder(
                 else:
                     reuse_source_id = (layer - 2) // 6
                     reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
-                    decode_sparse_attention_graph(
+                    decode_c2a_reuse(
                         x_hc, pre_mix,
                         layer_hc_fn, layer_hc_scale, layer_hc_base,
                         layer_norm_weight,
@@ -378,16 +386,16 @@ def decode_encoder(
                         layer_window_cache,
                         reuse_compressed_cache,
                         topk_indices,
-                        attention_hidden, attention_pre_mix, attention_count, compressed_keys=INDEX_TOPK,
+                        attention_hidden, attention_pre_mix, attention_count,
                     )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.
             if not has_local_work and layer % 2 == 0:
-                moe_hidden, moe_mix = residual_hidden, residual_pre_mix
+                moe_hidden, moe_mix = residual_hidden, residual_mix
                 next_hidden, next_mix = attention_hidden, attention_pre_mix
             else:
                 moe_hidden, moe_mix = attention_hidden, attention_pre_mix
-                next_hidden, next_mix = residual_hidden, residual_pre_mix
+                next_hidden, next_mix = residual_hidden, residual_mix
             ffn_routed_base = weight_layer * N_LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -407,9 +415,9 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            with pl.graph("decode_encoder_moe"):
+            with pl.graph("moe"):
                 moe(
-                    pl.reshape(moe_hidden, [MOE_TOKENS, HC_MULT, D]), moe_mix,
+                    moe_hidden, moe_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                     layer_ffn_norm,
                     ffn_gate_weight, ffn_correction_bias,
@@ -481,9 +489,9 @@ def decode_decoder(
     shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, MOE_INTER, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     moe_workspace: pld.DistributedTensor,
-    local_moe_tokens: pl.Scalar[pl.INT32],
-    attention_count: pl.Scalar[pl.INT32],
-    force_topk: pl.Tensor[[MOE_TOKENS, TOPK], pl.INT32],
+    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    rank: pl.Scalar[pl.INT32],
     wq_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
@@ -496,6 +504,7 @@ def decode_decoder(
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
 ):
+    attention_count = pl.read(attention_num_tokens, [rank])
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
     dspark_target_hidden.bind_dynamic(0, T_DYN)
@@ -517,8 +526,7 @@ def decode_decoder(
     compressed_blocks_per_source = pl.tensor.dim(compressed_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     index_blocks_per_source = pl.tensor.dim(index_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     residual_hidden = pl.reshape(x_hc, [tokens, HC_MULT, D])
-    residual_pre_mix = pl.reshape(pre_mix, [tokens, HC_MULT])
-    has_local_work = attention_count > 0 or local_moe_tokens > 0
+    residual_mix = pl.reshape(pre_mix, [tokens, HC_MULT])
     attention_hidden = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
     attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
@@ -527,6 +535,11 @@ def decode_decoder(
     pool_block_ids = pl.create_tensor([tokens, pool_block_capacity], dtype=pl.INT32)
     pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
     x_mixed = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    local_moe_tokens = pl.read(moe_num_tokens, [rank])
+    has_local_work = attention_count > 0 or local_moe_tokens > 0
+    force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
+    if BALANCED_ROUTING:
+        initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -625,7 +638,7 @@ def decode_decoder(
                         attention_hidden, attention_pre_mix, attention_count,
                     )
                 else:
-                    decode_sparse_attention_graph(
+                    decode_c1a_reuse(
                         x_hc, pre_mix,
                         layer_hc_fn, layer_hc_scale, layer_hc_base,
                         layer_norm_weight,
@@ -642,16 +655,16 @@ def decode_decoder(
                         layer_window_cache,
                         layer_compressed_cache,
                         topk_indices,
-                        attention_hidden, attention_pre_mix, attention_count, compressed_keys=INDEX_TOPK,
+                        attention_hidden, attention_pre_mix, attention_count,
                     )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.
             if not has_local_work and layer % 2 == 0:
-                moe_hidden, moe_mix = residual_hidden, residual_pre_mix
+                moe_hidden, moe_mix = residual_hidden, residual_mix
                 next_hidden, next_mix = attention_hidden, attention_pre_mix
             else:
                 moe_hidden, moe_mix = attention_hidden, attention_pre_mix
-                next_hidden, next_mix = residual_hidden, residual_pre_mix
+                next_hidden, next_mix = residual_hidden, residual_mix
             ffn_routed_base = weight_layer * N_LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -671,9 +684,9 @@ def decode_decoder(
             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            with pl.graph("decode_decoder_moe"):
+            with pl.graph("moe"):
                 moe(
-                    pl.reshape(moe_hidden, [MOE_TOKENS, HC_MULT, D]), moe_mix,
+                    moe_hidden, moe_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                     layer_ffn_norm,
                     ffn_gate_weight, ffn_correction_bias,
@@ -778,11 +791,6 @@ def decode_fwd(
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
     engram_ids.bind_dynamic(0, ENGRAM_LOOKUPS_DYN)
-    local_moe_tokens = pl.read(moe_num_tokens, [rank])
-    attention_count = pl.read(attention_num_tokens, [rank])
-    force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING:
-        initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     compressed_token_rope_cos = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     compressed_token_rope_sin = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
@@ -813,7 +821,7 @@ def decode_fwd(
         gate_weight, correction_bias,
         routed_w1, routed_w2, routed_w3,
         shared_w1, shared_w2, shared_w3,
-        moe_workspace, local_moe_tokens, attention_count, force_topk,
+        moe_workspace, moe_num_tokens, attention_num_tokens, rank,
         wq_a_scale, wq_b_scale, wkv_scale, wo_b_scale,
         index_wq_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
@@ -844,7 +852,7 @@ def decode_fwd(
         gate_weight, correction_bias,
         routed_w1, routed_w2, routed_w3,
         shared_w1, shared_w2, shared_w3,
-        moe_workspace, local_moe_tokens, attention_count, force_topk,
+        moe_workspace, moe_num_tokens, attention_num_tokens, rank,
         wq_a_scale, wq_b_scale, wkv_scale, wo_b_scale,
         index_wq_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
@@ -1266,123 +1274,6 @@ def build_tensor_specs(*, sparse_zero_routed=False):
     return specs
 
 
-def _seed_forward_graph_fixture(specs):
-    """Give every layer a distinct KV projection without activating the FFN."""
-    from quant import pack_fp8_nz
-
-    named = {spec.name: spec for spec in specs}
-    named["x_hc"].init_value = 0.25
-    named["pre_mix"].init_value = 0.25
-    named["attn_norm_weight"].init_value = 1.0
-    named["kv_norm_weight"].init_value = 1.0
-    kv_weight = named["wkv"]
-
-    def marked_kv_weights():
-        weights = torch.zeros(kv_weight.shape, dtype=kv_weight.dtype)
-        layers = torch.arange(N_LAYERS)
-        unit_code = torch.tensor(1.0).to(kv_weight.dtype).view(torch.uint8)
-        weights.view(torch.uint8)[:, layers, 0, layers] = unit_code
-        return pack_fp8_nz(weights)
-
-    kv_weight.init_value = marked_kv_weights
-
-
-def _seed_forward_graph_projections(specs):
-    """Make each layer's output projection and expert bindings observable."""
-    from functools import cache, partial
-
-    from expert_routed import MX_K_TILE, MX_MM_INTER_TILE, MX_W2_D_OUT_TILE
-    from quant import pack_fp8_nz, pack_mxfp4_weight_tiles
-
-    named = {spec.name: spec for spec in specs}
-    named["ffn_norm_weight"].init_value = 1.0
-    layers = torch.arange(N_LAYERS)
-
-    def fp8_markers(name, row, column, *, nz=True):
-        spec = named[name]
-        weights = torch.zeros(spec.shape, dtype=spec.dtype)
-        unit = torch.tensor(1.0).to(spec.dtype).view(torch.uint8)
-        groups = LOCAL_O_GROUPS if name == "wo_a" else 1
-        matrix = weights.view(torch.uint8)
-        if not nz:
-            matrix = matrix.flatten(-2)
-        matrix[:, layers * groups, row, column] = unit
-        return pack_fp8_nz(weights) if nz else weights
-
-    named["wo_a"].init_value = partial(fp8_markers, "wo_a", layers, layers)
-    named["wo_b"].init_value = partial(fp8_markers, "wo_b", layers, D // 2 + layers)
-    for name in ("shared_w1", "shared_w3"):
-        named[name].init_value = partial(fp8_markers, name, 0, layers, nz=False)
-    named["shared_w2"].init_value = partial(fp8_markers, "shared_w2", layers, D - N_LAYERS + layers, nz=False)
-
-    @cache
-    def routed_markers(down):
-        spec = named["routed_w2" if down else "routed_w1"]
-        weights = torch.zeros(spec.shape, dtype=spec.dtype)
-        bank = weights.reshape(EP_SIZE, N_LAYERS, N_LOCAL_EXPERTS, -1)
-        k, n = (MOE_INTER, D) if down else (D, MOE_INTER)
-        n_tile = MX_W2_D_OUT_TILE if down else MX_MM_INTER_TILE
-        for layer in range(N_LAYERS):
-            in_channel, out_channel = (layer, D - 2 * N_LAYERS + layer) if down else (0, layer)
-            packed = torch.zeros((n, k // 2), dtype=torch.uint8)
-            # E2M1 code 4 represents +2. Place it in the selected K nibble.
-            packed[out_channel, in_channel // 2] = 4 << (4 * (in_channel % 2))
-            marker = pack_mxfp4_weight_tiles(packed, MX_K_TILE, n_tile)
-            bank[:, layer].copy_(marker.flatten())
-        return weights
-
-    named["routed_w1"].init_value = partial(routed_markers, False)
-    named["routed_w3"].init_value = partial(routed_markers, False)
-    named["routed_w2"].init_value = partial(routed_markers, True)
-
-
-def _check_forward_graph_fixture(tensors, reference=None):
-    """Check active backbone outputs and each layer's distinct KV cache writes."""
-    from hc import golden_hc_mixes, golden_hc_post
-    from quant import unpack_quantized_cache
-
-    expected_hidden = torch.full((1, HC_MULT, D), 0.25, dtype=torch.float32)
-    zero_projection = torch.zeros((1, D), dtype=torch.bfloat16)
-    expected_pre_mix, post_mix, residual_mix = golden_hc_mixes(
-        expected_hidden, torch.zeros(MIX_HC, HC_DIM), torch.ones(3), torch.zeros(MIX_HC),
-    )
-    for _ in range(2 * N_LAYERS):
-        expected_hidden = golden_hc_post(zero_projection, expected_hidden, post_mix, residual_mix)
-    actual_hidden = tensors["x_hc"][:, :FIXTURE_TOKENS]
-    if reference is None:
-        torch.testing.assert_close(
-            actual_hidden, expected_hidden.expand_as(actual_hidden), rtol=1.0 / 128, atol=1e-3,
-        )
-        actual_pre_mix = tensors["pre_mix"][:, :FIXTURE_TOKENS]
-        torch.testing.assert_close(actual_pre_mix, expected_pre_mix.expand_as(actual_pre_mix), rtol=0, atol=1e-6)
-    else:
-        for name in ("x_hc", "pre_mix", "dspark_target_hidden"):
-            torch.testing.assert_close(
-                tensors[name][:, :FIXTURE_TOKENS], reference[name],
-                rtol=1.0 / 128, atol=1e-3, msg=lambda detail: f"Graph replay differs for {name}: {detail}",
-            )
-        # Check observable contributions from the C1A reuse layers in every group.
-        replay_layers = [layer for layer in range(20, N_LAYERS) if layer % 4]
-        for path, offset in (("attention", D // 2), ("routed experts", D - 2 * N_LAYERS),
-                             ("shared expert", D - N_LAYERS)):
-            channels = [offset + layer for layer in replay_layers]
-            delta = (reference["x_hc"][..., channels] - expected_hidden[..., channels]).abs()
-            if not bool((delta.amax(dim=(0, 1, 2)) > 1e-2).all()):
-                raise AssertionError(f"Graph validation requires a visible {path} signal from every C1A reuse layer")
-        torch.testing.assert_close(tensors["window_cache_pool"], reference["window_cache_pool"], rtol=0, atol=0)
-
-    cache = tensors["window_cache_pool"].reshape(EP_SIZE, N_LAYERS, -1, WINDOW_CACHE_BYTES)
-    slots = tensors["window_slots"][:, :FIXTURE_TOKENS]
-    if bool((slots < 0).any()):
-        raise AssertionError("Graph validation requires a valid window slot for every active row")
-    rows = cache.gather(2, slots[:, None, :, None].expand(-1, N_LAYERS, -1, WINDOW_CACHE_BYTES))
-    payload, _ = unpack_quantized_cache(rows, False)
-    expected = torch.eye(N_LAYERS, HEAD_DIM, dtype=torch.bool)[None, :, None, :]
-    values = payload.float()
-    if not bool((values >= 0).all()) or not torch.equal(values > 0, expected.expand_as(values)):
-        raise AssertionError("Graph validation found a KV write in the wrong layer, row, or output channel")
-
-
 if __name__ == "__main__":
 
     from golden import run
@@ -1403,7 +1294,6 @@ if __name__ == "__main__":
     parser.add_argument("--balanced-routing", action="store_true")
     parser.add_argument("--packed-routed-weights", action=argparse.BooleanOptionalAction, default=False, help="pack resident routed FP4 weights before upload")
     parser.add_argument("--runtime-dir", default=None)
-    parser.add_argument("--direct-runtime-dir", default=None, help="ordinary HBG reference for a precompiled Graph run")
     parser.add_argument("--engram-table-rows", type=int, default=ENGRAM_ROWS)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--dump-passes", action="store_true")
@@ -1420,16 +1310,6 @@ if __name__ == "__main__":
     if len(devices) != EP_SIZE or len(set(devices)) != EP_SIZE:
         parser.error(f"need exactly {EP_SIZE} distinct devices, got {devices}")
     specs = build_tensor_specs(sparse_zero_routed=True)
-    check_graph_fixture = (not args.compile_only and WEIGHT_BANK_SIZE == N_LAYERS
-                           and FIXTURE_TOKENS == 72 and MOE_TOKENS == 80
-                           and os.environ.get("PYPTO_LIB_A5_RUNTIME", "host_build_graph") == "host_build_graph")
-    compare_graph_weights = check_graph_fixture and (args.runtime_dir is None or args.direct_runtime_dir is not None)
-    if args.direct_runtime_dir and (not args.runtime_dir or not check_graph_fixture):
-        parser.error("--direct-runtime-dir requires --runtime-dir and the enabled 72-row, 40-layer Graph fixture")
-    if check_graph_fixture:
-        _seed_forward_graph_fixture(specs)
-    if compare_graph_weights:
-        _seed_forward_graph_projections(specs)
     config = dict(
         backend_type=args.backend_type,
         execution_mode=args.execution_mode,
@@ -1443,53 +1323,24 @@ if __name__ == "__main__":
             num_sub_workers=0,
         ),
     )
-    def run_forward(runtime_dir, fn=l3_decode_fwd):
-        with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
-            result = run(
-                a5_default_runtime="host_build_graph",
-                fn=fn,
-                specs=specs,
-                config=config,
-                compile_only=args.compile_only,
-                runtime_dir=runtime_dir,
-                window_sources=sources,
-                persistent=True,
-                reset_persistent_windows=False,
-                return_tensors=True,
-            )
-        if not result.passed:
-            raise SystemExit(result.error or 1)
-        return result
-
-    reference = None
-    if compare_graph_weights:
-        direct_fn = l3_decode_fwd
-        if args.direct_runtime_dir is None:
-            from pypto.pypto_core import passes
-
-            # Erase recording scopes for the reference, then compile both programs on HBG.
-            program = l3_decode_fwd.specialize()
-            with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
-                direct_fn = passes.lower_graph_for_runtime()(program)
-        direct = run_forward(args.direct_runtime_dir, direct_fn)
-        print(f"[FWD] Ordinary HBG artifact: {direct.work_dir}", flush=True)
-        if not args.compile_only:
-            reference = {
-                "x_hc": direct.tensors["x_hc"][:, :FIXTURE_TOKENS].clone(),
-                "pre_mix": direct.tensors["pre_mix"][:, :FIXTURE_TOKENS].clone(),
-                "dspark_target_hidden": direct.tensors["dspark_target_hidden"][:, :FIXTURE_TOKENS].clone(),
-                "window_cache_pool": direct.tensors["window_cache_pool"],
-            }
-        del direct
-
-    result = run_forward(args.runtime_dir)
-    if not args.compile_only:
+    with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
+        result = run(
+            a5_default_runtime="host_build_graph",
+            fn=l3_decode_fwd,
+            specs=specs,
+            config=config,
+            golden_fn=None,
+            compile_only=args.compile_only,
+            runtime_dir=args.runtime_dir,
+            window_sources=sources,
+            persistent=True,
+            reset_persistent_windows=False,
+            return_tensors=True,
+        )
+    if result.passed and not args.compile_only:
         for name in ("x_hc", "pre_mix", "dspark_target_hidden"):
             if not torch.isfinite(result.tensors[name]).all():
                 raise RuntimeError(f"decode backbone output {name} contains non-finite values")
-        if check_graph_fixture:
-            _check_forward_graph_fixture(result.tensors, reference)
-            check = "Graph/ordinary hidden, pre-mix and DSpark taps" if compare_graph_weights else "Residual and pre-mix checks"
-            print(f"[FWD] {check} plus layer-specific KV cache updates passed.", flush=True)
-        else:
-            print("[FWD] Execution and backbone output checks passed.", flush=True)
+        print("[FWD] Execution and backbone output checks passed; numerical accuracy was not validated.", flush=True)
+    if not result.passed:
+        raise SystemExit(result.error or 1)

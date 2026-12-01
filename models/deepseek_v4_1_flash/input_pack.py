@@ -91,8 +91,9 @@ def pack_x_hc(
     vocab_rows = pl.tensor.dim(embed_weight, 0)
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
     work_items = token_count * (D // hidden_tile)
-    for block in pl.spmd(SPMD_BLOCKS, name_hint="pack_x_hc"):
-        for work_idx in pl.range(block, work_items, SPMD_BLOCKS):
+    workers = pl.system.available_aiv_count()
+    for block in pl.spmd(workers, name_hint="pack_x_hc"):
+        for work_idx in pl.range(block, work_items, pl.tile.get_block_num()):
             token_idx = work_idx // (D // hidden_tile)
             hidden_offset = (work_idx % (D // hidden_tile)) * hidden_tile
             token_id = pl.tensor.read(input_ids, [token_idx])

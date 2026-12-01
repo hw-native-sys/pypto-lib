@@ -71,7 +71,6 @@ MX_GROUP = M.weight_block_size[0]
 
 
 BALANCED_ROUTING = "--balanced-routing" in sys.argv
-FUSE_HC_POST = MOE_TOKENS <= 80
 
 # EP transport layout
 RECV_MAX = MOE_RECV_MAX
@@ -341,7 +340,8 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
     # On the four-local-expert EP8 drafter, six rows of HC collapse share each AIV tile.
     collapse_row_tile = 6 if (EP_SIZE, MOE_TOKENS, topk, local_experts) == (8, 384, 3, 4) else PRE_NORM_STORE_T_TILE
     # Larger decode capacities use the independently scheduled HC post.
-    if FUSE_HC_POST:
+    fuse_hc_post = MOE_TOKENS <= 80
+    if fuse_hc_post:
         publish_input, fused_hc = specialize_decode_mega_moe(local_experts, topk, packed_routed_weights)
         fused_experts = None
     else:
@@ -351,7 +351,7 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
 
     @pl.jit.inline(auto_scope=False)
     def moe(
-        x_hc: pl.Tensor,
+        x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
         pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
         hc_ffn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
         hc_ffn_scale: pl.Tensor[[3], pl.FP32],
@@ -379,9 +379,10 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
         force_topk: pl.Tensor,
     ) -> pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]:
         """Run delayed HC pre-mix, MoE, and residual expansion."""
-        post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
-        residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
-        x_norm = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
+        t = MOE_TOKENS
+        post_mix = pl.create_tensor([t, HC_MULT], dtype=pl.FP32)
+        residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
+        x_norm = pl.create_tensor([t, D], dtype=pl.BF16)
         inv_rms, partials = hc_pre_moe(
             x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, collapse_row_tile,
         )
@@ -390,7 +391,7 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
         # MoE transport and routed-result scope.
         with pl.scope():
             indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
-            weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
+            weights = pl.create_tensor([t, topk], dtype=pl.FP32)
             route_tokens(
                 x_norm, gate_weight, correction_bias, num_tokens,
                 indices, weights, n_experts=EP_SIZE * local_experts, topk=topk,
@@ -400,19 +401,16 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
             else:
                 dispatch_indices = indices
 
-            sublayer = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
-            if FUSE_HC_POST:
+            sublayer = pl.create_tensor([t, D], dtype=pl.BF16)
+            if fuse_hc_post:
                 with pl.spmd(pl.system.available_aiv_count(), name_hint="moe_publish_input"):
                     publish_input(x_norm, sublayer, moe_workspace, num_tokens)
-                # The fused epilogue also writes the padded HC rows.
-                residual = pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D])
-                next_hidden = pl.reshape(x_next, [MOE_TOKENS, HC_MULT, D])
                 with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="moe_fused"):
-                    sublayer, moe_workspace, next_hidden = fused_hc(
+                    sublayer, moe_workspace, x_next = fused_hc(
                         dispatch_indices, x_norm, weights,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                        sublayer, moe_workspace, num_tokens, residual, post_mix, residual_mix, next_hidden,
+                        sublayer, moe_workspace, num_tokens, x_hc, post_mix, residual_mix, x_next,
                     )
             else:
                 fused_experts(

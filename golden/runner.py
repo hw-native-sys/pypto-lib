@@ -1164,6 +1164,37 @@ def _alloc_empty_stacked_tensor(rt: Any, spec: TensorSpec) -> Any:
         raise
 
 
+def _stacked_nz_argument(rt: Any, storage: Any) -> Any:
+    """Bind packed NZ storage with logical dimensions and whole-rank blocked views."""
+    from pypto.runtime import StackedDeviceTensor
+
+    ranks, column_blocks, row_blocks, block_rows, block_cols = storage.full_shape
+    matrix = (row_blocks * block_rows, column_blocks * block_cols)
+    tail = storage.full_shape[1:]
+
+    def shard_views(shape):
+        return tuple(
+            rt.view_tensor(shard, shape, worker_id=worker_id)
+            for shard, worker_id in zip(storage.shards, storage.worker_ids, strict=True)
+        )
+
+    blocked = shard_views((1, *tail))
+
+    class StackedNZArgument(StackedDeviceTensor):
+        def __getitem__(self, key):
+            # NZ host orchestration keeps the batch axis in a whole-rank slice.
+            if isinstance(key, tuple) and len(key) == 5 and isinstance(key[0], slice):
+                start, stop, step = key[0].indices(ranks)
+                if stop == start + 1 and step == 1 and all(
+                    isinstance(axis, slice) and axis.indices(size) == (0, size, 1)
+                    for axis, size in zip(key[1:], tail, strict=True)
+                ):
+                    return blocked[start]
+            return super().__getitem__(key)
+
+    return StackedNZArgument(shard_views(matrix), (ranks, *matrix), storage.worker_ids)
+
+
 def _readback_resident_outputs(
     rt: Any,
     resident_specs: list[TensorSpec],
@@ -1241,8 +1272,8 @@ def _run_l3_resident(
     or bind named Host-window sources. Each resident input / ``InOut`` spec is
     uploaded once via ``rt.alloc_tensor(init=...)`` and reused across the
     validation dispatch and every benchmark round; a pure ``Out`` resident is
-    allocated uninitialized. Resident outputs are read back once before golden
-    validation via :func:`_readback_resident_outputs`.
+    allocated uninitialized. Resident outputs are read back for first-dispatch
+    golden validation and for requested final host tensors.
 
     When *benchmark_enabled* is true (default: :func:`_bench_enabled`), the
     resident weights are reused for :func:`_bench_loop_sizes` timed rounds.
@@ -1374,7 +1405,14 @@ def _run_l3_resident(
                         resident_handles.append((s.name, handle, False, wid))
                 # Resident weights replace their host buffer in the arg list;
                 # everything else stays per-call IO / scalars.
-                resident_args = {name: handle for name, handle, _, _ in resident_handles}
+                nz_names = {
+                    _strip_ssa_suffix(info.name) for info in param_infos
+                    if getattr(info, "layout", None) == "NZ" and len(info.shape or ()) == 5
+                }
+                resident_args = {
+                    name: _stacked_nz_argument(rt, handle) if stacked and name in nz_names else handle
+                    for name, handle, stacked, _ in resident_handles
+                }
 
                 def _dispatch_args(benchmark_dispatch_index: int | None) -> list[Any]:
                     regular_args = _ordered_args(
@@ -1410,15 +1448,7 @@ def _run_l3_resident(
                     except Exception as e:  # noqa: BLE001 — best-effort cleanup
                         print(f"[RUN] warning: failed to free resident tensor {name}: {e}", flush=True)
 
-    def _validate_once(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
-        if golden_outputs is None and not readback_outputs:
-            return
-        # A resident spec that is also an output is a read-write state buffer
-        # (e.g. a KV cache): updated in place on-device and skipping the
-        # per-dispatch D2H, so its host tensor is stale. Read the final device
-        # state back once into that host tensor — while the prepare() context and
-        # its handles are still live — so _validate compares what the kernel
-        # actually produced (one end-of-run D2H, not a per-dispatch one).
+    def _readback_and_validate(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
         _readback_resident_outputs(rt, resident_specs, resident_handles, tensors)
         if golden_outputs is not None:
             _validate(
@@ -1429,7 +1459,8 @@ def _run_l3_resident(
     if not bench:
         def _plain_dispatch(rt: Any, ordered_args: Callable, resident_handles: list) -> None:
             rt(*ordered_args(None), config=run_config)
-            _validate_once(rt, resident_handles)
+            if golden_outputs is not None or readback_outputs:
+                _readback_and_validate(rt, resident_handles)
 
         _dispatch_resident(_plain_dispatch)
         return None
@@ -1464,11 +1495,14 @@ def _run_l3_resident(
             dispatch_index += 1
 
         _run_one()
-        _validate_once(rt, resident_handles)
+        if golden_outputs is not None:
+            _readback_and_validate(rt, resident_handles)
         for _ in range(warmup - 1):
             _run_one()
         for _ in range(rounds):
             _run_one()
+        if readback_outputs:
+            _readback_resident_outputs(rt, resident_specs, resident_handles, tensors)
 
     prior_level = current_level()
     configure_log(_STRACE_LOG_LEVEL)
@@ -1813,6 +1847,7 @@ def _run_pipeline(
                     window_sources=window_sources,
                     persistent=persistent,
                     reset_persistent_windows=reset_persistent_windows,
+                    readback_outputs=return_tensors,
                 )
             except (AssertionError, ValueError) as e:
                 return _fail(str(e))

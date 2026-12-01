@@ -21,8 +21,11 @@ from config import (
 )
 from prefill_indexer import prefill_indexer
 from sparse_attention import gather_sparse_attention
-from qkv_proj_rope import qkv_quant, q_proj_rope, kv_proj, window_publish
-from o_proj import o_proj_hc_post, retire_prefill_signals
+from qkv_proj_rope import (
+    PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
+    PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj_rope, qkv_quant, window_publish,
+)
+from o_proj import PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post, retire_prefill_signals
 from hc import hc_head_norm, hc_project, hc_sinkhorn, zero_bf16_padding
 from prefill_cp_allgather import prefill_cp_input_allgather
 
@@ -118,15 +121,10 @@ def prefill_c1a_reindex(
             kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
-            kv_input_payload, kv_input_scales,
-            wkv, wkv_scale,
-            kv_projection, kv_token_count, worker_limit=8, row_tile=256,
+            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(
-            kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin,
-            kv_write_slots, window_cache,
-            kv_token_count,
-        )
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         pool_capacity = pl.tensor.dim(q_pool_block_ids, 1)
         chunk_done = pl.system.task_invalid()
         for start in pl.range(0, kv_token_count, Q_TILE):
@@ -154,9 +152,7 @@ def prefill_c1a_reindex(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, qa_worker_limit=24, qb_worker_limit=24,
-                padded_rows=q_input_payload_padded_rows,
-                qa_row_tile=256, qb_row_tile=128,
+                active, 256, 256, 64, 24, 128, 256, 128, 24,
             )
             attn_out = pl.create_tensor([q_input_payload_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             _index_ready = prefill_indexer(
@@ -175,7 +171,7 @@ def prefill_c1a_reindex(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
                 residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                oa_row_tile=128, ob_row_tile=128,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
             chunk_done = pl.system.task_dummy(deps=[projection_done, _index_ready])
@@ -452,15 +448,10 @@ def prefill_c1a_reindex_cp(
             kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
-            kv_input_payload, kv_input_scales,
-            wkv, wkv_scale,
-            kv_projection, kv_token_count, worker_limit=8, row_tile=256,
+            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(
-            kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin,
-            kv_write_slots, window_cache,
-            kv_token_count,
-        )
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         chunk_rows = (pl.min(Q_TILE, pl.max(1, q_token_count)) + 255) // 256 * 256
         chunk_hidden = pl.create_tensor([chunk_rows, D], dtype=pl.BF16)
         chunk_rope_cos = pl.create_tensor([chunk_rows, ROPE_DIM // 2], dtype=pl.FP32)
@@ -506,9 +497,7 @@ def prefill_c1a_reindex_cp(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, qa_worker_limit=24, qb_worker_limit=24,
-                padded_rows=q_input_payload_padded_rows,
-                qa_row_tile=256, qb_row_tile=128,
+                active, 256, 256, 64, 24, 128, 256, 128, 24,
             )
             attn_out = pl.create_tensor([chunk_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             _index_ready = prefill_indexer(
@@ -527,7 +516,7 @@ def prefill_c1a_reindex_cp(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
                 residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                oa_row_tile=128, ob_row_tile=128,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
             with pl.spmd(WORKER_TILE, name_hint="prefill_c1a_reindex_cp_collect", deps=[projection_done]) as collect_tid:

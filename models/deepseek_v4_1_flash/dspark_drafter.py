@@ -36,7 +36,7 @@ from input_pack import pack_x_hc
 from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, make_decode_moe
 
 from dspark_attn import dspark_attn, dspark_context_kv
-from sparse_attention import DECODE_SHORT_ROWS
+from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
 from qkv_proj_rope import qkv_quant
 from utils import forward_replay_weight_shapes
 
@@ -620,7 +620,8 @@ def dspark_query(
         )
         pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=512)
 
-    query_tokens = pl.max(1, submitted_requests) * DSPARK_QUERY_WIDTH
+    batch = pl.tensor.dim(anchor_ids, 0)
+    query_tokens = batch * DSPARK_QUERY_WIDTH
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, query_tokens, rank, N_LOCAL_EXPERTS, TOPK)
@@ -639,70 +640,29 @@ def dspark_query(
         x_mixed = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
         attention_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
         attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
-        draft_layer_window = window_cache[layer]
-        layer_hc_attn_fn = hc_attn_fn[weight_layer]
-        layer_hc_attn_scale = hc_attn_scale[weight_layer]
-        layer_hc_attn_base = hc_attn_base[weight_layer]
-        layer_attn_norm_weight = attn_norm_weight[weight_layer]
-        layer_wq_a = wq_a[weight_layer]
-        layer_q_norm_weight = q_norm_weight[weight_layer]
-        layer_wq_b = wq_b[weight_layer]
-        layer_wkv = wkv[weight_layer]
-        layer_kv_norm_weight = kv_norm_weight[weight_layer]
-        layer_attn_sink = attn_sink[weight_layer]
-        layer_wo_a = wo_a[weight_layer]
-        layer_wo_a_scale = wo_a_scale[weight_layer]
-        layer_wo_b = wo_b[weight_layer]
-        layer_padded_slots = padded_slots[layer]
-        layer_padded_indices = padded_indices[layer]
-        layer_hc_ffn_fn = hc_ffn_fn[weight_layer]
-        layer_hc_ffn_scale = hc_ffn_scale[weight_layer]
-        layer_hc_ffn_base = hc_ffn_base[weight_layer]
-        layer_ffn_norm_weight = ffn_norm_weight[weight_layer]
-        layer_gate_weight = gate_weight[weight_layer]
-        layer_correction_bias = correction_bias[weight_layer]
-        layer_routed_w1 = routed_w1[weight_layer]
-        layer_routed_w2 = routed_w2[weight_layer]
-        layer_routed_w3 = routed_w3[weight_layer]
-        layer_shared_w1 = shared_w1[weight_layer]
-        layer_shared_w2 = shared_w2[weight_layer]
-        layer_shared_w3 = shared_w3[weight_layer]
-        if query_tokens <= DECODE_SHORT_ROWS:
-            with pl.graph("dspark_attention_short"):
-                dspark_attn(
-                    x_hc, pre_mix,
-                    layer_hc_attn_fn, layer_hc_attn_scale, layer_hc_attn_base, layer_attn_norm_weight,
-                    layer_wq_a, layer_wq_a_scale, layer_q_norm_weight, layer_wq_b, layer_wq_b_scale,
-                    layer_wkv, layer_wkv_scale, layer_kv_norm_weight, layer_attn_sink,
-                    layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                    rope_cos, rope_sin, layer_padded_slots, layer_padded_indices, draft_layer_window,
-                    attention_pre_mix, attention_hidden,
-                    query_tokens, DECODE_SHORT_ROWS,
-                )
-        else:
-            with pl.graph("dspark_attention"):
-                dspark_attn(
-                    x_hc, pre_mix,
-                    layer_hc_attn_fn, layer_hc_attn_scale, layer_hc_attn_base, layer_attn_norm_weight,
-                    layer_wq_a, layer_wq_a_scale, layer_q_norm_weight, layer_wq_b, layer_wq_b_scale,
-                    layer_wkv, layer_wkv_scale, layer_kv_norm_weight, layer_attn_sink,
-                    layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                    rope_cos, rope_sin, layer_padded_slots, layer_padded_indices, draft_layer_window,
-                    attention_pre_mix, attention_hidden,
-                    query_tokens, MOE_TOKENS,
-                )
-        with pl.graph("dspark_moe"):
+        dspark_attn(
+            x_hc, pre_mix,
+            hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer], attn_norm_weight[weight_layer],
+            wq_a[weight_layer], layer_wq_a_scale, q_norm_weight[weight_layer], wq_b[weight_layer], layer_wq_b_scale,
+            wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer], attn_sink[weight_layer],
+            wo_a[weight_layer], wo_a_scale[weight_layer], wo_b[weight_layer], layer_wo_b_scale,
+            rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], window_cache[layer],
+            attention_pre_mix, attention_hidden,
+            query_tokens,
+        )
+
+        with pl.graph("draft_moe"):
             draft_moe(
                 attention_hidden, attention_pre_mix,
-                layer_hc_ffn_fn, layer_hc_ffn_scale, layer_hc_ffn_base,
-                layer_ffn_norm_weight,
-                layer_gate_weight, layer_correction_bias,
-                layer_routed_w1, layer_routed_w1_scale,
-                layer_routed_w2, layer_routed_w2_scale,
-                layer_routed_w3, layer_routed_w3_scale,
-                layer_shared_w1, layer_shared_w1_scale,
-                layer_shared_w2, layer_shared_w2_scale,
-                layer_shared_w3, layer_shared_w3_scale,
+                hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer],
+                ffn_norm_weight[weight_layer],
+                gate_weight[weight_layer], correction_bias[weight_layer],
+                routed_w1[weight_layer], layer_routed_w1_scale,
+                routed_w2[weight_layer], layer_routed_w2_scale,
+                routed_w3[weight_layer], layer_routed_w3_scale,
+                shared_w1[weight_layer], layer_shared_w1_scale,
+                shared_w2[weight_layer], layer_shared_w2_scale,
+                shared_w3[weight_layer], layer_shared_w3_scale,
                 pre_mix, x_mixed, x_hc,
                 moe_workspace, query_tokens, force_topk,
             )
@@ -724,6 +684,7 @@ def dspark_kv(
     window_cache: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, C.ORI_BLOCKS_DYN,
                                        BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     weight_bank_size: pl.constexpr,
+    kv_m_tile: pl.constexpr,
 ):
     target_hidden.bind_dynamic(0, T_DYN)
     context_slots.bind_dynamic(1, T_DYN)
@@ -735,14 +696,14 @@ def dspark_kv(
         main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
         dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens)
         rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
-        payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=80)
+        payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
         for layer in pl.range(DSPARK_DRAFT_LAYERS):
             weight_layer = layer % weight_bank_size
             layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[weight_layer]
             dspark_context_kv(
                 payload, scales, wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer],
                 context_rope_cos, context_rope_sin, context_slots[layer],
-                window_cache[layer], context_tokens,
+                window_cache[layer], context_tokens, kv_m_tile,
             )
 
 
@@ -764,7 +725,7 @@ def _dspark_prefill_context_kv_rank(
     dspark_kv(
         target_hidden, main_proj_weight, main_proj_scale, main_norm_weight, num_tokens, context_slots,
         context_rope_cos, context_rope_sin, wkv, wkv_scale, kv_norm_weight, window_cache,
-        DSPARK_DRAFT_LAYERS,
+        DSPARK_DRAFT_LAYERS, KV_M_TILE,
     )
 
 
