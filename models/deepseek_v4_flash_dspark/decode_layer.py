@@ -57,7 +57,7 @@ from decode_cp_allgather import (
     KV_T_DYN,
     DECODE_GROUP_CAP,
 )
-from decode_hca import decode_hca, decode_hca_tp1
+from decode_hca import decode_hca, decode_hca_tp1_bounded
 from decode_csa import decode_csa, decode_csa_tp1
 from decode_swa import decode_swa, decode_swa_tp1
 from moe import clear_moe_signals, moe
@@ -903,7 +903,7 @@ def decode_layer_hca(
     """Run one HCA attention and one MoE without clearing shared signals."""
     with pl.scope():
         if TP_SIZE == 1:
-            decode_hca_tp1(
+            decode_hca_tp1_bounded(
                 x_hc,
                 hc_attn_fn, hc_attn_scale, hc_attn_base,
                 attn_norm_w, wq_a, wq_b, wq_b_scale, wkv,
@@ -916,7 +916,7 @@ def decode_layer_hca(
                 cmp_slot_mapping, state_slot_mapping,
                 position_ids_local, kv_seq_lens, attn_sink,
                 wo_a, wo_b, wo_b_scale,
-                x_attn_active,
+                x_attn_active, pl.tensor.dim(cmp_block_table, 1),
             )
         else:
             decode_hca(

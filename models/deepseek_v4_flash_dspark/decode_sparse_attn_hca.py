@@ -118,6 +118,23 @@ if T % ATTENTION_PUBLISH_T_TILE != 0:
 
 
 @pl.jit.inline(auto_scope=False)
+def hca_visible_cmp_columns(
+    table: pl.Tensor,
+    kv_seq_lens: pl.Tensor,
+    active_requests: pl.Scalar[pl.INDEX],
+):
+    """Retain the logical pages that any active HCA query can read."""
+    max_length = pl.cast(0, pl.INT32)
+    for request in pl.range(active_requests):
+        length = pl.read(kv_seq_lens, [request])
+        if length > max_length:
+            max_length = length
+    compressed_rows = pl.cast(max_length, pl.INDEX) // COMPRESS_RATIO
+    visible_pages = (compressed_rows + CMP_STORAGE_BLOCK_SIZE - 1) // CMP_STORAGE_BLOCK_SIZE
+    return pl.min(pl.tensor.dim(table, 1), pl.max(visible_pages, 1))
+
+
+@pl.jit.inline(auto_scope=False)
 def _cmp_query_kv(
     q: pl.Tensor[[T_DYN, H, HEAD_DIM], pl.BF16],
     token: pl.Scalar[pl.INDEX],
@@ -273,7 +290,7 @@ def _cmp_single_work(
 
 
 @pl.jit.inline(auto_scope=False)
-def sparse_attn_hca(
+def sparse_attn_hca_bounded(
     q: pl.Tensor[[T_DYN, H, HEAD_DIM], pl.BF16],
     ori_kv: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     window_swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
@@ -287,6 +304,7 @@ def sparse_attn_hca(
     freqs_sin: pl.Tensor[[T_DYN, ROPE_DIM], pl.BF16],
     ori_cache_ready_dep: pl.Scalar[pl.TASK_ID],
     cmp_cache_ready_dep: pl.Scalar[pl.TASK_ID],
+    cmp_table_blocks: pl.Scalar[pl.INDEX],
 ):
     """Compute raw and compressed HCA states and inverse-RoPE metadata."""
     t_dim = pl.tensor.dim(q, 0)
@@ -294,7 +312,6 @@ def sparse_attn_hca(
     rope_cs_blocks = t_dim // ROPE_CS_T_TILE
     ori_block_num = pl.tensor.dim(ori_kv, 0)
     cmp_block_num = pl.tensor.dim(cmp_kv, 0)
-    cmp_table_blocks = pl.tensor.dim(cmp_block_table, 1)
     cmp_work_count = (cmp_table_blocks + CMP_PAGES_PER_WORK - 1) // CMP_PAGES_PER_WORK
     ori_kv_flat = pl.reshape(ori_kv, [ori_block_num * BLOCK_SIZE, HEAD_DIM])
     cmp_kv_flat = pl.reshape(cmp_kv, [cmp_block_num * CMP_STORAGE_BLOCK_SIZE, HEAD_DIM])
@@ -566,35 +583,37 @@ def sparse_attn_hca(
         if cmp_table_blocks >= CMP_GATHER_MIN_PAGES:
             if request_count >= CMP_GATHER_MIN_REQUESTS:
                 cmp_gather_blocks = (cmp_gather_count + CMP_GATHER_WORK_TILE - 1) // CMP_GATHER_WORK_TILE
-        with pl.spmd(cmp_gather_blocks, name_hint="hca_cmp_work_gather", deps=[cmp_cache_ready_dep]) as cmp_gather_tid:
-            gather_block = pl.tile.get_block_idx()
-            gather_begin = gather_block
-            gather_end = gather_block + 1
-            if cmp_table_blocks >= CMP_GATHER_MIN_PAGES:
-                if request_count >= CMP_GATHER_MIN_REQUESTS:
-                    gather_begin = gather_block * CMP_GATHER_WORK_TILE
-                    gather_end = pl.min(gather_begin + CMP_GATHER_WORK_TILE, cmp_gather_count)
-            for gather_item in pl.range(gather_begin, gather_end):
-                gather_request = gather_item // cmp_work_count
-                gather_work = gather_item - gather_request * cmp_work_count
-                gather_first_col = gather_work * CMP_PAGES_PER_WORK
-                gather_dst0 = gather_item * CMP_ATTN_K_TILE
-                gather_tile = pl.tile.full([CMP_ATTN_K_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
-                gather_mask = pl.tile.full([1, CMP_ATTN_K_TILE], dtype=pl.FP32, value=0.0)
-                for gather_page in pl.range(CMP_PAGES_PER_WORK):
-                    gather_page_col = gather_first_col + gather_page
-                    if gather_page_col < cmp_table_blocks:
-                        gather_page_i32 = pl.read(cmp_block_table, [gather_request, gather_page_col])
-                        if gather_page_i32 >= 0:
-                            if gather_page_i32 < cmp_block_num:
-                                gather_page_id = pl.cast(gather_page_i32, pl.INDEX)
-                                gather_src = gather_page_id * CMP_STORAGE_BLOCK_SIZE
-                                gather_col = gather_page * CMP_STORAGE_BLOCK_SIZE
-                                gather_tile = pl.gather_row(gather_tile, cmp_kv_flat, [gather_col, 0], [gather_src, 0], [CMP_STORAGE_BLOCK_SIZE, HEAD_DIM])
-                                for gather_mask_col in pl.unroll(CMP_STORAGE_BLOCK_SIZE):
-                                    pl.tile.write(gather_mask, [0, gather_col + gather_mask_col], 1.0)
-                pl.store(gather_tile, [gather_dst0, 0], cmp_work_kv)
-                pl.store(gather_mask, [gather_item, 0], cmp_work_valid)
+        gather_workers = pl.min(cmp_gather_blocks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        with pl.spmd(gather_workers, name_hint="hca_cmp_work_gather", deps=[cmp_cache_ready_dep]) as cmp_gather_tid:
+            for gather_block in pl.range(pl.tile.get_block_idx(), cmp_gather_blocks, pl.tile.get_block_num()):
+                gather_begin = gather_block
+                gather_end = gather_block + 1
+                if cmp_table_blocks >= CMP_GATHER_MIN_PAGES:
+                    if request_count >= CMP_GATHER_MIN_REQUESTS:
+                        gather_begin = gather_block * CMP_GATHER_WORK_TILE
+                        gather_end = pl.min(gather_begin + CMP_GATHER_WORK_TILE, cmp_gather_count)
+                for gather_offset in pl.range(gather_end - gather_begin):
+                    gather_item = gather_begin + gather_offset
+                    gather_request = gather_item // cmp_work_count
+                    gather_work = gather_item - gather_request * cmp_work_count
+                    gather_first_col = gather_work * CMP_PAGES_PER_WORK
+                    gather_dst0 = gather_item * CMP_ATTN_K_TILE
+                    gather_tile = pl.tile.full([CMP_ATTN_K_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                    gather_mask = pl.tile.full([1, CMP_ATTN_K_TILE], dtype=pl.FP32, value=0.0)
+                    for gather_page in pl.range(CMP_PAGES_PER_WORK):
+                        gather_page_col = gather_first_col + gather_page
+                        if gather_page_col < cmp_table_blocks:
+                            gather_page_i32 = pl.read(cmp_block_table, [gather_request, gather_page_col])
+                            if gather_page_i32 >= 0:
+                                if gather_page_i32 < cmp_block_num:
+                                    gather_page_id = pl.cast(gather_page_i32, pl.INDEX)
+                                    gather_src = gather_page_id * CMP_STORAGE_BLOCK_SIZE
+                                    gather_col = gather_page * CMP_STORAGE_BLOCK_SIZE
+                                    gather_tile = pl.gather_row(gather_tile, cmp_kv_flat, [gather_col, 0], [gather_src, 0], [CMP_STORAGE_BLOCK_SIZE, HEAD_DIM])
+                                    for gather_mask_col in pl.unroll(CMP_STORAGE_BLOCK_SIZE):
+                                        pl.tile.write(gather_mask, [0, gather_col + gather_mask_col], 1.0)
+                    pl.store(gather_tile, [gather_dst0, 0], cmp_work_kv)
+                    pl.store(gather_mask, [gather_item, 0], cmp_work_valid)
 
         # Seed the maximum from the sink and publish one compressed state per query.
         # The sink contributes to the denominator only in the final raw/compressed merge.
@@ -608,8 +627,10 @@ def sparse_attn_hca(
         li_transfer = pl.create_tensor([transfer_heads, 1], dtype=pl.FP32)
         ffts_workspace = pl.create_tensor([256], dtype=pl.INT64)
         cmp_qk_workers = pl.min(NUM_QK_CORES, pl.max(attn_clusters - attn_clusters // 2, 1))
-        if cmp_work_count == 1:
-            if cmp_table_blocks * CMP_STORAGE_BLOCK_SIZE <= CMP_SINGLE_K_TILE:
+        # Keep the original FP32 softmax update and PV tile for each physical table.
+        physical_columns = pl.tensor.dim(cmp_block_table, 1)
+        if physical_columns <= CMP_PAGES_PER_WORK:
+            if physical_columns * CMP_STORAGE_BLOCK_SIZE <= CMP_SINGLE_K_TILE:
                 cmp_partial_m, cmp_partial_l, cmp_partial_o, cmp_qk_tid = _cmp_single_work(
                     q_flat, cmp_work_kv, cmp_work_valid, cmp_block_table, position_ids, kv_seq_lens,
                     attn_sink_col, score_transfer, probability_transfer, cmp_partial_m, cmp_partial_l,
@@ -798,7 +819,7 @@ def sparse_attn_hca(
 
 
 @pl.jit.inline(auto_scope=False)
-def sparse_attn_hca_tp1(
+def sparse_attn_hca_tp1_bounded(
     q: pl.Tensor[[T_DYN, H, HEAD_DIM], pl.BF16],
     ori_kv: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     window_swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
@@ -813,6 +834,7 @@ def sparse_attn_hca_tp1(
     o_packed_heads: pl.Tensor[[O_GROUPS * T_PAD, O_GROUP_IN], pl.BF16],
     raw_cache_ready_dep: pl.Scalar[pl.TASK_ID],
     cmp_cache_ready_dep: pl.Scalar[pl.TASK_ID],
+    cmp_visible_columns: pl.Scalar[pl.INDEX],
 ) -> tuple[pl.Tensor, pl.Scalar[pl.TASK_ID]]:
     """Write HCA heads as grouped ``[T_PAD, O_GROUP_IN]`` slabs."""
     (
@@ -820,9 +842,9 @@ def sparse_attn_hca_tp1(
         cmp_partial_m, cmp_partial_l, cmp_partial_o,
         rope_cos_il, rope_sin_signed,
         raw_tid, cmp_tid, rope_tid,
-    ) = sparse_attn_hca(
+    ) = sparse_attn_hca_bounded(
         q, ori_kv, window_swa_indices, window_swa_lens, cmp_kv, cmp_block_table, position_ids, kv_seq_lens, attn_sink, freqs_cos,
-        freqs_sin, raw_cache_ready_dep, cmp_cache_ready_dep,
+        freqs_sin, raw_cache_ready_dep, cmp_cache_ready_dep, cmp_visible_columns,
     )
     t_dim = pl.tensor.dim(stream_state_m, 0) // H
     stream_block_count = t_dim * (H // H_TILE)
@@ -930,9 +952,10 @@ def sparse_attn_hca_test(
 
     cache_ready_dep = pl.system.task_dummy(deps=[])
     o_packed_flat = pl.reshape(o_packed_heads, [O_GROUPS * T_PAD, O_GROUP_IN])
-    o_packed_flat, _heads_tid = sparse_attn_hca_tp1(
+    o_packed_flat, _heads_tid = sparse_attn_hca_tp1_bounded(
         q, ori_kv, window_swa_indices, window_swa_lens, cmp_kv, cmp_block_table, position_ids, kv_seq_lens,
         attn_sink, freqs_cos, freqs_sin, o_packed_flat, cache_ready_dep, cache_ready_dep,
+        pl.tensor.dim(cmp_block_table, 1),
     )
     return o_packed_heads
 

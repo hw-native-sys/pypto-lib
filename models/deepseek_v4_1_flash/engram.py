@@ -28,7 +28,10 @@ TEST_LOOKUPS_DYN = pl.dynamic("engram_lookups")
 # model config
 D = M.hidden_size
 HC_MULT = M.hc_mult
-N_HASH_COLS = (M.engram_max_ngram_size - 1) * M.engram_n_heads  # 24
+ENGRAM_HISTORY = M.engram_max_ngram_size - 1
+ENGRAM_HEADS = M.engram_n_heads
+ENGRAM_PAD_ID = M.engram_pad_token_id
+N_HASH_COLS = ENGRAM_HISTORY * ENGRAM_HEADS  # 24
 HEAD_DIM = M.engram_head_dim  # 256
 ENGRAM_K = N_HASH_COLS * HEAD_DIM  # 6144 flattened lookup width
 KV_OUT = (HC_MULT + 1) * D  # 5 * 5120 = 25600
@@ -58,6 +61,63 @@ ENGRAM_SHARD_ROWS = ENGRAM_ROWS // EP_SIZE
 
 # Validation fixture.
 TEST_SHARD_ROWS = 64
+
+
+@pl.jit.inline(auto_scope=False)
+def dspark_engram_hash(
+    state_tokens: pl.Tensor,
+    slot_ids: pl.Tensor,
+    active_widths: pl.Tensor,
+    engram_history: pl.Tensor,
+    engram_token_map: pl.Tensor,
+    engram_multipliers: pl.Tensor,
+    engram_primes: pl.Tensor,
+    engram_offsets: pl.Tensor,
+    rows_per_request: pl.constexpr,
+    target_rows: pl.constexpr,
+    padded_rows: pl.constexpr,
+    state_token_width: pl.constexpr,
+):
+    """Compute both Engram layers' lookup IDs for target verification rows."""
+    # History is newest first. Negative tokens mark sequence or modality boundaries.
+    engram_ids = pl.create_tensor([2 * padded_rows * N_HASH_COLS, 1], dtype=pl.INT32)
+    engram_hashes = pl.reshape(engram_ids, [2 * padded_rows, N_HASH_COLS])
+    for core in pl.spmd(64, name_hint="dspark_engram_hash"):
+        for work in pl.range(core, 2 * padded_rows, 64):
+            layer = work // padded_rows
+            row = work % padded_rows
+            request = row // rows_per_request
+            offset = row % rows_per_request
+            result = pl.tile.full([1, N_HASH_COLS], dtype=pl.INT32, value=-1)
+            if row < target_rows:
+                width = pl.read(active_widths, [request])
+                if offset < width:
+                    slot = pl.read(slot_ids, [request])
+                    pad = pl.read(engram_token_map, [ENGRAM_PAD_ID])
+                    tokens = pl.load(state_tokens, [slot, 0], [1, 8], [1, state_token_width])
+                    rolling = pl.cast(0, pl.INT64)
+                    blocked = False
+                    for shift in pl.unroll(ENGRAM_HISTORY + 1):
+                        raw = pl.cast(-1, pl.INT64)
+                        if offset >= shift:
+                            raw = pl.tile.read(tokens, [0, offset - shift])
+                        else:
+                            raw = pl.cast(pl.read(engram_history, [request, shift - offset - 1]), pl.INT64)
+                        blocked = blocked or raw < 0
+                        compressed = pad
+                        if not blocked:
+                            compressed = pl.read(engram_token_map, [raw])
+                        multiplier = pl.read(engram_multipliers, [layer, shift])
+                        rolling = rolling ^ (pl.cast(compressed, pl.INT64) * multiplier)
+                        if shift > 0:
+                            for head in pl.range(ENGRAM_HEADS):
+                                column = (shift - 1) * ENGRAM_HEADS + head
+                                prime = pl.read(engram_primes, [layer, column])
+                                hashed = rolling % pl.cast(prime, pl.INT64)
+                                value = pl.cast(hashed, pl.INT32) + pl.read(engram_offsets, [layer, column])
+                                pl.tile.write(result, [0, column], value)
+            pl.store(result, [work, 0], engram_hashes)
+    return engram_ids
 
 
 @pl.jit.inline(auto_scope=False)

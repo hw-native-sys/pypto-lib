@@ -164,6 +164,7 @@ WIN = M.sliding_window
 MAIN_PROJ_T_TILE = 128    # cube M-tile; matmul rows must be a multiple of 16
 MAIN_PROJ_N_TILE = 128    # 32 output blocks over D
 MAIN_PROJ_K_TILE = 512    # 24 reduction steps over MAIN_IN
+NORM_PAD_T_TILE = 8
 
 # Per-ring heap for three draft layers plus their MoE communication graph.
 _DSPARK_RING_HEAP = (4 * 1024 * 1024 * 1024,) * 4
@@ -358,6 +359,9 @@ def draft_layer(
     active_tokens: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
+    moe_tokens: pl.Scalar[pl.INT32],
+    QUERY_REQUESTS: pl.constexpr = DSPARK_MAX_BATCH,
+    BOOTSTRAP_QUERIES: pl.constexpr = False,
 ):
     layer_hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_attn_fn, [MIX_HC, HC_DIM], [draft_layer_index * MIX_HC, 0])
     layer_hc_attn_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_attn_scale, [3], [draft_layer_index * 3])
@@ -395,29 +399,55 @@ def draft_layer(
 
     post = pl.create_tensor([T, HC_MULT], dtype=pl.FP32)
     combine = pl.create_tensor([T, HC_MULT * HC_MULT], dtype=pl.FP32)
+    query_rows = QUERY_REQUESTS * DSPARK_QUERY_WIDTH
     query_group = pl.create_tensor([DSPARK_CP_SIZE * T_QUERY, D], dtype=pl.BF16)
     if DSPARK_CP_SIZE == 1:
-        # Normalize directly into the group KV input when this rank owns every row.
         query_normed = pl.slice(query_group, [T_QUERY, D], [0, 0])
     else:
         query_normed = pl.create_tensor([T_QUERY, D], dtype=pl.BF16)
-    # Attention and both HC post paths read gates only in the query prefix.
-    query_prefix = pl.slice(query_hc, [T_QUERY, HC_MULT, D], [0, 0, 0])
-    post_prefix = pl.slice(post, [T_QUERY, HC_MULT], [0, 0])
-    combine_prefix = pl.slice(combine, [T_QUERY, HC_MULT * HC_MULT], [0, 0])
+    query_prefix = pl.slice(query_hc, [query_rows, HC_MULT, D], [0, 0, 0])
+    post_prefix = pl.slice(post, [query_rows, HC_MULT], [0, 0])
+    combine_prefix = pl.slice(combine, [query_rows, HC_MULT * HC_MULT], [0, 0])
+    normed_prefix = pl.slice(query_normed, [query_rows, D], [0, 0])
     hc_pre_norm(
         query_prefix, layer_hc_attn_fn, layer_hc_attn_scale, layer_hc_attn_base,
-        layer_attn_norm_w, post_prefix, combine_prefix, query_normed, False,
+        layer_attn_norm_w, post_prefix, combine_prefix, normed_prefix, False,
     )
-    if DSPARK_CP_SIZE > 1:
+    if DSPARK_CP_SIZE == 1:
+        if QUERY_REQUESTS < DSPARK_MAX_BATCH:
+            norm_pad_blocks = (T_QUERY - query_rows + NORM_PAD_T_TILE - 1) // NORM_PAD_T_TILE
+            norm_pad_workers = pl.min(norm_pad_blocks, pl.system.available_aiv_count())
+            for pad_worker in pl.spmd(norm_pad_workers, name_hint="dspark_query_norm_pad"):
+                for pad_block in pl.range(pad_worker, norm_pad_blocks, pl.tile.get_block_num()):
+                    norm_pad_begin = query_rows + pad_block * NORM_PAD_T_TILE
+                    norm_pad_rows = pl.min(NORM_PAD_T_TILE, T_QUERY - norm_pad_begin)
+                    norm_zero = pl.full([NORM_PAD_T_TILE, D], dtype=pl.BF16, value=0.0)
+                    norm_tail = pl.set_validshape(norm_zero, norm_pad_rows, D)
+                    query_normed[norm_pad_begin:norm_pad_begin + NORM_PAD_T_TILE, :] = norm_tail
+    elif BOOTSTRAP_QUERIES:
+        compact_query_rows = query_normed[0:active_tokens, :]
+        compact_query_group = pl.create_tensor([DSPARK_CP_SIZE * active_tokens, D], dtype=pl.BF16)
+        with pl.scope():
+            _gathered_compact_query, hidden_gather_signal = prefill_cp_token_allgather_step(
+                compact_query_rows, compact_query_group,
+                hidden_gather_window, hidden_gather_signal, group_base, dsa_cp_rank,
+            )
+        query_group_rows = DSPARK_CP_SIZE * T_QUERY
+        query_expand_workers = pl.min(query_group_rows, pl.system.available_aiv_count())
+        for expand_worker in pl.spmd(query_expand_workers, name_hint="dspark_query_gather_expand"):
+            for expand_row in pl.range(expand_worker, query_group_rows, pl.tile.get_block_num()):
+                expand_owner = expand_row // T_QUERY
+                expand_token = expand_row % T_QUERY
+                expand_value = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                if expand_token < active_tokens:
+                    compact_row = expand_owner * active_tokens + expand_token
+                    expand_value = compact_query_group[compact_row:compact_row + 1, :]
+                query_group[expand_row:expand_row + 1, :] = expand_value
+    else:
         with pl.scope():
             _gathered_query, hidden_gather_signal = prefill_cp_token_allgather_step(
-                query_normed,
-                query_group,
-                hidden_gather_window,
-                hidden_gather_signal,
-                group_base,
-                dsa_cp_rank,
+                query_normed, query_group,
+                hidden_gather_window, hidden_gather_signal, group_base, dsa_cp_rank,
             )
     o_packed_heads = pl.create_tensor([O_GROUPS * LOCAL_T_PAD * (H // O_GROUPS), HEAD_DIM], dtype=pl.BF16)
     _kv, _packed, heads_ready = dspark_attention(
@@ -428,7 +458,7 @@ def draft_layer(
         query_group_freqs_cos, query_group_freqs_sin,
         query_positions, query_group_positions,
         kv_cache, query_group_slot_mapping, swa_indices, swa_lens,
-        layer_attn_sink, o_packed_heads,
+        layer_attn_sink, o_packed_heads, active_tokens, QUERY_REQUESTS,
     )
     attention_grouped = pl.reshape(o_packed_heads, [O_GROUPS * LOCAL_T_PAD, O_GROUP_IN])
     attention_hc = pl.create_tensor([T, HC_MULT, D], dtype=pl.FP32)
@@ -530,7 +560,7 @@ def draft_layer(
         recv_meta, recv_x, recv_aux, recv_route,
         arrived, data_arrived, routed_y_buf, combine_arrived,
         layer_gate_w, query_token_ids, query_token_ids, layer_gate_w, query_token_ids,
-        layer_id, active_tokens, my_rank, moe_epoch,
+        layer_id, moe_tokens, my_rank, moe_epoch,
         pl.const(-1, pl.INT32),
     )
     return output_hc, hidden_gather_signal
@@ -612,6 +642,8 @@ def _dspark_drafter(
     group_base: pl.Scalar[pl.INT32],
     dsa_cp_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
+    QUERY_REQUESTS: pl.constexpr = DSPARK_MAX_BATCH,
+    BOOTSTRAP_QUERIES: pl.constexpr = False,
 ):
     """Run one local-query shard of the DSA-CP drafter.
 
@@ -621,6 +653,10 @@ def _dspark_drafter(
     The context and group-query RoPE rows use the same rank-major order as their
     position metadata; local-query RoPE rows follow the local query order.
     Physical slots use one group-global block namespace replicated on all ranks.
+    For bootstrap, TP peers exchange their request eligibility before sizing
+    the context, query and output collectives. Matching masks use the shared
+    active prefix. Differing masks use the full batch stride while each rank
+    keeps its own slot masks and MoE token count.
     The group row count must not exceed ``PREFILL_GROUP_CAP`` (8192). The runtime
     does not validate relationships between dynamic tensor axes, so the
     dispatching host must reject inputs that violate this contract.
@@ -639,6 +675,57 @@ def _dspark_drafter(
     batch = pl.tensor.dim(num_sampled, 0)
     target_tokens = pl.tensor.dim(target_hidden, 0)
     active_tokens = pl.cast(batch * DSPARK_QUERY_WIDTH, pl.INT32)
+    moe_tokens = active_tokens
+    if BOOTSTRAP_QUERIES:
+        bootstrap_slot_rows = pl.tensor.dim(query_group_slot_mapping, 1)
+        bootstrap_owner_rows = bootstrap_slot_rows // DSPARK_CP_SIZE
+        active_tokens = pl.cast(DSPARK_QUERY_WIDTH, pl.INT32)
+        for attention_request in pl.range(batch):
+            uniform_query = attention_request * DSPARK_QUERY_WIDTH
+            if uniform_query < bootstrap_owner_rows:
+                if pl.read(query_group_slot_mapping, [0, uniform_query]) >= 0:
+                    active_tokens = pl.cast((attention_request + 1) * DSPARK_QUERY_WIDTH, pl.INT32)
+        moe_tokens = pl.cast(0, pl.INT32)
+        for request in pl.range(batch):
+            local_query = request * DSPARK_QUERY_WIDTH
+            group_query = dsa_cp_rank * bootstrap_owner_rows + local_query
+            if local_query < bootstrap_owner_rows:
+                if pl.read(query_group_slot_mapping, [0, group_query]) >= 0:
+                    moe_tokens = pl.cast((request + 1) * DSPARK_QUERY_WIDTH, pl.INT32)
+
+        if DSPARK_CP_SIZE > 1:
+            local_eligibility = pl.create_tensor([1, D], dtype=pl.BF16)
+            group_eligibility = pl.create_tensor([DSPARK_CP_SIZE, D], dtype=pl.BF16)
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_bootstrap_eligibility"):
+                eligibility_flags = pl.full([1, D // 2], dtype=pl.INT32, value=0)
+                for request in pl.range(batch):
+                    first_query = request * DSPARK_QUERY_WIDTH
+                    if first_query < bootstrap_owner_rows:
+                        if pl.read(query_group_slot_mapping, [0, first_query]) >= 0:
+                            pl.write(eligibility_flags, [0, request], pl.cast(1, pl.INT32))
+                local_eligibility[0:1, :] = pl.reinterpret_view(eligibility_flags, pl.BF16)
+
+            with pl.scope():
+                group_eligibility, hidden_gather_signal = prefill_cp_token_allgather_step(
+                    local_eligibility, group_eligibility,
+                    hidden_gather_window, hidden_gather_signal, group_base, dsa_cp_rank,
+                )
+            agreed_width = pl.create_tensor([1], dtype=pl.INT32)
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_bootstrap_agree_width"):
+                eligibility_by_peer = pl.reinterpret_view(group_eligibility, pl.INT32)
+                width = active_tokens
+                request_count = pl.cast(batch, pl.INDEX)
+                full_width = pl.cast(batch * DSPARK_QUERY_WIDTH, pl.INT32)
+                # Even equal-length prefixes can disagree on an interior request.
+                for entry in pl.range((DSPARK_CP_SIZE - 1) * request_count):
+                    peer = entry // request_count + 1
+                    request = entry % request_count
+                    first_eligible = pl.read(eligibility_by_peer, [0, request])
+                    peer_eligible = pl.read(eligibility_by_peer, [peer, request])
+                    if first_eligible != peer_eligible:
+                        width = full_width
+                pl.write(agreed_width, [0], width)
+            active_tokens = pl.read(agreed_width, [0])
 
     kv_cache_0 = kv_caches[0]
     kv_cache_1 = kv_caches[1]
@@ -688,14 +775,30 @@ def _dspark_drafter(
     group_main_x = pl.create_tensor([group_context_tokens, D], dtype=pl.BF16)
     if DSPARK_CP_SIZE == 1:
         group_main_x = pl.reshape(main_x, [group_context_tokens, D])
+    elif BOOTSTRAP_QUERIES:
+        context_request_rows = target_tokens // batch
+        context_prefix_rows = context_request_rows * (active_tokens // DSPARK_QUERY_WIDTH)
+        context_main_prefix = main_x[0:context_prefix_rows, :]
+        compact_context_group = pl.create_tensor([DSPARK_CP_SIZE * context_prefix_rows, D], dtype=pl.BF16)
+        with pl.scope():
+            _gathered_compact_context, hidden_gather_signal = prefill_cp_token_allgather_step(
+                context_main_prefix, compact_context_group,
+                hidden_gather_window, hidden_gather_signal, group_base, dsa_cp_rank,
+            )
+        context_expand_workers = pl.min(group_context_tokens, pl.system.available_aiv_count())
+        for context_expand_worker in pl.spmd(context_expand_workers, name_hint="dspark_context_gather_expand"):
+            for context_expand_row in pl.range(context_expand_worker, group_context_tokens, pl.tile.get_block_num()):
+                context_expand_owner = context_expand_row // target_tokens
+                context_expand_token = context_expand_row % target_tokens
+                context_expand_value = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                if context_expand_token < context_prefix_rows:
+                    context_compact_row = context_expand_owner * context_prefix_rows + context_expand_token
+                    context_expand_value = compact_context_group[context_compact_row:context_compact_row + 1, :]
+                group_main_x[context_expand_row:context_expand_row + 1, :] = context_expand_value
     else:
         _gathered_context, hidden_gather_signal = prefill_cp_token_allgather_step(
-            main_x,
-            group_main_x,
-            hidden_gather_window,
-            hidden_gather_signal,
-            group_base,
-            dsa_cp_rank,
+            main_x, group_main_x,
+            hidden_gather_window, hidden_gather_signal, group_base, dsa_cp_rank,
         )
     dspark_context_kv(
         group_main_x, wkv_0, gamma_ckv_0,
@@ -746,7 +849,7 @@ def _dspark_drafter(
         hidden_1, hidden_gather_window, hidden_gather_signal,
         attention_window, attention_signal, o_window, o_signal, group_base, dsa_cp_rank,
         recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived, routed_y_buf, combine_arrived,
-        pl.const(40, pl.INT32), active_tokens, my_rank, pl.const(1, pl.INT32),
+        pl.const(40, pl.INT32), active_tokens, my_rank, pl.const(1, pl.INT32), moe_tokens, QUERY_REQUESTS, BOOTSTRAP_QUERIES,
     )
 
     hidden_2 = intermediate_hidden[1]
@@ -768,7 +871,7 @@ def _dspark_drafter(
         hidden_2, hidden_gather_window, hidden_gather_signal,
         attention_window, attention_signal, o_window, o_signal, group_base, dsa_cp_rank,
         recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived, routed_y_buf, combine_arrived,
-        pl.const(41, pl.INT32), active_tokens, my_rank, pl.const(2, pl.INT32),
+        pl.const(41, pl.INT32), active_tokens, my_rank, pl.const(2, pl.INT32), moe_tokens, QUERY_REQUESTS, BOOTSTRAP_QUERIES,
     )
 
     hidden_3 = intermediate_hidden[2]
@@ -790,12 +893,14 @@ def _dspark_drafter(
         hidden_3, hidden_gather_window, hidden_gather_signal,
         attention_window, attention_signal, o_window, o_signal, group_base, dsa_cp_rank,
         recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived, routed_y_buf, combine_arrived,
-        pl.const(42, pl.INT32), active_tokens, my_rank, pl.const(3, pl.INT32),
+        pl.const(42, pl.INT32), active_tokens, my_rank, pl.const(3, pl.INT32), moe_tokens, QUERY_REQUESTS, BOOTSTRAP_QUERIES,
     )
     clear_moe_signals(hidden_3, arrived, data_arrived, combine_arrived)
 
-    padded_head_hidden = pl.create_tensor([T, D], dtype=pl.BF16)
-    hc_head(hidden_3, hc_head_fn, hc_head_scale, hc_head_base, padded_head_hidden)
+    head_rows = QUERY_REQUESTS * DSPARK_QUERY_PAD
+    head_input = hidden_3[0:head_rows, :, :]
+    padded_head_hidden = pl.create_tensor([head_rows, D], dtype=pl.BF16)
+    hc_head(head_input, hc_head_fn, hc_head_scale, hc_head_base, padded_head_hidden)
     head_hidden_flat = pl.reshape(head_hidden, [batch * DSPARK_QUERY_WIDTH, D])
     with pl.spmd(batch * DSPARK_QUERY_WIDTH, name_hint="dspark_head_unpad") as head_hidden_ready_tid:
         token = pl.tile.get_block_idx()
@@ -940,7 +1045,7 @@ def l3_dspark_drafter(
             attention_window, attention_signal, o_window, o_signal,
             recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived, routed_y_buf, combine_arrived,
             rank // DSPARK_CP_SIZE * DSPARK_CP_SIZE, rank % DSPARK_CP_SIZE,
-            rank,
+            rank, DSPARK_MAX_BATCH, False,
             device=rank,
         )
 

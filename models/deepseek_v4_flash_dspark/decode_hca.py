@@ -86,13 +86,14 @@ from decode_sparse_attn_hca import (
     PUBLISH_GROUPS,
     T_PAD,
     VALID_TOKEN_TILE,
-    sparse_attn_hca,
-    sparse_attn_hca_tp1,
+    sparse_attn_hca_bounded,
+    sparse_attn_hca_tp1_bounded,
 )
 
 # Dynamic shape variables.
 B_DYN = pl.dynamic("B_DYN")  # per-request axis
 T_DYN = pl.dynamic("T_DYN")  # T = B * S
+O_T_DYN = pl.dynamic("HCA_O_T_DYN")  # dense output-token prefix for TP1
 ORI_BLOCK_NUM_DYN = pl.dynamic("ORI_BLOCK_NUM_DYN")
 CMP_BLOCK_NUM_DYN = pl.dynamic("CMP_BLOCK_NUM_DYN")
 CMP_TABLE_BLOCKS_DYN = pl.dynamic("CMP_TABLE_BLOCKS_DYN")
@@ -339,12 +340,12 @@ def _decode_hca(
             cmp_partial_m, cmp_partial_l, cmp_partial_o,
             rope_cos_il, rope_sin_signed,
             raw_tid, cmp_tid, rope_tid,
-        ) = sparse_attn_hca(
+        ) = sparse_attn_hca_bounded(
             q, kv_cache, window_swa_indices, window_swa_lens,
             cmp_kv, cmp_block_table,
             position_ids_local, kv_seq_lens,
             attn_sink, freqs_cos, freqs_sin,
-            ori_cache_write_tid, cmp_cache_write_tid,
+            ori_cache_write_tid, cmp_cache_write_tid, pl.tensor.dim(cmp_block_table, 1),
         )
 
         attn_sink_col = pl.reshape(attn_sink, [H, 1])
@@ -569,7 +570,7 @@ def l3_decode_hca(
         )
 
 
-def _decode_hca_tp1(
+def _decode_hca_tp1_bounded(
     x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     # hc_pre weights
     hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
@@ -612,7 +613,8 @@ def _decode_hca_tp1(
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
-    x_out: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
+    x_out: pl.Out[pl.Tensor[[O_T_DYN, HC_MULT, D], pl.FP32]],
+    cmp_visible_columns: pl.Scalar[pl.INDEX],
 ):
     """HCA decode orchestration for compress_ratio=128."""
     x_hc.bind_dynamic(0, T_DYN)
@@ -631,7 +633,7 @@ def _decode_hca_tp1(
     cmp_block_table.bind_dynamic(0, B_DYN)
     cmp_block_table.bind_dynamic(1, CMP_TABLE_BLOCKS_DYN)
     kv_seq_lens.bind_dynamic(0, B_DYN)
-    x_out.bind_dynamic(0, T_DYN)
+    x_out.bind_dynamic(0, O_T_DYN)
     t_dim = pl.tensor.dim(x_hc, 0)
     wb_blocks = t_dim // TP1_HCA_WB_TOKEN_TILE
     post_t = pl.create_tensor([t_dim, HC_MULT], dtype=pl.FP32)
@@ -685,22 +687,39 @@ def _decode_hca_tp1(
 
     with pl.scope():
         o_packed_heads = pl.create_tensor([O_GROUPS * T_PAD, O_GROUP_IN], dtype=pl.BF16)
-        o_packed_heads, heads_dep = sparse_attn_hca_tp1(
-            q, kv_cache, window_swa_indices, window_swa_lens,
-            cmp_kv, cmp_block_table,
-            position_ids, kv_seq_lens,
-            attn_sink, freqs_cos, freqs_sin,
-            o_packed_heads, ori_cache_write_tid, cmp_cache_write_tid,
+        # HCA groups the S query rows of a request for raw KV reuse and RoPE.
+        # The cache keeps its physical page IDs, including holes in a live table.
+        request_count = (pl.tensor.dim(x_out, 0) + S - 1) // S
+        query_rows = request_count * S
+        q_rows = pl.slice(q, [query_rows, H, HEAD_DIM], [0, 0, 0])
+        window_rows = pl.slice(window_swa_indices, [query_rows, WIN], [0, 0])
+        window_lens = pl.slice(window_swa_lens, [query_rows], [0])
+        cmp_tables = pl.slice(cmp_block_table, [request_count, pl.tensor.dim(cmp_block_table, 1)], [0, 0])
+        positions = pl.slice(position_ids, [query_rows], [0])
+        seq_lengths = pl.slice(kv_seq_lens, [request_count], [0])
+        query_cos = pl.slice(freqs_cos, [query_rows, ROPE_HEAD_DIM], [0, 0])
+        query_sin = pl.slice(freqs_sin, [query_rows, ROPE_HEAD_DIM], [0, 0])
+        o_packed_heads, heads_dep = sparse_attn_hca_tp1_bounded(
+            q_rows, kv_cache, window_rows, window_lens,
+            cmp_kv, cmp_tables, positions, seq_lengths,
+            attn_sink, query_cos, query_sin,
+            o_packed_heads, ori_cache_write_tid, cmp_cache_write_tid, cmp_visible_columns,
         )
         with pl.scope():
+            output_t = pl.tensor.dim(x_out, 0)
+            residual_rows = pl.slice(x_hc, [output_t, HC_MULT, D], [0, 0, 0])
+            post_rows = pl.slice(post_t, [output_t, HC_MULT], [0, 0])
+            comb_rows = pl.slice(comb_t, [output_t, HC_MULT * HC_MULT], [0, 0])
+            output_rows = pl.slice(x_out, [output_t, HC_MULT, D], [0, 0, 0])
             decode_o_proj_tp1_hc(
-                o_packed_heads, wo_a, wo_b, wo_b_scale, x_hc, post_t, comb_t, x_out, heads_dep,
+                o_packed_heads, wo_a, wo_b, wo_b_scale, residual_rows, post_rows, comb_rows, output_rows, heads_dep,
             )
     return x_out
 
 
-decode_hca_tp1 = pl.jit.inline(auto_scope=False)(_decode_hca_tp1)
-decode_hca_tp1_test = pl.jit(auto_scope=False)(_decode_hca_tp1)
+decode_hca_tp1_bounded = pl.jit.inline(auto_scope=False)(_decode_hca_tp1_bounded)
+
+decode_hca_tp1_test = pl.jit(auto_scope=False)(_decode_hca_tp1_bounded)
 
 
 def golden_decode_hca_tp1(tensors, cp_full=None):
@@ -832,7 +851,7 @@ def golden_decode_hca_tp1(tensors, cp_full=None):
     y = torch.zeros(tokens, HC_MULT, D, dtype=torch.float32)
     golden_hc_post({ "x": attn_out, "residual": tensors["x_hc"], "post": post_t, "comb": comb_t, "y": y, })
 
-    tensors["x_out"][:] = y
+    tensors["x_out"][:] = y[:tensors["x_out"].shape[0]]
 
 
 def golden_decode_hca(tensors):
@@ -1016,7 +1035,7 @@ def _hca_raw_block_table(positions):
     return table
 
 
-def build_tensor_specs(start_pos=None, batch=B):
+def build_tensor_specs(start_pos=None, batch=B, output_tokens=None):
     tokens = batch * S
     import torch
     from utils import (
@@ -1029,6 +1048,10 @@ def build_tensor_specs(start_pos=None, batch=B):
     )
     from golden import TensorSpec
 
+    if output_tokens is None:
+        output_tokens = tokens
+    if not 1 <= output_tokens <= tokens:
+        raise ValueError(f"output_tokens must be in [1, {tokens}], got {output_tokens}")
     starts = _hca_start_positions(start_pos, batch=batch)
     _validate_hca_token_count(tokens)
     positions = position_ids_from_starts(starts, seq=S).contiguous()
@@ -1223,7 +1246,7 @@ def build_tensor_specs(start_pos=None, batch=B):
         TensorSpec("wo_a", [O_GROUPS, O_LORA, O_GROUP_IN], torch.bfloat16, init_value=lambda: pack_nz(init_wo_a().to(torch.bfloat16))),
         TensorSpec("wo_b", [O_GROUPS, D, O_LORA], torch.int8, init_value=lambda: pack_nz(wo_b_i8_groups)),
         TensorSpec("wo_b_scale", [D], torch.float32, init_value=lambda: wo_b_scale),
-        TensorSpec("x_out", [tokens, HC_MULT, D], torch.float32),
+        TensorSpec("x_out", [output_tokens, HC_MULT, D], torch.float32),
     ]
 
 
@@ -1341,8 +1364,10 @@ def build_distributed_tensor_specs(local_t, start_pos=None):
 
 if __name__ == "__main__":
     import argparse
+    import os
 
-    from golden import mapped_pool_ratio_allclose, ratio_reldiff, run
+    import torch
+    from golden import ScalarSpec, mapped_pool_ratio_allclose, ratio_reldiff, run
     from pypto.ir import DistributedConfig
 
     parser = argparse.ArgumentParser()
@@ -1358,6 +1383,7 @@ if __name__ == "__main__":
         help="absolute decode start position; a scalar sets batch=1, "
              "and a comma-separated list sets batch to its length",
     )
+    parser.add_argument("--output-tokens", type=int, help="TP1 owner output prefix (defaults to all input rows)")
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
@@ -1391,17 +1417,33 @@ if __name__ == "__main__":
     if args.golden_data is not None and args.start_pos is None and TP_SIZE != 1:
         parser.error("distributed --golden-data requires --start-pos to select one replay shape")
 
+    if args.output_tokens is not None and TP_SIZE != 1:
+        parser.error("--output-tokens requires --tp 1")
     if args.start_pos is not None:
         batch = len(args.start_pos) if isinstance(args.start_pos, list) else 1
-        token_counts = (batch * S,)
+        local_t = batch * S
     else:
-        token_counts = (LOCAL_T,)
+        local_t = LOCAL_T
+    cases = [(local_t, args.start_pos, args.output_tokens)]
+    benchmark = os.environ.get("PYPTO_BENCH", "").strip().lower() not in ("", "0", "false")
+    single_artifact = args.compile_only or args.save_data or args.enable_chip_swimlane or args.dump_passes or benchmark
+    if (TP_SIZE == 1 and args.start_pos is None and args.output_tokens is None
+            and args.golden_data is None and not single_artifact):
+        # Publish KV for both requests, but attend and project only the first.
+        # The second request owns real compressed pages past the first request's limit.
+        cases.append((2 * S, [COMPRESS_RATIO - 1, 32 * 1024 - 1], S))
 
-    for local_t in token_counts:
+    for local_t, start_pos, output_tokens in cases:
         if TP_SIZE == 1:
+            output_tokens = local_t if output_tokens is None else output_tokens
+            specs = build_tensor_specs(start_pos=start_pos, batch=local_t // S, output_tokens=output_tokens)
+            active_requests = (output_tokens + S - 1) // S
+            starts = _hca_start_positions(start_pos, batch=local_t // S)
+            visible_columns = _hca_cmp_block_table(starts[:active_requests]).shape[1]
+            specs.append(ScalarSpec("cmp_visible_columns", torch.int64, visible_columns, compile_runtime=True))
             result = run(
                 fn=decode_hca_tp1_test,
-                specs=build_tensor_specs(start_pos=args.start_pos, batch=local_t // S),
+                specs=specs,
                 golden_fn=golden_decode_hca_tp1,
                 golden_data=args.golden_data,
                 save_data=args.save_data,
