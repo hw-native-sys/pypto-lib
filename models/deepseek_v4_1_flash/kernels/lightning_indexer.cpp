@@ -2957,10 +2957,11 @@ __aicore__ inline void topk_select_run(uint32_t valid_len, uint32_t topk, __gm__
     }
 
     // Reject the row before publishing attention indices or candidate counts.
+    // Do not call AscendC printf here: persistent .text-only kernel images have
+    // no loaded .bss, so printf overshoots the image before trap() runs.
     set_flag(PIPE_V, PIPE_S, event_t(0));
     wait_flag(PIPE_V, PIPE_S, event_t(0));
     if (ub_nan_count[0] != 0) {
-        printf("[topk_select] NaN detected at batch index %u\n", get_block_idx());
         trap();
     }
     if constexpr (!kCompleteRows) {
@@ -3153,6 +3154,7 @@ static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* arg
     const int64_t score_stride = scores_tensor->strides[0];
     const int64_t index_stride = indices_tensor->strides[0];
     const int64_t workers = get_block_num(args);
+    const uint64_t saved_ctrl = get_ctrl();
     for (int64_t row = get_block_idx(args); row < tokens; row += workers) {
         int64_t visible = row < active ? read_scalar(tensor_row<int32_t>(args, kLengthsArg, row)) : 0;
         if constexpr (!kAttentionOutput) {
@@ -3198,6 +3200,7 @@ static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* arg
         }
         asc_sync();
     }
+    set_ctrl(saved_ctrl);
 }
 #endif
 }  // namespace
