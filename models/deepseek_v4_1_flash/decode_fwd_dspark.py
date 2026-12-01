@@ -773,7 +773,7 @@ def _build_fixture_engram_inputs():
 
 
 def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
-    """Build a bounded DSpark decode fixture with room for recurrent dispatches."""
+    """Build a bounded decode fixture with device-resident state for multi-step runs."""
     import inspect
     import torch
 
@@ -890,7 +890,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
         "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_weight",
         "gate_weight", "correction_bias", "shared_w1_scale", "shared_w2_scale", "shared_w3_scale",
     }
-    fixed_inputs = layer_weights | {f"draft_{name}" for name in layer_weights} | {
+    resident_inputs = layer_weights | {f"draft_{name}" for name in layer_weights} | {
         "target_embedding_weight", "draft_embedding_weight", "engram_wkv", "engram_wkv_scale", "engram_weight",
         "c2a_compressor_wkv", "c2a_compressor_wgate", "c1a_compressor_wkv", "compressor_norm_weight",
         "index_wk", "index_norm_weight", "index_wq_b", "index_wq_b_scale", "index_weights_proj",
@@ -899,7 +899,13 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
         "final_norm_weight", "lm_head_weight", "markov_final_norm_weight", "markov_lm_head_weight",
         "markov_markov_w1", "markov_markov_w2", "markov_confidence_weight",
     }
-    for name in fixed_inputs:
+    if decode_steps > 1:
+        # Each decode step consumes the cache and slot state written by its predecessor.
+        resident_inputs.update({
+            "window_cache_pool", "compressed_cache_pool", "index_cache_pool", "index_cache_scale_pool",
+            "state_cache_pool", "draft_window_cache", "state_tokens", "state_meta",
+        })
+    for name in resident_inputs:
         specs[name].resident = "stacked"
 
     for name in ("slot_ids", "generations", "state_meta", "state_tokens"):
@@ -996,6 +1002,16 @@ if __name__ == "__main__":
             raise AssertionError("Accepted token IDs differ from the drafts and the target bonus token")
         if not (accepted_ids[:, args.active_requests:] == -1).all():
             raise AssertionError("Inactive requests must have accepted token IDs set to -1")
+        # Compare the final verification rows with the state owned by each request's slot.
+        slots = result.tensors["slot_ids"][:, :args.active_requests].long()
+        next_positions = result.tensors["position_ids"][:, :live_rows:ROWS] + ROWS
+        meta = result.tensors["state_meta"]
+        for field in (state_ops.STATE_ANCHOR, state_ops.STATE_COMMITTED):
+            if not (meta[..., field].gather(1, slots) == next_positions).all():
+                raise AssertionError("Returned request positions do not match the final decode step")
+        anchor_tokens = result.tensors["state_tokens"][..., 0].gather(1, slots)
+        if not (anchor_tokens == bonus_ids).all():
+            raise AssertionError("Returned anchor tokens do not match the final target tokens")
         print(f"[DSPARK] Validated {args.active_requests * ROWS} verification rows and accepted tokens per rank.",
               flush=True)
     if not result.passed:

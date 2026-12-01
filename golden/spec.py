@@ -62,8 +62,8 @@ class TensorSpec:
             ``InOut`` for either a pure output or a read-write **resident state buffer**
             (e.g. a KV cache): an ``InOut`` state is uploaded once from
             ``init_value``, both kinds are updated on-device, and they are read
-            back **once** at the end (via ``copy_stacked_from`` / ``copy_from``)
-            when golden validation is enabled.
+            back for golden validation or when the caller requests final host
+            tensors (via ``copy_stacked_from`` / ``copy_from``).
             Values:
 
             - ``None`` / ``False`` — not resident (default).
@@ -110,9 +110,8 @@ class TensorSpec:
 
     def __post_init__(self) -> None:
         # Validate the ``resident`` mode. A resident output is allowed:
-        # a read-write resident state buffer (e.g. a KV cache) uploaded once,
-        # updated in place on-device across dispatches, and read back once at the
-        # end for validation.
+        # a read-write resident state buffer (e.g. a KV cache) is uploaded once
+        # and updated in place across dispatches.
         r = self.resident
         if r is None or r is False or r == "stacked":
             pass
