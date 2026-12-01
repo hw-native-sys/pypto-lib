@@ -840,6 +840,9 @@ __aicore__ inline void map_long_fine(__gm__ int64_t* args, int row, WordTile<Top
     const int page_rows = args[9], page_count = args[10];
     const int anchor = request[0];
     if (page_count <= PageCapacity && page_count > 0) {
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
         PageTile table(page_count);
         TASSIGN(table, 0);
         using Shape = TileShape2D<int32_t, 1, DYNAMIC>;
@@ -916,6 +919,9 @@ __aicore__ inline void merge_long_prefix(__gm__ int64_t* args, const __gm__ Mesh
                 Pad pad(padding);
                 TASSIGN(pad, page * ScanPage * sizeof(uint32_t));
                 TEXPANDS(pad, 0xffffffffu);
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+                PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
             }
             PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
         }

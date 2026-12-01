@@ -1228,14 +1228,23 @@ __aicore__ inline void merge_compact(__gm__ int64_t* args, const __gm__ Mesh& me
         if constexpr (Count > Keep) {
             static_assert(Keep == DenseKeep);
             double_sort(pairs.data(), ids.data(), keys.data(), a.data(), b.data(), result.data(), Count);
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+            PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
             sort_selected<Keep>(result.data(), sort_keys.data(), a.data(), b.data(), Keep);
         } else {
             compact_ids<Count, Keep>(pairs.data(), result.data());
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+            PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
             sort_selected<Keep>(result.data(), sort_keys.data(), a.data(), b.data(), Count);
         }
         if (args[13] != 0) {
             const int page_rows = args[9], page_count = args[10];
             if ((page_rows == 64 || page_rows == 128) && page_count > 0 && page_count <= PageCapacity) {
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+                PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
                 PageTile table(page_count);
                 TASSIGN(table, 0);
                 using PageShape = TileShape2D<int32_t, 1, DYNAMIC>;
