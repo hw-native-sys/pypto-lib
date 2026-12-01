@@ -63,11 +63,11 @@ from expert_routed import (
     MID_TILE, MID_D_ACT_TILE, RECV_TILE, D_OUT_TILE_ACT, TILES_PER_EXPERT,
     TAIL_TILE, TAIL_D_OUT_TILE_ACT, make_expert_routed_tile,
 )
-from expert_shared import expert_shared
+from expert_shared import expert_shared, expert_shared_tile
 from eplb import make_moe_eplb
-from gate import gate
+from gate import GATE_M_TILE, gate
 from hc_post import OUT_T_DYN, hc_post
-from hc_pre import hc_pre, _hc_pre_prefill
+from hc_pre import COMB_T_TILE, _hc_pre_impl, _hc_pre_prefill, hc_pre
 from prefill_cp_token_allgather import (
     CP_KV_T_DYN as PREFILL_GROUP_T_DYN,
     CP_Q_T_DYN as PREFILL_LOCAL_T_DYN,
@@ -124,6 +124,7 @@ IDX_PAD = 8  # INT32 route tile width; route rides a separate window from scale/
              # (an FP32 tile can't hold it: INDEX->FP32 casts are unsupported).
 
 # tiling
+HC_PRE_GATE_ROWS = min(T, GATE_M_TILE)
 PUSH_ROW_TILE = 16
 PREFILL_MOE_T_TILE = ((1024 + T - 1) // T) * T if T % 16 == 0 else T
 COMBINE_TOKEN_TILE = gcd(T, 4)
@@ -272,6 +273,56 @@ def combine(
 
 
 
+@pl.jit.inline(auto_scope=False)
+def _moe_hc_pre(
+    x: pl.Tensor[[T, HC_MULT, D], pl.FP32],
+    hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_scale: pl.Tensor[[3], pl.FP32],
+    hc_base: pl.Tensor[[MIX_HC], pl.FP32],
+    x_mixed: pl.Tensor[[T, D], pl.BF16],
+    post: pl.Tensor[[T, HC_MULT], pl.FP32],
+    comb: pl.Tensor[[T, HC_MULT * HC_MULT], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    output_tokens: pl.Scalar[pl.INT32],
+    output_capacity: pl.Scalar[pl.INDEX],
+):
+    # Gate reads up to one full M tile even on an owner with no local rows.
+    # HC post can separately request all rows by passing a negative count.
+    hc_rows = output_capacity
+    if output_tokens >= 0:
+        hc_rows = pl.min(output_capacity, pl.cast(output_tokens, pl.INDEX))
+    if T > GATE_M_TILE and num_tokens <= GATE_M_TILE and hc_rows <= GATE_M_TILE:
+        x_rows = pl.slice(x, [HC_PRE_GATE_ROWS, HC_MULT, D], [0, 0, 0])
+        mixed_rows = pl.slice(x_mixed, [HC_PRE_GATE_ROWS, D], [0, 0])
+        post_rows = pl.slice(post, [HC_PRE_GATE_ROWS, HC_MULT], [0, 0])
+        comb_rows = pl.slice(comb, [HC_PRE_GATE_ROWS, HC_MULT * HC_MULT], [0, 0])
+        _hc_pre_impl(x_rows, hc_fn, hc_scale, hc_base, mixed_rows, post_rows, comb_rows,
+                     LINEAR_T_TILE=16, COMB_T_TILE=COMB_T_TILE)
+    else:
+        hc_pre(x, hc_fn, hc_scale, hc_base, x_mixed, post, comb)
+
+
+@pl.jit.inline(auto_scope=False)
+def _shared_prefix_16(
+    x_local_i8: pl.Tensor[[T, D], pl.INT8],
+    x_local_scale_dq: pl.Tensor[[T, 1], pl.FP32],
+    shared_w1: pl.Tensor[[MOE_INTER, D], pl.INT8, pl.NZ],
+    shared_w1_scale: pl.Tensor[[MOE_INTER], pl.FP32],
+    shared_w3: pl.Tensor[[MOE_INTER, D], pl.INT8, pl.NZ],
+    shared_w3_scale: pl.Tensor[[MOE_INTER], pl.FP32],
+    shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
+    shared_w2_scale: pl.Tensor[[D], pl.FP32],
+    sh: pl.Out[pl.Tensor[[T, D], pl.BF16]],
+):
+    expert_shared_tile(
+        x_local_i8, x_local_scale_dq, shared_w1, shared_w1_scale, shared_w3,
+        shared_w3_scale, shared_w2, shared_w2_scale, sh, 16, 16, 1,
+    )
+    for block in pl.spmd((T - 16) // 8, name_hint="sh_clear_tail"):
+        row = 16 + block * 8
+        sh[row : row + 8, :] = pl.full([8, D], dtype=pl.BF16, value=0.0)
+
+
 def make_moe(local_experts: int, *, enable_eplb: bool = False):
     """Specialize decode dispatch and expert storage without changing logical gate width."""
     if not 0 < local_experts <= N_EXPERTS_GLOBAL:
@@ -279,6 +330,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
     LOCAL_EXPERTS = local_experts
     LOCAL_META_SLOTS = (LOCAL_EXPERTS + 15) // 16 * 16
     PUSH_GROUPS = max(1, LOCAL_EXPERTS // N_RANKS) if T <= 8 else LOCAL_EXPERTS
+    short_shared = _shared_prefix_16 if N_RANKS == 8 and T == 128 else expert_shared
     geometry = make_expert_routed_tile(LOCAL_EXPERTS)
     expert_routed_tile = geometry.tile
     EXPERT_GROUP_TILE = geometry.expert_group_tile
@@ -318,6 +370,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         my_rank: pl.Scalar[pl.INT32],
         # 1-based MoE call id; `arrived`/`data_arrived` are monotonic so waits use `>= moe_epoch`.
         moe_epoch: pl.Scalar[pl.INT32],
+        output_tokens: pl.Scalar[pl.INT32],
     ) -> pl.Scalar[pl.TASK_ID]:
         # Flat 2-D view kept outside the scope so it stays a tensor view, not a tile.
         recv_x_out_flat = pl.reshape(recv_x_out, [LOCAL_EXPERTS * RECV_MAX, D])
@@ -390,69 +443,77 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     acc = acc + count
                 pl.write(recv_count_out, [e, 0], acc)
 
-        # Push source-major lanes with one block per destination and expert group.
-        with pl.spmd(N_RANKS * PUSH_GROUPS, name_hint="dispatch_push", allow_early_resolve=True) as push_tid:
-            push_block = pl.tile.get_block_idx()
-            dst = push_block // PUSH_GROUPS
-            push_group = push_block - dst * PUSH_GROUPS
+        # Each source contributes PUSH_GROUPS credits to every peer in every epoch.
+        # Short decode batches can cover four expert lanes per block after their puts.
+        push_groups = pl.const(PUSH_GROUPS, pl.INDEX)
+        notify_credits = pl.const(1, pl.INT32)
+        if T > 8 and N_RANKS == 8 and PUSH_GROUPS >= 4 and PUSH_GROUPS % 4 == 0:
+            if output_tokens >= 0 and num_tokens >= 0 and num_tokens <= 16:
+                push_groups = pl.const(PUSH_GROUPS // 4, pl.INDEX)
+                notify_credits = pl.const(4, pl.INT32)
+
+        logical_blocks = N_RANKS * push_groups
+        push_workers = pl.min(logical_blocks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        with pl.spmd(push_workers, name_hint="dispatch_push", allow_early_resolve=True) as push_tid:
             active_tokens = pl.cast(num_tokens, pl.INDEX)
             if active_tokens < 0:
                 active_tokens = pl.cast(0, pl.INDEX)
             if active_tokens > T:
                 active_tokens = pl.cast(T, pl.INDEX)
 
-            for loc_e in pl.range(push_group, LOCAL_EXPERTS, PUSH_GROUPS):
-                e_lane_base = loc_e * RECV_MAX + my_rank * MAX_PER_SRC
+            # The expert id changes between lanes owned by one worker. The route ids
+            # and mixing weights do not, so keep one copy of each tile across lanes.
+            flat_ids = pl.tile.load(indices_flat, [0, 0], [1, N_ROUTES])
+            weights_tile = pl.tile.load(weights, [0, 0], [T, AUX_PAD], valid_shape=[T, TOPK])
+            for push_block in pl.range(pl.tile.get_block_idx(), logical_blocks, pl.tile.get_block_num()):
+                dst = push_block // push_groups
+                push_group = push_block - dst * push_groups
+                for loc_e in pl.range(push_group, LOCAL_EXPERTS, push_groups):
+                    e_lane_base = loc_e * RECV_MAX + my_rank * MAX_PER_SRC
 
-                target_eid = pl.cast(dst * LOCAL_EXPERTS + loc_e, pl.INT32)
-                flat_ids = pl.tile.load(indices_flat, [0, 0], [1, N_ROUTES])
-                matches = pl.tile.cmps(flat_ids, target_eid, cmp_type=0)
-                # Packed predicate bytes; only their low eight bits are consumed.
-                signed_matches = pl.tile.reinterpret_view(matches, pl.INT8)
-                routes_tile = pl.tile.full([1, MAX_PER_SRC], dtype=pl.INT32, value=0)
-                route_count = pl.const(0, pl.INDEX)
-                active_routes = active_tokens * TOPK
-                for byte_id in pl.range((active_routes + 7) // 8):
-                    bits = pl.cast(pl.tile.read(signed_matches, [0, byte_id]), pl.INT32)
-                    if bits != 0:
-                        for bit in pl.unroll(8):
-                            flat_route = byte_id * 8 + bit
-                            if flat_route < active_routes:
-                                if (bits & (1 << bit)) != 0:
-                                    pl.tile.write(routes_tile, [0, route_count], pl.cast(flat_route, pl.INT32))
-                                    route_count = route_count + 1
-                weights_tile = pl.tile.load(weights, [0, 0], [T, AUX_PAD], valid_shape=[T, TOPK])
-                for slot_base in pl.range(0, route_count, PUSH_ROW_TILE):
-                    valid_rows = pl.min(route_count - slot_base, PUSH_ROW_TILE)
-                    payload = pl.tile.create([PUSH_ROW_TILE, D], dtype=pl.INT8)
-                    aux_lane = pl.tile.full([PUSH_ROW_TILE, AUX_PAD], dtype=pl.FP32, value=0.0)
-                    route_lane = pl.tile.full([PUSH_ROW_TILE, IDX_PAD], dtype=pl.INT32, value=0)
-                    for lane in pl.range(valid_rows):
-                        route_id = pl.tile.read(routes_tile, [0, slot_base + lane])
-                        t = route_id // TOPK
-                        k = route_id - t * TOPK
-                        payload = pl.tile.gather_row(payload, x_norm_i8, [lane, 0], [t, 0], [1, D])
-                        scale = pl.read(x_norm_scale, [t, 0])
-                        weight = pl.tile.read(weights_tile, [t, k])
-                        pl.tile.write(aux_lane, [lane, AUX_SCALE], scale)
-                        pl.tile.write(aux_lane, [lane, AUX_W], weight)
-                        pl.tile.write(route_lane, [lane, 0], route_id)
-                    payload = pl.set_validshape(payload, valid_rows, D)
-                    aux_lane = pl.set_validshape(aux_lane, valid_rows, AUX_PAD)
-                    route_lane = pl.set_validshape(route_lane, valid_rows, IDX_PAD)
-                    row = e_lane_base + slot_base
-                    pld.tile.remote_store(payload, target=recv_x, peer=dst, offsets=[row, 0])
-                    pld.tile.remote_store(aux_lane, target=recv_aux, peer=dst, offsets=[row, 0])
-                    pld.tile.remote_store(route_lane, target=recv_route, peer=dst, offsets=[row, 0])
+                    target_eid = pl.cast(dst * LOCAL_EXPERTS + loc_e, pl.INT32)
+                    matches = pl.tile.cmps(flat_ids, target_eid, cmp_type=0)
+                    # Packed predicate bytes; only their low eight bits are consumed.
+                    signed_matches = pl.tile.reinterpret_view(matches, pl.INT8)
+                    routes_tile = pl.tile.full([1, MAX_PER_SRC], dtype=pl.INT32, value=0)
+                    route_count = pl.const(0, pl.INDEX)
+                    active_routes = active_tokens * TOPK
+                    for byte_id in pl.range((active_routes + 7) // 8):
+                        bits = pl.cast(pl.tile.read(signed_matches, [0, byte_id]), pl.INT32)
+                        if bits != 0:
+                            for bit in pl.unroll(8):
+                                flat_route = byte_id * 8 + bit
+                                if flat_route < active_routes:
+                                    if (bits & (1 << bit)) != 0:
+                                        pl.tile.write(routes_tile, [0, route_count], pl.cast(flat_route, pl.INT32))
+                                        route_count = route_count + 1
+                    for slot_base in pl.range(0, route_count, PUSH_ROW_TILE):
+                        valid_rows = pl.min(route_count - slot_base, PUSH_ROW_TILE)
+                        payload = pl.tile.create([PUSH_ROW_TILE, D], dtype=pl.INT8)
+                        aux_lane = pl.tile.full([PUSH_ROW_TILE, AUX_PAD], dtype=pl.FP32, value=0.0)
+                        route_lane = pl.tile.full([PUSH_ROW_TILE, IDX_PAD], dtype=pl.INT32, value=0)
+                        for lane in pl.range(valid_rows):
+                            route_id = pl.tile.read(routes_tile, [0, slot_base + lane])
+                            t = route_id // TOPK
+                            k = route_id - t * TOPK
+                            payload = pl.tile.gather_row(payload, x_norm_i8, [lane, 0], [t, 0], [1, D])
+                            scale = pl.read(x_norm_scale, [t, 0])
+                            weight = pl.tile.read(weights_tile, [t, k])
+                            pl.tile.write(aux_lane, [lane, AUX_SCALE], scale)
+                            pl.tile.write(aux_lane, [lane, AUX_W], weight)
+                            pl.tile.write(route_lane, [lane, 0], route_id)
+                        payload = pl.set_validshape(payload, valid_rows, D)
+                        aux_lane = pl.set_validshape(aux_lane, valid_rows, AUX_PAD)
+                        route_lane = pl.set_validshape(route_lane, valid_rows, IDX_PAD)
+                        row = e_lane_base + slot_base
+                        pld.tile.remote_store(payload, target=recv_x, peer=dst, offsets=[row, 0])
+                        pld.tile.remote_store(aux_lane, target=recv_aux, peer=dst, offsets=[row, 0])
+                        pld.tile.remote_store(route_lane, target=recv_route, peer=dst, offsets=[row, 0])
 
-            # Payload-arrival notify folded into the push: a block signals its own
-            # destination after its own puts, so a peer sees PUSH_GROUPS notifies per
-            # source per epoch and the wait below expects PUSH_GROUPS * moe_epoch. The
-            # count must bump only after this block's puts issue in program order:
-            # recv_aux / recv_route ride a non-draining remote_store and a PIPE_ALL
-            # barrier is not a cross-rank DDR fence (PTOAS#872).
-            if dst != my_rank:
-                pld.system.notify(target=data_arrived, peer=dst, offsets=[my_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+                # Notify each remote destination only after this group's payload, aux and route puts.
+                # The aux and route stores are non-draining; a local PIPE_ALL is not a remote fence (PTOAS#872).
+                if dst != my_rank:
+                    pld.system.notify(target=data_arrived, peer=dst, offsets=[my_rank, 0], value=notify_credits, op=pld.NotifyOp.AtomicAdd)
 
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_wait", deps=[push_tid]) as _wait_tid:
             for src in pl.range(N_RANKS):
@@ -636,6 +697,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         num_tokens: pl.Scalar[pl.INT32],
         my_rank: pl.Scalar[pl.INT32],
         moe_epoch: pl.Scalar[pl.INT32],
+        output_tokens: pl.Scalar[pl.INT32],
     ) -> pl.Scalar[pl.TASK_ID]:
         """Run one fixed-capacity gate, expert dispatch, and combine tile."""
         x_norm_i8 = pl.create_tensor([T, D], dtype=pl.INT8)
@@ -654,12 +716,18 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         )
 
         shared_out = pl.create_tensor([T, D], dtype=pl.BF16)
-        expert_shared(
-            x_norm_i8, x_norm_scale,
-            shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
-            shared_w2, shared_w2_scale,
-            shared_out,
-        )
+        # A small target batch uses one 16-row cube tile. The combine kernel
+        # copies the inactive part of the shared output before HC post clears it.
+        if N_RANKS == 8 and T == 128 and output_tokens == num_tokens and num_tokens >= 0 and num_tokens <= 16:
+            short_shared(
+                x_norm_i8, x_norm_scale, shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
+                shared_w2, shared_w2_scale, shared_out,
+            )
+        else:
+            expert_shared(
+                x_norm_i8, x_norm_scale, shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
+                shared_w2, shared_w2_scale, shared_out,
+            )
 
         recv_x_out = pl.create_tensor([LOCAL_EXPERTS, RECV_MAX, D], dtype=pl.INT8)
         recv_scale_out = pl.create_tensor([LOCAL_EXPERTS, RECV_MAX], dtype=pl.FP32, manual_dep=True)
@@ -673,7 +741,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
             recv_x_out, recv_scale_out, recv_w_out, recv_r_route_out, recv_count_out, recv_meta_local,
             gather_ready,
             recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived,
-            num_tokens, my_rank, moe_epoch,
+            num_tokens, my_rank, moe_epoch, output_tokens,
         )
         export_eplb(recv_count_out, eplb_load, eplb_control, layer_id, 0, dispatch_done)
 
@@ -754,7 +822,20 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                         tile_row = tile * RECV_TILE
                         valid_rows = pl.min(RECV_TILE, expert_rows - tile_row)
                         tile_inputs_ready = gather_ready[local_e * TILES_PER_EXPERT + tile]
-                        if RECV_TILE == 64 and valid_rows > TAIL_TILE and valid_rows <= MID_TILE:
+                        if N_RANKS == 8 and T == 128 and output_tokens >= 0 and valid_rows <= 16:
+                            recv_y_small = pl.create_tensor([16, D], dtype=pl.BF16)
+                            small_ready = expert_routed_tile(
+                                recv_x_out, recv_scale_out, recv_w_out,
+                                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                                recv_count_out, recv_y_small,
+                                local_e, tile_row, valid_rows, tile_inputs_ready,
+                                16, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, 1, 16,
+                            )
+                            tile_completion_tids[tile] = scatter_expert_tile(
+                                recv_y_small, recv_meta_local, recv_r_route_out, routed_y_buf,
+                                local_e, tile_row, valid_rows, small_ready,
+                            )
+                        elif RECV_TILE == 64 and valid_rows > TAIL_TILE and valid_rows <= MID_TILE:
                             recv_y_mid = pl.create_tensor([MID_TILE, D], dtype=pl.BF16)
                             mid_ready = expert_routed_tile(
                                 recv_x_out, recv_scale_out, recv_w_out,
@@ -860,7 +941,8 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         x_mixed = pl.create_tensor([T, D], dtype=pl.BF16)
         post_ffn = pl.create_tensor([T, HC_MULT], dtype=pl.FP32, manual_dep=True)
         comb_ffn = pl.create_tensor([T, HC_MULT * HC_MULT], dtype=pl.FP32)
-        hc_pre(x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, x_mixed, post_ffn, comb_ffn)
+        _moe_hc_pre(x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, x_mixed, post_ffn, comb_ffn,
+                    num_tokens, output_tokens, pl.tensor.dim(x_next, 0))
 
         ffn_out = pl.create_tensor([T, D], dtype=pl.BF16)
         with pl.scope():
@@ -875,7 +957,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                 recv_meta, recv_x, recv_aux, recv_route,
                 arrived, data_arrived, routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, eplb_source_rows, eplb_load, eplb_control,
-                layer_id, num_tokens, my_rank, moe_epoch,
+                layer_id, num_tokens, my_rank, moe_epoch, output_tokens,
             )
             hc_post(ffn_out, x_hc, post_ffn, comb_ffn, x_next, output_tokens, T_TILE=8)
 
@@ -2097,7 +2179,7 @@ def moe_test(
     shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
     shared_w2_scale: pl.Tensor[[D], pl.FP32],
     # final output
-    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    x_next: pl.InOut[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     # EPLB placement: per-rank placement table, replica counts, load history,
     # and [route epoch, publish-enable] control.
     eplb_mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
@@ -2116,6 +2198,7 @@ def moe_test(
     # scalars last: runtime TaskArgs forbids a tensor arg after a scalar arg.
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
+    output_tokens: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     # 1-based MoE call id; multi-layer callers increment it per reused window.
     moe_epoch: pl.Scalar[pl.INT32],
@@ -2145,7 +2228,7 @@ def moe_test(
         routed_y_buf, combine_arrived,
         eplb_mapping, eplb_replicas, eplb_source_rows, eplb_load, eplb_control,
         layer_id, num_tokens, my_rank, moe_epoch,
-        pl.const(-1, pl.INT32),
+        output_tokens,
     )
     if finalize_moe == 1:
         clear_moe_signals(x_next, arrived, data_arrived, combine_arrived)
@@ -2180,13 +2263,14 @@ def l3_moe(
     shared_w3_scale: pl.Tensor[[N_RANKS, MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[N_RANKS, D, MOE_INTER], pl.INT8],
     shared_w2_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
-    x_next: pl.Out[pl.Tensor[[MOE_ROUNDS, N_RANKS, T, HC_MULT, D], pl.FP32]],
+    x_next: pl.InOut[pl.Tensor[[MOE_ROUNDS, N_RANKS, T, HC_MULT, D], pl.FP32]],
     eplb_mapping: pl.Tensor[[N_RANKS, EPLB_BANK_ROWS, N_RANKS], pl.INT32],
     eplb_replicas: pl.Tensor[[N_RANKS, EPLB_BANK_ROWS], pl.INT32],
     eplb_load: pl.InOut[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
     eplb_control: pl.Tensor[[N_RANKS, 2], pl.INT32],
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
+    output_tokens: pl.Scalar[pl.INT32],
 ):
     recv_meta_buf = pld.alloc_window_buffer([N_RANKS, META_SLOTS], dtype=pl.INT32)
     recv_x_buf = pld.alloc_window_buffer([N_LOCAL * RECV_MAX, D], dtype=pl.INT8)
@@ -2220,7 +2304,7 @@ def l3_moe(
                 eplb_mapping[r], eplb_replicas[r], eplb_load[r], eplb_control[r],
                 recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived,
                 routed_y_buf, combine_arrived,
-                layer_id, num_tokens, r, moe_epoch, finalize_moe,
+                layer_id, num_tokens, output_tokens, r, moe_epoch, finalize_moe,
                 device=r,
             )
 
@@ -2433,6 +2517,7 @@ def _golden_moe_single(tensors):
             "post":     post_t,
             "comb":     comb_t,
             "y":        x_next_r,
+            "num_tokens": tensors.get("output_tokens", -1),
         })
         x_next_out[r] = x_next_r
 
@@ -2716,7 +2801,9 @@ def _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds):
         TensorSpec("shared_w3_scale",  [N_RANKS, MOE_INTER],             torch.float32, init_value=lambda: _shared_weights()["shared_w3_scale"]),
         TensorSpec("shared_w2",        [N_RANKS, D, MOE_INTER],          torch.int8,    init_value=lambda: _shared_weights()["shared_w2"]),
         TensorSpec("shared_w2_scale",  [N_RANKS, D],                     torch.float32, init_value=lambda: _shared_weights()["shared_w2_scale"]),
-        TensorSpec("x_next", x_hc_shape, torch.float32),
+        # The standalone InOut fixture must expose unwritten rows in the device result.
+        TensorSpec("x_next", x_hc_shape, torch.float32,
+                   init_value=float("nan") if retain_round_axis else None),
         TensorSpec("eplb_mapping", [N_RANKS, EPLB_BANK_ROWS, N_RANKS], torch.int32, init_value=init_eplb_mapping),
         TensorSpec("eplb_replicas", [N_RANKS, EPLB_BANK_ROWS], torch.int32, init_value=init_eplb_replicas),
         TensorSpec("eplb_load", [N_RANKS, EPLB_LAYERS, META_SLOTS], torch.int32,
@@ -2753,14 +2840,31 @@ def build_tensor_specs(layer_id=0, num_tokens=T, routing="uniform"):
     return _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds=None)
 
 
-def build_rounds_tensor_specs(layer_id=0, num_tokens=T, routing="uniform"):
-    return _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds=MOE_ROUNDS)
+def build_rounds_tensor_specs(layer_id=0, num_tokens=T, routing="uniform", output_tokens=-1):
+    import torch
+    from golden import ScalarSpec
+
+    specs = _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds=MOE_ROUNDS)
+    specs.append(ScalarSpec("output_tokens", torch.int32, output_tokens))
+    return specs
+
+
+def _compare_moe_output(actual, expected, **kwargs):
+    from golden import ratio_reldiff
+
+    rows = int(kwargs["inputs"]["output_tokens"])
+    # x_next has leading round and rank axes. Exclude padded rows from the error ratio.
+    compare = ratio_reldiff(
+        diff_thd=3e-3, pct_thd=0.05,
+        valid_rows=rows if rows >= 0 else None, valid_axis=2, zero_tail=rows >= 0,
+    )
+    return compare(actual, expected, **kwargs)
 
 
 if __name__ == "__main__":
     import argparse
 
-    from golden import ratio_reldiff, run
+    from golden import run
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")
@@ -2774,8 +2878,10 @@ if __name__ == "__main__":
     parser.add_argument("--layer-id", type=int, default=0)
     parser.add_argument("--token-capacity", type=int, default=MOE_TOKEN_CAPACITY,
                         help="compiled token capacity per rank; active tokens may be smaller")
-    parser.add_argument("--num-tokens", type=int, default=T,
+    parser.add_argument("--num-tokens", type=int,
                         help=f"active token count for MoE dispatch/combine (0..{T})")
+    parser.add_argument("--output-tokens", type=int,
+                        help="HC output rows; defaults to -1 to keep the full capacity")
     parser.add_argument("--enable-eplb", action="store_true", default=False,
                         help="route through the placement table and publish per-slot loads")
     parser.add_argument("--num-redundant-experts", type=int, default=NUM_REDUNDANT_EXPERTS,
@@ -2797,48 +2903,60 @@ if __name__ == "__main__":
     parser.add_argument("--dump-passes", action="store_true", default=False)
     args = parser.parse_args()
 
-    if not 0 <= args.num_tokens <= MOE_TOKEN_CAPACITY:
+    if args.num_tokens is not None and not 0 <= args.num_tokens <= MOE_TOKEN_CAPACITY:
         parser.error("--num-tokens must be within --token-capacity")
+
+    if args.output_tokens is not None and not -1 <= args.output_tokens <= T:
+        parser.error("--output-tokens must be -1 or within --token-capacity")
 
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) == N_RANKS, f"need exactly {N_RANKS} devices, got {device_ids}"
 
-    golden_data = args.golden_data
+    if args.num_tokens is None and args.output_tokens is None:
+        cases = [(T, -1)]
+        single_artifact = args.compile_only or args.runtime_dir or args.golden_data or args.save_data
+        if not (single_artifact or args.enable_chip_swimlane):
+            rows = min(T, 16)
+            cases.append((rows, rows))
+    else:
+        rows = T if args.num_tokens is None else args.num_tokens
+        cases = [(rows, -1 if args.output_tokens is None else args.output_tokens)]
 
-    result = run(
-        fn=l3_moe,
-        specs=build_rounds_tensor_specs(
-            layer_id=args.layer_id,
-            num_tokens=args.num_tokens,
-            routing=args.routing,
-        ),
-        golden_fn=golden_moe_rounds,
-        golden_data=golden_data,
-        save_data=args.save_data,
-        compile_only=args.compile_only,
-        runtime_dir=args.runtime_dir,
-        config=dict(
-            dump_passes=args.dump_passes,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids,
-                num_sub_workers=0,
+    for num_tokens, output_tokens in cases:
+        if args.golden_data:
+            print(f"[moe] replaying token counts from {args.golden_data}", flush=True)
+        else:
+            print(f"[moe] num_tokens={num_tokens} output_tokens={output_tokens}", flush=True)
+        result = run(
+            fn=l3_moe,
+            specs=build_rounds_tensor_specs(
+                layer_id=args.layer_id,
+                num_tokens=num_tokens,
+                output_tokens=output_tokens,
+                routing=args.routing,
             ),
-            backend_type=args.backend_type,
-            execution_mode=args.execution_mode,
-            enable_chip_swimlane=args.enable_chip_swimlane,
-            log_level=args.log_level,
-            ring_heap=MOE_RING_HEAP,
-        ),
-        rtol=1e-3,
-        atol=1e-3,
-        compare_fn={
-            # BF16 x_next. Tightened 5e-3 -> 3e-3 with the real layer-0 hc_ffn
-            # gate (~2.1% of points > 3e-3). No max_diff_hd (near-zero
-            # residual/FFN cancellations blow up relatively).
-            "x_next": ratio_reldiff(diff_thd=3e-3, pct_thd=0.05),
-        },
-    )
-    if not result.passed:
-        if result.error:
-            print(result.error)
-        raise SystemExit(1)
+            golden_fn=golden_moe_rounds,
+            golden_data=args.golden_data,
+            save_data=args.save_data,
+            compile_only=args.compile_only,
+            runtime_dir=args.runtime_dir,
+            config=dict(
+                dump_passes=args.dump_passes,
+                distributed_config=DistributedConfig(
+                    device_ids=device_ids,
+                    num_sub_workers=0,
+                ),
+                backend_type=args.backend_type,
+                execution_mode=args.execution_mode,
+                enable_chip_swimlane=args.enable_chip_swimlane,
+                log_level=args.log_level,
+                ring_heap=MOE_RING_HEAP,
+            ),
+            rtol=1e-3,
+            atol=1e-3,
+            compare_fn={"x_next": _compare_moe_output},
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            raise SystemExit(1)
