@@ -15,7 +15,7 @@ from quant import packed_cache_compare
 import pypto.language as pl
 
 
-from config import CACHE_ROWS_DYN
+from config import MOE_TOKENS, CACHE_ROWS_DYN
 from config import (
     FLASH as M, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES,
     COMPRESSED_CACHE_BYTES,
@@ -23,7 +23,7 @@ from config import (
 from hc import hc_head_norm, hc_project, hc_sinkhorn
 from o_proj import o_proj_hc_post
 from qkv_proj_rope import kv_proj, q_proj_rope, qkv_quant, window_publish
-from sparse_attention import gather_decode_attention
+from sparse_attention import DECODE_SHORT_ROWS, gather_decode_attention
 
 
 # model config
@@ -166,6 +166,60 @@ def _decode_attention_output(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos[:attention_rows, :], rope_sin[:attention_rows, :],
         residual, post_mix, residual_mix, projected_output, num_tokens, oa_row_tile=80, ob_row_tile=128,
     )
+
+
+@pl.jit.inline(auto_scope=False)
+def decode_sparse_attention_graph(
+    x_hc: pl.Tensor,
+    pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_attn_scale: pl.Tensor[[3], pl.FP32],
+    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
+    attn_norm_weight: pl.Tensor[[D], pl.BF16],
+    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
+    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
+    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
+    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
+    attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
+    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    window_slots: pl.Tensor[[T_DYN], pl.INT64],
+    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
+    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed_cache: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
+    next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    compressed_keys: pl.constexpr,
+):
+    """Record the attention schedule for the active row count."""
+    if num_tokens <= DECODE_SHORT_ROWS:
+        with pl.graph("decode_sparse_attention_short"):
+            decode_sparse_attention(
+                pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D]), pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                attn_norm_weight, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin, window_slots, window_indices,
+                window_cache, compressed_cache, compressed_indices, output, next_pre_mix, num_tokens,
+                compressed_keys, DECODE_SHORT_ROWS,
+            )
+    else:
+        with pl.graph("decode_sparse_attention"):
+            decode_sparse_attention(
+                pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D]), pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                attn_norm_weight, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin, window_slots, window_indices,
+                window_cache, compressed_cache, compressed_indices, output, next_pre_mix, num_tokens,
+                compressed_keys, MOE_TOKENS,
+            )
 
 
 @pl.jit.inline(auto_scope=False)

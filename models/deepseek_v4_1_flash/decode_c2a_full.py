@@ -16,6 +16,7 @@ import pypto.language as pl
 
 from quant import pack_quantized_cache, unpack_quantized_cache
 
+from sparse_attention import DECODE_SHORT_ROWS
 from decode_c1a_reuse import _decode_attention_output, _decode_attention_prefix
 from config import CACHE_ROWS_DYN
 
@@ -49,87 +50,6 @@ MX_GROUP = M.weight_block_size[0]
 IDX_GROUP = INDEX_CACHE_GROUP
 CMP_GROUP = COMPRESSED_CACHE_GROUP
 RATIO = 2
-
-
-@pl.jit.inline(auto_scope=False)
-def _prepare_c2a_full_attention(
-    x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[3], pl.FP32],
-    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[T_DYN], pl.INT64],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
-    token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
-    compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
-    index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0],
-    index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
-    position_ids: pl.Tensor[[T_DYN], pl.INT32],
-    compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressor_wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
-    compressor_wgate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
-    query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
-    state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
-    state_cache: pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32],
-    compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
-    index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
-    index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
-    topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    num_tokens: pl.Scalar[pl.INT32],
-    post_mix: pl.Tensor,
-    residual_mix: pl.Tensor,
-    query: pl.Tensor,
-):
-    """Prepare HC and query tensors, publish compressed KV and index keys, and select top-k indices."""
-    tokens = pl.tensor.dim(x_hc, 0)
-    metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
-    normalized_input, qb_payload, qb_scales = _decode_attention_prefix(
-        x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, wq_a_scale,
-        q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix, qa_rows=num_tokens,
-    )
-    x_norm = pl.reshape(normalized_input, [tokens, D])
-    compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
-    compressor_score = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
-    c2a_compressor_project(
-        x_norm, compressor_wkv, compressor_wgate, compressor_kv, compressor_score, num_tokens,
-        n_tile=64, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-    )
-    latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c2a_compressor_publish(
-        compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
-        state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
-        compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache, partition="request",
-    )
-
-    decode_c2a_indexer(
-        x_norm, qb_payload, qb_scales, latent, index_wk, index_norm_weight, index_wq_b, index_wq_b_scale,
-        index_weights_proj, rope_cos, rope_sin, compressed_rope_cos, compressed_rope_sin,
-        compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
-        compressed_lens, metadata, topk_indices, num_tokens,
-    )
-
-    return query, post_mix, residual_mix
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -188,20 +108,41 @@ def decode_c2a_full(
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    _prepare_c2a_full_attention(
+    metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
+    normalized_input, qb_payload, qb_scales = _decode_attention_prefix(
         x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, wq_a_scale,
-        q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin, window_slots,
-        window_cache, compressed_cache, token_to_req_indices, compressed_lens, index_cache, index_cache_scale,
-        index_block_table, position_ids, compressed_rope_cos, compressed_rope_sin, compressor_wkv,
-        compressor_wgate, query_start_loc, state_block_table, state_cache, compressor_norm_weight,
-        compressed_slots, index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
-        topk_indices, next_pre_mix, num_tokens, post_mix, residual_mix, query,
+        q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
+        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix, qa_rows=num_tokens,
     )
+    x_norm = pl.reshape(normalized_input, [tokens, D])
+    compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
+    compressor_score = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
+    c2a_compressor_project(
+        x_norm, compressor_wkv, compressor_wgate, compressor_kv, compressor_score, num_tokens,
+        n_tile=64, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+    )
+    latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
+    c2a_compressor_publish(
+        compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
+        state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
+        compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache, partition="request",
+    )
+
+    decode_c2a_indexer(
+        x_norm, qb_payload, qb_scales, latent, index_wk, index_norm_weight, index_wq_b, index_wq_b_scale,
+        index_weights_proj, rope_cos, rope_sin, compressed_rope_cos, compressed_rope_sin,
+        compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
+        compressed_lens, metadata, topk_indices, num_tokens,
+    )
+
+    attention_rows = tokens
+    if num_tokens <= DECODE_SHORT_ROWS:
+        attention_rows = pl.min(tokens, DECODE_SHORT_ROWS)
     _decode_attention_output(
         query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens, compressed_keys=INDEX_TOPK,
-        attention_rows=pl.tensor.dim(query, 0),
+        attention_rows=attention_rows,
     )
     return output, next_pre_mix
 

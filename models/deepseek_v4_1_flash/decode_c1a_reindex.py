@@ -14,6 +14,7 @@ from quant import packed_cache_compare
 import pypto.language as pl
 
 
+from sparse_attention import DECODE_SHORT_ROWS
 from decode_c1a_reuse import _decode_attention_output, _decode_attention_prefix
 from config import CACHE_ROWS_DYN
 from config import (
@@ -39,64 +40,6 @@ MIX_HC = M.mix_hc
 INDEX_H = M.index_n_heads
 INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
-
-
-@pl.jit.inline(auto_scope=False)
-def _prepare_c1a_reindex_attention(
-    x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[3], pl.FP32],
-    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[T_DYN], pl.INT64],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    request_ids: pl.Tensor[[T_DYN], pl.INT32],
-    compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
-    index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0],
-    index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
-    pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
-    pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
-    topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    num_tokens: pl.Scalar[pl.INT32],
-    post_mix: pl.Tensor,
-    residual_mix: pl.Tensor,
-    query: pl.Tensor,
-):
-    """Prepare HC and query tensors and select top-k indices from the existing candidate pool."""
-    tokens = pl.tensor.dim(x_hc, 0)
-    normalized_input, qb_payload, qb_scales = _decode_attention_prefix(
-        x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, wq_a_scale,
-        q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix, qa_rows=num_tokens,
-    )
-    x_norm = pl.reshape(normalized_input, [tokens, D])
-    index_query, index_query_scale, index_weights = c1a_index(
-        x_norm, index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin,
-        num_tokens,
-        qb_payload, qb_scales,
-    )
-    score_reindex(
-        index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
-        index_block_table, request_ids, compressed_lens, topk_indices, pool_block_ids, pool_block_counts,
-        num_tokens,
-    )
-    return query, post_mix, residual_mix
 
 
 @pl.jit.inline(auto_scope=False)
@@ -145,18 +88,30 @@ def decode_c1a_reindex(
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    _prepare_c1a_reindex_attention(
+    normalized_input, qb_payload, qb_scales = _decode_attention_prefix(
         x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, wq_a_scale,
-        q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin, window_slots,
-        window_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
-        pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices,
-        next_pre_mix, num_tokens, post_mix, residual_mix, query,
+        q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, rope_cos, rope_sin,
+        window_slots, window_cache, next_pre_mix, num_tokens, query, post_mix, residual_mix, qa_rows=num_tokens,
     )
+    x_norm = pl.reshape(normalized_input, [tokens, D])
+    index_query, index_query_scale, index_weights = c1a_index(
+        x_norm, index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin,
+        num_tokens,
+        qb_payload, qb_scales,
+    )
+    score_reindex(
+        index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
+        index_block_table, request_ids, compressed_lens, topk_indices, pool_block_ids, pool_block_counts,
+        num_tokens,
+    )
+    attention_rows = tokens
+    if num_tokens <= DECODE_SHORT_ROWS:
+        attention_rows = pl.min(tokens, DECODE_SHORT_ROWS)
     _decode_attention_output(
         query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens, compressed_keys=INDEX_TOPK,
-        attention_rows=pl.tensor.dim(query, 0),
+        attention_rows=attention_rows,
     )
     return output
 
