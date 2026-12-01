@@ -937,6 +937,9 @@ def l2_decode_fwd(
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
 ):
+    # MoE consumes padded residuals. The per-rank counters specify the active rows.
+    x_hc = pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D])
+    pre_mix = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT])
     result, encoder_pre_mix = decode_fwd(
         engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         x_hc, pre_mix, dspark_target_hidden,
