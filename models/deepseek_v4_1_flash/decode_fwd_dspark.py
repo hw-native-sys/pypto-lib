@@ -48,6 +48,7 @@ from sample import dspark_rejection_sample
 import lm_head as head
 from dspark_drafter import DRAFT_WEIGHT_BANK_SIZE, dspark_kv, dspark_query
 from markov import markov_propose
+from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE
 from input_pack import VOCAB_DYN
 from decode_metadata import (
     WINDOW_TABLE_DYN, REJECTION_STATE_META_WIDTH,
@@ -58,6 +59,7 @@ from decode_metadata import (
 ROWS = DECODE_SEQ
 TARGET_ROWS = DECODE_BATCH * ROWS
 PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
+DRAFT_CONTEXT_KV_M_TILE = KV_BALANCED_M_TILE if 4 * PROJ_M_TILE < TARGET_ROWS <= 4 * KV_BALANCED_M_TILE else PROJ_M_TILE
 D = FLASH.hidden_size
 HC_MULT = FLASH.hc_mult
 DRAFT_MOE_TOKENS = draft.MOE_TOKENS
@@ -477,7 +479,7 @@ def l2_decode_fwd_dspark(
     dspark_kv(
         target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
         attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin, draft_wkv, draft_wkv_scale,
-        draft_kv_norm_weight, draft_window_cache, DRAFT_WEIGHT_BANK_SIZE,
+        draft_kv_norm_weight, draft_window_cache, DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE,
     )
     if LM_HEAD_TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):

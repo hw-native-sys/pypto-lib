@@ -26,8 +26,11 @@ from config import (
 from compressor import STATE_WIDTH, c2a_compressor_project
 from compressor import c2a_compressor_publish
 from hc import hc_head_norm, hc_project, hc_sinkhorn
-from qkv_proj_rope import qkv_quant, q_proj_rope, kv_proj, window_publish
-from o_proj import o_proj_hc_post
+from qkv_proj_rope import (
+    DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE,
+    qkv_quant, q_proj_rope, kv_proj, window_publish,
+)
+from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post
 from sparse_attention import gather_sparse_attention
 from decode_indexer import decode_c2a_indexer, prepare_score_metadata
 
@@ -52,6 +55,7 @@ MX_GROUP = M.weight_block_size[0]
 IDX_GROUP = INDEX_CACHE_GROUP
 CMP_GROUP = COMPRESSED_CACHE_GROUP
 RATIO = 2
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -117,21 +121,20 @@ def decode_c2a_full(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=80)
+    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
     qb_payload, qb_scales = q_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
         wq_b, wq_b_scale,
         rope_cos, rope_sin,
         qr, query,
-        num_tokens, qa_worker_limit=32, qb_worker_limit=32,
-        padded_rows=proj_payload_padded_rows,
-        qa_row_tile=80, qb_row_tile=80,
+        num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
+        DECODE_Q_M_TILE, 256, 128, 32,
     )
     kv_proj(
         proj_payload, proj_scales,
         wkv, wkv_scale,
-        kv_projection, num_tokens, worker_limit=32, row_tile=80,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
@@ -167,7 +170,7 @@ def decode_c2a_full(
     o_proj_hc_post(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
-        oa_row_tile=80, ob_row_tile=128,
+        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
     )
     return output, next_pre_mix
 

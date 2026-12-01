@@ -36,6 +36,7 @@ from input_pack import pack_x_hc
 from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, make_decode_moe
 
 from dspark_attn import dspark_attn, dspark_context_kv
+from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
 from qkv_proj_rope import qkv_quant
 from utils import forward_replay_weight_shapes
 
@@ -679,6 +680,7 @@ def dspark_kv(
     window_cache: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, C.ORI_BLOCKS_DYN,
                                        BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     weight_bank_size: pl.constexpr,
+    kv_m_tile: pl.constexpr,
 ):
     target_hidden.bind_dynamic(0, T_DYN)
     context_slots.bind_dynamic(1, T_DYN)
@@ -690,14 +692,14 @@ def dspark_kv(
         main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
         dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens)
         rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
-        payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=80)
+        payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
         for layer in pl.range(DSPARK_DRAFT_LAYERS):
             weight_layer = layer % weight_bank_size
             layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[weight_layer]
             dspark_context_kv(
                 payload, scales, wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer],
                 context_rope_cos, context_rope_sin, context_slots[layer],
-                window_cache[layer], context_tokens,
+                window_cache[layer], context_tokens, kv_m_tile,
             )
 
 
@@ -719,7 +721,7 @@ def _dspark_prefill_context_kv_rank(
     dspark_kv(
         target_hidden, main_proj_weight, main_proj_scale, main_norm_weight, num_tokens, context_slots,
         context_rope_cos, context_rope_sin, wkv, wkv_scale, kv_norm_weight, window_cache,
-        DSPARK_DRAFT_LAYERS,
+        DSPARK_DRAFT_LAYERS, KV_M_TILE,
     )
 
 
