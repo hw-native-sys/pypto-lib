@@ -69,7 +69,7 @@ COMM_ROW_TILE = 8
 ATTENTION_PUBLISH_WORKERS = 48
 O_RS_REDUCE_WORKERS = 48   # 128 row blocks; 8 left 40 of 48 AIV idle
 O_RS_PUBLISH_WORKERS = 32
-O_RS_DEQUANT_WORKERS = 12    # per owner; 4 owners -> one AIV wave
+O_RS_DEQUANT_WORKERS = 12 * TP_SIZE  # 48 workers across the compact group at TP4
 O_RS_PUT_T_TILE = 8
 O_RS_D_TILE = gcd(4096, D)
 LOCAL_T_PAD = (LOCAL_T + TOKEN_TILE - 1) // TOKEN_TILE * TOKEN_TILE
@@ -111,7 +111,8 @@ O_A_T_TILE = 128
 O_A_K_TILE = 256
 O_A_N_TILE = 128
 QUANT_T_TILE = 8
-O_A_QUANT_WORKERS = 6   # per owner-group; 4 x 2 x 6 -> one AIV wave
+O_A_QUANT_TASK_T_TILE = 16
+O_A_QUANT_WORKERS = 6 * TP_SIZE  # 24 workers per local O group at TP4
 O_B_T_TILE = _token_tile(LOCAL_T_PAD, 128)
 O_B_K_TILE = 256
 O_B_N_TILE = 256
@@ -121,6 +122,7 @@ ACT_N_TILE = 512
 
 # fixture
 FIXTURE_LOCAL_T = max(1, LOCAL_T - 1)
+FIXTURE_RS_LOCAL_T = 7
 FIXTURE_OUTPUT_SENTINEL = -7.0
 
 if DECODE_TOKENS % TP_SIZE != 0:
@@ -721,40 +723,44 @@ def o_proj_reduce_scatter(
     o_a_rows = (group_t + O_A_T_TILE - 1) // O_A_T_TILE
     o_b_rows = (group_t + O_B_T_TILE - 1) // O_B_T_TILE
     o_b_group_t = o_b_rows * O_B_T_TILE
-    owner_rows = (local_t + ACT_T_TILE - 1) // ACT_T_TILE
 
     attn_2d = pl.reshape(attention_local_groups, [LOCAL_O_GROUPS * GROUP_T_PAD, O_GROUP_IN])
-    # Owner-private buffers and group-local A -> quant -> B dependencies.
+    # Group rows remain compact across owners through A, quantization, and B.
     publish_all = pl.create_tensor([O_WINDOW_ROWS, D], dtype=pl.BF16)
     put_rows = (local_t + O_RS_PUT_T_TILE - 1) // O_RS_PUT_T_TILE
-    own_a_rows = (local_t + O_A_T_TILE - 1) // O_A_T_TILE
-    own_b_rows = (local_t + O_B_T_TILE - 1) // O_B_T_TILE
-    own_b_t = own_b_rows * O_B_T_TILE
-    own_quant_blocks = (local_t + QUANT_T_TILE - 1) // QUANT_T_TILE
-    own_pad_blocks = (own_b_t + QUANT_T_TILE - 1) // QUANT_T_TILE
-    own_act_rows = (local_t + ACT_T_TILE - 1) // ACT_T_TILE
+    group_quant_blocks = (group_t + O_A_QUANT_TASK_T_TILE - 1) // O_A_QUANT_TASK_T_TILE
+    group_quant_tiles = (group_t + QUANT_T_TILE - 1) // QUANT_T_TILE
+    group_pad_tiles = (o_b_group_t + QUANT_T_TILE - 1) // QUANT_T_TILE
+    group_act_rows = (group_t + ACT_T_TILE - 1) // ACT_T_TILE
+    pa_blocks = o_a_rows * (O_LORA // O_A_N_TILE)
+    pb_blocks = o_b_rows * (D // O_B_D_TILE)
+    dq_blocks = group_act_rows * (D // ACT_N_TILE)
+    cube_workers = pl.system.available_cluster_count()
+    aiv_workers = pl.system.available_aiv_count()
+    pa_workers = pl.min(pa_blocks, cube_workers)
+    pb_workers = pl.min(pb_blocks, cube_workers)
+    quant_work = pl.max(group_quant_blocks, group_pad_tiles - group_quant_tiles)
+    quant_workers = pl.min(pl.min(quant_work, O_A_QUANT_WORKERS), aiv_workers)
+    dq_workers = pl.min(pl.min(dq_blocks, O_RS_DEQUANT_WORKERS), aiv_workers)
+    group_a_fp32 = pl.create_tensor([GROUP_T_PAD, LOCAL_O_WIDTH], dtype=pl.FP32, manual_dep=True)
+    group_a_i8 = pl.create_tensor([GROUP_T_PAD, LOCAL_O_WIDTH], dtype=pl.INT8, manual_dep=True)
+    group_scale = pl.create_tensor([LOCAL_O_GROUPS, GROUP_T_PAD], dtype=pl.FP32, manual_dep=True)
+    group_b_i32 = pl.create_tensor([GROUP_T_PAD, LOCAL_O_GROUPS * D], dtype=pl.INT32)
 
-    for owner in pl.parallel(TP_SIZE):
-        own_base = owner * local_t
-        own_a_fp32 = pl.create_tensor([LOCAL_T_PAD, LOCAL_O_WIDTH], dtype=pl.FP32, manual_dep=True)
-        own_a_i8 = pl.create_tensor([LOCAL_T_PAD, LOCAL_O_WIDTH], dtype=pl.INT8, manual_dep=True)
-        # The quant scale rides the own_a_i8 -> tp_o_b -> dequant chain.
-        own_scale = pl.create_tensor([LOCAL_O_GROUPS, LOCAL_T_PAD], dtype=pl.FP32, manual_dep=True)
-        own_b_i32 = pl.create_tensor([LOCAL_T_PAD, LOCAL_O_GROUPS * D], dtype=pl.INT32)
+    for local_group in pl.parallel(LOCAL_O_GROUPS):
+        attention_row = local_group * GROUP_T_PAD
+        o_a_col = local_group * O_LORA
 
-        for local_group in pl.parallel(LOCAL_O_GROUPS):
-            attention_row = local_group * GROUP_T_PAD + own_base
-            o_a_col = local_group * O_LORA
-
-            with pl.spmd(own_a_rows * (O_LORA // O_A_N_TILE), name_hint="tp_o_a") as pa_tid:
-                # Weight reads bypass L2.
-                pl.set_cache_policy(wo_a, pl.CachePolicy.BYPASS)
-                pa_unit = pl.tile.get_block_idx()
+        with pl.spmd(pa_workers, name_hint="tp_o_a") as pa_tid:
+            # Weight reads bypass L2.
+            pl.set_cache_policy(wo_a, pl.CachePolicy.BYPASS)
+            pa_worker = pl.tile.get_block_idx()
+            for pa_unit in pl.range(pa_worker, pa_blocks, pl.tile.get_block_num()):
                 pa_rb = pa_unit // (O_LORA // O_A_N_TILE)
                 pa_nb = pa_unit % (O_LORA // O_A_N_TILE)
                 pa_t0 = pa_rb * O_A_T_TILE
                 pa_n0 = pa_nb * O_A_N_TILE
-                pa_rows = pl.min(O_A_T_TILE, local_t - pa_t0)
+                pa_rows = pl.min(O_A_T_TILE, group_t - pa_t0)
                 pa_src = attention_row + pa_t0
                 pa_wrow = o_a_col + pa_n0
                 pa_x0 = pl.slice(attn_2d, [O_A_T_TILE, O_A_K_TILE], [pa_src, 0], valid_shape=[pa_rows, O_A_K_TILE])
@@ -766,92 +772,99 @@ def o_proj_reduce_scatter(
                     pa_acc = pl.matmul_acc(pa_acc, pa_xk, pa_wk, b_trans=True)
                 pa_acc_2d = pl.reshape(pa_acc, [O_A_T_TILE, O_A_N_TILE])
                 pa_valid = pl.set_validshape(pa_acc_2d, pa_rows, O_A_N_TILE)
-                own_a_fp32[pa_t0 : pa_t0 + O_A_T_TILE, pa_wrow : pa_wrow + O_A_N_TILE] = pa_valid
+                group_a_fp32[pa_t0 : pa_t0 + O_A_T_TILE, pa_wrow : pa_wrow + O_A_N_TILE] = pa_valid
 
-            with pl.spmd(O_A_QUANT_WORKERS, name_hint="tp_o_a_quant", deps=[pa_tid]) as q_tid:
-                qz_worker = pl.tile.get_block_idx()
-                for qz_blk in pl.range(qz_worker, own_quant_blocks, O_A_QUANT_WORKERS):
-                    qz_t = qz_blk * QUANT_T_TILE
-                    qz_rows = pl.min(QUANT_T_TILE, local_t - qz_t)
-                    qz_tile = pl.slice(own_a_fp32, [QUANT_T_TILE, O_LORA], [qz_t, o_a_col])
-                    qz_amax = pl.reshape(pl.row_max(pl.abs(qz_tile)), [1, QUANT_T_TILE])
-                    qz_floor = pl.full([1, QUANT_T_TILE], dtype=pl.FP32, value=INT8_AMAX_EPS)
-                    qz_amax = pl.maximum(qz_floor, qz_amax)
-                    qz_max = pl.full([1, QUANT_T_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX)
-                    qz_sq = pl.div(qz_max, qz_amax)
-                    qz_sdq = pl.recip(qz_sq)
-                    own_scale[local_group : local_group + 1, qz_t : qz_t + QUANT_T_TILE] = pl.set_validshape(
-                        qz_sdq, 1, qz_rows
-                    )
-                    qz_sq_col = pl.reshape(qz_sq, [QUANT_T_TILE, 1])
-                    qz_scaled = pl.row_expand_mul(qz_tile, qz_sq_col)
-                    qz_i32 = pl.cast(qz_scaled, target_type=pl.INT32, mode="rint")
-                    qz_f16 = pl.cast(qz_i32, target_type=pl.FP16, mode="round")
-                    qz_i8 = pl.cast(qz_f16, target_type=pl.INT8, mode="trunc")
-                    own_a_i8[qz_t : qz_t + QUANT_T_TILE, o_a_col : o_a_col + O_LORA] = pl.set_validshape(
-                        qz_i8, qz_rows, O_LORA
-                    )
-                for qz_pad in pl.range(own_quant_blocks + qz_worker, own_pad_blocks, O_A_QUANT_WORKERS):
-                    qz_pt = qz_pad * QUANT_T_TILE
-                    qz_prows = pl.min(QUANT_T_TILE, own_b_t - qz_pt)
-                    qz_zero = pl.full([QUANT_T_TILE, O_LORA], dtype=pl.FP16, value=0.0)
-                    qz_zero_i8 = pl.cast(qz_zero, target_type=pl.INT8, mode="trunc")
-                    own_a_i8[qz_pt : qz_pt + QUANT_T_TILE, o_a_col : o_a_col + O_LORA] = pl.set_validshape(
-                        qz_zero_i8, qz_prows, O_LORA
-                    )
+        # Quantization workers own disjoint 16-row scale regions.
+        with pl.spmd(quant_workers, name_hint="tp_o_a_quant", deps=[pa_tid]) as q_tid:
+            qz_worker = pl.tile.get_block_idx()
+            for qz_blk in pl.range(qz_worker, group_quant_blocks, pl.tile.get_block_num()):
+                qz_scale_line = pl.full([1, O_A_QUANT_TASK_T_TILE], dtype=pl.FP32, value=0.0)
+                for qz_offset in pl.range(0, O_A_QUANT_TASK_T_TILE, QUANT_T_TILE):
+                    qz_t = qz_blk * O_A_QUANT_TASK_T_TILE + qz_offset
+                    if qz_t < group_t:
+                        qz_rows = pl.min(QUANT_T_TILE, group_t - qz_t)
+                        qz_tile = group_a_fp32[qz_t:qz_t + QUANT_T_TILE, o_a_col:o_a_col + O_LORA]
+                        qz_amax = pl.reshape(pl.row_max(pl.abs(qz_tile)), [1, QUANT_T_TILE])
+                        qz_floor = pl.full([1, QUANT_T_TILE], dtype=pl.FP32, value=INT8_AMAX_EPS)
+                        qz_amax = pl.maximum(qz_floor, qz_amax)
+                        qz_max = pl.full([1, QUANT_T_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX)
+                        qz_sq = pl.div(qz_max, qz_amax)
+                        qz_sdq = pl.recip(qz_sq)
+                        for qz_scale_index in pl.range(QUANT_T_TILE):
+                            if qz_scale_index < qz_rows:
+                                qz_scale_value = pl.read(qz_sdq, [0, qz_scale_index])
+                                pl.write(qz_scale_line, [0, qz_offset + qz_scale_index], qz_scale_value)
+                        qz_sq_col = pl.reshape(qz_sq, [QUANT_T_TILE, 1])
+                        qz_scaled = pl.row_expand_mul(qz_tile, qz_sq_col)
+                        qz_i32 = pl.cast(qz_scaled, target_type=pl.INT32, mode="rint")
+                        qz_f16 = pl.cast(qz_i32, target_type=pl.FP16, mode="round")
+                        qz_i8 = pl.cast(qz_f16, target_type=pl.INT8, mode="trunc")
+                        group_a_i8[qz_t : qz_t + QUANT_T_TILE, o_a_col : o_a_col + O_LORA] = pl.set_validshape(
+                            qz_i8, qz_rows, O_LORA
+                        )
+                qz_line_start = qz_blk * O_A_QUANT_TASK_T_TILE
+                group_scale[local_group : local_group + 1, qz_line_start : qz_line_start + O_A_QUANT_TASK_T_TILE] = qz_scale_line
+            for qz_pad in pl.range(group_quant_tiles + qz_worker, group_pad_tiles, pl.tile.get_block_num()):
+                qz_pt = qz_pad * QUANT_T_TILE
+                qz_prows = pl.min(QUANT_T_TILE, o_b_group_t - qz_pt)
+                qz_zero = pl.full([QUANT_T_TILE, O_LORA], dtype=pl.FP16, value=0.0)
+                qz_zero_i8 = pl.cast(qz_zero, target_type=pl.INT8, mode="trunc")
+                group_a_i8[qz_pt : qz_pt + QUANT_T_TILE, o_a_col : o_a_col + O_LORA] = pl.set_validshape(
+                    qz_zero_i8, qz_prows, O_LORA
+                )
 
-            with pl.spmd(own_b_rows * (D // O_B_D_TILE), name_hint="tp_o_b", deps=[q_tid]):
-                # Weight reads bypass L2.
-                pl.set_cache_policy(wo_b, pl.CachePolicy.BYPASS)
-                pb_unit = pl.tile.get_block_idx()
+        with pl.spmd(pb_workers, name_hint="tp_o_b", deps=[q_tid]):
+            # Weight reads bypass L2.
+            pl.set_cache_policy(wo_b, pl.CachePolicy.BYPASS)
+            pb_worker = pl.tile.get_block_idx()
+            for pb_unit in pl.range(pb_worker, pb_blocks, pl.tile.get_block_num()):
                 pb_tb = pb_unit // (D // O_B_D_TILE)
                 pb_db = pb_unit % (D // O_B_D_TILE)
                 pb_t0 = pb_tb * O_B_T_TILE
                 pb_d0 = pb_db * O_B_D_TILE
                 for pb_n0 in pl.range(pb_d0, pb_d0 + O_B_D_TILE, O_B_N_TILE):
-                    pb_x0 = own_a_i8[pb_t0 : pb_t0 + O_B_T_TILE, o_a_col : o_a_col + O_B_K_TILE]
+                    pb_x0 = group_a_i8[pb_t0 : pb_t0 + O_B_T_TILE, o_a_col : o_a_col + O_B_K_TILE]
                     pb_w0 = wo_b[local_group : local_group + 1, pb_n0 : pb_n0 + O_B_N_TILE, 0:O_B_K_TILE]
                     pb_acc = pl.matmul(pb_x0, pb_w0, b_trans=True, out_dtype=pl.INT32)
                     for pb_k0 in pl.pipeline(O_B_K_TILE, O_LORA, O_B_K_TILE, stage=2):
                         pb_bk = o_a_col + pb_k0
-                        pb_xk = own_a_i8[pb_t0 : pb_t0 + O_B_T_TILE, pb_bk : pb_bk + O_B_K_TILE]
+                        pb_xk = group_a_i8[pb_t0 : pb_t0 + O_B_T_TILE, pb_bk : pb_bk + O_B_K_TILE]
                         pb_wk = wo_b[local_group : local_group + 1, pb_n0 : pb_n0 + O_B_N_TILE, pb_k0 : pb_k0 + O_B_K_TILE]
                         pb_acc = pl.matmul_acc(pb_acc, pb_xk, pb_wk, b_trans=True)
                     pb_acc_2d = pl.reshape(pb_acc, [O_B_T_TILE, O_B_N_TILE])
                     pb_col = local_group * D + pb_n0
-                    own_b_i32[pb_t0 : pb_t0 + O_B_T_TILE, pb_col : pb_col + O_B_N_TILE] = pb_acc_2d
+                    group_b_i32[pb_t0 : pb_t0 + O_B_T_TILE, pb_col : pb_col + O_B_N_TILE] = pb_acc_2d
 
-        with pl.spmd(
-            O_RS_DEQUANT_WORKERS,
-            name_hint="tp_o_b_dequant",
-            optimizations=[pl.cross_core_slot(slot_num=2)],
-        ):
-            dq_worker = pl.tile.get_block_idx()
-            for dq_blk in pl.range(dq_worker, own_act_rows * (D // ACT_N_TILE), O_RS_DEQUANT_WORKERS):
-                dq_rb = dq_blk // (D // ACT_N_TILE)
-                dq_nb = dq_blk - dq_rb * (D // ACT_N_TILE)
-                dq_row = dq_rb * ACT_T_TILE
-                dq_n0 = dq_nb * ACT_N_TILE
-                dq_rows = pl.min(ACT_T_TILE, local_t - dq_row)
-                dq_acc = pl.full([ACT_T_TILE, ACT_N_TILE], dtype=pl.FP32, value=0.0)
-                for dq_group in pl.pipeline(LOCAL_O_GROUPS, stage=2):
-                    dq_col = dq_group * D + dq_n0
-                    dq_i32 = pl.slice(
-                        own_b_i32,
-                        [ACT_T_TILE, ACT_N_TILE],
-                        [dq_row, dq_col],
-                        valid_shape=[dq_rows, ACT_N_TILE],
-                    )
-                    dq_fp32 = pl.cast(dq_i32, target_type=pl.FP32, mode="none")
-                    dq_srow = pl.slice(own_scale, [1, ACT_T_TILE], [dq_group, dq_row], valid_shape=[1, dq_rows])
-                    dq_scol = pl.reshape(dq_srow, [ACT_T_TILE, 1])
-                    dq_acc = pl.add(dq_acc, pl.row_expand_mul(dq_fp32, dq_scol))
-                dq_wscale = pl.reshape(wo_b_scale[dq_n0 : dq_n0 + ACT_N_TILE], [1, ACT_N_TILE])
-                dq_bf16 = pl.cast(pl.col_expand_mul(dq_acc, dq_wscale), target_type=pl.BF16, mode="rint")
-                dq_stage = owner * LOCAL_T_PAD + dq_row
-                publish_all[dq_stage : dq_stage + ACT_T_TILE, dq_n0 : dq_n0 + ACT_N_TILE] = pl.set_validshape(
-                    dq_bf16, dq_rows, ACT_N_TILE
+    with pl.spmd(
+        dq_workers,
+        name_hint="tp_o_b_dequant",
+        optimizations=[pl.cross_core_slot(slot_num=2)],
+    ):
+        dq_worker = pl.tile.get_block_idx()
+        for dq_blk in pl.range(dq_worker, dq_blocks, pl.tile.get_block_num()):
+            dq_rb = dq_blk // (D // ACT_N_TILE)
+            dq_nb = dq_blk - dq_rb * (D // ACT_N_TILE)
+            dq_row = dq_rb * ACT_T_TILE
+            dq_n0 = dq_nb * ACT_N_TILE
+            dq_rows = pl.min(ACT_T_TILE, group_t - dq_row)
+            dq_acc = pl.full([ACT_T_TILE, ACT_N_TILE], dtype=pl.FP32, value=0.0)
+            for dq_group in pl.pipeline(LOCAL_O_GROUPS, stage=2):
+                dq_col = dq_group * D + dq_n0
+                dq_i32 = pl.slice(
+                    group_b_i32,
+                    [ACT_T_TILE, ACT_N_TILE],
+                    [dq_row, dq_col],
+                    valid_shape=[dq_rows, ACT_N_TILE],
                 )
+                dq_fp32 = pl.cast(dq_i32, target_type=pl.FP32, mode="none")
+                dq_srow = pl.slice(group_scale, [1, ACT_T_TILE], [dq_group, dq_row], valid_shape=[1, dq_rows])
+                dq_scol = pl.reshape(dq_srow, [ACT_T_TILE, 1])
+                dq_acc = pl.add(dq_acc, pl.row_expand_mul(dq_fp32, dq_scol))
+            dq_wscale = pl.reshape(wo_b_scale[dq_n0 : dq_n0 + ACT_N_TILE], [1, ACT_N_TILE])
+            dq_bf16 = pl.cast(pl.col_expand_mul(dq_acc, dq_wscale), target_type=pl.BF16, mode="rint")
+            publish_all[dq_row : dq_row + ACT_T_TILE, dq_n0 : dq_n0 + ACT_N_TILE] = pl.set_validshape(
+                dq_bf16, dq_rows, ACT_N_TILE
+            )
 
     with pl.spmd(
         O_RS_PUBLISH_WORKERS,
@@ -866,7 +879,7 @@ def o_proj_reduce_scatter(
             pub_row_block = pub_blk - pub_owner * put_rows
             pub_owner_row = pub_row_block * O_RS_PUT_T_TILE
             pub_rows = pl.min(O_RS_PUT_T_TILE, local_t - pub_owner_row)
-            pub_src_row = pub_owner * LOCAL_T_PAD + pub_owner_row
+            pub_src_row = pub_owner * local_t + pub_owner_row
             pub_dst_row = tp_rank * LOCAL_T_PAD + pub_owner_row
             pld.tensor.put(
                 dst=reduce_window,
@@ -944,22 +957,64 @@ def o_proj_reduce_scatter(
     return local_out, reduce_signal
 
 
+@pl.jit
+def l2_o_proj_reduce_scatter(
+    attention: pl.Tensor[[LOCAL_O_GROUPS, GROUP_T_PAD, O_GROUP_IN], pl.BF16],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
+    wo_b: pl.Tensor[[LOCAL_O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
+    wo_b_scale: pl.Tensor[[D], pl.FP32],
+    local_out: pl.InOut[pl.Tensor[[LOCAL_T_PAD, D], pl.BF16]],
+    local_t: pl.Scalar[pl.INT32],
+    reduce_window: pld.DistributedTensor[[O_WINDOW_ROWS, D], pl.BF16],
+    reduce_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+):
+    """Project one rank's O groups and reduce the token rows to their owners."""
+    local_out, reduce_signal = o_proj_reduce_scatter(
+        attention, wo_a, wo_b, wo_b_scale,
+        local_t, local_out, reduce_window, reduce_signal, 0, tp_rank,
+    )
+    return local_out, reduce_signal
+
+
+@pl.jit.host
+def l3_o_proj_reduce_scatter(
+    attention: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS, GROUP_T_PAD, O_GROUP_IN], pl.BF16],
+    wo_a: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
+    wo_b: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS, D, O_LORA], pl.INT8],
+    wo_b_scale: pl.Tensor[[TP_SIZE, D], pl.FP32],
+    local_out: pl.InOut[pl.Tensor[[TP_SIZE, LOCAL_T_PAD, D], pl.BF16]],
+    local_t: pl.Scalar[pl.INT32],
+):
+    """Launch output projection and ReduceScatter on one TP group."""
+    reduce_buf = pld.alloc_window_buffer([O_WINDOW_ROWS, D], dtype=pl.BF16)
+    signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    for rank in pl.range(pld.world_size()):
+        reduce_window = pld.window(reduce_buf, [O_WINDOW_ROWS, D], dtype=pl.BF16)
+        reduce_signal = pld.window(signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
+        l2_o_proj_reduce_scatter(
+            attention[rank], wo_a[rank], wo_b[rank], wo_b_scale[rank],
+            local_out[rank], local_t, reduce_window, reduce_signal, rank, device=rank,
+        )
+
+
 def golden_decode_o_proj_tp1(o_packed_heads, wo_a, wo_b, wo_b_scale, tokens):
-    """Project full-group packed attention rows with the TP1 quantization path."""
+    """Project packed attention rows over the supplied O groups."""
     import torch
 
     from utils import unpack_nz
 
     wo_a = unpack_nz(wo_a)
     wo_b_groups = unpack_nz(wo_b)
-    attention = o_packed_heads.reshape(O_GROUPS, T_PAD, O_GROUP_IN)[:, :tokens].float()
+    groups = wo_a.shape[0]
+    attention = o_packed_heads.reshape(groups, -1, O_GROUP_IN)[:, :tokens].float()
     o_a = torch.einsum("gti,gri->gtr", attention, wo_a.float())
     row_amax = o_a.abs().amax(dim=-1, keepdim=True).clamp_min(INT8_AMAX_EPS)
     scale_q = INT8_SCALE_MAX / row_amax
     o_a_i8 = torch.round(o_a * scale_q).to(torch.int32).to(torch.float16).to(torch.int8)
     scale_dq = 1.0 / scale_q
     attn_out = torch.zeros(tokens, D, dtype=torch.float32)
-    for group in range(O_GROUPS):
+    for group in range(groups):
         group_i32 = o_a_i8[group].to(torch.int32)
         weight_i32 = wo_b_groups[group].to(torch.int32)
         group_partial = group_i32 @ weight_i32.T
@@ -968,10 +1023,64 @@ def golden_decode_o_proj_tp1(o_packed_heads, wo_a, wo_b, wo_b_scale, tokens):
     return attn_out.to(torch.bfloat16)
 
 
+def build_o_proj_reduce_scatter_specs(local_t):
+    """Build nonzero weights and distinct compact owner rows."""
+    import torch
+
+    from golden import ScalarSpec, TensorSpec
+    from utils import pack_nz
+
+    attention_shape = [TP_SIZE, LOCAL_O_GROUPS, GROUP_T_PAD, O_GROUP_IN]
+    wo_a_shape = [TP_SIZE, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN]
+    wo_b_shape = [TP_SIZE, LOCAL_O_GROUPS, D, O_LORA]
+    generator = torch.Generator().manual_seed(20261117)
+
+    def init_attention():
+        attention = (torch.randn(attention_shape, generator=generator) * 0.1).to(torch.bfloat16)
+        attention[:, :, local_t * TP_SIZE:] = -2000.0
+        return attention
+
+    def init_wo_a():
+        weight = torch.randn(wo_a_shape, generator=generator) / O_GROUP_IN**0.5
+        return pack_nz(weight.to(torch.bfloat16))
+
+    def init_wo_b():
+        weight = torch.randint(-16, 17, wo_b_shape, dtype=torch.int8, generator=generator)
+        return pack_nz(weight)
+
+    return [
+        TensorSpec("attention", attention_shape, torch.bfloat16, init_value=init_attention),
+        TensorSpec("wo_a", wo_a_shape, torch.bfloat16, init_value=init_wo_a),
+        TensorSpec("wo_b", wo_b_shape, torch.int8, init_value=init_wo_b),
+        TensorSpec("wo_b_scale", [TP_SIZE, D], torch.float32, init_value=0.015625),
+        TensorSpec("local_out", [TP_SIZE, LOCAL_T_PAD, D], torch.bfloat16),
+        ScalarSpec("local_t", torch.int32, local_t, compile_runtime=True),
+    ]
+
+
+def golden_o_proj_reduce_scatter(tensors):
+    """Sum the BF16 rank partials in FP32 and scatter the compact token rows."""
+    import torch
+
+    local_t = int(tensors["local_t"])
+    group_t = TP_SIZE * local_t
+    partials = [
+        golden_decode_o_proj_tp1(
+            tensors["attention"][rank], tensors["wo_a"][rank], tensors["wo_b"][rank],
+            tensors["wo_b_scale"][rank], group_t,
+        )
+        for rank in range(TP_SIZE)
+    ]
+    reduced = partials[0].float()
+    for partial in partials[1:]:
+        reduced.add_(partial)
+    tensors["local_out"][:, :local_t] = reduced.to(torch.bfloat16).reshape(TP_SIZE, local_t, D)
+
+
 if __name__ == "__main__":
     import argparse
 
-    from golden import run
+    from golden import ratio_reldiff, run
     from pypto.ir import DistributedConfig
 
     parser = argparse.ArgumentParser()
@@ -979,6 +1088,7 @@ if __name__ == "__main__":
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--tp", type=int, default=TP_SIZE, choices=list(_TP_CHOICES), help="tensor-parallel world size")
     parser.add_argument("-d", "--device", type=str, default=",".join(str(i) for i in range(TP_SIZE)))
+    parser.add_argument("--case", choices=["group-a2a", "reduce-scatter"], help="run only the selected validation case")
     parser.add_argument(
         "--local-t", type=int, default=None,
         help="local token count",
@@ -998,29 +1108,48 @@ if __name__ == "__main__":
     if len(device_ids) != TP_SIZE:
         parser.error(f"need exactly {TP_SIZE} devices, got {device_ids}")
 
-    a2a_local_t = FIXTURE_LOCAL_T if args.local_t is None else args.local_t
-    if not 1 <= a2a_local_t <= LOCAL_T:
-        parser.error(f"--local-t must be in [1, {LOCAL_T}], got {a2a_local_t}")
+    if args.local_t is not None and not 1 <= args.local_t <= LOCAL_T:
+        parser.error(f"--local-t must be in [1, {LOCAL_T}], got {args.local_t}")
 
-    result = run(
-        fn=l3_o_group_a2a,
-        specs=build_o_group_a2a_specs(a2a_local_t),
-        golden_fn=golden_o_group_a2a,
-        compile_only=args.compile_only,
-        runtime_dir=args.runtime_dir,
-        config=dict(
-            dump_passes=args.dump_passes,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids,
-                num_sub_workers=0,
-            ),
-            backend_type=args.backend_type,
-            execution_mode=args.execution_mode,
-        ),
-        rtol=0.0,
-        atol=0.0,
+    cases = [args.case or "group-a2a"]
+    if args.case is None and args.local_t is None and args.runtime_dir is None:
+        cases.append("reduce-scatter")
+
+    config = dict(
+        dump_passes=args.dump_passes,
+        distributed_config=DistributedConfig(device_ids=device_ids, num_sub_workers=0),
+        backend_type=args.backend_type,
+        execution_mode=args.execution_mode,
     )
-    if not result.passed:
-        if result.error:
-            print(result.error)
-        raise SystemExit(1)
+    for case in cases:
+        default_local_t = FIXTURE_RS_LOCAL_T if case == "reduce-scatter" else FIXTURE_LOCAL_T
+        local_t = default_local_t if args.local_t is None else args.local_t
+        if case == "reduce-scatter":
+            fn = l3_o_proj_reduce_scatter
+            specs = build_o_proj_reduce_scatter_specs(local_t)
+            golden_fn = golden_o_proj_reduce_scatter
+            compare_fn = {
+                "local_out": ratio_reldiff(4e-3, 0.008, 1.0, valid_rows=local_t, valid_axis=1, zero_tail=True),
+            }
+        else:
+            fn = l3_o_group_a2a
+            specs = build_o_group_a2a_specs(local_t)
+            golden_fn = golden_o_group_a2a
+            compare_fn = None
+
+        print(f"[RUN] {case} (TP{TP_SIZE}, local_t={local_t})")
+        result = run(
+            fn=fn,
+            specs=specs,
+            golden_fn=golden_fn,
+            compile_only=args.compile_only,
+            runtime_dir=args.runtime_dir,
+            config=config,
+            rtol=0.0,
+            atol=0.0,
+            compare_fn=compare_fn,
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            raise SystemExit(1)
