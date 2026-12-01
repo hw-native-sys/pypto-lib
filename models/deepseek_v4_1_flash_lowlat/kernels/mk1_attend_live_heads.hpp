@@ -300,7 +300,7 @@ __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool cont
         Records dst(live_count);
         TASSIGN(dst, PackedBase + BankOff + first_live * PackedStride);
         GlobalTensor<uint8_t, Shape, Stride> src(cache + valid.GetValue(first_live) * Bytes, Shape(live_count, Bytes));
-        if constexpr (Bytes == 320) TLOAD<TLoadL2Hint::NotAllocKeep>(dst, src);
+        if constexpr (Bytes == 320) TLOAD<TLoadL2Hint::NormalLastVictim>(dst, src);
         else TLOAD(dst, src);
         return;
     }
@@ -313,7 +313,7 @@ __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool cont
                 Row dst;
                 TASSIGN(dst, PackedBase + BankOff + row * PackedStride);
                 GM<uint8_t, 1, Bytes> src(cache + valid.GetValue(row) * Bytes);
-                TLOAD<TLoadL2Hint::NotAllocKeep>(dst, src);
+                TLOAD<TLoadL2Hint::NormalLastVictim>(dst, src);
             }
             return;
         }
@@ -331,7 +331,7 @@ __aicore__ inline void load_packed(__gm__ uint8_t* cache, Mask& valid, bool cont
         Records dst(length);
         TASSIGN(dst, PackedBase + BankOff + row * PackedStride);
         GlobalTensor<uint8_t, Shape, Stride> src(cache + slot * Bytes, Shape(length, Bytes));
-        if constexpr (Bytes == 320) TLOAD<TLoadL2Hint::NotAllocKeep>(dst, src);
+        if constexpr (Bytes == 320) TLOAD<TLoadL2Hint::NormalLastVictim>(dst, src);
         else TLOAD(dst, src);
         row += length;
     }

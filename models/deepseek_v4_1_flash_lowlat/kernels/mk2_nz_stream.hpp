@@ -27,10 +27,10 @@ __aicore__ inline void load_down_panel(__gm__ uint8_t* panel, int offset, int sl
         TASSIGN(packed, slot * bytes);
         GM<uint8_t, 1, bytes> source(panel + offset * N / 2 + get_subblockid() * bytes,
                                      {1, bytes}, {1, bytes});
-        TLOAD<TLoadL2Hint::NotAllocKeep>(packed, source);
+        TLOAD<TLoadL2Hint::NotAllocDrop>(packed, source);
         set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
     } else if constexpr (N == PackedN) {
-        stream_load<N, StreamK, TLoadL2Hint::NotAllocKeep>(panel, offset, slot);
+        stream_load<N, StreamK, TLoadL2Hint::NotAllocDrop>(panel, offset, slot);
     } else {
         constexpr int Half = StreamK / 2;
         constexpr int Pitch = StreamK * N / 4;
@@ -40,7 +40,7 @@ __aicore__ inline void load_down_panel(__gm__ uint8_t* panel, int offset, int sl
         Raw raw;
         TASSIGN(raw, slot * Pitch);
         Dense source(panel + (offset + get_subblockid() * Half) * PackedN / 2);
-        TLOAD<TLoadL2Hint::NotAllocKeep>(raw, source);
+        TLOAD<TLoadL2Hint::NotAllocDrop>(raw, source);
         set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(slot));
     }
 }

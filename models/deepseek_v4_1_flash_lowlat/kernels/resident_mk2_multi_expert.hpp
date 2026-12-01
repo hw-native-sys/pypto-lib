@@ -51,7 +51,7 @@ __aicore__ inline void load_fragment(__gm__ uint8_t* weights, int column, int st
     Raw raw(bytes);
     TASSIGN(raw, ub);
     GM<uint8_t, 1, DYNAMIC> slice(address, {1, bytes}, {1, bytes});
-    TLOAD<TLoadL2Hint::NotAllocKeep>(raw, slice);
+    TLOAD<TLoadL2Hint::NotAllocDrop>(raw, slice);
 }
 
 template <int Columns>
@@ -78,7 +78,7 @@ __aicore__ inline void load_pair_fragment(__gm__ uint8_t* weights, int column, i
     RawPair raw(bytes);
     TASSIGN(raw, ub);
     GM<uint8_t, 2, DYNAMIC> slice(address, {2, bytes}, {2, SourcePitch});
-    TLOAD<TLoadL2Hint::NotAllocKeep>(raw, slice);
+    TLOAD<TLoadL2Hint::NotAllocDrop>(raw, slice);
 }
 
 template <int Columns>
@@ -200,8 +200,8 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
         }
         GM<S, FirstG, Columns, pto::Layout::MX_B_NN> b10(ws1, {FirstG, Columns}, {Q, n});
         GM<S, FirstG, Columns, pto::Layout::MX_B_NN> b30(ws3, {FirstG, Columns}, {Q, n});
-        TLOAD<TLoadL2Hint::NotAllocKeep>(s1_first, b10);
-        TLOAD<TLoadL2Hint::NotAllocKeep>(s3_first, b30);
+        TLOAD<TLoadL2Hint::NotAllocDrop>(s1_first, b10);
+        TLOAD<TLoadL2Hint::NotAllocDrop>(s3_first, b30);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     }
     {
@@ -213,8 +213,8 @@ __aicore__ inline void wide_project(__gm__ int64_t* args, Panel panel, int n, bo
         }
         GM<S, RestG, Columns, pto::Layout::MX_B_NN> b11(ws1 + FirstG * 16, {RestG, Columns}, {Q, n});
         GM<S, RestG, Columns, pto::Layout::MX_B_NN> b31(ws3 + FirstG * 16, {RestG, Columns}, {Q, n});
-        TLOAD<TLoadL2Hint::NotAllocKeep>(s1_rest, b11);
-        TLOAD<TLoadL2Hint::NotAllocKeep>(s3_rest, b31);
+        TLOAD<TLoadL2Hint::NotAllocDrop>(s1_rest, b11);
+        TLOAD<TLoadL2Hint::NotAllocDrop>(s3_rest, b31);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
     }
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
