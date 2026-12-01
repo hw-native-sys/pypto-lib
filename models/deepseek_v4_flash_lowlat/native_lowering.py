@@ -15,6 +15,12 @@ import json
 from pathlib import Path
 import re
 
+if __name__ == "__main__" and not __package__:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "models.deepseek_v4_flash_lowlat"
+
 from . import mk1_source, mk2_source, native_source, wave_f_source
 from .native_kernels import echo_sources
 from .multicycle_source import PROFILES
@@ -1754,4 +1760,11 @@ def _validate_native_lowering():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run the LowLat source lowering checks without a Worker.")
+    parser.add_argument("-p", "--platform", choices=("a2a3", "a2a3sim"), default="a2a3")
+    parser.add_argument("--sim", action="store_true", help="Accept the simulator runner's execution flag.")
+    parser.add_argument("-d", "--device", type=int, default=0, help="Accept the device runner's allocation.")
+    parser.parse_args()
     raise SystemExit(0 if _validate_native_lowering() else 1)
