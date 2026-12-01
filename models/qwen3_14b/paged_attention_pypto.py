@@ -92,7 +92,6 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
     k_proj_tid: pl.Scalar[pl.TASK_ID],
     v_proj_tid: pl.Scalar[pl.TASK_ID],
     rms_tid: pl.Scalar[pl.TASK_ID],
-    attn_out_seed_tid: pl.Scalar[pl.TASK_ID],
     mlp_out_seed_tid: pl.Scalar[pl.TASK_ID],
     scratch_ready_tid: pl.Scalar[pl.TASK_ID],
 ) -> pl.Scalar[pl.TASK_ID]:
@@ -122,7 +121,6 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
             k_proj_tid,
             v_proj_tid,
             rms_tid,
-            attn_out_seed_tid,
             mlp_out_seed_tid,
             scratch_ready_tid,
         ],

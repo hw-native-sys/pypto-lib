@@ -186,7 +186,6 @@ def paged_attention_pypto_dynamic(
     k_proj_tid = pl.system.task_dummy(deps=[])
     v_proj_tid = pl.system.task_dummy(deps=[])
     rms_tid = pl.system.task_dummy(deps=[])
-    attn_out_seed_tid = pl.system.task_dummy(deps=[])
     mlp_out_seed_tid = pl.system.task_dummy(deps=[])
     scratch_ready_tid = pl.system.task_dummy(deps=[])
     paged_attention_pypto_swpipe(
@@ -214,7 +213,6 @@ def paged_attention_pypto_dynamic(
         k_proj_tid,
         v_proj_tid,
         rms_tid,
-        attn_out_seed_tid,
         mlp_out_seed_tid,
         scratch_ready_tid,
     )
