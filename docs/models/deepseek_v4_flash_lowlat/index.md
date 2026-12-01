@@ -26,10 +26,11 @@ python -m models.deepseek_v4_flash_lowlat.build \
 | `eight-eos` | 153 | Eight-cycle ECHO parent with device EOS termination |
 
 The public arguments include the ordered tensor shapes, types, layout and
-direction recorded in the generated metadata. Native streaming assumes an
-allocation of at least 24 mixed clusters and eight standalone AIVs per rank.
-The logical build IDs describe the rank topology. Map them to the actual
-devices during runtime admission.
+direction recorded in the generated metadata. Native streaming checks for at
+least 24 mixed clusters and an AIV capacity of eight per rank. On A2/A3, the
+24 clusters provide 48 AIV lanes. Independent standalone AIV blocks can
+dispatch in waves as lanes become free. The logical build IDs describe the
+rank topology. Map them to the actual devices during runtime admission.
 
 The build generates sources without loading weights or opening a Worker.
 Prepare the native binaries before registering the compiled programs. Use a
@@ -49,6 +50,10 @@ original W8A8 scales. The native streaming path uses the five-weight static
 attention NZ layout, interleaved expert NZ banks and a packed Drafter main
 projection. Drafter KV weights remain ND. Consult `resident_layouts.py` for
 layout identifiers and packing functions.
+
+`single` always reads expert banks packed as
+`target-expert-nz-w1-w3-w2-interleaved-v1`. Bind packed banks for `single`
+when handing off from ordinary ND prefill.
 
 Ordinary prefill reads separate ND expert banks. For resident packed experts,
 build `prefill` with `--prefill-expert-layout packed` and bind
@@ -91,6 +96,14 @@ Submit chunks in order on the registered Worker. The terminal chunk emits
 the initial token for decode. Use that token at the prompt length and retain
 the same cache allocations through decode. `load_prefill_programs(mode="serial")`
 provides the six ordered component entries for ordinary ND validation.
+
+When retaining projection communication windows across chunks, call
+`prefill_fwd.advance_projection_epochs` with the completed chunk's physical
+request lengths after each successful chunk. Bind the new
+`projection_epoch_bases` before the next submission. Keep topology and degrees
+fixed for the communication domain and discard it after a failed chunk. The
+helper advances the bases for projection degrees 1, 2 and 4 and preserves the
+bases for degree 8.
 
 ## Decode state and numerical validation
 

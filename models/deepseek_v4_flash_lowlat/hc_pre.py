@@ -1282,7 +1282,10 @@ def build_tensor_specs(B, S, *, normalized=False):
 
 if __name__ == "__main__":
     import argparse
+    import subprocess
+
     from golden import ratio_allclose, run
+    from models.deepseek_v4_flash_lowlat.utils import validation_subprocess_command
 
     MODES = {"decode": (DECODE_BATCH, DECODE_SEQ)}
     parser = argparse.ArgumentParser()
@@ -1305,9 +1308,17 @@ if __name__ == "__main__":
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--dump-passes", action="store_true", default=False)
+    parser.add_argument("--native-static-launch", type=int, choices=(0, 1), default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--spec-tokens", type=int, choices=(5,), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.tokens is not None and args.tokens <= 0:
         parser.error("--tokens must be positive")
+    if NATIVE_STATIC_LAUNCH:
+        if (args.variant, args.tokens, _NATIVE_ROWS) != ("norm", 6, 6):
+            parser.error("The static HC fixture requires --variant norm --tokens 6 --spec-tokens 5")
+        import torch
+
+        torch.manual_seed(6)
     modes_to_run = [args.mode]
     for mode_name in modes_to_run:
         B, S = MODES[mode_name]
@@ -1353,3 +1364,21 @@ if __name__ == "__main__":
                 if result.error:
                     print(result.error)
                 raise SystemExit(1)
+
+    # Decode launch constants are selected at import, so the static case needs a fresh process.
+    if (args.platform in ("a2a3", "a2a3sim") and args.variant is None and args.golden_data is None
+            and args.runtime_dir is None and args.tokens in (None, 6)):
+        static_args = [
+            "-p", args.platform, "-d", str(args.device), "--variant", "norm", "--tokens", "6",
+            "--native-static-launch", "1", "--spec-tokens", "5",
+        ]
+        if args.sim:
+            static_args.append("--sim")
+        if args.compile_only:
+            static_args.append("--compile-only")
+        if args.dump_passes:
+            static_args.append("--dump-passes")
+        if args.enable_chip_swimlane:
+            static_args.append("--enable-chip-swimlane")
+        print("Validating six-row HC norm with native static launch", flush=True)
+        subprocess.run(validation_subprocess_command(*static_args), check=True)
