@@ -1145,18 +1145,15 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         wait_intra_block(PIPE_S, FINISH_ACK);
         signal_both<PIPE_S>(FINISH_READY);
         attend_cube<5, false, true>(args);
-    } else {
-        attend_cube<5, false>(args);
-    }
-#else
-    if (args[ARG_BALANCED]) {
+    } else
+#endif
+    if (args[ARG_BALANCED] == 1) {
         if (parts == 5) attend_cube<5, true>(args);
         else attend_cube<0, true>(args);
     } else {
         if (parts == 5) attend_cube<5, false>(args);
         else attend_cube<0, false>(args);
     }
-#endif
     set_ctrl(saved_ctrl);
 #elif defined(__DAV_VEC__) && !defined(__CPU_SIM)
     set_mask_norm();
@@ -1170,11 +1167,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         }
         wait_intra_block(PIPE_S, FINISH_READY);
         attend_vector<5, false, true>(args);
-    } else {
-        attend_vector<5, false>(args);
-    }
-#else
-    if (args[ARG_BALANCED]) {
+    } else
+#endif
+    if (args[ARG_BALANCED] == 1) {
         if (parts == 5) attend_vector<5, true>(args);
         else attend_vector<0, true>(args);
         const int boundary = get_block_idx(args) + 1;
@@ -1195,6 +1190,5 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         if (parts == 5) attend_vector<5, false>(args);
         else attend_vector<0, false>(args);
     }
-#endif
 #endif
 }

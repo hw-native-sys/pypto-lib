@@ -52,6 +52,7 @@ from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
+from sparse_attention import reuse_gather_workspace
 from input_pack import prepare_compressed_lens
 from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 from engram import (
@@ -274,6 +275,7 @@ def decode_encoder(
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
+    gather_workspace, gather_mode = reuse_gather_workspace(attention_count, compressed_blocks_per_source, C2A_STORAGE_ROWS)
     for layer in pl.range(0, 20):
         if has_local_work and (layer == 1 or layer == 14):
             with pl.scope():
@@ -306,23 +308,24 @@ def decode_encoder(
                 layer_wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN] = wo_b[weight_layer]
                 layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // MX_GROUP, D], [weight_layer * (LOCAL_O_WIDTH // MX_GROUP), 0])
                 if layer < 2:
-                    decode_swa(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        base_rope_cos, base_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        attention_hidden, attention_pre_mix, attention_count,
-                    )
+                    with pl.graph("swa_attention"):
+                        decode_swa(
+                            x_hc, pre_mix,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base,
+                            layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale,
+                            layer_q_norm,
+                            layer_wq_b, layer_wq_b_scale,
+                            layer_wkv, layer_wkv_scale,
+                            layer_kv_norm,
+                            layer_sink,
+                            layer_wo_a, layer_wo_a_scale,
+                            layer_wo_b, layer_wo_b_scale,
+                            base_rope_cos, base_rope_sin,
+                            window_slots, window_indices,
+                            layer_window_cache,
+                            attention_hidden, attention_pre_mix, attention_count,
+                        )
                 elif (layer - 2) % 6 == 0:
                     full_source_id = (layer - 2) // 6
                     full_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [full_source_id * compressed_blocks_per_source, 0, 0, 0])
@@ -369,25 +372,26 @@ def decode_encoder(
                 else:
                     reuse_source_id = (layer - 2) // 6
                     reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
-                    decode_c2a_reuse(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        reuse_compressed_cache,
-                        topk_indices,
-                        attention_hidden, attention_pre_mix, attention_count,
-                    )
+                    with pl.graph("c2a_reuse_attention"):
+                        decode_c2a_reuse(
+                            x_hc, pre_mix,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base,
+                            layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale,
+                            layer_q_norm,
+                            layer_wq_b, layer_wq_b_scale,
+                            layer_wkv, layer_wkv_scale,
+                            layer_kv_norm,
+                            layer_sink,
+                            layer_wo_a, layer_wo_a_scale,
+                            layer_wo_b, layer_wo_b_scale,
+                            compressed_token_rope_cos, compressed_token_rope_sin,
+                            window_slots, window_indices,
+                            layer_window_cache,
+                            reuse_compressed_cache,
+                            topk_indices,
+                            attention_hidden, attention_pre_mix, attention_count, gather_workspace, gather_mode,
+                        )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.
             if not has_local_work and layer % 2 == 0:
@@ -415,7 +419,7 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            with pl.graph("moe"):
+            with pl.graph("decode_encoder_moe"):
                 moe(
                     moe_hidden, moe_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
@@ -540,6 +544,7 @@ def decode_decoder(
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
+    gather_workspace, gather_mode = reuse_gather_workspace(attention_count, compressed_blocks_per_source, C1A_STORAGE_ROWS)
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -638,25 +643,26 @@ def decode_decoder(
                         attention_hidden, attention_pre_mix, attention_count,
                     )
                 else:
-                    decode_c1a_reuse(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        layer_compressed_cache,
-                        topk_indices,
-                        attention_hidden, attention_pre_mix, attention_count,
-                    )
+                    with pl.graph("c1a_reuse_attention"):
+                        decode_c1a_reuse(
+                            x_hc, pre_mix,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base,
+                            layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale,
+                            layer_q_norm,
+                            layer_wq_b, layer_wq_b_scale,
+                            layer_wkv, layer_wkv_scale,
+                            layer_kv_norm,
+                            layer_sink,
+                            layer_wo_a, layer_wo_a_scale,
+                            layer_wo_b, layer_wo_b_scale,
+                            compressed_token_rope_cos, compressed_token_rope_sin,
+                            window_slots, window_indices,
+                            layer_window_cache,
+                            layer_compressed_cache,
+                            topk_indices,
+                            attention_hidden, attention_pre_mix, attention_count, gather_workspace, gather_mode,
+                        )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.
             if not has_local_work and layer % 2 == 0:
@@ -684,7 +690,7 @@ def decode_decoder(
             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            with pl.graph("moe"):
+            with pl.graph("decode_decoder_moe"):
                 moe(
                     moe_hidden, moe_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base,

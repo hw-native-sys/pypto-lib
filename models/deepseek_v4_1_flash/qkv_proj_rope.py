@@ -278,8 +278,7 @@ def q_norm_quant(
     row_tile = MX_M_TILE
     if capacity <= (MX_M_TILE // 2) * available_vectors:
         row_tile = MX_M_TILE // 2
-    chunks = capacity // row_tile
-    norm_workers = pl.max(pl.min(chunks, available_vectors), 1)
+    norm_workers = pl.system.available_aiv_count()
     with pl.spmd(norm_workers, name_hint="q_norm_quant"):
         worker = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
@@ -367,9 +366,7 @@ def qkv_quant(
     payload = pl.create_tensor([padded_rows, D], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
     quant_blocks = (padded_rows // MX_M_TILE) * (D // MX_K_TILE)
-    quant_workers = pl.min(quant_blocks, 2 * pl.system.available_cluster_count())
-    if num_tokens == 72 and padded_rows == 80:
-        quant_workers = pl.min(quant_workers, 50)
+    quant_workers = pl.system.available_aiv_count()
     with pl.spmd(quant_workers, name_hint="qkv_quant"):
         first = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
@@ -511,8 +508,9 @@ def qa_proj(
     nz_weight: pl.Tensor[[5120, 1280], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
     raw_b = pl.tensor.view(weight_scale, [80, 2560], layout=pl.ND)
     tasks = ((tokens + m_tile - 1) // m_tile) * output_tiles
-    budget = pl.min(max_workers, pl.system.available_cluster_count())
-    workers = pl.max(1, pl.min(tasks, budget))
+    workers = pl.system.available_cluster_count()
+    if max_workers < 32:
+        workers = pl.cast(pl.max(1, pl.min(tasks, pl.min(workers, max_workers))), pl.INT32)
     for worker in pl.spmd(workers, sync_start=False, name_hint="proj_q_a"):
         scale_bands = pl.tensor.dim(activation_scale, 1) // 2560
         raw_a = pl.tensor.view(activation_scale, [scale_bands, 2560], layout=pl.ND)
@@ -823,9 +821,8 @@ def q_proj_rope(
     The packed input covers the final Q-A row tile. The QB pipeline consumes
     ten K fragments and rotates the last N tile of each head.
     """
-    qa_rows = (tokens + qa_m_tile - 1) // qa_m_tile * qa_m_tile
-    qb_rows = (tokens + qb_m_tile - 1) // qb_m_tile * qb_m_tile
-    payload_rows = pl.max(pl.tensor.dim(payload, 0), pl.max(qa_rows, qb_rows))
+    # The caller has already padded the input for Q-A. Round its physical extent for Q-B.
+    payload_rows = (payload.shape[0] + qb_m_tile - 1) // qb_m_tile * qb_m_tile
     projected = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.BF16)
     projected = qa_proj(payload, wq_a, scales, wq_a_scale, projected, tokens,
                         qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile)
@@ -1115,7 +1112,7 @@ def window_publish(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     """Fuse RMSNorm, RoPE, group-32 FP8 quantization, and window cache publication."""
-    workers = pl.max(1, pl.min(num_tokens, WINDOW_PUBLISH_WORKER_TILE))
+    workers = pl.system.available_aiv_count()
     cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
     flat_cache = pl.reshape(cache, [cache_rows, 544])
     with pl.spmd(workers, name_hint="norm_rope_pub_win"):
@@ -1204,13 +1201,15 @@ def qb_proj(
     row_tiles = (rows + M_TILE - 1) // M_TILE
     n_tiles = width // N_TILE
     tasks = row_tiles * n_tiles
-    workers = pl.max(1, pl.min(tasks, pl.min(max_workers, pl.system.available_cluster_count())))
-    lanes = workers
-    if row_tiles > 1:
-        lanes = pl.max(workers // row_tiles // 2 * 2, 2)
-    base_waves = n_tiles // lanes
-    extra_lanes = n_tiles % lanes
+    workers = pl.system.available_cluster_count()
+    if max_workers < 32:
+        workers = pl.cast(pl.max(1, pl.min(tasks, pl.min(workers, max_workers))), pl.INT32)
     for worker in pl.spmd(workers, name_hint="proj_q_b", sync_start=False, optimizations=[pl.cross_core_slot(slot_num=4)]):
+        lanes = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        if row_tiles > 1:
+            lanes = pl.max(pl.tile.get_block_num() // row_tiles // 2 * 2, 2)
+        base_waves = n_tiles // lanes
+        extra_lanes = n_tiles % lanes
         # AIV0 owns the full RoPE tail and releases its UB to FIX before the first push.
         if pl.tile.get_subblock_idx() == 0:
             pl.system.set_intra_block(Q_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
@@ -1635,7 +1634,9 @@ def kv_proj(
     nz_weight: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
     columns = HEAD_DIM // n_tile
     tasks = ((tokens + m_tile - 1) // m_tile) * columns
-    workers = pl.max(pl.min(tasks, pl.min(max_workers, pl.system.available_cluster_count())), 1)
+    workers = pl.system.available_cluster_count()
+    if max_workers < 32:
+        workers = pl.cast(pl.max(1, pl.min(tasks, pl.min(workers, max_workers))), pl.INT32)
     # Assign row-major tiles round-robin across the group.
     for worker in pl.spmd(workers, name_hint="proj_kv"):
         for task in pl.range(worker, tasks, pl.tile.get_block_num()):

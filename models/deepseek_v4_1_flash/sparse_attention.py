@@ -665,16 +665,11 @@ def attend_window(
     """Run one mixed-core SWA task over the active query rows."""
     rows = pl.tensor.dim(window, 0) * WINDOW_KEYS
     flat_window = pl.reshape(window, [rows, WINDOW_CACHE_BYTES])
-    query = query[:num_tokens, :]
-    indices = indices[:num_tokens, :]
-    output = output[:num_tokens, :]
     tokens = pl.tensor.dim(query, 0)
     flat_query = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
     flat_output = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
     sink_row = pl.reshape(sink, [1, LOCAL_H])
-    waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
-    workers = pl.max(1, (num_tokens + waves - 1) // waves)
-    workers = pl.min(workers, pl.system.available_cluster_count())
+    workers = pl.system.available_cluster_count()
     with pl.spmd(workers, name_hint="sparse_swa_fused") as attended:
         _sparse_swa_group(flat_query, indices, flat_window, sink_row, flat_output, num_tokens, workers)
     return attended
@@ -698,6 +693,50 @@ def gather_sparse_attention(
     else:
         attended = _attend_compressed(
             query, window_indices, window, compressed_indices, compressed, sink, output, num_tokens, compressed_keys,
+        )
+    return attended
+
+
+@pl.jit.inline(auto_scope=False)
+def reuse_gather_workspace(
+    num_tokens: pl.Scalar[pl.INT32], pages: pl.Scalar[pl.INDEX], page_rows: pl.Scalar[pl.INDEX],
+):
+    """Size temporary storage once from the live workload before recording attention."""
+    workers = pl.system.available_cluster_count()
+    parts = (WINDOW_KEYS + INDEX_TOPK) // 128
+    whole_tiles = ((num_tokens + workers - 1) // workers) * parts
+    split_tiles = (num_tokens * parts + workers - 1) // workers
+    page_rows = pl.max(1, page_rows)
+    batch_pages = (num_tokens + page_rows - 1) // page_rows
+    mode = pl.cast(0, pl.INT32)
+    size = pl.cast(1, pl.INDEX)
+    if num_tokens > workers and whole_tiles - split_tiles >= 3:
+        mode = pl.cast(1, pl.INT32)
+        size = pl.cast(2 * workers * (64 * (HEAD_DIM + 2) + 1), pl.INDEX)
+    elif num_tokens >= SPARSE_VF_WORKER_TILE and (num_tokens >= INDEX_TOPK or pages <= batch_pages + 1):
+        mode = pl.cast(2, pl.INT32)
+        size = pl.cast(workers * (128 + ((whole_tiles + 127) // 128) * 128), pl.INDEX)
+    workspace = pl.create_tensor([size], dtype=pl.FP32)
+    return workspace, mode
+
+
+@pl.jit.inline(auto_scope=False)
+def attend_reused_cache(
+    query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor, compressed_indices: pl.Tensor,
+    compressed: pl.Tensor, sink: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    workspace: pl.Tensor, mode: pl.Scalar[pl.INT32],
+):
+    workers = pl.system.available_cluster_count()
+    flat = pl.reshape(workspace, [1, pl.tensor.dim(workspace, 0)])
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="reuse_gather_reset") as ready:
+        if mode == 1:
+            flags = pl.tile.full([1, 2 * SPARSE_VF_WORKER_TILE], dtype=pl.FP32, value=0.0)
+            flags = pl.tile.set_validshape(flags, 1, 2 * workers)
+            pl.store(flags, [0, 2 * workers * 64 * (HEAD_DIM + 2)], flat)
+    with pl.spmd(workers, name_hint="reuse_gather", sync_start=True, deps=[ready]) as attended:
+        _gather_compact_sparse_vf_rows(
+            output, query, sink, window, compressed, window_indices, compressed_indices,
+            workspace, num_tokens, LOCAL_H, WINDOW_KEYS, INDEX_TOPK, mode, cache_mode=INDEX_TOPK,
         )
     return attended
 

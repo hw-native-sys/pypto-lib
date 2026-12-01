@@ -394,7 +394,7 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
             weights = pl.create_tensor([t, topk], dtype=pl.FP32)
             route_tokens(
                 x_norm, gate_weight, correction_bias, num_tokens,
-                indices, weights, n_experts=EP_SIZE * local_experts, topk=topk,
+                indices, weights, n_experts=EP_SIZE * local_experts, topk=topk, full_grid=True,
             )
             if BALANCED_ROUTING:
                 dispatch_indices = force_topk

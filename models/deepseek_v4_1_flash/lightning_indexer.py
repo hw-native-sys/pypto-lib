@@ -398,7 +398,7 @@ def idx_q_pypto(
         capacity = pl.tensor.dim(payload, 0)
         narrow_rows = ((num_tokens + INDEX_Q_M_TILE - 1) // INDEX_Q_M_TILE) * INDEX_Q_M_TILE
         wide_rows = ((num_tokens + INDEX_Q_WIDE_M_TILE - 1) // INDEX_Q_WIDE_M_TILE) * INDEX_Q_WIDE_M_TILE
-        if wide_rows <= narrow_rows and wide_rows <= capacity:
+        if payload.shape[0] >= INDEX_Q_WIDE_M_TILE and wide_rows <= narrow_rows and wide_rows <= capacity:
             completed = _project_index_query_tiles(
                 payload, weight, activation_scale, weight_scale,
                 cosine, sine, output, output_scale, num_tokens, completed, INDEX_Q_WIDE_M_TILE,

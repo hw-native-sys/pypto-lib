@@ -253,7 +253,7 @@ def _gate_select_routes_block(
 ):
     """Select routes for the rows assigned to this AIV block."""
     worker = pl.tile.get_block_idx()
-    blocks = (T_PAD + GATE_T_TILE - 1) // GATE_T_TILE
+    blocks = (active_tokens + GATE_T_TILE - 1) // GATE_T_TILE
     for block in pl.range(worker, blocks, pl.tile.get_block_num()):
         row = block * GATE_T_TILE
         valid_rows = pl.min(GATE_T_TILE, active_tokens - row)
@@ -453,13 +453,15 @@ def _gate_project_tile(
 
 @pl.jit.inline(auto_scope=False)
 def _gate_project(xg_buf: pl.Tensor, gate_w: pl.Tensor, active_tokens: pl.Scalar[pl.INDEX],
-                  n_experts: pl.constexpr, n_tile: pl.constexpr):
+                  n_experts: pl.constexpr, n_tile: pl.constexpr, full_grid: pl.constexpr):
     """Project the active token rows onto the router experts."""
     row_tiles = (active_tokens + GATE_M_TILE - 1) // GATE_M_TILE
     column_tiles = (n_experts + n_tile - 1) // n_tile
     logits = pl.create_tensor([T_PAD, column_tiles * n_tile], dtype=pl.FP32)
     tasks = row_tiles * column_tiles
     workers = pl.system.available_cluster_count()
+    if not full_grid:
+        workers = pl.cast(pl.max(1, pl.min(tasks, workers)), pl.INT32)
     with pl.spmd(workers, name_hint="gate_project"):
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, tasks, pl.tile.get_block_num()):
@@ -526,6 +528,7 @@ def route_tokens(
     weights: pl.Tensor,
     n_experts: pl.constexpr = N_EXPERTS,
     topk: pl.constexpr = TOPK,
+    full_grid: pl.constexpr = False,
 ):
     """Project BF16 rows and select routes from biased scores."""
     active_tokens = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T))
@@ -536,7 +539,7 @@ def route_tokens(
         # Use 16 expert columns when all projection tiles fit in one A5 wave.
         logits = _gate_project(
             xg_buf, gate_w, active_tokens, n_experts,
-            16 if (T_PAD // GATE_M_TILE) * ((n_experts + 15) // 16) <= 32 else GATE_N_TILE,
+            16 if (T_PAD // GATE_M_TILE) * ((n_experts + 15) // 16) <= 32 else GATE_N_TILE, full_grid,
         )
         indices, weights = _gate_select_routes(
             logits, bias, indices, weights, active_tokens, topk,
@@ -559,7 +562,7 @@ def gate(
     topk: pl.constexpr = TOPK,
 ):
     quantize_expert_input(xg_buf, x_norm_mx, x_norm_scale)
-    return route_tokens(xg_buf, gate_w, gate_bias, num_tokens, indices, weights, n_experts=n_experts, topk=topk)
+    return route_tokens(xg_buf, gate_w, gate_bias, num_tokens, indices, weights, n_experts=n_experts, topk=topk, full_grid=False)
 
 
 def _gate_validation_entry(experts):

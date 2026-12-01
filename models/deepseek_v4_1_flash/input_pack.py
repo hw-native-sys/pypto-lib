@@ -92,6 +92,8 @@ def pack_x_hc(
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
     work_items = token_count * (D // hidden_tile)
     workers = pl.system.available_aiv_count()
+    if work_items < 64:
+        workers = pl.cast(pl.max(1, pl.min(work_items, workers)), pl.INT32)
     for block in pl.spmd(workers, name_hint="pack_x_hc"):
         for work_idx in pl.range(block, work_items, pl.tile.get_block_num()):
             token_idx = work_idx // (D // hidden_tile)

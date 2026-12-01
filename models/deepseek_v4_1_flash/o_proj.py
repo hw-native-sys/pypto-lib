@@ -401,7 +401,7 @@ def _quant_o_vf_schedule(
     # Form the view before pl.spmd.
     scale_stride = O_QUANT_HEADS_PER_GROUP * O_QUANT_SCALE_COLS
     scale_view = pl.reshape(scales, [LOCAL_O_GROUPS * pl.tensor.dim(scales, 1) // scale_stride, scale_stride])
-    workers = pl.max(1, pl.min(O_QUANT_HEADS, 2 * pl.system.available_cluster_count()))
+    workers = pl.system.available_aiv_count()
     with pl.spmd(workers, name_hint="quant_o_vf_pypto") as published:
         worker = pl.tile.get_block_idx()
         worker_count = pl.tile.get_block_num()
@@ -565,8 +565,8 @@ def quant_o_vf_pypto(
     padded_rows: pl.Scalar[pl.INDEX],
 ):
     """Inverse-rotate BF16 tails and produce grouped MXFP8 payload and scales."""
-    full_rows = pl.min(pl.cast(active_rows, pl.INDEX), padded_rows)
-    # Choose a group size that covers the available full tiles.
+    # The kernel bounds its prefetch groups using the active rows.
+    full_rows = padded_rows
     if padded_rows <= O_QUANT_ROW_TILE:
         published = _quant_o_vf_schedule(
             O_QUANT_ROW_TILE, 0, attended, cosine, sine, payload, scales, active_rows, padded_rows,
@@ -697,7 +697,9 @@ def _o_proj_a_mixed(
     raw_b = pl.reshape(weight_scale, [output_width // 16, 2048])
     w: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = weight[:, :, :]
     panels = output_width // n_tile
-    workers = pl.max(1, pl.min(panels, pl.min(max_workers, pl.system.available_cluster_count())))
+    workers = pl.system.available_cluster_count()
+    if max_workers < 32:
+        workers = pl.max(1, pl.min(panels, pl.min(workers, max_workers)))
     for worker in pl.spmd(workers, name_hint="proj_o_a_quant", optimizations=[pl.cross_core_slot(slot_num=1)]):
         for panel in pl.range(worker, panels, pl.tile.get_block_num()):
             # Each Vector lane grants its initial UB slot when it owns the worker.
@@ -1664,7 +1666,9 @@ def o_proj_hc_post(
             LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
         )
     ob_tasks = ((total_rows + ob_m_tile - 1) // ob_m_tile) * (D // ob_n_tile)
-    ob_workers = pl.max(1, pl.min(ob_tasks, pl.min(max_workers, pl.system.available_cluster_count())))
+    ob_workers = pl.system.available_cluster_count()
+    if max_workers < 32:
+        ob_workers = pl.max(1, pl.min(ob_tasks, pl.min(ob_workers, max_workers)))
     output, ready = o_proj_b_hc_post(
         payload, wo_b, activation_scale, wo_b_scale,
         residual, post_mix, residual_mix,

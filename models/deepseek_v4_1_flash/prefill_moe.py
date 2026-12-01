@@ -534,7 +534,7 @@ def make_prefill_moe(local_experts):
             weights = pl.create_tensor([t, TOPK], dtype=pl.FP32)
             route_tokens(
                 ffn_input, gate_weight, correction_bias, num_tokens,
-                indices, weights, n_experts=experts, topk=TOPK,
+                indices, weights, n_experts=experts, topk=TOPK, full_grid=False,
             )
 
             round_ready = fused_experts(

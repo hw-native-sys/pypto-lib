@@ -360,6 +360,9 @@ def hc_linear(
     mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
     tasks = ((t_dim + row_tile - 1) // row_tile) * LINEAR_OK
     workers = pl.system.available_cluster_count()
+    # Fixed decode slabs use the allocation width so the launch can be replayed.
+    if x_hc.shape[0] != MOE_TOKENS:
+        workers = pl.cast(pl.min(tasks, workers), pl.INT32)
     for worker in pl.spmd(workers, name_hint="hc_linear"):
         for task in pl.range(worker, tasks, pl.tile.get_block_num()):
             t0 = (task // LINEAR_OK) * row_tile

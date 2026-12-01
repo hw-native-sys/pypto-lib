@@ -26,7 +26,7 @@ from qkv_proj_rope import (
     qkv_quant, q_proj_rope, kv_proj, window_publish,
 )
 from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post
-from sparse_attention import gather_sparse_attention
+from sparse_attention import attend_reused_cache, reuse_gather_workspace
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -77,6 +77,8 @@ def decode_c2a_reuse(
     output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
+    gather_workspace: pl.Tensor,
+    gather_mode: pl.Scalar[pl.INT32],
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -112,9 +114,9 @@ def decode_c2a_reuse(
 
 
     attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    gather_sparse_attention(
+    attend_reused_cache(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
+        attn_sink, attn_out, num_tokens, gather_workspace, gather_mode,
     )
     o_proj_hc_post(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
@@ -160,6 +162,9 @@ def l2_decode_c2a_reuse(
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     compressed_cache.bind_dynamic(0, CMP_BLOCKS_DYN)
     compressed_cache.bind_dynamic(1, CACHE_ROWS_DYN)
+    gather_workspace, gather_mode = reuse_gather_workspace(
+        num_tokens, pl.tensor.dim(compressed_cache, 0), pl.tensor.dim(compressed_cache, 1),
+    )
     return decode_c2a_reuse(
         x_hc, pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -174,7 +179,7 @@ def l2_decode_c2a_reuse(
         compressed_cache,
         compressed_indices,
         output, next_pre_mix,
-        num_tokens,
+        num_tokens, gather_workspace, gather_mode,
     )
 
 

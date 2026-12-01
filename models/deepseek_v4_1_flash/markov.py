@@ -734,29 +734,31 @@ def markov_propose(
             if publish_to_state:
                 need_probs = pl.cast(0, pl.INT32)
             for request in pl.range(batch):
-                first = request * DECODE_SEQ
-                if pl.read(temperatures, [first]) >= SAMPLING_EPS:
-                    stochastic = pl.cast(1, pl.INT32)
                 output_row = pl.cast(request, pl.INT32)
                 if publish_to_state:
-                    for step in pl.unroll(DSPARK_QUERY_WIDTH):
-                        if pl.read(temperatures, [first + step]) >= SAMPLING_EPS:
-                            need_probs = pl.cast(1, pl.INT32)
                     output_row = pl.cast(-1, pl.INT32)
-                    slot = pl.read(slot_ids, [request])
-                    if request < submitted_requests and slot >= 0 and slot < slots:
-                        header = pl.load(proposal_probs, [slot, 0], [1, 8], [1, STATE_META_WIDTH])
-                        valid = pl.tile.read(header, [0, STATE_VALID])
-                        generation = pl.tile.read(header, [0, STATE_GENERATION])
-                        count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])
-                        anchor = pl.tile.read(header, [0, STATE_ANCHOR])
-                        limit = pl.tile.read(header, [0, STATE_LIMIT])
-                        expected = pl.read(generations, [request])
-                        owner = pl.tile.read(owners, [0, slot])
-                        if valid == 1 and generation == expected and count == 0 and owner < 0:
-                            if anchor + DSPARK_QUERY_WIDTH < limit:
-                                output_row = slot
-                                pl.tile.write(owners, [0, slot], pl.cast(request, pl.INT32))
+                if request < submitted_requests:
+                    first = request * DECODE_SEQ
+                    if pl.read(temperatures, [first]) >= SAMPLING_EPS:
+                        stochastic = pl.cast(1, pl.INT32)
+                    if publish_to_state:
+                        for step in pl.unroll(DSPARK_QUERY_WIDTH):
+                            if pl.read(temperatures, [first + step]) >= SAMPLING_EPS:
+                                need_probs = pl.cast(1, pl.INT32)
+                        slot = pl.read(slot_ids, [request])
+                        if slot >= 0 and slot < slots:
+                            header = pl.load(proposal_probs, [slot, 0], [1, 8], [1, STATE_META_WIDTH])
+                            valid = pl.tile.read(header, [0, STATE_VALID])
+                            generation = pl.tile.read(header, [0, STATE_GENERATION])
+                            count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])
+                            anchor = pl.tile.read(header, [0, STATE_ANCHOR])
+                            limit = pl.tile.read(header, [0, STATE_LIMIT])
+                            expected = pl.read(generations, [request])
+                            owner = pl.tile.read(owners, [0, slot])
+                            if valid == 1 and generation == expected and count == 0 and owner < 0:
+                                if anchor + DSPARK_QUERY_WIDTH < limit:
+                                    output_row = slot
+                                    pl.tile.write(owners, [0, slot], pl.cast(request, pl.INT32))
                 pl.write(probability_rows, [request], output_row)
             pl.write(route, [0], stochastic)
             pl.write(route, [1], need_probs)
