@@ -880,6 +880,28 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
             name, shape, dtype, value, packed, prefix, local_experts=local_experts, sparse_zero_routed=True,
         )
 
+    # MegaMoE already supplies resident specs for its packed weights. Upload
+    # the remaining fixed, rank-stacked inputs once per prepared worker too.
+    layer_weights = {
+        "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_weight",
+        "wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale",
+        "wkv", "wkv_scale", "kv_norm_weight", "attn_sink",
+        "wo_a", "wo_a_scale", "wo_b", "wo_b_scale",
+        "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_weight",
+        "gate_weight", "correction_bias", "shared_w1_scale", "shared_w2_scale", "shared_w3_scale",
+    }
+    fixed_inputs = layer_weights | {f"draft_{name}" for name in layer_weights} | {
+        "target_embedding_weight", "draft_embedding_weight", "engram_wkv", "engram_wkv_scale", "engram_weight",
+        "c2a_compressor_wkv", "c2a_compressor_wgate", "c1a_compressor_wkv", "compressor_norm_weight",
+        "index_wk", "index_norm_weight", "index_wq_b", "index_wq_b_scale", "index_weights_proj",
+        "freqs_cos", "freqs_sin", "draft_cos", "draft_sin",
+        "draft_main_proj_weight", "draft_main_proj_scale", "draft_main_norm_weight",
+        "final_norm_weight", "lm_head_weight", "markov_final_norm_weight", "markov_lm_head_weight",
+        "markov_markov_w1", "markov_markov_w2", "markov_confidence_weight",
+    }
+    for name in fixed_inputs:
+        specs[name].resident = "stacked"
+
     for name in ("slot_ids", "generations", "state_meta", "state_tokens"):
         specs[name].init_value = specs[name].create_tensor()
     specs["slot_ids"].init_value[:, :active_requests] = torch.arange(active_requests, dtype=torch.int32)

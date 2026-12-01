@@ -2845,6 +2845,46 @@ class TestResidentPath:
         shape, worker_ids, _host = rt.payloads("alloc_stacked")[0]
         assert (shape, worker_ids) == ((2, 4), None)  # identity worker_ids
 
+    def test_stacked_nz_input_reuses_packed_shards(self, monkeypatch):
+        class Stack:
+            def __init__(self, shards, shape, worker_ids):
+                self.shards, self.full_shape, self.worker_ids = shards, shape, worker_ids
+
+            def __getitem__(self, index):
+                return self.shards[index]
+
+        packed = torch.arange(2 * 3 * 4 * 16 * 8, dtype=torch.float32).view(2, 3, 4, 16, 8)
+        storage = Stack(packed.unbind(), packed.shape, (0, 1))
+        rt = _ResidentRT(stacked_handle=storage)
+        rt.view_tensor = lambda shard, shape, *, worker_id: shard.view(shape)
+        _stub_l3_helpers(monkeypatch)
+        dcp = _resident_dcp(rt)
+        param = types.SimpleNamespace(name="w__ssa_v0", layout="NZ", shape=tuple(packed.shape))
+        dcp._get_metadata = lambda self: ([param], [], 0)
+        runtime = types.ModuleType("pypto.runtime")
+        runtime.StackedDeviceTensor = Stack
+
+        with patch.dict(sys.modules, _resident_modules(dcp, runtime=runtime)):
+            _run_l3_resident(
+                compiled=dcp(), specs=[TensorSpec("w", list(packed.shape), packed.dtype, resident="stacked")],
+                tensors={"w": packed}, scalar_specs_eff={}, **_RESIDENT_KWARGS,
+            )
+
+        (argument,), _ = rt.payloads("dispatch")[0]
+        assert argument.full_shape == (2, 64, 24)
+        for rank in range(2):
+            logical = argument[rank]
+            blocked = argument[rank:rank + 1, 0:3, 0:4, 0:16, 0:8]
+            assert logical.shape == (64, 24)
+            assert blocked.shape == (1, 3, 4, 16, 8)
+            assert logical.data_ptr() == blocked.data_ptr() == packed[rank].data_ptr()
+        with pytest.raises(TypeError):
+            argument[0:2, :, :, :, :]
+        with pytest.raises(TypeError):
+            argument[0:1, 0:1, :, :, :]
+        assert rt.kinds() == ["alloc_stacked", "dispatch", "free_stacked"]
+        assert rt.payloads("free_stacked")[0] is storage
+
     def test_run_l3_resident_pure_out_stacked_skips_zero_upload(self, monkeypatch):
         """A write-only stacked resident uses empty per-rank allocations."""
         built = []
