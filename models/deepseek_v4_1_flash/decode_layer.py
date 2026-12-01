@@ -202,7 +202,7 @@ def l2_decode_layer(
                 attention_num_tokens,
             )
         else:
-            gather_workspace, gather_mode = allocate_gather_workspace(
+            c2a_workspace, c2a_mode = allocate_gather_workspace(
                 attention_num_tokens, pl.tensor.dim(compressed_cache, 0), pl.tensor.dim(compressed_cache, 1), INDEX_TOPK, full_grid=False,
             )
             decode_c2a_reuse(
@@ -219,7 +219,7 @@ def l2_decode_layer(
                 window_cache, compressed_cache,
                 topk_indices,
                 attention_hidden, attention_pre_mix,
-                attention_num_tokens, gather_workspace, gather_mode, full_grid=False,
+                attention_num_tokens, c2a_workspace, c2a_mode, full_grid=False,
             )
     elif layer_id == 20:
         decode_c1a_full(
@@ -268,7 +268,7 @@ def l2_decode_layer(
             attention_num_tokens,
         )
     else:
-        gather_workspace, gather_mode = allocate_gather_workspace(
+        c1a_workspace, c1a_mode = allocate_gather_workspace(
             attention_num_tokens, pl.tensor.dim(compressed_cache, 0), pl.tensor.dim(compressed_cache, 1), INDEX_TOPK, full_grid=False,
         )
         decode_c1a_reuse(
@@ -285,7 +285,7 @@ def l2_decode_layer(
             window_cache, compressed_cache,
             compressed_indices,
             attention_hidden, attention_pre_mix,
-            attention_num_tokens, gather_workspace, gather_mode, full_grid=False,
+            attention_num_tokens, c1a_workspace, c1a_mode, full_grid=False,
         )
 
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
