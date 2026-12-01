@@ -71,7 +71,7 @@ def build_resident() -> "DirectResidentArtifact":
     if not generated or not bridge:
         raise ValueError("Set DSPARK_RESIDENT_GENERATED_DIR and DSPARK_RESIDENT_BRIDGE_DIR for resident")
     timing = os.getenv("DSPARK_RESIDENT_TIMING_MODE", "production")
-    selection = os.getenv("DSPARK_STAGE2_PYPTO_LEAVES", "0")
+    selection = os.getenv("DSPARK_STAGE2_PYPTO_LEAVES", "1")
     if selection not in ("0", "1"):
         raise ValueError(f"DSPARK_STAGE2_PYPTO_LEAVES must be 0 or 1, got {selection!r}")
     return build_direct_resident(manifest(Path(generated), Path(bridge), timing_mode=timing,

@@ -77,7 +77,7 @@ def test_default_launcher_selection(monkeypatch, opt_out):
     assert calls == ([] if opt_out else ["build", "load"])
 
 
-@pytest.mark.parametrize(("selection", "expected"), [(None, False), ("1", True), ("0", False)])
+@pytest.mark.parametrize(("selection", "expected"), [(None, True), ("1", True), ("0", False)])
 def test_stage2_leaf_selection(monkeypatch, tmp_path, selection, expected):
     from . import resident_pypto_driver as driver
 
