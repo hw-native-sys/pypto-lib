@@ -1848,6 +1848,7 @@ def _run_pipeline(
                     compiled, specs, tensors, scalar_specs_eff,
                     cfg, golden_outputs, rtol, atol, compare_fn,
                     benchmark_enabled=benchmark_enabled,
+                    readback_outputs=return_tensors,
                     window_sources=window_sources,
                     persistent=persistent,
                     reset_persistent_windows=reset_persistent_windows,

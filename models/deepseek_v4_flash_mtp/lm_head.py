@@ -55,7 +55,6 @@ AIV_LANES = 2
 OWNER_PAIRS = TP_SIZE // AIV_LANES
 OWNERS_PER_LANE = max(1, TP_SIZE // AIV_LANES)
 FUSED_LM_HEAD_CORES = 24
-DONE_VALUE = 1
 
 # Rows. Decode specializations override DECODE_TOKENS before importing this
 # module. logit_row_indices picks the sources; unused rows stay zero.
@@ -103,13 +102,12 @@ def _lm_head(
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16, pl.NZ],
     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
-    hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
-    hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
-    logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    hidden_window: pl.InOut[pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16]],
+    hidden_done: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
+    logits_window: pl.InOut[pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    logits_done: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
-    done_epoch: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]:
     # Scratch is allocated just outside the scope that first writes it: a
     # create_tensor inside a pl.at yields a tile, not a GM tensor view.
@@ -162,7 +160,7 @@ def _lm_head(
                 pld.system.wait(
                     signal=hidden_done,
                     offsets=[owner_tp, 0],
-                    expected=pl.cast(done_epoch * MAX_LOGIT_ROWS, pl.INT32),
+                    expected=pl.cast(MAX_LOGIT_ROWS, pl.INT32),
                     cmp=pld.WaitCmp.Ge,
                 )
 
@@ -278,7 +276,7 @@ def _lm_head(
                 pld.system.wait(
                     signal=logits_done,
                     offsets=[src_tp, 0],
-                    expected=pl.cast(done_epoch * FUSED_LM_HEAD_CORES, pl.INT32),
+                    expected=pl.cast(FUSED_LM_HEAD_CORES, pl.INT32),
                     cmp=pld.WaitCmp.Ge,
                 )
 
@@ -303,7 +301,7 @@ def _lm_head(
 
     # Every local wait has observed all current-round peer notifies before the
     # logits gather can complete. Clear only this rank's counters so a retained
-    # CommDomain can safely reuse the fixed done_epoch on the next forward.
+    # CommDomain can safely reuse the cleared counters on the next forward.
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="lm_head_signal_clear"):
         _completion_anchor = pl.read(logits, [0, 0])
         zero = pl.cast(0, pl.INT32)
@@ -314,7 +312,7 @@ def _lm_head(
 
 
 lm_head = pl.jit.inline(auto_scope=False)(_lm_head)
-lm_head_test = pl.jit(_lm_head)
+l2_lm_head = pl.jit(auto_scope=False)(_lm_head)
 
 
 def _lm_head_with_sampling(
@@ -333,7 +331,6 @@ def _lm_head_with_sampling(
     logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
-    done_epoch: pl.Scalar[pl.INT32],
 ):
     """Project logits and sample tokens in one opaque L2 entry."""
     lm_head(
@@ -347,7 +344,6 @@ def _lm_head_with_sampling(
         logits_done,
         group_base,
         tp_rank,
-        done_epoch,
     )
     sampled_ids = sample(
         logits,
@@ -396,7 +392,7 @@ def l3_lm_head(
             sampling_seeds[r], sampling_positions[r],
             logits[r], sampled_ids[r],
             hidden_window, hidden_done, logits_window, logits_done,
-            r // TP_SIZE * TP_SIZE, r % TP_SIZE, DONE_VALUE, device=r,
+            r // TP_SIZE * TP_SIZE, r % TP_SIZE, device=r,
         )
 
 
@@ -418,10 +414,10 @@ def l3_lm_head_projection(
         hidden_done = pld.window(hidden_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
         logits_window = pld.window(logits_window_buf, [MAX_LOGIT_ROWS, VOCAB], dtype=pl.FP32)
         logits_done = pld.window(logits_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
-        lm_head_test(
+        l2_lm_head(
             hidden_states[r], lm_head_weight[r], logit_row_indices[r], logits[r],
             hidden_window, hidden_done, logits_window, logits_done,
-            r // TP_SIZE * TP_SIZE, r % TP_SIZE, DONE_VALUE, device=r,
+            r // TP_SIZE * TP_SIZE, r % TP_SIZE, device=r,
         )
 
 

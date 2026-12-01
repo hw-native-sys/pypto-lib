@@ -65,6 +65,7 @@ MOE_INTER = M.moe_intermediate_size
 N_RANKS = EP_WORLD_SIZE
 N_EXPERTS_GLOBAL = M.n_routed_experts
 N_LOCAL = N_EXPERTS_GLOBAL // N_RANKS
+NUM_RECV_TILES = RECV_MAX // RECV_TILE
 N_ROUTES = T * TOPK
 
 # dispatch lanes: recv_x / recv_aux rows are [expert, source, slot], flat row
@@ -227,7 +228,7 @@ def dispatch(
     with pl.spmd(
         N_LOCAL, name_hint="dispatch_gather",
         deps=[_wait_tid, _meta_tid], allow_early_resolve=False,
-    ) as _gather_tid:
+    ):
         e = pl.tile.get_block_idx()
         e_base_row = e * RECV_MAX
         b = pl.cast(0, pl.INDEX)
@@ -264,30 +265,33 @@ def expert_routed_scatter(
     routed_w2_scale: pl.Tensor[[N_LOCAL, D], pl.FP32],
     routed_y_buf: pld.DistributedTensor[[T * TOPK, D], pl.BF16],
 ) -> pl.Scalar[pl.TASK_ID]:
-    # Per receive tile: run the routed expert, then put each row back to its source rank at
-    # its route offset. Rows are src-major; the running recv_meta_local prefix splits a tile
-    # across sources.
+    # Reserve the bounded set of receive tiles. Device predicates read the
+    # count after dispatch completes, and skipped tiles retire their task IDs.
+    valid_rows_by_tile = pl.create_tensor([N_LOCAL, NUM_RECV_TILES], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="valid_rows_by_tile") as count_tiles:
+        for expert in pl.range(N_LOCAL):
+            count = pl.read(recv_count_out, [expert, 0])
+            for tile in pl.range(NUM_RECV_TILES):
+                rows = pl.max(0, pl.min(RECV_TILE, count - tile * RECV_TILE))
+                pl.write(valid_rows_by_tile, [expert, tile], pl.cast(rows, pl.INT32))
     expert_completion_tids = pl.array.create(N_LOCAL, pl.TASK_ID)
     for local_e in pl.parallel(N_LOCAL):
-        tile_completion_tids = pl.array.create(RECV_MAX // RECV_TILE, pl.TASK_ID)
-        expert_rows = pl.cast(pl.read(recv_count_out, [local_e, 0]), pl.INDEX)
-        expert_tiles = (expert_rows + RECV_TILE - 1) // RECV_TILE
-        for tile in pl.parallel(expert_tiles):
+        tile_completion_tids = pl.array.create(NUM_RECV_TILES, pl.TASK_ID)
+        for tile in pl.parallel(NUM_RECV_TILES):
             tile_row = tile * RECV_TILE
-            valid_rows = pl.min(RECV_TILE, expert_rows - tile_row)
             recv_y_tile = pl.create_tensor([RECV_TILE, D], dtype=pl.BF16)
             tile_ready = expert_routed_tile(
                 recv_x_out, recv_scale_out, recv_w_out,
-                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-                recv_y_tile,
-                local_e, tile_row, valid_rows,
+                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                routed_w2, routed_w2_scale, recv_y_tile,
+                local_e, tile_row, valid_rows_by_tile, tile, count_tiles,
             )
-            # routed_y_buf rows are unique per route within an epoch; combine_wait orders the
-            # reduction after every scatter through scatter_done.
             with pl.at(
                 level=pl.Level.CORE_GROUP, name_hint="expert_scatter",
                 deps=[tile_ready], no_dep_args=[routed_y_buf],
+                predicate=(valid_rows_by_tile[local_e, tile] > 0),
             ) as scatter_tid:
+                valid_rows = pl.cast(pl.read(valid_rows_by_tile, [local_e, tile]), pl.INDEX)
                 tile_end = tile_row + valid_rows
                 source_begin = pl.cast(0, pl.INDEX)
                 for src in pl.range(N_RANKS):
@@ -303,10 +307,8 @@ def expert_routed_scatter(
                         )
                     source_begin = source_end
             tile_completion_tids[tile] = scatter_tid
-        expert_tiles_done = pl.system.task_dummy(deps=[tile_completion_tids])
-        expert_completion_tids[local_e] = expert_tiles_done
-    scatter_done = pl.system.task_dummy(deps=[expert_completion_tids[local_e] for local_e in range(N_LOCAL)])
-    return scatter_done
+        expert_completion_tids[local_e] = pl.system.task_dummy(deps=[tile_completion_tids])
+    return pl.system.task_dummy(deps=[expert_completion_tids[local_e] for local_e in range(N_LOCAL)])
 
 
 @pl.jit.inline

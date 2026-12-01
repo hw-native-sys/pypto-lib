@@ -130,7 +130,6 @@ CSA_CMP_STORAGE_BLOCK_SIZE = BLOCK_SIZE // CSA_COMPRESS_RATIO
 # FWD index of the last layer (indexes per-FWD-layer stacked weights, not csa order).
 FWD_LAST_LAYER = FWD_NUM_LAYERS - 1
 # LM-head uses dedicated completion counters, independent of the MoE epochs.
-LM_HEAD_COMM_EPOCH = 1
 assert MODEL_NUM_LAYERS == 43, "DeepSeek-V4 Flash hidden layer count changed"
 
 CSA_LAYER_STACKED_NAMES = [
@@ -296,18 +295,18 @@ def _decode_fwd(
     sampled_ids: pl.Out[
         pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]
     ],
-    recv_meta: pld.DistributedTensor[[N_RANKS, N_LOCAL], pl.INT32],
-    recv_x: pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8],
-    recv_aux: pld.DistributedTensor[[N_LOCAL * RECV_MAX, AUX_PAD], pl.FP32],
-    arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
-    data_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
-    routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
-    combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
-    lm_head_hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
-    lm_head_hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
-    lm_head_logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32],
-    lm_head_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
-    num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
+    recv_meta: pl.InOut[pld.DistributedTensor[[N_RANKS, N_LOCAL], pl.INT32]],
+    recv_x: pl.InOut[pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8]],
+    recv_aux: pl.InOut[pld.DistributedTensor[[N_LOCAL * RECV_MAX, AUX_PAD], pl.FP32]],
+    arrived: pl.InOut[pld.DistributedTensor[[N_RANKS, 1], pl.INT32]],
+    data_arrived: pl.InOut[pld.DistributedTensor[[N_RANKS, 1], pl.INT32]],
+    routed_y_buf: pl.InOut[pld.DistributedTensor[[N_ROUTES, D], pl.BF16]],
+    combine_arrived: pl.InOut[pld.DistributedTensor[[N_RANKS, 1], pl.INT32]],
+    lm_head_hidden_window: pl.InOut[pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16]],
+    lm_head_hidden_done: pl.InOut[pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32]],
+    lm_head_logits_window: pl.InOut[pld.DistributedTensor[[MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32]],
+    lm_head_logits_done: pl.InOut[pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32]],
+    num_tokens: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[T, D], pl.BF16]:
     freqs_cos.bind_dynamic(1, ROPE_ROWS_DYN)
@@ -364,9 +363,7 @@ def _decode_fwd(
         swa_freqs_cos, swa_freqs_sin, compressed_freqs_cos, compressed_freqs_sin,
         hca_cmp_freqs_cos, hca_cmp_freqs_sin, csa_cmp_freqs_cos, csa_cmp_freqs_sin,
     )
-    nt = pl.cast(0, pl.INT32)
-    for owner_rank in pl.range(N_RANKS):
-        nt = pl.max(nt, pl.read(num_tokens_per_owner, [owner_rank]))
+    nt = num_tokens
     hc_attn_fn_l0: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_attn_fn, [MIX_HC, HC_DIM], [0 * MIX_HC, 0])
     hc_attn_scale_l0: pl.Tensor[[3], pl.FP32] = pl.slice(hc_attn_scale, [3], [0 * 3])
     hc_attn_base_l0: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_attn_base, [MIX_HC], [0 * MIX_HC])
@@ -762,7 +759,7 @@ def _decode_fwd(
             lm_head_hidden_window, lm_head_hidden_done,
             lm_head_logits_window, lm_head_logits_done,
             my_rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE,
-            my_rank % LM_HEAD_TP_SIZE, LM_HEAD_COMM_EPOCH,
+            my_rank % LM_HEAD_TP_SIZE,
         )
     return x_out
 
@@ -886,6 +883,10 @@ def l3_decode_fwd(
     lm_head_hidden_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     lm_head_logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
 
+    num_tokens = pl.cast(0, pl.INT32)
+    for owner in pl.range(N_RANKS):
+        num_tokens = pl.max(num_tokens, pl.read(num_tokens_per_owner, [owner]))
+
     for r in pl.range(pld.world_size()):
         recv_meta: pld.DistributedTensor[[N_RANKS, N_LOCAL], pl.INT32] = pld.window(recv_meta_buf, [N_RANKS, N_LOCAL], dtype=pl.INT32)
         recv_x: pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8] = pld.window(recv_x_buf, [N_LOCAL * RECV_MAX, D], dtype=pl.INT8)
@@ -926,7 +927,7 @@ def l3_decode_fwd(
             data_arrived, routed_y_buf, combine_arrived,
             lm_head_hidden_window, lm_head_hidden_done,
             lm_head_logits_window, lm_head_logits_done,
-            num_tokens_per_owner, r,
+            num_tokens, r,
             device=r,
         )
 

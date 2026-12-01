@@ -19,6 +19,7 @@ from pypto.ir import DistributedConfig
 
 
 from config import FLASH as M, PREFILL_TOKENS
+from prefill_cp_zigzag import PREFILL_HOST_PLAN
 from hc_head import (
     EPS as HC_HEAD_RMS_EPS,
     HC_DIM_INV as HC_HEAD_DIM_INV,
@@ -34,9 +35,10 @@ from lm_head import (
     VOCAB as LM_HEAD_VOCAB,
     VOCAB_PER_TP,
     golden_lm_head,
-    lm_head_test,
+    l2_lm_head,
 )
 from prefill_moe import (
+    PREFILL_MOE_EXPERT_SCALE_PAD,
     PrefillMoELayout,
     make_prefill_moe,
     clear_prefill_moe_signals,
@@ -82,11 +84,11 @@ prefill_moe = make_prefill_moe(PREFILL_MOE_LAYOUT)
 PREFILL_MOE_ROUTES_PER_SRC = PREFILL_MOE_LAYOUT.routes_per_source
 PREFILL_MOE_TOTAL_CAP = PREFILL_MOE_LAYOUT.total_capacity
 PREFILL_MOE_GROUPED_TOTAL_CAP = PREFILL_MOE_LAYOUT.grouped_capacity
+PREFILL_MOE_GROUP_WORK_ROWS = PREFILL_MOE_GROUPED_TOTAL_CAP if PREFILL_HOST_PLAN else 1
 MTP_LAYER_ID = M.num_hidden_layers
 
 # communication
 MTP_MOE_EPOCH = 1
-LM_HEAD_COMM_EPOCH = 1
 
 # Static parameters to keep device-resident, sharded per MTP rank.  Every tensor
 # is laid out as ``[N_RANKS, *tail]`` and consumed as ``weight[r]`` on
@@ -224,6 +226,9 @@ def mtp_prefill_fwd(
     moe_post_ffn = pl.create_tensor([T, HC_MULT], dtype=pl.FP32)
     moe_comb_ffn = pl.create_tensor([T, HC_MULT * HC_MULT], dtype=pl.FP32)
     moe_ffn_out = pl.create_tensor([T, D], dtype=pl.BF16)
+    moe_grouped_x = pl.create_tensor([PREFILL_MOE_GROUP_WORK_ROWS, D], dtype=pl.INT8)
+    moe_grouped_scale = pl.create_tensor([PREFILL_MOE_GROUP_WORK_ROWS, PREFILL_MOE_EXPERT_SCALE_PAD], dtype=pl.FP32)
+    moe_grouped_y = pl.create_tensor([PREFILL_MOE_GROUP_WORK_ROWS, D], dtype=pl.BF16)
     completion = pl.create_tensor([1, 1, 8], dtype=pl.FP32)
     with pl.scope():
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="mtp_prefill_attention_ready", allow_early_resolve=False) as attention_ready:
@@ -236,10 +241,11 @@ def mtp_prefill_fwd(
             shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
             shared_w2, shared_w2_scale, pre_hc_hidden_out,
             moe_x_mixed, moe_post_ffn, moe_comb_ffn, moe_ffn_out,
+            moe_grouped_x, moe_grouped_scale, moe_grouped_y,
             count_target, count_signal, x_target, x_signal,
             scale_target, reverse_target, reverse_signal,
             attention_ready, pl.cast(MTP_LAYER_ID, pl.INT32),
-            pl.cast(MTP_MOE_EPOCH, pl.INT32), nt,
+            pl.cast(MTP_MOE_EPOCH, pl.INT32), nt, nt * N_RANKS,
         )
 
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="mtp_prefill_moe_complete",
@@ -369,11 +375,11 @@ def l3_mtp_prefill_fwd(
         hidden_done = pld.window(lm_head_hidden_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         logits_window = pld.window(lm_head_logits_window_buf, [MAX_LOGIT_ROWS, LM_HEAD_VOCAB], dtype=pl.FP32)
         logits_done = pld.window(lm_head_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        lm_head_test(
+        l2_lm_head(
             hidden_out[r], lm_head_weight[r], logit_row_indices[r], logits[r],
             hidden_window, hidden_done, logits_window, logits_done,
             r // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE, r % LM_HEAD_TP_SIZE,
-            LM_HEAD_COMM_EPOCH, device=r,
+            device=r,
         )
 
 

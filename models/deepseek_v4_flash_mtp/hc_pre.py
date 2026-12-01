@@ -91,9 +91,6 @@ def hc_pre_gates(
     t_dim = pl.tensor.dim(x, 0)
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE  # pad t_dim up to whole 16-row cube tiles
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
-    scale0 = pl.read(hc_scale, [0])
-    scale1 = pl.read(hc_scale, [1])
-    scale2 = pl.read(hc_scale, [2])
     hc_base_2d = pl.reshape(hc_base, [1, MIX_HC])  # for per-group comb base loads in comb_sinkhorn
 
 
@@ -158,6 +155,8 @@ def hc_pre_gates(
         split_tiles = t_dim // T_TILE
         split_workers = pl.max(1, pl.min(split_tiles, HC_SPLIT_WORKERS))
         for split_worker in pl.spmd(split_workers, name_hint="split_pre_post", allow_early_resolve=True):
+            scale0 = pl.read(hc_scale, [0])
+            scale1 = pl.read(hc_scale, [1])
             for ob in pl.range(split_worker, split_tiles, split_workers):
                 t0 = ob * T_TILE
                 inv_col = inv_rms[t0:t0 + T_TILE, 0:1]
@@ -183,6 +182,7 @@ def hc_pre_gates(
     comb_tiles = t_dim // COMB_T_TILE
     comb_workers = pl.max(1, pl.min(comb_tiles, HC_COMB_WORKERS))
     for comb_worker in pl.spmd(comb_workers, name_hint="comb_sinkhorn", allow_early_resolve=True):
+        scale2 = pl.read(hc_scale, [2])
         for ob in pl.range(comb_worker, comb_tiles, comb_workers):
             t0 = ob * COMB_T_TILE
             inv_col_t = pl.load(inv_rms, [t0, 0], [COMB_T_TILE, 1], target_memory=pl.MemorySpace.Vec)
@@ -338,14 +338,14 @@ def hc_pre_norm(
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
     pre_val_store = pl.create_tensor([t_linear, HC_PAD], dtype=pl.FP32)
-    scale0 = pl.read(hc_scale, [0])
-    scale1 = pl.read(hc_scale, [1])
     gate_mixes_raw = pl.create_tensor([t_linear, MIX_PAD], dtype=pl.FP32)
     gate_inv_rms = pl.create_tensor([t_linear, 1], dtype=pl.FP32)
     hc_pre_gates(x, hc_fn, hc_scale, hc_base, pre_val_store, post, comb, gate_mixes_raw, gate_inv_rms, False)
     mixed_tiles = t_dim // T_TILE
     mixed_workers = pl.min(mixed_tiles, 16)
     with pl.spmd(mixed_workers, name_hint="mix_x_rms_norm", allow_early_resolve=True) as mixed_tid:
+        scale0 = pl.read(hc_scale, [0])
+        scale1 = pl.read(hc_scale, [1])
         for mixed_tile in pl.range(pl.tile.get_block_idx(), mixed_tiles, mixed_workers):
             t0 = mixed_tile * T_TILE
             # Compute the pre/post gates in the normalization task.
