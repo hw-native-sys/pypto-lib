@@ -647,3 +647,7 @@ extern "C" int run_native_decode_persistent(
     const int upload = dispatch.drain_upload();
     return status != 0 ? status : upload;
 }
+
+#ifdef DSPARK_RESIDENT_PYPTO_BINDING
+#include "resident_native_binding.hpp"
+#endif

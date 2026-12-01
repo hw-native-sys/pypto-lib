@@ -18,6 +18,13 @@ namespace {
 template <int Bytes>
 __aicore__ inline void promote_row(__gm__ uint8_t* dst, __gm__ uint8_t* src)
 {
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    if constexpr (Bytes == CmpBytes) {
+        static_assert(CmpBytes == 320);
+        ::pypto_direct::promote_compressed_row(src, dst);
+        return;
+    }
+#endif
     constexpr int Padded = (Bytes + 31) / 32 * 32;
     Tile<TileType::Vec, uint8_t, 1, Padded, BLayout::RowMajor, 1, Bytes> tile;
     using Row = GlobalTensor<uint8_t, TileShape2D<uint8_t, 1, Bytes>, BaseShape2D<uint8_t, 1, Bytes>>;

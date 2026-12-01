@@ -195,6 +195,28 @@ struct CommitArgs {
     uint64_t epoch_snapshot;
 };
 
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_EARLY_SETUP)
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+// Typed native visibility boundary for the stale-sensitive commit path.
+// Keep element-zero LD_DEV/ST_DEV here until the PyPTO scalar ABI lands.
+namespace commit_visibility {
+__aicore__ inline uint32_t load(__gm__ uint32_t *word)
+{
+    return static_cast<uint32_t>(__builtin_cce_ld_dev(word, 0));
+}
+__aicore__ inline void store(uint32_t value, __gm__ uint32_t *word)
+{
+    __builtin_cce_st_dev(value, word, 0);
+}
+}
+#define DSPARK_COMMIT_LOAD(word) commit_visibility::load(word)
+#define DSPARK_COMMIT_STORE(value, word) commit_visibility::store(value, word)
+#else
+#define DSPARK_COMMIT_LOAD(word) __builtin_cce_ld_dev(word, 0)
+#define DSPARK_COMMIT_STORE(value, word) __builtin_cce_st_dev(value, word, 0)
+#endif
+#endif
+
 __aicore__ inline void commit_cycle(const __gm__ CommitArgs &args, int cluster, int role)
 {
 #ifdef __DAV_VEC__
@@ -203,24 +225,24 @@ __aicore__ inline void commit_cycle(const __gm__ CommitArgs &args, int cluster, 
         auto *state = pointer<uint32_t>(args.state);
         auto *control = pointer<uint32_t>(args.control);
         auto *accepted = pointer<uint32_t>(args.acceptance);
-        if (static_cast<int32_t>(__builtin_cce_ld_dev(accepted, 0)) > 0 &&
-            __builtin_cce_ld_dev(state + 1, 0) == __builtin_cce_ld_dev(control, 0)) {
-            const bool live = __builtin_cce_ld_dev(pointer<uint32_t>(args.enabled), 0) == 1;
+        if (static_cast<int32_t>(DSPARK_COMMIT_LOAD(accepted)) > 0 &&
+            DSPARK_COMMIT_LOAD(state + 1) == DSPARK_COMMIT_LOAD(control)) {
+            const bool live = DSPARK_COMMIT_LOAD(pointer<uint32_t>(args.enabled)) == 1;
             const int id_offset = cluster * 16, confidence_offset = cluster * 8;
-            const uint32_t token = live ? __builtin_cce_ld_dev(pointer<uint32_t>(args.drafts) + id_offset, 0) : UINT32_MAX;
+            const uint32_t token = live ? DSPARK_COMMIT_LOAD(pointer<uint32_t>(args.drafts) + id_offset) : UINT32_MAX;
             const uint32_t confidence = live
-                ? __builtin_cce_ld_dev(pointer<uint32_t>(args.confidence) + confidence_offset, 0) : 0;
-            __builtin_cce_st_dev(token, pointer<uint32_t>(args.pending) + id_offset, 0);
-            __builtin_cce_st_dev(confidence, pointer<uint32_t>(args.pending_confidence) + confidence_offset, 0);
-            if (cluster == 0) __builtin_cce_st_dev(live ? 5u : 0u, state + 4, 0);
+                ? DSPARK_COMMIT_LOAD(pointer<uint32_t>(args.confidence) + confidence_offset) : 0;
+            DSPARK_COMMIT_STORE(token, pointer<uint32_t>(args.pending) + id_offset);
+            DSPARK_COMMIT_STORE(confidence, pointer<uint32_t>(args.pending_confidence) + confidence_offset);
+            if (cluster == 0) DSPARK_COMMIT_STORE(live ? 5u : 0u, state + 4);
         }
     } else if (role == 2 && cluster < 7) {
         constexpr uint32_t steps[] = {40, 8, 2, 1, 1, 3, 5};
         const int offset = cluster * 16;
         auto *src = pointer<uint32_t>(args.epoch_snapshot) + offset;
         auto *dst = pointer<uint32_t>(args.epochs) + offset;
-        const auto value = static_cast<uint32_t>(__builtin_cce_ld_dev(src, 0)) + steps[cluster];
-        __builtin_cce_st_dev(value, dst, 0);
+        const auto value = static_cast<uint32_t>(DSPARK_COMMIT_LOAD(src)) + steps[cluster];
+        DSPARK_COMMIT_STORE(value, dst);
     }
 #else
     if (cluster == 0 && role == 1) {
@@ -265,4 +287,9 @@ __aicore__ inline void commit_cycle(const __gm__ CommitArgs &args, int cluster, 
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
 }
+
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_EARLY_SETUP)
+#undef DSPARK_COMMIT_LOAD
+#undef DSPARK_COMMIT_STORE
+#endif
 } // namespace dsv41::aux

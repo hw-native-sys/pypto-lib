@@ -166,7 +166,11 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
 #ifdef __DAV_VEC__
     if (role == 2 && draft_rms_block) {
         const auto &a = *pointer<const DraftArgs>(draft);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+        prepare_draft_context(pointer<int64_t>(a.main_rms_all), block - 16);
+#else
         draft_rms_ahead::resident_draft_rms_ahead(pointer<int64_t>(a.main_rms_all));
+#endif
         set_intra_block(PIPE_S, DraftRmsUbFree);
     }
 #elif defined(__DAV_CUBE__)

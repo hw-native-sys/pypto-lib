@@ -75,6 +75,15 @@ struct WorkerWinners {
     __aicore__ void update(__ubuf__ float* left, __ubuf__ float* right, int base, int rows, bool first)
     {
         for (int row = 0; row < rows; ++row) {
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+            if constexpr (Add && (Columns == 16 || Columns == 32 || Columns == 64)) {
+                constexpr auto fold = Columns == 16 ? ::pypto_direct::markov_tail16 :
+                    Columns == 32 ? ::pypto_direct::markov_tail32 : ::pypto_direct::markov_tile_fold;
+                fold(left + row * Columns, right, (__ubuf__ float*)next_scores.data() + row * ArgmaxPitch,
+                     (__ubuf__ int32_t*)next_tokens.data() + row * ArgmaxPitch, base);
+                continue;
+            }
+#endif
             argmax_values<Add>(left + row * Columns, right, nullptr,
                                         (__ubuf__ float*)next_scores.data() + row * ArgmaxPitch,
                                         (__ubuf__ int32_t*)next_tokens.data() + row * ArgmaxPitch, base, Columns);

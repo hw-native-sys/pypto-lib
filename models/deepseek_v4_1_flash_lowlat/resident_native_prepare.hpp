@@ -75,9 +75,25 @@ __aicore__ inline void run(__gm__ const uint64_t *packet, int row)
         TASSIGN(stream, Input + i * Streams * Chunk * sizeof(float));
         TASSIGN(out, Collapsed + i * Chunk * sizeof(float));
         wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(i));
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+        auto *input_ub = (__ubuf__ float *)stream.data();
+        auto *mix_ub = (__ubuf__ float *)coefficients.data();
+        auto *out_ub = (__ubuf__ float *)out.data();
+        auto *sum_ub = (__ubuf__ float *)sums.data();
+        if (i == 0) ::pypto_direct::hc_prepare_first(input_ub, mix_ub, out_ub, sum_ub);
+        else ::pypto_direct::hc_prepare_next(input_ub, mix_ub, out_ub, sum_ub);
+        // The next chunk or the horizontal reduction reloads these lane sums.
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
         collapse_chunk(stream.data(), coefficients.data(), out.data(), sums.data(), sums.data(), i == 0);
+#endif
     }
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    static_assert(ReducedSums - Sums == ::pypto_direct::prepare_target_squares_offsets[1]);
+    ::pypto_direct::prepare_target_squares(reinterpret_cast<__ubuf__ float *>(sums.data()));
+#else
     reduce_squares(sums.data(), reduced.data());
+#endif
     Tile<TileType::Vec, float, 1, Width> collapsed;
     TASSIGN(collapsed, Collapsed);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

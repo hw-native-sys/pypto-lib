@@ -137,6 +137,19 @@ Set `--active-requests` to populate between one request (the default) and
 the configured per-rank capacity in the DSpark fixture. Each request uses
 six target rows and five draft rows.
 
+The low-latency resident launcher uses the model's direct-resident
+builder with stock PyPTO. Set `DSPARK_RESIDENT_GENERATED_DIR` to the generated
+resident headers, `DSPARK_RESIDENT_BRIDGE_DIR` to the percounter launch barrier
+header directory, and `PYPTO_PROG_BUILD_DIR` to the artifact cache. The model
+binds the resulting host extension to the rank's existing stream and packet
+arena during setup. Set `DSPARK_RESIDENT_LEGACY_CTYPES=1` before setup and pass
+the legacy host library to select the comparison arm.
+
+The direct artifact uses the native C++ kernels by default. Set
+`DSPARK_STAGE2_PYPTO_LEAVES=1` before rank setup to compile all 29 PyPTO
+leaves under the same typed host launcher. The selector is a build input
+and produces a distinct cache entry.
+
 The six standalone decode attention entries accept explicit request starts and
 query lengths through `--start-pos` and `--query-lens`. Both lists have one
 comma-separated value per request. Their lengths and sum determine the request

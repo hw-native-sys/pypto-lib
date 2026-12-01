@@ -87,9 +87,17 @@ __aicore__ inline void project_retained(Acc<NT>& acc, int tile, int base)
         wait_flag(PIPE_MTE1, PIPE_M, event);
         if (half == 0) {
             wait_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+            ::pypto_direct::vocab_cube_mad<true>(acc, a, b);
+#else
             TMATMUL(acc, a, b);
+#endif
         } else {
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+            ::pypto_direct::vocab_cube_mad<false>(acc, a, b);
+#else
             TMATMUL_ACC(acc, acc, a, b);
+#endif
         }
     }
 }
@@ -286,6 +294,10 @@ __aicore__ inline void markov_embed(const __gm__ MarkovArgs& args, int step, int
     }
     if (*enabled == 1) {
         const int token = clamp_markov_token(winner < 0 ? *previous : winner);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+        ::pypto_direct::markov_predecessor_copy(pointer<bfloat16_t>(args.previous_weight) + token * HiddenRank,
+                                               embedding);
+#else
         using Row = Tile<TileType::Vec, bfloat16_t, 1, HiddenRank>;
         Row input;
         TASSIGN(input, 0);
@@ -295,6 +307,7 @@ __aicore__ inline void markov_embed(const __gm__ MarkovArgs& args, int step, int
         set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
         TSTORE(dst, input);
+#endif
     }
 }
 #endif

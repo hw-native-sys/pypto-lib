@@ -17,7 +17,8 @@ import time
 import torch
 
 from . import resident_native_moe
-from .resident_native_runtime import DTYPE, View
+from .resident_native_abi import SEGMENT_PACKER, TENSOR_BYTES
+from .resident_native_runtime import DTYPE, View, load_direct_resident
 
 ROWS, WIDTH = 6, 5120
 SOURCES = (2, 8, 14, 20, 24, 28, 32, 36)
@@ -32,9 +33,10 @@ class PacketRef:
 class Packets:
     """Place every generated descriptor and packet in the rank's own HBM."""
 
-    def __init__(self, rank, lib):
+    def __init__(self, rank, lib, *, typed=False):
         self.rank = rank
         self.lib = lib
+        self.typed = typed
         self.descriptors = {}
         self.packets = []
         self.lanes = []
@@ -57,22 +59,33 @@ class Packets:
         self.lanes.append((view, fields))
         return view
 
+    def _copy(self, address, data):
+        source = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+        self.rank.chip.copy_to(address, source.data_ptr(), len(data))
+
     def put(self, data):
-        src = C.create_string_buffer(bytes(data))
         view = self.rank.alloc((len(data),), *DTYPE["UINT8"])
-        self.rank.chip.copy_to(view.address, C.addressof(src), len(data))
+        self._copy(view.address, data)
         return view.address
 
-    def seal(self):
+    def _descriptor_bytes(self):
         count = len(self.descriptors)
-        storage = C.create_string_buffer(count * 128 + 64)
+        if self.typed:
+            return b"".join(
+                self.lib.tensor_descriptor(view.address, view.shape, view.dtype.value)
+                for view in self.descriptors
+            )
+        storage = C.create_string_buffer(count * TENSOR_BYTES + 64)
         address = (C.addressof(storage) + 63) & ~63
-        if self.lib.abi_tensor_size() != 128:
+        if self.lib.abi_tensor_size() != TENSOR_BYTES:
             raise RuntimeError("Unsupported native tensor ABI")
         for view, i in self.descriptors.items():
             shape = (C.c_uint32 * len(view.shape))(*view.shape)
-            self.lib.fill_tensor_layout(address + i * 128, view.address, shape, len(view.shape), view.dtype.value)
-        descriptor_base = self.put(C.string_at(address, count * 128))
+            self.lib.fill_tensor_layout(address + i * TENSOR_BYTES, view.address, shape, len(view.shape), view.dtype.value)
+        return C.string_at(address, count * TENSOR_BYTES)
+
+    def seal(self):
+        descriptor_base = self.put(self._descriptor_bytes())
         offsets = []
         total = 0
         for fields in self.packets:
@@ -84,7 +97,7 @@ class Packets:
             values = []
             for field in fields:
                 if isinstance(field, View):
-                    values.append(descriptor_base + self.descriptors[field] * 128)
+                    values.append(descriptor_base + self.descriptors[field] * TENSOR_BYTES)
                 elif isinstance(field, PacketRef):
                     values.append(out.address + offsets[field.index])
                 else:
@@ -93,13 +106,11 @@ class Packets:
 
         for offset, fields in zip(offsets, self.packets, strict=True):
             struct.pack_into(f"<{len(fields)}Q", payload, offset, *resolve(fields))
-        memory = C.create_string_buffer(bytes(payload))
-        self.rank.chip.copy_to(out.address, C.addressof(memory), total)
+        self._copy(out.address, payload)
         for view, fields in self.lanes:
             words = resolve(fields)
             lane = struct.pack("<256Q", *words, *([0] * (256 - len(words))))
-            memory = C.create_string_buffer(lane * 96)
-            self.rank.chip.copy_to(view.address, C.addressof(memory), len(lane) * 96)
+            self._copy(view.address, lane * 96)
         return [out.address + offset for offset in offsets]
 
 
@@ -116,18 +127,28 @@ class NativeSegments:
 
     def __init__(self, rank, library, weights, ranges, cycles=1):
         self.rank = rank
-        self.lib = C.CDLL(str(library))
-        self.acl = C.CDLL("libascendcl.so")
-        self.lib.align_and_launch.argtypes = [C.c_int, C.c_void_p, C.c_void_p]
-        self.lib.align_and_launch.restype = C.c_uint64
-        self.lib.abi_tensor_size.restype = C.c_uint64
-        self.lib.fill_tensor_layout.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_uint32, C.c_uint8]
-        self.lib.fill_tensor_layout.restype = None
-        self.acl.aclrtCreateStream.argtypes = [C.POINTER(C.c_void_p)]
-        self.acl.aclrtSynchronizeStreamWithTimeout.argtypes = [C.c_void_p, C.c_int32]
-        self.acl.aclrtDestroyStream.argtypes = [C.c_void_p]
-        self.stream = C.c_void_p()
-        self.packets = Packets(rank, self.lib)
+        self._direct_host = load_direct_resident(library)
+        if self._direct_host is not None:
+            self.lib = self._direct_host
+            self._sync_stream = self.lib.synchronize_stream
+            self._destroy_stream = self.lib.destroy_stream
+        else:
+            if library is None:
+                raise ValueError("The legacy resident path requires a host library")
+            self.lib = C.CDLL(str(library))
+            self.acl = C.CDLL("libascendcl.so")
+            self.lib.align_and_launch.argtypes = [C.c_int, C.c_void_p, C.c_void_p]
+            self.lib.align_and_launch.restype = C.c_uint64
+            self.lib.abi_tensor_size.restype = C.c_uint64
+            self.lib.fill_tensor_layout.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_uint32, C.c_uint8]
+            self.lib.fill_tensor_layout.restype = None
+            self.acl.aclrtCreateStream.argtypes = [C.POINTER(C.c_void_p)]
+            self.acl.aclrtSynchronizeStreamWithTimeout.argtypes = [C.c_void_p, C.c_int32]
+            self.acl.aclrtDestroyStream.argtypes = [C.c_void_p]
+            self.stream = C.c_void_p()
+            self._sync_stream = self.acl.aclrtSynchronizeStreamWithTimeout
+            self._destroy_stream = self.acl.aclrtDestroyStream
+        self.packets = Packets(rank, self.lib, typed=self._direct_host is not None)
         self.receipts = {(bounds, cycle): rank.alloc((96, self.receipt_words), *DTYPE["INT64"])
                          for bounds in ranges for cycle in range(cycles)}
         self.swa_top = rank.upload(torch.full((ROWS, 512), -1, dtype=torch.int32)) if ranges[0][0] == 0 else None
@@ -138,7 +159,11 @@ class NativeSegments:
         # share their offline file mapping, but do not share a device cache key.
         self.weights = {int(layer): self._upload_weights(int(layer), tensors) for layer, tensors in weights.items()}
         self.entries = self._build_entries(ranges, cycles)
-        self._check(self.acl.aclrtCreateStream(C.byref(self.stream)), "create native segment stream")
+        if self._direct_host is not None:
+            status, self.stream = self.lib.create_stream()
+        else:
+            status = self.acl.aclrtCreateStream(C.byref(self.stream))
+        self._check(status, "create native segment stream")
 
     def _upload_weights(self, layer, tensors):
         return {name: self.rank.upload(value) for name, value in tensors.items()}
@@ -149,7 +174,7 @@ class NativeSegments:
         entries = {}
         for (bounds, cycle), receipt in self.receipts.items():
             packet = addresses[layer_packets[bounds].index]
-            entries[bounds, cycle] = self.packets.put(struct.pack("<QQII", packet, receipt.address,
+            entries[bounds, cycle] = self.packets.put(SEGMENT_PACKER.pack(packet, receipt.address,
                                                                   2, bounds[1] - bounds[0]))
         return entries
 
@@ -157,7 +182,7 @@ class NativeSegments:
         return self
 
     def __exit__(self, *_):
-        self._check(self.acl.aclrtDestroyStream(self.stream), "destroy native segment stream")
+        self._check(self._destroy_stream(self.stream), "destroy native segment stream")
 
     @staticmethod
     def _check(code, label):
@@ -341,7 +366,7 @@ class NativeSegments:
         return start
 
     def synchronize(self):
-        self._check(self.acl.aclrtSynchronizeStreamWithTimeout(self.stream, 12000), "native segment completion")
+        self._check(self._sync_stream(self.stream, 12000), "native segment completion")
         return time.monotonic_ns()
 
     def run(self, bounds, cycle=0):

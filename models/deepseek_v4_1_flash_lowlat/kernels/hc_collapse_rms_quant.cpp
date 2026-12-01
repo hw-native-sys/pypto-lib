@@ -240,6 +240,12 @@ __aicore__ void run(__gm__ int64_t* args)
                     TASSIGN(collapsed, ScratchOffset + chunk * Chunk * sizeof(float));
                     wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(chunk));
                     collapse_chunk(tile.data(), mix.data(), collapsed.data(), sum.data(), sum.data(), chunk == 0);
+#if defined(DSPARK_RESIDENT_PYPTO_LEAVES) && defined(DSPARK_RESIDENT_LM_RMS)
+                    if constexpr (!Emit && Width == 5120) {
+                        // The next chunk or generated LM RMS reads the same UB partials.
+                        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+                    }
+#endif
                 }
                 wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
             } else {
@@ -249,8 +255,18 @@ __aicore__ void run(__gm__ int64_t* args)
                 set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             }
-            normalize_row<Width, Collapse, Emit>(gain.data(), input.data(), scratch.data(), scratch.data(), sum.data(),
-                                                  normalized.data(), payload.data(), scales.data(), row < count, eps);
+#if defined(DSPARK_RESIDENT_PYPTO_LEAVES) && defined(DSPARK_RESIDENT_LM_RMS)
+            if constexpr (Collapse && !Emit && Width == 5120) {
+                ::pypto_direct::lm_head_rms((__ubuf__ float*)sum.data(), (__ubuf__ float*)scratch.data(),
+                                           (__ubuf__ bfloat16_t*)gain.data(), (__ubuf__ bfloat16_t*)normalized.data(),
+                                           eps);
+            } else
+#endif
+            {
+                normalize_row<Width, Collapse, Emit>(gain.data(), input.data(), scratch.data(), scratch.data(),
+                                                     sum.data(), normalized.data(), payload.data(), scales.data(),
+                                                     row < count, eps);
+            }
         } else {
             TEXPANDS(normalized, static_cast<bfloat16_t>(0));
             if constexpr (Emit) {

@@ -47,7 +47,11 @@ template <event_t Event>
 __aicore__ inline void reduce_panel(Scalar& sum, Panel& panel, __gm__ float* output)
 {
     wait_flag(PIPE_MTE2, PIPE_V, Event);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    ::pypto_direct::hc_stream_squares((__ubuf__ float*)panel.data(), (__ubuf__ float*)sum.data());
+#else
     square_sum(sum.data(), panel.data());
+#endif
     set_flag(PIPE_V, PIPE_MTE3, Event);
     wait_flag(PIPE_V, PIPE_MTE3, Event);
     pto_copy_ubuf_to_gm_align_v2(output, (__ubuf__ float*)sum.data(), 0, 1, sizeof(float), 0, 0, 32);

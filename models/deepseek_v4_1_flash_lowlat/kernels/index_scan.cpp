@@ -155,6 +155,13 @@ __tf__ __aicore__ inline void weight_scores(
         }
         vsts(rounded, output, 0, PK_B32, keys);
     }
+#if defined(DSPARK_RESIDENT_PYPTO_LEAVES) || defined(DSPARK_RESIDENT_RETIRE_LONG_SCORES)
+    if constexpr (Keys != TokenTile) {
+        // The long-scan packer reloads this UB score row in a separate VF.
+        // Its S-to-V event orders the scalar key metadata.
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    }
+#endif
 }
 
 constexpr int RawStride = 96;
@@ -297,11 +304,17 @@ __aicore__ inline void select_tiles(__gm__ int64_t* args, int row, int length, i
         TLOAD(factors, source);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+        static_assert(Heads == 32);
+        ::pypto_direct::source_score_factors((__ubuf__ float*)factors.data());
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
         TCVT(rounded_factors, factors, RoundMode::CAST_RINT);
         TCVT(factors, rounded_factors, RoundMode::CAST_NONE);
         TMULS(factors, factors, 0.015625f);
         TCVT(rounded_factors, factors, RoundMode::CAST_RINT);
         TCVT(factors, rounded_factors, RoundMode::CAST_NONE);
+#endif
     }
     KeyPlan keys{
         phase2_data<uint8_t>(args, 3), phase2_data<int32_t>(args, 4), plan,

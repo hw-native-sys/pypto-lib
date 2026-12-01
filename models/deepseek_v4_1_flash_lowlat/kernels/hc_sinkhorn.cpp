@@ -19,7 +19,11 @@
 using namespace pto;
 namespace {
 constexpr int ROWS = 1;
+#ifdef DSPARK_RESIDENT_HC_CACHED_PANELS
+constexpr int RmsPanels = DSPARK_RESIDENT_HC_CACHED_PANELS;
+#else
 constexpr int RmsPanels = 20;
+#endif
 constexpr float RmsWidthInverse = 1.0f / 20480;
 constexpr float RmsEps = 1.0e-20f;
 using Input = Tile<TileType::Vec, float, ROWS, 32, BLayout::RowMajor, DYNAMIC, 32>;
@@ -378,7 +382,12 @@ __aicore__ inline void sinkhorn(__gm__ int64_t* args) {
         TLOAD(squares, sg0);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#if defined(DSPARK_RESIDENT_PYPTO_LEAVES) && !defined(__CPU_SIM)
+        ::pypto_direct::hc_projection_sum((__ubuf__ float*)parts.data(), (__ubuf__ float*)p0.data(), splits - 1);
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
         sum_projection(p0.data(), parts.data(), splits);
+#endif
         coefficients(pre.data(), post.data(), comb.data(), p0.data(),
                      squares.data(), bias.data(), scales.data(), rows, eps, iterations);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

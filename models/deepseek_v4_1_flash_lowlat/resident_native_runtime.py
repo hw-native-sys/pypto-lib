@@ -55,6 +55,18 @@ def enabled() -> bool:
     return os.getenv("DSPARK_RESIDENT_NATIVE", "0") == "1"
 
 
+def load_direct_resident(library):
+    """Choose the direct host binding once, before allocating launch resources."""
+    if os.getenv("DSPARK_RESIDENT_LEGACY_CTYPES") == "1":
+        return None
+    from .resident_native_abi import ABI_SCHEMA
+    from .pypto_direct_resident import DirectResidentArtifact
+    from .resident_pypto_driver import build_resident
+
+    artifact = library if isinstance(library, DirectResidentArtifact) else build_resident()
+    return artifact.load_host(ABI_SCHEMA)
+
+
 class ResidentRank:
     def __init__(self, rank, device, world, capsule, rootinfo):
         runtime = RuntimeBuilder("a5")

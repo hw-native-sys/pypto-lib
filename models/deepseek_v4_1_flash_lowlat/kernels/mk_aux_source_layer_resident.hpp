@@ -100,8 +100,13 @@ __aicore__ inline void latent_panel(__gm__ bfloat16_t* activation, __gm__ bfloat
             TEXTRACT(b, stage.weight, inner * KStep, 0);
             set_flag(PIPE_MTE1, PIPE_M, event);
             wait_flag(PIPE_MTE1, PIPE_M, event);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+            if (step == 0 && inner == 0) ::pypto_direct::source_cube_mad<true>(output, a, b);
+            else ::pypto_direct::source_cube_mad<false>(output, a, b);
+#else
             if (step == 0 && inner == 0) TMATMUL(output, a, b);
             else TMATMUL_ACC(output, output, a, b);
+#endif
             set_flag(PIPE_M, PIPE_MTE1, event);
         }
         if (step + Slots < Stages) {
@@ -331,11 +336,17 @@ __aicore__ inline void select_coalesced(__gm__ int64_t* args, int row, int lengt
         TLOAD(factors, source);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+        static_assert(Heads == 32);
+        ::pypto_direct::source_score_factors((__ubuf__ float*)factors.data());
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
         TCVT(rounded_factors, factors, RoundMode::CAST_RINT);
         TCVT(factors, rounded_factors, RoundMode::CAST_NONE);
         TMULS(factors, factors, 0.015625f);
         TCVT(rounded_factors, factors, RoundMode::CAST_RINT);
         TCVT(factors, rounded_factors, RoundMode::CAST_NONE);
+#endif
     }
     CoalescedKeys keys{
         phase2_data<uint8_t>(args, 3), phase2_data<int32_t>(args, 4), plan,
@@ -815,9 +826,21 @@ __aicore__ inline void normalise(__gm__ bfloat16_t* gain, __gm__ bfloat16_t* out
     GM<bfloat16_t, 1, Width> from_gain(gain);
     GM<bfloat16_t, 1, Width> dst(output);
     TLOAD(weight, from_gain);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    static_assert(Width == 512 || Width == 128);
+    // The latent path may produce the row in a pooling VF. The index
+    // path supplies it through an already-completed MTE2 load.
+    if constexpr (Width == 512) PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    if constexpr (Width == 512)
+        ::pypto_direct::source_latent_squares((__ubuf__ float*)f.data(), (__ubuf__ float*)square.data());
+    else
+        ::pypto_direct::source_index_squares((__ubuf__ float*)f.data(), (__ubuf__ float*)square.data());
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
     TCVT(bf, f, RoundMode::CAST_RINT);
     TCVT(f, bf, RoundMode::CAST_RINT);
     TMUL(square, f, f);
+#endif
     TCOLSUM(sum, panels);
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
@@ -833,10 +856,18 @@ __aicore__ inline void normalise(__gm__ bfloat16_t* gain, __gm__ bfloat16_t* out
     const auto inverse = sum.GetValue(0);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    auto* values = (__ubuf__ float*)f.data();
+    auto* gain_ub = (__ubuf__ bfloat16_t*)weight.data();
+    auto* result = (__ubuf__ bfloat16_t*)bf.data();
+    if constexpr (Width == 512) ::pypto_direct::source_latent_normalize(values, gain_ub, result, inverse);
+    else ::pypto_direct::source_index_normalize(values, gain_ub, result, inverse);
+#else
     TCVT(gamma, weight, RoundMode::CAST_RINT);
     TMULS(f, f, inverse);
     TMUL(f, f, gamma);
     TCVT(bf, f, RoundMode::CAST_RINT);
+#endif
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     TSTORE(dst, bf);

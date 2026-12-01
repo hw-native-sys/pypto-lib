@@ -23,7 +23,7 @@ class _Table(C.Structure):
 
 
 class NativeEngram:
-    def __init__(self, lib, checkpoint, manifest, hashing):
+    def __init__(self, lib, checkpoint, manifest, hashing, *, typed=False):
         tables = []
         for layer in (1, 14):
             prefix = f"layers.{layer}.engram.embed."
@@ -34,22 +34,27 @@ class NativeEngram:
                     or weight["shard"] != scales["shard"]):
                 raise ValueError(f"Incompatible checkpoint Engram table for layer {layer}")
             path = Path(checkpoint) / weight["shard"]
-            tables.append(_Table(bytes(path), weight["offset"], scales["offset"], rows))
+            tables.append((bytes(path), weight["offset"], scales["offset"], rows))
         fields = ((hashing.token_map, (129280,)), (hashing.multipliers, (2, 4)), (hashing.primes, (2, 24)))
         for tensor, shape in fields:
             if (tensor.shape != shape or str(tensor.dtype) != "torch.int64" or tensor.device.type != "cpu"
                     or not tensor.is_contiguous()):
                 raise ValueError(f"Expected contiguous CPU int64 Engram metadata with shape {shape}")
         self.lib = lib
-        lib.open_host_engram.argtypes = [C.POINTER(_Table), C.c_void_p, C.c_void_p, C.c_void_p, C.c_int64]
-        lib.open_host_engram.restype = C.c_void_p
-        lib.close_host_engram.argtypes = [C.c_void_p]
-        lib.close_host_engram.restype = None
-        lib.gather_host_engram.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p]
-        lib.gather_host_engram.restype = C.c_int
-        self.handle = lib.open_host_engram(
-            (_Table * BANKS)(*tables), *(tensor.data_ptr() for tensor, _ in fields), hashing.pad_id,
-        )
+        self.typed = typed
+        addresses = tuple(tensor.data_ptr() for tensor, _ in fields)
+        if typed:
+            self.handle = lib.open_engram(tables, *addresses, hashing.pad_id)
+        else:
+            lib.open_host_engram.argtypes = [C.POINTER(_Table), C.c_void_p, C.c_void_p, C.c_void_p, C.c_int64]
+            lib.open_host_engram.restype = C.c_void_p
+            lib.close_host_engram.argtypes = [C.c_void_p]
+            lib.close_host_engram.restype = None
+            lib.gather_host_engram.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p]
+            lib.gather_host_engram.restype = C.c_int
+            self.handle = lib.open_host_engram(
+                (_Table * BANKS)(*(_Table(*table) for table in tables)), *addresses, hashing.pad_id,
+            )
         if not self.handle:
             raise RuntimeError("Could not initialize native checkpoint Engram tables")
 
@@ -61,15 +66,19 @@ class NativeEngram:
 
     def close(self):
         if self.handle:
-            self.lib.close_host_engram(self.handle)
+            if not self.typed:
+                self.lib.close_host_engram(self.handle)
             self.handle = None
 
     def gather_into(self, tokens, prior, destination, hashes=None):
         if not self.handle:
             raise RuntimeError("Native checkpoint Engram tables are closed")
-        current = (C.c_int32 * len(tokens))(*tokens)
-        history = (C.c_int32 * len(prior))(*prior)
-        err = self.lib.gather_host_engram(self.handle, current, len(current), history, len(history), destination, hashes)
+        if self.typed:
+            err = self.lib.gather_engram(self.handle, tokens, prior, destination, hashes or 0)
+        else:
+            current = (C.c_int32 * len(tokens))(*tokens)
+            history = (C.c_int32 * len(prior))(*prior)
+            err = self.lib.gather_host_engram(self.handle, current, len(current), history, len(history), destination, hashes)
         if err:
             raise ValueError("Native Engram could not encode the requested rows")
 

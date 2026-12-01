@@ -18,6 +18,7 @@ import torch
 
 from . import resident_native_draft as draft
 from . import resident_native_moe as moe
+from .resident_native_abi import DECODE_TAIL, DECODE_VERSION, HOST_SAMPLE_BYTES, TARGET_PACKER
 from .resident_native_engram import BANK_BYTES, BANKS, PAYLOAD_BYTES, NativeEngram
 from .resident_native_runtime import DTYPE, View
 from .resident_native_segments import NativeSegments, SOURCES, _named
@@ -68,6 +69,7 @@ class NativeTarget(NativeSegments):
         self.host_engram = host_engram
         self._host_table = None
         self._host_cycle = None
+        self._prepared_decode = None
         self._host_engram_ready = False
         self._host_engram_in_flight = False
         cos, sin = (rank.views[name] for name in ("rope_cos", "rope_sin"))
@@ -114,16 +116,17 @@ class NativeTarget(NativeSegments):
                 if (w1.shape != w3.shape or w1.ndim != 2 or not w1.shape[0] or w1.shape[0] % 2 != 0 or
                         w1.shape[1] != 5120 * 2304 // 2 or w1.dtype != torch.uint8 or w3.dtype != torch.uint8):
                     raise ValueError("Split W13 requires paired continuity and split uint8 weight banks")
-        self.notice = C.c_void_p()
-        self.notice_id = C.c_uint32()
+        self.notice = 0
+        self.notice_id = 0
         try:
             super().__init__(rank, library, weights, (TARGET_RANGE,), cycles)
         except BaseException:
-            if self.notice.value:
+            if self.notice:
                 self.lib.free_hc_notice(self.notice, self.notice_id)
             raise
 
     def __exit__(self, *exc):
+        self._prepared_decode = None
         if self._host_cycle:
             self.lib.close_host_cycle(self._host_cycle)
         super().__exit__(*exc)
@@ -317,12 +320,17 @@ class NativeTarget(NativeSegments):
 
     def _build_entries(self, ranges, cycles):
         q, p = self.rank.views, self.rank.persistent
-        notice_address = C.c_uint64()
-        self.lib.make_hc_notice.argtypes = [C.POINTER(C.c_void_p), C.POINTER(C.c_uint64), C.POINTER(C.c_uint32)]
-        self.lib.reset_hc_notice.argtypes = [C.c_void_p, C.c_void_p]
-        self.lib.free_hc_notice.argtypes = [C.c_void_p, C.c_uint32]
-        self._check(self.lib.make_hc_notice(C.byref(self.notice), C.byref(notice_address), C.byref(self.notice_id)),
-                    "allocate HC readiness counter")
+        if self._direct_host is not None:
+            status, self.notice, notice_address, self.notice_id = self.lib.make_hc_notice()
+        else:
+            self.notice, self.notice_id = C.c_void_p(), C.c_uint32()
+            address = C.c_uint64()
+            self.lib.make_hc_notice.argtypes = [C.POINTER(C.c_void_p), C.POINTER(C.c_uint64), C.POINTER(C.c_uint32)]
+            self.lib.reset_hc_notice.argtypes = [C.c_void_p, C.c_void_p]
+            self.lib.free_hc_notice.argtypes = [C.c_void_p, C.c_uint32]
+            status = self.lib.make_hc_notice(C.byref(self.notice), C.byref(address), C.byref(self.notice_id))
+            notice_address = address.value
+        self._check(status, "allocate HC readiness counter")
         metadata = tuple(self._metadata(key) for key in ("request", "ids", "positions", "active", "slots", "window",
                          "key_positions", "target_cos", "target_sin", "cmp_cos", "cmp_sin", "hashes"))
         for name, value in (("target_cos", 1), ("target_sin", 0), ("cmp_cos", 1), ("cmp_sin", 0)):
@@ -341,25 +349,41 @@ class NativeTarget(NativeSegments):
         for cycle, (accept, commit) in enumerate(state_updates):
             receipt = self.receipts[TARGET_RANGE, cycle]
             slabs = self.work.get("head_weight_slabs")
-            payload = struct.pack("<QQII13Q", offsets[layers.index], receipt.address, 4, 40,
+            payload = TARGET_PACKER.pack(offsets[layers.index], receipt.address, 4, 40,
                                   offsets[prepare.index], offsets[embed.index], offsets[identity.index], offsets[head.index],
                                   q["epochs"].address, p["epoch_base"].address,
                                   offsets[accept.index] if accept else 0, offsets[draft_args.index] if draft_args else 0,
-                                  offsets[commit.index] if commit else 0, notice_address.value,
+                                  offsets[commit.index] if commit else 0, notice_address,
                                   self.work["cached_hc"].address, self.work["hc_epoch"].address,
                                   slabs.address if slabs is not None else 0)
             entries[TARGET_RANGE, cycle] = self.packets.put(payload)
             if self.host_engram and cycle == 0:
-                fast = bytearray(payload + struct.pack("<QQ", self.work["decode_receipt"].address,
+                fast = bytearray(payload + DECODE_TAIL.pack(self.work["decode_receipt"].address,
                                                        self.work["upload_flag"].address))
-                struct.pack_into("<I", fast, 16, 6)
+                struct.pack_into("<I", fast, 16, DECODE_VERSION)
                 self._decode_entry = self.packets.put(fast)
         return entries
 
     def bind_host_engram(self, checkpoint, manifest, hashing):
         """Bind the checkpoint's host-offloaded spans and released token hash metadata."""
-        if not self.host_engram or self._host_cycle is not None:
+        if not self.host_engram or self._host_table is not None:
             raise RuntimeError("Host Engram requires an unbound host-Engram target")
+        if self._direct_host is not None:
+            engram = NativeEngram(self.lib, checkpoint, manifest, hashing, typed=True)
+            try:
+                self._prepared_decode = self.lib.prepare_decode(
+                    engram.handle, self.rank.device, self.rank.rank, self._decode_entry, self.stream,
+                    self.work["host_engram_input"].address, self.work["decode_receipt"].address,
+                    self.work["upload_flag"].address,
+                )
+            except BaseException:
+                engram.close()
+                raise
+            self._host_table = engram
+            return
+        self._bind_legacy_engram(checkpoint, manifest, hashing)
+
+    def _bind_legacy_engram(self, checkpoint, manifest, hashing):
         self.lib.open_host_cycle.argtypes = []
         self.lib.open_host_cycle.restype = C.c_void_p
         self.lib.close_host_cycle.argtypes = [C.c_void_p]
@@ -396,15 +420,19 @@ class NativeTarget(NativeSegments):
 
     def stage_native_engram(self, tokens, prior):
         """Stage one verification tile using up to three preceding committed token IDs."""
-        if not self._host_cycle or self._host_engram_in_flight:
+        if not self._host_table or self._host_engram_in_flight:
             raise RuntimeError("Engram staging requires an idle, bound host-Engram target")
-        current = (C.c_int32 * len(tokens))(*tokens)
-        history = (C.c_int32 * len(prior))(*prior)
         self._host_engram_ready = False
-        self._check(self.lib.stage_native_engram(
-            self._host_cycle, self._host_table.handle, current, len(current), history, len(history),
-            self.work["host_engram_input"].address,
-        ), "stage native checkpoint Engram")
+        if self._prepared_decode is not None:
+            status = self._prepared_decode.stage(tokens, prior)
+        else:
+            current = (C.c_int32 * len(tokens))(*tokens)
+            history = (C.c_int32 * len(prior))(*prior)
+            status = self.lib.stage_native_engram(
+                self._host_cycle, self._host_table.handle, current, len(current), history, len(history),
+                self.work["host_engram_input"].address,
+            )
+        self._check(status, "stage native checkpoint Engram")
         self._host_engram_ready = True
 
     def enqueue(self, bounds, cycle=0):
@@ -429,48 +457,60 @@ class NativeTarget(NativeSegments):
         A shared stage file must come from create_shared_engram_stage and
         belong to this request's existing percounter launch barrier.
         """
-        if not self._host_cycle or self._host_engram_in_flight or self._host_engram_ready:
+        if not self._host_table or self._host_engram_in_flight or self._host_engram_ready:
             raise RuntimeError("Decode requires an idle host-Engram target without staged rows")
         if position < 0 or budget < 0 or len(prior) != min(position, 3):
             raise ValueError("Expected the final three committed tokens and a nonnegative decode budget")
         flag = self.work["upload_flag"]
         self.rank.copy_to(flag, torch.zeros(flag.shape, dtype=torch.uint8))
+        stage_path = fsencode(shared_stage) if shared_stage is not None else None
+        persistent = bool(stage_path and (
+            self._prepared_decode is not None or self._persistent_decode is not None
+        ))
+        self._host_engram_in_flight = True
+        if persistent:
+            self._reset_shared_stage(stage_path)
+        if self._prepared_decode is not None:
+            status, tokens, trace = self._prepared_decode.run(position, anchor, eos, prior, budget, stage_path or None)
+            self._check(status, "native decode to EOS")
+        else:
+            tokens, trace = self._run_legacy_decode(position, anchor, prior, budget, eos, stage_path, persistent, flag)
+        self._host_engram_in_flight = False
+        if trace:
+            if persistent:
+                self._check_communication_faults()
+            else:
+                self.validate_target(0)
+        return tokens, trace
+
+    def _reset_shared_stage(self, path):
+        if self.rank.rank == 0:
+            slot_bytes = 64 + BANKS * BANK_BYTES
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                if os.fstat(fd).st_size not in (slot_bytes, 2 * slot_bytes):
+                    raise ValueError("Invalid shared Engram stage size")
+                os.ftruncate(fd, 2 * slot_bytes)
+                for offset in (0, slot_bytes):
+                    if os.pwrite(fd, bytes(64), offset) != 64:
+                        raise OSError("Could not reset the shared Engram slot")
+            finally:
+                os.close(fd)
+        self.rank.chip.comm_barrier(self.rank.comm)
+
+    def _run_legacy_decode(self, position, anchor, prior, budget, eos, path, persistent, flag):
         history = (C.c_int32 * len(prior))(*prior)
         tokens = (C.c_int32 * budget)()
-        sample = self.decode_sample
-        trace = (C.c_uint64 * (sample.size // C.sizeof(C.c_uint64) * budget))()
+        trace = (C.c_uint64 * (HOST_SAMPLE_BYTES // C.sizeof(C.c_uint64) * budget))()
         emitted, cycles = C.c_int(), C.c_int()
-        stage_path = None if shared_stage is None else fsencode(shared_stage)
-        self._host_engram_in_flight = True
-        decode = self.lib.run_native_decode_staged
-        if stage_path and self._persistent_decode is not None:
-            if self.rank.rank == 0:
-                slot_bytes = 64 + BANKS * BANK_BYTES
-                fd = os.open(stage_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-                try:
-                    if os.fstat(fd).st_size not in (slot_bytes, 2 * slot_bytes):
-                        raise ValueError("Invalid shared Engram stage size")
-                    os.ftruncate(fd, 2 * slot_bytes)
-                    for offset in (0, slot_bytes):
-                        if os.pwrite(fd, bytes(64), offset) != 64:
-                            raise OSError("Could not reset the shared Engram slot")
-                finally:
-                    os.close(fd)
-            self.rank.chip.comm_barrier(self.rank.comm)
-            decode = self._persistent_decode
+        decode = self._persistent_decode if persistent else self.lib.run_native_decode_staged
         self._check(decode(
             self._host_cycle, self._host_table.handle, self.rank.device, self._decode_entry, self.stream,
             self.work["host_engram_input"].address, self.work["decode_receipt"].address, position, anchor, eos,
             history, budget, tokens, C.byref(emitted), trace, C.byref(cycles),
-            stage_path, self.rank.rank, flag.address,
+            path, self.rank.rank, flag.address,
         ), "native decode to EOS")
-        self._host_engram_in_flight = False
-        if cycles.value:
-            if decode == self._persistent_decode:
-                self._check_communication_faults()
-            else:
-                self.validate_target(0)
-        return tokens[:emitted.value], bytes(trace)[:sample.size * cycles.value]
+        return tokens[:emitted.value], bytes(trace)[:HOST_SAMPLE_BYTES * cycles.value]
 
     def _communication_faults(self):
         names = ("source_fault", "engram_fault", "head_fault")
@@ -481,7 +521,7 @@ class NativeTarget(NativeSegments):
     def reset(self):
         super().reset()
         self._check(self.lib.reset_hc_notice(self.notice, self.stream), "reset HC readiness counter")
-        self._check(self.acl.aclrtSynchronizeStreamWithTimeout(self.stream, 12000), "settle HC readiness reset")
+        self._check(self._sync_stream(self.stream, 12000), "settle HC readiness reset")
         for view in self._communication_faults():
             self.rank.copy_to(view, torch.zeros(view.shape, dtype=torch.int32))
 

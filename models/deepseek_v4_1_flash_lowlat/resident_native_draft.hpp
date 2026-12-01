@@ -19,6 +19,18 @@
 namespace resident {
 using dsv41::aux::pointer;
 
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_PYPTO_LEAVES)
+__aicore__ inline void prepare_draft_context(__gm__ int64_t *args, int row)
+{
+    set_atomic_none();
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+    ::pypto_direct::draft_context_rms(
+        dsv41::data<int32_t>(args, 0), dsv41::data<bfloat16_t>(args, 1),
+        dsv41::data<bfloat16_t>(args, 2), dsv41::data<bfloat16_t>(args, 3), row);
+}
+#endif
+
 #ifdef __DAV_VEC__
 #define get_block_idx(args) (get_block_idx() % 6)
 #define get_block_num(args) 6
@@ -125,6 +137,10 @@ __aicore__ __attribute__((noinline)) void draft_exchange(const __gm__ DraftArgs 
     if (!local && !dsv41::aux::wait_aux_peer(mesh, mesh.phase, peer, block)) return;
     auto *source = local ? own : reinterpret_cast<__gm__ bfloat16_t *>(dsv41::aux::peer_address(slot, mesh, peer));
 
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    ::pypto_direct::draft_context_gather(source, pointer<bfloat16_t>(a.main_full),
+                                         reinterpret_cast<__gm__ bfloat16_t *>(slot), peer * Shard, local);
+#else
     Tile<TileType::Vec, bfloat16_t, Rows, Shard> tile;
     TASSIGN(tile, 0);
     dsv41::GM<bfloat16_t, Rows, Shard> src(source, {Rows, Shard}, {Rows, Shard});
@@ -133,12 +149,15 @@ __aicore__ __attribute__((noinline)) void draft_exchange(const __gm__ DraftArgs 
     dsv41::GM<bfloat16_t, Rows, Shard> dst(pointer<bfloat16_t>(a.main_full) + peer * Shard,
                                           {Rows, Shard}, {Rows, Width});
     TSTORE(dst, tile);
+#endif
     if (local) {
         // One owner copies the complete shard to the rank-symmetric window
         // before any peer may load it.
+#ifndef DSPARK_RESIDENT_PYPTO_LEAVES
         dsv41::GM<bfloat16_t, Rows, Shard> published(reinterpret_cast<__gm__ bfloat16_t *>(slot),
                                                     {Rows, Shard}, {Rows, Shard});
         TSTORE<TStoreL2Hint::NotAllocClean>(published, tile);
+#endif
         AuxSignal signal;
         stage_aux_signal(signal, mesh.epoch);
         order_aux_signals();
@@ -197,9 +216,20 @@ __aicore__ inline void prepare_draft_embedding(__gm__ int64_t *args, __gm__ cons
     TLOAD(word, source);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    TCVT(value, word, RoundMode::CAST_NONE);
     // The initial HC coefficient selects stream zero. All four streams start equal.
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    static_assert(Width * sizeof(bfloat16_t) == ::pypto_direct::prepare_embedding_offsets[1]);
+    static_assert(Width * (sizeof(bfloat16_t) + sizeof(float)) == ::pypto_direct::prepare_embedding_offsets[2]);
+    ::pypto_direct::prepare_embedding(reinterpret_cast<__ubuf__ bfloat16_t *>(word.data()));
+#else
+    TCVT(value, word, RoundMode::CAST_NONE);
     draft_embedding_squares(value.data(), sums.data());
+#endif
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    static_assert(::pypto_direct::draft_embedding_publish_ub_offsets[0] == ::pypto_direct::prepare_embedding_offsets[1]);
+    static_assert(::pypto_direct::draft_embedding_publish_ub_offsets[1] == ::pypto_direct::prepare_embedding_offsets[2]);
+    ::pypto_direct::draft_embedding_publish(residual, collapsed, statistics);
+#else
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     for (int channel = 0; channel < Streams; ++channel) {
@@ -210,6 +240,7 @@ __aicore__ inline void prepare_draft_embedding(__gm__ int64_t *args, __gm__ cons
     dsv41::GM<float, 1, 32> stats(statistics);
     TSTORE(z, value);
     TSTORE(stats, sums);
+#endif
     pipe_barrier(PIPE_MTE3);
     dsb(DSB_DDR);
 }
@@ -277,7 +308,13 @@ __aicore__ inline void run_draft(const __gm__ DraftArgs &a, int cluster, int rol
 #endif
     join();
 #ifdef __DAV_VEC__
-    if (role == 1 && cluster < 16) draft_rms::resident_draft_rms(pointer<int64_t>(a.main_rms));
+    if (role == 1 && cluster < 16) {
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+        prepare_draft_context(pointer<int64_t>(a.main_rms), cluster);
+#else
+        draft_rms::resident_draft_rms(pointer<int64_t>(a.main_rms));
+#endif
+    }
 #endif
     join();
 #ifdef __DAV_VEC__

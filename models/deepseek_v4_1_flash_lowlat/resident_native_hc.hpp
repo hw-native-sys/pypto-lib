@@ -39,7 +39,17 @@ namespace resident_hc_coeff {
 }
 namespace resident_hc_cached_coeff {
 #define kernel_entry resident_hc_cached_coeff_entry
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+#if defined(DSPARK_RESIDENT_UB_MESH)
+#define DSPARK_RESIDENT_HC_CACHED_PANELS 64
+#else
+#define DSPARK_RESIDENT_HC_CACHED_PANELS 32
+#endif
+#include "kernels/hc_sinkhorn.cpp"
+#undef DSPARK_RESIDENT_HC_CACHED_PANELS
+#else
 #include "resident_native_generated_hc_cached.hpp"
+#endif
 #undef kernel_entry
 }
 #endif

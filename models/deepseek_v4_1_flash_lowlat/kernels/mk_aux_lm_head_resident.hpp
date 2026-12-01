@@ -16,9 +16,11 @@
 #define get_block_num(args) get_block_num()
 #if defined(__DAV_VEC__)
 namespace dsv41::aux::lm_rms {
+#define DSPARK_RESIDENT_LM_RMS
 #define kernel_entry mk_aux_lm_rms
 #include "hc_collapse_rms_quant.cpp"
 #undef kernel_entry
+#undef DSPARK_RESIDENT_LM_RMS
 }
 #endif
 namespace dsv41::aux::lm_projection {
@@ -121,9 +123,17 @@ struct StreamedVocab {
                 if (step == 0 && inner == 0) {
                     if (!banked) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID4);
                     else if (tile >= 2) wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(4 + tile % 2));
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+                    ::pypto_direct::vocab_cube_mad<true>(acc, a, b);
+#else
                     TMATMUL(acc, a, b);
+#endif
                 } else {
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+                    ::pypto_direct::vocab_cube_mad<false>(acc, a, b);
+#else
                     TMATMUL_ACC(acc, acc, a, b);
+#endif
                 }
                 set_flag(PIPE_M, PIPE_MTE1, use);
             }

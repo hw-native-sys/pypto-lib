@@ -78,8 +78,14 @@ __aicore__ inline float compute(
     }
     TEXPANDS(value, 0.0f);
     TADDS(value, value, -total);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    ::pypto_direct::confidence_exp_plus_one(reinterpret_cast<__ubuf__ float *>(value.data()));
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
     TEXP(value, value);
     TADDS(value, value, 1.0f);
+#endif
     TRECIP(value, value);
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);

@@ -60,6 +60,39 @@ static_assert(sizeof(LayerPacket) == 72 && sizeof(SegmentPacket) == 24);
 
 #ifdef __CCE_AICORE__
 #include "kernels/mxfp8_projection_m16.hpp"
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_PYPTO_LEAVES)
+#include "pypto_direct_prepare_embedding.hpp"
+#include "pypto_direct_prepare_target_squares.hpp"
+#include "pypto_direct_confidence_exp_plus_one.hpp"
+#include "pypto_direct_promote_compressed_row.hpp"
+#include "pypto_direct_hc_stream_squares.hpp"
+#include "pypto_direct_hc_projection_sum.hpp"
+#include "pypto_direct_vocab_rank_fold.hpp"
+#include "pypto_direct_lm_head_rms.hpp"
+#include "pypto_direct_engram_hidden_squares.hpp"
+#include "pypto_direct_engram_gate_denominator.hpp"
+#include "pypto_direct_engram_residual.hpp"
+#include "pypto_direct_draft_context_rms.hpp"
+#include "pypto_direct_draft_context_gather.hpp"
+#include "pypto_direct_engram_weighted_dot.hpp"
+#include "pypto_direct_markov_tile_fold.hpp"
+#include "pypto_direct_hc_prepare_first.hpp"
+#include "pypto_direct_hc_prepare_next.hpp"
+#include "pypto_direct_source_score_factors.hpp"
+#include "pypto_direct_source_latent_squares.hpp"
+#include "pypto_direct_source_index_squares.hpp"
+#include "pypto_direct_source_latent_normalize.hpp"
+#include "pypto_direct_source_index_normalize.hpp"
+#include "pypto_direct_draft_embedding_publish.hpp"
+#include "pypto_direct_markov_predecessor_copy.hpp"
+#include "pypto_direct_markov_tail16.hpp"
+#include "pypto_direct_markov_tail32.hpp"
+#endif
+#if defined(__DAV_CUBE__) && defined(DSPARK_RESIDENT_PYPTO_LEAVES)
+#include "pypto_direct_vocab_cube_mad.hpp"
+#include "pypto_direct_source_cube_mad.hpp"
+#include "pypto_direct_hc_linear_mad.hpp"
+#endif
 #include "resident_native_hc.hpp"
 #include "resident_native_prepare.hpp"
 #define MK2_NATIVE

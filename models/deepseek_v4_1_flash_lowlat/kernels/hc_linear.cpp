@@ -115,8 +115,13 @@ __aicore__ inline void project(__gm__ int64_t* args, int workers, int l1_base, i
                 TEXTRACT(right, b, kb * K_TILE, 0);
                 set_flag(PIPE_MTE1, PIPE_M, inner_event);
                 wait_flag(PIPE_MTE1, PIPE_M, inner_event);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+                if (step == 0 && kb == 0) ::pypto_direct::hc_linear_mad<true>(acc, left, right);
+                else ::pypto_direct::hc_linear_mad<false>(acc, left, right);
+#else
                 if (step == 0 && kb == 0) TMATMUL(acc, left, right);
                 else TMATMUL_ACC(acc, acc, left, right);
+#endif
                 set_flag(PIPE_M, PIPE_MTE1, inner_event);
             }
             if (step + 2 < K_SPLIT / K_L1_TILE) {

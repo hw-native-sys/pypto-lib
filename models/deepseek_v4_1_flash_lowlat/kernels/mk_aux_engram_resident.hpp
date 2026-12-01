@@ -260,10 +260,22 @@ __aicore__ inline void dot(const __gm__ EngramArgs &a, int item)
     TCVT(key, raw, RoundMode::CAST_NONE);
     TMUL(work, key, key);
     const float key_square = sum_columns<Band>(Work, Sums);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    ::pypto_direct::engram_weighted_dot((__ubuf__ float*)slice.data(), (__ubuf__ float*)gain.data(),
+                                        (__ubuf__ float*)key.data(), (__ubuf__ float*)work.data());
+    // The column reduction reads the product through a separate VF.
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
     TMUL(work, slice, gain);
     TMUL(work, work, key);
+#endif
     const float product = sum_columns<Band>(Work, Sums);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    ::pypto_direct::engram_hidden_squares((__ubuf__ float*)hidden.data(), (__ubuf__ float*)xsq.data());
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
     square_hidden(hidden.data(), xsq.data());
+#endif
     const float hidden_square = sum_columns<Step>(Work, Sums);
     const uint32_t kbits = __builtin_bit_cast(uint32_t, key_square);
     const uint32_t dbits = __builtin_bit_cast(uint32_t, product);
@@ -307,8 +319,15 @@ __aicore__ inline void gate(const __gm__ EngramArgs& a, Epoch epoch, int item, b
         TMAXS(key_norm, key_norm, Eps);
         TSQRT(key_norm, key_norm);
         if (dot >= 0.0f) TNEG(key_norm, key_norm);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+        // The prefix, denominator and reciprocal share key_norm across VFs.
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+        ::pypto_direct::engram_gate_denominator((__ubuf__ float*)key_norm.data());
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#else
         TEXP(key_norm, key_norm);
         TADDS(key_norm, key_norm, 1.0f);
+#endif
         TRECIP(hidden_norm, key_norm);
     } else {
         TEXPANDS(hidden_norm, 0.0f);
@@ -350,14 +369,22 @@ __aicore__ inline void apply(const __gm__ EngramArgs &a, Epoch epoch, int worker
     TLOAD<TLoadL2Hint::NotAllocDrop>(payload, wire);
     PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
     TCVT(decoded, payload, RoundMode::CAST_NONE);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    // Each generated residual VF reads the decoded band.
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
     for (int channel = 0; channel < Streams; ++channel) {
         TASSIGN(input, channel * RowBytes);
         const auto gate_bits = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t*>(gates + 16 * channel), 0);
         const auto gate = __builtin_bit_cast(float, static_cast<uint32_t>(gate_bits));
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+        ::pypto_direct::engram_residual((__ubuf__ float*)input.data(), (__ubuf__ float*)decoded.data(), gate);
+#else
         TMULS(update, decoded, gate);
         TADD(update, update, input);
         TCVT(payload, update, RoundMode::CAST_RINT);
         TCVT(input, payload, RoundMode::CAST_NONE);
+#endif
     }
     PtoSetWaitFlag<PIPE_V, PIPE_MTE3>();
     TSTORE(output, hidden);

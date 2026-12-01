@@ -96,8 +96,15 @@ __aicore__ inline VocabWinner fold_vocab_row(__gm__ int64_t* packet, int row = 0
     TLOAD(ids, in_ids);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#ifdef DSPARK_RESIDENT_PYPTO_LEAVES
+    static_assert(VocabWorkers * sizeof(float) == ::pypto_direct::vocab_rank_fold_offsets[1]);
+    static_assert(512 == ::pypto_direct::vocab_rank_fold_offsets[2]);
+    static_assert(576 == ::pypto_direct::vocab_rank_fold_offsets[3]);
+    ::pypto_direct::vocab_rank_fold((__ubuf__ float*)scores.data());
+#else
     argmax_values<false>((__ubuf__ float*)scores.data(), nullptr, (__ubuf__ int32_t*)ids.data(),
                          (__ubuf__ float*)score.data(), (__ubuf__ int32_t*)token.data(), 0, VocabWorkers);
+#endif
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
     return {score.GetValue(0), token.GetValue(0)};
