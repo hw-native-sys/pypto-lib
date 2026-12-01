@@ -393,6 +393,7 @@ def _quant_o_vf_schedule(
     scales: pl.Out[pl.Tensor[[LOCAL_O_GROUPS, O_IN_SCALE_COLS], pl.FP8E8M0]],
     active_rows: pl.Scalar[pl.INT32],
     padded_rows: pl.Scalar[pl.INDEX],
+    full_grid: pl.constexpr = False,
 ):
     """Inverse-rotate BF16 tails and produce grouped MXFP8 payload and scales."""
     scale_block_rows = padded_rows // O_QUANT_SCALE_BLOCK
@@ -402,6 +403,8 @@ def _quant_o_vf_schedule(
     scale_stride = O_QUANT_HEADS_PER_GROUP * O_QUANT_SCALE_COLS
     scale_view = pl.reshape(scales, [LOCAL_O_GROUPS * pl.tensor.dim(scales, 1) // scale_stride, scale_stride])
     workers = pl.system.available_aiv_count()
+    if not full_grid:
+        workers = pl.cast(pl.max(1, pl.min(O_QUANT_HEADS, workers)), pl.INT32)
     with pl.spmd(workers, name_hint="quant_o_vf_pypto") as published:
         worker = pl.tile.get_block_idx()
         worker_count = pl.tile.get_block_num()
@@ -563,29 +566,31 @@ def quant_o_vf_pypto(
     scales: pl.Out[pl.Tensor[[LOCAL_O_GROUPS, O_IN_SCALE_COLS], pl.FP8E8M0]],
     active_rows: pl.Scalar[pl.INT32],
     padded_rows: pl.Scalar[pl.INDEX],
+    full_grid: pl.constexpr = False,
 ):
     """Inverse-rotate BF16 tails and produce grouped MXFP8 payload and scales."""
-    # The kernel bounds its prefetch groups using the active rows.
     full_rows = padded_rows
+    if not full_grid:
+        full_rows = pl.min(pl.cast(active_rows, pl.INDEX), padded_rows)
     if padded_rows <= O_QUANT_ROW_TILE:
         published = _quant_o_vf_schedule(
-            O_QUANT_ROW_TILE, 0, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_ROW_TILE, 0, attended, cosine, sine, payload, scales, active_rows, padded_rows, full_grid=full_grid,
         )
     elif full_rows >= 8 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
-            O_QUANT_PREFETCH_ROW_TILE, 8, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_PREFETCH_ROW_TILE, 8, attended, cosine, sine, payload, scales, active_rows, padded_rows, full_grid=full_grid,
         )
     elif full_rows >= 6 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
-            O_QUANT_PREFETCH_ROW_TILE, 6, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_PREFETCH_ROW_TILE, 6, attended, cosine, sine, payload, scales, active_rows, padded_rows, full_grid=full_grid,
         )
     elif full_rows >= 5 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
-            O_QUANT_PREFETCH_ROW_TILE, 5, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_PREFETCH_ROW_TILE, 5, attended, cosine, sine, payload, scales, active_rows, padded_rows, full_grid=full_grid,
         )
     else:
         published = _quant_o_vf_schedule(
-            O_QUANT_PREFETCH_ROW_TILE, 4, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_PREFETCH_ROW_TILE, 4, attended, cosine, sine, payload, scales, active_rows, padded_rows, full_grid=full_grid,
         )
     return published
 
@@ -690,6 +695,7 @@ def _o_proj_a_mixed(
     n_tile: pl.constexpr,
     k_tile: pl.constexpr,
     max_workers: pl.constexpr,
+    full_grid: pl.constexpr = False,
 ):
     scales = pl.reshape(output_scale, [padded_rows // 16, output_width // 2])
     # Each packed scale band holds 16 rows or columns and 128 E8M0 codes per row or column.
@@ -698,7 +704,7 @@ def _o_proj_a_mixed(
     w: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = weight[:, :, :]
     panels = output_width // n_tile
     workers = pl.system.available_cluster_count()
-    if max_workers < 32:
+    if not full_grid:
         workers = pl.max(1, pl.min(panels, pl.min(workers, max_workers)))
     for worker in pl.spmd(workers, name_hint="proj_o_a_quant", optimizations=[pl.cross_core_slot(slot_num=1)]):
         for panel in pl.range(worker, panels, pl.tile.get_block_num()):
@@ -1604,6 +1610,7 @@ def o_proj_hc_post(
     ob_n_tile: pl.constexpr,
     ob_k_tile: pl.constexpr,
     max_workers: pl.constexpr,
+    full_grid: pl.constexpr = False,
 ):
     """Project attention output and return the fused HC-post output and completion task."""
     total_rows = pl.tensor.dim(output, 0)
@@ -1615,7 +1622,7 @@ def o_proj_hc_post(
     ob_padded_rows = pl.max(padded_rows, ob_rows)
     payload_all = pl.create_tensor([LOCAL_O_GROUPS * padded_rows, O_GROUP_IN], dtype=pl.FP8E4M3FN)
     scales_all = pl.create_tensor([LOCAL_O_GROUPS, padded_rows * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
-    quant_o_vf_pypto(attn_out, rope_cos, rope_sin, payload_all, scales_all, tokens, padded_rows)
+    quant_o_vf_pypto(attn_out, rope_cos, rope_sin, payload_all, scales_all, tokens, padded_rows, full_grid=full_grid)
     payload = pl.create_tensor([ob_padded_rows, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     activation_scale = pl.create_tensor([1, ob_padded_rows * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
     if oa_m_tile == PREFILL_O_M_TILE:
@@ -1663,11 +1670,11 @@ def o_proj_hc_post(
     else:
         payload, activation_scale = _o_proj_a_mixed(
             payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
-            LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
+            LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers, full_grid=full_grid,
         )
     ob_tasks = ((total_rows + ob_m_tile - 1) // ob_m_tile) * (D // ob_n_tile)
     ob_workers = pl.system.available_cluster_count()
-    if max_workers < 32:
+    if not full_grid:
         ob_workers = pl.max(1, pl.min(ob_tasks, pl.min(ob_workers, max_workers)))
     output, ready = o_proj_b_hc_post(
         payload, wo_b, activation_scale, wo_b_scale,
@@ -1787,7 +1794,7 @@ def o_proj_hc_post_validation(
         rope_cos, rope_sin,
         residual, post_mix, residual_mix,
         output,
-        num_tokens, oa_m_tile, O_A_N_TILE, O_A_K_TILE, ob_m_tile, O_B_N_TILE, O_B_K_TILE, max_workers,
+        num_tokens, oa_m_tile, O_A_N_TILE, O_A_K_TILE, ob_m_tile, O_B_N_TILE, O_B_K_TILE, max_workers, full_grid=False,
     )
     return output
 

@@ -173,7 +173,7 @@ def prefill_c1a_full(
     post_mix = pl.create_tensor([q_capacity, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([q_capacity, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_head_norm(hc_input, hc_pre_mix, w_attn_norm, kv_hidden, worker_limit=64)
-    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64)
+    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64, full_grid=False)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, hc_next_pre_mix, post_mix, residual_mix)
     zero_bf16_padding(kv_hidden, kv_token_count)
     pool_written = pl.array.create(1, pl.TASK_ID)
@@ -182,13 +182,13 @@ def prefill_c1a_full(
         kv_capacity = pl.tensor.dim(kv_hidden, 0)
         kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
         kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256,
+            kv_hidden, kv_token_count, row_tile=256, full_grid=False,
         )
         kv_proj(
             kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS, full_grid=False,
         )
-        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count, full_grid=False)
         if publish_compressed:
             prefill_publish_decoder(
                 kv_hidden, w_compressor_kv, w_compressor_norm, w_index_k, w_index_norm,
@@ -222,7 +222,7 @@ def prefill_c1a_full(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, 256, 256, 64, 24, 128, 256, 128, 20,
+                active, 256, 256, 64, 24, 128, 256, 128, 20, full_grid=False,
             )
             attn_out = pl.create_tensor([q_input_payload_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             _index_ready = prefill_indexer(
@@ -241,7 +241,7 @@ def prefill_c1a_full(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
                 residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS, full_grid=False,
             )
 
             # Bound outstanding projection and index work across consecutive chunks.
@@ -547,7 +547,7 @@ def prefill_c1a_full_cp(
     post_mix = pl.create_tensor([q_capacity, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([q_capacity, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_head_norm(hc_input, hc_pre_mix, w_attn_norm, q_hidden, worker_limit=64)
-    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64)
+    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64, full_grid=False)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, hc_next_pre_mix, post_mix, residual_mix)
     zero_bf16_padding(q_hidden, q_token_count)
     kv_hidden, gathered = prefill_cp_input_allgather(
@@ -565,13 +565,13 @@ def prefill_c1a_full_cp(
             for row in pl.range(worker, kv_token_count, WORKER_TILE):
                 kv_projection[row : row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
         kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256,
+            kv_hidden, kv_token_count, row_tile=256, full_grid=False,
         )
         kv_proj(
             kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS, full_grid=False,
         )
-        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count, full_grid=False)
         compressed_ready = gathered
         if publish_compressed:
             compressed_ready = prefill_publish_decoder(
@@ -613,7 +613,7 @@ def prefill_c1a_full_cp(
                     compressed_lens_value = pl.read(q_compressed_lens, [start + row])
                     pl.write(chunk_compressed_lens, [row], compressed_lens_value)
             q_input_payload, q_input_scales, q_input_payload_padded_rows = qkv_quant(
-                chunk_hidden, active, row_tile=256,
+                chunk_hidden, active, row_tile=256, full_grid=False,
             )
             qb_payload, qb_scales = q_proj_rope(
                 q_input_payload, q_input_scales,
@@ -621,7 +621,7 @@ def prefill_c1a_full_cp(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, 256, 256, 64, 24, 128, 256, 128, 24,
+                active, 256, 256, 64, 24, 128, 256, 128, 24, full_grid=False,
             )
             attn_out = pl.create_tensor([chunk_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             index_inputs_ready = pl.system.task_dummy(deps=[stage_tid, compressed_ready])
@@ -641,7 +641,7 @@ def prefill_c1a_full_cp(
                 attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
                 residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS, full_grid=False,
             )
 
             with pl.spmd(WORKER_TILE, name_hint="prefill_c1a_full_cp_collect", deps=[projection_done]) as collect_tid:

@@ -25,7 +25,7 @@ from qkv_proj_rope import (
     qkv_quant, q_proj_rope, kv_proj, window_publish,
 )
 from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post
-from sparse_attention import attend_reused_cache, reuse_gather_workspace
+from sparse_attention import attend_compressed_cache, allocate_gather_workspace
 
 
 
@@ -79,11 +79,12 @@ def decode_c1a_reuse(
     num_tokens: pl.Scalar[pl.INT32],
     gather_workspace: pl.Tensor,
     gather_mode: pl.Scalar[pl.INT32],
+    full_grid: pl.constexpr = False,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     hc_head_norm(x_hc, pre_mix, attn_norm_weight, x_norm, worker_limit=64)
-    inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64)
+    inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64, full_grid=full_grid)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
@@ -91,7 +92,7 @@ def decode_c1a_reuse(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
+    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE, full_grid=full_grid)
     q_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
@@ -99,27 +100,27 @@ def decode_c1a_reuse(
         rope_cos, rope_sin,
         qr, query,
         num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
-        DECODE_Q_M_TILE, 256, 128, 32,
+        DECODE_Q_M_TILE, 256, 128, 32, full_grid=full_grid,
     )
     kv_proj(
         proj_payload, proj_scales,
         wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True, full_grid=full_grid,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens,
+        num_tokens, full_grid=full_grid,
     )
     attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    attend_reused_cache(
+    attend_compressed_cache(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, attn_out, num_tokens, gather_workspace, gather_mode,
+        attn_sink, attn_out, num_tokens, gather_workspace, gather_mode, INDEX_TOPK, full_grid=full_grid,
     )
     o_proj_hc_post(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS, full_grid=full_grid,
     )
     return output
 
@@ -160,8 +161,8 @@ def l2_decode_c1a_reuse(
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     compressed_cache.bind_dynamic(0, CMP_BLOCKS_DYN)
     compressed_cache.bind_dynamic(1, CACHE_ROWS_DYN)
-    gather_workspace, gather_mode = reuse_gather_workspace(
-        num_tokens, pl.tensor.dim(compressed_cache, 0), pl.tensor.dim(compressed_cache, 1),
+    gather_workspace, gather_mode = allocate_gather_workspace(
+        num_tokens, pl.tensor.dim(compressed_cache, 0), pl.tensor.dim(compressed_cache, 1), INDEX_TOPK, full_grid=False,
     )
     return decode_c1a_reuse(
         x_hc, pre_mix,
@@ -177,7 +178,7 @@ def l2_decode_c1a_reuse(
         window_cache, compressed_cache,
         compressed_indices,
         output, next_pre_mix,
-        num_tokens, gather_workspace, gather_mode,
+        num_tokens, gather_workspace, gather_mode, full_grid=False,
     )
 
 

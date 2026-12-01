@@ -662,6 +662,7 @@ def attend_window(
     sink: pl.Tensor,
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    full_grid: pl.constexpr = False,
 ):
     """Run one mixed-core SWA task over the active query rows."""
     rows = pl.tensor.dim(window, 0) * WINDOW_KEYS
@@ -670,6 +671,9 @@ def attend_window(
     flat_output = pl.reshape(output, [pl.tensor.dim(output, 0) * LOCAL_H, HEAD_DIM])
     sink_row = pl.reshape(sink, [1, LOCAL_H])
     workers = pl.system.available_cluster_count()
+    if not full_grid:
+        waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
+        workers = pl.cast(pl.min(workers, pl.max(1, (num_tokens + waves - 1) // waves)), pl.INT32)
     with pl.spmd(workers, name_hint="sparse_swa_fused") as attended:
         _sparse_swa_group(flat_query, indices, flat_window, sink_row, flat_output, num_tokens, workers)
     return attended
@@ -689,21 +693,35 @@ def gather_sparse_attention(
 ):
     """Select the window-only or compressed schedule using the caller's key count."""
     if compressed_keys == 0:
-        attended = attend_window(query, window_indices, window, sink, output, num_tokens)
+        attended = attend_window(query, window_indices, window, sink, output, num_tokens, full_grid=False)
     else:
-        attended = _attend_compressed(
-            query, window_indices, window, compressed_indices, compressed, sink, output, num_tokens, compressed_keys,
+        workspace, mode = allocate_gather_workspace(
+            num_tokens, pl.tensor.dim(compressed, 0), pl.tensor.dim(compressed, 1), compressed_keys, full_grid=False,
+        )
+        attended = attend_compressed_cache(
+            query[:num_tokens, :], window_indices[:num_tokens, :], window,
+            compressed_indices[:num_tokens, :], compressed, sink, output[:num_tokens, :],
+            num_tokens, workspace, mode, compressed_keys, full_grid=False,
         )
     return attended
 
 
 @pl.jit.inline(auto_scope=False)
-def reuse_gather_workspace(
-    num_tokens: pl.Scalar[pl.INT32], pages: pl.Scalar[pl.INDEX], page_rows: pl.Scalar[pl.INDEX],
-):
-    """Size temporary storage once from the live workload before recording attention."""
+def gather_workers(num_tokens: pl.Scalar[pl.INT32], full_grid: pl.constexpr):
     workers = pl.system.available_cluster_count()
-    parts = (WINDOW_KEYS + INDEX_TOPK) // 128
+    if not full_grid:
+        workers = pl.cast(pl.max(1, pl.min(num_tokens, pl.min(SPARSE_VF_WORKER_TILE, workers))), pl.INT32)
+    return workers
+
+
+@pl.jit.inline(auto_scope=False)
+def allocate_gather_workspace(
+    num_tokens: pl.Scalar[pl.INT32], pages: pl.Scalar[pl.INDEX], page_rows: pl.Scalar[pl.INDEX],
+    compressed_keys: pl.constexpr, full_grid: pl.constexpr,
+):
+    """Choose the gather schedule and allocate only its scratch space."""
+    workers = gather_workers(num_tokens, full_grid)
+    parts = (WINDOW_KEYS + compressed_keys) // 128
     whole_tiles = ((num_tokens + workers - 1) // workers) * parts
     split_tiles = (num_tokens * parts + workers - 1) // workers
     page_rows = pl.max(1, page_rows)
@@ -713,7 +731,7 @@ def reuse_gather_workspace(
     if num_tokens > workers and whole_tiles - split_tiles >= 3:
         mode = pl.cast(1, pl.INT32)
         size = pl.cast(2 * workers * (64 * (HEAD_DIM + 2) + 1), pl.INDEX)
-    elif num_tokens >= SPARSE_VF_WORKER_TILE and (num_tokens >= INDEX_TOPK or pages <= batch_pages + 1):
+    elif compressed_keys == INDEX_TOPK and num_tokens >= pl.max(SPARSE_VF_WORKER_TILE, workers) and (num_tokens >= INDEX_TOPK or pages <= batch_pages + 1):
         mode = pl.cast(2, pl.INT32)
         size = pl.cast(workers * (128 + ((whole_tiles + 127) // 128) * 128), pl.INDEX)
     workspace = pl.create_tensor([size], dtype=pl.FP32)
@@ -721,89 +739,50 @@ def reuse_gather_workspace(
 
 
 @pl.jit.inline(auto_scope=False)
-def attend_reused_cache(
-    query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor, compressed_indices: pl.Tensor,
-    compressed: pl.Tensor, sink: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-    workspace: pl.Tensor, mode: pl.Scalar[pl.INT32],
-):
-    workers = pl.system.available_cluster_count()
+def clear_gather_flags(workspace: pl.Tensor, workers: pl.Scalar[pl.INT32]):
+    """Initialize the completion flags used by the split-query reduction."""
     flat = pl.reshape(workspace, [1, pl.tensor.dim(workspace, 0)])
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="reuse_gather_reset") as ready:
-        if mode == 1:
-            flags = pl.tile.full([1, 2 * SPARSE_VF_WORKER_TILE], dtype=pl.FP32, value=0.0)
-            flags = pl.tile.set_validshape(flags, 1, 2 * workers)
-            pl.store(flags, [0, 2 * workers * 64 * (HEAD_DIM + 2)], flat)
-    with pl.spmd(workers, name_hint="reuse_gather", sync_start=True, deps=[ready]) as attended:
-        _gather_compact_sparse_vf_rows(
-            output, query, sink, window, compressed, window_indices, compressed_indices,
-            workspace, num_tokens, LOCAL_H, WINDOW_KEYS, INDEX_TOPK, mode, cache_mode=INDEX_TOPK,
-        )
-    return attended
+    count = 2 * workers
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_gather_reset") as ready:
+        flags = pl.tile.full([1, 64], dtype=pl.FP32, value=0.0)
+        for column in pl.range(0, count, 64):
+            valid = pl.tile.set_validshape(flags, 1, pl.min(64, count - column))
+            pl.store(valid, [0, count * 64 * (HEAD_DIM + 2) + column], flat)
+    return ready
 
 
 @pl.jit.inline(auto_scope=False)
-def _attend_compressed(
-    query: pl.Tensor,
-    window_indices: pl.Tensor,
-    window: pl.Tensor,
-    compressed_indices: pl.Tensor,
-    compressed: pl.Tensor,
-    sink: pl.Tensor,
-    output: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    compressed_keys: pl.constexpr,
+def attend_compressed_cache(
+    query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor, compressed_indices: pl.Tensor,
+    compressed: pl.Tensor, sink: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    workspace: pl.Tensor, mode: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr, full_grid: pl.constexpr,
 ):
-    """Attend to the packed window and compressed cache with both Vector lanes."""
-    query = query[:num_tokens, :]
-    active_output = output[:num_tokens, :]
-    window_indices = window_indices[:num_tokens, :]
-    compressed_indices = compressed_indices[:num_tokens, :]
-    workers = pl.max(1, pl.min(num_tokens, SPARSE_VF_WORKER_TILE))
-    workers = pl.min(workers, pl.system.available_cluster_count())
-    parts = (WINDOW_KEYS + compressed_keys) // 128
-    whole_tiles = ((num_tokens + workers - 1) // workers) * parts
-    balanced_tiles = (num_tokens * parts + workers - 1) // workers
-    balanced = pl.cast(0, pl.INT32)
-    if num_tokens > workers:
-        if whole_tiles - balanced_tiles >= 3:
-            balanced = pl.cast(1, pl.INT32)
-    slots = pl.max(1, 2 * workers * balanced)
-    partials_size = slots * 64 * (HEAD_DIM + 2) + 2 * workers
-    partials = pl.create_tensor([partials_size], dtype=pl.FP32)
-    # For a short batch, a large physical pool can already supply a full
-    # selection for every query. Keep the ordinary gather image in that case.
-    page_rows = pl.max(1, pl.tensor.dim(compressed, 1))
-    batch_pages = (num_tokens + page_rows - 1) // page_rows
-    plan_pool = num_tokens >= INDEX_TOPK or pl.tensor.dim(compressed, 0) <= batch_pages + 1
-    if balanced != 0:
-        ready_offset = 2 * workers * 64 * (HEAD_DIM + 2)
-        flat_partials = pl.reshape(partials, [1, partials_size])
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_gather_reset") as reset:
-            flags = pl.tile.full([1, 2 * SPARSE_VF_WORKER_TILE], dtype=pl.FP32, value=0.0)
-            flags = pl.tile.set_validshape(flags, 1, 2 * workers)
-            pl.store(flags, [0, ready_offset], flat_partials)
-        with pl.spmd(workers, name_hint="sparse_gather_vf", sync_start=True, deps=[reset]) as attended:
-            _gather_sparse_vf_rows(
-                active_output, query, sink, window, compressed,
-                window_indices, compressed_indices, partials, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys,
-                balanced, cache_mode=compressed_keys,
+    workers = gather_workers(num_tokens, full_grid)
+    if full_grid:
+        # A captured submit has one launch spec. Only mode 1 consumes completion flags.
+        with pl.spmd(workers, name_hint="reuse_gather", sync_start=True) as attended:
+            _gather_compact_sparse_vf_rows(
+                output, query, sink, window, compressed, window_indices, compressed_indices,
+                workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
             )
-    elif compressed_keys == INDEX_TOPK and num_tokens >= SPARSE_VF_WORKER_TILE and plan_pool:
-        tiles_per_worker = ((num_tokens + workers - 1) // workers) * parts
-        plan_cols = 128 + ((tiles_per_worker + 127) // 128) * 128
-        compact_plan = pl.create_tensor([workers * plan_cols], dtype=pl.INT32)
+    elif mode == 1:
+        ready = clear_gather_flags(workspace, workers)
+        with pl.spmd(workers, name_hint="sparse_gather_vf", sync_start=True, deps=[ready]) as attended:
+            _gather_sparse_vf_rows(
+                output, query, sink, window, compressed, window_indices, compressed_indices,
+                workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
+            )
+    elif mode == 2:
         with pl.spmd(workers, name_hint="sparse_gather_vf") as attended:
             _gather_compact_sparse_vf_rows(
-                active_output, query, sink, window, compressed,
-                window_indices, compressed_indices, compact_plan, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys,
-                pl.cast(2, pl.INT32), cache_mode=compressed_keys,
+                output, query, sink, window, compressed, window_indices, compressed_indices,
+                workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
             )
     else:
         with pl.spmd(workers, name_hint="sparse_gather_vf") as attended:
             _gather_sparse_vf_rows(
-                active_output, query, sink, window, compressed,
-                window_indices, compressed_indices, partials, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys,
-                balanced, cache_mode=compressed_keys,
+                output, query, sink, window, compressed, window_indices, compressed_indices,
+                workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
             )
     return attended
 
@@ -4794,7 +4773,7 @@ def l2_gather_sparse_attention(
         wi = window_indices[start:start + num_tokens, :]
         ci = compressed_indices[start:start + num_tokens, :]
         if compressed_keys == 0:
-            attend_window(q, wi, window, sink, output, num_tokens)
+            attend_window(q, wi, window, sink, output, num_tokens, full_grid=False)
         else:
             gather_sparse_attention(q, wi, window, ci, compressed, sink, output, num_tokens, INDEX_TOPK)
     return output

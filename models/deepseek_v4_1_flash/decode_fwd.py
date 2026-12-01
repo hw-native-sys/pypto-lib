@@ -52,7 +52,7 @@ from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
-from sparse_attention import reuse_gather_workspace
+from sparse_attention import clear_gather_flags, allocate_gather_workspace
 from input_pack import prepare_compressed_lens
 from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 from engram import (
@@ -100,7 +100,7 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
-moe = make_decode_moe(N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS)
+moe = make_decode_moe(N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, full_grid=True)
 MOE_WORKSPACE_BYTES = workspace_bytes(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
 N_LAYERS = M.num_hidden_layers
 C2A_SOURCE_COUNT = 3
@@ -275,7 +275,7 @@ def decode_encoder(
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
-    gather_workspace, gather_mode = reuse_gather_workspace(attention_count, compressed_blocks_per_source, C2A_STORAGE_ROWS)
+    gather_workspace, gather_mode = allocate_gather_workspace(attention_count, compressed_blocks_per_source, C2A_STORAGE_ROWS, INDEX_TOPK, full_grid=True)
     for layer in pl.range(0, 20):
         if has_local_work and (layer == 1 or layer == 14):
             with pl.scope():
@@ -324,7 +324,7 @@ def decode_encoder(
                             base_rope_cos, base_rope_sin,
                             window_slots, window_indices,
                             layer_window_cache,
-                            attention_hidden, attention_pre_mix, attention_count,
+                            attention_hidden, attention_pre_mix, attention_count, full_grid=True,
                         )
                 elif (layer - 2) % 6 == 0:
                     full_source_id = (layer - 2) // 6
@@ -372,6 +372,8 @@ def decode_encoder(
                 else:
                     reuse_source_id = (layer - 2) // 6
                     reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
+                    if gather_mode == 1:
+                        clear_gather_flags(gather_workspace, pl.system.available_cluster_count())
                     with pl.graph("c2a_reuse_attention"):
                         decode_c2a_reuse(
                             x_hc, pre_mix,
@@ -390,7 +392,7 @@ def decode_encoder(
                             layer_window_cache,
                             reuse_compressed_cache,
                             topk_indices,
-                            attention_hidden, attention_pre_mix, attention_count, gather_workspace, gather_mode,
+                            attention_hidden, attention_pre_mix, attention_count, gather_workspace, gather_mode, full_grid=True,
                         )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.
@@ -544,7 +546,7 @@ def decode_decoder(
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
-    gather_workspace, gather_mode = reuse_gather_workspace(attention_count, compressed_blocks_per_source, C1A_STORAGE_ROWS)
+    gather_workspace, gather_mode = allocate_gather_workspace(attention_count, compressed_blocks_per_source, C1A_STORAGE_ROWS, INDEX_TOPK, full_grid=True)
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -643,6 +645,8 @@ def decode_decoder(
                         attention_hidden, attention_pre_mix, attention_count,
                     )
                 else:
+                    if gather_mode == 1:
+                        clear_gather_flags(gather_workspace, pl.system.available_cluster_count())
                     with pl.graph("c1a_reuse_attention"):
                         decode_c1a_reuse(
                             x_hc, pre_mix,
@@ -661,7 +665,7 @@ def decode_decoder(
                             layer_window_cache,
                             layer_compressed_cache,
                             topk_indices,
-                            attention_hidden, attention_pre_mix, attention_count, gather_workspace, gather_mode,
+                            attention_hidden, attention_pre_mix, attention_count, gather_workspace, gather_mode, full_grid=True,
                         )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.

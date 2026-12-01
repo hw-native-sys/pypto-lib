@@ -486,11 +486,18 @@ def l2_decode_fwd_dspark(
     )
 
     # Write draft KV for the accepted context.
-    dspark_kv(
-        target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-        attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin, draft_wkv, draft_wkv_scale,
-        draft_kv_norm_weight, draft_window_cache, DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE,
-    )
+    if DRAFT_CONTEXT_KV_M_TILE == KV_BALANCED_M_TILE and pl.system.available_cluster_count() < 32:
+        dspark_kv(
+            target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
+            attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin, draft_wkv, draft_wkv_scale,
+            draft_kv_norm_weight, draft_window_cache, DRAFT_WEIGHT_BANK_SIZE, PROJ_M_TILE, record_graph=True,
+        )
+    else:
+        dspark_kv(
+            target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
+            attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin, draft_wkv, draft_wkv_scale,
+            draft_kv_norm_weight, draft_window_cache, DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE, record_graph=True,
+        )
     if LM_HEAD_TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
             anchor = pl.read(accepted_counts, [0])

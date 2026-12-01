@@ -85,6 +85,7 @@ def pack_x_hc(
     embed_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     x_hc: pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32],
     hidden_tile: pl.constexpr = HIDDEN_TILE,
+    full_grid: pl.constexpr = False,
 ) -> pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32]:
     """Look up token embeddings and replicate them across the HC lanes."""
     token_count = pl.tensor.dim(input_ids, 0)
@@ -92,7 +93,7 @@ def pack_x_hc(
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
     work_items = token_count * (D // hidden_tile)
     workers = pl.system.available_aiv_count()
-    if work_items < 64:
+    if not full_grid:
         workers = pl.cast(pl.max(1, pl.min(work_items, workers)), pl.INT32)
     for block in pl.spmd(workers, name_hint="pack_x_hc"):
         for work_idx in pl.range(block, work_items, pl.tile.get_block_num()):

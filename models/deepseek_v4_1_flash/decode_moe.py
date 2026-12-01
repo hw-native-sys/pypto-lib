@@ -271,7 +271,7 @@ def split_moe(
     residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
     x_norm = pl.create_tensor([t, D], dtype=pl.BF16)
     inv_rms, partials = hc_pre_moe(
-        x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE,
+        x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE, full_grid=False,
     )
     hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
 
@@ -335,7 +335,7 @@ def split_moe(
     return x_next
 
 
-def make_decode_moe(local_experts, topk, packed_routed_weights=False):
+def make_decode_moe(local_experts, topk, packed_routed_weights=False, full_grid=False):
     """Wire HC and routing to the fused experts specialized for this entry."""
     # On the four-local-expert EP8 drafter, six rows of HC collapse share each AIV tile.
     collapse_row_tile = 6 if (EP_SIZE, MOE_TOKENS, topk, local_experts) == (8, 384, 3, 4) else PRE_NORM_STORE_T_TILE
@@ -384,7 +384,7 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
         residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
         x_norm = pl.create_tensor([t, D], dtype=pl.BF16)
         inv_rms, partials = hc_pre_moe(
-            x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, collapse_row_tile,
+            x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, collapse_row_tile, full_grid=full_grid,
         )
         hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
 
@@ -394,7 +394,7 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
             weights = pl.create_tensor([t, topk], dtype=pl.FP32)
             route_tokens(
                 x_norm, gate_weight, correction_bias, num_tokens,
-                indices, weights, n_experts=EP_SIZE * local_experts, topk=topk, full_grid=True,
+                indices, weights, n_experts=EP_SIZE * local_experts, topk=topk, full_grid=full_grid,
             )
             if BALANCED_ROUTING:
                 dispatch_indices = force_topk

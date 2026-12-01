@@ -316,7 +316,7 @@ def hc_sinkhorn(
 
 
 @pl.jit.inline
-def hc_project(x_hc: pl.Tensor, function: pl.Tensor, rms_worker_limit: pl.constexpr):
+def hc_project(x_hc: pl.Tensor, function: pl.Tensor, rms_worker_limit: pl.constexpr, full_grid: pl.constexpr = False):
     """Compute FP32 inverse RMS and split-K HC projection coefficients."""
     t_dim = pl.tensor.dim(x_hc, 0)
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
@@ -344,7 +344,7 @@ def hc_project(x_hc: pl.Tensor, function: pl.Tensor, rms_worker_limit: pl.conste
                 pl.rsqrt(rms_arg, high_precision=True), [T_TILE, 1]
             )
 
-    partials = hc_linear(x_hc, function, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
+    partials = hc_linear(x_hc, function, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE, full_grid=full_grid)
     return inv_rms, partials
 
 
@@ -352,6 +352,7 @@ def hc_project(x_hc: pl.Tensor, function: pl.Tensor, rms_worker_limit: pl.conste
 def hc_linear(
     x_hc: pl.Tensor, function: pl.Tensor, row_tile: pl.constexpr,
     k_tile: pl.constexpr,
+    full_grid: pl.constexpr = False,
 ):
     """Project HC coefficients in FP32 split-K tiles."""
     t_dim = pl.tensor.dim(x_hc, 0)
@@ -360,8 +361,7 @@ def hc_linear(
     mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
     tasks = ((t_dim + row_tile - 1) // row_tile) * LINEAR_OK
     workers = pl.system.available_cluster_count()
-    # Fixed decode slabs use the allocation width so the launch can be replayed.
-    if x_hc.shape[0] != MOE_TOKENS:
+    if not full_grid:
         workers = pl.cast(pl.min(tasks, workers), pl.INT32)
     for worker in pl.spmd(workers, name_hint="hc_linear"):
         for task in pl.range(worker, tasks, pl.tile.get_block_num()):
@@ -592,6 +592,7 @@ def hc_pre_moe(
     x_hc: pl.Tensor, pre_mix: pl.Tensor, norm_weight: pl.Tensor, output: pl.Tensor,
     collapsed: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], function: pl.Tensor,
     collapse_row_tile: pl.constexpr = PRE_NORM_STORE_T_TILE,
+    full_grid: pl.constexpr = False,
 ):
     """Collapse HC streams for routing and project their normalized coefficients."""
     tokens = pl.tensor.dim(x_hc, 0)
@@ -600,7 +601,7 @@ def hc_pre_moe(
         x_hc, pre_mix, output, norm_weight, collapsed, active, 64, collapse_row_tile,
         outputs=_NORM_COLLAPSED_AND_INV_RMS,
     )
-    partials = hc_linear(x_hc, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE)
+    partials = hc_linear(x_hc, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE, full_grid=full_grid)
     return inv_rms, partials
 
 
@@ -857,7 +858,7 @@ def l2_hc_pre(
     pre_mix.bind_dynamic(0, T_DYN)
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
-    inv_rms, partials = hc_project(x_hc, function, rms_worker_limit=64)
+    inv_rms, partials = hc_project(x_hc, function, rms_worker_limit=64, full_grid=False)
     hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix)
     hc_head(x_hc, incoming_pre_mix, output, worker_limit=64)
     return output
