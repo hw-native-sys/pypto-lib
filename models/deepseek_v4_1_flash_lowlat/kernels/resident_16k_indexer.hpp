@@ -383,6 +383,10 @@ __tf__ __aicore__ inline void rank_scores(
                 vsts(part, b, offset, NORM_B32, full);
             }
         }
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+        // Callers reload the canonical output after this final copy VF.
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
     }
 }
 
@@ -585,9 +589,15 @@ __aicore__ inline void score_long(
         wait_flag(PIPE_S, PIPE_V, EVENT_ID1);
         pack_long_scores(sort.records.data(), scores.data(), blocks.data());
         const int next = tile + StagingLanes;
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+        // Coarse reduction and sorting also read the records when staging ends.
+        PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
         if (next < end) {
+#ifndef DSPARK_RESIDENT_RETIRE_LONG_SCORES
             set_flag(PIPE_V, PIPE_S, EVENT_ID0);
             wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+#endif
             keys.stage(next, slot);
         }
         if (coarse) {
@@ -603,6 +613,10 @@ __aicore__ inline void score_long(
         TASSIGN(run, RunsUb + (tile - begin) * LongKeys * sizeof(uint32_t));
         copy_ranked(sort.records.data(), sort.a.data(), run.data(), LongKeys);
     }
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+    // The final move or sort consumes the runs written by the tile loop.
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
     const int width = sort_width((end - begin) * LongKeys);
     ScoreRecords output;
     TASSIGN(output, TileSortUb);
@@ -878,6 +892,9 @@ __aicore__ inline void merge_long_prefix(__gm__ int64_t* args, const __gm__ Mesh
             if (pending == 0) break;
 
             copy_ranked(sort.records.data(), sort.a.data(), retained.data(), Top);
+#ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
+            PtoSetWaitFlag<PIPE_V, PIPE_S>();
+#endif
             Tile<TileType::Vec, uint32_t, 1, Top> prefix, saved;
             TASSIGN(prefix, 0);
             TASSIGN(saved, RetainedUb);

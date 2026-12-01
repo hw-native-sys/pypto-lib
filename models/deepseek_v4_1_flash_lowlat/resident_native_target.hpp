@@ -161,11 +161,16 @@ __aicore__ inline void target_head_with_draft(const __gm__ dsv41::aux::LmHeadArg
     if (role == 2 && draft) draft_exchange(*pointer<const DraftArgs>(draft), block);
 #endif
     resident::join();
+    constexpr int DraftRmsUbFree = 15;
+    const bool draft_rms_block = draft && block >= 16 && block < 22;
 #ifdef __DAV_VEC__
-    if (draft && role == 2 && block >= 16 && block < 22) {
+    if (role == 2 && draft_rms_block) {
         const auto &a = *pointer<const DraftArgs>(draft);
         draft_rms_ahead::resident_draft_rms_ahead(pointer<int64_t>(a.main_rms_all));
+        set_intra_block(PIPE_S, DraftRmsUbFree);
     }
+#elif defined(__DAV_CUBE__)
+    if (draft_rms_block) wait_intra_block(PIPE_S, DraftRmsUbFree + dsv41::LaneEventOffset);
 #endif
     if (slabs) lm_projection::run_streamed<true, true>(pointer<int64_t>(head.projection), true, slabs);
     else lm_projection::run_streamed<false, false>(pointer<int64_t>(head.projection), true, 0);
