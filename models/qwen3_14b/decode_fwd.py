@@ -670,9 +670,8 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
         cast_tids = pl.array.create(K_SPLITS_MLP, pl.TASK_ID)
         out_tids = pl.array.create(K_SPLITS_MLP, pl.TASK_ID)
 
-        output_ready = pl.system.task_dummy(deps=[attn_done_tid, mlp_out_seed_tid])
         attn_proj_fp32 = _full_output_projection(
-            attn_out, wo, layer_hidden_base, attn_proj_fp32, output_ready, out_tids,
+            attn_out, wo, layer_hidden_base, attn_proj_fp32, attn_done_tid, out_tids,
         )
 
         # Tiled residual + BF16 cast.
