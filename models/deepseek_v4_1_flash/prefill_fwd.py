@@ -1838,8 +1838,16 @@ def prepare_prefill_inputs(
     return values
 
 
-def build_tensor_specs(args=None, *, dspark=False):
-    """Build independent per-DP batches for the target and drafter smoke fixture."""
+def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_len: int | None = None):
+    """Build independent per-DP batches for target or DSpark prefill.
+
+    A single call keeps only the packed MoE weights resident. Benchmarks also share fixed weights and cache pages.
+    For other prepared workers, pass ``retain_caches=True`` to continue the same requests or ``False``
+    to reuse weights across independent host snapshots. Each chunk supplies its own embeddings and metadata.
+    Reuse the same per-request ``max_seq_len`` for the worker's lifetime. It defaults to the chunk capacity
+    for prepared workers, and sizes both the RoPE tables and the page range owned by each request.
+    """
+    from golden.runner import _bench_enabled
     from pypto.ir.param_info import block_nz_shape
     from mega_moe import forward_routed_weight_spec
     from prefill_moe import _route_bias
@@ -1854,6 +1862,16 @@ def build_tensor_specs(args=None, *, dspark=False):
             "draft_wkv": ((DSPARK_DRAFT_LAYERS, D, HEAD_DIM), torch.float8_e4m3fn),
             "draft_wkv_scale": ((DSPARK_DRAFT_LAYERS, D // MX_GROUP, HEAD_DIM), torch.float8_e8m0fnu),
             "draft_kv_norm_weight": ((DSPARK_DRAFT_LAYERS, HEAD_DIM), torch.bfloat16),
+        })
+    if retain_caches is None and _bench_enabled():
+        retain_caches = True
+    resident_inputs = set()
+    if retain_caches is not None:
+        # Share the full RoPE tables. The drafter receives freshly gathered rows for each chunk.
+        resident_inputs = weight_layouts.keys() | {"freqs_cos", "freqs_sin"}
+    if retain_caches:
+        resident_inputs.update({
+            "window_cache", "compressed_cache", "index_cache", "index_scales", "state_cache", "draft_window_cache",
         })
     outputs = {
         "x_hc_out": ([RANKS, CAPACITY, HC_MULT, D], torch.float32),
@@ -1873,7 +1891,8 @@ def build_tensor_specs(args=None, *, dspark=False):
         workload.dp_tokens = [CAPACITY, CAPACITY // 2, *([0] * max(0, DP_SIZE - 2))][:DP_SIZE]
     lengths, starts = prefill_batch_layout(workload)
     request_capacity = max(map(len, lengths))
-    max_seq_len = CAPACITY + max(p for group in starts for p in group)
+    if max_seq_len is None:
+        max_seq_len = CAPACITY if retain_caches is not None else CAPACITY + max(map(max, starts))
     rank_values = []
     for dp_rank, (group, prefixes) in enumerate(zip(lengths, starts)):
         count = sum(group)
@@ -1923,8 +1942,35 @@ def build_tensor_specs(args=None, *, dspark=False):
             name, shape, dtype, value, False,
             local_experts=LOCAL_EXPERTS, sparse_zero_routed=True,
         )
+        if name in resident_inputs:
+            spec.resident = "stacked"
         specs.append(spec)
     return specs
+
+
+def _check_chunk_history_layout():
+    """Exercise two live requests on the one-page CP1 smoke fixture."""
+    cases = ((None, 1, [19, 8], [11, 5]), (BLOCK_SIZE + 1, 2, [BLOCK_SIZE - 8, 8], [9, 5]))
+    for history, pages, first, second in cases:
+        limit = CAPACITY if history is None else history
+        page_stride = pages * BLOCK_SIZE
+        table = torch.arange(2 * pages, dtype=torch.int32).reshape(2, pages).expand(RANKS, -1, -1)
+        for starts, lengths in (([0, 0], first), (first, second)):
+            args = argparse.Namespace(requests=2, query_lens=[lengths], start_pos=[starts])
+            specs = {s.name: s for s in build_tensor_specs(args, dspark=True, retain_caches=True, max_seq_len=history)}
+            for name in ("freqs_cos", "freqs_sin"):
+                if specs[name].shape[-2] != limit:
+                    raise AssertionError(f"{name} changed its reserved history length")
+            for name in ("c1a_index_block_table", "c2a_index_block_table"):
+                if not torch.equal(specs[name].init_value, table):
+                    raise AssertionError(f"{name} changed the physical pages owned by a request")
+            slots = torch.cat([torch.arange(n) + start + request * page_stride
+                               for request, (start, n) in enumerate(zip(starts, lengths))])
+            for name in ("window_slots", "draft_context_slots"):
+                if not (specs[name].init_value[..., :sum(lengths)] == slots).all():
+                    raise AssertionError(f"{name} points outside the request's reserved pages")
+            if not (specs["window_indices"].init_value[:, :, lengths[0], 0] == page_stride).all():
+                raise AssertionError("The second request lost its first KV row across chunks")
 
 
 def validate_prefill_caches(
@@ -2040,6 +2086,7 @@ if __name__ == "__main__":
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths per DP, e.g. '17,15;32'")
     parser.add_argument("--start-pos", type=parse_prefill_groups, help="request prefix lengths per DP")
     parser.add_argument("--capacity", type=int, default=CAPACITY)
+    parser.add_argument("--max-seq-len", type=int, help="reserved history length per request, shared by all chunks")
     parser.add_argument("--moe-tokens", type=int, default=MOE_TOKENS)
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(RANKS)))
     parser.add_argument("--engram-table-rows", type=int, default=ENGRAM_ROWS)
@@ -2058,7 +2105,11 @@ if __name__ == "__main__":
     devices = [int(device) for device in args.device.split(",") if device]
     if len(devices) != RANKS or len(set(devices)) != RANKS:
         parser.error(f"need exactly {RANKS} distinct devices, got {devices}")
-    specs = build_tensor_specs(args, dspark=True)
+    # The standalone run replays one fixed chunk, which may start with an existing prefix.
+    max_seq_len = args.max_seq_len
+    if max_seq_len is None and args.start_pos is not None:
+        max_seq_len = CAPACITY + max(map(max, args.start_pos))
+    specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,
         dump_passes=args.dump_passes, enable_scope_stats=args.enable_scope_stats,
@@ -2110,5 +2161,7 @@ if __name__ == "__main__":
                 if torch.any(cache[rank, layer, ~written] != DRAFT_CACHE_SENTINEL):
                     raise AssertionError(f"rank {rank} drafter layer {layer} changed an unmapped cache row")
         print("[FWD] Target taps and drafter context KV passed the zero-weight reference.", flush=True)
+        if CP_SIZE == 1 and CAPACITY == BLOCK_SIZE and args.query_lens is None and args.start_pos is None:
+            _check_chunk_history_layout()
     if not result.passed:
         raise SystemExit(result.error or 1)
