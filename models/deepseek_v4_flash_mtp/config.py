@@ -291,3 +291,6 @@ EP_WORLD_SIZE = 8  # deployment EP world size (demo overrides to 1)
 DECODE_RECV_MAX = EP_WORLD_SIZE * DECODE_TOKENS
 PREFILL_RECV_MAX = EP_WORLD_SIZE * PREFILL_TOKENS
 RECV_MAX = DECODE_RECV_MAX
+
+# Select explicit request geometry for host-built prefill graphs.
+PREFILL_HOST_PLAN = False

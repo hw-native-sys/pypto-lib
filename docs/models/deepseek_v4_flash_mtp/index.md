@@ -192,6 +192,31 @@ standalone forms cannot drift. `decode_prepare` lowers the packed input
 IDs and the paged-cache metadata on device; `utils` is its host-side torch
 counterpart used by the test fixtures.
 
+## Fixed-request HBG and KERNEL integration
+
+The prefill forward also supports a host-scheduled path selected by
+`config.PREFILL_HOST_PLAN` before importing the model modules. Its default is
+`False`, preserving TMR's device-driven scheduling. The host-scheduled path
+accepts explicit request length, start, and active owner scalars. CP geometry
+comes from those scalars through `prefill_plan.py`; routing counts remain on
+device and predicate bounded M16 expert tasks. This allows HBG to construct its
+task graph without reading device-generated routing metadata on the Host.
+
+The fixed-request integration specializes storage to the request capacity and
+reuses MoE scratch, two expert workspaces, Q storage, and hidden-state buffers
+across stages. HBG retains intermediates for the complete forward, so budget its
+heap from the complete allocation plan, not TMR's peak live depth. The TMR path
+keeps its existing allocation and scheduling strategy.
+
+Rank-local prefill and decode entries share compressed KV and compressor state
+and expose communication tensors for a caller-owned window. The external
+framework owns that window, stream, and ACL Graph lifecycle. Token IDs and
+positions are copied into persistent device buffers before replay. The tested
+serving configuration is one 128-token prompt, greedy one-token decode, and
+eight ranks; it is separate from the default MTP deployment point above.
+Both PROGRAM and KERNEL HBG/TMR have passed the fixed 128-input/16-output
+true-weight workload against native vLLM Ascend token sequences.
+
 ## How it was optimized
 
 [DeepSeek V4 decode optimization](decode_optimization.md)
@@ -215,6 +240,6 @@ serving-level residency and lowering — with the limit measured at each step.
 | MoE and output | [decode_moe.py](../../../models/deepseek_v4_flash_mtp/decode_moe.py), [prefill_moe.py](../../../models/deepseek_v4_flash_mtp/prefill_moe.py), [gate.py](../../../models/deepseek_v4_flash_mtp/gate.py), [expert_shared.py](../../../models/deepseek_v4_flash_mtp/expert_shared.py), [expert_routed.py](../../../models/deepseek_v4_flash_mtp/expert_routed.py), [lm_head.py](../../../models/deepseek_v4_flash_mtp/lm_head.py) |
 | Metadata and host helpers | [decode_prepare.py](../../../models/deepseek_v4_flash_mtp/decode_prepare.py), [config.py](../../../models/deepseek_v4_flash_mtp/config.py), [utils.py](../../../models/deepseek_v4_flash_mtp/utils.py) |
 
-`config.py`, `utils.py`, `rope_interleave.py`, and `decode_prepare.py` have
+`config.py`, `utils.py`, `rope_interleave.py`, `prefill_plan.py`, and `decode_prepare.py` have
 no `__main__` block: they are imported rather than run. Every other file,
 including `decode_fwd_mtp.py`, is an executable composition.

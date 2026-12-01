@@ -392,9 +392,9 @@ def indexer(
         # Multi-leaf: one task per SCORE_TASK_LEAVES of the batch's longest visible leaf count per query. A
         # task's two AIV lanes split the query's leaves into contiguous runs; the AIC loop scores both lanes'
         # stacks into a GM ring, and a lane reduces its stacks and sorts each finished leaf into its pair row.
-        for bi, (max_kv_len,) in pl.range(B, init_values=(0,)):
-            max_kv_len = pl.yield_(pl.max(max_kv_len, pl.read(kv_seq_lens, [bi])))
-        max_visible = pl.min(max_kv_len // COMPRESS_RATIO, score_rows)
+        # Reserve all bounded leaves; each device task masks rows using its
+        # request's current kv_seq_lens. The graph stays valid across replay.
+        max_visible = score_rows
         active_leaves = pl.max((max_visible + TOPK_LEAF_TILE - 1) // TOPK_LEAF_TILE, 1)
         query_tasks = (active_leaves + SCORE_TASK_LEAVES - 1) // SCORE_TASK_LEAVES
         query_lanes = query_tasks * SCORE_AIV_LANES

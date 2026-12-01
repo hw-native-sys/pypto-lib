@@ -103,10 +103,10 @@ def _lm_head(
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16, pl.NZ],
     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
-    hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
-    hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
-    logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    hidden_window: pl.InOut[pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16]],
+    hidden_done: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
+    logits_window: pl.InOut[pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    logits_done: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     done_epoch: pl.Scalar[pl.INT32],
@@ -315,6 +315,28 @@ def _lm_head(
 
 lm_head = pl.jit.inline(auto_scope=False)(_lm_head)
 lm_head_test = pl.jit(_lm_head)
+
+
+@pl.jit(auto_scope=False)
+def lm_head_kernel(
+    hidden_states: pl.Tensor[[T_DYN, D], pl.BF16],
+    lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16, pl.NZ],
+    logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    hidden_window: pl.InOut[pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16]],
+    hidden_done: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
+    logits_window: pl.InOut[pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    logits_done: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+    done_epoch: pl.Scalar[pl.INT32],
+):
+    """Borrow caller-owned output storage for the KERNEL execution contract."""
+    lm_head(
+        hidden_states, lm_head_weight, logit_row_indices, logits,
+        hidden_window, hidden_done, logits_window, logits_done,
+        group_base, tp_rank, done_epoch,
+    )
 
 
 def _lm_head_with_sampling(
