@@ -2700,6 +2700,7 @@ def attend_sparse_mxfp8(
             workers = pl.max(1, (rows + waves - 1) // waves)
         else:
             workers = pl.max(1, pl.min(rows, SPARSE_VF_WORKER_TILE))
+        workers = pl.min(workers, pl.system.available_cluster_count())
         with pl.spmd(workers, name_hint="sparse_mxfp8") as attended:
             flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
                 flat_query, flat_window, flat_compressed,

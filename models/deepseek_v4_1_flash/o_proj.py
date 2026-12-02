@@ -401,7 +401,8 @@ def _quant_o_vf_schedule(
     # Form the view before pl.spmd.
     scale_stride = O_QUANT_HEADS_PER_GROUP * O_QUANT_SCALE_COLS
     scale_view = pl.reshape(scales, [LOCAL_O_GROUPS * pl.tensor.dim(scales, 1) // scale_stride, scale_stride])
-    with pl.spmd(O_QUANT_HEADS, name_hint="quant_o_vf_pypto") as published:
+    workers = pl.max(1, pl.min(O_QUANT_HEADS, 2 * pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="quant_o_vf_pypto") as published:
         worker = pl.tile.get_block_idx()
         worker_count = pl.tile.get_block_num()
         row_blocks = (padded_rows + tile_rows - 1) // tile_rows
@@ -713,7 +714,7 @@ def _o_proj_a_mixed(
     raw_b = pl.reshape(weight_scale, [output_width // 16, 2048])
     w: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = weight[:, :, :]
     panels = output_width // n_tile
-    workers = pl.max(1, pl.min(panels, max_workers))
+    workers = pl.max(1, pl.min(panels, pl.min(max_workers, pl.system.available_cluster_count())))
     for worker in pl.spmd(workers, name_hint="proj_o_a_quant", optimizations=[pl.cross_core_slot(slot_num=1)]):
         for panel in pl.range(worker, panels, pl.tile.get_block_num()):
             # Each Vector lane grants its initial UB slot when it owns the worker.
@@ -1239,7 +1240,7 @@ def _oa_stream_task(
     output_scale_rows = pl.tensor.dim(output_scale, 1) // (LOCAL_O_WIDTH // 2)
     packed_a = activation_scale
     packed_out = pl.reshape(output_scale, [output_scale_rows, LOCAL_O_WIDTH // 2])
-    workers = pl.max(1, pl.min(LOCAL_O_WIDTH // n_tile, max_workers))
+    workers = pl.max(1, pl.min(LOCAL_O_WIDTH // n_tile, pl.min(max_workers, pl.system.available_cluster_count())))
     with pl.spmd(workers, name_hint="proj_o_a_quant_stream_long"):
         output, packed_out = _oa_prefill_group(
             payload, weight_nz, packed_a, weight_scale, output, packed_out,
@@ -1797,8 +1798,9 @@ def o_proj_b_mxfp8_hc_post(
 ):
     """Run O-B and HC-post on quantized O-A outputs."""
     total_rows = pl.tensor.dim(output, 0)
+    ob_workers = pl.min(max_workers, pl.system.available_cluster_count())
     if ob_m_tile != O_B_ROW_TILE and total_rows == 192:
-        ob_workers = pl.max(1, pl.min(D // ob_n_tile, max_workers))
+        ob_workers = pl.max(1, pl.min(D // ob_n_tile, ob_workers))
         output, ready = o_proj_b_hc_post(
             payload, wo_b, activation_scale, wo_b_scale,
             residual, post_mix, residual_mix, output,
@@ -1806,7 +1808,7 @@ def o_proj_b_mxfp8_hc_post(
         )
     else:
         ob_tasks = ((total_rows + ob_m_tile - 1) // ob_m_tile) * (D // ob_n_tile)
-        ob_workers = pl.max(1, pl.min(ob_tasks, max_workers))
+        ob_workers = pl.max(1, pl.min(ob_tasks, ob_workers))
         output, ready = o_proj_b_hc_post(
             payload, wo_b, activation_scale, wo_b_scale,
             residual, post_mix, residual_mix, output,

@@ -279,7 +279,7 @@ def _gate_select_routes(
     """Apply sqrt-softplus and bias, select routes, and clear the inactive output rows."""
     blocks = (T_PAD + GATE_T_TILE - 1) // GATE_T_TILE
     if T_PAD == 384 and columns == 32:
-        workers = pl.min(blocks, 40)
+        workers = pl.max(1, pl.min(blocks, pl.min(40, pl.system.available_aiv_count())))
     elif columns == 128:
         workers = pl.max(1, pl.min(blocks, 64))
     else:
@@ -464,7 +464,8 @@ def _gate_project(
     column_tiles = (n_experts + n_tile - 1) // n_tile
     logits = pl.create_tensor([T_PAD, column_tiles * n_tile], dtype=pl.FP32)
     tasks = row_tiles * column_tiles
-    with pl.spmd(pl.min(column_tiles, 32), name_hint="gate_project"):
+    workers = pl.max(1, pl.min(column_tiles, pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="gate_project"):
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, tasks, pl.tile.get_block_num()):
             row = block // column_tiles * GATE_M_TILE
@@ -487,7 +488,8 @@ def _gate_project_and_select_routes(
 ):
     """Project 128 experts per panel and merge three panel prefixes inside each row worker."""
     row_tiles = (active_tokens + GATE_M_TILE - 1) // GATE_M_TILE
-    workers = pl.min(T_PAD // GATE_M_TILE, 32)
+    clusters = pl.system.available_cluster_count()
+    workers = pl.max(1, pl.min(T_PAD // GATE_M_TILE, clusters))
     with pl.spmd(workers, name_hint="gate_project_select"):
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, row_tiles, pl.tile.get_block_num()):
