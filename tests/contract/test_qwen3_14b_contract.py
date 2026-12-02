@@ -690,6 +690,8 @@ def test_feedback_compiles_to_one_chip_submission(monkeypatch, tmp_path, runtime
         directions = {_strip_ssa_suffix(p["name"]): p["direction"] for p in meta["params"]}
         assert directions["k_cache"] == directions["v_cache"] == "InOut"
         assert directions["host_ids"] == "Out"
+        host_ids = next(p for p in meta["params"] if _strip_ssa_suffix(p["name"]) == "host_ids")
+        assert host_ids["shape"] == [-1, module.SAMPLED_IDS_PAD]
         assert [p.name for p in (root / "next_levels").iterdir() if p.is_dir()] == ["decode_feedback_fwd"]
         host = ast.parse((root / "orchestration" / "host_orch.py").read_text())
         submits = [n for n in ast.walk(host) if isinstance(n, ast.Call)
@@ -698,6 +700,9 @@ def test_feedback_compiles_to_one_chip_submission(monkeypatch, tmp_path, runtime
         has_graph = any("rt_submit_graph(" in p.read_text()
                         for p in (root / "next_levels").rglob("orchestration/*.cpp"))
         assert has_graph == (runtime == "host_build_graph")
+        has_root_prestage = any(".set_prestage_roots(true);" in p.read_text()
+                               for p in (root / "next_levels").rglob("orchestration/*.cpp"))
+        assert has_root_prestage == (runtime == "host_build_graph")
     finally:
         module.configure_layer_graph(previous_graph)
         for name, value in previous_bindings.items():
