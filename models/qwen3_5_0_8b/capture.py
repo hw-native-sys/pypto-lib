@@ -48,7 +48,7 @@ class Resident:
 
 
 class CaptureWorker:
-    available_dtypes = {torch.float32: 0, torch.int32: 2, torch.bfloat16: 6}
+    available_dtypes = {torch.float32: 0, torch.int32: 2, torch.int8: 4, torch.bfloat16: 6}
 
     def __init__(self, device):
         claim_kernel_mode()

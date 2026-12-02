@@ -1,12 +1,23 @@
 # Qwen3.8-27B
 
-`models/qwen3_8_27b/` implements the W8A8 Gated DeltaNet block, including
-checkpoint-compatible projections and separate convolution and recurrent
-state for each packed request.
+`models/qwen3_8_27b/` contains a complete single-device A8W8 text decoder and standalone Gated DeltaNet operators.
 
 Qwen3.8-27B interleaves three Gated DeltaNet layers with one gated-attention
 layer, `LLLA` repeated sixteen times over 64 layers, so 48 of its layers run the
 operators in this directory.
+
+## Generate text
+
+Use the A2/A3 PyPTO environment and a local copy of the `atlas03/Qwen3.8-27B-w8a8` checkpoint. Run from the PyPTO-Lib root.
+
+```bash
+python -m models.qwen3_8_27b.model 'What is the capital of France?' \
+  --model /path/to/Qwen3.8-27B-w8a8 --max-new-tokens 24 --graph
+```
+
+The runner applies the checkpoint chat template. Omit `--graph` to use the uncaptured worker. The Python interface supports `Model.append`, `generate`, independent request slots and indexed KV pages. Call `Model.close()` to release the worker.
+
+[model.py](../../../models/qwen3_8_27b/model.py) validates and packs the original checkpoint at load time. [forward.py](../../../models/qwen3_8_27b/forward.py) schedules all 64 decoder layers and the untied vocabulary head. Every quantized projection uses dynamic row scales, signed INT8 weights, INT32 accumulation and FP32 channel scales. The full decoder carries its FP32 Gated DeltaNet state through prefill and decode with the same recurrent update. Single-owner prefill can use 64-row projection tiles. Decode and mixed-owner calls use 16-row tiles. The chunked Gated DeltaNet operators documented below can also be exercised independently.
 
 ## Model configuration
 

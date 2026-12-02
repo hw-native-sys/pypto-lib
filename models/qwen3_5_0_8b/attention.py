@@ -18,43 +18,91 @@ input_projection = projection(HIDDEN, 5120)
 output_projection = projection(2048, HIDDEN)
 
 
-@pl.jit.inline
-def norm_rope(
-    x: pl.Tensor,
-    gamma: pl.Tensor,
-    cos: pl.Tensor,
-    sin: pl.Tensor,
-    positions: pl.Tensor,
-    out: pl.Tensor,
-):
-    length = pl.tensor.dim(positions, 0)
-    for t in pl.spmd(length, name_hint="norm_rope"):
-        pos = pl.cast(pl.read(positions, [t]), pl.INDEX)
-        xf = pl.cast(x[t, :, :], target_type=pl.FP32)
-        ms = pl.mul(pl.row_sum(pl.mul(xf, xf)), 1.0 / 256)
-        inv = pl.rsqrt(pl.add(ms, 1e-6), high_precision=True)
-        scaled = pl.col_expand_mul(pl.row_expand_mul(xf, inv), gamma[:, :])
-        rounded = pl.cast(scaled, target_type=pl.BF16, mode="rint")
-        normed = pl.cast(rounded, target_type=pl.FP32)
-        c = pl.cast(cos[pos:pos + 1, :], target_type=pl.FP32)
-        s = pl.cast(sin[pos:pos + 1, :], target_type=pl.FP32)
-        for half in pl.unroll(2):
-            j = half * 32
-            k = (1 - half) * 32
-            a = pl.col_expand_mul(normed[:, j:j + 32], c)
-            b = pl.col_expand_mul(normed[:, k:k + 32], s)
-            a_bf = pl.cast(a, target_type=pl.BF16, mode="rint")
-            b_bf = pl.cast(b, target_type=pl.BF16, mode="rint")
-            aa = pl.cast(a_bf, target_type=pl.FP32)
-            bb = pl.cast(b_bf, target_type=pl.FP32)
-            if half == 0:
-                rotated = pl.sub(aa, bb)
-            else:
-                rotated = pl.add(aa, bb)
-            out[t, :, j:j + 32] = pl.cast(rotated, target_type=pl.BF16, mode="rint")
-        for tail_head in pl.unroll(8):
-            out[t, tail_head:tail_head + 1, 64:256] = rounded[tail_head:tail_head + 1, 64:256]
-    return out
+def build_prepare(heads, kv_heads):
+    ratio = heads // kv_heads
+
+    @pl.jit.inline
+    def norm_rope(
+        x: pl.Tensor,
+        gamma: pl.Tensor,
+        cos: pl.Tensor,
+        sin: pl.Tensor,
+        positions: pl.Tensor,
+        out: pl.Tensor,
+    ):
+        length = pl.tensor.dim(positions, 0)
+        for t in pl.spmd(length, name_hint="norm_rope"):
+            pos = pl.cast(pl.read(positions, [t]), pl.INDEX)
+            xf = pl.cast(x[t, :, :], target_type=pl.FP32)
+            ms = pl.mul(pl.row_sum(pl.mul(xf, xf)), 1.0 / 256)
+            inv = pl.rsqrt(pl.add(ms, 1e-6), high_precision=True)
+            scaled = pl.col_expand_mul(pl.row_expand_mul(xf, inv), gamma[:, :])
+            rounded = pl.cast(scaled, target_type=pl.BF16, mode="rint")
+            normed = pl.cast(rounded, target_type=pl.FP32)
+            c = pl.cast(cos[pos:pos + 1, :], target_type=pl.FP32)
+            s = pl.cast(sin[pos:pos + 1, :], target_type=pl.FP32)
+            for half in pl.unroll(2):
+                j = half * 32
+                k = (1 - half) * 32
+                a = pl.col_expand_mul(normed[:, j:j + 32], c)
+                b = pl.col_expand_mul(normed[:, k:k + 32], s)
+                a_bf = pl.cast(a, target_type=pl.BF16, mode="rint")
+                b_bf = pl.cast(b, target_type=pl.BF16, mode="rint")
+                aa = pl.cast(a_bf, target_type=pl.FP32)
+                bb = pl.cast(b_bf, target_type=pl.FP32)
+                if half == 0:
+                    rotated = pl.sub(aa, bb)
+                else:
+                    rotated = pl.add(aa, bb)
+                out[t, :, j:j + 32] = pl.cast(rotated, target_type=pl.BF16, mode="rint")
+            for tail_head in pl.unroll(heads):
+                out[t, tail_head:tail_head + 1, 64:256] = rounded[tail_head:tail_head + 1, 64:256]
+        return out
+
+    @pl.jit.inline
+    def prepare(
+        packed: pl.Tensor,
+        q_norm: pl.Tensor,
+        k_norm: pl.Tensor,
+        cos: pl.Tensor,
+        sin: pl.Tensor,
+        positions: pl.Tensor,
+        owners: pl.Tensor,
+        table: pl.Tensor,
+        page_size: pl.Scalar[pl.INDEX],
+        keys: pl.Tensor,
+        values: pl.Tensor,
+    ):
+        length = pl.tensor.dim(positions, 0)
+        q_input = pl.create_tensor([length, heads, 256], dtype=pl.BF16)
+        k_input = pl.create_tensor([length, heads, 256], dtype=pl.BF16)
+        for t in pl.spmd(length, name_hint="unpack_heads"):
+            for h in pl.unroll(heads):
+                q_input[t, h:h + 1, :] = packed[t:t + 1, h * 512:h * 512 + 256]
+                c = heads * 512 + h // ratio * 256
+                k_input[t, h:h + 1, :] = packed[t:t + 1, c:c + 256]
+
+        q = pl.create_tensor([length, heads, 256], dtype=pl.BF16)
+        q = norm_rope(q_input, q_norm, cos, sin, positions, q)
+
+        k = pl.create_tensor([length, heads, 256], dtype=pl.BF16)
+        k = norm_rope(k_input, k_norm, cos, sin, positions, k)
+        for publish_t in pl.spmd(length, name_hint="publish_kv"):
+            publish_pos = pl.cast(pl.read(positions, [publish_t]), pl.INDEX)
+            publish_owner = pl.cast(pl.read(owners, [publish_t]), pl.INDEX)
+            publish_page = pl.cast(pl.read(table, [publish_owner, publish_pos // page_size]), pl.INDEX)
+            for publish_h in pl.unroll(kv_heads):
+                publish_row = publish_page * page_size + publish_pos % page_size
+                publish_c = heads * 512 + (kv_heads + publish_h) * 256
+                keys[publish_h, publish_row:publish_row + 1, :] = k[publish_t, publish_h * ratio:publish_h * ratio + 1, :]
+                publish_value = packed[publish_t:publish_t + 1, publish_c:publish_c + 256]
+                values[publish_h, publish_row:publish_row + 1, :] = publish_value
+        return q, keys, values
+
+    return prepare
+
+
+prepare_attention = build_prepare(8, 2)
 
 
 @pl.jit.inline
@@ -73,29 +121,8 @@ def attention_rows(
     dest: pl.Tensor,
 ):
     length = pl.tensor.dim(positions, 0)
-    q_input = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
-    k_input = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
-    for t in pl.spmd(length, name_hint="unpack_heads"):
-        for h in pl.unroll(8):
-            q_input[t, h:h + 1, :] = packed[t:t + 1, h * 512:h * 512 + 256]
-            c = 4096 + h // 4 * 256
-            k_input[t, h:h + 1, :] = packed[t:t + 1, c:c + 256]
-
-    q = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
-    q = norm_rope(q_input, q_norm, cos, sin, positions, q)
-
-    k = pl.create_tensor([length, 8, 256], dtype=pl.BF16)
-    k = norm_rope(k_input, k_norm, cos, sin, positions, k)
-    for publish_t in pl.spmd(length, name_hint="publish_kv"):
-        publish_pos = pl.cast(pl.read(positions, [publish_t]), pl.INDEX)
-        publish_owner = pl.cast(pl.read(owners, [publish_t]), pl.INDEX)
-        publish_page = pl.cast(pl.read(table, [publish_owner, publish_pos // page_size]), pl.INDEX)
-        for publish_h in pl.unroll(2):
-            publish_row = publish_page * page_size + publish_pos % page_size
-            publish_c = 4608 + publish_h * 256
-            keys[publish_h, publish_row:publish_row + 1, :] = k[publish_t, publish_h * 4:publish_h * 4 + 1, :]
-            publish_value = packed[publish_t:publish_t + 1, publish_c:publish_c + 256]
-            values[publish_h, publish_row:publish_row + 1, :] = publish_value
+    q, keys, values = prepare_attention(packed, q_norm, k_norm, cos, sin, positions, owners,
+                                        table, page_size, keys, values)
     for worker in pl.spmd(16, name_hint="group_attention"):
         for group in pl.range(worker, length * 8, 16):
             token_row = group // 8

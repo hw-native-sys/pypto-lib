@@ -14,7 +14,7 @@ from transformers import AutoTokenizer
 from models.qwen3_5_0_8b.model import Model
 
 
-def main():
+def main(model_type=Model):
     parser = argparse.ArgumentParser()
     parser.add_argument("prompt")
     parser.add_argument("--model", required=True)
@@ -28,7 +28,8 @@ def main():
     encoded = tokenizer.apply_chat_template([dict(role="user", content=args.prompt)], add_generation_prompt=True,
                                             enable_thinking=False, return_dict=True)
     ids = encoded["input_ids"]
-    model = Model(args.model, len(ids) + args.max_new_tokens, args.device, graph=args.graph, prefill_graph=args.graph)
+    model = model_type(args.model, len(ids) + args.max_new_tokens, args.device,
+                       graph=args.graph, prefill_graph=args.graph)
     try:
         answer = list(model.generate(ids, args.max_new_tokens, tokenizer.eos_token_id))
         print(tokenizer.decode(answer, skip_special_tokens=True))

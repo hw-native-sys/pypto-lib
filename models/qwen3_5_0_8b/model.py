@@ -82,6 +82,14 @@ def load_weights(path):
 
 
 class Model:
+    wide_prefill_kernel = None
+    packed_prefill_limit = PREFILL_TILE
+    forward_kernel = staticmethod(forward)
+    clear_kernel = staticmethod(clear_owner)
+    fork_kernel = staticmethod(fork_owner)
+    load_weights = staticmethod(load_weights)
+    linear_layers, attention_layers, conv_width, state_width, kv_heads = 18, 6, 6144, 2048, 2
+
     def __init__(
         self, checkpoint, capacity, device=0, *, slots=1, page_size=32, num_pages=None,
         graph=False, prefill_graph=False, forkable=False, memory_utilization=None,
@@ -104,9 +112,10 @@ class Model:
         config = RunConfig(execution_mode=ExecutionMode.ONBOARD, device_id=device)
         runtime = "host_build_graph"
         with passes.PassContext([], runtime=passes.runtime_kind_from_name(runtime)):
-            compiled = forward.compile(config=config)
-            clear = clear_owner.compile(config=config)
-            fork = fork_owner.compile(config=config) if forkable else None
+            compiled = self.forward_kernel.compile(config=config)
+            wide = self.wide_prefill_kernel.compile(config=config) if self.wide_prefill_kernel else None
+            clear = self.clear_kernel.compile(config=config)
+            fork = self.fork_kernel.compile(config=config) if forkable else None
         self.graph = graph
         self.prefill_graph = prefill_graph
         if graph or prefill_graph:
@@ -116,15 +125,18 @@ class Model:
             self.worker = ChipWorker(config=config, runtime=runtime)
         try:
             self.program = self.worker.register(compiled)
+            self.wide_program = self.worker.register(wide) if wide is not None else None
             self.clear = self.worker.register(clear)
             self.fork = self.worker.register(fork) if fork is not None else None
-            self.weights = [self.upload(t) for t in load_weights(checkpoint)]
+            self.weights = [self.upload(t) for t in self.load_weights(checkpoint)]
             inv = 1.0 / (10000000 ** (torch.arange(0, 64, 2).float() / 64))
             angles = torch.outer(torch.arange(capacity).float(), inv)
             self.weights.extend(self.upload(t.bfloat16()) for t in (angles.cos(), angles.sin()))
+            kv_shape = (self.attention_layers, self.kv_heads, pages * page_size, 256)
             layout = (
-                ((18, slots, 4, 6144), torch.bfloat16), ((18, slots, 2048, 128), torch.float32),
-                ((6, 2, pages * page_size, 256), torch.bfloat16), ((6, 2, pages * page_size, 256), torch.bfloat16),
+                ((self.linear_layers, slots, 4, self.conv_width), torch.bfloat16),
+                ((self.linear_layers, slots, self.state_width, 128), torch.float32),
+                (kv_shape, torch.bfloat16), (kv_shape, torch.bfloat16),
             )
             if memory_utilization is not None:
                 import ctypes
@@ -207,12 +219,12 @@ class Model:
         packed = torch.tensor(body + selected, dtype=torch.int32).T.contiguous()
         total = packed.shape[1]
         # All selected rows must land in the same final projection tile.
-        tail = min(total, PREFILL_TILE)
+        tail = min(total, self.packed_prefill_limit)
         if 0 < tail % ROW_TILE < len(selected):
             tail -= tail % ROW_TILE
         split = total - tail
-        for base in range(0, split, PREFILL_TILE):
-            part = packed[:, base:min(base + PREFILL_TILE, split)].contiguous()
+        for base in range(0, split, self.packed_prefill_limit):
+            part = packed[:, base:min(base + self.packed_prefill_limit, split)].contiguous()
             self.run_rows(*part, [part.shape[1] - 1], emit=False, prefill=True)
         output_rows = range(tail - len(selected), tail) if selected else [tail - 1]
         return self.run_rows(*packed[:, split:].contiguous(), output_rows, greedy=greedy,
@@ -270,7 +282,8 @@ class Model:
                 elif not prefill and self.graph:
                     graph_slot = 0
                 options = dict(graph_slot=graph_slot, result=(sampled if greedy else logits) if emit else None)
-            self.program(tokens, positions, host_owners, owners, self.table, self.page_size, mode, shared_owner, rows,
+            program = self.wide_program if shared_owner and count >= 64 and self.wide_program else self.program
+            program(tokens, positions, host_owners, owners, self.table, self.page_size, mode, shared_owner, rows,
                          *self.weights, *self.caches, logits, sampled, **options)
         except BaseException:
             self.failed = True
