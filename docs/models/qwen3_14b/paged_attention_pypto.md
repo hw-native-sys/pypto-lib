@@ -16,7 +16,7 @@ hand-written CCE implementation is still retained.
 | 1. Prepare the current token | Apply Q/K norm and RoPE, then append K/V to the cache | Chapter 4 |
 | 2. QK | Compute scores page by page on AIC | Chapter 5 |
 | 3. Softmax | Update `m`, `l`, and `P` stack by stack on AIV | Chapter 6 |
-| 4. PV and output | Compute `P @ V` on AIC, then accumulate and normalize on AIV | Chapters 7–9 |
+| 4. PV and output | Compute `P @ V` on AIC, accumulate on AIV, then merge split heads | Chapters 7–9 |
 
 ```python title="paged_attention_pypto.py · skeleton"
 @pl.jit.inline(auto_scope=False)
@@ -27,6 +27,8 @@ def paged_attention_pypto_swpipe(...):
 
     with pl.spmd(attn_blocks, sync_start=True, deps=[...]) as attn_tid:
         core = pl.tile.get_block_idx()
+        segment_mode = (active_batch == 16) and (attn_blocks == 24) and (last_row_stacks >= 3)
+        work_count = num_tasks + (16 if segment_mode else 0)
 
         # 1. Prepare the current token: Q/K norm, RoPE, and K/V cache append (Chapter 4).
         for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.NONE):
@@ -34,7 +36,7 @@ def paged_attention_pypto_swpipe(...):
 
         publish_gm_and_sync_mixed_cores()
 
-        for task in pl.range(core, num_tasks, attn_blocks):
+        for task in pl.range(core, work_count, attn_blocks):
             # AIC loop
             for tick in pl.range(stack_count + 2):
                 if tick < stack_count:
@@ -54,6 +56,10 @@ def paged_attention_pypto_swpipe(...):
                         # 4. Output: rescale O and accumulate P @ V (Chapters 8–9).
                         update_output(stack=tick - 2)
 
+        if segment_mode:
+            publish_segment_partials()
+            synchronize_all_aiv_lanes()
+            merge_split_heads()
     return attn_tid
 ```
 
@@ -92,10 +98,16 @@ physical_page = block_table[batch, logical_page]
 
 !!! note
 
-    **One task = one batch row + one KV head + its five Q heads.**
+    In the whole-head path, **one work item = one batch row + one KV head +
+    its five Q heads**, traversing all historical K/V pages and writing five
+    context rows. These work items are inside one mixed SPMD runtime task.
 
-    The task traverses all historical K/V pages for that request and finally
-    writes five context rows.
+For B16 on 24 clusters with at least three stacks in the last row, work items 0–119 retain that mapping. Items 120–143
+encode three contiguous stack segments for each remaining head:
+`head = 120 + (item - 120) // 3`, `segment = (item - 120) % 3`.
+The segment range is `[ceil(stacks*s/3), ceil(stacks*(s+1)/3))`, so every segment contains useful work. Shorter last-row histories use the
+whole-head path. Each block processes five whole heads and one
+segment. Other active batches and allocation widths retain whole-head mapping.
 
 | Mapping | Meaning |
 | --- | --- |
@@ -165,7 +177,7 @@ out:         pl.Out[pl.Tensor]    # Pure output.
 The `@pl.jit.inline` helper uses plain `pl.Tensor` arguments. Its TaskIds only
 enter `deps`; the standalone entry uses `task_dummy` as a placeholder.
 
-### 2.2 The five intermediate tensors { #step-2-2 }
+### 2.2 Pipeline and segment intermediate tensors { #step-2-2 }
 
 | Tensor | Shape / dtype | Writer → reader | Contents |
 | --- | --- | --- | --- |
@@ -174,6 +186,16 @@ enter `deps`; the standalone entry uses `task_dummy` as a placeholder.
 | `probability_transfer` | `[1152, 512]` BF16 | AIV → AIC | `exp(Sᵢ - mᵢ)`, not yet divided by the final accumulated denominator |
 | `pv_transfer` | `[1152, 128]` FP32 | AIC → AIV | The `Pᵢ @ Vᵢ` numerator contribution from one stack |
 | `ffts_workspace` | `[256]` INT64 | Synchronization primitive | Event control state; no Attention values |
+| `segment_o` | `[384, 128]` FP32 | AIV → AIV | Unnormalized output partials for 24 segments |
+| `segment_m` | `[384, 1]` FP32 | AIV → AIV | Online-softmax maxima for each segment |
+| `segment_l` | `[384, 1]` FP32 | AIV → AIV | Online-softmax denominator partials |
+
+The three segment tensors reserve 16 rows per segment, with five valid query
+rows. The fixed segment-partial capacity occupies 195 KiB per invocation, including
+fallback shapes. Graph recording requires constant allocation extents; fallback
+work does not access these buffers or enter the segment merge rendezvous.
+Shared Graph Definitions
+do not retain their addresses. They are not read by the whole-head fallback.
 
 ```text title="Three-slot row layout · GM mailbox"
 1152 rows = 24-block static cap × 3 ring slots × 16 physical rows
@@ -254,25 +276,27 @@ dies (the AICPU runtime rejects the submit) and underfills larger ones.
 
 ### 3.3 Assign tasks with a grid stride { #step-3-3 }
 
-Each task is handled completely by one core. The launch width is this run's
-cluster count, so each core steps by `attn_blocks` to claim its next task:
+Each work item is handled by one block. Whole-head items write outputs directly;
+segment items write partials. The launch width is this run's cluster count, so
+each block steps by `attn_blocks` to claim its next item:
 
 ```python title="Task assignment · stride = launch width"
-for task in pl.range(core, num_tasks, attn_blocks):
+for task in pl.range(core, work_count, attn_blocks):
     ...
 ```
 
-| Core | Tasks processed in order when `active_batch = 16` on a 24-cluster die |
+| Core | Tasks processed in order in segment mode (`active_batch = 16`, 24 clusters, last row ≥ 3 stacks) |
 | ---: | --- |
-| 0 | 0, 24, 48, 72, 96, 120 |
+| 0 | 0, 24, 48, 72, 96, 120 (head 120, segment 0) |
 | 1 | 1, 25, 49, 73, 97, 121 |
 | … | … |
-| 23 | 23, 47, 71, 95, 119 |
+| 23 | 23, 47, 71, 95, 119, 143 |
 
 On a 20-cluster die the stride is 20 and the table stops at core 19. With only
 two batch rows there are 16 tasks. Cores 0–15 process one task each; the
 remaining cores do not enter the Attention task loop, but they still
-participate in the preceding Phase 0 and mixed barrier.
+participate in the preceding Phase 0 mixed barrier. Whole-head fallback
+does not enter the final AIV rendezvous.
 
 ## 4. Implement Phase 0 and the GM barrier { #step-4 }
 
@@ -725,3 +749,24 @@ python models/qwen3_14b/test_paged_attention_pypto.py \
     considered complete.
 
 PyPTO · Qwen3-14B · `paged_attention_pypto_swpipe`
+
+
+## Segment output merge and completion
+
+Whole-head work normalizes its output directly. A segment retains its online
+softmax maximum `m_i`, denominator `l_i` and unnormalized output `o_i`. After
+publishing these partials with the fence/cache operations, every AIV lane enters
+the tail AIV-only synchronization only when segment mode is active. AIC can retire after its PV publications;
+the initial Phase-0 barrier remains MIX and `sync_start=True` is required.
+
+For a split head, AIV computes `m = max(m_0,m_1,m_2)`, rescales each partial by
+`exp(m_i-m)`, sums weighted numerators and denominators, then writes BF16
+`O = sum(weight_i*o_i) / sum(weight_i*l_i)`. The three-stack minimum gives
+each segment useful work. The entire FA runtime task still waits for all physical
+AIC/AIV completions; downstream Output may not read an incomplete merge.
+
+The direct validation entry checks both pipeline and segment allocations in
+its codegen artifacts. Correctness coverage includes B16 short sequences with
+short whole-head work, ragged lengths crossing page/stack boundaries, small-batch
+whole-head output and KV canaries. The output and updated/untouched KV
+comparators retain their existing numerical and byte-integrity contracts.

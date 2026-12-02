@@ -224,7 +224,6 @@ def _run_paged_attention(  # noqa: PLR0913 -- paged-attention adapter ABI
     k_proj_tid: pl.Scalar[pl.TASK_ID],
     v_proj_tid: pl.Scalar[pl.TASK_ID],
     rms_tid: pl.Scalar[pl.TASK_ID],
-    attn_out_seed_tid: pl.Scalar[pl.TASK_ID],
     mlp_out_seed_tid: pl.Scalar[pl.TASK_ID],
     scratch_ready_tid: pl.Scalar[pl.TASK_ID],
 ):
@@ -255,7 +254,6 @@ def _run_paged_attention(  # noqa: PLR0913 -- paged-attention adapter ABI
         k_proj_tid,
         v_proj_tid,
         rms_tid,
-        attn_out_seed_tid,
         mlp_out_seed_tid,
         scratch_ready_tid,
     )
@@ -382,6 +380,16 @@ def _full_down_projection(
 
 
 @pl.jit.inline
+def _clear_q_accumulator(q_proj: pl.Tensor):
+    """Clear one padded layer's FP32 Q accumulator."""
+    for seed_nb in pl.pipeline(Q_ON, stage=2):
+        seed_col = seed_nb * QKV_N_TILE
+        seed_zero = pl.full([BATCH_PAD, QKV_N_TILE], value=0.0, dtype=pl.FP32)
+        q_proj = pl.assemble(q_proj, seed_zero, [0, seed_col])
+    return q_proj
+
+
+@pl.jit.inline
 def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
     hidden_states: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],  # FP32: inter-layer carry (was BF16)
     input_rms_weight: pl.Tensor,
@@ -421,6 +429,10 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
     prev_normed_tid: pl.Array[1, pl.TASK_ID],
     # Row metadata and hidden/normed tensors already describe this batch window.
     batch_count: pl.Scalar[pl.INT32],
+    q_proj: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],
+    next_q_proj: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],
+    q_seed_ready: pl.Array[1, pl.TASK_ID],
+    q_layer_limit: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32]:
     # Per-layer offsets into the STACKED weights / PAGED KV cache. decode_fwd passes
     # the running loop index 0.._FWD_NLAYERS-1; decode_fwd_layers passes
@@ -434,7 +446,6 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
     # All Down completion ids remain visible to the residual writer.
     down_tids = pl.array.create(K_SPLITS, pl.TASK_ID)
     inv_rms_states = pl.create_tensor([BATCH_PAD, 1], dtype=pl.FP32)  # deferred 1/rms denominator
-    q_proj = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.FP32)
     k_proj = pl.create_tensor([BATCH_PAD, KV_HIDDEN], dtype=pl.FP32)
     v_proj = pl.create_tensor([BATCH_PAD, KV_HIDDEN], dtype=pl.FP32)
 
@@ -466,22 +477,6 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
 
         with pl.at(
             level=pl.Level.CORE_GROUP,
-            name_hint="attn_out_seed",
-            allow_early_resolve=True,
-        ) as attn_out_seed_tid:
-            # Static trip count + guard, not pl.range(batch, BATCH_PAD): a
-            # dynamic LOWER bound here would also make this a dynamic-offset GM
-            # store inside an allow_early_resolve pl.at. Mirrors prefill_fwd.
-            for b in pl.range(BATCH_PAD):
-                if b >= batch:
-                    attn_out = pl.assemble(
-                        attn_out,
-                        pl.full([1, HIDDEN], dtype=pl.BF16, value=0.0),
-                        [b, 0],
-                    )
-
-        with pl.at(
-            level=pl.Level.CORE_GROUP,
             name_hint="rms_recip",
             allow_early_resolve=True,
             deps=[prev_normed_seed_deps[i] for i in range(2)],
@@ -499,21 +494,13 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
             inv_rms_states = pl.assemble(inv_rms_states, inv_rms, [0, 0])
 
         # ── Scope 1: Q projection — SPLIT-K + inner N/K tiling, SPMD private partials. ──
-        # Carry task ids are length-one Arrays; build the explicit dependency
-        # array before passing it through deps= so inline lowering retains the
-        # prev_normed edge.
-        prev_normed_q_deps = pl.array.create(1, pl.TASK_ID)
-        prev_normed_q_deps[0] = prev_normed_tid[0]
-        with pl.spmd(Q_ON, name_hint="q_atomic_seed", deps=[prev_normed_q_deps[0]]) as q_seed_tid:
-            seed_col = pl.get_block_idx() * QKV_N_TILE
-            q_seed_zero = pl.full([BATCH_PAD, QKV_N_TILE], value=0.0, dtype=pl.FP32)
-            q_proj = pl.assemble(q_proj, q_seed_zero, [0, seed_col])
-
+        # Q is cleared by the preceding layer (or the window's prime task).
+        # Its values and the current layer's normalized input become ready independently.
         with pl.spmd(
             Q_ON * QKV_OK,
             name_hint="q_proj",
             allow_early_resolve=True,
-            deps=[q_seed_tid],
+            deps=[prev_normed_tid[0], q_seed_ready[0]],
         ) as q_proj_tid:
             pl.set_cache_policy(wq, pl.CachePolicy.BYPASS)
             q_blk = pl.get_block_idx()
@@ -567,6 +554,15 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
                 out_zero = pl.full([BATCH_PAD, OUT_TN], dtype=pl.FP32, value=0.0)
                 attn_proj_fp32 = pl.assemble(attn_proj_fp32, out_zero, [0, out_seed_n0])
                 down_acc_all = pl.assemble(down_acc_all, out_zero, [0, out_seed_n0])
+
+            # Initialize inactive rows of the Attention output.
+            for b in pl.range(BATCH_PAD):
+                if b >= batch:
+                    attn_out = pl.assemble(
+                        attn_out,
+                        pl.full([1, HIDDEN], dtype=pl.BF16, value=0.0),
+                        [b, 0],
+                    )
 
         with pl.spmd(
             KV_ON * QKV_OK,
@@ -653,7 +649,6 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
             k_proj_tid,
             v_proj_tid,
             rms_tid,
-            attn_out_seed_tid,
             mlp_out_seed_tid,
             scratch_ready_tid,
         )
@@ -675,9 +670,8 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
         cast_tids = pl.array.create(K_SPLITS_MLP, pl.TASK_ID)
         out_tids = pl.array.create(K_SPLITS_MLP, pl.TASK_ID)
 
-        output_ready = pl.system.task_dummy(deps=[attn_done_tid, mlp_out_seed_tid])
         attn_proj_fp32 = _full_output_projection(
-            attn_out, wo, layer_hidden_base, attn_proj_fp32, output_ready, out_tids,
+            attn_out, wo, layer_hidden_base, attn_proj_fp32, attn_done_tid, out_tids,
         )
 
         # Tiled residual + BF16 cast.
@@ -722,6 +716,16 @@ def _decode_layer(  # noqa: PLR0913 — model signature is intrinsic
             post_inv_rms = pl.recip(pl.sqrt(pl.add(pl.mul(sq_sum, HIDDEN_INV), EPS)))
             post_inv_rms_col = pl.reshape(post_inv_rms, [BATCH_PAD, 1])
             inv_rms_tile = pl.assemble(inv_rms_tile, post_inv_rms_col, [0, 0])
+
+        # A single Vector block prepares only the next layer during this MLP.
+        # The final layer has no successor; keep its uniform task free of stores.
+        with pl.at(
+            level=pl.Level.CORE_GROUP, name_hint="q_next_seed",
+            allow_early_resolve=True, deps=[reduce_tid],
+        ) as next_seed_tid:
+            if layer_idx + 1 < q_layer_limit:
+                next_q_proj = _clear_q_accumulator(next_q_proj)
+        q_seed_ready[0] = next_seed_tid
 
         gate_done = pl.array.create(K_SPLITS_MLP * MLP_ON, pl.TASK_ID)
         up_done = pl.array.create(K_SPLITS_MLP * MLP_ON, pl.TASK_ID)
@@ -909,15 +913,21 @@ def _decode_layer_graph(
     layer_cache_base_token_rows: pl.Scalar[pl.INDEX],
     prev_out_tid: pl.Array[1, pl.TASK_ID], prev_normed_tid: pl.Array[1, pl.TASK_ID],
     batch_count: pl.Scalar[pl.INT32],
+    q_proj: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],
+    next_q_proj: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],
+    q_seed_ready: pl.Array[1, pl.TASK_ID],
+    q_layer_limit: pl.Scalar[pl.INT32],
 ):
     """Record one layer with external completion edges and Graph-local task IDs."""
-    with pl.graph("qwen_decoder_layer", deps=[prev_out_tid[0], prev_normed_tid[0], scratch_ready[0]]) as layer_done:
+    with pl.graph("qwen_decoder_layer", deps=[prev_out_tid[0], prev_normed_tid[0], scratch_ready[0], q_seed_ready[0]]) as layer_done:
         layer_scratch_ready = pl.array.create(1, pl.TASK_ID)
         layer_prev_out_tid = pl.array.create(1, pl.TASK_ID)
         layer_prev_normed_tid = pl.array.create(1, pl.TASK_ID)
         layer_scratch_ready[0] = pl.system.task_dummy(deps=[])
         layer_prev_out_tid[0] = pl.system.task_dummy(deps=[])
         layer_prev_normed_tid[0] = pl.system.task_dummy(deps=[])
+        layer_q_seed_ready = pl.array.create(1, pl.TASK_ID)
+        layer_q_seed_ready[0] = layer_prev_normed_tid[0]
         out = _decode_layer(
             hidden_states, input_rms_weight, wq, wk, wv, q_norm_w, k_norm_w,
             window_seq_lens, window_block_table, window_slot_mapping,
@@ -926,7 +936,9 @@ def _decode_layer_graph(
             layer_scratch_ready, wo, w_gate, w_up, w_down, post_rms_weight,
             out, normed_in, normed_out, layer_idx, next_gamma_idx, layer_cache_base_token_rows,
             layer_prev_out_tid, layer_prev_normed_tid, batch_count,
+            q_proj, next_q_proj, layer_q_seed_ready, q_layer_limit,
         )
+    q_seed_ready[0] = layer_done
     prev_out_tid[0] = layer_done
     prev_normed_tid[0] = layer_done
     scratch_ready[0] = layer_done
@@ -1020,6 +1032,9 @@ def _decode_fwd_body(  # noqa: PLR0913 — PyPTO-state fused decode body
     #
     # The caller-owned scratch_ready TaskId serializes each native PA invocation,
     # including reuse of the transfer and FFTS workspaces across row windows.
+    # Reuse the stack's Q storage after the preceding window's final DCR.
+    q_storage_rows = (_FWD_NLAYERS + 1) * BATCH_PAD
+    q_storage = pl.create_tensor([q_storage_rows, HIDDEN], dtype=pl.FP32)
     num_chunks = (batch + BATCH_PAD - 1) // BATCH_PAD
     for chunk_idx in pl.range(num_chunks):
         chunk_row0 = pl.cast(chunk_idx * BATCH_PAD, pl.INDEX)
@@ -1084,7 +1099,19 @@ def _decode_fwd_body(  # noqa: PLR0913 — PyPTO-state fused decode body
                     normed = pl.assemble(normed, pl.cast(xg, target_type=pl.BF16), [0, k0])
             prev_normed_tid[0] = xgamma_tid
 
+        q_prime = pl.slice(q_storage, [BATCH_PAD, HIDDEN], [0, 0])
+        q_seed_ready = pl.array.create(1, pl.TASK_ID)
+        with pl.manual_scope():
+            with pl.at(
+                level=pl.Level.CORE_GROUP, name_hint="q_prime_seed", allow_early_resolve=True,
+                deps=[scratch_ready[0]],
+            ) as prime_tid:
+                q_prime = _clear_q_accumulator(q_prime)
+            q_seed_ready[0] = prime_tid
+
         for layer_idx in pl.range(_FWD_NLAYERS):
+            q_current = pl.slice(q_storage, [BATCH_PAD, HIDDEN], [layer_idx * BATCH_PAD, 0])
+            q_next = pl.slice(q_storage, [BATCH_PAD, HIDDEN], [(layer_idx + 1) * BATCH_PAD, 0])
             layer_next_hidden = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.FP32)  # FP32 layer output
             next_normed = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.BF16)  # next layer's x*gamma
             next_gamma_idx = pl.min(layer_idx + 1, _FWD_NLAYERS - 1)  # clamp: last layer's normed unused
@@ -1102,6 +1129,7 @@ def _decode_fwd_body(  # noqa: PLR0913 — PyPTO-state fused decode body
                 layer_next_hidden, normed, next_normed,
                 layer_idx, next_gamma_idx, layer_cache_base_token_rows,
                 prev_out_tid, prev_normed_tid, chunk_rows_i32,
+                q_current, q_next, q_seed_ready, _FWD_NLAYERS,
             )
             normed = next_normed
         out = rms_lm_head_fp32(cur, final_norm_weight, lm_head_weight, out, chunk_row0, chunk_rows)
@@ -1272,7 +1300,21 @@ def _decode_fwd_layers_body(  # noqa: PLR0913 — PyPTO-state chunk body
                 normed = pl.assemble(normed, pl.cast(xg, target_type=pl.BF16), [0, k0])
         prev_normed_tid[0] = xgamma_tid
 
+    # Keep all Q views owned by this row window until the stack is complete.
+    q_storage_rows = (_CHUNK_NLAYERS + 1) * BATCH_PAD
+    q_storage = pl.create_tensor([q_storage_rows, HIDDEN], dtype=pl.FP32)
+    q_prime = pl.slice(q_storage, [BATCH_PAD, HIDDEN], [0, 0])
+    q_seed_ready = pl.array.create(1, pl.TASK_ID)
+    with pl.manual_scope():
+        with pl.at(
+            level=pl.Level.CORE_GROUP, name_hint="q_prime_seed", allow_early_resolve=True,
+        ) as prime_tid:
+            q_prime = _clear_q_accumulator(q_prime)
+        q_seed_ready[0] = prime_tid
+
     for i in pl.range(_CHUNK_NLAYERS):
+        q_current = pl.slice(q_storage, [BATCH_PAD, HIDDEN], [i * BATCH_PAD, 0])
+        q_next = pl.slice(q_storage, [BATCH_PAD, HIDDEN], [(i + 1) * BATCH_PAD, 0])
         next_hidden = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.FP32)
         next_normed = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.BF16)
         next_gamma_idx = pl.min(i + 1, _CHUNK_NLAYERS - 1)
@@ -1314,6 +1356,7 @@ def _decode_fwd_layers_body(  # noqa: PLR0913 — PyPTO-state chunk body
             prev_out_tid,
             prev_normed_tid,
             batch_i32,
+            q_current, q_next, q_seed_ready, _CHUNK_NLAYERS,
         )
         normed = next_normed
     for ob0 in pl.parallel(0, BATCH_PAD, BATCH_PAD):
@@ -1485,12 +1528,12 @@ def _layer_graph_context():
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# On-the-fly random fixture + torch golden for the single-layer unit test.
+# On-the-fly random fixtures and Torch goldens for one/two-layer validation.
 #
 # The default `-p a2a3 -d N` run builds a deterministic RANDOM fixture, computes
 # the golden with `golden_decode_layer` (a torch reference mirroring the kernel's
-# math AND its bf16 cast points), runs decode_fwd_layers with _CHUNK_NLAYERS == 1
-# (a single fused decode layer, hidden -> hidden, no LM head) on device through the
+# math AND its bf16 cast points), runs one and two decode_fwd_layers
+# (hidden -> hidden, no LM head) on device through the
 # `golden/` harness (golden.run), and validates the device output against the
 # golden — no pre-generated data files needed.
 #
@@ -1589,8 +1632,8 @@ def random_inputs(
     }
 
 
-def golden_decode_layer(values: dict) -> None:
-    """Torch reference for ONE Qwen3 decode layer; fills ``values['out']`` in place.
+def _golden_decode_layer_fp32(values: dict) -> torch.Tensor:
+    """Return one Qwen3 decode layer's FP32 residual and update its KV cache.
 
     Mirrors decode_fwd_layers (N==1) / _decode_layer at layer_idx 0: RMSNorm ->
     Q/K/V proj -> per-head QK-norm -> RoPE -> KV-cache write at pos=seq_len-1 -> GQA
@@ -1693,7 +1736,23 @@ def golden_decode_layer(values: dict) -> None:
     down = mlp @ values["w_down"].float()
     # FP32-carry residual: out = down + h1 in FP32 (no per-layer bf16(h1) rounding);
     # the single FP32->BF16 round is decode_fwd_layers' copy_out at the chunk tail.
-    values["out"] = (down + h1).to(torch.bfloat16)
+    return down + h1
+
+
+def golden_decode_layer(values: dict) -> None:
+    """Reference a layer stack with FP32 residual carry and a BF16 chunk output."""
+    layers = values["input_rms_weight"].shape[0]
+    hidden = values["hidden_states"]
+    shared = {"hidden_states", "seq_lens", "block_table", "slot_mapping", "rope_cos", "rope_sin"}
+    for layer in range(layers):
+        inputs = {name: values[name] for name in INPUT_NAMES}
+        for name in INPUT_NAMES:
+            if name not in shared:
+                rows = values[name].shape[0] // layers
+                inputs[name] = values[name][layer * rows:(layer + 1) * rows]
+        inputs["hidden_states"] = hidden
+        hidden = _golden_decode_layer_fp32(inputs)
+    values["out"] = hidden.to(torch.bfloat16)
 
 
 def _build_specs(inputs: dict) -> list:
@@ -1714,6 +1773,9 @@ def _compare_decode_cache(actual, expected, *, inputs, **kwargs):
 
     slots = inputs["slot_mapping"].to(torch.int64).clamp_min(0)
     active_rows = (slots[:, None] * NUM_KV_HEADS + torch.arange(NUM_KV_HEADS)).flatten().unique()
+    layers = inputs["input_rms_weight"].shape[0]
+    layer_rows = actual.shape[0] // layers
+    active_rows = (active_rows[None, :] + torch.arange(layers)[:, None] * layer_rows).flatten().unique()
     # CPU and Cube FP32 reductions can straddle a BF16 midpoint. One BF16
     # relative ULP covers that rounding boundary for appended tokens only.
     compare = ratio_allclose(atol=0.0, rtol=1.0 / 128, max_error_ratio=0.0)
@@ -1979,9 +2041,8 @@ if __name__ == "__main__":
             seed=args.seed,
             seq_lens_values=requested_seq_lens,
         )
-        specs = _build_specs(inputs)
         print(
-            f"[decode_fwd] single-layer golden unit test | platform={args.backend_type} "
+            f"[decode_fwd] one/two-layer golden validation | platform={args.backend_type} "
             f"device={args.device} seq={'MAX' if args.max_seq else 'varied'} seed={args.seed} "
             f"seq_lens={inputs['seq_lens'].tolist()}"
         )
@@ -1989,33 +2050,57 @@ if __name__ == "__main__":
         # rtol/atol=3e-3 (one bf16 ULP at value 1 is 2**-8 ≈ 0.0039 > 3e-3), so allow
         # up to 2% outliers — the codebase's ratio_allclose convention. Remaining
         # mismatches are 1-2 ULP bf16 quantization, not errors.
-        result = run(
-            fn=decode_fwd_layers,
-            specs=specs,
-            golden_fn=golden_decode_layer,
-            config=dict(
-                dump_passes=False,
-                save_kernels=args.dep_output_dir is not None,
-                save_kernels_dir=str(args.dep_output_dir.resolve()) if args.dep_output_dir is not None else None,
-                backend_type=args.backend_type,
-                execution_mode=args.execution_mode,
-                device_id=args.device,
-                enable_chip_swimlane=args.enable_chip_swimlane,
-                enable_dep_gen=args.enable_dep_gen,
-            ),
-            rtol=3e-3,
-            atol=3e-3,
-            compare_fn={
-                "out": ratio_allclose(atol=3e-3, rtol=3e-3, max_error_ratio=0.02),
-                "k_cache": _compare_decode_cache,
-                "v_cache": _compare_decode_cache,
-            },
-            save_data=args.save_data,
-        )
-        if not result.passed:
-            if result.error:
-                print(result.error)
-            raise SystemExit(1)
+        shared = {"hidden_states", "seq_lens", "block_table", "slot_mapping", "rope_cos", "rope_sin"}
+        for layer_count, identity_residual in ((1, False), (2, True), (2, False)):
+            _CHUNK_NLAYERS = layer_count
+            layer_inputs = {
+                name: value if name in shared else value.repeat(layer_count, *([1] * (value.ndim - 1)))
+                for name, value in inputs.items()
+            }
+            if layer_count == 2:
+                layer_inputs["wq"][HIDDEN:] = torch.roll(inputs["wq"], shifts=HEAD_DIM, dims=1)
+                first_pages = inputs["block_table"].view(BATCH_PAD, -1)[:, 0].long()
+                first_slots = first_pages * BLOCK_SIZE
+                for name, scale in (("k_cache", 1000.0), ("v_cache", 20.0)):
+                    cache = layer_inputs[name].view(layer_count, -1, KV_HIDDEN)
+                    cache[:, first_slots, :] *= scale
+                if identity_residual:
+                    # Identity residual isolates successor Q seeding.
+                    layer_inputs["wo"][:HIDDEN].zero_()
+                    layer_inputs["w_down"][:INTERMEDIATE].zero_()
+                else:
+                    # Zero second-layer K/V isolates nonzero FP32 residual carry.
+                    layer_inputs["wk"][HIDDEN:].zero_()
+                    layer_inputs["wv"][HIDDEN:].zero_()
+            print(f"[decode_fwd] golden layers={layer_count} identity_residual={identity_residual}")
+            specs = _build_specs(layer_inputs)
+            result = run(
+                fn=decode_fwd_layers,
+                specs=specs,
+                golden_fn=golden_decode_layer,
+                config=dict(
+                    dump_passes=False,
+                    save_kernels=args.dep_output_dir is not None,
+                    save_kernels_dir=str(args.dep_output_dir.resolve()) if args.dep_output_dir is not None else None,
+                    backend_type=args.backend_type,
+                    execution_mode=args.execution_mode,
+                    device_id=args.device,
+                    enable_chip_swimlane=args.enable_chip_swimlane,
+                    enable_dep_gen=args.enable_dep_gen,
+                ),
+                rtol=3e-3,
+                atol=3e-3,
+                compare_fn={
+                    "out": ratio_allclose(atol=3e-3, rtol=3e-3, max_error_ratio=0.02),
+                    "k_cache": _compare_decode_cache,
+                    "v_cache": _compare_decode_cache,
+                },
+                save_data=args.save_data,
+            )
+            if not result.passed:
+                if result.error:
+                    print(result.error)
+                raise SystemExit(1)
         raise SystemExit(0)
 
     # ── --validate-fwd: pre-generated stacked-fwd inputs from --data-dir. ──

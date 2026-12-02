@@ -697,7 +697,7 @@ def _o_proj_a_mixed(
     max_workers: pl.constexpr,
     full_grid: pl.constexpr = False,
 ):
-    scales = pl.reshape(output_scale, [padded_rows // 16, output_width // 2])
+    scales = pl.reshape(output_scale, [pl.tensor.dim(output, 0) // 16, output_width // 2])
     # Each packed scale band holds 16 rows or columns and 128 E8M0 codes per row or column.
     raw_a = pl.reshape(activation_scale, [output_width // O_LORA * padded_rows // 16, 2048])
     raw_b = pl.reshape(weight_scale, [output_width // 16, 2048])
@@ -1619,6 +1619,8 @@ def o_proj_hc_post(
     else:
         padded_rows = (total_rows + oa_m_tile - 1) // oa_m_tile * oa_m_tile
     ob_rows = (total_rows + ob_m_tile - 1) // ob_m_tile * ob_m_tile
+    if ob_m_tile != O_B_ROW_TILE and total_rows == 192:
+        ob_rows = O_B_ROW_TILE
     ob_padded_rows = pl.max(padded_rows, ob_rows)
     payload_all = pl.create_tensor([LOCAL_O_GROUPS * padded_rows, O_GROUP_IN], dtype=pl.FP8E4M3FN)
     scales_all = pl.create_tensor([LOCAL_O_GROUPS, padded_rows * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
@@ -1672,16 +1674,24 @@ def o_proj_hc_post(
             payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
             LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers, full_grid=full_grid,
         )
-    ob_tasks = ((total_rows + ob_m_tile - 1) // ob_m_tile) * (D // ob_n_tile)
     ob_workers = pl.system.available_cluster_count()
-    if not full_grid:
-        ob_workers = pl.max(1, pl.min(ob_tasks, pl.min(ob_workers, max_workers)))
-    output, ready = o_proj_b_hc_post(
-        payload, wo_b, activation_scale, wo_b_scale,
-        residual, post_mix, residual_mix,
-        output,
-        total_rows, ob_workers, ob_m_tile, ob_n_tile, ob_k_tile,
-    )
+    if ob_m_tile != O_B_ROW_TILE and total_rows == 192:
+        if not full_grid:
+            ob_workers = pl.cast(pl.max(1, pl.min(D // ob_n_tile, pl.min(ob_workers, max_workers))), pl.INT32)
+        output, ready = o_proj_b_hc_post(
+            payload, wo_b, activation_scale, wo_b_scale,
+            residual, post_mix, residual_mix, output,
+            total_rows, ob_workers, O_B_ROW_TILE, ob_n_tile, ob_k_tile,
+        )
+    else:
+        if not full_grid:
+            ob_tasks = ((total_rows + ob_m_tile - 1) // ob_m_tile) * (D // ob_n_tile)
+            ob_workers = pl.cast(pl.max(1, pl.min(ob_tasks, pl.min(ob_workers, max_workers))), pl.INT32)
+        output, ready = o_proj_b_hc_post(
+            payload, wo_b, activation_scale, wo_b_scale,
+            residual, post_mix, residual_mix, output,
+            total_rows, ob_workers, ob_m_tile, ob_n_tile, ob_k_tile,
+        )
     return output, ready
 
 

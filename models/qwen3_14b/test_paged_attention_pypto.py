@@ -186,7 +186,6 @@ def paged_attention_pypto_dynamic(
     k_proj_tid = pl.system.task_dummy(deps=[])
     v_proj_tid = pl.system.task_dummy(deps=[])
     rms_tid = pl.system.task_dummy(deps=[])
-    attn_out_seed_tid = pl.system.task_dummy(deps=[])
     mlp_out_seed_tid = pl.system.task_dummy(deps=[])
     scratch_ready_tid = pl.system.task_dummy(deps=[])
     paged_attention_pypto_swpipe(
@@ -214,7 +213,6 @@ def paged_attention_pypto_dynamic(
         k_proj_tid,
         v_proj_tid,
         rms_tid,
-        attn_out_seed_tid,
         mlp_out_seed_tid,
         scratch_ready_tid,
     )
@@ -745,14 +743,15 @@ def assert_codegen_artifact(work_dir: Path) -> dict[str, object]:
         raise RuntimeError(f"PA codegen reported errors: {errors}")
     frontend_text = frontend.read_text()
     allocation_text = allocation.read_text()
-    if frontend_text.count("pl.tensor.create(") != 5:
-        raise RuntimeError("fused PA must allocate q_tnd plus one four-tensor scratch set")
+    if frontend_text.count("pl.tensor.create(") != 8:
+        raise RuntimeError("fused PA must allocate q_tnd, four pipeline buffers and three segment partials")
     for name in (
         "q_tnd_flat",
         "score_transfer",
         "probability_transfer",
         "pv_transfer",
         "ffts_workspace",
+        "segment_o", "segment_m", "segment_l",
     ):
         if name not in allocation_text:
             raise RuntimeError(f"allocated PA artifact is missing scratch tensor {name}")
@@ -1113,7 +1112,7 @@ def test_pypto_pa_preserves_two_stack_prelaunch_skew() -> None:
     assert PRE_LAUNCH == 2
     assert TRANSFER_SLOTS == PRE_LAUNCH + 1
     assert STACK_TOKENS == 4 * BLOCK_SIZE
-    assert "stack_count = (seq_len + STACK_TOKENS - 1) // STACK_TOKENS" in source
+    assert "total_stacks = (seq_len + STACK_TOKENS - 1) // STACK_TOKENS" in source
     assert "for qk_page_offset in pl.pipeline(STACK_PAGES, stage=2):" in source
     assert 'pl.MemRef("pv_v_l1", slots=STACK_PAGES)' in source
     assert 'pl.MemRef("pv_p_l1", slots=2)' in source
