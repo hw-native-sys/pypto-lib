@@ -84,16 +84,27 @@ def causal(q: pl.Tensor, k: pl.Tensor, v: pl.Tensor, packed: pl.Tensor, position
            blocks: pl.Scalar[pl.INDEX], pool: pl.Scalar[pl.INDEX], tokens: pl.Scalar[pl.INDEX]) -> pl.Tensor: ...
 
 
+@pl.jit.extern(core_type="aiv", aiv_source=Path(__file__).parent / "native/prepare.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def publish(packed: pl.Tensor, qw: pl.Tensor, kw: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+            positions: pl.Tensor, owners: pl.Tensor, table: pl.Tensor, q: pl.Out[pl.Tensor],
+            keys: pl.InOut[pl.Tensor], values: pl.InOut[pl.Tensor], page: pl.Scalar[pl.INDEX],
+            blocks: pl.Scalar[pl.INDEX], pool: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX]) -> pl.Tensor: ...
+
+
 @pl.jit.inline
 def grouped_rows(
     packed: pl.Tensor, q_norm: pl.Tensor, k_norm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
     positions: pl.Tensor, owners: pl.Tensor, table: pl.Tensor, page_size: pl.Scalar[pl.INDEX],
     keys: pl.Tensor, values: pl.Tensor, dest: pl.Tensor,
 ):
-    q, keys, values = prepare(packed, q_norm, k_norm, cos, sin, positions, owners, table, page_size, keys, values)
     tokens = pl.tensor.dim(positions, 0)
-    flat_query = pl.reshape(q, [pl.tensor.dim(q, 0) * 6144])
+    blocks = pl.tensor.dim(table, 1)
+    pool = pl.tensor.dim(keys, 1)
+    query = pl.create_tensor([tokens * 6144], dtype=pl.BF16)
+    with pl.spmd(48, name_hint="prepare_grouped"):
+        query = publish(packed, q_norm, k_norm, cos, sin, positions, owners, table,
+                        query, keys, values, page_size, blocks, pool, tokens)
     with pl.spmd(48, name_hint="grouped_attention"):
-        dest = causal(flat_query, keys, values, packed, positions, owners, table, dest, page_size,
-                      pl.tensor.dim(table, 1), pl.tensor.dim(keys, 1), tokens)
+        dest = causal(query, keys, values, packed, positions, owners, table, dest, page_size, blocks, pool, tokens)
     return dest, keys, values

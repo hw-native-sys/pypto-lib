@@ -34,6 +34,26 @@ using Panel = GlobalTensor<T, Shape<1, 1, 1, DYNAMIC, C>,
                            pto::Stride<1, 1, 1, DYNAMIC, 1>>;
 template <class T, int C>
 using Local = Tile<TileType::Vec, T, 16, C, BLayout::RowMajor, DYNAMIC, C>;
+__aicore__ inline void normalize_qk(Local<float, 128> &x, int n) {
+  Local<float, 128> squares(n), temp(n);
+  Tile<TileType::Vec, float, 16, 1, BLayout::ColMajor, DYNAMIC, 1> col(n);
+  Tile<TileType::Vec, float, 1, 16> rs, work;
+  TASSIGN(squares, 73728);
+  TASSIGN(temp, 81920);
+  TASSIGN(col, 90112);
+  TASSIGN(rs, 90112);
+  TASSIGN(work, 90368);
+  TMUL(squares, x, x);
+  pipe_barrier(PIPE_V);
+  TROWSUM(col, squares, temp);
+  pipe_barrier(PIPE_V);
+  TADDS(rs, rs, 1e-6f);
+  pipe_barrier(PIPE_V);
+  TRSQRT<pto::RsqrtAlgorithm::HIGH_PRECISION>(rs, rs, work);
+  pipe_barrier(PIPE_V);
+  TROWEXPANDMUL(x, x, col);
+  pipe_barrier(PIPE_V);
+}
 __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
                               int end, int owner) {
   constexpr int D = 128, S = 16;
@@ -42,10 +62,10 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
   using Broadcast = Tile<TileType::Vec, float, D, 8>;
   using State =
       GlobalTensor<float, Shape<1, 1, 1, D, D>, pto::Stride<1, 1, 1, D, 1>>;
-  auto q = ptr<float>(args, 0), k = ptr<float>(args, 1),
-       d = ptr<float>(args, 3), b = ptr<float>(args, 4);
-  auto v = ptr<bfloat16_t>(args, 2);
-  auto out = ptr<float>(args, 5), state = ptr<float>(args, 6);
+  auto d = ptr<float>(args, 1), b = ptr<float>(args, 2);
+  auto out = ptr<bfloat16_t>(args, 3), packed = ptr<bfloat16_t>(args, 5),
+       norm_weight = ptr<bfloat16_t>(args, 6);
+  auto state = ptr<float>(args, 4);
   Matrix carry, prod;
   TASSIGN(carry, 0);
   TASSIGN(prod, 65536);
@@ -58,8 +78,7 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
   State sg(state + (int64_t(owner) * 48 + head) * D * D);
   TLOAD(carry, sg);
   for (int base = start; base < end; base += S) {
-    int n = min(S, end - base), qoff = (base * 16 + head / 3) * D,
-        voff = (base * 48 + head) * D, doff = base * 48 + head / 8 * 8;
+    int n = min(S, end - base), voff = (base * 48 + head) * D, doff = base * 48 + head / 8 * 8;
     Local<float, D> qt(n), kt(n), vt(n), result(n);
     Local<bfloat16_t, D> vb(n);
     Local<float, 8> dt(n), bt(n);
@@ -70,17 +89,28 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
     TASSIGN(result, 159744);
     TASSIGN(dt, 167936);
     TASSIGN(bt, 168448);
-    Panel<float, D> qg(q + qoff, {1, 1, 1, n, D}, {1, 1, 1, 16 * D, 1}),
-        kg(k + qoff, {1, 1, 1, n, D}, {1, 1, 1, 16 * D, 1});
-    Panel<bfloat16_t, D> vg(v + voff, {1, 1, 1, n, D}, {1, 1, 1, 48 * D, 1});
+    auto mixed = ptr<bfloat16_t>(args, 0) + base * 10240;
+    int key = head / 3;
+    Local<bfloat16_t, D> qb(n), kb(n);
+    TASSIGN(qb, 65536);
+    TASSIGN(kb, 69632);
+    Panel<bfloat16_t, D> qg(mixed + key * D, {1, 1, 1, n, D},
+                            {1, 1, 1, 10240, 1}),
+        kg(mixed + (16 + key) * D, {1, 1, 1, n, D}, {1, 1, 1, 10240, 1}),
+        vg(mixed + (32 + head) * D, {1, 1, 1, n, D}, {1, 1, 1, 10240, 1});
     Panel<float, 8> dg(d + doff, {1, 1, 1, n, 8}, {1, 1, 1, 48, 1}),
         bg(b + doff, {1, 1, 1, n, 8}, {1, 1, 1, 48, 1});
-    TLOAD(qt, qg);
-    TLOAD(kt, kg);
+    TLOAD(qb, qg);
+    TLOAD(kb, kg);
     TLOAD(vb, vg);
     TLOAD(dt, dg);
     TLOAD(bt, bg);
     pipe_barrier(PIPE_ALL);
+    TCVT(qt, qb, RoundMode::CAST_NONE);
+    TCVT(kt, kb, RoundMode::CAST_NONE);
+    pipe_barrier(PIPE_V);
+    normalize_qk(qt, n);
+    normalize_qk(kt, n);
     TMULS(qt, qt, 0.08838834764831845f);
     TCVT(vt, vb, RoundMode::CAST_NONE);
     pipe_barrier(PIPE_V);
@@ -113,9 +143,72 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
       pipe_barrier(PIPE_V);
       ordered_sum(output, prod);
     }
-    Panel<float, D> og(out + voff, {1, 1, 1, n, D}, {1, 1, 1, 48 * D, 1});
+    // Finish the recurrent vector writes before reusing product storage for gate DMA.
     pipe_barrier(PIPE_ALL);
-    TSTORE(og, result);
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+
+    Local<float, D> square(n), scratch(n), gate(n), den(n);
+    Local<bfloat16_t, D> gate_bf(n), bf(n);
+    Tile<TileType::Vec, float, 16, 1, BLayout::ColMajor, DYNAMIC, 1> column(n);
+    Tile<TileType::Vec, float, 1, 16> rs, work;
+    Tile<TileType::Vec, float, 1, D> weights;
+    Tile<TileType::Vec, bfloat16_t, 1, D> wb;
+    TASSIGN(square, 65536);
+    TASSIGN(scratch, 73728);
+    TASSIGN(gate, 81920);
+    TASSIGN(den, 90112);
+    TASSIGN(gate_bf, 98304);
+    TASSIGN(bf, 102400);
+    TASSIGN(weights, 106496);
+    TASSIGN(wb, 107008);
+    TASSIGN(column, 107264);
+    TASSIGN(rs, 107264);
+    TASSIGN(work, 107520);
+    Panel<bfloat16_t, D> zg(packed + base * 16384 + 10240 + head * D,
+                            {1, 1, 1, n, D}, {1, 1, 1, 16384, 1});
+    RG<bfloat16_t> wg(norm_weight);
+    TLOAD(gate_bf, zg);
+    TLOAD(wb, wg);
+    pipe_barrier(PIPE_ALL);
+    TCVT(bf, result, RoundMode::CAST_RINT);
+    TCVT(weights, wb, RoundMode::CAST_NONE);
+    TCVT(gate, gate_bf, RoundMode::CAST_NONE);
+    pipe_barrier(PIPE_V);
+    TCVT(result, bf, RoundMode::CAST_NONE);
+    TNEG(den, gate);
+    pipe_barrier(PIPE_V);
+    TMUL(square, result, result);
+    TEXP(den, den);
+    pipe_barrier(PIPE_V);
+    TROWSUM(column, square, scratch);
+    TADDS(den, den, 1.f);
+    pipe_barrier(PIPE_V);
+    TMULS(rs, rs, 1.f / 128.f);
+    TDIV(gate, gate, den);
+    pipe_barrier(PIPE_V);
+    TADDS(rs, rs, 1e-6f);
+    pipe_barrier(PIPE_V);
+    TRSQRT<pto::RsqrtAlgorithm::HIGH_PRECISION>(rs, rs, work);
+    pipe_barrier(PIPE_V);
+    TROWEXPANDMUL(result, result, column);
+    pipe_barrier(PIPE_V);
+    TCVT(bf, result, RoundMode::CAST_RINT);
+    pipe_barrier(PIPE_V);
+    TCVT(result, bf, RoundMode::CAST_NONE);
+    pipe_barrier(PIPE_V);
+    TCOLEXPANDMUL(result, result, weights);
+    pipe_barrier(PIPE_V);
+    TCVT(bf, result, RoundMode::CAST_RINT);
+    pipe_barrier(PIPE_V);
+    TCVT(result, bf, RoundMode::CAST_NONE);
+    pipe_barrier(PIPE_V);
+    TMUL(result, result, gate);
+    pipe_barrier(PIPE_V);
+    TCVT(bf, result, RoundMode::CAST_RINT);
+    pipe_barrier(PIPE_ALL);
+    Panel<bfloat16_t, D> og(out + voff, {1, 1, 1, n, D}, {1, 1, 1, 48 * D, 1});
+    TSTORE(og, bf);
     pipe_barrier(PIPE_ALL);
   }
   TSTORE(sg, carry);

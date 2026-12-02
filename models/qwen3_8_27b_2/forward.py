@@ -12,7 +12,7 @@ import pypto.language as pl
 from models.qwen3_5_0_8b.forward import greedy
 from models.qwen3_8_27b_2.attention import attention_rows, grouped_rows
 from models.qwen3_8_27b_2.projection import (
-    HIDDEN, PACKED_MLP, RMS_TILE, ROW_TILE, build_mlp, build_norm, build_quantized_projection, projection,
+    HIDDEN, PACKED_MLP, ROW_TILE, build_mlp, build_norm, build_postnorm, build_quantized_projection, projection,
 )
 from models.qwen3_8_27b_2.recurrent import gdn_sequence, gdn_steps
 
@@ -38,7 +38,8 @@ OWNER_RUN_STRIDE = ROW_TILE + 1
 
 def build_forward(row_tile, batch_prefill=False, grouped=False):
     attend = grouped_rows if grouped else attention_rows
-    scratch_size = row_tile * PACKED_MLP if batch_prefill else 1
+    cube_rows = max(16, min(128, row_tile))
+    scratch_size = max(row_tile * PACKED_MLP if batch_prefill else 1, 48 * cube_rows * 256)
     head_rows = min(row_tile, ROW_TILE)
     head_projection = projection(HIDDEN, VOCAB, head_rows)
     head_norm = build_norm(head_rows)
@@ -48,7 +49,8 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
     input_projection = build_quantized_projection(HIDDEN, 14336, row_tile)
     output_projection = build_quantized_projection(6144, HIDDEN, row_tile)
     normalize = build_norm(row_tile)
-    mlp = build_mlp(row_tile, normalize)
+    add_norm = build_postnorm(row_tile, normalize)
+    mlp = build_mlp(row_tile, normalize, prenormalized=True)
 
     @pl.jit
     def forward(
@@ -201,14 +203,10 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                     mixed = output_projection(lanes, attn_out[group], attn_out_scale[group:group+1, :], mixed, workspace)
 
                 skip = skip_buf
-                for half in pl.spmd(row_tile // RMS_TILE, name_hint="mixer_residual"):
-                    r = half * RMS_TILE
-                    lhs = pl.cast(hidden[r:r + RMS_TILE, :], target_type=pl.FP32)
-                    rhs = pl.cast(mixed[r:r + RMS_TILE, :], target_type=pl.FP32)
-                    skip[r:r + RMS_TILE, :] = pl.cast(pl.add(lhs, rhs), target_type=pl.BF16, mode="rint")
-
+                postnormed = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
+                skip, postnormed = add_norm(hidden, mixed, post[layer:layer + 1, :], skip, postnormed)
                 next_hidden = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
-                hidden = mlp(skip, post[layer:layer + 1, :], gate_up[layer], gate_up_scale[layer:layer+1, :],
+                hidden = mlp(skip, postnormed, gate_up[layer], gate_up_scale[layer:layer+1, :],
                              down[layer], down_scale[layer:layer+1, :], next_hidden, workspace)
             if batch_prefill and emit != 0:
                 selected_count = pl.tensor.dim(output_rows, 0)

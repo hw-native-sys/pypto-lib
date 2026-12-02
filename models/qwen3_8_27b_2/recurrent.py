@@ -6,58 +6,52 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Qwen3.8-27B grouped-key FP32 recurrent attention over a sequence of normalized Q/K vectors."""
+"""Qwen3.8-27B causal convolution, per-head FP32 recurrence and gated normalization."""
 from pathlib import Path
 
 import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
-# Dynamic shape variables.
-TOKENS = pl.dynamic("tokens")
-
 # model config
 HEADS = 48
-KEY_HEADS = 16
-DIM = 128
 
 @pl.jit.extern(core_type="aiv", aiv_source=Path(__file__).parent / "native/recurrent.cpp",
                include_dirs=(pto_isa_include_dir(),))
-def head_sequence(q: pl.Tensor, k: pl.Tensor, v: pl.Tensor, decay: pl.Tensor, beta: pl.Tensor,
-                  out: pl.Out[pl.Tensor], state: pl.InOut[pl.Tensor],
-                  unused: pl.Tensor, length: pl.Scalar[pl.INDEX], mode: pl.Scalar[pl.INDEX]) -> pl.Tensor: ...
-
-@pl.jit.inline
-def recurrent(q: pl.Tensor, k: pl.Tensor, v: pl.Tensor, decay: pl.Tensor, beta: pl.Tensor,
-              state: pl.Tensor, out: pl.Tensor):
-    length = pl.tensor.dim(q, 0)
-    with pl.spmd(HEADS, name_hint="gated_delta"):
-        out = head_sequence(q, k, v, decay, beta, out, state, q, length, 0)
-    return state, out
+def head_sequence(
+    mixed: pl.Tensor,
+    decay: pl.Tensor,
+    beta: pl.Tensor,
+    out: pl.Out[pl.Tensor],
+    state: pl.InOut[pl.Tensor],
+    flat: pl.Tensor,
+    norm: pl.Tensor,
+    unused: pl.Tensor,
+    length: pl.Scalar[pl.INDEX],
+    mode: pl.Scalar[pl.INDEX],
+) -> pl.Tensor: ...
 
 @pl.jit.extern(core_type="aiv", aiv_source=Path(__file__).parent / "native/recurrent.cpp",
                include_dirs=(pto_isa_include_dir(),))
-def head_segments(q: pl.Tensor, k: pl.Tensor, v: pl.Tensor, decay: pl.Tensor, beta: pl.Tensor,
-                  out: pl.Out[pl.Tensor], state: pl.InOut[pl.Tensor], spans: pl.Tensor,
-                  count: pl.Scalar[pl.INDEX], mode: pl.Scalar[pl.INDEX]) -> pl.Tensor: ...
-
+def head_segments(
+    mixed: pl.Tensor,
+    decay: pl.Tensor,
+    beta: pl.Tensor,
+    out: pl.Out[pl.Tensor],
+    state: pl.InOut[pl.Tensor],
+    flat: pl.Tensor,
+    norm: pl.Tensor,
+    owners: pl.Tensor,
+    length: pl.Scalar[pl.INDEX],
+    mode: pl.Scalar[pl.INDEX],
+) -> pl.Tensor: ...
 
 def build_delta_stages():
     @pl.jit.inline
-    def prepare_delta(mixed: pl.Tensor, ab: pl.Tensor, rate: pl.Tensor, bias: pl.Tensor, length: pl.Scalar[pl.INDEX]):
-        q = pl.create_tensor([length, 16, 128], dtype=pl.FP32)
-        k = pl.create_tensor([length, 16, 128], dtype=pl.FP32)
-        v = pl.create_tensor([length, HEADS, 128], dtype=pl.BF16)
+    def prepare_delta(ab: pl.Tensor, rate: pl.Tensor, bias: pl.Tensor, length: pl.Scalar[pl.INDEX]):
         beta = pl.create_tensor([length, HEADS], dtype=pl.FP32)
         decay = pl.create_tensor([length, HEADS], dtype=pl.FP32)
         for worker in pl.spmd(pl.min(length, 48), name_hint="prepare_delta"):
             for t in pl.range(worker, length, 48):
-                vectors = pl.cast(mixed[t, 0:32, :], target_type=pl.FP32)
-                inv = pl.rsqrt(pl.add(pl.row_sum(pl.mul(vectors, vectors)), 1e-6), high_precision=True)
-                qk_unit = pl.row_expand_mul(vectors, inv)
-                q[t, :, :] = qk_unit[0:16, :]
-                k[t, :, :] = qk_unit[16:32, :]
-                v[t, :, :] = mixed[t, 32:80, :]
-
                 b = pl.cast(ab[t:t + 1, 0:HEADS], target_type=pl.FP32)
                 a = pl.cast(ab[t:t + 1, HEADS:2 * HEADS], target_type=pl.FP32)
                 beta_bf = pl.cast(pl.recip(pl.add(pl.exp(pl.neg(b)), 1.0)), target_type=pl.BF16, mode="rint")
@@ -66,35 +60,13 @@ def build_delta_stages():
                 softplus = pl.maximum(pl.log(pl.add(pl.exp(pl.minimum(shifted, 20.0)), 1.0)), shifted)
                 decay[t:t + 1, :] = pl.exp(pl.mul(softplus, rate[:, :]))
 
-        return q, k, v, decay, beta
+        return decay, beta
 
 
-    @pl.jit.inline
-    def gate_output(core: pl.Tensor, packed: pl.Tensor, norm_weight: pl.Tensor, dest: pl.Tensor):
-        length = pl.tensor.dim(core, 0)
-        for worker in pl.spmd(pl.min(length, 48), name_hint="gated_rms"):
-            for t in pl.range(worker, length, 48):
-                core_flat = core[t, :, :]
-                core_bf = pl.cast(core_flat[:, :], target_type=pl.BF16, mode="rint")
-                fcore = pl.cast(core_bf, target_type=pl.FP32)
-                ms = pl.mul(pl.row_sum(pl.mul(fcore, fcore)), 1.0 / 128)
-                inv_rms = pl.rsqrt(pl.add(ms, 1e-6), high_precision=True)
-                unit = pl.cast(pl.row_expand_mul(fcore, inv_rms), target_type=pl.BF16, mode="rint")
-                unit_f = pl.cast(unit, target_type=pl.FP32)
-                weight_f = pl.cast(norm_weight[:, :], target_type=pl.FP32)
-                weighted = pl.cast(pl.col_expand_mul(unit_f, weight_f), target_type=pl.BF16, mode="rint")
-                z = pl.cast(pl.reshape(packed[t:t + 1, 10240:16384], [HEADS, 128]), target_type=pl.FP32)
-                y = pl.mul(pl.cast(weighted, target_type=pl.FP32), pl.div(z, pl.add(pl.exp(pl.neg(z)), 1.0)))
-                yrow = pl.reshape(pl.cast(y, target_type=pl.BF16, mode="rint"), [1, HEADS * DIM])
-                dest[t:t + 1, :] = yrow
-        return dest
+    return prepare_delta
 
-    return prepare_delta, gate_output
-
-
-prepare_sequence, gate_sequence = build_delta_stages()
-prepare_steps, gate_steps = build_delta_stages()
-
+prepare_sequence = build_delta_stages()
+prepare_steps = build_delta_stages()
 
 @pl.jit.inline
 def gdn_sequence(
@@ -154,10 +126,10 @@ def gdn_sequence(
                 flat[t:t + 1, c:c + 256] = pl.cast(pl.div(tail_value, pl.add(pl.exp(pl.neg(tail_value)), 1.0)), target_type=pl.BF16, mode="rint")
             history[:, c:c + 256] = packed[length - 4:length, c:c + 256]
 
-    q, k, v, decay, beta = prepare_sequence(mixed, ab, rate, bias, length)
-    core = pl.create_tensor([length, HEADS, 128], dtype=pl.FP32)
-    state, core = recurrent(q, k, v, decay, beta, state, core)
-    dest = gate_sequence(core, packed, norm_weight, dest)
+    decay, beta = prepare_sequence(ab, rate, bias, length)
+    gate_flat = pl.reshape(packed, [length * 16384])
+    with pl.spmd(48, name_hint="recurrent_gated_norm"):
+        dest = head_sequence(mixed,decay,beta,dest,state,gate_flat,norm_weight,rate,length,0)
     return dest, history, state
 
 
@@ -201,9 +173,8 @@ def gdn_steps(
             history[owner, 1:2, c:c + 256] = x1
             history[owner, 2:3, c:c + 256] = x2
             history[owner, 3:4, c:c + 256] = x3
-    q, k, v, decay, beta = prepare_steps(mixed, ab, rate, bias, length)
-    core = pl.create_tensor([length, HEADS, 128], dtype=pl.FP32)
-    with pl.spmd(48, name_hint="gated_delta_steps"):
-        core = head_segments(q, k, v, decay, beta, core, state, owners, length, 1)
-    dest = gate_steps(core, packed, norm_weight, dest)
+    decay, beta = prepare_steps(ab, rate, bias, length)
+    gate_flat = pl.reshape(packed, [length * 16384])
+    with pl.spmd(48, name_hint="recurrent_gated_norm_steps"):
+        dest = head_segments(mixed,decay,beta,dest,state,gate_flat,norm_weight,owners,length,1)
     return dest, history, state

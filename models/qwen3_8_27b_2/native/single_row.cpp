@@ -146,6 +146,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     quant<4352>(args);
   else if (args[3] == 6144)
     quant<6144>(args);
-  else
+  else if (args[3] == 5120)
     quant<5120>(args);
+  else
+    quant<1024>(args);
 }

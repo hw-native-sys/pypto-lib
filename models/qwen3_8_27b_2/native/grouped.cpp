@@ -176,7 +176,11 @@ __aicore__ inline void accumulate_values(uint32_t start) {
     TASSIGN(sum, Sum + h * 4 * D);
     TROWEXPANDMUL(product, values, p);
     PipeBarrierVec();
-    TCOLSUM(block, product);
+    pto_copy_ubuf_to_ubuf(block.data(), product.data(), 1, D / 8, 0, 0);
+    PipeBarrierVec();
+    for (int c = 0; c < D; c += 64)
+      vadd(block.data() + c, product.data() + D + c, block.data() + c, R - 1, 1,
+           1, 1, 0, D / 8, 0);
     PipeBarrierVec();
     TADD(sum, sum, block);
     PipeBarrierVec();

@@ -46,8 +46,7 @@ __aicore__ inline void project(__gm__ int64_t *args) {
   for (int i = 0; i <= waves * panels; ++i) {
     if (i < waves * panels) {
       const int tile = first + i / panels * step;
-      const int row = tile / column_tiles * Active,
-                col = tile % column_tiles * N;
+      const int row = tile % row_tiles * Active, col = tile / row_tiles * N;
       const int k = i % panels * K, bank = i & 1;
       wait_flag(PIPE_MTE1, PIPE_MTE2, (event_t)bank);
       TASSIGN(a, bank * Bank);
@@ -91,8 +90,8 @@ __aicore__ inline void project(__gm__ int64_t *args) {
     }
     set_flag(PIPE_MTE1, PIPE_MTE2, (event_t)bank);
     if (panel + 1 == panels) {
-      int tile = first + wave * step, row = tile / column_tiles * Active,
-          col = tile % column_tiles * N;
+      int tile = first + wave * step, row = tile % row_tiles * Active,
+          col = tile / row_tiles * N;
       GlobalTensor<Out, Shape2, Pitch> out(sums + int64_t(row) * columns + col,
                                            {1, 1, 1, Active, N},
                                            {1, 1, 1, columns, 1});

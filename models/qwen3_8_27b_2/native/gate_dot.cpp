@@ -20,7 +20,7 @@ __aicore__ inline void project(__gm__ int64_t *args) {
                            ? 256
                            : 32768 / ((M > N ? M : N) * sizeof(T));
   constexpr int Bank = (M + N) * K * sizeof(T);
-  int width = args[6], columns = args[7], rows = args[8];
+  int width = args[7], columns = args[8], rows = args[9];
   auto x = data<T>(args, 0);
   auto w = data<T>(args, 1);
   auto sums = data<Out>(args, 4);
@@ -33,13 +33,12 @@ __aicore__ inline void project(__gm__ int64_t *args) {
   int blocks = get_block_num(args), tasks = rows / Active * (columns / N);
   for (int tile = get_block_idx(args), wave = 0; tile < tasks;
        tile += blocks, ++wave) {
-    int row = tile / (columns / N) * Active;
-    int col = tile % (columns / N) * N;
+    int row = tile % (rows / Active) * Active;
+    int col = tile / (rows / Active) * N;
     TileAcc<Acc, M, N, Active, N> acc;
     TASSIGN(acc, 0);
     X a;
     W b;
-    auto weight = w + int64_t(col / 2) * width;
     for (int bank = 0; bank < 2; ++bank) {
       set_flag(PIPE_MTE1, PIPE_MTE2, (event_t)bank);
       set_flag(PIPE_M, PIPE_MTE1, (event_t)bank);
@@ -55,11 +54,16 @@ __aicore__ inline void project(__gm__ int64_t *args) {
                                              {1, 1, 1, Active, K},
                                              {1, 1, 1, width, 1});
         TLOAD(a, input);
-        auto gate = weight + start * (N / 2);
-        auto up = gate + int64_t(columns / 2) * width;
-        copy_gm_to_cbuf(b.data(), gate, 0, K / 32, N / 2, 0, N / 2, (pad_t)0);
-        copy_gm_to_cbuf(b.data() + 32 * (N / 2), up, 0, K / 32, N / 2, 0, N / 2,
-                        (pad_t)0);
+        // A gate tile pairs the same 128 channels from the gate and up halves.
+        // Ordinary projection tiles read two consecutive 128-channel weight
+        // panels.
+        auto first = w + int64_t(args[10] == 1 ? col / 2 : col) * width +
+                     start * (N / 2);
+        auto second =
+            first + int64_t(args[10] == 1 ? columns / 2 : N / 2) * width;
+        copy_gm_to_cbuf(b.data(), first, 0, K / 32, N / 2, 0, N / 2, (pad_t)0);
+        copy_gm_to_cbuf(b.data() + 32 * (N / 2), second, 0, K / 32, N / 2, 0,
+                        N / 2, (pad_t)0);
         set_flag(PIPE_MTE2, PIPE_MTE1, (event_t)bank);
       }
       if (!iteration)
@@ -109,13 +113,13 @@ __aicore__ inline void project(__gm__ int64_t *args) {
 }
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
-  if (args[8] == 1)
+  if (args[9] == 1)
     project<int8_t, int32_t, int32_t, 16, 256, 512, 1>(args);
-  else if (args[8] == 8)
+  else if (args[9] == 8)
     project<int8_t, int32_t, int32_t, 16, 256, 512, 8>(args);
-  else if (args[8] == 16)
+  else if (args[9] == 16)
     project<int8_t, int32_t, int32_t, 16, 256, 512>(args);
-  else if (args[8] == 64)
+  else if (args[9] == 64)
     project<int8_t, int32_t, int32_t, 64, 256, 512>(args);
   else
     project<int8_t, int32_t, int32_t, 128, 256, 512>(args);
