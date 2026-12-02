@@ -26,7 +26,7 @@ ROW_WIDTH = pl.dynamic("PACK_ROW_WIDTH")
 HIDDEN_TILE = 512
 LENGTH_TILE = 128
 SPMD_BLOCKS = 48
-PACK_MAX_WORKERS = 64
+PACK_WORKER_TILE = 64
 
 assert D % HIDDEN_TILE == 0
 
@@ -92,7 +92,7 @@ def pack_x_hc(
     vocab_rows = pl.tensor.dim(embed_weight, 0)
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
     work_items = token_count * (D // hidden_tile)
-    workers = pl.max(1, pl.min(work_items, PACK_MAX_WORKERS))
+    workers = pl.max(1, pl.min(work_items, PACK_WORKER_TILE))
     for block in pl.spmd(workers, name_hint="pack_x_hc"):
         for work_idx in pl.range(block, work_items, pl.tile.get_block_num()):
             token_idx = work_idx // (D // hidden_tile)

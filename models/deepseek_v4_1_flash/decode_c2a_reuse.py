@@ -119,7 +119,8 @@ def decode_c2a_reuse(
     attn_scales = pl.create_tensor([padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
     attend_sparse_mxfp8(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens,
+        attn_sink, attn_payload, attn_scales,
+        rope_cos, rope_sin, padded_rows, num_tokens,
         partial_results, merge_stats, ready_flags, compressed_keys=INDEX_TOPK,
     )
     oa_payload, oa_scales = o_proj_a_mxfp8(

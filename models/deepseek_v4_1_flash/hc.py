@@ -42,9 +42,9 @@ SINKHORN_WIDE_T_TILE = 16
 SINKHORN_WORKER_TILE = 12
 RMS_K_TILE = 1024
 LINEAR_OK = 4
-# Map four K splits per row tile onto the 32 A5 cube cores.
-HC_LINEAR_MAX_WORKERS = 32
-MOE_LINEAR_ROW_GROUPS = HC_LINEAR_MAX_WORKERS // LINEAR_OK
+HC_LINEAR_WORKER_TILE = 32
+# Each row group spans four K splits.
+MOE_LINEAR_ROW_GROUPS = HC_LINEAR_WORKER_TILE // LINEAR_OK
 MOE_LINEAR_T_TILE = LINEAR_T_TILE
 if MOE_TOKENS > MOE_LINEAR_ROW_GROUPS * LINEAR_T_TILE:
     MOE_LINEAR_T_TILE = 32 if MOE_TOKENS <= MOE_LINEAR_ROW_GROUPS * 32 else 64
@@ -360,7 +360,7 @@ def hc_linear(
     x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
     mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
     tasks = ((t_dim + row_tile - 1) // row_tile) * LINEAR_OK
-    workers = pl.min(tasks, HC_LINEAR_MAX_WORKERS)
+    workers = pl.min(tasks, HC_LINEAR_WORKER_TILE)
     for worker in pl.spmd(workers, name_hint="hc_linear"):
         for task in pl.range(worker, tasks, pl.tile.get_block_num()):
             t0 = (task // LINEAR_OK) * row_tile

@@ -766,9 +766,12 @@ def markov_propose(
                 pl.store(pl.set_validshape(owners, 1, slots), [0, 0], flat_owners)
         with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_propose", sync_start=True):
             sampled_ids, sampled_conf, sampled_probs = _markov_proposal_group(
-                base, hidden, anchors, markov_w1, markov_w2, confidence_weight,
-                temperatures, top_ks, top_ps, seeds, first_positions, embedding, scores, scores_grid,
-                filtered, weights, row_stats, partial_maxima, partials, masses, draft_state, greedy_drafts, confidence_state,
+                base, hidden, anchors,
+                markov_w1, markov_w2, confidence_weight,
+                temperatures, top_ks, top_ps, seeds, first_positions,
+                embedding, scores, scores_grid, filtered, weights,
+                row_stats, partial_maxima, partials, masses,
+                draft_state, greedy_drafts, confidence_state,
                 ids_out, conf_out, proposal_probs,
                 probability_rows, route, publish_to_state,
             )
@@ -795,9 +798,11 @@ def markov_proposal_test(
     anchor_ids.bind_dynamic(0, B_DYN)
     # Dense output uses request rows. The slot operands are unused in this specialization.
     return markov_propose(
-        base_logits, head_hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
+        base_logits, head_hidden, anchor_ids,
+        markov_w1, markov_w2, confidence_weight,
         temperatures, top_ks, top_ps, seeds, first_positions,
-        draft_ids, confidences, proposal_probs, first_positions, first_positions, first_positions,
+        draft_ids, confidences, proposal_probs,
+        first_positions, first_positions, first_positions,
         pl.tensor.dim(anchor_ids, 0), publish_to_state=False,
     )
 

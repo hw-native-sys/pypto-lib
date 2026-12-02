@@ -566,23 +566,38 @@ def quant_o_vf_pypto(
     """Inverse-rotate BF16 tails and produce grouped MXFP8 payload and scales."""
     if padded_rows <= O_QUANT_ROW_TILE:
         published = _quant_o_vf_schedule(
-            O_QUANT_ROW_TILE, 0, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_ROW_TILE, 0,
+            attended, cosine, sine,
+            payload, scales,
+            active_rows, padded_rows,
         )
     elif padded_rows >= 8 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
-            O_QUANT_PREFETCH_ROW_TILE, 8, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_PREFETCH_ROW_TILE, 8,
+            attended, cosine, sine,
+            payload, scales,
+            active_rows, padded_rows,
         )
     elif padded_rows >= 6 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
-            O_QUANT_PREFETCH_ROW_TILE, 6, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_PREFETCH_ROW_TILE, 6,
+            attended, cosine, sine,
+            payload, scales,
+            active_rows, padded_rows,
         )
     elif padded_rows >= 5 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
-            O_QUANT_PREFETCH_ROW_TILE, 5, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_PREFETCH_ROW_TILE, 5,
+            attended, cosine, sine,
+            payload, scales,
+            active_rows, padded_rows,
         )
     else:
         published = _quant_o_vf_schedule(
-            O_QUANT_PREFETCH_ROW_TILE, 4, attended, cosine, sine, payload, scales, active_rows, padded_rows,
+            O_QUANT_PREFETCH_ROW_TILE, 4,
+            attended, cosine, sine,
+            payload, scales,
+            active_rows, padded_rows,
         )
     return published
 
@@ -1204,16 +1219,23 @@ def _oa_prefill_group(
 
 @pl.jit.inline(auto_scope=False)
 def _oa_stream_task(
-    payload: pl.Tensor, weight: pl.Tensor, activation_scale: pl.Tensor, weight_scale: pl.Tensor,
-    output: pl.Out[pl.Tensor], output_scale: pl.Out[pl.Tensor], active_rows: pl.Scalar[pl.INT32],
+    payload: pl.Tensor,
+    weight: pl.Tensor,
+    activation_scale: pl.Tensor,
+    weight_scale: pl.Tensor,
+    output: pl.Out[pl.Tensor],
+    output_scale: pl.Out[pl.Tensor],
+    active_rows: pl.Scalar[pl.INT32],
     padded_rows: pl.Scalar[pl.INDEX],
-    tile_m: pl.constexpr, n_tile: pl.constexpr, k_tile: pl.constexpr, max_workers: pl.constexpr,
+    tile_m: pl.constexpr,
+    n_tile: pl.constexpr,
+    k_tile: pl.constexpr,
+    max_workers: pl.constexpr,
     row_major_input: pl.constexpr = False,
 ):
     payload.bind_dynamic(0, O_GROUP_ROWS)
     weight_nz: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = weight[:, :, :]
-    # Prefill layers can have different row counts. Give the shared kernel
-    # the same physical row strides for its input and output MX scales.
+    # Match the physical row strides of the input and output MX scales.
     output_scale_rows = pl.tensor.dim(output_scale, 1) // (LOCAL_O_WIDTH // 2)
     packed_a = activation_scale
     packed_out = pl.reshape(output_scale, [output_scale_rows, LOCAL_O_WIDTH // 2])

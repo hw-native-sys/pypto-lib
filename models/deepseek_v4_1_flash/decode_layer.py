@@ -202,7 +202,9 @@ def l2_decode_layer(
                 attention_num_tokens,
             )
         else:
-            partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(attention_num_tokens, compressed_keys=INDEX_TOPK)
+            partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(
+                attention_num_tokens, compressed_keys=INDEX_TOPK,
+            )
             decode_c2a_reuse(
                 x_hc, incoming_pre_mix,
                 hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -266,7 +268,9 @@ def l2_decode_layer(
             attention_num_tokens,
         )
     else:
-        partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(attention_num_tokens, compressed_keys=INDEX_TOPK)
+        partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(
+            attention_num_tokens, compressed_keys=INDEX_TOPK,
+        )
         decode_c1a_reuse(
             x_hc, incoming_pre_mix,
             hc_attn_fn, hc_attn_scale, hc_attn_base,

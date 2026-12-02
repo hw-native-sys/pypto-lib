@@ -46,7 +46,7 @@ _DECODE_Q_ROWS_M128 = (DECODE_MAX_TOKENS + PROJ_WIDE_M_TILE - 1) // PROJ_WIDE_M_
 DECODE_Q_M_TILE = PROJ_WIDE_M_TILE if _DECODE_Q_ROWS_M128 <= _DECODE_Q_ROWS_M80 else PROJ_M_TILE
 DECODE_QA_N_TILE = 128 if DECODE_Q_M_TILE == PROJ_WIDE_M_TILE else 64
 DECODE_QA_K_TILE = 128 if DECODE_Q_M_TILE == PROJ_WIDE_M_TILE else 256
-QKV_QUANT_MAX_WORKERS = 64
+QKV_QUANT_WORKER_TILE = 64
 WINDOW_PUBLISH_WORKER_TILE = 12
 NATIVE_VALIDATION_WORKERS = 32
 # Reference KV rows per rank for the compiled prefill schedule.
@@ -63,7 +63,7 @@ if not PREFILL_KV_PREFETCH_FOUR_PANELS:
     elif _PREFILL_KV_M_TILES * (HEAD_DIM // 128) >= PREFILL_KV_MAX_WORKERS:
         PREFILL_KV_N_TILE = 128
 Q_NORM_FOLD = 1024
-Q_NORM_MAX_WORKERS = 64
+Q_NORM_WORKER_TILE = 64
 Q_NORM_SCALE_GROUP_TILE = ((Q_LORA // 64 + 7) // 8) * 8
 WINDOW_HEAD_DIM = 512
 
@@ -275,11 +275,11 @@ def q_norm_quant(
     capacity = pl.tensor.dim(payload, 0)
     scale_rows = capacity // MX_M_TILE * (Q_LORA // 64)
     scale_blocks = pl.reshape(scales, [scale_rows, MX_M_TILE * 2])
-    # Use half-tiles when all packed groups fit across the available Vector cores.
+    # Use half-tiles for a single wave of packed groups.
     row_tile = MX_M_TILE
-    if capacity <= (MX_M_TILE // 2) * Q_NORM_MAX_WORKERS:
+    if capacity <= (MX_M_TILE // 2) * Q_NORM_WORKER_TILE:
         row_tile = MX_M_TILE // 2
-    norm_workers = pl.max(1, pl.min(capacity // row_tile, Q_NORM_MAX_WORKERS))
+    norm_workers = pl.max(1, pl.min(capacity // row_tile, Q_NORM_WORKER_TILE))
     with pl.spmd(norm_workers, name_hint="q_norm_quant"):
         worker = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
@@ -368,7 +368,7 @@ def qkv_quant(
     scales = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
     # Each worker pipelines two quantization tiles from a projection row tile.
     quant_tiles = (row_tile // MX_M_TILE) * (D // MX_K_TILE)
-    quant_workers = pl.min((quant_tiles + 1) // 2, QKV_QUANT_MAX_WORKERS)
+    quant_workers = pl.min((quant_tiles + 1) // 2, QKV_QUANT_WORKER_TILE)
     with pl.spmd(quant_workers, name_hint="qkv_quant"):
         first = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
@@ -822,16 +822,23 @@ def q_proj_rope(
     The packed input covers the final Q-A row tile. The QB pipeline consumes
     ten K fragments and rotates the last N tile of each head.
     """
-    # The caller has already padded the input for Q-A. Round its physical extent for Q-B.
+    # Round the Q-A payload extent to whole Q-B row tiles.
     payload_rows = (payload.shape[0] + qb_m_tile - 1) // qb_m_tile * qb_m_tile
     projected = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.BF16)
-    projected = qa_proj(payload, wq_a, scales, wq_a_scale, projected, tokens,
-                        qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile)
+    projected = qa_proj(
+        payload, wq_a, scales, wq_a_scale,
+        projected, tokens,
+        qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile,
+    )
     qb_payload = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.FP8E4M3FN)
     qb_scales = pl.create_tensor([1, payload_rows * (Q_LORA // 32)], dtype=pl.FP8E8M0)
     q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
-    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
-            tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers)
+    qb_proj(
+        qb_payload, wq_b, qb_scales, wq_b_scale,
+        query, rope_cos, rope_sin,
+        tokens, LOCAL_H * HEAD_DIM, 0,
+        qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers,
+    )
     return qb_payload, qb_scales
 
 

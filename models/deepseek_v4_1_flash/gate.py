@@ -452,8 +452,13 @@ def _gate_project_tile(
 
 
 @pl.jit.inline(auto_scope=False)
-def _gate_project(xg_buf: pl.Tensor, gate_w: pl.Tensor, active_tokens: pl.Scalar[pl.INDEX],
-                  n_experts: pl.constexpr, n_tile: pl.constexpr):
+def _gate_project(
+    xg_buf: pl.Tensor,
+    gate_w: pl.Tensor,
+    active_tokens: pl.Scalar[pl.INDEX],
+    n_experts: pl.constexpr,
+    n_tile: pl.constexpr,
+):
     """Project the active token rows onto the router experts."""
     row_tiles = (active_tokens + GATE_M_TILE - 1) // GATE_M_TILE
     column_tiles = (n_experts + n_tile - 1) // n_tile

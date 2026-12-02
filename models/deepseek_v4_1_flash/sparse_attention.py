@@ -2632,7 +2632,10 @@ def _attend_compressed(
 
 
 @pl.jit.inline(auto_scope=False)
-def allocate_sparse_mxfp8_workspace(num_tokens: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr):
+def allocate_sparse_mxfp8_workspace(
+    num_tokens: pl.Scalar[pl.INT32],
+    compressed_keys: pl.constexpr,
+):
     """Allocate reduction slots only when splitting queries balances the gather."""
     workers = pl.system.available_cluster_count()
     parts = (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE
@@ -2684,9 +2687,12 @@ def attend_sparse_mxfp8(
             pl.system.available_cluster_count(), name_hint="sparse_mxfp8_full", sync_start=True, deps=[reset]
         ) as attended:
             flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
-                flat_query, flat_window, flat_compressed, window_indices, compressed_indices, sink_row, flat_output,
-                partial, stats, flags, plan, num_tokens, 1, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE,
-                True, False, scales, rope_cos, rope_sin, padded_rows, False,
+                flat_query, flat_window, flat_compressed,
+                window_indices, compressed_indices, sink_row,
+                flat_output,
+                partial, stats, flags, plan,
+                num_tokens, 1, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, True, False,
+                scales, rope_cos, rope_sin, padded_rows, False,
             )
     else:
         if compressed_keys == 0:
@@ -2696,9 +2702,12 @@ def attend_sparse_mxfp8(
             workers = pl.max(1, pl.min(rows, SPARSE_VF_WORKER_TILE))
         with pl.spmd(workers, name_hint="sparse_mxfp8") as attended:
             flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
-                flat_query, flat_window, flat_compressed, window_indices, compressed_indices, sink_row, flat_output,
-                partial, stats, flags, plan, num_tokens, 0, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE,
-                False, False, scales, rope_cos, rope_sin, padded_rows, True,
+                flat_query, flat_window, flat_compressed,
+                window_indices, compressed_indices, sink_row,
+                flat_output,
+                partial, stats, flags, plan,
+                num_tokens, 0, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, False, False,
+                scales, rope_cos, rope_sin, padded_rows, True,
             )
     return attended
 
@@ -2721,8 +2730,10 @@ def attend_window_mxfp8(
     unused_cache = pl.create_tensor([1, 1, 1, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8)
     partial, stats, flags = allocate_sparse_mxfp8_workspace(num_tokens, compressed_keys=0)
     attended = attend_sparse_mxfp8(
-        query, window_indices, window, unused_indices, unused_cache, sink, output,
-        scales, rope_cos, rope_sin, padded_rows, num_tokens, partial, stats, flags, 0,
+        query, window_indices, window, unused_indices, unused_cache, sink,
+        output, scales,
+        rope_cos, rope_sin, padded_rows, num_tokens,
+        partial, stats, flags, 0,
     )
     return attended
 
@@ -2752,8 +2763,10 @@ def gather_sparse_attention_mxfp8(
     else:
         partial, stats, flags = allocate_sparse_mxfp8_workspace(num_tokens, compressed_keys)
         attended = attend_sparse_mxfp8(
-            query, window_indices, window, compressed_indices, compressed, sink, output,
-            scales, rope_cos, rope_sin, padded_rows, num_tokens, partial, stats, flags, compressed_keys,
+            query, window_indices, window, compressed_indices, compressed, sink,
+            output, scales,
+            rope_cos, rope_sin, padded_rows, num_tokens,
+            partial, stats, flags, compressed_keys,
         )
     return attended
 

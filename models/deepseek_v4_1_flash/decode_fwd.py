@@ -275,7 +275,9 @@ def decode_encoder(
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
-    partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(attention_count, compressed_keys=INDEX_TOPK)
+    partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(
+        attention_count, compressed_keys=INDEX_TOPK,
+    )
     for layer in pl.range(0, 20):
         if has_local_work and (layer == 1 or layer == 14):
             with pl.scope():
@@ -311,19 +313,13 @@ def decode_encoder(
                     with pl.graph("swa_attention"):
                         decode_swa(
                             x_hc, pre_mix,
-                            layer_hc_fn, layer_hc_scale, layer_hc_base,
-                            layer_norm_weight,
-                            layer_wq_a, layer_wq_a_scale,
-                            layer_q_norm,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale, layer_q_norm,
                             layer_wq_b, layer_wq_b_scale,
-                            layer_wkv, layer_wkv_scale,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
+                            layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                            layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
                             base_rope_cos, base_rope_sin,
-                            window_slots, window_indices,
-                            layer_window_cache,
+                            window_slots, window_indices, layer_window_cache,
                             attention_hidden, attention_pre_mix, attention_count,
                         )
                 elif (layer - 2) % 6 == 0:
@@ -375,21 +371,14 @@ def decode_encoder(
                     with pl.graph("c2a_reuse_attention"):
                         decode_c2a_reuse(
                             x_hc, pre_mix,
-                            layer_hc_fn, layer_hc_scale, layer_hc_base,
-                            layer_norm_weight,
-                            layer_wq_a, layer_wq_a_scale,
-                            layer_q_norm,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale, layer_q_norm,
                             layer_wq_b, layer_wq_b_scale,
-                            layer_wkv, layer_wkv_scale,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
+                            layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                            layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
                             compressed_token_rope_cos, compressed_token_rope_sin,
-                            window_slots, window_indices,
-                            layer_window_cache,
-                            reuse_compressed_cache,
-                            topk_indices,
+                            window_slots, window_indices, layer_window_cache,
+                            reuse_compressed_cache, topk_indices,
                             attention_hidden, attention_pre_mix, attention_count,
                             partial_results, merge_stats, ready_flags,
                         )
@@ -423,8 +412,7 @@ def decode_encoder(
             with pl.graph("decode_encoder_moe"):
                 moe(
                     moe_hidden, moe_mix,
-                    ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
-                    layer_ffn_norm,
+                    ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
                     ffn_gate_weight, ffn_correction_bias,
                     ffn_routed_w1, ffn_routed_w1_scale,
                     ffn_routed_w2, ffn_routed_w2_scale,
@@ -545,7 +533,9 @@ def decode_decoder(
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
-    partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(attention_count, compressed_keys=INDEX_TOPK)
+    partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(
+        attention_count, compressed_keys=INDEX_TOPK,
+    )
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -647,21 +637,14 @@ def decode_decoder(
                     with pl.graph("c1a_reuse_attention"):
                         decode_c1a_reuse(
                             x_hc, pre_mix,
-                            layer_hc_fn, layer_hc_scale, layer_hc_base,
-                            layer_norm_weight,
-                            layer_wq_a, layer_wq_a_scale,
-                            layer_q_norm,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale, layer_q_norm,
                             layer_wq_b, layer_wq_b_scale,
-                            layer_wkv, layer_wkv_scale,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
+                            layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                            layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
                             compressed_token_rope_cos, compressed_token_rope_sin,
-                            window_slots, window_indices,
-                            layer_window_cache,
-                            layer_compressed_cache,
-                            topk_indices,
+                            window_slots, window_indices, layer_window_cache,
+                            layer_compressed_cache, topk_indices,
                             attention_hidden, attention_pre_mix, attention_count,
                             partial_results, merge_stats, ready_flags,
                         )
@@ -695,8 +678,7 @@ def decode_decoder(
             with pl.graph("decode_decoder_moe"):
                 moe(
                     moe_hidden, moe_mix,
-                    ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
-                    layer_ffn_norm,
+                    ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
                     ffn_gate_weight, ffn_correction_bias,
                     ffn_routed_w1, ffn_routed_w1_scale,
                     ffn_routed_w2, ffn_routed_w2_scale,

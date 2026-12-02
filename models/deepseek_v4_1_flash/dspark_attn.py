@@ -436,12 +436,12 @@ def dspark_context_kv(
     m_tile: pl.constexpr,
 ):
     """Project shared quantized context inputs through one layer's own weights."""
-    projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
-                        m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
-    window_publish(
-        projected, kv_norm_weight, rope_cos, rope_sin,
-        context_slots, window_cache, tokens,
+    projected = kv_proj(
+        kv_input_payload, kv_input_scales, wkv, wkv_scale,
+        projected, tokens,
+        m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
     )
+    window_publish(projected, kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache, tokens)
     return window_cache
 
 
@@ -467,8 +467,9 @@ def dspark_context_kv_test(
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
     projected = pl.create_tensor([pl.tensor.dim(context_slots, 0), HEAD_DIM], dtype=pl.BF16)
     dspark_context_kv(
-        kv_input_payload, kv_input_scales, wkv, wkv_scale,
-        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], projected, num_tokens, PROJ_M_TILE,
+        kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_norm_weight,
+        rope_cos, rope_sin, context_slots, window_cache[1],
+        projected, num_tokens, PROJ_M_TILE,
     )
     return window_cache
 

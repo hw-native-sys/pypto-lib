@@ -614,9 +614,11 @@ def dspark_query(
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
     with pl.graph("dspark_query_inputs"):
         dspark_metadata(
-            slot_ids, generations, state_tokens, state_meta, block_tables, draft_cos, draft_sin,
+            slot_ids, generations, state_tokens, state_meta,
+            block_tables, draft_cos, draft_sin,
             anchor_ids, first_query_positions, proposal_row_indices,
-            padded_ids, padded_slots, padded_indices, rope_cos, rope_sin, pre_mix, submitted_requests,
+            padded_ids, padded_slots, padded_indices,
+            rope_cos, rope_sin, pre_mix, submitted_requests,
         )
         pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=512)
 
@@ -644,13 +646,14 @@ def dspark_query(
         with pl.graph("draft_attention"):
             dspark_attn(
                 x_hc, pre_mix,
-                hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer], attn_norm_weight[weight_layer],
-                wq_a[weight_layer], layer_wq_a_scale, q_norm_weight[weight_layer], wq_b[weight_layer], layer_wq_b_scale,
+                hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer],
+                attn_norm_weight[weight_layer],
+                wq_a[weight_layer], layer_wq_a_scale, q_norm_weight[weight_layer],
+                wq_b[weight_layer], layer_wq_b_scale,
                 wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer], attn_sink[weight_layer],
                 wo_a[weight_layer], wo_a_scale[weight_layer], wo_b[weight_layer], layer_wo_b_scale,
                 rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], layer_window_cache,
-                attention_pre_mix, attention_hidden,
-                query_tokens,
+                attention_pre_mix, attention_hidden, query_tokens,
             )
 
         with pl.graph("draft_moe"):
@@ -737,8 +740,9 @@ def _dspark_prefill_context_kv_rank(
                                        BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
 ):
     dspark_kv(
-        target_hidden, main_proj_weight, main_proj_scale, main_norm_weight, num_tokens, context_slots,
-        context_rope_cos, context_rope_sin, wkv, wkv_scale, kv_norm_weight, window_cache,
+        target_hidden, main_proj_weight, main_proj_scale, main_norm_weight,
+        num_tokens, context_slots, context_rope_cos, context_rope_sin,
+        wkv, wkv_scale, kv_norm_weight, window_cache,
         DSPARK_DRAFT_LAYERS, KV_M_TILE, record_graph=False,
     )
 

@@ -328,8 +328,7 @@ def l2_decode_fwd_dspark(
     sampling_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
 ):
-    # A TP group exchanges vocabulary shards at one common panel stride.
-    # Sampling still consumes only the live prefix belonging to this rank.
+    # Compute the local request prefix and the common TP logit panel size.
     submitted_rows = pl.max(0, pl.min(pl.read(attention_num_tokens, [rank]), TARGET_ROWS))
     submitted_requests = (submitted_rows + ROWS - 1) // ROWS
     live_rows = pl.max(1, submitted_rows)
@@ -344,16 +343,22 @@ def l2_decode_fwd_dspark(
     draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     draft_pre_mix = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     dspark_query(
-        slot_ids, generations, state_tokens, state_meta, draft_table, draft_cos, draft_sin,
+        slot_ids, generations, state_tokens, state_meta,
+        draft_table, draft_cos, draft_sin,
         anchor_ids, first_query_positions, proposal_row_indices,
-        draft_embedding_weight, draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base,
+        draft_embedding_weight,
+        draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base,
         draft_attn_norm_weight, draft_wq_a, draft_wq_a_scale, draft_q_norm_weight, draft_wq_b, draft_wq_b_scale,
-        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_attn_sink, draft_wo_a, draft_wo_a_scale,
-        draft_wo_b, draft_wo_b_scale, draft_window_cache, draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base,
-        draft_ffn_norm_weight, draft_gate_weight, draft_correction_bias, draft_routed_w1, draft_routed_w1_scale,
-        draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
-        draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
-        draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, submitted_requests,
+        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_attn_sink,
+        draft_wo_a, draft_wo_a_scale, draft_wo_b, draft_wo_b_scale, draft_window_cache,
+        draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base,
+        draft_ffn_norm_weight, draft_gate_weight, draft_correction_bias,
+        draft_routed_w1, draft_routed_w1_scale, draft_routed_w2, draft_routed_w2_scale,
+        draft_routed_w3, draft_routed_w3_scale,
+        draft_shared_w1, draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale,
+        draft_shared_w3, draft_shared_w3_scale,
+        draft_x_hc, draft_pre_mix,
+        draft_moe_workspace, rank, submitted_requests,
     )
     markov_batch = pl.max(1, submitted_requests)
     draft_anchors = anchor_ids[:markov_batch]
@@ -377,14 +382,17 @@ def l2_decode_fwd_dspark(
         rank, MARKOV_MAX_LOGIT_ROWS,
     )
     markov_base_logits = pl.reshape(
-        markov_logits[:markov_rows, :], [pl.tensor.dim(draft_anchors, 0), MARKOV_DSPARK_QUERY_WIDTH, MARKOV_VOCAB],
+        markov_logits[:markov_rows, :],
+        [pl.tensor.dim(draft_anchors, 0), MARKOV_DSPARK_QUERY_WIDTH, MARKOV_VOCAB],
     )
     proposal_owner = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
     markov_propose(
-        markov_base_logits, draft_head_hidden[:markov_batch, :, :], draft_anchors, markov_markov_w1, markov_markov_w2,
-        markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
-        sampling_seeds, first_query_positions, draft_ids[:markov_batch, :], confidences[:markov_batch, :], state_meta,
-        slot_ids, generations, proposal_owner, submitted_requests, publish_to_state=True,
+        markov_base_logits, draft_head_hidden[:markov_batch, :, :], draft_anchors,
+        markov_markov_w1, markov_markov_w2, markov_confidence_weight,
+        sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, first_query_positions,
+        draft_ids[:markov_batch, :], confidences[:markov_batch, :],
+        state_meta, slot_ids, generations, proposal_owner,
+        submitted_requests, publish_to_state=True,
     )
 
     # Prepare target rows from the anchor and draft tokens.
@@ -404,11 +412,13 @@ def l2_decode_fwd_dspark(
     target_c2a_table.bind_dynamic(1, FWD_C2A_TABLE_DYN)
     target_c1a_table.bind_dynamic(1, FWD_C1A_TABLE_DYN)
     decode_prepare(
-        slot_ids, generations, state_tokens, state_meta, draft_ids, proposal_owner, committed,
+        slot_ids, generations, state_tokens, state_meta,
+        draft_ids, proposal_owner, committed,
         active_widths, target_embedding_weight,
-        target_window_table, target_c2a_table, target_c1a_table, local_x_hc,
-        local_pre_mix, local_position_ids, local_request_ids, local_window_slots,
-        local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
+        target_window_table, target_c2a_table, target_c1a_table,
+        local_x_hc, local_pre_mix, local_position_ids, local_request_ids,
+        local_window_slots, local_window_indices, local_c2a_slots, local_c1a_slots,
+        local_query_starts, sample_row_indices,
         proposals, submitted_requests,
     )
 
@@ -489,14 +499,16 @@ def l2_decode_fwd_dspark(
     if DRAFT_CONTEXT_KV_M_TILE == KV_BALANCED_M_TILE and pl.system.available_cluster_count() < 32:
         dspark_kv(
             target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-            attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin, draft_wkv, draft_wkv_scale,
-            draft_kv_norm_weight, draft_window_cache, DRAFT_WEIGHT_BANK_SIZE, PROJ_M_TILE, record_graph=True,
+            attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
+            draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
+            DRAFT_WEIGHT_BANK_SIZE, PROJ_M_TILE, record_graph=True,
         )
     else:
         dspark_kv(
             target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-            attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin, draft_wkv, draft_wkv_scale,
-            draft_kv_norm_weight, draft_window_cache, DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE, record_graph=True,
+            attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
+            draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
+            DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE, record_graph=True,
         )
     if LM_HEAD_TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
