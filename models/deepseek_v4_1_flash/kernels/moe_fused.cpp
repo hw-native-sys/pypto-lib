@@ -1677,9 +1677,7 @@ template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
-    constexpr uint32_t kNumRowsPerIteration = 2;
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
-    constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
     static_assert(layout::BLOCK_N == 256);
 
     const vector_bool group_mask_b32 = asc_create_mask_b32(PAT_VL32);
@@ -1698,41 +1696,24 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
     auto up_ptr = input + layout::BLOCK_N / 2;
     auto output_ptr = reinterpret_cast<__ubuf__ uint8_t*>(output);
 
-    for (uint32_t m_idx = 0; m_idx < valid_m; m_idx += kNumRowsPerIteration) {
+    for (uint32_t m_idx = 0; m_idx < valid_m; ++m_idx) {
         // Load gate/up as FP32
-        vector_float gate[kNumPairs], up[kNumPairs], value[kNumPairs];
-        #pragma unroll
-        for (uint32_t m_offset = 0; m_offset < kNumRowsPerIteration; ++ m_offset) {
-            const uint32_t pair_idx = m_offset * kNumPairsPerRow;
-            vector_bfloat16_t gate_bf16, up_bf16;
-            if (m_idx + m_offset < valid_m) {
-                asc_loadalign_postupdate(gate_bf16, gate_ptr, layout::BLOCK_N);
-                asc_loadalign_postupdate(up_bf16, up_ptr, layout::BLOCK_N);
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx]),
-                          reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx + 1]), zero_bf16, gate_bf16);
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pair_idx]),
-                          reinterpret_cast<vector_bfloat16_t&>(up[pair_idx + 1]), zero_bf16, up_bf16);
-            } else {
-                asc_duplicate_scalar(gate[pair_idx], 0.0f);
-                asc_duplicate_scalar(gate[pair_idx + 1], 0.0f);
-                asc_duplicate_scalar(up[pair_idx], 0.0f);
-                asc_duplicate_scalar(up[pair_idx + 1], 0.0f);
-            }
-        }
+        vector_float gate[kNumPairsPerRow], up[kNumPairsPerRow], value[kNumPairsPerRow];
+        vector_bfloat16_t gate_bf16, up_bf16;
+        asc_loadalign_postupdate(gate_bf16, gate_ptr, layout::BLOCK_N);
+        asc_loadalign_postupdate(up_bf16, up_ptr, layout::BLOCK_N);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[0]),
+                  reinterpret_cast<vector_bfloat16_t&>(gate[1]), zero_bf16, gate_bf16);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[0]),
+                  reinterpret_cast<vector_bfloat16_t&>(up[1]), zero_bf16, up_bf16);
 
-        // Load only route weights belonging to valid rows.
-        vector_float route_weight[kNumRowsPerIteration];
-        if constexpr (kApplyRouteWeight) {
-            asc_loadalign_brc_postupdate(route_weight[0], route_weights, 1);
-            if (m_idx + 1 < valid_m)
-                asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
-            else
-                asc_duplicate_scalar(route_weight[1], 0.0f);
-        }
+        vector_float route_weight;
+        if constexpr (kApplyRouteWeight)
+            asc_loadalign_brc_postupdate(route_weight, route_weights, 1);
 
         // Clamp gate above and up on both sides
         #pragma unroll
-        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairsPerRow; ++ pair_idx) {
             asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
             asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
             asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
@@ -1742,20 +1723,17 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
 
         // Preserve the original FP32 order: (gate / (1 + exp(-gate))) * up * route_weight.
         #pragma unroll
-        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairsPerRow; ++ pair_idx) {
             asc_add_scalar(value[pair_idx], value[pair_idx], 1.0f, pair_mask_b32);
             asc_div(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
             asc_mul(value[pair_idx], value[pair_idx], up[pair_idx], pair_mask_b32);
             if constexpr (kApplyRouteWeight)
-                asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
+                asc_mul(value[pair_idx], value[pair_idx], route_weight, pair_mask_b32);
         }
 
         // Reduce amax for both 32-channel groups in each SF pair
         #pragma unroll
-        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
-            const uint32_t m_offset = pair_idx / kNumPairsPerRow;
-            const uint32_t sf_pair_idx = pair_idx % kNumPairsPerRow;
-            if (m_idx + m_offset >= valid_m) continue;
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairsPerRow; ++ pair_idx) {
             vector_float maximum[2];
             vector_uint32_t bits[2];
             asc_abs(maximum[0], value[pair_idx], pair_mask_b32);
@@ -1793,8 +1771,8 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             vector_uint8_t packed_sf_half, unused_sf_half;
             asc_intlv(packed_sf_half, unused_sf_half, reinterpret_cast<vector_uint8_t&>(bits[0]),
                       reinterpret_cast<vector_uint8_t&>(bits[1]));
-            asc_storealign_1st(output_sf + sf_pair_idx * STORE_BLOCK_M,
-                               reinterpret_cast<vector_int16_t&>(packed_sf_half), m_idx + m_offset);
+            asc_storealign_1st(output_sf + pair_idx * STORE_BLOCK_M,
+                               reinterpret_cast<vector_int16_t&>(packed_sf_half), m_idx);
         }
     }
 }
@@ -1808,17 +1786,19 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, uint32_t 
     asc_duplicate_scalar(zero_bf16, 0);
     auto output_ptr = inputs;
 
+    if (num_inputs == 0) {
+        for (uint32_t i = 0; i < num_channels; i += kNumChannelsPerVector)
+            asc_storealign_postupdate(output_ptr, zero_bf16, kNumChannelsPerVector, mask_b16);
+        return;
+    }
+
     for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
         vector_float sum0, sum1;
-        asc_duplicate_scalar(sum0, 0.0f);
-        asc_duplicate_scalar(sum1, 0.0f);
         auto input_ptr = inputs + channel_idx;
-        if (num_inputs > 0) {
-            vector_bfloat16_t first;
-            asc_loadalign_postupdate(first, input_ptr, num_channels);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0),
-                      reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
-        }
+        vector_bfloat16_t first;
+        asc_loadalign_postupdate(first, input_ptr, num_channels);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0),
+                  reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
         for (uint32_t input_idx = 1; input_idx < num_inputs; ++ input_idx) {
             vector_bfloat16_t value;
             vector_float value0, value1;
@@ -1831,11 +1811,13 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, uint32_t 
         }
 
         // Round to BF16 and pack both halves
-        vector_bfloat16_t output0, output1, output, unused;
+        vector_bfloat16_t output0, output1;
         asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
         asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
-        asc_deintlv(output, unused, output0, output1);
-        asc_storealign_postupdate(output_ptr, output, kNumChannelsPerVector, mask_b16);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
     }
 }
 
