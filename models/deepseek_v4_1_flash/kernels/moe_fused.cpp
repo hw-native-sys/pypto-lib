@@ -1300,8 +1300,8 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
 using RouteId = uint32_t;
 
 // Build expert-contiguous dispatch metadata
-// A small route table fits in a few passes by one SIMT block. Each source
-// rank owns a disjoint metadata range within every destination expert.
+// Each worker publishes one disjoint range of experts. Each source rank
+// owns a separate run of route records within every destination expert.
 template <const auto& workspace>
 constexpr bool kDirectMetadata =
     workspace.config.num_max_tokens_per_rank * workspace.config.num_topk <= 4 * layout::kNumDispatchThreads;
@@ -1310,19 +1310,22 @@ template <const auto& workspace>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_direct_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* ids,
                            __gm__ uint32_t* weights, uint32_t tokens, uint32_t rank,
-                           __ubuf__ const int64_t* offsets) {
+                           uint32_t worker, uint32_t workers, __ubuf__ const int64_t* offsets) {
     constexpr auto& config = workspace.config;
     constexpr uint32_t local_experts = config.num_experts / config.num_ranks;
     constexpr auto ub_offset = aligned(config.num_ranks * sizeof(int64_t), 32);
     static_assert(ub_offset + config.num_experts * sizeof(uint32_t) <= UBSizeBytes);
     auto* counts = reinterpret_cast<__ubuf__ uint32_t*>(ub_offset);
+    const uint32_t group = (config.num_experts + workers - 1) / workers;
+    const uint32_t begin = worker * group;
+    const uint32_t end = begin + group < config.num_experts ? begin + group : config.num_experts;
     const uint32_t tid = threadIdx.x;
-    for (uint32_t e = tid; e < config.num_experts; e += layout::kNumDispatchThreads)
+    for (uint32_t e = begin + tid; e < end; e += layout::kNumDispatchThreads)
         counts[e] = 0;
     asc_syncthreads();
     for (uint32_t i = tid; i < tokens * config.num_topk; i += layout::kNumDispatchThreads) {
         const auto e = static_cast<uint64_t>(asc_ldcg(const_cast<__gm__ RouteId*>(ids + i)));
-        if (e >= config.num_experts)
+        if (e < begin or e >= end)
             continue;
         const auto slot = asc_atomic_add(counts + e, 1u);
         auto* peer = layout::SymBuffer<>::map(buffer, e / local_experts, offsets);
@@ -1333,7 +1336,7 @@ void build_direct_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* ids,
     // Complete every writer's peer stores before publishing any expert count.
     asc_threadfence();
     asc_syncthreads();
-    for (uint32_t e = tid; e < config.num_experts; e += layout::kNumDispatchThreads) {
+    for (uint32_t e = begin + tid; e < end; e += layout::kNumDispatchThreads) {
         auto* peer = layout::SymBuffer<>::map(buffer, e / local_experts, offsets);
         const auto local = e % local_experts;
         const auto count = counts[e];
@@ -1623,12 +1626,13 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             const uint32_t required_linear1_task_end =
                 ceil_div(min(state.l2_task_base + topology.cores(), num_routed_tasks[1]), kNumLinear2NBlocks) *
                 kNumLinear1NBlocks;
-            // Shallow prefill FFNs benefit from making W2 results available to combine early.
-            // Retain the W1 lead when reduction does not overlap or a balanced expert spans more than two tiles.
+            // In decode, one extra M block of W1 work keeps W2 fed while exposing results for return.
+            // Keep the existing prefill lead when reduction overlaps the routed projections.
             constexpr uint64_t routes = static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk;
             constexpr uint32_t local_experts = config.num_experts / config.num_ranks;
-            constexpr uint32_t lookahead = !config.overlap_reduce() || routes > 2ull * local_experts * layout::BLOCK_M;
-            is_linear1 = state.l1_task_base < required_linear1_task_end + lookahead * topology.cores();
+            const uint32_t lead = not config.overlap_reduce() ? min(kNumLinear1NBlocks, topology.cores()) :
+                (routes > 2ull * local_experts * layout::BLOCK_M ? topology.cores() : 0u);
+            is_linear1 = state.l1_task_base < required_linear1_task_end + lead;
         }
 
         const uint32_t layer_idx = is_linear1 ? 0 : 1;
@@ -3415,7 +3419,7 @@ __aicore__ inline void mega_moe_device(__gm__ bfloat16_t* output, __gm__ int32_t
     // AIV0: metadata and routed weights
     if (subblock_idx == 0) {
         constexpr bool direct = comm::kDirectMetadata<workspace> && !kOverlapReduce;
-        const uint32_t num_metadata_workers = direct ? 1 :
+        const uint32_t num_metadata_workers = direct ? min(config.num_ranks, topology.cores()) :
             min(max(ceil_div(num_tokens * config.num_topk, layout::kNumDispatchThreads), 1u), topology.cores());
         if (core_idx < num_metadata_workers) {
             // SIMT reads UB offsets; metadata owns this scratch until the VF completes
@@ -3426,7 +3430,7 @@ __aicore__ inline void mega_moe_device(__gm__ bfloat16_t* output, __gm__ int32_t
             if constexpr (direct) {
                 auto* weights = local_route_weights;
                 asc_vf_call<comm::build_direct_metadata<workspace>>(
-                    dim3(layout::kNumDispatchThreads, 1, 1), buffer, topk_idx, weights, num_tokens, rank_idx, offsets);
+                    dim3(layout::kNumDispatchThreads, 1, 1), buffer, topk_idx, weights, num_tokens, rank_idx, core_idx, num_metadata_workers, offsets);
             } else {
                 asc_vf_call<comm::build_dispatch_metadata<workspace, kOverlapReduce, kFullTopology>>(
                     dim3(layout::kNumDispatchThreads, 1, 1),
@@ -3545,14 +3549,14 @@ __aicore__ inline Global<T> global(__gm__ T* pointer, uint32_t rows, uint32_t co
 }
 
 #if defined(__DAV_VEC__) && defined(PTO_NPU_ARCH_A5)
-using moe_input_quant::Columns;
+
 
 // Two independent 32-lane reductions yield the MX exponent pair. Its power-of-two
 // reciprocal is exactly representable for the clamped BF16 activation range.
-template <int RowCount, typename ScaleTile>
+template <int RowCount, int Columns, typename ScaleTile>
 __tf__ __aicore__ inline void quantize_panel(
     typename moe_input_quant::Vec<uint8_t, RowCount, Columns>::TileDType __out__ payload, typename ScaleTile::TileDType __out__ scales,
-    typename moe_input_quant::Vec<bfloat16_t, RowCount, Columns>::TileDType __in__ input, uint32_t part) {
+    typename moe_input_quant::Vec<bfloat16_t, RowCount, Columns>::TileDType __in__ input) {
     auto src = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(input);
     auto dst = (__ubuf__ uint8_t*)__cce_get_tile_ptr(payload);
     auto packed_scales = (__ubuf__ uint16_t*)__cce_get_tile_ptr(scales);
@@ -3604,7 +3608,7 @@ __tf__ __aicore__ inline void quantize_panel(
                 vdup(e0, (RegTensor<uint32_t>&)exponent, all, POS_LOWEST, MODE_ZEROING);
                 vdup(e1, (RegTensor<uint32_t>&)exponent, all, POS_HIGHEST, MODE_ZEROING);
                 vshls(e1, e1, 8u, all, MODE_ZEROING); vor(e0, e0, e1, all);
-                vsts((RegTensor<uint16_t>&)e0, packed_scales, row * 16 + part * 4 + segment, ONEPT_B16, half1);
+                vsts((RegTensor<uint16_t>&)e0, packed_scales, row * (Columns / 64) + segment, ONEPT_B16, half1);
             }
         }
     }
@@ -3620,7 +3624,9 @@ __aicore__ inline void publish(__gm__ uint8_t* buffer, __gm__ bfloat16_t* x,
 {
 #ifdef __DAV_VEC__
     constexpr auto& config = workspace.config;
-    constexpr uint32_t rows = 8;
+    constexpr uint32_t kVectorCores = 2 * deep_gemm::kNumAICores;
+    constexpr uint32_t rows = config.num_max_tokens_per_rank >= 4 * kVectorCores ? 4 :
+                              config.num_max_tokens_per_rank >= 2 * kVectorCores ? 2 : 1;
     constexpr uint32_t width = config.hidden;
     constexpr uint32_t pairs = width / 64;
     static_assert(config.num_max_tokens_per_rank % rows == 0);
@@ -3641,54 +3647,38 @@ __aicore__ inline void publish(__gm__ uint8_t* buffer, __gm__ bfloat16_t* x,
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
 
-    constexpr uint32_t chunks = width / 1024;
     static_assert(width % 1024 == 0);
-    // The M128 drafter can skip complete panels beyond the active token count.
-    // Keep the last partial input panel aligned for payload and scale transfers.
+    // Keep the M128 input extent rounded to eight rows, including the last partial panel.
     constexpr bool kSkipInactivePanels = deep_gemm::mega_moe::layout::BLOCK_M == 128;
-    const uint32_t panels = kSkipInactivePanels ? deep_gemm::ceil_div(active, rows) : config.num_max_tokens_per_rank / rows;
-    for (uint32_t task = aiv_idx; task < panels * chunks; task += workers) {
-        const uint32_t first = (task / chunks) * rows;
-        const uint32_t col = (task % chunks) * 1024;
-        // Pack four adjacent 256-column groups so each scale row is a full DMA block.
-        constexpr uint32_t tile_bytes = rows * 256;
-        constexpr uint32_t output_base = 4 * tile_bytes * sizeof(bfloat16_t);
-        constexpr uint32_t scale_base = output_base + 4 * tile_bytes;
-        static_assert(scale_base + rows * 32 <= PTO_UBUF_SIZE_BYTES);
-        using ScaleTile = moe_input_quant::Vec<uint8_t, 1, rows * 32>;
-        ScaleTile scratch;
-        TASSIGN(scratch, scale_base);
-        #pragma unroll
-        for (uint32_t part = 0; part < 4; ++part) {
-            moe_input_quant::Vec<bfloat16_t, rows, 256> input;
-            TASSIGN(input, part * tile_bytes * sizeof(bfloat16_t));
-            auto src = global(x + first * width + col + part * 256,
-                              rows, 256, width);
-            TLOAD(input, src);
-            set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(part));
-        }
-        #pragma unroll
-        for (uint32_t part = 0; part < 4; ++part) {
-            moe_input_quant::Vec<bfloat16_t, rows, 256> input;
-            moe_input_quant::Vec<uint8_t, rows, 256> payload;
-            TASSIGN(input, part * tile_bytes * sizeof(bfloat16_t));
-            TASSIGN(payload, output_base + part * tile_bytes);
-            wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(part));
-            quantize_panel<rows, ScaleTile>(
-                payload.data(), scratch.data(), input.data(), part);
-            set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(part));
-            wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(part));
-            auto dst = global(workspace.input.acts.data.template get_ptr<uint8_t>(
-                buffer, first * width + col + part * 256), rows, 256, width);
-            TSTORE(dst, payload);
-        }
-        Vec<uint16_t, rows, 16> scales(rows, 16);
-        TASSIGN(scales, scale_base);
-        auto sf=global(workspace.input.acts.sf.template get_ptr<uint16_t>(buffer,first*pairs+col/64),rows,16,pairs);
-        TSTORE(sf,scales);
+    const uint32_t panels = kSkipInactivePanels ? deep_gemm::ceil_div(active, 8u) * (8 / rows) : config.num_max_tokens_per_rank / rows;
+    for (uint32_t panel = aiv_idx; panel < panels; panel += workers) {
+        const uint32_t first = panel * rows;
+        constexpr uint32_t out_base = rows * width * sizeof(bfloat16_t);
+        constexpr uint32_t sf_base = out_base + rows * width;
+        static_assert(sf_base + rows * pairs * sizeof(uint16_t) <= PTO_UBUF_SIZE_BYTES);
+        using ScaleTile = moe_input_quant::Vec<uint16_t, rows, pairs>;
+        ScaleTile scales;
+        moe_input_quant::Vec<bfloat16_t, rows, width> input;
+        moe_input_quant::Vec<uint8_t, rows, width> payload;
+        TASSIGN(input, 0);
+        TASSIGN(payload, out_base);
+        TASSIGN(scales, sf_base);
+        auto src = global(x + first * width, rows, width, width);
+        TLOAD(input, src);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        quantize_panel<rows, width, ScaleTile>(payload.data(), scales.data(), input.data());
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        auto dst = global(workspace.input.acts.data.template get_ptr<uint8_t>(
+            buffer, first * width), rows, width, width);
+        TSTORE(dst, payload);
+        auto sf = global(workspace.input.acts.sf.template get_ptr<uint16_t>(
+            buffer, first * pairs), rows, pairs, pairs);
+        TSTORE(sf, scales);
         pipe_barrier(PIPE_ALL);
     }
-    const uint32_t first_tail_panel = kSkipInactivePanels ? active / rows : 0;
+    const uint32_t first_tail_panel = active / rows;
     for (uint32_t first = (first_tail_panel + aiv_idx) * rows; first < config.num_max_tokens_per_rank;
          first += workers * rows) {
         pipe_barrier(PIPE_ALL);
