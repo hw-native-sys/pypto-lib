@@ -230,6 +230,11 @@ class Model:
         return self.run_rows(*packed[:, split:].contiguous(), output_rows, greedy=greedy,
                              emit=bool(selected), prefill=True)
 
+    def _select_row_program(self, owners, shared_owner):
+        if shared_owner and len(owners) >= 64 and self.wide_program:
+            return self.wide_program, shared_owner
+        return self.program, shared_owner
+
     def run_rows(self, tokens, positions, owners, output_rows, *, emit=True, greedy=False, prefill=False):
         """Consume packed rows. Select logits or greedy tokens from the final 16-row tile."""
         if self.failed:
@@ -282,7 +287,7 @@ class Model:
                 elif not prefill and self.graph:
                     graph_slot = 0
                 options = dict(graph_slot=graph_slot, result=(sampled if greedy else logits) if emit else None)
-            program = self.wide_program if shared_owner and count >= 64 and self.wide_program else self.program
+            program, shared_owner = self._select_row_program(owners, shared_owner)
             program(tokens, positions, host_owners, owners, self.table, self.page_size, mode, shared_owner, rows,
                          *self.weights, *self.caches, logits, sampled, **options)
         except BaseException:

@@ -7,7 +7,10 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 """Paged six-to-one grouped attention with FP32 scores and BF16 softmax masses."""
+from pathlib import Path
+
 import pypto.language as pl
+from pypto.runtime import pto_isa_include_dir
 
 from models.qwen3_5_0_8b.attention import build_prepare
 
@@ -71,4 +74,26 @@ def attention_rows(
             sigmoid = pl.cast(pl.recip(pl.add(pl.exp(pl.neg(gate)), 1.0)), target_type=pl.BF16, mode="rint")
             gated = pl.mul(pl.cast(context, target_type=pl.FP32), pl.cast(sigmoid, target_type=pl.FP32))
             dest[t:t + 1, head * 256:head * 256 + 256] = pl.cast(gated, pl.BF16, mode="rint")
+    return dest, keys, values
+
+
+@pl.jit.extern(core_type="aiv", aiv_source=Path(__file__).parent / "native/grouped.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def causal(q: pl.Tensor, k: pl.Tensor, v: pl.Tensor, packed: pl.Tensor, positions: pl.Tensor,
+           owners: pl.Tensor, table: pl.Tensor, out: pl.Out[pl.Tensor], page: pl.Scalar[pl.INDEX],
+           blocks: pl.Scalar[pl.INDEX], pool: pl.Scalar[pl.INDEX], tokens: pl.Scalar[pl.INDEX]) -> pl.Tensor: ...
+
+
+@pl.jit.inline
+def grouped_rows(
+    packed: pl.Tensor, q_norm: pl.Tensor, k_norm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    positions: pl.Tensor, owners: pl.Tensor, table: pl.Tensor, page_size: pl.Scalar[pl.INDEX],
+    keys: pl.Tensor, values: pl.Tensor, dest: pl.Tensor,
+):
+    q, keys, values = prepare(packed, q_norm, k_norm, cos, sin, positions, owners, table, page_size, keys, values)
+    tokens = pl.tensor.dim(positions, 0)
+    flat_query = pl.reshape(q, [pl.tensor.dim(q, 0) * 6144])
+    with pl.spmd(48, name_hint="grouped_attention"):
+        dest = causal(flat_query, keys, values, packed, positions, owners, table, dest, page_size,
+                      pl.tensor.dim(table, 1), pl.tensor.dim(keys, 1), tokens)
     return dest, keys, values
