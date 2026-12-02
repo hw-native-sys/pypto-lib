@@ -138,7 +138,16 @@ one and does not perform same-state replay observation.
 
 Graph compilation requires a PyPTO version containing the boundary alias and
 run-invariant resource-query fixes in [PyPTO #3560](https://github.com/hw-native-sys/pypto/pull/3560).
+Layer Graphs also require the root-preparation interface merged in
+[PyPTO #3671](https://github.com/hw-native-sys/pypto/pull/3671)
+(commit `67328872`) and its pinned
+[Simpler implementation](https://github.com/hw-native-sys/simpler/pull/3423). Qwen opts into generic root preparation while
+retaining the outer Graph's completion dependencies for actual computation.
+TMR uses the shared ordinary layer body with its explicit carry dependencies.
 The attention launch retains its full-cohort hard-syncall requirement.
+
+Use `--layer-graph --layer-golden` to validate the shared one/two-layer stack
+against the independent Torch output and KV goldens with Graph scheduling.
 
 The default single-layer golden also checks KV writeback. Appended tokens use
 BF16 relative precision (`rtol=1/128`, no outliers); cache bytes outside the
@@ -156,6 +165,10 @@ exactly at B1/B16/B17 and runs a one-layer B1 composed feedback check twice
 through the golden harness, alongside the layer goldens. `--validate-fwd --feedback` runs
 the composed feedback entry and checks the Host mirror against sampled IDs
 on every replay, alongside the existing logits and independent reference checks.
+
+```bash
+python models/qwen3_14b/decode_fwd.py -p a2a3 -d 0 --validate-fwd --feedback --fwd-layers 1 --batch 1
+```
 
 A caller may retain `sampled_ids` as a device output and bind that buffer as
 the successor's `sampled_ids_in`, while delivering `host_ids` to the client.
