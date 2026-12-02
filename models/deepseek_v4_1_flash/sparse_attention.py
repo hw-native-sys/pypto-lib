@@ -715,24 +715,32 @@ def gather_workers(num_tokens: pl.Scalar[pl.INT32], full_grid: pl.constexpr):
 
 
 @pl.jit.inline(auto_scope=False)
+def gather_needs_reduction(rows: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr):
+    parts = (WINDOW_KEYS + compressed_keys) // 128
+    whole_tiles = ((rows + workers - 1) // workers) * parts
+    split_tiles = (rows * parts + workers - 1) // workers
+    return rows > workers and whole_tiles - split_tiles >= 3
+
+
+@pl.jit.inline(auto_scope=False)
 def allocate_gather_workspace(
     num_tokens: pl.Scalar[pl.INT32], pages: pl.Scalar[pl.INDEX], page_rows: pl.Scalar[pl.INDEX],
     compressed_keys: pl.constexpr, full_grid: pl.constexpr,
 ):
     """Choose the gather schedule and allocate only its scratch space."""
     workers = gather_workers(num_tokens, full_grid)
-    parts = (WINDOW_KEYS + compressed_keys) // 128
-    whole_tiles = ((num_tokens + workers - 1) // workers) * parts
-    split_tiles = (num_tokens * parts + workers - 1) // workers
     page_rows = pl.max(1, page_rows)
     batch_pages = (num_tokens + page_rows - 1) // page_rows
     mode = pl.cast(0, pl.INT32)
     size = pl.cast(1, pl.INDEX)
-    if num_tokens > workers and whole_tiles - split_tiles >= 3:
+    split_queries = gather_needs_reduction(pl.cast(num_tokens, pl.INDEX), workers, compressed_keys)
+    if split_queries:
         mode = pl.cast(1, pl.INT32)
         size = pl.cast(2 * workers * (64 * (HEAD_DIM + 2) + 1), pl.INDEX)
     elif compressed_keys == INDEX_TOPK and num_tokens >= pl.max(SPARSE_VF_WORKER_TILE, workers) and (num_tokens >= INDEX_TOPK or pages <= batch_pages + 1):
         mode = pl.cast(2, pl.INT32)
+        parts = (WINDOW_KEYS + compressed_keys) // 128
+        whole_tiles = ((num_tokens + workers - 1) // workers) * parts
         size = pl.cast(workers * (128 + ((whole_tiles + 127) // 128) * 128), pl.INDEX)
     workspace = pl.create_tensor([size], dtype=pl.FP32)
     return workspace, mode
@@ -759,20 +767,20 @@ def attend_compressed_cache(
 ):
     workers = gather_workers(num_tokens, full_grid)
     if full_grid:
-        # A captured submit has one launch spec. Only mode 1 consumes completion flags.
-        with pl.spmd(workers, name_hint="reuse_gather", sync_start=True) as attended:
-            _gather_compact_sparse_vf_rows(
-                output, query, sink, window, compressed, window_indices, compressed_indices,
-                workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
-            )
-    elif mode == 1:
+        # The compressed-index view spans the live queries. Its shape is part of the graph configuration.
+        split_queries = gather_needs_reduction(pl.tensor.dim(compressed_indices, 0), workers, compressed_keys)
+        compact_kernel = True
+    else:
+        split_queries = mode == 1
+        compact_kernel = mode == 2
+    if split_queries:
         ready = clear_gather_flags(workspace, workers)
         with pl.spmd(workers, name_hint="sparse_gather_vf", sync_start=True, deps=[ready]) as attended:
             _gather_sparse_vf_rows(
                 output, query, sink, window, compressed, window_indices, compressed_indices,
                 workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
             )
-    elif mode == 2:
+    elif compact_kernel:
         with pl.spmd(workers, name_hint="sparse_gather_vf") as attended:
             _gather_compact_sparse_vf_rows(
                 output, query, sink, window, compressed, window_indices, compressed_indices,

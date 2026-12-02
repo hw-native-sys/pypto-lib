@@ -52,7 +52,7 @@ from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
-from sparse_attention import clear_gather_flags, allocate_gather_workspace
+from sparse_attention import allocate_gather_workspace
 from input_pack import prepare_compressed_lens
 from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 from engram import (
@@ -372,8 +372,7 @@ def decode_encoder(
                 else:
                     reuse_source_id = (layer - 2) // 6
                     reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
-                    if gather_mode == 1:
-                        clear_gather_flags(gather_workspace, pl.system.available_cluster_count())
+                    active_compressed_indices = topk_indices[:attention_count, :]
                     with pl.graph("c2a_reuse_attention"):
                         decode_c2a_reuse(
                             x_hc, pre_mix,
@@ -391,7 +390,7 @@ def decode_encoder(
                             window_slots, window_indices,
                             layer_window_cache,
                             reuse_compressed_cache,
-                            topk_indices,
+                            active_compressed_indices,
                             attention_hidden, attention_pre_mix, attention_count, gather_workspace, gather_mode, full_grid=True,
                         )
             # Idle ranks still exchange experts. Alternate buffers to carry the
@@ -645,8 +644,7 @@ def decode_decoder(
                         attention_hidden, attention_pre_mix, attention_count,
                     )
                 else:
-                    if gather_mode == 1:
-                        clear_gather_flags(gather_workspace, pl.system.available_cluster_count())
+                    active_compressed_indices = topk_indices[:attention_count, :]
                     with pl.graph("c1a_reuse_attention"):
                         decode_c1a_reuse(
                             x_hc, pre_mix,
@@ -664,7 +662,7 @@ def decode_decoder(
                             window_slots, window_indices,
                             layer_window_cache,
                             layer_compressed_cache,
-                            topk_indices,
+                            active_compressed_indices,
                             attention_hidden, attention_pre_mix, attention_count, gather_workspace, gather_mode, full_grid=True,
                         )
             # Idle ranks still exchange experts. Alternate buffers to carry the
