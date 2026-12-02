@@ -75,39 +75,81 @@ def prepare_routed_scale(value):
     return torch.where(codes == 255, codes, codes + 6).view(value.dtype)
 
 
-def pack_checkpoint_zn(weight):
-    """Pack checkpoint [..., N, K/2] nibble pairs as [..., K/32, N, 16]."""
-    return weight.view(torch.uint8).unflatten(-1, (-1, 16)).transpose(-3, -2).contiguous()
+def _checkpoint_nibbles(tile, n, k):
+    """Convert the split operator's N-paired bytes to checkpoint K-paired bytes."""
+    lo, hi = tile.reshape(n // 256, k // 256, 128, 2, 128).unbind(-2)
+    even = (lo & 15) | ((hi & 15) << 4)
+    odd = (lo >> 4) | (hi & 240)
+    raw = torch.stack((even, odd), dim=-1).reshape(n // 256, k // 256, 128, 256)
+    return raw.permute(0, 3, 1, 2).reshape(n, k // 2)
+
+
+def pack_expert_blocks(first, up=None, *, scale=False, routed=False):
+    """Pack one checkpoint [N,Kbytes] matrix (or gate/up pair) into DeepGEMM N256 blocks."""
+    if first.ndim != 2 or (up is not None and (up.shape != first.shape or up.dtype != first.dtype)):
+        raise ValueError("Expected checkpoint matrices with matching [N,Kbytes] shapes and types")
+    first = first.contiguous().view(torch.uint8)
+    if first.shape[0] % (128 if up is not None else 256):
+        raise ValueError("Gate/up requires N128 halves; down requires N256 blocks")
+    if up is not None:
+        gate = first.reshape(-1, 128, first.shape[-1])
+        up = up.contiguous().view(torch.uint8).reshape_as(gate)
+        blocks = torch.cat((gate, up), dim=1)
+    else:
+        blocks = first.reshape(-1, 256, first.shape[-1])
+    # A scale lane is two E8M0 bytes (K64); a K32 data lane is 16 FP4 or 32 FP8 bytes.
+    lane = 2 if scale else 16 if routed else 32
+    packed = blocks.unflatten(-1, (-1, lane)).transpose(-3, -2).contiguous()
+    return prepare_routed_scale(packed) if routed and scale else packed
 
 
 def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, sparse_zero=None):
-    from quant import pack_fp8_nz, unpack_mx_b_scale
+    from quant import unpack_mx_b_scale
 
     value = tensors[name]
-    # ZN reordering preserves all-zero FP4 bytes. Use the regular conversion
-    # for replayed inputs, which have their own storage.
-    if sparse_zero is not None and sparse_zero.owns(value):
+    down = "_w2" in projection
+    second = "_w3" in projection
+    routed = projection.startswith("routed_")
+    scale = projection.endswith("_scale")
+    peer = None if down else tensors[name.replace("_w3", "_w1") if second else name.replace("_w1", "_w3")]
+    if sparse_zero is not None and sparse_zero.owns(value) and (
+        down or getattr(peer.untyped_storage(), "_megamoe_sparse_zero", False)
+    ):
         return value.view(upload_shape)
-    k, n = (MOE_INTER, D) if projection.startswith(("routed_w2", "shared_w2")) else (D, MOE_INTER)
-    if projection.startswith("shared_"):
-        return pack_fp8_nz(value.reshape(-1, k, n)).reshape(upload_shape)
-    if projection.endswith("_scale"):
-        logical = unpack_mx_b_scale(value.reshape(-1, local_experts * (k // MX_GROUP), n))
-        dn = logical.reshape(-1, k // MX_GROUP, n).transpose(-1, -2)
-        return prepare_routed_scale(dn).reshape(upload_shape)
+    k, n = (MOE_INTER, D) if down else (D, MOE_INTER)
+    experts = local_experts if routed else 1
+    stride = n * (k // 32 if scale else k // 2 if routed else k)
+    groups = value.numel() // (experts * stride)
 
-    # The split fixture stores each pair of output columns in a byte. Recover
-    # checkpoint nibble pairs along K, one expert at a time to bound host memory.
-    tiles = value.reshape(-1, n // 256, k // 256, 128, 2, 128)
-    result = torch.empty_like(value, memory_format=torch.contiguous_format).reshape(-1, k // 32, n, 16)
-    for i, tile in enumerate(tiles):
-        lo, hi = tile.unbind(-2)
-        even = (lo & 15) | ((hi & 15) << 4)
-        odd = (lo >> 4) | (hi & 240)
-        raw = torch.stack((even, odd), dim=-1).reshape(n // 256, k // 256, 128, 256)
-        raw = raw.permute(0, 3, 1, 2).reshape(n, k // 2)
-        result[i].copy_(pack_checkpoint_zn(raw))
-    return result.reshape(upload_shape)
+    def matrices(v):
+        raw = v.reshape(groups, experts, stride).view(torch.uint8)
+        if scale:
+            # The host packs the joined expert/K axis as one MX_B_NN matrix.
+            raw = raw.reshape(groups, n // 16, experts, k // 64, 16, 2)
+        return raw
+
+    def checkpoint(raw, g, e):
+        if scale:
+            return unpack_mx_b_scale(raw[g, :, e].reshape(k // 32, n)).T
+        if routed:
+            return _checkpoint_nibbles(raw[g, e], n, k)
+        return raw[g, e].reshape(k, n).T
+
+    gate = matrices(peer if second else value)
+    up = None if down else matrices(value if second else peer)
+    out = torch.empty(upload_shape, dtype=value.dtype)
+    blocks = n // (256 if down else 128)
+    per_span = experts * (n // 256)
+    dst = out.view(torch.uint8).reshape(groups, per_span, -1)
+    start = per_span if second else 0
+    for g in range(groups):
+        for e in range(start // blocks, (start + per_span - 1) // blocks + 1):
+            first = checkpoint(gate, g, e)
+            other = None if down else checkpoint(up, g, e)
+            tiles = pack_expert_blocks(first, other, scale=scale, routed=routed).reshape(blocks, -1)
+            lo, hi = max(start, e * blocks), min(start + per_span, (e + 1) * blocks)
+            dst[g, lo - start:hi - start].copy_(tiles[lo - e * blocks:hi - e * blocks])
+    return out
 
 
 def use_packed_decode_weights(capacity, local_experts, topk):
@@ -129,7 +171,7 @@ def forward_routed_weight_spec(
     projection = name.removeprefix(prefix).removesuffix("_packed")
     routed = projection in ("routed_w1", "routed_w2", "routed_w3")
     scales = projection in ("routed_w1_scale", "routed_w2_scale", "routed_w3_scale")
-    shared = projection in ("shared_w1", "shared_w2", "shared_w3")
+    shared = projection.removesuffix("_scale") in ("shared_w1", "shared_w2", "shared_w3")
     if not name.startswith(prefix) or not (routed or scales or shared):
         return TensorSpec(name, device_shape, dtype, init_value=init_value)
     host_shape = device_shape
@@ -150,7 +192,12 @@ def forward_routed_weight_spec(
                 return original().reshape(host_shape)
     sparse_zero = None
     if routed and sparse_zero_routed and init_value is None:
-        sparse_zero = init_value = SparseZero(host_shape, dtype)
+        sparse_zero = SparseZero(host_shape, dtype)
+
+        def init_value():
+            value = sparse_zero()
+            value.untyped_storage()._megamoe_sparse_zero = True
+            return value
     pack = partial(_resident_weight, name=name, projection=projection, local_experts=local_experts,
                    upload_shape=device_shape, sparse_zero=sparse_zero)
     return TensorSpec(name, host_shape, dtype, init_value=init_value, resident="stacked",
@@ -160,7 +207,7 @@ def forward_routed_weight_spec(
 def golden_weight_views(tensors):
     """Give the unchanged split Torch reference its original matrix views."""
     return {name: value.flatten(-2) if name.startswith(("routed_w", "shared_w")) and value.shape[-1] == 16
-            and (not name.startswith("shared_") or not name.endswith("_scale")) else value
+            else value
             for name, value in tensors.items()}
 
 
@@ -572,7 +619,8 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
 
         specs.append(forward_routed_weight_spec("shared_" + layer, shape, torch.float8_e4m3fn, shared_weight if shared_only else 0, False,
                                                 local_experts=N_LOCAL_EXPERTS))
-        specs.append(TensorSpec("shared_" + layer + "_scale", scale_shape, torch.float8_e8m0fnu, init_value=unit_scale, resident="stacked"))
+        specs.append(forward_routed_weight_spec("shared_" + layer + "_scale", scale_shape, torch.float8_e8m0fnu,
+                                                unit_scale, False, local_experts=N_LOCAL_EXPERTS))
     specs.append(TensorSpec("routed_y", [EP_WORLD_SIZE, N_LOCAL_EXPERTS * RECV_MAX, D], torch.bfloat16, init_value=OUTPUT_SENTINEL))
     return specs
 

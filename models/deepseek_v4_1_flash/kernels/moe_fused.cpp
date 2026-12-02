@@ -13,7 +13,7 @@
 #define ASCENDC_TILING_KEY_VAR_IMPL 0
 #include <utils/debug/asc_printf.h>
 #include <utils/debug/asc_assert.h>
-// Routed weights use CANN ZN/DN; shared NZ weights use prepacked MX_B_NN scale stripes.
+// Resident weights use DeepGEMM N256 blocks, K32 data fractals and paired K64 scales.
 #define MOE_DECODE_K256 1
 /*
  * Operation-private DeepSeek V4.1 MoE pipeline port.
@@ -982,7 +982,7 @@ struct Weights {
 };
 static_assert(sizeof(Weights) == 12 * sizeof(uint64_t));
 
-// Preserve the public PyPTO weight layouts and pointer order.
+// Bind the model argument order to the packed weight spans.
 __aicore__ inline Weights make_original_weights(
     __gm__ const uint8_t* w1, __gm__ const uint8_t* s1,
     __gm__ const uint8_t* w3, __gm__ const uint8_t* s3,
@@ -1853,7 +1853,7 @@ __aicore__ __attribute__((always_inline)) constexpr uint32_t next_coprime(uint32
 } // namespace deep_gemm
 // END DeepSeek MIT port: include/deep_gemm/utils/math.hpp
 
-// BEGIN PyPTO adapter: CANN expert weight layouts
+// BEGIN PyPTO adapter: resident expert weight blocks
 
 /*
  * Copyright (c) PyPTO Contributors.
@@ -1869,23 +1869,16 @@ __aicore__ __attribute__((always_inline)) constexpr uint32_t next_coprime(uint32
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
-namespace deep_gemm::mega_moe::cann_weights {
+namespace deep_gemm::mega_moe::expert_weights {
 
 
-// Stage two N128 source columns in one N256 ZN tile. The resident format is
-// [K/32, N, 16] packed bytes, so each K32/N128 slab is one contiguous run.
-template <uint32_t BlockK, uint32_t Columns>
-AICORE inline void load_zn_tile(uint32_t destination, __gm__ const uint8_t* weights,
-                                uint32_t expert, uint32_t input_k, uint32_t output_n,
-                                uint32_t destination_column, uint32_t column, uint32_t k_begin,
-                                asc_load_l2_cache_mode cache_hint) {
-    const uint64_t expert_offset = static_cast<uint64_t>(expert) * input_k * output_n / 2;
-    const uint64_t source_offset = expert_offset +
-        (static_cast<uint64_t>(k_begin) / 32 * output_n + column) * 16;
-    auto* source = const_cast<__gm__ uint8_t*>(weights) + source_offset;
-    auto* target = reinterpret_cast<__ubuf__ uint8_t*>(destination + destination_column * 16);
-    asc_copy_gm2ub_align(target, source, BlockK / 32, Columns * 16, 0, 0, false,
-                         cache_hint, output_n * 16, 256 * 16);
+// W1 and W3 name the two equal spans of one block-major gate/up stream.
+template <typename T>
+AICORE inline __gm__ const T* block_address(__gm__ const T* first, __gm__ const T* second,
+        bool gate_up, uint32_t block, uint32_t half_blocks, uint32_t stride) {
+    if (gate_up && block >= half_blocks)
+        return second + static_cast<uint64_t>(block - half_blocks) * stride;
+    return first + static_cast<uint64_t>(block) * stride;
 }
 
 #if defined(__DAV_VEC__) || defined(__CPU_SIM)
@@ -1920,29 +1913,6 @@ AICORE inline void store_zn_tile(uint32_t destination, uint32_t source) {
 
 #if defined(__DAV_VEC__) || defined(__CPU_SIM)
 template <uint32_t BlockK>
-AICORE inline void load_routed_panel(uint32_t raw_address, __gm__ const uint8_t* first,
-                                     __gm__ const uint8_t* up, bool linear1,
-                                     uint32_t expert, uint32_t input_k, uint32_t output_n,
-                                     uint32_t n_block, uint32_t n_mad, uint32_t k_begin,
-                                     uint32_t valid_k, asc_load_l2_cache_mode cache_hint) {
-    static_assert(BlockK == 256);
-    // Persistent MegaMoE shapes are K256-aligned; no partial FP4 tile is staged.
-    (void)n_mad;
-    (void)valid_k;
-    if (!linear1) {
-        load_zn_tile<BlockK, 256>(raw_address, first, expert, input_k, output_n,
-                                  0, n_block * 256, k_begin, cache_hint);
-        return;
-    }
-    const uint32_t column = n_block * 128;
-    load_zn_tile<BlockK, 128>(raw_address, first, expert, input_k, output_n,
-                              0, column, k_begin, cache_hint);
-    load_zn_tile<BlockK, 128>(raw_address, up,
-                              expert, input_k, output_n, 128, column,
-                              k_begin, cache_hint);
-}
-
-template <uint32_t BlockK>
 AICORE inline void decode_routed_panel(uint32_t raw_address, uint32_t zn_base, uint32_t stage_idx) {
     static_assert(BlockK == 256);
     expand_zn_fp4(reinterpret_cast<__ubuf__ int8_t*>(raw_address),
@@ -1956,120 +1926,8 @@ AICORE inline void store_routed_panel(uint32_t destination, uint32_t zn_base, ui
 }
 #endif
 
-#if defined(__DAV_CUBE__) || defined(__CPU_SIM)
-template <uint32_t BlockK, uint32_t MadK, uint32_t MadN>
-AICORE inline void copy_zn_l1_to_l0b(uint32_t destination, uint32_t source, uint32_t k_begin) {
-    using Mat = pto::Tile<pto::TileType::Mat, float8_e4m3_t, BlockK, MadN, pto::BLayout::RowMajor,
-                          BlockK, MadN, pto::SLayout::ColMajor, 512>;
-    Mat tile;
-    pto::TileRight<float8_e4m3_t, MadK, MadN> right;
-    pto::TASSIGN(tile, source);
-    pto::TASSIGN(right, destination);
-    pto::TEXTRACT(right, tile, k_begin, 0);
-}
-
-template <pto::Layout SourceLayout, uint32_t Columns>
-AICORE inline void load_scale_columns_pto(uint32_t destination, __gm__ const uint8_t* scales,
-                                          uint32_t input_k, uint32_t output_n,
-                                          uint32_t expert, uint32_t column, uint32_t k_begin,
-                                          uint32_t valid_pairs, asc_load_l2_cache_mode cache_hint) {
-    constexpr uint32_t ScaleRows = 64;
-    using Scale = pto::Tile<pto::TileType::Mat, float8_e8m0_t, ScaleRows, Columns,
-                            pto::BLayout::ColMajor, pto::DYNAMIC, Columns,
-                            pto::SLayout::ColMajor, 32>;
-    using Global = pto::GlobalTensor<float8_e8m0_t,
-        pto::TileShape2D<float8_e8m0_t, pto::DYNAMIC, Columns, SourceLayout>,
-        pto::BaseShape2D<float8_e8m0_t, pto::DYNAMIC, pto::DYNAMIC, SourceLayout>, SourceLayout>;
-    uint64_t offset = 0;
-    if constexpr (SourceLayout == pto::Layout::MX_B_DN) {
-        offset = static_cast<uint64_t>(expert) * output_n * (input_k / 32) +
-                 column * (input_k / 32) + k_begin / 32;
-    } else {
-        offset = static_cast<uint64_t>(column) * (input_k / 32) + (k_begin / 32) * 16;
-    }
-    Scale target(valid_pairs * 2);
-    pto::TASSIGN(target, destination);
-    Global source(reinterpret_cast<__gm__ float8_e8m0_t*>(const_cast<__gm__ uint8_t*>(scales)) + offset,
-                  typename Global::Shape(valid_pairs * 2, Columns),
-                  typename Global::Stride(input_k / 32, output_n));
-    if constexpr (MOE_TOKENS <= 80) {
-        if (cache_hint == asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM)
-            pto::TLOAD<pto::TLoadL2Hint::NormalFirstVictim>(target, source);
-        else
-            pto::TLOAD<pto::TLoadL2Hint::NotAllocKeep>(target, source);
-    } else {
-        pto::TLOAD(target, source);
-    }
-}
-
-template <uint32_t Columns>
-AICORE inline void load_scale_columns(uint32_t destination, __gm__ const uint8_t* scales,
-                                      uint32_t experts, uint32_t input_k, uint32_t output_n,
-                                      uint32_t expert, uint32_t column, uint32_t k_begin,
-                                      uint32_t valid_pairs, asc_load_l2_cache_mode cache_hint, bool shared) {
-    (void)experts;
-    if (shared) {
-        load_scale_columns_pto<pto::Layout::MX_B_NN, Columns>(destination, scales, input_k, output_n,
-            expert, column, k_begin, valid_pairs, cache_hint);
-    } else {
-        load_scale_columns_pto<pto::Layout::MX_B_DN, Columns>(destination, scales, input_k, output_n,
-            expert, column, k_begin, valid_pairs, cache_hint);
-    }
-}
-
-AICORE inline void load_weight_scales(uint32_t destination, __gm__ const uint8_t* first,
-                                      __gm__ const uint8_t* up, bool linear1,
-                                      uint32_t experts, uint32_t input_k, uint32_t output_n,
-                                      uint32_t expert, uint32_t n_block, uint32_t k_begin,
-                                      uint32_t valid_pairs, asc_load_l2_cache_mode cache_hint, bool shared) {
-    if (linear1) {
-        load_scale_columns<128>(destination, first, experts, input_k, output_n,
-                                expert, n_block * 128, k_begin, valid_pairs, cache_hint, shared);
-        load_scale_columns<128>(destination + 64 * 128, up, experts, input_k, output_n,
-                                expert, n_block * 128, k_begin, valid_pairs, cache_hint, shared);
-    } else {
-        load_scale_columns<256>(destination, first, experts, input_k, output_n,
-                                expert, n_block * 256, k_begin, valid_pairs, cache_hint, shared);
-    }
-}
-
-template <uint32_t BlockK, uint32_t Columns>
-AICORE inline void load_shared_columns(uint32_t destination, __gm__ const uint8_t* weights,
-                                       uint32_t input_k, uint32_t output_n, uint32_t column,
-                                       uint32_t k_begin, uint32_t valid_k) {
-    using Matrix = pto::Tile<pto::TileType::Mat, float8_e4m3_t, BlockK, Columns,
-                             pto::BLayout::ColMajor, pto::DYNAMIC, Columns,
-                             pto::SLayout::RowMajor, 512>;
-    using Shape = pto::TileShape2D<float8_e4m3_t, BlockK, Columns, pto::Layout::NZ>;
-    using Base = pto::BaseShape2D<float8_e4m3_t, pto::DYNAMIC, pto::DYNAMIC, pto::Layout::NZ>;
-    using Global = pto::GlobalTensor<float8_e4m3_t, Shape, Base, pto::Layout::NZ>;
-    Matrix target(valid_k);
-    pto::TASSIGN(target, destination);
-    Global source(reinterpret_cast<__gm__ float8_e4m3_t*>(const_cast<__gm__ uint8_t*>(weights)) +
-                      static_cast<uint64_t>(column) * input_k + k_begin * 32,
-                  Shape(), Base(input_k, output_n));
-    pto::TLOAD<pto::TLoadL2Hint::NotAllocKeep>(target, source);
-}
-
-template <uint32_t BlockK>
-AICORE inline void load_shared_panel(uint32_t destination, __gm__ const uint8_t* first,
-                                     __gm__ const uint8_t* up, bool linear1,
-                                     uint32_t input_k, uint32_t output_n, uint32_t n_block,
-                                     uint32_t k_begin, uint32_t valid_k) {
-    if (linear1) {
-        load_shared_columns<BlockK, 128>(destination, first, input_k, output_n,
-                                         n_block * 128, k_begin, valid_k);
-        load_shared_columns<BlockK, 128>(destination + BlockK * 128, up, input_k, output_n,
-                                         n_block * 128, k_begin, valid_k);
-    } else {
-        load_shared_columns<BlockK, 256>(destination, first, input_k, output_n,
-                                         n_block * 256, k_begin, valid_k);
-    }
-}
-#endif
-
-}  // namespace deep_gemm::mega_moe::cann_weights
-// END PyPTO adapter: CANN expert weight layouts
+}  // namespace deep_gemm::mega_moe::expert_weights
+// END PyPTO adapter: resident expert weight blocks
 
 /*
  * Operation-private DeepSeek V4.1 MoE pipeline port.
@@ -2475,9 +2333,10 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloa
         const auto weight_l2_hint = expert_cursors[layer_idx].num_expert_tokens > BLOCK_M ?
             asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
         const uint32_t weight_expert = expert_cursors[layer_idx].local_expert_idx;
-        const uint32_t weight_output_n = is_linear1 ? config.intermediate_hidden : config.hidden;
-        const auto first_weight = is_linear1 ? weights.l1.data : weights.l2.data;
-        const auto up_weight = weights.l1_up.data;
+        const uint32_t weight_block = weight_expert * num_n_blocks + n_block_idx;
+        const auto panel = expert_weights::block_address(is_linear1 ? weights.l1.data : weights.l2.data,
+            weights.l1_up.data, is_linear1, weight_block, (config.num_experts / config.num_ranks) * kNumLinear1NBlocks / 2,
+            num_k * BLOCK_N / 2);
 
 #if MOE_TOKENS <= 80
         const auto load_weights = [&]<uint32_t MAD_M, bool Linear1>() __aicore__ {
@@ -2496,17 +2355,17 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloa
                     // The SF-boundary first panel was already loaded into this protected slot.
                     wait<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
 #ifdef __DAV_VEC__
-                    cann_weights::load_routed_panel<BLOCK_K>(
-                        ub_fp4[fp4_stage_idx].addr, first_weight, up_weight, is_linear1,
-                        weight_expert, num_k, weight_output_n, n_block_idx, n_mad_idx, k_idx, valid_k, weight_l2_hint);
+                    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub_fp4[fp4_stage_idx].addr),
+                        const_cast<__gm__ uint8_t*>(panel + k_idx * BLOCK_N / 2), 1, valid_k * BLOCK_N / 2,
+                        0, 0, false, weight_l2_hint, BLOCK_K * BLOCK_N / 2, BLOCK_K * BLOCK_N / 2);
 #endif
                     notify<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
 
-                    // Dequantize directly from CANN ZN to compact FP8 ZN.
+                    // Expand one resident FP4 fractal into the FP8 L1 tile.
                     wait<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
                     wait<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
 #ifdef __DAV_VEC__
-                    cann_weights::decode_routed_panel<BLOCK_K>(
+                    expert_weights::decode_routed_panel<BLOCK_K>(
                         ub_fp4[fp4_stage_idx].addr, ub_nz.addr, nz_stage_idx);
 #endif
                     notify<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
@@ -2516,7 +2375,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloa
                     wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
                     wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, l1b_stage_idx);
 #ifdef __DAV_VEC__
-                    cann_weights::store_routed_panel<BLOCK_K>(
+                    expert_weights::store_routed_panel<BLOCK_K>(
                         l1b[l1b_stage_idx].addr, ub_nz.addr, nz_stage_idx);
 #endif
                     notify_intra_block<PIPE_MTE3, 0>(kL1BFull, l1b_stage_idx);
@@ -2644,9 +2503,15 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         const uint32_t aligned_valid_m = aligned(valid_m, FRAC_MN);
         const uint32_t weight_expert = is_shared ? 0 : expert_cursors[layer_idx].local_expert_idx;
         const uint32_t weight_experts = is_shared ? 1 : config.num_experts / config.num_ranks;
-        const uint32_t weight_output_n = is_linear1 ? intermediate_hidden : config.hidden;
+        const uint32_t weight_block = weight_expert * num_n_blocks + n_block_idx;
         const auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
         const auto up_weights = is_shared ? weights.shared_l1_up : weights.l1_up;
+        const uint32_t half_blocks = weight_experts * num_linear1_n_blocks / 2;
+        const auto scale_panel = expert_weights::block_address(task_weights.sf, up_weights.sf, is_linear1,
+            weight_block, half_blocks, num_sf_pairs * BLOCK_N);
+        const auto shared_panel = expert_weights::block_address(task_weights.data, up_weights.data, is_linear1,
+            n_block_idx, num_linear1_n_blocks / 2, num_k * BLOCK_N);
+
 
         // Hand L1B over to AIV0 after shared tasks
         if (not is_shared and not routed_l1b_initialized) {
@@ -2676,7 +2541,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             constexpr uint32_t kNumSharedL1BStages = MMAConfig<MAD_M>::get_num_shared_l1b_stages();
             constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(L0ASizeBytes / BLOCK_K, BLOCK_K, 0);
             constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(MAD_N, BLOCK_K, kL1BBase);
-            constexpr l1_ptr<float8_e4m3_t, Major::MN> shared_l1b(BLOCK_N, BLOCK_K, l1b.addr);
+            constexpr l1_ptr<float8_e4m3_t, Major::K> shared_l1b(BLOCK_N, BLOCK_K, l1b.addr);
             // The empty events protect physical slots across expert tasks.
             // Keep their pitch fixed when consecutive tasks select different MAD_M.
             constexpr l0a_ptr<float8_e4m3_t> l0a(L0ASizeBytes / (kNumL0Stages * MAD_K), MAD_K);
@@ -2695,9 +2560,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 if (is_shared) {
                     wait<PIPE_MTE1, PIPE_MTE2>(kSharedL1BEmpty, l1b_stage_idx);
 #ifdef __DAV_CUBE__
-                    cann_weights::load_shared_panel<BLOCK_K>(shared_l1b[l1b_stage_idx].addr,
-                        task_weights.data, up_weights.data, is_linear1, num_k, weight_output_n,
-                        n_block_idx, k_idx, valid_k);
+                    asc_set_gm2l1_loop_size(1, 1);
+                    asc_copy_gm2l1_align(shared_l1b[l1b_stage_idx].template ptr<uint8_t>(),
+                        const_cast<__gm__ uint8_t*>(shared_panel + k_idx * BLOCK_N), 1, valid_k * BLOCK_N, 0, 0,
+                        false, reuse_shared_weights ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                        BLOCK_K * BLOCK_N, BLOCK_K * BLOCK_N);
 #endif
                     notify<PIPE_MTE2, PIPE_MTE1>(kSharedL1BFull, l1b_stage_idx);
                 }
@@ -2706,11 +2573,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 if (sf_pair_idx % kNumSFPairsPerChunk == 0) {
                     wait<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
 #ifdef __DAV_CUBE__
-                    cann_weights::load_weight_scales(l1_sfb[sf_stage_idx].addr,
-                        reinterpret_cast<__gm__ const uint8_t*>(task_weights.sf),
-                        reinterpret_cast<__gm__ const uint8_t*>(up_weights.sf), is_linear1,
-                        weight_experts, num_k, weight_output_n, weight_expert, n_block_idx,
-                        k_idx, num_chunk_pairs, weight_sf_l2_hint, is_shared);
+                    copy_gm_to_l1_mx(l1_sfb[sf_stage_idx], gm_ptr<int16_t, Major::MN>(BLOCK_N,
+                        reinterpret_cast<uintptr_t>(scale_panel + sf_pair_idx * BLOCK_N)),
+                        BLOCK_N, num_chunk_pairs, weight_sf_l2_hint);
 #endif
                 }
 
@@ -2776,8 +2641,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                         } else {
                             const auto l1b_src = l1b[(l1b_stage_idx + n_mad_idx / MAD_N) % kNumL1BStages];
 #ifdef __DAV_CUBE__
-                            cann_weights::copy_zn_l1_to_l0b<BLOCK_K, MAD_K, MAD_N>(
-                                l0b_mad.addr, l1b_src.addr, k_mad_idx);
+                            copy_l1_to_l0b(l0b_mad, l1b_src, 0, k_mad_idx);
 #endif
                         }
                         copy_l1_to_l0b_mx(l0b_mad, l1_sfb[sf_stage_idx], n_mad_idx, sf_pair_idx_in_chunk, MAD_K);
