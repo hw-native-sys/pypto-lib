@@ -161,6 +161,11 @@ def _shared_prefill_prefix(starts: pl.Tensor[[Q_START_DYN], pl.INT32], logical_r
     return prefix
 
 
+PACKED_ATTN_ROWS = pl.dynamic("V41_PACKED_ATTN_ROWS")
+
+
+
+
 @pl.jit.inline(auto_scope=False)
 def prefill_attention(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -214,7 +219,7 @@ def prefill_attention(
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    output: pl.Tensor[[T_DYN, D], pl.BF16],
+    output: pl.Tensor[[PACKED_ATTN_ROWS, D], pl.BF16],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
@@ -262,6 +267,47 @@ def prefill_attention(
             x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, topk_indices, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, scatter_output=False, shared_prefix=shared_prefix,
         )
     return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _mhc_rows(active: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX]):
+    # Include a padding row for the empty MoE round's coefficient template.
+    # Keep tile stores aligned even when a packed request ends mid-tile.
+    return pl.min(capacity, ((active + 16) // 16) * 16)
+
+
+@pl.jit.inline(auto_scope=False)
+def _packed_hc_pre(hidden: pl.Tensor, incoming: pl.Tensor, fn: pl.Tensor, scale: pl.Tensor,
+                   base: pl.Tensor, collapsed: pl.Tensor, next_mix: pl.Tensor, post: pl.Tensor,
+                   residual: pl.Tensor, rows: pl.Scalar[pl.INDEX], deps: pl.Array[1, pl.TASK_ID]):
+    return hc_pre_prefill(
+        pl.slice(hidden, [rows, HC_MULT, D], [0, 0, 0]),
+        pl.slice(incoming, [rows, HC_MULT], [0, 0]), fn, scale, base,
+        pl.slice(collapsed, [rows, D], [0, 0]),
+        pl.slice(next_mix, [rows, HC_MULT], [0, 0]),
+        pl.slice(post, [rows, HC_MULT], [0, 0]),
+        pl.slice(residual, [rows, HC_MULT, HC_MULT], [0, 0, 0]), deps,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def _fill_packed_mix_tail(mix: pl.Tensor, rows: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID]):
+    capacity = pl.tensor.dim(mix, 0)
+    if rows < capacity:
+        blocks = (capacity - rows) // 16
+        workers = pl.min(blocks, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prefill_mix_padding", deps=[ready]):
+            worker = pl.tile.get_block_idx()
+            seed = pl.load(mix, [rows - 1, 0], [1, 8], valid_shape=[1, HC_MULT])
+            tile = pl.col_expand(pl.tile.create([16, 8], dtype=pl.FP32), pl.set_validshape(seed, 1, 8))
+            for block in pl.range(worker, blocks, workers):
+                pl.store(pl.set_validshape(tile, 16, HC_MULT), [rows + block * 16, 0], mix)
+
+
+
+
+
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -358,6 +404,7 @@ def _prefill_moe(
     gate_weights: pl.Tensor[[LOCAL_MOE_ROWS, TOPK], pl.FP32],
     reuse_ready: pl.Scalar[pl.TASK_ID],
     num_tokens: pl.Scalar[pl.INT32],
+    padding_limit: pl.Scalar[pl.INDEX],
     ep_rank: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
     ffn_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
@@ -369,10 +416,12 @@ def _prefill_moe(
     # The previous layer's final MoE round fences reuse of the shared mHC rows.
     completion = pl.array.create(1, pl.TASK_ID)
     completion[0] = reuse_ready
-    hc_pre_prefill(
+    work_rows = _mhc_rows(num_tokens, capacity)
+    mix_ready = _packed_hc_pre(
         x_hc, pre_mix, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
-        ffn_input_rows, next_pre_mix, ffn_post_rows, ffn_residual_rows, completion,
+        ffn_input_rows, next_pre_mix, ffn_post_rows, ffn_residual_rows, work_rows, completion,
     )
+    _fill_packed_mix_tail(next_pre_mix, work_rows, mix_ready)
     round_tokens = MOE_TOKENS * TP_SIZE
     rounds = (CAPACITY + round_tokens - 1) // round_tokens
     with pl.scope():
@@ -389,14 +438,17 @@ def _prefill_moe(
             # EP handles remote routes even for an empty source. The TP completion
             # anchor needs one addressable row; all other local rows follow active.
             rows = pl.max(1, active)
-            round_hidden = pl.slice(x_hc, [rows, HC_MULT, D], [begin, 0, 0])
-            round_pre = pl.slice(pre_mix, [rows, HC_MULT], [begin, 0])
+            # Empty EP sources still rendezvous. Supply the initialized padding
+            # row to their one-row post, keeping destinations and epochs intact.
+            source_begin = pl.min(begin, work_rows - 1)
+            round_hidden = pl.slice(x_hc, [rows, HC_MULT, D], [source_begin, 0, 0])
+            round_pre = pl.slice(pre_mix, [rows, HC_MULT], [source_begin, 0])
             round_output = pl.slice(x_next, [rows, HC_MULT, D], [begin, 0, 0])
             round_next = pl.slice(next_pre_mix, [rows, HC_MULT], [begin, 0])
             round_mixed = pl.slice(slab_mixed, [rows, D], [0, 0])
-            post = pl.slice(ffn_post_rows, [rows, HC_MULT], [begin, 0])
-            residual = pl.slice(ffn_residual_rows, [rows, HC_MULT, HC_MULT], [begin, 0, 0])
-            ffn_input = pl.slice(ffn_input_rows, [rows, D], [begin, 0])
+            post = pl.slice(ffn_post_rows, [rows, HC_MULT], [source_begin, 0])
+            residual = pl.slice(ffn_residual_rows, [rows, HC_MULT, HC_MULT], [source_begin, 0, 0])
+            ffn_input = pl.slice(ffn_input_rows, [rows, D], [source_begin, 0])
             owned = pl.create_tensor([rows, D], dtype=pl.BF16)
             epoch = (moe_epoch - 1) * rounds + round_id + 1
             route_offset = round_id * MOE_TOKENS
@@ -417,24 +469,38 @@ def _prefill_moe(
                 active, ep_rank, ep_rank % TP_SIZE, epoch, completion, True, True, MOE_TOKENS,
                 local_payload, local_scales, pl.const(0, pl.INDEX),
             )
-            with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_counts"):
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_counts") as counts_ready:
                 for counter in pl.range(3):
                     value = pl.read(round_counts, [counter])
                     pl.write(statistics, [round_id, counter], value)
-            prefill_ffn_restore(
-                round_hidden, owned, post, residual, ffn_window, ffn_arrived,
-                round_mixed, round_output, ep_rank // TP_SIZE * TP_SIZE, ep_rank % TP_SIZE, active, epoch,
-                prefill=True,
-            )
+            if TP_SIZE == 1:
+                # All rows already belong to this rank. Fence EP release before
+                # consuming combine output or advancing an empty slab.
+                if active > 0:
+                    post_deps = pl.array.create(2, pl.TASK_ID)
+                    post_deps[0] = counts_ready
+                    hc_post(owned_result, round_hidden, post, residual, round_output, post_deps, True)
+                else:
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_empty_post", deps=[counts_ready]):
+                        pl.write(round_output, [0, 0, 0], 0.0)
+            else:
+                prefill_ffn_restore(
+                    round_hidden, owned, post, residual, ffn_window, ffn_arrived,
+                    round_mixed, round_output, ep_rank // TP_SIZE * TP_SIZE, ep_rank % TP_SIZE, active, epoch,
+                    prefill=True,
+                )
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_round_complete") as completed:
                 hidden_anchor = pl.read(round_output, [0, 0, 0])
                 pl.write(round_output, [0, 0, 0], hidden_anchor)
                 pre_anchor = pl.read(round_next, [0, 0])
                 pl.write(round_next, [0, 0], pre_anchor)
             completion[0] = completed
-            if active < physical_rows:
+            # Other ranks may send work even when this slab owns no tokens.
+            # Limit only local scratch initialization, after the TP/EP fence.
+            visible_rows = pl.min(physical_rows, padding_limit - begin)
+            if active < visible_rows:
                 completion[0] = _pad_moe_round_output(
-                    output_flat, next_pre_mix, begin, physical_rows, active, completed,
+                    output_flat, next_pre_mix, begin, visible_rows, active, completed,
                 )
     return completion[0]
 
@@ -615,6 +681,7 @@ def l2_prefill_fwd(
     for layer in pl.range(first_layer, last_layer):
         stage = layer // 20
         active = pl.read(counts, [stage])
+        work_rows = _mhc_rows(active, CAPACITY)
         shared_prefix = encoder_shared
         if stage == 1:
             shared_prefix = decoder_shared
@@ -679,14 +746,18 @@ def l2_prefill_fwd(
                 encoder_pre = pl.slice(pre_pair, [CAPACITY, HC_MULT], [encoder_slot, 0])
                 encoder_collapsed = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
                 encoder_normalized = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
-                hc_head(encoder_hidden, encoder_pre, encoder_collapsed)
-                norm_tokens = pl.tensor.dim(encoder_collapsed, 0)
-                prefill_rms_norm(encoder_collapsed, layer_attn_norm, encoder_normalized, norm_tokens)
+                if encoder_count > 0:
+                    encoder_rows = pl.cast(encoder_count, pl.INDEX)
+                    hc_head(pl.slice(encoder_hidden, [encoder_rows, HC_MULT, D], [0, 0, 0]),
+                            pl.slice(encoder_pre, [encoder_rows, HC_MULT], [0, 0]),
+                            pl.slice(encoder_collapsed, [encoder_rows, D], [0, 0]))
+                    prefill_rms_norm(encoder_collapsed, layer_attn_norm, encoder_normalized, encoder_count)
+                zero_bf16_padding(encoder_normalized, encoder_count)
                 publisher_ready = prefill_publish_decoder(
                     encoder_normalized, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
                     rope_cos[1], rope_sin[1], c1a_compressed_slots,
                     compressed_cache[3], compressed_scales[3], index_cache[3], index_scales[3],
-                    pl.read(counts, [0]),
+                    encoder_count,
                 )
                 gathered_hidden = pl.reshape(hidden, [CAPACITY, HC_DIM])
                 source_hidden = pl.reshape(encoder_hidden, [CAPACITY, HC_DIM])
@@ -703,14 +774,14 @@ def l2_prefill_fwd(
             attn_residual = pl.create_tensor([CAPACITY, HC_MULT, HC_MULT], dtype=pl.FP32)
             collapsed = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
             normalized = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
-            attn_output = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
-            hc_pre(
+            # TP reduce writes the entire destination. Its only consumer is the
+            # packed mHC post, including the aligned padding row for empty slabs.
+            attn_output = pl.create_tensor([work_rows, D], dtype=pl.BF16)
+            pre_deps = pl.array.create(1, pl.TASK_ID)
+            _packed_hc_pre(
                 hidden, delayed_pre, layer_attn_fn, layer_attn_scale, layer_attn_base,
-                collapsed, attn_pre, attn_post, attn_residual,
-                prefill=True,
+                collapsed, attn_pre, attn_post, attn_residual, work_rows, pre_deps,
             )
-            norm_tokens = pl.tensor.dim(collapsed, 0)
-            prefill_rms_norm(collapsed, layer_attn_norm, normalized, norm_tokens)
             mode = 0
             cache_slot = 0
             rope_slot = 0
@@ -732,6 +803,8 @@ def l2_prefill_fwd(
                     mode = 1
             state_slot = pl.min(cache_slot, 2)
             if active > 0:
+                prefill_rms_norm(collapsed, layer_attn_norm, normalized, active)
+                zero_bf16_padding(normalized, active)
                 prefill_attention(
                     normalized, layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale, layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink, layer_wo_a, layer_wo_b, rope_cos[rope_slot], rope_sin[rope_slot], window_slots[stage], window_indices[stage], window_cache[layer], window_scales[layer], compressed_cache[cache_slot], compressed_scales[cache_slot], token_to_req_indices[stage], c2a_compressed_lens, c1a_compressed_lens, index_cache[cache_slot], index_scales[cache_slot], c2a_index_block_table, c1a_index_block_table, position_ids[stage], compressed_cos, compressed_sin, layer_compressor_wkv, layer_compressor_wgate, query_start_loc[stage], state_block_table, state_cache[state_slot], layer_compressor_norm, c2a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale, layer_index_weights, pool_block_ids, pool_block_counts, topk_indices, attention_window, attention_arrived, attn_output, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, active, layer - first_layer + 1, mode, shared_prefix,
                 )
@@ -740,9 +813,29 @@ def l2_prefill_fwd(
             hc_post_deps = pl.array.create(2, pl.TASK_ID)
             hc_post_deps[0] = moe_ready
             hc_post(
-                attn_output, hidden, attn_post, attn_residual, attn_hidden,
+                attn_output,
+                pl.slice(hidden, [work_rows, HC_MULT, D], [0, 0, 0]),
+                pl.slice(attn_post, [work_rows, HC_MULT], [0, 0]),
+                pl.slice(attn_residual, [work_rows, HC_MULT, HC_MULT], [0, 0, 0]),
+                pl.slice(attn_hidden, [work_rows, HC_MULT, D], [0, 0, 0]),
                 deps=hc_post_deps, prefill=True,
             )
+            # Only the final layer exposes this diagnostic buffer to the caller.
+            if layer == last_layer - 1 and work_rows < CAPACITY:
+                flat = pl.reshape(attn_hidden, [CAPACITY, HC_DIM])
+                blocks = (CAPACITY - work_rows) // 4
+                workers = pl.min(blocks, pl.system.available_aiv_count())
+                with pl.spmd(workers, name_hint="attn_hc_padding", deps=[moe_ready]):
+                    worker = pl.tile.get_block_idx()
+                    zeros = pl.tile.full([4, 1024], dtype=pl.FP32, value=0.0)
+                    for block in pl.range(worker, blocks, workers):
+                        for col in pl.range(0, HC_DIM, 1024):
+                            pl.store(zeros, [work_rows + block * 4, col], flat)
+        # Engram (layers 1/14), encoder replay (20), and the final caller can
+        # read the full slot. Other layers consume only the aligned mHC prefix.
+        padding_limit = work_rows
+        if layer == 0 or layer == 13 or layer == 19 or layer == last_layer - 1:
+            padding_limit = CAPACITY
         moe_ready = _prefill_moe(
             attn_hidden, attn_pre, layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm, layer_gate_weight, layer_gate_bias,
             layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale, layer_routed_w3, layer_routed_w3_scale,
@@ -752,7 +845,7 @@ def l2_prefill_fwd(
             routed_output, combine_arrived, slab_mixed,
             ffn_input_rows, ffn_post_rows, ffn_residual_rows, moe_statistics[layer],
             moe_gate_inputs, owner_payload, owner_scales, moe_route_indices[layer], moe_route_weights[layer],
-            moe_ready, active, rank, layer - first_layer + 1, ffn_window, ffn_arrived,
+            moe_ready, active, padding_limit, rank, layer - first_layer + 1, ffn_window, ffn_arrived,
         )
     final_slot = _hidden_slot(last_layer, first_layer, last_layer - 1, CAPACITY)
     final_hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [final_slot, 0, 0])
@@ -862,8 +955,8 @@ def l3_prefill_fwd(
     pre_mix_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32]],
     logits: pl.Out[pl.Tensor[[RANKS, 16, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[RANKS, 16, 8], pl.INT32]],
-    execute_layers: pl.constexpr = 1,
-    sample_dp_mask: pl.constexpr = (1 << C.DP_SIZE) - 1,
+    execute_layers: ExecutionFlag = 1,
+    sample_dp_mask: ExecutionFlag = (1 << C.DP_SIZE) - 1,
 ):
     """Append one DP4/TP4/EP16 chunk and return its final state/logits.
 

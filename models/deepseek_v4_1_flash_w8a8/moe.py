@@ -196,7 +196,6 @@ def dispatch(
     x_norm_mx: pl.Tensor[[SLAB_T_DYN, D], pl.INT8],
     x_norm_scale: pl.Tensor[[1, SLAB_T_DYN], pl.FP32],
     weights: pl.Tensor[[SLAB_T_DYN, TOPK], pl.FP32],
-    recv_x_out: pl.Tensor,
     recv_scale_out: pl.Tensor,
     recv_weight_out: pl.Tensor,
     recv_route_out: pl.Tensor,
@@ -301,6 +300,15 @@ def dispatch(
             source_mask, meta_ready, prefill,
         )
 
+    recv_rows = pl.cast(N_RANKS * rows_per_rank + N_LOCAL * RECV_TILE, pl.INDEX)
+    if prefill and TP_SIZE == 1 and slab_rows >= TP1_COMPACT_RECV_MIN_ROWS:
+        # Offsets are exclusive prefixes of tile-rounded counts, including
+        # empty experts. The last expert's aligned end covers the full gather.
+        last_start = pl.cast(pl.read(recv_count_out, [N_LOCAL - 1, 1]), pl.INDEX)
+        last_count = pl.cast(pl.read(recv_count_out, [N_LOCAL - 1, 0]), pl.INDEX)
+        last_padded = (last_count + RECV_TILE - 1) // RECV_TILE * RECV_TILE
+        recv_rows = pl.max(RECV_TILE, last_start + last_padded)
+    recv_x_out = pl.create_tensor([recv_rows, D], dtype=pl.INT8)
     send_aux = pl.create_tensor([N_RANKS * rows_per_rank, AUX_WIDTH], dtype=pl.FP32)
     active_tokens = pl.max(0, pl.min(num_tokens, slab_rows))
     workers = pl.max(1, pl.min(active_tokens, pl.system.available_aiv_count()))
@@ -464,7 +472,8 @@ def dispatch(
                     recv_route_out = pl.store(gathered_route, [0, e_base_row + tile_row], recv_route_out)
                     recv_scale_out = pl.store(gathered_scale, [0, e_base_row + tile_row], recv_scale_out)
             gather_tids[e] = gather_tid
-    return pl.system.task_dummy(deps=[_wait_tid, _push_tid, _meta_tid, gather_tids])
+    ready = pl.system.task_dummy(deps=[_wait_tid, _push_tid, _meta_tid, gather_tids])
+    return ready, recv_x_out
 
 
 @pl.jit.inline
@@ -755,16 +764,15 @@ def moe_sublayer(
                     pl.store(pl.set_validshape(empty_ids, 4, TOPK), [first, 0], indices)
                     empty_weights = pl.tile.full([4, 8], dtype=pl.FP32, value=0.0)
                     pl.store(pl.set_validshape(empty_weights, 4, TOPK), [first, 0], weights)
-        recv_x_local = pl.create_tensor([recv_capacity, D], dtype=pl.INT8)
         # Contiguous per-token FP32 scales for the routed experts.
         recv_scale_local_backing = pl.create_tensor([1, recv_capacity], dtype=pl.FP32)
         recv_weight_local = pl.create_tensor([1, recv_capacity], dtype=pl.FP32)
         recv_route_local = pl.create_tensor([1, recv_capacity], dtype=pl.INT32)
         recv_count_local = pl.create_tensor([N_LOCAL_EXPERTS, 2], dtype=pl.INT32)
         recv_meta_local = pl.create_tensor([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
-        input_ready = dispatch(
+        input_ready, recv_x_local = dispatch(
             indices, x_norm_mx, x_norm_scale, weights,
-            recv_x_local, recv_scale_local_backing,
+            recv_scale_local_backing,
             recv_weight_local, recv_route_local, recv_count_local, recv_meta_local,
             recv_meta, recv_x, recv_weights,
             arrived, data_arrived, local_num_tokens, ep_rank, moe_epoch, reuse_deps, prefill, slab_rows,
@@ -839,8 +847,8 @@ def prefill_ffn_restore(
 ):
     """Sum TP routed partials and expand the residual stream with mHC."""
     if prefill:
-        prefill_tp_output_all_reduce(
-            ffn_owned, ffn_window, ffn_arrived, ffn_output, group_base, tp_rank, num_tokens, ffn_epoch, owner_rows=True,
+        prefill_tp_gather_ffn_rows(
+            ffn_owned, ffn_window, ffn_arrived, ffn_output, group_base, tp_rank, num_tokens, ffn_epoch,
         )
         hc_post_deps = pl.array.create(2, pl.TASK_ID)
         hc_post(

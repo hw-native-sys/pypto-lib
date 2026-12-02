@@ -36,6 +36,21 @@ PREFILL_ROW_TILE = 16
 PREFILL_FUSED_MAX_ROWS = 128
 
 
+PREFILL_WIDE_GATE_N_TILE = 256
+
+
+PREFILL_WIDE_GATE_K_TILE = 256
+
+
+PREFILL_WIDE_GATE_CHUNK = 2048
+
+
+
+
+
+
+
+
 @pl.jit.inline(auto_scope=False)
 def _prefill_gate_up_quant_tile(
     source: pl.Tensor,
@@ -47,34 +62,46 @@ def _prefill_gate_up_quant_tile(
     routed_w3_scale: pl.Tensor[[1, MOE_INTER], pl.FP32],
     payload: pl.Tensor,
     scale: pl.Tensor,
+    w13: pl.Tensor,
     tile_row_start: pl.Scalar[pl.INDEX],
     valid_rows: pl.Scalar[pl.INDEX],
     row_tile: pl.constexpr,
+    n_tile: pl.constexpr,
+    k_tile: pl.constexpr,
     weighted: pl.constexpr,
+    multi_tile: pl.constexpr,
 ):
-    """Project gate/up and quantize one aligned Prefill expert tile."""
-    w13 = pl.create_tensor([row_tile, 2 * MOE_INTER], dtype=pl.INT32)
-    gate_up_tiles = 2 * MOE_INTER // PREFILL_GATE_UP_N_TILE
+    """Project gate/up into the chunk scratch, then encode weighted SwiGLU rows."""
+    column_tiles = 2 * MOE_INTER // n_tile
+    gate_up_tiles = column_tiles
+    if multi_tile:
+        gate_up_tiles = (valid_rows + row_tile - 1) // row_tile * column_tiles
     gate_up_workers = pl.max(1, pl.min(gate_up_tiles, pl.system.available_cluster_count()))
     with pl.spmd(gate_up_workers,
                  name_hint="prefill_expert_gate_up") as mm_ready:
         gate_up_worker = pl.tile.get_block_idx()
         for block in pl.range(gate_up_worker, gate_up_tiles, gate_up_workers):
-            col = block * PREFILL_GATE_UP_N_TILE
+            row = 0
+            live = row_tile
+            col = block * n_tile
+            if multi_tile:
+                row = block // column_tiles * row_tile
+                live = pl.min(row_tile, valid_rows - row)
+                col = block % column_tiles * n_tile
             acc_seed = pl.tile.create(
-                [row_tile, PREFILL_GATE_UP_N_TILE],
+                [row_tile, n_tile],
                 dtype=pl.INT32,
                 target_memory=pl.MemorySpace.Acc,
                 compact=True,
             )
-            acc = pl.set_validshape(acc_seed, row_tile, PREFILL_GATE_UP_N_TILE)
+            acc = pl.set_validshape(acc_seed, live, n_tile)
             if col < MOE_INTER:
-                for k in pl.pipeline(0, D, PREFILL_GATE_UP_K_TILE, stage=2):
+                for k in pl.pipeline(0, D, k_tile, stage=2):
                     source_tile = pl.load(
-                        source, [tile_row_start, k], [row_tile, PREFILL_GATE_UP_K_TILE],
+                        source, [tile_row_start + row, k], [row_tile, k_tile], valid_shape=[live, k_tile],
                     )
                     weight_tile = pl.load(
-                        routed_w1, [col, k], [PREFILL_GATE_UP_N_TILE, PREFILL_GATE_UP_K_TILE],
+                        routed_w1, [col, k], [n_tile, k_tile],
                         target_memory=pl.MemorySpace.Mat,
                     )
                     acc = pl.matmul_acc(
@@ -82,20 +109,22 @@ def _prefill_gate_up_quant_tile(
                     )
             else:
                 up_col = col - MOE_INTER
-                for k in pl.pipeline(0, D, PREFILL_GATE_UP_K_TILE, stage=2):
+                for k in pl.pipeline(0, D, k_tile, stage=2):
                     source_tile = pl.load(
-                        source, [tile_row_start, k], [row_tile, PREFILL_GATE_UP_K_TILE],
+                        source, [tile_row_start + row, k], [row_tile, k_tile], valid_shape=[live, k_tile],
                     )
                     weight_tile = pl.load(
-                        routed_w3, [up_col, k], [PREFILL_GATE_UP_N_TILE, PREFILL_GATE_UP_K_TILE],
+                        routed_w3, [up_col, k], [n_tile, k_tile],
                         target_memory=pl.MemorySpace.Mat,
                     )
                     acc = pl.matmul_acc(
                         acc, source_tile, pl.tile.transpose_view(weight_tile), init_cond=(k == 0),
                     )
-            w13 = pl.store(acc, [0, col], w13)
+            w13 = pl.store(acc, [row, col], w13)
 
     gate_quant_tiles = row_tile // VEC_M_TILE
+    if multi_tile:
+        gate_quant_tiles = (valid_rows + VEC_M_TILE - 1) // VEC_M_TILE
     gate_quant_workers = pl.max(1, pl.min(gate_quant_tiles, pl.system.available_aiv_count()))
     with pl.spmd(gate_quant_workers,
                  name_hint="prefill_expert_gate_up_quant", deps=[mm_ready]):
@@ -243,18 +272,38 @@ def _prefill_expert_single_tile(
     hidden = pl.create_tensor([row_tile, MOE_INTER], dtype=pl.INT8)
     # The payload and the scale are written by the same tile task.
     hidden_scale = pl.create_tensor([row_tile, 1], dtype=pl.FP32, manual_dep=True)
+    w13 = pl.create_tensor([row_tile, 2 * MOE_INTER], dtype=pl.INT32)
     _prefill_gate_up_quant_tile(
         source, source_scale, route_weights,
         w1, scale1, w3, scale3,
-        hidden, hidden_scale,
-        0, valid_rows, row_tile, weighted,
+        hidden, hidden_scale, w13,
+        0, valid_rows, row_tile, PREFILL_GATE_UP_N_TILE, PREFILL_GATE_UP_K_TILE, weighted, False,
     )
     _prefill_down_proj_tile(hidden, hidden_scale, w2, scale2, output, 0, valid_rows, row_tile)
     return output
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_expert_compute(
+def prefill_wide_routed_activation(
+    source: pl.Tensor, source_scale: pl.Tensor, route: pl.Tensor,
+    w1: pl.Tensor, scale1: pl.Tensor, w3: pl.Tensor, scale3: pl.Tensor,
+    count: pl.Scalar[pl.INT32],
+):
+    """Encode one bounded chunk of routed expert rows from its Cube INT32 results."""
+    padded = (count + 15) // 16 * 16
+    payload = pl.create_tensor([padded, MOE_INTER], dtype=pl.INT8)
+    scales = pl.create_tensor([padded, 1], dtype=pl.FP32)
+    w13 = pl.create_tensor([padded, 2 * MOE_INTER], dtype=pl.INT32)
+    _prefill_gate_up_quant_tile(
+        source, source_scale, route, w1, scale1, w3, scale3,
+        payload, scales, w13, 0, count, PREFILL_FUSED_MAX_ROWS,
+        PREFILL_WIDE_GATE_N_TILE, PREFILL_WIDE_GATE_K_TILE, True, True,
+    )
+    return payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_expert_tile_dispatch(
     source: pl.Tensor,
     source_scale: pl.Tensor,
     route_weights: pl.Tensor,
@@ -267,8 +316,9 @@ def prefill_expert_compute(
     output: pl.Tensor,
     count: pl.Scalar[pl.INT32],
     weighted: pl.constexpr,
+    max_partial_rows: pl.constexpr,
 ):
-    """Dispatch a nonempty Prefill expert of at most 128 rows."""
+    """Dispatch a full 128-row tile or a nonempty tail of at most max_partial_rows."""
     valid_rows = pl.cast(count, pl.INDEX)
     if count <= PREFILL_ROW_TILE:
         _prefill_expert_single_tile(
@@ -294,19 +344,19 @@ def prefill_expert_compute(
             w1, scale1, w3, scale3, w2, scale2,
             output, valid_rows, 64, weighted,
         )
-    elif count <= 80:
+    elif max_partial_rows > 64 and count <= 80:
         _prefill_expert_single_tile(
             source, source_scale, route_weights,
             w1, scale1, w3, scale3, w2, scale2,
             output, valid_rows, 80, weighted,
         )
-    elif count <= 96:
+    elif max_partial_rows > 80 and count <= 96:
         _prefill_expert_single_tile(
             source, source_scale, route_weights,
             w1, scale1, w3, scale3, w2, scale2,
             output, valid_rows, 96, weighted,
         )
-    elif count <= 112:
+    elif max_partial_rows > 96 and count <= 112:
         _prefill_expert_single_tile(
             source, source_scale, route_weights,
             w1, scale1, w3, scale3, w2, scale2,
@@ -321,6 +371,24 @@ def prefill_expert_compute(
     return output
 
 
+
+
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_expert_compute(
+    source: pl.Tensor, source_scale: pl.Tensor, route_weights: pl.Tensor,
+    w1: pl.Tensor, scale1: pl.Tensor, w3: pl.Tensor, scale3: pl.Tensor,
+    w2: pl.Tensor, scale2: pl.Tensor, output: pl.Tensor,
+    count: pl.Scalar[pl.INT32], weighted: pl.constexpr,
+):
+    """Dispatch a nonempty Prefill expert of at most 128 rows."""
+    return prefill_expert_tile_dispatch(
+        source, source_scale, route_weights, w1, scale1, w3, scale3, w2, scale2,
+        output, count, weighted, PREFILL_FUSED_MAX_ROWS,
+    )
+
+
 # Dynamic shape variables.
 EXPERT_ROWS_DYN = pl.dynamic("A3_EXPERT_ROWS_DYN")
 
@@ -333,6 +401,16 @@ SWIGLU_LIMIT = M.swiglu_limit
 PREFILL_ROUTED_DOWN_ROW_TILE = 128
 PREFILL_ROUTED_GATE_ROW_TILE = 128
 PREFILL_ROUTED_GATE_N_TILE = 64
+
+
+PREFILL_PAIRED_MAX_ROWS = 192
+
+
+PREFILL_WIDE_GATE_MIN_ROWS = 4096
+
+
+
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -356,6 +434,47 @@ def expert_routed_compute(
             source, source_scale, route_weights, w1, scale1, w3, scale3, w2, scale2,
             output, count, True,
         )
+    elif prefill and count <= PREFILL_PAIRED_MAX_ROWS:
+        # Each tile owns whole rows through gate/up, quantization, and down.
+        # Keep the smaller tail aligned for Cube and store only its live rows.
+        for tile in pl.parallel((count + PREFILL_FUSED_MAX_ROWS - 1) // PREFILL_FUSED_MAX_ROWS):
+            begin = tile * PREFILL_FUSED_MAX_ROWS
+            live = pl.min(PREFILL_FUSED_MAX_ROWS, count - begin)
+            padded = (live + 15) // 16 * 16
+            prefill_expert_tile_dispatch(
+                pl.slice(source, [padded, D], [begin, 0]),
+                pl.slice(source_scale, [padded, 1], [begin, 0]),
+                pl.slice(route_weights, [1, padded], [0, begin]),
+                w1, scale1, w3, scale3, w2, scale2,
+                pl.slice(output, [padded, D], [begin, 0]), live, True, PREFILL_PAIRED_TAIL,
+            )
+    elif prefill and count >= PREFILL_WIDE_GATE_MIN_ROWS:
+        # Each parallel chunk owns its accumulator, quantized rows and scales
+        # until its down projection finishes, including the partial last chunk.
+        chunks = (count + PREFILL_WIDE_GATE_CHUNK - 1) // PREFILL_WIDE_GATE_CHUNK
+        # Balance on Cube row-tile boundaries so a chunk boundary plus one row
+        # does not issue a separate gate, quantization and down for just that row.
+        tiles = (count + PREFILL_FUSED_MAX_ROWS - 1) // PREFILL_FUSED_MAX_ROWS
+        for chunk in pl.parallel(chunks):
+            begin = (chunk * tiles // chunks) * PREFILL_FUSED_MAX_ROWS
+            end = pl.min(count, ((chunk + 1) * tiles // chunks) * PREFILL_FUSED_MAX_ROWS)
+            active_rows = end - begin
+            chunk_rows = (active_rows + 15) // 16 * 16
+            chunk_x = pl.slice(source, [chunk_rows, D], [begin, 0])
+            chunk_scale = pl.slice(source_scale, [chunk_rows, 1], [begin, 0])
+            chunk_route = pl.slice(route_weights, [1, chunk_rows], [0, begin])
+            chunk_dest = pl.slice(output, [chunk_rows, D], [begin, 0])
+            # Retire each chunk's gate accumulators and quantized activation
+            # after its consumers finish. A full EP wave can route many such
+            # chunks to one receiver while the surrounding MoE scope is open.
+            with pl.scope():
+                payload, scale = prefill_wide_routed_activation(
+                    chunk_x, chunk_scale, chunk_route, w1, scale1, w3, scale3, active_rows,
+                )
+                prefill_gemm_int8_tiled(
+                    payload, scale, w2, scale2, chunk_dest, active_rows, MOE_INTER, D,
+                    "routed_down", 128, 256, True, PREFILL_ROUTED_DOWN_ROW_TILE,
+                )
     else:
         capacity = pl.max(16, (count + 15) // 16 * 16)
         hidden = pl.create_tensor([capacity, MOE_INTER], dtype=pl.BF16)

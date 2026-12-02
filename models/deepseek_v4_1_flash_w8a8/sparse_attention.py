@@ -299,6 +299,16 @@ STREAM_HEAD_TILE = LOCAL_H // 2
 STREAM_FEATURE_TILE = HEAD_DIM // 2
 STREAM_PV_DELAY = 2
 STREAM_SLOTS = STREAM_PV_DELAY + 1
+
+
+STREAM_DIRECT_WINDOW = 8
+
+
+STREAM_DIRECT_WINDOW_F32 = float(STREAM_DIRECT_WINDOW)
+
+
+
+
 STREAM_KEY_READY = 0
 STREAM_SCORE_READY = 1
 STREAM_PROB_READY = 2
@@ -2270,6 +2280,26 @@ def _stream_decoded_core(
             visible = pl.minimum(pl.maximum(pl.add(ids_f32, 1.0), 0.0), 1.0)
             marked = pl.col_expand_mul(visible, part_codes)
             last = pl.maximum(pl.row_max(marked, tmp_tile=scratch), 1.0)
+            if not striped:
+                # Verify all 128 physical IDs before Cube issues a contiguous load.
+                window_ids = pl.load(wi, [start, 0], [8, WINDOW_KEYS], valid_shape=[valid_rows, WINDOW_KEYS])
+                # The load clips a short final group; only valid_rows are stored below.
+                window_ids = pl.set_validshape(window_ids, 8, WINDOW_KEYS)
+                row_starts = pl.mul(pl.tile.arange(0, [1, 8], dtype=pl.INT32), WINDOW_KEYS)
+                first_ids = pl.tile.gather(pl.reshape(window_ids, [1, 8 * WINDOW_KEYS]), row_starts,
+                                           pl.create_tile([1, 8], dtype=pl.INT32))
+                first = pl.reshape(first_ids, [8, 1])
+                columns_w = pl.tile.arange(0, [1, WINDOW_KEYS], dtype=pl.INT32)
+                offsets = pl.row_expand_sub(window_ids, first)
+                mismatch = pl.col_expand_sub(offsets, columns_w)
+                wtmp = pl.create_tile([8, WINDOW_KEYS], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
+                error = pl.reshape(pl.row_max(pl.abs(pl.cast(mismatch, pl.FP32)), tmp_tile=wtmp), [1, 8])
+                first_vec = pl.cast(first_ids, pl.FP32)
+                valid_start = pl.minimum(pl.maximum(pl.add(first_vec, 1.0), 0.0), 1.0)
+                direct = pl.maximum(pl.sub(valid_start, error), 0.0)
+                marked_count = pl.add(pl.reshape(pl.set_validshape(last, 8, 1), [1, 8]),
+                                      pl.mul(direct, STREAM_DIRECT_WINDOW_F32))
+                last = pl.reshape(marked_count, [8, 1])
             pl.store(pl.set_validshape(pl.cast(last, pl.INT32), valid_rows, 1), [start, 0], parts)
 
     blocks = pl.max(1, pl.min(pl.min(active, STREAM_WORKER_TILE), pl.system.available_cluster_count()))
@@ -2277,7 +2307,10 @@ def _stream_decoded_core(
         worker = pl.tile.get_block_idx()
         pl.system.set_ffts(ffts)
         for token in pl.range(worker, active, blocks):
-            live = pl.read(parts, [token, 0])
+            part_code = pl.read(parts, [token, 0])
+            live = part_code
+            if not striped:
+                live = part_code % STREAM_DIRECT_WINDOW
             kv_l1 = pl.create_tile([STREAM_SLOTS * STREAM_KEY_TILE, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Mat)
             q = pl.load(qflat, [token * LOCAL_H, 0], [LOCAL_H, HEAD_DIM], target_memory=pl.MemorySpace.Mat)
             for step in pl.range(live + STREAM_PV_DELAY):
@@ -2285,8 +2318,12 @@ def _stream_decoded_core(
                     slot = step % STREAM_SLOTS
                     stage = worker * STREAM_SLOTS + slot
                     l1_row = slot * STREAM_KEY_TILE
-                    pl.system.sync_wait(STREAM_KEY_READY, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
-                    kv_l1 = pl.gather_row(kv_l1, key_ring, [l1_row, 0], [stage * STREAM_KEY_TILE, 0], [STREAM_KEY_TILE, HEAD_DIM])
+                    if not striped and step == 0 and part_code >= STREAM_DIRECT_WINDOW:
+                        first_row = pl.cast(pl.read(wi, [token, 0]), pl.INDEX)
+                        kv_l1 = pl.gather_row(kv_l1, window, [l1_row, 0], [first_row, 0], [STREAM_KEY_TILE, HEAD_DIM])
+                    else:
+                        pl.system.sync_wait(STREAM_KEY_READY, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+                        kv_l1 = pl.gather_row(kv_l1, key_ring, [l1_row, 0], [stage * STREAM_KEY_TILE, 0], [STREAM_KEY_TILE, HEAD_DIM])
                     k = pl.tile.slice(pl.tile.transpose_view(kv_l1), [HEAD_DIM, STREAM_KEY_TILE], [0, l1_row])
                     qk = pl.matmul(q, k, out_dtype=pl.FP32)
                     pl.store(qk, [stage * LOCAL_H, 0], scores)
@@ -2313,7 +2350,7 @@ def _stream_decoded_core(
                     live + STREAM_PV_DELAY + 1,
                     init_values=(initial_m, initial_l, initial_left, initial_right, initial_l, initial_l),
                 ):
-                    if step < live:
+                    if step < live and (striped or step != 0 or part_code < STREAM_DIRECT_WINDOW):
                         stage = worker * STREAM_SLOTS + step % STREAM_SLOTS
                         dst_row = stage * STREAM_KEY_TILE + lane * SELECTED_GATHER_TILE
                         if step == 0:

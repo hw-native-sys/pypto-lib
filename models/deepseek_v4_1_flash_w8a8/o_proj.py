@@ -80,21 +80,44 @@ REFERENCE_O_WIDTH = M.o_groups * O_LORA // REFERENCE_TP
 
 
 @pl.jit.inline(auto_scope=False)
-def combine_reference_partials(partials: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+def _combine_reference_panels(
+    partials: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    columns: pl.constexpr, workers: pl.constexpr,
+):
     """Reproduce the four BF16 attention partials and their TP4 FP32 addition order."""
     tokens = pl.tensor.dim(output, 0)
     rows = pl.reshape(partials, [REFERENCE_TP * tokens, D])
-    with pl.spmd(24, name_hint="combine_reference_partials"):
+    with pl.spmd(workers, name_hint="combine_reference_partials"):
         worker = pl.tile.get_block_idx()
-        for panel in pl.range(worker, num_tokens * (D // 256), 24):
-            row = panel // (D // 256)
-            col = panel % (D // 256) * 256
-            total = pl.tile.full([1, 256], dtype=pl.FP32, value=0.0)
+        for panel in pl.range(worker, num_tokens * (D // columns), workers):
+            row = panel // (D // columns)
+            col = panel % (D // columns) * columns
+            total = pl.tile.full([1, columns], dtype=pl.FP32, value=0.0)
             for shard in pl.unroll(REFERENCE_TP):
-                value = pl.load(rows, [shard * tokens + row, col], [1, 256])
+                value = pl.load(rows, [shard * tokens + row, col], [1, columns])
                 total = pl.add(total, pl.cast(value, pl.FP32))
             pl.store(pl.cast(total, pl.BF16, mode="rint"), [row, col], output)
     return output
+
+
+
+
+@pl.jit.inline(auto_scope=False)
+def combine_reference_partials(partials: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+    return _combine_reference_panels(partials, output, num_tokens, 256, 24)
+
+
+@pl.jit.inline(auto_scope=False)
+def combine_prefill_reference_partials(partials: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+    # Full rows amortize the four loads on A3. A short tail needs column
+    # panels to distribute even a single row across vector workers.
+    if num_tokens >= 16:
+        _combine_reference_panels(partials, output, num_tokens, D, 48)
+    else:
+        combine_reference_partials(partials, output, num_tokens)
+    return output
+
+
 
 
 
@@ -185,7 +208,10 @@ def make_native_project_output(*, prefill, b1_rotated):
             reference_part(projected, wo_b, partials[1], num_tokens, 2048, 0)
             reference_part(projected, wo_b, partials[2], num_tokens, 4096, 0)
             reference_part(projected, wo_b, partials[3], num_tokens, 6144, 0)
-            combine_reference_partials(partials, output, num_tokens)
+            if prefill:
+                combine_prefill_reference_partials(partials, output, num_tokens)
+            else:
+                combine_reference_partials(partials, output, num_tokens)
         elif TP_SIZE == 2:
             reference_part(projected, wo_b, output, num_tokens, 0, 0)
             reference_part(projected, wo_b, output, num_tokens, 2048, D)
@@ -353,7 +379,7 @@ def prefill_sp_output_reduce_scatter(
     output_offset = pl.cast(tp_rank * local_tokens, pl.INDEX)
     return _tp_output_all_reduce(
         partial, output_window, output_arrived, output, group_base, tp_rank,
-        num_tokens, attention_epoch, output_offset, False, TP_ROW_TILE,
+        num_tokens, attention_epoch, output_offset, False, TP_ROW_TILE, TP_COLUMNS,
     )
 
 
@@ -371,8 +397,28 @@ def prefill_tp_output_all_reduce(
 ):
     return _tp_output_all_reduce(
         output_partial, output_window, output_arrived, output, group_base, tp_rank,
-        num_tokens, attention_epoch, pl.cast(0, pl.INDEX), owner_rows, 1 if owner_rows else TP_ROW_TILE,
+        num_tokens, attention_epoch, pl.cast(0, pl.INDEX), owner_rows, 1 if owner_rows else TP_ROW_TILE, TP_COLUMNS,
     )
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_tp_gather_ffn_rows(
+    owned: pl.Tensor,
+    window: pld.DistributedTensor,
+    arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    output: pl.Tensor[[T_DYN, D], pl.BF16],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+):
+    """Each interleaved FFN row has a single owner. Publish and read the contiguous row in one transfer."""
+    return _tp_output_all_reduce(
+        owned, window, arrived, output, group_base, tp_rank,
+        num_tokens, epoch, pl.cast(0, pl.INDEX), True, 1, D,
+    )
+
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -386,6 +432,7 @@ def _tp_output_publish(
     attention_epoch: pl.Scalar[pl.INT32],
     owner_rows: pl.constexpr,
     tile_rows: pl.constexpr,
+    columns: pl.constexpr,
 ):
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_tp_reuse", allow_early_resolve=False) as reuse_tid:
         for peer in pl.range(TP_SIZE):
@@ -394,9 +441,9 @@ def _tp_output_publish(
     publish_rows = num_tokens
     if owner_rows:
         publish_rows = (num_tokens + TP_SIZE - 1 - tp_rank) // TP_SIZE
-    column_tiles = ATTN_PARTIAL_WIDTH // TP_COLUMNS
+    column_tiles = ATTN_PARTIAL_WIDTH // columns
     if owner_rows:
-        column_tiles = D // TP_COLUMNS
+        column_tiles = D // columns
     publish_tiles = (publish_rows + tile_rows - 1) // tile_rows * column_tiles
     publish_workers = pl.max(1, pl.min(publish_tiles, pl.system.available_aiv_count()))
     with pl.spmd(publish_workers, name_hint="prefill_tp_publish", deps=[reuse_tid]) as publish_tid:
@@ -407,11 +454,11 @@ def _tp_output_publish(
             row = first
             if owner_rows:
                 row = first * TP_SIZE + tp_rank
-            col = tile % column_tiles * TP_COLUMNS
+            col = tile % column_tiles * columns
             pld.tensor.put(
                 dst=output_window, peer=group_base + tp_rank, src=output_partial,
-                dst_offsets=[row, col], src_offsets=[row, col], shape=[live, TP_COLUMNS],
-                chunk_rows=tile_rows, chunk_cols=TP_COLUMNS,
+                dst_offsets=[row, col], src_offsets=[row, col], shape=[live, columns],
+                chunk_rows=tile_rows, chunk_cols=columns,
             )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_tp_ready", deps=[publish_tid]) as ready_tid:
         for peer in pl.range(TP_SIZE):
@@ -440,13 +487,14 @@ def _tp_output_all_reduce(
     output_offset: pl.Scalar[pl.INDEX],
     owner_rows: pl.constexpr,
     tile_rows: pl.constexpr,
+    columns: pl.constexpr,
 ):
     """Publish TP partials or owned rows and read the destination token range."""
     wait_tid = _tp_output_publish(
         output_partial, output_window, output_arrived, group_base, tp_rank,
-        num_tokens, attention_epoch, owner_rows, tile_rows,
+        num_tokens, attention_epoch, owner_rows, tile_rows, columns,
     )
-    column_tiles = D // TP_COLUMNS
+    column_tiles = D // columns
     output_rows = pl.tensor.dim(output, 0)
     reduce_tiles = (output_rows + tile_rows - 1) // tile_rows * column_tiles
     reduce_workers = pl.max(1, pl.min(reduce_tiles, pl.system.available_aiv_count()))
@@ -455,12 +503,12 @@ def _tp_output_all_reduce(
         for tile in pl.range(worker, reduce_tiles, reduce_workers):
             local_row = tile // column_tiles * tile_rows
             row = output_offset + local_row
-            col = tile % column_tiles * TP_COLUMNS
-            acc = pl.tile.full([tile_rows, TP_COLUMNS], dtype=pl.FP32, value=0.0)
+            col = tile % column_tiles * columns
+            acc = pl.tile.full([tile_rows, columns], dtype=pl.FP32, value=0.0)
             if row < num_tokens:
                 if owner_rows:
                     owner = group_base + row % TP_SIZE
-                    owned = pld.tile.remote_load(output_window, peer=owner, offsets=[row, col], shape=[1, TP_COLUMNS])
+                    owned = pld.tile.remote_load(output_window, peer=owner, offsets=[row, col], shape=[1, columns])
                     acc = pl.add(acc, pl.cast(owned, pl.FP32))
                 else:
                     live = pl.min(tile_rows, pl.min(num_tokens - row, output_rows - local_row))
@@ -470,7 +518,7 @@ def _tp_output_all_reduce(
                             shard_col = col + (shard % ATTN_SHARDS_PER_RANK) * D
                             value = pld.tile.remote_load(
                                 output_window, peer=group_base + peer, offsets=[row, shard_col],
-                                shape=[tile_rows, TP_COLUMNS],
+                                shape=[tile_rows, columns],
                             )
                             acc = pl.add(acc, pl.cast(value, pl.FP32))
                     else:
@@ -479,14 +527,14 @@ def _tp_output_all_reduce(
                             shard_col = col + (shard % ATTN_SHARDS_PER_RANK) * D
                             tail = pld.tile.remote_load(
                                 output_window, peer=group_base + peer, offsets=[row, shard_col],
-                                shape=[tile_rows, TP_COLUMNS], valid_shape=[live, TP_COLUMNS],
+                                shape=[tile_rows, columns], valid_shape=[live, columns],
                             )
                             filled = pl.fillpad(tail, pad_value=pl.PadValue.zero)
-                            full = pl.set_validshape(filled, tile_rows, TP_COLUMNS)
+                            full = pl.set_validshape(filled, tile_rows, columns)
                             acc = pl.add(acc, pl.cast(full, pl.FP32))
             result = pl.cast(acc, pl.BF16, mode="rint")
             extent = pl.min(tile_rows, output_rows - local_row)
-            output = pl.store(pl.set_validshape(result, extent, TP_COLUMNS), [local_row, col], output)
+            output = pl.store(pl.set_validshape(result, extent, columns), [local_row, col], output)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_tp_release", deps=[reduce_tid]) as release_tid:
         for peer in pl.range(TP_SIZE):
             pld.system.notify(
@@ -522,7 +570,7 @@ def decode_tp_output_post_token(
     """Fuse the single-token TP read with the Decode mHC Post kernel."""
     wait_tid = _tp_output_publish(
         output_partial, output_window, output_arrived, group_base, tp_rank,
-        num_tokens, attention_epoch, owner_rows, 1,
+        num_tokens, attention_epoch, owner_rows, 1, TP_COLUMNS,
     )
     tokens = pl.tensor.dim(output_partial, 0)
     residual_flat = pl.reshape(residual, [tokens, HC_DIM])

@@ -550,7 +550,14 @@ def expert_swiglu(
 ):
     """Select a row tile for the number of tokens assigned to this expert."""
     if prefill:
-        if count > PREFILL_EXPERT_LARGE_M_TILE:
+        if weighted and output_major and count >= 2048:
+            # A3 routed 5120 -> 2304 gate/up, when enough rows amortize the
+            # smaller K panels. Small and shared experts keep their own tiles.
+            expert_swiglu_tiled(
+                x, factor, w1, s1, w3, s3, route, hidden, count, width, intermediate,
+                large_n_tile, 256, limit, weighted, hint, output_major, large_row_tile, 2,
+            )
+        elif count > PREFILL_EXPERT_LARGE_M_TILE:
             expert_swiglu_tiled(
                 x, factor, w1, s1, w3, s3, route, hidden, count, width, intermediate,
                 large_n_tile, k_tile, limit, weighted, hint, output_major, large_row_tile, 2,
