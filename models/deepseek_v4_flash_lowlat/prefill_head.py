@@ -11,12 +11,12 @@
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from hc_head import hc_head
-from lm_head import (
+from .prefill_ops.hc_head import hc_head
+from .prefill_ops.lm_head import (
     D, GRAMMAR_SEGMENT_WORDS, GREEDY_GRID_ROWS, GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS,
     SAMPLED_IDS_PAD, TP_SIZE, VOCAB, VOCAB_PER_TP, greedy_sample, lm_head,
 )
-from rmsnorm import rms_norm
+from .rmsnorm_common import rms_norm
 
 
 HC_MULT = 4

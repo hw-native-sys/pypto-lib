@@ -12,31 +12,28 @@ attention-normalized inputs for both decode and prefill attention paths."""
 import inspect
 
 import pypto.language as pl
-from causal_cache_ready import CAUSAL_CACHE_TILE, CAUSAL_FAMILIES, causal_publish_prefix
+from models.deepseek_v4_flash_lowlat.kv_proj_rope import kv_norm_rope_tile, kv_proj_rope, kv_projection_ordered_tile
 import pypto.language.distributed as pld
-from projection_exchange import (
+from models.deepseek_v4_flash_lowlat.prefill_ops.projection_exchange import (
     PROJECTION_KINDS, PROJECTION_RANKS, PROJECTION_SIGNAL_ROWS,
     PROJECTION_WINDOW_COLS, PROJECTION_WINDOW_ROWS,
     projection_prepare, projection_exchange, projection_release,
 )
 
-from projection_weight_layout import PROJECTION_WEIGHT_LAYOUT
+from models.deepseek_v4_flash_lowlat.prefill_ops.projection_weight_layout import PROJECTION_WEIGHT_LAYOUT
 
-from config import (
-    BLOCK_SIZE,
-    FLASH as M,
-    DECODE_BATCH,
-    DECODE_SEQ,
-    TP,
-    PREFILL_BATCH,
-    PREFILL_SEQ,
-    INT8_SCALE_MAX,
-    INT8_AMAX_EPS,
-)
+from models.deepseek_v4_flash_lowlat.config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS
 
 
 # Dynamic shape variables. The q branch, the kv branch and the rope tables each
 # carry their own token axis.
+
+DECODE_BATCH = 64
+DECODE_SEQ = 8
+TP = 4
+PREFILL_BATCH = 1
+PREFILL_SEQ = 512
+
 T_DYN = pl.dynamic("QKV_Q_T_DYN")  # T = B * S
 KV_T_DYN = pl.dynamic("QKV_KV_T_DYN")
 ROPE_T_DYN = pl.dynamic("QKV_ROPE_T_DYN")
@@ -395,7 +392,7 @@ def q_proj_qr(
                     qr_scale_quant_row = pl.div(pl.full([1, T_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX), qr_tile_amax)
                     qr_scale_quant_t = pl.reshape(qr_scale_quant_row, [T_TILE, 1])
                     qr_tile_scale_dq = pl.reshape(pl.recip(qr_scale_quant_row), [T_TILE, 1])
-                    qr_scale_pad_store = pl.assemble(qr_scale_pad_store, qr_tile_scale_dq, [tg, 0])
+                    qr_scale_pad_store[tg : tg + T_TILE, 0:1] = qr_tile_scale_dq
                     if valid_rows == T_TILE:
                         qr_scale_view[out_tg : out_tg + T_TILE, :] = qr_tile_scale_dq
                     else:
@@ -835,261 +832,6 @@ def q_proj_rope(
 
 
 @pl.jit.inline(auto_scope=False)
-def kv_projection_ordered_tile(
-    x: pl.Tensor[[KV_T_DYN, D], pl.BF16],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16],
-    kv_fp32: pl.Tensor[[PREFILL_DENSE_TILE, HEAD_DIM], pl.FP32],
-    t_dim: pl.Scalar[pl.INDEX],
-    tile_base: pl.Scalar[pl.INDEX],
-    tile_rows: pl.Scalar[pl.INDEX],
-    late_dep: pl.Scalar[pl.TASK_ID],
-):
-    x_view = pl.reshape(x, [t_dim, D])
-    t_matmul = ((tile_rows + MATMUL_T_TILE - 1) // MATMUL_T_TILE) * MATMUL_T_TILE
-    kv_full_rows = (tile_rows // KV_DENSE_M_TILE) * KV_DENSE_M_TILE
-    kv_m_groups = pl.min(KV_OM, pl.max(1, tile_rows // (2 * KV_DENSE_M_TILE)))
-
-    # Each split writes a disjoint FP32 plane. Preserve the existing
-    # per-split K accumulation; only the cross-split reduction changes.
-    kv_partials = pl.create_tensor([KV_OK * t_matmul, HEAD_DIM], dtype=pl.FP32)
-
-    # KV projection consumes the caller's readiness dependency.
-    with pl.spmd(
-        (HEAD_DIM // KV_N_TILE) * KV_OK * kv_m_groups,
-        name_hint="kv_proj_matmul",
-        deps=[late_dep],
-    ) as _kv_tid:
-        # Weight reads bypass L2.
-        pl.set_cache_policy(wkv, pl.CachePolicy.BYPASS)
-        kbg = pl.tile.get_block_idx()
-        kv_col0 = (kbg // (KV_OK * kv_m_groups)) * KV_N_TILE
-        kv_split = (kbg // kv_m_groups) % KV_OK
-        kv_k_base = ((kbg // kv_m_groups) % KV_OK) * KV_SPLIT_K_TILE
-        kv_m_group = kbg % kv_m_groups
-        for dense_t0 in pl.range(
-            kv_m_group * KV_DENSE_M_TILE, kv_full_rows, kv_m_groups * KV_DENSE_M_TILE
-        ):
-            dense_x0 = tile_base + dense_t0
-            dense_acc = pl.create_tensor([KV_DENSE_M_TILE, KV_N_TILE], dtype=pl.FP32)
-            for dense_k in pl.pipeline(0, KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
-                dense_d0 = kv_k_base + dense_k * KV_K_TILE
-                dense_x = x_view[
-                    dense_x0 : dense_x0 + KV_DENSE_M_TILE, dense_d0 : dense_d0 + KV_K_TILE
-                ]
-                dense_w = wkv[dense_d0 : dense_d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                dense_acc = pl.matmul_acc(dense_acc, dense_x, dense_w, init_cond=(dense_k == 0))
-            kv_partials = pl.assemble(
-                kv_partials, dense_acc, [kv_split * t_matmul + dense_t0, kv_col0]
-            )
-        for t0 in pl.range(kv_full_rows + kv_m_group * KV_M_TILE, t_matmul, kv_m_groups * KV_M_TILE):
-            kv_acc = pl.create_tensor([KV_M_TILE, KV_N_TILE], dtype=pl.FP32)
-            for db in pl.pipeline(KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
-                d0 = kv_k_base + db * KV_K_TILE
-                kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
-                x_t0 = tile_base + t0
-                kv_x_chunk_bf16 = pl.slice(
-                    x_view,
-                    [KV_M_TILE, KV_K_TILE],
-                    [x_t0, d0],
-                    valid_shape=[kv_rows, KV_K_TILE],
-                )
-                wkv_chunk = wkv[d0 : d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk, init_cond=(db == 0))
-            kv_partials = pl.assemble(kv_partials, kv_acc, [kv_split * t_matmul + t0, kv_col0])
-
-    # Fixed split order, with an explicit complete-producer edge.
-    # Every valid/padded row of every split plane is written above.
-    reduce_blocks = (t_matmul // KV_M_TILE) * (HEAD_DIM // KV_N_TILE)
-    with pl.spmd(reduce_blocks, name_hint="kv_split_ordered_sum", deps=[_kv_tid]) as raw_projection_reduced_tid:
-        reduce_block = pl.tile.get_block_idx()
-        reduce_t = (reduce_block // (HEAD_DIM // KV_N_TILE)) * KV_M_TILE
-        reduce_n = (reduce_block % (HEAD_DIM // KV_N_TILE)) * KV_N_TILE
-        reduced = pl.full([KV_M_TILE, KV_N_TILE], dtype=pl.FP32, value=0.0)
-        for split in pl.range(KV_OK):
-            partial_t = split * t_matmul + reduce_t
-            partial = kv_partials[partial_t : partial_t + KV_M_TILE, reduce_n : reduce_n + KV_N_TILE]
-            reduced = pl.add(reduced, partial)
-        kv_fp32[reduce_t : reduce_t + KV_M_TILE, reduce_n : reduce_n + KV_N_TILE] = reduced
-
-    return raw_projection_reduced_tid
-
-
-@pl.jit.inline(auto_scope=False)
-def kv_norm_rope_tile(
-    kv_fp32: pl.Tensor[[PREFILL_DENSE_TILE, HEAD_DIM], pl.FP32],
-    gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
-    rope_cos_il: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.FP32],
-    rope_sin_signed: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.FP32],
-    rope_swap_idx: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.INT32],
-    kv: pl.Tensor[[KV_T_DYN, HEAD_DIM], pl.BF16],
-    t_dim: pl.Scalar[pl.INDEX],
-    tile_base: pl.Scalar[pl.INDEX],
-    tile_rows: pl.Scalar[pl.INDEX],
-    consumer_ready: pl.Scalar[pl.TASK_ID],
-):
-    kv_view = pl.reshape(kv, [t_dim, HEAD_DIM])
-
-    # Fused KV RMSNorm + interleaved (CANN A3) RoPE, one spmd task per
-    # [KV_RMS_T_TILE, HEAD_DIM] row block. NOPE columns [0:NOPE_DIM) and rope columns
-    # [NOPE_DIM:HEAD_DIM) are disjoint, so each task writes a conflict-free row block.
-    kv_token_tiles = (tile_rows + KV_RMS_T_TILE - 1) // KV_RMS_T_TILE
-    with pl.spmd(kv_token_tiles, name_hint="kv_rms_norm_rope", deps=[consumer_ready], sync_start=True) as raw_norm_consumed_tid:
-        tg_idx = pl.tile.get_block_idx()
-        tg = tg_idx * KV_RMS_T_TILE
-        valid_rows = pl.min(KV_RMS_T_TILE, tile_rows - tg)
-        out_tg = tile_base + tg
-        if valid_rows == KV_RMS_T_TILE:
-            kv_sq_sum = pl.full([1, KV_RMS_T_TILE], dtype=pl.FP32, value=0.0)
-            for kv_sq_col0 in pl.pipeline(0, HEAD_DIM, KV_TILE, stage=2):
-                kv_chunk = kv_fp32[tg : tg + KV_RMS_T_TILE, kv_sq_col0 : kv_sq_col0 + KV_TILE]
-                kv_sq = pl.mul(kv_chunk, kv_chunk)
-                kv_row_sum = pl.reshape(pl.row_sum(kv_sq), [1, KV_RMS_T_TILE])
-                kv_sq_sum = pl.add(kv_sq_sum, kv_row_sum)
-            kv_inv_rms = pl.rsqrt(pl.add(pl.mul(kv_sq_sum, 1.0 / HEAD_DIM), EPS), high_precision=True)
-            kv_inv_rms_t = pl.reshape(kv_inv_rms, [KV_RMS_T_TILE, 1])
-
-            for n0 in pl.pipeline(0, NOPE_DIM, KV_TILE, stage=2):
-                kv_chunk = kv_fp32[tg : tg + KV_RMS_T_TILE, n0 : n0 + KV_TILE]
-                gamma_kv_cast = pl.cast(gamma_ckv[n0 : n0 + KV_TILE], target_type=pl.FP32)
-                gamma_kv_chunk = pl.reshape(gamma_kv_cast, [1, KV_TILE])
-                kv_normed = pl.col_expand_mul(
-                    pl.row_expand_mul(kv_chunk, kv_inv_rms_t), gamma_kv_chunk
-                )
-                kv_normed_bf16 = pl.cast(kv_normed, target_type=pl.BF16, mode="rint")
-                kv_view[out_tg : out_tg + KV_RMS_T_TILE, n0 : n0 + KV_TILE] = kv_normed_bf16
-
-            gamma_rope_cast = pl.cast(gamma_ckv[NOPE_DIM : NOPE_DIM + ROPE_DIM], target_type=pl.FP32)
-            gamma_rope = pl.reshape(gamma_rope_cast, [1, ROPE_DIM])
-            kv_rope_chunk = kv_fp32[tg : tg + KV_RMS_T_TILE, NOPE_DIM : NOPE_DIM + ROPE_DIM]
-            kv_rope_norm_chunk = pl.col_expand_mul(
-                pl.row_expand_mul(kv_rope_chunk, kv_inv_rms_t), gamma_rope
-            )
-            kv_cos_il_full = rope_cos_il[out_tg : out_tg + KV_RMS_T_TILE, :]
-            kv_sin_signed_full = rope_sin_signed[out_tg : out_tg + KV_RMS_T_TILE, :]
-            kv_swap_idx_full = rope_swap_idx[out_tg : out_tg + KV_RMS_T_TILE, :]
-            kv_swapped_full = pl.gather(kv_rope_norm_chunk, dim=-1, index=kv_swap_idx_full)
-            kv_rope_rot_full = pl.add(
-                pl.mul(kv_rope_norm_chunk, kv_cos_il_full),
-                pl.mul(kv_swapped_full, kv_sin_signed_full),
-            )
-            kv_rope_i16_full = pl.cast(kv_rope_rot_full, target_type=pl.BF16, mode="rint")
-            kv_view[out_tg : out_tg + KV_RMS_T_TILE, NOPE_DIM:HEAD_DIM] = kv_rope_i16_full
-        else:
-            kv_reduce_tmp = pl.create_tile(
-                [KV_RMS_T_TILE, KV_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
-            )
-            kv_sq_sum_tail = pl.tile.full([1, KV_RMS_T_TILE], dtype=pl.FP32, value=0.0)
-            for kv_sq_col0_tail in pl.pipeline(0, HEAD_DIM, KV_TILE, stage=2):
-                kv_chunk_tail = pl.load(
-                    kv_fp32,
-                    [tg, kv_sq_col0_tail],
-                    [KV_RMS_T_TILE, KV_TILE],
-                    valid_shape=[valid_rows, KV_TILE],
-                    target_memory=pl.MemorySpace.Vec,
-                )
-                kv_sq_tail = pl.mul(kv_chunk_tail, kv_chunk_tail)
-                kv_row_sum_tail = pl.reshape(
-                    pl.row_sum(kv_sq_tail, kv_reduce_tmp), [1, KV_RMS_T_TILE]
-                )
-                kv_sq_sum_tail = pl.add(kv_sq_sum_tail, kv_row_sum_tail)
-            kv_inv_rms_tail = pl.recip(pl.sqrt(pl.add(pl.mul(kv_sq_sum_tail, 1.0 / HEAD_DIM), EPS)))
-            kv_inv_rms_t_tail = pl.reshape(kv_inv_rms_tail, [KV_RMS_T_TILE, 1])
-
-            for n0_tail in pl.pipeline(0, NOPE_DIM, KV_TILE, stage=2):
-                kv_chunk_tail = pl.load(
-                    kv_fp32,
-                    [tg, n0_tail],
-                    [KV_RMS_T_TILE, KV_TILE],
-                    valid_shape=[valid_rows, KV_TILE],
-                    target_memory=pl.MemorySpace.Vec,
-                )
-                gamma_kv_input_tail = pl.load(
-                    gamma_ckv,
-                    [n0_tail],
-                    [KV_TILE],
-                    target_memory=pl.MemorySpace.Vec,
-                )
-                gamma_kv_cast_tail = pl.cast(gamma_kv_input_tail, target_type=pl.FP32)
-                gamma_kv_chunk_tail = pl.reshape(gamma_kv_cast_tail, [1, KV_TILE])
-                kv_normed_tail = pl.col_expand_mul(
-                    pl.row_expand_mul(kv_chunk_tail, kv_inv_rms_t_tail),
-                    gamma_kv_chunk_tail,
-                )
-                kv_normed_bf16_tail = pl.cast(kv_normed_tail, target_type=pl.BF16, mode="rint")
-                kv_normed_valid = pl.set_validshape(kv_normed_bf16_tail, valid_rows, KV_TILE)
-                pl.store(kv_normed_valid, [out_tg, n0_tail], kv_view)
-
-            gamma_rope_input_tail = pl.load(
-                gamma_ckv,
-                [NOPE_DIM],
-                [ROPE_DIM],
-                target_memory=pl.MemorySpace.Vec,
-            )
-            gamma_rope_cast_tail = pl.cast(gamma_rope_input_tail, target_type=pl.FP32)
-            gamma_rope_tail = pl.reshape(gamma_rope_cast_tail, [1, ROPE_DIM])
-            kv_rope_chunk_tail = pl.load(
-                kv_fp32,
-                [tg, NOPE_DIM],
-                [KV_RMS_T_TILE, ROPE_DIM],
-                valid_shape=[valid_rows, ROPE_DIM],
-                target_memory=pl.MemorySpace.Vec,
-            )
-            kv_rope_norm_tail = pl.col_expand_mul(
-                pl.row_expand_mul(kv_rope_chunk_tail, kv_inv_rms_t_tail),
-                gamma_rope_tail,
-            )
-            kv_cos_il_tail = pl.load(
-                rope_cos_il,
-                [out_tg, 0],
-                [KV_RMS_T_TILE, ROPE_DIM],
-                valid_shape=[valid_rows, ROPE_DIM],
-                target_memory=pl.MemorySpace.Vec,
-            )
-            kv_sin_signed_tail = pl.load(
-                rope_sin_signed,
-                [out_tg, 0],
-                [KV_RMS_T_TILE, ROPE_DIM],
-                valid_shape=[valid_rows, ROPE_DIM],
-                target_memory=pl.MemorySpace.Vec,
-            )
-            kv_col = pl.col_expand_mul(
-                pl.tile.full([KV_RMS_T_TILE, ROPE_DIM], dtype=pl.FP32, value=1.0),
-                pl.cast(pl.tile.arange(0, [1, ROPE_DIM], dtype=pl.INT32), target_type=pl.FP32),
-            )
-            kv_dup_f = pl.cast(
-                pl.cast(pl.mul(kv_col, 0.5), target_type=pl.INT32, mode="trunc"), pl.FP32
-            )
-            kv_lane = pl.sub(kv_col, pl.mul(kv_dup_f, 2.0))
-            kv_swap_f = pl.sub(pl.add(kv_col, 1.0), pl.mul(kv_lane, 2.0))
-            # Row-major flattening offsets stay in fp32: col-expand is defined
-            # for half / float only.
-            kv_row_seed = pl.mul(
-                pl.cast(pl.tile.arange(0, [1, KV_RMS_T_TILE], dtype=pl.INT32), target_type=pl.FP32),
-                ROPE_DIM_SCALE,
-            )
-            kv_row_grid = pl.col_expand_mul(
-                pl.tile.full([ROPE_DIM, KV_RMS_T_TILE], dtype=pl.FP32, value=1.0),
-                kv_row_seed,
-            )
-            kv_row_offset = pl.transpose(kv_row_grid, axis1=0, axis2=1)
-            kv_swap_idx_tail = pl.cast(pl.add(kv_swap_f, kv_row_offset), target_type=pl.INT32)
-            kv_gather_tmp = pl.create_tile(
-                [KV_RMS_T_TILE, ROPE_DIM],
-                dtype=pl.INT32,
-                target_memory=pl.MemorySpace.Vec,
-            )
-            kv_swapped_tail = pl.tile.gather(kv_rope_norm_tail, kv_swap_idx_tail, kv_gather_tmp)
-            kv_rope_rot_tail = pl.add(
-                pl.mul(kv_rope_norm_tail, kv_cos_il_tail),
-                pl.mul(kv_swapped_tail, kv_sin_signed_tail),
-            )
-            kv_rope_i16_tail = pl.cast(kv_rope_rot_tail, target_type=pl.BF16, mode="rint")
-            kv_rope_valid = pl.set_validshape(kv_rope_i16_tail, valid_rows, ROPE_DIM)
-            pl.store(kv_rope_valid, [out_tg, NOPE_DIM], kv_view)
-    return raw_norm_consumed_tid
-
-
-@pl.jit.inline(auto_scope=False)
 def kv_proj_rope_cp(
     x: pl.Tensor[[KV_T_DYN, D], pl.BF16],
     wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16],
@@ -1151,227 +893,6 @@ def kv_proj_rope_cp(
                 projection_d,
             )
             released[slot] = released_tile_tid
-
-
-@pl.jit.inline(auto_scope=False)
-def kv_proj_rope(
-    x: pl.Tensor[[KV_T_DYN, D], pl.BF16],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16],
-    gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
-    rope_cos_il: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.FP32],
-    rope_sin_signed: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.FP32],
-    rope_swap_idx: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.INT32],
-    kv: pl.Tensor[[KV_T_DYN, HEAD_DIM], pl.BF16],
-    late_dep: pl.Scalar[pl.TASK_ID],
-):
-    """KV LoRA, RMSNorm, and RoPE over bounded dense tiles."""
-    t_dim = pl.tensor.dim(x, 0)
-    for tile_base in pl.range(0, t_dim, PREFILL_DENSE_TILE):
-        tile_rows = pl.min(PREFILL_DENSE_TILE, t_dim - tile_base)
-        with pl.scope():
-            x_view = pl.reshape(x, [t_dim, D])
-            t_matmul = ((tile_rows + MATMUL_T_TILE - 1) // MATMUL_T_TILE) * MATMUL_T_TILE
-            kv_full_rows = (tile_rows // KV_DENSE_M_TILE) * KV_DENSE_M_TILE
-            kv_m_groups = pl.min(KV_OM, pl.max(1, tile_rows // (2 * KV_DENSE_M_TILE)))
-
-            # Split-K kv_proj: KV_N_TILE N-groups expanded KV_OK-fold into cube blocks that
-            # atomic-add their K partials into a zero-seeded output.
-            kv_fp32 = pl.create_tensor([t_matmul, HEAD_DIM], dtype=pl.FP32)
-            with pl.at(level=pl.Level.CORE_GROUP, name_hint="kv_proj_seed"):
-                for kts0 in pl.range(0, t_matmul, KV_M_TILE):
-                    for kvseed0 in pl.range(0, HEAD_DIM, KV_N_TILE):
-                        kv_seed = pl.full([KV_M_TILE, KV_N_TILE], dtype=pl.FP32, value=0.0)
-                        kv_fp32[kts0 : kts0 + KV_M_TILE, kvseed0 : kvseed0 + KV_N_TILE] = kv_seed
-
-            # KV projection consumes the caller's readiness dependency.
-            with pl.spmd(
-                (HEAD_DIM // KV_N_TILE) * KV_OK * kv_m_groups, name_hint="kv_proj_matmul", deps=[late_dep],
-            ) as _kv_tid:
-                # Weight reads bypass L2.
-                pl.set_cache_policy(wkv, pl.CachePolicy.BYPASS)
-                kbg = pl.tile.get_block_idx()
-                kv_col0 = (kbg // (KV_OK * kv_m_groups)) * KV_N_TILE
-                kv_k_base = ((kbg // kv_m_groups) % KV_OK) * KV_SPLIT_K_TILE
-                kv_m_group = kbg % kv_m_groups
-                for dense_t0 in pl.range(kv_m_group * KV_DENSE_M_TILE, kv_full_rows, kv_m_groups * KV_DENSE_M_TILE):
-                    dense_x0 = tile_base + dense_t0
-                    dense_acc = pl.create_tensor([KV_DENSE_M_TILE, KV_N_TILE], dtype=pl.FP32)
-                    for dense_k in pl.pipeline(0, KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
-                        dense_d0 = kv_k_base + dense_k * KV_K_TILE
-                        dense_x = x_view[dense_x0 : dense_x0 + KV_DENSE_M_TILE, dense_d0 : dense_d0 + KV_K_TILE]
-                        dense_w = wkv[dense_d0 : dense_d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                        dense_acc = pl.matmul_acc(dense_acc, dense_x, dense_w, init_cond=(dense_k == 0))
-                    kv_fp32 = pl.assemble(kv_fp32, dense_acc, [dense_t0, kv_col0], atomic=pl.AtomicType.Add)
-                for t0 in pl.range(kv_full_rows + kv_m_group * KV_M_TILE, t_matmul, kv_m_groups * KV_M_TILE):
-                    kv_acc = pl.create_tensor([KV_M_TILE, KV_N_TILE], dtype=pl.FP32)
-                    for db in pl.pipeline(KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
-                        d0 = kv_k_base + db * KV_K_TILE
-                        kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
-                        x_t0 = tile_base + t0
-                        kv_x_chunk_bf16 = pl.slice(
-                            x_view,
-                            [KV_M_TILE, KV_K_TILE],
-                            [x_t0, d0],
-                            valid_shape=[kv_rows, KV_K_TILE],
-                        )
-                        wkv_chunk = wkv[d0 : d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                        kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk, init_cond=(db == 0))
-                    kv_fp32 = pl.assemble(kv_fp32, kv_acc, [t0, kv_col0], atomic=pl.AtomicType.Add)
-
-            kv_view = pl.reshape(kv, [t_dim, HEAD_DIM])
-
-            # Fused KV RMSNorm + interleaved (CANN A3) RoPE, one spmd task per
-            # [KV_RMS_T_TILE, HEAD_DIM] row block. NOPE columns [0:NOPE_DIM) and rope columns
-            # [NOPE_DIM:HEAD_DIM) are disjoint, so each task writes a conflict-free row block.
-            kv_token_tiles = (tile_rows + KV_RMS_T_TILE - 1) // KV_RMS_T_TILE
-            for tg_idx in pl.spmd(
-                kv_token_tiles,
-                name_hint="kv_rms_norm_rope",
-                sync_start=True,
-            ):
-                tg = tg_idx * KV_RMS_T_TILE
-                valid_rows = pl.min(KV_RMS_T_TILE, tile_rows - tg)
-                out_tg = tile_base + tg
-                if valid_rows == KV_RMS_T_TILE:
-                    kv_sq_sum = pl.full([1, KV_RMS_T_TILE], dtype=pl.FP32, value=0.0)
-                    for kv_sq_col0 in pl.pipeline(0, HEAD_DIM, KV_TILE, stage=2):
-                        kv_chunk = kv_fp32[tg : tg + KV_RMS_T_TILE, kv_sq_col0 : kv_sq_col0 + KV_TILE]
-                        kv_sq = pl.mul(kv_chunk, kv_chunk)
-                        kv_row_sum = pl.reshape(pl.row_sum(kv_sq), [1, KV_RMS_T_TILE])
-                        kv_sq_sum = pl.add(kv_sq_sum, kv_row_sum)
-                    kv_inv_rms = pl.rsqrt(pl.add(pl.mul(kv_sq_sum, 1.0 / HEAD_DIM), EPS), high_precision=True)
-                    kv_inv_rms_t = pl.reshape(kv_inv_rms, [KV_RMS_T_TILE, 1])
-
-                    for n0 in pl.pipeline(0, NOPE_DIM, KV_TILE, stage=2):
-                        kv_chunk = kv_fp32[tg : tg + KV_RMS_T_TILE, n0 : n0 + KV_TILE]
-                        gamma_kv_cast = pl.cast(gamma_ckv[n0 : n0 + KV_TILE], target_type=pl.FP32)
-                        gamma_kv_chunk = pl.reshape(gamma_kv_cast, [1, KV_TILE])
-                        kv_normed = pl.col_expand_mul(pl.row_expand_mul(kv_chunk, kv_inv_rms_t), gamma_kv_chunk)
-                        kv_normed_bf16 = pl.cast(kv_normed, target_type=pl.BF16, mode="rint")
-                        kv_view[out_tg : out_tg + KV_RMS_T_TILE, n0 : n0 + KV_TILE] = kv_normed_bf16
-
-                    gamma_rope_cast = pl.cast(gamma_ckv[NOPE_DIM : NOPE_DIM + ROPE_DIM], target_type=pl.FP32)
-                    gamma_rope = pl.reshape(gamma_rope_cast, [1, ROPE_DIM])
-                    kv_rope_chunk = kv_fp32[tg : tg + KV_RMS_T_TILE, NOPE_DIM : NOPE_DIM + ROPE_DIM]
-                    kv_rope_norm_chunk = pl.col_expand_mul(pl.row_expand_mul(kv_rope_chunk, kv_inv_rms_t), gamma_rope)
-                    kv_cos_il_full = rope_cos_il[out_tg : out_tg + KV_RMS_T_TILE, :]
-                    kv_sin_signed_full = rope_sin_signed[out_tg : out_tg + KV_RMS_T_TILE, :]
-                    kv_swap_idx_full = rope_swap_idx[out_tg : out_tg + KV_RMS_T_TILE, :]
-                    kv_swapped_full = pl.gather(kv_rope_norm_chunk, dim=-1, index=kv_swap_idx_full)
-                    kv_rope_rot_full = pl.add(
-                        pl.mul(kv_rope_norm_chunk, kv_cos_il_full),
-                        pl.mul(kv_swapped_full, kv_sin_signed_full),
-                    )
-                    kv_rope_i16_full = pl.cast(kv_rope_rot_full, target_type=pl.BF16, mode="rint")
-                    kv_view[out_tg : out_tg + KV_RMS_T_TILE, NOPE_DIM:HEAD_DIM] = kv_rope_i16_full
-                else:
-                    kv_reduce_tmp = pl.create_tile(
-                        [KV_RMS_T_TILE, KV_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
-                    )
-                    kv_sq_sum_tail = pl.tile.full([1, KV_RMS_T_TILE], dtype=pl.FP32, value=0.0)
-                    for kv_sq_col0_tail in pl.pipeline(0, HEAD_DIM, KV_TILE, stage=2):
-                        kv_chunk_tail = pl.load(
-                            kv_fp32,
-                            [tg, kv_sq_col0_tail],
-                            [KV_RMS_T_TILE, KV_TILE],
-                            valid_shape=[valid_rows, KV_TILE],
-                            target_memory=pl.MemorySpace.Vec,
-                        )
-                        kv_sq_tail = pl.mul(kv_chunk_tail, kv_chunk_tail)
-                        kv_row_sum_tail = pl.reshape(pl.row_sum(kv_sq_tail, kv_reduce_tmp), [1, KV_RMS_T_TILE])
-                        kv_sq_sum_tail = pl.add(kv_sq_sum_tail, kv_row_sum_tail)
-                    kv_inv_rms_tail = pl.recip(pl.sqrt(pl.add(pl.mul(kv_sq_sum_tail, 1.0 / HEAD_DIM), EPS)))
-                    kv_inv_rms_t_tail = pl.reshape(kv_inv_rms_tail, [KV_RMS_T_TILE, 1])
-
-                    for n0_tail in pl.pipeline(0, NOPE_DIM, KV_TILE, stage=2):
-                        kv_chunk_tail = pl.load(
-                            kv_fp32,
-                            [tg, n0_tail],
-                            [KV_RMS_T_TILE, KV_TILE],
-                            valid_shape=[valid_rows, KV_TILE],
-                            target_memory=pl.MemorySpace.Vec,
-                        )
-                        gamma_kv_input_tail = pl.load(
-                            gamma_ckv,
-                            [n0_tail],
-                            [KV_TILE],
-                            target_memory=pl.MemorySpace.Vec,
-                        )
-                        gamma_kv_cast_tail = pl.cast(gamma_kv_input_tail, target_type=pl.FP32)
-                        gamma_kv_chunk_tail = pl.reshape(gamma_kv_cast_tail, [1, KV_TILE])
-                        kv_normed_tail = pl.col_expand_mul(
-                            pl.row_expand_mul(kv_chunk_tail, kv_inv_rms_t_tail),
-                            gamma_kv_chunk_tail,
-                        )
-                        kv_normed_bf16_tail = pl.cast(kv_normed_tail, target_type=pl.BF16, mode="rint")
-                        kv_normed_valid = pl.set_validshape(kv_normed_bf16_tail, valid_rows, KV_TILE)
-                        pl.store(kv_normed_valid, [out_tg, n0_tail], kv_view)
-
-                    gamma_rope_input_tail = pl.load(
-                        gamma_ckv,
-                        [NOPE_DIM],
-                        [ROPE_DIM],
-                        target_memory=pl.MemorySpace.Vec,
-                    )
-                    gamma_rope_cast_tail = pl.cast(gamma_rope_input_tail, target_type=pl.FP32)
-                    gamma_rope_tail = pl.reshape(gamma_rope_cast_tail, [1, ROPE_DIM])
-                    kv_rope_chunk_tail = pl.load(
-                        kv_fp32,
-                        [tg, NOPE_DIM],
-                        [KV_RMS_T_TILE, ROPE_DIM],
-                        valid_shape=[valid_rows, ROPE_DIM],
-                        target_memory=pl.MemorySpace.Vec,
-                    )
-                    kv_rope_norm_tail = pl.col_expand_mul(
-                        pl.row_expand_mul(kv_rope_chunk_tail, kv_inv_rms_t_tail),
-                        gamma_rope_tail,
-                    )
-                    kv_cos_il_tail = pl.load(
-                        rope_cos_il,
-                        [out_tg, 0],
-                        [KV_RMS_T_TILE, ROPE_DIM],
-                        valid_shape=[valid_rows, ROPE_DIM],
-                        target_memory=pl.MemorySpace.Vec,
-                    )
-                    kv_sin_signed_tail = pl.load(
-                        rope_sin_signed,
-                        [out_tg, 0],
-                        [KV_RMS_T_TILE, ROPE_DIM],
-                        valid_shape=[valid_rows, ROPE_DIM],
-                        target_memory=pl.MemorySpace.Vec,
-                    )
-                    kv_col = pl.col_expand_mul(
-                        pl.tile.full([KV_RMS_T_TILE, ROPE_DIM], dtype=pl.FP32, value=1.0),
-                        pl.cast(pl.tile.arange(0, [1, ROPE_DIM], dtype=pl.INT32), target_type=pl.FP32),
-                    )
-                    kv_dup_f = pl.cast(pl.cast(pl.mul(kv_col, 0.5), target_type=pl.INT32, mode="trunc"), pl.FP32)
-                    kv_lane = pl.sub(kv_col, pl.mul(kv_dup_f, 2.0))
-                    kv_swap_f = pl.sub(pl.add(kv_col, 1.0), pl.mul(kv_lane, 2.0))
-                    # Row-major flattening offsets stay in fp32: col-expand is defined
-                    # for half / float only.
-                    kv_row_seed = pl.mul(
-                        pl.cast(pl.tile.arange(0, [1, KV_RMS_T_TILE], dtype=pl.INT32), target_type=pl.FP32),
-                        ROPE_DIM_SCALE,
-                    )
-                    kv_row_grid = pl.col_expand_mul(
-                        pl.tile.full([ROPE_DIM, KV_RMS_T_TILE], dtype=pl.FP32, value=1.0),
-                        kv_row_seed,
-                    )
-                    kv_row_offset = pl.transpose(kv_row_grid, axis1=0, axis2=1)
-                    kv_swap_idx_tail = pl.cast(pl.add(kv_swap_f, kv_row_offset), target_type=pl.INT32)
-                    kv_gather_tmp = pl.create_tile(
-                        [KV_RMS_T_TILE, ROPE_DIM],
-                        dtype=pl.INT32,
-                        target_memory=pl.MemorySpace.Vec,
-                    )
-                    kv_swapped_tail = pl.tile.gather(kv_rope_norm_tail, kv_swap_idx_tail, kv_gather_tmp)
-                    kv_rope_rot_tail = pl.add(
-                        pl.mul(kv_rope_norm_tail, kv_cos_il_tail),
-                        pl.mul(kv_swapped_tail, kv_sin_signed_tail),
-                    )
-                    kv_rope_i16_tail = pl.cast(kv_rope_rot_tail, target_type=pl.BF16, mode="rint")
-                    kv_rope_valid = pl.set_validshape(kv_rope_i16_tail, valid_rows, ROPE_DIM)
-                    pl.store(kv_rope_valid, [out_tg, NOPE_DIM], kv_view)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1593,7 +1114,7 @@ def build_split_tensor_specs():
 def golden_qkv_proj_rope(tensors):
     """Torch reference: Q/KV LoRA + RoPE for an already attention-normalized input."""
     import torch
-    from utils import int8_quant_per_row, unpack_nz
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import int8_quant_per_row, unpack_nz
 
     x = tensors["x"].float()
     wq_a = unpack_nz(tensors["wq_a"]).float()
@@ -1659,7 +1180,7 @@ def golden_qkv_proj_rope(tensors):
 def build_tensor_specs(B, S):
     import torch
     from golden import TensorSpec
-    from utils import pack_nz
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import pack_nz
 
     T = B * S
 
@@ -1791,56 +1312,3 @@ if __name__ == "__main__":
             if result.error:
                 print(result.error)
             raise SystemExit(1)
-
-
-@pl.jit.inline(auto_scope=False)
-def kv_proj_cache_causal(
-    x: pl.Tensor,
-    wkv: pl.Tensor,
-    gamma_ckv: pl.Tensor,
-    rope_cos_il: pl.Tensor,
-    rope_sin_signed: pl.Tensor,
-    rope_swap_idx: pl.Tensor,
-    kv_cache: pl.Tensor,
-    slot_mapping: pl.Tensor,
-    causal_ready: pld.DistributedTensor[[CAUSAL_FAMILIES, 1], pl.INT32],
-    my_rank: pl.Scalar[pl.INT32],
-    seed: pl.Scalar[pl.TASK_ID],
-):
-    """Run ordered raw-KV projection and publish complete physical cache tiles."""
-    rows = pl.tensor.dim(x, 0)
-    cache_rows = pl.tensor.dim(kv_cache, 0) * BLOCK_SIZE
-    kv_cache_flat = pl.reshape(kv_cache, [cache_rows, HEAD_DIM])
-    kv_slots = pl.create_tensor([2 * CAUSAL_CACHE_TILE, HEAD_DIM], dtype=pl.BF16)
-    raw_slot_retired = pl.array.create(2, pl.TASK_ID)
-    raw_slot_retired[0] = seed
-    raw_slot_retired[1] = seed
-    published = pl.array.create(1, pl.TASK_ID)
-    published[0] = seed
-    for tile_base in pl.range(0, rows, CAUSAL_CACHE_TILE):
-        with pl.scope():
-            tile_rows = pl.min(CAUSAL_CACHE_TILE, rows - tile_base)
-            tile_x = x[tile_base:tile_base + tile_rows, :]
-            tile_cos = rope_cos_il[tile_base:tile_base + tile_rows, :]
-            tile_sin = rope_sin_signed[tile_base:tile_base + tile_rows, :]
-            tile_swap = rope_swap_idx[tile_base:tile_base + tile_rows, :]
-            raw_lane = (tile_base // CAUSAL_CACHE_TILE) % 2
-            raw_slot_begin = raw_lane * CAUSAL_CACHE_TILE
-            tile_kv = kv_slots[raw_slot_begin:raw_slot_begin + tile_rows, :]
-            previous_raw_slot = raw_slot_retired[raw_lane]
-            kv_proj_rope(tile_x, wkv, gamma_ckv, tile_cos, tile_sin, tile_swap, tile_kv, previous_raw_slot)
-            with pl.spmd((tile_rows + 15) // 16, name_hint="causal_raw_cache_scatter") as cache_complete:
-                write_base = pl.tile.get_block_idx() * 16
-                for offset in pl.range(16):
-                    local_row = write_base + offset
-                    if local_row < tile_rows:
-                        physical_row = pl.read(slot_mapping, [tile_base + local_row])
-                        if physical_row >= 0:
-                            write_row = pl.cast(physical_row, pl.INDEX)
-                            kv_cache_flat[write_row:write_row + 1, :] = tile_kv[local_row:local_row + 1, :]
-            raw_slot_retired[raw_lane] = cache_complete
-            previous_raw_publication = published[0]
-            tile_published = causal_publish_prefix(causal_ready, my_rank, tile_rows, cache_complete, previous_raw_publication, 0)
-            published[0] = tile_published
-    raw_complete = published[0]
-    return raw_complete

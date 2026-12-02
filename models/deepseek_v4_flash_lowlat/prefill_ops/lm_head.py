@@ -9,17 +9,21 @@
 # ci: devices=2
 """DeepSeek-V4 Flash DSpark LM head: fused matmul+push projection with DP-owned hidden and TP vocab shards."""
 
+from models.deepseek_v4_flash_lowlat.config import _parse_int_argv
+
 from math import gcd
-import sys
 
 import pypto.language as pl
 
-from projection_weight_layout import PROJECTION_WEIGHT_LAYOUT
+from models.deepseek_v4_flash_lowlat.prefill_ops.projection_weight_layout import PROJECTION_WEIGHT_LAYOUT
 import pypto.language.distributed as pld
 from pypto.ir import DistributedConfig
 
-from config import FLASH as M, FP32_NEG_INF, MOE_TOKENS
+from models.deepseek_v4_flash_lowlat.config import FLASH as M, FP32_NEG_INF
 
+
+
+MOE_TOKENS = 128
 
 T_DYN = pl.dynamic("LM_HEAD_T_DYN")
 
@@ -36,15 +40,6 @@ MAX_LOGIT_ROWS = MOE_TOKENS
 _TP_CHOICES = (1, 2, 4, 8, 16)
 _DP_CHOICES = (1, 2, 4, 8, 16)
 _TP_DEFAULT = 2
-
-
-def _parse_int_argv(name, default=None):
-    for i, tok in enumerate(sys.argv):
-        if tok == name and i + 1 < len(sys.argv):
-            return int(sys.argv[i + 1])
-        if tok.startswith(f"{name}="):
-            return int(tok.split("=", 1)[1])
-    return default
 
 
 # Vocabulary sharding and owner groups use an independent head TP.
@@ -574,24 +569,6 @@ def l3_lm_head_sample(
         )
 
 
-def golden_lm_head_sample(tensors):
-    import torch
-
-    golden_lm_head(tensors)
-    logits = tensors["logits"]
-    indices = tensors["logit_row_indices"]
-    sampled = torch.full(
-        (WORLD_SIZE, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD), -1, dtype=torch.int32,
-    )
-    for rank in range(WORLD_SIZE):
-        for row in range(MAX_LOGIT_ROWS):
-            if int(indices[rank, row]) < 0:
-                continue
-            sampled[rank, row, :] = 0
-            sampled[rank, row, 0] = expected_sampled_id(logits[rank, row], tensors["grammar_mask"][rank, row])
-    tensors["sampled_ids"][:] = sampled
-
-
 def expected_sampled_id(logits, grammar_mask):
     """Compute the masked argmax for a golden or device-output comparison."""
     import torch
@@ -632,10 +609,28 @@ def l3_lm_head(
         )
 
 
+def golden_lm_head_sample(tensors):
+    import torch
+
+    golden_lm_head(tensors)
+    logits = tensors["logits"]
+    indices = tensors["logit_row_indices"]
+    sampled = torch.full(
+        (WORLD_SIZE, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD), -1, dtype=torch.int32,
+    )
+    for rank in range(WORLD_SIZE):
+        for row in range(MAX_LOGIT_ROWS):
+            if int(indices[rank, row]) < 0:
+                continue
+            sampled[rank, row, :] = 0
+            sampled[rank, row, 0] = expected_sampled_id(logits[rank, row], tensors["grammar_mask"][rank, row])
+    tensors["sampled_ids"][:] = sampled
+
+
 def golden_lm_head(tensors):
     import torch
 
-    from utils import unpack_nz
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import unpack_nz
 
     hidden = tensors["hidden_states"].float()
     # Card r holds shard r % TP_SIZE; concatenating shards in index order
@@ -657,7 +652,7 @@ def golden_lm_head(tensors):
 def build_tensor_specs(num_tokens=TEST_TOKENS):
     import torch
     from golden import TensorSpec
-    from utils import pack_nz
+    from models.deepseek_v4_flash_lowlat.prefill_ops.utils import pack_nz
 
     active = max(min(num_tokens, MAX_LOGIT_ROWS), 0)
 

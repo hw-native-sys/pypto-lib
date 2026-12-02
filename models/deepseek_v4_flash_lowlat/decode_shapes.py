@@ -9,12 +9,18 @@
 """Shared decode execution shapes and allocator pool geometry."""
 
 import os
+from dataclasses import replace
 
 if __package__:
     from .config import FLASH, _parse_int_argv
 else:
     from config import FLASH, _parse_int_argv
 
+
+CONTEXT_CAPACITY = _parse_int_argv("--max-seq-len", FLASH.max_position_embeddings)
+if CONTEXT_CAPACITY <= 0:
+    raise ValueError(f"--max-seq-len must be a positive integer, got {CONTEXT_CAPACITY}")
+DECODE_CONFIG = replace(FLASH, max_position_embeddings=CONTEXT_CAPACITY)
 
 # Deployment constants
 DECODE_BATCH = 1                     # B: requests per decode step
@@ -23,6 +29,7 @@ if not 0 <= DSPARK_SPEC_TOKENS <= 7:
     raise ValueError("--spec-tokens must be in [0, 7]")
 DECODE_SEQ = 1 + DSPARK_SPEC_TOKENS  # S: tokens the target model verifies per step
 DECODE_TOKENS = DECODE_BATCH * DECODE_SEQ
+NATIVE_STATIC_LAUNCH = bool(_parse_int_argv("--native-static-launch", 0))
 
 # Parallelism constants. TP shards the MoE intermediate dim and the embedding /
 # LM-head vocab. Attention uses head-group sharding and CSA token sharding;
@@ -42,7 +49,7 @@ C128_COMPRESSOR_BLOCK_SIZE = 8            # ratio-128 compressor state page size
 # Static paged-cache pools. ``*_BLOCK_NUM`` is the global physical-pool capacity
 # and is deliberately independent from the compute batch. Per-request ownership
 # is expressed only by block tables.
-KV_ORI_TABLE_MAX_BLOCKS = (FLASH.max_position_embeddings + BLOCK_SIZE - 1) // BLOCK_SIZE
+KV_ORI_TABLE_MAX_BLOCKS = (CONTEXT_CAPACITY + BLOCK_SIZE - 1) // BLOCK_SIZE
 KV_ORI_MAX_BLOCKS = KV_ORI_TABLE_MAX_BLOCKS
 # Scheduler-visible tables use the same 128-source-token block granularity as
 # the uncompressed KV cache. Compressed pools store fewer rows per table entry.

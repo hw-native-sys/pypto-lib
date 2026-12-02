@@ -15,12 +15,13 @@ from typing import Literal, Optional, Tuple
 
 def _parse_int_argv(name, default):
     """Read an integer CLI flag before argparse runs; kernels freeze shapes at import."""
+    value = default
     for index, token in enumerate(sys.argv):
         if token == name and index + 1 < len(sys.argv):
-            return int(sys.argv[index + 1])
-        if token.startswith(f"{name}="):
-            return int(token.split("=", 1)[1])
-    return default
+            value = int(sys.argv[index + 1])
+        elif token.startswith(f"{name}="):
+            value = int(token.split("=", 1)[1])
+    return value
 
 
 @dataclass(frozen=True)
@@ -153,7 +154,8 @@ DEMO = DeepSeekV4Config(
     max_batch_size=4,
 )
 
-CONTEXT_CAPACITY = _parse_int_argv("--max-seq-len", 1048576)
+DEFAULT_MAX_SEQ_LEN = 1_048_576
+CONTEXT_CAPACITY = _parse_int_argv("--max-seq-len", DEFAULT_MAX_SEQ_LEN)
 if CONTEXT_CAPACITY <= 0:
     raise ValueError(f"--max-seq-len must be a positive integer, got {CONTEXT_CAPACITY}")
 

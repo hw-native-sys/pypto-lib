@@ -11,9 +11,6 @@
 
 import pypto.language as pl
 
-
-
-
 @pl.jit.inline(auto_scope=False)
 def prepare_device_inputs_after(
     request_state: pl.Tensor[[4], pl.INT64],
@@ -25,8 +22,10 @@ def prepare_device_inputs_after(
     request_snapshot: pl.Tensor[[4], pl.INT64],
     prior_cycle_gate: pl.Scalar[pl.TASK_ID],
 ):
+    """Build identical decode positions from the replicated request state."""
     with pl.at(
-        level=pl.Level.CORE_GROUP, name_hint="s6_metadata_from_device_state", deps=[prior_cycle_gate]
+        level=pl.Level.CORE_GROUP, name_hint="s6_metadata_from_device_state",
+        deps=[prior_cycle_gate], allow_early_resolve=True,
     ) as ready_tid:
         pl.system.cacheinvalid()
         epoch = pl.read(request_state, [0])

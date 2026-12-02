@@ -15,13 +15,17 @@ if __package__:
 else:
     from qkv_proj_rope import prepare_qkv_rope_metadata
 if __package__:
-    from .decode_sparse_attn_csa import (
+    from .decode_sparse_attn import (
         prepare_csa_output_rope,
         H_TILE as CSA_ROPE_ROWS,
         sparse_attn_csa_head_packed,
     )
 else:
-    from decode_sparse_attn_csa import prepare_csa_output_rope, H_TILE as CSA_ROPE_ROWS, sparse_attn_csa_head_packed
+    from decode_sparse_attn import (
+        prepare_csa_output_rope,
+        H_TILE as CSA_ROPE_ROWS,
+        sparse_attn_csa_head_packed,
+    )
 if __package__:
     from .decode_indexer import prepare_indexer_rope_indices, ROPE_ROW_TILE as IDX_ROPE_ROWS
 else:
@@ -30,9 +34,11 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 if __package__:
-    from .config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS
+    from .decode_shapes import DECODE_CONFIG as M
+    from .config import INT8_SCALE_MAX, INT8_AMAX_EPS
 else:
-    from config import FLASH as M, INT8_SCALE_MAX, INT8_AMAX_EPS
+    from decode_shapes import DECODE_CONFIG as M
+    from config import INT8_SCALE_MAX, INT8_AMAX_EPS
 if __package__:
     from .decode_shapes import (
         DECODE_BATCH,
@@ -50,17 +56,13 @@ if __package__:
 else:
     from decode_shapes import DECODE_BATCH, DECODE_SEQ, BLOCK_SIZE, C4A_COMPRESSOR_BLOCK_SIZE, DECODE_CMP_BLOCK_NUM, DECODE_IDX_BLOCK_NUM, DECODE_ORI_BLOCK_NUM, IDX_CACHE_MAX_BLOCKS, KV_CMP_MAX_BLOCKS, KV_ORI_MAX_BLOCKS, KV_ORI_TABLE_MAX_BLOCKS
 if __package__:
-    from .decode_compressor_ratio4 import compressor_ratio4
+    from .decode_compressors import compressor_ratio4
 else:
-    from decode_compressor_ratio4 import compressor_ratio4
+    from decode_compressors import compressor_ratio4
 if __package__:
-    from .hc_post import hc_post
+    from .hc_pre import hc_pre, hc_pre_norm
 else:
-    from hc_post import hc_post
-if __package__:
-    from .hc_pre import hc_pre
-else:
-    from hc_pre import hc_pre
+    from hc_pre import hc_pre, hc_pre_norm
 if __package__:
     from .decode_indexer import indexer
 else:
@@ -74,17 +76,17 @@ if __package__:
 else:
     from rmsnorm import rms_norm
 if __package__:
-    from .rope_interleave import rope_interleave
+    from .kv_proj_rope import rope_interleave
 else:
-    from rope_interleave import rope_interleave
+    from kv_proj_rope import rope_interleave
 if __package__:
-    from .decode_sparse_attn_csa import csa_q_all_to_all, csa_o_all_to_all_wait, sparse_attn_csa_packed
+    from .decode_sparse_attn import csa_q_all_to_all, csa_o_all_to_all_wait, sparse_attn_csa_packed
 else:
-    from decode_sparse_attn_csa import csa_q_all_to_all, csa_o_all_to_all_wait, sparse_attn_csa_packed
+    from decode_sparse_attn import csa_q_all_to_all, csa_o_all_to_all_wait, sparse_attn_csa_packed
 if __package__:
-    from . import decode_sparse_attn_csa as CSA
+    from . import decode_sparse_attn as CSA
 else:
-    import decode_sparse_attn_csa as CSA
+    import decode_sparse_attn as CSA
 # Imported by name, not via the module: the DSL parser needs a bare callee,
 # and an "import ... as" alias on a @pl.jit.inline callee fails specialization.
 if __package__:
@@ -92,9 +94,9 @@ if __package__:
 else:
     import o_proj_tp as OTP
 if __package__:
-    from .o_proj_tp import o_proj_tp_core
+    from .o_proj_tp import o_proj_hc_core
 else:
-    from o_proj_tp import o_proj_tp_core
+    from o_proj_tp import o_proj_hc_core
 
 # model config
 
@@ -177,6 +179,15 @@ CSA_WB_TOKEN_TILE = 8
 TOKEN_SHARDED = T == O_GROUPS
 
 
+if __package__:
+    from .c4_epilogues import merge_leaf_and_plan
+    from .decode_indexer import TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH, TOPK_RUN_SCORES, indexer_original_leaves
+    from .decode_sparse_attn import C4_PLAN_COLS, CSA_CMP_TOPK, CSA_PADDED_TOPK, sparse_attn_csa_head_with_plan
+else:
+    from c4_epilogues import merge_leaf_and_plan
+    from decode_indexer import TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH, TOPK_RUN_SCORES, indexer_original_leaves
+    from decode_sparse_attn import C4_PLAN_COLS, CSA_CMP_TOPK, CSA_PADDED_TOPK, sparse_attn_csa_head_with_plan
+
 @pl.jit.inline
 def prepare_csa_metadata(freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16], freqs_sin: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16], position_ids: pl.Tensor[[T], pl.INT32], rope_cos_t: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16]], rope_sin_t: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16]], step_cos_il: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], step_sin_signed: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], cmp_cos_il: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], cmp_sin_signed: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], q_rope_cos_il: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], q_rope_sin_signed: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], q_rope_swap_idx: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.INT32]], out_rope_cos_il: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], out_rope_sin_signed: pl.Out[pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32]], out_rope_swap_idx: pl.Out[pl.Tensor[[CSA_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32]], idx_rope_swap_idx: pl.Out[pl.Tensor[[IDX_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32]]):
     step_cos = pl.create_tensor([T, HALF_ROPE], dtype=pl.FP32)
@@ -205,7 +216,7 @@ def prepare_csa_metadata(freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.B
 
 
 @pl.jit.inline
-def attention_csa_packed(
+def prepare_csa_packed(
     x_hc: pl.Tensor[[T, HC_MULT, D], pl.FP32],
     gate_w: pl.Tensor[[N_EXPERTS, D], pl.FP32],
     hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
@@ -220,8 +231,6 @@ def attention_csa_packed(
     gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
     rope_cos_t: pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16],
     rope_sin_t: pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16],
-    step_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
-    step_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
     cmp_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
     cmp_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
     cmp_wkv: pl.Tensor[[MAIN_OUT_DIM, D], pl.BF16],
@@ -231,56 +240,37 @@ def attention_csa_packed(
     compress_state: pl.Tensor[[MAIN_STATE_BLOCK_NUM_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32],
     compress_state_block_table: pl.Tensor[[B, MAIN_STATE_MAX_BLOCKS], pl.INT32],
     idx_wq_b: pl.Tensor[[Q_LORA, IDX_N_HEADS * IDX_HEAD_DIM], pl.INT8],
-    idx_wq_b_scale: pl.Tensor[[IDX_N_HEADS * IDX_HEAD_DIM], pl.FP32],
     weights_proj: pl.Tensor[[D, IDX_N_HEADS], pl.BF16],
-    hadamard_idx: pl.Tensor[[IDX_HEAD_DIM, IDX_HEAD_DIM], pl.BF16],
     inner_wkv: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
     inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
-    inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
-    inner_norm_w: pl.Tensor[[IDX_HEAD_DIM], pl.BF16],
-    inner_compress_state: pl.Tensor[
-        [INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32
-    ],
-    inner_compress_state_block_table: pl.Tensor[[B, INNER_STATE_MAX_BLOCKS], pl.INT32],
     kv_cache: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
-    cmp_block_table: pl.Tensor[[B, CMP_MAX_BLOCKS], pl.INT32],
-    idx_kv_cache: pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8],
-    idx_kv_scale: pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32],
-    idx_block_table: pl.Tensor[[B, IDX_CACHE_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[T], pl.INT64],
-    window_swa_indices: pl.Tensor[[T, WIN], pl.INT32],
-    window_swa_lens: pl.Tensor[[T], pl.INT32],
     cmp_slot_mapping: pl.Tensor[[T], pl.INT64],
     idx_slot_mapping: pl.Tensor[[T], pl.INT64],
     state_slot_mapping: pl.Tensor[[T], pl.INT64],
     inner_state_slot_mapping: pl.Tensor[[T], pl.INT64],
     position_ids: pl.Tensor[[T], pl.INT32],
-    kv_seq_lens: pl.Tensor[[B], pl.INT32],
-    attn_sink: pl.Tensor[[H], pl.FP32],
-    wo_a_w: pl.Tensor[[1, O_LORA, O_GROUP_IN], pl.BF16],
-    wo_b_w: pl.Tensor[[D, O_LORA], pl.INT8],
-    o_packed: pl.Tensor[[O_GROUPS * T, O_GROUP_IN], pl.BF16],
+    wo_a_w: pl.Tensor[[GROUPS_PER_RANK, O_LORA, O_GROUP_IN], pl.BF16],
+    wo_b_w: pl.Tensor[[GROUPS_PER_RANK, D, O_LORA], pl.INT8],
     post_t: pl.Tensor[[T, HC_MULT], pl.FP32],
     comb_t: pl.Tensor[[T, HC_MULT * HC_MULT], pl.FP32],
     q_window: pld.DistributedTensor[[TOK_Q_ROWS, HEAD_DIM], pl.BF16],
     q_signal: pld.DistributedTensor[[OPROJ_N_RANKS, 1], pl.INT32],
-    o_window: pld.DistributedTensor[[TOK_O_ROWS, TOK_O_COLS], pl.BF16],
-    o_signal: pld.DistributedTensor[[OPROJ_N_RANKS, 1], pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     tok_epoch: pl.Scalar[pl.INT32],
     q_rope_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
     q_rope_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
     q_rope_swap_idx: pl.Tensor[[T, ROPE_HEAD_DIM], pl.INT32],
-    out_rope_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
-    out_rope_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
-    out_rope_swap_idx: pl.Tensor[[CSA_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
-    idx_rope_swap_idx: pl.Tensor[[IDX_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
-) -> pl.Scalar[pl.TASK_ID]:
-    x_mixed = pl.create_tensor([T, D], dtype=pl.BF16)
-    hc_pre(x_hc, hc_attn_fn, hc_attn_scale, hc_attn_base, x_mixed, post_t, comb_t)
+    owned_s6: pl.constexpr,
+):
     x_normed_t = pl.create_tensor([T, D], dtype=pl.BF16)
-    rms_tid = rms_norm(x_mixed, attn_norm_w, x_normed_t)
+    if T == 6:
+        rms_tid = hc_pre_norm(x_hc, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w, x_normed_t, post_t, comb_t)
+    else:
+        x_mixed = pl.create_tensor([T, D], dtype=pl.BF16)
+        hc_pre(x_hc, hc_attn_fn, hc_attn_scale, hc_attn_base, x_mixed, post_t, comb_t)
+        rms_tid = rms_norm(x_mixed, attn_norm_w, x_normed_t)
     wq_a_flat = pl.reshape(wq_a, [D * Q_LORA])
     wkv_flat = pl.reshape(wkv, [D * HEAD_DIM])
     cmp_wkv_flat = pl.reshape(cmp_wkv, [MAIN_OUT_DIM * D])
@@ -330,7 +320,8 @@ def attention_csa_packed(
 
     ori_block_num = pl.tensor.dim(kv_cache, 0)
     kv_cache_flat = pl.reshape(kv_cache, [ori_block_num * BLOCK_SIZE, HEAD_DIM])
-    for wb_blk in pl.spmd((T + CSA_WB_TOKEN_TILE - 1) // CSA_WB_TOKEN_TILE, name_hint="csa_cache_writeback"):
+    for wb_blk in pl.spmd((T + CSA_WB_TOKEN_TILE - 1) // CSA_WB_TOKEN_TILE, name_hint="csa_cache_writeback",
+                         allow_early_resolve=owned_s6):
         wb_t0 = wb_blk * CSA_WB_TOKEN_TILE
         for write_dt in pl.range(CSA_WB_TOKEN_TILE):
             write_t = wb_t0 + write_dt
@@ -366,6 +357,59 @@ def attention_csa_packed(
         kv_dep,
     )
     idx_kv_unused = pl.create_tensor([B, S, IDX_HEAD_DIM], dtype=pl.FP32)
+    return (x_normed, q, qr, qr_scale, position_ids_bsd, idx_slot_mapping_bsd, inner_state_slot_mapping_bsd, idx_kv_unused, rms_tid, late_dep, q_push_tid)
+
+
+@pl.jit.inline
+def csa_plan_fallback(
+    rope_cos_t: pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16],
+    rope_sin_t: pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16],
+    step_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    step_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    cmp_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    cmp_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    idx_wq_b: pl.Tensor[[Q_LORA, IDX_N_HEADS * IDX_HEAD_DIM], pl.INT8],
+    idx_wq_b_scale: pl.Tensor[[IDX_N_HEADS * IDX_HEAD_DIM], pl.FP32],
+    weights_proj: pl.Tensor[[D, IDX_N_HEADS], pl.BF16],
+    hadamard_idx: pl.Tensor[[IDX_HEAD_DIM, IDX_HEAD_DIM], pl.BF16],
+    inner_wkv: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
+    inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
+    inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
+    inner_norm_w: pl.Tensor[[IDX_HEAD_DIM], pl.BF16],
+    inner_compress_state: pl.Tensor[[INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32],
+    inner_compress_state_block_table: pl.Tensor[[B, INNER_STATE_MAX_BLOCKS], pl.INT32],
+    kv_cache: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
+    cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
+    cmp_block_table: pl.Tensor[[B, CMP_MAX_BLOCKS], pl.INT32],
+    idx_kv_cache: pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8],
+    idx_kv_scale: pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32],
+    idx_block_table: pl.Tensor[[B, IDX_CACHE_MAX_BLOCKS], pl.INT32],
+    window_swa_indices: pl.Tensor[[T, WIN], pl.INT32],
+    position_ids: pl.Tensor[[T], pl.INT32],
+    kv_seq_lens: pl.Tensor[[B], pl.INT32],
+    attn_sink: pl.Tensor[[H], pl.FP32],
+    o_packed: pl.Tensor[[O_GROUPS * T, O_GROUP_IN], pl.BF16],
+    q_window: pld.DistributedTensor[[TOK_Q_ROWS, HEAD_DIM], pl.BF16],
+    q_signal: pld.DistributedTensor[[OPROJ_N_RANKS, 1], pl.INT32],
+    o_window: pld.DistributedTensor[[TOK_O_ROWS, TOK_O_COLS], pl.BF16],
+    o_signal: pld.DistributedTensor[[OPROJ_N_RANKS, 1], pl.INT32],
+    my_rank: pl.Scalar[pl.INT32],
+    tok_epoch: pl.Scalar[pl.INT32],
+    out_rope_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    out_rope_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    out_rope_swap_idx: pl.Tensor[[CSA_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
+    idx_rope_swap_idx: pl.Tensor[[IDX_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
+    x_normed: pl.Tensor[[B, S, D], pl.BF16],
+    q: pl.Tensor[[T, H, HEAD_DIM], pl.BF16],
+    qr: pl.Tensor[[T, Q_LORA], pl.INT8],
+    qr_scale: pl.Tensor[[T, 1], pl.FP32],
+    position_ids_bsd: pl.Tensor[[B, S], pl.INT32],
+    idx_slot_mapping_bsd: pl.Tensor[[B, S], pl.INT64],
+    inner_state_slot_mapping_bsd: pl.Tensor[[B, S], pl.INT64],
+    idx_kv_unused: pl.Tensor[[B, S, IDX_HEAD_DIM], pl.FP32],
+    late_dep: pl.Scalar[pl.TASK_ID],
+    q_push_tid: pl.Scalar[pl.TASK_ID],
+):
     idx_score_unused = pl.create_tensor([B, S, INDEXER_SCORE_LEN], dtype=pl.FP32)
     idx_topk_full = pl.create_tensor([B, S, INDEXER_SCORE_LEN], dtype=pl.INT32)
     indexer(
@@ -453,6 +497,159 @@ def attention_csa_packed(
             )
             group_done[local_group] = group_tid
         merge_tid = pl.system.task_dummy(deps=[group_done])
+    return merge_tid
+
+
+@pl.jit.inline
+def attention_csa_packed(
+    x_hc: pl.Tensor[[T, HC_MULT, D], pl.FP32],
+    gate_w: pl.Tensor[[N_EXPERTS, D], pl.FP32],
+    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_attn_scale: pl.Tensor[[3], pl.FP32],
+    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
+    attn_norm_w: pl.Tensor[[D], pl.BF16],
+    wq_a: pl.Tensor[[D, Q_LORA], pl.BF16],
+    wq_b: pl.Tensor[[Q_LORA, H * HEAD_DIM], pl.INT8],
+    wq_b_scale: pl.Tensor[[H * HEAD_DIM], pl.FP32],
+    wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16],
+    gamma_cq: pl.Tensor[[Q_LORA], pl.BF16],
+    gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
+    rope_cos_t: pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16],
+    rope_sin_t: pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16],
+    step_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    step_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    cmp_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    cmp_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    cmp_wkv: pl.Tensor[[MAIN_OUT_DIM, D], pl.BF16],
+    cmp_wgate: pl.Tensor[[MAIN_OUT_DIM, D], pl.BF16],
+    cmp_ape: pl.Tensor[[COMPRESS_RATIO, MAIN_OUT_DIM], pl.FP32],
+    cmp_norm_w: pl.Tensor[[HEAD_DIM], pl.BF16],
+    compress_state: pl.Tensor[[MAIN_STATE_BLOCK_NUM_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32],
+    compress_state_block_table: pl.Tensor[[B, MAIN_STATE_MAX_BLOCKS], pl.INT32],
+    idx_wq_b: pl.Tensor[[Q_LORA, IDX_N_HEADS * IDX_HEAD_DIM], pl.INT8],
+    idx_wq_b_scale: pl.Tensor[[IDX_N_HEADS * IDX_HEAD_DIM], pl.FP32],
+    weights_proj: pl.Tensor[[D, IDX_N_HEADS], pl.BF16],
+    hadamard_idx: pl.Tensor[[IDX_HEAD_DIM, IDX_HEAD_DIM], pl.BF16],
+    inner_wkv: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
+    inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
+    inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
+    inner_norm_w: pl.Tensor[[IDX_HEAD_DIM], pl.BF16],
+    inner_compress_state: pl.Tensor[
+        [INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32
+    ],
+    inner_compress_state_block_table: pl.Tensor[[B, INNER_STATE_MAX_BLOCKS], pl.INT32],
+    kv_cache: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
+    cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
+    cmp_block_table: pl.Tensor[[B, CMP_MAX_BLOCKS], pl.INT32],
+    idx_kv_cache: pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8],
+    idx_kv_scale: pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32],
+    idx_block_table: pl.Tensor[[B, IDX_CACHE_MAX_BLOCKS], pl.INT32],
+    ori_slot_mapping: pl.Tensor[[T], pl.INT64],
+    window_swa_indices: pl.Tensor[[T, WIN], pl.INT32],
+    window_swa_lens: pl.Tensor[[T], pl.INT32],
+    cmp_slot_mapping: pl.Tensor[[T], pl.INT64],
+    idx_slot_mapping: pl.Tensor[[T], pl.INT64],
+    state_slot_mapping: pl.Tensor[[T], pl.INT64],
+    inner_state_slot_mapping: pl.Tensor[[T], pl.INT64],
+    position_ids: pl.Tensor[[T], pl.INT32],
+    kv_seq_lens: pl.Tensor[[B], pl.INT32],
+    attn_sink: pl.Tensor[[H], pl.FP32],
+    wo_a_w: pl.Tensor[[GROUPS_PER_RANK, O_LORA, O_GROUP_IN], pl.BF16],
+    wo_b_w: pl.Tensor[[GROUPS_PER_RANK, D, O_LORA], pl.INT8],
+    o_packed: pl.Tensor[[O_GROUPS * T, O_GROUP_IN], pl.BF16],
+    post_t: pl.Tensor[[T, HC_MULT], pl.FP32],
+    comb_t: pl.Tensor[[T, HC_MULT * HC_MULT], pl.FP32],
+    q_window: pld.DistributedTensor[[TOK_Q_ROWS, HEAD_DIM], pl.BF16],
+    q_signal: pld.DistributedTensor[[OPROJ_N_RANKS, 1], pl.INT32],
+    o_window: pld.DistributedTensor[[TOK_O_ROWS, TOK_O_COLS], pl.BF16],
+    o_signal: pld.DistributedTensor[[OPROJ_N_RANKS, 1], pl.INT32],
+    my_rank: pl.Scalar[pl.INT32],
+    tok_epoch: pl.Scalar[pl.INT32],
+    q_rope_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    q_rope_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    q_rope_swap_idx: pl.Tensor[[T, ROPE_HEAD_DIM], pl.INT32],
+    out_rope_cos_il: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    out_rope_sin_signed: pl.Tensor[[T, ROPE_HEAD_DIM], pl.FP32],
+    out_rope_swap_idx: pl.Tensor[[CSA_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
+    idx_rope_swap_idx: pl.Tensor[[IDX_ROPE_ROWS, ROPE_HEAD_DIM], pl.INT32],
+) -> pl.Scalar[pl.TASK_ID]:
+    (x_normed, q, qr, qr_scale, position_ids_bsd, idx_slot_mapping_bsd, inner_state_slot_mapping_bsd, idx_kv_unused, _rms_tid, late_dep, q_push_tid) = prepare_csa_packed(
+        x_hc, gate_w, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w,
+        wq_a, wq_b, wq_b_scale, wkv, gamma_cq, gamma_ckv,
+        rope_cos_t, rope_sin_t, cmp_cos_il, cmp_sin_signed, cmp_wkv, cmp_wgate,
+        cmp_ape, cmp_norm_w, compress_state, compress_state_block_table, idx_wq_b, weights_proj,
+        inner_wkv, inner_wgate, kv_cache, cmp_kv, ori_slot_mapping, cmp_slot_mapping,
+        idx_slot_mapping, state_slot_mapping, inner_state_slot_mapping, position_ids, wo_a_w, wo_b_w,
+        post_t, comb_t, q_window, q_signal, my_rank, tok_epoch,
+        q_rope_cos_il, q_rope_sin_signed, q_rope_swap_idx, False,
+    )
+    packed_ok=pl.cast(0,pl.INT32)
+    if B==1 and S==6 and GROUPS_PER_RANK==1 and INDEXER_SCORE_LEN>4096:
+        packed_ok=pl.cast(1,pl.INT32)
+        end=pl.read(kv_seq_lens,[0])//4
+        for row in pl.unroll(T):
+            v=pl.min(end,(pl.read(position_ids_bsd,[0,row])+1)//4)
+            if v<=2*TOPK_RUN_SCORES or v>3*TOPK_RUN_SCORES:
+                packed_ok=pl.cast(0,pl.INT32)
+    if packed_ok!=0:
+        leaf_pairs=pl.create_tensor([T*TOPK_ARENA_ROWS,TOPK_PAIR_WIDTH],dtype=pl.FP32)
+        original_score=pl.create_tensor([B,S,INDEXER_SCORE_LEN],dtype=pl.FP32)
+        indexer_original_leaves(
+            x_normed,
+            qr,
+            qr_scale,
+            idx_wq_b,
+            idx_wq_b_scale,
+            weights_proj,
+            step_cos_il,
+            step_sin_signed,
+            cmp_cos_il,
+            cmp_sin_signed,
+            hadamard_idx,
+            idx_kv_unused,
+            inner_compress_state,
+            inner_compress_state_block_table,
+            inner_wkv,
+            inner_wgate,
+            inner_ape,
+            inner_norm_w,
+            idx_kv_cache,
+            idx_kv_scale,
+            idx_block_table,
+            original_score,
+            leaf_pairs,
+            position_ids_bsd,
+            idx_slot_mapping_bsd,
+            inner_state_slot_mapping_bsd,
+            kv_seq_lens,
+            late_dep,
+            my_rank,
+            idx_rope_swap_idx,
+            False,  # owned_s6
+            False,
+        )
+        cmp_sorted=pl.create_tensor([T,CSA_CMP_TOPK],dtype=pl.INT32)
+        csa_bias=pl.create_tensor([T,CSA_PADDED_TOPK],dtype=pl.FP32)
+        per_query=pl.create_tensor([T,C4_PLAN_COLS],dtype=pl.INT32)
+        plan_ready=merge_leaf_and_plan(leaf_pairs,position_ids_bsd,window_swa_indices,
+                                       cmp_sorted,csa_bias,per_query)
+        packed_group_id=pl.cast(my_rank,pl.INT32)
+        packed_positions_t1=pl.reshape(position_ids,[T,1])
+        merge_tid=sparse_attn_csa_head_with_plan(
+            q,kv_cache,window_swa_indices,cmp_kv,cmp_block_table,csa_bias,cmp_sorted,per_query,packed_positions_t1,plan_ready,
+            attn_sink,o_packed,packed_group_id,out_rope_cos_il,out_rope_sin_signed,out_rope_swap_idx,
+        )
+    else:
+        merge_tid = csa_plan_fallback(
+            rope_cos_t, rope_sin_t, step_cos_il, step_sin_signed, cmp_cos_il, cmp_sin_signed,
+            idx_wq_b, idx_wq_b_scale, weights_proj, hadamard_idx, inner_wkv, inner_wgate,
+            inner_ape, inner_norm_w, inner_compress_state, inner_compress_state_block_table, kv_cache, cmp_kv,
+            cmp_block_table, idx_kv_cache, idx_kv_scale, idx_block_table, window_swa_indices, position_ids,
+            kv_seq_lens, attn_sink, o_packed, q_window, q_signal, o_window,
+            o_signal, my_rank, tok_epoch, out_rope_cos_il, out_rope_sin_signed, out_rope_swap_idx,
+            idx_rope_swap_idx, x_normed, q, qr, qr_scale, position_ids_bsd,
+            idx_slot_mapping_bsd, inner_state_slot_mapping_bsd, idx_kv_unused, late_dep, q_push_tid,
+        )
     return merge_tid
 
 
@@ -613,21 +810,22 @@ def attention_csa(
         out_rope_swap_idx,
         idx_rope_swap_idx,
     )
-    attn_out = pl.create_tensor([T, D], dtype=pl.BF16)
-    o_proj_tp_core(
+    o_proj_hc_core(
         o_packed,
         merge_tid,
         wo_a_shard,
         wo_b_shard,
         wo_b_scale,
-        attn_out,
+        x_hc,
+        post_t,
+        comb_t,
+        x_out,
         reduce_window,
         reduce_signal,
         sync_signal,
         my_rank,
         oproj_epoch,
     )
-    hc_post(attn_out, x_hc, post_t, comb_t, x_out)
     return x_out
 
 
@@ -912,9 +1110,9 @@ def golden_attention_csa(tensors):
     import torch
 
     if __package__:
-        from .decode_compressor_ratio4 import golden_compressor
+        from .decode_compressors import golden_compressor_ratio4 as golden_compressor
     else:
-        from decode_compressor_ratio4 import golden_compressor
+        from decode_compressors import golden_compressor_ratio4 as golden_compressor
     if __package__:
         from .hc_pre import golden_hc_pre
     else:
@@ -932,13 +1130,13 @@ def golden_attention_csa(tensors):
     else:
         from rmsnorm import golden_rms_norm
     if __package__:
-        from .decode_sparse_attn_csa import golden_sparse_attn
+        from .decode_sparse_attn import golden_sparse_attn_csa as golden_sparse_attn
     else:
-        from decode_sparse_attn_csa import golden_sparse_attn
+        from decode_sparse_attn import golden_sparse_attn_csa as golden_sparse_attn
     if __package__:
-        from .hc_post import golden_hc_post
+        from .hc_post_common import golden_hc_post
     else:
-        from hc_post import golden_hc_post
+        from models.deepseek_v4_flash_lowlat.hc_post_common import golden_hc_post
 
     x_mixed = torch.zeros(T, D, dtype=torch.bfloat16)
     post_t = torch.zeros(T, HC_MULT, dtype=torch.float32)
@@ -1701,9 +1899,9 @@ if __name__ == "__main__":
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=0, help="Seed for the generated correctness fixture.")
     if __package__:
-        from .config import CONTEXT_CAPACITY
+        from .decode_shapes import CONTEXT_CAPACITY
     else:
-        from config import CONTEXT_CAPACITY
+        from decode_shapes import CONTEXT_CAPACITY
 
     parser.add_argument("--max-seq-len", type=int, default=CONTEXT_CAPACITY, help="import-time context capacity (default 1048576)")
     parser.add_argument("--tp", type=int, default=OPROJ_N_RANKS, choices=[1, 2, 4, 8])

@@ -19,9 +19,11 @@ from typing import Any, Callable
 import torch
 
 if __package__:
-    from .config import FLASH as M, INT8_AMAX_EPS, INT8_SCALE_MAX
+    from .decode_shapes import DECODE_CONFIG as M
+    from .config import INT8_AMAX_EPS, INT8_SCALE_MAX
 else:
-    from config import FLASH as M, INT8_AMAX_EPS, INT8_SCALE_MAX
+    from decode_shapes import DECODE_CONFIG as M
+    from config import INT8_AMAX_EPS, INT8_SCALE_MAX
 if __package__:
     from .decode_shapes import (
         BLOCK_SIZE,
@@ -32,6 +34,89 @@ if __package__:
     )
 else:
     from decode_shapes import BLOCK_SIZE, C4A_COMPRESSOR_BLOCK_SIZE, C128_COMPRESSOR_BLOCK_SIZE, DECODE_BATCH, DECODE_SEQ
+
+
+def run_operator_validations(
+    cases, *, single_device=(), automatic=None, standalone_options=None, default_options=None,
+    abbreviated_options=(),
+):
+    """Preserve standalone component cases and route the CI device assignment."""
+    import argparse
+    import subprocess
+    import sys
+
+    selector = argparse.ArgumentParser(
+        add_help=False, allow_abbrev=False, epilog="Use --operator <case> --help to see the selected case's options.",
+    )
+    selector.add_argument("--operator", choices=tuple(cases), help="Select one standalone validation case")
+    selected, remaining = selector.parse_known_args()
+    default_options = default_options or {}
+    if abbreviated_options:
+        known = set().union(*(standalone_options or {}).values(), *default_options.values())
+        for index, arg in enumerate(remaining):
+            name, delimiter, value = arg.partition("=")
+            if not name.startswith("--") or name in known:
+                continue
+            matches = [flag for flag in known if flag.startswith(name)]
+            if len(matches) == 1 and matches[0] in abbreviated_options:
+                remaining[index] = matches[0] + delimiter + value
+    if selected.operator is None and standalone_options:
+        option_names = {arg.partition("=")[0] for arg in remaining if arg.startswith("--")}
+        known = set().union(*standalone_options.values(), *default_options.values())
+        recognized = option_names & known
+        for name in sorted(option_names - known):
+            matches = sorted(flag for flag in known if flag.startswith(name))
+            if matches:
+                selector.error(f"Use a full option name instead of {name}: {', '.join(matches)}")
+        requested = [name for name, flags in standalone_options.items() if recognized.intersection(flags)]
+        if len(requested) > 1:
+            selector.error("Options refer to different standalone operators")
+        if requested:
+            selected.operator = requested[0]
+        else:
+            defaults = [name for name, flags in default_options.items() if recognized.intersection(flags)]
+            if len(defaults) == 1:
+                selected.operator = defaults[0]
+    if selected.operator is not None:
+        sys.argv[:] = [sys.argv[0], *remaining]
+        cases[selected.operator]()
+        return
+    if any(arg in ("-h", "--help") for arg in remaining):
+        selector.print_help()
+        return
+    if any(arg.partition("=")[0] in ("--golden-data", "--runtime-dir") for arg in remaining):
+        selector.error("Operator-specific replay requires --operator when no case is selected")
+
+    import os
+
+    device_parser = argparse.ArgumentParser(add_help=False)
+    device_parser.add_argument("-d", "--device")
+    options, forwarded = device_parser.parse_known_args(remaining)
+    for name in automatic if automatic is not None else cases:
+        args = remaining
+        env = None
+        if name in single_device:
+            if options.device is not None:
+                args = [*forwarded, "-d", options.device.split(",", 1)[0]]
+            if "PYPTO_CI_DEVICE_COUNT" in os.environ:
+                env = dict(os.environ)
+                env["PYPTO_CI_DEVICE_COUNT"] = "1"
+        print(f"Validating {name}", flush=True)
+        subprocess.run(validation_subprocess_command("--operator", name, *args), env=env, check=True)
+
+
+def validation_subprocess_command(*args):
+    """Preserve module execution when rerunning a standalone validation."""
+    import sys
+
+    main_spec = getattr(sys.modules["__main__"], "__spec__", None)
+    entry = [sys.argv[0]] if main_spec is None else ["-m", main_spec.name]
+    return [sys.executable, *entry, *args]
+
+
+def is_a2a3_sim(platform: str, sim: bool) -> bool:
+    """Match both CLI spellings of the A2/A3 simulator."""
+    return platform == "a2a3sim" or (platform == "a2a3" and sim)
 
 
 # Validation default; runtime operators receive actual request positions.

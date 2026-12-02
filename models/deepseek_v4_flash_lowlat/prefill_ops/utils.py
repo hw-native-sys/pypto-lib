@@ -13,26 +13,36 @@ Paged-KV metadata lowering, RoPE/YaRN table generation and FRACTAL_NZ weight pac
 
 from __future__ import annotations
 
-import math
 from typing import Any, Callable
 
 import torch
-from prefill_metadata import CHECKPOINTS_PER_TILE, METADATA_TOKEN_TILE
-
-from config import (
-    BLOCK_SIZE,
-    C4A_COMPRESSOR_BLOCK_SIZE,
-    C128_COMPRESSOR_BLOCK_SIZE,
-    DECODE_BATCH,
-    DECODE_SEQ,
+from models.deepseek_v4_flash_lowlat.utils import (
+    build_rope_tables as build_rope_tables,
+    precompute_freqs_cos_sin as precompute_freqs_cos_sin,
+    rope_profile_for_compress_ratio as rope_profile_for_compress_ratio,
+    materialize_token_rope_tables as materialize_token_rope_tables,
+    materialize_half_rope_tables as materialize_half_rope_tables,
+    int8_quant_per_row as int8_quant_per_row,
+    quant_w_per_channel as quant_w_per_channel,
+    mask_uncommitted_compressed_boundaries as mask_uncommitted_compressed_boundaries,
+    state_slot_mapping as state_slot_mapping,
+    _find_correction_range,
+    _linear_ramp_factor,
+    _torch_dtype,
     DECODE_START_POS,
-    FLASH as M,
-    INT8_AMAX_EPS,
-    INT8_SCALE_MAX,
+
 )
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_metadata import CHECKPOINTS_PER_TILE, METADATA_TOKEN_TILE
+
+from models.deepseek_v4_flash_lowlat.config import FLASH as M
+from models.deepseek_v4_flash_lowlat.prefill_ops.prefill_metadata import BLOCK_SIZE, C4A_COMPRESSOR_BLOCK_SIZE, C128_COMPRESSOR_BLOCK_SIZE
 
 
 # --- Paged-KV metadata lowering. ---
+
+DECODE_BATCH = 64
+DECODE_SEQ = 8
+
 def checkpoint_ends_tensor(checkpoints, *, starts, lengths):
     """Pack ordered boundaries into bounded request-local projection tiles."""
     if len(checkpoints) != len(starts) or len(starts) != len(lengths) or not lengths or min(lengths) <= 0:
@@ -453,47 +463,6 @@ def compressed_slot_mapping(
     return torch.where(valid, blk * block_size + intra, -1)
 
 
-def mask_uncommitted_compressed_boundaries(
-    mapping: torch.Tensor,
-    positions: torch.Tensor,
-    *,
-    compress_ratio: int,
-    commit_tokens: int | None,
-) -> torch.Tensor:
-    if commit_tokens is None:
-        return mapping
-    if mapping.shape != positions.shape:
-        raise ValueError("compressed boundary mask expects mapping and positions to have the same shape")
-    if mapping.ndim != 2:
-        raise ValueError("compressed boundary mask expects [B, S] tensors")
-    if commit_tokens < 0 or commit_tokens > mapping.shape[1]:
-        raise ValueError(f"commit_tokens must be in [0, {mapping.shape[1]}], got {commit_tokens}")
-    masked = mapping.clone()
-    positions_i64 = positions.to(torch.int64)
-    token_cols = torch.arange(positions.shape[1], device=positions.device).unsqueeze(0)
-    uncommitted = token_cols >= commit_tokens
-    boundary = (positions_i64 + 1) % compress_ratio == 0
-    masked[uncommitted & boundary] = -1
-    return masked
-
-
-def state_slot_mapping(
-    positions: torch.Tensor,
-    state_block_table: torch.Tensor,
-    *,
-    state_block_size: int,
-) -> torch.Tensor:
-    positions_i64 = positions.to(torch.int64)
-    table_i64 = state_block_table.to(device=positions.device, dtype=torch.int64)
-    logical_blk = positions_i64 // state_block_size
-    intra = positions_i64 % state_block_size
-    in_bounds = logical_blk < table_i64.shape[1]
-    clamped_blk = torch.clamp(logical_blk, max=table_i64.shape[1] - 1)
-    blk = torch.gather(table_i64, 1, clamped_blk)
-    valid = in_bounds & (blk >= 0)
-    return torch.where(valid, blk * state_block_size + intra, -1)
-
-
 def _validate_starts(starts: torch.Tensor, *, seq: int, max_seq_len: int) -> None:
     if bool((starts < 0).any()):
         raise ValueError("decode start positions must be non-negative")
@@ -502,121 +471,6 @@ def _validate_starts(starts: torch.Tensor, *, seq: int, max_seq_len: int) -> Non
 
 
 # --- RoPE/YaRN table generation. ---
-
-
-def _torch_dtype(dtype: torch.dtype | str) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    normalized = dtype.lower()
-    if normalized in {"bf16", "bfloat16", "torch.bfloat16"}:
-        return torch.bfloat16
-    if normalized in {"fp32", "float32", "torch.float32"}:
-        return torch.float32
-    if normalized in {"fp16", "float16", "torch.float16"}:
-        return torch.float16
-    raise ValueError(f"Unsupported RoPE table dtype: {dtype!r}")
-
-
-def rope_profile_for_compress_ratio(config: Any, compress_ratio: int) -> tuple[float, int]:
-    """Return ``(base_theta, original_seq_len)`` for the two DeepSeek-V4 RoPE profiles."""
-    if compress_ratio:
-        return float(config.compress_rope_theta), int(config.original_max_position_embeddings)
-    return float(config.rope_theta), 0
-
-
-def _linear_ramp_factor(low: int, high: int, dim: int, *, device: torch.device | None = None) -> torch.Tensor:
-    if low == high:
-        high = high + 0.001
-    ramp = (torch.arange(dim, dtype=torch.float32, device=device) - low) / (high - low)
-    return torch.clamp(ramp, 0, 1)
-
-
-def _find_correction_dim(num_rotations: int, dim: int, base: float, max_seq_len: int) -> float:
-    return dim * math.log(max_seq_len / (num_rotations * 2 * math.pi)) / (2 * math.log(base))
-
-
-def _find_correction_range(
-    low_rot: int,
-    high_rot: int,
-    dim: int,
-    base: float,
-    max_seq_len: int,
-) -> tuple[int, int]:
-    low = math.floor(_find_correction_dim(low_rot, dim, base, max_seq_len))
-    high = math.ceil(_find_correction_dim(high_rot, dim, base, max_seq_len))
-    return max(low, 0), min(high, dim - 1)
-
-
-def precompute_freqs_cos_sin(
-    dim: int,
-    seqlen: int,
-    original_seq_len: int,
-    base: float,
-    factor: float,
-    beta_fast: int,
-    beta_slow: int,
-    *,
-    dtype: torch.dtype | str = torch.bfloat16,
-    device: torch.device | str | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return real RoPE tables equivalent to ``model.py::precompute_freqs_cis``.
-
-    The returned tensors are shaped ``[seqlen, dim]``.  The first half contains
-    the mathematical ``cos(angle)`` / ``sin(angle)`` values; the second half is a
-    duplicate so kernels can either read ``:dim//2`` directly or use ``j >> 1``
-    frequency duplication over a full-width table.
-    """
-    if dim <= 0 or dim % 2 != 0:
-        raise ValueError(f"RoPE dim must be a positive even integer, got {dim}")
-    if seqlen <= 0:
-        raise ValueError(f"RoPE sequence length must be positive, got {seqlen}")
-
-    out_dtype = _torch_dtype(dtype)
-    out_device = torch.device(device) if device is not None else None
-    half_dim = dim // 2
-
-    inv_freq = 1.0 / (
-        float(base) ** (torch.arange(0, dim, 2, dtype=torch.float32, device=out_device) / dim)
-    )
-    if original_seq_len > 0:
-        low, high = _find_correction_range(beta_fast, beta_slow, dim, float(base), int(original_seq_len))
-        smooth = 1 - _linear_ramp_factor(low, high, half_dim, device=out_device)
-        inv_freq = inv_freq / float(factor) * (1 - smooth) + inv_freq * smooth
-
-    positions = torch.arange(seqlen, dtype=torch.float32, device=out_device)
-    angles = torch.outer(positions, inv_freq)
-    cos_half = torch.cos(angles)
-    sin_half = torch.sin(angles)
-    freqs_cos = torch.cat([cos_half, cos_half], dim=-1).to(out_dtype)
-    freqs_sin = torch.cat([sin_half, sin_half], dim=-1).to(out_dtype)
-    return freqs_cos, freqs_sin
-
-
-def build_rope_tables(
-    config: Any,
-    compress_ratio: int,
-    *,
-    max_seq_len: int | None = None,
-    rope_dim: int | None = None,
-    dtype: torch.dtype | str = torch.bfloat16,
-    device: torch.device | str | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(freqs_cos, freqs_sin)`` shaped ``[max_seq_len, rope_dim]``."""
-    base, original_seq_len = rope_profile_for_compress_ratio(config, compress_ratio)
-    seq_len = int(max_seq_len if max_seq_len is not None else config.max_position_embeddings)
-    dim = int(rope_dim if rope_dim is not None else config.qk_rope_head_dim)
-
-    return precompute_freqs_cos_sin(
-        dim,
-        seq_len,
-        original_seq_len,
-        base,
-        float(config.rope_factor),
-        int(config.beta_fast),
-        int(config.beta_slow),
-        dtype=dtype,
-        device=device,
-    )
 
 
 def token_local_rope(
@@ -671,50 +525,7 @@ def token_local_rope(
     )
 
 
-def materialize_token_rope_tables(
-    freqs_cos: torch.Tensor,
-    freqs_sin: torch.Tensor,
-    position_ids: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather token-local RoPE tables using absolute ``position_ids``."""
-    positions = position_ids.to(device=freqs_cos.device, dtype=torch.long).reshape(-1)
-    return freqs_cos.index_select(0, positions).contiguous(), freqs_sin.index_select(0, positions).contiguous()
-
-
-def materialize_half_rope_tables(
-    freqs_cos: torch.Tensor,
-    freqs_sin: torch.Tensor,
-    positions: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather half-width FP32 cos/sin rows for decode submodule fixtures."""
-    cos, sin = materialize_token_rope_tables(freqs_cos, freqs_sin, positions)
-    half_dim = freqs_cos.shape[-1] // 2
-    return cos[:, :half_dim].float().contiguous(), sin[:, :half_dim].float().contiguous()
-
-
 # --- INT8 quantization. ---
-def int8_quant_per_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-row INT8 symmetric quant matching the runtime W8A8C16 activation path.
-
-    Rounds to int8 through fp16 to match the device rounding; returns the
-    per-row dequant scale (``1 / scale_quant``).
-    """
-    rows = x.float().reshape(-1, x.shape[-1])
-    amax = rows.abs().amax(dim=-1, keepdim=True).clamp_min(INT8_AMAX_EPS)
-    scale_quant = INT8_SCALE_MAX / amax
-    scaled = rows * scale_quant
-    out_i8 = torch.round(scaled).to(torch.int32).to(torch.float16).to(torch.int8)
-    scale_dequant = 1.0 / scale_quant
-    return out_i8.reshape_as(x), scale_dequant.reshape(*x.shape[:-1], 1)
-
-
-def quant_w_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-output-channel INT8 quant on the last axis."""
-    amax = w.float().abs().amax(dim=-1).clamp_min(INT8_AMAX_EPS)
-    scale_quant = INT8_SCALE_MAX / amax
-    scaled = w.float() * scale_quant.unsqueeze(-1)
-    w_i8 = torch.round(scaled).to(torch.int32).to(torch.float16).to(torch.int8)
-    return w_i8, (1.0 / scale_quant).float()
 
 
 # --- FRACTAL_NZ weight packing. ---
