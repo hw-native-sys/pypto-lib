@@ -138,7 +138,12 @@ one and does not perform same-state replay observation.
 
 Graph compilation requires a PyPTO version containing the boundary alias and
 run-invariant resource-query fixes in [PyPTO #3560](https://github.com/hw-native-sys/pypto/pull/3560).
+Layer Graphs require [PyPTO #3671](https://github.com/hw-native-sys/pypto/pull/3671)
+(commit `67328872` or later) and its pinned runtime.
 The attention launch retains its full-cohort hard-syncall requirement.
+
+Use `--layer-graph --layer-golden` to validate the shared one/two-layer stack
+against the independent Torch output and KV goldens with Graph scheduling.
 
 The default single-layer golden also checks KV writeback. Appended tokens use
 BF16 relative precision (`rtol=1/128`, no outliers); cache bytes outside the
