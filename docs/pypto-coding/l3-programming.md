@@ -43,7 +43,7 @@ def l3_allreduce(
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        allreduce(inputs[r], outputs[r], data, signal, r, device=r)
+        allreduce(inputs[r], data, signal, outputs[r], r, device=r)
 ```
 
 Three rules follow from that loop:
