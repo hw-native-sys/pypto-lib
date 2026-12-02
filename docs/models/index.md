@@ -14,6 +14,7 @@ tracked runnable set.
 | [deepseek_v4_1_flash](deepseek_v4_1_flash/index.md) | A5 prefill and decode with full attention weights on each rank, configurable prefill CP and MoE EP, independently sharded LM head, and DSpark | No model-specific job |
 | [glm5_3_flash](glm5_3_flash/index.md) | W8A8 prefill and decode on A2/A3 at TP8/EP8 or TP16/EP16, with hybrid KDA and NoPE-MLA attention, MoE, MTP, and a vision encoder | No model-specific job |
 | [qwen3_8_27b](qwen3_8_27b/index.md) | W8A8 Gated DeltaNet block with checkpoint-compatible projections and per-request convolution and recurrent state for packed prefill | No model-specific job |
+| [qwen3_8_27b_2](qwen3_8_27b_2/index.md) | Single-device 64-layer A8W8 text decoder | No model-specific job |
 
 Each page covers that directory's deployment configuration and how its files
 compose. The Qwen3-14B and V4-Flash MTP pages also carry the optimization

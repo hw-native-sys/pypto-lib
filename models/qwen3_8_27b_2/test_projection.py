@@ -13,8 +13,8 @@ from pypto.pypto_core import passes
 from pypto.runtime import ExecutionMode, RunConfig
 
 from models.qwen3_5_0_8b.capture import CaptureWorker, Resident
-from models.qwen3_8_27b.model import panel_weight
-from models.qwen3_8_27b.projection import HIDDEN, ROW_TILE, quantized_projection
+from models.qwen3_8_27b_2.model import panel_weight
+from models.qwen3_8_27b_2.projection import HIDDEN, ROW_TILE, quantized_projection
 
 COLUMNS = 128
 project = quantized_projection(HIDDEN, COLUMNS)

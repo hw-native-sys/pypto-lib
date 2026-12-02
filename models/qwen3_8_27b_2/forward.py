@@ -9,10 +9,10 @@
 """Compiled text forward over the 64 mixed-precision Qwen3.8-27B decoder layers."""
 import pypto.language as pl
 
-from models.qwen3_8_27b.attention import attention_rows
+from models.qwen3_8_27b_2.attention import attention_rows
 from models.qwen3_5_0_8b.forward import greedy
-from models.qwen3_8_27b.projection import HIDDEN, RMS_TILE, ROW_TILE, build_mlp, build_norm, projection, quantized_projection
-from models.qwen3_8_27b.recurrent import gdn_sequence
+from models.qwen3_8_27b_2.projection import HIDDEN, RMS_TILE, ROW_TILE, build_mlp, build_norm, projection, quantized_projection
+from models.qwen3_8_27b_2.recurrent import gdn_sequence
 
 # Dynamic shape variables.
 CAPACITY = pl.dynamic("capacity")

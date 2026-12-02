@@ -14,7 +14,7 @@ import torch
 
 from models.qwen3_5_0_8b.model import Model as ResidentModel
 from models.qwen3_8_27b.config import QWEN3_8_27B as CONFIG
-from models.qwen3_8_27b.forward import clear_owner, fork_owner, forward, prefill
+from models.qwen3_8_27b_2.forward import clear_owner, fork_owner, forward, prefill
 from models.qwen3_8_27b.weights import load_text_weights
 
 
