@@ -110,7 +110,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
 #ifdef RESIDENT_PROFILE
     const uint64_t poll_begin = get_sys_cnt();
 #endif
-    const uint64_t deadline = get_sys_cnt() + 8000000;
+    const uint64_t deadline = get_sys_cnt() + 100000000ULL;
     if (tight) {
         if (role == 1 && worker < 2 * (tp - 1)) {
             const int shard = worker / (tp - 1);
@@ -174,7 +174,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
                     WirePanel<Wire, Columns> tile;
                     TASSIGN(tile, row * Bank::Bytes + (1 + peer) * Bank::PanelBytes);
                     RowGM<Wire, Columns> source(peer_data + row * pitch + col);
-                    TLOAD<TLoadL2Hint::NotAllocDrop>(tile, source);
+                    TLOAD<TLoadL2Hint::NotAllocKeep>(tile, source);
                 }
 #ifdef RESIDENT_PROFILE
                 issues += get_sys_cnt() - load_begin;
@@ -196,7 +196,7 @@ __aicore__ uint64_t post_and_collapse(__gm__ int64_t* args, int role, __gm__ uin
         Bank bank(tp, row * Bank::Bytes);
         auto *panel = inbox + ((lane * tp) * total_rows + first + row) * pitch + col;
         PeerRows view(panel, {tp, Columns}, {tp, total_rows * pitch});
-        TLOAD<TLoadL2Hint::NotAllocDrop>(bank.remote, view);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(bank.remote, view);
     }
 #endif
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);

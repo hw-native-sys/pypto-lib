@@ -29,7 +29,7 @@ constexpr int SecondVectorEventOffset = 16;
 __aicore__ inline bool await(uint64_t address, uint32_t expected)
 {
     auto* counter = reinterpret_cast<__gm__ uint32_t*>(address);
-    const auto deadline = get_sys_cnt() + 8000000;
+    const auto deadline = get_sys_cnt() + 100000000ULL;
     while (get_sys_cnt() < deadline) {
         if (static_cast<uint32_t>(__builtin_cce_ld_dev(counter, 0)) >= expected) return true;
     }

@@ -195,7 +195,7 @@ struct PanelWork {
             Bank bank(panel.peers, Base + row * Bank::Bytes);
             PeerGM source(panel.inbox + (panel.slot * panel.peers * RankRows + First + row) * Width + column,
                           {panel.peers, Columns}, {panel.peers, RankRows * Width});
-            TLOAD<TLoadL2Hint::NotAllocDrop>(bank.remote, source);
+            TLOAD<TLoadL2Hint::NotAllocKeep>(bank.remote, source);
         }
     }
 
@@ -285,6 +285,8 @@ __aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
         second.load_local();
         second.preload_gain();
         acquire();
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
         first.load_remote();
         second.load_remote();
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -309,6 +311,8 @@ __aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
         }
     } else {
         acquire();
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
         first.load_remote();
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -431,7 +435,7 @@ struct FusedPanelWork {
             TASSIGN(remote, RemoteOff + row * RemoteRowBytes);
             PeerGM source(panel.inbox + (panel.slot * panel.peers * rank_rows + first + row) * Width + column,
                           {panel.peers, Columns}, {panel.peers, rank_rows * Width});
-            TLOAD<TLoadL2Hint::NotAllocDrop>(remote, source);
+            TLOAD<TLoadL2Hint::NotAllocKeep>(remote, source);
         }
     }
 
@@ -570,6 +574,8 @@ __aicore__ __attribute__((noinline)) void run_fused(const MeshPanel& panel, int 
     work.load_local();
     work.preload_gain();
     acquire();
+    set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
     work.load_remote();
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);

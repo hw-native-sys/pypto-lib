@@ -31,7 +31,7 @@ __aicore__ inline bool long_scan_eligible(const __gm__ SourceArgs& args)
     if (args.rows != ScanRows || args.fine.ranks != MaxRanks || args.coarse.ranks != MaxRanks) return false;
     auto* scan = pointer<int64_t>(args.scan);
     if (scan[15] != 2 || scan[19] != MaxRanks || scan[11] != 128 / args.ratio) return false;
-    const int anchor = pointer<int32_t>(args.request)[0];
+    const int anchor = ::dsv41::load_device_i32(pointer<int32_t>(args.request));
     return anchor >= LongAnchorMin && anchor <= LongAnchorMax;
 }
 
@@ -40,18 +40,18 @@ struct LongScan {
     bool planned;
 
     __aicore__ inline LongScan(__gm__ int64_t* scan, int scan_row)
-        : anchor(phase2_data<int32_t>(scan, 5)[0]), length(0), row(scan_row), rank_first(0), blocks(0), tiles(0),
-          planned(false)
+        : anchor(::dsv41::load_device_i32(phase2_data<int32_t>(scan, 5))), length(0), row(scan_row), rank_first(0),
+          blocks(0), tiles(0), planned(false)
     {
         auto* request = phase2_data<int32_t>(scan, 5);
-        if (row >= request[1]) return;
+        if (row >= ::dsv41::load_device_i32(request + 1)) return;
         length = (anchor + row + 1) / static_cast<int>(scan[14]);
         rank_first = (static_cast<int>(scan[10]) + row) % MaxRanks;
         int limit = (length + Coarse - 1) / Coarse;
         if (scan[16]) {
             auto* plan = phase2_data<int32_t>(scan, 6) + row * (Pool + 16);
-            planned = plan[Pool] == 0;
-            limit = plan[Pool + 1];
+            planned = ::dsv41::load_device_i32(plan + Pool) == 0;
+            limit = ::dsv41::load_device_i32(plan + Pool + 1);
         }
         blocks = limit > rank_first ? (limit - rank_first + MaxRanks - 1) / MaxRanks : 0;
         tiles = (blocks + LongKeys / Coarse - 1) / (LongKeys / Coarse);
@@ -73,7 +73,9 @@ __aicore__ inline void plan_long_scan(__gm__ int64_t* packet, int row)
     auto* pool = phase2_data<int32_t>(packet, 0) + row * Pool;
     auto* request = phase2_data<int32_t>(packet, 1);
     auto* out = phase2_data<int32_t>(packet, 3) + row * PlanStride;
-    const int blocks = row < request[1] ? (request[0] + row + Coarse) / Coarse : 0;
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    const int blocks = row < req_width ? (req_anchor + row + Coarse) / Coarse : 0;
     WordTile<Pool> ids;
     WordTile<16> meta;
     TASSIGN(ids, 0);
@@ -838,7 +840,7 @@ __aicore__ inline void map_long_fine(__gm__ int64_t* args, int row, WordTile<Top
     auto* request = phase2_data<int32_t>(args, 1);
     auto* pages = phase2_data<int32_t>(args, 2);
     const int page_rows = args[9], page_count = args[10];
-    const int anchor = request[0];
+    const int anchor = ::dsv41::load_device_i32(request);
     if (page_count <= PageCapacity && page_count > 0) {
 #ifdef DSPARK_RESIDENT_RETIRE_LONG_SCORES
         PtoSetWaitFlag<PIPE_V, PIPE_S>();
@@ -1026,7 +1028,9 @@ __aicore__ inline void merge_long_pool(__gm__ int64_t* args, const __gm__ Mesh& 
     auto* output = phase2_data<int32_t>(args, 3) + row * Keep;
     WordTile<Keep> result;
     TASSIGN(result, SelectedUb);
-    if (row < request[1]) {
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    if (row < req_width) {
         ScoreSort sort;
         TEXPANDS(sort.records, 0xffffffffu);
         PtoSetWaitFlag<PIPE_V, PIPE_MTE2>();
@@ -1039,7 +1043,7 @@ __aicore__ inline void merge_long_pool(__gm__ int64_t* args, const __gm__ Mesh& 
         }
         PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
         bool dense = false;
-        const int blocks = (request[0] + row + Coarse) / Coarse;
+        const int blocks = (req_anchor + row + Coarse) / Coarse;
         if (blocks > 0 && blocks <= Keep + 1) {
             WordTile<8> summary;
             TASSIGN(summary, SelectedUb + Keep * sizeof(int32_t));

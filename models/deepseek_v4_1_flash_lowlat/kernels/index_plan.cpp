@@ -22,7 +22,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* request = phase2_data<int32_t>(args, 1);
     auto* pages = phase2_data<int32_t>(args, 2);
     auto* out = phase2_data<int32_t>(args, 3) + row * (Pool + 16);
-    int length = row < request[1] ? request[0] + row + 1 : 0;
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    int length = row < req_width ? req_anchor + row + 1 : 0;
     if (length < 0) length = 0;
     int blocks = (length + 7) / 8;
     int count = 0;
@@ -52,7 +54,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         plan.SetValue(count++, id);
     }
     identity = identity && count == blocks;
-    int committed_pages = (request[0] + page_rows - 1) / page_rows;
+    int committed_pages = (req_anchor + page_rows - 1) / page_rows;
     if (committed_pages > page_count) identity = false;
     for (int page = 0; identity && page < committed_pages; ++page) {
         identity = pages[page] >= 0 && pages[page] < history / page_rows;

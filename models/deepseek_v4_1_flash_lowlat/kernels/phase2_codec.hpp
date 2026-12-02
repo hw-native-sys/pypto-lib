@@ -23,6 +23,16 @@ __aicore__ inline __gm__ T* phase2_data(__gm__ int64_t* args, int i)
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
+__aicore__ inline int32_t load_device_i32(__gm__ const int32_t* ptr)
+{
+#if defined(__CCE_AICORE__) && !defined(__CPU_SIM) && !defined(__COSTMODEL)
+    auto* word = reinterpret_cast<__gm__ uint32_t*>(const_cast<__gm__ int32_t*>(ptr));
+    return static_cast<int32_t>(__builtin_cce_ld_dev(word, 0));
+#else
+    return *ptr;
+#endif
+}
+
 __aicore__ inline uint32_t float_bits(float value)
 {
     union { float f; uint32_t u; } cast{value};

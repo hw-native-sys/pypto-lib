@@ -57,7 +57,7 @@ struct Lookahead {
         const auto started = get_sys_cnt();
         if (upload_flag) {
             auto *notice = reinterpret_cast<__gm__ uint32_t *>(upload_flag);
-            const auto deadline = started + 8000000;
+            const auto deadline = started + 100000000ULL;
             while (true) {
                 dcci(notice, SINGLE_CACHE_LINE);
                 if (*reinterpret_cast<__gm__ volatile uint32_t *>(notice) == upload_ticket) break;
@@ -520,20 +520,13 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
     else resident::join();
     const int active = route_count(lane);
     if (full && active == 0) {
+        __gm__ bfloat16_t *wire = nullptr;
 #ifdef __DAV_VEC__
         if constexpr (resident::MeshSelfSlot) {
-            if (role == 1) {
-                auto *post = stage_args(mesh_post);
-                const int slot = resident::mesh_slot(post, resident::mesh_expected(post));
-                const int64_t original = args[Wire];
-                args[Wire] = post[18 + slot];
-                shared_only(lane, role);
-                args[Wire] = original;
-                return;
-            }
+            if (role == 1) wire = resident::mesh_wire<MeshRows>(mesh_post);
         }
 #endif
-        shared_only(lane, role);
+        shared_only(lane, role, wire);
         return;
     }
     const bool split = launch.split_k_w13 && splitk::run(lane);

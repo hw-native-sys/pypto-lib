@@ -47,7 +47,7 @@ __aicore__ inline void copy_words(__gm__ T* dst, __gm__ const T* src, int size)
 
 __aicore__ inline int choose_token(__gm__ int32_t* ids, __gm__ int32_t* state, int row)
 {
-    if (row >= 0) return ids[row];
-    return row == -1 ? state[Previous1] : state[Previous2];
+    if (row >= 0) return ::dsv41::load_device_i32(ids + row);
+    return ::dsv41::load_device_i32(state + (row == -1 ? Previous1 : Previous2));
 }
 }  // namespace dsv41

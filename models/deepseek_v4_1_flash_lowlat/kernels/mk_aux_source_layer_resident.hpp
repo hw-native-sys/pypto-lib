@@ -350,8 +350,9 @@ __aicore__ inline void select_coalesced(__gm__ int64_t* args, int row, int lengt
     }
     CoalescedKeys keys{
         phase2_data<uint8_t>(args, 3), phase2_data<int32_t>(args, 4), plan,
-        static_cast<int>(args[11]), static_cast<int>(args[12]), static_cast<int>(args[13]), request[0],
-        static_cast<int>(args[14]), row, length, args[16] && plan[Pool] == 0,
+        static_cast<int>(args[11]), static_cast<int>(args[12]), static_cast<int>(args[13]),
+        ::dsv41::load_device_i32(request),
+        static_cast<int>(args[14]), row, length, args[16] && ::dsv41::load_device_i32(plan + Pool) == 0,
     };
     int logical[StagingLanes][TokenTile];
     int logical_block[StagingLanes][BlocksPerTile];
@@ -421,7 +422,9 @@ __aicore__ inline void run_coalesced(__gm__ int64_t* args
     int rank = args[10];
     int ratio = args[14], mode = args[15];
     int row = get_block_idx();
-    if (row >= request[1] || (mode == 1 && row % static_cast<int>(args[19]) != rank)) {
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    if (row >= req_width || (mode == 1 && row % static_cast<int>(args[19]) != rank)) {
 #ifdef __DAV_VEC__
         select_coalesced(args, row, 0, 0, 0, 1
                          , finest
@@ -429,13 +432,13 @@ __aicore__ inline void run_coalesced(__gm__ int64_t* args
 #endif
         return;
     }
-    int length = (request[0] + row + 1) / ratio;
+    int length = (req_anchor + row + 1) / ratio;
     if (length < 0) length = 0;
     // Rotate the surplus tail across rank-local token rows.
     int begin = mode == 2 ? (rank + row) % static_cast<int>(args[19]) : 0;
     int stride = mode == 2 ? static_cast<int>(args[19]) : 1;
     int blocks = (length + Coarse - 1) / Coarse;
-    if (args[16]) blocks = phase2_data<int32_t>(args, 6)[row * (Pool + 16) + Pool + 1];
+    if (args[16]) blocks = ::dsv41::load_device_i32(phase2_data<int32_t>(args, 6) + row * (Pool + 16) + Pool + 1);
 #ifdef __DAV_CUBE__
     score_tiles(args, row, begin, blocks, stride);
 #elif defined(__DAV_VEC__)
@@ -952,9 +955,11 @@ __aicore__ inline void publish_source_rows(const __gm__ SourceArgs& args, int bl
 {
     auto* publish = pointer<int64_t>(args.publish);
     const auto* request = phase2_data<int32_t>(publish, 4);
-    const int active = request[1] < args.rows ? request[1] : args.rows;
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    const int active = req_width < args.rows ? req_width : args.rows;
     const int ratio = args.ratio;
-    const int first = ratio == 2 && (request[0] & 1) == 0 ? 1 : 0;
+    const int first = ratio == 2 && (req_anchor & 1) == 0 ? 1 : 0;
     if (role() == 1) {
         if (block < active && block >= first && (block - first) % ratio == 0)
             source_pack::prescan::pack_index_row(publish, block);
@@ -1118,7 +1123,9 @@ __aicore__ inline void merge_bitmap(__gm__ int64_t* args, const __gm__ Mesh& mes
     WordTile<Keep> result;
     TASSIGN(result, MaxRanks * Words * sizeof(uint32_t));
     TEXPANDS(result, -1);
-    if (row < request[1]) {
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    if (row < req_width) {
         BitmapInput<Words> gathered;
         TASSIGN(gathered, 0);
         using Mask = Tile<TileType::Vec, uint32_t, 1, Words>;
@@ -1139,7 +1146,7 @@ __aicore__ inline void merge_bitmap(__gm__ int64_t* args, const __gm__ Mesh& mes
         TASSIGN(bits, 0);
         auto* pages = phase2_data<int32_t>(args, 2);
         const int page_rows = args[9], page_count = args[10], history = args[11], ratio = args[12];
-        const int anchor = request[0];
+        const int anchor = req_anchor;
         int count = 0;
         for (int word = 0; word < Words && count < Keep; ++word) {
             uint32_t remaining = bits.GetValue(word);
@@ -1152,7 +1159,7 @@ __aicore__ inline void merge_bitmap(__gm__ int64_t* args, const __gm__ Mesh& mes
             }
         }
     }
-    if constexpr (Keep == 512) canonicalize_first_c1a_row(result, args, request[0], row);
+    if constexpr (Keep == 512) canonicalize_first_c1a_row(result, args, req_anchor, row);
     set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -1210,7 +1217,9 @@ __aicore__ inline void merge_compact(__gm__ int64_t* args, const __gm__ Mesh& me
     TASSIGN(result, 8 * Bytes);
     TASSIGN(sort_keys, 8 * Bytes + Keep * sizeof(int32_t));
     TEXPANDS(result, -1);
-    if (row < request[1]) {
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    if (row < req_width) {
         auto* inbox = pointer<int32_t>(mesh.inbox) + mesh.phase * mesh.ranks * rows * 2 * Keep;
         WordTile<2 * Prefix> input;
         TASSIGN(input, mesh.rank * 2 * Prefix * sizeof(int32_t));
@@ -1255,13 +1264,13 @@ __aicore__ inline void merge_compact(__gm__ int64_t* args, const __gm__ Mesh& me
                 set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 map_selected<Keep>(result.data(), table.data(), Keep, page_rows, page_count,
-                                   args[11], args[12], request[0], row);
+                                   args[11], args[12], req_anchor, row);
             } else {
                 set_flag(PIPE_V, PIPE_S, EVENT_ID0);
                 wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
                 auto* selected = (__ubuf__ int32_t*)result.data();
                 for (int i = 0; i < Keep && selected[i] >= 0; ++i)
-                    selected[i] = physical_key(selected[i], request[0], args[12], row,
+                    selected[i] = physical_key(selected[i], req_anchor, args[12], row,
                                                page_rows, pages, page_count, args[11]);
                 set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
                 wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
@@ -1269,7 +1278,7 @@ __aicore__ inline void merge_compact(__gm__ int64_t* args, const __gm__ Mesh& me
         }
     }
     if constexpr (Keep == 512) {
-        canonicalize_first_c1a_row(result, args, request[0], row);
+        canonicalize_first_c1a_row(result, args, req_anchor, row);
         PtoSetWaitFlag<PIPE_S, PIPE_MTE3>();
     }
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -1347,7 +1356,7 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
             source_scan::plan_long_scan(packet, block);
         } else {
             source_plan::mk_aux_source_plan(packet);
-            if (pointer<int32_t>(args.request)[0] < 1153) certify_bitmap_plan(packet, block);
+            if (::dsv41::load_device_i32(pointer<int32_t>(args.request)) < 1153) certify_bitmap_plan(packet, block);
         }
     }
 #endif
@@ -1355,7 +1364,7 @@ __aicore__ inline void run_source_layer(const __gm__ SourceArgs& args)
 #if defined(__DAV_VEC__)
     const bool reindex_mask = args.reindex != 0 && args.rows <= M && args.coarse_enabled == 0;
     const int blocks = reindex_mask ? compact_peer_blocks(args) : 0;
-    const int anchor = reindex_mask ? pointer<int32_t>(args.request)[0] : -1;
+    const int anchor = reindex_mask ? ::dsv41::load_device_i32(pointer<int32_t>(args.request)) : -1;
     const bool fine_bits = blocks > 0 && anchor >= 0 && anchor < 1153 && fine_bitmap_eligible(args, anchor);
 #endif
     if (long_scan) {

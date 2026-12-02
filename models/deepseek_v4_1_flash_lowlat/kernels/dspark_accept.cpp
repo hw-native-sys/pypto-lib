@@ -80,38 +80,43 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* query_sin = phase2_data<float>(args, 19);
     int capacity = args[20];
     bool draft_enabled = args[21] != 0;
-    int pos = request[0];
-    int width = request[1];
+    int pos = ::dsv41::load_device_i32(request);
+    int width = ::dsv41::load_device_i32(request + 1);
     int next_token = 0;
     int accepted = 0;
     bool terminal = false;
-    const bool prefill = control[Prefill] == 1;
-    bool valid = width > 0 && state[Valid] == 1 && state[Generation] == control[Expected] &&
-                 state[Position] == pos;
+    const bool prefill = ::dsv41::load_device_i32(control + Prefill) == 1;
+    const int state_valid = ::dsv41::load_device_i32(state + Valid);
+    const int state_gen = ::dsv41::load_device_i32(state + Generation);
+    const int state_pos = ::dsv41::load_device_i32(state + Position);
+    const int state_limit = ::dsv41::load_device_i32(state + Limit);
+    bool valid = width > 0 && state_valid == 1 && state_gen == ::dsv41::load_device_i32(control + Expected) &&
+                 state_pos == pos;
     if (valid) {
         int match = prefill ? width - 1 : 0;
-        int eos = control[Eos];
-        while (ids[match] != eos && match + 1 < width && sampled[match * 16] == ids[match + 1]) ++match;
+        int eos = ::dsv41::load_device_i32(control + Eos);
+        while (::dsv41::load_device_i32(ids + match) != eos && match + 1 < width &&
+               ::dsv41::load_device_i32(sampled + match * 16) == ::dsv41::load_device_i32(ids + match + 1)) ++match;
         accepted = match + 1;
-        next_token = sampled[match * 16];
-        int prev2 = state[Previous2];
-        int prev1 = state[Previous1];
+        next_token = ::dsv41::load_device_i32(sampled + match * 16);
+        int prev2 = ::dsv41::load_device_i32(state + Previous2);
+        int prev1 = ::dsv41::load_device_i32(state + Previous1);
         for (int row = 0; row < accepted; ++row) {
             prev2 = prev1;
-            prev1 = ids[row];
+            prev1 = ::dsv41::load_device_i32(ids + row);
         }
         state[Previous1] = prev1;
         state[Previous2] = prev2;
         state[Position] = pos + accepted;
         state[Count] = 0;
         state[Anchor] = next_token;
-        terminal = prev1 == eos || next_token == eos || pos + accepted >= min_int(state[Limit], capacity);
+        terminal = prev1 == eos || next_token == eos || pos + accepted >= min_int(state_limit, capacity);
         if (terminal && !prefill) state[Valid] = 0;
         flush_row(reinterpret_cast<__gm__ uint8_t*>(state), 8 * sizeof(int32_t));
     }
     int next = pos + accepted;
-    bool can_draft = !prefill && valid && !terminal && !control[AnchorOnly] && draft_enabled &&
-                     next + Spec < min_int(state[Limit], capacity);
+    bool can_draft = !prefill && valid && !terminal && !::dsv41::load_device_i32(control + AnchorOnly) && draft_enabled &&
+                     next + Spec < min_int(state_limit, capacity);
     const bool seed_draft = draft_enabled && prefill && valid;
     const bool publish_context = can_draft || seed_draft;
     acceptance[Accepted] = accepted;

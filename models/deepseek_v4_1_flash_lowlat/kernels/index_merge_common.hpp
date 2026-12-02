@@ -308,11 +308,13 @@ __aicore__ inline void merge(
 
     int count = 0;
     bool heapified = false;
-    if (row < request[1]) {
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    if (row < req_width) {
         bool sorted = true;
         bool dense = false;
         if constexpr (Keep == DenseKeep) {
-            if ((sources == 2 || sources == 4 || sources == 8) && request[0] / ratio > Keep) {
+            if ((sources == 2 || sources == 4 || sources == 8) && req_anchor / ratio > Keep) {
                 select_dense(input, row, rows, sources, result, local, owner, ready);
                 int lower = 0, upper = Keep;
                 while (lower < upper) {
@@ -382,7 +384,7 @@ __aicore__ inline void merge(
             wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
         }
         if (physical && count > 0) {
-            const int anchor = request[0];
+            const int anchor = req_anchor;
             if ((page_rows == 64 || page_rows == 128) && page_count <= PageCapacity && page_count > 0) {
                 PageTile table(page_count);
                 TASSIGN(table, 8 * Keep * sizeof(int32_t));

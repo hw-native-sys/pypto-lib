@@ -14,6 +14,7 @@
 namespace resident_state {
 namespace dsv41 {
 using ::dsv41::flush_row;
+using ::dsv41::load_device_i32;
 using ::dsv41::phase2_data;
 }
 #include "dspark_state.hpp"
@@ -46,12 +47,19 @@ __aicore__ inline void prepare_host_staged(__gm__ int64_t *args)
     auto *cmp_sin = phase2_data<float>(args, 18);
     const int rows = args[20];
     const int capacity = args[21];
-    const bool valid = state[Valid] == 1 && state[Generation] == control[Expected] &&
-                       state[Position] >= 0 && state[Position] < state[Limit] && state[Position] < capacity;
-    const int pos = valid ? state[Position] : 0;
-    const int limit = min_int(state[Limit], capacity);
-    const int drafts = min_int(min_int(Spec, max_int(0, state[Count])), rows - 1);
-    const int width = valid ? (control[AnchorOnly] ? 1 : 1 + min_int(drafts, limit - pos - 1)) : 0;
+    const int state_valid = ::dsv41::load_device_i32(state + Valid);
+    const int state_gen = ::dsv41::load_device_i32(state + Generation);
+    const int state_pos = ::dsv41::load_device_i32(state + Position);
+    const int state_limit = ::dsv41::load_device_i32(state + Limit);
+    const int state_count = ::dsv41::load_device_i32(state + Count);
+    const int ctrl_expected = ::dsv41::load_device_i32(control + Expected);
+    const int ctrl_anchor_only = ::dsv41::load_device_i32(control + AnchorOnly);
+    const bool valid = state_valid == 1 && state_gen == ctrl_expected &&
+                       state_pos >= 0 && state_pos < state_limit && state_pos < capacity;
+    const int pos = valid ? state_pos : 0;
+    const int limit = min_int(state_limit, capacity);
+    const int drafts = min_int(min_int(Spec, max_int(0, state_count)), rows - 1);
+    const int width = valid ? (ctrl_anchor_only ? 1 : 1 + min_int(drafts, limit - pos - 1)) : 0;
     const int block = get_block_idx(args);
     if (block == 0) {
         WindowRow indices, keys;

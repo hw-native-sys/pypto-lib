@@ -20,8 +20,8 @@ inline constexpr int MeshGuardRows = 0;
 __aicore__ inline int mesh_expected(__gm__ int64_t *post)
 {
     auto *base = mesh_data<int32_t>(post, 6);
-    dcci(base, SINGLE_CACHE_LINE);
-    return base[0] + post[14];
+    return static_cast<int32_t>(__builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t *>(base), 0)) +
+           static_cast<int>(post[14]);
 }
 
 __aicore__ inline int mesh_slot(__gm__ int64_t *post, int expected)
@@ -50,7 +50,7 @@ struct AcquireShard {
 
     __aicore__ __attribute__((noinline)) void operator()() const
     {
-        const uint64_t deadline = get_sys_cnt() + 8000000;
+        const uint64_t deadline = get_sys_cnt() + 100000000ULL;
         unsigned pending = ((1u << peers) - 1u) & ~(1u << rank);
         while (pending != 0 && get_sys_cnt() < deadline) {
             for (int peer = 0; peer < peers; ++peer) {

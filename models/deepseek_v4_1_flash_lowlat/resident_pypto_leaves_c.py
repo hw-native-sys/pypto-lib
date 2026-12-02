@@ -245,7 +245,7 @@ def draft_context_gather(
     shard_column: pl.Scalar[pl.INDEX],
     is_owner: pl.Scalar[pl.BOOL],
 ):
-    shard = pl.tile.load(source, [0, 0], [6, 640], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_DROP)
+    shard = pl.tile.load(source, [0, 0], [6, 640], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
     destination = pl.tile.store(shard, [0, shard_column], destination)

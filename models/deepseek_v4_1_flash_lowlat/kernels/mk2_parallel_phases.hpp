@@ -181,7 +181,7 @@ __aicore__ inline int route_count(Lane& lane)
     return *counts;
 }
 
-__aicore__ inline void shared_only(Lane& lane, int role)
+__aicore__ inline void shared_only(Lane& lane, int role, __gm__ bfloat16_t* wire = nullptr)
 {
     constexpr int Columns = Width / Clusters;
     constexpr int FloatBytes = M * Columns * sizeof(float);
@@ -221,7 +221,8 @@ __aicore__ inline void shared_only(Lane& lane, int role)
         TASSIGN(value, 0);
         TASSIGN(packed, FloatBytes);
         wait_intra_block(PIPE_S, Ready);
-        GM<bfloat16_t, Rows, Columns> dst(data<bfloat16_t>(a, Wire) + col, {Rows, Columns}, {Rows, Width});
+        __gm__ bfloat16_t* wire_base = wire ? wire : data<bfloat16_t>(a, Wire);
+        GM<bfloat16_t, Rows, Columns> dst(wire_base + col, {Rows, Columns}, {Rows, Width});
         TCVT(packed, value, RoundMode::CAST_RINT);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

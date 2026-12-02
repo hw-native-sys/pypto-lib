@@ -71,8 +71,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int history = args[8];
     int per_source = history + M;
     int pages_per_source = args[9];
-    int pos = request[0];
-    int accepted = acceptance[Accepted];
+    int pos = ::dsv41::load_device_i32(request);
+    int accepted = ::dsv41::load_device_i32(acceptance + Accepted);
     const int workers = get_block_num(args);
     for (int job = get_block_idx(args); job < TargetLayers + 4 * accepted; job += workers) {
         if (job < TargetLayers) {

@@ -175,7 +175,7 @@ enum class PadValue { Null };
 enum class CompactMode { Null };
 enum class RoundMode { CAST_ROUND, CAST_RINT };
 enum class SaturationMode { OFF };
-enum class TLoadL2Hint { NotAllocDrop };
+enum class TLoadL2Hint { NotAllocKeep, NotAllocDrop };
 enum class TStoreL2Hint { NotAllocClean };
 
 template <int64_t... Sizes>

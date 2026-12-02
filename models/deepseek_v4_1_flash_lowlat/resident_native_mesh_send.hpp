@@ -62,36 +62,20 @@ __aicore__ __attribute__((noinline)) void send_resident_shard(
     __gm__ float* target, __gm__ float* source, __gm__ int32_t* flag, int count, int epoch)
 {
     constexpr int MaxRows = 3;
-    constexpr int SignalWords = 8;
-    static_assert(SignalWords < MeshSignalPitch);
+    constexpr uint8_t WtShare = 12;  // asc_store_l2_cache_mode::WT_SHARE_FIRST_VICTIM
     using Payload = Tile<TileType::Vec, float, MaxRows, MeshWireWords, BLayout::RowMajor, DYNAMIC, MeshWireWords>;
-    using Signal = Tile<TileType::Vec, int32_t, 1, SignalWords>;
     Payload ping(count);
-    Signal ready;
     TASSIGN(ping, 0);
-    TASSIGN(ready, MaxRows * MeshWireWords * sizeof(float));
     GM<float, DYNAMIC, MeshWireWords> src(source, {count, MeshWireWords}, {count, MeshWireWords});
-    GM<float, DYNAMIC, MeshWireWords> dst(target, {count, MeshWireWords}, {count, MeshWireWords});
-    GM<int32_t, 1, SignalWords> signal_dst(flag);
     TLOAD(ping, src);
-    auto* signal = (__ubuf__ int32_t*)ready.data();
-    signal[0] = epoch;
-    for (int word = 1; word < SignalWords; ++word) signal[word] = 0;
-    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
     set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    TSTORE<TStoreL2Hint::NotAllocClean>(dst, ping);
-    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    pto_copy_ubuf_to_gm_align_v2(
+        target, (__ubuf__ float*)ping.data(), 0, count, MeshWireWords * sizeof(float), WtShare,
+        MeshWireWords * sizeof(float), MeshWireWords * sizeof(float));
+    pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
-    // The scalar fence must complete before MTE3 can publish the peer epoch.
-    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
-    TSTORE<TStoreL2Hint::NotAllocClean>(signal_dst, ready);
-    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
-    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
-    dsb(DSB_DDR);
+    notify(flag, epoch);
 }
 
 }  // namespace
@@ -112,8 +96,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight, int pa
 #if defined(RESIDENT_FAST) && !defined(RESIDENT_DEVICE_EPOCH)
     const int epoch = args[13];
 #else
-    dcci(base, SINGLE_CACHE_LINE);
-    const int epoch = base[0] + static_cast<int>(args[9]);
+    const int epoch = static_cast<int32_t>(
+        __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t*>(base), 0)) + static_cast<int>(args[9]);
 #endif
     const int lane = (epoch - 1) % args[12];
 #ifdef RESIDENT_EVEN_SEND

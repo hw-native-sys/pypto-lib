@@ -269,18 +269,6 @@ __aicore__ __attribute__((noinline)) void run_segment(__gm__ const SegmentPacket
 
 namespace dsv41::aux {
 constexpr int AuxPayloadWords = 8192;
-constexpr int AuxSignalWords = 8;
-static_assert(AuxSignalWords * sizeof(int32_t) == 32 && SignalWords == 32);
-using AuxSignal = Tile<TileType::Vec, int32_t, 1, AuxSignalWords>;
-
-__aicore__ inline void stage_aux_signal(AuxSignal& signal, uint32_t epoch)
-{
-    TASSIGN(signal, AuxPayloadWords * sizeof(uint32_t));
-    auto* words = (__ubuf__ int32_t*)signal.data();
-    words[0] = static_cast<int32_t>(epoch);
-#pragma unroll
-    for (int word = 1; word < AuxSignalWords; ++word) words[word] = 0;
-}
 
 __aicore__ inline void retire_aux_stores()
 {
@@ -289,28 +277,14 @@ __aicore__ inline void retire_aux_stores()
     dsb(DSB_DDR);
 }
 
-__aicore__ inline void order_aux_signals()
-{
-    retire_aux_stores();
-    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID7);
-    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID7);
-}
-
-__aicore__ inline void store_aux_signal(AuxSignal& signal, __gm__ int32_t* flag)
-{
-    GM<int32_t, 1, AuxSignalWords> dst(flag);
-    TSTORE<TStoreL2Hint::NotAllocClean>(dst, signal);
-}
-
 // Pitches are in words on entry and in bytes in the DMA descriptors.
 __aicore__ __attribute__((noinline)) void send_aux_rows(
     __gm__ uint32_t* dst, __gm__ uint32_t* src, __gm__ int32_t* flag,
     uint32_t epoch, int rows, int words, int src_pitch, int dst_pitch)
 {
-    constexpr uint8_t Clean = static_cast<uint8_t>(TStoreL2Hint::NotAllocClean);
+    constexpr uint8_t WtShare = 12;  // asc_store_l2_cache_mode::WT_SHARE_FIRST_VICTIM
     constexpr uint8_t Load = static_cast<uint8_t>(TLoadL2Hint::NormalFirstVictim);
     Tile<TileType::Vec, uint32_t, 1, AuxPayloadWords> wire;
-    AuxSignal signal;
     TASSIGN(wire, 0);
     auto* ub = (__ubuf__ uint32_t*)wire.data();
     for (int col = 0; col < words; col += AuxPayloadWords) {
@@ -320,14 +294,14 @@ __aicore__ __attribute__((noinline)) void send_aux_rows(
         const int ub_pitch = (bytes + 31) & ~31;
         pto_copy_gm_to_ubuf_align_v2(
             ub, src + col, 0, rows, bytes, 0, 0, false, Load, src_pitch * sizeof(uint32_t), ub_pitch);
-        if (col == 0) stage_aux_signal(signal, epoch);
         PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE3>();
-        pto_copy_ubuf_to_gm_align_v2(dst + col, ub, 0, rows, bytes, Clean, dst_pitch * sizeof(uint32_t), ub_pitch);
+        pto_copy_ubuf_to_gm_align_v2(dst + col, ub, 0, rows, bytes, WtShare, dst_pitch * sizeof(uint32_t), ub_pitch);
         if (left > AuxPayloadWords) PtoSetWaitFlag<PIPE_MTE3, PIPE_MTE2>();
     }
-    order_aux_signals();
-    store_aux_signal(signal, flag);
-    retire_aux_stores();
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+    GM<int32_t, 1, 1> ready(flag);
+    pto::comm::TNOTIFY(ready, static_cast<int32_t>(epoch), pto::comm::NotifyOp::Set);
 }
 
 template <int SlotWords>

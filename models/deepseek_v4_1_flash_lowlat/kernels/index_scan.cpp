@@ -121,6 +121,9 @@ __aicore__ inline void score_tiles(
                  ReluPreMode::NormalRelu>(result, dot);
         }
         set_intra_block(PIPE_FIX, ScoresReady + slot + (second ? 16 : 0));
+        if constexpr (Keys == TokenTile) {
+            if (block + (Keys / Coarse) * stride < last) PtoSetWaitFlag<PIPE_FIX, PIPE_S>();
+        }
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
     }
@@ -318,8 +321,9 @@ __aicore__ inline void select_tiles(__gm__ int64_t* args, int row, int length, i
     }
     KeyPlan keys{
         phase2_data<uint8_t>(args, 3), phase2_data<int32_t>(args, 4), plan,
-        static_cast<int>(args[11]), static_cast<int>(args[12]), static_cast<int>(args[13]), request[0],
-        static_cast<int>(args[14]), row, length, args[16] && plan[Pool] == 0,
+        static_cast<int>(args[11]), static_cast<int>(args[12]), static_cast<int>(args[13]),
+        ::dsv41::load_device_i32(request),
+        static_cast<int>(args[14]), row, length, args[16] && ::dsv41::load_device_i32(plan + Pool) == 0,
     };
     int logical[StagingLanes][TokenTile];
     int logical_block[StagingLanes][BlocksPerTile];
@@ -385,19 +389,21 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int rank = args[10];
     int ratio = args[14], mode = args[15];
     int row = get_block_idx(args);
-    if (row >= request[1] || (mode == 1 && row % static_cast<int>(args[19]) != rank)) {
+    const int req_anchor = ::dsv41::load_device_i32(request);
+    const int req_width = ::dsv41::load_device_i32(request + 1);
+    if (row >= req_width || (mode == 1 && row % static_cast<int>(args[19]) != rank)) {
 #ifdef __DAV_VEC__
         select_tiles(args, row, 0, 0, 0, 1);
 #endif
         return;
     }
-    int length = (request[0] + row + 1) / ratio;
+    int length = (req_anchor + row + 1) / ratio;
     if (length < 0) length = 0;
     // Rotate the surplus tail across rank-local token rows.
     int begin = mode == 2 ? (rank + row) % static_cast<int>(args[19]) : 0;
     int stride = mode == 2 ? static_cast<int>(args[19]) : 1;
     int blocks = (length + Coarse - 1) / Coarse;
-    if (args[16]) blocks = phase2_data<int32_t>(args, 6)[row * (Pool + 16) + Pool + 1];
+    if (args[16]) blocks = ::dsv41::load_device_i32(phase2_data<int32_t>(args, 6) + row * (Pool + 16) + Pool + 1);
 #ifdef __DAV_CUBE__
     score_tiles(args, row, begin, blocks, stride);
 #elif defined(__DAV_VEC__)

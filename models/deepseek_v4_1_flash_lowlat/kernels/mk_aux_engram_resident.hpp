@@ -345,6 +345,7 @@ __aicore__ inline void apply(const __gm__ EngramArgs &a, Epoch epoch, int worker
     const int peer = worker % mesh.ranks;
     const int band = peer * Band;
     if (!wait_signal(mesh, value_flag(mesh, epoch.phase, peer, false), peer, epoch.number, false)) return;
+    PtoSetWaitFlag<PIPE_S, PIPE_MTE2>();
     auto* args = pointer<int64_t>(a.apply);
     auto* gates = dsv41::data<float>(args, 2) + row * Streams * 16;
     auto* value = reinterpret_cast<__gm__ bfloat16_t*>(payload_slot<ValueWords>(mesh, epoch.phase, peer)) + row * Band;
@@ -366,7 +367,7 @@ __aicore__ inline void apply(const __gm__ EngramArgs &a, Epoch epoch, int worker
                                          {Streams, Band}, {Streams, Width});
     dsv41::GM<bfloat16_t, 1, Band> wire(value);
     TLOAD(hidden, source);
-    TLOAD<TLoadL2Hint::NotAllocDrop>(payload, wire);
+    TLOAD<TLoadL2Hint::NotAllocKeep>(payload, wire);
     PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
     TCVT(decoded, payload, RoundMode::CAST_NONE);
 #ifdef DSPARK_RESIDENT_PYPTO_LEAVES

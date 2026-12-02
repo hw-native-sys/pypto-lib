@@ -45,8 +45,8 @@ __aicore__ int verify_token(
     __gm__ int32_t* state, __gm__ int32_t* pending, int width, int row)
 {
     if (row >= width) return 0;
-    if (row > 0) return pending[(row - 1) * 16];
-    return state[Anchor];
+    if (row > 0) return ::dsv41::load_device_i32(pending + (row - 1) * 16);
+    return ::dsv41::load_device_i32(state + Anchor);
 }
 
 using WindowRow = pto::Tile<pto::TileType::Vec, int32_t, 1, UnionCarrier>;
@@ -123,13 +123,20 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     int rows = args[20];
     int capacity = args[21];
 
-    bool valid = state[Valid] == 1 && state[Generation] == control[Expected] &&
-                 state[Position] >= 0 && state[Position] < state[Limit] && state[Position] < capacity;
-    int pos = valid ? state[Position] : 0;
-    int limit = min_int(state[Limit], capacity);
-    int drafts = min_int(min_int(Spec, max_int(0, state[Count])), rows - 1);
+    const int state_valid = ::dsv41::load_device_i32(state + Valid);
+    const int state_gen = ::dsv41::load_device_i32(state + Generation);
+    const int state_pos = ::dsv41::load_device_i32(state + Position);
+    const int state_limit = ::dsv41::load_device_i32(state + Limit);
+    const int state_count = ::dsv41::load_device_i32(state + Count);
+    const int ctrl_expected = ::dsv41::load_device_i32(control + Expected);
+    const int ctrl_anchor_only = ::dsv41::load_device_i32(control + AnchorOnly);
+    bool valid = state_valid == 1 && state_gen == ctrl_expected &&
+                 state_pos >= 0 && state_pos < state_limit && state_pos < capacity;
+    int pos = valid ? state_pos : 0;
+    int limit = min_int(state_limit, capacity);
+    int drafts = min_int(min_int(Spec, max_int(0, state_count)), rows - 1);
     int width = valid ? 1 + min_int(drafts, limit - pos - 1) : 0;
-    if (control[AnchorOnly] && valid) width = 1;
+    if (ctrl_anchor_only && valid) width = 1;
     const int block = get_block_idx(args);
     const int workers = get_block_num(args);
     WindowRow indices, keys;
@@ -188,7 +195,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
             int at = row - shift;
             int raw = at < 0 ? choose_token(pending, state, at) : verify_token(state, pending, width, at);
             blocked = blocked || pos + row < shift || raw < 0 || raw >= Vocab;
-            int token = blocked ? control[Pad] : token_map[raw];
+            int token = blocked ? ::dsv41::load_device_i32(control + Pad) : token_map[raw];
             products[shift] = token * multiplier[layer * 3 + shift];
         }
         int64_t rolling = products[0];

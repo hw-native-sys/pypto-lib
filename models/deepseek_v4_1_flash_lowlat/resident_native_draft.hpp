@@ -135,6 +135,7 @@ __aicore__ __attribute__((noinline)) void draft_exchange(const __gm__ DraftArgs 
     auto *slot = dsv41::aux::payload_slot<Words>(mesh, mesh.phase, peer);
     const bool local = peer == mesh.rank;
     if (!local && !dsv41::aux::wait_aux_peer(mesh, mesh.phase, peer, block)) return;
+    if (!local) PtoSetWaitFlag<PIPE_S, PIPE_MTE2>();
     auto *source = local ? own : reinterpret_cast<__gm__ bfloat16_t *>(dsv41::aux::peer_address(slot, mesh, peer));
 
 #ifdef DSPARK_RESIDENT_PYPTO_LEAVES
@@ -144,7 +145,7 @@ __aicore__ __attribute__((noinline)) void draft_exchange(const __gm__ DraftArgs 
     Tile<TileType::Vec, bfloat16_t, Rows, Shard> tile;
     TASSIGN(tile, 0);
     dsv41::GM<bfloat16_t, Rows, Shard> src(source, {Rows, Shard}, {Rows, Shard});
-    TLOAD<TLoadL2Hint::NotAllocDrop>(tile, src);
+    TLOAD<TLoadL2Hint::NotAllocKeep>(tile, src);
     PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE3>();
     dsv41::GM<bfloat16_t, Rows, Shard> dst(pointer<bfloat16_t>(a.main_full) + peer * Shard,
                                           {Rows, Shard}, {Rows, Width});
@@ -154,17 +155,18 @@ __aicore__ __attribute__((noinline)) void draft_exchange(const __gm__ DraftArgs 
         // One owner copies the complete shard to the rank-symmetric window
         // before any peer may load it.
 #ifndef DSPARK_RESIDENT_PYPTO_LEAVES
-        dsv41::GM<bfloat16_t, Rows, Shard> published(reinterpret_cast<__gm__ bfloat16_t *>(slot),
-                                                    {Rows, Shard}, {Rows, Shard});
-        TSTORE<TStoreL2Hint::NotAllocClean>(published, tile);
+        constexpr uint8_t WtShare = 12;  // asc_store_l2_cache_mode::WT_SHARE_FIRST_VICTIM
+        pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ bfloat16_t *>(slot), (__ubuf__ bfloat16_t *)tile.data(),
+                                     0, Rows, Shard * sizeof(bfloat16_t), WtShare,
+                                     Shard * sizeof(bfloat16_t), Shard * sizeof(bfloat16_t));
 #endif
-        AuxSignal signal;
-        stage_aux_signal(signal, mesh.epoch);
-        order_aux_signals();
+        pipe_barrier(PIPE_ALL);
+        dsb(DSB_DDR);
         auto* flag = flag_slot(mesh, mesh.phase, mesh.rank);
         for (int link = 0; link < mesh.ranks - 1; ++link) {
             const int receiver = link + (link >= mesh.rank);
-            store_aux_signal(signal, peer_address(flag, mesh, receiver));
+            dsv41::GM<int32_t, 1, 1> ready(peer_address(flag, mesh, receiver));
+            pto::comm::TNOTIFY(ready, static_cast<int32_t>(mesh.epoch), pto::comm::NotifyOp::Set);
         }
     }
     retire_aux_stores();

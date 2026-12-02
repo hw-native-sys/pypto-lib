@@ -37,8 +37,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     auto* kv = phase2_data<uint8_t>(args, 5);
     auto* index = phase2_data<uint8_t>(args, 6);
     const int rows = args[7], ratio = args[8], base = args[9];
-    const int active = state[1] < rows ? state[1] : rows;
-    const int anchor = state[0], workers = get_block_num(args);
+    const int req_width = ::dsv41::load_device_i32(state + 1);
+    const int active = req_width < rows ? req_width : rows;
+    const int anchor = ::dsv41::load_device_i32(state), workers = get_block_num(args);
     Tile<TileType::Vec, uint16_t, 1, Chunk> carrier;
     Tile<TileType::Vec, float, 1, 32> cc, ss;
     Tile<TileType::Vec, uint8_t, 1, PackedBytes> payload;

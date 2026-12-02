@@ -24,7 +24,7 @@ constexpr int Lanes = 96;
 constexpr int MaxRanks = 8;
 constexpr int PairWords = 16;
 constexpr int SignalWords = 32;
-constexpr uint64_t MeshTimeoutTicks = 10000000;
+constexpr uint64_t MeshTimeoutTicks = 100000000ULL;
 constexpr int Steps = 5;
 
 template <typename T>
