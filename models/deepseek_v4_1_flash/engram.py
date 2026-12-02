@@ -68,9 +68,9 @@ TEST_SHARD_ROWS = 64
 @pl.jit.inline(auto_scope=False)
 def dspark_engram_hash(
     state_tokens: pl.Tensor,
+    state_meta: pl.Tensor,
     slot_ids: pl.Tensor,
     active_widths: pl.Tensor,
-    engram_history: pl.Tensor,
     engram_token_map: pl.Tensor,
     engram_multipliers: pl.Tensor,
     engram_primes: pl.Tensor,
@@ -79,9 +79,11 @@ def dspark_engram_hash(
     target_rows: pl.constexpr,
     padded_rows: pl.constexpr,
     state_token_width: pl.constexpr,
+    state_engram_history_start: pl.constexpr,
 ):
     """Compute both Engram layers' lookup IDs for target verification rows."""
-    # History is newest first. Negative tokens mark sequence or modality boundaries.
+    # History is newest first in state_meta[slot, state_engram_history_start:+ENGRAM_HISTORY].
+    # Negative tokens mark sequence or modality boundaries.
     engram_ids = pl.create_tensor([2 * padded_rows * N_HASH_COLS, 1], dtype=pl.INT32)
     engram_hashes = pl.reshape(engram_ids, [2 * padded_rows, N_HASH_COLS])
     for core in pl.spmd(64, name_hint="dspark_engram_hash"):
@@ -104,7 +106,10 @@ def dspark_engram_hash(
                         if offset >= shift:
                             raw = pl.tile.read(tokens, [0, offset - shift])
                         else:
-                            raw = pl.cast(pl.read(engram_history, [request, shift - offset - 1]), pl.INT64)
+                            raw = pl.cast(
+                                pl.read(state_meta, [slot, state_engram_history_start + shift - offset - 1]),
+                                pl.INT64,
+                            )
                         blocked = blocked or raw < 0
                         compressed = pad
                         if not blocked:
