@@ -271,7 +271,7 @@ def split_moe(
     residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
     x_norm = pl.create_tensor([t, D], dtype=pl.BF16)
     inv_rms, partials = hc_pre_moe(
-        x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE, full_grid=False,
+        x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE,
     )
     hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
 
@@ -384,7 +384,7 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False, full_grid=
         residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
         x_norm = pl.create_tensor([t, D], dtype=pl.BF16)
         inv_rms, partials = hc_pre_moe(
-            x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, collapse_row_tile, full_grid=full_grid,
+            x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, collapse_row_tile,
         )
         hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
 

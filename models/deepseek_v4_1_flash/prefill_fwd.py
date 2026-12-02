@@ -695,7 +695,7 @@ def prefill_fwd(
     hidden_pair = pl.create_tensor([4 * CAPACITY, HC_MULT, D], dtype=pl.FP32)
     initial_hidden = hidden_pair[:CAPACITY]
     gather_ready = pl.system.task_dummy(deps=[])
-    pack_x_hc(embedding_ids, embedding, initial_hidden, hidden_tile=D, full_grid=False)
+    pack_x_hc(embedding_ids, embedding, initial_hidden, hidden_tile=D)
 
     pre_pair = pl.create_tensor([4 * CAPACITY, HC_MULT], dtype=pl.FP32)
     initial_mix = pre_pair[:CAPACITY]

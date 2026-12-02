@@ -62,6 +62,7 @@ if not PREFILL_KV_PREFETCH_FOUR_PANELS:
     elif _PREFILL_KV_M_TILES * (HEAD_DIM // 128) >= PREFILL_KV_MAX_WORKERS:
         PREFILL_KV_N_TILE = 128
 Q_NORM_FOLD = 1024
+Q_NORM_MAX_WORKERS = 64
 Q_NORM_SCALE_GROUP_TILE = ((Q_LORA // 64 + 7) // 8) * 8
 WINDOW_HEAD_DIM = 512
 
@@ -268,20 +269,16 @@ def q_norm_quant(
     payload: pl.Out[pl.Tensor],
     scales: pl.Out[pl.Tensor],
     rows: pl.Scalar[pl.INT32],
-    full_grid: pl.constexpr = False,
 ):
     """Normalize latent rows and write M16-packed MXFP8 outputs."""
     capacity = pl.tensor.dim(payload, 0)
     scale_rows = capacity // MX_M_TILE * (Q_LORA // 64)
     scale_blocks = pl.reshape(scales, [scale_rows, MX_M_TILE * 2])
     # Use half-tiles when all packed groups fit across the available Vector cores.
-    available_vectors = 2 * pl.system.available_cluster_count()
     row_tile = MX_M_TILE
-    if capacity <= (MX_M_TILE // 2) * available_vectors:
+    if capacity <= (MX_M_TILE // 2) * Q_NORM_MAX_WORKERS:
         row_tile = MX_M_TILE // 2
-    norm_workers = pl.system.available_aiv_count()
-    if not full_grid:
-        norm_workers = pl.cast(pl.max(1, pl.min(capacity // row_tile, available_vectors)), pl.INT32)
+    norm_workers = pl.max(1, pl.min(capacity // row_tile, Q_NORM_MAX_WORKERS))
     with pl.spmd(norm_workers, name_hint="q_norm_quant"):
         worker = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
@@ -838,9 +835,9 @@ def q_proj_rope(
                         qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile, full_grid=full_grid)
     qb_payload = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.FP8E4M3FN)
     qb_scales = pl.create_tensor([1, payload_rows * (Q_LORA // 32)], dtype=pl.FP8E8M0)
-    q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens, full_grid=full_grid)
+    q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
     qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
-            tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers, full_grid=full_grid)
+            tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers)
     return qb_payload, qb_scales
 
 
@@ -1196,7 +1193,6 @@ def qb_proj(
     N_TILE: pl.constexpr,
     K_TILE: pl.constexpr,
     max_workers: pl.constexpr,
-    full_grid: pl.constexpr = False,
 ):
     """Project the full M/N grid with strided N tiles assigned to each row lane."""
     weight: pl.Tensor[[Q_LORA, packed_weight.shape[1]], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
@@ -1214,10 +1210,7 @@ def qb_proj(
     capacity = pl.tensor.dim(payload, 0)
     row_tiles = (rows + M_TILE - 1) // M_TILE
     n_tiles = width // N_TILE
-    tasks = row_tiles * n_tiles
-    workers = pl.system.available_cluster_count()
-    if not full_grid:
-        workers = pl.cast(pl.max(1, pl.min(tasks, pl.min(workers, max_workers))), pl.INT32)
+    workers = pl.max(1, pl.min(n_tiles, max_workers))
     for worker in pl.spmd(workers, name_hint="proj_q_b", sync_start=False, optimizations=[pl.cross_core_slot(slot_num=4)]):
         lanes = pl.cast(pl.tile.get_block_num(), pl.INDEX)
         if row_tiles > 1:

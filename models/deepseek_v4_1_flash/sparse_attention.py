@@ -9,11 +9,8 @@
 # ci: no-sim
 """Gather sparse attention over packed FP8/FP4 caches with an attention sink."""
 
-from pathlib import Path
-
 import pypto.language as pl
 import torch
-from pypto.runtime import pto_isa_include_dir
 
 from config import (
     FLASH as M, CACHE_ROWS_DYN, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
@@ -25,9 +22,21 @@ from quant import (
 
 # Dynamic shape variables.
 SWA_HEAD_ROWS_DYN = pl.DynVar("swa_head_rows")
-SWA_OUTPUT_HEAD_ROWS_DYN = pl.DynVar("swa_output_head_rows")
 SWA_CACHE_ROWS_DYN = pl.DynVar("swa_cache_rows")
 SWA_DECODE_ROWS_DYN = pl.DynVar("swa_decode_rows")
+SPARSE_WINDOW_INDEX_ROWS_DYN = pl.DynVar("sparse_window_index_rows")
+SPARSE_COMPRESSED_INDEX_ROWS_DYN = pl.DynVar("sparse_compressed_index_rows")
+SPARSE_PLAN_ROWS_DYN = pl.DynVar("sparse_plan_rows")
+SPARSE_WINDOW_ROWS_DYN = pl.DynVar("sparse_window_rows")
+SPARSE_COMPRESSED_ROWS_DYN = pl.DynVar("sparse_compressed_rows")
+SPARSE_QUERY_ROWS_DYN = pl.DynVar("sparse_query_rows")
+SPARSE_PARTIAL_ROWS_DYN = pl.DynVar("sparse_partial_rows")
+SPARSE_STATS_ROWS_DYN = pl.DynVar("sparse_stats_rows")
+SPARSE_READY_ROWS_DYN = pl.DynVar("sparse_ready_rows")
+
+SPARSE_OUTPUT_ROWS_DYN = pl.DynVar("sparse_mx_output_rows")
+SPARSE_PADDED_ROWS_DYN = pl.DynVar("sparse_mx_padded_rows")
+SPARSE_TRIG_ROWS_DYN = pl.DynVar("sparse_mx_trig_rows")
 
 # model config
 HEAD_DIM = M.head_dim
@@ -39,21 +48,10 @@ SCALE = HEAD_DIM ** -0.5
 # tiling
 SPARSE_VF_WORKER_TILE = 32
 SPARSE_VF_KEY_TILE = 128
-SPARSE_VF_GATHER_TILE = 32
-SPARSE_VF_HEAD_TILE = min(32, LOCAL_H)
-SPARSE_VF_CUBE_HEAD_TILE = max(16, SPARSE_VF_HEAD_TILE)
-SPARSE_VF_PIPE_HEAD_TILE = min(64, LOCAL_H)
-SPARSE_VF_PIPE_CUBE_HEAD_TILE = max(16, SPARSE_VF_PIPE_HEAD_TILE)
-SPARSE_VF_PIPE_SPLIT = 1 if LOCAL_H >= 32 else 0
-SPARSE_VF_PIPE_SLOT_BYTES = SPARSE_VF_PIPE_CUBE_HEAD_TILE * 256 * 4 // (2 if SPARSE_VF_PIPE_SPLIT else 1)
-SPARSE_VF_PIPE_BUFFER_BYTES = SPARSE_VF_PIPE_SLOT_BYTES * 2
 SPARSE_VF_REG_TILE = 128
 SPARSE_VF_FUSED_HEAD_TILE = min(64, LOCAL_H)
 SPARSE_VF_FUSED_CUBE_HEAD_TILE = max(16, SPARSE_VF_FUSED_HEAD_TILE)
 SPARSE_VF_FUSED_AIV_HEAD_TILE = SPARSE_VF_FUSED_CUBE_HEAD_TILE // 2
-SPARSE_VF_FUSED_GATHER_TILE = 16
-SPARSE_VF_FUSED_SCALE_TILE = 8
-SPARSE_VF_FUSED_FP4_SCALE_TILE = 16
 
 SPARSE_VF_SWA_VALUE_TILE = 256
 SPARSE_VF_SWA_KV_LANE_ROWS = WINDOW_KEYS // 2
@@ -66,74 +64,46 @@ SPARSE_VF_SWA_SCORE_SLOTS = 2
 SPARSE_VF_SWA_SCORE_BUFFER_BYTES = SPARSE_VF_SWA_SCORE_SLOT_BYTES * SPARSE_VF_SWA_SCORE_SLOTS
 SPARSE_VF_SWA_RESULT_SLOT_BYTES = SPARSE_VF_FUSED_AIV_HEAD_TILE * SPARSE_VF_SWA_VALUE_TILE * 4
 
+# Compressed attention tiling.
+SPARSE_PART_TILE = 128
+SPARSE_RAW_ROW_TILE = 16
+SPARSE_GATHER_ROW_TILE = 32
+SPARSE_RAW_SLOTS = 3
+SPARSE_RAW_BUFFER_ROW_TILE = SPARSE_GATHER_ROW_TILE * SPARSE_RAW_SLOTS
+SPARSE_LANE_HEAD_TILE = LOCAL_H // 2
+SPARSE_PV_COL_TILE = 256
+SPARSE_MX_HEAD_TILE = SPARSE_LANE_HEAD_TILE
+SPARSE_KV_SLOTS = 3
+SPARSE_PLAN_QUERY_TILE = 8
+SPARSE_PLAN_PACKET_TILE = 16
+SPARSE_PLAN_HEADER = SPARSE_PLAN_PACKET_TILE
+
+# Mixed-core ready/free semaphores, with the second AIV bank at +16.
+SPARSE_FLAG_KV_FREE = 0
+SPARSE_FLAG_KV_READY = 4
+SPARSE_FLAG_P_FREE = 3
+SPARSE_FLAG_P_READY = 7
+SPARSE_FLAG_PV_FREE = 8
+SPARSE_FLAG_PV_READY = 10
+SPARSE_FLAG_SCORE_FREE = 12
+SPARSE_FLAG_SCORE_READY = 13
+SPARSE_FLAG_FINISH_READY = 14
+SPARSE_FLAG_FINISH_ACK = 15
+SPARSE_AIV_BANK = 16
+
+# AIV DMA and vector-pipe events.
+SPARSE_EV_SOFTMAX_IDS = 0
+SPARSE_EV_SINK = 1
+SPARSE_EV_RAW_BASE = 2
+SPARSE_EV_NZ_LO = 5
+SPARSE_EV_NZ_HI = 6
+SPARSE_EV_P = 7
+
 # Packed cache layout.
 SPARSE_VF_WINDOW_GROUP = 32
-SPARSE_VF_COMPRESSED_GROUP = 16
-SPARSE_VF_WINDOW_GROUPS = HEAD_DIM // SPARSE_VF_WINDOW_GROUP
-SPARSE_VF_HALF_DIM = HEAD_DIM // 2
 SPARSE_VF_WINDOW_HALFWORDS = WINDOW_CACHE_BYTES // 2
-SPARSE_VF_COMPRESSED_HALFWORDS = COMPRESSED_CACHE_BYTES // 2
 SPARSE_VF_WINDOW_SCALE_OFFSET = HEAD_DIM // 2
-SPARSE_VF_COMPRESSED_SCALE_OFFSET = HEAD_DIM // 4
-SPARSE_VF_WINDOW_SCALE_END = SPARSE_VF_WINDOW_SCALE_OFFSET + SPARSE_VF_WINDOW_GROUPS
-SPARSE_VF_WINDOW_SHIFT = 5
 SPARSE_VF_WINDOW_SCALE_TILE = SPARSE_VF_REG_TILE // SPARSE_VF_WINDOW_GROUP
-SPARSE_VF_COMPRESSED_SCALE_TILE = SPARSE_VF_REG_TILE // SPARSE_VF_COMPRESSED_GROUP
-SPARSE_VF_WINDOW_SCALE_ROW_TILE = SPARSE_VF_REG_TILE // SPARSE_VF_WINDOW_GROUPS
-
-
-@pl.jit.extern(core_type="mixed", aic_source=Path(__file__).parent / "kernels" / "sparse_gather_vf.cpp",
-               aiv_source=Path(__file__).parent / "kernels" / "sparse_gather_vf.cpp",
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
-def _gather_sparse_vf_rows(
-    output: pl.Out[pl.Tensor],
-    query: pl.Tensor,
-    sink: pl.Tensor,
-    window: pl.Tensor,
-    compressed: pl.Tensor,
-    window_indices: pl.Tensor,
-    compressed_indices: pl.Tensor,
-    partials: pl.InOut[pl.Tensor],
-    num_tokens: pl.Scalar[pl.INT32],
-    heads: pl.Scalar[pl.INT32],
-    window_keys: pl.Scalar[pl.INT32],
-    compressed_keys: pl.Scalar[pl.INT32],
-    balanced: pl.Scalar[pl.INT32],
-    cache_mode: pl.constexpr,
-):
-    """Stream cache rows through L1 with sink-aware sparse attention.
-
-    Scalar gather indices use refreshed GM cache lines; vector masks use
-    the asynchronous index copy in UB.
-    """
-    ...
-
-
-@pl.jit.extern(core_type="mixed", aic_source=Path(__file__).parent / "kernels" / "sparse_gather_compact_vf.cpp",
-               aiv_source=Path(__file__).parent / "kernels" / "sparse_gather_compact_vf.cpp",
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
-def _gather_compact_sparse_vf_rows(
-    output: pl.Out[pl.Tensor],
-    query: pl.Tensor,
-    sink: pl.Tensor,
-    window: pl.Tensor,
-    compressed: pl.Tensor,
-    window_indices: pl.Tensor,
-    compressed_indices: pl.Tensor,
-    partials: pl.InOut[pl.Tensor],
-    num_tokens: pl.Scalar[pl.INT32],
-    heads: pl.Scalar[pl.INT32],
-    window_keys: pl.Scalar[pl.INT32],
-    compressed_keys: pl.Scalar[pl.INT32],
-    balanced: pl.Scalar[pl.INT32],
-    cache_mode: pl.constexpr,
-):
-    """Stream cache rows through L1 with sink-aware sparse attention.
-
-    Scalar gather indices use refreshed GM cache lines; vector masks use
-    the asynchronous index copy in UB.
-    """
-    ...
 
 
 @pl.jit.inline(auto_scope=False)
@@ -213,7 +183,7 @@ def _swa_query_group(
 @pl.jit.incore(level=pl.Level.AIC)
 def _sparse_swa_cube(
     query: pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16],
-    output: pl.Out[pl.Tensor[[SWA_OUTPUT_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
     workers: pl.Scalar[pl.INT32],
 ):
@@ -438,7 +408,7 @@ def _sparse_swa_vector(
     indices: pl.Tensor[[T_DYN, WINDOW_KEYS], pl.INT32],
     window: pl.Tensor[[SWA_CACHE_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
-    output: pl.Out[pl.Tensor[[SWA_OUTPUT_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
     workers: pl.Scalar[pl.INT32],
 ):
@@ -645,7 +615,7 @@ def _sparse_swa_group(
     indices: pl.Tensor[[T_DYN, WINDOW_KEYS], pl.INT32],
     window: pl.Tensor[[SWA_CACHE_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
-    output: pl.Out[pl.Tensor[[SWA_OUTPUT_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    output: pl.Out[pl.Tensor[[SWA_HEAD_ROWS_DYN, HEAD_DIM], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
     workers: pl.Scalar[pl.INT32],
 ):
@@ -662,18 +632,20 @@ def attend_window(
     sink: pl.Tensor,
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    full_grid: pl.constexpr = False,
 ):
     """Run one mixed-core SWA task over the active query rows."""
     rows = pl.tensor.dim(window, 0) * WINDOW_KEYS
     flat_window = pl.reshape(window, [rows, WINDOW_CACHE_BYTES])
-    flat_query = pl.reshape(query, [pl.tensor.dim(query, 0) * LOCAL_H, HEAD_DIM])
-    flat_output = pl.reshape(output, [pl.tensor.dim(output, 0) * LOCAL_H, HEAD_DIM])
+    query = query[:num_tokens, :]
+    indices = indices[:num_tokens, :]
+    output = output[:num_tokens, :]
+    tokens = pl.tensor.dim(query, 0)
+    flat_query = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
+    flat_output = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
     sink_row = pl.reshape(sink, [1, LOCAL_H])
-    workers = pl.system.available_cluster_count()
-    if not full_grid:
-        waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
-        workers = pl.cast(pl.min(workers, pl.max(1, (num_tokens + waves - 1) // waves)), pl.INT32)
+    waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
+    workers = pl.max(1, (num_tokens + waves - 1) // waves)
+    workers = pl.min(workers, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="sparse_swa_fused") as attended:
         _sparse_swa_group(flat_query, indices, flat_window, sink_row, flat_output, num_tokens, workers)
     return attended
@@ -693,4071 +665,2092 @@ def gather_sparse_attention(
 ):
     """Select the window-only or compressed schedule using the caller's key count."""
     if compressed_keys == 0:
-        attended = attend_window(query, window_indices, window, sink, output, num_tokens, full_grid=False)
+        attended = attend_window(query, window_indices, window, sink, output, num_tokens)
     else:
-        workspace, mode = allocate_gather_workspace(
-            num_tokens, pl.tensor.dim(compressed, 0), pl.tensor.dim(compressed, 1), compressed_keys, full_grid=False,
-        )
-        attended = attend_compressed_cache(
-            query[:num_tokens, :], window_indices[:num_tokens, :], window,
-            compressed_indices[:num_tokens, :], compressed, sink, output[:num_tokens, :],
-            num_tokens, workspace, mode, compressed_keys, full_grid=False,
+        attended = _attend_compressed(
+            query, window_indices, window, compressed_indices, compressed, sink, output, num_tokens, compressed_keys,
         )
     return attended
 
 
+# Compressed sparse attention.
 @pl.jit.inline(auto_scope=False)
-def gather_workers(num_tokens: pl.Scalar[pl.INT32], full_grid: pl.constexpr):
-    workers = pl.system.available_cluster_count()
-    if not full_grid:
-        workers = pl.cast(pl.max(1, pl.min(num_tokens, pl.min(SPARSE_VF_WORKER_TILE, workers))), pl.INT32)
-    return workers
-
-
-@pl.jit.inline(auto_scope=False)
-def gather_needs_reduction(rows: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr):
-    parts = (WINDOW_KEYS + compressed_keys) // 128
-    whole_tiles = ((rows + workers - 1) // workers) * parts
-    split_tiles = (rows * parts + workers - 1) // workers
-    return rows > workers and whole_tiles - split_tiles >= 3
-
-
-@pl.jit.inline(auto_scope=False)
-def allocate_gather_workspace(
-    num_tokens: pl.Scalar[pl.INT32], pages: pl.Scalar[pl.INDEX], page_rows: pl.Scalar[pl.INDEX],
-    compressed_keys: pl.constexpr, full_grid: pl.constexpr,
-):
-    """Choose the gather schedule and allocate only its scratch space."""
-    workers = gather_workers(num_tokens, full_grid)
-    page_rows = pl.max(1, page_rows)
-    batch_pages = (num_tokens + page_rows - 1) // page_rows
-    mode = pl.cast(0, pl.INT32)
-    size = pl.cast(1, pl.INDEX)
-    split_queries = gather_needs_reduction(pl.cast(num_tokens, pl.INDEX), workers, compressed_keys)
-    if split_queries:
-        mode = pl.cast(1, pl.INT32)
-        size = pl.cast(2 * workers * (64 * (HEAD_DIM + 2) + 1), pl.INDEX)
-    elif compressed_keys == INDEX_TOPK and num_tokens >= pl.max(SPARSE_VF_WORKER_TILE, workers) and (num_tokens >= INDEX_TOPK or pages <= batch_pages + 1):
-        mode = pl.cast(2, pl.INT32)
-        parts = (WINDOW_KEYS + compressed_keys) // 128
-        whole_tiles = ((num_tokens + workers - 1) // workers) * parts
-        size = pl.cast(workers * (128 + ((whole_tiles + 127) // 128) * 128), pl.INDEX)
-    workspace = pl.create_tensor([size], dtype=pl.FP32)
-    return workspace, mode
-
-
-@pl.jit.inline(auto_scope=False)
-def clear_gather_flags(workspace: pl.Tensor, workers: pl.Scalar[pl.INT32]):
-    """Initialize the completion flags used by the split-query reduction."""
-    flat = pl.reshape(workspace, [1, pl.tensor.dim(workspace, 0)])
-    count = 2 * workers
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_gather_reset") as ready:
-        flags = pl.tile.full([1, 64], dtype=pl.FP32, value=0.0)
-        for column in pl.range(0, count, 64):
-            valid = pl.tile.set_validshape(flags, 1, pl.min(64, count - column))
-            pl.store(valid, [0, count * 64 * (HEAD_DIM + 2) + column], flat)
-    return ready
-
-
-@pl.jit.inline(auto_scope=False)
-def attend_compressed_cache(
-    query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor, compressed_indices: pl.Tensor,
-    compressed: pl.Tensor, sink: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-    workspace: pl.Tensor, mode: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr, full_grid: pl.constexpr,
-):
-    workers = gather_workers(num_tokens, full_grid)
-    if full_grid:
-        # The compressed-index view spans the live queries. Its shape is part of the graph configuration.
-        split_queries = gather_needs_reduction(pl.tensor.dim(compressed_indices, 0), workers, compressed_keys)
-        compact_kernel = True
-    else:
-        split_queries = mode == 1
-        compact_kernel = mode == 2
-    if split_queries:
-        ready = clear_gather_flags(workspace, workers)
-        with pl.spmd(workers, name_hint="sparse_gather_vf", sync_start=True, deps=[ready]) as attended:
-            _gather_sparse_vf_rows(
-                output, query, sink, window, compressed, window_indices, compressed_indices,
-                workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
-            )
-    elif compact_kernel:
-        with pl.spmd(workers, name_hint="sparse_gather_vf") as attended:
-            _gather_compact_sparse_vf_rows(
-                output, query, sink, window, compressed, window_indices, compressed_indices,
-                workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
-            )
-    else:
-        with pl.spmd(workers, name_hint="sparse_gather_vf") as attended:
-            _gather_sparse_vf_rows(
-                output, query, sink, window, compressed, window_indices, compressed_indices,
-                workspace, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, mode, cache_mode=compressed_keys,
-            )
-    return attended
-
-
-@pl.jit.inline(auto_scope=False)
-def sparse_vf_decode_pypto(
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    compressed: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
-    decoded: pl.Tensor,
-    selected_ids: pl.Tensor,
+def _sparse_work_plan(
     num_tokens: pl.Scalar[pl.INT32],
-    source_ready: pl.Scalar[pl.TASK_ID],
-    compressed_keys: pl.constexpr,
+    worker: pl.Scalar[pl.INDEX],
+    workers: pl.Scalar[pl.INDEX],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
 ):
-    """Gather packed FP8/FP4 cache rows and apply BF16 group scales in registers."""
-    keys = WINDOW_KEYS + compressed_keys
-    window_rows = pl.tensor.dim(window, 0) * 128
-    window_flat = pl.reshape(window, [window_rows, WINDOW_CACHE_BYTES])
-    if compressed_keys > 0:
-        compressed_rows = pl.tensor.dim(compressed, 0) * 128
-        compressed_flat = pl.reshape(compressed, [compressed_rows, COMPRESSED_CACHE_BYTES])
-    worker_limit = SPARSE_VF_WORKER_TILE
-    if compressed_keys > 0:
-        worker_limit = 2 * SPARSE_VF_WORKER_TILE
-    workers = pl.min(num_tokens * (keys // SPARSE_VF_GATHER_TILE), worker_limit)
-    workers = pl.max(1, workers)
-    # A register scope cannot share a kernel with matmul operations.
-    with pl.spmd(workers, name_hint="sparse_vf_decode", deps=[source_ready]) as gathered:
-        worker = pl.tile.get_block_idx()
-        for block in pl.range(worker, num_tokens * (keys // SPARSE_VF_GATHER_TILE), workers):
-            token = block // (keys // SPARSE_VF_GATHER_TILE)
-            column = block % (keys // SPARSE_VF_GATHER_TILE) * SPARSE_VF_GATHER_TILE
-            destination = token * keys + column
-            if column < WINDOW_KEYS:
-                # Scalar index reads require an explicit Tile load.
-                ids = pl.tile.load(window_indices, [token, column], [1, SPARSE_VF_GATHER_TILE])
-                raw = pl.tile.full([SPARSE_VF_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                first = pl.tile.read(ids, [0, 0])
-                contiguous = pl.cast(0, pl.INT32)
-                if first >= 0:
-                    contiguous = pl.cast(1, pl.INT32)
-                    for check_lane in pl.range(1, SPARSE_VF_GATHER_TILE):
-                        check_row = pl.tile.read(ids, [0, check_lane])
-                        if check_row != first + check_lane:
-                            contiguous = pl.cast(0, pl.INT32)
-                if contiguous != 0:
-                    start = pl.cast(first, pl.INDEX)
-                    raw = pl.tile.gather_row(
-                        raw, window_flat, [0, 0], [start, 0], [SPARSE_VF_GATHER_TILE, WINDOW_CACHE_BYTES],
-                    )
-                else:
-                    for lane in pl.range(SPARSE_VF_GATHER_TILE):
-                        row = pl.tile.read(ids, [0, lane])
-                        if row >= 0:
-                            physical = pl.cast(row, pl.INDEX)
-                            raw = pl.tile.gather_row(
-                                raw, window_flat, [lane, 0], [physical, 0], [1, WINDOW_CACHE_BYTES],
-                            )
-                # Preserve the packed row pitch across reinterpretation and slicing.
-                signed_bytes = pl.reinterpret_view(raw, pl.INT8)
-                payload_all = pl.reinterpret_view(
-                    signed_bytes, pl.FP8E4M3FN, shape=[SPARSE_VF_GATHER_TILE, WINDOW_CACHE_BYTES],
-                )
-                codes = payload_all[:, :HEAD_DIM]
-                values_fp32 = pl.cast(codes, pl.FP32)
-                values = pl.cast(values_fp32, pl.BF16, mode="rint")
-                factor_bits = pl.reinterpret_view(
-                    raw, pl.INT16, shape=[SPARSE_VF_GATHER_TILE, SPARSE_VF_WINDOW_HALFWORDS],
-                )
-                scale_all = pl.reinterpret_view(factor_bits, pl.BF16)
-                scale_view = scale_all[:, SPARSE_VF_WINDOW_SCALE_OFFSET:SPARSE_VF_WINDOW_SCALE_END]
-                factors = pl.tile.move(scale_view, pl.MemorySpace.Vec)
-                pl.tile.store(ids, [token, column], selected_ids)
-                value_flat = pl.reshape(values, [SPARSE_VF_GATHER_TILE * HEAD_DIM])
-                factor_flat = pl.reshape(
-                    factors, [SPARSE_VF_GATHER_TILE * SPARSE_VF_WINDOW_GROUPS],
-                )
-                # Expand the scale table in registers.
-                with pl.reg_scope():
-                    w_full = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                    w_group = pl.reg.index_gen(0, lanes=SPARSE_VF_REG_TILE, dtype=pl.UINT16)
-                    w_group = pl.reg.shift_rights(w_group, SPARSE_VF_WINDOW_SHIFT, w_full)
-                    for w_table in pl.hardware_loop(SPARSE_VF_GATHER_TILE // SPARSE_VF_WINDOW_SCALE_ROW_TILE):
-                        w_table_offset = w_table * SPARSE_VF_REG_TILE
-                        w_table_values = pl.reg.load(factor_flat, w_table_offset, lanes=SPARSE_VF_REG_TILE)
-                        w_table_bits = pl.reg.interpret_cast(w_table_values, dtype=pl.UINT16)
-                        for w_chunk in pl.hardware_loop(SPARSE_VF_REG_TILE // SPARSE_VF_WINDOW_SCALE_TILE):
-                            w_base = pl.cast(w_chunk * SPARSE_VF_WINDOW_SCALE_TILE, pl.UINT16)
-                            w_indices = pl.reg.adds(w_group, w_base, w_full)
-                            w_lane_bits = pl.reg.gather_lanes(w_table_bits, w_indices)
-                            w_factor = pl.reg.interpret_cast(w_lane_bits, dtype=pl.BF16)
-                            w_table_base = w_table * (SPARSE_VF_REG_TILE // SPARSE_VF_WINDOW_SCALE_TILE)
-                            w_offset = (w_table_base + w_chunk) * SPARSE_VF_REG_TILE
-                            w_value = pl.reg.load(value_flat, w_offset, lanes=SPARSE_VF_REG_TILE)
-                            w_scaled = pl.reg.mul(w_value, w_factor, w_full)
-                            _w_write = pl.reg.store(value_flat, w_offset, w_scaled)
-                scaled_values = pl.reshape(value_flat, [SPARSE_VF_GATHER_TILE, HEAD_DIM])
-                pl.tile.store(scaled_values, [destination, 0], decoded)
-            if compressed_keys > 0:
-                if column >= WINDOW_KEYS:
-                    c_column = column - WINDOW_KEYS
-                    c_ids = pl.tile.load(compressed_indices, [token, c_column], [1, SPARSE_VF_GATHER_TILE])
-                    c_raw = pl.tile.full([SPARSE_VF_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                    c_first = pl.tile.read(c_ids, [0, 0])
-                    c_contiguous = pl.cast(0, pl.INT32)
-                    if c_first >= 0:
-                        c_contiguous = pl.cast(1, pl.INT32)
-                        for c_check_lane in pl.range(1, SPARSE_VF_GATHER_TILE):
-                            c_check_row = pl.tile.read(c_ids, [0, c_check_lane])
-                            if c_check_row != c_first + c_check_lane:
-                                c_contiguous = pl.cast(0, pl.INT32)
-                    if c_contiguous != 0:
-                        c_start = pl.cast(c_first, pl.INDEX)
-                        c_raw = pl.tile.gather_row(
-                            c_raw, compressed_flat, [0, 0], [c_start, 0],
-                            [SPARSE_VF_GATHER_TILE, COMPRESSED_CACHE_BYTES],
-                        )
-                    else:
-                        for c_lane in pl.range(SPARSE_VF_GATHER_TILE):
-                            c_row = pl.tile.read(c_ids, [0, c_lane])
-                            if c_row >= 0:
-                                c_physical = pl.cast(c_row, pl.INDEX)
-                                c_raw = pl.tile.gather_row(
-                                    c_raw, compressed_flat, [c_lane, 0], [c_physical, 0],
-                                    [1, COMPRESSED_CACHE_BYTES],
-                                )
-                    # Each FP4E2M1X2 carrier contains two FP4 values.
-                    c_payload_all = pl.reinterpret_view(c_raw, pl.FP4E2M1X2)
-                    c_codes = c_payload_all[:, :SPARSE_VF_HALF_DIM]
-                    values = pl.cast(c_codes, pl.BF16)
-                    c_factor_bits = pl.reinterpret_view(
-                        c_raw, pl.INT16,
-                        shape=[SPARSE_VF_GATHER_TILE, SPARSE_VF_COMPRESSED_HALFWORDS],
-                    )
-                    c_scale_all = pl.reinterpret_view(c_factor_bits, pl.BF16)
-                    pl.tile.store(c_ids, [token, column], selected_ids)
-                    c_value_flat = pl.reshape(values, [SPARSE_VF_GATHER_TILE * HEAD_DIM])
-                    c_scale_words = pl.tile.reinterpret_view(c_scale_all, pl.UINT16)
-                    c_factor_flat = pl.reshape(
-                        c_scale_words, [SPARSE_VF_GATHER_TILE * SPARSE_VF_COMPRESSED_HALFWORDS],
-                    )
-                    with pl.reg_scope():
-                        c_full = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                        for c_scale_row in pl.hardware_loop(SPARSE_VF_GATHER_TILE):
-                            c_row_scale_offset = c_scale_row * SPARSE_VF_COMPRESSED_HALFWORDS
-                            c_row_scale_offset = c_row_scale_offset + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                            for c_scale_chunk in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                c_scale_offset = c_row_scale_offset + c_scale_chunk * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                c_groups = pl.reg.load(c_factor_flat, c_scale_offset, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                c_group_bits = pl.reg.group_broadcast(c_groups, lanes=SPARSE_VF_REG_TILE)
-                                c_factor = pl.reg.interpret_cast(c_group_bits, dtype=pl.BF16)
-                                c_offset = c_scale_row * HEAD_DIM + c_scale_chunk * SPARSE_VF_REG_TILE
-                                c_value = pl.reg.load(c_value_flat, c_offset, lanes=SPARSE_VF_REG_TILE)
-                                c_scaled = pl.reg.mul(c_value, c_factor, c_full)
-                                _c_write = pl.reg.store(c_value_flat, c_offset, c_scaled)
-                    c_scaled_values = pl.reshape(c_value_flat, [SPARSE_VF_GATHER_TILE, HEAD_DIM])
-                    pl.tile.store(c_scaled_values, [destination, 0], decoded)
-    return gathered
+    """Assign whole queries or balanced intervals of 128-key tiles."""
+    tokens = pl.cast(num_tokens, pl.INDEX)
+    begin = pl.cast(0, pl.INDEX)
+    queries = (tokens - worker + workers - 1) // workers
+    tiles = queries * parts
+    token_base = worker
+    stride = workers
+    if balanced != 0:
+        begin = tokens * parts * worker // workers
+        end = tokens * parts * (worker + 1) // workers
+        tiles = end - begin
+        token_base = begin // parts
+        queries = (end - 1) // parts - token_base + 1
+        stride = pl.cast(1, pl.INDEX)
+    return begin, tiles, token_base, stride, queries
 
 
 @pl.jit.inline(auto_scope=False)
-def sparse_vf_pipeline_worker_count(num_tokens: pl.Scalar[pl.INT32]):
-    """Use the fewest clusters that preserve the existing maximum task count per cluster."""
-    tasks = num_tokens * (LOCAL_H // SPARSE_VF_PIPE_HEAD_TILE)
-    waves = pl.max(1, (tasks + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
-    workers = pl.max(1, (tasks + waves - 1) // waves)
-    return workers
-
-
-@pl.jit.incore(level=pl.Level.AIC)
-def sparse_vf_pipeline_cube(
-    query: pl.Tensor,
-    decoded: pl.Tensor,
-    selected_ids: pl.Tensor,
-    sink: pl.Tensor,
-    output: pl.Out[pl.Tensor],
-    num_tokens: pl.Scalar[pl.INT32],
-    compressed_keys: pl.constexpr,
+def _sparse_plan_store(
+    packet: pl.Tile[[1, SPARSE_PLAN_PACKET_TILE], pl.INT32, pl.Mem.Vec],
+    plan: pl.Tensor,
+    plan_base: pl.Scalar[pl.INDEX],
+    offset: pl.Scalar[pl.INDEX],
 ):
-    v2c_buffer = pl.reserve_buffer(name="sparse_vf_pipeline_weights", size=SPARSE_VF_PIPE_BUFFER_BYTES)
-    c2v_peer = pl.import_peer_buffer(name="sparse_vf_pipeline_scores", peer_func="sparse_vf_pipeline_vector")
-    pl.aic_initialize_pipe(c2v_consumer_buf=c2v_peer, v2c_consumer_buf=v2c_buffer, dir_mask=3, slot_size=SPARSE_VF_PIPE_SLOT_BYTES, slot_num=2)
-    keys = WINDOW_KEYS + compressed_keys
-    workers = sparse_vf_pipeline_worker_count(num_tokens)
-    worker = pl.tile.get_block_idx()
-    for block in pl.range(worker, num_tokens * (LOCAL_H // SPARSE_VF_PIPE_HEAD_TILE), workers):
-        token = block // (LOCAL_H // SPARSE_VF_PIPE_HEAD_TILE)
-        head = block % (LOCAL_H // SPARSE_VF_PIPE_HEAD_TILE) * SPARSE_VF_PIPE_HEAD_TILE
-        q0 = token * LOCAL_H + head
-        q = pl.tile.load(query, [q0, 0], [SPARSE_VF_PIPE_CUBE_HEAD_TILE, HEAD_DIM], valid_shape=[SPARSE_VF_PIPE_HEAD_TILE, HEAD_DIM], target_memory=pl.MemorySpace.Mat)
-        k0_0 = token * keys + 0 * SPARSE_VF_KEY_TILE
-        kv_0 = pl.tile.load(decoded, [k0_0, 0], [SPARSE_VF_KEY_TILE, HEAD_DIM], target_memory=pl.MemorySpace.Mat)
-        key_0 = pl.tile.transpose_view(kv_0)
-        qk_0 = pl.tile.matmul(q, key_0)
-        pl.tpush_to_aiv(qk_0, split=SPARSE_VF_PIPE_SPLIT)
-        if compressed_keys > 0:
-            k0_1 = token * keys + 1 * SPARSE_VF_KEY_TILE
-            kv_1 = pl.tile.load(decoded, [k0_1, 0], [SPARSE_VF_KEY_TILE, HEAD_DIM], target_memory=pl.MemorySpace.Mat)
-            key_1 = pl.tile.transpose_view(kv_1)
-            qk_1 = pl.tile.matmul(q, key_1)
-            pl.tpush_to_aiv(qk_1, split=SPARSE_VF_PIPE_SPLIT)
-            weights_0 = pl.tpop_from_aiv(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=SPARSE_VF_PIPE_SPLIT)
-            weights_left_0 = pl.tile.move(weights_0, pl.MemorySpace.Left)
-            pl.tfree_to_aiv(weights_0)
-            for value_column_0 in pl.range(0, HEAD_DIM, 256):
-                value_mat_0 = pl.tile.slice(kv_0, [SPARSE_VF_KEY_TILE, 256], [0, value_column_0])
-                value_right_0 = pl.tile.move(value_mat_0, pl.MemorySpace.Right)
-                weighted_0 = pl.tile.matmul(weights_left_0, value_right_0)
-                pl.tpush_to_aiv(weighted_0, split=SPARSE_VF_PIPE_SPLIT)
-            k0_2 = token * keys + 2 * SPARSE_VF_KEY_TILE
-            kv_2 = pl.tile.load(decoded, [k0_2, 0], [SPARSE_VF_KEY_TILE, HEAD_DIM], target_memory=pl.MemorySpace.Mat)
-            key_2 = pl.tile.transpose_view(kv_2)
-            qk_2 = pl.tile.matmul(q, key_2)
-            pl.tpush_to_aiv(qk_2, split=SPARSE_VF_PIPE_SPLIT)
-            weights_1 = pl.tpop_from_aiv(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=SPARSE_VF_PIPE_SPLIT)
-            weights_left_1 = pl.tile.move(weights_1, pl.MemorySpace.Left)
-            pl.tfree_to_aiv(weights_1)
-            for value_column_1 in pl.range(0, HEAD_DIM, 256):
-                value_mat_1 = pl.tile.slice(kv_1, [SPARSE_VF_KEY_TILE, 256], [0, value_column_1])
-                value_right_1 = pl.tile.move(value_mat_1, pl.MemorySpace.Right)
-                weighted_1 = pl.tile.matmul(weights_left_1, value_right_1)
-                pl.tpush_to_aiv(weighted_1, split=SPARSE_VF_PIPE_SPLIT)
-            k0_3 = token * keys + 3 * SPARSE_VF_KEY_TILE
-            kv_3 = pl.tile.load(decoded, [k0_3, 0], [SPARSE_VF_KEY_TILE, HEAD_DIM], target_memory=pl.MemorySpace.Mat)
-            key_3 = pl.tile.transpose_view(kv_3)
-            qk_3 = pl.tile.matmul(q, key_3)
-            pl.tpush_to_aiv(qk_3, split=SPARSE_VF_PIPE_SPLIT)
-            weights_2 = pl.tpop_from_aiv(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=SPARSE_VF_PIPE_SPLIT)
-            weights_left_2 = pl.tile.move(weights_2, pl.MemorySpace.Left)
-            pl.tfree_to_aiv(weights_2)
-            for value_column_2 in pl.range(0, HEAD_DIM, 256):
-                value_mat_2 = pl.tile.slice(kv_2, [SPARSE_VF_KEY_TILE, 256], [0, value_column_2])
-                value_right_2 = pl.tile.move(value_mat_2, pl.MemorySpace.Right)
-                weighted_2 = pl.tile.matmul(weights_left_2, value_right_2)
-                pl.tpush_to_aiv(weighted_2, split=SPARSE_VF_PIPE_SPLIT)
-            k0_4 = token * keys + 4 * SPARSE_VF_KEY_TILE
-            kv_4 = pl.tile.load(decoded, [k0_4, 0], [SPARSE_VF_KEY_TILE, HEAD_DIM], target_memory=pl.MemorySpace.Mat)
-            key_4 = pl.tile.transpose_view(kv_4)
-            qk_4 = pl.tile.matmul(q, key_4)
-            pl.tpush_to_aiv(qk_4, split=SPARSE_VF_PIPE_SPLIT)
-            weights_3 = pl.tpop_from_aiv(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=SPARSE_VF_PIPE_SPLIT)
-            weights_left_3 = pl.tile.move(weights_3, pl.MemorySpace.Left)
-            pl.tfree_to_aiv(weights_3)
-            for value_column_3 in pl.range(0, HEAD_DIM, 256):
-                value_mat_3 = pl.tile.slice(kv_3, [SPARSE_VF_KEY_TILE, 256], [0, value_column_3])
-                value_right_3 = pl.tile.move(value_mat_3, pl.MemorySpace.Right)
-                weighted_3 = pl.tile.matmul(weights_left_3, value_right_3)
-                pl.tpush_to_aiv(weighted_3, split=SPARSE_VF_PIPE_SPLIT)
-            weights_4 = pl.tpop_from_aiv(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=SPARSE_VF_PIPE_SPLIT)
-            weights_left_4 = pl.tile.move(weights_4, pl.MemorySpace.Left)
-            pl.tfree_to_aiv(weights_4)
-            for value_column_4 in pl.range(0, HEAD_DIM, 256):
-                value_mat_4 = pl.tile.slice(kv_4, [SPARSE_VF_KEY_TILE, 256], [0, value_column_4])
-                value_right_4 = pl.tile.move(value_mat_4, pl.MemorySpace.Right)
-                weighted_4 = pl.tile.matmul(weights_left_4, value_right_4)
-                pl.tpush_to_aiv(weighted_4, split=SPARSE_VF_PIPE_SPLIT)
-        else:
-            weights_0 = pl.tpop_from_aiv(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=SPARSE_VF_PIPE_SPLIT)
-            weights_left_0 = pl.tile.move(weights_0, pl.MemorySpace.Left)
-            pl.tfree_to_aiv(weights_0)
-            for value_column_0 in pl.range(0, HEAD_DIM, 256):
-                value_mat_0 = pl.tile.slice(kv_0, [SPARSE_VF_KEY_TILE, 256], [0, value_column_0])
-                value_right_0 = pl.tile.move(value_mat_0, pl.MemorySpace.Right)
-                weighted_0 = pl.tile.matmul(weights_left_0, value_right_0)
-                pl.tpush_to_aiv(weighted_0, split=SPARSE_VF_PIPE_SPLIT)
-    return output
-
-
-@pl.jit.incore(level=pl.Level.AIV)
-def sparse_vf_pipeline_vector(
-    query: pl.Tensor,
-    decoded: pl.Tensor,
-    selected_ids: pl.Tensor,
-    sink: pl.Tensor,
-    output: pl.Out[pl.Tensor],
-    num_tokens: pl.Scalar[pl.INT32],
-    compressed_keys: pl.constexpr,
-):
-    c2v_buffer = pl.reserve_buffer(name="sparse_vf_pipeline_scores", size=SPARSE_VF_PIPE_BUFFER_BYTES)
-    v2c_peer = pl.import_peer_buffer(name="sparse_vf_pipeline_weights", peer_func="sparse_vf_pipeline_cube")
-    pl.aiv_initialize_pipe(c2v_consumer_buf=c2v_buffer, v2c_consumer_buf=v2c_peer, dir_mask=3, slot_size=SPARSE_VF_PIPE_SLOT_BYTES, slot_num=2)
-    _keys = WINDOW_KEYS + compressed_keys
-    workers = sparse_vf_pipeline_worker_count(num_tokens)
-    worker = pl.tile.get_block_idx()
-    for block in pl.range(worker, num_tokens * (LOCAL_H // SPARSE_VF_PIPE_HEAD_TILE), workers):
-        token = block // (LOCAL_H // SPARSE_VF_PIPE_HEAD_TILE)
-        head = block % (LOCAL_H // SPARSE_VF_PIPE_HEAD_TILE) * SPARSE_VF_PIPE_HEAD_TILE
-        q0 = token * LOCAL_H + head
-        initial_tmp = pl.tile.create([SPARSE_VF_PIPE_CUBE_HEAD_TILE, 8], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-        maximum_seed = pl.tile.full([SPARSE_VF_PIPE_CUBE_HEAD_TILE, 8], dtype=pl.FP32, value=-1e30)
-        maximum_column = pl.tile.row_max(maximum_seed, initial_tmp)
-        maximum = pl.tile.reshape(maximum_column, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-        denominator_seed = pl.tile.full([SPARSE_VF_PIPE_CUBE_HEAD_TILE, 8], dtype=pl.FP32, value=0.0)
-        denominator_column = pl.tile.row_sum(denominator_seed, initial_tmp)
-        denominator = pl.tile.reshape(denominator_column, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-        numerator_lo = pl.tile.full([SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, value=0.0)
-        numerator_hi = pl.tile.full([SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, value=0.0)
-        reduction_tmp = pl.tile.create([SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-        qk_vec_0 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-        scores_0 = pl.mul(qk_vec_0, SCALE)
-        ids_0 = pl.tile.load(selected_ids, [token, 0 * SPARSE_VF_KEY_TILE], [1, SPARSE_VF_KEY_TILE], target_memory=pl.MemorySpace.Vec)
-        idx_0 = pl.cast(ids_0, pl.FP32)
-        positive_0 = pl.add(idx_0, 1.0)
-        nonnegative_0 = pl.maximum(positive_0, 0.0)
-        valid_0 = pl.minimum(nonnegative_0, 1.0)
-        masked_0 = pl.sub(valid_0, 1.0)
-        penalty_0 = pl.mul(masked_0, 1e30)
-        scores_0 = pl.col_expand_add(scores_0, penalty_0)
-        row_max_0 = pl.tile.row_max(scores_0, reduction_tmp)
-        tile_max_0 = pl.tile.reshape(row_max_0, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-        next_max_0 = pl.maximum(maximum, tile_max_0)
-        correction_0 = pl.col_expand_expdif(maximum, next_max_0)
-        next_max_col_0 = pl.tile.reshape(next_max_0, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-        exponentials_0 = pl.row_expand_expdif(scores_0, next_max_col_0)
-        probabilities_0 = pl.col_expand_mul(exponentials_0, valid_0)
-        row_sum_0 = pl.tile.row_sum(probabilities_0, reduction_tmp)
-        tile_sum_0 = pl.tile.reshape(row_sum_0, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-        corrected_sum_0 = pl.mul(denominator, correction_0)
-        denominator = pl.add(corrected_sum_0, tile_sum_0)
-        weights_vec_0 = pl.cast(probabilities_0, pl.BF16, mode="rint")
-        maximum = next_max_0
-        pl.tpush_to_aic(weights_vec_0, split=SPARSE_VF_PIPE_SPLIT)
-        pl.tfree_to_aic(qk_vec_0)
-        if compressed_keys > 0:
-            qk_vec_1 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scores_1 = pl.mul(qk_vec_1, SCALE)
-            ids_1 = pl.tile.load(selected_ids, [token, 1 * SPARSE_VF_KEY_TILE], [1, SPARSE_VF_KEY_TILE], target_memory=pl.MemorySpace.Vec)
-            idx_1 = pl.cast(ids_1, pl.FP32)
-            positive_1 = pl.add(idx_1, 1.0)
-            nonnegative_1 = pl.maximum(positive_1, 0.0)
-            valid_1 = pl.minimum(nonnegative_1, 1.0)
-            masked_1 = pl.sub(valid_1, 1.0)
-            penalty_1 = pl.mul(masked_1, 1e30)
-            scores_1 = pl.col_expand_add(scores_1, penalty_1)
-            row_max_1 = pl.tile.row_max(scores_1, reduction_tmp)
-            tile_max_1 = pl.tile.reshape(row_max_1, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-            next_max_1 = pl.maximum(maximum, tile_max_1)
-            correction_1 = pl.col_expand_expdif(maximum, next_max_1)
-            next_max_col_1 = pl.tile.reshape(next_max_1, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            exponentials_1 = pl.row_expand_expdif(scores_1, next_max_col_1)
-            probabilities_1 = pl.col_expand_mul(exponentials_1, valid_1)
-            row_sum_1 = pl.tile.row_sum(probabilities_1, reduction_tmp)
-            tile_sum_1 = pl.tile.reshape(row_sum_1, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-            corrected_sum_1 = pl.mul(denominator, correction_1)
-            denominator = pl.add(corrected_sum_1, tile_sum_1)
-            weights_vec_1 = pl.cast(probabilities_1, pl.BF16, mode="rint")
-            maximum = next_max_1
-            pl.tpush_to_aic(weights_vec_1, split=SPARSE_VF_PIPE_SPLIT)
-            pl.tfree_to_aic(qk_vec_1)
-            correction_col_0 = pl.tile.reshape(correction_0, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            weighted_vec_0_0 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_0_0 = pl.row_expand_mul(numerator_lo, correction_col_0)
-            numerator_lo = pl.add(scaled_0_0, weighted_vec_0_0)
-            pl.tfree_to_aic(weighted_vec_0_0)
-            weighted_vec_0_256 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_0_256 = pl.row_expand_mul(numerator_hi, correction_col_0)
-            numerator_hi = pl.add(scaled_0_256, weighted_vec_0_256)
-            pl.tfree_to_aic(weighted_vec_0_256)
-            qk_vec_2 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scores_2 = pl.mul(qk_vec_2, SCALE)
-            ids_2 = pl.tile.load(selected_ids, [token, 2 * SPARSE_VF_KEY_TILE], [1, SPARSE_VF_KEY_TILE], target_memory=pl.MemorySpace.Vec)
-            idx_2 = pl.cast(ids_2, pl.FP32)
-            positive_2 = pl.add(idx_2, 1.0)
-            nonnegative_2 = pl.maximum(positive_2, 0.0)
-            valid_2 = pl.minimum(nonnegative_2, 1.0)
-            masked_2 = pl.sub(valid_2, 1.0)
-            penalty_2 = pl.mul(masked_2, 1e30)
-            scores_2 = pl.col_expand_add(scores_2, penalty_2)
-            row_max_2 = pl.tile.row_max(scores_2, reduction_tmp)
-            tile_max_2 = pl.tile.reshape(row_max_2, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-            next_max_2 = pl.maximum(maximum, tile_max_2)
-            correction_2 = pl.col_expand_expdif(maximum, next_max_2)
-            next_max_col_2 = pl.tile.reshape(next_max_2, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            exponentials_2 = pl.row_expand_expdif(scores_2, next_max_col_2)
-            probabilities_2 = pl.col_expand_mul(exponentials_2, valid_2)
-            row_sum_2 = pl.tile.row_sum(probabilities_2, reduction_tmp)
-            tile_sum_2 = pl.tile.reshape(row_sum_2, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-            corrected_sum_2 = pl.mul(denominator, correction_2)
-            denominator = pl.add(corrected_sum_2, tile_sum_2)
-            weights_vec_2 = pl.cast(probabilities_2, pl.BF16, mode="rint")
-            maximum = next_max_2
-            pl.tpush_to_aic(weights_vec_2, split=SPARSE_VF_PIPE_SPLIT)
-            pl.tfree_to_aic(qk_vec_2)
-            correction_col_1 = pl.tile.reshape(correction_1, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            weighted_vec_1_0 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_1_0 = pl.row_expand_mul(numerator_lo, correction_col_1)
-            numerator_lo = pl.add(scaled_1_0, weighted_vec_1_0)
-            pl.tfree_to_aic(weighted_vec_1_0)
-            weighted_vec_1_256 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_1_256 = pl.row_expand_mul(numerator_hi, correction_col_1)
-            numerator_hi = pl.add(scaled_1_256, weighted_vec_1_256)
-            pl.tfree_to_aic(weighted_vec_1_256)
-            qk_vec_3 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scores_3 = pl.mul(qk_vec_3, SCALE)
-            ids_3 = pl.tile.load(selected_ids, [token, 3 * SPARSE_VF_KEY_TILE], [1, SPARSE_VF_KEY_TILE], target_memory=pl.MemorySpace.Vec)
-            idx_3 = pl.cast(ids_3, pl.FP32)
-            positive_3 = pl.add(idx_3, 1.0)
-            nonnegative_3 = pl.maximum(positive_3, 0.0)
-            valid_3 = pl.minimum(nonnegative_3, 1.0)
-            masked_3 = pl.sub(valid_3, 1.0)
-            penalty_3 = pl.mul(masked_3, 1e30)
-            scores_3 = pl.col_expand_add(scores_3, penalty_3)
-            row_max_3 = pl.tile.row_max(scores_3, reduction_tmp)
-            tile_max_3 = pl.tile.reshape(row_max_3, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-            next_max_3 = pl.maximum(maximum, tile_max_3)
-            correction_3 = pl.col_expand_expdif(maximum, next_max_3)
-            next_max_col_3 = pl.tile.reshape(next_max_3, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            exponentials_3 = pl.row_expand_expdif(scores_3, next_max_col_3)
-            probabilities_3 = pl.col_expand_mul(exponentials_3, valid_3)
-            row_sum_3 = pl.tile.row_sum(probabilities_3, reduction_tmp)
-            tile_sum_3 = pl.tile.reshape(row_sum_3, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-            corrected_sum_3 = pl.mul(denominator, correction_3)
-            denominator = pl.add(corrected_sum_3, tile_sum_3)
-            weights_vec_3 = pl.cast(probabilities_3, pl.BF16, mode="rint")
-            maximum = next_max_3
-            pl.tpush_to_aic(weights_vec_3, split=SPARSE_VF_PIPE_SPLIT)
-            pl.tfree_to_aic(qk_vec_3)
-            correction_col_2 = pl.tile.reshape(correction_2, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            weighted_vec_2_0 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_2_0 = pl.row_expand_mul(numerator_lo, correction_col_2)
-            numerator_lo = pl.add(scaled_2_0, weighted_vec_2_0)
-            pl.tfree_to_aic(weighted_vec_2_0)
-            weighted_vec_2_256 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_2_256 = pl.row_expand_mul(numerator_hi, correction_col_2)
-            numerator_hi = pl.add(scaled_2_256, weighted_vec_2_256)
-            pl.tfree_to_aic(weighted_vec_2_256)
-            qk_vec_4 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scores_4 = pl.mul(qk_vec_4, SCALE)
-            ids_4 = pl.tile.load(selected_ids, [token, 4 * SPARSE_VF_KEY_TILE], [1, SPARSE_VF_KEY_TILE], target_memory=pl.MemorySpace.Vec)
-            idx_4 = pl.cast(ids_4, pl.FP32)
-            positive_4 = pl.add(idx_4, 1.0)
-            nonnegative_4 = pl.maximum(positive_4, 0.0)
-            valid_4 = pl.minimum(nonnegative_4, 1.0)
-            masked_4 = pl.sub(valid_4, 1.0)
-            penalty_4 = pl.mul(masked_4, 1e30)
-            scores_4 = pl.col_expand_add(scores_4, penalty_4)
-            row_max_4 = pl.tile.row_max(scores_4, reduction_tmp)
-            tile_max_4 = pl.tile.reshape(row_max_4, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-            next_max_4 = pl.maximum(maximum, tile_max_4)
-            correction_4 = pl.col_expand_expdif(maximum, next_max_4)
-            next_max_col_4 = pl.tile.reshape(next_max_4, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            exponentials_4 = pl.row_expand_expdif(scores_4, next_max_col_4)
-            probabilities_4 = pl.col_expand_mul(exponentials_4, valid_4)
-            row_sum_4 = pl.tile.row_sum(probabilities_4, reduction_tmp)
-            tile_sum_4 = pl.tile.reshape(row_sum_4, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-            corrected_sum_4 = pl.mul(denominator, correction_4)
-            denominator = pl.add(corrected_sum_4, tile_sum_4)
-            weights_vec_4 = pl.cast(probabilities_4, pl.BF16, mode="rint")
-            maximum = next_max_4
-            pl.tpush_to_aic(weights_vec_4, split=SPARSE_VF_PIPE_SPLIT)
-            pl.tfree_to_aic(qk_vec_4)
-            correction_col_3 = pl.tile.reshape(correction_3, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            weighted_vec_3_0 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_3_0 = pl.row_expand_mul(numerator_lo, correction_col_3)
-            numerator_lo = pl.add(scaled_3_0, weighted_vec_3_0)
-            pl.tfree_to_aic(weighted_vec_3_0)
-            weighted_vec_3_256 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_3_256 = pl.row_expand_mul(numerator_hi, correction_col_3)
-            numerator_hi = pl.add(scaled_3_256, weighted_vec_3_256)
-            pl.tfree_to_aic(weighted_vec_3_256)
-            correction_col_4 = pl.tile.reshape(correction_4, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            weighted_vec_4_0 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_4_0 = pl.row_expand_mul(numerator_lo, correction_col_4)
-            numerator_lo = pl.add(scaled_4_0, weighted_vec_4_0)
-            pl.tfree_to_aic(weighted_vec_4_0)
-            weighted_vec_4_256 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_4_256 = pl.row_expand_mul(numerator_hi, correction_col_4)
-            numerator_hi = pl.add(scaled_4_256, weighted_vec_4_256)
-            pl.tfree_to_aic(weighted_vec_4_256)
-        else:
-            correction_col_0 = pl.tile.reshape(correction_0, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-            weighted_vec_0_0 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_0_0 = pl.row_expand_mul(numerator_lo, correction_col_0)
-            numerator_lo = pl.add(scaled_0_0, weighted_vec_0_0)
-            pl.tfree_to_aic(weighted_vec_0_0)
-            weighted_vec_0_256 = pl.tpop_from_aic(shape=[SPARSE_VF_PIPE_CUBE_HEAD_TILE, 256], dtype=pl.FP32, split=SPARSE_VF_PIPE_SPLIT)
-            scaled_0_256 = pl.row_expand_mul(numerator_hi, correction_col_0)
-            numerator_hi = pl.add(scaled_0_256, weighted_vec_0_256)
-            pl.tfree_to_aic(weighted_vec_0_256)
-        sink_full = pl.tile.load(sink, [0, head], [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE], valid_shape=[1, SPARSE_VF_PIPE_HEAD_TILE], target_memory=pl.MemorySpace.Vec)
-        sink_column = pl.tile.reshape(sink_full, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-        sinks = pl.tile.reshape(sink_column, [1, SPARSE_VF_PIPE_CUBE_HEAD_TILE])
-        final_max = pl.maximum(maximum, sinks)
-        correction = pl.col_expand_expdif(maximum, final_max)
-        sink_weight = pl.col_expand_expdif(sinks, final_max)
-        corrected_total = pl.mul(denominator, correction)
-        total = pl.add(corrected_total, sink_weight)
-        ratio = pl.div(correction, total)
-        multiplier = pl.tile.reshape(ratio, [SPARSE_VF_PIPE_CUBE_HEAD_TILE, 1])
-        normalized_lo = pl.row_expand_mul(numerator_lo, multiplier)
-        result_lo = pl.cast(normalized_lo, pl.BF16, mode="rint")
-        valid_result_lo = pl.set_validshape(result_lo, SPARSE_VF_PIPE_HEAD_TILE, 256)
-        pl.tile.store(valid_result_lo, [q0, 0], output)
-        normalized_hi = pl.row_expand_mul(numerator_hi, multiplier)
-        result_hi = pl.cast(normalized_hi, pl.BF16, mode="rint")
-        valid_result_hi = pl.set_validshape(result_hi, SPARSE_VF_PIPE_HEAD_TILE, 256)
-        pl.tile.store(valid_result_hi, [q0, 256], output)
-    return output
-
-
-@pl.jit.incore(level=pl.Level.CORE_GROUP)
-def sparse_vf_pipeline_group(
-    query: pl.Tensor,
-    decoded: pl.Tensor,
-    selected_ids: pl.Tensor,
-    sink: pl.Tensor,
-    output: pl.Out[pl.Tensor],
-    num_tokens: pl.Scalar[pl.INT32],
-    compressed_keys: pl.constexpr,
-):
-    cube_output = sparse_vf_pipeline_cube(query, decoded, selected_ids, sink, output, num_tokens, compressed_keys=compressed_keys)
-    vector_output = sparse_vf_pipeline_vector(query, decoded, selected_ids, sink, cube_output, num_tokens, compressed_keys=compressed_keys)
-    return vector_output
+    pl.system.set_flag(pl.PipeType.S, pl.PipeType.MTE3, 0)
+    pl.system.wait_flag(pl.PipeType.S, pl.PipeType.MTE3, 0)
+    pl.tile.store(packet, [plan_base + offset // SPARSE_PLAN_PACKET_TILE, 0], plan)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
 
 
 @pl.jit.inline(auto_scope=False)
-def sparse_vf_attend_pypto(
-    query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
-    decoded: pl.Tensor,
-    selected_ids: pl.Tensor,
-    sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    output: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
-    num_tokens: pl.Scalar[pl.INT32],
-    decoded_ready: pl.Scalar[pl.TASK_ID],
-    compressed_keys: pl.constexpr,
+def _sparse_plan_build(
+    compressed_indices: pl.Tensor,
+    plan: pl.Tensor,
+    worker: pl.Scalar[pl.INDEX],
+    workers: pl.Scalar[pl.INDEX],
+    plan_base: pl.Scalar[pl.INDEX],
+    queries: pl.Scalar[pl.INDEX],
+    code_base: pl.Scalar[pl.INDEX],
+    parts: pl.constexpr,
 ):
-    """Use explicit on-chip pipeline for packed keys; preserve single-part SWA."""
-    attended = pl.system.task_invalid()
-    if compressed_keys > 0:
-        tokens = pl.tensor.dim(query, 0)
-        qflat = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
-        oflat = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
-        sink_column = pl.reshape(sink, [1, LOCAL_H])
-        workers = sparse_vf_pipeline_worker_count(num_tokens)
-        with pl.spmd(workers, name_hint="sparse_vf_attend", deps=[decoded_ready]) as packed_attended:
-            _pipeline_output = sparse_vf_pipeline_group(qflat, decoded, selected_ids, sink_column, oflat, num_tokens, compressed_keys=compressed_keys)
-        attended = packed_attended
-    else:
-        keys = WINDOW_KEYS + compressed_keys
-        parts = keys // SPARSE_VF_KEY_TILE
-        tokens = pl.tensor.dim(query, 0)
-        qflat = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
-        oflat = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
-        sink_row = pl.reshape(sink, [1, LOCAL_H])
-        workers = pl.min(num_tokens * (LOCAL_H // SPARSE_VF_HEAD_TILE), SPARSE_VF_WORKER_TILE)
-        workers = pl.max(1, workers)
-        with pl.spmd(
-            workers, name_hint="sparse_vf_attend", deps=[decoded_ready],
-            optimizations=[pl.cross_core_slot(slot_num=1)],
-        ) as swa_attended:
-            worker = pl.tile.get_block_idx()
-            for block in pl.range(worker, num_tokens * (LOCAL_H // SPARSE_VF_HEAD_TILE), workers):
-                token = block // (LOCAL_H // SPARSE_VF_HEAD_TILE)
-                head = block % (LOCAL_H // SPARSE_VF_HEAD_TILE) * SPARSE_VF_HEAD_TILE
-                q0 = token * LOCAL_H + head
-                # Pad Cube rows within the current token.
-                q = pl.slice(qflat, [SPARSE_VF_CUBE_HEAD_TILE, HEAD_DIM], [q0, 0],
-                             valid_shape=[SPARSE_VF_HEAD_TILE, HEAD_DIM])
-                maximum = pl.full([1, SPARSE_VF_CUBE_HEAD_TILE], dtype=pl.FP32, value=-1e30)
-                denominator = pl.full([1, SPARSE_VF_CUBE_HEAD_TILE], dtype=pl.FP32, value=0.0)
-                numerator = pl.full([SPARSE_VF_CUBE_HEAD_TILE, HEAD_DIM], dtype=pl.FP32, value=0.0)
-                for part in pl.range(parts):
-                    k0 = token * keys + part * SPARSE_VF_KEY_TILE
-                    kv = decoded[k0:k0 + SPARSE_VF_KEY_TILE, :]
-                    # Compute scaled QK scores and mask invalid keys.
-                    qk = pl.matmul(q, kv, b_trans=True, out_dtype=pl.FP32)
-                    scores = pl.mul(qk, SCALE)
-                    column = part * SPARSE_VF_KEY_TILE
-                    ids = selected_ids[token:token + 1, column:column + SPARSE_VF_KEY_TILE]
-                    idx = pl.cast(ids, pl.FP32)
-                    positive = pl.add(idx, 1.0)
-                    nonnegative = pl.maximum(positive, 0.0)
-                    valid = pl.minimum(nonnegative, 1.0)
-                    masked = pl.sub(valid, 1.0)
-                    penalty = pl.mul(masked, 1e30)
-                    scores = pl.col_expand_add(scores, penalty)
-                    row_max = pl.row_max(scores)
-                    tile_max = pl.reshape(row_max, [1, SPARSE_VF_CUBE_HEAD_TILE])
-                    next_max = pl.maximum(maximum, tile_max)
-                    max_delta = pl.sub(maximum, next_max)
-                    correction = pl.exp(max_delta)
-                    next_max_col = pl.reshape(next_max, [SPARSE_VF_CUBE_HEAD_TILE, 1])
-                    shifted = pl.row_expand_sub(scores, next_max_col)
-                    exponentials = pl.exp(shifted)
-                    probabilities = pl.col_expand_mul(exponentials, valid)
-                    row_sum = pl.row_sum(probabilities)
-                    tile_sum = pl.reshape(row_sum, [1, SPARSE_VF_CUBE_HEAD_TILE])
-                    corrected_sum = pl.mul(denominator, correction)
-                    denominator = pl.add(corrected_sum, tile_sum)
-                    # Accumulate BF16 PV with the online-softmax correction.
-                    weights = pl.cast(probabilities, pl.BF16, mode="rint")
-                    weighted = pl.matmul(weights, kv, out_dtype=pl.FP32)
-                    correction_col = pl.reshape(correction, [SPARSE_VF_CUBE_HEAD_TILE, 1])
-                    scaled = pl.row_expand_mul(numerator, correction_col)
-                    numerator = pl.add(scaled, weighted)
-                    maximum = next_max
-                # Normalize the accumulated values with the sink contribution.
-                sinks = pl.slice(sink_row, [1, SPARSE_VF_CUBE_HEAD_TILE], [0, head],
-                                 valid_shape=[1, SPARSE_VF_HEAD_TILE])
-                final_max = pl.maximum(maximum, sinks)
-                final_delta = pl.sub(maximum, final_max)
-                correction = pl.exp(final_delta)
-                sink_delta = pl.sub(sinks, final_max)
-                sink_weight = pl.exp(sink_delta)
-                corrected_total = pl.mul(denominator, correction)
-                total = pl.add(corrected_total, sink_weight)
-                ratio = pl.div(correction, total)
-                multiplier = pl.reshape(ratio, [SPARSE_VF_CUBE_HEAD_TILE, 1])
-                normalized = pl.row_expand_mul(numerator, multiplier)
-                result = pl.cast(normalized, pl.BF16, mode="rint")
-                oflat[q0:q0 + SPARSE_VF_HEAD_TILE, :] = result[:SPARSE_VF_HEAD_TILE, :]
-        attended = swa_attended
-    return attended
-
-
-@pl.jit.incore(level=pl.Level.AIC)
-def sparse_vf_fused_cube(qflat: pl.Tensor, window_indices: pl.Tensor, compressed_indices: pl.Tensor, window_flat: pl.Tensor, compressed_flat: pl.Tensor, sink_row: pl.Tensor, oflat: pl.Out[pl.Tensor], num_tokens: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr):
-    pl.func_attr({'split_aiv': True})
-    keys = WINDOW_KEYS + compressed_keys
-    _parts = keys // SPARSE_VF_KEY_TILE
-    workers = pl.min(num_tokens * (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE), SPARSE_VF_WORKER_TILE)
-    workers = pl.max(1, workers)
-    if compressed_keys > 0:
-        kv_ring = pl.system.reserve_buffer(name='sparse_kv_ring', size=262144)
-    else:
-        kv_ring = pl.system.reserve_buffer(name='sparse_kv_ring', size=393216)
-    p_ring = pl.system.reserve_buffer(name='sparse_p_ring', size=16384)
-    pv_peer = pl.system.import_peer_buffer(name='sparse_qk_ring', peer_func='sparse_vf_fused_vector')
-    if compressed_keys > 0:
-        pl.system.aic_initialize_pipe(pv_peer, dir_mask=1, slot_size=8192, slot_num=2, id=0)
-    else:
-        pl.system.aic_initialize_pipe(pv_peer, dir_mask=1, slot_size=16384, slot_num=1, id=0)
-    if compressed_keys > 0:
-        pl.system.aic_initialize_pipe(v2c_consumer_buf=kv_ring, dir_mask=2, slot_size=65536, slot_num=4, id=1)
-    else:
-        pl.system.aic_initialize_pipe(v2c_consumer_buf=kv_ring, dir_mask=2, slot_size=131072, slot_num=3, id=1)
-    pl.system.aic_initialize_pipe(v2c_consumer_buf=p_ring, dir_mask=2, slot_size=16384, slot_num=1, id=2)
-    pv_peer_next = pl.system.import_peer_buffer(name='sparse_pv_ring', peer_func='sparse_vf_fused_vector')
-    if compressed_keys > 0:
-        pl.system.aic_initialize_pipe(pv_peer_next, dir_mask=1, slot_size=16384, slot_num=3, id=3)
-    else:
-        pl.system.aic_initialize_pipe(pv_peer_next, dir_mask=1, slot_size=16384, slot_num=1, id=3)
-    worker = pl.tile.get_block_idx()
-    for block in pl.range(worker, num_tokens * (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE), workers):
-        token = block // (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE)
-        head = block % (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE) * SPARSE_VF_FUSED_HEAD_TILE
-        q0 = token * LOCAL_H + head
-        q = pl.tile.load(qflat, [q0, 0], [SPARSE_VF_FUSED_CUBE_HEAD_TILE, HEAD_DIM], valid_shape=[SPARSE_VF_FUSED_HEAD_TILE, HEAD_DIM], target_memory=pl.MemorySpace.Mat)
-        if compressed_keys > 0:
-            kv_0_a = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_0_a = pl.tile.transpose_view(kv_0_a)
-            qk_0_a = pl.tile.matmul(q, kt_0_a)
-            pl.system.tpush_to_aiv(qk_0_a, split=1, id=0)
-            kv_0_b = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_0_b = pl.tile.transpose_view(kv_0_b)
-            qk_0_b = pl.tile.matmul(q, kt_0_b)
-            pl.system.tpush_to_aiv(qk_0_b, split=1, id=0)
-            kv_1_a = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_1_a = pl.tile.transpose_view(kv_1_a)
-            qk_1_a = pl.tile.matmul(q, kt_1_a)
-            pl.system.tpush_to_aiv(qk_1_a, split=1, id=0)
-            kv_1_b = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_1_b = pl.tile.transpose_view(kv_1_b)
-            qk_1_b = pl.tile.matmul(q, kt_1_b)
-            pl.system.tpush_to_aiv(qk_1_b, split=1, id=0)
-            weights_0 = pl.system.tpop_from_aiv(shape=[SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=1, id=2)
-            weights_0_a = pl.tile.slice(weights_0, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, 0])
-            weights_0_b = pl.tile.slice(weights_0, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, SPARSE_VF_KEY_TILE // 2])
-            value_0_0_a = pl.tile.slice(kv_0_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            value_0_0_b = pl.tile.slice(kv_0_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            pv_0_0 = pl.matmul(weights_0_a, value_0_0_a, out_dtype=pl.FP32)
-            pv_0_0 = pl.tile.matmul_acc(pv_0_0, weights_0_b, value_0_0_b)
-            value_0_1_a = pl.tile.slice(kv_0_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            value_0_1_b = pl.tile.slice(kv_0_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            pv_0_1 = pl.matmul(weights_0_a, value_0_1_a, out_dtype=pl.FP32)
-            pv_0_1 = pl.tile.matmul_acc(pv_0_1, weights_0_b, value_0_1_b)
-            value_0_2_a = pl.tile.slice(kv_0_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            value_0_2_b = pl.tile.slice(kv_0_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            pv_0_2 = pl.matmul(weights_0_a, value_0_2_a, out_dtype=pl.FP32)
-            pv_0_2 = pl.tile.matmul_acc(pv_0_2, weights_0_b, value_0_2_b)
-            value_0_3_a = pl.tile.slice(kv_0_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            value_0_3_b = pl.tile.slice(kv_0_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            pv_0_3 = pl.matmul(weights_0_a, value_0_3_a, out_dtype=pl.FP32)
-            pv_0_3 = pl.tile.matmul_acc(pv_0_3, weights_0_b, value_0_3_b)
-            pl.system.tfree_to_aiv(weights_0, id=2)
-            pl.system.tfree_to_aiv(kv_0_a, id=1)
-            pl.system.tfree_to_aiv(kv_0_b, id=1)
-            pl.system.tpush_to_aiv(pv_0_0, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_0_1, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_0_2, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_0_3, split=1, id=3)
-            kv_2_a = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_2_a = pl.tile.transpose_view(kv_2_a)
-            qk_2_a = pl.tile.matmul(q, kt_2_a)
-            pl.system.tpush_to_aiv(qk_2_a, split=1, id=0)
-            kv_2_b = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_2_b = pl.tile.transpose_view(kv_2_b)
-            qk_2_b = pl.tile.matmul(q, kt_2_b)
-            pl.system.tpush_to_aiv(qk_2_b, split=1, id=0)
-            weights_1 = pl.system.tpop_from_aiv(shape=[SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=1, id=2)
-            weights_1_a = pl.tile.slice(weights_1, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, 0])
-            weights_1_b = pl.tile.slice(weights_1, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, SPARSE_VF_KEY_TILE // 2])
-            value_1_0_a = pl.tile.slice(kv_1_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            value_1_0_b = pl.tile.slice(kv_1_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            pv_1_0 = pl.matmul(weights_1_a, value_1_0_a, out_dtype=pl.FP32)
-            pv_1_0 = pl.tile.matmul_acc(pv_1_0, weights_1_b, value_1_0_b)
-            value_1_1_a = pl.tile.slice(kv_1_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            value_1_1_b = pl.tile.slice(kv_1_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            pv_1_1 = pl.matmul(weights_1_a, value_1_1_a, out_dtype=pl.FP32)
-            pv_1_1 = pl.tile.matmul_acc(pv_1_1, weights_1_b, value_1_1_b)
-            value_1_2_a = pl.tile.slice(kv_1_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            value_1_2_b = pl.tile.slice(kv_1_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            pv_1_2 = pl.matmul(weights_1_a, value_1_2_a, out_dtype=pl.FP32)
-            pv_1_2 = pl.tile.matmul_acc(pv_1_2, weights_1_b, value_1_2_b)
-            value_1_3_a = pl.tile.slice(kv_1_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            value_1_3_b = pl.tile.slice(kv_1_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            pv_1_3 = pl.matmul(weights_1_a, value_1_3_a, out_dtype=pl.FP32)
-            pv_1_3 = pl.tile.matmul_acc(pv_1_3, weights_1_b, value_1_3_b)
-            pl.system.tfree_to_aiv(weights_1, id=2)
-            pl.system.tfree_to_aiv(kv_1_a, id=1)
-            pl.system.tfree_to_aiv(kv_1_b, id=1)
-            pl.system.tpush_to_aiv(pv_1_0, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_1_1, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_1_2, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_1_3, split=1, id=3)
-            kv_3_a = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_3_a = pl.tile.transpose_view(kv_3_a)
-            qk_3_a = pl.tile.matmul(q, kt_3_a)
-            pl.system.tpush_to_aiv(qk_3_a, split=1, id=0)
-            kv_3_b = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_3_b = pl.tile.transpose_view(kv_3_b)
-            qk_3_b = pl.tile.matmul(q, kt_3_b)
-            pl.system.tpush_to_aiv(qk_3_b, split=1, id=0)
-            weights_2 = pl.system.tpop_from_aiv(shape=[SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=1, id=2)
-            weights_2_a = pl.tile.slice(weights_2, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, 0])
-            weights_2_b = pl.tile.slice(weights_2, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, SPARSE_VF_KEY_TILE // 2])
-            value_2_0_a = pl.tile.slice(kv_2_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            value_2_0_b = pl.tile.slice(kv_2_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            pv_2_0 = pl.matmul(weights_2_a, value_2_0_a, out_dtype=pl.FP32)
-            pv_2_0 = pl.tile.matmul_acc(pv_2_0, weights_2_b, value_2_0_b)
-            value_2_1_a = pl.tile.slice(kv_2_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            value_2_1_b = pl.tile.slice(kv_2_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            pv_2_1 = pl.matmul(weights_2_a, value_2_1_a, out_dtype=pl.FP32)
-            pv_2_1 = pl.tile.matmul_acc(pv_2_1, weights_2_b, value_2_1_b)
-            value_2_2_a = pl.tile.slice(kv_2_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            value_2_2_b = pl.tile.slice(kv_2_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            pv_2_2 = pl.matmul(weights_2_a, value_2_2_a, out_dtype=pl.FP32)
-            pv_2_2 = pl.tile.matmul_acc(pv_2_2, weights_2_b, value_2_2_b)
-            value_2_3_a = pl.tile.slice(kv_2_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            value_2_3_b = pl.tile.slice(kv_2_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            pv_2_3 = pl.matmul(weights_2_a, value_2_3_a, out_dtype=pl.FP32)
-            pv_2_3 = pl.tile.matmul_acc(pv_2_3, weights_2_b, value_2_3_b)
-            pl.system.tfree_to_aiv(weights_2, id=2)
-            pl.system.tfree_to_aiv(kv_2_a, id=1)
-            pl.system.tfree_to_aiv(kv_2_b, id=1)
-            pl.system.tpush_to_aiv(pv_2_0, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_2_1, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_2_2, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_2_3, split=1, id=3)
-            kv_4_a = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_4_a = pl.tile.transpose_view(kv_4_a)
-            qk_4_a = pl.tile.matmul(q, kt_4_a)
-            pl.system.tpush_to_aiv(qk_4_a, split=1, id=0)
-            kv_4_b = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_4_b = pl.tile.transpose_view(kv_4_b)
-            qk_4_b = pl.tile.matmul(q, kt_4_b)
-            pl.system.tpush_to_aiv(qk_4_b, split=1, id=0)
-            weights_3 = pl.system.tpop_from_aiv(shape=[SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=1, id=2)
-            weights_3_a = pl.tile.slice(weights_3, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, 0])
-            weights_3_b = pl.tile.slice(weights_3, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, SPARSE_VF_KEY_TILE // 2])
-            value_3_0_a = pl.tile.slice(kv_3_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            value_3_0_b = pl.tile.slice(kv_3_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            pv_3_0 = pl.matmul(weights_3_a, value_3_0_a, out_dtype=pl.FP32)
-            pv_3_0 = pl.tile.matmul_acc(pv_3_0, weights_3_b, value_3_0_b)
-            value_3_1_a = pl.tile.slice(kv_3_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            value_3_1_b = pl.tile.slice(kv_3_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            pv_3_1 = pl.matmul(weights_3_a, value_3_1_a, out_dtype=pl.FP32)
-            pv_3_1 = pl.tile.matmul_acc(pv_3_1, weights_3_b, value_3_1_b)
-            value_3_2_a = pl.tile.slice(kv_3_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            value_3_2_b = pl.tile.slice(kv_3_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            pv_3_2 = pl.matmul(weights_3_a, value_3_2_a, out_dtype=pl.FP32)
-            pv_3_2 = pl.tile.matmul_acc(pv_3_2, weights_3_b, value_3_2_b)
-            value_3_3_a = pl.tile.slice(kv_3_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            value_3_3_b = pl.tile.slice(kv_3_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            pv_3_3 = pl.matmul(weights_3_a, value_3_3_a, out_dtype=pl.FP32)
-            pv_3_3 = pl.tile.matmul_acc(pv_3_3, weights_3_b, value_3_3_b)
-            pl.system.tfree_to_aiv(weights_3, id=2)
-            pl.system.tfree_to_aiv(kv_3_a, id=1)
-            pl.system.tfree_to_aiv(kv_3_b, id=1)
-            pl.system.tpush_to_aiv(pv_3_0, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_3_1, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_3_2, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_3_3, split=1, id=3)
-            weights_4 = pl.system.tpop_from_aiv(shape=[SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=1, id=2)
-            weights_4_a = pl.tile.slice(weights_4, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, 0])
-            weights_4_b = pl.tile.slice(weights_4, [SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], [0, SPARSE_VF_KEY_TILE // 2])
-            value_4_0_a = pl.tile.slice(kv_4_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            value_4_0_b = pl.tile.slice(kv_4_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 0])
-            pv_4_0 = pl.matmul(weights_4_a, value_4_0_a, out_dtype=pl.FP32)
-            pv_4_0 = pl.tile.matmul_acc(pv_4_0, weights_4_b, value_4_0_b)
-            value_4_1_a = pl.tile.slice(kv_4_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            value_4_1_b = pl.tile.slice(kv_4_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 128])
-            pv_4_1 = pl.matmul(weights_4_a, value_4_1_a, out_dtype=pl.FP32)
-            pv_4_1 = pl.tile.matmul_acc(pv_4_1, weights_4_b, value_4_1_b)
-            value_4_2_a = pl.tile.slice(kv_4_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            value_4_2_b = pl.tile.slice(kv_4_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 256])
-            pv_4_2 = pl.matmul(weights_4_a, value_4_2_a, out_dtype=pl.FP32)
-            pv_4_2 = pl.tile.matmul_acc(pv_4_2, weights_4_b, value_4_2_b)
-            value_4_3_a = pl.tile.slice(kv_4_a, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            value_4_3_b = pl.tile.slice(kv_4_b, [SPARSE_VF_KEY_TILE // 2, 128], [0, 384])
-            pv_4_3 = pl.matmul(weights_4_a, value_4_3_a, out_dtype=pl.FP32)
-            pv_4_3 = pl.tile.matmul_acc(pv_4_3, weights_4_b, value_4_3_b)
-            pl.system.tfree_to_aiv(weights_4, id=2)
-            pl.system.tfree_to_aiv(kv_4_a, id=1)
-            pl.system.tfree_to_aiv(kv_4_b, id=1)
-            pl.system.tpush_to_aiv(pv_4_0, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_4_1, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_4_2, split=1, id=3)
-            pl.system.tpush_to_aiv(pv_4_3, split=1, id=3)
-        else:
-            kv_0 = pl.system.tpop_from_aiv(shape=[SPARSE_VF_KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            kt_0 = pl.tile.transpose_view(kv_0)
-            qk_0 = pl.tile.matmul(q, kt_0)
-            pl.system.tpush_to_aiv(qk_0, split=1, id=0)
-            weights_0 = pl.system.tpop_from_aiv(shape=[SPARSE_VF_FUSED_CUBE_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, split=1, id=2)
-            for value_column in pl.range(0, HEAD_DIM, 128):
-                value_0 = pl.tile.slice(kv_0, [SPARSE_VF_KEY_TILE, 128], [0, value_column])
-                pv_0 = pl.matmul(weights_0, value_0, out_dtype=pl.FP32)
-                pl.system.tpush_to_aiv(pv_0, split=1, id=3)
-            pl.system.tfree_to_aiv(weights_0, id=2)
-            pl.system.tfree_to_aiv(kv_0, id=1)
-    return oflat
-
-
-@pl.jit.incore(level=pl.Level.AIV)
-def sparse_vf_fused_vector(qflat: pl.Tensor, window_indices: pl.Tensor, compressed_indices: pl.Tensor, window_flat: pl.Tensor, compressed_flat: pl.Tensor, sink_row: pl.Tensor, oflat: pl.Out[pl.Tensor], num_tokens: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr):
-    pl.func_attr({'split_aiv': True, 'dual_aiv_dispatch': True})
-    keys = WINDOW_KEYS + compressed_keys
-    parts = keys // SPARSE_VF_KEY_TILE
-    workers = pl.min(num_tokens * (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE), SPARSE_VF_WORKER_TILE)
-    workers = pl.max(1, workers)
-    aiv_id = pl.tile.get_subblock_idx()
-    pv_ring = pl.system.reserve_buffer(name='sparse_qk_ring', size=16384)
-    kv_peer = pl.system.import_peer_buffer(name='sparse_kv_ring', peer_func='sparse_vf_fused_cube')
-    p_peer = pl.system.import_peer_buffer(name='sparse_p_ring', peer_func='sparse_vf_fused_cube')
-    if compressed_keys > 0:
-        pl.system.aiv_initialize_pipe(pv_ring, dir_mask=1, slot_size=8192, slot_num=2, id=0)
-    else:
-        pl.system.aiv_initialize_pipe(pv_ring, dir_mask=1, slot_size=16384, slot_num=1, id=0)
-    if compressed_keys > 0:
-        pl.system.aiv_initialize_pipe(v2c_consumer_buf=kv_peer, dir_mask=2, slot_size=65536, slot_num=4, id=1)
-    else:
-        pl.system.aiv_initialize_pipe(v2c_consumer_buf=kv_peer, dir_mask=2, slot_size=131072, slot_num=3, id=1)
-    pl.system.aiv_initialize_pipe(v2c_consumer_buf=p_peer, dir_mask=2, slot_size=16384, slot_num=1, id=2)
-    if compressed_keys > 0:
-        pv_ring_next = pl.system.reserve_buffer(name='sparse_pv_ring', size=49152)
-        pl.system.aiv_initialize_pipe(pv_ring_next, dir_mask=1, slot_size=16384, slot_num=3, id=3)
-    else:
-        pv_ring_next = pl.system.reserve_buffer(name='sparse_pv_ring', size=16384)
-        pl.system.aiv_initialize_pipe(pv_ring_next, dir_mask=1, slot_size=16384, slot_num=1, id=3)
-    worker = pl.tile.get_block_idx()
-    zero_raw_window = pl.tile.full([1, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-    zero_raw_compressed = pl.tile.slice(zero_raw_window, [1, COMPRESSED_CACHE_BYTES], [0, 0])
-    for block in pl.range(worker, num_tokens * (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE), workers):
-        token = block // (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE)
-        head = block % (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE) * SPARSE_VF_FUSED_HEAD_TILE
-        q0 = token * LOCAL_H + head
-        maximum = pl.tile.full([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, value=-1e+30)
-        denominator = pl.tile.full([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, value=0.0)
-        numerator_0 = pl.tile.full([SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, value=0.0)
-        numerator_1 = pl.tile.full([SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, value=0.0)
-        numerator_2 = pl.tile.full([SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, value=0.0)
-        numerator_3 = pl.tile.full([SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, value=0.0)
-        if compressed_keys > 0:
-            if block == worker or parts < 3:
-                ids_seed0: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[0], pl.Mem.Vec] = pl.tile.load(window_indices, [token, 0 * 64 + aiv_id * 32], [1, 32])
-                raw_seed0_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                raw_seed0 = pl.tile.reshape(raw_seed0_storage, [32, WINDOW_CACHE_BYTES])
-                seed0_first = pl.tile.read(ids_seed0, [0, 0])
-                seed0_contiguous = pl.cast(0, pl.INT32)
-                seed0_all_valid = pl.cast(0, pl.INT32)
-                if seed0_first >= 0:
-                    seed0_all_valid = pl.cast(1, pl.INT32)
-                    seed0_contiguous = pl.cast(1, pl.INT32)
-                    for seed0_check in pl.range(1, 32):
-                        seed0_index = pl.tile.read(ids_seed0, [0, seed0_check])
-                        if seed0_index != seed0_first + seed0_check:
-                            seed0_contiguous = pl.cast(0, pl.INT32)
-                        if seed0_index < 0:
-                            seed0_all_valid = pl.cast(0, pl.INT32)
-                if seed0_contiguous != 0:
-                    seed0_physical = pl.cast(seed0_first, pl.INDEX)
-                    raw_seed0 = pl.tile.gather_row(raw_seed0, window_flat, [0, 0], [seed0_physical, 0], [32, WINDOW_CACHE_BYTES])
-                elif seed0_all_valid != 0:
-                    for seed0_lane in pl.range(0, 32, 2):
-                        seed0_a = pl.tile.read(ids_seed0, [0, seed0_lane])
-                        seed0_b = pl.tile.read(ids_seed0, [0, seed0_lane + 1])
-                        seed0_lower = pl.min(seed0_a, seed0_b)
-                        seed0_upper = pl.max(seed0_a, seed0_b)
-                        seed0_pair = pl.cast(0, pl.INT32)
-                        if seed0_upper == seed0_lower + 1:
-                            seed0_pair = pl.cast(1, pl.INT32)
-                        if seed0_pair != 0:
-                            seed0_physical_pair = pl.cast(seed0_lower, pl.INDEX)
-                            raw_seed0 = pl.tile.gather_row(raw_seed0, window_flat, [seed0_lane, 0], [seed0_physical_pair, 0], [2, WINDOW_CACHE_BYTES])
-                        else:
-                            seed0_physical_a = pl.cast(seed0_a, pl.INDEX)
-                            raw_seed0 = pl.tile.gather_row(raw_seed0, window_flat, [seed0_lane, 0], [seed0_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                            seed0_physical_b = pl.cast(seed0_b, pl.INDEX)
-                            raw_seed0 = pl.tile.gather_row(raw_seed0, window_flat, [seed0_lane + 1, 0], [seed0_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                else:
-                    for seed0_lane in pl.range(0, 32, 2):
-                        seed0_a = pl.tile.read(ids_seed0, [0, seed0_lane])
-                        seed0_b = pl.tile.read(ids_seed0, [0, seed0_lane + 1])
-                        seed0_lower = pl.min(seed0_a, seed0_b)
-                        seed0_upper = pl.max(seed0_a, seed0_b)
-                        seed0_pair = pl.cast(0, pl.INT32)
-                        if seed0_lower >= 0:
-                            if seed0_upper == seed0_lower + 1:
-                                seed0_pair = pl.cast(1, pl.INT32)
-                        if seed0_pair != 0:
-                            seed0_physical_pair = pl.cast(seed0_lower, pl.INDEX)
-                            raw_seed0 = pl.tile.gather_row(raw_seed0, window_flat, [seed0_lane, 0], [seed0_physical_pair, 0], [2, WINDOW_CACHE_BYTES])
-                        else:
-                            if seed0_a >= 0:
-                                seed0_physical_a = pl.cast(seed0_a, pl.INDEX)
-                                raw_seed0 = pl.tile.gather_row(raw_seed0, window_flat, [seed0_lane, 0], [seed0_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                            else:
-                                raw_seed0 = pl.tile.assemble(raw_seed0, zero_raw_window, [seed0_lane, 0])
-                            if seed0_b >= 0:
-                                seed0_physical_b = pl.cast(seed0_b, pl.INDEX)
-                                raw_seed0 = pl.tile.gather_row(raw_seed0, window_flat, [seed0_lane + 1, 0], [seed0_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                            else:
-                                raw_seed0 = pl.tile.assemble(raw_seed0, zero_raw_window, [seed0_lane + 1, 0])
-            ids_seed1: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[1], pl.Mem.Vec] = pl.tile.load(window_indices, [token, 1 * 64 + aiv_id * 32], [1, 32])
-            raw_seed1_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[1], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-            raw_seed1 = pl.tile.reshape(raw_seed1_storage, [32, WINDOW_CACHE_BYTES])
-            seed1_first = pl.tile.read(ids_seed1, [0, 0])
-            seed1_contiguous = pl.cast(0, pl.INT32)
-            seed1_all_valid = pl.cast(0, pl.INT32)
-            if seed1_first >= 0:
-                seed1_all_valid = pl.cast(1, pl.INT32)
-                seed1_contiguous = pl.cast(1, pl.INT32)
-                for seed1_check in pl.range(1, 32):
-                    seed1_index = pl.tile.read(ids_seed1, [0, seed1_check])
-                    if seed1_index != seed1_first + seed1_check:
-                        seed1_contiguous = pl.cast(0, pl.INT32)
-                    if seed1_index < 0:
-                        seed1_all_valid = pl.cast(0, pl.INT32)
-            if seed1_contiguous != 0:
-                seed1_physical = pl.cast(seed1_first, pl.INDEX)
-                raw_seed1 = pl.tile.gather_row(raw_seed1, window_flat, [0, 0], [seed1_physical, 0], [32, WINDOW_CACHE_BYTES])
-            elif seed1_all_valid != 0:
-                for seed1_lane in pl.range(0, 32, 2):
-                    seed1_a = pl.tile.read(ids_seed1, [0, seed1_lane])
-                    seed1_b = pl.tile.read(ids_seed1, [0, seed1_lane + 1])
-                    seed1_lower = pl.min(seed1_a, seed1_b)
-                    seed1_upper = pl.max(seed1_a, seed1_b)
-                    seed1_pair = pl.cast(0, pl.INT32)
-                    if seed1_upper == seed1_lower + 1:
-                        seed1_pair = pl.cast(1, pl.INT32)
-                    if seed1_pair != 0:
-                        seed1_physical_pair = pl.cast(seed1_lower, pl.INDEX)
-                        raw_seed1 = pl.tile.gather_row(raw_seed1, window_flat, [seed1_lane, 0], [seed1_physical_pair, 0], [2, WINDOW_CACHE_BYTES])
-                    else:
-                        seed1_physical_a = pl.cast(seed1_a, pl.INDEX)
-                        raw_seed1 = pl.tile.gather_row(raw_seed1, window_flat, [seed1_lane, 0], [seed1_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                        seed1_physical_b = pl.cast(seed1_b, pl.INDEX)
-                        raw_seed1 = pl.tile.gather_row(raw_seed1, window_flat, [seed1_lane + 1, 0], [seed1_physical_b, 0], [1, WINDOW_CACHE_BYTES])
+    """Publish one compact prefix per worker; stop once a full query is found."""
+    # A worker owns whole cache lines: header, per-query counts, then packed
+    # (query, part, last) codes. Both AIV lanes and the Cube consume this list.
+    ids = pl.tile.create([SPARSE_PLAN_QUERY_TILE, INDEX_TOPK], pl.INT32, target_memory=pl.Mem.Vec)
+    maxima = pl.tile.create([1, SPARSE_PLAN_QUERY_TILE * (INDEX_TOPK // SPARSE_PART_TILE)], pl.INT32, target_memory=pl.Mem.Vec)
+    ids_flat = pl.tile.reshape(ids, [SPARSE_PLAN_QUERY_TILE * INDEX_TOPK])
+    max_flat = pl.tile.reshape(maxima, [SPARSE_PLAN_QUERY_TILE * (INDEX_TOPK // SPARSE_PART_TILE)])
+    counts = pl.tile.full([1, SPARSE_PLAN_PACKET_TILE], pl.INT32, 0)
+    codes = pl.tile.full([1, SPARSE_PLAN_PACKET_TILE], pl.INT32, 0)
+    header = pl.tile.full([1, SPARSE_PLAN_PACKET_TILE], pl.INT32, 0)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 0)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.S, 0)
+    used = pl.cast(0, pl.INDEX)
+    planned = pl.cast(0, pl.INDEX)
+    dense = pl.cast(0, pl.INT32)
+    while planned < queries and dense == 0:
+        batch = pl.min(queries - planned, SPARSE_PLAN_QUERY_TILE)
+        token = worker + planned * workers
+        # Successive queries for this worker are workers rows apart in GM and contiguous in the UB tile.
+        source = pl.tensor.view(
+            compressed_indices, [batch, INDEX_TOPK], offsets=[token, 0], steps=[workers, 1]
+        )
+        _load = pl.tile.gather_row(
+            ids, source, [0, 0], [0, 0], [SPARSE_PLAN_QUERY_TILE, INDEX_TOPK], valid_shape=[batch, INDEX_TOPK]
+        )
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+        with pl.reg_scope(auto_sync=False):
+            full = pl.reg.full_mask(lanes=64)
+            for row in pl.hardware_loop(batch):
+                for group in pl.hardware_loop(parts - 1):
+                    offset = row * INDEX_TOPK + group * SPARSE_PART_TILE
+                    lower = pl.reg.load(ids_flat, offset, lanes=64)
+                    upper = pl.reg.load(ids_flat, offset + 64, lanes=64)
+                    peak = pl.reg.reduce_max(pl.reg.maximum(lower, upper, full), full)
+                    _store = pl.reg.store(max_flat, row * (parts - 1) + group, peak)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 0)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.S, 0)
+        local = pl.cast(0, pl.INDEX)
+        while local < batch and dense == 0:
+            selected = pl.cast(1, pl.INDEX)
+            count = pl.cast(1, pl.INDEX)
+            for group in pl.unroll(parts - 1):
+                if pl.tile.read(maxima, [0, local * (parts - 1) + group]) >= 0:
+                    selected = selected + (1 << (group + 1))
+                    count = count + 1
+            if count == parts:
+                dense = pl.cast(1, pl.INT32)
             else:
-                for seed1_lane in pl.range(0, 32, 2):
-                    seed1_a = pl.tile.read(ids_seed1, [0, seed1_lane])
-                    seed1_b = pl.tile.read(ids_seed1, [0, seed1_lane + 1])
-                    seed1_lower = pl.min(seed1_a, seed1_b)
-                    seed1_upper = pl.max(seed1_a, seed1_b)
-                    seed1_pair = pl.cast(0, pl.INT32)
-                    if seed1_lower >= 0:
-                        if seed1_upper == seed1_lower + 1:
-                            seed1_pair = pl.cast(1, pl.INT32)
-                    if seed1_pair != 0:
-                        seed1_physical_pair = pl.cast(seed1_lower, pl.INDEX)
-                        raw_seed1 = pl.tile.gather_row(raw_seed1, window_flat, [seed1_lane, 0], [seed1_physical_pair, 0], [2, WINDOW_CACHE_BYTES])
-                    else:
-                        if seed1_a >= 0:
-                            seed1_physical_a = pl.cast(seed1_a, pl.INDEX)
-                            raw_seed1 = pl.tile.gather_row(raw_seed1, window_flat, [seed1_lane, 0], [seed1_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                        else:
-                            raw_seed1 = pl.tile.assemble(raw_seed1, zero_raw_window, [seed1_lane, 0])
-                        if seed1_b >= 0:
-                            seed1_physical_b = pl.cast(seed1_b, pl.INDEX)
-                            raw_seed1 = pl.tile.gather_row(raw_seed1, window_flat, [seed1_lane + 1, 0], [seed1_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        else:
-                            raw_seed1 = pl.tile.assemble(raw_seed1, zero_raw_window, [seed1_lane + 1, 0])
-            if 0 + 2 < parts * 2:
-                ids_future_seed0: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[2], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (0 + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                raw_future_seed0_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[2], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                raw_future_seed0_prefix = pl.tile.slice(raw_future_seed0_storage, [1, 10240], [0, 0])
-                raw_future_seed0 = pl.tile.reshape(raw_future_seed0_prefix, [32, COMPRESSED_CACHE_BYTES])
-                future_seed0_first = pl.tile.read(ids_future_seed0, [0, 0])
-                future_seed0_contiguous = pl.cast(0, pl.INT32)
-                future_seed0_all_valid = pl.cast(0, pl.INT32)
-                if future_seed0_first >= 0:
-                    # The OR of XOR differences is zero for a contiguous run and negative for an invalid index.
-                    future_seed0_first_wide = pl.cast(future_seed0_first, pl.INT64)
-                    future_seed0_mismatch = pl.cast(0, pl.INT64)
-                    for future_seed0_check in pl.range(1, 32):
-                        future_seed0_index = pl.tile.read(ids_future_seed0, [0, future_seed0_check])
-                        future_seed0_expected = future_seed0_first_wide + pl.cast(future_seed0_check, pl.INT64)
-                        future_seed0_delta = pl.cast(future_seed0_index, pl.INT64) ^ future_seed0_expected
-                        future_seed0_mismatch = future_seed0_mismatch | future_seed0_delta
-                    future_seed0_contiguous = pl.cast(future_seed0_mismatch == 0, pl.INT32)
-                    future_seed0_all_valid = pl.cast(future_seed0_mismatch >= 0, pl.INT32)
-                if future_seed0_contiguous != 0:
-                    future_seed0_physical = pl.cast(future_seed0_first, pl.INDEX)
-                    raw_future_seed0 = pl.tile.gather_row(raw_future_seed0, compressed_flat, [0, 0], [future_seed0_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                elif future_seed0_all_valid != 0:
-                    for future_seed0_lane in pl.range(0, 32, 2):
-                        future_seed0_a = pl.tile.read(ids_future_seed0, [0, future_seed0_lane])
-                        future_seed0_b = pl.tile.read(ids_future_seed0, [0, future_seed0_lane + 1])
-                        future_seed0_lower = pl.min(future_seed0_a, future_seed0_b)
-                        future_seed0_upper = pl.max(future_seed0_a, future_seed0_b)
-                        future_seed0_pair = pl.cast(0, pl.INT32)
-                        if future_seed0_upper == future_seed0_lower + 1:
-                            future_seed0_pair = pl.cast(1, pl.INT32)
-                        if future_seed0_pair != 0:
-                            future_seed0_physical_pair = pl.cast(future_seed0_lower, pl.INDEX)
-                            raw_future_seed0 = pl.tile.gather_row(raw_future_seed0, compressed_flat, [future_seed0_lane, 0], [future_seed0_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                        else:
-                            future_seed0_physical_a = pl.cast(future_seed0_a, pl.INDEX)
-                            raw_future_seed0 = pl.tile.gather_row(raw_future_seed0, compressed_flat, [future_seed0_lane, 0], [future_seed0_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                            future_seed0_physical_b = pl.cast(future_seed0_b, pl.INDEX)
-                            raw_future_seed0 = pl.tile.gather_row(raw_future_seed0, compressed_flat, [future_seed0_lane + 1, 0], [future_seed0_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                else:
-                    for future_seed0_lane in pl.range(0, 32, 2):
-                        future_seed0_a = pl.tile.read(ids_future_seed0, [0, future_seed0_lane])
-                        future_seed0_b = pl.tile.read(ids_future_seed0, [0, future_seed0_lane + 1])
-                        future_seed0_lower = pl.min(future_seed0_a, future_seed0_b)
-                        future_seed0_upper = pl.max(future_seed0_a, future_seed0_b)
-                        future_seed0_pair = pl.cast(0, pl.INT32)
-                        if future_seed0_lower >= 0:
-                            if future_seed0_upper == future_seed0_lower + 1:
-                                future_seed0_pair = pl.cast(1, pl.INT32)
-                        if future_seed0_pair != 0:
-                            future_seed0_physical_pair = pl.cast(future_seed0_lower, pl.INDEX)
-                            raw_future_seed0 = pl.tile.gather_row(raw_future_seed0, compressed_flat, [future_seed0_lane, 0], [future_seed0_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                        else:
-                            if future_seed0_a >= 0:
-                                future_seed0_physical_a = pl.cast(future_seed0_a, pl.INDEX)
-                                raw_future_seed0 = pl.tile.gather_row(raw_future_seed0, compressed_flat, [future_seed0_lane, 0], [future_seed0_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                raw_future_seed0 = pl.tile.assemble(raw_future_seed0, zero_raw_compressed, [future_seed0_lane, 0])
-                            if future_seed0_b >= 0:
-                                future_seed0_physical_b = pl.cast(future_seed0_b, pl.INDEX)
-                                raw_future_seed0 = pl.tile.gather_row(raw_future_seed0, compressed_flat, [future_seed0_lane + 1, 0], [future_seed0_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                raw_future_seed0 = pl.tile.assemble(raw_future_seed0, zero_raw_compressed, [future_seed0_lane + 1, 0])
-            kv_chunk_seed0: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            raw_current_window0_seed0: pl.Tile[[32, WINDOW_CACHE_BYTES], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([32, WINDOW_CACHE_BYTES], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-            fwa_raw_chunk_slot0_seed0 = pl.tile.slice(raw_current_window0_seed0, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [0, 0])
-            fwa_signed_slot0_seed0 = pl.reinterpret_view(fwa_raw_chunk_slot0_seed0, pl.INT8)
-            fwa_packed_slot0_seed0 = pl.reinterpret_view(fwa_signed_slot0_seed0, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-            fwa_codes_slot0_seed0 = fwa_packed_slot0_seed0[:, :HEAD_DIM]
-            fwa_values_fp32_slot0_seed0 = pl.cast(fwa_codes_slot0_seed0, pl.FP32)
-            fwa_values_slot0_seed0 = pl.cast(fwa_values_fp32_slot0_seed0, pl.BF16, mode='rint')
-            fwa_scale_words_slot0_seed0 = pl.reinterpret_view(fwa_raw_chunk_slot0_seed0, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_scale_flat_slot0_seed0 = pl.tile.reshape(fwa_scale_words_slot0_seed0, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_value_flat_slot0_seed0 = pl.tile.reshape(fwa_values_slot0_seed0, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-            fwa_kv_flat_slot0_seed0 = pl.tile.reshape(kv_chunk_seed0, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_0_fwa_all_r0_slot0_seed0 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_0_fwa_row_r0_slot0_seed0 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                    for raw_stream_0_fwa_chunk_r0_slot0_seed0 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_0_fwa_scale_offset_r0_slot0_seed0 = raw_stream_0_fwa_row_r0_slot0_seed0 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                        raw_stream_0_fwa_scale_offset_r0_slot0_seed0 = raw_stream_0_fwa_scale_offset_r0_slot0_seed0 + raw_stream_0_fwa_chunk_r0_slot0_seed0 * SPARSE_VF_WINDOW_SCALE_TILE
-                        raw_stream_0_fwa_groups_r0_slot0_seed0 = pl.reg.load(fwa_scale_flat_slot0_seed0, raw_stream_0_fwa_scale_offset_r0_slot0_seed0, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                        raw_stream_0_fwa_factor_bits_r0_slot0_seed0 = pl.reg.group_broadcast(raw_stream_0_fwa_groups_r0_slot0_seed0, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_0_fwa_factor_r0_slot0_seed0 = pl.reg.interpret_cast(raw_stream_0_fwa_factor_bits_r0_slot0_seed0, dtype=pl.BF16)
-                        raw_stream_0_fwa_value_offset_r0_slot0_seed0 = raw_stream_0_fwa_row_r0_slot0_seed0 * HEAD_DIM + raw_stream_0_fwa_chunk_r0_slot0_seed0 * SPARSE_VF_REG_TILE
-                        raw_stream_0_fwa_value_r0_slot0_seed0 = pl.reg.load(fwa_value_flat_slot0_seed0, raw_stream_0_fwa_value_offset_r0_slot0_seed0, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_0_fwa_scaled_r0_slot0_seed0 = pl.reg.mul(raw_stream_0_fwa_value_r0_slot0_seed0, raw_stream_0_fwa_factor_r0_slot0_seed0, raw_stream_0_fwa_all_r0_slot0_seed0)
-                        raw_stream_0_fwa_target_row_r0_slot0_seed0 = 0 + 0 + raw_stream_0_fwa_row_r0_slot0_seed0
-                        raw_stream_0_fwa_target_offset_r0_slot0_seed0 = raw_stream_0_fwa_target_row_r0_slot0_seed0 * 16 + raw_stream_0_fwa_chunk_r0_slot0_seed0 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_0_fwa_write_r0_slot0_seed0 = pl.reg.store(fwa_kv_flat_slot0_seed0, raw_stream_0_fwa_target_offset_r0_slot0_seed0, raw_stream_0_fwa_scaled_r0_slot0_seed0, raw_stream_0_fwa_all_r0_slot0_seed0, block_stride=32)
-            fwa_raw_chunk_slot0_seed0 = pl.tile.slice(raw_current_window0_seed0, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [8, 0])
-            fwa_signed_slot0_seed0 = pl.reinterpret_view(fwa_raw_chunk_slot0_seed0, pl.INT8)
-            fwa_packed_slot0_seed0 = pl.reinterpret_view(fwa_signed_slot0_seed0, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-            fwa_codes_slot0_seed0 = fwa_packed_slot0_seed0[:, :HEAD_DIM]
-            fwa_values_fp32_slot0_seed0 = pl.cast(fwa_codes_slot0_seed0, pl.FP32)
-            fwa_values_slot0_seed0 = pl.cast(fwa_values_fp32_slot0_seed0, pl.BF16, mode='rint')
-            fwa_scale_words_slot0_seed0 = pl.reinterpret_view(fwa_raw_chunk_slot0_seed0, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_scale_flat_slot0_seed0 = pl.tile.reshape(fwa_scale_words_slot0_seed0, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_value_flat_slot0_seed0 = pl.tile.reshape(fwa_values_slot0_seed0, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-            fwa_kv_flat_slot0_seed0 = pl.tile.reshape(kv_chunk_seed0, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_1_fwa_all_r0_slot0_seed0 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_1_fwa_row_r0_slot0_seed0 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                    for raw_stream_1_fwa_chunk_r0_slot0_seed0 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_1_fwa_scale_offset_r0_slot0_seed0 = raw_stream_1_fwa_row_r0_slot0_seed0 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                        raw_stream_1_fwa_scale_offset_r0_slot0_seed0 = raw_stream_1_fwa_scale_offset_r0_slot0_seed0 + raw_stream_1_fwa_chunk_r0_slot0_seed0 * SPARSE_VF_WINDOW_SCALE_TILE
-                        raw_stream_1_fwa_groups_r0_slot0_seed0 = pl.reg.load(fwa_scale_flat_slot0_seed0, raw_stream_1_fwa_scale_offset_r0_slot0_seed0, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                        raw_stream_1_fwa_factor_bits_r0_slot0_seed0 = pl.reg.group_broadcast(raw_stream_1_fwa_groups_r0_slot0_seed0, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_1_fwa_factor_r0_slot0_seed0 = pl.reg.interpret_cast(raw_stream_1_fwa_factor_bits_r0_slot0_seed0, dtype=pl.BF16)
-                        raw_stream_1_fwa_value_offset_r0_slot0_seed0 = raw_stream_1_fwa_row_r0_slot0_seed0 * HEAD_DIM + raw_stream_1_fwa_chunk_r0_slot0_seed0 * SPARSE_VF_REG_TILE
-                        raw_stream_1_fwa_value_r0_slot0_seed0 = pl.reg.load(fwa_value_flat_slot0_seed0, raw_stream_1_fwa_value_offset_r0_slot0_seed0, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_1_fwa_scaled_r0_slot0_seed0 = pl.reg.mul(raw_stream_1_fwa_value_r0_slot0_seed0, raw_stream_1_fwa_factor_r0_slot0_seed0, raw_stream_1_fwa_all_r0_slot0_seed0)
-                        raw_stream_1_fwa_target_row_r0_slot0_seed0 = 0 + 8 + raw_stream_1_fwa_row_r0_slot0_seed0
-                        raw_stream_1_fwa_target_offset_r0_slot0_seed0 = raw_stream_1_fwa_target_row_r0_slot0_seed0 * 16 + raw_stream_1_fwa_chunk_r0_slot0_seed0 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_1_fwa_write_r0_slot0_seed0 = pl.reg.store(fwa_kv_flat_slot0_seed0, raw_stream_1_fwa_target_offset_r0_slot0_seed0, raw_stream_1_fwa_scaled_r0_slot0_seed0, raw_stream_1_fwa_all_r0_slot0_seed0, block_stride=32)
-            fwa_raw_chunk_slot0_seed0 = pl.tile.slice(raw_current_window0_seed0, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [16, 0])
-            fwa_signed_slot0_seed0 = pl.reinterpret_view(fwa_raw_chunk_slot0_seed0, pl.INT8)
-            fwa_packed_slot0_seed0 = pl.reinterpret_view(fwa_signed_slot0_seed0, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-            fwa_codes_slot0_seed0 = fwa_packed_slot0_seed0[:, :HEAD_DIM]
-            fwa_values_fp32_slot0_seed0 = pl.cast(fwa_codes_slot0_seed0, pl.FP32)
-            fwa_values_slot0_seed0 = pl.cast(fwa_values_fp32_slot0_seed0, pl.BF16, mode='rint')
-            fwa_scale_words_slot0_seed0 = pl.reinterpret_view(fwa_raw_chunk_slot0_seed0, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_scale_flat_slot0_seed0 = pl.tile.reshape(fwa_scale_words_slot0_seed0, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_value_flat_slot0_seed0 = pl.tile.reshape(fwa_values_slot0_seed0, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-            fwa_kv_flat_slot0_seed0 = pl.tile.reshape(kv_chunk_seed0, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_2_fwa_all_r0_slot0_seed0 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_2_fwa_row_r0_slot0_seed0 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                    for raw_stream_2_fwa_chunk_r0_slot0_seed0 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_2_fwa_scale_offset_r0_slot0_seed0 = raw_stream_2_fwa_row_r0_slot0_seed0 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                        raw_stream_2_fwa_scale_offset_r0_slot0_seed0 = raw_stream_2_fwa_scale_offset_r0_slot0_seed0 + raw_stream_2_fwa_chunk_r0_slot0_seed0 * SPARSE_VF_WINDOW_SCALE_TILE
-                        raw_stream_2_fwa_groups_r0_slot0_seed0 = pl.reg.load(fwa_scale_flat_slot0_seed0, raw_stream_2_fwa_scale_offset_r0_slot0_seed0, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                        raw_stream_2_fwa_factor_bits_r0_slot0_seed0 = pl.reg.group_broadcast(raw_stream_2_fwa_groups_r0_slot0_seed0, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_2_fwa_factor_r0_slot0_seed0 = pl.reg.interpret_cast(raw_stream_2_fwa_factor_bits_r0_slot0_seed0, dtype=pl.BF16)
-                        raw_stream_2_fwa_value_offset_r0_slot0_seed0 = raw_stream_2_fwa_row_r0_slot0_seed0 * HEAD_DIM + raw_stream_2_fwa_chunk_r0_slot0_seed0 * SPARSE_VF_REG_TILE
-                        raw_stream_2_fwa_value_r0_slot0_seed0 = pl.reg.load(fwa_value_flat_slot0_seed0, raw_stream_2_fwa_value_offset_r0_slot0_seed0, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_2_fwa_scaled_r0_slot0_seed0 = pl.reg.mul(raw_stream_2_fwa_value_r0_slot0_seed0, raw_stream_2_fwa_factor_r0_slot0_seed0, raw_stream_2_fwa_all_r0_slot0_seed0)
-                        raw_stream_2_fwa_target_row_r0_slot0_seed0 = 0 + 16 + raw_stream_2_fwa_row_r0_slot0_seed0
-                        raw_stream_2_fwa_target_offset_r0_slot0_seed0 = raw_stream_2_fwa_target_row_r0_slot0_seed0 * 16 + raw_stream_2_fwa_chunk_r0_slot0_seed0 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_2_fwa_write_r0_slot0_seed0 = pl.reg.store(fwa_kv_flat_slot0_seed0, raw_stream_2_fwa_target_offset_r0_slot0_seed0, raw_stream_2_fwa_scaled_r0_slot0_seed0, raw_stream_2_fwa_all_r0_slot0_seed0, block_stride=32)
-            fwa_raw_chunk_slot0_seed0 = pl.tile.slice(raw_current_window0_seed0, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [24, 0])
-            fwa_signed_slot0_seed0 = pl.reinterpret_view(fwa_raw_chunk_slot0_seed0, pl.INT8)
-            fwa_packed_slot0_seed0 = pl.reinterpret_view(fwa_signed_slot0_seed0, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-            fwa_codes_slot0_seed0 = fwa_packed_slot0_seed0[:, :HEAD_DIM]
-            fwa_values_fp32_slot0_seed0 = pl.cast(fwa_codes_slot0_seed0, pl.FP32)
-            fwa_values_slot0_seed0 = pl.cast(fwa_values_fp32_slot0_seed0, pl.BF16, mode='rint')
-            fwa_scale_words_slot0_seed0 = pl.reinterpret_view(fwa_raw_chunk_slot0_seed0, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_scale_flat_slot0_seed0 = pl.tile.reshape(fwa_scale_words_slot0_seed0, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_value_flat_slot0_seed0 = pl.tile.reshape(fwa_values_slot0_seed0, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-            fwa_kv_flat_slot0_seed0 = pl.tile.reshape(kv_chunk_seed0, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_3_fwa_all_r0_slot0_seed0 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_3_fwa_row_r0_slot0_seed0 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                    for raw_stream_3_fwa_chunk_r0_slot0_seed0 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_3_fwa_scale_offset_r0_slot0_seed0 = raw_stream_3_fwa_row_r0_slot0_seed0 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                        raw_stream_3_fwa_scale_offset_r0_slot0_seed0 = raw_stream_3_fwa_scale_offset_r0_slot0_seed0 + raw_stream_3_fwa_chunk_r0_slot0_seed0 * SPARSE_VF_WINDOW_SCALE_TILE
-                        raw_stream_3_fwa_groups_r0_slot0_seed0 = pl.reg.load(fwa_scale_flat_slot0_seed0, raw_stream_3_fwa_scale_offset_r0_slot0_seed0, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                        raw_stream_3_fwa_factor_bits_r0_slot0_seed0 = pl.reg.group_broadcast(raw_stream_3_fwa_groups_r0_slot0_seed0, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_3_fwa_factor_r0_slot0_seed0 = pl.reg.interpret_cast(raw_stream_3_fwa_factor_bits_r0_slot0_seed0, dtype=pl.BF16)
-                        raw_stream_3_fwa_value_offset_r0_slot0_seed0 = raw_stream_3_fwa_row_r0_slot0_seed0 * HEAD_DIM + raw_stream_3_fwa_chunk_r0_slot0_seed0 * SPARSE_VF_REG_TILE
-                        raw_stream_3_fwa_value_r0_slot0_seed0 = pl.reg.load(fwa_value_flat_slot0_seed0, raw_stream_3_fwa_value_offset_r0_slot0_seed0, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_3_fwa_scaled_r0_slot0_seed0 = pl.reg.mul(raw_stream_3_fwa_value_r0_slot0_seed0, raw_stream_3_fwa_factor_r0_slot0_seed0, raw_stream_3_fwa_all_r0_slot0_seed0)
-                        raw_stream_3_fwa_target_row_r0_slot0_seed0 = 0 + 24 + raw_stream_3_fwa_row_r0_slot0_seed0
-                        raw_stream_3_fwa_target_offset_r0_slot0_seed0 = raw_stream_3_fwa_target_row_r0_slot0_seed0 * 16 + raw_stream_3_fwa_chunk_r0_slot0_seed0 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_3_fwa_write_r0_slot0_seed0 = pl.reg.store(fwa_kv_flat_slot0_seed0, raw_stream_3_fwa_target_offset_r0_slot0_seed0, raw_stream_3_fwa_scaled_r0_slot0_seed0, raw_stream_3_fwa_all_r0_slot0_seed0, block_stride=32)
-            kv_nz_seed0: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            pl.system.tpush_to_aic(kv_nz_seed0, split=1, id=1)
-            if 1 + 2 < parts * 2:
-                ids_future_seed1: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[0], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (1 + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                raw_future_seed1_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                raw_future_seed1_prefix = pl.tile.slice(raw_future_seed1_storage, [1, 10240], [0, 0])
-                raw_future_seed1 = pl.tile.reshape(raw_future_seed1_prefix, [32, COMPRESSED_CACHE_BYTES])
-                future_seed1_first = pl.tile.read(ids_future_seed1, [0, 0])
-                future_seed1_contiguous = pl.cast(0, pl.INT32)
-                future_seed1_all_valid = pl.cast(0, pl.INT32)
-                if future_seed1_first >= 0:
-                    future_seed1_first_wide = pl.cast(future_seed1_first, pl.INT64)
-                    future_seed1_mismatch = pl.cast(0, pl.INT64)
-                    for future_seed1_check in pl.range(1, 32):
-                        future_seed1_index = pl.tile.read(ids_future_seed1, [0, future_seed1_check])
-                        future_seed1_expected = future_seed1_first_wide + pl.cast(future_seed1_check, pl.INT64)
-                        future_seed1_delta = pl.cast(future_seed1_index, pl.INT64) ^ future_seed1_expected
-                        future_seed1_mismatch = future_seed1_mismatch | future_seed1_delta
-                    future_seed1_contiguous = pl.cast(future_seed1_mismatch == 0, pl.INT32)
-                    future_seed1_all_valid = pl.cast(future_seed1_mismatch >= 0, pl.INT32)
-                if future_seed1_contiguous != 0:
-                    future_seed1_physical = pl.cast(future_seed1_first, pl.INDEX)
-                    raw_future_seed1 = pl.tile.gather_row(raw_future_seed1, compressed_flat, [0, 0], [future_seed1_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                elif future_seed1_all_valid != 0:
-                    for future_seed1_lane in pl.range(0, 32, 2):
-                        future_seed1_a = pl.tile.read(ids_future_seed1, [0, future_seed1_lane])
-                        future_seed1_b = pl.tile.read(ids_future_seed1, [0, future_seed1_lane + 1])
-                        future_seed1_lower = pl.min(future_seed1_a, future_seed1_b)
-                        future_seed1_upper = pl.max(future_seed1_a, future_seed1_b)
-                        future_seed1_pair = pl.cast(0, pl.INT32)
-                        if future_seed1_upper == future_seed1_lower + 1:
-                            future_seed1_pair = pl.cast(1, pl.INT32)
-                        if future_seed1_pair != 0:
-                            future_seed1_physical_pair = pl.cast(future_seed1_lower, pl.INDEX)
-                            raw_future_seed1 = pl.tile.gather_row(raw_future_seed1, compressed_flat, [future_seed1_lane, 0], [future_seed1_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                        else:
-                            future_seed1_physical_a = pl.cast(future_seed1_a, pl.INDEX)
-                            raw_future_seed1 = pl.tile.gather_row(raw_future_seed1, compressed_flat, [future_seed1_lane, 0], [future_seed1_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                            future_seed1_physical_b = pl.cast(future_seed1_b, pl.INDEX)
-                            raw_future_seed1 = pl.tile.gather_row(raw_future_seed1, compressed_flat, [future_seed1_lane + 1, 0], [future_seed1_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                else:
-                    for future_seed1_lane in pl.range(0, 32, 2):
-                        future_seed1_a = pl.tile.read(ids_future_seed1, [0, future_seed1_lane])
-                        future_seed1_b = pl.tile.read(ids_future_seed1, [0, future_seed1_lane + 1])
-                        future_seed1_lower = pl.min(future_seed1_a, future_seed1_b)
-                        future_seed1_upper = pl.max(future_seed1_a, future_seed1_b)
-                        future_seed1_pair = pl.cast(0, pl.INT32)
-                        if future_seed1_lower >= 0:
-                            if future_seed1_upper == future_seed1_lower + 1:
-                                future_seed1_pair = pl.cast(1, pl.INT32)
-                        if future_seed1_pair != 0:
-                            future_seed1_physical_pair = pl.cast(future_seed1_lower, pl.INDEX)
-                            raw_future_seed1 = pl.tile.gather_row(raw_future_seed1, compressed_flat, [future_seed1_lane, 0], [future_seed1_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                        else:
-                            if future_seed1_a >= 0:
-                                future_seed1_physical_a = pl.cast(future_seed1_a, pl.INDEX)
-                                raw_future_seed1 = pl.tile.gather_row(raw_future_seed1, compressed_flat, [future_seed1_lane, 0], [future_seed1_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                raw_future_seed1 = pl.tile.assemble(raw_future_seed1, zero_raw_compressed, [future_seed1_lane, 0])
-                            if future_seed1_b >= 0:
-                                future_seed1_physical_b = pl.cast(future_seed1_b, pl.INDEX)
-                                raw_future_seed1 = pl.tile.gather_row(raw_future_seed1, compressed_flat, [future_seed1_lane + 1, 0], [future_seed1_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                raw_future_seed1 = pl.tile.assemble(raw_future_seed1, zero_raw_compressed, [future_seed1_lane + 1, 0])
-            kv_chunk_seed1: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            raw_current_window1_seed1: pl.Tile[[32, WINDOW_CACHE_BYTES], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[1], pl.Mem.Vec] = pl.tile.create([32, WINDOW_CACHE_BYTES], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-            fwa_raw_chunk_slot1_seed1 = pl.tile.slice(raw_current_window1_seed1, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [0, 0])
-            fwa_signed_slot1_seed1 = pl.reinterpret_view(fwa_raw_chunk_slot1_seed1, pl.INT8)
-            fwa_packed_slot1_seed1 = pl.reinterpret_view(fwa_signed_slot1_seed1, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-            fwa_codes_slot1_seed1 = fwa_packed_slot1_seed1[:, :HEAD_DIM]
-            fwa_values_fp32_slot1_seed1 = pl.cast(fwa_codes_slot1_seed1, pl.FP32)
-            fwa_values_slot1_seed1 = pl.cast(fwa_values_fp32_slot1_seed1, pl.BF16, mode='rint')
-            fwa_scale_words_slot1_seed1 = pl.reinterpret_view(fwa_raw_chunk_slot1_seed1, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_scale_flat_slot1_seed1 = pl.tile.reshape(fwa_scale_words_slot1_seed1, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_value_flat_slot1_seed1 = pl.tile.reshape(fwa_values_slot1_seed1, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-            fwa_kv_flat_slot1_seed1 = pl.tile.reshape(kv_chunk_seed1, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_4_fwa_all_r0_slot1_seed1 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_4_fwa_row_r0_slot1_seed1 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                    for raw_stream_4_fwa_chunk_r0_slot1_seed1 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_4_fwa_scale_offset_r0_slot1_seed1 = raw_stream_4_fwa_row_r0_slot1_seed1 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                        raw_stream_4_fwa_scale_offset_r0_slot1_seed1 = raw_stream_4_fwa_scale_offset_r0_slot1_seed1 + raw_stream_4_fwa_chunk_r0_slot1_seed1 * SPARSE_VF_WINDOW_SCALE_TILE
-                        raw_stream_4_fwa_groups_r0_slot1_seed1 = pl.reg.load(fwa_scale_flat_slot1_seed1, raw_stream_4_fwa_scale_offset_r0_slot1_seed1, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                        raw_stream_4_fwa_factor_bits_r0_slot1_seed1 = pl.reg.group_broadcast(raw_stream_4_fwa_groups_r0_slot1_seed1, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_4_fwa_factor_r0_slot1_seed1 = pl.reg.interpret_cast(raw_stream_4_fwa_factor_bits_r0_slot1_seed1, dtype=pl.BF16)
-                        raw_stream_4_fwa_value_offset_r0_slot1_seed1 = raw_stream_4_fwa_row_r0_slot1_seed1 * HEAD_DIM + raw_stream_4_fwa_chunk_r0_slot1_seed1 * SPARSE_VF_REG_TILE
-                        raw_stream_4_fwa_value_r0_slot1_seed1 = pl.reg.load(fwa_value_flat_slot1_seed1, raw_stream_4_fwa_value_offset_r0_slot1_seed1, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_4_fwa_scaled_r0_slot1_seed1 = pl.reg.mul(raw_stream_4_fwa_value_r0_slot1_seed1, raw_stream_4_fwa_factor_r0_slot1_seed1, raw_stream_4_fwa_all_r0_slot1_seed1)
-                        raw_stream_4_fwa_target_row_r0_slot1_seed1 = 0 + 0 + raw_stream_4_fwa_row_r0_slot1_seed1
-                        raw_stream_4_fwa_target_offset_r0_slot1_seed1 = raw_stream_4_fwa_target_row_r0_slot1_seed1 * 16 + raw_stream_4_fwa_chunk_r0_slot1_seed1 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_4_fwa_write_r0_slot1_seed1 = pl.reg.store(fwa_kv_flat_slot1_seed1, raw_stream_4_fwa_target_offset_r0_slot1_seed1, raw_stream_4_fwa_scaled_r0_slot1_seed1, raw_stream_4_fwa_all_r0_slot1_seed1, block_stride=32)
-            fwa_raw_chunk_slot1_seed1 = pl.tile.slice(raw_current_window1_seed1, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [8, 0])
-            fwa_signed_slot1_seed1 = pl.reinterpret_view(fwa_raw_chunk_slot1_seed1, pl.INT8)
-            fwa_packed_slot1_seed1 = pl.reinterpret_view(fwa_signed_slot1_seed1, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-            fwa_codes_slot1_seed1 = fwa_packed_slot1_seed1[:, :HEAD_DIM]
-            fwa_values_fp32_slot1_seed1 = pl.cast(fwa_codes_slot1_seed1, pl.FP32)
-            fwa_values_slot1_seed1 = pl.cast(fwa_values_fp32_slot1_seed1, pl.BF16, mode='rint')
-            fwa_scale_words_slot1_seed1 = pl.reinterpret_view(fwa_raw_chunk_slot1_seed1, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_scale_flat_slot1_seed1 = pl.tile.reshape(fwa_scale_words_slot1_seed1, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_value_flat_slot1_seed1 = pl.tile.reshape(fwa_values_slot1_seed1, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-            fwa_kv_flat_slot1_seed1 = pl.tile.reshape(kv_chunk_seed1, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_5_fwa_all_r0_slot1_seed1 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_5_fwa_row_r0_slot1_seed1 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                    for raw_stream_5_fwa_chunk_r0_slot1_seed1 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_5_fwa_scale_offset_r0_slot1_seed1 = raw_stream_5_fwa_row_r0_slot1_seed1 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                        raw_stream_5_fwa_scale_offset_r0_slot1_seed1 = raw_stream_5_fwa_scale_offset_r0_slot1_seed1 + raw_stream_5_fwa_chunk_r0_slot1_seed1 * SPARSE_VF_WINDOW_SCALE_TILE
-                        raw_stream_5_fwa_groups_r0_slot1_seed1 = pl.reg.load(fwa_scale_flat_slot1_seed1, raw_stream_5_fwa_scale_offset_r0_slot1_seed1, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                        raw_stream_5_fwa_factor_bits_r0_slot1_seed1 = pl.reg.group_broadcast(raw_stream_5_fwa_groups_r0_slot1_seed1, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_5_fwa_factor_r0_slot1_seed1 = pl.reg.interpret_cast(raw_stream_5_fwa_factor_bits_r0_slot1_seed1, dtype=pl.BF16)
-                        raw_stream_5_fwa_value_offset_r0_slot1_seed1 = raw_stream_5_fwa_row_r0_slot1_seed1 * HEAD_DIM + raw_stream_5_fwa_chunk_r0_slot1_seed1 * SPARSE_VF_REG_TILE
-                        raw_stream_5_fwa_value_r0_slot1_seed1 = pl.reg.load(fwa_value_flat_slot1_seed1, raw_stream_5_fwa_value_offset_r0_slot1_seed1, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_5_fwa_scaled_r0_slot1_seed1 = pl.reg.mul(raw_stream_5_fwa_value_r0_slot1_seed1, raw_stream_5_fwa_factor_r0_slot1_seed1, raw_stream_5_fwa_all_r0_slot1_seed1)
-                        raw_stream_5_fwa_target_row_r0_slot1_seed1 = 0 + 8 + raw_stream_5_fwa_row_r0_slot1_seed1
-                        raw_stream_5_fwa_target_offset_r0_slot1_seed1 = raw_stream_5_fwa_target_row_r0_slot1_seed1 * 16 + raw_stream_5_fwa_chunk_r0_slot1_seed1 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_5_fwa_write_r0_slot1_seed1 = pl.reg.store(fwa_kv_flat_slot1_seed1, raw_stream_5_fwa_target_offset_r0_slot1_seed1, raw_stream_5_fwa_scaled_r0_slot1_seed1, raw_stream_5_fwa_all_r0_slot1_seed1, block_stride=32)
-            fwa_raw_chunk_slot1_seed1 = pl.tile.slice(raw_current_window1_seed1, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [16, 0])
-            fwa_signed_slot1_seed1 = pl.reinterpret_view(fwa_raw_chunk_slot1_seed1, pl.INT8)
-            fwa_packed_slot1_seed1 = pl.reinterpret_view(fwa_signed_slot1_seed1, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-            fwa_codes_slot1_seed1 = fwa_packed_slot1_seed1[:, :HEAD_DIM]
-            fwa_values_fp32_slot1_seed1 = pl.cast(fwa_codes_slot1_seed1, pl.FP32)
-            fwa_values_slot1_seed1 = pl.cast(fwa_values_fp32_slot1_seed1, pl.BF16, mode='rint')
-            fwa_scale_words_slot1_seed1 = pl.reinterpret_view(fwa_raw_chunk_slot1_seed1, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_scale_flat_slot1_seed1 = pl.tile.reshape(fwa_scale_words_slot1_seed1, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_value_flat_slot1_seed1 = pl.tile.reshape(fwa_values_slot1_seed1, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-            fwa_kv_flat_slot1_seed1 = pl.tile.reshape(kv_chunk_seed1, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_6_fwa_all_r0_slot1_seed1 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_6_fwa_row_r0_slot1_seed1 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                    for raw_stream_6_fwa_chunk_r0_slot1_seed1 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_6_fwa_scale_offset_r0_slot1_seed1 = raw_stream_6_fwa_row_r0_slot1_seed1 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                        raw_stream_6_fwa_scale_offset_r0_slot1_seed1 = raw_stream_6_fwa_scale_offset_r0_slot1_seed1 + raw_stream_6_fwa_chunk_r0_slot1_seed1 * SPARSE_VF_WINDOW_SCALE_TILE
-                        raw_stream_6_fwa_groups_r0_slot1_seed1 = pl.reg.load(fwa_scale_flat_slot1_seed1, raw_stream_6_fwa_scale_offset_r0_slot1_seed1, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                        raw_stream_6_fwa_factor_bits_r0_slot1_seed1 = pl.reg.group_broadcast(raw_stream_6_fwa_groups_r0_slot1_seed1, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_6_fwa_factor_r0_slot1_seed1 = pl.reg.interpret_cast(raw_stream_6_fwa_factor_bits_r0_slot1_seed1, dtype=pl.BF16)
-                        raw_stream_6_fwa_value_offset_r0_slot1_seed1 = raw_stream_6_fwa_row_r0_slot1_seed1 * HEAD_DIM + raw_stream_6_fwa_chunk_r0_slot1_seed1 * SPARSE_VF_REG_TILE
-                        raw_stream_6_fwa_value_r0_slot1_seed1 = pl.reg.load(fwa_value_flat_slot1_seed1, raw_stream_6_fwa_value_offset_r0_slot1_seed1, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_6_fwa_scaled_r0_slot1_seed1 = pl.reg.mul(raw_stream_6_fwa_value_r0_slot1_seed1, raw_stream_6_fwa_factor_r0_slot1_seed1, raw_stream_6_fwa_all_r0_slot1_seed1)
-                        raw_stream_6_fwa_target_row_r0_slot1_seed1 = 0 + 16 + raw_stream_6_fwa_row_r0_slot1_seed1
-                        raw_stream_6_fwa_target_offset_r0_slot1_seed1 = raw_stream_6_fwa_target_row_r0_slot1_seed1 * 16 + raw_stream_6_fwa_chunk_r0_slot1_seed1 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_6_fwa_write_r0_slot1_seed1 = pl.reg.store(fwa_kv_flat_slot1_seed1, raw_stream_6_fwa_target_offset_r0_slot1_seed1, raw_stream_6_fwa_scaled_r0_slot1_seed1, raw_stream_6_fwa_all_r0_slot1_seed1, block_stride=32)
-            fwa_raw_chunk_slot1_seed1 = pl.tile.slice(raw_current_window1_seed1, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [24, 0])
-            fwa_signed_slot1_seed1 = pl.reinterpret_view(fwa_raw_chunk_slot1_seed1, pl.INT8)
-            fwa_packed_slot1_seed1 = pl.reinterpret_view(fwa_signed_slot1_seed1, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-            fwa_codes_slot1_seed1 = fwa_packed_slot1_seed1[:, :HEAD_DIM]
-            fwa_values_fp32_slot1_seed1 = pl.cast(fwa_codes_slot1_seed1, pl.FP32)
-            fwa_values_slot1_seed1 = pl.cast(fwa_values_fp32_slot1_seed1, pl.BF16, mode='rint')
-            fwa_scale_words_slot1_seed1 = pl.reinterpret_view(fwa_raw_chunk_slot1_seed1, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_scale_flat_slot1_seed1 = pl.tile.reshape(fwa_scale_words_slot1_seed1, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-            fwa_value_flat_slot1_seed1 = pl.tile.reshape(fwa_values_slot1_seed1, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-            fwa_kv_flat_slot1_seed1 = pl.tile.reshape(kv_chunk_seed1, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_7_fwa_all_r0_slot1_seed1 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_7_fwa_row_r0_slot1_seed1 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                    for raw_stream_7_fwa_chunk_r0_slot1_seed1 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_7_fwa_scale_offset_r0_slot1_seed1 = raw_stream_7_fwa_row_r0_slot1_seed1 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                        raw_stream_7_fwa_scale_offset_r0_slot1_seed1 = raw_stream_7_fwa_scale_offset_r0_slot1_seed1 + raw_stream_7_fwa_chunk_r0_slot1_seed1 * SPARSE_VF_WINDOW_SCALE_TILE
-                        raw_stream_7_fwa_groups_r0_slot1_seed1 = pl.reg.load(fwa_scale_flat_slot1_seed1, raw_stream_7_fwa_scale_offset_r0_slot1_seed1, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                        raw_stream_7_fwa_factor_bits_r0_slot1_seed1 = pl.reg.group_broadcast(raw_stream_7_fwa_groups_r0_slot1_seed1, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_7_fwa_factor_r0_slot1_seed1 = pl.reg.interpret_cast(raw_stream_7_fwa_factor_bits_r0_slot1_seed1, dtype=pl.BF16)
-                        raw_stream_7_fwa_value_offset_r0_slot1_seed1 = raw_stream_7_fwa_row_r0_slot1_seed1 * HEAD_DIM + raw_stream_7_fwa_chunk_r0_slot1_seed1 * SPARSE_VF_REG_TILE
-                        raw_stream_7_fwa_value_r0_slot1_seed1 = pl.reg.load(fwa_value_flat_slot1_seed1, raw_stream_7_fwa_value_offset_r0_slot1_seed1, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_7_fwa_scaled_r0_slot1_seed1 = pl.reg.mul(raw_stream_7_fwa_value_r0_slot1_seed1, raw_stream_7_fwa_factor_r0_slot1_seed1, raw_stream_7_fwa_all_r0_slot1_seed1)
-                        raw_stream_7_fwa_target_row_r0_slot1_seed1 = 0 + 24 + raw_stream_7_fwa_row_r0_slot1_seed1
-                        raw_stream_7_fwa_target_offset_r0_slot1_seed1 = raw_stream_7_fwa_target_row_r0_slot1_seed1 * 16 + raw_stream_7_fwa_chunk_r0_slot1_seed1 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_7_fwa_write_r0_slot1_seed1 = pl.reg.store(fwa_kv_flat_slot1_seed1, raw_stream_7_fwa_target_offset_r0_slot1_seed1, raw_stream_7_fwa_scaled_r0_slot1_seed1, raw_stream_7_fwa_all_r0_slot1_seed1, block_stride=32)
-            kv_nz_seed1: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            pl.system.tpush_to_aic(kv_nz_seed1, split=1, id=1)
-            if 2 + 2 < parts * 2:
-                ids_future_seed2: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[1], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (2 + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                raw_future_seed2_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[1], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                raw_future_seed2_prefix = pl.tile.slice(raw_future_seed2_storage, [1, 10240], [0, 0])
-                raw_future_seed2 = pl.tile.reshape(raw_future_seed2_prefix, [32, COMPRESSED_CACHE_BYTES])
-                future_seed2_first = pl.tile.read(ids_future_seed2, [0, 0])
-                future_seed2_contiguous = pl.cast(0, pl.INT32)
-                future_seed2_all_valid = pl.cast(0, pl.INT32)
-                if future_seed2_first >= 0:
-                    future_seed2_first_wide = pl.cast(future_seed2_first, pl.INT64)
-                    future_seed2_mismatch = pl.cast(0, pl.INT64)
-                    for future_seed2_check in pl.range(1, 32):
-                        future_seed2_index = pl.tile.read(ids_future_seed2, [0, future_seed2_check])
-                        future_seed2_expected = future_seed2_first_wide + pl.cast(future_seed2_check, pl.INT64)
-                        future_seed2_delta = pl.cast(future_seed2_index, pl.INT64) ^ future_seed2_expected
-                        future_seed2_mismatch = future_seed2_mismatch | future_seed2_delta
-                    future_seed2_contiguous = pl.cast(future_seed2_mismatch == 0, pl.INT32)
-                    future_seed2_all_valid = pl.cast(future_seed2_mismatch >= 0, pl.INT32)
-                if future_seed2_contiguous != 0:
-                    future_seed2_physical = pl.cast(future_seed2_first, pl.INDEX)
-                    raw_future_seed2 = pl.tile.gather_row(raw_future_seed2, compressed_flat, [0, 0], [future_seed2_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                elif future_seed2_all_valid != 0:
-                    for future_seed2_lane in pl.range(0, 32, 2):
-                        future_seed2_a = pl.tile.read(ids_future_seed2, [0, future_seed2_lane])
-                        future_seed2_b = pl.tile.read(ids_future_seed2, [0, future_seed2_lane + 1])
-                        future_seed2_lower = pl.min(future_seed2_a, future_seed2_b)
-                        future_seed2_upper = pl.max(future_seed2_a, future_seed2_b)
-                        future_seed2_pair = pl.cast(0, pl.INT32)
-                        if future_seed2_upper == future_seed2_lower + 1:
-                            future_seed2_pair = pl.cast(1, pl.INT32)
-                        if future_seed2_pair != 0:
-                            future_seed2_physical_pair = pl.cast(future_seed2_lower, pl.INDEX)
-                            raw_future_seed2 = pl.tile.gather_row(raw_future_seed2, compressed_flat, [future_seed2_lane, 0], [future_seed2_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                        else:
-                            future_seed2_physical_a = pl.cast(future_seed2_a, pl.INDEX)
-                            raw_future_seed2 = pl.tile.gather_row(raw_future_seed2, compressed_flat, [future_seed2_lane, 0], [future_seed2_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                            future_seed2_physical_b = pl.cast(future_seed2_b, pl.INDEX)
-                            raw_future_seed2 = pl.tile.gather_row(raw_future_seed2, compressed_flat, [future_seed2_lane + 1, 0], [future_seed2_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                else:
-                    for future_seed2_lane in pl.range(0, 32, 2):
-                        future_seed2_a = pl.tile.read(ids_future_seed2, [0, future_seed2_lane])
-                        future_seed2_b = pl.tile.read(ids_future_seed2, [0, future_seed2_lane + 1])
-                        future_seed2_lower = pl.min(future_seed2_a, future_seed2_b)
-                        future_seed2_upper = pl.max(future_seed2_a, future_seed2_b)
-                        future_seed2_pair = pl.cast(0, pl.INT32)
-                        if future_seed2_lower >= 0:
-                            if future_seed2_upper == future_seed2_lower + 1:
-                                future_seed2_pair = pl.cast(1, pl.INT32)
-                        if future_seed2_pair != 0:
-                            future_seed2_physical_pair = pl.cast(future_seed2_lower, pl.INDEX)
-                            raw_future_seed2 = pl.tile.gather_row(raw_future_seed2, compressed_flat, [future_seed2_lane, 0], [future_seed2_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                        else:
-                            if future_seed2_a >= 0:
-                                future_seed2_physical_a = pl.cast(future_seed2_a, pl.INDEX)
-                                raw_future_seed2 = pl.tile.gather_row(raw_future_seed2, compressed_flat, [future_seed2_lane, 0], [future_seed2_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                raw_future_seed2 = pl.tile.assemble(raw_future_seed2, zero_raw_compressed, [future_seed2_lane, 0])
-                            if future_seed2_b >= 0:
-                                future_seed2_physical_b = pl.cast(future_seed2_b, pl.INDEX)
-                                raw_future_seed2 = pl.tile.gather_row(raw_future_seed2, compressed_flat, [future_seed2_lane + 1, 0], [future_seed2_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                raw_future_seed2 = pl.tile.assemble(raw_future_seed2, zero_raw_compressed, [future_seed2_lane + 1, 0])
-            kv_chunk_seed2: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            raw_current_compressed2_flat_seed2: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[2], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-            raw_current_compressed2_prefix_seed2 = pl.tile.slice(raw_current_compressed2_flat_seed2, [1, 10240], [0, 0])
-            raw_current_compressed2_seed2 = pl.tile.reshape(raw_current_compressed2_prefix_seed2, [32, COMPRESSED_CACHE_BYTES])
-            fca_raw_chunk_slot2_seed2 = pl.tile.slice(raw_current_compressed2_seed2, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [0, 0])
-            fca_packed_slot2_seed2 = pl.reinterpret_view(fca_raw_chunk_slot2_seed2, pl.FP4E2M1X2)
-            fca_codes_slot2_seed2 = fca_packed_slot2_seed2[:, :SPARSE_VF_HALF_DIM]
-            fca_values_slot2_seed2 = pl.cast(fca_codes_slot2_seed2, pl.BF16)
-            fca_scale_words_slot2_seed2 = pl.reinterpret_view(fca_raw_chunk_slot2_seed2, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-            fca_scale_flat_slot2_seed2 = pl.tile.reshape(fca_scale_words_slot2_seed2, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-            fca_value_flat_slot2_seed2 = pl.tile.reshape(fca_values_slot2_seed2, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-            fca_kv_flat_slot2_seed2 = pl.tile.reshape(kv_chunk_seed2, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_8_fca_all_r4_slot2_seed2 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_8_fca_row_r4_slot2_seed2 in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                    for raw_stream_8_fca_chunk_r4_slot2_seed2 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_8_fca_scale_offset_r4_slot2_seed2 = raw_stream_8_fca_row_r4_slot2_seed2 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                        raw_stream_8_fca_scale_offset_r4_slot2_seed2 = raw_stream_8_fca_scale_offset_r4_slot2_seed2 + raw_stream_8_fca_chunk_r4_slot2_seed2 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                        raw_stream_8_fca_groups_r4_slot2_seed2 = pl.reg.load(fca_scale_flat_slot2_seed2, raw_stream_8_fca_scale_offset_r4_slot2_seed2, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                        raw_stream_8_fca_factor_bits_r4_slot2_seed2 = pl.reg.group_broadcast(raw_stream_8_fca_groups_r4_slot2_seed2, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_8_fca_factor_r4_slot2_seed2 = pl.reg.interpret_cast(raw_stream_8_fca_factor_bits_r4_slot2_seed2, dtype=pl.BF16)
-                        raw_stream_8_fca_value_offset_r4_slot2_seed2 = raw_stream_8_fca_row_r4_slot2_seed2 * HEAD_DIM + raw_stream_8_fca_chunk_r4_slot2_seed2 * SPARSE_VF_REG_TILE
-                        raw_stream_8_fca_value_r4_slot2_seed2 = pl.reg.load(fca_value_flat_slot2_seed2, raw_stream_8_fca_value_offset_r4_slot2_seed2, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_8_fca_scaled_r4_slot2_seed2 = pl.reg.mul(raw_stream_8_fca_value_r4_slot2_seed2, raw_stream_8_fca_factor_r4_slot2_seed2, raw_stream_8_fca_all_r4_slot2_seed2)
-                        raw_stream_8_fca_target_row_r4_slot2_seed2 = 0 + 0 + raw_stream_8_fca_row_r4_slot2_seed2
-                        raw_stream_8_fca_target_offset_r4_slot2_seed2 = raw_stream_8_fca_target_row_r4_slot2_seed2 * 16 + raw_stream_8_fca_chunk_r4_slot2_seed2 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_8_fca_write_r4_slot2_seed2 = pl.reg.store(fca_kv_flat_slot2_seed2, raw_stream_8_fca_target_offset_r4_slot2_seed2, raw_stream_8_fca_scaled_r4_slot2_seed2, raw_stream_8_fca_all_r4_slot2_seed2, block_stride=32)
-            fca_raw_chunk_slot2_seed2 = pl.tile.slice(raw_current_compressed2_seed2, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [16, 0])
-            fca_packed_slot2_seed2 = pl.reinterpret_view(fca_raw_chunk_slot2_seed2, pl.FP4E2M1X2)
-            fca_codes_slot2_seed2 = fca_packed_slot2_seed2[:, :SPARSE_VF_HALF_DIM]
-            fca_values_slot2_seed2 = pl.cast(fca_codes_slot2_seed2, pl.BF16)
-            fca_scale_words_slot2_seed2 = pl.reinterpret_view(fca_raw_chunk_slot2_seed2, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-            fca_scale_flat_slot2_seed2 = pl.tile.reshape(fca_scale_words_slot2_seed2, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-            fca_value_flat_slot2_seed2 = pl.tile.reshape(fca_values_slot2_seed2, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-            fca_kv_flat_slot2_seed2 = pl.tile.reshape(kv_chunk_seed2, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_10_fca_all_r4_slot2_seed2 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_10_fca_row_r4_slot2_seed2 in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                    for raw_stream_10_fca_chunk_r4_slot2_seed2 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_10_fca_scale_offset_r4_slot2_seed2 = raw_stream_10_fca_row_r4_slot2_seed2 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                        raw_stream_10_fca_scale_offset_r4_slot2_seed2 = raw_stream_10_fca_scale_offset_r4_slot2_seed2 + raw_stream_10_fca_chunk_r4_slot2_seed2 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                        raw_stream_10_fca_groups_r4_slot2_seed2 = pl.reg.load(fca_scale_flat_slot2_seed2, raw_stream_10_fca_scale_offset_r4_slot2_seed2, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                        raw_stream_10_fca_factor_bits_r4_slot2_seed2 = pl.reg.group_broadcast(raw_stream_10_fca_groups_r4_slot2_seed2, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_10_fca_factor_r4_slot2_seed2 = pl.reg.interpret_cast(raw_stream_10_fca_factor_bits_r4_slot2_seed2, dtype=pl.BF16)
-                        raw_stream_10_fca_value_offset_r4_slot2_seed2 = raw_stream_10_fca_row_r4_slot2_seed2 * HEAD_DIM + raw_stream_10_fca_chunk_r4_slot2_seed2 * SPARSE_VF_REG_TILE
-                        raw_stream_10_fca_value_r4_slot2_seed2 = pl.reg.load(fca_value_flat_slot2_seed2, raw_stream_10_fca_value_offset_r4_slot2_seed2, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_10_fca_scaled_r4_slot2_seed2 = pl.reg.mul(raw_stream_10_fca_value_r4_slot2_seed2, raw_stream_10_fca_factor_r4_slot2_seed2, raw_stream_10_fca_all_r4_slot2_seed2)
-                        raw_stream_10_fca_target_row_r4_slot2_seed2 = 0 + 16 + raw_stream_10_fca_row_r4_slot2_seed2
-                        raw_stream_10_fca_target_offset_r4_slot2_seed2 = raw_stream_10_fca_target_row_r4_slot2_seed2 * 16 + raw_stream_10_fca_chunk_r4_slot2_seed2 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_10_fca_write_r4_slot2_seed2 = pl.reg.store(fca_kv_flat_slot2_seed2, raw_stream_10_fca_target_offset_r4_slot2_seed2, raw_stream_10_fca_scaled_r4_slot2_seed2, raw_stream_10_fca_all_r4_slot2_seed2, block_stride=32)
-            kv_nz_seed2: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            pl.system.tpush_to_aic(kv_nz_seed2, split=1, id=1)
-            if 3 + 2 < parts * 2:
-                ids_future_seed3: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[2], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (3 + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                raw_future_seed3_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[2], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                raw_future_seed3_prefix = pl.tile.slice(raw_future_seed3_storage, [1, 10240], [0, 0])
-                raw_future_seed3 = pl.tile.reshape(raw_future_seed3_prefix, [32, COMPRESSED_CACHE_BYTES])
-                future_seed3_first = pl.tile.read(ids_future_seed3, [0, 0])
-                future_seed3_contiguous = pl.cast(0, pl.INT32)
-                future_seed3_all_valid = pl.cast(0, pl.INT32)
-                if future_seed3_first >= 0:
-                    future_seed3_first_wide = pl.cast(future_seed3_first, pl.INT64)
-                    future_seed3_mismatch = pl.cast(0, pl.INT64)
-                    for future_seed3_check in pl.range(1, 32):
-                        future_seed3_index = pl.tile.read(ids_future_seed3, [0, future_seed3_check])
-                        future_seed3_expected = future_seed3_first_wide + pl.cast(future_seed3_check, pl.INT64)
-                        future_seed3_delta = pl.cast(future_seed3_index, pl.INT64) ^ future_seed3_expected
-                        future_seed3_mismatch = future_seed3_mismatch | future_seed3_delta
-                    future_seed3_contiguous = pl.cast(future_seed3_mismatch == 0, pl.INT32)
-                    future_seed3_all_valid = pl.cast(future_seed3_mismatch >= 0, pl.INT32)
-                if future_seed3_contiguous != 0:
-                    future_seed3_physical = pl.cast(future_seed3_first, pl.INDEX)
-                    raw_future_seed3 = pl.tile.gather_row(raw_future_seed3, compressed_flat, [0, 0], [future_seed3_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                elif future_seed3_all_valid != 0:
-                    for future_seed3_lane in pl.range(0, 32, 2):
-                        future_seed3_a = pl.tile.read(ids_future_seed3, [0, future_seed3_lane])
-                        future_seed3_b = pl.tile.read(ids_future_seed3, [0, future_seed3_lane + 1])
-                        future_seed3_lower = pl.min(future_seed3_a, future_seed3_b)
-                        future_seed3_upper = pl.max(future_seed3_a, future_seed3_b)
-                        future_seed3_pair = pl.cast(0, pl.INT32)
-                        if future_seed3_upper == future_seed3_lower + 1:
-                            future_seed3_pair = pl.cast(1, pl.INT32)
-                        if future_seed3_pair != 0:
-                            future_seed3_physical_pair = pl.cast(future_seed3_lower, pl.INDEX)
-                            raw_future_seed3 = pl.tile.gather_row(raw_future_seed3, compressed_flat, [future_seed3_lane, 0], [future_seed3_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                        else:
-                            future_seed3_physical_a = pl.cast(future_seed3_a, pl.INDEX)
-                            raw_future_seed3 = pl.tile.gather_row(raw_future_seed3, compressed_flat, [future_seed3_lane, 0], [future_seed3_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                            future_seed3_physical_b = pl.cast(future_seed3_b, pl.INDEX)
-                            raw_future_seed3 = pl.tile.gather_row(raw_future_seed3, compressed_flat, [future_seed3_lane + 1, 0], [future_seed3_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                else:
-                    for future_seed3_lane in pl.range(0, 32, 2):
-                        future_seed3_a = pl.tile.read(ids_future_seed3, [0, future_seed3_lane])
-                        future_seed3_b = pl.tile.read(ids_future_seed3, [0, future_seed3_lane + 1])
-                        future_seed3_lower = pl.min(future_seed3_a, future_seed3_b)
-                        future_seed3_upper = pl.max(future_seed3_a, future_seed3_b)
-                        future_seed3_pair = pl.cast(0, pl.INT32)
-                        if future_seed3_lower >= 0:
-                            if future_seed3_upper == future_seed3_lower + 1:
-                                future_seed3_pair = pl.cast(1, pl.INT32)
-                        if future_seed3_pair != 0:
-                            future_seed3_physical_pair = pl.cast(future_seed3_lower, pl.INDEX)
-                            raw_future_seed3 = pl.tile.gather_row(raw_future_seed3, compressed_flat, [future_seed3_lane, 0], [future_seed3_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                        else:
-                            if future_seed3_a >= 0:
-                                future_seed3_physical_a = pl.cast(future_seed3_a, pl.INDEX)
-                                raw_future_seed3 = pl.tile.gather_row(raw_future_seed3, compressed_flat, [future_seed3_lane, 0], [future_seed3_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                raw_future_seed3 = pl.tile.assemble(raw_future_seed3, zero_raw_compressed, [future_seed3_lane, 0])
-                            if future_seed3_b >= 0:
-                                future_seed3_physical_b = pl.cast(future_seed3_b, pl.INDEX)
-                                raw_future_seed3 = pl.tile.gather_row(raw_future_seed3, compressed_flat, [future_seed3_lane + 1, 0], [future_seed3_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                raw_future_seed3 = pl.tile.assemble(raw_future_seed3, zero_raw_compressed, [future_seed3_lane + 1, 0])
-            kv_chunk_seed3: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            raw_current_compressed0_flat_seed3: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-            raw_current_compressed0_prefix_seed3 = pl.tile.slice(raw_current_compressed0_flat_seed3, [1, 10240], [0, 0])
-            raw_current_compressed0_seed3 = pl.tile.reshape(raw_current_compressed0_prefix_seed3, [32, COMPRESSED_CACHE_BYTES])
-            fca_raw_chunk_slot0_seed3 = pl.tile.slice(raw_current_compressed0_seed3, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [0, 0])
-            fca_packed_slot0_seed3 = pl.reinterpret_view(fca_raw_chunk_slot0_seed3, pl.FP4E2M1X2)
-            fca_codes_slot0_seed3 = fca_packed_slot0_seed3[:, :SPARSE_VF_HALF_DIM]
-            fca_values_slot0_seed3 = pl.cast(fca_codes_slot0_seed3, pl.BF16)
-            fca_scale_words_slot0_seed3 = pl.reinterpret_view(fca_raw_chunk_slot0_seed3, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-            fca_scale_flat_slot0_seed3 = pl.tile.reshape(fca_scale_words_slot0_seed3, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-            fca_value_flat_slot0_seed3 = pl.tile.reshape(fca_values_slot0_seed3, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-            fca_kv_flat_slot0_seed3 = pl.tile.reshape(kv_chunk_seed3, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_12_fca_all_r4_slot0_seed3 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_12_fca_row_r4_slot0_seed3 in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                    for raw_stream_12_fca_chunk_r4_slot0_seed3 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_12_fca_scale_offset_r4_slot0_seed3 = raw_stream_12_fca_row_r4_slot0_seed3 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                        raw_stream_12_fca_scale_offset_r4_slot0_seed3 = raw_stream_12_fca_scale_offset_r4_slot0_seed3 + raw_stream_12_fca_chunk_r4_slot0_seed3 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                        raw_stream_12_fca_groups_r4_slot0_seed3 = pl.reg.load(fca_scale_flat_slot0_seed3, raw_stream_12_fca_scale_offset_r4_slot0_seed3, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                        raw_stream_12_fca_factor_bits_r4_slot0_seed3 = pl.reg.group_broadcast(raw_stream_12_fca_groups_r4_slot0_seed3, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_12_fca_factor_r4_slot0_seed3 = pl.reg.interpret_cast(raw_stream_12_fca_factor_bits_r4_slot0_seed3, dtype=pl.BF16)
-                        raw_stream_12_fca_value_offset_r4_slot0_seed3 = raw_stream_12_fca_row_r4_slot0_seed3 * HEAD_DIM + raw_stream_12_fca_chunk_r4_slot0_seed3 * SPARSE_VF_REG_TILE
-                        raw_stream_12_fca_value_r4_slot0_seed3 = pl.reg.load(fca_value_flat_slot0_seed3, raw_stream_12_fca_value_offset_r4_slot0_seed3, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_12_fca_scaled_r4_slot0_seed3 = pl.reg.mul(raw_stream_12_fca_value_r4_slot0_seed3, raw_stream_12_fca_factor_r4_slot0_seed3, raw_stream_12_fca_all_r4_slot0_seed3)
-                        raw_stream_12_fca_target_row_r4_slot0_seed3 = 0 + 0 + raw_stream_12_fca_row_r4_slot0_seed3
-                        raw_stream_12_fca_target_offset_r4_slot0_seed3 = raw_stream_12_fca_target_row_r4_slot0_seed3 * 16 + raw_stream_12_fca_chunk_r4_slot0_seed3 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_12_fca_write_r4_slot0_seed3 = pl.reg.store(fca_kv_flat_slot0_seed3, raw_stream_12_fca_target_offset_r4_slot0_seed3, raw_stream_12_fca_scaled_r4_slot0_seed3, raw_stream_12_fca_all_r4_slot0_seed3, block_stride=32)
-            fca_raw_chunk_slot0_seed3 = pl.tile.slice(raw_current_compressed0_seed3, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [16, 0])
-            fca_packed_slot0_seed3 = pl.reinterpret_view(fca_raw_chunk_slot0_seed3, pl.FP4E2M1X2)
-            fca_codes_slot0_seed3 = fca_packed_slot0_seed3[:, :SPARSE_VF_HALF_DIM]
-            fca_values_slot0_seed3 = pl.cast(fca_codes_slot0_seed3, pl.BF16)
-            fca_scale_words_slot0_seed3 = pl.reinterpret_view(fca_raw_chunk_slot0_seed3, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-            fca_scale_flat_slot0_seed3 = pl.tile.reshape(fca_scale_words_slot0_seed3, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-            fca_value_flat_slot0_seed3 = pl.tile.reshape(fca_values_slot0_seed3, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-            fca_kv_flat_slot0_seed3 = pl.tile.reshape(kv_chunk_seed3, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-            with pl.reg_scope():
-                raw_stream_14_fca_all_r4_slot0_seed3 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                for raw_stream_14_fca_row_r4_slot0_seed3 in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                    for raw_stream_14_fca_chunk_r4_slot0_seed3 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                        raw_stream_14_fca_scale_offset_r4_slot0_seed3 = raw_stream_14_fca_row_r4_slot0_seed3 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                        raw_stream_14_fca_scale_offset_r4_slot0_seed3 = raw_stream_14_fca_scale_offset_r4_slot0_seed3 + raw_stream_14_fca_chunk_r4_slot0_seed3 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                        raw_stream_14_fca_groups_r4_slot0_seed3 = pl.reg.load(fca_scale_flat_slot0_seed3, raw_stream_14_fca_scale_offset_r4_slot0_seed3, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                        raw_stream_14_fca_factor_bits_r4_slot0_seed3 = pl.reg.group_broadcast(raw_stream_14_fca_groups_r4_slot0_seed3, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_14_fca_factor_r4_slot0_seed3 = pl.reg.interpret_cast(raw_stream_14_fca_factor_bits_r4_slot0_seed3, dtype=pl.BF16)
-                        raw_stream_14_fca_value_offset_r4_slot0_seed3 = raw_stream_14_fca_row_r4_slot0_seed3 * HEAD_DIM + raw_stream_14_fca_chunk_r4_slot0_seed3 * SPARSE_VF_REG_TILE
-                        raw_stream_14_fca_value_r4_slot0_seed3 = pl.reg.load(fca_value_flat_slot0_seed3, raw_stream_14_fca_value_offset_r4_slot0_seed3, lanes=SPARSE_VF_REG_TILE)
-                        raw_stream_14_fca_scaled_r4_slot0_seed3 = pl.reg.mul(raw_stream_14_fca_value_r4_slot0_seed3, raw_stream_14_fca_factor_r4_slot0_seed3, raw_stream_14_fca_all_r4_slot0_seed3)
-                        raw_stream_14_fca_target_row_r4_slot0_seed3 = 0 + 16 + raw_stream_14_fca_row_r4_slot0_seed3
-                        raw_stream_14_fca_target_offset_r4_slot0_seed3 = raw_stream_14_fca_target_row_r4_slot0_seed3 * 16 + raw_stream_14_fca_chunk_r4_slot0_seed3 * (32 * SPARSE_VF_REG_TILE)
-                        _raw_stream_14_fca_write_r4_slot0_seed3 = pl.reg.store(fca_kv_flat_slot0_seed3, raw_stream_14_fca_target_offset_r4_slot0_seed3, raw_stream_14_fca_scaled_r4_slot0_seed3, raw_stream_14_fca_all_r4_slot0_seed3, block_stride=32)
-            kv_nz_seed3: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            pl.system.tpush_to_aic(kv_nz_seed3, split=1, id=1)
-            for part in pl.range(parts):
-                column = part * SPARSE_VF_KEY_TILE
-                if compressed_keys > 0:
-                    qk_half_a = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], dtype=pl.FP32, split=1, id=0)
-                    qk_half_b = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], dtype=pl.FP32, split=1, id=0)
-                    qk_half = pl.tile.create([SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                    qk_half = pl.tile.assemble(qk_half, qk_half_a, [0, 0])
-                    qk_half = pl.tile.assemble(qk_half, qk_half_b, [0, SPARSE_VF_KEY_TILE // 2])
-                else:
-                    qk_half = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, split=1, id=0)
-                scores = pl.mul(qk_half, SCALE)
-                # Copy scores before releasing the Cube FIFO.
-                if compressed_keys > 0:
-                    pl.system.tfree_to_aic(qk_half_a, id=0)
-                    pl.system.tfree_to_aic(qk_half_b, id=0)
-                else:
-                    pl.system.tfree_to_aic(qk_half, id=0)
-                column = part * SPARSE_VF_KEY_TILE
-                if column < WINDOW_KEYS:
-                    ids = pl.tile.load(window_indices, [token, column], [1, SPARSE_VF_KEY_TILE])
-                else:
-                    c_column = column - WINDOW_KEYS
-                    ids = pl.tile.load(compressed_indices, [token, c_column], [1, SPARSE_VF_KEY_TILE])
-                weights = pl.tile.create([SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                next_max = pl.tile.create([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                next_denominator = pl.tile.create([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                correction = pl.tile.create([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                sm_ids_owned = pl.tile.move(ids, pl.MemorySpace.Vec)
-                sm_scores_flat = pl.tile.reshape(scores, [SPARSE_VF_FUSED_AIV_HEAD_TILE * SPARSE_VF_KEY_TILE])
-                sm_ids_flat = pl.tile.reshape(sm_ids_owned, [SPARSE_VF_KEY_TILE])
-                sm_weights_flat = pl.tile.reshape(weights, [SPARSE_VF_FUSED_AIV_HEAD_TILE * SPARSE_VF_KEY_TILE])
-                sm_old_max_flat = pl.tile.reshape(maximum, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                sm_old_den_flat = pl.tile.reshape(denominator, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                sm_next_max_flat = pl.tile.reshape(next_max, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                sm_next_den_flat = pl.tile.reshape(next_denominator, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                sm_correction_flat = pl.tile.reshape(correction, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                with pl.reg_scope():
-                    raw_stream_16_sm_all64 = pl.reg.full_mask(lanes=64)
-                    raw_stream_16_sm_one = pl.reg.full_mask(lanes=1)
-                    raw_stream_16_sm_ids0 = pl.reg.load(sm_ids_flat, 0, lanes=64)
-                    raw_stream_16_sm_ids1 = pl.reg.load(sm_ids_flat, 64, lanes=64)
-                    raw_stream_16_sm_valid0 = pl.reg.compares(raw_stream_16_sm_ids0, 0, raw_stream_16_sm_all64, predicate='ge')
-                    raw_stream_16_sm_valid1 = pl.reg.compares(raw_stream_16_sm_ids1, 0, raw_stream_16_sm_all64, predicate='ge')
-                    raw_stream_16_sm_invalid = pl.reg.broadcast(-1e+30, lanes=64, dtype=pl.FP32)
-                    for raw_stream_16_sm_row in pl.hardware_loop(SPARSE_VF_FUSED_AIV_HEAD_TILE):
-                        raw_stream_16_sm_offset = raw_stream_16_sm_row * SPARSE_VF_KEY_TILE
-                        raw_stream_16_sm_x0 = pl.reg.load(sm_scores_flat, raw_stream_16_sm_offset, lanes=64)
-                        raw_stream_16_sm_x1 = pl.reg.load(sm_scores_flat, raw_stream_16_sm_offset + 64, lanes=64)
-                        raw_stream_16_sm_masked0 = pl.reg.select(raw_stream_16_sm_valid0, raw_stream_16_sm_x0, raw_stream_16_sm_invalid)
-                        raw_stream_16_sm_masked1 = pl.reg.select(raw_stream_16_sm_valid1, raw_stream_16_sm_x1, raw_stream_16_sm_invalid)
-                        raw_stream_16_sm_folded = pl.reg.maximum(raw_stream_16_sm_masked0, raw_stream_16_sm_masked1, raw_stream_16_sm_all64)
-                        raw_stream_16_sm_tile_max = pl.reg.reduce_max(raw_stream_16_sm_folded, raw_stream_16_sm_all64)
-                        raw_stream_16_sm_old_max = pl.reg.load(sm_old_max_flat, raw_stream_16_sm_row, lanes=1)
-                        raw_stream_16_sm_new_max = pl.reg.maximum(raw_stream_16_sm_tile_max, raw_stream_16_sm_old_max, raw_stream_16_sm_one)
-                        raw_stream_16_sm_delta = pl.reg.sub(raw_stream_16_sm_old_max, raw_stream_16_sm_new_max, raw_stream_16_sm_one)
-                        raw_stream_16_sm_alpha = pl.reg.exp(raw_stream_16_sm_delta, raw_stream_16_sm_one)
-                        raw_stream_16_sm_max64 = pl.reg.broadcast(raw_stream_16_sm_new_max, lanes=64, dtype=pl.FP32)
-                        raw_stream_16_sm_probability0 = pl.reg.expdif(raw_stream_16_sm_masked0, raw_stream_16_sm_max64, raw_stream_16_sm_valid0)
-                        raw_stream_16_sm_probability1 = pl.reg.expdif(raw_stream_16_sm_masked1, raw_stream_16_sm_max64, raw_stream_16_sm_valid1)
-                        raw_stream_16_sm_sum0 = pl.reg.reduce_sum(raw_stream_16_sm_probability0, raw_stream_16_sm_all64, reassoc=True)
-                        raw_stream_16_sm_sum1 = pl.reg.reduce_sum(raw_stream_16_sm_probability1, raw_stream_16_sm_all64, reassoc=True)
-                        raw_stream_16_sm_sum0_ordered = pl.reg.adds(raw_stream_16_sm_sum0, 0.0, raw_stream_16_sm_one)
-                        raw_stream_16_sm_tile_sum = pl.reg.add(raw_stream_16_sm_sum0_ordered, raw_stream_16_sm_sum1, raw_stream_16_sm_one)
-                        raw_stream_16_sm_old_den = pl.reg.load(sm_old_den_flat, raw_stream_16_sm_row, lanes=1)
-                        raw_stream_16_sm_corrected_den = pl.reg.mul(raw_stream_16_sm_old_den, raw_stream_16_sm_alpha, raw_stream_16_sm_one)
-                        raw_stream_16_sm_new_den = pl.reg.add(raw_stream_16_sm_corrected_den, raw_stream_16_sm_tile_sum, raw_stream_16_sm_one)
-                        raw_stream_16_sm_bf16_0 = pl.reg.convert(raw_stream_16_sm_probability0, dtype=pl.BF16, rounding='R', saturate=False)
-                        raw_stream_16_sm_bf16_1 = pl.reg.convert(raw_stream_16_sm_probability1, dtype=pl.BF16, rounding='R', saturate=False)
-                        _raw_stream_16_sm_store_p0 = pl.reg.store(sm_weights_flat, raw_stream_16_sm_offset, raw_stream_16_sm_bf16_0)
-                        _raw_stream_16_sm_store_p1 = pl.reg.store(sm_weights_flat, raw_stream_16_sm_offset + 64, raw_stream_16_sm_bf16_1)
-                        _raw_stream_16_sm_store_m = pl.reg.store(sm_next_max_flat, raw_stream_16_sm_row, raw_stream_16_sm_new_max)
-                        _raw_stream_16_sm_store_l = pl.reg.store(sm_next_den_flat, raw_stream_16_sm_row, raw_stream_16_sm_new_den)
-                        _raw_stream_16_sm_store_c = pl.reg.store(sm_correction_flat, raw_stream_16_sm_row, raw_stream_16_sm_alpha)
-                maximum = next_max
-                denominator = next_denominator
-                pl.system.tpush_to_aic(weights, split=1, id=2)
-                if part + 2 < parts:
-                    if 2 * (part + 2) + 2 < parts * 2:
-                        if (2 * (part + 2) + 2) % 3 == 0:
-                            ids_future_part_a_s0: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[0], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (2 * (part + 2) + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                            raw_future_part_a_s0_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                            raw_future_part_a_s0_prefix = pl.tile.slice(raw_future_part_a_s0_storage, [1, 10240], [0, 0])
-                            raw_future_part_a_s0 = pl.tile.reshape(raw_future_part_a_s0_prefix, [32, COMPRESSED_CACHE_BYTES])
-                            future_part_a_s0_first = pl.tile.read(ids_future_part_a_s0, [0, 0])
-                            future_part_a_s0_contiguous = pl.cast(0, pl.INT32)
-                            future_part_a_s0_all_valid = pl.cast(0, pl.INT32)
-                            if future_part_a_s0_first >= 0:
-                                future_part_a_s0_first_wide = pl.cast(future_part_a_s0_first, pl.INT64)
-                                future_part_a_s0_mismatch = pl.cast(0, pl.INT64)
-                                for future_part_a_s0_check in pl.range(1, 32):
-                                    future_part_a_s0_index = pl.tile.read(ids_future_part_a_s0, [0, future_part_a_s0_check])
-                                    future_part_a_s0_expected = future_part_a_s0_first_wide + pl.cast(future_part_a_s0_check, pl.INT64)
-                                    future_part_a_s0_delta = pl.cast(future_part_a_s0_index, pl.INT64) ^ future_part_a_s0_expected
-                                    future_part_a_s0_mismatch = future_part_a_s0_mismatch | future_part_a_s0_delta
-                                future_part_a_s0_contiguous = pl.cast(future_part_a_s0_mismatch == 0, pl.INT32)
-                                future_part_a_s0_all_valid = pl.cast(future_part_a_s0_mismatch >= 0, pl.INT32)
-                            if future_part_a_s0_contiguous != 0:
-                                future_part_a_s0_physical = pl.cast(future_part_a_s0_first, pl.INDEX)
-                                raw_future_part_a_s0 = pl.tile.gather_row(raw_future_part_a_s0, compressed_flat, [0, 0], [future_part_a_s0_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                            elif future_part_a_s0_all_valid != 0:
-                                for future_part_a_s0_lane in pl.range(0, 32, 2):
-                                    future_part_a_s0_a = pl.tile.read(ids_future_part_a_s0, [0, future_part_a_s0_lane])
-                                    future_part_a_s0_b = pl.tile.read(ids_future_part_a_s0, [0, future_part_a_s0_lane + 1])
-                                    future_part_a_s0_lower = pl.min(future_part_a_s0_a, future_part_a_s0_b)
-                                    future_part_a_s0_upper = pl.max(future_part_a_s0_a, future_part_a_s0_b)
-                                    future_part_a_s0_pair = pl.cast(0, pl.INT32)
-                                    if future_part_a_s0_upper == future_part_a_s0_lower + 1:
-                                        future_part_a_s0_pair = pl.cast(1, pl.INT32)
-                                    if future_part_a_s0_pair != 0:
-                                        future_part_a_s0_physical_pair = pl.cast(future_part_a_s0_lower, pl.INDEX)
-                                        raw_future_part_a_s0 = pl.tile.gather_row(raw_future_part_a_s0, compressed_flat, [future_part_a_s0_lane, 0], [future_part_a_s0_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        future_part_a_s0_physical_a = pl.cast(future_part_a_s0_a, pl.INDEX)
-                                        raw_future_part_a_s0 = pl.tile.gather_row(raw_future_part_a_s0, compressed_flat, [future_part_a_s0_lane, 0], [future_part_a_s0_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        future_part_a_s0_physical_b = pl.cast(future_part_a_s0_b, pl.INDEX)
-                                        raw_future_part_a_s0 = pl.tile.gather_row(raw_future_part_a_s0, compressed_flat, [future_part_a_s0_lane + 1, 0], [future_part_a_s0_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                for future_part_a_s0_lane in pl.range(0, 32, 2):
-                                    future_part_a_s0_a = pl.tile.read(ids_future_part_a_s0, [0, future_part_a_s0_lane])
-                                    future_part_a_s0_b = pl.tile.read(ids_future_part_a_s0, [0, future_part_a_s0_lane + 1])
-                                    future_part_a_s0_lower = pl.min(future_part_a_s0_a, future_part_a_s0_b)
-                                    future_part_a_s0_upper = pl.max(future_part_a_s0_a, future_part_a_s0_b)
-                                    future_part_a_s0_pair = pl.cast(0, pl.INT32)
-                                    if future_part_a_s0_lower >= 0:
-                                        if future_part_a_s0_upper == future_part_a_s0_lower + 1:
-                                            future_part_a_s0_pair = pl.cast(1, pl.INT32)
-                                    if future_part_a_s0_pair != 0:
-                                        future_part_a_s0_physical_pair = pl.cast(future_part_a_s0_lower, pl.INDEX)
-                                        raw_future_part_a_s0 = pl.tile.gather_row(raw_future_part_a_s0, compressed_flat, [future_part_a_s0_lane, 0], [future_part_a_s0_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        if future_part_a_s0_a >= 0:
-                                            future_part_a_s0_physical_a = pl.cast(future_part_a_s0_a, pl.INDEX)
-                                            raw_future_part_a_s0 = pl.tile.gather_row(raw_future_part_a_s0, compressed_flat, [future_part_a_s0_lane, 0], [future_part_a_s0_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_a_s0 = pl.tile.assemble(raw_future_part_a_s0, zero_raw_compressed, [future_part_a_s0_lane, 0])
-                                        if future_part_a_s0_b >= 0:
-                                            future_part_a_s0_physical_b = pl.cast(future_part_a_s0_b, pl.INDEX)
-                                            raw_future_part_a_s0 = pl.tile.gather_row(raw_future_part_a_s0, compressed_flat, [future_part_a_s0_lane + 1, 0], [future_part_a_s0_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_a_s0 = pl.tile.assemble(raw_future_part_a_s0, zero_raw_compressed, [future_part_a_s0_lane + 1, 0])
-                        elif (2 * (part + 2) + 2) % 3 == 1:
-                            ids_future_part_a_s1: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[1], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (2 * (part + 2) + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                            raw_future_part_a_s1_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[1], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                            raw_future_part_a_s1_prefix = pl.tile.slice(raw_future_part_a_s1_storage, [1, 10240], [0, 0])
-                            raw_future_part_a_s1 = pl.tile.reshape(raw_future_part_a_s1_prefix, [32, COMPRESSED_CACHE_BYTES])
-                            future_part_a_s1_first = pl.tile.read(ids_future_part_a_s1, [0, 0])
-                            future_part_a_s1_contiguous = pl.cast(0, pl.INT32)
-                            future_part_a_s1_all_valid = pl.cast(0, pl.INT32)
-                            if future_part_a_s1_first >= 0:
-                                future_part_a_s1_first_wide = pl.cast(future_part_a_s1_first, pl.INT64)
-                                future_part_a_s1_mismatch = pl.cast(0, pl.INT64)
-                                for future_part_a_s1_check in pl.range(1, 32):
-                                    future_part_a_s1_index = pl.tile.read(ids_future_part_a_s1, [0, future_part_a_s1_check])
-                                    future_part_a_s1_expected = future_part_a_s1_first_wide + pl.cast(future_part_a_s1_check, pl.INT64)
-                                    future_part_a_s1_delta = pl.cast(future_part_a_s1_index, pl.INT64) ^ future_part_a_s1_expected
-                                    future_part_a_s1_mismatch = future_part_a_s1_mismatch | future_part_a_s1_delta
-                                future_part_a_s1_contiguous = pl.cast(future_part_a_s1_mismatch == 0, pl.INT32)
-                                future_part_a_s1_all_valid = pl.cast(future_part_a_s1_mismatch >= 0, pl.INT32)
-                            if future_part_a_s1_contiguous != 0:
-                                future_part_a_s1_physical = pl.cast(future_part_a_s1_first, pl.INDEX)
-                                raw_future_part_a_s1 = pl.tile.gather_row(raw_future_part_a_s1, compressed_flat, [0, 0], [future_part_a_s1_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                            elif future_part_a_s1_all_valid != 0:
-                                for future_part_a_s1_lane in pl.range(0, 32, 2):
-                                    future_part_a_s1_a = pl.tile.read(ids_future_part_a_s1, [0, future_part_a_s1_lane])
-                                    future_part_a_s1_b = pl.tile.read(ids_future_part_a_s1, [0, future_part_a_s1_lane + 1])
-                                    future_part_a_s1_lower = pl.min(future_part_a_s1_a, future_part_a_s1_b)
-                                    future_part_a_s1_upper = pl.max(future_part_a_s1_a, future_part_a_s1_b)
-                                    future_part_a_s1_pair = pl.cast(0, pl.INT32)
-                                    if future_part_a_s1_upper == future_part_a_s1_lower + 1:
-                                        future_part_a_s1_pair = pl.cast(1, pl.INT32)
-                                    if future_part_a_s1_pair != 0:
-                                        future_part_a_s1_physical_pair = pl.cast(future_part_a_s1_lower, pl.INDEX)
-                                        raw_future_part_a_s1 = pl.tile.gather_row(raw_future_part_a_s1, compressed_flat, [future_part_a_s1_lane, 0], [future_part_a_s1_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        future_part_a_s1_physical_a = pl.cast(future_part_a_s1_a, pl.INDEX)
-                                        raw_future_part_a_s1 = pl.tile.gather_row(raw_future_part_a_s1, compressed_flat, [future_part_a_s1_lane, 0], [future_part_a_s1_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        future_part_a_s1_physical_b = pl.cast(future_part_a_s1_b, pl.INDEX)
-                                        raw_future_part_a_s1 = pl.tile.gather_row(raw_future_part_a_s1, compressed_flat, [future_part_a_s1_lane + 1, 0], [future_part_a_s1_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                for future_part_a_s1_lane in pl.range(0, 32, 2):
-                                    future_part_a_s1_a = pl.tile.read(ids_future_part_a_s1, [0, future_part_a_s1_lane])
-                                    future_part_a_s1_b = pl.tile.read(ids_future_part_a_s1, [0, future_part_a_s1_lane + 1])
-                                    future_part_a_s1_lower = pl.min(future_part_a_s1_a, future_part_a_s1_b)
-                                    future_part_a_s1_upper = pl.max(future_part_a_s1_a, future_part_a_s1_b)
-                                    future_part_a_s1_pair = pl.cast(0, pl.INT32)
-                                    if future_part_a_s1_lower >= 0:
-                                        if future_part_a_s1_upper == future_part_a_s1_lower + 1:
-                                            future_part_a_s1_pair = pl.cast(1, pl.INT32)
-                                    if future_part_a_s1_pair != 0:
-                                        future_part_a_s1_physical_pair = pl.cast(future_part_a_s1_lower, pl.INDEX)
-                                        raw_future_part_a_s1 = pl.tile.gather_row(raw_future_part_a_s1, compressed_flat, [future_part_a_s1_lane, 0], [future_part_a_s1_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        if future_part_a_s1_a >= 0:
-                                            future_part_a_s1_physical_a = pl.cast(future_part_a_s1_a, pl.INDEX)
-                                            raw_future_part_a_s1 = pl.tile.gather_row(raw_future_part_a_s1, compressed_flat, [future_part_a_s1_lane, 0], [future_part_a_s1_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_a_s1 = pl.tile.assemble(raw_future_part_a_s1, zero_raw_compressed, [future_part_a_s1_lane, 0])
-                                        if future_part_a_s1_b >= 0:
-                                            future_part_a_s1_physical_b = pl.cast(future_part_a_s1_b, pl.INDEX)
-                                            raw_future_part_a_s1 = pl.tile.gather_row(raw_future_part_a_s1, compressed_flat, [future_part_a_s1_lane + 1, 0], [future_part_a_s1_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_a_s1 = pl.tile.assemble(raw_future_part_a_s1, zero_raw_compressed, [future_part_a_s1_lane + 1, 0])
-                        else:
-                            ids_future_part_a_s2: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[2], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (2 * (part + 2) + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                            raw_future_part_a_s2_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[2], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                            raw_future_part_a_s2_prefix = pl.tile.slice(raw_future_part_a_s2_storage, [1, 10240], [0, 0])
-                            raw_future_part_a_s2 = pl.tile.reshape(raw_future_part_a_s2_prefix, [32, COMPRESSED_CACHE_BYTES])
-                            future_part_a_s2_first = pl.tile.read(ids_future_part_a_s2, [0, 0])
-                            future_part_a_s2_contiguous = pl.cast(0, pl.INT32)
-                            future_part_a_s2_all_valid = pl.cast(0, pl.INT32)
-                            if future_part_a_s2_first >= 0:
-                                future_part_a_s2_first_wide = pl.cast(future_part_a_s2_first, pl.INT64)
-                                future_part_a_s2_mismatch = pl.cast(0, pl.INT64)
-                                for future_part_a_s2_check in pl.range(1, 32):
-                                    future_part_a_s2_index = pl.tile.read(ids_future_part_a_s2, [0, future_part_a_s2_check])
-                                    future_part_a_s2_expected = future_part_a_s2_first_wide + pl.cast(future_part_a_s2_check, pl.INT64)
-                                    future_part_a_s2_delta = pl.cast(future_part_a_s2_index, pl.INT64) ^ future_part_a_s2_expected
-                                    future_part_a_s2_mismatch = future_part_a_s2_mismatch | future_part_a_s2_delta
-                                future_part_a_s2_contiguous = pl.cast(future_part_a_s2_mismatch == 0, pl.INT32)
-                                future_part_a_s2_all_valid = pl.cast(future_part_a_s2_mismatch >= 0, pl.INT32)
-                            if future_part_a_s2_contiguous != 0:
-                                future_part_a_s2_physical = pl.cast(future_part_a_s2_first, pl.INDEX)
-                                raw_future_part_a_s2 = pl.tile.gather_row(raw_future_part_a_s2, compressed_flat, [0, 0], [future_part_a_s2_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                            elif future_part_a_s2_all_valid != 0:
-                                for future_part_a_s2_lane in pl.range(0, 32, 2):
-                                    future_part_a_s2_a = pl.tile.read(ids_future_part_a_s2, [0, future_part_a_s2_lane])
-                                    future_part_a_s2_b = pl.tile.read(ids_future_part_a_s2, [0, future_part_a_s2_lane + 1])
-                                    future_part_a_s2_lower = pl.min(future_part_a_s2_a, future_part_a_s2_b)
-                                    future_part_a_s2_upper = pl.max(future_part_a_s2_a, future_part_a_s2_b)
-                                    future_part_a_s2_pair = pl.cast(0, pl.INT32)
-                                    if future_part_a_s2_upper == future_part_a_s2_lower + 1:
-                                        future_part_a_s2_pair = pl.cast(1, pl.INT32)
-                                    if future_part_a_s2_pair != 0:
-                                        future_part_a_s2_physical_pair = pl.cast(future_part_a_s2_lower, pl.INDEX)
-                                        raw_future_part_a_s2 = pl.tile.gather_row(raw_future_part_a_s2, compressed_flat, [future_part_a_s2_lane, 0], [future_part_a_s2_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        future_part_a_s2_physical_a = pl.cast(future_part_a_s2_a, pl.INDEX)
-                                        raw_future_part_a_s2 = pl.tile.gather_row(raw_future_part_a_s2, compressed_flat, [future_part_a_s2_lane, 0], [future_part_a_s2_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        future_part_a_s2_physical_b = pl.cast(future_part_a_s2_b, pl.INDEX)
-                                        raw_future_part_a_s2 = pl.tile.gather_row(raw_future_part_a_s2, compressed_flat, [future_part_a_s2_lane + 1, 0], [future_part_a_s2_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                for future_part_a_s2_lane in pl.range(0, 32, 2):
-                                    future_part_a_s2_a = pl.tile.read(ids_future_part_a_s2, [0, future_part_a_s2_lane])
-                                    future_part_a_s2_b = pl.tile.read(ids_future_part_a_s2, [0, future_part_a_s2_lane + 1])
-                                    future_part_a_s2_lower = pl.min(future_part_a_s2_a, future_part_a_s2_b)
-                                    future_part_a_s2_upper = pl.max(future_part_a_s2_a, future_part_a_s2_b)
-                                    future_part_a_s2_pair = pl.cast(0, pl.INT32)
-                                    if future_part_a_s2_lower >= 0:
-                                        if future_part_a_s2_upper == future_part_a_s2_lower + 1:
-                                            future_part_a_s2_pair = pl.cast(1, pl.INT32)
-                                    if future_part_a_s2_pair != 0:
-                                        future_part_a_s2_physical_pair = pl.cast(future_part_a_s2_lower, pl.INDEX)
-                                        raw_future_part_a_s2 = pl.tile.gather_row(raw_future_part_a_s2, compressed_flat, [future_part_a_s2_lane, 0], [future_part_a_s2_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        if future_part_a_s2_a >= 0:
-                                            future_part_a_s2_physical_a = pl.cast(future_part_a_s2_a, pl.INDEX)
-                                            raw_future_part_a_s2 = pl.tile.gather_row(raw_future_part_a_s2, compressed_flat, [future_part_a_s2_lane, 0], [future_part_a_s2_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_a_s2 = pl.tile.assemble(raw_future_part_a_s2, zero_raw_compressed, [future_part_a_s2_lane, 0])
-                                        if future_part_a_s2_b >= 0:
-                                            future_part_a_s2_physical_b = pl.cast(future_part_a_s2_b, pl.INDEX)
-                                            raw_future_part_a_s2 = pl.tile.gather_row(raw_future_part_a_s2, compressed_flat, [future_part_a_s2_lane + 1, 0], [future_part_a_s2_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_a_s2 = pl.tile.assemble(raw_future_part_a_s2, zero_raw_compressed, [future_part_a_s2_lane + 1, 0])
-                    kv_chunk_part_a: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-                    if 2 * (part + 2) % 3 == 0:
-                        raw_current_compressed0_flat_part_a: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                        raw_current_compressed0_prefix_part_a = pl.tile.slice(raw_current_compressed0_flat_part_a, [1, 10240], [0, 0])
-                        raw_current_compressed0_part_a = pl.tile.reshape(raw_current_compressed0_prefix_part_a, [32, COMPRESSED_CACHE_BYTES])
-                        fca_raw_chunk_slot0_part_a = pl.tile.slice(raw_current_compressed0_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [0, 0])
-                        fca_packed_slot0_part_a = pl.reinterpret_view(fca_raw_chunk_slot0_part_a, pl.FP4E2M1X2)
-                        fca_codes_slot0_part_a = fca_packed_slot0_part_a[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot0_part_a = pl.cast(fca_codes_slot0_part_a, pl.BF16)
-                        fca_scale_words_slot0_part_a = pl.reinterpret_view(fca_raw_chunk_slot0_part_a, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot0_part_a = pl.tile.reshape(fca_scale_words_slot0_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot0_part_a = pl.tile.reshape(fca_values_slot0_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot0_part_a = pl.tile.reshape(kv_chunk_part_a, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_17_fca_all_r4_slot0_part_a = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_17_fca_row_r4_slot0_part_a in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_17_fca_chunk_r4_slot0_part_a in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_17_fca_scale_offset_r4_slot0_part_a = raw_stream_17_fca_row_r4_slot0_part_a * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_17_fca_scale_offset_r4_slot0_part_a = raw_stream_17_fca_scale_offset_r4_slot0_part_a + raw_stream_17_fca_chunk_r4_slot0_part_a * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_17_fca_groups_r4_slot0_part_a = pl.reg.load(fca_scale_flat_slot0_part_a, raw_stream_17_fca_scale_offset_r4_slot0_part_a, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_17_fca_factor_bits_r4_slot0_part_a = pl.reg.group_broadcast(raw_stream_17_fca_groups_r4_slot0_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_17_fca_factor_r4_slot0_part_a = pl.reg.interpret_cast(raw_stream_17_fca_factor_bits_r4_slot0_part_a, dtype=pl.BF16)
-                                    raw_stream_17_fca_value_offset_r4_slot0_part_a = raw_stream_17_fca_row_r4_slot0_part_a * HEAD_DIM + raw_stream_17_fca_chunk_r4_slot0_part_a * SPARSE_VF_REG_TILE
-                                    raw_stream_17_fca_value_r4_slot0_part_a = pl.reg.load(fca_value_flat_slot0_part_a, raw_stream_17_fca_value_offset_r4_slot0_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_17_fca_scaled_r4_slot0_part_a = pl.reg.mul(raw_stream_17_fca_value_r4_slot0_part_a, raw_stream_17_fca_factor_r4_slot0_part_a, raw_stream_17_fca_all_r4_slot0_part_a)
-                                    raw_stream_17_fca_target_row_r4_slot0_part_a = 0 + 0 + raw_stream_17_fca_row_r4_slot0_part_a
-                                    raw_stream_17_fca_target_offset_r4_slot0_part_a = raw_stream_17_fca_target_row_r4_slot0_part_a * 16 + raw_stream_17_fca_chunk_r4_slot0_part_a * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_17_fca_write_r4_slot0_part_a = pl.reg.store(fca_kv_flat_slot0_part_a, raw_stream_17_fca_target_offset_r4_slot0_part_a, raw_stream_17_fca_scaled_r4_slot0_part_a, raw_stream_17_fca_all_r4_slot0_part_a, block_stride=32)
-                        fca_raw_chunk_slot0_part_a = pl.tile.slice(raw_current_compressed0_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [16, 0])
-                        fca_packed_slot0_part_a = pl.reinterpret_view(fca_raw_chunk_slot0_part_a, pl.FP4E2M1X2)
-                        fca_codes_slot0_part_a = fca_packed_slot0_part_a[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot0_part_a = pl.cast(fca_codes_slot0_part_a, pl.BF16)
-                        fca_scale_words_slot0_part_a = pl.reinterpret_view(fca_raw_chunk_slot0_part_a, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot0_part_a = pl.tile.reshape(fca_scale_words_slot0_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot0_part_a = pl.tile.reshape(fca_values_slot0_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot0_part_a = pl.tile.reshape(kv_chunk_part_a, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_19_fca_all_r4_slot0_part_a = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_19_fca_row_r4_slot0_part_a in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_19_fca_chunk_r4_slot0_part_a in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_19_fca_scale_offset_r4_slot0_part_a = raw_stream_19_fca_row_r4_slot0_part_a * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_19_fca_scale_offset_r4_slot0_part_a = raw_stream_19_fca_scale_offset_r4_slot0_part_a + raw_stream_19_fca_chunk_r4_slot0_part_a * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_19_fca_groups_r4_slot0_part_a = pl.reg.load(fca_scale_flat_slot0_part_a, raw_stream_19_fca_scale_offset_r4_slot0_part_a, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_19_fca_factor_bits_r4_slot0_part_a = pl.reg.group_broadcast(raw_stream_19_fca_groups_r4_slot0_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_19_fca_factor_r4_slot0_part_a = pl.reg.interpret_cast(raw_stream_19_fca_factor_bits_r4_slot0_part_a, dtype=pl.BF16)
-                                    raw_stream_19_fca_value_offset_r4_slot0_part_a = raw_stream_19_fca_row_r4_slot0_part_a * HEAD_DIM + raw_stream_19_fca_chunk_r4_slot0_part_a * SPARSE_VF_REG_TILE
-                                    raw_stream_19_fca_value_r4_slot0_part_a = pl.reg.load(fca_value_flat_slot0_part_a, raw_stream_19_fca_value_offset_r4_slot0_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_19_fca_scaled_r4_slot0_part_a = pl.reg.mul(raw_stream_19_fca_value_r4_slot0_part_a, raw_stream_19_fca_factor_r4_slot0_part_a, raw_stream_19_fca_all_r4_slot0_part_a)
-                                    raw_stream_19_fca_target_row_r4_slot0_part_a = 0 + 16 + raw_stream_19_fca_row_r4_slot0_part_a
-                                    raw_stream_19_fca_target_offset_r4_slot0_part_a = raw_stream_19_fca_target_row_r4_slot0_part_a * 16 + raw_stream_19_fca_chunk_r4_slot0_part_a * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_19_fca_write_r4_slot0_part_a = pl.reg.store(fca_kv_flat_slot0_part_a, raw_stream_19_fca_target_offset_r4_slot0_part_a, raw_stream_19_fca_scaled_r4_slot0_part_a, raw_stream_19_fca_all_r4_slot0_part_a, block_stride=32)
-                    elif 2 * (part + 2) % 3 == 1:
-                        raw_current_compressed1_flat_part_a: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[1], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                        raw_current_compressed1_prefix_part_a = pl.tile.slice(raw_current_compressed1_flat_part_a, [1, 10240], [0, 0])
-                        raw_current_compressed1_part_a = pl.tile.reshape(raw_current_compressed1_prefix_part_a, [32, COMPRESSED_CACHE_BYTES])
-                        fca_raw_chunk_slot1_part_a = pl.tile.slice(raw_current_compressed1_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [0, 0])
-                        fca_packed_slot1_part_a = pl.reinterpret_view(fca_raw_chunk_slot1_part_a, pl.FP4E2M1X2)
-                        fca_codes_slot1_part_a = fca_packed_slot1_part_a[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot1_part_a = pl.cast(fca_codes_slot1_part_a, pl.BF16)
-                        fca_scale_words_slot1_part_a = pl.reinterpret_view(fca_raw_chunk_slot1_part_a, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot1_part_a = pl.tile.reshape(fca_scale_words_slot1_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot1_part_a = pl.tile.reshape(fca_values_slot1_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot1_part_a = pl.tile.reshape(kv_chunk_part_a, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_25_fca_all_r4_slot1_part_a = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_25_fca_row_r4_slot1_part_a in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_25_fca_chunk_r4_slot1_part_a in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_25_fca_scale_offset_r4_slot1_part_a = raw_stream_25_fca_row_r4_slot1_part_a * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_25_fca_scale_offset_r4_slot1_part_a = raw_stream_25_fca_scale_offset_r4_slot1_part_a + raw_stream_25_fca_chunk_r4_slot1_part_a * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_25_fca_groups_r4_slot1_part_a = pl.reg.load(fca_scale_flat_slot1_part_a, raw_stream_25_fca_scale_offset_r4_slot1_part_a, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_25_fca_factor_bits_r4_slot1_part_a = pl.reg.group_broadcast(raw_stream_25_fca_groups_r4_slot1_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_25_fca_factor_r4_slot1_part_a = pl.reg.interpret_cast(raw_stream_25_fca_factor_bits_r4_slot1_part_a, dtype=pl.BF16)
-                                    raw_stream_25_fca_value_offset_r4_slot1_part_a = raw_stream_25_fca_row_r4_slot1_part_a * HEAD_DIM + raw_stream_25_fca_chunk_r4_slot1_part_a * SPARSE_VF_REG_TILE
-                                    raw_stream_25_fca_value_r4_slot1_part_a = pl.reg.load(fca_value_flat_slot1_part_a, raw_stream_25_fca_value_offset_r4_slot1_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_25_fca_scaled_r4_slot1_part_a = pl.reg.mul(raw_stream_25_fca_value_r4_slot1_part_a, raw_stream_25_fca_factor_r4_slot1_part_a, raw_stream_25_fca_all_r4_slot1_part_a)
-                                    raw_stream_25_fca_target_row_r4_slot1_part_a = 0 + 0 + raw_stream_25_fca_row_r4_slot1_part_a
-                                    raw_stream_25_fca_target_offset_r4_slot1_part_a = raw_stream_25_fca_target_row_r4_slot1_part_a * 16 + raw_stream_25_fca_chunk_r4_slot1_part_a * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_25_fca_write_r4_slot1_part_a = pl.reg.store(fca_kv_flat_slot1_part_a, raw_stream_25_fca_target_offset_r4_slot1_part_a, raw_stream_25_fca_scaled_r4_slot1_part_a, raw_stream_25_fca_all_r4_slot1_part_a, block_stride=32)
-                        fca_raw_chunk_slot1_part_a = pl.tile.slice(raw_current_compressed1_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [16, 0])
-                        fca_packed_slot1_part_a = pl.reinterpret_view(fca_raw_chunk_slot1_part_a, pl.FP4E2M1X2)
-                        fca_codes_slot1_part_a = fca_packed_slot1_part_a[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot1_part_a = pl.cast(fca_codes_slot1_part_a, pl.BF16)
-                        fca_scale_words_slot1_part_a = pl.reinterpret_view(fca_raw_chunk_slot1_part_a, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot1_part_a = pl.tile.reshape(fca_scale_words_slot1_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot1_part_a = pl.tile.reshape(fca_values_slot1_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot1_part_a = pl.tile.reshape(kv_chunk_part_a, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_27_fca_all_r4_slot1_part_a = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_27_fca_row_r4_slot1_part_a in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_27_fca_chunk_r4_slot1_part_a in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_27_fca_scale_offset_r4_slot1_part_a = raw_stream_27_fca_row_r4_slot1_part_a * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_27_fca_scale_offset_r4_slot1_part_a = raw_stream_27_fca_scale_offset_r4_slot1_part_a + raw_stream_27_fca_chunk_r4_slot1_part_a * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_27_fca_groups_r4_slot1_part_a = pl.reg.load(fca_scale_flat_slot1_part_a, raw_stream_27_fca_scale_offset_r4_slot1_part_a, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_27_fca_factor_bits_r4_slot1_part_a = pl.reg.group_broadcast(raw_stream_27_fca_groups_r4_slot1_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_27_fca_factor_r4_slot1_part_a = pl.reg.interpret_cast(raw_stream_27_fca_factor_bits_r4_slot1_part_a, dtype=pl.BF16)
-                                    raw_stream_27_fca_value_offset_r4_slot1_part_a = raw_stream_27_fca_row_r4_slot1_part_a * HEAD_DIM + raw_stream_27_fca_chunk_r4_slot1_part_a * SPARSE_VF_REG_TILE
-                                    raw_stream_27_fca_value_r4_slot1_part_a = pl.reg.load(fca_value_flat_slot1_part_a, raw_stream_27_fca_value_offset_r4_slot1_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_27_fca_scaled_r4_slot1_part_a = pl.reg.mul(raw_stream_27_fca_value_r4_slot1_part_a, raw_stream_27_fca_factor_r4_slot1_part_a, raw_stream_27_fca_all_r4_slot1_part_a)
-                                    raw_stream_27_fca_target_row_r4_slot1_part_a = 0 + 16 + raw_stream_27_fca_row_r4_slot1_part_a
-                                    raw_stream_27_fca_target_offset_r4_slot1_part_a = raw_stream_27_fca_target_row_r4_slot1_part_a * 16 + raw_stream_27_fca_chunk_r4_slot1_part_a * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_27_fca_write_r4_slot1_part_a = pl.reg.store(fca_kv_flat_slot1_part_a, raw_stream_27_fca_target_offset_r4_slot1_part_a, raw_stream_27_fca_scaled_r4_slot1_part_a, raw_stream_27_fca_all_r4_slot1_part_a, block_stride=32)
-                    else:
-                        raw_current_compressed2_flat_part_a: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[2], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                        raw_current_compressed2_prefix_part_a = pl.tile.slice(raw_current_compressed2_flat_part_a, [1, 10240], [0, 0])
-                        raw_current_compressed2_part_a = pl.tile.reshape(raw_current_compressed2_prefix_part_a, [32, COMPRESSED_CACHE_BYTES])
-                        fca_raw_chunk_slot2_part_a = pl.tile.slice(raw_current_compressed2_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [0, 0])
-                        fca_packed_slot2_part_a = pl.reinterpret_view(fca_raw_chunk_slot2_part_a, pl.FP4E2M1X2)
-                        fca_codes_slot2_part_a = fca_packed_slot2_part_a[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot2_part_a = pl.cast(fca_codes_slot2_part_a, pl.BF16)
-                        fca_scale_words_slot2_part_a = pl.reinterpret_view(fca_raw_chunk_slot2_part_a, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot2_part_a = pl.tile.reshape(fca_scale_words_slot2_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot2_part_a = pl.tile.reshape(fca_values_slot2_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot2_part_a = pl.tile.reshape(kv_chunk_part_a, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_29_fca_all_r4_slot2_part_a = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_29_fca_row_r4_slot2_part_a in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_29_fca_chunk_r4_slot2_part_a in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_29_fca_scale_offset_r4_slot2_part_a = raw_stream_29_fca_row_r4_slot2_part_a * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_29_fca_scale_offset_r4_slot2_part_a = raw_stream_29_fca_scale_offset_r4_slot2_part_a + raw_stream_29_fca_chunk_r4_slot2_part_a * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_29_fca_groups_r4_slot2_part_a = pl.reg.load(fca_scale_flat_slot2_part_a, raw_stream_29_fca_scale_offset_r4_slot2_part_a, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_29_fca_factor_bits_r4_slot2_part_a = pl.reg.group_broadcast(raw_stream_29_fca_groups_r4_slot2_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_29_fca_factor_r4_slot2_part_a = pl.reg.interpret_cast(raw_stream_29_fca_factor_bits_r4_slot2_part_a, dtype=pl.BF16)
-                                    raw_stream_29_fca_value_offset_r4_slot2_part_a = raw_stream_29_fca_row_r4_slot2_part_a * HEAD_DIM + raw_stream_29_fca_chunk_r4_slot2_part_a * SPARSE_VF_REG_TILE
-                                    raw_stream_29_fca_value_r4_slot2_part_a = pl.reg.load(fca_value_flat_slot2_part_a, raw_stream_29_fca_value_offset_r4_slot2_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_29_fca_scaled_r4_slot2_part_a = pl.reg.mul(raw_stream_29_fca_value_r4_slot2_part_a, raw_stream_29_fca_factor_r4_slot2_part_a, raw_stream_29_fca_all_r4_slot2_part_a)
-                                    raw_stream_29_fca_target_row_r4_slot2_part_a = 0 + 0 + raw_stream_29_fca_row_r4_slot2_part_a
-                                    raw_stream_29_fca_target_offset_r4_slot2_part_a = raw_stream_29_fca_target_row_r4_slot2_part_a * 16 + raw_stream_29_fca_chunk_r4_slot2_part_a * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_29_fca_write_r4_slot2_part_a = pl.reg.store(fca_kv_flat_slot2_part_a, raw_stream_29_fca_target_offset_r4_slot2_part_a, raw_stream_29_fca_scaled_r4_slot2_part_a, raw_stream_29_fca_all_r4_slot2_part_a, block_stride=32)
-                        fca_raw_chunk_slot2_part_a = pl.tile.slice(raw_current_compressed2_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [16, 0])
-                        fca_packed_slot2_part_a = pl.reinterpret_view(fca_raw_chunk_slot2_part_a, pl.FP4E2M1X2)
-                        fca_codes_slot2_part_a = fca_packed_slot2_part_a[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot2_part_a = pl.cast(fca_codes_slot2_part_a, pl.BF16)
-                        fca_scale_words_slot2_part_a = pl.reinterpret_view(fca_raw_chunk_slot2_part_a, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot2_part_a = pl.tile.reshape(fca_scale_words_slot2_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot2_part_a = pl.tile.reshape(fca_values_slot2_part_a, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot2_part_a = pl.tile.reshape(kv_chunk_part_a, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_31_fca_all_r4_slot2_part_a = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_31_fca_row_r4_slot2_part_a in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_31_fca_chunk_r4_slot2_part_a in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_31_fca_scale_offset_r4_slot2_part_a = raw_stream_31_fca_row_r4_slot2_part_a * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_31_fca_scale_offset_r4_slot2_part_a = raw_stream_31_fca_scale_offset_r4_slot2_part_a + raw_stream_31_fca_chunk_r4_slot2_part_a * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_31_fca_groups_r4_slot2_part_a = pl.reg.load(fca_scale_flat_slot2_part_a, raw_stream_31_fca_scale_offset_r4_slot2_part_a, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_31_fca_factor_bits_r4_slot2_part_a = pl.reg.group_broadcast(raw_stream_31_fca_groups_r4_slot2_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_31_fca_factor_r4_slot2_part_a = pl.reg.interpret_cast(raw_stream_31_fca_factor_bits_r4_slot2_part_a, dtype=pl.BF16)
-                                    raw_stream_31_fca_value_offset_r4_slot2_part_a = raw_stream_31_fca_row_r4_slot2_part_a * HEAD_DIM + raw_stream_31_fca_chunk_r4_slot2_part_a * SPARSE_VF_REG_TILE
-                                    raw_stream_31_fca_value_r4_slot2_part_a = pl.reg.load(fca_value_flat_slot2_part_a, raw_stream_31_fca_value_offset_r4_slot2_part_a, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_31_fca_scaled_r4_slot2_part_a = pl.reg.mul(raw_stream_31_fca_value_r4_slot2_part_a, raw_stream_31_fca_factor_r4_slot2_part_a, raw_stream_31_fca_all_r4_slot2_part_a)
-                                    raw_stream_31_fca_target_row_r4_slot2_part_a = 0 + 16 + raw_stream_31_fca_row_r4_slot2_part_a
-                                    raw_stream_31_fca_target_offset_r4_slot2_part_a = raw_stream_31_fca_target_row_r4_slot2_part_a * 16 + raw_stream_31_fca_chunk_r4_slot2_part_a * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_31_fca_write_r4_slot2_part_a = pl.reg.store(fca_kv_flat_slot2_part_a, raw_stream_31_fca_target_offset_r4_slot2_part_a, raw_stream_31_fca_scaled_r4_slot2_part_a, raw_stream_31_fca_all_r4_slot2_part_a, block_stride=32)
-                    kv_nz_part_a: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-                    pl.system.tpush_to_aic(kv_nz_part_a, split=1, id=1)
-                    if 2 * (part + 2) + 1 + 2 < parts * 2:
-                        if (2 * (part + 2) + 1 + 2) % 3 == 0:
-                            ids_future_part_b_s0: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[0], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (2 * (part + 2) + 1 + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                            raw_future_part_b_s0_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                            raw_future_part_b_s0_prefix = pl.tile.slice(raw_future_part_b_s0_storage, [1, 10240], [0, 0])
-                            raw_future_part_b_s0 = pl.tile.reshape(raw_future_part_b_s0_prefix, [32, COMPRESSED_CACHE_BYTES])
-                            future_part_b_s0_first = pl.tile.read(ids_future_part_b_s0, [0, 0])
-                            future_part_b_s0_contiguous = pl.cast(0, pl.INT32)
-                            future_part_b_s0_all_valid = pl.cast(0, pl.INT32)
-                            if future_part_b_s0_first >= 0:
-                                future_part_b_s0_first_wide = pl.cast(future_part_b_s0_first, pl.INT64)
-                                future_part_b_s0_mismatch = pl.cast(0, pl.INT64)
-                                for future_part_b_s0_check in pl.range(1, 32):
-                                    future_part_b_s0_index = pl.tile.read(ids_future_part_b_s0, [0, future_part_b_s0_check])
-                                    future_part_b_s0_expected = future_part_b_s0_first_wide + pl.cast(future_part_b_s0_check, pl.INT64)
-                                    future_part_b_s0_delta = pl.cast(future_part_b_s0_index, pl.INT64) ^ future_part_b_s0_expected
-                                    future_part_b_s0_mismatch = future_part_b_s0_mismatch | future_part_b_s0_delta
-                                future_part_b_s0_contiguous = pl.cast(future_part_b_s0_mismatch == 0, pl.INT32)
-                                future_part_b_s0_all_valid = pl.cast(future_part_b_s0_mismatch >= 0, pl.INT32)
-                            if future_part_b_s0_contiguous != 0:
-                                future_part_b_s0_physical = pl.cast(future_part_b_s0_first, pl.INDEX)
-                                raw_future_part_b_s0 = pl.tile.gather_row(raw_future_part_b_s0, compressed_flat, [0, 0], [future_part_b_s0_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                            elif future_part_b_s0_all_valid != 0:
-                                for future_part_b_s0_lane in pl.range(0, 32, 2):
-                                    future_part_b_s0_a = pl.tile.read(ids_future_part_b_s0, [0, future_part_b_s0_lane])
-                                    future_part_b_s0_b = pl.tile.read(ids_future_part_b_s0, [0, future_part_b_s0_lane + 1])
-                                    future_part_b_s0_lower = pl.min(future_part_b_s0_a, future_part_b_s0_b)
-                                    future_part_b_s0_upper = pl.max(future_part_b_s0_a, future_part_b_s0_b)
-                                    future_part_b_s0_pair = pl.cast(0, pl.INT32)
-                                    if future_part_b_s0_upper == future_part_b_s0_lower + 1:
-                                        future_part_b_s0_pair = pl.cast(1, pl.INT32)
-                                    if future_part_b_s0_pair != 0:
-                                        future_part_b_s0_physical_pair = pl.cast(future_part_b_s0_lower, pl.INDEX)
-                                        raw_future_part_b_s0 = pl.tile.gather_row(raw_future_part_b_s0, compressed_flat, [future_part_b_s0_lane, 0], [future_part_b_s0_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        future_part_b_s0_physical_a = pl.cast(future_part_b_s0_a, pl.INDEX)
-                                        raw_future_part_b_s0 = pl.tile.gather_row(raw_future_part_b_s0, compressed_flat, [future_part_b_s0_lane, 0], [future_part_b_s0_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        future_part_b_s0_physical_b = pl.cast(future_part_b_s0_b, pl.INDEX)
-                                        raw_future_part_b_s0 = pl.tile.gather_row(raw_future_part_b_s0, compressed_flat, [future_part_b_s0_lane + 1, 0], [future_part_b_s0_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                for future_part_b_s0_lane in pl.range(0, 32, 2):
-                                    future_part_b_s0_a = pl.tile.read(ids_future_part_b_s0, [0, future_part_b_s0_lane])
-                                    future_part_b_s0_b = pl.tile.read(ids_future_part_b_s0, [0, future_part_b_s0_lane + 1])
-                                    future_part_b_s0_lower = pl.min(future_part_b_s0_a, future_part_b_s0_b)
-                                    future_part_b_s0_upper = pl.max(future_part_b_s0_a, future_part_b_s0_b)
-                                    future_part_b_s0_pair = pl.cast(0, pl.INT32)
-                                    if future_part_b_s0_lower >= 0:
-                                        if future_part_b_s0_upper == future_part_b_s0_lower + 1:
-                                            future_part_b_s0_pair = pl.cast(1, pl.INT32)
-                                    if future_part_b_s0_pair != 0:
-                                        future_part_b_s0_physical_pair = pl.cast(future_part_b_s0_lower, pl.INDEX)
-                                        raw_future_part_b_s0 = pl.tile.gather_row(raw_future_part_b_s0, compressed_flat, [future_part_b_s0_lane, 0], [future_part_b_s0_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        if future_part_b_s0_a >= 0:
-                                            future_part_b_s0_physical_a = pl.cast(future_part_b_s0_a, pl.INDEX)
-                                            raw_future_part_b_s0 = pl.tile.gather_row(raw_future_part_b_s0, compressed_flat, [future_part_b_s0_lane, 0], [future_part_b_s0_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_b_s0 = pl.tile.assemble(raw_future_part_b_s0, zero_raw_compressed, [future_part_b_s0_lane, 0])
-                                        if future_part_b_s0_b >= 0:
-                                            future_part_b_s0_physical_b = pl.cast(future_part_b_s0_b, pl.INDEX)
-                                            raw_future_part_b_s0 = pl.tile.gather_row(raw_future_part_b_s0, compressed_flat, [future_part_b_s0_lane + 1, 0], [future_part_b_s0_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_b_s0 = pl.tile.assemble(raw_future_part_b_s0, zero_raw_compressed, [future_part_b_s0_lane + 1, 0])
-                        elif (2 * (part + 2) + 1 + 2) % 3 == 1:
-                            ids_future_part_b_s1: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[1], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (2 * (part + 2) + 1 + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                            raw_future_part_b_s1_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[1], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                            raw_future_part_b_s1_prefix = pl.tile.slice(raw_future_part_b_s1_storage, [1, 10240], [0, 0])
-                            raw_future_part_b_s1 = pl.tile.reshape(raw_future_part_b_s1_prefix, [32, COMPRESSED_CACHE_BYTES])
-                            future_part_b_s1_first = pl.tile.read(ids_future_part_b_s1, [0, 0])
-                            future_part_b_s1_contiguous = pl.cast(0, pl.INT32)
-                            future_part_b_s1_all_valid = pl.cast(0, pl.INT32)
-                            if future_part_b_s1_first >= 0:
-                                future_part_b_s1_first_wide = pl.cast(future_part_b_s1_first, pl.INT64)
-                                future_part_b_s1_mismatch = pl.cast(0, pl.INT64)
-                                for future_part_b_s1_check in pl.range(1, 32):
-                                    future_part_b_s1_index = pl.tile.read(ids_future_part_b_s1, [0, future_part_b_s1_check])
-                                    future_part_b_s1_expected = future_part_b_s1_first_wide + pl.cast(future_part_b_s1_check, pl.INT64)
-                                    future_part_b_s1_delta = pl.cast(future_part_b_s1_index, pl.INT64) ^ future_part_b_s1_expected
-                                    future_part_b_s1_mismatch = future_part_b_s1_mismatch | future_part_b_s1_delta
-                                future_part_b_s1_contiguous = pl.cast(future_part_b_s1_mismatch == 0, pl.INT32)
-                                future_part_b_s1_all_valid = pl.cast(future_part_b_s1_mismatch >= 0, pl.INT32)
-                            if future_part_b_s1_contiguous != 0:
-                                future_part_b_s1_physical = pl.cast(future_part_b_s1_first, pl.INDEX)
-                                raw_future_part_b_s1 = pl.tile.gather_row(raw_future_part_b_s1, compressed_flat, [0, 0], [future_part_b_s1_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                            elif future_part_b_s1_all_valid != 0:
-                                for future_part_b_s1_lane in pl.range(0, 32, 2):
-                                    future_part_b_s1_a = pl.tile.read(ids_future_part_b_s1, [0, future_part_b_s1_lane])
-                                    future_part_b_s1_b = pl.tile.read(ids_future_part_b_s1, [0, future_part_b_s1_lane + 1])
-                                    future_part_b_s1_lower = pl.min(future_part_b_s1_a, future_part_b_s1_b)
-                                    future_part_b_s1_upper = pl.max(future_part_b_s1_a, future_part_b_s1_b)
-                                    future_part_b_s1_pair = pl.cast(0, pl.INT32)
-                                    if future_part_b_s1_upper == future_part_b_s1_lower + 1:
-                                        future_part_b_s1_pair = pl.cast(1, pl.INT32)
-                                    if future_part_b_s1_pair != 0:
-                                        future_part_b_s1_physical_pair = pl.cast(future_part_b_s1_lower, pl.INDEX)
-                                        raw_future_part_b_s1 = pl.tile.gather_row(raw_future_part_b_s1, compressed_flat, [future_part_b_s1_lane, 0], [future_part_b_s1_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        future_part_b_s1_physical_a = pl.cast(future_part_b_s1_a, pl.INDEX)
-                                        raw_future_part_b_s1 = pl.tile.gather_row(raw_future_part_b_s1, compressed_flat, [future_part_b_s1_lane, 0], [future_part_b_s1_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        future_part_b_s1_physical_b = pl.cast(future_part_b_s1_b, pl.INDEX)
-                                        raw_future_part_b_s1 = pl.tile.gather_row(raw_future_part_b_s1, compressed_flat, [future_part_b_s1_lane + 1, 0], [future_part_b_s1_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                for future_part_b_s1_lane in pl.range(0, 32, 2):
-                                    future_part_b_s1_a = pl.tile.read(ids_future_part_b_s1, [0, future_part_b_s1_lane])
-                                    future_part_b_s1_b = pl.tile.read(ids_future_part_b_s1, [0, future_part_b_s1_lane + 1])
-                                    future_part_b_s1_lower = pl.min(future_part_b_s1_a, future_part_b_s1_b)
-                                    future_part_b_s1_upper = pl.max(future_part_b_s1_a, future_part_b_s1_b)
-                                    future_part_b_s1_pair = pl.cast(0, pl.INT32)
-                                    if future_part_b_s1_lower >= 0:
-                                        if future_part_b_s1_upper == future_part_b_s1_lower + 1:
-                                            future_part_b_s1_pair = pl.cast(1, pl.INT32)
-                                    if future_part_b_s1_pair != 0:
-                                        future_part_b_s1_physical_pair = pl.cast(future_part_b_s1_lower, pl.INDEX)
-                                        raw_future_part_b_s1 = pl.tile.gather_row(raw_future_part_b_s1, compressed_flat, [future_part_b_s1_lane, 0], [future_part_b_s1_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        if future_part_b_s1_a >= 0:
-                                            future_part_b_s1_physical_a = pl.cast(future_part_b_s1_a, pl.INDEX)
-                                            raw_future_part_b_s1 = pl.tile.gather_row(raw_future_part_b_s1, compressed_flat, [future_part_b_s1_lane, 0], [future_part_b_s1_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_b_s1 = pl.tile.assemble(raw_future_part_b_s1, zero_raw_compressed, [future_part_b_s1_lane, 0])
-                                        if future_part_b_s1_b >= 0:
-                                            future_part_b_s1_physical_b = pl.cast(future_part_b_s1_b, pl.INDEX)
-                                            raw_future_part_b_s1 = pl.tile.gather_row(raw_future_part_b_s1, compressed_flat, [future_part_b_s1_lane + 1, 0], [future_part_b_s1_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_b_s1 = pl.tile.assemble(raw_future_part_b_s1, zero_raw_compressed, [future_part_b_s1_lane + 1, 0])
-                        else:
-                            ids_future_part_b_s2: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[2], pl.Mem.Vec] = pl.tile.load(compressed_indices, [token, (2 * (part + 2) + 1 + 2) * 64 + aiv_id * 32 - WINDOW_KEYS], [1, 32])
-                            raw_future_part_b_s2_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[2], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                            raw_future_part_b_s2_prefix = pl.tile.slice(raw_future_part_b_s2_storage, [1, 10240], [0, 0])
-                            raw_future_part_b_s2 = pl.tile.reshape(raw_future_part_b_s2_prefix, [32, COMPRESSED_CACHE_BYTES])
-                            future_part_b_s2_first = pl.tile.read(ids_future_part_b_s2, [0, 0])
-                            future_part_b_s2_contiguous = pl.cast(0, pl.INT32)
-                            future_part_b_s2_all_valid = pl.cast(0, pl.INT32)
-                            if future_part_b_s2_first >= 0:
-                                future_part_b_s2_first_wide = pl.cast(future_part_b_s2_first, pl.INT64)
-                                future_part_b_s2_mismatch = pl.cast(0, pl.INT64)
-                                for future_part_b_s2_check in pl.range(1, 32):
-                                    future_part_b_s2_index = pl.tile.read(ids_future_part_b_s2, [0, future_part_b_s2_check])
-                                    future_part_b_s2_expected = future_part_b_s2_first_wide + pl.cast(future_part_b_s2_check, pl.INT64)
-                                    future_part_b_s2_delta = pl.cast(future_part_b_s2_index, pl.INT64) ^ future_part_b_s2_expected
-                                    future_part_b_s2_mismatch = future_part_b_s2_mismatch | future_part_b_s2_delta
-                                future_part_b_s2_contiguous = pl.cast(future_part_b_s2_mismatch == 0, pl.INT32)
-                                future_part_b_s2_all_valid = pl.cast(future_part_b_s2_mismatch >= 0, pl.INT32)
-                            if future_part_b_s2_contiguous != 0:
-                                future_part_b_s2_physical = pl.cast(future_part_b_s2_first, pl.INDEX)
-                                raw_future_part_b_s2 = pl.tile.gather_row(raw_future_part_b_s2, compressed_flat, [0, 0], [future_part_b_s2_physical, 0], [32, COMPRESSED_CACHE_BYTES])
-                            elif future_part_b_s2_all_valid != 0:
-                                for future_part_b_s2_lane in pl.range(0, 32, 2):
-                                    future_part_b_s2_a = pl.tile.read(ids_future_part_b_s2, [0, future_part_b_s2_lane])
-                                    future_part_b_s2_b = pl.tile.read(ids_future_part_b_s2, [0, future_part_b_s2_lane + 1])
-                                    future_part_b_s2_lower = pl.min(future_part_b_s2_a, future_part_b_s2_b)
-                                    future_part_b_s2_upper = pl.max(future_part_b_s2_a, future_part_b_s2_b)
-                                    future_part_b_s2_pair = pl.cast(0, pl.INT32)
-                                    if future_part_b_s2_upper == future_part_b_s2_lower + 1:
-                                        future_part_b_s2_pair = pl.cast(1, pl.INT32)
-                                    if future_part_b_s2_pair != 0:
-                                        future_part_b_s2_physical_pair = pl.cast(future_part_b_s2_lower, pl.INDEX)
-                                        raw_future_part_b_s2 = pl.tile.gather_row(raw_future_part_b_s2, compressed_flat, [future_part_b_s2_lane, 0], [future_part_b_s2_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        future_part_b_s2_physical_a = pl.cast(future_part_b_s2_a, pl.INDEX)
-                                        raw_future_part_b_s2 = pl.tile.gather_row(raw_future_part_b_s2, compressed_flat, [future_part_b_s2_lane, 0], [future_part_b_s2_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        future_part_b_s2_physical_b = pl.cast(future_part_b_s2_b, pl.INDEX)
-                                        raw_future_part_b_s2 = pl.tile.gather_row(raw_future_part_b_s2, compressed_flat, [future_part_b_s2_lane + 1, 0], [future_part_b_s2_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            else:
-                                for future_part_b_s2_lane in pl.range(0, 32, 2):
-                                    future_part_b_s2_a = pl.tile.read(ids_future_part_b_s2, [0, future_part_b_s2_lane])
-                                    future_part_b_s2_b = pl.tile.read(ids_future_part_b_s2, [0, future_part_b_s2_lane + 1])
-                                    future_part_b_s2_lower = pl.min(future_part_b_s2_a, future_part_b_s2_b)
-                                    future_part_b_s2_upper = pl.max(future_part_b_s2_a, future_part_b_s2_b)
-                                    future_part_b_s2_pair = pl.cast(0, pl.INT32)
-                                    if future_part_b_s2_lower >= 0:
-                                        if future_part_b_s2_upper == future_part_b_s2_lower + 1:
-                                            future_part_b_s2_pair = pl.cast(1, pl.INT32)
-                                    if future_part_b_s2_pair != 0:
-                                        future_part_b_s2_physical_pair = pl.cast(future_part_b_s2_lower, pl.INDEX)
-                                        raw_future_part_b_s2 = pl.tile.gather_row(raw_future_part_b_s2, compressed_flat, [future_part_b_s2_lane, 0], [future_part_b_s2_physical_pair, 0], [2, COMPRESSED_CACHE_BYTES])
-                                    else:
-                                        if future_part_b_s2_a >= 0:
-                                            future_part_b_s2_physical_a = pl.cast(future_part_b_s2_a, pl.INDEX)
-                                            raw_future_part_b_s2 = pl.tile.gather_row(raw_future_part_b_s2, compressed_flat, [future_part_b_s2_lane, 0], [future_part_b_s2_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_b_s2 = pl.tile.assemble(raw_future_part_b_s2, zero_raw_compressed, [future_part_b_s2_lane, 0])
-                                        if future_part_b_s2_b >= 0:
-                                            future_part_b_s2_physical_b = pl.cast(future_part_b_s2_b, pl.INDEX)
-                                            raw_future_part_b_s2 = pl.tile.gather_row(raw_future_part_b_s2, compressed_flat, [future_part_b_s2_lane + 1, 0], [future_part_b_s2_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                                        else:
-                                            raw_future_part_b_s2 = pl.tile.assemble(raw_future_part_b_s2, zero_raw_compressed, [future_part_b_s2_lane + 1, 0])
-                    kv_chunk_part_b: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-                    if (2 * (part + 2) + 1) % 3 == 0:
-                        raw_current_compressed0_flat_part_b: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                        raw_current_compressed0_prefix_part_b = pl.tile.slice(raw_current_compressed0_flat_part_b, [1, 10240], [0, 0])
-                        raw_current_compressed0_part_b = pl.tile.reshape(raw_current_compressed0_prefix_part_b, [32, COMPRESSED_CACHE_BYTES])
-                        fca_raw_chunk_slot0_part_b = pl.tile.slice(raw_current_compressed0_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [0, 0])
-                        fca_packed_slot0_part_b = pl.reinterpret_view(fca_raw_chunk_slot0_part_b, pl.FP4E2M1X2)
-                        fca_codes_slot0_part_b = fca_packed_slot0_part_b[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot0_part_b = pl.cast(fca_codes_slot0_part_b, pl.BF16)
-                        fca_scale_words_slot0_part_b = pl.reinterpret_view(fca_raw_chunk_slot0_part_b, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot0_part_b = pl.tile.reshape(fca_scale_words_slot0_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot0_part_b = pl.tile.reshape(fca_values_slot0_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot0_part_b = pl.tile.reshape(kv_chunk_part_b, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_21_fca_all_r4_slot0_part_b = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_21_fca_row_r4_slot0_part_b in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_21_fca_chunk_r4_slot0_part_b in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_21_fca_scale_offset_r4_slot0_part_b = raw_stream_21_fca_row_r4_slot0_part_b * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_21_fca_scale_offset_r4_slot0_part_b = raw_stream_21_fca_scale_offset_r4_slot0_part_b + raw_stream_21_fca_chunk_r4_slot0_part_b * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_21_fca_groups_r4_slot0_part_b = pl.reg.load(fca_scale_flat_slot0_part_b, raw_stream_21_fca_scale_offset_r4_slot0_part_b, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_21_fca_factor_bits_r4_slot0_part_b = pl.reg.group_broadcast(raw_stream_21_fca_groups_r4_slot0_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_21_fca_factor_r4_slot0_part_b = pl.reg.interpret_cast(raw_stream_21_fca_factor_bits_r4_slot0_part_b, dtype=pl.BF16)
-                                    raw_stream_21_fca_value_offset_r4_slot0_part_b = raw_stream_21_fca_row_r4_slot0_part_b * HEAD_DIM + raw_stream_21_fca_chunk_r4_slot0_part_b * SPARSE_VF_REG_TILE
-                                    raw_stream_21_fca_value_r4_slot0_part_b = pl.reg.load(fca_value_flat_slot0_part_b, raw_stream_21_fca_value_offset_r4_slot0_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_21_fca_scaled_r4_slot0_part_b = pl.reg.mul(raw_stream_21_fca_value_r4_slot0_part_b, raw_stream_21_fca_factor_r4_slot0_part_b, raw_stream_21_fca_all_r4_slot0_part_b)
-                                    raw_stream_21_fca_target_row_r4_slot0_part_b = 0 + 0 + raw_stream_21_fca_row_r4_slot0_part_b
-                                    raw_stream_21_fca_target_offset_r4_slot0_part_b = raw_stream_21_fca_target_row_r4_slot0_part_b * 16 + raw_stream_21_fca_chunk_r4_slot0_part_b * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_21_fca_write_r4_slot0_part_b = pl.reg.store(fca_kv_flat_slot0_part_b, raw_stream_21_fca_target_offset_r4_slot0_part_b, raw_stream_21_fca_scaled_r4_slot0_part_b, raw_stream_21_fca_all_r4_slot0_part_b, block_stride=32)
-                        fca_raw_chunk_slot0_part_b = pl.tile.slice(raw_current_compressed0_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [16, 0])
-                        fca_packed_slot0_part_b = pl.reinterpret_view(fca_raw_chunk_slot0_part_b, pl.FP4E2M1X2)
-                        fca_codes_slot0_part_b = fca_packed_slot0_part_b[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot0_part_b = pl.cast(fca_codes_slot0_part_b, pl.BF16)
-                        fca_scale_words_slot0_part_b = pl.reinterpret_view(fca_raw_chunk_slot0_part_b, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot0_part_b = pl.tile.reshape(fca_scale_words_slot0_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot0_part_b = pl.tile.reshape(fca_values_slot0_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot0_part_b = pl.tile.reshape(kv_chunk_part_b, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_23_fca_all_r4_slot0_part_b = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_23_fca_row_r4_slot0_part_b in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_23_fca_chunk_r4_slot0_part_b in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_23_fca_scale_offset_r4_slot0_part_b = raw_stream_23_fca_row_r4_slot0_part_b * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_23_fca_scale_offset_r4_slot0_part_b = raw_stream_23_fca_scale_offset_r4_slot0_part_b + raw_stream_23_fca_chunk_r4_slot0_part_b * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_23_fca_groups_r4_slot0_part_b = pl.reg.load(fca_scale_flat_slot0_part_b, raw_stream_23_fca_scale_offset_r4_slot0_part_b, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_23_fca_factor_bits_r4_slot0_part_b = pl.reg.group_broadcast(raw_stream_23_fca_groups_r4_slot0_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_23_fca_factor_r4_slot0_part_b = pl.reg.interpret_cast(raw_stream_23_fca_factor_bits_r4_slot0_part_b, dtype=pl.BF16)
-                                    raw_stream_23_fca_value_offset_r4_slot0_part_b = raw_stream_23_fca_row_r4_slot0_part_b * HEAD_DIM + raw_stream_23_fca_chunk_r4_slot0_part_b * SPARSE_VF_REG_TILE
-                                    raw_stream_23_fca_value_r4_slot0_part_b = pl.reg.load(fca_value_flat_slot0_part_b, raw_stream_23_fca_value_offset_r4_slot0_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_23_fca_scaled_r4_slot0_part_b = pl.reg.mul(raw_stream_23_fca_value_r4_slot0_part_b, raw_stream_23_fca_factor_r4_slot0_part_b, raw_stream_23_fca_all_r4_slot0_part_b)
-                                    raw_stream_23_fca_target_row_r4_slot0_part_b = 0 + 16 + raw_stream_23_fca_row_r4_slot0_part_b
-                                    raw_stream_23_fca_target_offset_r4_slot0_part_b = raw_stream_23_fca_target_row_r4_slot0_part_b * 16 + raw_stream_23_fca_chunk_r4_slot0_part_b * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_23_fca_write_r4_slot0_part_b = pl.reg.store(fca_kv_flat_slot0_part_b, raw_stream_23_fca_target_offset_r4_slot0_part_b, raw_stream_23_fca_scaled_r4_slot0_part_b, raw_stream_23_fca_all_r4_slot0_part_b, block_stride=32)
-                    elif (2 * (part + 2) + 1) % 3 == 1:
-                        raw_current_compressed1_flat_part_b: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[1], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                        raw_current_compressed1_prefix_part_b = pl.tile.slice(raw_current_compressed1_flat_part_b, [1, 10240], [0, 0])
-                        raw_current_compressed1_part_b = pl.tile.reshape(raw_current_compressed1_prefix_part_b, [32, COMPRESSED_CACHE_BYTES])
-                        fca_raw_chunk_slot1_part_b = pl.tile.slice(raw_current_compressed1_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [0, 0])
-                        fca_packed_slot1_part_b = pl.reinterpret_view(fca_raw_chunk_slot1_part_b, pl.FP4E2M1X2)
-                        fca_codes_slot1_part_b = fca_packed_slot1_part_b[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot1_part_b = pl.cast(fca_codes_slot1_part_b, pl.BF16)
-                        fca_scale_words_slot1_part_b = pl.reinterpret_view(fca_raw_chunk_slot1_part_b, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot1_part_b = pl.tile.reshape(fca_scale_words_slot1_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot1_part_b = pl.tile.reshape(fca_values_slot1_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot1_part_b = pl.tile.reshape(kv_chunk_part_b, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_33_fca_all_r4_slot1_part_b = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_33_fca_row_r4_slot1_part_b in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_33_fca_chunk_r4_slot1_part_b in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_33_fca_scale_offset_r4_slot1_part_b = raw_stream_33_fca_row_r4_slot1_part_b * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_33_fca_scale_offset_r4_slot1_part_b = raw_stream_33_fca_scale_offset_r4_slot1_part_b + raw_stream_33_fca_chunk_r4_slot1_part_b * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_33_fca_groups_r4_slot1_part_b = pl.reg.load(fca_scale_flat_slot1_part_b, raw_stream_33_fca_scale_offset_r4_slot1_part_b, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_33_fca_factor_bits_r4_slot1_part_b = pl.reg.group_broadcast(raw_stream_33_fca_groups_r4_slot1_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_33_fca_factor_r4_slot1_part_b = pl.reg.interpret_cast(raw_stream_33_fca_factor_bits_r4_slot1_part_b, dtype=pl.BF16)
-                                    raw_stream_33_fca_value_offset_r4_slot1_part_b = raw_stream_33_fca_row_r4_slot1_part_b * HEAD_DIM + raw_stream_33_fca_chunk_r4_slot1_part_b * SPARSE_VF_REG_TILE
-                                    raw_stream_33_fca_value_r4_slot1_part_b = pl.reg.load(fca_value_flat_slot1_part_b, raw_stream_33_fca_value_offset_r4_slot1_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_33_fca_scaled_r4_slot1_part_b = pl.reg.mul(raw_stream_33_fca_value_r4_slot1_part_b, raw_stream_33_fca_factor_r4_slot1_part_b, raw_stream_33_fca_all_r4_slot1_part_b)
-                                    raw_stream_33_fca_target_row_r4_slot1_part_b = 0 + 0 + raw_stream_33_fca_row_r4_slot1_part_b
-                                    raw_stream_33_fca_target_offset_r4_slot1_part_b = raw_stream_33_fca_target_row_r4_slot1_part_b * 16 + raw_stream_33_fca_chunk_r4_slot1_part_b * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_33_fca_write_r4_slot1_part_b = pl.reg.store(fca_kv_flat_slot1_part_b, raw_stream_33_fca_target_offset_r4_slot1_part_b, raw_stream_33_fca_scaled_r4_slot1_part_b, raw_stream_33_fca_all_r4_slot1_part_b, block_stride=32)
-                        fca_raw_chunk_slot1_part_b = pl.tile.slice(raw_current_compressed1_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [16, 0])
-                        fca_packed_slot1_part_b = pl.reinterpret_view(fca_raw_chunk_slot1_part_b, pl.FP4E2M1X2)
-                        fca_codes_slot1_part_b = fca_packed_slot1_part_b[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot1_part_b = pl.cast(fca_codes_slot1_part_b, pl.BF16)
-                        fca_scale_words_slot1_part_b = pl.reinterpret_view(fca_raw_chunk_slot1_part_b, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot1_part_b = pl.tile.reshape(fca_scale_words_slot1_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot1_part_b = pl.tile.reshape(fca_values_slot1_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot1_part_b = pl.tile.reshape(kv_chunk_part_b, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_35_fca_all_r4_slot1_part_b = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_35_fca_row_r4_slot1_part_b in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_35_fca_chunk_r4_slot1_part_b in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_35_fca_scale_offset_r4_slot1_part_b = raw_stream_35_fca_row_r4_slot1_part_b * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_35_fca_scale_offset_r4_slot1_part_b = raw_stream_35_fca_scale_offset_r4_slot1_part_b + raw_stream_35_fca_chunk_r4_slot1_part_b * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_35_fca_groups_r4_slot1_part_b = pl.reg.load(fca_scale_flat_slot1_part_b, raw_stream_35_fca_scale_offset_r4_slot1_part_b, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_35_fca_factor_bits_r4_slot1_part_b = pl.reg.group_broadcast(raw_stream_35_fca_groups_r4_slot1_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_35_fca_factor_r4_slot1_part_b = pl.reg.interpret_cast(raw_stream_35_fca_factor_bits_r4_slot1_part_b, dtype=pl.BF16)
-                                    raw_stream_35_fca_value_offset_r4_slot1_part_b = raw_stream_35_fca_row_r4_slot1_part_b * HEAD_DIM + raw_stream_35_fca_chunk_r4_slot1_part_b * SPARSE_VF_REG_TILE
-                                    raw_stream_35_fca_value_r4_slot1_part_b = pl.reg.load(fca_value_flat_slot1_part_b, raw_stream_35_fca_value_offset_r4_slot1_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_35_fca_scaled_r4_slot1_part_b = pl.reg.mul(raw_stream_35_fca_value_r4_slot1_part_b, raw_stream_35_fca_factor_r4_slot1_part_b, raw_stream_35_fca_all_r4_slot1_part_b)
-                                    raw_stream_35_fca_target_row_r4_slot1_part_b = 0 + 16 + raw_stream_35_fca_row_r4_slot1_part_b
-                                    raw_stream_35_fca_target_offset_r4_slot1_part_b = raw_stream_35_fca_target_row_r4_slot1_part_b * 16 + raw_stream_35_fca_chunk_r4_slot1_part_b * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_35_fca_write_r4_slot1_part_b = pl.reg.store(fca_kv_flat_slot1_part_b, raw_stream_35_fca_target_offset_r4_slot1_part_b, raw_stream_35_fca_scaled_r4_slot1_part_b, raw_stream_35_fca_all_r4_slot1_part_b, block_stride=32)
-                    else:
-                        raw_current_compressed2_flat_part_b: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[2], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                        raw_current_compressed2_prefix_part_b = pl.tile.slice(raw_current_compressed2_flat_part_b, [1, 10240], [0, 0])
-                        raw_current_compressed2_part_b = pl.tile.reshape(raw_current_compressed2_prefix_part_b, [32, COMPRESSED_CACHE_BYTES])
-                        fca_raw_chunk_slot2_part_b = pl.tile.slice(raw_current_compressed2_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [0, 0])
-                        fca_packed_slot2_part_b = pl.reinterpret_view(fca_raw_chunk_slot2_part_b, pl.FP4E2M1X2)
-                        fca_codes_slot2_part_b = fca_packed_slot2_part_b[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot2_part_b = pl.cast(fca_codes_slot2_part_b, pl.BF16)
-                        fca_scale_words_slot2_part_b = pl.reinterpret_view(fca_raw_chunk_slot2_part_b, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot2_part_b = pl.tile.reshape(fca_scale_words_slot2_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot2_part_b = pl.tile.reshape(fca_values_slot2_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot2_part_b = pl.tile.reshape(kv_chunk_part_b, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_37_fca_all_r4_slot2_part_b = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_37_fca_row_r4_slot2_part_b in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_37_fca_chunk_r4_slot2_part_b in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_37_fca_scale_offset_r4_slot2_part_b = raw_stream_37_fca_row_r4_slot2_part_b * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_37_fca_scale_offset_r4_slot2_part_b = raw_stream_37_fca_scale_offset_r4_slot2_part_b + raw_stream_37_fca_chunk_r4_slot2_part_b * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_37_fca_groups_r4_slot2_part_b = pl.reg.load(fca_scale_flat_slot2_part_b, raw_stream_37_fca_scale_offset_r4_slot2_part_b, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_37_fca_factor_bits_r4_slot2_part_b = pl.reg.group_broadcast(raw_stream_37_fca_groups_r4_slot2_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_37_fca_factor_r4_slot2_part_b = pl.reg.interpret_cast(raw_stream_37_fca_factor_bits_r4_slot2_part_b, dtype=pl.BF16)
-                                    raw_stream_37_fca_value_offset_r4_slot2_part_b = raw_stream_37_fca_row_r4_slot2_part_b * HEAD_DIM + raw_stream_37_fca_chunk_r4_slot2_part_b * SPARSE_VF_REG_TILE
-                                    raw_stream_37_fca_value_r4_slot2_part_b = pl.reg.load(fca_value_flat_slot2_part_b, raw_stream_37_fca_value_offset_r4_slot2_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_37_fca_scaled_r4_slot2_part_b = pl.reg.mul(raw_stream_37_fca_value_r4_slot2_part_b, raw_stream_37_fca_factor_r4_slot2_part_b, raw_stream_37_fca_all_r4_slot2_part_b)
-                                    raw_stream_37_fca_target_row_r4_slot2_part_b = 0 + 0 + raw_stream_37_fca_row_r4_slot2_part_b
-                                    raw_stream_37_fca_target_offset_r4_slot2_part_b = raw_stream_37_fca_target_row_r4_slot2_part_b * 16 + raw_stream_37_fca_chunk_r4_slot2_part_b * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_37_fca_write_r4_slot2_part_b = pl.reg.store(fca_kv_flat_slot2_part_b, raw_stream_37_fca_target_offset_r4_slot2_part_b, raw_stream_37_fca_scaled_r4_slot2_part_b, raw_stream_37_fca_all_r4_slot2_part_b, block_stride=32)
-                        fca_raw_chunk_slot2_part_b = pl.tile.slice(raw_current_compressed2_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE, COMPRESSED_CACHE_BYTES], [16, 0])
-                        fca_packed_slot2_part_b = pl.reinterpret_view(fca_raw_chunk_slot2_part_b, pl.FP4E2M1X2)
-                        fca_codes_slot2_part_b = fca_packed_slot2_part_b[:, :SPARSE_VF_HALF_DIM]
-                        fca_values_slot2_part_b = pl.cast(fca_codes_slot2_part_b, pl.BF16)
-                        fca_scale_words_slot2_part_b = pl.reinterpret_view(fca_raw_chunk_slot2_part_b, pl.UINT16, shape=[SPARSE_VF_FUSED_FP4_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_scale_flat_slot2_part_b = pl.tile.reshape(fca_scale_words_slot2_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                        fca_value_flat_slot2_part_b = pl.tile.reshape(fca_values_slot2_part_b, [SPARSE_VF_FUSED_FP4_SCALE_TILE * HEAD_DIM])
-                        fca_kv_flat_slot2_part_b = pl.tile.reshape(kv_chunk_part_b, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                        with pl.reg_scope():
-                            raw_stream_39_fca_all_r4_slot2_part_b = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for raw_stream_39_fca_row_r4_slot2_part_b in pl.hardware_loop(SPARSE_VF_FUSED_FP4_SCALE_TILE):
-                                for raw_stream_39_fca_chunk_r4_slot2_part_b in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    raw_stream_39_fca_scale_offset_r4_slot2_part_b = raw_stream_39_fca_row_r4_slot2_part_b * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                    raw_stream_39_fca_scale_offset_r4_slot2_part_b = raw_stream_39_fca_scale_offset_r4_slot2_part_b + raw_stream_39_fca_chunk_r4_slot2_part_b * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                    raw_stream_39_fca_groups_r4_slot2_part_b = pl.reg.load(fca_scale_flat_slot2_part_b, raw_stream_39_fca_scale_offset_r4_slot2_part_b, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                    raw_stream_39_fca_factor_bits_r4_slot2_part_b = pl.reg.group_broadcast(raw_stream_39_fca_groups_r4_slot2_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_39_fca_factor_r4_slot2_part_b = pl.reg.interpret_cast(raw_stream_39_fca_factor_bits_r4_slot2_part_b, dtype=pl.BF16)
-                                    raw_stream_39_fca_value_offset_r4_slot2_part_b = raw_stream_39_fca_row_r4_slot2_part_b * HEAD_DIM + raw_stream_39_fca_chunk_r4_slot2_part_b * SPARSE_VF_REG_TILE
-                                    raw_stream_39_fca_value_r4_slot2_part_b = pl.reg.load(fca_value_flat_slot2_part_b, raw_stream_39_fca_value_offset_r4_slot2_part_b, lanes=SPARSE_VF_REG_TILE)
-                                    raw_stream_39_fca_scaled_r4_slot2_part_b = pl.reg.mul(raw_stream_39_fca_value_r4_slot2_part_b, raw_stream_39_fca_factor_r4_slot2_part_b, raw_stream_39_fca_all_r4_slot2_part_b)
-                                    raw_stream_39_fca_target_row_r4_slot2_part_b = 0 + 16 + raw_stream_39_fca_row_r4_slot2_part_b
-                                    raw_stream_39_fca_target_offset_r4_slot2_part_b = raw_stream_39_fca_target_row_r4_slot2_part_b * 16 + raw_stream_39_fca_chunk_r4_slot2_part_b * (32 * SPARSE_VF_REG_TILE)
-                                    _raw_stream_39_fca_write_r4_slot2_part_b = pl.reg.store(fca_kv_flat_slot2_part_b, raw_stream_39_fca_target_offset_r4_slot2_part_b, raw_stream_39_fca_scaled_r4_slot2_part_b, raw_stream_39_fca_all_r4_slot2_part_b, block_stride=32)
-                    kv_nz_part_b: pl.Tile[[32, HEAD_DIM], pl.BF16, pl.MemRef('sparse_raw_kv_nz'), pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)] = pl.tile.create([32, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-                    pl.system.tpush_to_aic(kv_nz_part_b, split=1, id=1)
-                if part + 3 == parts and block + workers < num_tokens * (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE):
-                    cross_next_token = (block + workers) // (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE)
-                    cross_next_ids_seed0: pl.Tile[[1, 32], pl.INT32, pl.MemRef('sparse_raw_ids3', slots=3)[0], pl.Mem.Vec] = pl.tile.load(window_indices, [cross_next_token, 0 * 64 + aiv_id * 32], [1, 32])
-                    cross_next_raw_seed0_storage: pl.Tile[[1, 17408], pl.UINT8, pl.MemRef('sparse_raw3', slots=3)[0], pl.Mem.Vec] = pl.tile.create([1, 17408], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-                    cross_next_raw_seed0 = pl.tile.reshape(cross_next_raw_seed0_storage, [32, WINDOW_CACHE_BYTES])
-                    cross_next_seed0_first = pl.tile.read(cross_next_ids_seed0, [0, 0])
-                    cross_next_seed0_contiguous = pl.cast(0, pl.INT32)
-                    cross_next_seed0_all_valid = pl.cast(0, pl.INT32)
-                    if cross_next_seed0_first >= 0:
-                        cross_next_seed0_all_valid = pl.cast(1, pl.INT32)
-                        cross_next_seed0_contiguous = pl.cast(1, pl.INT32)
-                        for cross_next_seed0_check in pl.range(1, 32):
-                            cross_next_seed0_index = pl.tile.read(cross_next_ids_seed0, [0, cross_next_seed0_check])
-                            if cross_next_seed0_index != cross_next_seed0_first + cross_next_seed0_check:
-                                cross_next_seed0_contiguous = pl.cast(0, pl.INT32)
-                            if cross_next_seed0_index < 0:
-                                cross_next_seed0_all_valid = pl.cast(0, pl.INT32)
-                    if cross_next_seed0_contiguous != 0:
-                        cross_next_seed0_physical = pl.cast(cross_next_seed0_first, pl.INDEX)
-                        cross_next_raw_seed0 = pl.tile.gather_row(cross_next_raw_seed0, window_flat, [0, 0], [cross_next_seed0_physical, 0], [32, WINDOW_CACHE_BYTES])
-                    elif cross_next_seed0_all_valid != 0:
-                        for cross_next_seed0_lane in pl.range(0, 32, 2):
-                            cross_next_seed0_a = pl.tile.read(cross_next_ids_seed0, [0, cross_next_seed0_lane])
-                            cross_next_seed0_b = pl.tile.read(cross_next_ids_seed0, [0, cross_next_seed0_lane + 1])
-                            cross_next_seed0_lower = pl.min(cross_next_seed0_a, cross_next_seed0_b)
-                            cross_next_seed0_upper = pl.max(cross_next_seed0_a, cross_next_seed0_b)
-                            cross_next_seed0_pair = pl.cast(0, pl.INT32)
-                            if cross_next_seed0_upper == cross_next_seed0_lower + 1:
-                                cross_next_seed0_pair = pl.cast(1, pl.INT32)
-                            if cross_next_seed0_pair != 0:
-                                cross_next_seed0_physical_pair = pl.cast(cross_next_seed0_lower, pl.INDEX)
-                                cross_next_raw_seed0 = pl.tile.gather_row(cross_next_raw_seed0, window_flat, [cross_next_seed0_lane, 0], [cross_next_seed0_physical_pair, 0], [2, WINDOW_CACHE_BYTES])
-                            else:
-                                cross_next_seed0_physical_a = pl.cast(cross_next_seed0_a, pl.INDEX)
-                                cross_next_raw_seed0 = pl.tile.gather_row(cross_next_raw_seed0, window_flat, [cross_next_seed0_lane, 0], [cross_next_seed0_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                cross_next_seed0_physical_b = pl.cast(cross_next_seed0_b, pl.INDEX)
-                                cross_next_raw_seed0 = pl.tile.gather_row(cross_next_raw_seed0, window_flat, [cross_next_seed0_lane + 1, 0], [cross_next_seed0_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                    else:
-                        for cross_next_seed0_lane in pl.range(0, 32, 2):
-                            cross_next_seed0_a = pl.tile.read(cross_next_ids_seed0, [0, cross_next_seed0_lane])
-                            cross_next_seed0_b = pl.tile.read(cross_next_ids_seed0, [0, cross_next_seed0_lane + 1])
-                            cross_next_seed0_lower = pl.min(cross_next_seed0_a, cross_next_seed0_b)
-                            cross_next_seed0_upper = pl.max(cross_next_seed0_a, cross_next_seed0_b)
-                            cross_next_seed0_pair = pl.cast(0, pl.INT32)
-                            if cross_next_seed0_lower >= 0:
-                                if cross_next_seed0_upper == cross_next_seed0_lower + 1:
-                                    cross_next_seed0_pair = pl.cast(1, pl.INT32)
-                            if cross_next_seed0_pair != 0:
-                                cross_next_seed0_physical_pair = pl.cast(cross_next_seed0_lower, pl.INDEX)
-                                cross_next_raw_seed0 = pl.tile.gather_row(cross_next_raw_seed0, window_flat, [cross_next_seed0_lane, 0], [cross_next_seed0_physical_pair, 0], [2, WINDOW_CACHE_BYTES])
-                            else:
-                                if cross_next_seed0_a >= 0:
-                                    cross_next_seed0_physical_a = pl.cast(cross_next_seed0_a, pl.INDEX)
-                                    cross_next_raw_seed0 = pl.tile.gather_row(cross_next_raw_seed0, window_flat, [cross_next_seed0_lane, 0], [cross_next_seed0_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                else:
-                                    cross_next_raw_seed0 = pl.tile.assemble(cross_next_raw_seed0, zero_raw_window, [cross_next_seed0_lane, 0])
-                                if cross_next_seed0_b >= 0:
-                                    cross_next_seed0_physical_b = pl.cast(cross_next_seed0_b, pl.INDEX)
-                                    cross_next_raw_seed0 = pl.tile.gather_row(cross_next_raw_seed0, window_flat, [cross_next_seed0_lane + 1, 0], [cross_next_seed0_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                                else:
-                                    cross_next_raw_seed0 = pl.tile.assemble(cross_next_raw_seed0, zero_raw_window, [cross_next_seed0_lane + 1, 0])
-                correction_col = pl.reshape(correction, [SPARSE_VF_FUSED_AIV_HEAD_TILE, 1])
-                weighted_0 = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, split=1, id=3)
-                scaled_0 = pl.row_expand_mul(numerator_0, correction_col)
-                numerator_0 = pl.add(scaled_0, weighted_0)
-                pl.system.tfree_to_aic(weighted_0, id=3)
-                weighted_1 = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, split=1, id=3)
-                scaled_1 = pl.row_expand_mul(numerator_1, correction_col)
-                numerator_1 = pl.add(scaled_1, weighted_1)
-                pl.system.tfree_to_aic(weighted_1, id=3)
-                weighted_2 = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, split=1, id=3)
-                scaled_2 = pl.row_expand_mul(numerator_2, correction_col)
-                numerator_2 = pl.add(scaled_2, weighted_2)
-                pl.system.tfree_to_aic(weighted_2, id=3)
-                weighted_3 = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, split=1, id=3)
-                scaled_3 = pl.row_expand_mul(numerator_3, correction_col)
-                numerator_3 = pl.add(scaled_3, weighted_3)
-                pl.system.tfree_to_aic(weighted_3, id=3)
+                pl.tile.write(counts, [0, planned % SPARSE_PLAN_PACKET_TILE], pl.cast(count, pl.INT32))
+                if (planned + 1) % SPARSE_PLAN_PACKET_TILE == 0:
+                    _sparse_plan_store(counts, plan, plan_base, SPARSE_PLAN_HEADER + planned + 1 - SPARSE_PLAN_PACKET_TILE)
+                remaining = count
+                for part in pl.unroll(parts):
+                    if selected // (1 << part) % 2 != 0:
+                        remaining = remaining - 1
+                        code = planned * 16 + part
+                        if remaining == 0:
+                            code = code + 8
+                        pl.tile.write(codes, [0, used % SPARSE_PLAN_PACKET_TILE], pl.cast(code, pl.INT32))
+                        used = used + 1
+                        if used % SPARSE_PLAN_PACKET_TILE == 0:
+                            _sparse_plan_store(codes, plan, plan_base, code_base + used - SPARSE_PLAN_PACKET_TILE)
+                planned = planned + 1
+            local = local + 1
+    if planned % SPARSE_PLAN_PACKET_TILE != 0:
+        _sparse_plan_store(counts, plan, plan_base, SPARSE_PLAN_HEADER + planned // SPARSE_PLAN_PACKET_TILE * SPARSE_PLAN_PACKET_TILE)
+    if used % SPARSE_PLAN_PACKET_TILE != 0:
+        _sparse_plan_store(codes, plan, plan_base, code_base + used // SPARSE_PLAN_PACKET_TILE * SPARSE_PLAN_PACKET_TILE)
+    pl.tile.write(header, [0, 0], pl.cast(used, pl.INT32))
+    pl.tile.write(header, [0, 1], pl.cast(planned, pl.INT32))
+    _sparse_plan_store(header, plan, plan_base, 0)
+    pl.system.fence()
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_task(
+    plan: pl.Tensor,
+    plan_base: pl.Scalar[pl.INDEX],
+    begin: pl.Scalar[pl.INDEX],
+    ordinal: pl.Scalar[pl.INDEX],
+    tiles: pl.Scalar[pl.INDEX],
+    code_base: pl.Scalar[pl.INDEX],
+    planned_tiles: pl.Scalar[pl.INDEX],
+    planned_queries: pl.Scalar[pl.INDEX],
+    parts: pl.constexpr,
+    compact: pl.constexpr,
+):
+    """Decode the same logical task on Cube and both Vector lanes."""
+    qindex = (begin % parts + ordinal) // parts
+    part = (begin + ordinal) % parts
+    last = ordinal + 1 == tiles or part == parts - 1
+    if compact:
+        if ordinal < planned_tiles:
+            packet = plan_base + (code_base + ordinal) // SPARSE_PLAN_PACKET_TILE
+            code = pl.cast(pl.tensor.read(plan, [packet, ordinal % SPARSE_PLAN_PACKET_TILE]), pl.INDEX)
+            qindex = code // 16
+            part = code % 8
+            last = code % 16 >= 8
         else:
-            for prefetch_part in pl.range(pl.min(parts, 2)):
-                column = prefetch_part * SPARSE_VF_KEY_TILE
-                if compressed_keys > 0:
-                    kv_chunk = pl.tile.create([SPARSE_VF_KEY_TILE // 4, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                    first_key_base = column + aiv_id * (SPARSE_VF_KEY_TILE // 4)
-                    if column < WINDOW_KEYS:
-                        ids_fwa = pl.tile.load(window_indices, [token, first_key_base + 0], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        ids_fwb = pl.tile.load(window_indices, [token, first_key_base + 16], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fwa_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        fwa_first = pl.tile.read(ids_fwa, [0, 0])
-                        fwa_contiguous = pl.cast(0, pl.INT32)
-                        if fwa_first >= 0:
-                            fwa_contiguous = pl.cast(1, pl.INT32)
-                            for fwa_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                fwa_check_row = pl.tile.read(ids_fwa, [0, fwa_check_lane])
-                                if fwa_check_row != fwa_first + fwa_check_lane:
-                                    fwa_contiguous = pl.cast(0, pl.INT32)
-                        if fwa_contiguous != 0:
-                            fwa_start = pl.cast(fwa_first, pl.INDEX)
-                            fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [0, 0], [fwa_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                        else:
-                            for fwa_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fwa_a = pl.tile.read(ids_fwa, [0, fwa_lane])
-                                fwa_b = pl.tile.read(ids_fwa, [0, fwa_lane + 1])
-                                fwa_lower = pl.min(fwa_a, fwa_b)
-                                fwa_upper = pl.max(fwa_a, fwa_b)
-                                fwa_pair = pl.cast(0, pl.INT32)
-                                if fwa_lower >= 0:
-                                    if fwa_upper == fwa_lower + 1:
-                                        fwa_pair = pl.cast(1, pl.INT32)
-                                if fwa_pair != 0:
-                                    fwa_physical = pl.cast(fwa_lower, pl.INDEX)
-                                    fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane, 0], [fwa_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                else:
-                                    if fwa_a >= 0:
-                                        fwa_physical_a = pl.cast(fwa_a, pl.INDEX)
-                                        fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane, 0], [fwa_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                    if fwa_b >= 0:
-                                        fwa_physical_b = pl.cast(fwa_b, pl.INDEX)
-                                        fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane + 1, 0], [fwa_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        fwb_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        fwb_first = pl.tile.read(ids_fwb, [0, 0])
-                        fwb_contiguous = pl.cast(0, pl.INT32)
-                        if fwb_first >= 0:
-                            fwb_contiguous = pl.cast(1, pl.INT32)
-                            for fwb_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                fwb_check_row = pl.tile.read(ids_fwb, [0, fwb_check_lane])
-                                if fwb_check_row != fwb_first + fwb_check_lane:
-                                    fwb_contiguous = pl.cast(0, pl.INT32)
-                        if fwb_contiguous != 0:
-                            fwb_start = pl.cast(fwb_first, pl.INDEX)
-                            fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [0, 0], [fwb_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                        else:
-                            for fwb_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fwb_a = pl.tile.read(ids_fwb, [0, fwb_lane])
-                                fwb_b = pl.tile.read(ids_fwb, [0, fwb_lane + 1])
-                                fwb_lower = pl.min(fwb_a, fwb_b)
-                                fwb_upper = pl.max(fwb_a, fwb_b)
-                                fwb_pair = pl.cast(0, pl.INT32)
-                                if fwb_lower >= 0:
-                                    if fwb_upper == fwb_lower + 1:
-                                        fwb_pair = pl.cast(1, pl.INT32)
-                                if fwb_pair != 0:
-                                    fwb_physical = pl.cast(fwb_lower, pl.INDEX)
-                                    fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane, 0], [fwb_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                else:
-                                    if fwb_a >= 0:
-                                        fwb_physical_a = pl.cast(fwb_a, pl.INDEX)
-                                        fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane, 0], [fwb_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                    if fwb_b >= 0:
-                                        fwb_physical_b = pl.cast(fwb_b, pl.INDEX)
-                                        fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane + 1, 0], [fwb_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        for fwa_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fwa_cast_row0 = fwa_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fwa_raw_chunk = pl.tile.slice(fwa_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwa_cast_row0, 0])
-                            fwa_signed = pl.reinterpret_view(fwa_raw_chunk, pl.INT8)
-                            fwa_packed = pl.reinterpret_view(fwa_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                            fwa_codes = fwa_packed[:, :HEAD_DIM]
-                            fwa_values_fp32 = pl.cast(fwa_codes, pl.FP32)
-                            fwa_values = pl.cast(fwa_values_fp32, pl.BF16, mode='rint')
-                            fwa_scale_words = pl.reinterpret_view(fwa_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                            fwa_scale_flat = pl.tile.reshape(fwa_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                            fwa_value_flat = pl.tile.reshape(fwa_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fwa_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fwa_all_r0 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fwa_row_r0 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fwa_chunk_r0 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fwa_scale_offset_r0 = fwa_row_r0 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                        fwa_scale_offset_r0 = fwa_scale_offset_r0 + fwa_chunk_r0 * SPARSE_VF_WINDOW_SCALE_TILE
-                                        fwa_groups_r0 = pl.reg.load(fwa_scale_flat, fwa_scale_offset_r0, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                        fwa_factor_bits_r0 = pl.reg.group_broadcast(fwa_groups_r0, lanes=SPARSE_VF_REG_TILE)
-                                        fwa_factor_r0 = pl.reg.interpret_cast(fwa_factor_bits_r0, dtype=pl.BF16)
-                                        fwa_value_offset_r0 = fwa_row_r0 * HEAD_DIM + fwa_chunk_r0 * SPARSE_VF_REG_TILE
-                                        fwa_value_r0 = pl.reg.load(fwa_value_flat, fwa_value_offset_r0, lanes=SPARSE_VF_REG_TILE)
-                                        fwa_scaled_r0 = pl.reg.mul(fwa_value_r0, fwa_factor_r0, fwa_all_r0)
-                                        fwa_target_row_r0 = 0 + fwa_cast_row0 + fwa_row_r0
-                                        fwa_target_offset_r0 = fwa_target_row_r0 * HEAD_DIM + fwa_chunk_r0 * SPARSE_VF_REG_TILE
-                                        _fwa_write_r0 = pl.reg.store(fwa_kv_flat, fwa_target_offset_r0, fwa_scaled_r0, fwa_all_r0)
-                        ids_fwc = pl.tile.load(window_indices, [token, first_key_base + 64], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fwc_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        fwc_first = pl.tile.read(ids_fwc, [0, 0])
-                        fwc_contiguous = pl.cast(0, pl.INT32)
-                        if fwc_first >= 0:
-                            fwc_contiguous = pl.cast(1, pl.INT32)
-                            for fwc_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                fwc_check_row = pl.tile.read(ids_fwc, [0, fwc_check_lane])
-                                if fwc_check_row != fwc_first + fwc_check_lane:
-                                    fwc_contiguous = pl.cast(0, pl.INT32)
-                        if fwc_contiguous != 0:
-                            fwc_start = pl.cast(fwc_first, pl.INDEX)
-                            fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [0, 0], [fwc_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                        else:
-                            for fwc_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fwc_a = pl.tile.read(ids_fwc, [0, fwc_lane])
-                                fwc_b = pl.tile.read(ids_fwc, [0, fwc_lane + 1])
-                                fwc_lower = pl.min(fwc_a, fwc_b)
-                                fwc_upper = pl.max(fwc_a, fwc_b)
-                                fwc_pair = pl.cast(0, pl.INT32)
-                                if fwc_lower >= 0:
-                                    if fwc_upper == fwc_lower + 1:
-                                        fwc_pair = pl.cast(1, pl.INT32)
-                                if fwc_pair != 0:
-                                    fwc_physical = pl.cast(fwc_lower, pl.INDEX)
-                                    fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane, 0], [fwc_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                else:
-                                    if fwc_a >= 0:
-                                        fwc_physical_a = pl.cast(fwc_a, pl.INDEX)
-                                        fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane, 0], [fwc_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                    if fwc_b >= 0:
-                                        fwc_physical_b = pl.cast(fwc_b, pl.INDEX)
-                                        fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane + 1, 0], [fwc_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        for fwb_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fwb_cast_row0 = fwb_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fwb_raw_chunk = pl.tile.slice(fwb_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwb_cast_row0, 0])
-                            fwb_signed = pl.reinterpret_view(fwb_raw_chunk, pl.INT8)
-                            fwb_packed = pl.reinterpret_view(fwb_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                            fwb_codes = fwb_packed[:, :HEAD_DIM]
-                            fwb_values_fp32 = pl.cast(fwb_codes, pl.FP32)
-                            fwb_values = pl.cast(fwb_values_fp32, pl.BF16, mode='rint')
-                            fwb_scale_words = pl.reinterpret_view(fwb_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                            fwb_scale_flat = pl.tile.reshape(fwb_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                            fwb_value_flat = pl.tile.reshape(fwb_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fwb_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fwb_all_r1 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fwb_row_r1 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fwb_chunk_r1 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fwb_scale_offset_r1 = fwb_row_r1 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                        fwb_scale_offset_r1 = fwb_scale_offset_r1 + fwb_chunk_r1 * SPARSE_VF_WINDOW_SCALE_TILE
-                                        fwb_groups_r1 = pl.reg.load(fwb_scale_flat, fwb_scale_offset_r1, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                        fwb_factor_bits_r1 = pl.reg.group_broadcast(fwb_groups_r1, lanes=SPARSE_VF_REG_TILE)
-                                        fwb_factor_r1 = pl.reg.interpret_cast(fwb_factor_bits_r1, dtype=pl.BF16)
-                                        fwb_value_offset_r1 = fwb_row_r1 * HEAD_DIM + fwb_chunk_r1 * SPARSE_VF_REG_TILE
-                                        fwb_value_r1 = pl.reg.load(fwb_value_flat, fwb_value_offset_r1, lanes=SPARSE_VF_REG_TILE)
-                                        fwb_scaled_r1 = pl.reg.mul(fwb_value_r1, fwb_factor_r1, fwb_all_r1)
-                                        fwb_target_row_r1 = 16 + fwb_cast_row0 + fwb_row_r1
-                                        fwb_target_offset_r1 = fwb_target_row_r1 * HEAD_DIM + fwb_chunk_r1 * SPARSE_VF_REG_TILE
-                                        _fwb_write_r1 = pl.reg.store(fwb_kv_flat, fwb_target_offset_r1, fwb_scaled_r1, fwb_all_r1)
-                        pl.system.tpush_to_aic(kv_chunk, split=1, id=1)
-                        kv_chunk = pl.tile.create([SPARSE_VF_KEY_TILE // 4, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                        ids_fwd = pl.tile.load(window_indices, [token, first_key_base + 80], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fwd_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        fwd_first = pl.tile.read(ids_fwd, [0, 0])
-                        fwd_contiguous = pl.cast(0, pl.INT32)
-                        if fwd_first >= 0:
-                            fwd_contiguous = pl.cast(1, pl.INT32)
-                            for fwd_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                fwd_check_row = pl.tile.read(ids_fwd, [0, fwd_check_lane])
-                                if fwd_check_row != fwd_first + fwd_check_lane:
-                                    fwd_contiguous = pl.cast(0, pl.INT32)
-                        if fwd_contiguous != 0:
-                            fwd_start = pl.cast(fwd_first, pl.INDEX)
-                            fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [0, 0], [fwd_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                        else:
-                            for fwd_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fwd_a = pl.tile.read(ids_fwd, [0, fwd_lane])
-                                fwd_b = pl.tile.read(ids_fwd, [0, fwd_lane + 1])
-                                fwd_lower = pl.min(fwd_a, fwd_b)
-                                fwd_upper = pl.max(fwd_a, fwd_b)
-                                fwd_pair = pl.cast(0, pl.INT32)
-                                if fwd_lower >= 0:
-                                    if fwd_upper == fwd_lower + 1:
-                                        fwd_pair = pl.cast(1, pl.INT32)
-                                if fwd_pair != 0:
-                                    fwd_physical = pl.cast(fwd_lower, pl.INDEX)
-                                    fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane, 0], [fwd_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                else:
-                                    if fwd_a >= 0:
-                                        fwd_physical_a = pl.cast(fwd_a, pl.INDEX)
-                                        fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane, 0], [fwd_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                    if fwd_b >= 0:
-                                        fwd_physical_b = pl.cast(fwd_b, pl.INDEX)
-                                        fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane + 1, 0], [fwd_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        for fwc_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fwc_cast_row0 = fwc_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fwc_raw_chunk = pl.tile.slice(fwc_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwc_cast_row0, 0])
-                            fwc_signed = pl.reinterpret_view(fwc_raw_chunk, pl.INT8)
-                            fwc_packed = pl.reinterpret_view(fwc_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                            fwc_codes = fwc_packed[:, :HEAD_DIM]
-                            fwc_values_fp32 = pl.cast(fwc_codes, pl.FP32)
-                            fwc_values = pl.cast(fwc_values_fp32, pl.BF16, mode='rint')
-                            fwc_scale_words = pl.reinterpret_view(fwc_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                            fwc_scale_flat = pl.tile.reshape(fwc_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                            fwc_value_flat = pl.tile.reshape(fwc_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fwc_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fwc_all_r2 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fwc_row_r2 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fwc_chunk_r2 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fwc_scale_offset_r2 = fwc_row_r2 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                        fwc_scale_offset_r2 = fwc_scale_offset_r2 + fwc_chunk_r2 * SPARSE_VF_WINDOW_SCALE_TILE
-                                        fwc_groups_r2 = pl.reg.load(fwc_scale_flat, fwc_scale_offset_r2, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                        fwc_factor_bits_r2 = pl.reg.group_broadcast(fwc_groups_r2, lanes=SPARSE_VF_REG_TILE)
-                                        fwc_factor_r2 = pl.reg.interpret_cast(fwc_factor_bits_r2, dtype=pl.BF16)
-                                        fwc_value_offset_r2 = fwc_row_r2 * HEAD_DIM + fwc_chunk_r2 * SPARSE_VF_REG_TILE
-                                        fwc_value_r2 = pl.reg.load(fwc_value_flat, fwc_value_offset_r2, lanes=SPARSE_VF_REG_TILE)
-                                        fwc_scaled_r2 = pl.reg.mul(fwc_value_r2, fwc_factor_r2, fwc_all_r2)
-                                        fwc_target_row_r2 = 0 + fwc_cast_row0 + fwc_row_r2
-                                        fwc_target_offset_r2 = fwc_target_row_r2 * HEAD_DIM + fwc_chunk_r2 * SPARSE_VF_REG_TILE
-                                        _fwc_write_r2 = pl.reg.store(fwc_kv_flat, fwc_target_offset_r2, fwc_scaled_r2, fwc_all_r2)
-                        for fwd_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fwd_cast_row0 = fwd_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fwd_raw_chunk = pl.tile.slice(fwd_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwd_cast_row0, 0])
-                            fwd_signed = pl.reinterpret_view(fwd_raw_chunk, pl.INT8)
-                            fwd_packed = pl.reinterpret_view(fwd_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                            fwd_codes = fwd_packed[:, :HEAD_DIM]
-                            fwd_values_fp32 = pl.cast(fwd_codes, pl.FP32)
-                            fwd_values = pl.cast(fwd_values_fp32, pl.BF16, mode='rint')
-                            fwd_scale_words = pl.reinterpret_view(fwd_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                            fwd_scale_flat = pl.tile.reshape(fwd_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                            fwd_value_flat = pl.tile.reshape(fwd_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fwd_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fwd_all_r3 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fwd_row_r3 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fwd_chunk_r3 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fwd_scale_offset_r3 = fwd_row_r3 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                        fwd_scale_offset_r3 = fwd_scale_offset_r3 + fwd_chunk_r3 * SPARSE_VF_WINDOW_SCALE_TILE
-                                        fwd_groups_r3 = pl.reg.load(fwd_scale_flat, fwd_scale_offset_r3, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                        fwd_factor_bits_r3 = pl.reg.group_broadcast(fwd_groups_r3, lanes=SPARSE_VF_REG_TILE)
-                                        fwd_factor_r3 = pl.reg.interpret_cast(fwd_factor_bits_r3, dtype=pl.BF16)
-                                        fwd_value_offset_r3 = fwd_row_r3 * HEAD_DIM + fwd_chunk_r3 * SPARSE_VF_REG_TILE
-                                        fwd_value_r3 = pl.reg.load(fwd_value_flat, fwd_value_offset_r3, lanes=SPARSE_VF_REG_TILE)
-                                        fwd_scaled_r3 = pl.reg.mul(fwd_value_r3, fwd_factor_r3, fwd_all_r3)
-                                        fwd_target_row_r3 = 16 + fwd_cast_row0 + fwd_row_r3
-                                        fwd_target_offset_r3 = fwd_target_row_r3 * HEAD_DIM + fwd_chunk_r3 * SPARSE_VF_REG_TILE
-                                        _fwd_write_r3 = pl.reg.store(fwd_kv_flat, fwd_target_offset_r3, fwd_scaled_r3, fwd_all_r3)
-                        pl.system.tpush_to_aic(kv_chunk, split=1, id=1)
-                    else:
-                        ids_fca = pl.tile.load(compressed_indices, [token, first_key_base - WINDOW_KEYS + 0], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        ids_fcb = pl.tile.load(compressed_indices, [token, first_key_base - WINDOW_KEYS + 16], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fca_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        for fca_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                            fca_a = pl.tile.read(ids_fca, [0, fca_lane])
-                            fca_b = pl.tile.read(ids_fca, [0, fca_lane + 1])
-                            fca_lower = pl.min(fca_a, fca_b)
-                            fca_upper = pl.max(fca_a, fca_b)
-                            fca_pair = pl.cast(0, pl.INT32)
-                            if fca_lower >= 0:
-                                if fca_upper == fca_lower + 1:
-                                    fca_pair = pl.cast(1, pl.INT32)
-                            if fca_pair != 0:
-                                fca_physical = pl.cast(fca_lower, pl.INDEX)
-                                fca_raw = pl.tile.gather_row(fca_raw, compressed_flat, [fca_lane, 0], [fca_physical, 0], [2, COMPRESSED_CACHE_BYTES])
-                            else:
-                                if fca_a >= 0:
-                                    fca_physical_a = pl.cast(fca_a, pl.INDEX)
-                                    fca_raw = pl.tile.gather_row(fca_raw, compressed_flat, [fca_lane, 0], [fca_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                if fca_b >= 0:
-                                    fca_physical_b = pl.cast(fca_b, pl.INDEX)
-                                    fca_raw = pl.tile.gather_row(fca_raw, compressed_flat, [fca_lane + 1, 0], [fca_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                        fcb_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        for fcb_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                            fcb_a = pl.tile.read(ids_fcb, [0, fcb_lane])
-                            fcb_b = pl.tile.read(ids_fcb, [0, fcb_lane + 1])
-                            fcb_lower = pl.min(fcb_a, fcb_b)
-                            fcb_upper = pl.max(fcb_a, fcb_b)
-                            fcb_pair = pl.cast(0, pl.INT32)
-                            if fcb_lower >= 0:
-                                if fcb_upper == fcb_lower + 1:
-                                    fcb_pair = pl.cast(1, pl.INT32)
-                            if fcb_pair != 0:
-                                fcb_physical = pl.cast(fcb_lower, pl.INDEX)
-                                fcb_raw = pl.tile.gather_row(fcb_raw, compressed_flat, [fcb_lane, 0], [fcb_physical, 0], [2, COMPRESSED_CACHE_BYTES])
-                            else:
-                                if fcb_a >= 0:
-                                    fcb_physical_a = pl.cast(fcb_a, pl.INDEX)
-                                    fcb_raw = pl.tile.gather_row(fcb_raw, compressed_flat, [fcb_lane, 0], [fcb_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                if fcb_b >= 0:
-                                    fcb_physical_b = pl.cast(fcb_b, pl.INDEX)
-                                    fcb_raw = pl.tile.gather_row(fcb_raw, compressed_flat, [fcb_lane + 1, 0], [fcb_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                        for fca_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fca_cast_row0 = fca_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fca_raw_chunk = pl.tile.slice(fca_raw, [SPARSE_VF_FUSED_SCALE_TILE, COMPRESSED_CACHE_BYTES], [fca_cast_row0, 0])
-                            fca_packed = pl.reinterpret_view(fca_raw_chunk, pl.FP4E2M1X2)
-                            fca_codes = fca_packed[:, :SPARSE_VF_HALF_DIM]
-                            fca_values = pl.cast(fca_codes, pl.BF16)
-                            fca_scale_words = pl.reinterpret_view(fca_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                            fca_scale_flat = pl.tile.reshape(fca_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                            fca_value_flat = pl.tile.reshape(fca_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fca_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fca_all_r4 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fca_row_r4 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fca_chunk_r4 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fca_scale_offset_r4 = fca_row_r4 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                        fca_scale_offset_r4 = fca_scale_offset_r4 + fca_chunk_r4 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                        fca_groups_r4 = pl.reg.load(fca_scale_flat, fca_scale_offset_r4, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                        fca_factor_bits_r4 = pl.reg.group_broadcast(fca_groups_r4, lanes=SPARSE_VF_REG_TILE)
-                                        fca_factor_r4 = pl.reg.interpret_cast(fca_factor_bits_r4, dtype=pl.BF16)
-                                        fca_value_offset_r4 = fca_row_r4 * HEAD_DIM + fca_chunk_r4 * SPARSE_VF_REG_TILE
-                                        fca_value_r4 = pl.reg.load(fca_value_flat, fca_value_offset_r4, lanes=SPARSE_VF_REG_TILE)
-                                        fca_scaled_r4 = pl.reg.mul(fca_value_r4, fca_factor_r4, fca_all_r4)
-                                        fca_target_row_r4 = 0 + fca_cast_row0 + fca_row_r4
-                                        fca_target_offset_r4 = fca_target_row_r4 * HEAD_DIM + fca_chunk_r4 * SPARSE_VF_REG_TILE
-                                        _fca_write_r4 = pl.reg.store(fca_kv_flat, fca_target_offset_r4, fca_scaled_r4, fca_all_r4)
-                        ids_fcc = pl.tile.load(compressed_indices, [token, first_key_base - WINDOW_KEYS + 64], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fcc_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        for fcc_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                            fcc_a = pl.tile.read(ids_fcc, [0, fcc_lane])
-                            fcc_b = pl.tile.read(ids_fcc, [0, fcc_lane + 1])
-                            fcc_lower = pl.min(fcc_a, fcc_b)
-                            fcc_upper = pl.max(fcc_a, fcc_b)
-                            fcc_pair = pl.cast(0, pl.INT32)
-                            if fcc_lower >= 0:
-                                if fcc_upper == fcc_lower + 1:
-                                    fcc_pair = pl.cast(1, pl.INT32)
-                            if fcc_pair != 0:
-                                fcc_physical = pl.cast(fcc_lower, pl.INDEX)
-                                fcc_raw = pl.tile.gather_row(fcc_raw, compressed_flat, [fcc_lane, 0], [fcc_physical, 0], [2, COMPRESSED_CACHE_BYTES])
-                            else:
-                                if fcc_a >= 0:
-                                    fcc_physical_a = pl.cast(fcc_a, pl.INDEX)
-                                    fcc_raw = pl.tile.gather_row(fcc_raw, compressed_flat, [fcc_lane, 0], [fcc_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                if fcc_b >= 0:
-                                    fcc_physical_b = pl.cast(fcc_b, pl.INDEX)
-                                    fcc_raw = pl.tile.gather_row(fcc_raw, compressed_flat, [fcc_lane + 1, 0], [fcc_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                        for fcb_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fcb_cast_row0 = fcb_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fcb_raw_chunk = pl.tile.slice(fcb_raw, [SPARSE_VF_FUSED_SCALE_TILE, COMPRESSED_CACHE_BYTES], [fcb_cast_row0, 0])
-                            fcb_packed = pl.reinterpret_view(fcb_raw_chunk, pl.FP4E2M1X2)
-                            fcb_codes = fcb_packed[:, :SPARSE_VF_HALF_DIM]
-                            fcb_values = pl.cast(fcb_codes, pl.BF16)
-                            fcb_scale_words = pl.reinterpret_view(fcb_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                            fcb_scale_flat = pl.tile.reshape(fcb_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                            fcb_value_flat = pl.tile.reshape(fcb_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fcb_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fcb_all_r5 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fcb_row_r5 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fcb_chunk_r5 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fcb_scale_offset_r5 = fcb_row_r5 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                        fcb_scale_offset_r5 = fcb_scale_offset_r5 + fcb_chunk_r5 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                        fcb_groups_r5 = pl.reg.load(fcb_scale_flat, fcb_scale_offset_r5, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                        fcb_factor_bits_r5 = pl.reg.group_broadcast(fcb_groups_r5, lanes=SPARSE_VF_REG_TILE)
-                                        fcb_factor_r5 = pl.reg.interpret_cast(fcb_factor_bits_r5, dtype=pl.BF16)
-                                        fcb_value_offset_r5 = fcb_row_r5 * HEAD_DIM + fcb_chunk_r5 * SPARSE_VF_REG_TILE
-                                        fcb_value_r5 = pl.reg.load(fcb_value_flat, fcb_value_offset_r5, lanes=SPARSE_VF_REG_TILE)
-                                        fcb_scaled_r5 = pl.reg.mul(fcb_value_r5, fcb_factor_r5, fcb_all_r5)
-                                        fcb_target_row_r5 = 16 + fcb_cast_row0 + fcb_row_r5
-                                        fcb_target_offset_r5 = fcb_target_row_r5 * HEAD_DIM + fcb_chunk_r5 * SPARSE_VF_REG_TILE
-                                        _fcb_write_r5 = pl.reg.store(fcb_kv_flat, fcb_target_offset_r5, fcb_scaled_r5, fcb_all_r5)
-                        pl.system.tpush_to_aic(kv_chunk, split=1, id=1)
-                        kv_chunk = pl.tile.create([SPARSE_VF_KEY_TILE // 4, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                        ids_fcd = pl.tile.load(compressed_indices, [token, first_key_base - WINDOW_KEYS + 80], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fcd_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        for fcd_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                            fcd_a = pl.tile.read(ids_fcd, [0, fcd_lane])
-                            fcd_b = pl.tile.read(ids_fcd, [0, fcd_lane + 1])
-                            fcd_lower = pl.min(fcd_a, fcd_b)
-                            fcd_upper = pl.max(fcd_a, fcd_b)
-                            fcd_pair = pl.cast(0, pl.INT32)
-                            if fcd_lower >= 0:
-                                if fcd_upper == fcd_lower + 1:
-                                    fcd_pair = pl.cast(1, pl.INT32)
-                            if fcd_pair != 0:
-                                fcd_physical = pl.cast(fcd_lower, pl.INDEX)
-                                fcd_raw = pl.tile.gather_row(fcd_raw, compressed_flat, [fcd_lane, 0], [fcd_physical, 0], [2, COMPRESSED_CACHE_BYTES])
-                            else:
-                                if fcd_a >= 0:
-                                    fcd_physical_a = pl.cast(fcd_a, pl.INDEX)
-                                    fcd_raw = pl.tile.gather_row(fcd_raw, compressed_flat, [fcd_lane, 0], [fcd_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                if fcd_b >= 0:
-                                    fcd_physical_b = pl.cast(fcd_b, pl.INDEX)
-                                    fcd_raw = pl.tile.gather_row(fcd_raw, compressed_flat, [fcd_lane + 1, 0], [fcd_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                        for fcc_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fcc_cast_row0 = fcc_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fcc_raw_chunk = pl.tile.slice(fcc_raw, [SPARSE_VF_FUSED_SCALE_TILE, COMPRESSED_CACHE_BYTES], [fcc_cast_row0, 0])
-                            fcc_packed = pl.reinterpret_view(fcc_raw_chunk, pl.FP4E2M1X2)
-                            fcc_codes = fcc_packed[:, :SPARSE_VF_HALF_DIM]
-                            fcc_values = pl.cast(fcc_codes, pl.BF16)
-                            fcc_scale_words = pl.reinterpret_view(fcc_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                            fcc_scale_flat = pl.tile.reshape(fcc_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                            fcc_value_flat = pl.tile.reshape(fcc_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fcc_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fcc_all_r6 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fcc_row_r6 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fcc_chunk_r6 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fcc_scale_offset_r6 = fcc_row_r6 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                        fcc_scale_offset_r6 = fcc_scale_offset_r6 + fcc_chunk_r6 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                        fcc_groups_r6 = pl.reg.load(fcc_scale_flat, fcc_scale_offset_r6, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                        fcc_factor_bits_r6 = pl.reg.group_broadcast(fcc_groups_r6, lanes=SPARSE_VF_REG_TILE)
-                                        fcc_factor_r6 = pl.reg.interpret_cast(fcc_factor_bits_r6, dtype=pl.BF16)
-                                        fcc_value_offset_r6 = fcc_row_r6 * HEAD_DIM + fcc_chunk_r6 * SPARSE_VF_REG_TILE
-                                        fcc_value_r6 = pl.reg.load(fcc_value_flat, fcc_value_offset_r6, lanes=SPARSE_VF_REG_TILE)
-                                        fcc_scaled_r6 = pl.reg.mul(fcc_value_r6, fcc_factor_r6, fcc_all_r6)
-                                        fcc_target_row_r6 = 0 + fcc_cast_row0 + fcc_row_r6
-                                        fcc_target_offset_r6 = fcc_target_row_r6 * HEAD_DIM + fcc_chunk_r6 * SPARSE_VF_REG_TILE
-                                        _fcc_write_r6 = pl.reg.store(fcc_kv_flat, fcc_target_offset_r6, fcc_scaled_r6, fcc_all_r6)
-                        for fcd_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fcd_cast_row0 = fcd_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fcd_raw_chunk = pl.tile.slice(fcd_raw, [SPARSE_VF_FUSED_SCALE_TILE, COMPRESSED_CACHE_BYTES], [fcd_cast_row0, 0])
-                            fcd_packed = pl.reinterpret_view(fcd_raw_chunk, pl.FP4E2M1X2)
-                            fcd_codes = fcd_packed[:, :SPARSE_VF_HALF_DIM]
-                            fcd_values = pl.cast(fcd_codes, pl.BF16)
-                            fcd_scale_words = pl.reinterpret_view(fcd_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                            fcd_scale_flat = pl.tile.reshape(fcd_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                            fcd_value_flat = pl.tile.reshape(fcd_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fcd_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fcd_all_r7 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fcd_row_r7 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fcd_chunk_r7 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fcd_scale_offset_r7 = fcd_row_r7 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                        fcd_scale_offset_r7 = fcd_scale_offset_r7 + fcd_chunk_r7 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                        fcd_groups_r7 = pl.reg.load(fcd_scale_flat, fcd_scale_offset_r7, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                        fcd_factor_bits_r7 = pl.reg.group_broadcast(fcd_groups_r7, lanes=SPARSE_VF_REG_TILE)
-                                        fcd_factor_r7 = pl.reg.interpret_cast(fcd_factor_bits_r7, dtype=pl.BF16)
-                                        fcd_value_offset_r7 = fcd_row_r7 * HEAD_DIM + fcd_chunk_r7 * SPARSE_VF_REG_TILE
-                                        fcd_value_r7 = pl.reg.load(fcd_value_flat, fcd_value_offset_r7, lanes=SPARSE_VF_REG_TILE)
-                                        fcd_scaled_r7 = pl.reg.mul(fcd_value_r7, fcd_factor_r7, fcd_all_r7)
-                                        fcd_target_row_r7 = 16 + fcd_cast_row0 + fcd_row_r7
-                                        fcd_target_offset_r7 = fcd_target_row_r7 * HEAD_DIM + fcd_chunk_r7 * SPARSE_VF_REG_TILE
-                                        _fcd_write_r7 = pl.reg.store(fcd_kv_flat, fcd_target_offset_r7, fcd_scaled_r7, fcd_all_r7)
-                        pl.system.tpush_to_aic(kv_chunk, split=1, id=1)
-                else:
-                    kv_half = pl.tile.create([SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                    first_key_base = column + aiv_id * (SPARSE_VF_KEY_TILE // 2)
-                    ids_fwa = pl.tile.load(window_indices, [token, first_key_base + 0], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                    ids_fwb = pl.tile.load(window_indices, [token, first_key_base + 16], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                    fwa_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                    fwa_first = pl.tile.read(ids_fwa, [0, 0])
-                    fwa_contiguous = pl.cast(0, pl.INT32)
-                    if fwa_first >= 0:
-                        fwa_contiguous = pl.cast(1, pl.INT32)
-                        for fwa_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                            fwa_check_row = pl.tile.read(ids_fwa, [0, fwa_check_lane])
-                            if fwa_check_row != fwa_first + fwa_check_lane:
-                                fwa_contiguous = pl.cast(0, pl.INT32)
-                    if fwa_contiguous != 0:
-                        fwa_start = pl.cast(fwa_first, pl.INDEX)
-                        fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [0, 0], [fwa_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                    else:
-                        for fwa_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                            fwa_a = pl.tile.read(ids_fwa, [0, fwa_lane])
-                            fwa_b = pl.tile.read(ids_fwa, [0, fwa_lane + 1])
-                            fwa_lower = pl.min(fwa_a, fwa_b)
-                            fwa_upper = pl.max(fwa_a, fwa_b)
-                            fwa_pair = pl.cast(0, pl.INT32)
-                            if fwa_lower >= 0:
-                                if fwa_upper == fwa_lower + 1:
-                                    fwa_pair = pl.cast(1, pl.INT32)
-                            if fwa_pair != 0:
-                                fwa_physical = pl.cast(fwa_lower, pl.INDEX)
-                                fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane, 0], [fwa_physical, 0], [2, WINDOW_CACHE_BYTES])
-                            else:
-                                if fwa_a >= 0:
-                                    fwa_physical_a = pl.cast(fwa_a, pl.INDEX)
-                                    fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane, 0], [fwa_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                if fwa_b >= 0:
-                                    fwa_physical_b = pl.cast(fwa_b, pl.INDEX)
-                                    fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane + 1, 0], [fwa_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                    fwb_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                    fwb_first = pl.tile.read(ids_fwb, [0, 0])
-                    fwb_contiguous = pl.cast(0, pl.INT32)
-                    if fwb_first >= 0:
-                        fwb_contiguous = pl.cast(1, pl.INT32)
-                        for fwb_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                            fwb_check_row = pl.tile.read(ids_fwb, [0, fwb_check_lane])
-                            if fwb_check_row != fwb_first + fwb_check_lane:
-                                fwb_contiguous = pl.cast(0, pl.INT32)
-                    if fwb_contiguous != 0:
-                        fwb_start = pl.cast(fwb_first, pl.INDEX)
-                        fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [0, 0], [fwb_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                    else:
-                        for fwb_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                            fwb_a = pl.tile.read(ids_fwb, [0, fwb_lane])
-                            fwb_b = pl.tile.read(ids_fwb, [0, fwb_lane + 1])
-                            fwb_lower = pl.min(fwb_a, fwb_b)
-                            fwb_upper = pl.max(fwb_a, fwb_b)
-                            fwb_pair = pl.cast(0, pl.INT32)
-                            if fwb_lower >= 0:
-                                if fwb_upper == fwb_lower + 1:
-                                    fwb_pair = pl.cast(1, pl.INT32)
-                            if fwb_pair != 0:
-                                fwb_physical = pl.cast(fwb_lower, pl.INDEX)
-                                fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane, 0], [fwb_physical, 0], [2, WINDOW_CACHE_BYTES])
-                            else:
-                                if fwb_a >= 0:
-                                    fwb_physical_a = pl.cast(fwb_a, pl.INDEX)
-                                    fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane, 0], [fwb_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                if fwb_b >= 0:
-                                    fwb_physical_b = pl.cast(fwb_b, pl.INDEX)
-                                    fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane + 1, 0], [fwb_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                    for fwa_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                        fwa_cast_row0 = fwa_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                        fwa_raw_chunk = pl.tile.slice(fwa_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwa_cast_row0, 0])
-                        fwa_signed = pl.reinterpret_view(fwa_raw_chunk, pl.INT8)
-                        fwa_packed = pl.reinterpret_view(fwa_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                        fwa_codes = fwa_packed[:, :HEAD_DIM]
-                        fwa_values_fp32 = pl.cast(fwa_codes, pl.FP32)
-                        fwa_values = pl.cast(fwa_values_fp32, pl.BF16, mode='rint')
-                        fwa_scale_words = pl.reinterpret_view(fwa_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                        fwa_scale_flat = pl.tile.reshape(fwa_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                        fwa_value_flat = pl.tile.reshape(fwa_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                        fwa_kv_flat = pl.tile.reshape(kv_half, [SPARSE_VF_KEY_TILE // 2 * HEAD_DIM])
-                        with pl.reg_scope():
-                            fwa_all_r8 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for fwa_row_r8 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                for fwa_chunk_r8 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    fwa_scale_offset_r8 = fwa_row_r8 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                    fwa_scale_offset_r8 = fwa_scale_offset_r8 + fwa_chunk_r8 * SPARSE_VF_WINDOW_SCALE_TILE
-                                    fwa_groups_r8 = pl.reg.load(fwa_scale_flat, fwa_scale_offset_r8, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                    fwa_factor_bits_r8 = pl.reg.group_broadcast(fwa_groups_r8, lanes=SPARSE_VF_REG_TILE)
-                                    fwa_factor_r8 = pl.reg.interpret_cast(fwa_factor_bits_r8, dtype=pl.BF16)
-                                    fwa_value_offset_r8 = fwa_row_r8 * HEAD_DIM + fwa_chunk_r8 * SPARSE_VF_REG_TILE
-                                    fwa_value_r8 = pl.reg.load(fwa_value_flat, fwa_value_offset_r8, lanes=SPARSE_VF_REG_TILE)
-                                    fwa_scaled_r8 = pl.reg.mul(fwa_value_r8, fwa_factor_r8, fwa_all_r8)
-                                    fwa_target_row_r8 = 0 + fwa_cast_row0 + fwa_row_r8
-                                    fwa_target_offset_r8 = fwa_target_row_r8 * HEAD_DIM + fwa_chunk_r8 * SPARSE_VF_REG_TILE
-                                    _fwa_write_r8 = pl.reg.store(fwa_kv_flat, fwa_target_offset_r8, fwa_scaled_r8, fwa_all_r8)
-                    ids_fwc = pl.tile.load(window_indices, [token, first_key_base + 32], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                    fwc_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                    fwc_first = pl.tile.read(ids_fwc, [0, 0])
-                    fwc_contiguous = pl.cast(0, pl.INT32)
-                    if fwc_first >= 0:
-                        fwc_contiguous = pl.cast(1, pl.INT32)
-                        for fwc_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                            fwc_check_row = pl.tile.read(ids_fwc, [0, fwc_check_lane])
-                            if fwc_check_row != fwc_first + fwc_check_lane:
-                                fwc_contiguous = pl.cast(0, pl.INT32)
-                    if fwc_contiguous != 0:
-                        fwc_start = pl.cast(fwc_first, pl.INDEX)
-                        fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [0, 0], [fwc_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                    else:
-                        for fwc_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                            fwc_a = pl.tile.read(ids_fwc, [0, fwc_lane])
-                            fwc_b = pl.tile.read(ids_fwc, [0, fwc_lane + 1])
-                            fwc_lower = pl.min(fwc_a, fwc_b)
-                            fwc_upper = pl.max(fwc_a, fwc_b)
-                            fwc_pair = pl.cast(0, pl.INT32)
-                            if fwc_lower >= 0:
-                                if fwc_upper == fwc_lower + 1:
-                                    fwc_pair = pl.cast(1, pl.INT32)
-                            if fwc_pair != 0:
-                                fwc_physical = pl.cast(fwc_lower, pl.INDEX)
-                                fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane, 0], [fwc_physical, 0], [2, WINDOW_CACHE_BYTES])
-                            else:
-                                if fwc_a >= 0:
-                                    fwc_physical_a = pl.cast(fwc_a, pl.INDEX)
-                                    fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane, 0], [fwc_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                if fwc_b >= 0:
-                                    fwc_physical_b = pl.cast(fwc_b, pl.INDEX)
-                                    fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane + 1, 0], [fwc_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                    for fwb_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                        fwb_cast_row0 = fwb_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                        fwb_raw_chunk = pl.tile.slice(fwb_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwb_cast_row0, 0])
-                        fwb_signed = pl.reinterpret_view(fwb_raw_chunk, pl.INT8)
-                        fwb_packed = pl.reinterpret_view(fwb_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                        fwb_codes = fwb_packed[:, :HEAD_DIM]
-                        fwb_values_fp32 = pl.cast(fwb_codes, pl.FP32)
-                        fwb_values = pl.cast(fwb_values_fp32, pl.BF16, mode='rint')
-                        fwb_scale_words = pl.reinterpret_view(fwb_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                        fwb_scale_flat = pl.tile.reshape(fwb_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                        fwb_value_flat = pl.tile.reshape(fwb_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                        fwb_kv_flat = pl.tile.reshape(kv_half, [SPARSE_VF_KEY_TILE // 2 * HEAD_DIM])
-                        with pl.reg_scope():
-                            fwb_all_r9 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for fwb_row_r9 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                for fwb_chunk_r9 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    fwb_scale_offset_r9 = fwb_row_r9 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                    fwb_scale_offset_r9 = fwb_scale_offset_r9 + fwb_chunk_r9 * SPARSE_VF_WINDOW_SCALE_TILE
-                                    fwb_groups_r9 = pl.reg.load(fwb_scale_flat, fwb_scale_offset_r9, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                    fwb_factor_bits_r9 = pl.reg.group_broadcast(fwb_groups_r9, lanes=SPARSE_VF_REG_TILE)
-                                    fwb_factor_r9 = pl.reg.interpret_cast(fwb_factor_bits_r9, dtype=pl.BF16)
-                                    fwb_value_offset_r9 = fwb_row_r9 * HEAD_DIM + fwb_chunk_r9 * SPARSE_VF_REG_TILE
-                                    fwb_value_r9 = pl.reg.load(fwb_value_flat, fwb_value_offset_r9, lanes=SPARSE_VF_REG_TILE)
-                                    fwb_scaled_r9 = pl.reg.mul(fwb_value_r9, fwb_factor_r9, fwb_all_r9)
-                                    fwb_target_row_r9 = 16 + fwb_cast_row0 + fwb_row_r9
-                                    fwb_target_offset_r9 = fwb_target_row_r9 * HEAD_DIM + fwb_chunk_r9 * SPARSE_VF_REG_TILE
-                                    _fwb_write_r9 = pl.reg.store(fwb_kv_flat, fwb_target_offset_r9, fwb_scaled_r9, fwb_all_r9)
-                    ids_fwd = pl.tile.load(window_indices, [token, first_key_base + 48], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                    fwd_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                    fwd_first = pl.tile.read(ids_fwd, [0, 0])
-                    fwd_contiguous = pl.cast(0, pl.INT32)
-                    if fwd_first >= 0:
-                        fwd_contiguous = pl.cast(1, pl.INT32)
-                        for fwd_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                            fwd_check_row = pl.tile.read(ids_fwd, [0, fwd_check_lane])
-                            if fwd_check_row != fwd_first + fwd_check_lane:
-                                fwd_contiguous = pl.cast(0, pl.INT32)
-                    if fwd_contiguous != 0:
-                        fwd_start = pl.cast(fwd_first, pl.INDEX)
-                        fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [0, 0], [fwd_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                    else:
-                        for fwd_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                            fwd_a = pl.tile.read(ids_fwd, [0, fwd_lane])
-                            fwd_b = pl.tile.read(ids_fwd, [0, fwd_lane + 1])
-                            fwd_lower = pl.min(fwd_a, fwd_b)
-                            fwd_upper = pl.max(fwd_a, fwd_b)
-                            fwd_pair = pl.cast(0, pl.INT32)
-                            if fwd_lower >= 0:
-                                if fwd_upper == fwd_lower + 1:
-                                    fwd_pair = pl.cast(1, pl.INT32)
-                            if fwd_pair != 0:
-                                fwd_physical = pl.cast(fwd_lower, pl.INDEX)
-                                fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane, 0], [fwd_physical, 0], [2, WINDOW_CACHE_BYTES])
-                            else:
-                                if fwd_a >= 0:
-                                    fwd_physical_a = pl.cast(fwd_a, pl.INDEX)
-                                    fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane, 0], [fwd_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                if fwd_b >= 0:
-                                    fwd_physical_b = pl.cast(fwd_b, pl.INDEX)
-                                    fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane + 1, 0], [fwd_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                    for fwc_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                        fwc_cast_row0 = fwc_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                        fwc_raw_chunk = pl.tile.slice(fwc_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwc_cast_row0, 0])
-                        fwc_signed = pl.reinterpret_view(fwc_raw_chunk, pl.INT8)
-                        fwc_packed = pl.reinterpret_view(fwc_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                        fwc_codes = fwc_packed[:, :HEAD_DIM]
-                        fwc_values_fp32 = pl.cast(fwc_codes, pl.FP32)
-                        fwc_values = pl.cast(fwc_values_fp32, pl.BF16, mode='rint')
-                        fwc_scale_words = pl.reinterpret_view(fwc_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                        fwc_scale_flat = pl.tile.reshape(fwc_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                        fwc_value_flat = pl.tile.reshape(fwc_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                        fwc_kv_flat = pl.tile.reshape(kv_half, [SPARSE_VF_KEY_TILE // 2 * HEAD_DIM])
-                        with pl.reg_scope():
-                            fwc_all_r10 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for fwc_row_r10 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                for fwc_chunk_r10 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    fwc_scale_offset_r10 = fwc_row_r10 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                    fwc_scale_offset_r10 = fwc_scale_offset_r10 + fwc_chunk_r10 * SPARSE_VF_WINDOW_SCALE_TILE
-                                    fwc_groups_r10 = pl.reg.load(fwc_scale_flat, fwc_scale_offset_r10, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                    fwc_factor_bits_r10 = pl.reg.group_broadcast(fwc_groups_r10, lanes=SPARSE_VF_REG_TILE)
-                                    fwc_factor_r10 = pl.reg.interpret_cast(fwc_factor_bits_r10, dtype=pl.BF16)
-                                    fwc_value_offset_r10 = fwc_row_r10 * HEAD_DIM + fwc_chunk_r10 * SPARSE_VF_REG_TILE
-                                    fwc_value_r10 = pl.reg.load(fwc_value_flat, fwc_value_offset_r10, lanes=SPARSE_VF_REG_TILE)
-                                    fwc_scaled_r10 = pl.reg.mul(fwc_value_r10, fwc_factor_r10, fwc_all_r10)
-                                    fwc_target_row_r10 = 32 + fwc_cast_row0 + fwc_row_r10
-                                    fwc_target_offset_r10 = fwc_target_row_r10 * HEAD_DIM + fwc_chunk_r10 * SPARSE_VF_REG_TILE
-                                    _fwc_write_r10 = pl.reg.store(fwc_kv_flat, fwc_target_offset_r10, fwc_scaled_r10, fwc_all_r10)
-                    for fwd_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                        fwd_cast_row0 = fwd_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                        fwd_raw_chunk = pl.tile.slice(fwd_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwd_cast_row0, 0])
-                        fwd_signed = pl.reinterpret_view(fwd_raw_chunk, pl.INT8)
-                        fwd_packed = pl.reinterpret_view(fwd_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                        fwd_codes = fwd_packed[:, :HEAD_DIM]
-                        fwd_values_fp32 = pl.cast(fwd_codes, pl.FP32)
-                        fwd_values = pl.cast(fwd_values_fp32, pl.BF16, mode='rint')
-                        fwd_scale_words = pl.reinterpret_view(fwd_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                        fwd_scale_flat = pl.tile.reshape(fwd_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                        fwd_value_flat = pl.tile.reshape(fwd_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                        fwd_kv_flat = pl.tile.reshape(kv_half, [SPARSE_VF_KEY_TILE // 2 * HEAD_DIM])
-                        with pl.reg_scope():
-                            fwd_all_r11 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                            for fwd_row_r11 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                for fwd_chunk_r11 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                    fwd_scale_offset_r11 = fwd_row_r11 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                    fwd_scale_offset_r11 = fwd_scale_offset_r11 + fwd_chunk_r11 * SPARSE_VF_WINDOW_SCALE_TILE
-                                    fwd_groups_r11 = pl.reg.load(fwd_scale_flat, fwd_scale_offset_r11, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                    fwd_factor_bits_r11 = pl.reg.group_broadcast(fwd_groups_r11, lanes=SPARSE_VF_REG_TILE)
-                                    fwd_factor_r11 = pl.reg.interpret_cast(fwd_factor_bits_r11, dtype=pl.BF16)
-                                    fwd_value_offset_r11 = fwd_row_r11 * HEAD_DIM + fwd_chunk_r11 * SPARSE_VF_REG_TILE
-                                    fwd_value_r11 = pl.reg.load(fwd_value_flat, fwd_value_offset_r11, lanes=SPARSE_VF_REG_TILE)
-                                    fwd_scaled_r11 = pl.reg.mul(fwd_value_r11, fwd_factor_r11, fwd_all_r11)
-                                    fwd_target_row_r11 = 48 + fwd_cast_row0 + fwd_row_r11
-                                    fwd_target_offset_r11 = fwd_target_row_r11 * HEAD_DIM + fwd_chunk_r11 * SPARSE_VF_REG_TILE
-                                    _fwd_write_r11 = pl.reg.store(fwd_kv_flat, fwd_target_offset_r11, fwd_scaled_r11, fwd_all_r11)
-                    pl.system.tpush_to_aic(kv_half, split=1, id=1)
-            for part in pl.range(parts):
-                column = part * SPARSE_VF_KEY_TILE
-                if compressed_keys > 0:
-                    qk_half_a = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], dtype=pl.FP32, split=1, id=0)
-                    qk_half_b = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE // 2], dtype=pl.FP32, split=1, id=0)
-                    qk_half = pl.tile.create([SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                    qk_half = pl.tile.assemble(qk_half, qk_half_a, [0, 0])
-                    qk_half = pl.tile.assemble(qk_half, qk_half_b, [0, SPARSE_VF_KEY_TILE // 2])
-                else:
-                    qk_half = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.FP32, split=1, id=0)
-                scores = pl.mul(qk_half, SCALE)
-                column = part * SPARSE_VF_KEY_TILE
-                if column < WINDOW_KEYS:
-                    ids = pl.tile.load(window_indices, [token, column], [1, SPARSE_VF_KEY_TILE])
-                else:
-                    c_column = column - WINDOW_KEYS
-                    ids = pl.tile.load(compressed_indices, [token, c_column], [1, SPARSE_VF_KEY_TILE])
-                weights = pl.tile.create([SPARSE_VF_FUSED_AIV_HEAD_TILE, SPARSE_VF_KEY_TILE], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                next_max = pl.tile.create([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                next_denominator = pl.tile.create([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                correction = pl.tile.create([1, SPARSE_VF_FUSED_AIV_HEAD_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                sm_ids_owned = pl.tile.move(ids, pl.MemorySpace.Vec)
-                sm_scores_flat = pl.tile.reshape(scores, [SPARSE_VF_FUSED_AIV_HEAD_TILE * SPARSE_VF_KEY_TILE])
-                sm_ids_flat = pl.tile.reshape(sm_ids_owned, [SPARSE_VF_KEY_TILE])
-                sm_weights_flat = pl.tile.reshape(weights, [SPARSE_VF_FUSED_AIV_HEAD_TILE * SPARSE_VF_KEY_TILE])
-                sm_old_max_flat = pl.tile.reshape(maximum, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                sm_old_den_flat = pl.tile.reshape(denominator, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                sm_next_max_flat = pl.tile.reshape(next_max, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                sm_next_den_flat = pl.tile.reshape(next_denominator, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                sm_correction_flat = pl.tile.reshape(correction, [SPARSE_VF_FUSED_AIV_HEAD_TILE])
-                with pl.reg_scope():
-                    sm_all64 = pl.reg.full_mask(lanes=64)
-                    sm_one = pl.reg.full_mask(lanes=1)
-                    sm_ids0 = pl.reg.load(sm_ids_flat, 0, lanes=64)
-                    sm_ids1 = pl.reg.load(sm_ids_flat, 64, lanes=64)
-                    sm_valid0 = pl.reg.compares(sm_ids0, 0, sm_all64, predicate='ge')
-                    sm_valid1 = pl.reg.compares(sm_ids1, 0, sm_all64, predicate='ge')
-                    sm_invalid = pl.reg.broadcast(-1e+30, lanes=64, dtype=pl.FP32)
-                    for sm_row in pl.hardware_loop(SPARSE_VF_FUSED_AIV_HEAD_TILE):
-                        sm_offset = sm_row * SPARSE_VF_KEY_TILE
-                        sm_x0 = pl.reg.load(sm_scores_flat, sm_offset, lanes=64)
-                        sm_x1 = pl.reg.load(sm_scores_flat, sm_offset + 64, lanes=64)
-                        sm_masked0 = pl.reg.select(sm_valid0, sm_x0, sm_invalid)
-                        sm_masked1 = pl.reg.select(sm_valid1, sm_x1, sm_invalid)
-                        sm_folded = pl.reg.maximum(sm_masked0, sm_masked1, sm_all64)
-                        sm_tile_max = pl.reg.reduce_max(sm_folded, sm_all64)
-                        sm_old_max = pl.reg.load(sm_old_max_flat, sm_row, lanes=1)
-                        sm_new_max = pl.reg.maximum(sm_tile_max, sm_old_max, sm_one)
-                        sm_delta = pl.reg.sub(sm_old_max, sm_new_max, sm_one)
-                        sm_alpha = pl.reg.exp(sm_delta, sm_one)
-                        sm_max64 = pl.reg.broadcast(sm_new_max, lanes=64, dtype=pl.FP32)
-                        sm_probability0 = pl.reg.expdif(sm_masked0, sm_max64, sm_valid0)
-                        sm_probability1 = pl.reg.expdif(sm_masked1, sm_max64, sm_valid1)
-                        sm_sum0 = pl.reg.reduce_sum(sm_probability0, sm_all64, reassoc=True)
-                        sm_sum1 = pl.reg.reduce_sum(sm_probability1, sm_all64, reassoc=True)
-                        sm_sum0_ordered = pl.reg.adds(sm_sum0, 0.0, sm_one)
-                        sm_tile_sum = pl.reg.add(sm_sum0_ordered, sm_sum1, sm_one)
-                        sm_old_den = pl.reg.load(sm_old_den_flat, sm_row, lanes=1)
-                        sm_corrected_den = pl.reg.mul(sm_old_den, sm_alpha, sm_one)
-                        sm_new_den = pl.reg.add(sm_corrected_den, sm_tile_sum, sm_one)
-                        sm_bf16_0 = pl.reg.convert(sm_probability0, dtype=pl.BF16, rounding='R', saturate=False)
-                        sm_bf16_1 = pl.reg.convert(sm_probability1, dtype=pl.BF16, rounding='R', saturate=False)
-                        _sm_store_p0 = pl.reg.store(sm_weights_flat, sm_offset, sm_bf16_0)
-                        _sm_store_p1 = pl.reg.store(sm_weights_flat, sm_offset + 64, sm_bf16_1)
-                        _sm_store_m = pl.reg.store(sm_next_max_flat, sm_row, sm_new_max)
-                        _sm_store_l = pl.reg.store(sm_next_den_flat, sm_row, sm_new_den)
-                        _sm_store_c = pl.reg.store(sm_correction_flat, sm_row, sm_alpha)
-                maximum = next_max
-                denominator = next_denominator
-                if compressed_keys > 0:
-                    pl.system.tfree_to_aic(qk_half_a, id=0)
-                    pl.system.tfree_to_aic(qk_half_b, id=0)
-                else:
-                    pl.system.tfree_to_aic(qk_half, id=0)
-                pl.system.tpush_to_aic(weights, split=1, id=2)
-                if part + 2 < parts:
-                    column = (part + 2) * SPARSE_VF_KEY_TILE
-                    if compressed_keys > 0:
-                        kv_chunk = pl.tile.create([SPARSE_VF_KEY_TILE // 4, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                        first_key_base = column + aiv_id * (SPARSE_VF_KEY_TILE // 4)
-                        if column < WINDOW_KEYS:
-                            ids_fwa = pl.tile.load(window_indices, [token, first_key_base + 0], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                            ids_fwb = pl.tile.load(window_indices, [token, first_key_base + 16], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                            fwa_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                            fwa_first = pl.tile.read(ids_fwa, [0, 0])
-                            fwa_contiguous = pl.cast(0, pl.INT32)
-                            if fwa_first >= 0:
-                                fwa_contiguous = pl.cast(1, pl.INT32)
-                                for fwa_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                    fwa_check_row = pl.tile.read(ids_fwa, [0, fwa_check_lane])
-                                    if fwa_check_row != fwa_first + fwa_check_lane:
-                                        fwa_contiguous = pl.cast(0, pl.INT32)
-                            if fwa_contiguous != 0:
-                                fwa_start = pl.cast(fwa_first, pl.INDEX)
-                                fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [0, 0], [fwa_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                            else:
-                                for fwa_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                    fwa_a = pl.tile.read(ids_fwa, [0, fwa_lane])
-                                    fwa_b = pl.tile.read(ids_fwa, [0, fwa_lane + 1])
-                                    fwa_lower = pl.min(fwa_a, fwa_b)
-                                    fwa_upper = pl.max(fwa_a, fwa_b)
-                                    fwa_pair = pl.cast(0, pl.INT32)
-                                    if fwa_lower >= 0:
-                                        if fwa_upper == fwa_lower + 1:
-                                            fwa_pair = pl.cast(1, pl.INT32)
-                                    if fwa_pair != 0:
-                                        fwa_physical = pl.cast(fwa_lower, pl.INDEX)
-                                        fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane, 0], [fwa_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                    else:
-                                        if fwa_a >= 0:
-                                            fwa_physical_a = pl.cast(fwa_a, pl.INDEX)
-                                            fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane, 0], [fwa_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                        if fwa_b >= 0:
-                                            fwa_physical_b = pl.cast(fwa_b, pl.INDEX)
-                                            fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane + 1, 0], [fwa_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                            fwb_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                            fwb_first = pl.tile.read(ids_fwb, [0, 0])
-                            fwb_contiguous = pl.cast(0, pl.INT32)
-                            if fwb_first >= 0:
-                                fwb_contiguous = pl.cast(1, pl.INT32)
-                                for fwb_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                    fwb_check_row = pl.tile.read(ids_fwb, [0, fwb_check_lane])
-                                    if fwb_check_row != fwb_first + fwb_check_lane:
-                                        fwb_contiguous = pl.cast(0, pl.INT32)
-                            if fwb_contiguous != 0:
-                                fwb_start = pl.cast(fwb_first, pl.INDEX)
-                                fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [0, 0], [fwb_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                            else:
-                                for fwb_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                    fwb_a = pl.tile.read(ids_fwb, [0, fwb_lane])
-                                    fwb_b = pl.tile.read(ids_fwb, [0, fwb_lane + 1])
-                                    fwb_lower = pl.min(fwb_a, fwb_b)
-                                    fwb_upper = pl.max(fwb_a, fwb_b)
-                                    fwb_pair = pl.cast(0, pl.INT32)
-                                    if fwb_lower >= 0:
-                                        if fwb_upper == fwb_lower + 1:
-                                            fwb_pair = pl.cast(1, pl.INT32)
-                                    if fwb_pair != 0:
-                                        fwb_physical = pl.cast(fwb_lower, pl.INDEX)
-                                        fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane, 0], [fwb_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                    else:
-                                        if fwb_a >= 0:
-                                            fwb_physical_a = pl.cast(fwb_a, pl.INDEX)
-                                            fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane, 0], [fwb_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                        if fwb_b >= 0:
-                                            fwb_physical_b = pl.cast(fwb_b, pl.INDEX)
-                                            fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane + 1, 0], [fwb_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                            for fwa_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                                fwa_cast_row0 = fwa_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                                fwa_raw_chunk = pl.tile.slice(fwa_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwa_cast_row0, 0])
-                                fwa_signed = pl.reinterpret_view(fwa_raw_chunk, pl.INT8)
-                                fwa_packed = pl.reinterpret_view(fwa_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                                fwa_codes = fwa_packed[:, :HEAD_DIM]
-                                fwa_values_fp32 = pl.cast(fwa_codes, pl.FP32)
-                                fwa_values = pl.cast(fwa_values_fp32, pl.BF16, mode='rint')
-                                fwa_scale_words = pl.reinterpret_view(fwa_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                                fwa_scale_flat = pl.tile.reshape(fwa_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                                fwa_value_flat = pl.tile.reshape(fwa_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                                fwa_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                                with pl.reg_scope():
-                                    fwa_all_r12 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                    for fwa_row_r12 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                        for fwa_chunk_r12 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                            fwa_scale_offset_r12 = fwa_row_r12 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                            fwa_scale_offset_r12 = fwa_scale_offset_r12 + fwa_chunk_r12 * SPARSE_VF_WINDOW_SCALE_TILE
-                                            fwa_groups_r12 = pl.reg.load(fwa_scale_flat, fwa_scale_offset_r12, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                            fwa_factor_bits_r12 = pl.reg.group_broadcast(fwa_groups_r12, lanes=SPARSE_VF_REG_TILE)
-                                            fwa_factor_r12 = pl.reg.interpret_cast(fwa_factor_bits_r12, dtype=pl.BF16)
-                                            fwa_value_offset_r12 = fwa_row_r12 * HEAD_DIM + fwa_chunk_r12 * SPARSE_VF_REG_TILE
-                                            fwa_value_r12 = pl.reg.load(fwa_value_flat, fwa_value_offset_r12, lanes=SPARSE_VF_REG_TILE)
-                                            fwa_scaled_r12 = pl.reg.mul(fwa_value_r12, fwa_factor_r12, fwa_all_r12)
-                                            fwa_target_row_r12 = 0 + fwa_cast_row0 + fwa_row_r12
-                                            fwa_target_offset_r12 = fwa_target_row_r12 * HEAD_DIM + fwa_chunk_r12 * SPARSE_VF_REG_TILE
-                                            _fwa_write_r12 = pl.reg.store(fwa_kv_flat, fwa_target_offset_r12, fwa_scaled_r12, fwa_all_r12)
-                            ids_fwc = pl.tile.load(window_indices, [token, first_key_base + 64], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                            fwc_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                            fwc_first = pl.tile.read(ids_fwc, [0, 0])
-                            fwc_contiguous = pl.cast(0, pl.INT32)
-                            if fwc_first >= 0:
-                                fwc_contiguous = pl.cast(1, pl.INT32)
-                                for fwc_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                    fwc_check_row = pl.tile.read(ids_fwc, [0, fwc_check_lane])
-                                    if fwc_check_row != fwc_first + fwc_check_lane:
-                                        fwc_contiguous = pl.cast(0, pl.INT32)
-                            if fwc_contiguous != 0:
-                                fwc_start = pl.cast(fwc_first, pl.INDEX)
-                                fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [0, 0], [fwc_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                            else:
-                                for fwc_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                    fwc_a = pl.tile.read(ids_fwc, [0, fwc_lane])
-                                    fwc_b = pl.tile.read(ids_fwc, [0, fwc_lane + 1])
-                                    fwc_lower = pl.min(fwc_a, fwc_b)
-                                    fwc_upper = pl.max(fwc_a, fwc_b)
-                                    fwc_pair = pl.cast(0, pl.INT32)
-                                    if fwc_lower >= 0:
-                                        if fwc_upper == fwc_lower + 1:
-                                            fwc_pair = pl.cast(1, pl.INT32)
-                                    if fwc_pair != 0:
-                                        fwc_physical = pl.cast(fwc_lower, pl.INDEX)
-                                        fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane, 0], [fwc_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                    else:
-                                        if fwc_a >= 0:
-                                            fwc_physical_a = pl.cast(fwc_a, pl.INDEX)
-                                            fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane, 0], [fwc_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                        if fwc_b >= 0:
-                                            fwc_physical_b = pl.cast(fwc_b, pl.INDEX)
-                                            fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane + 1, 0], [fwc_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                            for fwb_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                                fwb_cast_row0 = fwb_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                                fwb_raw_chunk = pl.tile.slice(fwb_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwb_cast_row0, 0])
-                                fwb_signed = pl.reinterpret_view(fwb_raw_chunk, pl.INT8)
-                                fwb_packed = pl.reinterpret_view(fwb_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                                fwb_codes = fwb_packed[:, :HEAD_DIM]
-                                fwb_values_fp32 = pl.cast(fwb_codes, pl.FP32)
-                                fwb_values = pl.cast(fwb_values_fp32, pl.BF16, mode='rint')
-                                fwb_scale_words = pl.reinterpret_view(fwb_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                                fwb_scale_flat = pl.tile.reshape(fwb_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                                fwb_value_flat = pl.tile.reshape(fwb_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                                fwb_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                                with pl.reg_scope():
-                                    fwb_all_r13 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                    for fwb_row_r13 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                        for fwb_chunk_r13 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                            fwb_scale_offset_r13 = fwb_row_r13 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                            fwb_scale_offset_r13 = fwb_scale_offset_r13 + fwb_chunk_r13 * SPARSE_VF_WINDOW_SCALE_TILE
-                                            fwb_groups_r13 = pl.reg.load(fwb_scale_flat, fwb_scale_offset_r13, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                            fwb_factor_bits_r13 = pl.reg.group_broadcast(fwb_groups_r13, lanes=SPARSE_VF_REG_TILE)
-                                            fwb_factor_r13 = pl.reg.interpret_cast(fwb_factor_bits_r13, dtype=pl.BF16)
-                                            fwb_value_offset_r13 = fwb_row_r13 * HEAD_DIM + fwb_chunk_r13 * SPARSE_VF_REG_TILE
-                                            fwb_value_r13 = pl.reg.load(fwb_value_flat, fwb_value_offset_r13, lanes=SPARSE_VF_REG_TILE)
-                                            fwb_scaled_r13 = pl.reg.mul(fwb_value_r13, fwb_factor_r13, fwb_all_r13)
-                                            fwb_target_row_r13 = 16 + fwb_cast_row0 + fwb_row_r13
-                                            fwb_target_offset_r13 = fwb_target_row_r13 * HEAD_DIM + fwb_chunk_r13 * SPARSE_VF_REG_TILE
-                                            _fwb_write_r13 = pl.reg.store(fwb_kv_flat, fwb_target_offset_r13, fwb_scaled_r13, fwb_all_r13)
-                            pl.system.tpush_to_aic(kv_chunk, split=1, id=1)
-                            kv_chunk = pl.tile.create([SPARSE_VF_KEY_TILE // 4, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                            ids_fwd = pl.tile.load(window_indices, [token, first_key_base + 80], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                            fwd_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                            fwd_first = pl.tile.read(ids_fwd, [0, 0])
-                            fwd_contiguous = pl.cast(0, pl.INT32)
-                            if fwd_first >= 0:
-                                fwd_contiguous = pl.cast(1, pl.INT32)
-                                for fwd_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                    fwd_check_row = pl.tile.read(ids_fwd, [0, fwd_check_lane])
-                                    if fwd_check_row != fwd_first + fwd_check_lane:
-                                        fwd_contiguous = pl.cast(0, pl.INT32)
-                            if fwd_contiguous != 0:
-                                fwd_start = pl.cast(fwd_first, pl.INDEX)
-                                fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [0, 0], [fwd_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                            else:
-                                for fwd_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                    fwd_a = pl.tile.read(ids_fwd, [0, fwd_lane])
-                                    fwd_b = pl.tile.read(ids_fwd, [0, fwd_lane + 1])
-                                    fwd_lower = pl.min(fwd_a, fwd_b)
-                                    fwd_upper = pl.max(fwd_a, fwd_b)
-                                    fwd_pair = pl.cast(0, pl.INT32)
-                                    if fwd_lower >= 0:
-                                        if fwd_upper == fwd_lower + 1:
-                                            fwd_pair = pl.cast(1, pl.INT32)
-                                    if fwd_pair != 0:
-                                        fwd_physical = pl.cast(fwd_lower, pl.INDEX)
-                                        fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane, 0], [fwd_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                    else:
-                                        if fwd_a >= 0:
-                                            fwd_physical_a = pl.cast(fwd_a, pl.INDEX)
-                                            fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane, 0], [fwd_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                        if fwd_b >= 0:
-                                            fwd_physical_b = pl.cast(fwd_b, pl.INDEX)
-                                            fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane + 1, 0], [fwd_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                            for fwc_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                                fwc_cast_row0 = fwc_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                                fwc_raw_chunk = pl.tile.slice(fwc_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwc_cast_row0, 0])
-                                fwc_signed = pl.reinterpret_view(fwc_raw_chunk, pl.INT8)
-                                fwc_packed = pl.reinterpret_view(fwc_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                                fwc_codes = fwc_packed[:, :HEAD_DIM]
-                                fwc_values_fp32 = pl.cast(fwc_codes, pl.FP32)
-                                fwc_values = pl.cast(fwc_values_fp32, pl.BF16, mode='rint')
-                                fwc_scale_words = pl.reinterpret_view(fwc_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                                fwc_scale_flat = pl.tile.reshape(fwc_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                                fwc_value_flat = pl.tile.reshape(fwc_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                                fwc_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                                with pl.reg_scope():
-                                    fwc_all_r14 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                    for fwc_row_r14 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                        for fwc_chunk_r14 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                            fwc_scale_offset_r14 = fwc_row_r14 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                            fwc_scale_offset_r14 = fwc_scale_offset_r14 + fwc_chunk_r14 * SPARSE_VF_WINDOW_SCALE_TILE
-                                            fwc_groups_r14 = pl.reg.load(fwc_scale_flat, fwc_scale_offset_r14, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                            fwc_factor_bits_r14 = pl.reg.group_broadcast(fwc_groups_r14, lanes=SPARSE_VF_REG_TILE)
-                                            fwc_factor_r14 = pl.reg.interpret_cast(fwc_factor_bits_r14, dtype=pl.BF16)
-                                            fwc_value_offset_r14 = fwc_row_r14 * HEAD_DIM + fwc_chunk_r14 * SPARSE_VF_REG_TILE
-                                            fwc_value_r14 = pl.reg.load(fwc_value_flat, fwc_value_offset_r14, lanes=SPARSE_VF_REG_TILE)
-                                            fwc_scaled_r14 = pl.reg.mul(fwc_value_r14, fwc_factor_r14, fwc_all_r14)
-                                            fwc_target_row_r14 = 0 + fwc_cast_row0 + fwc_row_r14
-                                            fwc_target_offset_r14 = fwc_target_row_r14 * HEAD_DIM + fwc_chunk_r14 * SPARSE_VF_REG_TILE
-                                            _fwc_write_r14 = pl.reg.store(fwc_kv_flat, fwc_target_offset_r14, fwc_scaled_r14, fwc_all_r14)
-                            for fwd_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                                fwd_cast_row0 = fwd_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                                fwd_raw_chunk = pl.tile.slice(fwd_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwd_cast_row0, 0])
-                                fwd_signed = pl.reinterpret_view(fwd_raw_chunk, pl.INT8)
-                                fwd_packed = pl.reinterpret_view(fwd_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                                fwd_codes = fwd_packed[:, :HEAD_DIM]
-                                fwd_values_fp32 = pl.cast(fwd_codes, pl.FP32)
-                                fwd_values = pl.cast(fwd_values_fp32, pl.BF16, mode='rint')
-                                fwd_scale_words = pl.reinterpret_view(fwd_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                                fwd_scale_flat = pl.tile.reshape(fwd_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                                fwd_value_flat = pl.tile.reshape(fwd_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                                fwd_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                                with pl.reg_scope():
-                                    fwd_all_r15 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                    for fwd_row_r15 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                        for fwd_chunk_r15 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                            fwd_scale_offset_r15 = fwd_row_r15 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                            fwd_scale_offset_r15 = fwd_scale_offset_r15 + fwd_chunk_r15 * SPARSE_VF_WINDOW_SCALE_TILE
-                                            fwd_groups_r15 = pl.reg.load(fwd_scale_flat, fwd_scale_offset_r15, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                            fwd_factor_bits_r15 = pl.reg.group_broadcast(fwd_groups_r15, lanes=SPARSE_VF_REG_TILE)
-                                            fwd_factor_r15 = pl.reg.interpret_cast(fwd_factor_bits_r15, dtype=pl.BF16)
-                                            fwd_value_offset_r15 = fwd_row_r15 * HEAD_DIM + fwd_chunk_r15 * SPARSE_VF_REG_TILE
-                                            fwd_value_r15 = pl.reg.load(fwd_value_flat, fwd_value_offset_r15, lanes=SPARSE_VF_REG_TILE)
-                                            fwd_scaled_r15 = pl.reg.mul(fwd_value_r15, fwd_factor_r15, fwd_all_r15)
-                                            fwd_target_row_r15 = 16 + fwd_cast_row0 + fwd_row_r15
-                                            fwd_target_offset_r15 = fwd_target_row_r15 * HEAD_DIM + fwd_chunk_r15 * SPARSE_VF_REG_TILE
-                                            _fwd_write_r15 = pl.reg.store(fwd_kv_flat, fwd_target_offset_r15, fwd_scaled_r15, fwd_all_r15)
-                            pl.system.tpush_to_aic(kv_chunk, split=1, id=1)
-                        else:
-                            ids_fca = pl.tile.load(compressed_indices, [token, first_key_base - WINDOW_KEYS + 0], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                            ids_fcb = pl.tile.load(compressed_indices, [token, first_key_base - WINDOW_KEYS + 16], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                            fca_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                            for fca_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fca_a = pl.tile.read(ids_fca, [0, fca_lane])
-                                fca_b = pl.tile.read(ids_fca, [0, fca_lane + 1])
-                                fca_lower = pl.min(fca_a, fca_b)
-                                fca_upper = pl.max(fca_a, fca_b)
-                                fca_pair = pl.cast(0, pl.INT32)
-                                if fca_lower >= 0:
-                                    if fca_upper == fca_lower + 1:
-                                        fca_pair = pl.cast(1, pl.INT32)
-                                if fca_pair != 0:
-                                    fca_physical = pl.cast(fca_lower, pl.INDEX)
-                                    fca_raw = pl.tile.gather_row(fca_raw, compressed_flat, [fca_lane, 0], [fca_physical, 0], [2, COMPRESSED_CACHE_BYTES])
-                                else:
-                                    if fca_a >= 0:
-                                        fca_physical_a = pl.cast(fca_a, pl.INDEX)
-                                        fca_raw = pl.tile.gather_row(fca_raw, compressed_flat, [fca_lane, 0], [fca_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                    if fca_b >= 0:
-                                        fca_physical_b = pl.cast(fca_b, pl.INDEX)
-                                        fca_raw = pl.tile.gather_row(fca_raw, compressed_flat, [fca_lane + 1, 0], [fca_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            fcb_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                            for fcb_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fcb_a = pl.tile.read(ids_fcb, [0, fcb_lane])
-                                fcb_b = pl.tile.read(ids_fcb, [0, fcb_lane + 1])
-                                fcb_lower = pl.min(fcb_a, fcb_b)
-                                fcb_upper = pl.max(fcb_a, fcb_b)
-                                fcb_pair = pl.cast(0, pl.INT32)
-                                if fcb_lower >= 0:
-                                    if fcb_upper == fcb_lower + 1:
-                                        fcb_pair = pl.cast(1, pl.INT32)
-                                if fcb_pair != 0:
-                                    fcb_physical = pl.cast(fcb_lower, pl.INDEX)
-                                    fcb_raw = pl.tile.gather_row(fcb_raw, compressed_flat, [fcb_lane, 0], [fcb_physical, 0], [2, COMPRESSED_CACHE_BYTES])
-                                else:
-                                    if fcb_a >= 0:
-                                        fcb_physical_a = pl.cast(fcb_a, pl.INDEX)
-                                        fcb_raw = pl.tile.gather_row(fcb_raw, compressed_flat, [fcb_lane, 0], [fcb_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                    if fcb_b >= 0:
-                                        fcb_physical_b = pl.cast(fcb_b, pl.INDEX)
-                                        fcb_raw = pl.tile.gather_row(fcb_raw, compressed_flat, [fcb_lane + 1, 0], [fcb_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            for fca_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                                fca_cast_row0 = fca_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                                fca_raw_chunk = pl.tile.slice(fca_raw, [SPARSE_VF_FUSED_SCALE_TILE, COMPRESSED_CACHE_BYTES], [fca_cast_row0, 0])
-                                fca_packed = pl.reinterpret_view(fca_raw_chunk, pl.FP4E2M1X2)
-                                fca_codes = fca_packed[:, :SPARSE_VF_HALF_DIM]
-                                fca_values = pl.cast(fca_codes, pl.BF16)
-                                fca_scale_words = pl.reinterpret_view(fca_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                                fca_scale_flat = pl.tile.reshape(fca_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                                fca_value_flat = pl.tile.reshape(fca_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                                fca_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                                with pl.reg_scope():
-                                    fca_all_r16 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                    for fca_row_r16 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                        for fca_chunk_r16 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                            fca_scale_offset_r16 = fca_row_r16 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                            fca_scale_offset_r16 = fca_scale_offset_r16 + fca_chunk_r16 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                            fca_groups_r16 = pl.reg.load(fca_scale_flat, fca_scale_offset_r16, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                            fca_factor_bits_r16 = pl.reg.group_broadcast(fca_groups_r16, lanes=SPARSE_VF_REG_TILE)
-                                            fca_factor_r16 = pl.reg.interpret_cast(fca_factor_bits_r16, dtype=pl.BF16)
-                                            fca_value_offset_r16 = fca_row_r16 * HEAD_DIM + fca_chunk_r16 * SPARSE_VF_REG_TILE
-                                            fca_value_r16 = pl.reg.load(fca_value_flat, fca_value_offset_r16, lanes=SPARSE_VF_REG_TILE)
-                                            fca_scaled_r16 = pl.reg.mul(fca_value_r16, fca_factor_r16, fca_all_r16)
-                                            fca_target_row_r16 = 0 + fca_cast_row0 + fca_row_r16
-                                            fca_target_offset_r16 = fca_target_row_r16 * HEAD_DIM + fca_chunk_r16 * SPARSE_VF_REG_TILE
-                                            _fca_write_r16 = pl.reg.store(fca_kv_flat, fca_target_offset_r16, fca_scaled_r16, fca_all_r16)
-                            ids_fcc = pl.tile.load(compressed_indices, [token, first_key_base - WINDOW_KEYS + 64], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                            fcc_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                            for fcc_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fcc_a = pl.tile.read(ids_fcc, [0, fcc_lane])
-                                fcc_b = pl.tile.read(ids_fcc, [0, fcc_lane + 1])
-                                fcc_lower = pl.min(fcc_a, fcc_b)
-                                fcc_upper = pl.max(fcc_a, fcc_b)
-                                fcc_pair = pl.cast(0, pl.INT32)
-                                if fcc_lower >= 0:
-                                    if fcc_upper == fcc_lower + 1:
-                                        fcc_pair = pl.cast(1, pl.INT32)
-                                if fcc_pair != 0:
-                                    fcc_physical = pl.cast(fcc_lower, pl.INDEX)
-                                    fcc_raw = pl.tile.gather_row(fcc_raw, compressed_flat, [fcc_lane, 0], [fcc_physical, 0], [2, COMPRESSED_CACHE_BYTES])
-                                else:
-                                    if fcc_a >= 0:
-                                        fcc_physical_a = pl.cast(fcc_a, pl.INDEX)
-                                        fcc_raw = pl.tile.gather_row(fcc_raw, compressed_flat, [fcc_lane, 0], [fcc_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                    if fcc_b >= 0:
-                                        fcc_physical_b = pl.cast(fcc_b, pl.INDEX)
-                                        fcc_raw = pl.tile.gather_row(fcc_raw, compressed_flat, [fcc_lane + 1, 0], [fcc_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            for fcb_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                                fcb_cast_row0 = fcb_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                                fcb_raw_chunk = pl.tile.slice(fcb_raw, [SPARSE_VF_FUSED_SCALE_TILE, COMPRESSED_CACHE_BYTES], [fcb_cast_row0, 0])
-                                fcb_packed = pl.reinterpret_view(fcb_raw_chunk, pl.FP4E2M1X2)
-                                fcb_codes = fcb_packed[:, :SPARSE_VF_HALF_DIM]
-                                fcb_values = pl.cast(fcb_codes, pl.BF16)
-                                fcb_scale_words = pl.reinterpret_view(fcb_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                                fcb_scale_flat = pl.tile.reshape(fcb_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                                fcb_value_flat = pl.tile.reshape(fcb_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                                fcb_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                                with pl.reg_scope():
-                                    fcb_all_r17 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                    for fcb_row_r17 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                        for fcb_chunk_r17 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                            fcb_scale_offset_r17 = fcb_row_r17 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                            fcb_scale_offset_r17 = fcb_scale_offset_r17 + fcb_chunk_r17 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                            fcb_groups_r17 = pl.reg.load(fcb_scale_flat, fcb_scale_offset_r17, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                            fcb_factor_bits_r17 = pl.reg.group_broadcast(fcb_groups_r17, lanes=SPARSE_VF_REG_TILE)
-                                            fcb_factor_r17 = pl.reg.interpret_cast(fcb_factor_bits_r17, dtype=pl.BF16)
-                                            fcb_value_offset_r17 = fcb_row_r17 * HEAD_DIM + fcb_chunk_r17 * SPARSE_VF_REG_TILE
-                                            fcb_value_r17 = pl.reg.load(fcb_value_flat, fcb_value_offset_r17, lanes=SPARSE_VF_REG_TILE)
-                                            fcb_scaled_r17 = pl.reg.mul(fcb_value_r17, fcb_factor_r17, fcb_all_r17)
-                                            fcb_target_row_r17 = 16 + fcb_cast_row0 + fcb_row_r17
-                                            fcb_target_offset_r17 = fcb_target_row_r17 * HEAD_DIM + fcb_chunk_r17 * SPARSE_VF_REG_TILE
-                                            _fcb_write_r17 = pl.reg.store(fcb_kv_flat, fcb_target_offset_r17, fcb_scaled_r17, fcb_all_r17)
-                            pl.system.tpush_to_aic(kv_chunk, split=1, id=1)
-                            kv_chunk = pl.tile.create([SPARSE_VF_KEY_TILE // 4, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                            ids_fcd = pl.tile.load(compressed_indices, [token, first_key_base - WINDOW_KEYS + 80], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                            fcd_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                            for fcd_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fcd_a = pl.tile.read(ids_fcd, [0, fcd_lane])
-                                fcd_b = pl.tile.read(ids_fcd, [0, fcd_lane + 1])
-                                fcd_lower = pl.min(fcd_a, fcd_b)
-                                fcd_upper = pl.max(fcd_a, fcd_b)
-                                fcd_pair = pl.cast(0, pl.INT32)
-                                if fcd_lower >= 0:
-                                    if fcd_upper == fcd_lower + 1:
-                                        fcd_pair = pl.cast(1, pl.INT32)
-                                if fcd_pair != 0:
-                                    fcd_physical = pl.cast(fcd_lower, pl.INDEX)
-                                    fcd_raw = pl.tile.gather_row(fcd_raw, compressed_flat, [fcd_lane, 0], [fcd_physical, 0], [2, COMPRESSED_CACHE_BYTES])
-                                else:
-                                    if fcd_a >= 0:
-                                        fcd_physical_a = pl.cast(fcd_a, pl.INDEX)
-                                        fcd_raw = pl.tile.gather_row(fcd_raw, compressed_flat, [fcd_lane, 0], [fcd_physical_a, 0], [1, COMPRESSED_CACHE_BYTES])
-                                    if fcd_b >= 0:
-                                        fcd_physical_b = pl.cast(fcd_b, pl.INDEX)
-                                        fcd_raw = pl.tile.gather_row(fcd_raw, compressed_flat, [fcd_lane + 1, 0], [fcd_physical_b, 0], [1, COMPRESSED_CACHE_BYTES])
-                            for fcc_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                                fcc_cast_row0 = fcc_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                                fcc_raw_chunk = pl.tile.slice(fcc_raw, [SPARSE_VF_FUSED_SCALE_TILE, COMPRESSED_CACHE_BYTES], [fcc_cast_row0, 0])
-                                fcc_packed = pl.reinterpret_view(fcc_raw_chunk, pl.FP4E2M1X2)
-                                fcc_codes = fcc_packed[:, :SPARSE_VF_HALF_DIM]
-                                fcc_values = pl.cast(fcc_codes, pl.BF16)
-                                fcc_scale_words = pl.reinterpret_view(fcc_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                                fcc_scale_flat = pl.tile.reshape(fcc_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                                fcc_value_flat = pl.tile.reshape(fcc_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                                fcc_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                                with pl.reg_scope():
-                                    fcc_all_r18 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                    for fcc_row_r18 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                        for fcc_chunk_r18 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                            fcc_scale_offset_r18 = fcc_row_r18 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                            fcc_scale_offset_r18 = fcc_scale_offset_r18 + fcc_chunk_r18 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                            fcc_groups_r18 = pl.reg.load(fcc_scale_flat, fcc_scale_offset_r18, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                            fcc_factor_bits_r18 = pl.reg.group_broadcast(fcc_groups_r18, lanes=SPARSE_VF_REG_TILE)
-                                            fcc_factor_r18 = pl.reg.interpret_cast(fcc_factor_bits_r18, dtype=pl.BF16)
-                                            fcc_value_offset_r18 = fcc_row_r18 * HEAD_DIM + fcc_chunk_r18 * SPARSE_VF_REG_TILE
-                                            fcc_value_r18 = pl.reg.load(fcc_value_flat, fcc_value_offset_r18, lanes=SPARSE_VF_REG_TILE)
-                                            fcc_scaled_r18 = pl.reg.mul(fcc_value_r18, fcc_factor_r18, fcc_all_r18)
-                                            fcc_target_row_r18 = 0 + fcc_cast_row0 + fcc_row_r18
-                                            fcc_target_offset_r18 = fcc_target_row_r18 * HEAD_DIM + fcc_chunk_r18 * SPARSE_VF_REG_TILE
-                                            _fcc_write_r18 = pl.reg.store(fcc_kv_flat, fcc_target_offset_r18, fcc_scaled_r18, fcc_all_r18)
-                            for fcd_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                                fcd_cast_row0 = fcd_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                                fcd_raw_chunk = pl.tile.slice(fcd_raw, [SPARSE_VF_FUSED_SCALE_TILE, COMPRESSED_CACHE_BYTES], [fcd_cast_row0, 0])
-                                fcd_packed = pl.reinterpret_view(fcd_raw_chunk, pl.FP4E2M1X2)
-                                fcd_codes = fcd_packed[:, :SPARSE_VF_HALF_DIM]
-                                fcd_values = pl.cast(fcd_codes, pl.BF16)
-                                fcd_scale_words = pl.reinterpret_view(fcd_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_COMPRESSED_HALFWORDS])
-                                fcd_scale_flat = pl.tile.reshape(fcd_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_COMPRESSED_HALFWORDS])
-                                fcd_value_flat = pl.tile.reshape(fcd_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                                fcd_kv_flat = pl.tile.reshape(kv_chunk, [SPARSE_VF_KEY_TILE // 4 * HEAD_DIM])
-                                with pl.reg_scope():
-                                    fcd_all_r19 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                    for fcd_row_r19 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                        for fcd_chunk_r19 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                            fcd_scale_offset_r19 = fcd_row_r19 * SPARSE_VF_COMPRESSED_HALFWORDS + SPARSE_VF_COMPRESSED_SCALE_OFFSET
-                                            fcd_scale_offset_r19 = fcd_scale_offset_r19 + fcd_chunk_r19 * SPARSE_VF_COMPRESSED_SCALE_TILE
-                                            fcd_groups_r19 = pl.reg.load(fcd_scale_flat, fcd_scale_offset_r19, lanes=SPARSE_VF_COMPRESSED_SCALE_TILE)
-                                            fcd_factor_bits_r19 = pl.reg.group_broadcast(fcd_groups_r19, lanes=SPARSE_VF_REG_TILE)
-                                            fcd_factor_r19 = pl.reg.interpret_cast(fcd_factor_bits_r19, dtype=pl.BF16)
-                                            fcd_value_offset_r19 = fcd_row_r19 * HEAD_DIM + fcd_chunk_r19 * SPARSE_VF_REG_TILE
-                                            fcd_value_r19 = pl.reg.load(fcd_value_flat, fcd_value_offset_r19, lanes=SPARSE_VF_REG_TILE)
-                                            fcd_scaled_r19 = pl.reg.mul(fcd_value_r19, fcd_factor_r19, fcd_all_r19)
-                                            fcd_target_row_r19 = 16 + fcd_cast_row0 + fcd_row_r19
-                                            fcd_target_offset_r19 = fcd_target_row_r19 * HEAD_DIM + fcd_chunk_r19 * SPARSE_VF_REG_TILE
-                                            _fcd_write_r19 = pl.reg.store(fcd_kv_flat, fcd_target_offset_r19, fcd_scaled_r19, fcd_all_r19)
-                            pl.system.tpush_to_aic(kv_chunk, split=1, id=1)
-                    else:
-                        kv_half = pl.tile.create([SPARSE_VF_KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, target_memory=pl.MemorySpace.Vec)
-                        first_key_base = column + aiv_id * (SPARSE_VF_KEY_TILE // 2)
-                        ids_fwa = pl.tile.load(window_indices, [token, first_key_base + 0], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        ids_fwb = pl.tile.load(window_indices, [token, first_key_base + 16], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fwa_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        fwa_first = pl.tile.read(ids_fwa, [0, 0])
-                        fwa_contiguous = pl.cast(0, pl.INT32)
-                        if fwa_first >= 0:
-                            fwa_contiguous = pl.cast(1, pl.INT32)
-                            for fwa_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                fwa_check_row = pl.tile.read(ids_fwa, [0, fwa_check_lane])
-                                if fwa_check_row != fwa_first + fwa_check_lane:
-                                    fwa_contiguous = pl.cast(0, pl.INT32)
-                        if fwa_contiguous != 0:
-                            fwa_start = pl.cast(fwa_first, pl.INDEX)
-                            fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [0, 0], [fwa_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                        else:
-                            for fwa_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fwa_a = pl.tile.read(ids_fwa, [0, fwa_lane])
-                                fwa_b = pl.tile.read(ids_fwa, [0, fwa_lane + 1])
-                                fwa_lower = pl.min(fwa_a, fwa_b)
-                                fwa_upper = pl.max(fwa_a, fwa_b)
-                                fwa_pair = pl.cast(0, pl.INT32)
-                                if fwa_lower >= 0:
-                                    if fwa_upper == fwa_lower + 1:
-                                        fwa_pair = pl.cast(1, pl.INT32)
-                                if fwa_pair != 0:
-                                    fwa_physical = pl.cast(fwa_lower, pl.INDEX)
-                                    fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane, 0], [fwa_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                else:
-                                    if fwa_a >= 0:
-                                        fwa_physical_a = pl.cast(fwa_a, pl.INDEX)
-                                        fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane, 0], [fwa_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                    if fwa_b >= 0:
-                                        fwa_physical_b = pl.cast(fwa_b, pl.INDEX)
-                                        fwa_raw = pl.tile.gather_row(fwa_raw, window_flat, [fwa_lane + 1, 0], [fwa_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        fwb_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        fwb_first = pl.tile.read(ids_fwb, [0, 0])
-                        fwb_contiguous = pl.cast(0, pl.INT32)
-                        if fwb_first >= 0:
-                            fwb_contiguous = pl.cast(1, pl.INT32)
-                            for fwb_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                fwb_check_row = pl.tile.read(ids_fwb, [0, fwb_check_lane])
-                                if fwb_check_row != fwb_first + fwb_check_lane:
-                                    fwb_contiguous = pl.cast(0, pl.INT32)
-                        if fwb_contiguous != 0:
-                            fwb_start = pl.cast(fwb_first, pl.INDEX)
-                            fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [0, 0], [fwb_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                        else:
-                            for fwb_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fwb_a = pl.tile.read(ids_fwb, [0, fwb_lane])
-                                fwb_b = pl.tile.read(ids_fwb, [0, fwb_lane + 1])
-                                fwb_lower = pl.min(fwb_a, fwb_b)
-                                fwb_upper = pl.max(fwb_a, fwb_b)
-                                fwb_pair = pl.cast(0, pl.INT32)
-                                if fwb_lower >= 0:
-                                    if fwb_upper == fwb_lower + 1:
-                                        fwb_pair = pl.cast(1, pl.INT32)
-                                if fwb_pair != 0:
-                                    fwb_physical = pl.cast(fwb_lower, pl.INDEX)
-                                    fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane, 0], [fwb_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                else:
-                                    if fwb_a >= 0:
-                                        fwb_physical_a = pl.cast(fwb_a, pl.INDEX)
-                                        fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane, 0], [fwb_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                    if fwb_b >= 0:
-                                        fwb_physical_b = pl.cast(fwb_b, pl.INDEX)
-                                        fwb_raw = pl.tile.gather_row(fwb_raw, window_flat, [fwb_lane + 1, 0], [fwb_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        for fwa_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fwa_cast_row0 = fwa_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fwa_raw_chunk = pl.tile.slice(fwa_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwa_cast_row0, 0])
-                            fwa_signed = pl.reinterpret_view(fwa_raw_chunk, pl.INT8)
-                            fwa_packed = pl.reinterpret_view(fwa_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                            fwa_codes = fwa_packed[:, :HEAD_DIM]
-                            fwa_values_fp32 = pl.cast(fwa_codes, pl.FP32)
-                            fwa_values = pl.cast(fwa_values_fp32, pl.BF16, mode='rint')
-                            fwa_scale_words = pl.reinterpret_view(fwa_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                            fwa_scale_flat = pl.tile.reshape(fwa_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                            fwa_value_flat = pl.tile.reshape(fwa_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fwa_kv_flat = pl.tile.reshape(kv_half, [SPARSE_VF_KEY_TILE // 2 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fwa_all_r20 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fwa_row_r20 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fwa_chunk_r20 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fwa_scale_offset_r20 = fwa_row_r20 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                        fwa_scale_offset_r20 = fwa_scale_offset_r20 + fwa_chunk_r20 * SPARSE_VF_WINDOW_SCALE_TILE
-                                        fwa_groups_r20 = pl.reg.load(fwa_scale_flat, fwa_scale_offset_r20, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                        fwa_factor_bits_r20 = pl.reg.group_broadcast(fwa_groups_r20, lanes=SPARSE_VF_REG_TILE)
-                                        fwa_factor_r20 = pl.reg.interpret_cast(fwa_factor_bits_r20, dtype=pl.BF16)
-                                        fwa_value_offset_r20 = fwa_row_r20 * HEAD_DIM + fwa_chunk_r20 * SPARSE_VF_REG_TILE
-                                        fwa_value_r20 = pl.reg.load(fwa_value_flat, fwa_value_offset_r20, lanes=SPARSE_VF_REG_TILE)
-                                        fwa_scaled_r20 = pl.reg.mul(fwa_value_r20, fwa_factor_r20, fwa_all_r20)
-                                        fwa_target_row_r20 = 0 + fwa_cast_row0 + fwa_row_r20
-                                        fwa_target_offset_r20 = fwa_target_row_r20 * HEAD_DIM + fwa_chunk_r20 * SPARSE_VF_REG_TILE
-                                        _fwa_write_r20 = pl.reg.store(fwa_kv_flat, fwa_target_offset_r20, fwa_scaled_r20, fwa_all_r20)
-                        ids_fwc = pl.tile.load(window_indices, [token, first_key_base + 32], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fwc_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        fwc_first = pl.tile.read(ids_fwc, [0, 0])
-                        fwc_contiguous = pl.cast(0, pl.INT32)
-                        if fwc_first >= 0:
-                            fwc_contiguous = pl.cast(1, pl.INT32)
-                            for fwc_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                fwc_check_row = pl.tile.read(ids_fwc, [0, fwc_check_lane])
-                                if fwc_check_row != fwc_first + fwc_check_lane:
-                                    fwc_contiguous = pl.cast(0, pl.INT32)
-                        if fwc_contiguous != 0:
-                            fwc_start = pl.cast(fwc_first, pl.INDEX)
-                            fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [0, 0], [fwc_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                        else:
-                            for fwc_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fwc_a = pl.tile.read(ids_fwc, [0, fwc_lane])
-                                fwc_b = pl.tile.read(ids_fwc, [0, fwc_lane + 1])
-                                fwc_lower = pl.min(fwc_a, fwc_b)
-                                fwc_upper = pl.max(fwc_a, fwc_b)
-                                fwc_pair = pl.cast(0, pl.INT32)
-                                if fwc_lower >= 0:
-                                    if fwc_upper == fwc_lower + 1:
-                                        fwc_pair = pl.cast(1, pl.INT32)
-                                if fwc_pair != 0:
-                                    fwc_physical = pl.cast(fwc_lower, pl.INDEX)
-                                    fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane, 0], [fwc_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                else:
-                                    if fwc_a >= 0:
-                                        fwc_physical_a = pl.cast(fwc_a, pl.INDEX)
-                                        fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane, 0], [fwc_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                    if fwc_b >= 0:
-                                        fwc_physical_b = pl.cast(fwc_b, pl.INDEX)
-                                        fwc_raw = pl.tile.gather_row(fwc_raw, window_flat, [fwc_lane + 1, 0], [fwc_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        for fwb_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fwb_cast_row0 = fwb_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fwb_raw_chunk = pl.tile.slice(fwb_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwb_cast_row0, 0])
-                            fwb_signed = pl.reinterpret_view(fwb_raw_chunk, pl.INT8)
-                            fwb_packed = pl.reinterpret_view(fwb_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                            fwb_codes = fwb_packed[:, :HEAD_DIM]
-                            fwb_values_fp32 = pl.cast(fwb_codes, pl.FP32)
-                            fwb_values = pl.cast(fwb_values_fp32, pl.BF16, mode='rint')
-                            fwb_scale_words = pl.reinterpret_view(fwb_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                            fwb_scale_flat = pl.tile.reshape(fwb_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                            fwb_value_flat = pl.tile.reshape(fwb_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fwb_kv_flat = pl.tile.reshape(kv_half, [SPARSE_VF_KEY_TILE // 2 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fwb_all_r21 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fwb_row_r21 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fwb_chunk_r21 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fwb_scale_offset_r21 = fwb_row_r21 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                        fwb_scale_offset_r21 = fwb_scale_offset_r21 + fwb_chunk_r21 * SPARSE_VF_WINDOW_SCALE_TILE
-                                        fwb_groups_r21 = pl.reg.load(fwb_scale_flat, fwb_scale_offset_r21, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                        fwb_factor_bits_r21 = pl.reg.group_broadcast(fwb_groups_r21, lanes=SPARSE_VF_REG_TILE)
-                                        fwb_factor_r21 = pl.reg.interpret_cast(fwb_factor_bits_r21, dtype=pl.BF16)
-                                        fwb_value_offset_r21 = fwb_row_r21 * HEAD_DIM + fwb_chunk_r21 * SPARSE_VF_REG_TILE
-                                        fwb_value_r21 = pl.reg.load(fwb_value_flat, fwb_value_offset_r21, lanes=SPARSE_VF_REG_TILE)
-                                        fwb_scaled_r21 = pl.reg.mul(fwb_value_r21, fwb_factor_r21, fwb_all_r21)
-                                        fwb_target_row_r21 = 16 + fwb_cast_row0 + fwb_row_r21
-                                        fwb_target_offset_r21 = fwb_target_row_r21 * HEAD_DIM + fwb_chunk_r21 * SPARSE_VF_REG_TILE
-                                        _fwb_write_r21 = pl.reg.store(fwb_kv_flat, fwb_target_offset_r21, fwb_scaled_r21, fwb_all_r21)
-                        ids_fwd = pl.tile.load(window_indices, [token, first_key_base + 48], [1, SPARSE_VF_FUSED_GATHER_TILE])
-                        fwd_raw = pl.tile.full([SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
-                        fwd_first = pl.tile.read(ids_fwd, [0, 0])
-                        fwd_contiguous = pl.cast(0, pl.INT32)
-                        if fwd_first >= 0:
-                            fwd_contiguous = pl.cast(1, pl.INT32)
-                            for fwd_check_lane in pl.range(1, SPARSE_VF_FUSED_GATHER_TILE):
-                                fwd_check_row = pl.tile.read(ids_fwd, [0, fwd_check_lane])
-                                if fwd_check_row != fwd_first + fwd_check_lane:
-                                    fwd_contiguous = pl.cast(0, pl.INT32)
-                        if fwd_contiguous != 0:
-                            fwd_start = pl.cast(fwd_first, pl.INDEX)
-                            fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [0, 0], [fwd_start, 0], [SPARSE_VF_FUSED_GATHER_TILE, WINDOW_CACHE_BYTES])
-                        else:
-                            for fwd_lane in pl.range(0, SPARSE_VF_FUSED_GATHER_TILE, 2):
-                                fwd_a = pl.tile.read(ids_fwd, [0, fwd_lane])
-                                fwd_b = pl.tile.read(ids_fwd, [0, fwd_lane + 1])
-                                fwd_lower = pl.min(fwd_a, fwd_b)
-                                fwd_upper = pl.max(fwd_a, fwd_b)
-                                fwd_pair = pl.cast(0, pl.INT32)
-                                if fwd_lower >= 0:
-                                    if fwd_upper == fwd_lower + 1:
-                                        fwd_pair = pl.cast(1, pl.INT32)
-                                if fwd_pair != 0:
-                                    fwd_physical = pl.cast(fwd_lower, pl.INDEX)
-                                    fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane, 0], [fwd_physical, 0], [2, WINDOW_CACHE_BYTES])
-                                else:
-                                    if fwd_a >= 0:
-                                        fwd_physical_a = pl.cast(fwd_a, pl.INDEX)
-                                        fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane, 0], [fwd_physical_a, 0], [1, WINDOW_CACHE_BYTES])
-                                    if fwd_b >= 0:
-                                        fwd_physical_b = pl.cast(fwd_b, pl.INDEX)
-                                        fwd_raw = pl.tile.gather_row(fwd_raw, window_flat, [fwd_lane + 1, 0], [fwd_physical_b, 0], [1, WINDOW_CACHE_BYTES])
-                        for fwc_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fwc_cast_row0 = fwc_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fwc_raw_chunk = pl.tile.slice(fwc_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwc_cast_row0, 0])
-                            fwc_signed = pl.reinterpret_view(fwc_raw_chunk, pl.INT8)
-                            fwc_packed = pl.reinterpret_view(fwc_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                            fwc_codes = fwc_packed[:, :HEAD_DIM]
-                            fwc_values_fp32 = pl.cast(fwc_codes, pl.FP32)
-                            fwc_values = pl.cast(fwc_values_fp32, pl.BF16, mode='rint')
-                            fwc_scale_words = pl.reinterpret_view(fwc_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                            fwc_scale_flat = pl.tile.reshape(fwc_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                            fwc_value_flat = pl.tile.reshape(fwc_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fwc_kv_flat = pl.tile.reshape(kv_half, [SPARSE_VF_KEY_TILE // 2 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fwc_all_r22 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fwc_row_r22 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fwc_chunk_r22 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fwc_scale_offset_r22 = fwc_row_r22 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                        fwc_scale_offset_r22 = fwc_scale_offset_r22 + fwc_chunk_r22 * SPARSE_VF_WINDOW_SCALE_TILE
-                                        fwc_groups_r22 = pl.reg.load(fwc_scale_flat, fwc_scale_offset_r22, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                        fwc_factor_bits_r22 = pl.reg.group_broadcast(fwc_groups_r22, lanes=SPARSE_VF_REG_TILE)
-                                        fwc_factor_r22 = pl.reg.interpret_cast(fwc_factor_bits_r22, dtype=pl.BF16)
-                                        fwc_value_offset_r22 = fwc_row_r22 * HEAD_DIM + fwc_chunk_r22 * SPARSE_VF_REG_TILE
-                                        fwc_value_r22 = pl.reg.load(fwc_value_flat, fwc_value_offset_r22, lanes=SPARSE_VF_REG_TILE)
-                                        fwc_scaled_r22 = pl.reg.mul(fwc_value_r22, fwc_factor_r22, fwc_all_r22)
-                                        fwc_target_row_r22 = 32 + fwc_cast_row0 + fwc_row_r22
-                                        fwc_target_offset_r22 = fwc_target_row_r22 * HEAD_DIM + fwc_chunk_r22 * SPARSE_VF_REG_TILE
-                                        _fwc_write_r22 = pl.reg.store(fwc_kv_flat, fwc_target_offset_r22, fwc_scaled_r22, fwc_all_r22)
-                        for fwd_cast_chunk in pl.unroll(SPARSE_VF_FUSED_GATHER_TILE // SPARSE_VF_FUSED_SCALE_TILE):
-                            fwd_cast_row0 = fwd_cast_chunk * SPARSE_VF_FUSED_SCALE_TILE
-                            fwd_raw_chunk = pl.tile.slice(fwd_raw, [SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES], [fwd_cast_row0, 0])
-                            fwd_signed = pl.reinterpret_view(fwd_raw_chunk, pl.INT8)
-                            fwd_packed = pl.reinterpret_view(fwd_signed, pl.FP8E4M3FN, shape=[SPARSE_VF_FUSED_SCALE_TILE, WINDOW_CACHE_BYTES])
-                            fwd_codes = fwd_packed[:, :HEAD_DIM]
-                            fwd_values_fp32 = pl.cast(fwd_codes, pl.FP32)
-                            fwd_values = pl.cast(fwd_values_fp32, pl.BF16, mode='rint')
-                            fwd_scale_words = pl.reinterpret_view(fwd_raw_chunk, pl.UINT16, shape=[SPARSE_VF_FUSED_SCALE_TILE, SPARSE_VF_WINDOW_HALFWORDS])
-                            fwd_scale_flat = pl.tile.reshape(fwd_scale_words, [SPARSE_VF_FUSED_SCALE_TILE * SPARSE_VF_WINDOW_HALFWORDS])
-                            fwd_value_flat = pl.tile.reshape(fwd_values, [SPARSE_VF_FUSED_SCALE_TILE * HEAD_DIM])
-                            fwd_kv_flat = pl.tile.reshape(kv_half, [SPARSE_VF_KEY_TILE // 2 * HEAD_DIM])
-                            with pl.reg_scope():
-                                fwd_all_r23 = pl.reg.full_mask(lanes=SPARSE_VF_REG_TILE)
-                                for fwd_row_r23 in pl.hardware_loop(SPARSE_VF_FUSED_SCALE_TILE):
-                                    for fwd_chunk_r23 in pl.hardware_loop(HEAD_DIM // SPARSE_VF_REG_TILE):
-                                        fwd_scale_offset_r23 = fwd_row_r23 * SPARSE_VF_WINDOW_HALFWORDS + SPARSE_VF_WINDOW_SCALE_OFFSET
-                                        fwd_scale_offset_r23 = fwd_scale_offset_r23 + fwd_chunk_r23 * SPARSE_VF_WINDOW_SCALE_TILE
-                                        fwd_groups_r23 = pl.reg.load(fwd_scale_flat, fwd_scale_offset_r23, lanes=SPARSE_VF_WINDOW_SCALE_TILE)
-                                        fwd_factor_bits_r23 = pl.reg.group_broadcast(fwd_groups_r23, lanes=SPARSE_VF_REG_TILE)
-                                        fwd_factor_r23 = pl.reg.interpret_cast(fwd_factor_bits_r23, dtype=pl.BF16)
-                                        fwd_value_offset_r23 = fwd_row_r23 * HEAD_DIM + fwd_chunk_r23 * SPARSE_VF_REG_TILE
-                                        fwd_value_r23 = pl.reg.load(fwd_value_flat, fwd_value_offset_r23, lanes=SPARSE_VF_REG_TILE)
-                                        fwd_scaled_r23 = pl.reg.mul(fwd_value_r23, fwd_factor_r23, fwd_all_r23)
-                                        fwd_target_row_r23 = 48 + fwd_cast_row0 + fwd_row_r23
-                                        fwd_target_offset_r23 = fwd_target_row_r23 * HEAD_DIM + fwd_chunk_r23 * SPARSE_VF_REG_TILE
-                                        _fwd_write_r23 = pl.reg.store(fwd_kv_flat, fwd_target_offset_r23, fwd_scaled_r23, fwd_all_r23)
-                        pl.system.tpush_to_aic(kv_half, split=1, id=1)
-                correction_col = pl.reshape(correction, [SPARSE_VF_FUSED_AIV_HEAD_TILE, 1])
-                weighted_0 = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, split=1, id=3)
-                scaled_0 = pl.row_expand_mul(numerator_0, correction_col)
-                numerator_0 = pl.add(scaled_0, weighted_0)
-                pl.system.tfree_to_aic(weighted_0, id=3)
-                weighted_1 = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, split=1, id=3)
-                scaled_1 = pl.row_expand_mul(numerator_1, correction_col)
-                numerator_1 = pl.add(scaled_1, weighted_1)
-                pl.system.tfree_to_aic(weighted_1, id=3)
-                weighted_2 = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, split=1, id=3)
-                scaled_2 = pl.row_expand_mul(numerator_2, correction_col)
-                numerator_2 = pl.add(scaled_2, weighted_2)
-                pl.system.tfree_to_aic(weighted_2, id=3)
-                weighted_3 = pl.system.tpop_from_aic(shape=[SPARSE_VF_FUSED_AIV_HEAD_TILE, 128], dtype=pl.FP32, split=1, id=3)
-                scaled_3 = pl.row_expand_mul(numerator_3, correction_col)
-                numerator_3 = pl.add(scaled_3, weighted_3)
-                pl.system.tfree_to_aic(weighted_3, id=3)
-        lane_head = head + aiv_id * SPARSE_VF_FUSED_AIV_HEAD_TILE
-        remaining = SPARSE_VF_FUSED_HEAD_TILE - aiv_id * SPARSE_VF_FUSED_AIV_HEAD_TILE
-        valid_heads = pl.min(remaining, SPARSE_VF_FUSED_AIV_HEAD_TILE)
-        if valid_heads > 0:
-            sinks = pl.tile.load(sink_row, [0, lane_head], [1, SPARSE_VF_FUSED_AIV_HEAD_TILE], valid_shape=[1, valid_heads])
-            final_max = pl.maximum(maximum, sinks)
-            correction = pl.col_expand_expdif(maximum, final_max)
-            sink_weight = pl.col_expand_expdif(sinks, final_max)
-            corrected_total = pl.mul(denominator, correction)
-            total = pl.add(corrected_total, sink_weight)
-            ratio = pl.div(correction, total)
-            multiplier = pl.reshape(ratio, [SPARSE_VF_FUSED_AIV_HEAD_TILE, 1])
-            store_start = q0 + aiv_id * SPARSE_VF_FUSED_AIV_HEAD_TILE
-            normalized_0 = pl.row_expand_mul(numerator_0, multiplier)
-            result_0 = pl.cast(normalized_0, pl.BF16, mode='rint')
-            valid_result_0 = pl.tile.set_validshape(result_0, valid_heads, 128)
-            pl.tile.store(valid_result_0, [store_start, 0], oflat)
-            normalized_1 = pl.row_expand_mul(numerator_1, multiplier)
-            result_1 = pl.cast(normalized_1, pl.BF16, mode='rint')
-            valid_result_1 = pl.tile.set_validshape(result_1, valid_heads, 128)
-            pl.tile.store(valid_result_1, [store_start, 128], oflat)
-            normalized_2 = pl.row_expand_mul(numerator_2, multiplier)
-            result_2 = pl.cast(normalized_2, pl.BF16, mode='rint')
-            valid_result_2 = pl.tile.set_validshape(result_2, valid_heads, 128)
-            pl.tile.store(valid_result_2, [store_start, 256], oflat)
-            normalized_3 = pl.row_expand_mul(numerator_3, multiplier)
-            result_3 = pl.cast(normalized_3, pl.BF16, mode='rint')
-            valid_result_3 = pl.tile.set_validshape(result_3, valid_heads, 128)
-            pl.tile.store(valid_result_3, [store_start, 384], oflat)
-    return oflat
+            suffix = ordinal - planned_tiles
+            qindex = planned_queries + suffix // parts
+            part = suffix % parts
+            last = part == parts - 1
+    return qindex, part, last
 
 
-@pl.jit.incore(level=pl.Level.CORE_GROUP)
-def sparse_vf_fused_group(
-    qflat: pl.Tensor,
+@pl.jit.inline(auto_scope=False)
+def _sparse_signal_both(event: pl.Scalar[pl.INDEX], pipe: pl.constexpr):
+    pl.system.set_intra_block(pl.cast(event, pl.INT32), pipe=pipe)
+    pl.system.set_intra_block(pl.cast(event + SPARSE_AIV_BANK, pl.INT32), pipe=pipe)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_wait_both(event: pl.Scalar[pl.INDEX], pipe: pl.constexpr):
+    pl.system.wait_intra_block(pl.cast(event, pl.INT32), pipe=pipe)
+    pl.system.wait_intra_block(pl.cast(event + SPARSE_AIV_BANK, pl.INT32), pipe=pipe)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_l0a_panels(q_stage: pl.Scalar[pl.INDEX], p_stage: pl.Scalar[pl.INDEX]):
+    """Declare Q and P views of one four-slot L0A allocation."""
+    q: pl.Tile[[LOCAL_H, 64], pl.BF16, pl.MemRef("qk_pv_left", slots=4)[q_stage], pl.Mem.Left] = pl.tile.create(
+        [LOCAL_H, 64], pl.BF16, target_memory=pl.Mem.Left
+    )
+    p: pl.Tile[
+        [LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.MemRef("qk_pv_left", slots=4)[p_stage], pl.Mem.Left
+    ] = pl.tile.create([LOCAL_H, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Left)
+    return q, p
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_qk_extract(
+    q_wide: pl.Tile[[LOCAL_H, 384], pl.BF16, pl.Mem.Mat],
+    q_tail: pl.Tile[[LOCAL_H, 128], pl.BF16, pl.Mem.Mat],
+    key: pl.Tile[[HEAD_DIM, SPARSE_PART_TILE], pl.BF16, pl.Mem.Mat],
+    chunk: pl.Scalar[pl.INDEX],
+):
+    stage = chunk % 4
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage)
+    left, _p_unused = _sparse_l0a_panels(stage, (stage + 1) % 4)
+    if chunk < 6:
+        _left_wide = pl.tile.extract_into(left, q_wide, 0, pl.min(chunk, 5) * 64)
+    else:
+        _left_tail = pl.tile.extract_into(left, q_tail, 0, pl.max(chunk - 6, 0) * 64)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
+    # Two Right slots per phase fit the 64 KiB L0B without allocation aliasing.
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage % 2 + 4)
+    right: pl.Tile[
+        [64, SPARSE_PART_TILE], pl.BF16, pl.MemRef("sparse_right", slots=2)[stage % 2], pl.Mem.Right
+    ] = pl.tile.extract(key, chunk * 64, 0, [64, SPARSE_PART_TILE], target_memory=pl.Mem.Right)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage % 2 + 4)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage % 2 + 4)
+    return left, right
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_qk_release(chunk: pl.Scalar[pl.INDEX]):
+    stage = chunk % 4
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, stage)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, stage % 2 + 4)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_qk(
+    q_wide: pl.Tile[[LOCAL_H, 384], pl.BF16, pl.Mem.Mat],
+    q_tail: pl.Tile[[LOCAL_H, 128], pl.BF16, pl.Mem.Mat],
+    kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    score: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PART_TILE], pl.FP32, pl.Mem.Vec],
+    slot: pl.Scalar[pl.INDEX],
+):
+    """Issue QK with rotating L0 operand stages and one final FIX writeback."""
+    _sparse_wait_both(slot + SPARSE_FLAG_KV_READY, pl.PipeType.MTE1)
+    pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+    key = pl.tile.transpose_view(kv)
+    left, right = _sparse_qk_extract(q_wide, q_tail, key, 0)
+    acc: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.FP32, pl.MemRef("qk_acc"), pl.Mem.Acc] = pl.tile.matmul(
+        left, right, acc_phase=pl.AccPhase.Partial
+    )
+    _sparse_qk_release(0)
+    for chunk in pl.range(1, 7):
+        left, right = _sparse_qk_extract(q_wide, q_tail, key, chunk)
+        acc = pl.tile.matmul_acc(acc, left, right, acc_phase=pl.AccPhase.Partial)
+        _sparse_qk_release(chunk)
+    left, right = _sparse_qk_extract(q_wide, q_tail, key, 7)
+    acc = pl.tile.matmul_acc(acc, left, right, acc_phase=pl.AccPhase.Final)
+    _sparse_qk_release(7)
+    _sparse_wait_both(SPARSE_FLAG_SCORE_FREE, pl.PipeType.FIX)
+    pl.system.tpush_to_aiv(acc, split=1, dst=score, st_phase=pl.STPhase.Final)
+    _sparse_signal_both(SPARSE_FLAG_SCORE_READY, pl.PipeType.FIX)
+    pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_pv(
+    kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    p: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.Mem.Mat],
+    pv_lo: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    pv_hi: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    accum_lo: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    accum_hi: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    slot: pl.Scalar[pl.INDEX],
+    p_stage: pl.Scalar[pl.INDEX],
+    first: pl.Scalar[pl.BOOL],
+):
+    """Reuse one L0A P panel and issue one K=128 MMAD per 64-column PV panel."""
+    _sparse_wait_both(SPARSE_FLAG_P_READY, pl.PipeType.MTE1)
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, p_stage)
+    _q_unused, weights = _sparse_l0a_panels((p_stage + 1) % 4, p_stage)
+    _p_read = pl.tile.extract_into(weights, p, 0, 0)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, p_stage)
+    _sparse_signal_both(SPARSE_FLAG_P_FREE, pl.PipeType.MTE1)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, p_stage)
+    for chunk in pl.range(8):
+        stage = chunk % 4
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, stage % 2 + 6)
+        value: pl.Tile[
+            [SPARSE_PART_TILE, 64], pl.BF16, pl.MemRef("sparse_right", slots=2)[stage % 2], pl.Mem.Right
+        ] = pl.tile.extract(kv, 0, chunk * 64, [SPARSE_PART_TILE, 64], target_memory=pl.Mem.Right)
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage % 2 + 6)
+        if chunk == 7:
+            _sparse_signal_both(slot + SPARSE_FLAG_KV_FREE, pl.PipeType.MTE1)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage % 2 + 6)
+        lock = 14 + chunk
+        pl.system.get_buf(lock, pipe=pl.PipeType.M)
+        acc: pl.Tile[[LOCAL_H, 64], pl.FP32, pl.MemRef("pv_acc", slots=8)[chunk], pl.Mem.Acc] = (
+            pl.tile.matmul(weights, value)
+        )
+        pl.system.rls_buf(lock, pipe=pl.PipeType.M)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, stage % 2 + 6)
+        if chunk == 0:
+            _sparse_wait_both(SPARSE_FLAG_PV_FREE, pl.PipeType.FIX)
+        elif chunk == 4:
+            _sparse_wait_both(SPARSE_FLAG_PV_FREE + 1, pl.PipeType.FIX)
+        pl.system.get_buf(lock, pipe=pl.PipeType.FIX)
+        if chunk < 4:
+            if first:
+                pl.system.tpush_to_aiv(acc, split=1, dst=accum_lo, offset=[0, chunk * 64])
+            else:
+                pl.system.tpush_to_aiv(acc, split=1, dst=pv_lo, offset=[0, chunk * 64])
+        else:
+            if first:
+                pl.system.tpush_to_aiv(acc, split=1, dst=accum_hi, offset=[0, (chunk - 4) * 64])
+            else:
+                pl.system.tpush_to_aiv(acc, split=1, dst=pv_hi, offset=[0, (chunk - 4) * 64])
+        pl.system.rls_buf(lock, pipe=pl.PipeType.FIX)
+        if chunk == 3:
+            _sparse_signal_both(SPARSE_FLAG_PV_READY, pl.PipeType.FIX)
+        elif chunk == 7:
+            _sparse_signal_both(SPARSE_FLAG_PV_READY + 1, pl.PipeType.FIX)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, p_stage)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_prefetch_wide_query(
+    next_wide: pl.Tile[[LOCAL_H, 384], pl.BF16, pl.Mem.Mat],
+    query: pl.Tensor,
+    token: pl.Scalar[pl.INDEX],
+    next_slot: pl.Scalar[pl.INDEX],
+):
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, next_slot)
+    _prefetch = pl.tile.gather_row(next_wide, query, [0, 0], [token * LOCAL_H, 0], [LOCAL_H, 384])
+    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, next_slot)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_cube_body(
+    query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
+    plan: pl.Tensor[[SPARSE_PLAN_ROWS_DYN, SPARSE_PLAN_PACKET_TILE], pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
+    compact: pl.constexpr,
+    late_wide_prefetch: pl.constexpr,
+):
+    p: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_p"), pl.Mem.Mat] = pl.tile.create(
+        [LOCAL_H, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Mat
+    )
+    score: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PART_TILE], pl.FP32, pl.MemRef("compressed_score"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PART_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    pv_lo: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.MemRef("compressed_pv_lo"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    pv_hi: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.MemRef("compressed_pv_hi"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    accum_lo: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.MemRef("compressed_accum_lo"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    accum_hi: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.MemRef("compressed_accum_hi"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    begin, tiles, token_base, stride, queries = _sparse_work_plan(
+        num_tokens, worker, workers, balanced, parts
+    )
+    max_queries = (pl.cast(num_tokens, pl.INDEX) + workers - 1) // workers
+    count_cols = (max_queries + SPARSE_PLAN_PACKET_TILE - 1) // SPARSE_PLAN_PACKET_TILE * SPARSE_PLAN_PACKET_TILE
+    code_base = SPARSE_PLAN_HEADER + count_cols
+    plan_base = worker * (pl.tensor.dim(plan, 0) // workers)
+    planned_tiles = pl.cast(0, pl.INDEX)
+    planned_queries = pl.cast(0, pl.INDEX)
+    if compact:
+        pl.system.cacheinvalid()
+        pl.system.fence()
+        if pl.tensor.read(compressed_indices, [worker, INDEX_TOPK - 1]) < 0:
+            pl.system.wait_intra_block(SPARSE_FLAG_FINISH_ACK, pipe=pl.PipeType.S)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            _sparse_signal_both(SPARSE_FLAG_FINISH_READY, pl.PipeType.S)
+            planned_tiles = pl.cast(pl.tensor.read(plan, [plan_base, 0]), pl.INDEX)
+            planned_queries = pl.cast(pl.tensor.read(plan, [plan_base, 1]), pl.INDEX)
+            tiles = planned_tiles + (queries - planned_queries) * parts
+    if queries > 0:
+        cursor = pl.cast(0, pl.INDEX)
+        previous_first = pl.cast(False, pl.BOOL)
+        for event in pl.range(8):
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, event)
+        for ev in pl.range(3):
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, ev)
+        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+        for i in pl.range(SPARSE_KV_SLOTS):
+            _sparse_signal_both(i + SPARSE_FLAG_KV_FREE, pl.PipeType.MTE1)
+        _sparse_signal_both(SPARSE_FLAG_P_FREE, pl.PipeType.MTE1)
+        for qindex in pl.range(queries):
+            token = token_base + qindex * stride
+            first_part = pl.cast(0, pl.INDEX)
+            last_part = pl.cast(parts, pl.INDEX)
+            if qindex == 0:
+                first_part = begin % parts
+            if qindex + 1 == queries and (begin + tiles) % parts != 0:
+                last_part = (begin + tiles) % parts
+            if compact:
+                if qindex < planned_queries:
+                    packet = plan_base + (SPARSE_PLAN_HEADER + qindex) // SPARSE_PLAN_PACKET_TILE
+                    last_part = pl.cast(pl.tensor.read(plan, [packet, qindex % SPARSE_PLAN_PACKET_TILE]), pl.INDEX)
+                else:
+                    last_part = pl.cast(parts, pl.INDEX)
+            q_slot = qindex % 2
+            q_wide: pl.Tile[[LOCAL_H, 384], pl.BF16, pl.MemRef("q_wide", slots=2)[q_slot], pl.Mem.Mat] = (
+                pl.tile.create([LOCAL_H, 384], pl.BF16, target_memory=pl.Mem.Mat)
+            )
+            q_tail: pl.Tile[[LOCAL_H, 128], pl.BF16, pl.MemRef("q_tail"), pl.Mem.Mat] = pl.tile.create(
+                [LOCAL_H, 128], pl.BF16, target_memory=pl.Mem.Mat
+            )
+            if qindex == 0:
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, q_slot)
+                _load_wide = pl.tile.gather_row(q_wide, query, [0, 0], [token * LOCAL_H, 0], [LOCAL_H, 384])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, q_slot)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2)
+            _load_tail = pl.tile.gather_row(q_tail, query, [0, 0], [token * LOCAL_H, 384], [LOCAL_H, 128])
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2)
+            next_slot = (qindex + 1) % 2
+            next_wide: pl.Tile[
+                [LOCAL_H, 384], pl.BF16, pl.MemRef("q_wide", slots=2)[next_slot], pl.Mem.Mat
+            ] = pl.tile.create([LOCAL_H, 384], pl.BF16, target_memory=pl.Mem.Mat)
+            if not late_wide_prefetch:
+                if qindex + 1 < queries:
+                    _sparse_prefetch_wide_query(next_wide, query, token + stride, next_slot)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, q_slot)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2)
+            for part in pl.range(first_part, last_part):
+                ordinal = qindex * parts + part - begin % parts
+                if compact:
+                    ordinal = cursor
+                slot = ordinal % SPARSE_KV_SLOTS
+                kv: pl.Tile[
+                    [SPARSE_PART_TILE, HEAD_DIM],
+                    pl.BF16,
+                    pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[slot],
+                    pl.Mem.Mat,
+                ] = pl.tile.create([SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+                _sparse_qk(q_wide, q_tail, kv, score, slot)
+                if ordinal > 0:
+                    previous = (ordinal - 1) % SPARSE_KV_SLOTS
+                    previous_kv: pl.Tile[
+                        [SPARSE_PART_TILE, HEAD_DIM],
+                        pl.BF16,
+                        pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[previous],
+                        pl.Mem.Mat,
+                    ] = pl.tile.create([SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+                    is_first = ordinal == 1 or (begin + ordinal - 1) % parts == 0
+                    if compact:
+                        is_first = previous_first
+                    _sparse_pv(
+                        previous_kv,
+                        p,
+                        pv_lo,
+                        pv_hi,
+                        accum_lo,
+                        accum_hi,
+                        previous,
+                        (ordinal - 1) % 4,
+                        is_first,
+                    )
+                if compact:
+                    previous_first = part == first_part
+                    cursor = cursor + 1
+            # On balanced full-cluster work, let the AIV gather its indices before the next wide query DMA.
+            if late_wide_prefetch:
+                if qindex + 1 < queries:
+                    _sparse_prefetch_wide_query(next_wide, query, token + stride, next_slot)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, q_slot)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2)
+        last = (tiles - 1) % SPARSE_KV_SLOTS
+        last_kv: pl.Tile[
+            [SPARSE_PART_TILE, HEAD_DIM],
+            pl.BF16,
+            pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[last],
+            pl.Mem.Mat,
+        ] = pl.tile.create([SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+        drain_first = tiles == 1 or (begin + tiles - 1) % parts == 0
+        if compact:
+            drain_first = previous_first
+        _sparse_pv(last_kv, p, pv_lo, pv_hi, accum_lo, accum_hi, last, (tiles - 1) % 4, drain_first)
+        for event in pl.range(8):
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, event)
+        for ev in pl.range(3):
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, ev)
+        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+        _sparse_wait_both(SPARSE_FLAG_SCORE_FREE, pl.PipeType.FIX)
+        _sparse_wait_both(SPARSE_FLAG_PV_FREE, pl.PipeType.FIX)
+        _sparse_wait_both(SPARSE_FLAG_PV_FREE + 1, pl.PipeType.FIX)
+        _sparse_wait_both(SPARSE_FLAG_FINISH_ACK, pl.PipeType.MTE1)
+        _sparse_signal_both(SPARSE_FLAG_FINISH_READY, pl.PipeType.FIX)
+
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _sparse_compressed_cube(
+    query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
+    output: pl.Out[pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
+    plan: pl.Tensor[[SPARSE_PLAN_ROWS_DYN, SPARSE_PLAN_PACKET_TILE], pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
+    compact: pl.constexpr,
+    late_wide_prefetch: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True})
+    _sparse_cube_body(query, compressed_indices, plan, num_tokens, balanced, parts, compact, late_wide_prefetch)
+    return output
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _sparse_mxfp8_cube(
+    query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
+    output: pl.Out[pl.Tensor[[SPARSE_OUTPUT_ROWS_DYN, HEAD_DIM], pl.FP8E4M3FN]],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
+    plan: pl.Tensor[[SPARSE_PLAN_ROWS_DYN, SPARSE_PLAN_PACKET_TILE], pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
+    compact: pl.constexpr,
+    late_wide_prefetch: pl.constexpr,
+    whole_queries: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True})
+    schedule = balanced
+    if whole_queries:
+        schedule = pl.cast(0, pl.INT32)
+    _sparse_cube_body(query, compressed_indices, plan, num_tokens, schedule, parts, compact, late_wide_prefetch)
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_gather_raw(
+    cache: pl.Tensor,
+    indices: pl.Tensor,
+    raw: pl.Tile[[SPARSE_RAW_BUFFER_ROW_TILE, WINDOW_CACHE_BYTES], pl.UINT8, pl.Mem.Vec],
+    token: pl.Scalar[pl.INDEX],
+    key_offset: pl.Scalar[pl.INDEX],
+    raw_offset: pl.Scalar[pl.INDEX],
+    row_bytes: pl.constexpr,
+):
+    """Gather one 32-key half with the original strided DMA coalescing."""
+    raw_half = pl.tile.slice(raw, [SPARSE_GATHER_ROW_TILE, WINDOW_CACHE_BYTES], [raw_offset, 0])
+    first = pl.tensor.read(indices, [token, key_offset])
+    second = pl.tensor.read(indices, [token, key_offset + 1])
+    step = pl.cast(second, pl.INDEX) - pl.cast(first, pl.INDEX)
+    strided = first >= 0 and step > 0
+    i = pl.cast(2, pl.INDEX)
+    while i < 32 and strided:
+        index = pl.tensor.read(indices, [token, key_offset + i])
+        strided = pl.cast(index, pl.INDEX) == pl.cast(first, pl.INDEX) + i * step
+        i = i + 1
+    if strided:
+        source = pl.tensor.view(
+            cache, [32, row_bytes], offsets=[pl.cast(first, pl.INDEX), 0], steps=[step, 1]
+        )
+        _run = pl.tile.gather_row(raw_half, source, [0, 0], [0, 0], [32, row_bytes])
+    else:
+        for row in pl.range(0, 32, 2):
+            a = pl.tensor.read(indices, [token, key_offset + row])
+            b = pl.tensor.read(indices, [token, key_offset + row + 1])
+            lo = pl.min(a, b)
+            hi = pl.max(a, b)
+            if lo >= 0 and hi > lo:
+                source_pair = pl.tensor.view(
+                    cache,
+                    [2, row_bytes],
+                    offsets=[pl.cast(lo, pl.INDEX), 0],
+                    steps=[pl.cast(hi - lo, pl.INDEX), 1],
+                )
+                raw_pair = pl.tile.slice(raw_half, [2, WINDOW_CACHE_BYTES], [row, 0])
+                _pair = pl.tile.gather_row(raw_pair, source_pair, [0, 0], [0, 0], [2, row_bytes])
+            else:
+                if a >= 0:
+                    raw_a = pl.tile.slice(raw_half, [1, WINDOW_CACHE_BYTES], [row, 0])
+                    _a = pl.tile.gather_row(raw_a, cache, [0, 0], [pl.cast(a, pl.INDEX), 0], [1, row_bytes])
+                if b >= 0:
+                    raw_b = pl.tile.slice(raw_half, [1, WINDOW_CACHE_BYTES], [row + 1, 0])
+                    _b = pl.tile.gather_row(raw_b, cache, [0, 0], [pl.cast(b, pl.INDEX), 0], [1, row_bytes])
+    return raw
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_decode_chunk(
+    raw: pl.Tile[[SPARSE_RAW_BUFFER_ROW_TILE, WINDOW_CACHE_BYTES], pl.UINT8, pl.Mem.Vec],
+    ids: pl.Tile[[SPARSE_RAW_SLOTS, SPARSE_GATHER_ROW_TILE], pl.INT32, pl.Mem.Vec],
+    nz: pl.Tile[
+        [SPARSE_RAW_ROW_TILE, HEAD_DIM],
+        pl.BF16,
+        pl.Mem.Vec,
+        pl.TileView(
+            blayout=pl.TileLayout.col_major,
+            slayout=pl.TileLayout.row_major,
+            fractal=512,
+            compact=pl.CompactMode.row_plus_one,
+        ),
+    ],
+    key_offset: pl.Scalar[pl.INDEX],
+    raw_offset: pl.Scalar[pl.INDEX],
+    fp4: pl.constexpr,
+):
+    """Native packed-cache conversion into the padded NZ transfer tile."""
+    if fp4:
+        payload = pl.tile.reinterpret_view(raw, pl.FP4E2M1X2)
+        scale_base = HEAD_DIM // 4
+    else:
+        payload = pl.tile.reinterpret_view(pl.tile.reinterpret_view(raw, pl.INT8), pl.FP8E4M3FN)
+        scale_base = HEAD_DIM // 2
+    scale_flat = pl.tile.reshape(
+        pl.tile.reinterpret_view(raw, pl.UINT16), [SPARSE_RAW_BUFFER_ROW_TILE * WINDOW_CACHE_BYTES // 2]
+    )
+    id_words = pl.tile.reshape(pl.tile.reinterpret_view(ids, pl.UINT16), [SPARSE_RAW_BUFFER_ROW_TILE * 2])
+    with pl.reg_scope(auto_sync=False):
+        full = pl.reg.full_mask(lanes=128)
+        positions = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+        if fp4:
+            group_indices = pl.reg.shift_rights(positions, 4, full)
+        else:
+            group_indices = pl.reg.shift_rights(positions, 5, full)
+        for row in pl.hardware_loop(SPARSE_RAW_ROW_TILE):
+            sign_word = pl.reg.load(id_words, (key_offset + row) * 2 + 1, lanes=1)
+            sign_words = pl.reg.broadcast(sign_word, lanes=128, dtype=pl.UINT16)
+            valid = pl.reg.compares(sign_words, 0x8000, full, predicate="lt")
+            source = (raw_offset + row) * WINDOW_CACHE_BYTES
+            scale = (raw_offset + row) * (WINDOW_CACHE_BYTES // 2) + scale_base
+            if fp4:
+                # One aligned load covers all 32 scale words; vselr expands
+                # the four groups of eight scales entirely in registers.
+                scale_codes = pl.reg.load(scale_flat, scale, lanes=128)
+                for chunk in pl.unroll(4):
+                    destination = row * 16 + chunk * (SPARSE_RAW_ROW_TILE + 1) * 128
+                    packed = pl.reg.load(payload, source + chunk * 64, lanes=64)
+                    values = pl.reg.convert(packed, dtype=pl.BF16)
+                    scales = pl.reg.interpret_cast(
+                        pl.reg.gather_lanes(
+                            scale_codes, pl.reg.adds(group_indices, pl.cast(chunk * 8, pl.UINT16), full)
+                        ),
+                        dtype=pl.BF16,
+                    )
+                    scaled = pl.reg.mul(values, scales, valid)
+                    _write = pl.reg.store(nz, destination, scaled, full, block_stride=SPARSE_RAW_ROW_TILE + 1)
+            else:
+                # The FP8 scales occupy the last 16 words of the raw row.
+                # Load the aligned 128-word window ending at the row boundary.
+                scale_codes_fp8 = pl.reg.load(scale_flat, scale - 112, lanes=128)
+                for chunk in pl.hardware_loop(4):
+                    destination = row * 16 + chunk * (SPARSE_RAW_ROW_TILE + 1) * 128
+                    encoded = pl.reg.load(payload, source + chunk * 128, lanes=128)
+                    widened = pl.reg.convert(encoded, dtype=pl.FP32)
+                    # Keep both physical FP32 registers in one logical value so
+                    # PTOAS can combine their BF16 conversions before the NZ store.
+                    values = pl.reg.convert(widened, dtype=pl.BF16, rounding="R", saturate=False)
+                    scales = pl.reg.interpret_cast(
+                        pl.reg.gather_lanes(
+                            scale_codes_fp8,
+                            pl.reg.adds(group_indices, pl.cast(112 + chunk * 4, pl.UINT16), full),
+                        ),
+                        dtype=pl.BF16,
+                    )
+                    scaled = pl.reg.mul(values, scales, valid)
+                    _write = pl.reg.store(nz, destination, scaled, full, block_stride=SPARSE_RAW_ROW_TILE + 1)
+    return nz
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_online_softmax(
+    score: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PART_TILE], pl.FP32, pl.Mem.Vec],
+    ids: pl.Tile[[1, SPARSE_PART_TILE], pl.INT32, pl.Mem.Vec],
+    old_max: pl.Tile[[2, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    old_den: pl.Tile[[2, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    correction: pl.Tile[[2, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    state_slot: pl.Scalar[pl.INDEX],
+    alpha_slot: pl.Scalar[pl.INDEX],
+):
+    """Two register passes of the online softmax, with the original BF16 P boundary."""
+    weights: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PART_TILE],
+        pl.BF16,
+        pl.Mem.Vec,
+        pl.TileView(
+            blayout=pl.TileLayout.col_major,
+            slayout=pl.TileLayout.row_major,
+            fractal=512,
+            compact=pl.CompactMode.row_plus_one,
+        ),
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Vec)
+    maximum = old_max
+    denominator = old_den
+    ids_flat = pl.tile.reshape(ids, [SPARSE_PART_TILE])
+    scores = pl.tile.reshape(score, [SPARSE_LANE_HEAD_TILE * SPARSE_PART_TILE])
+    max_flat = pl.tile.reshape(maximum, [2 * SPARSE_LANE_HEAD_TILE])
+    den_flat = pl.tile.reshape(denominator, [2 * SPARSE_LANE_HEAD_TILE])
+    alpha_flat = pl.tile.reshape(correction, [2 * SPARSE_LANE_HEAD_TILE])
+    prior_max = pl.tile.reshape(old_max, [2 * SPARSE_LANE_HEAD_TILE])
+    prior_den = pl.tile.reshape(old_den, [2 * SPARSE_LANE_HEAD_TILE])
+    with pl.reg_scope(auto_sync=False):
+        # One selected state window; PTOAS folds this single-iteration loop.
+        for state_window in pl.hardware_loop(1):
+            state_offset = state_slot * SPARSE_LANE_HEAD_TILE
+            full = pl.reg.full_mask(lanes=SPARSE_PART_TILE)
+            heads = pl.reg.full_mask(lanes=SPARSE_LANE_HEAD_TILE)
+            valid = pl.reg.compares(pl.reg.load(ids_flat, 0, lanes=SPARSE_PART_TILE), 0, full, predicate="ge")
+            invalid = pl.reg.broadcast(-1e30, lanes=SPARSE_PART_TILE, dtype=pl.FP32)
+            old_m = pl.reg.load(prior_max, state_offset, lanes=SPARSE_LANE_HEAD_TILE)
+            old_l = pl.reg.load(prior_den, state_offset, lanes=SPARSE_LANE_HEAD_TILE)
+            pl.reg.mem_bar("VLD_VST")
+            for row in pl.hardware_loop(SPARSE_LANE_HEAD_TILE):
+                value = pl.reg.muls(
+                    pl.reg.load(scores, row * SPARSE_PART_TILE, lanes=SPARSE_PART_TILE), SCALE, full
+                )
+                value = pl.reg.select(valid, value, invalid)
+                row_max = pl.reg.reduce_max(value, full)
+                old = pl.reg.load(prior_max, state_offset + row, lanes=1)
+                next_max = pl.reg.maximum(row_max, old, pl.reg.full_mask(lanes=1))
+                _write_max = pl.reg.store(max_flat, state_offset + row, next_max)
+            pl.reg.mem_bar("VST_VLD")
+            next_m = pl.reg.load(max_flat, state_offset, lanes=SPARSE_LANE_HEAD_TILE)
+            alpha = pl.reg.expdif(old_m, next_m, heads)
+            _write_alpha = pl.reg.store(alpha_flat, alpha_slot * SPARSE_LANE_HEAD_TILE, alpha)
+            for row in pl.hardware_loop(SPARSE_LANE_HEAD_TILE):
+                value = pl.reg.muls(
+                    pl.reg.load(scores, row * SPARSE_PART_TILE, lanes=SPARSE_PART_TILE), SCALE, full
+                )
+                mx = pl.reg.broadcast(
+                    pl.reg.load(max_flat, state_offset + row, lanes=1), lanes=SPARSE_PART_TILE, dtype=pl.FP32
+                )
+                probability = pl.reg.expdif(value, mx, valid)
+                tile_sum = pl.reg.reduce_sum(probability, full, reassoc=True)
+                _write_den = pl.reg.store(den_flat, state_offset + row, tile_sum)
+                bf = pl.reg.convert(probability, dtype=pl.BF16, rounding="R", saturate=False)
+                _write_weight = pl.reg.store(weights, row * 16, bf, full, block_stride=SPARSE_LANE_HEAD_TILE + 1)
+            pl.reg.mem_bar("VST_VLD")
+            new_l = pl.reg.load(den_flat, state_offset, lanes=SPARSE_LANE_HEAD_TILE)
+            total = pl.reg.add(pl.reg.mul(old_l, alpha, heads), new_l, heads)
+            _total = pl.reg.store(den_flat, state_offset, total, heads)
+    return weights
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_normalize(
+    maximum: pl.Tile[[2, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    denominator: pl.Tile[[2, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    sink: pl.Tile[[1, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    multiplier: pl.Tile[[1, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    state_slot: pl.Scalar[pl.INDEX],
+):
+    mf = pl.tile.reshape(maximum, [2 * SPARSE_LANE_HEAD_TILE])
+    df = pl.tile.reshape(denominator, [2 * SPARSE_LANE_HEAD_TILE])
+    sf = pl.tile.reshape(sink, [SPARSE_LANE_HEAD_TILE])
+    nf = pl.tile.reshape(multiplier, [SPARSE_LANE_HEAD_TILE])
+    with pl.reg_scope(auto_sync=False):
+        # One selected state window; PTOAS folds this single-iteration loop.
+        for state_window in pl.hardware_loop(1):
+            state_offset = state_slot * SPARSE_LANE_HEAD_TILE
+            mask = pl.reg.full_mask(lanes=SPARSE_LANE_HEAD_TILE)
+            m = pl.reg.load(mf, state_offset, lanes=SPARSE_LANE_HEAD_TILE)
+            d = pl.reg.load(df, state_offset, lanes=SPARSE_LANE_HEAD_TILE)
+            s = pl.reg.load(sf, 0, lanes=SPARSE_LANE_HEAD_TILE)
+            highest = pl.reg.maximum(m, s, mask)
+            corr = pl.reg.expdif(m, highest, mask)
+            d = pl.reg.mul(d, corr, mask)
+            s = pl.reg.expdif(s, highest, mask)
+            denom = pl.reg.add(d, s, mask)
+            norm = pl.reg.div(corr, denom, mask)
+            _write = pl.reg.store(nf, 0, norm, mask)
+    return multiplier
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_store_partial(
+    value: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    partial: pl.Tensor,
+    maximum: pl.Tile[[1, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    denominator: pl.Tile[[1, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    stats: pl.Tensor,
+    partial_slot: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX],
+    row: pl.Scalar[pl.INDEX],
+    col: pl.constexpr,
+    channel: pl.constexpr,
+    whole_queries: pl.constexpr,
+):
+    if not whole_queries:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, channel)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, channel)
+        pl.tile.store(value, [row, col], partial)
+        if channel == 0:
+            pl.tile.store(maximum, [2 * partial_slot, lane * SPARSE_LANE_HEAD_TILE], stats)
+            pl.tile.store(denominator, [2 * partial_slot + 1, lane * SPARSE_LANE_HEAD_TILE], stats)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, channel)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, channel)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_prefetch_angles(
+    angles: pl.Tile[[2, 64], pl.FP32, pl.Mem.Vec],
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    token: pl.Scalar[pl.INDEX],
+):
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 7)
+    pl.tile.gather_row(angles, rope_cos, [0, 0], [token, 0], [1, 32])
+    pl.tile.gather_row(angles, rope_sin, [1, 0], [token, 0], [1, 32])
+    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 7)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_emit_mxfp8(
+    panel: pl.Tile[[SPARSE_MX_HEAD_TILE, SPARSE_PV_COL_TILE], pl.BF16, pl.Mem.Vec],
+    result: pl.Tile[[2 * SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.BF16, pl.Mem.Vec],
+    output: pl.Tensor,
+    scales: pl.Tensor,
+    angles: pl.Tile[[2, 64], pl.FP32, pl.Mem.Vec],
+    row_start: pl.Scalar[pl.INDEX],
+    col_start: pl.Scalar[pl.INDEX],
+):
+    """Store one normalized head half and its eight MX scale bytes per head."""
+    token = row_start // LOCAL_H
+    head = row_start % LOCAL_H
+    src = pl.tile.reshape(panel, [SPARSE_MX_HEAD_TILE * SPARSE_PV_COL_TILE])
+    if col_start != 0:
+        cos_flat = pl.tile.reshape(pl.tile.slice(angles, [1, 64], [0, 0]), [64])
+        sin_flat = pl.tile.reshape(pl.tile.slice(angles, [1, 64], [1, 0]), [64])
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 7)
+        with pl.reg_scope():
+            lower = pl.reg.active_mask(32, lanes=64)
+            c = pl.reg.load(cos_flat, 0, lanes=64)
+            s = pl.reg.load(sin_flat, 0, lanes=64)
+            for row in pl.hardware_loop(SPARSE_MX_HEAD_TILE):
+                offset = row * SPARSE_PV_COL_TILE + SPARSE_PV_COL_TILE - 64
+                value = pl.reg.convert(pl.reg.load(src, offset, lanes=64), dtype=pl.FP32)
+                even, odd = pl.reg.dintlv(value, value)
+                real = pl.reg.add(pl.reg.mul(even, c, lower), pl.reg.mul(odd, s, lower), lower)
+                imag = pl.reg.sub(pl.reg.mul(odd, c, lower), pl.reg.mul(even, s, lower), lower)
+                rotated, _unused = pl.reg.intlv(real, imag)
+                _rotated = pl.reg.store(src, offset, pl.reg.convert(rotated, dtype=pl.BF16, rounding="R", saturate=False))
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 7)
+    maximum = pl.tile.slice(result, [1, SPARSE_MX_HEAD_TILE * 8], [SPARSE_LANE_HEAD_TILE, 0])
+    reciprocal = pl.tile.slice(result, [1, SPARSE_MX_HEAD_TILE * 8], [SPARSE_LANE_HEAD_TILE + 1, 0])
+    payload, exponents = pl.tile.quant_mx_raw(panel, maximum, reciprocal, group_axis=1)
+    words = pl.reinterpret_view(payload, pl.UINT32, shape=[SPARSE_MX_HEAD_TILE * SPARSE_PV_COL_TILE // 4])
+    code_words = pl.reinterpret_view(exponents, pl.UINT32, shape=[SPARSE_MX_HEAD_TILE * 2])
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        lower_codes = pl.reg.active_mask(32, lanes=64)
+        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        index = pl.reg.bitwise_and(pl.reg.shift_rights(lanes, 3, full), pl.reg.broadcast(3, lanes=64, dtype=pl.UINT32), full)
+        shifts = pl.reg.shift_lefts(index, 3, full)
+        byte_mask = pl.reg.broadcast(0xff, lanes=64, dtype=pl.UINT32)
+        keep = pl.reg.broadcast(0xffffffff, lanes=64, dtype=pl.UINT32)
+        sign = pl.reg.broadcast(0x80808080, lanes=64, dtype=pl.UINT32)
+        for code_row in pl.hardware_loop(SPARSE_MX_HEAD_TILE):
+            low = pl.reg.broadcast(pl.reg.load(code_words, code_row * 2, lanes=1), lanes=64, dtype=pl.UINT32)
+            high = pl.reg.broadcast(pl.reg.load(code_words, code_row * 2 + 1, lanes=1), lanes=64, dtype=pl.UINT32)
+            code = pl.reg.bitwise_and(pl.reg.shift_right(pl.reg.select(lower_codes, low, high), shifts, full), byte_mask, full)
+            nonzero = pl.reg.compares(code, 0, full, predicate="ne")
+            values = pl.reg.load(words, code_row * 64, lanes=64)
+            _cleared = pl.reg.store(words, code_row * 64, pl.reg.bitwise_and(values, pl.reg.select(nonzero, keep, sign), full))
+    data = pl.tile.reinterpret_view(payload, pl.FP8E4M3FN)
+    codes = pl.tile.reinterpret_view(exponents, pl.FP8E8M0)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+    pl.tile.store(data, [row_start, col_start], output)
+    pl.tile.store(codes, [token, (col_start // SPARSE_PV_COL_TILE * LOCAL_H + head) * 8], scales)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_store_finished(
+    result: pl.Tile[[2 * SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.BF16, pl.Mem.Vec],
+    output: pl.Tensor,
+    scales: pl.Tensor,
+    angles: pl.Tile[[2, 64], pl.FP32, pl.Mem.Vec],
+    row_start: pl.Scalar[pl.INDEX],
+    col_start: pl.Scalar[pl.INDEX],
+    fused: pl.constexpr,
+):
+    if fused:
+        for half in pl.unroll(SPARSE_LANE_HEAD_TILE // SPARSE_MX_HEAD_TILE):
+            row = half * SPARSE_MX_HEAD_TILE
+            panel = pl.tile.slice(result, [SPARSE_MX_HEAD_TILE, SPARSE_PV_COL_TILE], [row, 0])
+            _sparse_emit_mxfp8(panel, result, output, scales, angles, row_start + row, col_start)
+    else:
+        active = pl.tile.set_validshape(result, SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+        pl.tile.store(active, [row_start, col_start], output)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_finish_first(
+    accumulator: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    norm: pl.Tile[[1, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    result: pl.Tile[[2 * SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.BF16, pl.Mem.Vec],
+    output: pl.Tensor,
+    row_start: pl.Scalar[pl.INDEX],
+    col_start: pl.constexpr,
+    channel: pl.constexpr,
+    scales: pl.Tensor,
+    angles: pl.Tile[[2, 64], pl.FP32, pl.Mem.Vec],
+    fused: pl.constexpr,
+):
+    """A window-only compact query has no previous PV to merge."""
+    acc = pl.tile.reshape(accumulator, [SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+    nf = pl.tile.reshape(norm, [SPARSE_LANE_HEAD_TILE])
+    rf = pl.tile.reshape(result, [2 * SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+    with pl.reg_scope(auto_sync=False):
+        full = pl.reg.full_mask(lanes=128)
+        for row in pl.hardware_loop(SPARSE_LANE_HEAD_TILE):
+            weight = pl.reg.broadcast(pl.reg.load(nf, row, lanes=1), lanes=128, dtype=pl.FP32)
+            for col in pl.hardware_loop(2):
+                offset = row * SPARSE_PV_COL_TILE + col * 128
+                value = pl.reg.mul(pl.reg.load(acc, offset, lanes=128), weight, full)
+                converted = pl.reg.convert(value, dtype=pl.BF16, rounding="R", saturate=False)
+                _write = pl.reg.store(rf, offset, converted)
+    _sparse_store_finished(result, output, scales, angles, row_start, col_start, fused)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_update_channel(
+    current: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    previous: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    alpha: pl.Tile[[2, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    alpha_slot: pl.Scalar[pl.INDEX],
+    norm: pl.Tile[[1, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    result: pl.Tile[[2 * SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.BF16, pl.Mem.Vec],
+    output: pl.Tensor,
+    partial: pl.Tensor,
+    maximum: pl.Tile[[1, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    denominator: pl.Tile[[1, SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    stats: pl.Tensor,
+    partial_slot: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX],
+    row_start: pl.Scalar[pl.INDEX],
+    partial_row: pl.Scalar[pl.INDEX],
+    col_start: pl.constexpr,
+    last: pl.Scalar[pl.BOOL],
+    channel: pl.constexpr,
+    scales: pl.Tensor,
+    angles: pl.Tile[[2, 64], pl.FP32, pl.Mem.Vec],
+    fused: pl.constexpr,
+    whole_queries: pl.constexpr,
+):
+    """Online PV accumulation and final sink normalization in a single VF."""
+    pl.system.wait_intra_block(SPARSE_FLAG_PV_READY + channel, pipe=pl.PipeType.V)
+    pl.tile.mark_remote_written(current)
+    curr = pl.tile.reshape(current, [SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+    prev = pl.tile.reshape(previous, [SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+    af = pl.tile.reshape(alpha, [2 * SPARSE_LANE_HEAD_TILE])
+    nf = pl.tile.reshape(norm, [SPARSE_LANE_HEAD_TILE])
+    if last and (whole_queries or partial_row < 0):
+        rf = pl.tile.reshape(result, [2 * SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+        with pl.reg_scope(auto_sync=False):
+            all32 = pl.reg.full_mask(lanes=128)
+            for row in pl.hardware_loop(SPARSE_LANE_HEAD_TILE):
+                norm_reg = pl.reg.broadcast(pl.reg.load(nf, row, lanes=1), lanes=128, dtype=pl.FP32)
+                corr = pl.reg.broadcast(
+                    pl.reg.load(af, alpha_slot * SPARSE_LANE_HEAD_TILE + row, lanes=1), lanes=128, dtype=pl.FP32
+                )
+                for col in pl.hardware_loop(2):
+                    offset = row * SPARSE_PV_COL_TILE + col * 128
+                    value = pl.reg.load(curr, offset, lanes=128)
+                    old = pl.reg.load(prev, offset, lanes=128)
+                    value = pl.reg.add(pl.reg.mul(old, corr, all32), value, all32)
+                    value = pl.reg.mul(value, norm_reg, all32)
+                    converted = pl.reg.convert(value, dtype=pl.BF16, rounding="R", saturate=False)
+                    _write = pl.reg.store(rf, offset, converted)
+        _sparse_store_finished(result, output, scales, angles, row_start, col_start, fused)
+    else:
+        with pl.reg_scope(auto_sync=False):
+            acc_all32 = pl.reg.full_mask(lanes=128)
+            for acc_row in pl.hardware_loop(SPARSE_LANE_HEAD_TILE):
+                acc_corr = pl.reg.broadcast(
+                    pl.reg.load(af, alpha_slot * SPARSE_LANE_HEAD_TILE + acc_row, lanes=1),
+                    lanes=128,
+                    dtype=pl.FP32,
+                )
+                for acc_col in pl.hardware_loop(2):
+                    acc_offset = acc_row * SPARSE_PV_COL_TILE + acc_col * 128
+                    acc_value = pl.reg.load(curr, acc_offset, lanes=128)
+                    acc_old = pl.reg.load(prev, acc_offset, lanes=128)
+                    acc_value = pl.reg.add(pl.reg.mul(acc_old, acc_corr, acc_all32), acc_value, acc_all32)
+                    _write_acc = pl.reg.store(prev, acc_offset, acc_value)
+        if last:
+            _sparse_store_partial(
+                previous,
+                partial,
+                maximum,
+                denominator,
+                stats,
+                partial_slot,
+                lane,
+                partial_row,
+                col_start,
+                channel, whole_queries,
+            )
+    pl.system.set_intra_block(SPARSE_FLAG_PV_FREE + channel, pipe=pl.PipeType.V)
+    return previous
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_merge_panel(
+    partial: pl.Tensor,
+    output: pl.Tensor,
+    left: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    right: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    accum_lo: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    accum_hi: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    result: pl.Tile[[2 * SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.BF16, pl.Mem.Vec],
+    wlf: pl.Tile[[SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    wrf: pl.Tile[[SPARSE_LANE_HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    head: pl.Scalar[pl.INDEX],
+    left_slot: pl.Scalar[pl.INDEX],
+    right_slot: pl.Scalar[pl.INDEX],
+    cut: pl.Scalar[pl.INDEX],
+    parts: pl.constexpr,
+    panel: pl.Scalar[pl.INDEX],
+    scales: pl.Tensor,
+    angles: pl.Tile[[2, 64], pl.FP32, pl.Mem.Vec],
+    fused: pl.constexpr,
+):
+    col = panel * SPARSE_PV_COL_TILE
+    if fused:
+        # The final fragment in this interval remains in its accumulated PV mailbox.
+        if panel == 0:
+            lf = pl.tile.reshape(accum_lo, [SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+        else:
+            lf = pl.tile.reshape(accum_hi, [SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+    else:
+        loaded_left = pl.tile.gather_row(
+            left, partial, [0, 0], [left_slot * LOCAL_H + head, col], [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE]
+        )
+        lf = pl.tile.reshape(loaded_left, [SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+    loaded_right = pl.tile.gather_row(
+        right, partial, [0, 0], [right_slot * LOCAL_H + head, col], [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE]
+    )
+    rf = pl.tile.reshape(loaded_right, [SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+    res = pl.tile.reshape(result, [2 * SPARSE_LANE_HEAD_TILE * SPARSE_PV_COL_TILE])
+    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+    with pl.reg_scope(auto_sync=False):
+        full = pl.reg.full_mask(lanes=64)
+        for row in pl.hardware_loop(SPARSE_LANE_HEAD_TILE):
+            wa = pl.reg.broadcast(pl.reg.load(wlf, row, lanes=1), lanes=64, dtype=pl.FP32)
+            wb = pl.reg.broadcast(pl.reg.load(wrf, row, lanes=1), lanes=64, dtype=pl.FP32)
+            for chunk in pl.hardware_loop(SPARSE_PV_COL_TILE // 64):
+                offset = row * SPARSE_PV_COL_TILE + chunk * 64
+                va = pl.reg.mul(pl.reg.load(lf, offset, lanes=64), wa, full)
+                vb = pl.reg.mul(pl.reg.load(rf, offset, lanes=64), wb, full)
+                value = pl.reg.add(va, vb, full)
+                _write = pl.reg.store(
+                    res, offset, pl.reg.convert(value, dtype=pl.BF16, rounding="R", saturate=False)
+                )
+    _sparse_store_finished(result, output, scales, angles, cut // parts * LOCAL_H + head, col, fused)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_merge_boundary(
+    partial: pl.Tensor[[SPARSE_PARTIAL_ROWS_DYN, HEAD_DIM], pl.FP32],
+    stats: pl.Tensor[[SPARSE_STATS_ROWS_DYN, LOCAL_H], pl.FP32],
+    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
+    output: pl.Tensor,
+    left: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    right: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    accum_lo: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    accum_hi: pl.Tile[[SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.Mem.Vec],
+    result: pl.Tile[[2 * SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.BF16, pl.Mem.Vec],
+    boundary: pl.Scalar[pl.INDEX],
+    head: pl.Scalar[pl.INDEX],
+    cut: pl.Scalar[pl.INDEX],
+    parts: pl.constexpr,
+    scales: pl.Tensor,
+    angles: pl.Tile[[2, 64], pl.FP32, pl.Mem.Vec],
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    fused: pl.constexpr,
+):
+    """Merge adjacent balanced intervals and include the sink exactly once."""
+    left_slot = 2 * boundary - 1
+    right_slot = 2 * boundary
+    if fused:
+        _sparse_prefetch_angles(angles, rope_cos, rope_sin, cut // parts)
+    ml = pl.tile.load(stats, [2 * left_slot, head], [1, SPARSE_LANE_HEAD_TILE], target_memory=pl.Mem.Vec)
+    ll = pl.tile.load(stats, [2 * left_slot + 1, head], [1, SPARSE_LANE_HEAD_TILE], target_memory=pl.Mem.Vec)
+    mr = pl.tile.load(stats, [2 * right_slot, head], [1, SPARSE_LANE_HEAD_TILE], target_memory=pl.Mem.Vec)
+    lr = pl.tile.load(stats, [2 * right_slot + 1, head], [1, SPARSE_LANE_HEAD_TILE], target_memory=pl.Mem.Vec)
+    sk = pl.tile.load(sink, [0, head], [1, SPARSE_LANE_HEAD_TILE], target_memory=pl.Mem.Vec)
+    wl = pl.tile.create([1, SPARSE_LANE_HEAD_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    wr = pl.tile.create([1, SPARSE_LANE_HEAD_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    mlf = pl.tile.reshape(ml, [SPARSE_LANE_HEAD_TILE])
+    llf = pl.tile.reshape(ll, [SPARSE_LANE_HEAD_TILE])
+    mrf = pl.tile.reshape(mr, [SPARSE_LANE_HEAD_TILE])
+    lrf = pl.tile.reshape(lr, [SPARSE_LANE_HEAD_TILE])
+    skf = pl.tile.reshape(sk, [SPARSE_LANE_HEAD_TILE])
+    wlf = pl.tile.reshape(wl, [SPARSE_LANE_HEAD_TILE])
+    wrf = pl.tile.reshape(wr, [SPARSE_LANE_HEAD_TILE])
+    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+    with pl.reg_scope(auto_sync=False):
+        heads = pl.reg.full_mask(lanes=SPARSE_LANE_HEAD_TILE)
+        m0 = pl.reg.load(mlf, 0, lanes=SPARSE_LANE_HEAD_TILE)
+        m1 = pl.reg.load(mrf, 0, lanes=SPARSE_LANE_HEAD_TILE)
+        l0 = pl.reg.load(llf, 0, lanes=SPARSE_LANE_HEAD_TILE)
+        l1 = pl.reg.load(lrf, 0, lanes=SPARSE_LANE_HEAD_TILE)
+        sink_reg = pl.reg.load(skf, 0, lanes=SPARSE_LANE_HEAD_TILE)
+        maximum = pl.reg.maximum(pl.reg.maximum(m0, m1, heads), sink_reg, heads)
+        a = pl.reg.expdif(m0, maximum, heads)
+        b = pl.reg.expdif(m1, maximum, heads)
+        den = pl.reg.add(pl.reg.mul(l0, a, heads), pl.reg.mul(l1, b, heads), heads)
+        den = pl.reg.add(den, pl.reg.expdif(sink_reg, maximum, heads), heads)
+        _left = pl.reg.store(wlf, 0, pl.reg.div(a, den, heads))
+        _right = pl.reg.store(wrf, 0, pl.reg.div(b, den, heads))
+    if fused:
+        for panel in pl.unroll(2):
+            _sparse_merge_panel(
+                partial, output, left, right, accum_lo, accum_hi, result, wlf, wrf,
+                head, left_slot, right_slot, cut, parts, panel, scales, angles, fused,
+            )
+    else:
+        for panel in pl.range(2):
+            _sparse_merge_panel(
+                partial, output, left, right, accum_lo, accum_hi, result, wlf, wrf,
+                head, left_slot, right_slot, cut, parts, panel, scales, angles, fused,
+            )
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_gather_half(
+    window: pl.Tensor,
+    compressed: pl.Tensor,
     window_indices: pl.Tensor,
     compressed_indices: pl.Tensor,
-    window_flat: pl.Tensor,
-    compressed_flat: pl.Tensor,
-    sink_row: pl.Tensor,
-    oflat: pl.Out[pl.Tensor],
-    num_tokens: pl.Scalar[pl.INT32],
-    compressed_keys: pl.constexpr,
+    raw: pl.Tile[[SPARSE_RAW_BUFFER_ROW_TILE, WINDOW_CACHE_BYTES], pl.UINT8, pl.Mem.Vec],
+    ids: pl.Tile[[SPARSE_RAW_SLOTS, SPARSE_GATHER_ROW_TILE], pl.INT32, pl.Mem.Vec],
+    ordinal: pl.Scalar[pl.INDEX],
+    token: pl.Scalar[pl.INDEX],
+    part: pl.Scalar[pl.INDEX],
+    half: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX],
 ):
-    oflat = sparse_vf_fused_cube(
-        qflat,
-        window_indices, compressed_indices,
-        window_flat, compressed_flat,
-        sink_row,
-        oflat,
-        num_tokens, compressed_keys=compressed_keys,
-    )
-    oflat = sparse_vf_fused_vector(
-        qflat,
-        window_indices, compressed_indices,
-        window_flat, compressed_flat,
-        sink_row,
-        oflat,
-        num_tokens, compressed_keys=compressed_keys,
-    )
-    return oflat
+    slot = (ordinal * 2 + half) % SPARSE_RAW_SLOTS
+    event = SPARSE_EV_RAW_BASE + slot
+    col = half * 64 + lane * SPARSE_GATHER_ROW_TILE
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, event)
+    if part == 0:
+        _ids_w = pl.tile.gather_row(ids, window_indices, [slot, 0], [token, col], [1, SPARSE_GATHER_ROW_TILE])
+        _raw_w = _sparse_gather_raw(
+            window, window_indices, raw, token, col, slot * SPARSE_GATHER_ROW_TILE, WINDOW_CACHE_BYTES
+        )
+    else:
+        ccol = (part - 1) * SPARSE_PART_TILE + col
+        _ids_c = pl.tile.gather_row(
+            ids, compressed_indices, [slot, 0], [token, ccol], [1, SPARSE_GATHER_ROW_TILE]
+        )
+        _raw_c = _sparse_gather_raw(
+            compressed,
+            compressed_indices,
+            raw,
+            token,
+            ccol,
+            slot * SPARSE_GATHER_ROW_TILE,
+            COMPRESSED_CACHE_BYTES,
+        )
+    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, event)
 
 
 @pl.jit.inline(auto_scope=False)
-def gather_sparse_attention_pypto(
-    query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    compressed: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
-    sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    output: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
+def _sparse_dequant_half(
+    raw: pl.Tile[[SPARSE_RAW_BUFFER_ROW_TILE, WINDOW_CACHE_BYTES], pl.UINT8, pl.Mem.Vec],
+    ids: pl.Tile[[SPARSE_RAW_SLOTS, SPARSE_GATHER_ROW_TILE], pl.INT32, pl.Mem.Vec],
+    nz_lo: pl.Tile[
+        [SPARSE_RAW_ROW_TILE, HEAD_DIM],
+        pl.BF16,
+        pl.Mem.Vec,
+        pl.TileView(
+            blayout=pl.TileLayout.col_major,
+            slayout=pl.TileLayout.row_major,
+            fractal=512,
+            compact=pl.CompactMode.row_plus_one,
+        ),
+    ],
+    nz_hi: pl.Tile[
+        [SPARSE_RAW_ROW_TILE, HEAD_DIM],
+        pl.BF16,
+        pl.Mem.Vec,
+        pl.TileView(
+            blayout=pl.TileLayout.col_major,
+            slayout=pl.TileLayout.row_major,
+            fractal=512,
+            compact=pl.CompactMode.row_plus_one,
+        ),
+    ],
+    kv: pl.Tile[[SPARSE_PART_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    ordinal: pl.Scalar[pl.INDEX],
+    part: pl.Scalar[pl.INDEX],
+    half: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX],
+):
+    slot = (ordinal * 2 + half) % SPARSE_RAW_SLOTS
+    event = SPARSE_EV_RAW_BASE + slot
+    raw_offset = slot * SPARSE_GATHER_ROW_TILE
+    offset = half * 64 + lane * SPARSE_GATHER_ROW_TILE
+    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, event)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_NZ_LO)
+    if part == 0:
+        _lo_w = _sparse_decode_chunk(raw, ids, nz_lo, raw_offset, raw_offset, False)
+    else:
+        _lo_c = _sparse_decode_chunk(raw, ids, nz_lo, raw_offset, raw_offset, True)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_NZ_LO)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_NZ_HI)
+    if part == 0:
+        _hi_w = _sparse_decode_chunk(raw, ids, nz_hi, raw_offset + 16, raw_offset + 16, False)
+    else:
+        _hi_c = _sparse_decode_chunk(raw, ids, nz_hi, raw_offset + 16, raw_offset + 16, True)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_NZ_HI)
+    # Raw payload is retired once both register decodes have consumed it.
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, event)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_NZ_LO)
+    kv = pl.tile.assemble(kv, nz_lo, [offset, 0])
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_NZ_LO)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_NZ_HI)
+    kv = pl.tile.assemble(kv, nz_hi, [offset + 16, 0])
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_NZ_HI)
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def _sparse_compressed_vector_body(
+    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
+    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
+    output: pl.Tensor,
+    partial: pl.InOut[pl.Tensor[[SPARSE_PARTIAL_ROWS_DYN, HEAD_DIM], pl.FP32]],
+    stats: pl.InOut[pl.Tensor[[SPARSE_STATS_ROWS_DYN, LOCAL_H], pl.FP32]],
+    flags: pl.InOut[pl.Tensor[[SPARSE_READY_ROWS_DYN, 16], pl.INT32]],
+    plan: pl.InOut[pl.Tensor[[SPARSE_PLAN_ROWS_DYN, SPARSE_PLAN_PACKET_TILE], pl.INT32]],
     num_tokens: pl.Scalar[pl.INT32],
-    source_ready: pl.Scalar[pl.TASK_ID],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
+    syncall_merge: pl.constexpr,
+    compact: pl.constexpr,
+    scales: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    fused: pl.constexpr,
+    padded_rows: pl.Scalar[pl.INDEX],
+    whole_queries: pl.constexpr,
+):
+    p: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_p"), pl.Mem.Mat] = pl.tile.create(
+        [LOCAL_H, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Mat
+    )
+    score: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PART_TILE], pl.FP32, pl.MemRef("compressed_score"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PART_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    pv_lo: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.MemRef("compressed_pv_lo"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    pv_hi: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.MemRef("compressed_pv_hi"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    accum_lo: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.MemRef("compressed_accum_lo"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    accum_hi: pl.Tile[
+        [SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, pl.MemRef("compressed_accum_hi"), pl.Mem.Vec
+    ] = pl.tile.create([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.FP32, target_memory=pl.Mem.Vec)
+    # Narrowing writes behind unread FP32 values in the same peer mailbox.
+    result_lo = pl.tile.reshape(
+        pl.tile.reinterpret_view(pv_lo, pl.BF16), [2 * SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE]
+    )
+    result_hi = pl.tile.reshape(
+        pl.tile.reinterpret_view(pv_hi, pl.BF16), [2 * SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE]
+    )
+    if fused:
+        angles: pl.Tile[[2, 64], pl.FP32, pl.MemRef("sparse_mx_angles"), pl.Mem.Vec] = pl.tile.full(
+            [2, 64], pl.FP32, 0.0
+        )
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 7)
+    else:
+        angles = pl.tile.create([2, 64], pl.FP32, target_memory=pl.Mem.Vec)
+    lane = pl.tile.get_subblock_idx()
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    begin, tiles, token_base, stride, queries = _sparse_work_plan(
+        num_tokens, worker, workers, balanced, parts
+    )
+    max_queries = (pl.cast(num_tokens, pl.INDEX) + workers - 1) // workers
+    count_cols = (max_queries + SPARSE_PLAN_PACKET_TILE - 1) // SPARSE_PLAN_PACKET_TILE * SPARSE_PLAN_PACKET_TILE
+    code_base = SPARSE_PLAN_HEADER + count_cols
+    plan_base = worker * (pl.tensor.dim(plan, 0) // workers)
+    planned_tiles = pl.cast(0, pl.INDEX)
+    planned_queries = pl.cast(0, pl.INDEX)
+    if compact:
+        pl.system.cacheinvalid()
+        pl.system.fence()
+        if pl.tensor.read(compressed_indices, [worker, INDEX_TOPK - 1]) < 0:
+            if lane == 0:
+                _sparse_plan_build(compressed_indices, plan, worker, workers, plan_base, queries, code_base, parts)
+                pl.system.set_intra_block(SPARSE_FLAG_FINISH_ACK, pipe=pl.PipeType.S)
+            pl.system.wait_intra_block(SPARSE_FLAG_FINISH_READY, pipe=pl.PipeType.S)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            planned_tiles = pl.cast(pl.tensor.read(plan, [plan_base, 0]), pl.INDEX)
+            planned_queries = pl.cast(pl.tensor.read(plan, [plan_base, 1]), pl.INDEX)
+            tiles = planned_tiles + (queries - planned_queries) * parts
+    if tiles > 0:
+        # Both index tensors are read-only throughout this kernel. Refresh the
+        # scalar GM cache once before starting the asynchronous DMA/VF pipeline.
+        pl.system.cacheinvalid()
+        pl.system.fence()
+        pl.system.set_intra_block(SPARSE_FLAG_SCORE_FREE, pipe=pl.PipeType.V)
+        pl.system.set_intra_block(SPARSE_FLAG_PV_FREE, pipe=pl.PipeType.V)
+        pl.system.set_intra_block(SPARSE_FLAG_PV_FREE + 1, pipe=pl.PipeType.V)
+        sink_tile = pl.tile.load(sink, [0, lane * SPARSE_LANE_HEAD_TILE], [1, SPARSE_LANE_HEAD_TILE])
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, SPARSE_EV_SINK)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, SPARSE_EV_SINK)
+        maximum = pl.tile.full([2, SPARSE_LANE_HEAD_TILE], pl.FP32, -1e30)
+        denominator = pl.tile.full([2, SPARSE_LANE_HEAD_TILE], pl.FP32, 0.0)
+        alpha = pl.tile.full([2, SPARSE_LANE_HEAD_TILE], pl.FP32, 0.0)
+        norm = pl.tile.full([1, SPARSE_LANE_HEAD_TILE], pl.FP32, 0.0)
+        nz_lo: pl.Tile[
+            [SPARSE_RAW_ROW_TILE, HEAD_DIM],
+            pl.BF16,
+            pl.MemRef("sparse_nz_lo"),
+            pl.Mem.Vec,
+            pl.TileView(
+                blayout=pl.TileLayout.col_major,
+                slayout=pl.TileLayout.row_major,
+                fractal=512,
+                compact=pl.CompactMode.row_plus_one,
+            ),
+        ] = pl.tile.create([SPARSE_RAW_ROW_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Vec)
+        nz_hi: pl.Tile[
+            [SPARSE_RAW_ROW_TILE, HEAD_DIM],
+            pl.BF16,
+            pl.MemRef("sparse_nz_hi"),
+            pl.Mem.Vec,
+            pl.TileView(
+                blayout=pl.TileLayout.col_major,
+                slayout=pl.TileLayout.row_major,
+                fractal=512,
+                compact=pl.CompactMode.row_plus_one,
+            ),
+        ] = pl.tile.create([SPARSE_RAW_ROW_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Vec)
+        raw = pl.tile.full([SPARSE_RAW_BUFFER_ROW_TILE, WINDOW_CACHE_BYTES], pl.UINT8, 0)
+        ids = pl.tile.full([SPARSE_RAW_SLOTS, SPARSE_GATHER_ROW_TILE], pl.INT32, -1)
+        sm_ids = pl.tile.full([1, SPARSE_PART_TILE], pl.INT32, -1)
+        maximum_flat = pl.tile.reshape(maximum, [2 * SPARSE_LANE_HEAD_TILE])
+        denominator_flat = pl.tile.reshape(denominator, [2 * SPARSE_LANE_HEAD_TILE])
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, SPARSE_EV_SOFTMAX_IDS)
+        for ev in pl.range(SPARSE_EV_RAW_BASE, SPARSE_EV_RAW_BASE + SPARSE_RAW_SLOTS):
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, ev)
+        for ev in pl.range(SPARSE_EV_NZ_LO, SPARSE_EV_P + 1):
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, ev)
+        # Gather t, dequant t-1, softmax t-3 and PV update t-4.
+        # Double-buffer query statistics and correction factors, as in the C++ timeline.
+        for tick in pl.range(tiles + 4):
+            previous_ordinal = pl.max(0, tick - 1)
+            _previous_query, previous_part, _previous_last = _sparse_task(
+                plan, plan_base, begin, previous_ordinal, tiles, code_base, planned_tiles, planned_queries,
+                parts, compact,
+            )
+            slot = previous_ordinal % SPARSE_KV_SLOTS
+            if tick >= 1 and tick - 1 < tiles:
+                pl.system.wait_intra_block(
+                    pl.cast(slot + SPARSE_FLAG_KV_FREE, pl.INT32), pipe=pl.PipeType.MTE3
+                )
+            # Prioritize the score mailbox in whole-query workers. Split-query workers
+            # first issue raw DMA so the other pipes can overlap its latency.
+            for stage in pl.unroll(2):
+                if (stage == 1 and whole_queries) or (stage == 0 and not whole_queries):
+                    if tick < tiles:
+                        gather_query, gather_part, _gather_last = _sparse_task(
+                            plan, plan_base, begin, tick, tiles, code_base, planned_tiles, planned_queries, parts, compact,
+                        )
+                        gather_token = token_base + gather_query * stride
+                        _sparse_gather_half(
+                            window,
+                            compressed,
+                            window_indices,
+                            compressed_indices,
+                            raw,
+                            ids,
+                            tick,
+                            gather_token,
+                            gather_part,
+                            0,
+                            lane,
+                        )
+                    if tick >= 1 and tick - 1 < tiles:
+                        kv_first: pl.Tile[
+                            [SPARSE_PART_TILE, HEAD_DIM],
+                            pl.BF16,
+                            pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[slot],
+                            pl.Mem.Mat,
+                        ] = pl.tile.create([SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+                        _kv_first = _sparse_dequant_half(
+                            raw,
+                            ids,
+                            nz_lo,
+                            nz_hi,
+                            kv_first,
+                            previous_ordinal,
+                            previous_part,
+                            0,
+                            lane,
+                        )
+                else:
+                    if tick >= 3 and tick - 3 < tiles:
+                        ordinal = tick - 3
+                        softmax_query, softmax_part, _softmax_last = _sparse_task(
+                            plan, plan_base, begin, ordinal, tiles, code_base, planned_tiles, planned_queries, parts, compact,
+                        )
+                        token = token_base + softmax_query * stride
+                        state_slot = softmax_query % 2
+                        alpha_slot = ordinal % 2
+                        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, SPARSE_EV_SOFTMAX_IDS)
+                        if softmax_part == 0:
+                            _window_sm_ids = pl.tile.gather_row(
+                                sm_ids, window_indices, [0, 0], [token, 0], [1, SPARSE_PART_TILE]
+                            )
+                        else:
+                            _compressed_sm_ids = pl.tile.gather_row(
+                                sm_ids,
+                                compressed_indices,
+                                [0, 0],
+                                [token, (softmax_part - 1) * SPARSE_PART_TILE],
+                                [1, SPARSE_PART_TILE],
+                            )
+                        if softmax_part == 0 or tick == 3:
+                            with pl.reg_scope():
+                                state_mask = pl.reg.full_mask(lanes=SPARSE_LANE_HEAD_TILE)
+                                seed_m = pl.reg.broadcast(-1e30, lanes=SPARSE_LANE_HEAD_TILE, dtype=pl.FP32)
+                                seed_l = pl.reg.broadcast(0.0, lanes=SPARSE_LANE_HEAD_TILE, dtype=pl.FP32)
+                                for state_window in pl.hardware_loop(1):
+                                    _seed_m = pl.reg.store(
+                                        maximum_flat,
+                                        (state_slot + state_window) * SPARSE_LANE_HEAD_TILE,
+                                        seed_m,
+                                        state_mask,
+                                    )
+                                    _seed_l = pl.reg.store(
+                                        denominator_flat,
+                                        (state_slot + state_window) * SPARSE_LANE_HEAD_TILE,
+                                        seed_l,
+                                        state_mask,
+                                    )
+                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, SPARSE_EV_SOFTMAX_IDS)
+                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, SPARSE_EV_SOFTMAX_IDS)
+                        pl.system.wait_intra_block(SPARSE_FLAG_SCORE_READY, pipe=pl.PipeType.V)
+                        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_P)
+                        pl.tile.mark_remote_written(score)
+                        weights = _sparse_online_softmax(
+                            score, sm_ids, maximum, denominator, alpha, state_slot, alpha_slot
+                        )
+                        pl.system.set_intra_block(SPARSE_FLAG_SCORE_FREE, pipe=pl.PipeType.V)
+                        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, SPARSE_EV_SOFTMAX_IDS)
+                        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_P)
+                        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_P)
+                        pl.system.wait_intra_block(SPARSE_FLAG_P_FREE, pipe=pl.PipeType.MTE3)
+                        p = pl.tile.assemble(p, weights, [lane * SPARSE_LANE_HEAD_TILE, 0])
+                        pl.system.set_intra_block(SPARSE_FLAG_P_READY, pipe=pl.PipeType.MTE3)
+                        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_P)
+            if tick < tiles:
+                gather_query, gather_part, _gather_last = _sparse_task(
+                    plan, plan_base, begin, tick, tiles, code_base, planned_tiles, planned_queries, parts, compact,
+                )
+                gather_token = token_base + gather_query * stride
+                _sparse_gather_half(
+                    window,
+                    compressed,
+                    window_indices,
+                    compressed_indices,
+                    raw,
+                    ids,
+                    tick,
+                    gather_token,
+                    gather_part,
+                    1,
+                    lane,
+                )
+            if tick >= 1 and tick - 1 < tiles:
+                kv_second: pl.Tile[
+                    [SPARSE_PART_TILE, HEAD_DIM],
+                    pl.BF16,
+                    pl.MemRef("compressed_kv", slots=SPARSE_KV_SLOTS)[slot],
+                    pl.Mem.Mat,
+                ] = pl.tile.create([SPARSE_PART_TILE, HEAD_DIM], pl.BF16, target_memory=pl.Mem.Mat)
+                _kv_second = _sparse_dequant_half(
+                    raw,
+                    ids,
+                    nz_lo,
+                    nz_hi,
+                    kv_second,
+                    previous_ordinal,
+                    previous_part,
+                    1,
+                    lane,
+                )
+                pl.system.set_intra_block(
+                    pl.cast(slot + SPARSE_FLAG_KV_READY, pl.INT32), pipe=pl.PipeType.MTE3
+                )
+            if tick >= 4 and tick - 4 < tiles:
+                ordinal = tick - 4
+                update_query, update_part, last = _sparse_task(
+                    plan, plan_base, begin, ordinal, tiles, code_base, planned_tiles, planned_queries, parts, compact,
+                )
+                token = token_base + update_query * stride
+                state_slot = update_query % 2
+                alpha_slot = ordinal % 2
+                first = ordinal == 0 or update_part == 0
+                row_start = token * LOCAL_H + lane * SPARSE_LANE_HEAD_TILE
+                partial_slot = pl.cast(-1, pl.INDEX)
+                if balanced != 0 and last:
+                    if begin % parts != 0 and token == token_base:
+                        partial_slot = 2 * worker
+                    elif (begin + tiles) % parts != 0 and ordinal + 1 == tiles:
+                        partial_slot = 2 * worker + 1
+                partial_row = partial_slot * LOCAL_H + lane * SPARSE_LANE_HEAD_TILE
+                max_row = pl.tile.slice(maximum, [1, SPARSE_LANE_HEAD_TILE], [state_slot, 0])
+                den_row = pl.tile.slice(denominator, [1, SPARSE_LANE_HEAD_TILE], [state_slot, 0])
+                if last and partial_slot < 0:
+                    if fused:
+                        _sparse_prefetch_angles(angles, rope_cos, rope_sin, token)
+                    _norm = _sparse_normalize(maximum, denominator, sink_tile, norm, state_slot)
+                if first:
+                    pl.system.wait_intra_block(SPARSE_FLAG_PV_READY, pipe=pl.PipeType.V)
+                    pl.tile.mark_remote_written(accum_lo)
+                    if partial_slot >= 0:
+                        _sparse_store_partial(
+                            accum_lo, partial, max_row, den_row, stats, partial_slot, lane, partial_row, 0, 0, whole_queries
+                        )
+                    if compact or parts == 1:
+                        if last and partial_slot < 0:
+                            _sparse_finish_first(accum_lo, norm, result_lo, output, row_start, 0, 0, scales, angles, fused)
+                    pl.system.set_intra_block(SPARSE_FLAG_PV_FREE, pipe=pl.PipeType.V)
+                    pl.system.wait_intra_block(SPARSE_FLAG_PV_READY + 1, pipe=pl.PipeType.V)
+                    pl.tile.mark_remote_written(accum_hi)
+                    if partial_slot >= 0:
+                        _sparse_store_partial(
+                            accum_hi,
+                            partial,
+                            max_row,
+                            den_row,
+                            stats,
+                            partial_slot,
+                            lane,
+                            partial_row,
+                            SPARSE_PV_COL_TILE,
+                            1, whole_queries,
+                        )
+                    if compact or parts == 1:
+                        if last and partial_slot < 0:
+                            _sparse_finish_first(
+                                accum_hi, norm, result_hi, output, row_start, SPARSE_PV_COL_TILE, 1, scales, angles, fused,
+                            )
+                    pl.system.set_intra_block(SPARSE_FLAG_PV_FREE + 1, pipe=pl.PipeType.V)
+                else:
+                    # The first PV panel initialized both accumulators in an earlier tick.
+                    pl.tile.mark_remote_written(accum_lo)
+                    pl.tile.mark_remote_written(accum_hi)
+                    _lo = _sparse_update_channel(
+                        pv_lo,
+                        accum_lo,
+                        alpha,
+                        alpha_slot,
+                        norm,
+                        result_lo,
+                        output,
+                        partial,
+                        max_row,
+                        den_row,
+                        stats,
+                        partial_slot,
+                        lane,
+                        row_start,
+                        partial_row,
+                        0,
+                        last,
+                        0,
+                        scales, angles, fused, whole_queries,
+                    )
+                    _hi = _sparse_update_channel(
+                        pv_hi,
+                        accum_hi,
+                        alpha,
+                        alpha_slot,
+                        norm,
+                        result_hi,
+                        output,
+                        partial,
+                        max_row,
+                        den_row,
+                        stats,
+                        partial_slot,
+                        lane,
+                        row_start,
+                        partial_row,
+                        SPARSE_PV_COL_TILE,
+                        last,
+                        1,
+                        scales, angles, fused, whole_queries,
+                    )
+                if not whole_queries:
+                    if not syncall_merge and partial_slot >= 0 and partial_slot % 2 == 0:
+                        # Publish the leading fragment as soon as both channels and
+                        # statistics retire; the preceding worker can merge it.
+                        ready_flag = pl.tile.full([1, 16], pl.INT32, 1)
+                        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                        pl.tile.store(ready_flag, [2 * worker + lane, 0], flags)
+                        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
+                        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
+                        pl.system.fence()
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, SPARSE_EV_SOFTMAX_IDS)
+        for ev in pl.range(SPARSE_EV_RAW_BASE, SPARSE_EV_RAW_BASE + SPARSE_RAW_SLOTS):
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, ev)
+        for ev in pl.range(SPARSE_EV_NZ_LO, SPARSE_EV_P + 1):
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, ev)
+        pl.system.wait_intra_block(SPARSE_FLAG_P_FREE, pipe=pl.PipeType.MTE3)
+        for slot in pl.range(SPARSE_KV_SLOTS):
+            pl.system.wait_intra_block(pl.cast(slot + SPARSE_FLAG_KV_FREE, pl.INT32), pipe=pl.PipeType.MTE3)
+        pl.system.barrier(pipe=pl.PipeType.ALL)
+        pl.system.set_intra_block(SPARSE_FLAG_FINISH_ACK, pipe=pl.PipeType.MTE3)
+        pl.system.wait_intra_block(SPARSE_FLAG_FINISH_READY, pipe=pl.PipeType.V)
+    if syncall_merge:
+        # All AIVs must participate in the hard barrier. Publish the partial
+        # numerators and statistics before merging adjacent worker intervals.
+        pl.system.barrier(pipe=pl.PipeType.ALL)
+        pl.system.cacheinvalid()
+        pl.system.fence()
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        pl.system.cacheinvalid()
+    if not whole_queries:
+        if balanced != 0:
+            boundary = worker + 1
+            cut = pl.cast(num_tokens, pl.INDEX) * parts * boundary // workers
+            if boundary < workers and cut % parts != 0:
+                if not syncall_merge:
+                    flag_row = 2 * boundary + lane
+                    ready = pl.cast(0, pl.INT32)
+                    while ready == 0:
+                        pl.system.cacheinvalid(flags, [1, 1], [flag_row, 0])
+                        pl.system.fence()
+                        ready = pl.tensor.read(flags, [flag_row, 0])
+                _merged = _sparse_merge_boundary(
+                    partial,
+                    stats,
+                    sink,
+                    output,
+                    pv_lo,
+                    pv_hi,
+                    accum_lo,
+                    accum_hi,
+                    result_lo,
+                    boundary,
+                    lane * SPARSE_LANE_HEAD_TILE,
+                    cut,
+                    parts,
+                    scales, angles, rope_cos, rope_sin, fused,
+                )
+    if fused:
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 7)
+        for token in pl.range(num_tokens + worker, padded_rows, workers):
+            pad_data = pl.tile.full([SPARSE_LANE_HEAD_TILE, SPARSE_PV_COL_TILE], pl.INT8, 0)
+            pad_scale = pl.tile.full([1, SPARSE_LANE_HEAD_TILE * 8], pl.UINT8, 0)
+            pad_output = pl.tile.reinterpret_view(pad_data, pl.FP8E4M3FN)
+            pad_codes = pl.tile.reinterpret_view(pad_scale, pl.FP8E8M0)
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+            for channel in pl.range(2):
+                pl.tile.store(pad_output, [token * LOCAL_H + lane * SPARSE_LANE_HEAD_TILE, channel * SPARSE_PV_COL_TILE], output)
+                pl.tile.store(pad_codes, [token, (channel * LOCAL_H + lane * SPARSE_LANE_HEAD_TILE) * 8], scales)
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    return output, partial, stats, flags, plan, scales
+
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _sparse_compressed_vector(
+    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
+    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
+    output: pl.Out[pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    partial: pl.InOut[pl.Tensor[[SPARSE_PARTIAL_ROWS_DYN, HEAD_DIM], pl.FP32]],
+    stats: pl.InOut[pl.Tensor[[SPARSE_STATS_ROWS_DYN, LOCAL_H], pl.FP32]],
+    flags: pl.InOut[pl.Tensor[[SPARSE_READY_ROWS_DYN, 16], pl.INT32]],
+    plan: pl.InOut[pl.Tensor[[SPARSE_PLAN_ROWS_DYN, SPARSE_PLAN_PACKET_TILE], pl.INT32]],
+    num_tokens: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
+    syncall_merge: pl.constexpr,
+    compact: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE, "dual_aiv_dispatch": True})
+    output, partial, stats, flags, plan, _unused = _sparse_compressed_vector_body(
+        window, compressed, window_indices, compressed_indices, sink, output, partial, stats, flags, plan,
+        num_tokens, balanced, parts, syncall_merge, compact, output, sink, sink, False, 0, False,
+    )
+    return output, partial, stats, flags, plan
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _sparse_mxfp8_vector(
+    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
+    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
+    output: pl.Out[pl.Tensor[[SPARSE_OUTPUT_ROWS_DYN, HEAD_DIM], pl.FP8E4M3FN]],
+    partial: pl.InOut[pl.Tensor[[SPARSE_PARTIAL_ROWS_DYN, HEAD_DIM], pl.FP32]],
+    stats: pl.InOut[pl.Tensor[[SPARSE_STATS_ROWS_DYN, LOCAL_H], pl.FP32]],
+    flags: pl.InOut[pl.Tensor[[SPARSE_READY_ROWS_DYN, 16], pl.INT32]],
+    plan: pl.InOut[pl.Tensor[[SPARSE_PLAN_ROWS_DYN, SPARSE_PLAN_PACKET_TILE], pl.INT32]],
+    num_tokens: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
+    syncall_merge: pl.constexpr,
+    compact: pl.constexpr,
+    scales: pl.Out[pl.Tensor[[SPARSE_PADDED_ROWS_DYN, LOCAL_H * (HEAD_DIM // 32)], pl.FP8E8M0]],
+    rope_cos: pl.Tensor[[SPARSE_TRIG_ROWS_DYN, 32], pl.FP32],
+    rope_sin: pl.Tensor[[SPARSE_TRIG_ROWS_DYN, 32], pl.FP32],
+    padded_rows: pl.Scalar[pl.INDEX],
+    whole_queries: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE, "dual_aiv_dispatch": True})
+    schedule = balanced
+    if whole_queries:
+        schedule = pl.cast(0, pl.INT32)
+    output, partial, stats, flags, plan, scales = _sparse_compressed_vector_body(
+        window, compressed, window_indices, compressed_indices, sink, output, partial, stats, flags, plan,
+        num_tokens, schedule, parts, syncall_merge, compact, scales, rope_cos, rope_sin, True, padded_rows, whole_queries,
+    )
+    return output, partial, stats, flags, plan, scales
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _sparse_compressed_group(
+    query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
+    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
+    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
+    output: pl.Out[pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    partial: pl.InOut[pl.Tensor[[SPARSE_PARTIAL_ROWS_DYN, HEAD_DIM], pl.FP32]],
+    stats: pl.InOut[pl.Tensor[[SPARSE_STATS_ROWS_DYN, LOCAL_H], pl.FP32]],
+    flags: pl.InOut[pl.Tensor[[SPARSE_READY_ROWS_DYN, 16], pl.INT32]],
+    plan: pl.InOut[pl.Tensor[[SPARSE_PLAN_ROWS_DYN, SPARSE_PLAN_PACKET_TILE], pl.INT32]],
+    num_tokens: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
+    syncall_merge: pl.constexpr,
+    compact: pl.constexpr,
+):
+    output = _sparse_compressed_cube(
+        query, output, compressed_indices, plan, num_tokens, balanced, parts, compact, syncall_merge,
+    )
+    output, partial, stats, flags, plan = _sparse_compressed_vector(
+        window,
+        compressed,
+        window_indices,
+        compressed_indices,
+        sink,
+        output,
+        partial,
+        stats,
+        flags,
+        plan,
+        num_tokens,
+        balanced,
+        parts,
+        syncall_merge,
+        compact,
+    )
+    return output, partial, stats, flags, plan
+
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _sparse_mxfp8_group(
+    query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
+    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
+    compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
+    sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
+    output: pl.Out[pl.Tensor[[SPARSE_OUTPUT_ROWS_DYN, HEAD_DIM], pl.FP8E4M3FN]],
+    partial: pl.InOut[pl.Tensor[[SPARSE_PARTIAL_ROWS_DYN, HEAD_DIM], pl.FP32]],
+    stats: pl.InOut[pl.Tensor[[SPARSE_STATS_ROWS_DYN, LOCAL_H], pl.FP32]],
+    flags: pl.InOut[pl.Tensor[[SPARSE_READY_ROWS_DYN, 16], pl.INT32]],
+    plan: pl.InOut[pl.Tensor[[SPARSE_PLAN_ROWS_DYN, SPARSE_PLAN_PACKET_TILE], pl.INT32]],
+    num_tokens: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    parts: pl.constexpr,
+    syncall_merge: pl.constexpr,
+    compact: pl.constexpr,
+    scales: pl.Out[pl.Tensor[[SPARSE_PADDED_ROWS_DYN, LOCAL_H * (HEAD_DIM // 32)], pl.FP8E8M0]],
+    rope_cos: pl.Tensor[[SPARSE_TRIG_ROWS_DYN, 32], pl.FP32],
+    rope_sin: pl.Tensor[[SPARSE_TRIG_ROWS_DYN, 32], pl.FP32],
+    padded_rows: pl.Scalar[pl.INDEX],
+    whole_queries: pl.constexpr,
+):
+    output = _sparse_mxfp8_cube(
+        query, output, compressed_indices, plan, num_tokens, balanced, parts, compact, syncall_merge, whole_queries,
+    )
+    output, partial, stats, flags, plan, scales = _sparse_mxfp8_vector(
+        window,
+        compressed,
+        window_indices,
+        compressed_indices,
+        sink,
+        output,
+        partial,
+        stats,
+        flags,
+        plan,
+        num_tokens,
+        balanced,
+        parts,
+        False,
+        compact,
+        scales, rope_cos, rope_sin, padded_rows, whole_queries,
+    )
+    return output, partial, stats, flags, plan, scales
+
+
+@pl.jit.inline(auto_scope=False)
+def _attend_compressed(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
     compressed_keys: pl.constexpr,
 ):
-    """Fuse packed-cache decoding and attention; keep single-part SWA scheduling."""
     query = query[:num_tokens, :]
     output = output[:num_tokens, :]
+    tokens = pl.tensor.dim(query, 0)
+    flat_query = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
+    flat_output = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
     window_indices = window_indices[:num_tokens, :]
     compressed_indices = compressed_indices[:num_tokens, :]
-    attended = pl.system.task_invalid()
-    if compressed_keys > 0 and LOCAL_H >= 32:
-        window_rows = pl.tensor.dim(window, 0) * 128
-        window_flat = pl.reshape(window, [window_rows, WINDOW_CACHE_BYTES])
-        compressed_rows = pl.tensor.dim(compressed, 0) * 128
-        compressed_flat = pl.reshape(compressed, [compressed_rows, COMPRESSED_CACHE_BYTES])
-        tokens = pl.tensor.dim(query, 0)
-        qflat = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
-        oflat = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
-        sink_row = pl.reshape(sink, [1, LOCAL_H])
-        workers = pl.min(num_tokens * (LOCAL_H // SPARSE_VF_FUSED_HEAD_TILE), SPARSE_VF_WORKER_TILE)
-        workers = pl.max(1, workers)
-        with pl.spmd(workers, name_hint='sparse_vf_fused', deps=[source_ready]) as fused:
-            sparse_vf_fused_group(
-                qflat,
-                window_indices, compressed_indices,
-                window_flat, compressed_flat,
-                sink_row,
-                oflat,
-                num_tokens, compressed_keys=compressed_keys,
+    window_rows = pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1)
+    compressed_pages = pl.tensor.dim(compressed, 0)
+    page_rows = pl.max(1, pl.tensor.dim(compressed, 1))
+    batch_pages = (num_tokens + page_rows - 1) // page_rows
+    plan_pool = num_tokens >= INDEX_TOPK or compressed_pages <= batch_pages + 1
+    compressed_rows = compressed_pages * pl.tensor.dim(compressed, 1)
+    window = pl.reshape(window, [window_rows, WINDOW_CACHE_BYTES])
+    compressed = pl.reshape(compressed, [compressed_rows, COMPRESSED_CACHE_BYTES])
+    sink = pl.reshape(sink, [1, LOCAL_H])
+    workers = pl.max(1, pl.min(num_tokens, SPARSE_VF_WORKER_TILE))
+    workers = pl.min(workers, pl.system.available_cluster_count())
+    whole_tiles = (
+        (num_tokens + workers - 1) // workers * ((WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE)
+    )
+    balanced_tiles = (
+        num_tokens * ((WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE) + workers - 1
+    ) // workers
+    balanced = pl.cast(0, pl.INT32)
+    if num_tokens > workers and whole_tiles - balanced_tiles >= 3:
+        balanced = pl.cast(1, pl.INT32)
+    slots = pl.max(1, 2 * workers * balanced)
+    partial = pl.create_tensor([slots * LOCAL_H, HEAD_DIM], dtype=pl.FP32)
+    stats = pl.create_tensor([slots * 2, LOCAL_H], dtype=pl.FP32)
+    flags = pl.create_tensor([slots, 16], dtype=pl.INT32)
+    plan = pl.create_tensor([1, SPARSE_PLAN_PACKET_TILE], dtype=pl.INT32)
+    if balanced != 0 and workers == pl.system.available_cluster_count():
+        # Only full occupancy permits a hard all-AIV barrier. No reset task
+        # or GM ready-line polling is needed in this specialization.
+        with pl.spmd(
+            pl.system.available_cluster_count(), name_hint="sparse_compressed_full", sync_start=True
+        ) as attended:
+            flat_output, partial, stats, flags, plan = _sparse_compressed_group(
+                flat_query,
+                window,
+                compressed,
+                window_indices,
+                compressed_indices,
+                sink,
+                flat_output,
+                partial,
+                stats,
+                flags,
+                plan,
+                num_tokens,
+                balanced,
+                (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE,
+                True,
+                False,
             )
-        attended = fused
+    elif balanced != 0:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_ready_reset") as reset:
+            zeros = pl.tile.full([2 * SPARSE_VF_WORKER_TILE, 16], pl.INT32, 0)
+            zeros = pl.tile.set_validshape(zeros, 2 * workers, 16)
+            pl.tile.store(zeros, [0, 0], flags)
+        with pl.spmd(workers, name_hint="sparse_compressed", sync_start=True, deps=[reset]) as attended:
+            flat_output, partial, stats, flags, plan = _sparse_compressed_group(
+                flat_query,
+                window,
+                compressed,
+                window_indices,
+                compressed_indices,
+                sink,
+                flat_output,
+                partial,
+                stats,
+                flags,
+                plan,
+                num_tokens,
+                balanced,
+                (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE,
+                False,
+                False,
+            )
+    elif compressed_keys == INDEX_TOPK and num_tokens >= SPARSE_VF_WORKER_TILE and plan_pool:
+        # Compact only whole-query schedules, as in the original C++ path.
+        max_queries = (num_tokens + workers - 1) // workers
+        count_cols = (max_queries + SPARSE_PLAN_PACKET_TILE - 1) // SPARSE_PLAN_PACKET_TILE * SPARSE_PLAN_PACKET_TILE
+        max_tiles = max_queries * ((WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE)
+        code_cols = (max_tiles + SPARSE_PLAN_PACKET_TILE - 1) // SPARSE_PLAN_PACKET_TILE * SPARSE_PLAN_PACKET_TILE
+        cols = SPARSE_PLAN_HEADER + count_cols + code_cols
+        # A fixed packet pitch lets all layer calls share one kernel specialization.
+        packets_per_worker = cols // SPARSE_PLAN_PACKET_TILE
+        compact_plan = pl.create_tensor([workers * packets_per_worker, SPARSE_PLAN_PACKET_TILE], dtype=pl.INT32)
+        with pl.spmd(workers, name_hint="sparse_compressed_compact") as attended:
+            flat_output, partial, stats, flags, compact_plan = _sparse_compressed_group(
+                flat_query, window, compressed, window_indices, compressed_indices, sink,
+                flat_output, partial, stats, flags, compact_plan,
+                num_tokens, balanced, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, False, True,
+            )
     else:
-        keys = WINDOW_KEYS + compressed_keys
-        active_rows = pl.max(1, num_tokens)
-        rows = active_rows * keys
-        decoded = pl.create_tensor([rows, HEAD_DIM], dtype=pl.BF16)
-        selected_ids = pl.create_tensor([active_rows, keys], dtype=pl.INT32)
-        gathered = sparse_vf_decode_pypto(
-            window_indices, window,
-            compressed_indices, compressed,
-            decoded, selected_ids,
-            num_tokens, source_ready, compressed_keys=compressed_keys,
+        with pl.spmd(workers, name_hint="sparse_compressed") as attended:
+            flat_output, partial, stats, flags, plan = _sparse_compressed_group(
+                flat_query,
+                window,
+                compressed,
+                window_indices,
+                compressed_indices,
+                sink,
+                flat_output,
+                partial,
+                stats,
+                flags,
+                plan,
+                num_tokens,
+                balanced,
+                (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE,
+                False,
+                False,
+            )
+    return attended
+
+
+@pl.jit.inline(auto_scope=False)
+def allocate_sparse_mxfp8_workspace(num_tokens: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr):
+    """Allocate reduction slots only when splitting queries balances the gather."""
+    parts = (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE
+    whole_tiles = (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE * parts
+    balanced_tiles = (num_tokens * parts + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE
+    slots = 1
+    if compressed_keys != 0 and num_tokens > SPARSE_VF_WORKER_TILE and whole_tiles - balanced_tiles >= 3:
+        slots = 2 * SPARSE_VF_WORKER_TILE
+    partial = pl.create_tensor([slots * LOCAL_H, HEAD_DIM], dtype=pl.FP32)
+    stats = pl.create_tensor([slots * 2, LOCAL_H], dtype=pl.FP32)
+    flags = pl.create_tensor([slots, 16], dtype=pl.INT32)
+    return partial, stats, flags
+
+
+@pl.jit.inline(auto_scope=False)
+def attend_sparse_mxfp8(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    scales: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    padded_rows: pl.Scalar[pl.INDEX],
+    num_tokens: pl.Scalar[pl.INT32],
+    partial: pl.Tensor,
+    stats: pl.Tensor,
+    flags: pl.Tensor,
+    compressed_keys: pl.constexpr,
+    full_grid: pl.constexpr = False,
+):
+    """Fuse inverse RoPE and row-major MXFP8 quantization into sparse attention."""
+    flat_query = pl.reshape(query, [pl.tensor.dim(query, 0) * LOCAL_H, HEAD_DIM])
+    flat_output = pl.reshape(output, [pl.tensor.dim(output, 0) * LOCAL_H, HEAD_DIM])
+    sink_row = pl.reshape(sink, [1, LOCAL_H])
+    flat_window = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
+    flat_compressed = pl.reshape(compressed, [pl.tensor.dim(compressed, 0) * pl.tensor.dim(compressed, 1), COMPRESSED_CACHE_BYTES])
+    plan = pl.create_tensor([1, SPARSE_PLAN_PACKET_TILE], dtype=pl.INT32)
+    if pl.tensor.dim(flags, 0) > 1:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_mxfp8_full_reset") as reset:
+            zeros = pl.tile.full([2 * SPARSE_VF_WORKER_TILE, 16], pl.INT32, 0)
+            pl.tile.store(zeros, [0, 0], flags)
+        with pl.spmd(SPARSE_VF_WORKER_TILE, name_hint="sparse_mxfp8_full", sync_start=True, deps=[reset]) as attended:
+            flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
+                flat_query, flat_window, flat_compressed, window_indices, compressed_indices, sink_row, flat_output,
+                partial, stats, flags, plan, num_tokens, 1, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE,
+                True, False, scales, rope_cos, rope_sin, padded_rows, False,
+            )
+    else:
+        workers = SPARSE_VF_WORKER_TILE
+        if not full_grid:
+            if compressed_keys == 0:
+                waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
+                workers = pl.max(1, (num_tokens + waves - 1) // waves)
+            else:
+                workers = pl.max(1, pl.min(num_tokens, SPARSE_VF_WORKER_TILE))
+        with pl.spmd(workers, name_hint="sparse_mxfp8") as attended:
+            flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
+                flat_query, flat_window, flat_compressed, window_indices, compressed_indices, sink_row, flat_output,
+                partial, stats, flags, plan, num_tokens, 0, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE,
+                False, False, scales, rope_cos, rope_sin, padded_rows, True,
+            )
+    return attended
+
+
+@pl.jit.inline(auto_scope=False)
+def attend_window_mxfp8(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    scales: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    padded_rows: pl.Scalar[pl.INDEX],
+    num_tokens: pl.Scalar[pl.INT32],
+    full_grid: pl.constexpr = False,
+):
+    """Run fused window attention with unused compressed tensors of the shared kernel's declared layout."""
+    unused_indices = pl.create_tensor([1, INDEX_TOPK], dtype=pl.INT32)
+    unused_cache = pl.create_tensor([1, 1, 1, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8)
+    partial, stats, flags = allocate_sparse_mxfp8_workspace(num_tokens, compressed_keys=0)
+    attended = attend_sparse_mxfp8(
+        query, window_indices, window, unused_indices, unused_cache, sink, output,
+        scales, rope_cos, rope_sin, padded_rows, num_tokens, partial, stats, flags, 0, full_grid=full_grid,
+    )
+    return attended
+
+
+@pl.jit.inline(auto_scope=False)
+def gather_sparse_attention_mxfp8(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    scales: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    padded_rows: pl.Scalar[pl.INDEX],
+    num_tokens: pl.Scalar[pl.INT32],
+    compressed_keys: pl.constexpr,
+):
+    """Write fused inverse-RoPE MXFP8 payload and row-major scale codes."""
+    if compressed_keys == 0:
+        attended = attend_window_mxfp8(
+            query, window_indices, window, sink, output, scales, rope_cos, rope_sin, padded_rows, num_tokens, full_grid=False,
         )
-        attended = sparse_vf_attend_pypto(
-            query,
-            decoded, selected_ids,
-            sink,
-            output,
-            num_tokens, gathered, compressed_keys=compressed_keys,
+    else:
+        partial, stats, flags = allocate_sparse_mxfp8_workspace(num_tokens, compressed_keys)
+        attended = attend_sparse_mxfp8(
+            query, window_indices, window, compressed_indices, compressed, sink, output,
+            scales, rope_cos, rope_sin, padded_rows, num_tokens, partial, stats, flags, compressed_keys, full_grid=False,
         )
     return attended
 
@@ -4781,7 +2774,7 @@ def l2_gather_sparse_attention(
         wi = window_indices[start:start + num_tokens, :]
         ci = compressed_indices[start:start + num_tokens, :]
         if compressed_keys == 0:
-            attend_window(q, wi, window, sink, output, num_tokens, full_grid=False)
+            attend_window(q, wi, window, sink, output, num_tokens)
         else:
             gather_sparse_attention(q, wi, window, ci, compressed, sink, output, num_tokens, INDEX_TOPK)
     return output
@@ -4851,10 +2844,10 @@ def build_sparse_attention_specs(rows, active, *, compressed_keys, start=0, case
 
     if not 0 <= start <= rows or not 0 <= active <= rows - start:
         raise ValueError("active query range must fit in rows")
-    if compressed_keys not in (0, INDEX_TOPK) or case not in ("normal", "codes", "tile-transitions"):
+    if compressed_keys not in (0, INDEX_TOPK) or case not in ("normal", "codes", "tile-transitions", "empty-compressed"):
         raise ValueError("unsupported compressed key count or fixture case")
     window_pages = 1 if case == "codes" else 2
-    compressed_pages = 1 if not compressed_keys or case == "codes" else 4
+    compressed_pages = 1 if not compressed_keys or case in ("codes", "empty-compressed") else 4
     values = {}
 
     def initialize(name):
@@ -4904,6 +2897,8 @@ def build_sparse_attention_specs(rows, active, *, compressed_keys, start=0, case
                     else:
                         wi[row, 0] = row % 128
                 query.zero_()
+            elif case == "empty-compressed":
+                ci.fill_(-1)
             elif case == "tile-transitions":
                 # Per worker: eight sparse queries, all four compressed parts
                 # live on the ninth, then holes again in the suffix.
@@ -4949,6 +2944,7 @@ def build_sparse_attention_specs(rows, active, *, compressed_keys, start=0, case
 
 if __name__ == "__main__":
     import argparse
+    from pathlib import Path
 
     from golden import ratio_allclose, run
 
@@ -4958,17 +2954,20 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--rows", type=int, help="active row count; defaults to boundary cases")
     parser.add_argument("--compressed-keys", type=int, choices=[0, INDEX_TOPK], help="defaults to both key counts")
-    parser.add_argument("--case", choices=["normal", "codes", "tile-transitions", "all"], default="all")
+    parser.add_argument("--case", choices=["normal", "codes", "tile-transitions", "empty-compressed", "all"], default="all")
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--save-data", action="store_true")
+    parser.add_argument("--golden-data", type=str, help="replay saved inputs and golden outputs")
     parser.add_argument("--runtime-dir", type=str)
     args = parser.parse_args()
     if args.rows is not None and args.rows < 0:
         parser.error("--rows must be nonnegative")
-    if args.case == "tile-transitions" and args.compressed_keys == 0:
-        parser.error("tile-transitions requires compressed keys")
-    if args.runtime_dir and (args.rows is None or args.compressed_keys is None or args.case == "all"):
-        parser.error("--runtime-dir requires --rows, --compressed-keys and one --case")
+    if args.case in ("tile-transitions", "empty-compressed") and args.compressed_keys == 0:
+        parser.error(f"{args.case} requires compressed keys")
+    if (args.runtime_dir or args.golden_data) and (
+        args.rows is None or args.compressed_keys is None or args.case == "all"
+    ):
+        parser.error("--runtime-dir/--golden-data requires --rows, --compressed-keys and one --case")
     torch.set_num_threads(8)
     keys = (0, INDEX_TOPK) if args.compressed_keys is None else (args.compressed_keys,)
     cases = []
@@ -4979,14 +2978,35 @@ if __name__ == "__main__":
         cases.append((13, 7, 3, "codes"))
     if args.case in ("tile-transitions", "all"):
         cases.append((322, 320, 1, "tile-transitions"))
+    if args.case in ("empty-compressed", "all"):
+        cases.append((129, 128, 1, "empty-compressed"))
     if args.rows is not None:
-        cases = [(args.rows + 1, args.rows, 1, case) for case in ("normal", "codes", "tile-transitions") if args.case in (case, "all")]
+        cases = [(args.rows + 1, args.rows, 1, case)
+                 for case in ("normal", "codes", "tile-transitions", "empty-compressed")
+                 if args.case in (case, "all")]
     records = []
     for compressed_keys in keys:
-        for rows, active, start, case in cases:
-            if case == "tile-transitions" and not compressed_keys:
+        key_cases = list(cases)
+        if args.rows is None and compressed_keys and args.case in ("codes", "all"):
+            key_cases.append((73, 72, 1, "codes"))
+        for rows, active, start, case in key_cases:
+            if case in ("tile-transitions", "empty-compressed") and not compressed_keys:
                 continue
             specs = build_sparse_attention_specs(rows, active, compressed_keys=compressed_keys, start=start, case=case)
+            if args.golden_data:
+                # Replay substitutes saved runtime scalars. Validate the requested
+                # count, key mode and cache shapes before choosing tolerances.
+                # The unrequested start offset remains the snapshot's value.
+                input_dir = Path(args.golden_data) / "in"
+                for name, expected in (("num_tokens", active), ("compressed_keys", compressed_keys)):
+                    saved = torch.load(input_dir / f"{name}.pt", weights_only=True)
+                    if not isinstance(saved, torch.Tensor) or saved.ndim != 0 or saved.item() != expected:
+                        parser.error(f"replay {name}={saved} conflicts with requested {expected}")
+                for spec in specs:
+                    if spec.name in ("window", "compressed"):
+                        saved_cache = torch.load(input_dir / f"{spec.name}.pt", weights_only=True)
+                        if tuple(saved_cache.shape) != tuple(spec.shape):
+                            parser.error(f"replay {spec.name} shape conflicts with --case")
             query_rows = slice(start, start + active)
             exact = case == "codes" or active <= 1
             compare = ratio_allclose(atol=0.0 if exact else 0.003, rtol=0.0 if exact else 0.03, max_error_ratio=0.0)
@@ -5003,6 +3023,7 @@ if __name__ == "__main__":
                 config=dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
                 compile_only=args.compile_only,
                 save_data=args.save_data,
+                golden_data=args.golden_data,
                 runtime_dir=args.runtime_dir,
             )
             if not result.passed:

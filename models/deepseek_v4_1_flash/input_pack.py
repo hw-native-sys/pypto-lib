@@ -26,6 +26,7 @@ ROW_WIDTH = pl.dynamic("PACK_ROW_WIDTH")
 HIDDEN_TILE = 512
 LENGTH_TILE = 128
 SPMD_BLOCKS = 48
+PACK_MAX_WORKERS = 64
 
 assert D % HIDDEN_TILE == 0
 
@@ -85,16 +86,13 @@ def pack_x_hc(
     embed_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     x_hc: pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32],
     hidden_tile: pl.constexpr = HIDDEN_TILE,
-    full_grid: pl.constexpr = False,
 ) -> pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32]:
     """Look up token embeddings and replicate them across the HC lanes."""
     token_count = pl.tensor.dim(input_ids, 0)
     vocab_rows = pl.tensor.dim(embed_weight, 0)
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
     work_items = token_count * (D // hidden_tile)
-    workers = pl.system.available_aiv_count()
-    if not full_grid:
-        workers = pl.cast(pl.max(1, pl.min(work_items, workers)), pl.INT32)
+    workers = pl.max(1, pl.min(work_items, PACK_MAX_WORKERS))
     for block in pl.spmd(workers, name_hint="pack_x_hc"):
         for work_idx in pl.range(block, work_items, pl.tile.get_block_num()):
             token_idx = work_idx // (D // hidden_tile)

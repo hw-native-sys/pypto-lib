@@ -400,7 +400,7 @@ def split_prefill_moe(
     residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
     ffn_input = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     inv_rms, partials = hc_pre_moe(
-        x_hc, pre_mix, norm_weight, ffn_input, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE, full_grid=False,
+        x_hc, pre_mix, norm_weight, ffn_input, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE,
     )
     mixes_ready = hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
 
@@ -523,7 +523,7 @@ def make_prefill_moe(local_experts):
         residual_mix = pl.create_tensor([t, HC_MULT, HC_MULT], dtype=pl.FP32)
         ffn_input = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
         inv_rms, partials = hc_pre_moe(
-            x_hc, pre_mix, norm_weight, ffn_input, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE, full_grid=False,
+            x_hc, pre_mix, norm_weight, ffn_input, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE,
         )
         mixes_ready = hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
 

@@ -17,12 +17,12 @@ from config import (
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN,
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
-from sparse_attention import attend_window
+from sparse_attention import attend_window_mxfp8
 from qkv_proj_rope import (
     PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
     PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj_rope, qkv_quant, window_publish,
 )
-from o_proj import PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post, retire_prefill_signals
+from o_proj import PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post, retire_prefill_signals
 from hc import hc_head_norm, hc_project, hc_sinkhorn, zero_bf16_padding
 from prefill_cp_allgather import prefill_cp_input_allgather
 
@@ -92,7 +92,7 @@ def prefill_swa(
     post_mix = pl.create_tensor([q_capacity, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([q_capacity, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_head_norm(hc_input, hc_pre_mix, w_attn_norm, kv_hidden, worker_limit=64)
-    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64, full_grid=False)
+    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, hc_next_pre_mix, post_mix, residual_mix)
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
@@ -125,13 +125,22 @@ def prefill_swa(
         )
         # Keep the full query and attention output in separate scope-depth rings.
         with pl.scope():
-            attn_out = pl.create_tensor([padded_query_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-            attend_window(q, active_window_indices, window_cache, attn_sink, attn_out, active, full_grid=False)
-            _output, _output_ready = o_proj_hc_post(
-                attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, active_rope_cos, active_rope_sin,
+            attn_padded_rows = (active + 31) // 32 * 32
+            attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+            attn_scales = pl.create_tensor([attn_padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
+            attend_window_mxfp8(
+                q, active_window_indices, window_cache,
+                attn_sink, attn_payload, attn_scales, active_rope_cos, active_rope_sin, attn_padded_rows, active, full_grid=False,
+            )
+            oa_payload, oa_scales = o_proj_a_mxfp8(
+                attn_payload, attn_scales, wo_a, wo_a_scale, active, active, attn_padded_rows,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_PROJ_MAX_WORKERS,
+            )
+            _output, _output_ready = o_proj_b_mxfp8_hc_post(
+                oa_payload, oa_scales, wo_b, wo_b_scale,
                 hc_input[0:active, :, :], post_mix[0:active, :],
-                residual_mix[0:active, :, :], hc_output[0:active, :, :], active,
-                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS, full_grid=False,
+                residual_mix[0:active, :, :], hc_output[0:active, :, :],
+                PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
     if kv_token_count < q_capacity:
@@ -316,7 +325,7 @@ def prefill_swa_cp(
     post_mix = pl.create_tensor([q_capacity, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([q_capacity, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_head_norm(hc_input, hc_pre_mix, w_attn_norm, q_hidden, worker_limit=64)
-    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64, full_grid=False)
+    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, hc_next_pre_mix, post_mix, residual_mix)
     zero_bf16_padding(q_hidden, q_token_count)
     kv_hidden, gathered = prefill_cp_input_allgather(
@@ -373,13 +382,22 @@ def prefill_swa_cp(
                 q_latent, q,
                 active, 256, 256, 64, 24, 128, 256, 128, 32, full_grid=False,
             )
-            attn_out = pl.create_tensor([Q_TILE, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-            attend_window(q, chunk_window_indices, window_cache, attn_sink, attn_out, active, full_grid=False)
-            _chunk_output, projection_done = o_proj_hc_post(
-                attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
+            attn_padded_rows = (active + 31) // 32 * 32
+            attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+            attn_scales = pl.create_tensor([attn_padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
+            attend_window_mxfp8(
+                q, chunk_window_indices, window_cache,
+                attn_sink, attn_payload, attn_scales, chunk_rope_cos, chunk_rope_sin, attn_padded_rows, active, full_grid=False,
+            )
+            oa_payload, oa_scales = o_proj_a_mxfp8(
+                attn_payload, attn_scales, wo_a, wo_a_scale, active, active, attn_padded_rows,
+                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_PROJ_MAX_WORKERS,
+            )
+            _chunk_output, projection_done = o_proj_b_mxfp8_hc_post(
+                oa_payload, oa_scales, wo_b, wo_b_scale,
                 hc_input[start:start + active, :, :], post_mix[start:start + active, :],
-                residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS, full_grid=False,
+                residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :],
+                PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
             )
 
             chunk_done = projection_done

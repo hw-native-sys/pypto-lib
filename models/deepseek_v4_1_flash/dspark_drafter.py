@@ -618,7 +618,7 @@ def dspark_query(
             anchor_ids, first_query_positions, proposal_row_indices,
             padded_ids, padded_slots, padded_indices, rope_cos, rope_sin, pre_mix, submitted_requests,
         )
-        pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=512, full_grid=True)
+        pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=512)
 
     batch = pl.tensor.dim(anchor_ids, 0)
     query_tokens = batch * DSPARK_QUERY_WIDTH

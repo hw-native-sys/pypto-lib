@@ -514,7 +514,7 @@ def dspark_attn(
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     normalized_attention = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, normalized_attention, worker_limit=64)
-    inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64, full_grid=full_grid)
+    inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64)
 
     post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
