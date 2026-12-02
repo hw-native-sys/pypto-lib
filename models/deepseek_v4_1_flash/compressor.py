@@ -324,17 +324,16 @@ def _c1a_publish_body(
 def _c1a_compress_python(
     source: pl.Tensor,
     slots: pl.Tensor,
-    cache: pl.InOut[pl.Tensor],
-    cache_scales: pl.InOut[pl.Tensor],
     cosine: pl.Tensor,
     sine: pl.Tensor,
     norm_weight: pl.Tensor,
+    cache: pl.InOut[pl.Tensor],
+    cache_scales: pl.InOut[pl.Tensor],
     latent: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
-) -> pl.Tensor:
+):
     """Normalize, retain unrotated latent, and publish nearest-even E2M1 rows."""
     _published = _c1a_publish_body(source, norm_weight, cosine, sine, slots, cache, cache_scales, latent, num_tokens)
-    return cache
 
 
 @pl.jit.inline(auto_scope=False)
@@ -356,9 +355,11 @@ def c1a_compressor_publish(
     # Both fields share the physical cache row pitch.
     scale_cache = flat_cache
     with pl.spmd(workers, name_hint="c1a_compress_python"):
-        _published = _c1a_compress_python(
-            source, slots, flat_cache, scale_cache,
-            cosine, sine, norm_weight, latent, active_tokens,
+        _c1a_compress_python(
+            source, slots,
+            cosine, sine, norm_weight,
+            flat_cache, scale_cache,
+            latent, active_tokens,
         )
     return cache
 
@@ -617,16 +618,16 @@ def _rotate_quantize(
 def _c2a_compress(
     kv_proj: pl.Tensor,
     score_proj: pl.Tensor,
-    state_cache: pl.InOut[pl.Tensor],
     position_ids: pl.Tensor,
     norm_weight: pl.Tensor,
-    latent: pl.InOut[pl.Tensor],
     query_start_loc: pl.Tensor,
     token_to_req_indices: pl.Tensor,
     state_block_table: pl.Tensor,
     slots: pl.Tensor,
     cosine: pl.Tensor,
     sine: pl.Tensor,
+    state_cache: pl.InOut[pl.Tensor],
+    latent: pl.InOut[pl.Tensor],
     cache: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
     num_state_blocks: pl.Scalar[pl.INT32],
@@ -823,9 +824,11 @@ def c2a_compressor_publish(
         token_workers = pl.max(1, pl.min((active_tokens + 15) // 16, 64))
         with pl.spmd(token_workers, name_hint="c2a_compress") as pooled:
             pooled_state, pooled_latent, pooled_cache = _c2a_compress(
-                kv_proj, score_proj, native_flat, position_ids, norm_weight, latent,
+                kv_proj, score_proj, position_ids, norm_weight,
                 mapped_starts, mapped_requests, mapped_blocks,
-                slots, cosine, sine, cache_flat, active_tokens, native_count,
+                slots, cosine, sine,
+                native_flat, latent,
+                cache_flat, active_tokens, native_count,
                 phase_begin=0, phase_end=1, partition="token",
             )
         state_workers = pl.max(1, pl.min(native_rows, 64))
@@ -856,9 +859,11 @@ def c2a_compressor_publish(
     else:
         with pl.spmd(workers, name_hint="c2a_compress") as branch_completed:
             _c2a_compress(
-                kv_proj, score_proj, native_flat, position_ids, norm_weight, latent,
+                kv_proj, score_proj, position_ids, norm_weight,
                 mapped_starts, mapped_requests, mapped_blocks,
-                slots, cosine, sine, cache_flat, active_tokens, native_count,
+                slots, cosine, sine,
+                native_flat, latent,
+                cache_flat, active_tokens, native_count,
                 phase_begin=0, phase_end=2, partition="request",
             )
         completed = branch_completed

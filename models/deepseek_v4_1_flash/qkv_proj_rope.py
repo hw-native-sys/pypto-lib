@@ -1929,10 +1929,10 @@ def qkv_test(
 
 @pl.jit.extern(core_type="aiv", source=QKV_PROJ_SOURCE, include_dirs=INCLUDES)
 def _qkv_proj_prepare(
-    scales: pl.Tensor, native_scales: pl.Out[pl.Tensor],
-    cos: pl.Tensor, sin: pl.Tensor, angles: pl.Out[pl.Tensor], rows: pl.Out[pl.Tensor],
-    slots: pl.Tensor, native_slots: pl.Out[pl.Tensor], active: pl.Scalar[pl.INDEX],
-) -> pl.Tensor:
+    scales: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
+    native_scales: pl.Out[pl.Tensor], angles: pl.Out[pl.Tensor], rows: pl.Out[pl.Tensor],
+    native_slots: pl.Out[pl.Tensor], active: pl.Scalar[pl.INDEX],
+) -> None:
     ...
 
 
@@ -1943,7 +1943,7 @@ def _qkv_proj(
     angles: pl.Tensor, rows: pl.Tensor, native_slots: pl.Tensor,
     window_cache: pl.InOut[pl.Tensor],
     qkv: pl.Out[pl.Tensor], qa: pl.Out[pl.Tensor], qa_scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
-) -> pl.Tensor:
+) -> None:
     ...
 
 
@@ -1965,7 +1965,7 @@ def qkv_proj(
     available_aivs = pl.system.available_aiv_count()
     prepare_workers = pl.min(padded // NATIVE_QKV_ROW_TILE, available_aivs)
     with pl.spmd(prepare_workers, name_hint="qkv_proj_prepare"):
-        _qkv_proj_prepare(scales, native_scales, cos, sin, angles, rows, slots, native_slots, active)
+        _qkv_proj_prepare(scales, cos, sin, slots, native_scales, angles, rows, native_slots, active)
 
     qkv = pl.create_tensor([padded, QKV_WIDTH], dtype=pl.BF16)
     qa = pl.create_tensor([padded, Q_LORA], dtype=pl.FP8E4M3FN)

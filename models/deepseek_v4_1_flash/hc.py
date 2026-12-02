@@ -941,7 +941,7 @@ def l2_hc_pre(
     pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
-):
+) -> None:
     """Validate the shared HcPre computation."""
     x_hc.bind_dynamic(0, T_DYN)
     incoming_pre_mix.bind_dynamic(0, T_DYN)
@@ -952,7 +952,6 @@ def l2_hc_pre(
     inv_rms, partials = hc_project(x_hc, function, rms_worker_limit=64)
     hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix)
     hc_head(x_hc, incoming_pre_mix, output, worker_limit=64)
-    return output
 
 
 def build_l2_hc_pre_specs(batch: int = 33, sequence: int = 1):

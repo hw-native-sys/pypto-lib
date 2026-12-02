@@ -128,10 +128,11 @@ def l2_decode_swa(
     attention_hidden: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     attention_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
-):
+) -> None:
+    """Dispatch one production SWA composition to a device-selected JIT entry."""
     x_hc.bind_dynamic(0, T_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
-    return decode_swa(
+    decode_swa(
         x_hc, incoming_pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base,
         attn_norm_weight, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale,
         wo_b, wo_b_scale, rope_cos, rope_sin, window_slots,

@@ -194,7 +194,7 @@ def l2_prefill_swa(
     kv_hidden: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     hc_output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     hc_next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
-):
+) -> None:
     hc_input.bind_dynamic(0, T_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     active_tokens = pl.read(kv_token_count, [0])
@@ -210,7 +210,6 @@ def l2_prefill_swa(
         kv_rope_cos, kv_rope_sin, kv_write_slots, active_tokens, window_cache,
         kv_hidden, hc_output, hc_next_pre_mix,
     )
-    return kv_hidden, hc_output, hc_next_pre_mix, window_cache
 
 
 
@@ -457,18 +456,18 @@ def l2_prefill_swa_cp(
     kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     global_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Outputs.
     kv_hidden: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     hc_output: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
     hc_next_pre_mix: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32]],
-):
+) -> None:
     """Run one CP rank and retire communication signals."""
     hc_input.bind_dynamic(0, LOCAL_T_DYN)
     kv_hidden.bind_dynamic(0, T_DYN)
@@ -491,7 +490,6 @@ def l2_prefill_swa_cp(
         kv_hidden, hc_output, hc_next_pre_mix,
     )
     retire_prefill_signals(hc_output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE)
-    return kv_hidden, hc_output, hc_next_pre_mix, window_cache
 
 
 
@@ -533,10 +531,10 @@ def l3_prefill_swa_cp(
     kv_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # CP communication and row restoration.
     kv_restore_indices: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Outputs.
     kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
     hc_output: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
@@ -566,8 +564,9 @@ def l3_prefill_swa_cp(
             q_rope_cos[global_rank], q_rope_sin[global_rank],
             q_window_indices[global_rank], q_token_count[global_rank],
             kv_rope_cos[global_rank], kv_rope_sin[global_rank],
-            kv_write_slots[global_rank], kv_token_count[global_rank], window_cache[global_rank],
+            kv_write_slots[global_rank], kv_token_count[global_rank],
             cp_hidden_window, cp_hidden_arrived, kv_restore_indices[global_rank], global_rank, attention_epoch,
+            window_cache[global_rank],
             kv_hidden[global_rank], hc_output[global_rank], hc_next_pre_mix[global_rank],
             device=global_rank,
         )

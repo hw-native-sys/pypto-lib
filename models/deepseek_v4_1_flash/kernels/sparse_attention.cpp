@@ -2280,36 +2280,39 @@ __aicore__ inline uint32_t pitch(__gm__ int64_t* args, int id) {
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     using namespace flashmla;
     Params p{};
-    // The common prefix is identical for both extern declarations. Decode receives
+    // The common In prefix is identical for both extern declarations. Decode receives
     // paged packed KV (rank 4); prefill receives a single BF16 row table (rank 2).
-    const auto* kv = reinterpret_cast<__gm__ Tensor*>(args[3]);
+    const auto* kv = reinterpret_cast<__gm__ Tensor*>(args[2]);
     const bool packed = kv->ndims == 4;
-    p.scratch = base<uint8_t>(args, packed ? 10 : 8);
+    const int payload_arg = packed ? 8 : 6;
+    const int scales_arg = packed ? 9 : 7;
+    const int scratch_arg = packed ? 10 : 8;
+    p.scratch = base<uint8_t>(args, scratch_arg);
     p.b = args[packed ? 11 : 9];
     uint32_t worker = get_block_idx(args), workers = get_block_num(args);
-    p.payload = base<uint8_t>(args, 0);
-    p.q = base<bf16>(args, 1);
-    p.attn_sink = base<float>(args, 2);
-    p.kv = packed ? reinterpret_cast<__gm__ bf16*>(base<uint8_t>(args, 3)) : base<bf16>(args, 3);
-    p.indices = base<int>(args, 4);
-    p.scales = base<uint8_t>(args, 5);
-    p.cos = base<float>(args, 6);
-    p.sin = base<float>(args, 7);
+    p.q = base<bf16>(args, 0);
+    p.attn_sink = base<float>(args, 1);
+    p.kv = packed ? reinterpret_cast<__gm__ bf16*>(base<uint8_t>(args, 2)) : base<bf16>(args, 2);
+    p.indices = base<int>(args, 3);
+    p.cos = base<float>(args, 4);
+    p.sin = base<float>(args, 5);
+    p.payload = base<uint8_t>(args, payload_arg);
+    p.scales = base<uint8_t>(args, scales_arg);
     p.rows = packed ? kv->shapes[0] * kv->shapes[1] : kv->shapes[0];
-    p.topk = reinterpret_cast<__gm__ Tensor*>(args[4])->shapes[1];
-    p.padded = reinterpret_cast<__gm__ Tensor*>(args[0])->shapes[0];
-    p.stride_indices_b = pitch(args, 4);
+    p.topk = reinterpret_cast<__gm__ Tensor*>(args[3])->shapes[1];
+    p.padded = reinterpret_cast<__gm__ Tensor*>(args[payload_arg])->shapes[0];
+    p.stride_indices_b = pitch(args, 3);
     if (packed && args[12] != 0) {
-        const auto* extra = reinterpret_cast<__gm__ Tensor*>(args[8]);
+        const auto* extra = reinterpret_cast<__gm__ Tensor*>(args[6]);
         p.extra_topk = args[12];
-        p.extra_kv = reinterpret_cast<__gm__ bf16*>(base<uint8_t>(args, 8));
-        p.extra_indices = base<int>(args, 9);
+        p.extra_kv = reinterpret_cast<__gm__ bf16*>(base<uint8_t>(args, 6));
+        p.extra_indices = base<int>(args, 7);
         p.extra_rows = extra->shapes[0] * extra->shapes[1];
-        p.stride_extra_indices_b = pitch(args, 9);
+        p.stride_extra_indices_b = pitch(args, 7);
     }
-    p.stride_q_b = pitch(args, 1);
-    p.stride_o_b = pitch(args, 0);
-    p.scale_pitch = pitch(args, 5);
+    p.stride_q_b = pitch(args, 0);
+    p.stride_o_b = pitch(args, payload_arg);
+    p.scale_pitch = pitch(args, scales_arg);
     p.stride_q_h_q = 512;
     p.sm_scale = 0.04419417382415922f;
     uint64_t saved_ctrl = get_ctrl();

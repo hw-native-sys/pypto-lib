@@ -133,9 +133,11 @@ def _markov_proposal_cube(
     top_ps: pl.Tensor,
     seeds: pl.Tensor,
     first_positions: pl.Tensor,
+    scores_grid: pl.Tensor,
+    route: pl.Tensor[[16], pl.INT32],
+    proposal_probs: pl.Out[pl.Tensor],
     embedding: pl.Out[pl.Tensor],
     scores: pl.Out[pl.Tensor],
-    scores_grid: pl.Tensor,
     filtered: pl.Out[pl.Tensor],
     weights: pl.Out[pl.Tensor],
     row_stats: pl.Out[pl.Tensor],
@@ -145,8 +147,6 @@ def _markov_proposal_cube(
     confidence_state: pl.Out[pl.Tensor],
     draft_ids: pl.Out[pl.Tensor],
     confidences: pl.Out[pl.Tensor],
-    proposal_probs: pl.Out[pl.Tensor],
-    route: pl.Tensor[[16], pl.INT32],
 ):
     pl.func_attr({"split_aiv": True})
     peer = pl.system.import_peer_buffer(name="markov_bias", peer_func="_markov_proposal_vector")
@@ -207,7 +207,6 @@ def _markov_proposal_cube(
         pl.system.fence()
         pl.system.syncall(core_type=pl.KernelType.MIX)
         pl.system.cacheinvalid()
-    return draft_ids
 
 
 @pl.jit.inline
@@ -304,9 +303,12 @@ def _markov_proposal_vector(
     top_ps: pl.Tensor,
     seeds: pl.Tensor,
     first_positions: pl.Tensor,
+    scores_grid: pl.Tensor,
+    probability_rows: pl.Tensor,
+    route: pl.Tensor[[16], pl.INT32],
+    proposal_probs: pl.InOut[pl.Tensor],
     embedding: pl.Out[pl.Tensor],
     scores: pl.Out[pl.Tensor],
-    scores_grid: pl.Tensor,
     filtered: pl.Out[pl.Tensor],
     weights: pl.Out[pl.Tensor],
     row_stats: pl.Out[pl.Tensor],
@@ -318,9 +320,6 @@ def _markov_proposal_vector(
     confidence_state: pl.Out[pl.Tensor],
     draft_ids: pl.Out[pl.Tensor],
     confidences: pl.Out[pl.Tensor],
-    proposal_probs: pl.InOut[pl.Tensor],
-    probability_rows: pl.Tensor,
-    route: pl.Tensor[[16], pl.INT32],
     publish_to_state: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
@@ -630,7 +629,6 @@ def _markov_proposal_vector(
         draft_ids, confidences = _publish_markov_outputs(
             draft_state, confidence_state, draft_ids, confidences, batch, worker, workers,
         )
-    return proposal_probs
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -646,9 +644,12 @@ def _markov_proposal_group(
     top_ps: pl.Tensor,
     seeds: pl.Tensor,
     first_positions: pl.Tensor,
+    scores_grid: pl.Tensor,
+    probability_rows: pl.Tensor,
+    route: pl.Tensor[[16], pl.INT32],
+    proposal_probs: pl.InOut[pl.Tensor],
     embedding: pl.Out[pl.Tensor],
     scores: pl.Out[pl.Tensor],
-    scores_grid: pl.Tensor,
     filtered: pl.Out[pl.Tensor],
     weights: pl.Out[pl.Tensor],
     row_stats: pl.Out[pl.Tensor],
@@ -660,23 +661,22 @@ def _markov_proposal_group(
     confidence_state: pl.Out[pl.Tensor],
     draft_ids: pl.Out[pl.Tensor],
     confidences: pl.Out[pl.Tensor],
-    proposal_probs: pl.InOut[pl.Tensor],
-    probability_rows: pl.Tensor,
-    route: pl.Tensor[[16], pl.INT32],
     publish_to_state: pl.constexpr,
 ):
-    draft_ids = _markov_proposal_cube(
+    _markov_proposal_cube(
         base, hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
-        temperatures, top_ks, top_ps, seeds, first_positions, embedding, scores, scores_grid,
-        filtered, weights, row_stats, partial_maxima, masses, draft_state, confidence_state, draft_ids, confidences, proposal_probs, route,
+        temperatures, top_ks, top_ps, seeds, first_positions, scores_grid,
+        route, proposal_probs,
+        embedding, scores, filtered, weights, row_stats, partial_maxima, masses,
+        draft_state, confidence_state, draft_ids, confidences,
     )
-    proposal_probs = _markov_proposal_vector(
+    _markov_proposal_vector(
         base, hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
-        temperatures, top_ks, top_ps, seeds, first_positions, embedding, scores, scores_grid,
-        filtered, weights, row_stats, partial_maxima, partials, masses, draft_state, greedy_drafts, confidence_state, draft_ids, confidences,
-        proposal_probs, probability_rows, route, publish_to_state,
+        temperatures, top_ks, top_ps, seeds, first_positions, scores_grid,
+        probability_rows, route, proposal_probs,
+        embedding, scores, filtered, weights, row_stats, partial_maxima, partials, masses,
+        draft_state, greedy_drafts, confidence_state, draft_ids, confidences, publish_to_state,
     )
-    return draft_ids, confidences, proposal_probs
 
 
 @pl.jit.inline(auto_scope=False)
@@ -757,14 +757,14 @@ def markov_propose(
     row_stats = pl.create_tensor([batch, 16], dtype=pl.FP32)
     masses = pl.create_tensor([batch, VOCAB // PROPOSAL_PANEL_WIDTH * PROPOSAL_MASS_STRIDE], dtype=pl.FP32)
     with pl.spmd(clusters, name_hint="markov_propose", sync_start=True):
-        sampled_ids, sampled_conf, sampled_probs = _markov_proposal_group(
+        _markov_proposal_group(
             base, hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
-            temperatures, top_ks, top_ps, seeds, first_positions, embedding, scores, scores_grid,
-            filtered, weights, row_stats, partial_maxima, partials, masses, draft_state, greedy_drafts, confidence_state,
-            draft_ids, confidences, proposal_probs,
-            probability_rows, route, publish_to_state,
+            temperatures, top_ks, top_ps, seeds, first_positions, scores_grid,
+            probability_rows, route, proposal_probs,
+            embedding, scores, filtered, weights, row_stats, partial_maxima, partials, masses,
+            draft_state, greedy_drafts, confidence_state, draft_ids, confidences, publish_to_state,
         )
-    return sampled_ids, sampled_conf, sampled_probs
+    return draft_ids, confidences, proposal_probs
 
 
 @pl.jit(auto_scope=False)
