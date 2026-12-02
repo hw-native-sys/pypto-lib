@@ -64,6 +64,7 @@ GROUP_LOGIT_ROWS = LM_HEAD_TP_SIZE * MAX_LOGIT_ROWS
 LM_HEAD_M_TILE = 80
 LM_HEAD_N_TILE = 256
 LM_HEAD_RECEIVER_READY = 14
+LM_HEAD_CUBE_READY = 14
 LM_HEAD_K_TILE = 128
 LM_HEAD_PUSH_M_TILE = 192
 LM_HEAD_PUSH_WIDE_M_TILE = 224
@@ -513,6 +514,9 @@ def lm_head_project(
     hidden_rows = pl.tensor.dim(hidden_states, 0)
     blocks = (rows + row_tile - 1) // row_tile * (VOCAB // LM_HEAD_N_TILE)
     with pl.spmd(32, name_hint="lm_head_matmul", optimizations=[pl.cross_core_slot(slot_num=1)]):
+        # Single-lane AIV pushes first into AIC L1; gate only PIPE_MTE3 until Cube owns L1.
+        pl.system.set_intra_block(LM_HEAD_CUBE_READY, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
+        pl.system.wait_intra_block(LM_HEAD_CUBE_READY, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, blocks, 32):
             row = block // (VOCAB // LM_HEAD_N_TILE) * row_tile

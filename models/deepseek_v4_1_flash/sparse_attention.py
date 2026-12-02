@@ -63,6 +63,7 @@ SPARSE_VF_SWA_SCORE_SLOT_BYTES = SPARSE_VF_FUSED_AIV_HEAD_TILE * WINDOW_KEYS * 4
 SPARSE_VF_SWA_SCORE_SLOTS = 2
 SPARSE_VF_SWA_SCORE_BUFFER_BYTES = SPARSE_VF_SWA_SCORE_SLOT_BYTES * SPARSE_VF_SWA_SCORE_SLOTS
 SPARSE_VF_SWA_RESULT_SLOT_BYTES = SPARSE_VF_FUSED_AIV_HEAD_TILE * SPARSE_VF_SWA_VALUE_TILE * 4
+SPARSE_SWA_CUBE_READY = 14
 
 # Compressed attention tiling.
 SPARSE_PART_TILE = 128
@@ -199,6 +200,9 @@ def _sparse_swa_cube(
     pl.system.aic_initialize_pipe(score_peer, dir_mask=1, slot_size=SPARSE_VF_SWA_SCORE_SLOT_BYTES, slot_num=SPARSE_VF_SWA_SCORE_SLOTS, id=2)
     pl.system.aic_initialize_pipe(value_peer, dir_mask=1, slot_size=SPARSE_VF_SWA_RESULT_SLOT_BYTES, slot_num=1, id=3)
     pl.system.aic_initialize_pipe(value_peer_hi, dir_mask=1, slot_size=SPARSE_VF_SWA_RESULT_SLOT_BYTES, slot_num=1, id=4)
+    # Cube owns L1 now; grant both Vector lanes their initial V2C FIFO slots.
+    pl.system.set_intra_block(SPARSE_SWA_CUBE_READY, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
+    pl.system.set_intra_block(SPARSE_SWA_CUBE_READY + 16, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
     worker = pl.tile.get_block_idx()
     first_token = worker * num_tokens // workers
     last_token = (worker + 1) * num_tokens // workers
@@ -424,6 +428,8 @@ def _sparse_swa_vector(
     pl.system.aiv_initialize_pipe(score_buffer, dir_mask=1, slot_size=SPARSE_VF_SWA_SCORE_SLOT_BYTES, slot_num=SPARSE_VF_SWA_SCORE_SLOTS, id=2)
     pl.system.aiv_initialize_pipe(value_buffer, dir_mask=1, slot_size=SPARSE_VF_SWA_RESULT_SLOT_BYTES, slot_num=1, id=3)
     pl.system.aiv_initialize_pipe(value_buffer_hi, dir_mask=1, slot_size=SPARSE_VF_SWA_RESULT_SLOT_BYTES, slot_num=1, id=4)
+    # Gate only PIPE_MTE3 so Vector GM gather and FP8 decode overlap while Cube finishes prior work.
+    pl.system.wait_intra_block(SPARSE_SWA_CUBE_READY, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
     lane32 = pl.cast(lane, pl.INT32)
@@ -1153,6 +1159,7 @@ def _sparse_cube_body(
         _sparse_wait_both(SPARSE_FLAG_PV_FREE + 1, pl.PipeType.FIX)
         _sparse_wait_both(SPARSE_FLAG_FINISH_ACK, pl.PipeType.MTE1)
         _sparse_signal_both(SPARSE_FLAG_FINISH_READY, pl.PipeType.FIX)
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
 
 
 
@@ -2346,6 +2353,7 @@ def _sparse_compressed_vector_body(
                 pl.tile.store(pad_codes, [token, (channel * LOCAL_H + lane * SPARSE_LANE_HEAD_TILE) * 8], scales)
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return output, partial, stats, flags, plan, scales
 
 

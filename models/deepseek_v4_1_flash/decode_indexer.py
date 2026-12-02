@@ -1306,6 +1306,7 @@ def _score_short_cube(
             pl.cast(done + _REINDEX_AIV_LANE_EVENT_STRIDE, pl.INT32),
             pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC,
         )
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -1420,6 +1421,7 @@ def _score_short_vector(
         first_split = pl.cast(0, pl.INDEX)
 
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return scores
 
 
@@ -1496,6 +1498,7 @@ def _select_dense_in_mix(scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return output
 
 
@@ -1908,6 +1911,7 @@ def _select_short_history(
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return output
 
 
@@ -2283,6 +2287,7 @@ def _score_prefix_cube_body(
             pl.cast(done + _REINDEX_AIV_LANE_EVENT_STRIDE, pl.INT32),
             pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC,
         )
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -2519,6 +2524,7 @@ def _score_prefix_vector_body(
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
     for stage in pl.range(2):
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2 + stage, core_type=pl.KernelType.AIV)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return scores
 
 
@@ -2609,6 +2615,7 @@ def _prepare_virtual(
         out=pl.store(pl.tile.slice(pl.reshape(translated,[1,16]),[1,16],[0,0],valid_shape=[1,count]),[0,row],out)
         pl.system.set_flag(pl.PipeType.MTE3,pl.PipeType.MTE2,1)
         pl.system.wait_flag(pl.PipeType.MTE3,pl.PipeType.MTE2,1)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return new_table,new_lengths
 
 
@@ -2693,6 +2700,7 @@ def _select_compact_prefix_body(scores: pl.Tensor, lengths: pl.Tensor, table: pl
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return output
 
 
@@ -2950,6 +2958,7 @@ def _matrix(
             for cube_slot in pl.range(2):
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 2 + cube_slot)
                 pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 2 + cube_slot)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
 
 
 _PLAN_WIDTH = 2 * CANDIDATE_TOPK_BLOCKS
@@ -2999,6 +3008,7 @@ def _plan_gather_addresses(
             placement = pl.store(lengths_row, [token, CANDIDATE_TOPK_BLOCKS], placement)
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return placement
 
 

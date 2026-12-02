@@ -51,6 +51,7 @@ SOFTMAX_SCALE = HEAD_DIM**-0.5
 
 # tiling
 QUERY_HEAD_TILE = 64
+DSPARK_CUBE_READY = 14
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -72,6 +73,9 @@ def dspark_cube(
     pl.system.aic_initialize_pipe(v2c_consumer_buf=kv_buf, dir_mask=2, slot_size=65536, slot_num=3, id=1)
     pl.system.aic_initialize_pipe(v2c_consumer_buf=p_buf, dir_mask=2, slot_size=24576, slot_num=1, id=2)
     pl.system.aic_initialize_pipe(v_peer, dir_mask=1, slot_size=65536, slot_num=1, id=3)
+    # Cube owns L1 now; grant both Vector lanes their initial V2C FIFO slots.
+    pl.system.set_intra_block(DSPARK_CUBE_READY, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
+    pl.system.set_intra_block(DSPARK_CUBE_READY + 16, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
     # Each mixed worker owns a cyclic sequence of query tokens.
     worker = pl.tile.get_block_idx()
     stride = pl.max(1, pl.min(n, 32))
@@ -213,6 +217,8 @@ def dspark_vector(
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=kv_peer, dir_mask=2, slot_size=65536, slot_num=3, id=1)
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=p_peer, dir_mask=2, slot_size=24576, slot_num=1, id=2)
     pl.system.aiv_initialize_pipe(v_buf, dir_mask=1, slot_size=65536, slot_num=1, id=3)
+    # Gate only PIPE_MTE3 so Vector LUT setup and KV gather overlap while Cube finishes prior work.
+    pl.system.wait_intra_block(DSPARK_CUBE_READY, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
     stride = pl.max(1, pl.min(n, 32))

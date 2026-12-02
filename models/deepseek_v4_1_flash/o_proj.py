@@ -886,9 +886,10 @@ def _o_proj_a_mixed(
                     pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
                     pl.system.set_intra_block(5, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
                     pl.system.set_intra_block(21, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
-            # Finish all L1 reads before a new worker can overwrite these slots.
+            # Drain FIX/M/MTE1 before reusing L0C on the next panel or retiring the AIC task.
             pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 7, core_type=pl.KernelType.AIC)
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 7, core_type=pl.KernelType.AIC)
+            pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return output, output_scale
 
 
@@ -1139,6 +1140,7 @@ def _oa_prefill_cube(
             pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
     pl.system.wait_intra_block(7, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
     pl.system.wait_intra_block(23, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return output, output_scale
 
 
@@ -1645,6 +1647,7 @@ def _o_b_hc_prefill(
                     pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
         if row_tile == 128:
             pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return output, ready
 
 
