@@ -1633,13 +1633,29 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
 
         const uint32_t layer_idx = is_linear1 ? 0 : 1;
         auto& task_base = is_linear1 ? state.l1_task_base : state.l2_task_base;
-        const uint32_t routed_lane = MOE_TOKENS <= 80 and kFullTopology ? (core_idx + 16) % kNumAICores : core_idx;
-        const uint32_t task_idx = task_base + routed_lane;
+        const uint32_t wave_begin = task_base;
         task_base += topology.cores();
-        if (task_idx < num_routed_tasks[layer_idx]) {
-            block_phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
-            return task_idx;
+        uint32_t task_idx;
+        // With the full A5 tile, each locality domain owns half of every routed N panel.
+        constexpr uint32_t kNumDomains = 2;
+        if constexpr (kFullTopology and kNumLinear1NBlocks % kNumDomains == 0 and kNumLinear2NBlocks % kNumDomains == 0) {
+            constexpr uint32_t kCoresPerDomain = kNumAICores / kNumDomains;
+            const uint32_t n_blocks = is_linear1 ? kNumLinear1NBlocks : kNumLinear2NBlocks;
+            const uint32_t local_n = n_blocks / kNumDomains;
+            const uint32_t local_task = wave_begin / kNumDomains + core_idx % kCoresPerDomain;
+            if (local_task >= num_total_m_blocks * local_n)
+                continue;
+            const uint32_t m_block = local_task / local_n;
+            const uint32_t n_block = (core_idx / kCoresPerDomain) * local_n + local_task % local_n;
+            task_idx = m_block * n_blocks + n_block;
+        } else {
+            const uint32_t routed_lane = MOE_TOKENS <= 80 and kFullTopology ? (core_idx + 16) % kNumAICores : core_idx;
+            task_idx = wave_begin + routed_lane;
+            if (task_idx >= num_routed_tasks[layer_idx])
+                continue;
         }
+        block_phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
+        return task_idx;
     }
 
     block_phase = BlockPhase::kNone;
@@ -3201,6 +3217,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
     const auto routed_output = workspace.routed.output.get_ptr(buffer);
     struct CombinePushState {
         sched::ExpertCursor<workspace> expert;
+        uint32_t stage_idx = 0;  // BF16 send slots advance across M-block boundaries
         uint32_t pool_block_idx = 0;
         uint32_t m_idx_in_block;
         uint32_t valid_m;
@@ -3227,7 +3244,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
         // Send at most two rows before yielding
         for (uint32_t step_idx = 0; step_idx < 2 and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
-            const uint32_t stage_idx = (m_idx_in_block / topology.cores()) % kNumPushStages;
+            const uint32_t stage_idx = push.stage_idx;
+            push.stage_idx = (stage_idx + 1) % kNumPushStages;
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * config.hidden;
