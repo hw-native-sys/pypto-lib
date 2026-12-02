@@ -398,6 +398,8 @@ def hc_linear(
 _NORM_ONLY = 1
 _NORM_AND_COLLAPSED = 2
 _NORM_COLLAPSED_AND_INV_RMS = 3
+_NORM_MX = 4
+HC_MX_SCALE_GROUPS = D // 32
 
 
 @pl.jit.inline
@@ -411,6 +413,7 @@ def _hc_collapse_rows(
     worker_limit: pl.constexpr,
     row_tile: pl.constexpr,
     outputs: pl.constexpr,
+    cover_padding: pl.constexpr,
 ):
     """Normalize the BF16 collapse and optionally emit the raw collapse and the FP32 input inverse RMS."""
     tokens = pl.tensor.dim(x_hc, 0)
@@ -419,8 +422,15 @@ def _hc_collapse_rows(
         inv_rms = pl.create_tensor([padded, 1], dtype=pl.FP32)
     x_flat = pl.reshape(x_hc, [tokens, HC_DIM])
     mix_flat = pl.reshape(pre_mix, [1, tokens * HC_MULT])
+    if cover_padding:
+        work_rows = pl.tensor.dim(output, 0)
+    else:
+        work_rows = tokens
+    workers = pl.min((work_rows + row_tile - 1) // row_tile, worker_limit)
+    if outputs == _NORM_MX:
+        workers = pl.min(workers, 2 * pl.system.available_cluster_count())
     with pl.spmd(
-        pl.max(pl.min((tokens + row_tile - 1) // row_tile, worker_limit), 1),
+        pl.max(workers, 1),
         name_hint="hc_collapse_norm",
         allow_early_resolve=True,
     ):
@@ -432,6 +442,8 @@ def _hc_collapse_rows(
                 mix_flat, [0, start * HC_MULT], [1, MIX_PAD],
                 valid_shape=[1, rows * HC_MULT], target_memory=pl.MemorySpace.Vec,
             )
+            if outputs == _NORM_MX:
+                sf_tile = pl.tile.full([16, HC_MX_SCALE_GROUPS], dtype=pl.UINT8, value=0)
             for local in pl.pipeline(rows, stage=2):
                 row = start + local
                 source = pl.load(x_flat, [row, 0], [1, HC_DIM], target_memory=pl.MemorySpace.Vec)
@@ -482,15 +494,55 @@ def _hc_collapse_rows(
                     inverse_tile = pl.reshape(rms_row, [1, 64])
                     pl.store(pl.set_validshape(inverse_tile, 1, 1), [row, 0], inv_rms)
                 collapsed = pl.reshape(collapsed, [1, D])
-                if outputs != _NORM_ONLY:
-                    pl.store(collapsed, [row, 0], raw_output)
+                if outputs != _NORM_MX:
+                    if outputs != _NORM_ONLY:
+                        pl.store(collapsed, [row, 0], raw_output)
                 if row < active_rows:
                     normalized = _rms_norm_rows(collapsed, gamma, D, 1, D * 4 // 5)
                     normalized = pl.reshape(normalized, [1, D])
-                    pl.store(normalized, [row, 0], output)
+                    if outputs == _NORM_MX:
+                        max_tmp = pl.create_tile([1, 256], dtype=pl.BF16)
+                        max_tmp = pl.set_validshape(max_tmp, 1, D // 32)
+                        scale_tmp = pl.create_tile([1, 256], dtype=pl.BF16)
+                        scale_tmp = pl.set_validshape(scale_tmp, 1, D // 32)
+                        payload, codes = pl.tile.quant_mx_raw(normalized, max_tmp, scale_tmp, group_axis=1)
+                        pl.store(pl.reinterpret_view(payload, pl.FP8E4M3FN), [row, 0], output)
+                        sf_flat = pl.reshape(sf_tile, [16 * HC_MX_SCALE_GROUPS])
+                        code_row = pl.reshape(codes, [HC_MX_SCALE_GROUPS])
+                        with pl.reg_scope():
+                            for segment in pl.hardware_loop(HC_MX_SCALE_GROUPS // 32):
+                                row_codes = pl.reg.load(code_row, segment * 32, lanes=32)
+                                _sf = pl.reg.store(sf_flat, local * HC_MX_SCALE_GROUPS + segment * 32, row_codes)
+                    else:
+                        pl.store(normalized, [row, 0], output)
                 else:
-                    zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
-                    pl.store(zero, [row, 0], output)
+                    if outputs == _NORM_MX:
+                        zero_bytes = pl.tile.full([1, D], dtype=pl.INT8, value=0)
+                        pl.store(pl.reinterpret_view(zero_bytes, pl.FP8E4M3FN), [row, 0], output)
+                    else:
+                        zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+                        pl.store(zero, [row, 0], output)
+            if outputs == _NORM_MX:
+                flat_codes = pl.reshape(sf_tile, [1, 16 * HC_MX_SCALE_GROUPS])
+                pack_scratch = pl.create_tile([1, 64 + HC_MX_SCALE_GROUPS], dtype=pl.UINT8)
+                zz = pl.tmov_x2zz(flat_codes, pack_scratch, group_axis=1, dst_rows=16, dst_cols=HC_MX_SCALE_GROUPS)
+                paired = pl.reshape(pl.reinterpret_view(zz, pl.FP8E8M0), [D // 64, 32])
+                band = pl.tile.slice(paired, [D // 64, 32], [0, 0], valid_shape=[D // 64, row_tile * 2])
+                pl.store(band, [start // 16 * (D // 64), (start % 16) * 2], raw_output)
+        if cover_padding:
+            # Keep each four-row payload and scale band on the same worker.
+            for start in pl.range(block * row_tile, work_rows, pl.tile.get_block_num() * row_tile):
+                if start >= tokens:
+                    zero_payload = pl.tile.full([row_tile, D], dtype=pl.INT8, value=0)
+                    pl.store(pl.reinterpret_view(zero_payload, pl.FP8E4M3FN), [start, 0], output)
+                    zero_codes = pl.tile.full([D // 64, 32], dtype=pl.UINT8, value=0)
+                    scale_band = pl.set_validshape(zero_codes, D // 64, row_tile * 2)
+                    pl.store(pl.reinterpret_view(scale_band, pl.FP8E8M0), [start // 16 * (D // 64), (start % 16) * 2], raw_output)
+                elif start + row_tile > tokens:
+                    # The active producer already zero-padded the last scale band.
+                    for row in pl.range(tokens, start + row_tile):
+                        zero_row = pl.tile.full([1, D], dtype=pl.INT8, value=0)
+                        pl.store(pl.reinterpret_view(zero_row, pl.FP8E4M3FN), [row, 0], output)
     if outputs == _NORM_COLLAPSED_AND_INV_RMS:
         return inv_rms
     else:
@@ -550,6 +602,38 @@ def hc_head(
 
 
 @pl.jit.inline(auto_scope=False)
+def hc_head_norm_mxfp8(x_hc: pl.Tensor, pre_mix: pl.Tensor, norm_weight: pl.Tensor,
+                       num_tokens: pl.Scalar[pl.INT32], row_tile: pl.constexpr):
+    """Collapse and normalize once before writing the FP8 Q-A/KV input from vector memory."""
+    capacity = pl.tensor.dim(x_hc, 0)
+    padded_rows = (capacity + row_tile - 1) // row_tile * row_tile
+    active = pl.max(0, pl.min(capacity, num_tokens))
+    payload = pl.create_tensor([padded_rows, D], dtype=pl.FP8E4M3FN)
+    packed = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
+    pair_matrix = pl.reshape(packed, [padded_rows // 16 * (D // 64), 32])
+    tail_tiles = (padded_rows - capacity + 15) // 16
+    # Fuse a short first tile or a tail larger than the vector partition.
+    if capacity < row_tile or tail_tiles > 2 * pl.system.available_cluster_count():
+        _hc_collapse_rows(x_hc, pre_mix, payload, norm_weight, pair_matrix, active, 64, PRE_NORM_T_TILE,
+                          outputs=_NORM_MX, cover_padding=True)
+    else:
+        _hc_collapse_rows(x_hc, pre_mix, payload, norm_weight, pair_matrix, active, 64, PRE_NORM_T_TILE,
+                          outputs=_NORM_MX, cover_padding=False)
+        if padded_rows > capacity:
+            for tail in pl.spmd(tail_tiles, name_hint="qkv_quant_pad"):
+                first = capacity + tail * 16
+                for row in pl.range(first, pl.min(padded_rows, first + 16)):
+                    zero_row = pl.tile.full([1, D], dtype=pl.INT8, value=0)
+                    pl.store(pl.reinterpret_view(zero_row, pl.FP8E4M3FN), [row, 0], payload)
+                aligned = (capacity + PRE_NORM_T_TILE - 1) // PRE_NORM_T_TILE * PRE_NORM_T_TILE + tail * 16
+                for start in pl.range(aligned, pl.min(padded_rows, aligned + 16), PRE_NORM_T_TILE):
+                    zero_codes = pl.tile.full([D // 64, 32], dtype=pl.UINT8, value=0)
+                    band = pl.set_validshape(zero_codes, D // 64, PRE_NORM_T_TILE * 2)
+                    pl.store(pl.reinterpret_view(band, pl.FP8E8M0), [start // 16 * (D // 64), start % 16 * 2], pair_matrix)
+    return payload, packed
+
+
+@pl.jit.inline(auto_scope=False)
 def hc_head_norm(
     x_hc: pl.Tensor,
     pre_mix: pl.Tensor,
@@ -561,7 +645,7 @@ def hc_head_norm(
     tokens = pl.tensor.dim(x_hc, 0)
     return _hc_collapse_rows(
         x_hc, pre_mix, output, norm_weight, output, tokens, worker_limit, PRE_NORM_T_TILE,
-        outputs=_NORM_ONLY,
+        outputs=_NORM_ONLY, cover_padding=False,
     )
 
 
@@ -580,7 +664,7 @@ def hc_head_norm_store(
     active_rows = pl.max(pl.min(pl.cast(num_tokens, pl.INDEX), tokens), 0)
     return _hc_collapse_rows(
         x_hc, pre_mix, output, norm_weight, collapsed, active_rows,
-        worker_limit, PRE_NORM_STORE_T_TILE, outputs=_NORM_AND_COLLAPSED,
+        worker_limit, PRE_NORM_STORE_T_TILE, outputs=_NORM_AND_COLLAPSED, cover_padding=False,
     )
 
 
@@ -595,7 +679,7 @@ def hc_pre_moe(
     active = pl.max(pl.min(pl.cast(num_tokens, pl.INDEX), tokens), 0)
     inv_rms = _hc_collapse_rows(
         x_hc, pre_mix, output, norm_weight, collapsed, active, 64, collapse_row_tile,
-        outputs=_NORM_COLLAPSED_AND_INV_RMS,
+        outputs=_NORM_COLLAPSED_AND_INV_RMS, cover_padding=False,
     )
     partials = hc_linear(x_hc, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE)
     return inv_rms, partials

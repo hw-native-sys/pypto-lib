@@ -92,23 +92,29 @@ def _load_qkv_work(
 
 
 @pl.jit.inline(auto_scope=False)
-def _q_norm_quant_rows(
+def _q_normalize_rows(
     source: pl.Tile[[MX_M_TILE, Q_LORA], pl.BF16, pl.Mem.Vec, pl.TileView(stride=[Q_LORA, 1])],
     gamma: pl.Tile[[Q_LORA], pl.BF16, pl.Mem.Vec],
     normalized: pl.Tile[[MX_M_TILE * Q_LORA], pl.BF16, pl.Mem.Vec],
-    quant_words: pl.Tile[[MX_M_TILE * Q_LORA // 4], pl.UINT32, pl.Mem.Vec],
-    row_scales: pl.Tile[[MX_M_TILE * 32], pl.UINT32, pl.Mem.Vec],
     active: pl.Scalar[pl.INDEX],
+    full_storage_tile: pl.constexpr,
 ):
-    """Normalize and quantize the active rows of a UB tile."""
+    """Write the RMS-normalized active rows at the BF16 rounding boundary."""
     inverse_rows = pl.tile.create([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     expanded = pl.tile.create([MX_M_TILE * Q_LORA], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    # A partial source retains its two-dimensional valid region. A full
+    # source can use a flat vector view for the same linear register offsets.
+    if full_storage_tile:
+        flat_source = pl.reshape(source, [MX_M_TILE * Q_LORA])
     # Share the widened input between the variance and normalization stages.
     with pl.reg_scope():
         for prepare_row in pl.hardware_loop(active):
             for prepare_chunk in pl.hardware_loop(Q_LORA // 128):
                 prepare_offset = prepare_row * Q_LORA + prepare_chunk * 128
-                prepare_source = pl.reg.load(source, prepare_offset, lanes=128)
+                if full_storage_tile:
+                    prepare_source = pl.reg.load(flat_source, prepare_offset, lanes=128)
+                else:
+                    prepare_source = pl.reg.load(source, prepare_offset, lanes=128)
                 prepare_value = pl.reg.convert(prepare_source, dtype=pl.FP32)
                 _expanded = pl.reg.store(expanded, prepare_offset, prepare_value)
 
@@ -202,6 +208,18 @@ def _q_norm_quant_rows(
                 rounded = pl.reg.convert(normalized_value, dtype=pl.BF16, rounding="R", saturate=False)
                 _latent_written = pl.reg.store(normalized, offset, rounded)
 
+
+
+@pl.jit.inline(auto_scope=False)
+def _q_norm_quant_rows(
+    source: pl.Tile[[MX_M_TILE, Q_LORA], pl.BF16, pl.Mem.Vec, pl.TileView(stride=[Q_LORA, 1])],
+    gamma: pl.Tile[[Q_LORA], pl.BF16, pl.Mem.Vec],
+    normalized: pl.Tile[[MX_M_TILE * Q_LORA], pl.BF16, pl.Mem.Vec],
+    quant_words: pl.Tile[[MX_M_TILE * Q_LORA // 4], pl.UINT32, pl.Mem.Vec],
+    row_scales: pl.Tile[[MX_M_TILE * 32], pl.UINT32, pl.Mem.Vec],
+    active: pl.Scalar[pl.INDEX],
+):
+    _q_normalize_rows(source, gamma, normalized, active, False)
     # Read the same rounded BF16 values that are published as the Q latent.
     with pl.reg_scope():
         quant_full = pl.reg.full_mask(lanes=64)
@@ -258,6 +276,52 @@ def _q_norm_quant_rows(
                 payload_offset = quant_row * (Q_LORA // 4) + quant_chunk * 64
                 _payload_written = pl.reg.store(quant_words, payload_offset, packed)
             _row_scales_written = pl.reg.store(row_scales, quant_row * 32, row_codes, code_prefix)
+
+
+@pl.jit.inline(auto_scope=False)
+def q_norm_packed(projected: pl.Tensor, weight: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor,
+                        rows: pl.Scalar[pl.INT32]):
+    """Quantize normalized Q rows directly for Q-B when no caller needs their BF16 copy."""
+    capacity = pl.tensor.dim(payload, 0)
+    chunks = capacity // MX_M_TILE
+    workers = pl.max(1, pl.min(chunks, 2 * pl.system.available_cluster_count()))
+    for block in pl.spmd(workers, name_hint="q_norm_quant_packed"):
+        gamma = pl.load(weight, [0], [Q_LORA], target_memory=pl.Mem.Vec)
+        for chunk in pl.range(block, chunks, pl.tile.get_block_num()):
+            row = chunk * MX_M_TILE
+            active = pl.max(0, pl.min(MX_M_TILE, rows - row))
+            source = pl.load(projected, [row, 0], [MX_M_TILE, Q_LORA], target_memory=pl.Mem.Vec)
+            norm = pl.create_tile([MX_M_TILE * Q_LORA], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+            _q_normalize_rows(source, gamma, norm, MX_M_TILE, True)
+            norm2d = pl.reshape(norm, [MX_M_TILE, Q_LORA])
+            valid = pl.set_validshape(norm2d, active, Q_LORA)
+            padded = pl.fillpad(valid, pad_value=pl.PadValue.zero)
+            padded = pl.set_validshape(padded, MX_M_TILE, Q_LORA)
+            mxmax = pl.create_tile([1, MX_M_TILE * (Q_LORA // 32)], dtype=pl.BF16)
+            mxsf = pl.create_tile([1, MX_M_TILE * (Q_LORA // 32)], dtype=pl.BF16)
+            q, sf = pl.tile.quant_mx_raw(padded, mxmax, mxsf, group_axis=1)
+            # One uint16 holds two adjacent exponents. Interleave 16 rows per
+            # pair: each 128-lane write covers eight pairs across the M16 band.
+            row_pairs = pl.reinterpret_view(sf, pl.UINT16, shape=[MX_M_TILE * (Q_LORA // 64)])
+            packed_pairs = pl.create_tile([MX_M_TILE * Q_NORM_SCALE_GROUP_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                full = pl.reg.full_mask(lanes=128)
+                lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+                tile_row = pl.reg.bitwise_and(lane, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16))
+                source_offset = pl.reg.muls(tile_row, Q_LORA // 64, full)
+                pair = pl.reg.shift_rights(lane, 4, full)
+                source_idx = pl.reg.add(source_offset, pair, full)
+                for group in pl.hardware_loop((Q_LORA // 64) // 8):
+                    values = pl.reg.gather(row_pairs, source_idx, full, base_offset=group * 8)
+                    _saved = pl.reg.store(packed_pairs, group * 128, values)
+                tail = pl.reg.active_mask(((Q_LORA // 64) % 8) * MX_M_TILE, lanes=128)
+                end = pl.reg.gather(row_pairs, source_idx, tail, base_offset=(Q_LORA // 64) // 8 * 8)
+                _saved = pl.reg.store(packed_pairs, ((Q_LORA // 64) // 8) * 128, end, tail)
+            pl.store(pl.reinterpret_view(q, pl.FP8E4M3FN), [row, 0], payload)
+            out_bytes = pl.reinterpret_view(packed_pairs, pl.UINT8, shape=[1, 2 * MX_M_TILE * Q_NORM_SCALE_GROUP_TILE])
+            out_codes = pl.reinterpret_view(out_bytes, pl.FP8E8M0)
+            out_codes = pl.set_validshape(out_codes, 1, MX_M_TILE * (Q_LORA // 32))
+            pl.store(out_codes, [0, row * (Q_LORA // 32)], scales)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -796,6 +860,24 @@ def qa_proj(
 
 
 @pl.jit.inline(auto_scope=False)
+def prepare_qb_input(
+    payload: pl.Tensor, scales: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor,
+    tokens: pl.Scalar[pl.INT32], qa_m_tile: pl.constexpr, qa_n_tile: pl.constexpr,
+    qa_k_tile: pl.constexpr, qa_max_workers: pl.constexpr, qb_m_tile: pl.constexpr,
+):
+    """Project Q-A and allocate the packed activation and scale buffers for Q-B."""
+    qa_rows = (tokens + qa_m_tile - 1) // qa_m_tile * qa_m_tile
+    qb_rows = (tokens + qb_m_tile - 1) // qb_m_tile * qb_m_tile
+    payload_rows = pl.max(pl.tensor.dim(payload, 0), pl.max(qa_rows, qb_rows))
+    projected = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.BF16)
+    projected = qa_proj(payload, wq_a, scales, wq_a_scale, projected, tokens,
+                        qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile)
+    qb_payload = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.FP8E4M3FN)
+    qb_scales = pl.create_tensor([1, payload_rows * (Q_LORA // 32)], dtype=pl.FP8E8M0)
+    return projected, qb_payload, qb_scales
+
+
+@pl.jit.inline(auto_scope=False)
 def q_proj_rope(
     payload: pl.Tensor,
     scales: pl.Tensor,
@@ -823,14 +905,10 @@ def q_proj_rope(
     The packed input covers the final Q-A row tile. The QB pipeline consumes
     ten K fragments and rotates the last N tile of each head.
     """
-    qa_rows = (tokens + qa_m_tile - 1) // qa_m_tile * qa_m_tile
-    qb_rows = (tokens + qb_m_tile - 1) // qb_m_tile * qb_m_tile
-    payload_rows = pl.max(pl.tensor.dim(payload, 0), pl.max(qa_rows, qb_rows))
-    projected = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.BF16)
-    projected = qa_proj(payload, wq_a, scales, wq_a_scale, projected, tokens,
-                        qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile)
-    qb_payload = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.FP8E4M3FN)
-    qb_scales = pl.create_tensor([1, payload_rows * (Q_LORA // 32)], dtype=pl.FP8E8M0)
+    projected, qb_payload, qb_scales = prepare_qb_input(
+        payload, scales, wq_a, wq_a_scale, tokens,
+        qa_m_tile, qa_n_tile, qa_k_tile, qa_max_workers, qb_m_tile,
+    )
     q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
     qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
             tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers)
