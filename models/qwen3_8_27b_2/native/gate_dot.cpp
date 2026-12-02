@@ -54,16 +54,8 @@ __aicore__ inline void project(__gm__ int64_t *args) {
                                              {1, 1, 1, Active, K},
                                              {1, 1, 1, width, 1});
         TLOAD(a, input);
-        // A gate tile pairs the same 128 channels from the gate and up halves.
-        // Ordinary projection tiles read two consecutive 128-channel weight
-        // panels.
-        auto first = w + int64_t(args[10] == 1 ? col / 2 : col) * width +
-                     start * (N / 2);
-        auto second =
-            first + int64_t(args[10] == 1 ? columns / 2 : N / 2) * width;
-        copy_gm_to_cbuf(b.data(), first, 0, K / 32, N / 2, 0, N / 2, (pad_t)0);
-        copy_gm_to_cbuf(b.data() + 32 * (N / 2), second, 0, K / 32, N / 2, 0,
-                        N / 2, (pad_t)0);
+        copy_gm_to_cbuf(b.data(), w + int64_t(col) * width + start * N, 0, 1,
+                        K * N / 32, 0, 0, (pad_t)0);
         set_flag(PIPE_MTE2, PIPE_MTE1, (event_t)bank);
       }
       if (!iteration)

@@ -20,9 +20,14 @@ from models.qwen3_8_27b_2.forward import build_forward, clear_owner, fork_owner,
 from models.qwen3_8_27b.weights import load_text_weights
 
 
-def panel_weight(weight):
+def panel_weight(weight, paired=False):
+    """Pack 32-byte K fragments, pairing matching gate/up channels when requested."""
     n, k = weight.shape
     channels = 128 if n % 128 == 0 else 32
+    if weight.dtype == torch.int8 and n % 256 == 0:
+        channels = 256
+        if paired:
+            weight = weight.reshape(2, n // 256, 128, k).transpose(0, 1).reshape(n, k)
     fragment = 32 // weight.element_size()
     return weight.reshape(n // channels, channels, k // fragment, fragment).transpose(1, 2).reshape(n, k)
 
@@ -61,7 +66,11 @@ def load_weights(path):
         return output
 
     def quantized(layers, names):
-        yield stack(layers, [n + ".weight" for n in names], panel_weight)
+        yield stack(
+            layers,
+            [n + ".weight" for n in names],
+            lambda w: panel_weight(w, paired=names[0] == "mlp.gate_proj"),
+        )
         scale = stack(layers, [n + ".weight_scale" for n in names])
         if not (torch.isfinite(scale) & (scale > 0)).all():
             raise ValueError(f"Invalid channel scales for {names}")
@@ -101,9 +110,14 @@ class Model(ResidentModel):
     linear_layers, attention_layers = CONFIG.num_linear_layers, CONFIG.num_full_attention_layers
     conv_width, state_width, kv_heads = CONFIG.qkv_width, CONFIG.value_width, CONFIG.num_key_value_heads
 
-    def __init__(self, checkpoint, capacity, device=0, **kwargs):
+    def __init__(self, checkpoint, capacity, device=0, *, ordered_prefill=False, **kwargs):
+        # Both paths use the same checkpoint and greedy argmax. Ordered mode
+        # preserves the pre-optimization FP32 reduction order for replay.
+        self.ordered_prefill = ordered_prefill
         if capacity <= 2048:
-            self.wide_prefill_kernel = build_forward(128, grouped=True)
+            self.wide_prefill_kernel = build_forward(128, grouped=True, ordered_prefill=ordered_prefill)
+        elif ordered_prefill:
+            self.wide_prefill_kernel = build_forward(64, ordered_prefill=True)
         super().__init__(checkpoint, capacity, device, **kwargs)
         self._device_id = device
         self._packed_programs = {}
@@ -134,7 +148,10 @@ class Model(ResidentModel):
             packed = tile > 128
             grouped = (packed or tile == 8) and self.capacity <= 2048
             with passes.PassContext([], runtime=passes.runtime_kind_from_name("host_build_graph")):
-                compiled = build_forward(tile, batch_prefill=packed, grouped=grouped).compile(config=config)
+                program = build_forward(
+                    tile, batch_prefill=packed, grouped=grouped, ordered_prefill=self.ordered_prefill,
+                )
+                compiled = program.compile(config=config)
             self._packed_programs[tile] = self.worker.register(compiled)
         return self._packed_programs[tile]
 
@@ -205,26 +222,36 @@ class Model(ResidentModel):
                     or not 0 <= start <= self.capacity - len(ids) or not 0 <= owner < self.slots
                     or torch.any((ids < 0) | (ids >= CONFIG.vocab_size))):
                 raise ValueError("Invalid packed prefill chunk")
-        total = sum(len(chunk[0]) for chunk in chunks)
-        if 768 <= total <= 1024 and all(len(c[0]) <= 128 for c in chunks):
+        # Match the independent append boundary. Splitting off the last token would
+        # change the FP32 accumulation order for a blocked recurrent prefill.
+        span = 128 if self.capacity <= 2048 else 64
+        if all(64 <= len(tokens) <= span for tokens, *_ in chunks):
             return self._prefill_group(chunks, 256, greedy)
-        if 768 <= total <= 1024:
-            prefix = 0
-            for tokens, *_ in chunks[:-1]:
-                prefix += len(tokens)
-                if prefix <= 512 and total - prefix <= 512:
-                    return self._prefill_group(chunks, 512, greedy)
-        for tile in (256, 512):
-            if 3 * tile // 4 <= total <= tile:
-                return self._prefill_group(chunks, tile, greedy)
-        tails = []
-        for tokens, start, owner, emit in chunks:
-            # A long same-owner span uses wide cube tiles. Batch its final logit with the other requests.
-            body = len(tokens) - 1 if len(tokens) >= 64 else 0
-            if body:
-                self.extend_slot(tokens[:body], start, owner, emit_last=False)
-            tails.append((tokens[body:], start + body, owner, emit))
-        return super().prefill_packed(tails, greedy=greedy)
+        results = {}
+        for offset in range(0, max(len(chunk[0]) for chunk in chunks), span):
+            wide = []
+            for tokens, start, owner, emit in chunks:
+                if offset >= len(tokens):
+                    continue
+                part = tokens[offset : offset + span]
+                publish = emit and offset + len(part) == len(tokens)
+                if len(part) >= 64:
+                    wide.append((part, start + offset, owner, publish))
+                else:
+                    value = self.extend_slot(part, start + offset, owner, greedy=greedy, emit_last=publish)
+                    if publish:
+                        results[owner] = value
+            if wide:
+                if len(wide) == 1:
+                    part, start, owner, publish = wide[0]
+                    values = self.extend_slot(part, start, owner, greedy=greedy, emit_last=publish)
+                else:
+                    values = self._prefill_group(wide, 256, greedy)
+                emitted = [owner for _, _, owner, publish in wide if publish]
+                for i, owner in enumerate(emitted):
+                    results[owner] = values[i : i + 1]
+        selected = [results[owner] for _, _, owner, emit in chunks if emit]
+        return torch.cat(selected) if selected else None
 
 
 if __name__ == "__main__":

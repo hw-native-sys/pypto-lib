@@ -9,12 +9,20 @@
 """Compiled text forward over the 64 mixed-precision Qwen3.8-27B decoder layers."""
 import pypto.language as pl
 
+from models.qwen3_8_27b_2.attention import attention_rows, grouped_rows, matrix_rows
 from models.qwen3_5_0_8b.forward import greedy
-from models.qwen3_8_27b_2.attention import attention_rows, grouped_rows
 from models.qwen3_8_27b_2.projection import (
-    HIDDEN, PACKED_MLP, ROW_TILE, build_mlp, build_norm, build_postnorm, build_quantized_projection, projection,
+    HIDDEN,
+    PACKED_MLP,
+    ROW_TILE,
+    build_norm,
+    build_norm_projection,
+    build_quantized_mlp,
+    build_quantized_projection,
+    normalize_quantize,
+    projection,
 )
-from models.qwen3_8_27b_2.recurrent import gdn_sequence, gdn_steps
+from models.qwen3_8_27b_2.recurrent import gdn_sequence, gdn_steps, ordered_sequence
 
 # Dynamic shape variables.
 CAPACITY = pl.dynamic("capacity")
@@ -36,21 +44,23 @@ STATE_TILE = 32
 # Packed owner and run-length encoding.
 OWNER_RUN_STRIDE = ROW_TILE + 1
 
-def build_forward(row_tile, batch_prefill=False, grouped=False):
-    attend = grouped_rows if grouped else attention_rows
-    cube_rows = max(16, min(128, row_tile))
-    scratch_size = max(row_tile * PACKED_MLP if batch_prefill else 1, 48 * cube_rows * 256)
+
+def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=False):
+    sequence = ordered_sequence if ordered_prefill else gdn_sequence
+    matrix_prefill = grouped and not ordered_prefill
+    attend = attention_rows
+    if grouped:
+        attend = matrix_rows if matrix_prefill and row_tile == 128 and not batch_prefill else grouped_rows
+    scratch_size = max(row_tile * PACKED_MLP if batch_prefill else 1, 48 * max(16, min(128, row_tile)) * 256)
     head_rows = min(row_tile, ROW_TILE)
     head_projection = projection(HIDDEN, VOCAB, head_rows)
     head_norm = build_norm(head_rows)
-    in_projection = build_quantized_projection(HIDDEN, 16384, row_tile)
     ab_projection = projection(HIDDEN, 96, row_tile)
     out_projection = projection(6144, HIDDEN, row_tile)
-    input_projection = build_quantized_projection(HIDDEN, 14336, row_tile)
     output_projection = build_quantized_projection(6144, HIDDEN, row_tile)
-    normalize = build_norm(row_tile)
-    add_norm = build_postnorm(row_tile, normalize)
-    mlp = build_mlp(row_tile, normalize, prenormalized=True)
+    linear_input = build_norm_projection(16384, row_tile)
+    attention_input = build_norm_projection(14336, row_tile)
+    mlp = build_quantized_mlp(row_tile)
 
     @pl.jit
     def forward(
@@ -119,6 +129,7 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                 tokens = pl.cast(pl.read(owners, [base]), pl.INDEX)
                 segments = pl.cast(pl.read(owners, [base + 1]), pl.INDEX)
             else:
+                segments = 0
                 tokens = pl.min(row_tile, total - base)
 
             hidden = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
@@ -127,7 +138,6 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                 hidden[r:r + 1, :] = embed[token:token + 1, :]
             # Every layer can reuse the same integer projection accumulator.
             workspace = pl.create_tensor([scratch_size], dtype=pl.INT32)
-            # HBG retains each allocation for the lifetime of the captured graph.
             normed_buf = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
             lanes_buf = pl.create_tensor([row_tile, 6144], dtype=pl.BF16)
             mixed_buf = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
@@ -136,8 +146,15 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
             packed_attn_buf = pl.create_tensor([row_tile, 14336], dtype=pl.BF16)
             skip_buf = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
             for layer in pl.range(64):
+                # The BF16 output feeds the gate projection. The INT8 copy feeds the wider mixer.
                 normed = normed_buf
-                normed = normalize(hidden, pre[layer:layer + 1, :], normed)
+                quantized_input = pl.create_tensor([row_tile, HIDDEN], dtype=pl.INT8)
+                input_scale = pl.create_tensor([row_tile, 8], dtype=pl.FP32)
+                pre_weight = pre[layer : layer + 1, :]
+                with pl.spmd(row_tile, name_hint="pre_norm_quantize"):
+                    normed = normalize_quantize(
+                        hidden, hidden, pre_weight, normed, quantized_input, input_scale, 0
+                    )
 
                 lanes = lanes_buf
                 if tokens < row_tile:
@@ -150,7 +167,10 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                     j = group * 3 + layer % 4
 
                     packed = packed_buf
-                    packed = in_projection(normed, lin_in[j], lin_in_scale[j:j+1, :], packed, workspace)
+                    packed = linear_input(
+                        quantized_input, input_scale, lin_in[j], lin_in_scale[j : j + 1, :], packed, workspace
+                    )
+
                     ab = ab_buf
                     ab = ab_projection(normed, ab_weights[j], ab)
                     if batch_prefill:
@@ -159,7 +179,7 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                             start = pl.cast(pl.read(owners, [base + 2 + segment * 3]), pl.INDEX)
                             stop = pl.cast(pl.read(owners, [base + 3 + segment * 3]), pl.INDEX)
                             owner = pl.cast(pl.read(owners, [base + 4 + segment * 3]), pl.INDEX)
-                            block_lanes, block_history, block_state = gdn_sequence(
+                            block_lanes, block_history, block_state = sequence(
                                 packed[start:stop, :], ab[start:stop, :],
                                 taps[j], rate[j:j + 1, :], bias[j:j + 1, :], gn[j:j + 1, :],
                                 history[j, owner], state[j, owner], lanes[start:stop, :],
@@ -171,7 +191,7 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                         )
                     elif shared_owner != 0:
                         owner = pl.cast(pl.read(owners, [base]), pl.INDEX)
-                        lane, hist, st = gdn_sequence(
+                        lane, hist, st = sequence(
                             packed[0:tokens, :], ab[0:tokens, :],
                             taps[j], rate[j:j + 1, :], bias[j:j + 1, :], gn[j:j + 1, :],
                             history[j, owner], state[j, owner],
@@ -184,7 +204,7 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                             if run_length > 0:
                                 owner = pl.cast(owner_run // OWNER_RUN_STRIDE, pl.INDEX)
                                 stop = token_row + run_length
-                                single, h_single, s_single = gdn_sequence(
+                                single, h_single, s_single = sequence(
                                     packed[token_row:stop, :], ab[token_row:stop, :],
                                     taps[j], rate[j:j + 1, :], bias[j:j + 1, :], gn[j:j + 1, :],
                                     history[j, owner], state[j, owner],
@@ -193,21 +213,51 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                     mixed = out_projection(lanes, lin_out[j], mixed)
                 else:
                     packed_attn = packed_attn_buf
-                    packed_attn = input_projection(normed, qkv[group], qkv_scale[group:group+1, :], packed_attn, workspace)
-                    lanes, kc, vc = attend(
-                        packed_attn, qn[group:group + 1, :], kn[group:group + 1, :], cos, sin,
-                        positions[base:base + tokens], device_owners[base:base + tokens], table, page_size,
-                        keys[group], values[group],
-                        lanes,
+                    packed_attn = attention_input(
+                        quantized_input,
+                        input_scale,
+                        qkv[group],
+                        qkv_scale[group : group + 1, :],
+                        packed_attn,
+                        workspace,
                     )
+                    # Use the same attention arithmetic for a request inside a wave and in isolation.
+                    if batch_prefill and matrix_prefill:
+                        for seg in pl.range(segments):
+                            begin = pl.cast(pl.read(owners, [base + 2 + 3 * seg]), pl.INDEX)
+                            end = pl.cast(pl.read(owners, [base + 3 + 3 * seg]), pl.INDEX)
+                            attention_out, keys_out, values_out = matrix_rows(
+                                packed_attn[begin:end,:],qn[group:group+1,:],kn[group:group+1,:],cos,sin,
+                                positions[base+begin:base+end],device_owners[base+begin:base+end],table,page_size,
+                                keys[group],values[group],lanes[begin:end,:],
+                            )
+                    else:
+                        lanes, kc, vc = attend(
+                            packed_attn, qn[group:group + 1, :], kn[group:group + 1, :], cos, sin,
+                            positions[base:base + tokens], device_owners[base:base + tokens], table, page_size,
+                            keys[group], values[group],
+                            lanes,
+                        )
                     mixed = output_projection(lanes, attn_out[group], attn_out_scale[group:group+1, :], mixed, workspace)
 
                 skip = skip_buf
-                postnormed = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
-                skip, postnormed = add_norm(hidden, mixed, post[layer:layer + 1, :], skip, postnormed)
+                mlp_input = pl.create_tensor([row_tile, HIDDEN], dtype=pl.INT8)
+                mlp_scale = pl.create_tensor([row_tile, 8], dtype=pl.FP32)
+                post_weight = post[layer : layer + 1, :]
+                with pl.spmd(row_tile, name_hint="post_norm_quantize"):
+                    skip = normalize_quantize(hidden, mixed, post_weight, skip, mlp_input, mlp_scale, 1)
                 next_hidden = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
-                hidden = mlp(skip, postnormed, gate_up[layer], gate_up_scale[layer:layer+1, :],
-                             down[layer], down_scale[layer:layer+1, :], next_hidden, workspace)
+                hidden = mlp(
+                    skip,
+                    mlp_input,
+                    mlp_scale,
+                    gate_up[layer],
+                    gate_up_scale[layer : layer + 1, :],
+                    down[layer],
+                    down_scale[layer : layer + 1, :],
+                    next_hidden,
+                    workspace,
+                )
             if batch_prefill and emit != 0:
                 selected_count = pl.tensor.dim(output_rows, 0)
                 for r in pl.spmd(head_rows, name_hint="gather_wave_end"):
@@ -246,6 +296,7 @@ def build_forward(row_tile, batch_prefill=False, grouped=False):
                             for c in pl.range(panel * LOGIT_TILE, VOCAB, 16 * LOGIT_TILE):
                                 logits[r:r + 1, c:c + LOGIT_TILE] = full[src:src + 1, c:c + LOGIT_TILE]
         return logits, sampled, history, state, keys, values
+
 
     return forward
 

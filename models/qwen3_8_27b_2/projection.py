@@ -225,59 +225,101 @@ def paired_dot(
     postop: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor: ...
 
-def build_postnorm(rows, normalize):
-    """Add the mixer residual and normalize its BF16 result for the MLP."""
+@pl.jit.extern(
+    core_type="aiv",
+    aiv_source=Path(__file__).parent / "native/norm_quant.cpp",
+    include_dirs=(pto_isa_include_dir(),),
+)
+def normalize_quantize(
+    x: pl.Tensor,
+    branch: pl.Tensor,
+    weight: pl.Tensor,
+    output: pl.Out[pl.Tensor],
+    quant: pl.InOut[pl.Tensor],
+    scale: pl.InOut[pl.Tensor],
+    post: pl.Scalar[pl.INDEX],
+) -> pl.Tensor: ...
+
+
+def build_norm_projection(columns, rows):
+    """Project the INT8 rows already produced by the input RMSNorm."""
+    cube_rows = max(16, min(128, rows))
 
     @pl.jit.inline
-    def addnorm(x: pl.Tensor, y: pl.Tensor, gamma: pl.Tensor, skip: pl.Tensor, out: pl.Tensor):
-        if rows == 1:
-            for h in pl.spmd(1, name_hint="residual"):
-                skip[:, :] = pl.cast(
-                    pl.add(pl.cast(x[:, :], target_type=pl.FP32), pl.cast(y[:, :], target_type=pl.FP32)),
-                    target_type=pl.BF16,
-                    mode="rint",
-                )
-            out = normalize(skip, gamma, out)
-        else:
-            for h in pl.spmd(rows // 8, name_hint="postnorm"):
-                r = h * 8
-                left = pl.cast(x[r : r + 8, :640], target_type=pl.FP32)
-                right = pl.cast(y[r : r + 8, :640], target_type=pl.FP32)
-                summed = pl.cast(pl.add(left, right), target_type=pl.BF16, mode="rint")
-                skip[r : r + 8, :640] = summed
-                vals = pl.cast(summed, target_type=pl.FP32)
-                start = pl.row_sum(pl.mul(vals, vals))
-                for cb, (total,) in pl.range(1, HIDDEN // 640, init_values=(start,)):
-                    c = cb * 640
-                    left = pl.cast(x[r : r + 8, c : c + 640], target_type=pl.FP32)
-                    right = pl.cast(y[r : r + 8, c : c + 640], target_type=pl.FP32)
-                    summed = pl.cast(pl.add(left, right), target_type=pl.BF16, mode="rint")
-                    skip[r : r + 8, c : c + 640] = summed
-                    vals = pl.cast(summed, target_type=pl.FP32)
-                    (ss,) = pl.yield_(pl.add(total, pl.row_sum(pl.mul(vals, vals))))
-                inv = pl.rsqrt(pl.add(pl.mul(ss, 1.0 / HIDDEN), 1e-6), high_precision=True)
-                for cb in pl.range(HIDDEN // 640):
-                    c = cb * 640
-                    xf = pl.cast(skip[r : r + 8, c : c + 640], target_type=pl.FP32)
-                    out[r : r + 8, c : c + 640] = pl.cast(
-                        pl.col_expand_mul(pl.row_expand_mul(xf, inv), gamma[:, c : c + 640]),
-                        target_type=pl.BF16,
-                        mode="rint",
-                    )
-        return skip, out
+    def project(
+        quantized: pl.Tensor,
+        row_scales: pl.Tensor,
+        weight: pl.Tensor,
+        channel_scales: pl.Tensor,
+        out: pl.Tensor,
+        workspace: pl.Tensor,
+    ):
+        scratch = pl.reshape(workspace[: 48 * cube_rows * 256], [48, cube_rows * 256])
+        with pl.spmd(24, name_hint="norm_projection"):
+            out = paired_dot(
+                quantized,
+                weight,
+                channel_scales,
+                row_scales,
+                scratch,
+                out,
+                quantized,
+                HIDDEN,
+                columns,
+                rows,
+                0,
+            )
+        return out
 
-    return addnorm
+    return project
 
 
-def build_mlp(rows, normalize, *, prenormalized=False):
-    activation_rows = min(rows, 16)
+def build_quantized_mlp(rows):
+    """Project paired gate/up channels and add the rounded down-projection residual."""
     cube_rows = max(16, min(rows, 128))
-    gate_up_projection = build_quantized_projection(HIDDEN, PACKED_MLP, rows)
     down_projection = build_quantized_projection(INTERMEDIATE, HIDDEN, rows, True)
 
     @pl.jit.inline
     def mlp(
         x: pl.Tensor,
+        quantized: pl.Tensor,
+        row_scales: pl.Tensor,
+        gate_up: pl.Tensor,
+        gate_scales: pl.Tensor,
+        down: pl.Tensor,
+        down_scales: pl.Tensor,
+        out: pl.Tensor,
+        workspace: pl.Tensor,
+    ):
+        activated = pl.create_tensor([rows, INTERMEDIATE], dtype=pl.BF16)
+        scratch = pl.reshape(workspace[: 48 * cube_rows * 256], [48, cube_rows * 256])
+        with pl.spmd(24, name_hint="gate_projection_swiglu"):
+            activated = paired_dot(
+                quantized,
+                gate_up,
+                gate_scales,
+                row_scales,
+                scratch,
+                activated,
+                quantized,
+                HIDDEN,
+                PACKED_MLP,
+                rows,
+                1,
+            )
+        out = down_projection(activated, down, down_scales, out, workspace, x)
+        return out
+
+    return mlp
+
+
+def build_mlp(rows, normalize, *, prenormalized=False):
+    """Run the MLP with a normalized activation or the caller's RMSNorm weights."""
+    quantized_mlp = build_quantized_mlp(rows)
+
+    @pl.jit.inline
+    def from_normalized(
+        skip: pl.Tensor,
         normed: pl.Tensor,
         gate_up: pl.Tensor,
         gate_scales: pl.Tensor,
@@ -286,42 +328,21 @@ def build_mlp(rows, normalize, *, prenormalized=False):
         out: pl.Tensor,
         workspace: pl.Tensor,
     ):
-
-        activated = pl.create_tensor([rows, INTERMEDIATE], dtype=pl.BF16)
-        if rows <= 8 or rows >= 64:
-            quantized = pl.create_tensor([rows, HIDDEN], dtype=pl.INT8)
-            scales = pl.create_tensor([rows, 8], dtype=pl.FP32)
-            with pl.spmd(rows, name_hint="gate_quantize"):
-                quantized = quantize_single(normed, quantized, scales, HIDDEN)
-            scratch = pl.reshape(workspace[:48 * cube_rows * 256], [48, cube_rows * 256])
-            with pl.spmd(24, name_hint="gate_projection_swiglu"):
-                activated = paired_dot(quantized, gate_up, gate_scales, scales, scratch, activated,
-                                       quantized, HIDDEN, PACKED_MLP, rows, 1)
-        else:
-            packed = pl.create_tensor([rows, PACKED_MLP], dtype=pl.BF16)
-            packed = gate_up_projection(normed, gate_up, gate_scales, packed, workspace)
-
-            for worker in pl.spmd(32, name_hint="swiglu"):
-                for tile in pl.range(worker, rows // activation_rows * (INTERMEDIATE // MLP_TILE), 32):
-                    r = tile // (INTERMEDIATE // MLP_TILE) * activation_rows
-                    col = tile % (INTERMEDIATE // MLP_TILE) * MLP_TILE
-                    gate = pl.cast(packed[r:r + activation_rows, col:col + MLP_TILE], target_type=pl.FP32)
-                    up = pl.cast(packed[r:r + activation_rows, INTERMEDIATE + col:INTERMEDIATE + col + MLP_TILE], target_type=pl.FP32)
-                    silu = pl.div(gate, pl.add(pl.exp(pl.neg(gate)), 1.0))
-                    silu_bf = pl.cast(silu, target_type=pl.BF16, mode="rint")
-                    product = pl.mul(pl.cast(silu_bf, target_type=pl.FP32), up)
-                    activated[r:r + activation_rows, col:col + MLP_TILE] = pl.cast(product, target_type=pl.BF16, mode="rint")
-
-        out = down_projection(activated, down, down_scales, out, workspace, x)
+        quantized = pl.create_tensor([rows, HIDDEN], dtype=pl.INT8)
+        row_scales = pl.create_tensor([rows, 8], dtype=pl.FP32)
+        with pl.spmd(rows, name_hint="gate_quantize"):
+            quantized = quantize_single(normed, quantized, row_scales, HIDDEN)
+        out = quantized_mlp(
+            skip, quantized, row_scales, gate_up, gate_scales, down, down_scales, out, workspace
+        )
         return out
 
     if prenormalized:
-        return mlp
-    # Standalone callers can supply the original, smaller projection workspace.
-    scratch_words = max(48 * cube_rows * 256, rows * PACKED_MLP)
+        return from_normalized
+    scratch_words = max(48 * max(16, min(128, rows)) * 256, rows * PACKED_MLP)
 
     @pl.jit.inline
-    def normalized_mlp(
+    def standalone(
         x: pl.Tensor,
         gamma: pl.Tensor,
         gate_up: pl.Tensor,
@@ -334,7 +355,7 @@ def build_mlp(rows, normalize, *, prenormalized=False):
         normed = pl.create_tensor([rows, HIDDEN], dtype=pl.BF16)
         normed = normalize(x, gamma, normed)
         local_scratch = pl.create_tensor([scratch_words], dtype=pl.INT32)
-        out = mlp(x, normed, gate_up, gate_scales, down, down_scales, out, local_scratch)
+        out = from_normalized(x, normed, gate_up, gate_scales, down, down_scales, out, local_scratch)
         return out
 
-    return normalized_mlp
+    return standalone

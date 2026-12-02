@@ -62,7 +62,8 @@ __aicore__ inline void project(__gm__ int64_t *args) {
     if (!i)
       continue;
     const int panel = (i - 1) % panels, wave = (i - 1) / panels,
-              bank = (i - 1) & 1, acc_bank = wave & 1;
+              bank = (i - 1) & 1,
+              acc_bank = M * N * sizeof(Acc) > 65536 ? 0 : (wave & 1);
     TileAcc<Acc, M, N> acc;
     TASSIGN(acc, acc_bank * M * N * sizeof(Acc));
     wait_flag(PIPE_MTE2, PIPE_MTE1, (event_t)bank);
@@ -113,35 +114,45 @@ __aicore__ inline void project(__gm__ int64_t *args) {
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
   if (args[6] == 1) {
-    if (!args[5])
+    if (!args[5] && args[4] % 256 == 0)
+      project<int8_t, int32_t, int32_t, 16, 256, 512, 1>(args);
+    else if (!args[5])
       project<int8_t, int32_t, int32_t, 16, 128, 1024, 1>(args);
     else if (args[4] % 128 == 0)
       project<bfloat16_t, float, bfloat16_t, 16, 128, 512, 1>(args);
     else
       project<bfloat16_t, float, bfloat16_t, 16, 32, 512, 1>(args);
   } else if (args[6] == 8) {
-    if (!args[5])
+    if (!args[5] && args[4] % 256 == 0)
+      project<int8_t, int32_t, int32_t, 16, 256, 512, 8>(args);
+    else if (!args[5])
       project<int8_t, int32_t, int32_t, 16, 128, 1024, 8>(args);
     else if (args[4] % 128 == 0)
       project<bfloat16_t, float, bfloat16_t, 16, 128, 512, 8>(args);
     else
       project<bfloat16_t, float, bfloat16_t, 16, 32, 512, 8>(args);
   } else if (args[6] >= 128) {
-    if (!args[5])
+    if (!args[5] && args[4] % 256 == 0)
+      project<int8_t, int32_t, int32_t, 128, 256, 512>(args);
+    else if (!args[5])
       project<int8_t, int32_t, int32_t, 128, 128, 1024>(args);
     else if (args[4] % 128 == 0)
       project<bfloat16_t, float, bfloat16_t, 128, 128, 512>(args);
     else
       project<bfloat16_t, float, bfloat16_t, 128, 32, 512>(args);
   } else if (args[6] == 64) {
-    if (!args[5])
+    if (!args[5] && args[4] % 256 == 0)
+      project<int8_t, int32_t, int32_t, 64, 256, 512>(args);
+    else if (!args[5])
       project<int8_t, int32_t, int32_t, 64, 128, 1024>(args);
     else if (args[4] % 128 == 0)
       project<bfloat16_t, float, bfloat16_t, 64, 128, 512>(args);
     else
       project<bfloat16_t, float, bfloat16_t, 64, 32, 512>(args);
   } else {
-    if (!args[5])
+    if (!args[5] && args[4] % 256 == 0)
+      project<int8_t, int32_t, int32_t, 16, 256, 512>(args);
+    else if (!args[5])
       project<int8_t, int32_t, int32_t, 16, 128, 1024>(args);
     else if (args[4] % 128 == 0)
       project<bfloat16_t, float, bfloat16_t, 16, 128, 512>(args);
