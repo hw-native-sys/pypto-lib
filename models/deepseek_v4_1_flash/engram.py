@@ -41,14 +41,16 @@ D_INV = 1.0 / D
 DOT_SCALE = D**-0.5
 
 # tiling
-ENGRAM_QUANT_M_TILE = 16
-ENGRAM_QUANT_K_TILE = 256
-ENGRAM_QUANT_SCALE_TILE = 128
-ENGRAM_QUANT_SCALE_ROW_TILE = 32
+MX_GROUP = 32
+HEADS_PER_TILE = 4
+HEADS_PER_HALF = N_HASH_COLS // 2
+LOOKUP_K_TILE = HEADS_PER_TILE * HEAD_DIM
+GROUPS_PER_TILE = LOOKUP_K_TILE // MX_GROUP
+HALF_K = ENGRAM_K // 2
+HALF_GROUPS = HALF_K // MX_GROUP
+PROJECTION_K_TILE = 256
 PROJECTION_N_TILE = 256
 PROJECTION_M80_N_TILE = 512
-PROJECTION_K_TILE = 256
-SCALE_TILE = 32
 
 # Host-window shape.
 _shape_parser = argparse.ArgumentParser(add_help=False)
@@ -121,210 +123,12 @@ def dspark_engram_hash(
 
 
 @pl.jit.inline(auto_scope=False)
-def engram_lookup(
-    ids: pl.Tensor,
-    table: pld.DistributedTensor,
-    scales: pld.DistributedTensor,
-    output: pl.Tensor,
-    layer: pl.Scalar[pl.INDEX],
-    shard_rows: pl.constexpr,
-):
-    """Look up one layer's rows in a single AIV SPMD."""
-    lookups = pl.tensor.dim(output, 0)
-    if lookups > 0:
-        workers = pl.min(lookups, pl.system.available_aiv_count())
-        for worker in pl.spmd(workers, name_hint="engram_lookup"):
-            rank = pld.rank(pld.get_comm_ctx(table))
-            first_id = layer * lookups
-            first_payload = layer * shard_rows
-            zero = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
-            for (index,) in pl.while_(init_values=(worker,)):
-                pl.cond(index < lookups)
-                row = pl.read(ids, [first_id + index, 0])
-                if row >= 0:
-                    owner = row // shard_rows
-                    source = first_payload + row % shard_rows
-                    if owner == rank:
-                        payload = pl.load(table, [source, 0], [1, HEAD_DIM])
-                        scale_codes = pl.load(scales, [source, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32])
-                    else:
-                        payload = pld.tile.remote_load(table, peer=owner, offsets=[source, 0], shape=[1, HEAD_DIM])
-                        scale_codes = pld.tile.remote_load(
-                            scales, peer=owner, offsets=[source, 0], shape=[1, SCALE_TILE],
-                            valid_shape=[1, HEAD_DIM // 32],
-                        )
-                    # Decode group-32 E8M0 scales and apply them to the FP8 row.
-                    padded = pl.fillpad(scale_codes, pad_value=pl.PadValue.zero)
-                    all_codes = pl.set_validshape(padded, 1, SCALE_TILE)
-                    code_fp16 = pl.cast(all_codes, pl.FP16)
-                    codes = pl.cast(code_fp16, pl.INT32, mode="trunc")
-                    bits = pl.shls(codes, 23)
-                    is_subnormal = pl.tile.cmps(codes, 0, cmp_type=0)
-                    bits = pl.tile.select(is_subnormal, 0x00400000, bits)
-                    is_nan = pl.tile.cmps(codes, 255, cmp_type=0)
-                    bits = pl.tile.select(is_nan, 0x7FC00000, bits)
-                    row_scales = pl.reinterpret_view(bits, pl.FP32)
-                    columns = pl.tile.arange(0, [1, HEAD_DIM], dtype=pl.INT32)
-                    groups = pl.shrs(columns, 5)
-                    temporary = pl.create_tile([1, HEAD_DIM], dtype=pl.FP32)
-                    expanded = pl.tile.gather(row_scales, groups, temporary)
-                    signed = pl.reinterpret_view(payload, pl.INT8)
-                    fp8 = pl.reinterpret_view(signed, pl.FP8E4M3FN)
-                    bf16 = pl.cast(fp8, pl.BF16)
-                    values = pl.cast(bf16, pl.FP32)
-                    dequantized = pl.mul(values, expanded)
-                    decoded = pl.cast(dequantized, pl.BF16, mode="rint")
-                    output = pl.store(decoded, [index, 0], output)
-                else:
-                    output = pl.store(zero, [index, 0], output)
-                next_index = pl.yield_(index + pl.tile.get_block_num())
-    return output
-
-
-@pl.jit.inline(auto_scope=False)
-def engram_proj(
-    payload: pl.Tensor,
-    weight: pl.Tensor,
-    scales: pl.Tensor,
-    weight_scale: pl.Tensor,
-    kv: pl.Tensor,
-    tokens: pl.Scalar[pl.INDEX],
-    row_tile: pl.constexpr,
-    n_tile: pl.constexpr,
-    inner_k: pl.constexpr,
-    scale_tile: pl.constexpr,
-    four_l1_slots: pl.constexpr,
-    l1_slots: pl.constexpr,
-    a_slots: pl.constexpr,
-    a_slot: pl.constexpr,
-    sa_slots: pl.constexpr,
-    sa_slot: pl.constexpr,
-):
-    """Project from K256 L1 tiles using K64 or K128 Cube slices."""
-    scale_groups = ENGRAM_K // 32
-    row_tiles = (tokens + row_tile - 1) // row_tile
-    col_tiles = KV_OUT // n_tile
-    packed_weight_scale = pl.tensor.view(weight_scale, [scale_groups, KV_OUT], layout=pl.MX_B_NN)
-    activation_scale = pl.tensor.view(scales, [row_tiles * row_tile, scale_groups], layout=pl.MX_A_ND)
-    tiles = row_tiles * col_tiles
-    workers = pl.min(tiles, pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="engram_proj"):
-        worker = pl.tile.get_block_idx()
-        block_num = pl.tile.get_block_num()
-        for row in pl.range(row_tiles):
-            m0 = row * row_tile
-            for col in pl.range(col_tiles):
-                if (row * col_tiles + col) % block_num == worker:
-                    n0 = col * n_tile
-                    sa_l1 = pl.load(activation_scale, [m0, 0], [row_tile, scale_groups], target_memory=pl.Mem.Mat)
-                    sb_l1 = pl.load(packed_weight_scale, [0, n0], [scale_groups, n_tile], target_memory=pl.Mem.Mat)
-                    acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-                    # Load the initial activation panels into L1.
-                    a_even = pl.load(payload, [m0, 0], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat)
-                    a_odd = pl.load(
-                        payload, [m0, PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
-                    )
-                    if four_l1_slots:
-                        a_third = pl.load(
-                            payload, [m0, 2 * PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
-                        )
-                        a_fourth = pl.load(
-                            payload, [m0, 3 * PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
-                        )
-                    for k_base in pl.range(0, ENGRAM_K, l1_slots * PROJECTION_K_TILE):
-                        for panel in pl.unroll(l1_slots):
-                            if panel == 0:
-                                a_l1 = a_even
-                            elif panel == 1:
-                                a_l1 = a_odd
-                            else:
-                                if four_l1_slots:
-                                    if panel == 2:
-                                        a_l1 = a_third
-                                    else:
-                                        a_l1 = a_fourth
-                                else:
-                                    a_l1 = a_odd
-                            panel_k = k_base + panel * PROJECTION_K_TILE
-                            b_l1 = pl.load(weight, [panel_k, n0], [PROJECTION_K_TILE, n_tile],
-                                           target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                            # The A5 scale address is the payload byte address shifted right by four.
-                            # Scale slots 0 and 2 match the two payload slots because each scale
-                            # tile uses one thirty-second of the corresponding FP8 payload bytes.
-                            for local_pair in pl.range(0, PROJECTION_K_TILE, 2 * inner_k):
-                                local_k = local_pair
-                                k = k_base + panel * PROJECTION_K_TILE + local_k
-                                a: pl.Tile[[row_tile, inner_k], pl.FP8E4M3FN,
-                                    pl.MemRef("engram_a_l0", slots=a_slots)[0], pl.Mem.Left] = pl.tile.extract(
-                                    a_l1, 0, local_k, [row_tile, inner_k], target_memory=pl.Mem.Left,
-                                )
-                                b: pl.Tile[[inner_k, n_tile], pl.FP8E4M3FN,
-                                    pl.MemRef("engram_b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(
-                                    b_l1, local_k, 0, [inner_k, n_tile], target_memory=pl.Mem.Right,
-                                )
-                                sa: pl.Tile[[row_tile, scale_tile], pl.FP8E8M0,
-                                    pl.MemRef("engram_sa_l0", slots=sa_slots)[0], pl.Mem.LeftScale] = pl.tile.extract(
-                                    sa_l1, 0, k // 32, [row_tile, scale_tile], target_memory=pl.Mem.LeftScale,
-                                )
-                                sb: pl.Tile[[scale_tile, n_tile], pl.FP8E8M0,
-                                    pl.MemRef("engram_sb_l0", slots=3)[0], pl.Mem.RightScale] = pl.tile.extract(
-                                    sb_l1, k // 32, 0, [scale_tile, n_tile], target_memory=pl.Mem.RightScale,
-                                )
-                                if k == 0:
-                                    acc = pl.matmul_mx(a, sa, b, sb)
-                                else:
-                                    acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
-                                local_k = local_pair + inner_k
-                                k = k_base + panel * PROJECTION_K_TILE + local_k
-                                a: pl.Tile[[row_tile, inner_k], pl.FP8E4M3FN,
-                                    pl.MemRef("engram_a_l0", slots=a_slots)[a_slot], pl.Mem.Left] = pl.tile.extract(
-                                    a_l1, 0, local_k, [row_tile, inner_k], target_memory=pl.Mem.Left,
-                                )
-                                b: pl.Tile[[inner_k, n_tile], pl.FP8E4M3FN,
-                                    pl.MemRef("engram_b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(
-                                    b_l1, local_k, 0, [inner_k, n_tile], target_memory=pl.Mem.Right,
-                                )
-                                sa: pl.Tile[[row_tile, scale_tile], pl.FP8E8M0,
-                                    pl.MemRef("engram_sa_l0", slots=sa_slots)[sa_slot], pl.Mem.LeftScale] = pl.tile.extract(
-                                    sa_l1, 0, k // 32, [row_tile, scale_tile], target_memory=pl.Mem.LeftScale,
-                                )
-                                sb: pl.Tile[[scale_tile, n_tile], pl.FP8E8M0,
-                                    pl.MemRef("engram_sb_l0", slots=3)[2], pl.Mem.RightScale] = pl.tile.extract(
-                                    sb_l1, k // 32, 0, [scale_tile, n_tile], target_memory=pl.Mem.RightScale,
-                                )
-                                acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
-                            # Refill the consumed L1 slot.
-                            next_k = k_base + (panel + l1_slots) * PROJECTION_K_TILE
-                            if next_k < ENGRAM_K:
-                                if panel == 0:
-                                    a_even = pl.tile.gather_row(
-                                        a_even, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
-                                    )
-                                elif panel == 1:
-                                    a_odd = pl.tile.gather_row(
-                                        a_odd, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
-                                    )
-                                elif four_l1_slots:
-                                    if panel == 2:
-                                        a_third = pl.tile.gather_row(
-                                            a_third, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
-                                        )
-                                    else:
-                                        a_fourth = pl.tile.gather_row(
-                                            a_fourth, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
-                                        )
-                    valid_acc = pl.set_validshape(acc, pl.min(row_tile, tokens - m0), n_tile)
-                    kv = pl.store(valid_acc, [m0, n0], kv)
-    return kv
-
-
-@pl.jit.inline(auto_scope=False)
 def _engram_gate_masked(
     kv: pl.Tensor,
     weight: pl.Tensor,
     x: pl.Tensor,
     out: pl.Tensor,
-    lookup: pl.Tensor,
+    lookup: pl.Tensor[[T_DYN, ENGRAM_K], pl.BF16],
 ):
     """Run PyPTO gating and preserve zero-lookup FP32 residual rows."""
     tokens = pl.tensor.dim(x, 0)
@@ -374,189 +178,6 @@ def _engram_gate_masked(
 
 
 @pl.jit.inline(auto_scope=False)
-def _load_engram_quant_work(
-    x: pl.Tensor,
-    inputs: pl.Tile[[2 * ENGRAM_QUANT_M_TILE, ENGRAM_QUANT_K_TILE], pl.BF16, pl.Mem.Vec],
-    work: pl.Scalar[pl.INDEX],
-    slot: pl.Scalar[pl.INDEX],
-    num_tokens: pl.Scalar[pl.INT32],
-):
-    t0 = work // (ENGRAM_K // ENGRAM_QUANT_K_TILE) * ENGRAM_QUANT_M_TILE
-    k0 = work % (ENGRAM_K // ENGRAM_QUANT_K_TILE) * ENGRAM_QUANT_K_TILE
-    rows = pl.max(0, pl.min(ENGRAM_QUANT_M_TILE, num_tokens - t0))
-    if rows > 0:
-        input_row = slot * ENGRAM_QUANT_M_TILE
-        inputs = pl.tile.gather_row(
-            inputs, x,
-            [input_row, 0], [t0, k0],
-            [ENGRAM_QUANT_M_TILE, ENGRAM_QUANT_K_TILE], valid_shape=[rows, ENGRAM_QUANT_K_TILE],
-        )
-    return inputs
-
-
-@pl.jit.inline(auto_scope=False)
-def engram_quant(
-    x: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    row_tile: pl.constexpr,
-) -> tuple[pl.Tensor, pl.Tensor]:
-    """Quantize BF16 projection inputs with row-major E8M0 scales."""
-    padded_rows = ((num_tokens + row_tile - 1) // row_tile) * row_tile
-    payload = pl.create_tensor([padded_rows, ENGRAM_K], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([padded_rows, ENGRAM_K // 32], dtype=pl.FP8E8M0)
-    for first in pl.spmd(pl.system.available_aiv_count(), name_hint="engram_quant"):
-        workers = pl.tile.get_block_num()
-        column_tiles = ENGRAM_K // ENGRAM_QUANT_K_TILE
-        total = padded_rows // ENGRAM_QUANT_M_TILE * column_tiles
-        if first < total:
-            inputs = pl.create_tile(
-                [2 * ENGRAM_QUANT_M_TILE, ENGRAM_QUANT_K_TILE], dtype=pl.BF16, target_memory=pl.Mem.Vec,
-            )
-            output = pl.create_tile(
-                [2 * ENGRAM_QUANT_M_TILE * ENGRAM_QUANT_K_TILE], dtype=pl.INT8, target_memory=pl.Mem.Vec,
-            )
-            # The row-major DMA needs 32-byte UB rows for the eight valid scales.
-            codes = pl.create_tile(
-                [2 * ENGRAM_QUANT_M_TILE * (ENGRAM_QUANT_SCALE_ROW_TILE // 4)], dtype=pl.UINT32, target_memory=pl.Mem.Vec,
-            )
-            inputs = _load_engram_quant_work(x, inputs, first, 0, num_tokens)
-            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
-            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
-            rounds = (total - first + workers - 1) // workers
-            for iteration in pl.range(rounds):
-                work = first + iteration * workers
-                slot = iteration % 2
-                next_slot = 1 - slot
-                next_work = work + workers
-                # Prefetch the next tile while the vector pipe consumes the current slot.
-                if next_work < total:
-                    if iteration > 0:
-                        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, next_slot)
-                    inputs = _load_engram_quant_work(x, inputs, next_work, next_slot, num_tokens)
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, next_slot)
-                t0 = work // column_tiles * ENGRAM_QUANT_M_TILE
-                k0 = work % column_tiles * ENGRAM_QUANT_K_TILE
-                rows = pl.max(0, pl.min(ENGRAM_QUANT_M_TILE, num_tokens - t0))
-                source = pl.reshape(inputs, [2 * ENGRAM_QUANT_M_TILE * ENGRAM_QUANT_K_TILE])
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, slot)
-                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, slot)
-                output_words = pl.reinterpret_view(output, pl.UINT32, shape=[2 * ENGRAM_QUANT_M_TILE * ENGRAM_QUANT_K_TILE // 4])
-                with pl.reg_scope(auto_sync=False):
-                    # Compute aligned row and slot offsets.
-                    slot_row = slot * ENGRAM_QUANT_M_TILE
-                    code_offset = slot * ENGRAM_QUANT_M_TILE * (ENGRAM_QUANT_SCALE_ROW_TILE // 4)
-                    full = pl.reg.full_mask(lanes=ENGRAM_QUANT_K_TILE)
-                    groups = pl.reg.full_mask(lanes=ENGRAM_QUANT_K_TILE // 32)
-                    scale_mask = pl.reg.full_mask(lanes=64)
-                    lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-                    pair_mask = pl.reg.broadcast(3, lanes=64, dtype=pl.UINT32)
-                    pair_index = pl.reg.shift_rights(lane, 3, scale_mask)
-                    pair_index = pl.reg.bitwise_and(pair_index, pair_mask, scale_mask)
-                    # Each word holds two neighboring scales from two rows.
-                    low_index = pl.reg.shift_lefts(pair_index, 4, scale_mask)
-                    high_index = pl.reg.adds(low_index, 8, scale_mask)
-                    row_mask = pl.reg.broadcast(7, lanes=64, dtype=pl.UINT32)
-                    row_indices = pl.reg.bitwise_and(lane, row_mask, scale_mask)
-                    # Unpack each word pair into two consecutive words per row.
-                    one = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
-                    group_half = pl.reg.bitwise_and(lane, one, scale_mask)
-                    row_pair = pl.reg.shift_rights(lane, 2, scale_mask)
-                    row_pair = pl.reg.bitwise_and(row_pair, row_mask, scale_mask)
-                    first_pair = pl.reg.shift_lefts(group_half, 4, scale_mask)
-                    low_packed_index = pl.reg.add(first_pair, row_pair, scale_mask)
-                    high_packed_index = pl.reg.adds(low_packed_index, 8, scale_mask)
-                    row_parity = pl.reg.shift_rights(lane, 1, scale_mask)
-                    row_parity = pl.reg.bitwise_and(row_parity, one, scale_mask)
-                    bit_shift = pl.reg.shift_lefts(row_parity, 4, scale_mask)
-                    half_word = pl.reg.broadcast(65535, lanes=64, dtype=pl.UINT32)
-                    scale_row = pl.reg.shift_rights(lane, 1, scale_mask)
-                    scale_row = pl.reg.shift_lefts(scale_row, 3, scale_mask)
-                    scale_index = pl.reg.add(scale_row, group_half, scale_mask)
-                    scale_index = pl.reg.adds(scale_index, pl.cast(code_offset, pl.UINT32), scale_mask)
-                    active_words = pl.reg.compares(lane, ENGRAM_QUANT_SCALE_TILE // 4, scale_mask, predicate="lt")
-                    zero = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
-                    for row, (packed_scales,) in pl.hardware_loop(rows, init_values=(zero,)):
-                        tile_row = slot_row + row
-                        offset = tile_row * ENGRAM_QUANT_K_TILE
-                        raw = pl.reg.load(source, offset, lanes=ENGRAM_QUANT_K_TILE)
-                        value = pl.reg.convert(raw, dtype=pl.FP32)
-                        magnitude = pl.reg.abs(value, full)
-                        maximum = pl.reg.reduce_max(magnitude, full, group_size=32)
-                        maximum_bits = pl.reg.interpret_cast(maximum, dtype=pl.INT32)
-                        exponent = pl.reg.shift_rights(maximum_bits, 23, groups)
-                        exponent = pl.reg.adds(exponent, -8, groups)
-                        exponent = pl.reg.maximums(exponent, 0, groups)
-                        nonzero = pl.reg.minimums(exponent, 1, groups)
-                        reciprocal_code = pl.reg.muls(exponent, -1, groups)
-                        reciprocal_code = pl.reg.adds(reciprocal_code, 254, groups)
-                        reciprocal_code = pl.reg.mul(reciprocal_code, nonzero, groups)
-                        reciprocal_bits = pl.reg.shift_lefts(reciprocal_code, 23, groups)
-                        reciprocal = pl.reg.interpret_cast(reciprocal_bits, dtype=pl.FP32)
-                        reciprocal = pl.reg.group_broadcast(reciprocal, lanes=ENGRAM_QUANT_K_TILE)
-                        value = pl.reg.mul(value, reciprocal, full)
-                        value = pl.reg.maximums(value, -448.0, full)
-                        value = pl.reg.minimums(value, 448.0, full)
-                        fp8 = pl.reg.convert(value, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
-                        words = pl.reg.interpret_cast(fp8, dtype=pl.UINT32)
-                        word_offset = tile_row * (ENGRAM_QUANT_K_TILE // 4)
-                        _payload = pl.reg.store(output_words, word_offset, words)
-
-                        scale_words = pl.reg.interpret_cast(exponent, dtype=pl.UINT32)
-                        scale_words = pl.reg.group_broadcast(scale_words, lanes=64)
-                        low = pl.reg.gather_lanes(scale_words, low_index)
-                        high = pl.reg.gather_lanes(scale_words, high_index)
-                        high = pl.reg.shift_lefts(high, 8, scale_mask)
-                        pair = pl.reg.bitwise_or(low, high, scale_mask)
-                        bit = pl.cast((row % 2) * 16, pl.INT16)
-                        pair = pl.reg.shift_lefts(pair, bit, scale_mask)
-                        word = pl.cast(row // 2, pl.UINT32)
-                        row_selected = pl.reg.compares(row_indices, word, scale_mask, predicate="eq")
-                        pair = pl.reg.select(row_selected, pair, zero)
-                        updated_scales = pl.reg.bitwise_or(packed_scales, pair, scale_mask)
-                        packed_scales = pl.yield_(updated_scales)
-                    low_word = pl.reg.gather_lanes(packed_scales, low_packed_index)
-                    high_word = pl.reg.gather_lanes(packed_scales, high_packed_index)
-                    low_scale = pl.reg.shift_right(low_word, bit_shift, scale_mask)
-                    second = pl.reg.shift_right(high_word, bit_shift, scale_mask)
-                    low_scale = pl.reg.bitwise_and(low_scale, half_word, scale_mask)
-                    second = pl.reg.bitwise_and(second, half_word, scale_mask)
-                    second = pl.reg.shift_lefts(second, 16, scale_mask)
-                    packed_scales = pl.reg.bitwise_or(low_scale, second, scale_mask)
-                    # Complete the active payload stores before the scale and padding stores.
-                    pl.reg.mem_bar("VST_VST")
-                    _scales = pl.reg.scatter(codes, scale_index, packed_scales, active_words)
-                    padding = pl.reg.broadcast(0, lanes=ENGRAM_QUANT_K_TILE // 4, dtype=pl.UINT32)
-                    for inactive in pl.hardware_loop(ENGRAM_QUANT_M_TILE - rows):
-                        row = rows + inactive
-                        tile_row = slot_row + row
-                        word_offset = tile_row * (ENGRAM_QUANT_K_TILE // 4)
-                        _payload_pad = pl.reg.store(output_words, word_offset, padding)
-                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, slot)
-                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, slot)
-                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, slot)
-                output_rows = pl.reshape(output, [2 * ENGRAM_QUANT_M_TILE, ENGRAM_QUANT_K_TILE])
-                output_tile = pl.tile.slice(
-                    output_rows, [ENGRAM_QUANT_M_TILE, ENGRAM_QUANT_K_TILE], [slot * ENGRAM_QUANT_M_TILE, 0],
-                )
-                quantized = pl.reinterpret_view(output_tile, pl.FP8E4M3FN)
-                payload = pl.store(quantized, [t0, k0], payload)
-                scale_bytes = pl.reinterpret_view(codes, pl.UINT8, shape=[2 * ENGRAM_QUANT_M_TILE, 32])
-                scale_tile = pl.tile.slice(scale_bytes, [ENGRAM_QUANT_M_TILE, 32], [slot * ENGRAM_QUANT_M_TILE, 0])
-                scale_codes = pl.reinterpret_view(scale_tile, pl.FP8E8M0)
-                scale_rows = pl.set_validshape(scale_codes, ENGRAM_QUANT_M_TILE, ENGRAM_QUANT_K_TILE // 32)
-                scales = pl.store(scale_rows, [t0, k0 // 32], scales)
-                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, slot)
-            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
-            if rounds > 1:
-                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
-            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
-            pl.system.barrier(pipe=pl.PipeType.ALL)
-    return payload, scales
-
-
-@pl.jit.inline(auto_scope=False)
 def _engram_gate_unmasked(
     kv: pl.Tensor,
     weight: pl.Tensor,
@@ -578,6 +199,511 @@ def _engram_gate_unmasked(
 
 
 @pl.jit.inline(auto_scope=False)
+def _encode_panel(
+    raw: pl.Tile[[HEADS_PER_TILE, HEAD_DIM], pl.UINT8, pl.Mem.Vec],
+    codes: pl.Tile[[HEADS_PER_TILE, MX_GROUP], pl.UINT8, pl.Mem.Vec],
+):
+    """Decode, round and requantize four table rows in vector registers."""
+    signed = pl.reinterpret_view(raw, pl.INT8)
+    fp8 = pl.reinterpret_view(signed, pl.FP8E4M3FN)
+    values_tile = pl.cast(fp8, pl.BF16)
+    inputs = pl.reshape(values_tile, [LOOKUP_K_TILE])
+    source_codes = pl.reshape(codes, [HEADS_PER_TILE * MX_GROUP])
+    output_words = pl.create_tile([LOOKUP_K_TILE // 4], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    codes32 = pl.create_tile([GROUPS_PER_TILE], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+    scale_words = pl.create_tile([GROUPS_PER_TILE // 4], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    decoded_tile = pl.create_tile([LOOKUP_K_TILE], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=HEAD_DIM)
+        groups = pl.reg.full_mask(lanes=HEAD_DIM // MX_GROUP)
+        tiny_value = pl.reg.broadcast(0x00400000, lanes=HEAD_DIM // MX_GROUP, dtype=pl.UINT32)
+        nan_value = pl.reg.broadcast(0x7FC00000, lanes=HEAD_DIM // MX_GROUP, dtype=pl.UINT32)
+        for head in pl.hardware_loop(HEADS_PER_TILE):
+            src = pl.reg.load(source_codes, head * MX_GROUP, lanes=HEAD_DIM // MX_GROUP)
+            widened = pl.reg.convert(src, dtype=pl.UINT16)
+            code = pl.reg.convert(widened, dtype=pl.UINT32)
+            bits = pl.reg.shift_lefts(code, 23, groups)
+            tiny = pl.reg.compares(code, 0, groups, predicate="eq")
+            bits = pl.reg.select(tiny, tiny_value, bits)
+            nan = pl.reg.compares(code, 255, groups, predicate="eq")
+            bits = pl.reg.select(nan, nan_value, bits)
+            factors = pl.reg.interpret_cast(bits, dtype=pl.FP32)
+            scales = pl.reg.group_broadcast(factors, lanes=HEAD_DIM)
+            loaded = pl.reg.load(inputs, head * HEAD_DIM, lanes=HEAD_DIM)
+            values = pl.reg.convert(loaded, dtype=pl.FP32)
+            scaled = pl.reg.mul(values, scales, full)
+            rounded = pl.reg.convert(scaled, dtype=pl.BF16, rounding="R", saturate=False)
+            _rounded = pl.reg.store(decoded_tile, head * HEAD_DIM, rounded)
+    with pl.reg_scope():
+        quant_full = pl.reg.full_mask(lanes=HEAD_DIM)
+        quant_groups = pl.reg.full_mask(lanes=HEAD_DIM // MX_GROUP)
+        for quant_head in pl.hardware_loop(HEADS_PER_TILE):
+            quant_rounded = pl.reg.load(decoded_tile, quant_head * HEAD_DIM, lanes=HEAD_DIM)
+            decoded = pl.reg.convert(quant_rounded, dtype=pl.FP32)
+            magnitude = pl.reg.abs(decoded, quant_full)
+            maximum = pl.reg.reduce_max(magnitude, quant_full, group_size=MX_GROUP)
+            maximum_bits = pl.reg.interpret_cast(maximum, dtype=pl.INT32)
+            biased = pl.reg.shift_rights(maximum_bits, 23, quant_groups)
+            exponent = pl.reg.adds(biased, -8, quant_groups)
+            exponent = pl.reg.maximums(exponent, 0, quant_groups)
+            nonzero = pl.reg.minimums(exponent, 1, quant_groups)
+            reciprocal = pl.reg.muls(exponent, -1, quant_groups)
+            reciprocal = pl.reg.adds(reciprocal, 254, quant_groups)
+            reciprocal = pl.reg.mul(reciprocal, nonzero, quant_groups)
+            inv_bits = pl.reg.shift_lefts(reciprocal, 23, quant_groups)
+            inv = pl.reg.interpret_cast(inv_bits, dtype=pl.FP32)
+            expanded = pl.reg.group_broadcast(inv, lanes=HEAD_DIM)
+            normalized = pl.reg.mul(decoded, expanded, quant_full)
+            clipped = pl.reg.maximums(normalized, -448.0, quant_full)
+            clipped = pl.reg.minimums(clipped, 448.0, quant_full)
+            data = pl.reg.convert(clipped, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+            words = pl.reg.interpret_cast(data, dtype=pl.UINT32)
+            _output = pl.reg.store(output_words, quant_head * (HEAD_DIM // 4), words)
+            _codes = pl.reg.store(codes32, quant_head * (HEAD_DIM // MX_GROUP), exponent)
+    with pl.reg_scope():
+        code_mask = pl.reg.full_mask(lanes=GROUPS_PER_TILE)
+        exponents = pl.reg.load(codes32, 0, lanes=GROUPS_PER_TILE)
+        sign = pl.reg.shift_rights(exponents, 7, code_mask)
+        offset = pl.reg.muls(sign, 256, code_mask)
+        signed_codes = pl.reg.sub(exponents, offset, code_mask)
+        narrowed = pl.reg.convert(signed_codes, dtype=pl.INT8, saturate=False)
+        packed_codes = pl.reg.interpret_cast(narrowed, dtype=pl.UINT32)
+        _scales = pl.reg.store(scale_words, 0, packed_codes)
+    signed_out = pl.reinterpret_view(output_words, pl.INT8, shape=[1, LOOKUP_K_TILE])
+    packed = pl.reinterpret_view(signed_out, pl.FP8E4M3FN)
+    code_bytes = pl.reinterpret_view(scale_words, pl.UINT8, shape=[1, GROUPS_PER_TILE])
+    scale_row = pl.reinterpret_view(code_bytes, pl.FP8E8M0)
+    return packed, scale_row, decoded_tile
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_vector_panels(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    table_scales: pld.DistributedTensor,
+    payload: pl.Tensor,
+    activation_scales: pl.Tensor,
+    lookup: pl.Tensor[[T_DYN, ENGRAM_K], pl.BF16],
+    save_lookup: pl.constexpr,
+    layer: pl.Scalar[pl.INDEX],
+    shard_rows: pl.constexpr,
+    tokens: pl.Scalar[pl.INDEX],
+    padded_rows: pl.Scalar[pl.INDEX],
+    phase_heads: pl.constexpr,
+    head_offset: pl.constexpr,
+    input_row: pl.Scalar[pl.INDEX],
+    payload_row: pl.Scalar[pl.INDEX],
+    scale_row_offset: pl.Scalar[pl.INDEX],
+    vector_worker: pl.Scalar[pl.INDEX],
+    vector_workers: pl.Scalar[pl.INDEX],
+):
+    """Look up, quantize and write the activation panels for a range of rows and heads."""
+    rank = pld.rank(pld.get_comm_ctx(table))
+    ids_per_layer = pl.tensor.dim(ids, 0) // 2
+    first_id = layer * ids_per_layer
+    first_table_row = layer * shard_rows
+    for work in pl.range(vector_worker, padded_rows * (phase_heads // HEADS_PER_TILE), vector_workers):
+        row = work // (phase_heads // HEADS_PER_TILE)
+        tile = work % (phase_heads // HEADS_PER_TILE)
+        first_head = head_offset + tile * HEADS_PER_TILE
+        raw_tile = pl.tile.full([HEADS_PER_TILE, HEAD_DIM], dtype=pl.UINT8, value=0)
+        code_tile = pl.tile.full([HEADS_PER_TILE, MX_GROUP], dtype=pl.UINT8, value=0)
+        if row < tokens:
+            for head in pl.range(HEADS_PER_TILE):
+                idx = pl.read(ids, [first_id + (input_row + row) * N_HASH_COLS + first_head + head, 0])
+                if idx >= 0:
+                    owner = idx // shard_rows
+                    source = first_table_row + idx % shard_rows
+                    if owner == rank:
+                        raw = pl.load(table, [source, 0], [1, HEAD_DIM])
+                        scale_bytes = pl.load(table_scales, [source, 0], [1, MX_GROUP], valid_shape=[1, HEAD_DIM // MX_GROUP])
+                    else:
+                        raw = pld.tile.remote_load(table, peer=owner, offsets=[source, 0], shape=[1, HEAD_DIM])
+                        scale_bytes = pld.tile.remote_load(
+                            table_scales, peer=owner, offsets=[source, 0], shape=[1, MX_GROUP], valid_shape=[1, HEAD_DIM // MX_GROUP],
+                        )
+                    raw_tile = pl.tile.assemble(raw_tile, raw, [head, 0])
+                    code_tile = pl.tile.assemble(code_tile, scale_bytes, [head, 0])
+            packed, scale_row, decoded = _encode_panel(raw_tile, code_tile)
+            if save_lookup:
+                decoded_row = pl.reshape(decoded, [1, LOOKUP_K_TILE])
+                pl.store(decoded_row, [input_row + row, first_head * HEAD_DIM], lookup)
+        else:
+            zeros = pl.tile.full([1, LOOKUP_K_TILE], dtype=pl.INT8, value=0)
+            empty_codes = pl.tile.full([1, GROUPS_PER_TILE], dtype=pl.UINT8, value=0)
+            packed = pl.reinterpret_view(zeros, pl.FP8E4M3FN)
+            scale_row = pl.reinterpret_view(empty_codes, pl.FP8E8M0)
+        col = first_head * HEAD_DIM
+        payload = pl.store(packed, [payload_row + row, col], payload)
+        activation_scales = pl.store(scale_row, [scale_row_offset + row, tile * GROUPS_PER_TILE], activation_scales)
+    return payload, activation_scales
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_mix_cube(
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    weight: pl.Tensor,
+    weight_scale: pl.Tensor,
+    kv: pl.Tensor,
+    tokens: pl.Scalar[pl.INDEX],
+    row_tile: pl.constexpr,
+    n_tile: pl.constexpr,
+    inner_k: pl.constexpr,
+    scale_tile: pl.constexpr,
+    a_slots: pl.constexpr,
+    a_slot: pl.constexpr,
+    sa_slots: pl.constexpr,
+    sa_slot: pl.constexpr,
+):
+    """Consume both vector-published K halves into a single FP32 accumulator per output tile."""
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    row_tiles = (tokens + row_tile - 1) // row_tile
+    col_tiles = KV_OUT // n_tile
+    tiles = row_tiles * col_tiles
+    activation_scale = pl.tensor.view(scales, [2 * row_tiles * row_tile, HALF_GROUPS], layout=pl.MX_A_ND)
+    packed_weight_scale = pl.tensor.view(weight_scale, [ENGRAM_K // 32, KV_OUT], layout=pl.MX_B_NN)
+
+    # Drain the two vector lane notifications before the first activation DMA.
+    pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+    pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
+    pl.system.cacheinvalid()
+    pl.system.fence()
+    for tile in pl.range(worker, tiles, workers):
+        m0 = tile // col_tiles * row_tile
+        n0 = tile % col_tiles * n_tile
+        acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+        for half in pl.unroll(2):
+            if half == 1:
+                if tile == worker:
+                    pl.system.wait_intra_block(11, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+                    pl.system.wait_intra_block(27, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+                    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
+                    pl.system.cacheinvalid()
+                    pl.system.fence()
+            phase_k = half * HALF_K
+            phase_scale = half * HALF_GROUPS
+            sa_l1 = pl.load(activation_scale, [half * row_tiles * row_tile + m0, 0], [row_tile, HALF_GROUPS], target_memory=pl.Mem.Mat)
+            sb_l1 = pl.load(packed_weight_scale, [phase_scale, n0], [HALF_GROUPS, n_tile], target_memory=pl.Mem.Mat)
+            a_even = pl.load(payload, [m0, phase_k], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat)
+            a_odd = pl.load(payload, [m0, phase_k + PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat)
+            for k_base in pl.range(0, HALF_K, 2 * PROJECTION_K_TILE):
+                for panel in pl.unroll(2):
+                    if panel == 0:
+                        a_l1 = a_even
+                    else:
+                        a_l1 = a_odd
+                    panel_k = phase_k + k_base + panel * PROJECTION_K_TILE
+                    b_l1 = pl.load(weight, [panel_k, n0], [PROJECTION_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                    # The A5 scale address is the payload byte address shifted right by four.
+                    # Scale slots 0 and 2 match the two payload slots because each scale
+                    # tile uses one thirty-second of the corresponding FP8 payload bytes.
+                    for local_pair in pl.range(0, PROJECTION_K_TILE, 2 * inner_k):
+                        local_k = local_pair
+                        local_group_k = k_base + panel * PROJECTION_K_TILE + local_k
+                        a: pl.Tile[[row_tile, inner_k], pl.FP8E4M3FN,
+                            pl.MemRef("engram_a_l0", slots=a_slots)[0], pl.Mem.Left] = pl.tile.extract(
+                            a_l1, 0, local_k, [row_tile, inner_k], target_memory=pl.Mem.Left,
+                        )
+                        b: pl.Tile[[inner_k, n_tile], pl.FP8E4M3FN,
+                            pl.MemRef("engram_b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(
+                            b_l1, local_k, 0, [inner_k, n_tile], target_memory=pl.Mem.Right,
+                        )
+                        sa: pl.Tile[[row_tile, scale_tile], pl.FP8E8M0,
+                            pl.MemRef("engram_sa_l0", slots=sa_slots)[0], pl.Mem.LeftScale] = pl.tile.extract(
+                            sa_l1, 0, local_group_k // 32, [row_tile, scale_tile], target_memory=pl.Mem.LeftScale,
+                        )
+                        sb: pl.Tile[[scale_tile, n_tile], pl.FP8E8M0,
+                            pl.MemRef("engram_sb_l0", slots=3)[0], pl.Mem.RightScale] = pl.tile.extract(
+                            sb_l1, local_group_k // 32, 0, [scale_tile, n_tile], target_memory=pl.Mem.RightScale,
+                        )
+                        if half == 0 and local_group_k == 0:
+                            acc = pl.matmul_mx(a, sa, b, sb)
+                        else:
+                            acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
+                        local_k = local_pair + inner_k
+                        local_group_k = k_base + panel * PROJECTION_K_TILE + local_k
+                        a: pl.Tile[[row_tile, inner_k], pl.FP8E4M3FN,
+                            pl.MemRef("engram_a_l0", slots=a_slots)[a_slot], pl.Mem.Left] = pl.tile.extract(
+                            a_l1, 0, local_k, [row_tile, inner_k], target_memory=pl.Mem.Left,
+                        )
+                        b: pl.Tile[[inner_k, n_tile], pl.FP8E4M3FN,
+                            pl.MemRef("engram_b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(
+                            b_l1, local_k, 0, [inner_k, n_tile], target_memory=pl.Mem.Right,
+                        )
+                        sa: pl.Tile[[row_tile, scale_tile], pl.FP8E8M0,
+                            pl.MemRef("engram_sa_l0", slots=sa_slots)[sa_slot], pl.Mem.LeftScale] = pl.tile.extract(
+                            sa_l1, 0, local_group_k // 32, [row_tile, scale_tile], target_memory=pl.Mem.LeftScale,
+                        )
+                        sb: pl.Tile[[scale_tile, n_tile], pl.FP8E8M0,
+                            pl.MemRef("engram_sb_l0", slots=3)[2], pl.Mem.RightScale] = pl.tile.extract(
+                            sb_l1, local_group_k // 32, 0, [scale_tile, n_tile], target_memory=pl.Mem.RightScale,
+                        )
+                        acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
+                    next_k = k_base + (panel + 2) * PROJECTION_K_TILE
+                    if next_k < HALF_K:
+                        if panel == 0:
+                            a_even = pl.tile.gather_row(
+                                a_even, payload, [0, 0], [m0, phase_k + next_k], [row_tile, PROJECTION_K_TILE],
+                            )
+                        else:
+                            a_odd = pl.tile.gather_row(
+                                a_odd, payload, [0, 0], [m0, phase_k + next_k], [row_tile, PROJECTION_K_TILE],
+                            )
+        valid_acc = pl.set_validshape(acc, pl.min(row_tile, tokens - m0), n_tile)
+        kv = pl.store(valid_acc, [m0, n0], kv)
+    if worker >= tiles:
+        # Even an empty consumer drains its two stage-one mailbox entries.
+        pl.system.wait_intra_block(11, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+        pl.system.wait_intra_block(27, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_project_rows(
+    payload: pl.Tensor,
+    weight: pl.Tensor,
+    scales: pl.Tensor,
+    weight_scale: pl.Tensor,
+    kv: pl.Tensor,
+    tokens: pl.Scalar[pl.INDEX],
+    row_scratch: pl.Scalar[pl.INDEX],
+    row_output: pl.Scalar[pl.INDEX],
+    row_tile: pl.constexpr,
+    n_tile: pl.constexpr,
+    inner_k: pl.constexpr,
+    scale_tile: pl.constexpr,
+    a_slots: pl.constexpr,
+    a_slot: pl.constexpr,
+    sa_slots: pl.constexpr,
+    sa_slot: pl.constexpr,
+):
+    """Project from K256 L1 tiles using K64 or K128 Cube slices."""
+    scale_groups = ENGRAM_K // 32
+    row_tiles = (tokens + row_tile - 1) // row_tile
+    col_tiles = KV_OUT // n_tile
+    packed_weight_scale = pl.tensor.view(weight_scale, [scale_groups, KV_OUT], layout=pl.MX_B_NN)
+    activation_scale = pl.tensor.view(scales, [pl.tensor.dim(scales, 0), scale_groups], layout=pl.MX_A_ND)
+    worker = pl.tile.get_block_idx()
+    block_num = pl.tile.get_block_num()
+    for row in pl.range(row_tiles):
+        m0 = row_scratch + row * row_tile
+        for col in pl.range(col_tiles):
+            if (row * col_tiles + col) % block_num == worker:
+                n0 = col * n_tile
+                sa_l1 = pl.load(activation_scale, [m0, 0], [row_tile, scale_groups], target_memory=pl.Mem.Mat)
+                sb_l1 = pl.load(packed_weight_scale, [0, n0], [scale_groups, n_tile], target_memory=pl.Mem.Mat)
+                acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+                # Load the initial activation panels into L1.
+                a_even = pl.load(payload, [m0, 0], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat)
+                a_odd = pl.load(
+                    payload, [m0, PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
+                )
+                for k_base in pl.range(0, ENGRAM_K, 2 * PROJECTION_K_TILE):
+                    for panel in pl.unroll(2):
+                        if panel == 0:
+                            a_l1 = a_even
+                        else:
+                            a_l1 = a_odd
+                        panel_k = k_base + panel * PROJECTION_K_TILE
+                        b_l1 = pl.load(weight, [panel_k, n0], [PROJECTION_K_TILE, n_tile],
+                                       target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                        # The A5 scale address is the payload byte address shifted right by four.
+                        # Scale slots 0 and 2 match the two payload slots because each scale
+                        # tile uses one thirty-second of the corresponding FP8 payload bytes.
+                        for local_pair in pl.range(0, PROJECTION_K_TILE, 2 * inner_k):
+                            local_k = local_pair
+                            k = k_base + panel * PROJECTION_K_TILE + local_k
+                            a: pl.Tile[[row_tile, inner_k], pl.FP8E4M3FN,
+                                pl.MemRef("engram_a_l0", slots=a_slots)[0], pl.Mem.Left] = pl.tile.extract(
+                                a_l1, 0, local_k, [row_tile, inner_k], target_memory=pl.Mem.Left,
+                            )
+                            b: pl.Tile[[inner_k, n_tile], pl.FP8E4M3FN,
+                                pl.MemRef("engram_b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(
+                                b_l1, local_k, 0, [inner_k, n_tile], target_memory=pl.Mem.Right,
+                            )
+                            sa: pl.Tile[[row_tile, scale_tile], pl.FP8E8M0,
+                                pl.MemRef("engram_sa_l0", slots=sa_slots)[0], pl.Mem.LeftScale] = pl.tile.extract(
+                                sa_l1, 0, k // 32, [row_tile, scale_tile], target_memory=pl.Mem.LeftScale,
+                            )
+                            sb: pl.Tile[[scale_tile, n_tile], pl.FP8E8M0,
+                                pl.MemRef("engram_sb_l0", slots=3)[0], pl.Mem.RightScale] = pl.tile.extract(
+                                sb_l1, k // 32, 0, [scale_tile, n_tile], target_memory=pl.Mem.RightScale,
+                            )
+                            if k == 0:
+                                acc = pl.matmul_mx(a, sa, b, sb)
+                            else:
+                                acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
+                            local_k = local_pair + inner_k
+                            k = k_base + panel * PROJECTION_K_TILE + local_k
+                            a: pl.Tile[[row_tile, inner_k], pl.FP8E4M3FN,
+                                pl.MemRef("engram_a_l0", slots=a_slots)[a_slot], pl.Mem.Left] = pl.tile.extract(
+                                a_l1, 0, local_k, [row_tile, inner_k], target_memory=pl.Mem.Left,
+                            )
+                            b: pl.Tile[[inner_k, n_tile], pl.FP8E4M3FN,
+                                pl.MemRef("engram_b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(
+                                b_l1, local_k, 0, [inner_k, n_tile], target_memory=pl.Mem.Right,
+                            )
+                            sa: pl.Tile[[row_tile, scale_tile], pl.FP8E8M0,
+                                pl.MemRef("engram_sa_l0", slots=sa_slots)[sa_slot], pl.Mem.LeftScale] = pl.tile.extract(
+                                sa_l1, 0, k // 32, [row_tile, scale_tile], target_memory=pl.Mem.LeftScale,
+                            )
+                            sb: pl.Tile[[scale_tile, n_tile], pl.FP8E8M0,
+                                pl.MemRef("engram_sb_l0", slots=3)[2], pl.Mem.RightScale] = pl.tile.extract(
+                                sb_l1, k // 32, 0, [scale_tile, n_tile], target_memory=pl.Mem.RightScale,
+                            )
+                            acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
+                        # Refill the consumed L1 slot.
+                        next_k = k_base + (panel + 2) * PROJECTION_K_TILE
+                        if next_k < ENGRAM_K:
+                            if panel == 0:
+                                a_even = pl.tile.gather_row(
+                                    a_even, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
+                                )
+                            else:
+                                a_odd = pl.tile.gather_row(
+                                    a_odd, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
+                                )
+                valid_acc = pl.set_validshape(acc, pl.min(row_tile, tokens - row * row_tile), n_tile)
+                kv = pl.store(valid_acc, [row_output + row * row_tile, n0], kv)
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_lookup_quant_proj(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    shard_rows: pl.constexpr,
+    wkv_weight: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv: pl.Tensor,
+    lookup: pl.Tensor[[T_DYN, ENGRAM_K], pl.BF16],
+    save_lookup: pl.constexpr,
+    tokens: pl.Scalar[pl.INDEX],
+    row_tile: pl.constexpr,
+    n_tile: pl.constexpr,
+    inner_k: pl.constexpr,
+    scale_tile: pl.constexpr,
+    a_slots: pl.constexpr,
+    a_slot: pl.constexpr,
+    sa_slots: pl.constexpr,
+    sa_slot: pl.constexpr,
+):
+    """Publish quantized lookup panels to the Cube half of the same MIX task."""
+    padded_rows = (tokens + row_tile - 1) // row_tile * row_tile
+    payload = pl.create_tensor([padded_rows, ENGRAM_K], dtype=pl.FP8E4M3FN)
+    # Keep each K half contiguous for the Cube's MX_A_ND scale loads.
+    activation_scales = pl.create_tensor([2 * padded_rows, ENGRAM_K // 64], dtype=pl.FP8E8M0)
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="engram_lookup_quant_proj", sync_start=True):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="engram_lookup_quant_proj"):
+            worker = pl.tile.get_block_idx()
+            workers = pl.tile.get_block_num()
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                payload, activation_scales = engram_vector_panels(
+                    ids, table, scales, payload, activation_scales, lookup, save_lookup, layer, shard_rows, tokens,
+                    padded_rows, HEADS_PER_HALF, 0, 0, 0, 0, worker * 2 + lane, workers * 2,
+                )
+            # The Cube workers share the activation panels written by all Vector workers.
+                pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
+                pl.system.cacheinvalid()
+                pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.set_intra_block(10, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                payload, activation_scales = engram_vector_panels(
+                    ids, table, scales, payload, activation_scales, lookup, save_lookup, layer, shard_rows, tokens,
+                    padded_rows, HEADS_PER_HALF, HEADS_PER_HALF, 0, 0, padded_rows, worker * 2 + lane, workers * 2,
+                )
+                pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
+                pl.system.cacheinvalid()
+                pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.set_intra_block(11, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+            kv = engram_mix_cube(
+                payload, activation_scales, wkv_weight, wkv_scale, kv, tokens, row_tile, n_tile,
+                inner_k, scale_tile, a_slots, a_slot, sa_slots, sa_slot,
+            )
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_row_pipeline(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    shard_rows: pl.constexpr,
+    wkv_weight: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv: pl.Tensor,
+    lookup: pl.Tensor[[T_DYN, ENGRAM_K], pl.BF16],
+    save_lookup: pl.constexpr,
+    tokens: pl.Scalar[pl.INDEX],
+    row_tile: pl.constexpr,
+    n_tile: pl.constexpr,
+    inner_k: pl.constexpr,
+    scale_tile: pl.constexpr,
+    a_slots: pl.constexpr,
+    a_slot: pl.constexpr,
+    sa_slots: pl.constexpr,
+    sa_slot: pl.constexpr,
+):
+    """Pipeline token panels through the AIV lookup and AIC projection."""
+    first_rows = (tokens + 1) // 2
+    second_rows = tokens - first_rows
+    padded_rows = (first_rows + row_tile - 1) // row_tile * row_tile
+    payload = pl.create_tensor([2 * padded_rows, ENGRAM_K], dtype=pl.FP8E4M3FN)
+    activation_scales = pl.create_tensor([2 * padded_rows, ENGRAM_K // 32], dtype=pl.FP8E8M0)
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="engram_lookup_quant_proj_rows", sync_start=True):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="engram_lookup_quant_proj_rows"):
+            worker = pl.tile.get_block_idx()
+            workers = pl.tile.get_block_num()
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                payload, activation_scales = engram_vector_panels(
+                    ids, table, scales, payload, activation_scales, lookup, save_lookup, layer, shard_rows, first_rows, padded_rows,
+                    N_HASH_COLS, 0, 0, 0, 0, worker * 2 + lane, workers * 2,
+                )
+                pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
+                pl.system.cacheinvalid()
+                pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.set_intra_block(10, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+            pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+            pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            kv = engram_project_rows(
+                payload, wkv_weight, activation_scales, wkv_scale, kv, first_rows, 0, 0,
+                row_tile, n_tile, inner_k, scale_tile, a_slots, a_slot, sa_slots, sa_slot,
+            )
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                payload, activation_scales = engram_vector_panels(
+                    ids, table, scales, payload, activation_scales, lookup, save_lookup, layer, shard_rows, second_rows, padded_rows,
+                    N_HASH_COLS, 0, first_rows, padded_rows, padded_rows, worker * 2 + lane, workers * 2,
+                )
+                pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
+                pl.system.cacheinvalid()
+                pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.set_intra_block(11, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+            pl.system.wait_intra_block(11, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(27, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+            pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            kv = engram_project_rows(
+                payload, wkv_weight, activation_scales, wkv_scale, kv, second_rows, padded_rows, first_rows,
+                row_tile, n_tile, inner_k, scale_tile, a_slots, a_slot, sa_slots, sa_slot,
+            )
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
 def engram(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
@@ -592,33 +718,34 @@ def engram(
     mask_zero_rows: pl.constexpr,
 ):
     """Look up one layer's host rows, project them, and gate the residual."""
-    lookup_count = pl.tensor.dim(ids, 0) // 2
-    rows = pl.create_tensor([lookup_count, HEAD_DIM], dtype=pl.BF16)
-    rows = engram_lookup(ids, table, scales, rows, layer, shard_rows)
-    lookup = pl.reshape(rows, [lookup_count // N_HASH_COLS, ENGRAM_K])
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0:
         kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
+        if mask_zero_rows:
+            # Prefill restores unrounded FP32 residuals for zero BF16 lookup rows.
+            lookup = pl.create_tensor([tokens, ENGRAM_K], dtype=pl.BF16)
+        else:
+            lookup = pl.slice(kv, [tokens, ENGRAM_K], [0, 0])
         if tokens <= 80:
-            payload_m80, scales_m80 = engram_quant(lookup, tokens, 80)
-            # Slot 7 puts the second K64 tile beyond 32 KiB. Scale slot 14 matches its address >> 4.
-            projected = engram_proj(
-                payload_m80, wkv_weight, scales_m80, wkv_scale, kv, tokens, 80, PROJECTION_M80_N_TILE,
-                64, 2, False, 2, 8, 7, 15, 14,
+            projected = engram_lookup_quant_proj(
+                ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale, kv, lookup, mask_zero_rows, tokens,
+                80, PROJECTION_M80_N_TILE, 64, 2, 8, 7, 15, 14,
             )
         elif tokens <= 128:
-            payload_m128, scales_m128 = engram_quant(lookup, tokens, 128)
-            projected = engram_proj(
-                payload_m128, wkv_weight, scales_m128, wkv_scale, kv, tokens, 128, PROJECTION_N_TILE,
-                128, 4, True, 4, 2, 1, 3, 2,
+            projected = engram_lookup_quant_proj(
+                ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale, kv, lookup, mask_zero_rows, tokens,
+                128, PROJECTION_N_TILE, 128, 4, 2, 1, 3, 2,
+            )
+        elif tokens <= 256:
+            projected = engram_lookup_quant_proj(
+                ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale, kv, lookup, mask_zero_rows, tokens,
+                256, PROJECTION_N_TILE, 128, 4, 2, 1, 3, 2,
             )
         else:
-            payload_m256, scales_m256 = engram_quant(lookup, tokens, 256)
-            projected = engram_proj(
-                payload_m256, wkv_weight, scales_m256, wkv_scale, kv, tokens, 256, PROJECTION_N_TILE,
-                128, 4, False, 2, 2, 1, 3, 2,
+            projected = engram_row_pipeline(
+                ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale, kv, lookup, mask_zero_rows, tokens,
+                256, PROJECTION_N_TILE, 128, 4, 2, 1, 3, 2,
             )
-
         if mask_zero_rows:
             result = _engram_gate_masked(projected, weight, x, out, lookup)
         else:
@@ -982,7 +1109,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 full Engram validation")
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("-d", "--device", default="0,1", help="comma-separated IDs for 1, 2, 4, or 8 devices")
-    parser.add_argument("--tokens", type=int, default=8, help="token rows per layer and rank")
+    parser.add_argument("--tokens", type=int, help="run one token count per layer and rank")
     parser.add_argument("--runtime-dir", help="reuse a CPU-prebuilt runtime")
     parser.add_argument("--golden-data", help="reuse frozen input/reference tensors")
     parser.add_argument("--save-data", action="store_true")
@@ -995,32 +1122,40 @@ if __name__ == "__main__":
         parser.error("provide 1, 2, 4, or 8 distinct device IDs")
     if min(device_ids) < 0:
         parser.error("device IDs must be nonnegative")
-    if args.tokens <= 0:
+    if args.tokens is not None and args.tokens <= 0:
         parser.error("--tokens must be positive")
 
-    specs, payload, scales = build_tensor_specs(len(device_ids), args.tokens)
-    result = run(
-        fn=l3_engram,
-        specs=specs,
-        golden_fn=partial(golden_engram, payload=payload, scales=scales),
-        config={
-            "backend_type": "a5",
-            "execution_mode": False,
-            "distributed_config": DistributedConfig(device_ids=device_ids, num_sub_workers=0),
-            "enable_chip_swimlane": args.enable_chip_swimlane,
-        },
-        a5_default_runtime="host_build_graph",
-        compile_only=args.compile_only,
-        runtime_dir=args.runtime_dir,
-        golden_data=args.golden_data,
-        save_data=args.save_data,
-        window_sources=None if args.compile_only else {
-            "payload": list(payload.unbind(0)),
-            "scales": list(scales.unbind(0)),
-        },
-        persistent=True,
-        reset_persistent_windows=False,
-        compare_fn={"out": ratio_allclose(atol=1e-3, rtol=1e-2)},
-    )
-    if not result.passed:
-        raise SystemExit(result.error or 1)
+    if args.tokens is not None:
+        token_counts = (args.tokens,)
+    elif args.runtime_dir or args.golden_data:
+        token_counts = (8,)
+    else:
+        token_counts = (8, 81, 129, 257)
+    for tokens in token_counts:
+        print(f"[ENGRAM] Validating {tokens} token rows per layer and rank", flush=True)
+        specs, payload, scales = build_tensor_specs(len(device_ids), tokens)
+        result = run(
+            fn=l3_engram,
+            specs=specs,
+            golden_fn=partial(golden_engram, payload=payload, scales=scales),
+            config={
+                "backend_type": "a5",
+                "execution_mode": False,
+                "distributed_config": DistributedConfig(device_ids=device_ids, num_sub_workers=0),
+                "enable_chip_swimlane": args.enable_chip_swimlane,
+            },
+            a5_default_runtime="host_build_graph",
+            compile_only=args.compile_only,
+            runtime_dir=args.runtime_dir,
+            golden_data=args.golden_data,
+            save_data=args.save_data,
+            window_sources=None if args.compile_only else {
+                "payload": list(payload.unbind(0)),
+                "scales": list(scales.unbind(0)),
+            },
+            persistent=True,
+            reset_persistent_windows=False,
+            compare_fn={"out": ratio_allclose(atol=1e-3, rtol=1e-2)},
+        )
+        if not result.passed:
+            raise SystemExit(result.error or 1)
