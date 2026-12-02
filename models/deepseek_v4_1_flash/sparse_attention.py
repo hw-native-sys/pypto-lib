@@ -2634,12 +2634,13 @@ def _attend_compressed(
 @pl.jit.inline(auto_scope=False)
 def allocate_sparse_mxfp8_workspace(num_tokens: pl.Scalar[pl.INT32], compressed_keys: pl.constexpr):
     """Allocate reduction slots only when splitting queries balances the gather."""
+    workers = pl.system.available_cluster_count()
     parts = (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE
-    whole_tiles = (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE * parts
-    balanced_tiles = (num_tokens * parts + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE
+    whole_tiles = (num_tokens + workers - 1) // workers * parts
+    balanced_tiles = (num_tokens * parts + workers - 1) // workers
     slots = 1
-    if compressed_keys != 0 and num_tokens > SPARSE_VF_WORKER_TILE and whole_tiles - balanced_tiles >= 3:
-        slots = 2 * SPARSE_VF_WORKER_TILE
+    if compressed_keys != 0 and num_tokens > workers and whole_tiles - balanced_tiles >= 3:
+        slots = 2 * workers
     partial = pl.create_tensor([slots * LOCAL_H, HEAD_DIM], dtype=pl.FP32)
     stats = pl.create_tensor([slots * 2, LOCAL_H], dtype=pl.FP32)
     flags = pl.create_tensor([slots, 16], dtype=pl.INT32)
@@ -2673,24 +2674,27 @@ def attend_sparse_mxfp8(
     flat_window = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
     flat_compressed = pl.reshape(compressed, [pl.tensor.dim(compressed, 0) * pl.tensor.dim(compressed, 1), COMPRESSED_CACHE_BYTES])
     plan = pl.create_tensor([1, SPARSE_PLAN_PACKET_TILE], dtype=pl.INT32)
-    if pl.tensor.dim(flags, 0) > 1:
+    flag_rows = pl.tensor.dim(flags, 0)
+    workers = pl.system.available_cluster_count()
+    if flag_rows > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_mxfp8_full_reset") as reset:
             zeros = pl.tile.full([2 * SPARSE_VF_WORKER_TILE, 16], pl.INT32, 0)
+            zeros = pl.tile.set_validshape(zeros, flag_rows, 16)
             pl.tile.store(zeros, [0, 0], flags)
-        with pl.spmd(SPARSE_VF_WORKER_TILE, name_hint="sparse_mxfp8_full", sync_start=True, deps=[reset]) as attended:
+        with pl.spmd(workers, name_hint="sparse_mxfp8_full", sync_start=True, deps=[reset]) as attended:
             flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
                 flat_query, flat_window, flat_compressed, window_indices, compressed_indices, sink_row, flat_output,
                 partial, stats, flags, plan, num_tokens, 1, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE,
                 True, False, scales, rope_cos, rope_sin, padded_rows, False,
             )
     else:
-        workers = SPARSE_VF_WORKER_TILE
         if not full_grid:
             if compressed_keys == 0:
                 waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
-                workers = pl.max(1, (num_tokens + waves - 1) // waves)
+                active_workers = pl.max(1, (num_tokens + waves - 1) // waves)
             else:
-                workers = pl.max(1, pl.min(num_tokens, SPARSE_VF_WORKER_TILE))
+                active_workers = pl.max(1, pl.min(num_tokens, SPARSE_VF_WORKER_TILE))
+            workers = pl.cast(pl.min(workers, active_workers), pl.INT32)
         with pl.spmd(workers, name_hint="sparse_mxfp8") as attended:
             flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
                 flat_query, flat_window, flat_compressed, window_indices, compressed_indices, sink_row, flat_output,
