@@ -80,7 +80,6 @@ def decode_c1a_reuse(
     partial_results: pl.Tensor,
     merge_stats: pl.Tensor,
     ready_flags: pl.Tensor,
-    full_grid: pl.constexpr = False,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -93,7 +92,7 @@ def decode_c1a_reuse(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE, full_grid=full_grid)
+    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
     q_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
@@ -101,17 +100,17 @@ def decode_c1a_reuse(
         rope_cos, rope_sin,
         qr, query,
         num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
-        DECODE_Q_M_TILE, 256, 128, 32, full_grid=full_grid,
+        DECODE_Q_M_TILE, 256, 128, 32,
     )
     kv_proj(
         proj_payload, proj_scales,
         wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True, full_grid=full_grid,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens, full_grid=full_grid,
+        num_tokens,
     )
     padded_rows = (tokens + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
     attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
@@ -119,7 +118,7 @@ def decode_c1a_reuse(
     attend_sparse_mxfp8(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
         attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens,
-        partial_results, merge_stats, ready_flags, compressed_keys=INDEX_TOPK, full_grid=full_grid,
+        partial_results, merge_stats, ready_flags, compressed_keys=INDEX_TOPK,
     )
     oa_payload, oa_scales = o_proj_a_mxfp8(
         attn_payload, attn_scales, wo_a, wo_a_scale, tokens, num_tokens, padded_rows,
@@ -183,7 +182,7 @@ def l2_decode_c1a_reuse(
         window_cache, compressed_cache,
         compressed_indices,
         output, next_pre_mix,
-        num_tokens, partial_results, merge_stats, ready_flags, full_grid=False,
+        num_tokens, partial_results, merge_stats, ready_flags,
     )
 
 

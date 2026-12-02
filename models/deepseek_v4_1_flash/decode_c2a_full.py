@@ -121,7 +121,7 @@ def decode_c2a_full(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE, full_grid=False)
+    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
     qb_payload, qb_scales = q_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
@@ -129,17 +129,17 @@ def decode_c2a_full(
         rope_cos, rope_sin,
         qr, query,
         num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
-        DECODE_Q_M_TILE, 256, 128, 32, full_grid=False,
+        DECODE_Q_M_TILE, 256, 128, 32,
     )
     kv_proj(
         proj_payload, proj_scales,
         wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True, full_grid=False,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens, full_grid=False,
+        num_tokens,
     )
 
     compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)

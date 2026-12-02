@@ -46,6 +46,7 @@ _DECODE_Q_ROWS_M128 = (DECODE_MAX_TOKENS + PROJ_WIDE_M_TILE - 1) // PROJ_WIDE_M_
 DECODE_Q_M_TILE = PROJ_WIDE_M_TILE if _DECODE_Q_ROWS_M128 <= _DECODE_Q_ROWS_M80 else PROJ_M_TILE
 DECODE_QA_N_TILE = 128 if DECODE_Q_M_TILE == PROJ_WIDE_M_TILE else 64
 DECODE_QA_K_TILE = 128 if DECODE_Q_M_TILE == PROJ_WIDE_M_TILE else 256
+QKV_QUANT_MAX_WORKERS = 64
 WINDOW_PUBLISH_WORKER_TILE = 12
 NATIVE_VALIDATION_WORKERS = 32
 # Reference KV rows per rank for the compiled prefill schedule.
@@ -356,7 +357,6 @@ def qkv_quant(
     x: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     row_tile: pl.constexpr = 80,
-    full_grid: pl.constexpr = False,
 ):
     """Quantize shared Q/KV inputs with padded rows and M16-packed scales."""
     capacity = pl.tensor.dim(x, 0)
@@ -366,12 +366,9 @@ def qkv_quant(
     padded_rows = pl.max(projection_rows, index_rows)
     payload = pl.create_tensor([padded_rows, D], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
-    quant_blocks = (padded_rows // MX_M_TILE) * (D // MX_K_TILE)
-    quant_workers = pl.system.available_aiv_count()
-    if not full_grid:
-        quant_workers = pl.cast(pl.min(quant_blocks, 2 * pl.system.available_cluster_count()), pl.INT32)
-        if num_tokens == 72 and padded_rows == 80:
-            quant_workers = pl.cast(pl.min(quant_workers, 50), pl.INT32)
+    # Each worker pipelines two quantization tiles from a projection row tile.
+    quant_tiles = (row_tile // MX_M_TILE) * (D // MX_K_TILE)
+    quant_workers = pl.min((quant_tiles + 1) // 2, QKV_QUANT_MAX_WORKERS)
     with pl.spmd(quant_workers, name_hint="qkv_quant"):
         first = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
@@ -502,7 +499,6 @@ def qa_proj(
     m_tile: pl.constexpr,
     n_tile: pl.constexpr,
     k_tile: pl.constexpr,
-    full_grid: pl.constexpr = False,
 ):
     """Project tiles with two L1 panels of five MX fragments each."""
     panel_k = 5 * k_tile
@@ -514,9 +510,8 @@ def qa_proj(
     nz_weight: pl.Tensor[[5120, 1280], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
     raw_b = pl.tensor.view(weight_scale, [80, 2560], layout=pl.ND)
     tasks = ((tokens + m_tile - 1) // m_tile) * output_tiles
-    workers = pl.system.available_cluster_count()
-    if not full_grid:
-        workers = pl.cast(pl.max(1, pl.min(tasks, pl.min(workers, max_workers))), pl.INT32)
+    row_tiles = (payload.shape[0] + m_tile - 1) // m_tile
+    workers = pl.max(1, pl.min(row_tiles * output_tiles, max_workers))
     for worker in pl.spmd(workers, sync_start=False, name_hint="proj_q_a"):
         scale_bands = pl.tensor.dim(activation_scale, 1) // 2560
         raw_a = pl.tensor.view(activation_scale, [scale_bands, 2560], layout=pl.ND)
@@ -821,7 +816,6 @@ def q_proj_rope(
     qb_n_tile: pl.constexpr,
     qb_k_tile: pl.constexpr,
     qb_max_workers: pl.constexpr,
-    full_grid: pl.constexpr = False,
 ):
     """Project and rotate Q with caller-selected tiles.
 
@@ -832,7 +826,7 @@ def q_proj_rope(
     payload_rows = (payload.shape[0] + qb_m_tile - 1) // qb_m_tile * qb_m_tile
     projected = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.BF16)
     projected = qa_proj(payload, wq_a, scales, wq_a_scale, projected, tokens,
-                        qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile, full_grid=full_grid)
+                        qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile)
     qb_payload = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.FP8E4M3FN)
     qb_scales = pl.create_tensor([1, payload_rows * (Q_LORA // 32)], dtype=pl.FP8E8M0)
     q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
@@ -1117,15 +1111,11 @@ def window_publish(
     slots: pl.Tensor,
     cache: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    full_grid: pl.constexpr = False,
 ):
     """Fuse RMSNorm, RoPE, group-32 FP8 quantization, and window cache publication."""
-    workers = pl.system.available_aiv_count()
-    if not full_grid:
-        workers = pl.cast(pl.max(1, pl.min(num_tokens, pl.min(WINDOW_PUBLISH_WORKER_TILE, workers))), pl.INT32)
     cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
     flat_cache = pl.reshape(cache, [cache_rows, 544])
-    with pl.spmd(workers, name_hint="norm_rope_pub_win"):
+    with pl.spmd(WINDOW_PUBLISH_WORKER_TILE, name_hint="norm_rope_pub_win"):
         _published = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache, num_tokens)
     return cache
 
@@ -1630,7 +1620,6 @@ def kv_proj(
     k_tile: pl.constexpr,
     max_workers: pl.constexpr,
     prefetch_four_panels: pl.constexpr,
-    full_grid: pl.constexpr = False,
 ):
     """Project active tokens with full input tiles and distribute output tiles across the available AICs."""
     panel_k = 2 * k_tile
@@ -1642,9 +1631,8 @@ def kv_proj(
     nz_weight: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
     columns = HEAD_DIM // n_tile
     tasks = ((tokens + m_tile - 1) // m_tile) * columns
-    workers = pl.system.available_cluster_count()
-    if not full_grid:
-        workers = pl.cast(pl.max(1, pl.min(tasks, pl.min(workers, max_workers))), pl.INT32)
+    row_tiles = (kv_projection.shape[0] + m_tile - 1) // m_tile
+    workers = pl.max(1, pl.min(row_tiles * columns, max_workers))
     # Assign row-major tiles round-robin across the group.
     for worker in pl.spmd(workers, name_hint="proj_kv"):
         for task in pl.range(worker, tasks, pl.tile.get_block_num()):
@@ -1816,11 +1804,11 @@ def qkv_test(
         payload, scales, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
         rope_cos, rope_sin, query_latent, query, num_tokens,
         80, 64, 256, NATIVE_VALIDATION_WORKERS,
-        80, Q_B_N_TILE, 128, NATIVE_VALIDATION_WORKERS, full_grid=False,
+        80, Q_B_N_TILE, 128, NATIVE_VALIDATION_WORKERS,
     )
     kv_proj(
         payload, scales, wkv, wkv_scale, kv_projection, num_tokens,
-        m_tile=PROJ_M_TILE, n_tile=KV_N_TILE, k_tile=256, max_workers=NATIVE_VALIDATION_WORKERS, prefetch_four_panels=True, full_grid=False,
+        m_tile=PROJ_M_TILE, n_tile=KV_N_TILE, k_tile=256, max_workers=NATIVE_VALIDATION_WORKERS, prefetch_four_panels=True,
     )
     return query_latent, query, kv_projection
 

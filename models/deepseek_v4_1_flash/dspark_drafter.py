@@ -120,7 +120,7 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
-draft_moe = make_decode_moe(N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, full_grid=True)
+draft_moe = make_decode_moe(N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS)
 
 
 @pl.jit.inline
@@ -650,7 +650,7 @@ def dspark_query(
                 wo_a[weight_layer], wo_a_scale[weight_layer], wo_b[weight_layer], layer_wo_b_scale,
                 rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], layer_window_cache,
                 attention_pre_mix, attention_hidden,
-                query_tokens, full_grid=True,
+                query_tokens,
             )
 
         with pl.graph("draft_moe"):
@@ -699,7 +699,7 @@ def dspark_kv(
         main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
         dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens)
         rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
-        payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile, full_grid=False)
+        payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
         for layer in pl.range(DSPARK_DRAFT_LAYERS):
             weight_layer = layer % weight_bank_size
             layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[weight_layer]
@@ -711,13 +711,13 @@ def dspark_kv(
                     dspark_context_kv(
                         payload, scales, wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer],
                         context_rope_cos, context_rope_sin, layer_slots,
-                        layer_window_cache, kv_projection, context_tokens, kv_m_tile, full_grid=True,
+                        layer_window_cache, kv_projection, context_tokens, kv_m_tile,
                     )
             else:
                 dspark_context_kv(
                     payload, scales, wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer],
                     context_rope_cos, context_rope_sin, layer_slots,
-                    layer_window_cache, kv_projection, context_tokens, kv_m_tile, full_grid=False,
+                    layer_window_cache, kv_projection, context_tokens, kv_m_tile,
                 )
 
 

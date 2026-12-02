@@ -74,7 +74,6 @@ def decode_swa(
     attention_hidden: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     attention_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
-    full_grid: pl.constexpr = False,
 ):
     """Run one SWA attention sublayer and emit the staggered mix for the next sublayer."""
     tokens = pl.tensor.dim(x_hc, 0)
@@ -88,7 +87,7 @@ def decode_swa(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE, full_grid=full_grid)
+    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
     q_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
@@ -96,24 +95,24 @@ def decode_swa(
         rope_cos, rope_sin,
         qr, q,
         num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
-        DECODE_Q_M_TILE, 256, 128, 32, full_grid=full_grid,
+        DECODE_Q_M_TILE, 256, 128, 32,
     )
     kv_proj(
         proj_payload, proj_scales,
         wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True, full_grid=full_grid,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens, full_grid=full_grid,
+        num_tokens,
     )
     padded_rows = (tokens + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
     attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
     attn_scales = pl.create_tensor([padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
     attend_window_mxfp8(
         q, window_indices, window_cache,
-        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens, full_grid=full_grid,
+        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens,
     )
     oa_payload, oa_scales = o_proj_a_mxfp8(
         attn_payload, attn_scales, wo_a, wo_a_scale, tokens, num_tokens, padded_rows,
@@ -169,7 +168,7 @@ def l2_decode_swa(
         window_slots, window_indices,
         window_cache,
         attention_hidden, attention_pre_mix,
-        num_tokens, full_grid=False,
+        num_tokens,
     )
 
 

@@ -562,25 +562,21 @@ def quant_o_vf_pypto(
     scales: pl.Out[pl.Tensor[[LOCAL_O_GROUPS, O_IN_SCALE_COLS], pl.FP8E8M0]],
     active_rows: pl.Scalar[pl.INT32],
     padded_rows: pl.Scalar[pl.INDEX],
-    full_grid: pl.constexpr = False,
 ):
     """Inverse-rotate BF16 tails and produce grouped MXFP8 payload and scales."""
-    full_rows = padded_rows
-    if not full_grid:
-        full_rows = pl.min(pl.cast(active_rows, pl.INDEX), padded_rows)
     if padded_rows <= O_QUANT_ROW_TILE:
         published = _quant_o_vf_schedule(
             O_QUANT_ROW_TILE, 0, attended, cosine, sine, payload, scales, active_rows, padded_rows,
         )
-    elif full_rows >= 8 * O_QUANT_PREFETCH_ROW_TILE:
+    elif padded_rows >= 8 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
             O_QUANT_PREFETCH_ROW_TILE, 8, attended, cosine, sine, payload, scales, active_rows, padded_rows,
         )
-    elif full_rows >= 6 * O_QUANT_PREFETCH_ROW_TILE:
+    elif padded_rows >= 6 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
             O_QUANT_PREFETCH_ROW_TILE, 6, attended, cosine, sine, payload, scales, active_rows, padded_rows,
         )
-    elif full_rows >= 5 * O_QUANT_PREFETCH_ROW_TILE:
+    elif padded_rows >= 5 * O_QUANT_PREFETCH_ROW_TILE:
         published = _quant_o_vf_schedule(
             O_QUANT_PREFETCH_ROW_TILE, 5, attended, cosine, sine, payload, scales, active_rows, padded_rows,
         )
@@ -1818,7 +1814,6 @@ def o_proj_hc_post(
     ob_n_tile: pl.constexpr,
     ob_k_tile: pl.constexpr,
     max_workers: pl.constexpr,
-    full_grid: pl.constexpr = False,
 ):
     """Project attention output and return the fused HC-post output and completion task."""
     total_rows = pl.tensor.dim(output, 0)
@@ -1829,7 +1824,7 @@ def o_proj_hc_post(
     ob_padded_rows = _o_proj_b_padded_rows(total_rows, padded_rows, ob_m_tile)
     payload_all = pl.create_tensor([LOCAL_O_GROUPS * padded_rows, O_GROUP_IN], dtype=pl.FP8E4M3FN)
     scales_all = pl.create_tensor([LOCAL_O_GROUPS, padded_rows * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
-    quant_o_vf_pypto(attn_out, rope_cos, rope_sin, payload_all, scales_all, tokens, padded_rows, full_grid=full_grid)
+    quant_o_vf_pypto(attn_out, rope_cos, rope_sin, payload_all, scales_all, tokens, padded_rows)
     payload = pl.create_tensor([ob_padded_rows, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     activation_scale = pl.create_tensor([1, ob_padded_rows * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
     if oa_m_tile == PREFILL_O_M_TILE:
@@ -1995,7 +1990,7 @@ def o_proj_hc_post_validation(
         rope_cos, rope_sin,
         residual, post_mix, residual_mix,
         output,
-        num_tokens, oa_m_tile, O_A_N_TILE, O_A_K_TILE, ob_m_tile, O_B_N_TILE, O_B_K_TILE, max_workers, full_grid=False,
+        num_tokens, oa_m_tile, O_A_N_TILE, O_A_K_TILE, ob_m_tile, O_B_N_TILE, O_B_K_TILE, max_workers,
     )
     return output
 

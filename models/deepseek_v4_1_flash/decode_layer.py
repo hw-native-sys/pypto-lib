@@ -170,7 +170,7 @@ def l2_decode_layer(
             window_slots, window_indices,
             window_cache,
             attention_hidden, attention_pre_mix,
-            attention_num_tokens, full_grid=False,
+            attention_num_tokens,
         )
     elif layer_id < 20:
         if (layer_id - 2) % 6 == 0:
@@ -217,7 +217,7 @@ def l2_decode_layer(
                 window_cache, compressed_cache,
                 topk_indices,
                 attention_hidden, attention_pre_mix,
-                attention_num_tokens, partial_results, merge_stats, ready_flags, full_grid=False,
+                attention_num_tokens, partial_results, merge_stats, ready_flags,
             )
     elif layer_id == 20:
         decode_c1a_full(
@@ -281,7 +281,7 @@ def l2_decode_layer(
             window_cache, compressed_cache,
             compressed_indices,
             attention_hidden, attention_pre_mix,
-            attention_num_tokens, partial_results, merge_stats, ready_flags, full_grid=False,
+            attention_num_tokens, partial_results, merge_stats, ready_flags,
         )
 
     local_moe_tokens = pl.read(moe_num_tokens, [rank])

@@ -182,13 +182,13 @@ def prefill_c1a_full(
         kv_capacity = pl.tensor.dim(kv_hidden, 0)
         kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
         kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256, full_grid=False,
+            kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
             kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS, full_grid=False,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count, full_grid=False)
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         if publish_compressed:
             prefill_publish_decoder(
                 kv_hidden, w_compressor_kv, w_compressor_norm, w_index_k, w_index_norm,
@@ -222,7 +222,7 @@ def prefill_c1a_full(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, 256, 256, 64, 24, 128, 256, 128, 20, full_grid=False,
+                active, 256, 256, 64, 24, 128, 256, 128, 20,
             )
             attn_padded_rows = (active + 31) // 32 * 32
             attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
@@ -571,13 +571,13 @@ def prefill_c1a_full_cp(
             for row in pl.range(worker, kv_token_count, WORKER_TILE):
                 kv_projection[row : row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
         kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256, full_grid=False,
+            kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
             kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS, full_grid=False,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count, full_grid=False)
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         compressed_ready = gathered
         if publish_compressed:
             compressed_ready = prefill_publish_decoder(
@@ -619,7 +619,7 @@ def prefill_c1a_full_cp(
                     compressed_lens_value = pl.read(q_compressed_lens, [start + row])
                     pl.write(chunk_compressed_lens, [row], compressed_lens_value)
             q_input_payload, q_input_scales, q_input_payload_padded_rows = qkv_quant(
-                chunk_hidden, active, row_tile=256, full_grid=False,
+                chunk_hidden, active, row_tile=256,
             )
             qb_payload, qb_scales = q_proj_rope(
                 q_input_payload, q_input_scales,
@@ -627,7 +627,7 @@ def prefill_c1a_full_cp(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, 256, 256, 64, 24, 128, 256, 128, 24, full_grid=False,
+                active, 256, 256, 64, 24, 128, 256, 128, 24,
             )
             attn_padded_rows = (active + 31) // 32 * 32
             attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)

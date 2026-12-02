@@ -99,13 +99,13 @@ def prefill_swa(
         kv_capacity = pl.tensor.dim(kv_hidden, 0)
         kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
         kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256, full_grid=False,
+            kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
             kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS, full_grid=False,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count, full_grid=False)
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         active = kv_token_count
         padded_query_rows = (active + 255) // 256 * 256
         active_rope_cos = pl.slice(kv_rope_cos, [active, ROPE_DIM // 2], [0, 0])
@@ -121,7 +121,7 @@ def prefill_swa(
             wq_b, wq_b_scale,
             active_rope_cos, active_rope_sin,
             q_latent, q,
-            active, 256, 256, 64, 24, 128, 256, 128, 32, full_grid=False,
+            active, 256, 256, 64, 24, 128, 256, 128, 32,
         )
         # Keep the full query and attention output in separate scope-depth rings.
         with pl.scope():
@@ -129,8 +129,8 @@ def prefill_swa(
             attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
             attn_scales = pl.create_tensor([attn_padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
             attend_window_mxfp8(
-                q, active_window_indices, window_cache,
-                attn_sink, attn_payload, attn_scales, active_rope_cos, active_rope_sin, attn_padded_rows, active, full_grid=False,
+                q[:active, :], active_window_indices, window_cache,
+                attn_sink, attn_payload, attn_scales, active_rope_cos, active_rope_sin, attn_padded_rows, active,
             )
             oa_payload, oa_scales = o_proj_a_mxfp8(
                 attn_payload, attn_scales, wo_a, wo_a_scale, active, active, attn_padded_rows,
@@ -341,15 +341,15 @@ def prefill_swa_cp(
             for row in pl.range(worker, kv_token_count, WORKER_TILE):
                 kv_projection[row : row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
         kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256, full_grid=False,
+            kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
             kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS, full_grid=False,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count, full_grid=False)
+        window_publish(kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin, kv_write_slots, window_cache, kv_token_count)
         q_projection_payload, q_projection_scales, q_projection_padded_rows = qkv_quant(
-            q_hidden, q_token_count, row_tile=256, full_grid=False,
+            q_hidden, q_token_count, row_tile=256,
         )
         chunk_rope_cos = pl.create_tensor([Q_TILE, ROPE_DIM // 2], dtype=pl.FP32)
         chunk_rope_sin = pl.create_tensor([Q_TILE, ROPE_DIM // 2], dtype=pl.FP32)
@@ -380,14 +380,14 @@ def prefill_swa_cp(
                 wq_b, wq_b_scale,
                 chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, 256, 256, 64, 24, 128, 256, 128, 32, full_grid=False,
+                active, 256, 256, 64, 24, 128, 256, 128, 32,
             )
             attn_padded_rows = (active + 31) // 32 * 32
             attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
             attn_scales = pl.create_tensor([attn_padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
             attend_window_mxfp8(
-                q, chunk_window_indices, window_cache,
-                attn_sink, attn_payload, attn_scales, chunk_rope_cos, chunk_rope_sin, attn_padded_rows, active, full_grid=False,
+                q[:active, :], chunk_window_indices, window_cache,
+                attn_sink, attn_payload, attn_scales, chunk_rope_cos, chunk_rope_sin, attn_padded_rows, active,
             )
             oa_payload, oa_scales = o_proj_a_mxfp8(
                 attn_payload, attn_scales, wo_a, wo_a_scale, active, active, attn_padded_rows,

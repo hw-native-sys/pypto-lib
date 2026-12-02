@@ -100,7 +100,7 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
-moe = make_decode_moe(N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, full_grid=True)
+moe = make_decode_moe(N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS)
 MOE_WORKSPACE_BYTES = workspace_bytes(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
 N_LAYERS = M.num_hidden_layers
 C2A_SOURCE_COUNT = 3
@@ -324,7 +324,7 @@ def decode_encoder(
                             base_rope_cos, base_rope_sin,
                             window_slots, window_indices,
                             layer_window_cache,
-                            attention_hidden, attention_pre_mix, attention_count, full_grid=True,
+                            attention_hidden, attention_pre_mix, attention_count,
                         )
                 elif (layer - 2) % 6 == 0:
                     full_source_id = (layer - 2) // 6
@@ -391,7 +391,7 @@ def decode_encoder(
                             reuse_compressed_cache,
                             topk_indices,
                             attention_hidden, attention_pre_mix, attention_count,
-                            partial_results, merge_stats, ready_flags, full_grid=True,
+                            partial_results, merge_stats, ready_flags,
                         )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.
@@ -663,7 +663,7 @@ def decode_decoder(
                             layer_compressed_cache,
                             topk_indices,
                             attention_hidden, attention_pre_mix, attention_count,
-                            partial_results, merge_stats, ready_flags, full_grid=True,
+                            partial_results, merge_stats, ready_flags,
                         )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.

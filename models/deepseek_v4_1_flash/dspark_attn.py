@@ -17,7 +17,7 @@ import torch
 from quant import packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
 
 from config import (
-    DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
+    DECODE_BATCH, DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
     WINDOW_CACHE_BYTES,
 )
 from hc import hc_head_norm, hc_project, hc_sinkhorn
@@ -398,13 +398,10 @@ def dspark_attention(
     sink: pl.Tensor[[LOCAL_H], pl.FP32],
     output: pl.Tensor[[MOE_TOKENS, LOCAL_H * HEAD_DIM], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
-    full_grid: pl.constexpr = False,
 ):
     if LOCAL_H < QUERY_HEAD_TILE:
         padded_query = pl.create_tensor([MOE_TOKENS, QUERY_HEAD_TILE * HEAD_DIM], dtype=pl.BF16)
-        pad_workers = pl.system.available_aiv_count()
-        if not full_grid:
-            pad_workers = pl.cast(pl.max(1, pl.min(num_tokens, pad_workers)), pl.INT32)
+        pad_workers = pl.min(DECODE_BATCH, 64 // DSPARK_QUERY_WIDTH) * DSPARK_QUERY_WIDTH
         for worker in pl.spmd(pad_workers, name_hint="dspark_pad_heads"):
             for row in pl.range(worker, num_tokens, pl.tile.get_block_num()):
                 padded = pl.full([1, QUERY_HEAD_TILE * HEAD_DIM], dtype=pl.BF16, value=0.0)
@@ -418,9 +415,7 @@ def dspark_attention(
     cache_rows = pl.reshape(cache, [cache_row_count, WINDOW_CACHE_BYTES])
     output_heads = pl.reshape(output, [MOE_TOKENS * LOCAL_H, HEAD_DIM])
     sink_heads = pl.reshape(sink, [1, LOCAL_H])
-    workers = pl.system.available_cluster_count()
-    if not full_grid:
-        workers = pl.cast(pl.max(1, pl.min(num_tokens, workers)), pl.INT32)
+    workers = pl.min(DECODE_BATCH, 32 // DSPARK_QUERY_WIDTH) * DSPARK_QUERY_WIDTH
     with pl.spmd(workers, name_hint="dspark_attention"):
         dspark_group(query_heads, cache_rows, indices, sink_heads, output_heads, num_tokens, LOCAL_H)
 
@@ -439,14 +434,13 @@ def dspark_context_kv(
     projected: pl.Tensor,
     tokens: pl.Scalar[pl.INT32],
     m_tile: pl.constexpr,
-    full_grid: pl.constexpr = False,
 ):
     """Project shared quantized context inputs through one layer's own weights."""
     projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
-                        m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True, full_grid=full_grid)
+                        m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
     window_publish(
         projected, kv_norm_weight, rope_cos, rope_sin,
-        context_slots, window_cache, tokens, full_grid=full_grid,
+        context_slots, window_cache, tokens,
     )
     return window_cache
 
@@ -474,7 +468,7 @@ def dspark_context_kv_test(
     projected = pl.create_tensor([pl.tensor.dim(context_slots, 0), HEAD_DIM], dtype=pl.BF16)
     dspark_context_kv(
         kv_input_payload, kv_input_scales, wkv, wkv_scale,
-        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], projected, num_tokens, PROJ_M_TILE, full_grid=False,
+        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], projected, num_tokens, PROJ_M_TILE,
     )
     return window_cache
 
@@ -508,7 +502,6 @@ def dspark_attn(
     attention_pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
     attention_hidden: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
-    full_grid: pl.constexpr = False,
 ):
     """Run HC pre-mix, query attention, output projection, and HC post."""
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
@@ -519,7 +512,7 @@ def dspark_attn(
     post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
-    proj_payload, proj_scales, proj_rows = qkv_quant(normalized_attention, num_tokens, row_tile=80, full_grid=full_grid)
+    proj_payload, proj_scales, proj_rows = qkv_quant(normalized_attention, num_tokens, row_tile=80)
     qr = pl.create_tensor([MOE_TOKENS, Q_LORA], dtype=pl.BF16)
     q = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     q_proj_rope(
@@ -528,26 +521,26 @@ def dspark_attn(
         wq_b, wq_b_scale,
         rope_cos, rope_sin,
         qr, q,
-        num_tokens, 80, 64, 256, 32, 80, 256, 128, 32, full_grid=full_grid,
+        num_tokens, 80, 64, 256, 32, 80, 256, 128, 32,
     )
     kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
     kv_proj(
         proj_payload, proj_scales,
         wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True, full_grid=full_grid,
+        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens, full_grid=full_grid,
+        num_tokens,
     )
     attention_output = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens, full_grid=full_grid)
+    dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens)
 
     o_proj_hc_post(
         attention_output, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, attention_hidden, num_tokens,
-        DSPARK_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DSPARK_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS, full_grid=full_grid,
+        DSPARK_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DSPARK_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
     )
 
     return attention_hidden, attention_pre_mix, window_cache
@@ -592,7 +585,7 @@ def l2_dspark_attn(
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         rope_cos, rope_sin, window_slots, window_indices, window_cache,
         attention_pre_mix, attention_hidden,
-        num_tokens, full_grid=False,
+        num_tokens,
     )
 
 
