@@ -446,11 +446,11 @@ def moe_test(
     routed_w3_scale: pl.Tensor[[N_BANK, MOE_INTER], pl.FP32],
     routed_w2: pl.Tensor[[N_BANK, D, MOE_INTER], pl.INT8],
     routed_w2_scale: pl.Tensor[[N_BANK, D], pl.FP32],
-    # final output
-    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     # windows
     reduce_window: pld.DistributedTensor[[REDUCE_WINDOW_ROWS, D], pl.FP32],
     reduce_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    # final output
+    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     # scalars last: runtime TaskArgs forbids a tensor arg after a scalar arg.
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
@@ -502,8 +502,8 @@ def l3_moe(
             norm_w[r], gate_w[r], gate_bias[r], tid2eid[r], input_ids[r],
             routed_w1[r], routed_w1_scale[r], routed_w3[r], routed_w3_scale[r],
             routed_w2[r], routed_w2_scale[r],
-            x_next[r],
-            reduce_window, reduce_signal,
+            reduce_window,
+            reduce_signal, x_next[r],
             layer_id, num_tokens, r, pl.const(1, pl.INT32),
             device=r,
         )

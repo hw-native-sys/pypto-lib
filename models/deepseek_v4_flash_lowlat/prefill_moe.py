@@ -403,7 +403,6 @@ def l2_prefill_moe_tp(
     s3: pl.Tensor[[N_BANK, MOE_INTER], pl.FP32],
     w2: pl.Tensor[[N_BANK, D, MOE_INTER], pl.INT8],
     s2: pl.Tensor[[N_BANK, D], pl.FP32],
-    out: pl.Out[pl.Tensor[[PREFILL_ROWS, HC_MULT, D], pl.FP32]],
     reduce_window: pld.DistributedTensor[[REDUCE_WINDOW_ROWS, D], pl.FP32],
     reduce_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     result_window: pld.DistributedTensor[[RESULT_WINDOW_ROWS, D], pl.BF16],
@@ -419,6 +418,7 @@ def l2_prefill_moe_tp(
     owner_comb_window: pld.DistributedTensor[[OWNER_WINDOW_ROWS, HC_MULT * HC_MULT], pl.FP32],
     owner_indices_window: pld.DistributedTensor[[OWNER_WINDOW_ROWS, 16], pl.INT32],
     owner_weights_window: pld.DistributedTensor[[OWNER_WINDOW_ROWS, 16], pl.FP32],
+    out: pl.Out[pl.Tensor[[PREFILL_ROWS, HC_MULT, D], pl.FP32]],
 ):
     x.bind_dynamic(0, PREFILL_ROWS)
     ids.bind_dynamic(0, PREFILL_ROWS)
@@ -491,5 +491,5 @@ def l3_prefill_moe_tp(
         result_ready = pld.window(result_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
         l2_prefill_moe_tp(x[r], hc_fn[r], hc_scale[r], hc_base[r], norm_w[r],
             gate_w[r], gate_bias[r], tid2eid[r], ids[r], w1[r], s1[r], w3[r], s3[r],
-            w2[r], s2[r], out[r], rw, rs, result, result_ready, layer_id, group_tokens, r, gate_window, gate_signal, owner_norm_window, owner_scale_window, owner_post_window, owner_comb_window, owner_indices_window, owner_weights_window, device=r)
+            w2[r], s2[r], rw, rs, result, result_ready, layer_id, group_tokens, r, gate_window, gate_signal, owner_norm_window, owner_scale_window, owner_post_window, owner_comb_window, owner_indices_window, owner_weights_window, out[r], device=r)
     return out
