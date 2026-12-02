@@ -375,11 +375,11 @@ def copy_index_metadata(matrix: pl.Tensor):
 
 @pl.jit.inline(auto_scope=False)
 def score_metadata_range(metadata: pl.Tensor):
-    """Distribute the 32 score partitions and map extra groups to the end sentinel."""
+    """Map each block to its interval of the 32 score partitions."""
     worker = pl.tile.get_block_idx()
-    workers = pl.min(pl.tile.get_block_num(), 32)
-    first = pl.min(worker, workers) * 32 // workers
-    stop = pl.min(worker + 1, workers) * 32 // workers
+    workers = pl.tile.get_block_num()
+    first = worker * 32 // workers
+    stop = (worker + 1) * 32 // workers
     return (
         pl.cast(pl.read(metadata, [first, 0]), pl.INDEX),
         pl.cast(pl.read(metadata, [first, 1]), pl.INDEX),
@@ -1115,10 +1115,6 @@ def _score_short_cube(
     query_rows = pl.tensor.dim(query, 0) * INDEX_H
     packed_query = pl.tensor.view(query, [query_rows, INDEX_DIM // 2])
     query_scales = pl.tensor.view(query_scale, [query_rows, _SCALE_COUNT], layout=pl.MX_A_ND)
-    worker = pl.tile.get_block_idx()
-    if worker >= 32:
-        active = pl.cast(0, pl.INT32)
-        worker = pl.cast(31, pl.INDEX)
     run_begin, first_split, end_run, end_split = score_metadata_range(metadata)
     max_visible = pl.tensor.dim(table, 1) * page_rows
     request_count = pl.tensor.dim(table, 0)
@@ -1521,14 +1517,10 @@ def _score_dense_vector(
     pl.system.set_intra_block(3, pipe=pl.PipeType.V)
     pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
     selector = pl.tile.get_block_idx() * 2 + lane
-    worker = pl.min(pl.tile.get_block_idx(), 31)
-    score_active = active
-    if pl.tile.get_block_idx() >= 32:
-        score_active = pl.cast(0, pl.INT32)
     run_begin, first_split, end_run, end_split = score_metadata_range(metadata)
     max_visible = pl.tensor.dim(table, 1) * page_rows
     request_count = pl.tensor.dim(table, 0)
-    while run_begin < score_active and run_begin <= end_run:
+    while run_begin < active and run_begin <= end_run:
         request = pl.read(request_ids, [run_begin])
         run_end = run_begin
         visible = pl.cast(0, pl.INDEX)
