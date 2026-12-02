@@ -51,9 +51,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     }
     set_vector_mask(-1, -1);
     pipe_barrier(PIPE_V);
-    Column maximum(n), sum(n), term(n);
+    Column maximum(n), term(n), inverse_mass(n);
     TASSIGN(maximum, 20480);
-    TASSIGN(sum, 20544);
+    TASSIGN(inverse_mass, 20672);
     TASSIGN(term, 20608);
     TROWMAX(maximum, score, tmp);
     pipe_barrier(PIPE_V);
@@ -66,7 +66,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     Vec<float, 1, 16> x, y, inv;
     TASSIGN(x, 20544);
     TASSIGN(y, 20608);
-    TASSIGN(inv, 131072 + (t % 64) * 4);
+    TASSIGN(inv, 20672);
     TEXPANDS(x, 0.f);
     pipe_barrier(PIPE_V);
     for (int j = 0; j < 128; j += 16) {
@@ -79,6 +79,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
       pipe_barrier(PIPE_V);
     }
     TRECIP(inv, x);
+    pipe_barrier(PIPE_V);
+    // Round the normalized softmax probability before the BF16 matrix product.
+    TROWEXPANDMUL(score, score, inverse_mass);
+    pipe_barrier(PIPE_V);
     TCVT(prob, score, RoundMode::CAST_RINT);
     pipe_barrier(PIPE_ALL);
     Slab<bfloat16_t, 128> pg(
@@ -98,8 +102,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     TASSIGN(one, 32768);
     TASSIGN(bf, 49152);
     TASSIGN(gb, 57344);
-    Column inv(n);
-    TASSIGN(inv, 131072 + (t % 64) * 4);
     Slab<float, 256> yg(work + 32768 + t * 256, {1, 1, 1, n, 256},
                         {1, 1, 1, 256, 1});
     Slab<bfloat16_t, 256> gg(packed + t * 14336 + h * 512 + 256,
@@ -109,7 +111,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     TLOAD(gb, gg);
     pipe_barrier(PIPE_ALL);
     TCVT(gate, gb, RoundMode::CAST_NONE);
-    TROWEXPANDMUL(sum, sum, inv);
     pipe_barrier(PIPE_V);
     TMULS(gate, gate, -1.f);
     TCVT(bf, sum, RoundMode::CAST_RINT);

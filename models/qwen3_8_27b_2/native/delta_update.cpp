@@ -153,6 +153,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
        state = ptr<float>(args, 5), stacked = ptr<float>(args, 0);
   auto out = ptr<bfloat16_t>(args, 4), packed = ptr<bfloat16_t>(args, 7),
        norm_weight = ptr<bfloat16_t>(args, 8);
+  // Initialize vector mask mode and enabled lanes before the first state scan.
+  set_mask_norm();
+  set_vector_mask(-1, -1);
   bool prior = nonzero(state + h * C * D, work + 12 * C * D);
   signal_vec(3);
   using Row = Mat<1, D>;
