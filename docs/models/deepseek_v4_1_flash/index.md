@@ -38,6 +38,17 @@ Norms, residual mixing, cache payloads, and unquantized weights retain their
 specified BF16 or FP32 types. Checkpoint metadata alone does not describe every
 runtime tensor's dtype.
 
+On Ascend 950, set `PYPTO_DSV41_SPARSE_ATTENTION=flashmla` before the first model import (for example, before starting Python) to select
+fused attention for backbone SWA, C1A and C2A decode. The kernel adapts the
+[DeepSeek FlashMLA contributors' Ascend sparse-attention pipeline](https://github.com/deepseek-ai/FlashMLA/tree/bfba1fdfafc28fd9eb9b8e91319033976339940c/csrc/ascend_kernels/prefill/sparse)
+under its [MIT license](../../../models/deepseek_v4_1_flash/kernels/flashmla/LICENSE).
+Q-B emits unrotated BF16 heads.
+FlashMLA applies Q RoPE, sparse attention and inverse output RoPE, then writes the E4M3
+payload and one E8M0 scale per 32 channels. O-A reads both directly. The serving KV
+layout remains 544 bytes per window row and 320 bytes per compressed row (BF16 cache
+factors). Prefill and the DSpark drafter retain their native attention paths. During DSpark verification,
+the target backbone uses the selected decode backend. The default is `pypto`.
+
 ## Attention schedule and cache ownership
 
 Layer numbers below are zero-based. All attention stages include the sliding

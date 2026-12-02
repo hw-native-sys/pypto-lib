@@ -24,7 +24,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from config import (
-    DECODE_MAX_TOKENS, FLASH as M, MOE_TOKENS, T_DYN,
+    DECODE_MAX_TOKENS, FLASH as M, MOE_TOKENS, T_DYN, USE_FLASHMLA,
 )
 
 
@@ -675,6 +675,14 @@ def _requantize_o_a_panel(
     return quantized, scale
 
 
+@pl.jit.inline
+def _oa_scale_column(channel: pl.Scalar[pl.INDEX], fragment: pl.constexpr):
+    # Row-major attention scales are ordered by fragment, head, then group of 32 channels.
+    head = channel // HEAD_DIM
+    within_head = channel % HEAD_DIM
+    return (within_head // fragment * LOCAL_H + head) * (fragment // 32) + within_head % fragment // 32
+
+
 @pl.jit.inline(auto_scope=False)
 def _o_proj_a_mixed(
     payload: pl.Tensor,
@@ -691,6 +699,7 @@ def _o_proj_a_mixed(
     k_tile: pl.constexpr,
     max_workers: pl.constexpr,
     row_major_input: pl.constexpr = False,
+    scale_fragment: pl.constexpr = 256,
 ):
     scales = pl.reshape(output_scale, [pl.tensor.dim(output, 0) // 16, output_width // 2])
     # Each packed scale band holds 16 rows or columns and 128 E8M0 codes per row or column.
@@ -728,7 +737,7 @@ def _o_proj_a_mixed(
                 b_band = (cube_group * O_LORA + cube_col) // 16
                 # Gather each K128 scale fragment into its flat L1 slot and mark its valid extent.
                 if row_major_input:
-                    a_buf_lo: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, cube_group * 64], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
+                    a_buf_lo: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, _oa_scale_column(cube_group * O_GROUP_IN, scale_fragment)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
                     a_lo = a_buf_lo
                 else:
                     a_buf_lo: pl.Tile[[row_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[0], pl.Mem.Mat] = pl.tile.create([row_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat, flat_layout=True)
@@ -740,7 +749,7 @@ def _o_proj_a_mixed(
                 b_dst_lo = pl.tile.gather_row(b_dst_lo, raw_b, [0, 0], [b_band, 0], [n_tile // 16, (16 * k_tile // 32)])
                 pl.tile.set_validshape(b_dst_lo, n_tile // 16, (16 * k_tile // 32))
                 if row_major_input:
-                    a_buf_hi: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, cube_group * 64 + (k_tile // 32)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
+                    a_buf_hi: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, _oa_scale_column(cube_group * O_GROUP_IN + k_tile, scale_fragment)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
                     a_hi = a_buf_hi
                 else:
                     a_buf_hi: pl.Tile[[row_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[1], pl.Mem.Mat] = pl.tile.create([row_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat, flat_layout=True)
@@ -773,7 +782,7 @@ def _o_proj_a_mixed(
                         weight_panel_next = pl.load(w, [cube_group, next_k, cube_col], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                         b_next = pl.reshape(weight_panel_next, [(2 * k_tile), n_tile])
                         if row_major_input:
-                            a_buf_lo_next: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2 * next_slot], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, cube_group * 64 + (step + 1) // 2 * 8 + (step + 1) % 2 * (LOCAL_H * 8)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
+                            a_buf_lo_next: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2 * next_slot], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, _oa_scale_column(cube_group * O_GROUP_IN + next_k, scale_fragment)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
                             a_lo_next = a_buf_lo_next
                         else:
                             a_buf_lo_next: pl.Tile[[row_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2 * next_slot], pl.Mem.Mat] = pl.tile.create([row_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat, flat_layout=True)
@@ -785,7 +794,7 @@ def _o_proj_a_mixed(
                         b_dst_lo_next = pl.tile.gather_row(b_dst_lo_next, raw_b, [0, 0], [b_band, scale_byte], [n_tile // 16, (16 * k_tile // 32)])
                         pl.tile.set_validshape(b_dst_lo_next, n_tile // 16, (16 * k_tile // 32))
                         if row_major_input:
-                            a_buf_hi_next: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2 * next_slot + 1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, cube_group * 64 + (step + 1) // 2 * 8 + (step + 1) % 2 * (LOCAL_H * 8) + (k_tile // 32)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
+                            a_buf_hi_next: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2 * next_slot + 1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, _oa_scale_column(cube_group * O_GROUP_IN + next_k + k_tile, scale_fragment)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
                             a_hi_next = a_buf_hi_next
                         else:
                             a_buf_hi_next: pl.Tile[[row_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2 * next_slot + 1], pl.Mem.Mat] = pl.tile.create([row_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat, flat_layout=True)
@@ -1710,11 +1719,18 @@ def o_proj_a_mxfp8(
     oa_k_tile: pl.constexpr,
     ob_m_tile: pl.constexpr,
     max_workers: pl.constexpr,
+    scale_fragment: pl.constexpr = 256,
 ):
     """Run O-A on row-major MXFP8 attention outputs."""
     ob_padded_rows = _o_proj_b_padded_rows(rows, padded_rows, ob_m_tile)
     payload = pl.create_tensor([ob_padded_rows, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     activation_scale = pl.create_tensor([1, ob_padded_rows * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
+    if scale_fragment == 128:
+        return _o_proj_a_mixed(
+            payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+            LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
+            row_major_input=True, scale_fragment=128,
+        )
     if oa_m_tile == PREFILL_O_M_TILE:
         tail_rows = padded_rows % 256
         if tail_rows == 0:
@@ -1890,6 +1906,7 @@ def o_proj_hc_post(
             payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
             LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
             row_major_input=False,
+            scale_fragment=256,
         )
     return o_proj_b_mxfp8_hc_post(
         payload, activation_scale, wo_b, wo_b_scale, residual, post_mix, residual_mix, output,

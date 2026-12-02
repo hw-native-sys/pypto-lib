@@ -14,7 +14,7 @@ from __future__ import annotations
 import pypto.language as pl
 import torch
 
-from config import DECODE_MAX_TOKENS, FLASH as M
+from config import DECODE_MAX_TOKENS, FLASH as M, USE_FLASHMLA
 from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
@@ -911,7 +911,28 @@ def q_proj_rope(
     )
     q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
     qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
-            tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers)
+            tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers, rotate_q=True)
+    return qb_payload, qb_scales
+
+
+@pl.jit.inline(auto_scope=False)
+def decode_qkv_proj(
+    x_norm: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor, q_norm_weight: pl.Tensor,
+    wq_b: pl.Tensor, wq_b_scale: pl.Tensor, wkv: pl.Tensor, wkv_scale: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor, query_latent: pl.Tensor, query: pl.Tensor,
+    kv_projection: pl.Tensor, tokens: pl.Scalar[pl.INT32],
+):
+    """Quantize once for backbone decode Q and KV; FlashMLA rotates Q inside attention."""
+    payload, scales, _padded_rows = qkv_quant(x_norm, tokens, row_tile=DECODE_Q_M_TILE)
+    projected, qb_payload, qb_scales = prepare_qb_input(
+        payload, scales, wq_a, wq_a_scale, tokens,
+        DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32, DECODE_Q_M_TILE,
+    )
+    q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
+    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
+            tokens, LOCAL_H * HEAD_DIM, 0, DECODE_Q_M_TILE, 256, 128, 32, rotate_q=not USE_FLASHMLA)
+    kv_proj(payload, scales, wkv, wkv_scale, kv_projection, tokens,
+            m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
     return qb_payload, qb_scales
 
 
@@ -1264,6 +1285,7 @@ def qb_proj(
     N_TILE: pl.constexpr,
     K_TILE: pl.constexpr,
     max_workers: pl.constexpr,
+    rotate_q: pl.constexpr = True,
 ):
     """Project the full M/N grid with strided N tiles assigned to each row lane."""
     weight: pl.Tensor[[Q_LORA, packed_weight.shape[1]], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
@@ -1389,7 +1411,7 @@ def qb_proj(
                     sb_l0_9_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
                     acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_9_g0, sa_l0_9_g0, b_l0_9_g0, sb_l0_9_g0)
                     b_next_1_g1: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [3 * (2 * K_TILE), col_g1], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    if rope_even_wave:
+                    if rotate_q and rope_even_wave:
                         tail = pl.tile.slice(acc_g0, [M_TILE, ROPE_DIM], [0, N_TILE - ROPE_DIM])
                         prefix = pl.set_validshape(acc_g0, angle_rows, N_TILE - ROPE_DIM)
                         output = pl.store(prefix, [row_start + row, col_g0], output)
@@ -1463,7 +1485,7 @@ def qb_proj(
                     sb_l0_9_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
                     acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_9_g1, sa_l0_9_g1, b_l0_9_g1, sb_l0_9_g1)
                     b_next_1_g2: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [3 * (2 * K_TILE), col_g2], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    if rope_odd_wave:
+                    if rotate_q and rope_odd_wave:
                         tail = pl.tile.slice(acc_g1, [M_TILE, ROPE_DIM], [0, N_TILE - ROPE_DIM])
                         prefix = pl.set_validshape(acc_g1, angle_rows, N_TILE - ROPE_DIM)
                         output = pl.store(prefix, [row_start + row, col_g1], output)
@@ -1537,7 +1559,7 @@ def qb_proj(
                     sb_l0_9_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
                     acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_9_g2, sa_l0_9_g2, b_l0_9_g2, sb_l0_9_g2)
                     b_next_1_g3: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[2], pl.Mem.Mat] = pl.load(weight, [3 * (2 * K_TILE), col_g3], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    if rope_even_wave:
+                    if rotate_q and rope_even_wave:
                         tail = pl.tile.slice(acc_g2, [M_TILE, ROPE_DIM], [0, N_TILE - ROPE_DIM])
                         prefix = pl.set_validshape(acc_g2, angle_rows, N_TILE - ROPE_DIM)
                         output = pl.store(prefix, [row_start + row, col_g2], output)
@@ -1604,7 +1626,7 @@ def qb_proj(
                     sa_l0_9_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2 * odd_k_slot], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 9 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
                     sb_l0_9_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
                     acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_9_g3, sa_l0_9_g3, b_l0_9_g3, sb_l0_9_g3)
-                    if rope_odd_wave:
+                    if rotate_q and rope_odd_wave:
                         tail = pl.tile.slice(acc_g3, [M_TILE, ROPE_DIM], [0, N_TILE - ROPE_DIM])
                         prefix = pl.set_validshape(acc_g3, angle_rows, N_TILE - ROPE_DIM)
                         output = pl.store(prefix, [row_start + row, col_g3], output)
@@ -1676,7 +1698,7 @@ def qb_proj(
                             sa_l0_9_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[6], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 9 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
                             sb_l0_9_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
                             acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_9_tail4, sa_l0_9_tail4, b_l0_9_tail4, sb_l0_9_tail4)
-                            if (col_tail4 + N_TILE) % HEAD_DIM == 0:
+                            if rotate_q and (col_tail4 + N_TILE) % HEAD_DIM == 0:
                                 tail = pl.tile.slice(acc_tail4, [M_TILE, ROPE_DIM], [0, N_TILE - ROPE_DIM])
                                 prefix = pl.set_validshape(acc_tail4, angle_rows, N_TILE - ROPE_DIM)
                                 output = pl.store(prefix, [row_start + row, col_tail4], output)
