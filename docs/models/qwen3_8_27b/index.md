@@ -1,8 +1,9 @@
 # Qwen3.8-27B
 
-`models/qwen3_8_27b/` implements the W8A8 Gated DeltaNet block and decode
-layers for both Gated DeltaNet and gated attention. The composed decode
-entry uses resident convolution, recurrent and paged K/V caches.
+`models/qwen3_8_27b/` implements W8A8 Gated DeltaNet and gated-attention
+operators, decoder layers, and text prefill/decode entries. Packed prefill
+uses separate convolution/recurrent state rows and paged K/V ownership for
+each request. Model and serving integration remain under development.
 
 Qwen3.8-27B interleaves three Gated DeltaNet layers with one gated-attention
 layer, `LLLA` repeated sixteen times over 64 layers, so 48 of its layers run the
@@ -29,6 +30,35 @@ Grouped-query attention is the shape that matters here: value head `h` reads key
 head `h // 3`. q and k carry 16 heads; v, beta, the gate, the state and the
 output are per value head.
 
+## Serving interface
+
+As in the DeepSeek model, pypto-lib owns the L3/HOST entries and the kernel
+capability manifest. Serving supplies runtime dimensions and buffers; it does
+not redefine the kernel signatures. Qwen's factories specialize the fixed
+prefill extent, owner count, decode batch and resident cache extents:
+
+| Module | Entry factory | Computation |
+| --- | --- | --- |
+| [prefill_text_fwd.py](../../../models/qwen3_8_27b/prefill_text_fwd.py) | `build_l3_kernel(t, rows=..., max_pages=..., kv_layer_stride=..., state_count=...)` | Packed text prefill, selected logits and updated caches |
+| [decode_fwd.py](../../../models/qwen3_8_27b/decode_fwd.py) | `build_l3_kernel(batch, max_pages=..., kv_rows=..., state_count=..., active_rows=...)` | Decoder layers over stacked weights and layer-specific cache descriptors |
+| [embedding.py](../../../models/qwen3_8_27b/embedding.py) | `build_l3_kernel(batch)` | Token embedding |
+| [rms_lm_head.py](../../../models/qwen3_8_27b/rms_lm_head.py) | `build_l3_kernel(batch)` | Final normalization and vocabulary logits |
+
+Each factory returns a `pl.jit.host` entry calling the existing L2 compute
+implementation. The forward entries declare convolution, recurrent and K/V
+cache tensors as `pl.InOut`; serving keeps these buffers device-resident.
+Weights stack on the row axis in global-layer order for common tensors,
+GDN-layer order for linear-attention tensors, and attention-layer order for
+full-attention tensors. The caller owns request metadata and cache allocation.
+
+[serving_contract.py](../../../models/qwen3_8_27b/serving_contract.py) is
+importable without PyPTO and describes scheduling and shape limits. It requires
+exact fused prefill extents: padding must not update a live recurrent state.
+Fused extents are multiples of 2048 tokens, up to 32768, and each packed owner
+contributes spans aligned to 256 tokens. Decode batches are padded to a multiple
+of 16, at most 128 rows. These are implementation limits; the complete serving
+path has been validated at a 2048-token extent with two concurrent requests.
+
 ## The operators
 
 The layer's core is the chunked delta rule, split the way the reference
@@ -54,6 +84,7 @@ the block runs them.
 | [out_proj.py](../../../models/qwen3_8_27b/out_proj.py) | the normed output back to the residual stream, BF16 both sides |
 | [gdn_layer.py](../../../models/qwen3_8_27b/gdn_layer.py) | the delta rule's six stages as one program |
 | [gdn_block.py](../../../models/qwen3_8_27b/gdn_block.py) | all fourteen as one program, hidden states in and out |
+| [prefill_layer.py](../../../models/qwen3_8_27b/prefill_layer.py) | a whole decoder layer over a prefill chunk, either mixer, with both residual adds and the MLP |
 
 The two A8W8 projections are the same arithmetic at two shapes and share
 one implementation, [a8w8_linear.py](../../../models/qwen3_8_27b/a8w8_linear.py);
@@ -126,6 +157,31 @@ registers the same row.
 
 Packed GDN uses separate convolution halos and recurrent state rows for each
 request. The caller provides the row boundaries and cache owners.
+
+## The decoder layer
+
+[prefill_layer.py](../../../models/qwen3_8_27b/prefill_layer.py) wraps either
+mixer in the rest of a decoder layer: the input norm, the mixer, the
+post-attention norm and the MLP. Each norm is `rmsnorm`'s fused add-and-norm,
+which reads the running residual and the previous stage's delta and writes both
+the new residual and the normed stream, so **the layer boundary sits one
+addition behind the module boundary**: `(residual, delta)` in,
+`(residual_out, mlp_out)` out. The residual runs in FP32 and everything else in
+BF16 -- bf16 has eight mantissa bits, and a 64-layer accumulation would spend
+half of them. `--kind gdn` composes `gdn_block`, `--kind attn` composes
+`gated_attention`, and both are gated against `reference.residual_layer`, which
+takes the mixer as a callable and serves the decode path too.
+
+A caller sizes ring 1 to the chunk: the layer's live intermediates are charged
+there, `ring_heap` is per ring and each entry must be a power of two, so the
+four-entry list raises ring 1 alone. An undersized ring heap surfaces as a
+generic AICPU exception rather than an allocation error, so it reads as a
+device fault; `fwd_ring_heap` derives a size from the token count for the
+forward entries.
+
+Cost in tokens is **linear** through the GDN layer and **quadratic** through
+the attention layer, so the chunk a configuration can carry is set by the
+attention path and by what the ring heap leaves for the resident weights.
 
 ## The short convolution
 
@@ -231,6 +287,69 @@ the epilogue. Accuracy: each GEMM sits 1.7e-03 from the float64 W8A8 chain it
 implements -- bf16 output rounding and nothing else -- and the quantisation is
 the whole of the rest.
 
+## Packed prefill
+
+[prefill_fwd.py](../../../models/qwen3_8_27b/prefill_fwd.py) composes three GDN
+layers and one full-attention layer per group. Its packed requests share
+weights and token-local projections, with separate sequence boundaries and
+cache owners. [prefill_text_fwd.py](../../../models/qwen3_8_27b/prefill_text_fwd.py)
+adds embedding lookup and scores the final token of each packed request.
+Both forward entries default to one four-layer group at 512 tokens, and
+`--seq-len` takes any multiple of that. A bare device run adds a second case
+with two packed requests and two groups, which checks weight and cache indices
+across groups; `--groups` selects any count up to the model's 16.
+
+The stack takes these INT32 descriptors, where `R` is the number of requests:
+
+| Argument | Shape | Meaning |
+| --- | --- | --- |
+| `row_base` | `[T]` | First packed token index of the token's request |
+| `row_owner` | `[T]` | Request index for each token |
+| `row_ends` | `[R]` | Exclusive packed end of each request |
+| `state_rows` | `[gdn_layers * R]` | Pool row at `layer * R + owner`, shared by convolution and recurrent state |
+| `page_bases` | `[R]` | Number of cached 128-token pages before each current request chunk |
+| `visible_pages` | `[R]` | Cached plus current pages for each request |
+| `block_table` | `[R, max_pages]` | Logical-to-physical KV page map for each request |
+
+Request indices follow packed order: request `q` occupies the span that ends at
+`row_ends[q]` and begins at `row_ends[q - 1]`, which is how the recurrence reads
+each owner's chunk range. `kv_layer_stride` gives the physical pool rows between
+attention layers. State rows must be distinct across active layer/request pairs; current KV writes
+must not overlap another request's pages. Fresh requests need zero incoming
+GDN state. Resumed requests supply their own convolution halo, recurrent state,
+KV prefix, and absolute-position RoPE tables.
+
+Current request lengths and cached prefixes must align to 256 tokens. The
+total packed extent must be a multiple of 512 tokens, the widest projection
+patch the token axis fills whole; the serving contract above holds callers to
+its larger 2048-token fused extent. Padding tokens through GDN updates state,
+so callers must handle remainders through decode until valid-token masking is
+supported.
+
+`--groups` sets how many four-layer groups the stack runs, `--page-bases` gives
+each request its cached page count, and `--resume` additionally seeds that
+request's GDN state. Run them on a device assigned by the site's allocator:
+
+```bash
+python models/qwen3_8_27b/prefill_fwd.py -p a2a3 -d "$TASK_DEVICE" --packed --groups 1
+python models/qwen3_8_27b/prefill_text_fwd.py -p a2a3 -d "$TASK_DEVICE" --packed --groups 2 --page-bases 0,4 --resume
+```
+
+The text entry scores only the first `valid_rows` logit rows: the kernel
+leaves the padded tail undefined, so a caller must not read it.
+
+Chunk extents beyond the documented cases need their own runtime-buffer
+capacity and correctness checks before they can be served.
+
+The pypto-serving Qwen3.8 runner packs complete 256-token request spans into
+these launches, maps owner-major physical state slots to the kernel's
+layer-major descriptors, and restores logits to batch order. Unaligned
+positions and tails use decode without synthetic padding. Served generation is
+matched against vLLM-ascend v0.23.0 at two sequences, context 4096,
+2048-token scheduling, 128-token pages and disabled prefix caching. Serving
+performance against the default vendor configuration must be remeasured after
+kernel changes.
+
 ## Validating and benchmarking
 
 Each operator file provides a golden and validation entry. The delta-rule
@@ -281,7 +400,7 @@ PYPTO_BENCH=1 python models/qwen3_8_27b/gdn_layer.py -p a2a3 -d "$TASK_DEVICE" -
 ```
 
 The standalone block validates a fresh sequence and a resumed one with two
-requests. `--packed` selects packed validation, whose total is 2048-token
+requests. `--packed` selects packed validation, whose total is 512-token
 aligned and whose requests are 256-token aligned. `--weights` takes the
 original floating-point layer, which is what the quantization floor is
 measured against.

@@ -21,6 +21,14 @@ FULL_ATTENTION = "full_attention"
 # signature to notice.
 KV_PAGE_SIZE = 128
 
+# Serving capacities: the extents a caller sizes its tensors and its schedule against,
+# not tiling the owning operator picks for itself. `serving_contract.py` republishes them.
+PREFILL_TILE_TOKENS = 2048      # packed token extent one fused prefill launch takes
+PREFILL_REQUEST_ALIGN = 256     # token alignment of each request within that extent
+MAX_PREFILL_TOKENS = 32768      # longest single prefill request
+DECODE_BATCH_TILE = 16          # decode batch granularity the projections pad up to
+MAX_DECODE_BATCH = 128          # most decode rows per rank
+
 
 @dataclass(frozen=True)
 class Qwen38Config:
