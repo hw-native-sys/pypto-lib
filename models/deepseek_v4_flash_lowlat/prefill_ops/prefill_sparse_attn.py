@@ -261,10 +261,10 @@ def _hca_streaming_wave(
         if False:
             causal_specialize_prefill_hca_stream_raw_gather_raw_kv = pl.create_tensor([HCA_QUERY_TILE * WIN, HEAD_DIM], dtype=pl.BF16)
             causal_specialize_prefill_hca_stream_raw_gather_raw_valid = pl.create_tensor([HCA_QUERY_TILE, WIN], dtype=pl.FP32)
-            _causal_reader_prefill_hca_stream_raw_gather(ori_kv_flat, query_base, causal_specialize_prefill_hca_stream_raw_gather_raw_kv, causal_specialize_prefill_hca_stream_raw_gather_raw_valid, request_end, swa_indices)
+            _causal_reader_prefill_hca_stream_raw_gather(ori_kv_flat, query_base, request_end, swa_indices, causal_specialize_prefill_hca_stream_raw_gather_raw_kv, causal_specialize_prefill_hca_stream_raw_gather_raw_valid)
         (raw_kv, raw_valid), raw_gather_tid_causal = pl.spmd_submit(
             self._causal_reader_prefill_hca_stream_raw_gather,  # noqa: F821 - materialized by @pl.jit
-            pl.no_dep(ori_kv_flat), query_base, raw_kv, raw_valid, request_end, swa_indices,
+            pl.no_dep(ori_kv_flat), query_base, request_end, swa_indices, raw_kv, raw_valid,
             core_num=HCA_QUERY_TILE // HCA_GATHER_TOKEN_TILE, deps=[wave_completion[0]],
         )
         causal_raw_gather_tid_choices[0] = raw_gather_tid_causal
@@ -681,10 +681,10 @@ def _sparse_gather_raw(
         if False:
             causal_specialize_gather_ori_kv_sparse_kv = pl.create_tensor([PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], dtype=pl.BF16)
             causal_specialize_gather_ori_kv_sparse_bias = pl.create_tensor([PREFILL_QUERY_TILE, PREFILL_SPARSE_PAD], dtype=pl.FP32)
-            _causal_reader_gather_ori_kv(gather_blocks, query_base, t_dim, active_rows, causal_gather_swa_indices_view, causal_specialize_gather_ori_kv_sparse_bias, causal_gather_cmp_indices_view, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, causal_specialize_gather_ori_kv_sparse_kv, ori_kv_flat)
+            _causal_reader_gather_ori_kv(gather_blocks, query_base, t_dim, active_rows, causal_gather_swa_indices_view, causal_gather_cmp_indices_view, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, ori_kv_flat, causal_specialize_gather_ori_kv_sparse_kv, causal_specialize_gather_ori_kv_sparse_bias)
         (sparse_kv, sparse_bias), gather_ori_tid_causal = pl.spmd_submit(
             self._causal_reader_gather_ori_kv,  # noqa: F821 - materialized by @pl.jit
-            gather_blocks, query_base, t_dim, active_rows, causal_gather_swa_indices_view, sparse_bias, causal_gather_cmp_indices_view, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, sparse_kv, pl.no_dep(ori_kv_flat),
+            gather_blocks, query_base, t_dim, active_rows, causal_gather_swa_indices_view, causal_gather_cmp_indices_view, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, pl.no_dep(ori_kv_flat), sparse_kv, sparse_bias,
             core_num=gather_blocks, deps=[prior_merge_tid],
         )
         causal_gather_ori_tid_choices[0] = gather_ori_tid_causal
@@ -726,10 +726,10 @@ def _sparse_gather_cmp(
         causal_gather_valid_block_mask_view = pl.reshape(valid_block_mask, [t_dim, VALID_BLOCK_MASK_COLS])
         if False:
             causal_specialize_gather_cmp_kv_sparse_kv = pl.create_tensor([PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], dtype=pl.BF16)
-            _causal_reader_gather_cmp_kv(gather_cmp_token_blocks, query_base, t_dim, active_rows, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, causal_specialize_gather_cmp_kv_sparse_kv, causal_gather_cmp_indices_view, cmp_block_table, cmp_block_num, cmp_kv_flat)
+            _causal_reader_gather_cmp_kv(gather_cmp_token_blocks, query_base, t_dim, active_rows, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, causal_gather_cmp_indices_view, cmp_block_table, cmp_block_num, cmp_kv_flat, causal_specialize_gather_cmp_kv_sparse_kv)
         sparse_kv, gather_cmp_tid_causal = pl.spmd_submit(
             self._causal_reader_gather_cmp_kv,  # noqa: F821 - materialized by @pl.jit
-            gather_cmp_token_blocks, query_base, t_dim, active_rows, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, sparse_kv, causal_gather_cmp_indices_view, cmp_block_table, cmp_block_num, pl.no_dep(cmp_kv_flat),
+            gather_cmp_token_blocks, query_base, t_dim, active_rows, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, causal_gather_cmp_indices_view, cmp_block_table, cmp_block_num, pl.no_dep(cmp_kv_flat), sparse_kv,
             core_num=gather_cmp_blocks, deps=[prior_merge_tid],
         )
         causal_gather_cmp_tid_choices[0] = gather_cmp_tid_causal
@@ -776,10 +776,10 @@ def _sparse_gather_cmp_echo(
         if False:
             causal_specialize_echo_exact_order_cmp_fill_sparse_kv = pl.create_tensor([PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], dtype=pl.BF16)
             causal_specialize_echo_exact_order_cmp_fill_echo_counts = pl.create_tensor([PREFILL_QUERY_TILE, 16], dtype=pl.INT32)
-            _causal_reader_echo_exact_order_cmp_fill(query_base, t_dim, active_rows, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, causal_specialize_echo_exact_order_cmp_fill_sparse_kv, causal_gather_cmp_indices_view, causal_specialize_echo_exact_order_cmp_fill_echo_counts, echo_epoch, cmp_block_table, echo_map, cmp_block_num, cmp_kv_flat, echo_prefetched)
+            _causal_reader_echo_exact_order_cmp_fill(query_base, t_dim, active_rows, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, causal_gather_cmp_indices_view, echo_epoch, cmp_block_table, echo_map, cmp_block_num, cmp_kv_flat, echo_prefetched, causal_specialize_echo_exact_order_cmp_fill_sparse_kv, causal_specialize_echo_exact_order_cmp_fill_echo_counts)
         (sparse_kv, echo_counts), gather_cmp_tid_causal = pl.spmd_submit(
             self._causal_reader_echo_exact_order_cmp_fill,  # noqa: F821 - materialized by @pl.jit
-            query_base, t_dim, active_rows, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, sparse_kv, causal_gather_cmp_indices_view, echo_counts, echo_epoch, cmp_block_table, echo_map, cmp_block_num, pl.no_dep(cmp_kv_flat), echo_prefetched,
+            query_base, t_dim, active_rows, causal_gather_local_request_ids_view, causal_gather_valid_block_mask_view, causal_gather_cmp_indices_view, echo_epoch, cmp_block_table, echo_map, cmp_block_num, pl.no_dep(cmp_kv_flat), echo_prefetched, sparse_kv, echo_counts,
             core_num=PREFILL_QUERY_TILE, deps=[prior_merge_tid],
         )
         causal_gather_cmp_tid_choices[0] = gather_cmp_tid_causal
@@ -1926,10 +1926,10 @@ def _hca_streaming_attn_tile_causal(
         if False:
             causal_hca_specialize_cmp_work_kv = pl.create_tensor([HCA_CMP_PAD_ROWS, HEAD_DIM], dtype=pl.BF16)
             causal_hca_specialize_cmp_work_valid = pl.create_tensor([HCA_CMP_WORK_COUNT, HCA_WORK_VALID_STRIDE], dtype=pl.INT32)
-            _causal_reader_prefill_hca_stream_cmp_gather(cmp_block_num, cmp_block_table, cmp_kv_flat, causal_hca_specialize_cmp_work_kv, causal_hca_specialize_cmp_work_valid, tile_cmp_work_count)
+            _causal_reader_prefill_hca_stream_cmp_gather(cmp_block_num, cmp_block_table, cmp_kv_flat, tile_cmp_work_count, causal_hca_specialize_cmp_work_kv, causal_hca_specialize_cmp_work_valid)
         (cmp_work_kv, cmp_work_valid), cmp_gather_tid = pl.spmd_submit(
             self._causal_reader_prefill_hca_stream_cmp_gather,  # noqa: F821 - materialized by @pl.jit
-            cmp_block_num, cmp_block_table, pl.no_dep(cmp_kv_flat), cmp_work_kv, cmp_work_valid, tile_cmp_work_count,
+            cmp_block_num, cmp_block_table, pl.no_dep(cmp_kv_flat), tile_cmp_work_count, cmp_work_kv, cmp_work_valid,
             core_num=HCA_CMP_WORK_COUNT, deps=[cmp_plan_tid],
         )
         wave_completion[0] = pl.system.task_dummy(deps=[causal_group_ready, cmp_gather_tid, rope_cs_tid])
@@ -2028,10 +2028,10 @@ def _causal_prefill_hca_stream_cmp_gather_body(
 def _causal_reader_prefill_hca_stream_raw_gather(
     ori_kv_flat: pl.Tensor,
     query_base: pl.Scalar[pl.INDEX],
-    raw_kv: pl.InOut[pl.Tensor[[HCA_QUERY_TILE * WIN, HEAD_DIM], pl.BF16]],
-    raw_valid: pl.InOut[pl.Tensor[[HCA_QUERY_TILE, WIN], pl.FP32]],
     request_end: pl.Scalar[pl.INDEX],
     swa_indices: pl.Tensor,
+    raw_kv: pl.InOut[pl.Tensor[[HCA_QUERY_TILE * WIN, HEAD_DIM], pl.BF16]],
+    raw_valid: pl.InOut[pl.Tensor[[HCA_QUERY_TILE, WIN], pl.FP32]],
 ):
     """Read the persistent cache through explicit NoDep arguments."""
     _causal_prefill_hca_stream_raw_gather_body(ori_kv_flat, query_base, raw_kv, raw_valid, request_end, swa_indices)
@@ -2044,9 +2044,9 @@ def _causal_reader_prefill_hca_stream_cmp_gather(
     cmp_block_num: pl.Scalar[pl.INDEX],
     cmp_block_table: pl.Tensor,
     cmp_kv_flat: pl.Tensor,
+    tile_cmp_work_count: pl.Tensor,
     cmp_work_kv: pl.InOut[pl.Tensor[[HCA_CMP_PAD_ROWS, HEAD_DIM], pl.BF16]],
     cmp_work_valid: pl.InOut[pl.Tensor[[HCA_CMP_WORK_COUNT, HCA_WORK_VALID_STRIDE], pl.INT32]],
-    tile_cmp_work_count: pl.Tensor,
 ):
     """Read the persistent cache through explicit NoDep arguments."""
     _causal_prefill_hca_stream_cmp_gather_body(cmp_block_num, cmp_block_table, cmp_kv_flat, cmp_work_kv, cmp_work_valid, tile_cmp_work_count)
@@ -2127,12 +2127,12 @@ def _causal_reader_gather_ori_kv(
     t_dim: pl.Scalar[pl.INDEX],
     active_rows: pl.Scalar[pl.INDEX],
     swa_indices: pl.Tensor,
-    sparse_bias: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE, PREFILL_SPARSE_PAD], pl.FP32]],
     cmp_indices: pl.Tensor,
     local_request_ids: pl.Tensor,
     valid_block_mask: pl.Tensor,
-    sparse_kv: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], pl.BF16]],
     ori_kv_flat: pl.Tensor,
+    sparse_kv: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], pl.BF16]],
+    sparse_bias: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE, PREFILL_SPARSE_PAD], pl.FP32]],
 ):
     """Read persistent caches with explicit NoDep directions."""
     _causal_gather_ori_kv_body(gather_blocks, query_base, t_dim, active_rows, swa_indices, sparse_bias, cmp_indices, local_request_ids, valid_block_mask, sparse_kv, ori_kv_flat)
@@ -2214,11 +2214,11 @@ def _causal_reader_gather_cmp_kv(
     active_rows: pl.Scalar[pl.INDEX],
     local_request_ids: pl.Tensor,
     valid_block_mask: pl.Tensor,
-    sparse_kv: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], pl.BF16]],
     cmp_indices: pl.Tensor,
     cmp_block_table: pl.Tensor,
     cmp_block_num: pl.Scalar[pl.INDEX],
     cmp_kv_flat: pl.Tensor,
+    sparse_kv: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], pl.BF16]],
 ):
     """Read persistent caches with explicit NoDep directions."""
     _causal_gather_cmp_kv_body(gather_cmp_token_blocks, query_base, t_dim, active_rows, local_request_ids, valid_block_mask, sparse_kv, cmp_indices, cmp_block_table, cmp_block_num, cmp_kv_flat)
@@ -2331,15 +2331,15 @@ def _causal_reader_echo_exact_order_cmp_fill(
     active_rows: pl.Scalar[pl.INDEX],
     local_request_ids: pl.Tensor,
     valid_block_mask: pl.Tensor,
-    sparse_kv: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], pl.BF16]],
     cmp_indices: pl.Tensor,
-    echo_counts: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE, 16], pl.INT32]],
     echo_epoch: pl.Scalar[pl.INT32],
     cmp_block_table: pl.Tensor,
     echo_map: pl.Tensor,
     cmp_block_num: pl.Scalar[pl.INDEX],
     cmp_kv_flat: pl.Tensor,
     echo_prefetched: pl.Tensor,
+    sparse_kv: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], pl.BF16]],
+    echo_counts: pl.InOut[pl.Tensor[[PREFILL_QUERY_TILE, 16], pl.INT32]],
 ):
     """Read persistent caches with explicit NoDep directions."""
     _causal_echo_exact_order_cmp_fill_body(query_base, t_dim, active_rows, local_request_ids, valid_block_mask, sparse_kv, cmp_indices, echo_counts, echo_epoch, cmp_block_table, echo_map, cmp_block_num, cmp_kv_flat, echo_prefetched)

@@ -1465,7 +1465,7 @@ def qkv_proj_rope_test(
         qr_scale,
         late_dep,
     )
-    return q
+    return q, kv, qr, qr_scale
 
 
 # Split-branch coverage geometry: q on a CP-local token slice, kv on the full run.
@@ -1527,7 +1527,7 @@ def q_kv_split_test(
         kv,
         late_dep,
     )
-    return q
+    return q, qr, qr_scale, kv
 
 
 def golden_q_kv_split(tensors):

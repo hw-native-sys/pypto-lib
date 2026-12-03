@@ -346,7 +346,7 @@ def hc_pre_test(
     post.bind_dynamic(0, T_DYN)
     comb.bind_dynamic(0, T_DYN)
     hc_pre(x, hc_fn, hc_scale, hc_base, x_mixed, post, comb)
-    return x_mixed
+    return x_mixed, post, comb
 
 
 def _golden_a2a3_cube_linear(x_flat_2d, hc_fn):

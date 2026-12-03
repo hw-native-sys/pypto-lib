@@ -31,7 +31,9 @@ STATE_ANCHOR = 2
 STATE_COMMITTED = 3
 STATE_DRAFT_COUNT = 4
 STATE_LIMIT = 5
-STATE_META_WIDTH = 6
+STATE_ENGRAM_HISTORY_START = 6
+STATE_ENGRAM_HISTORY_WIDTH = 3
+STATE_META_WIDTH = STATE_ENGRAM_HISTORY_START + STATE_ENGRAM_HISTORY_WIDTH
 STATE_PROPOSAL_START = 16
 REJECTION_STATE_META_WIDTH = STATE_PROPOSAL_START + DSPARK_QUERY_WIDTH * VOCAB
 STATE_TOKEN_WIDTH = ROWS
@@ -74,6 +76,7 @@ def decode_prepare(
     query_starts: pl.Tensor[[DECODE_BATCH + 1], pl.INT32],
     logit_row_indices: pl.Tensor[[PADDED_ROWS], pl.INT32],
     proposals: pl.Out[pl.Tensor[[TARGET_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    sampling_positions: pl.Out[pl.Tensor[[TARGET_ROWS], pl.INT32]],
     submitted_requests: pl.Scalar[pl.INDEX],
 ):
     """Publish the draft block and prepare its target verification rows."""
@@ -92,6 +95,7 @@ def decode_prepare(
     flat_logit_row_indices = pl.reshape(logit_row_indices, [1, PADDED_ROWS])
     flat_padded_ids = pl.reshape(padded_ids, [1, PADDED_ROWS])
     flat_position_ids = pl.reshape(position_ids, [1, PADDED_ROWS])
+    flat_sampling_positions = pl.reshape(sampling_positions, [1, TARGET_ROWS])
     flat_request_ids = pl.reshape(request_ids, [1, PADDED_ROWS])
     flat_window_slots = pl.reshape(window_slots, [1, PADDED_ROWS])
     flat_c2a_slots = pl.reshape(c2a_slots, [1, PADDED_ROWS])
@@ -114,7 +118,7 @@ def decode_prepare(
                 published = pl.cast(0, pl.INT32)
                 slot = pl.read(slot_ids, [request])
                 if request < submitted_requests and slot >= 0 and slot < DECODE_BATCH:
-                    header = pl.load(state_meta, [slot, 0], [1, 8], [1, STATE_META_WIDTH])
+                    header = pl.load(state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
                     valid = pl.tile.read(header, [0, STATE_VALID])
                     generation = pl.tile.read(header, [0, STATE_GENERATION])
                     expected = pl.read(generations, [request])
@@ -180,6 +184,13 @@ def decode_prepare(
             element_position_ids = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(element_position_ids, [0, 0], position)
             pl.store(pl.set_validshape(element_position_ids, 1, 1), [0, row], flat_position_ids)
+            if active:
+                sampling_pos = pl.cast(0, pl.INT32)
+                if mapped_request >= 0 and position >= 0:
+                    sampling_pos = pl.cast(position + 1, pl.INT32)
+                element_sampling_pos = pl.tile.create([1, 8], pl.INT32)
+                pl.tile.write(element_sampling_pos, [0, 0], sampling_pos)
+                pl.store(pl.set_validshape(element_sampling_pos, 1, 1), [0, row], flat_sampling_positions)
             element_request_ids = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(element_request_ids, [0, 0], mapped_request)
             pl.store(pl.set_validshape(element_request_ids, 1, 1), [0, row], flat_request_ids)
@@ -300,7 +311,7 @@ def decode_accept(
                 width = pl.cast(0, pl.INT32)
                 width = pl.read(cached_widths, [0, request])
                 if slot >= 0 and slot < DECODE_BATCH and (width > 0) and (width <= ROWS):
-                    meta_row = pl.load(state_meta, [slot, 0], [1, 8], [1, STATE_META_WIDTH])
+                    meta_row = pl.load(state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
                     valid = pl.read(meta_row, [0, STATE_VALID])
                     generation = pl.read(meta_row, [0, STATE_GENERATION])
                     expected = pl.cast(0, pl.INT32)
@@ -321,6 +332,23 @@ def decode_accept(
                                     still_matching = pl.cast(0, pl.INT32)
                         accepted = pl.cast(matched + 1, pl.INT32)
                         next_token = pl.cast(pl.read(sampled_ids, [request * ROWS + matched, 0]), pl.INT64)
+                        old_tokens = pl.load(state_tokens, [slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
+                        new_history = pl.tile.create([1, 8], pl.INT32)
+                        for hist_idx in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
+                            if matched >= hist_idx:
+                                hist_token = pl.cast(
+                                    pl.tile.read(old_tokens, [0, matched - hist_idx]), pl.INT32
+                                )
+                            else:
+                                hist_token = pl.read(
+                                    meta_row, [0, STATE_ENGRAM_HISTORY_START + hist_idx - matched - 1]
+                                )
+                            pl.tile.write(new_history, [0, hist_idx], hist_token)
+                        pl.store(
+                            pl.set_validshape(new_history, 1, STATE_ENGRAM_HISTORY_WIDTH),
+                            [slot, STATE_ENGRAM_HISTORY_START],
+                            state_meta,
+                        )
                         element_state_tokens = pl.tile.create([1, 4], pl.INT64)
                         pl.tile.write(element_state_tokens, [0, 0], next_token)
                         pl.store(pl.set_validshape(element_state_tokens, 1, 1), [slot, 0], state_tokens)

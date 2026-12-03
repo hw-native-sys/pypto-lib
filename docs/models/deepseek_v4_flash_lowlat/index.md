@@ -156,6 +156,11 @@ replicated `wo_a` and `wo_b` inputs have been removed. Callers bind the actual
 generated metadata and regenerate older native artifacts. The standalone
 forward's golden-facing entry retains its full-weight reference inputs.
 
+Decode and prefill entrypoints group tensor parameters as inputs, then inouts,
+then outputs. Regenerate positional argument tables from the matching artifact's
+parameter metadata when moving between signature versions. The golden fixtures
+use the corresponding entrypoint order.
+
 The experimental prefill option `--prefill-oproj-b-batched` groups independent
 O-projection B output slabs in one grid while retaining the existing GEMM
 fragments and ordered epilogue. It defaults off and changes no decode path.
