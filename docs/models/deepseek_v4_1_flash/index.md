@@ -55,10 +55,8 @@ is physically `[512, align_up(T, 16)]` for 64 heads, or logically
 `[T, 8, 64]` with token stride one in int16 units. O-A loads the scale
 pairs into L1 in MX order and bounds payload loads by the active row count.
 
-A partially
-populated first compressed block, or a partially populated block of the wider
-draft window, applies an increased maximum before rounding probabilities to BF16.
-Dense blocks keep the deferred rescale policy.
+All tiles, including partially masked compressed and draft tiles, use
+FlashMLA's deferred softmax rescaling threshold of 6.
 
 Both phases persist KV in the packed layouts below. Decode gathers physical rows directly.
 Prefill follows [DeepInfer's V4.1 KV preparation and sparse attention](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/models/v4_modules/attn.py):

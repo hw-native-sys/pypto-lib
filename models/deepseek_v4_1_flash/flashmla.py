@@ -225,6 +225,11 @@ def _rope_inputs(rows, prefill):
     # Cover the scale floor, an exact 448 boundary and a value above it.
     key[64:96], key[96:128], key[128:160] = 0, 1.875, 1.75
     key[-64::2], key[-63::2] = 1, 0
+    # A 45-degree inverse rotation raises this pair's maximum past 1.75.
+    key[-2:] = 1.5
+    cos = torch.zeros(rows, 32)
+    cos[:, -1] = 2 ** -0.5
+    angle_sign[:, -1] *= 2 ** -0.5
     window = key.repeat(1, 128, 1, 1)
     extra = -2 * window
     wi = torch.full((rows, 128), -1, dtype=torch.int32)
@@ -240,7 +245,7 @@ def _rope_inputs(rows, prefill):
         wp, ws = quantize_mxfp8_cache(window)
         ep, es = quantize_mxfp4_cache(extra, 16, "e4m3")
         values.update(wi=wi, window=pack_quantized_cache(wp, ws), ci=ci, extra=pack_quantized_cache(ep, es))
-    values.update(sink=torch.full((h,), -100.0), cos=torch.zeros(rows, 32), sin=angle_sign)
+    values.update(sink=torch.full((h,), -100.0), cos=cos, sin=angle_sign)
     return values
 
 
@@ -412,7 +417,7 @@ def fused_checks(exact):
 
     def golden(t):
         from qkv_proj_rope import golden_rope_tail
-        from quant import quantize_mxfp8_upward_reference
+        from quant import quantize_mxfp8_upward_e8m0
 
         n = int(t.get("active", t["q"].shape[0]))
         start = int(t.get("start", 0))
@@ -431,7 +436,7 @@ def fused_checks(exact):
         t["payload"].view(torch.uint8).zero_()
         t["scales"].view(torch.uint8).zero_()
         if n:
-            payload, codes = quantize_mxfp8_upward_reference(value.flatten(1))
+            payload, codes = quantize_mxfp8_upward_e8m0(value.flatten(1))
             t["payload"][:n] = payload.reshape(n, -1)
             t["scales"][:, :n].copy_(codes.contiguous().view(torch.int16).T)
 
@@ -447,8 +452,10 @@ def fused_checks(exact):
             if actual.dtype == torch.float8_e4m3fn:
                 eq |= ((a | b) & 127) == 0
         else:
+            from quant import mxfp8_upward_exponent
+
             def upward(amax):
-                return (torch.ceil(torch.log2(amax.clamp_min(1e-4) / 448.0)) + 127).to(torch.uint8)
+                return (mxfp8_upward_exponent(amax) + 127).to(torch.uint8)
 
             err = 0.003 + 0.03 * v.abs()
             codes = actual_outputs["scales"][:, :n].T.contiguous().view(torch.uint8)

@@ -375,18 +375,20 @@ def unpack_mx_a_scale(scale: torch.Tensor) -> torch.Tensor:
     return scale.reshape(m // 16, groups // 2, 16, 2).permute(0, 2, 1, 3).contiguous().reshape(m, groups)
 
 
+def mxfp8_upward_exponent(maximum: torch.Tensor) -> torch.Tensor:
+    """Round an FP32 group maximum up to the exponent used by FlashMLA."""
+    ratio = maximum.float().clamp_min(1e-4) * (1.0 / FP8_E4M3_MAX)
+    # Preserve a one-ULP excess above a power of two through log2 and ceil.
+    return torch.ceil(torch.log2(ratio.double())).to(torch.int32)
+
+
 def quantize_mxfp8_upward_e8m0(
     x: torch.Tensor
 ):
     """Match the released group-32 MXFP8 quantization and upward scale."""
     value = x.float()
     groups = value.reshape(*value.shape[:-1], -1, MX_GROUP)
-    maximum = groups.abs().amax(dim=-1).clamp_min(1e-4)
-    # Double precision keeps a one-ULP excess above a power of two from
-    # rounding back onto the boundary before ceil.
-    scale_exponent = torch.ceil(
-        torch.log2((maximum * (1.0 / FP8_E4M3_MAX)).double())
-    ).to(torch.int32)
+    scale_exponent = mxfp8_upward_exponent(groups.abs().amax(dim=-1))
     scale = torch.exp2(scale_exponent).float()
     payload = (
         (groups / scale.unsqueeze(-1))

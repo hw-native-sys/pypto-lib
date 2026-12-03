@@ -266,7 +266,7 @@ static __simd_vf__ void kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferMemoryPlan
 template<ModelType CACHE_MODEL_TYPE = MODEL_TYPE>
 static __simd_vf__ void kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx);
 
-template<bool IS_BLOCK0> static __simd_vf__ void softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx, bool check_partial_tile);
+template<bool IS_BLOCK0> static __simd_vf__ void softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx);
 template<bool PERFORM_ADD> static __simd_vf__ void add_and_scale_o_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx);
 static __simd_vf__ void get_final_denorm_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx, float sm_scale);
 
@@ -305,6 +305,8 @@ __aicore__ inline void transpose_scales(const Params& p, unsigned worker, unsign
     asc_set_ndim_loop3_stride(1, PairsPerRow);
     asc_set_ndim_loop4_stride(0, 0);
     asc_sync_inter_wait(PIPE_MTE2, 0);
+    // Another AIV may have overwritten this scratch address since the last invocation.
+    asc_ndim_copy_dci();
     unsigned slot = 0;
     for (unsigned row = (worker * 2 + lane) * Rows; row < p.b; row += workers * 2 * Rows) {
         const unsigned count = p.b - row < Rows ? p.b - row : Rows;
@@ -722,7 +724,7 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::kv_dequant_and_nd2nz_for_decode_vf(__ubu
 
 template<bool IS_DECODE, bool SWA>
 template<bool IS_BLOCK0>
-__simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx, bool check_partial_tile) {
+__simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx) {
     // p and s are laid out in NZ
     auto full_mask = asc_create_mask_b16(PAT_ALL);
     auto vl8_mask = asc_create_mask_b32(PAT_VL8);
@@ -825,23 +827,7 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryP
         asc_duplicate(row_max_max_delta, row_max_max_delta, full_mask);    // The maximum of {new_rows_max[i] - old_row_max_for_o[i] | i = 0...MMA_M_PER_V-1} is broadcasted to every number in `row_max_max_delta`
 
         vector_bool should_rescale;
-        // Sparse prefixes are sensitive to BF16 probability rounding at the source
-        // boundary. For a partial first compressed tile, adopt an increased maximum
-        // immediately. Dense tiles retain FlashMLA's deferred rescale policy.
         asc_gt_scalar(should_rescale, row_max_max_delta, RESCALE_THRESHOLD, full_mask);
-        if (!SWA && check_partial_tile) {
-            vector_uint32_t larger, largest;
-            asc_loadalign(larger, cur_larger_indices_ptr);
-            asc_reduce_max(largest, larger, asc_create_mask_b32(PAT_VL32));
-            asc_duplicate(largest, largest, full_mask);
-            vector_bool partial;
-            asc_ge_scalar(partial, largest, s_kv, full_mask);
-            vector_float zero, threshold;
-            asc_duplicate_scalar(zero, 0.f);
-            asc_duplicate_scalar(threshold, float(RESCALE_THRESHOLD));
-            asc_select(threshold, zero, threshold, partial);
-            asc_gt(should_rescale, row_max_max_delta, threshold, full_mask);
-        }
         vector_float new_row_max_for_o;
         asc_select(new_row_max_for_o, new_rows_max, old_row_max_for_o, should_rescale);
         asc_storealign(ub_buf.row_max_for_o[job_idx&1], new_row_max_for_o, full_mask);
@@ -857,11 +843,7 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryP
 
         asc_mem_bar(VST_VLD);
 
-        // The scalar vote must use the same predicate as the vector update.
-        vector_float no_vote, vote;
-        asc_duplicate_scalar(no_vote, 0.f);
-        asc_select(vote, row_max_max_delta, no_vote, should_rescale);
-        asc_storealign_1st(&(ub_buf.row_max_max_delta[job_idx&1][kv_block_idx&1]), vote);
+        asc_storealign_1st(&(ub_buf.row_max_max_delta[job_idx&1][kv_block_idx&1]), row_max_max_delta);
     } else {
         vector_float row_max;
         asc_loadalign(row_max, ub_buf.row_max[job_idx&1]);
@@ -1243,10 +1225,8 @@ __simd_vf__ inline void rotate_query_tail(__ubuf__ bf16* cur_q_frag_ptr, __ubuf_
             vector_float data_even_mul_sin, data_odd_mul_neg_sin;
             asc_mul(data_even_mul_sin, data_even, rope_sin, full_mask);
             asc_mul(data_odd_mul_neg_sin, data_odd, neg_sin, full_mask);
-            asc_mul(data_even, data_even, rope_cos, full_mask);
-            asc_add(data_even, data_even, data_odd_mul_neg_sin, full_mask);
-            asc_mul(data_odd, data_odd, rope_cos, full_mask);
-            asc_add(data_odd, data_odd, data_even_mul_sin, full_mask);
+            asc_madd(data_even, rope_cos, data_odd_mul_neg_sin, full_mask);
+            asc_madd(data_odd, rope_cos, data_even_mul_sin, full_mask);
             vector_bf16 data_even_bf16, data_odd_bf16;
             asc_float2bfloat16_rn(data_even_bf16, data_even, full_mask);
             asc_float2bfloat16_rn_v2(data_odd_bf16, data_odd, full_mask);
@@ -1610,16 +1590,10 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             uint32_t s_kv = is_extra_kv ? params.extra_rows : params.rows;
             asc_ub_dcci_single(ub_buf.row_max_max_delta);
             uint32_t ub_indices_arr_offset = (partial_kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK)) * (B_TOPK / 2);
-            // The BF16 table merges the 128 SWA slots and compressed selection into one segment.
-            // The draft window can start with sparse tiles and gain a new peak
-            // in either of the later tiles. Use the same partial-tile rescale.
-            const bool draft_window = IS_DECODE && params.extra_topk == 0 && params.topk > 128;
-            bool check_partial_tile = IS_DECODE ? (draft_window || kv_block_idx == args.num_orig_topk_blocks)
-                                                : params.topk > 128 && kv_block_idx == 128 / B_TOPK;
             if (kv_block_idx == 0) {
-                softmax_vf<true>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx, check_partial_tile);
+                softmax_vf<true>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
             } else {
-                softmax_vf<false>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx, check_partial_tile);
+                softmax_vf<false>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
             }
             rls_buf(PIPE_V, VectorCoreBufIDs::SOFTMAX_ROWS + (args.job_idx&1), false);
             set_flag(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::S_FULL));
@@ -1655,7 +1629,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
         auto run_set_is_rescale_triggered_flag = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             if (kv_block_idx > 0) {
                 wait_flag(PIPE_V, PIPE_S, event_t(VectorCoreFlags::ROW_MAX_MAX_DELTA_FULL));
-                ss_buf.is_rescale_triggered[args.job_idx%8][kv_block_idx%8][subblock_idx] = ub_buf.row_max_max_delta[args.job_idx&1][kv_block_idx&1] > 0.f;
+                ss_buf.is_rescale_triggered[args.job_idx%8][kv_block_idx%8][subblock_idx] = ub_buf.row_max_max_delta[args.job_idx&1][kv_block_idx&1] > RESCALE_THRESHOLD;
                 AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_V2C);
             }
         };
