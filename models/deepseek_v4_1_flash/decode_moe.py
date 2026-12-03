@@ -56,7 +56,7 @@ from expert_routed import (
     ROUTED_CUBE_WORKER_TILE, ROUTED_VECTOR_WORKER_TILE, dispatch,
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, expert_routed_scatter,
 )
-from hc import PRE_NORM_STORE_T_TILE, hc_pre_moe, hc_sinkhorn, hc_post
+from hc import PRE_NORM_STORE_T_TILE, hc_pre_moe, hc_sinkhorn, hc_sinkhorn_workers, hc_post
 
 
 # model config
@@ -337,10 +337,9 @@ def split_moe(
 
 def make_decode_moe(local_experts, topk, packed_routed_weights=False):
     """Wire HC and routing to the fused experts specialized for this entry."""
-    # On the four-local-expert EP8 drafter, six rows of HC collapse share each AIV tile.
-    collapse_row_tile = 6 if (EP_SIZE, MOE_TOKENS, topk, local_experts) == (8, 384, 3, 4) else PRE_NORM_STORE_T_TILE
-    # Larger decode capacities use the independently scheduled HC post.
-    fuse_hc_post = MOE_TOKENS <= 80
+    collapse_row_tile = 6 if MOE_TOKENS == 384 else PRE_NORM_STORE_T_TILE
+    fuse_hc_post = MOE_TOKENS <= 512
+    publish_workers = 48 if MOE_TOKENS <= 512 else 64
     if fuse_hc_post:
         publish_input, fused_hc = specialize_decode_mega_moe(local_experts, topk, packed_routed_weights)
         fused_experts = None
@@ -386,7 +385,14 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
         inv_rms, partials = hc_pre_moe(
             x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, collapse_row_tile,
         )
-        hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
+        if fuse_hc_post:
+            pub_workers = pl.min(publish_workers, pl.system.available_aiv_count())
+            with pl.spmd(pub_workers, name_hint="moe_publish_input"):
+                moe_workspace = publish_input(x_norm, moe_workspace, num_tokens)
+        hc_sinkhorn_workers(
+            inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
+            16 if MOE_TOKENS <= 512 else 64,
+        )
 
         # MoE transport and routed-result scope.
         with pl.scope():
@@ -401,18 +407,16 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
             else:
                 dispatch_indices = indices
 
-            sublayer = pl.create_tensor([t, D], dtype=pl.BF16)
             if fuse_hc_post:
-                with pl.spmd(pl.system.available_aiv_count(), name_hint="moe_publish_input"):
-                    publish_input(x_norm, sublayer, moe_workspace, num_tokens)
                 with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="moe_fused"):
-                    sublayer, moe_workspace, x_next = fused_hc(
-                        dispatch_indices, x_norm, weights,
+                    moe_workspace, x_next = fused_hc(
+                        dispatch_indices, weights,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                        sublayer, moe_workspace, num_tokens, x_hc, post_mix, residual_mix, x_next,
+                        moe_workspace, num_tokens, x_hc, post_mix, residual_mix, x_next,
                     )
             else:
+                sublayer = pl.create_tensor([t, D], dtype=pl.BF16)
                 fused_experts(
                     dispatch_indices, x_norm, weights, sublayer,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
