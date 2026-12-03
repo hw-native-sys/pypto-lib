@@ -47,6 +47,7 @@ from paged_attention_pypto import (
     TRANSFER_ROWS as PA_TRANSFER_ROWS,
     paged_attention_pypto_swpipe,
 )
+from token_feedback import mirror_sampled_ids, mirror_sampled_ids_inline
 from rms_lm_head import rms_lm_head_fp32  # LM head for the fused multi-layer decode_fwd
 
 PA_SUPPORTED_PLATFORMS = ("a2a3", "a2a3sim")
@@ -985,12 +986,15 @@ def _decode_fwd_body(  # noqa: PLR0913 — PyPTO-state fused decode body
     sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
     sampled_ids_out: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
     next_hidden: pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16],
-    score_transfer: pl.Tensor[[PA_TRANSFER_ROWS, PA_STACK_TOKENS], pl.FP32],
-    probability_transfer: pl.Tensor[[PA_TRANSFER_ROWS, PA_STACK_TOKENS], pl.BF16],
-    pv_transfer: pl.Tensor[[PA_TRANSFER_ROWS, HEAD_DIM], pl.FP32],
-    ffts_workspace: pl.Tensor[[PA_FFTS_WORKSPACE_ELEMENTS], pl.INT64],
-    scratch_ready: pl.Array[1, pl.TASK_ID],
 ):
+    score_transfer = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.FP32)
+    probability_transfer = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.BF16)
+    pv_transfer = pl.create_tensor([PA_TRANSFER_ROWS, HEAD_DIM], dtype=pl.FP32)
+    ffts_workspace = pl.create_tensor([PA_FFTS_WORKSPACE_ELEMENTS], dtype=pl.INT64)
+    # TASK_ID arrays start invalid.  Leave the initial scratch carry invalid so
+    # the first PA has no artificial, unflagged dummy predecessor; every later
+    # carry is a real allow_early_resolve producer.
+    scratch_ready = pl.array.create(1, pl.TASK_ID)
     # Device-side fused decode: embed the previous sampled token id, loop the inline
     # body over all _FWD_NLAYERS layers, run the LM head, then sample the next token
     # id. Weights are STACKED [_FWD_NLAYERS*HIDDEN, ...] /
@@ -1030,7 +1034,7 @@ def _decode_fwd_body(  # noqa: PLR0913 — PyPTO-state fused decode body
     # runs as consecutive row windows. Embed and sampling stay outside because both
     # already walk the whole public batch.
     #
-    # The caller-owned scratch_ready TaskId serializes each native PA invocation,
+    # The invocation-owned scratch_ready TaskId serializes each native PA invocation,
     # including reuse of the transfer and FFTS workspaces across row windows.
     # Reuse the stack's Q storage after the preceding window's final DCR.
     q_storage_rows = (_FWD_NLAYERS + 1) * BATCH_PAD
@@ -1168,47 +1172,62 @@ def decode_fwd(  # noqa: PLR0913 -- public model ABI
     sampled_ids_out: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
     next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
 ):
-    score_transfer = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.FP32)
-    probability_transfer = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.BF16)
-    pv_transfer = pl.create_tensor([PA_TRANSFER_ROWS, HEAD_DIM], dtype=pl.FP32)
-    ffts_workspace = pl.create_tensor([PA_FFTS_WORKSPACE_ELEMENTS], dtype=pl.INT64)
-    # TASK_ID arrays start invalid.  Leave the initial scratch carry invalid so
-    # the first PA has no artificial, unflagged dummy predecessor; every later
-    # carry is a real allow_early_resolve producer.
-    scratch_ready = pl.array.create(1, pl.TASK_ID)
     out, sampled_ids_out, next_hidden = _decode_fwd_body(
-        input_rms_weight,
-        wq,
-        wk,
-        wv,
-        q_norm_weight,
-        k_norm_weight,
-        seq_lens,
-        block_table,
-        slot_mapping,
-        rope_cos,
-        rope_sin,
-        k_cache,
-        v_cache,
-        wo,
-        w_gate,
-        w_up,
-        w_down,
-        post_rms_weight,
-        final_norm_weight,
-        lm_head_weight,
-        out,
-        embed_weight,
-        sampled_ids_in,
-        sampled_ids_out,
-        next_hidden,
-        score_transfer,
-        probability_transfer,
-        pv_transfer,
-        ffts_workspace,
-        scratch_ready,
+        input_rms_weight, wq, wk, wv,
+        q_norm_weight, k_norm_weight,
+        seq_lens, block_table, slot_mapping,
+        rope_cos, rope_sin,
+        k_cache, v_cache,
+        wo, w_gate, w_up, w_down,
+        post_rms_weight, final_norm_weight, lm_head_weight,
+        out, embed_weight, sampled_ids_in,
+        sampled_ids_out, next_hidden,
     )
     return out, sampled_ids_out, next_hidden
+
+
+@pl.jit
+def decode_feedback_fwd(
+    input_rms_weight: pl.Tensor,
+    wq: pl.Tensor,
+    wk: pl.Tensor,
+    wv: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    k_norm_weight: pl.Tensor,
+    seq_lens: pl.Tensor[[BATCH_DYN], pl.INT32],
+    block_table: pl.Tensor[[D.block_table_flat], pl.INT32],
+    slot_mapping: pl.Tensor[[BATCH_DYN], pl.INT32],
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    wo: pl.Tensor,
+    w_gate: pl.Tensor,
+    w_up: pl.Tensor,
+    w_down: pl.Tensor,
+    post_rms_weight: pl.Tensor,
+    final_norm_weight: pl.Tensor,
+    lm_head_weight: pl.Tensor,
+    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
+    embed_weight: pl.Tensor,
+    sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
+    sampled_ids_out: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
+    next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
+    host_ids: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
+):
+    out, sampled_ids_out, next_hidden = _decode_fwd_body(
+        input_rms_weight, wq, wk, wv,
+        q_norm_weight, k_norm_weight,
+        seq_lens, block_table, slot_mapping,
+        rope_cos, rope_sin,
+        k_cache, v_cache,
+        wo, w_gate, w_up, w_down,
+        post_rms_weight, final_norm_weight, lm_head_weight,
+        out, embed_weight, sampled_ids_in,
+        sampled_ids_out, next_hidden,
+    )
+    host_ids = mirror_sampled_ids_inline(sampled_ids_out, host_ids)
+    return out, sampled_ids_out, next_hidden, host_ids
 
 
 _CHUNK_NLAYERS = 8  # layers per decode_fwd_layers dispatch (chunked fused decode)
@@ -1647,9 +1666,10 @@ def _golden_decode_layer_fp32(values: dict) -> torch.Tensor:
     only bf16 cast points are normed, the QKV inputs, q/k/v cache, attn_out, the
     gate/up input, the SwiGLU output, and the final copy_out — NOT the residual add.
     """
+    batch = values["hidden_states"].shape[0]
     x = values["hidden_states"].float()  # [B,H], residual source
     gamma_in = values["input_rms_weight"].float()[0]  # [H]
-    partial_sq = torch.zeros([BATCH_PAD, 1], dtype=torch.float32)
+    partial_sq = torch.zeros([batch, 1], dtype=torch.float32)
     for k0 in range(0, HIDDEN, RMSNORM_K_CHUNK):
         partial_sq += x[:, k0:k0 + RMSNORM_K_CHUNK].square().sum(dim=-1, keepdim=True)
     inv_rms = torch.reciprocal(torch.sqrt(partial_sq * HIDDEN_INV + EPS))
@@ -1661,7 +1681,7 @@ def _golden_decode_layer_fp32(values: dict) -> torch.Tensor:
         # before the cache's BF16 rounding boundary.
         parts = []
         for base in range(0, HIDDEN, QKV_K_SLICE):
-            partial = torch.zeros([BATCH_PAD, weight.shape[1]], dtype=torch.float32)
+            partial = torch.zeros([batch, weight.shape[1]], dtype=torch.float32)
             for k0 in range(base, base + QKV_K_SLICE, TK):
                 partial += normed[:, k0:k0 + TK] @ weight[k0:k0 + TK].float()
             parts.append(partial)
@@ -1676,21 +1696,21 @@ def _golden_decode_layer_fp32(values: dict) -> torch.Tensor:
 
     qn = values["q_norm_weight"].float()[0]
     kn = values["k_norm_weight"].float()[0]
-    qh = (q_proj * inv_rms).reshape(BATCH_PAD, NUM_HEADS, HEAD_DIM)
+    qh = (q_proj * inv_rms).reshape(batch, NUM_HEADS, HEAD_DIM)
     qh = qh * _rmsnorm_inv(qh) * qn  # per-head QK-norm
-    kh = (k_proj * inv_rms).reshape(BATCH_PAD, NUM_KV_HEADS, HEAD_DIM)
+    kh = (k_proj * inv_rms).reshape(batch, NUM_KV_HEADS, HEAD_DIM)
     kh = kh * _rmsnorm_inv(kh) * kn
-    v_heads = (v_proj * inv_rms).reshape(BATCH_PAD, NUM_KV_HEADS, HEAD_DIM)
+    v_heads = (v_proj * inv_rms).reshape(batch, NUM_KV_HEADS, HEAD_DIM)
 
     seq_lens = values["seq_lens"]
     block_table = values["block_table"]
     rope_cos = values["rope_cos"].float()
     rope_sin = values["rope_sin"].float()
-    k_cache = values["k_cache"].view(NUM_PAGES * BLOCK_SIZE, KV_HIDDEN).float()
-    v_cache = values["v_cache"].view(NUM_PAGES * BLOCK_SIZE, KV_HIDDEN).float()
+    k_cache = values["k_cache"].view(-1, KV_HIDDEN).float()
+    v_cache = values["v_cache"].view(-1, KV_HIDDEN).float()
 
-    attn_out = torch.zeros(BATCH_PAD, HIDDEN)
-    for b in range(BATCH_PAD):
+    attn_out = torch.zeros(batch, HIDDEN)
+    for b in range(batch):
         slen = int(seq_lens[b].item())
         p = slen - 1
         cos_p, sin_p = rope_cos[p], rope_sin[p]
@@ -1810,11 +1830,97 @@ def _validate_decode_observation(logits, sampled_ids, reference_logits, label: s
         raise AssertionError(f"{label}: greedy IDs exceed reference rounding margin")
 
 
-def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetitions: int, strict: bool):
+@pl.jit.host
+def _feedback_validation_host(
+    input_rms_weight: pl.Tensor, wq: pl.Tensor, wk: pl.Tensor, wv: pl.Tensor,
+    q_norm_weight: pl.Tensor, k_norm_weight: pl.Tensor,
+    seq_lens: pl.Tensor, block_table: pl.Tensor, slot_mapping: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor], v_cache: pl.InOut[pl.Tensor],
+    wo: pl.Tensor, w_gate: pl.Tensor, w_up: pl.Tensor, w_down: pl.Tensor,
+    post_rms_weight: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
+    out: pl.Out[pl.Tensor], embed_weight: pl.Tensor, sampled_ids_in: pl.Tensor,
+    sampled_ids_out: pl.InOut[pl.Tensor], next_hidden: pl.Out[pl.Tensor], host_ids: pl.InOut[pl.Tensor],
+):
+    # InOut uploads distinct device sentinels; the production Out ABI does not upload host initializers.
+    return decode_feedback_fwd(
+        input_rms_weight, wq, wk, wv, q_norm_weight, k_norm_weight,
+        seq_lens, block_table, slot_mapping, rope_cos, rope_sin, k_cache, v_cache,
+        wo, w_gate, w_up, w_down, post_rms_weight, final_norm_weight, lm_head_weight,
+        out, embed_weight, sampled_ids_in, sampled_ids_out, next_hidden, host_ids,
+    )
+
+
+def _golden_decode_feedback(values: dict) -> None:
+    """Reference one decode layer, sampling and its complete token mirror."""
+    hidden = values["embed_weight"][values["sampled_ids_in"][:, 0].long()]
+    reference = dict(values, hidden_states=hidden)
+    hidden = _golden_decode_layer_fp32(reference)
+    normed = hidden * _rmsnorm_inv(hidden) * values["final_norm_weight"].float()
+    values["out"] = normed @ values["lm_head_weight"].float().t()
+    values["sampled_ids_out"] = torch.zeros_like(values["sampled_ids_out"])
+    values["sampled_ids_out"][:, 0] = values["out"].argmax(-1).to(torch.int32)
+    values["host_ids"] = values["sampled_ids_out"].clone()
+    values["next_hidden"] = reference["hidden_states"].clone()
+
+
+def _compare_feedback_ids(actual, expected, *, actual_outputs, expected_outputs, **kwargs):
+    """Validate sampling numerically and require an exact full-row mirror."""
+    _validate_decode_observation(
+        actual_outputs["out"], actual_outputs["sampled_ids_out"], expected_outputs["out"], "feedback",
+    )
+    if not torch.equal(actual_outputs["host_ids"], actual_outputs["sampled_ids_out"]):
+        return False, "Host token mirror differs from sampled IDs"
+    return True, ""
+
+
+def _validate_composed_feedback(config, seed: int) -> None:
+    """Run the production sampling-to-mirror path through the device-aware harness."""
+    from golden import TensorSpec, ratio_allclose, run
+
+    inputs = random_inputs(seed=seed, batch=1, seq_lens_values=[1])
+    inputs.pop("hidden_states")
+    generator = torch.Generator().manual_seed(seed)
+    inputs["final_norm_weight"] = torch.ones((1, HIDDEN), dtype=torch.float32)
+    inputs["lm_head_weight"] = torch.randn((VOCAB, HIDDEN), generator=generator).to(torch.bfloat16) * 0.02
+    inputs["out"] = torch.full((1, VOCAB), float("nan"), dtype=torch.float32)
+    inputs["embed_weight"] = torch.zeros((VOCAB, HIDDEN), dtype=torch.bfloat16)
+    inputs["embed_weight"][0] = torch.randn((HIDDEN,), generator=generator).to(torch.bfloat16)
+    inputs["sampled_ids_in"] = torch.zeros((1, SAMPLED_IDS_PAD), dtype=torch.int32)
+    inputs["sampled_ids_out"] = torch.full((1, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
+    inputs["next_hidden"] = torch.zeros((1, HIDDEN), dtype=torch.bfloat16)
+    inputs["host_ids"] = torch.full((1, SAMPLED_IDS_PAD), -2, dtype=torch.int32)
+    specs = [
+        TensorSpec(name, list(value.shape), value.dtype, init_value=lambda value=value: value.clone())
+        for name, value in inputs.items()
+    ]
+    # Reuse the compiled program; each harness call restores the same fixture and owns its device lease.
+    work_dir = None
+    for replay in range(2):
+        with _layer_graph_context():
+            result = run(
+                fn=_feedback_validation_host, specs=specs, golden_fn=_golden_decode_feedback, config=config,
+                runtime_dir=work_dir, rtol=5e-2, atol=5e-2,
+                compare_fn={
+                    "out": ratio_allclose(atol=5e-2, rtol=5e-2, max_error_ratio=0.0),
+                    "sampled_ids_out": _compare_feedback_ids, "host_ids": _compare_feedback_ids,
+                    "k_cache": _compare_decode_cache, "v_cache": _compare_decode_cache,
+                },
+            )
+        if not result.passed:
+            raise RuntimeError(result.error or "Composed feedback validation failed")
+        work_dir = str(result.work_dir)
+        print(f"[decode-feedback] PASS replay {replay + 1}/2: one layer, B1, exact sampling-to-Host mirror")
+
+
+def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetitions: int, strict: bool,
+                        feedback: bool = False):
     """Restore KV, validate each replay and retain observations for independent reference checks."""
     caches = [call_args[INPUT_NAMES.index(name) - 1] for name in ("k_cache", "v_cache")]
     snapshots = [cache.clone() for cache in caches]
-    logits, _, _, sampled_ids, next_hidden = call_args[-5:]
+    decode_args = call_args[:-1] if feedback else call_args
+    logits, _, _, sampled_ids, next_hidden = decode_args[-5:]
+    host_ids = call_args[-1] if feedback else None
     observations = []
     changed_logits = 0
     changed_ids = 0
@@ -1825,7 +1931,11 @@ def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetit
             logits.fill_(float("nan"))
             sampled_ids.fill_(-1)
             next_hidden.fill_(float("nan"))
+            if host_ids is not None:
+                host_ids.fill_(-2)
             compiled(*call_args, config=config)
+            if host_ids is not None and not torch.equal(host_ids, sampled_ids):
+                raise AssertionError(f"decode replay {replay + 1}: Host token mirror differs from sampled IDs")
             current_logits = logits.detach().cpu().contiguous().clone()
             current_ids = sampled_ids.detach().cpu().contiguous().clone()
             expected_logits, expected_ids = observations[0] if observations else (current_logits, current_ids)
@@ -1842,7 +1952,7 @@ def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetit
             cache.copy_(snapshot)
     print(
         f"[decode-replays] {repetitions} validated dispatches: "
-        f"{changed_logits} logits-byte changes, {changed_ids} greedy-ID changes relative to replay 1; strict={strict}",
+        f"{changed_logits} logits-byte changes, {changed_ids} greedy-ID changes relative to replay 1; strict={strict}; feedback={feedback}",
         flush=True,
     )
     return observations
@@ -1930,10 +2040,12 @@ if __name__ == "__main__":
         "--validate-fwd",
         action="store_true",
         default=False,
-        help="validate the fused decode_fwd (N stacked layers + on-device LM head "
+        help="validate decode_fwd (N stacked layers + on-device LM head "
         "-> logits) against a host chain reference, instead of the default "
         "single-layer golden test.",
     )
+    parser.add_argument("--feedback", action="store_true",
+                        help="select composed sampling-to-Host feedback for --validate-fwd")
     parser.add_argument("--fwd-layers", type=int, default=4, help="layer count N for --validate-fwd")
     parser.add_argument(
         "-b",
@@ -1958,7 +2070,7 @@ if __name__ == "__main__":
         "paged KV pool (block_table / slot_mapping / kc / vc) is enlarged by "
         "decode_steps tokens up front so the growing seq_lens never overflow it. "
         "Read the device `Effective` span (kc/vc are re-uploaded per step, so it "
-        "measures decode cost at growing context, not a correct generation). The "
+        "measures decode plus token mirror at growing context, not a correct generation). The "
         "host-ref argmax check is skipped for N > 1.",
     )
     parser.add_argument(
@@ -1977,6 +2089,8 @@ if __name__ == "__main__":
     configure_layer_graph(args.layer_graph)
     if args.layer_graph:
         args.validate_fwd = True
+    if args.feedback and not args.validate_fwd:
+        parser.error("--feedback requires --validate-fwd or --layer-graph")
     if args.strict_repeatability and (not args.validate_fwd or args.decode_steps != 1):
         parser.error("--strict-repeatability requires single-step --validate-fwd or --layer-graph")
     if args.repeat_runs < 1:
@@ -2035,6 +2149,25 @@ if __name__ == "__main__":
     # on-device run + compare, all through the golden/ harness. ──
     if not args.validate_fwd:
         from golden import ratio_allclose, run
+
+        from golden import TensorSpec
+
+        for token_batch in (1, BATCH_PAD, BATCH_PAD + 1):
+            token_values = torch.arange(token_batch * SAMPLED_IDS_PAD, dtype=torch.int32)
+            token_values = token_values.reshape(token_batch, SAMPLED_IDS_PAD)
+            mirror_result = run(
+                fn=mirror_sampled_ids,
+                specs=[
+                    TensorSpec("sampled_ids", list(token_values.shape), torch.int32, init_value=token_values),
+                    TensorSpec("host_ids", list(token_values.shape), torch.int32),
+                ],
+                golden_fn=lambda values: values.update(host_ids=values["sampled_ids"].clone()),
+                config=dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
+                rtol=0.0,
+                atol=0.0,
+            )
+            if not mirror_result.passed:
+                raise RuntimeError(mirror_result.error or "Token mirror differs from device sampling output")
 
         inputs = random_inputs(
             full_seq=args.max_seq,
@@ -2101,6 +2234,10 @@ if __name__ == "__main__":
                 if result.error:
                     print(result.error)
                 raise SystemExit(1)
+        _validate_composed_feedback(
+            dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
+            args.seed,
+        )
         raise SystemExit(0)
 
     # ── --validate-fwd: pre-generated stacked-fwd inputs from --data-dir. ──
@@ -2252,16 +2389,25 @@ if __name__ == "__main__":
             sampled_ids_in[b, 0] = b
         sampled_ids_out = torch.zeros(UB, SAMPLED_IDS_PAD, dtype=torch.int32)
         next_hidden = torch.zeros(UB, HIDDEN, dtype=torch.bfloat16)
+        host_ids = torch.full_like(sampled_ids_out, -1)
         call_args = [*stacked, logits, embed_weight, sampled_ids_in, sampled_ids_out, next_hidden]
+        entry = decode_fwd
+        if args.feedback:
+            call_args.append(host_ids)
+            entry = decode_feedback_fwd
         with _layer_graph_context():
-            compiled_decode = decode_fwd.compile(*call_args, config=run_cfg)
+            compiled_decode = entry.compile(*call_args, config=run_cfg)
         if _n_steps == 1:
             observations = _run_decode_replays(
-                compiled_decode, call_args, run_cfg, args.repeat_runs, args.strict_repeatability,
+                compiled_decode, call_args, run_cfg, args.repeat_runs, args.strict_repeatability, args.feedback,
             )
         for _step in range(_n_steps):
             if _n_steps > 1:
+                sampled_ids_out.fill_(-1)
+                host_ids.fill_(-2)
                 compiled_decode(*call_args, config=run_cfg)
+                if args.feedback and not torch.equal(host_ids, sampled_ids_out):
+                    raise AssertionError("Host token mirror differs from sampled IDs")
             if _step + 1 < _n_steps:
                 # Feed the sampled token back and grow the context by one token:
                 # seq_lens += 1 and re-point slot_mapping to the new token's KV slot
@@ -2414,3 +2560,47 @@ def qwen3_decode_host(  # noqa: PLR0913 — HOST entry over decode_fwd for servi
         next_hidden,
     )
     return logits, sampled_ids, next_hidden
+
+
+
+@pl.jit.host
+def qwen3_decode_feedback_host(
+    input_rms_weight: pl.Tensor[[NUM_LAYERS, HIDDEN], pl.FP32],
+    wq: pl.Tensor[[NUM_LAYERS * HIDDEN, HIDDEN], pl.BF16],
+    wk: pl.Tensor[[NUM_LAYERS * HIDDEN, KV_HIDDEN], pl.BF16],
+    wv: pl.Tensor[[NUM_LAYERS * HIDDEN, KV_HIDDEN], pl.BF16],
+    q_norm_weight: pl.Tensor[[NUM_LAYERS, HEAD_DIM], pl.FP32],
+    k_norm_weight: pl.Tensor[[NUM_LAYERS, HEAD_DIM], pl.FP32],
+    seq_lens: pl.Tensor[[BATCH_DYN], pl.INT32],
+    block_table: pl.Tensor[[D.block_table_flat], pl.INT32],
+    slot_mapping: pl.Tensor[[BATCH_DYN], pl.INT32],
+    rope_cos: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
+    rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    wo: pl.Tensor[[NUM_LAYERS * HIDDEN, HIDDEN], pl.BF16],
+    w_gate: pl.Tensor[[NUM_LAYERS * HIDDEN, INTERMEDIATE], pl.BF16],
+    w_up: pl.Tensor[[NUM_LAYERS * HIDDEN, INTERMEDIATE], pl.BF16],
+    w_down: pl.Tensor[[NUM_LAYERS * INTERMEDIATE, HIDDEN], pl.BF16],
+    post_rms_weight: pl.Tensor[[NUM_LAYERS, HIDDEN], pl.FP32],
+    final_norm_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
+    lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
+    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
+    embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
+    sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
+    sampled_ids: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
+    next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
+    host_ids: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
+) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor]:
+    logits, sampled_ids, next_hidden, host_ids = decode_feedback_fwd(
+        input_rms_weight, wq, wk, wv,
+        q_norm_weight, k_norm_weight,
+        seq_lens, block_table, slot_mapping,
+        rope_cos, rope_sin,
+        k_cache, v_cache,
+        wo, w_gate, w_up, w_down,
+        post_rms_weight, final_norm_weight, lm_head_weight,
+        out, embed_weight, sampled_ids_in,
+        sampled_ids, next_hidden, host_ids,
+    )
+    return logits, sampled_ids, next_hidden, host_ids
