@@ -38,6 +38,7 @@ O_LORA = M.o_lora_rank
 O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 HC_MULT = M.hc_mult
 O_B_SCALE_COLS = LOCAL_O_WIDTH // MX_GROUP
+O_A_SCALE_PAIRS = LOCAL_H * HEAD_DIM // (2 * MX_GROUP)
 
 
 O_GROUP_ROWS = pl.dynamic("O_GROUP_ROWS")
@@ -145,11 +146,13 @@ def _requantize_o_a_panel(
 
 
 @pl.jit.inline(auto_scope=False)
-def _load_oa_scales(pairs: pl.Tensor, group: pl.Scalar[pl.INDEX], row: pl.Scalar[pl.INDEX],
+def _load_oa_scales(storage: pl.Tensor, group: pl.Scalar[pl.INDEX], row: pl.Scalar[pl.INDEX],
                     tile_m: pl.constexpr):
     # ND -> NZ on [K/64, M] int16 produces [M/16, K/64, 16, 2] bytes,
     # exactly the MX_A_ZZ panel consumed by the matrix unit.
-    valid = pl.max(0, pl.min(tile_m, pl.tensor.dim(pairs, 1) - row))
+    pitch = pl.tensor.dim(storage, 0) // O_A_SCALE_PAIRS
+    pairs = pl.tensor.view(storage, [O_A_SCALE_PAIRS, pitch])
+    valid = pl.max(0, pl.min(tile_m, pitch - row))
     packed: pl.Tile[[O_GROUP_IN // 64, tile_m], pl.INT16, pl.MemRef("oa_pairs"), pl.Mem.Mat] = pl.load(
         pairs, [group * (O_GROUP_IN // 64), row], [O_GROUP_IN // 64, tile_m],
         valid_shape=[O_GROUP_IN // 64, valid], target_memory=pl.Mem.Mat,
@@ -552,12 +555,11 @@ def _oa_stream_task(
     # Prefill layers can have different row counts. Give the shared kernel
     # the same physical row strides for its input and output MX scales.
     output_scale_rows = pl.tensor.dim(output_scale, 1) // (LOCAL_O_WIDTH // 2)
-    packed_a = activation_scale
     packed_out = pl.reshape(output_scale, [output_scale_rows, LOCAL_O_WIDTH // 2])
     workers = pl.max(1, pl.min(LOCAL_O_WIDTH // n_tile, pl.min(max_workers, pl.system.available_cluster_count())))
     with pl.spmd(workers, name_hint="proj_o_a_quant_stream_long"):
         output, packed_out = _oa_prefill_group(
-            payload, weight_nz, packed_a, weight_scale, output, packed_out,
+            payload, weight_nz, activation_scale, weight_scale, output, packed_out,
             LOCAL_O_WIDTH, active_rows, padded_rows, tile_m, n_tile, k_tile,
         )
     return output, output_scale
@@ -1030,7 +1032,7 @@ def _o_proj_b_padded_rows(rows: pl.Scalar[pl.INDEX], padded_rows: pl.Scalar[pl.I
 @pl.jit.inline(auto_scope=False)
 def o_proj_a_mxfp8(
     payload_all: pl.Tensor,
-    scales_all: pl.Tensor,
+    scale_pairs: pl.Tensor,
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
     rows: pl.Scalar[pl.INDEX],
@@ -1043,6 +1045,9 @@ def o_proj_a_mxfp8(
     max_workers: pl.constexpr,
 ):
     """Load the live payload and packed scale pairs; only the Cube tiles are rounded up."""
+    # Shared O-A calls can have different token pitches. Pass a unit-stride view
+    # across the graph boundary and restore the packed 2D view on the Cube.
+    scales_all = pl.reshape(scale_pairs, [O_A_SCALE_PAIRS * pl.tensor.dim(scale_pairs, 1)])
     ob_padded_rows = _o_proj_b_padded_rows(rows, padded_rows, ob_m_tile)
     payload = pl.create_tensor([ob_padded_rows, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     activation_scale = pl.create_tensor([1, ob_padded_rows * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)

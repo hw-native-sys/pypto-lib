@@ -374,6 +374,7 @@ def golden_gather_sparse_attention(
         token_end = min(token_begin + 128, tokens)
         chunk = q[token_begin:token_end].float()
         maximum = chunk.new_full(chunk.shape[:-1], -1e30)
+        scale_max = maximum
         denominator = torch.zeros_like(maximum)
         numerator = torch.zeros_like(chunk)
         for cache, indices, fp4 in sources:
@@ -395,16 +396,21 @@ def golden_gather_sparse_attention(
                 values = values.bfloat16().float().masked_fill(~valid.unsqueeze(-1), 0)
                 scores = torch.einsum("thd,tkd->thk", chunk, values) * head_dim**-0.5
                 scores = scores.masked_fill(~valid.unsqueeze(1), -1e30)
-                next_maximum = torch.maximum(maximum, scores.amax(dim=-1))
-                correction = torch.exp(maximum - next_maximum)
-                probabilities = torch.exp(scores - next_maximum.unsqueeze(-1))
+                maximum = torch.maximum(maximum, scores.amax(dim=-1))
+                # FlashMLA tracks the running maximum separately from the one used for PV.
+                # Each AIV rescales its 32 heads together when any scaled logit rises by > 6.
+                delta = (maximum - scale_max).unflatten(-1, (-1, 32))
+                rescale = (delta.amax(dim=-1, keepdim=True) > 6).expand_as(delta).flatten(-2)
+                next_scale_max = torch.where(rescale, maximum, scale_max)
+                correction = torch.exp(scale_max - next_scale_max)
+                probabilities = torch.exp(scores - next_scale_max.unsqueeze(-1))
                 probabilities = probabilities.masked_fill(~valid.unsqueeze(1), 0)
                 denominator = denominator * correction + probabilities.sum(dim=-1)
                 weighted = torch.einsum("thk,tkd->thd", probabilities.bfloat16().float(), values)
                 numerator = numerator * correction.unsqueeze(-1) + weighted
-                maximum = next_maximum
-        final_maximum = torch.maximum(maximum, sink.float())
-        correction = torch.exp(maximum - final_maximum)
+                scale_max = next_scale_max
+        final_maximum = torch.maximum(scale_max, sink.float())
+        correction = torch.exp(scale_max - final_maximum)
         denominator = denominator * correction + torch.exp(sink.float() - final_maximum)
         output[token_begin:token_end] = numerator * (correction / denominator).unsqueeze(-1)
     return output.reshape(query[:tokens].shape)
