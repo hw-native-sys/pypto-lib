@@ -53,8 +53,9 @@ SCORE_MERGE_CACHE = 16384
 
 
 from lightning_indexer import (
+    pack_projected_index_query,
     ATTENTION, POOL, LI_SOURCE, LI_INCLUDES, METADATA, _score_prepare,
-    idx_q_pypto, prepare_score_metadata, score_paged,
+    prepare_score_metadata, score_paged,
 )
 
 
@@ -4887,33 +4888,12 @@ def project_index_weights(
 
 
 @pl.jit.inline(auto_scope=False)
-def c1a_index(
-    x: pl.Tensor[[T_DYN, D], pl.BF16],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[
-        [Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN
-    ],
-    index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
-    cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    num_tokens: pl.Scalar[pl.INT32],
-    projection_payload: pl.Tensor,
-    projection_scale_backing: pl.Tensor,
-) -> tuple[
-    pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
-    pl.Tensor[[T_DYN, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], pl.FP8E8M0],
-    pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
-]:
-    tokens = pl.tensor.dim(x, 0)
-    query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
-    query_scale = pl.create_tensor([tokens, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], dtype=pl.FP8E8M0)
-    idx_q_pypto(
-        projection_payload, index_wq_b, projection_scale_backing, index_wq_b_scale,
-        cos, sin, query, query_scale,
-        num_tokens, pl.system.task_invalid(),
-        worker_limit=INDEX_H // 2, route=projection_payload, guarded=False,
-    )
-    weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
+def c1a_index_projected(
+    x: pl.Tensor, projected: pl.Tensor, index_weights_proj: pl.Tensor,
+    cos: pl.Tensor, sin: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    query: pl.Out[pl.Tensor], query_scale: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+):
+    pack_projected_index_query(projected, cos, sin, query, query_scale, num_tokens)
     project_index_weights(x, index_weights_proj, weights, num_tokens)
     return query, query_scale, weights
 
@@ -5121,17 +5101,12 @@ def select_qli(
 
 @pl.jit.inline(auto_scope=False)
 def decode_c2a_indexer(
-    x: pl.Tensor[[T_DYN, D], pl.BF16],
-    projection_payload: pl.Tensor,
-    projection_scales: pl.Tensor,
+    query: pl.Tensor,
+    query_scale: pl.Tensor,
+    raw_weights: pl.Tensor,
     latent: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
@@ -5151,13 +5126,6 @@ def decode_c2a_indexer(
     publish_index_rows(
         projected_key, index_norm_weight, compressed_rope_cos, compressed_rope_sin, compressed_slots,
         index_cache, index_cache_scale, num_tokens,
-    )
-    query, query_scale, raw_weights = c1a_index(
-        x,
-        index_wq_b, index_wq_b_scale, index_weights_proj,
-        rope_cos, rope_sin,
-        num_tokens,
-        projection_payload, projection_scales,
     )
     _select_qli_attention(
         query, query_scale, raw_weights, index_cache, index_cache_scale,
@@ -5431,7 +5399,7 @@ def _golden_paged_index_scores(query, weights, keys, table, request_ids, lengths
     return scores, physical
 
 
-def golden_c1a_index_scores(a, qr, index_payload, index_scale):
+def golden_c1a_index_scores(a, qr, index_payload, index_scale, *, qa_scale_alg=0):
     """Rebuild the per-token index scores and the physical row behind every logical column."""
     from qkv_proj_rope import golden_rope_interleave as rope_interleave
     from quant import dequantize_mxfp4_cache, unpack_bf16_nz, unpack_fp8_nz
@@ -5440,8 +5408,10 @@ def golden_c1a_index_scores(a, qr, index_payload, index_scale):
     lengths = a["compressed_lens"]
     heads = a["index_weights_proj"].shape[-1]
     iq = golden_mxfp8_linear_grouped_sum(
-        qr, unpack_fp8_nz(a["index_wq_b"]), a["index_wq_b_scale"], output_dtype=torch.float32,
+        qr, unpack_fp8_nz(a["index_wq_b"]), a["index_wq_b_scale"],
+        output_dtype=torch.bfloat16 if qa_scale_alg else torch.float32, scale_alg=qa_scale_alg,
     )
+    iq = iq.float()
     if iq.shape[-1] % heads:
         raise RuntimeError(f"index query width {iq.shape[-1]} is not divisible by {heads} heads")
     dim = iq.shape[-1] // heads
@@ -5492,7 +5462,7 @@ def golden_c1a_index_topk(scores, physical, lengths, pool_block_counts=None):
     return topk
 
 
-def golden_c2a_index(t, qr, index_cache, index_cache_scale):
+def golden_c2a_index(t, qr, index_cache, index_cache_scale, *, qa_scale_alg=0):
     """Score and select C2A paged history with BF16 head reduction."""
     from quant import unpack_bf16_nz, unpack_fp8_nz
 
@@ -5502,8 +5472,10 @@ def golden_c2a_index(t, qr, index_cache, index_cache_scale):
     index_values = dequantize_mxfp4_cache(index_cache, index_cache_scale, INDEX_CACHE_GROUP, "e8m0").flatten(0, -2)
     # Keep the index-query projection and RoPE in FP32.
     index_q = golden_mxfp8_linear_grouped_sum(
-        qr, unpack_fp8_nz(t["index_wq_b"]), t["index_wq_b_scale"], output_dtype=torch.float32,
+        qr, unpack_fp8_nz(t["index_wq_b"]), t["index_wq_b_scale"],
+        output_dtype=torch.bfloat16 if qa_scale_alg else torch.float32, scale_alg=qa_scale_alg,
     )
+    index_q = index_q.float()
     index_q = index_q.unflatten(-1, (index_heads, index_dim))
     index_q = golden_rope_tail(index_q, t["rope_cos"], t["rope_sin"])
     index_q = golden_index_query_fp4(index_q)
@@ -5521,7 +5493,6 @@ def golden_c2a_index(t, qr, index_cache, index_cache_scale):
 
 
 __all__ = [
-    "c1a_index",
     "decode_c2a_indexer",
     "prepare_score_metadata",
     "select_qli",

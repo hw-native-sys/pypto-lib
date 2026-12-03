@@ -16,9 +16,16 @@ import pypto.language as pl
 
 from quant import pack_quantized_cache, unpack_quantized_cache
 
-from config import DECODE_BATCH, FLASH as M, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES
-from flashmla import window_attention_output
-from qkv_proj_rope import decode_qkv_proj, window_publish
+from config import FLASH as M, T_DYN, ORI_BLOCKS_DYN, WINDOW_CACHE_BYTES, DECODE_BATCH
+from qkv_proj_rope import (
+    NATIVE_QKV_ROW_TILE, NATIVE_WEIGHT_BYTES,
+    decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
+)
+from flashmla import attend_mxfp8
+from o_proj import (
+    DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
+    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
+)
 from hc import hc_head_norm, hc_project, hc_sinkhorn
 
 
@@ -49,13 +56,7 @@ def decode_swa(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -66,36 +67,41 @@ def decode_swa(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     attention_hidden: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     attention_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    """Run one SWA attention sublayer and emit the staggered mix for the next sublayer."""
     tokens = pl.tensor.dim(x_hc, 0)
-    x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
-    hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, x_norm, worker_limit=64)
+    normalized = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, normalized, worker_limit=64)
     inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
 
-    qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
-    q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    decode_qkv_proj(
-        x_norm, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
-        qr, q, kv_projection, num_tokens,
+    qkv_rows = (tokens + NATIVE_QKV_ROW_TILE - 1) // NATIVE_QKV_ROW_TILE * NATIVE_QKV_ROW_TILE
+    q = pl.create_tensor([qkv_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    qkv_proj(
+        normalized, kv_norm_weight, wqkv, rope_cos, rope_sin,
+        window_slots, window_cache, num_tokens, qkv_rows, q,
     )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+
+    output_rows = pl.tensor.dim(attention_hidden, 0)
+    padded_rows = (output_rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
+    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM // MX_GROUP], dtype=pl.FP8E8M0)
+    attend_mxfp8(
+        q, window_indices, window_cache, window_indices, window_cache,
+        attn_sink, rope_cos, rope_sin, attn_payload, attn_scales, num_tokens, 0,
     )
-    window_attention_output(
-        q, window_indices, window_cache,
-        attn_sink, rope_cos, rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        x_hc, post_mix, residual_mix, attention_hidden, num_tokens,
+    oa_payload, oa_scales = o_proj_a_mxfp8(
+        attn_payload, attn_scales, wo_a, wo_a_scale, output_rows, num_tokens, padded_rows,
+        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
+    )
+    o_proj_b_mxfp8_hc_post(
+        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, attention_hidden,
+        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
     )
     return attention_hidden, attention_pre_mix
 
@@ -108,13 +114,7 @@ def l2_decode_swa(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -130,20 +130,13 @@ def l2_decode_swa(
     attention_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    """Dispatch one production SWA composition to a device-selected JIT entry."""
+    x_hc.bind_dynamic(0, T_DYN)
+    window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     return decode_swa(
-        x_hc, incoming_pre_mix,
-        hc_attn_fn, hc_attn_scale, hc_attn_base,
-        attn_norm_weight,
-        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-        wkv, wkv_scale, kv_norm_weight,
-        attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale,
-        rope_cos, rope_sin,
-        window_slots, window_indices,
-        window_cache,
-        attention_hidden, attention_pre_mix,
-        num_tokens,
+        x_hc, incoming_pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base,
+        attn_norm_weight, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale,
+        wo_b, wo_b_scale, rope_cos, rope_sin, window_slots,
+        window_indices, window_cache, attention_hidden, attention_pre_mix, num_tokens,
     )
 
 
@@ -155,13 +148,7 @@ def l3_decode_swa(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0],
+    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -181,17 +168,13 @@ def l3_decode_swa(
     rope_cos.bind_dynamic(0, T_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     # MX_B_NN weight-scale views.
-    wq_a_scale_r: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale
-    wq_b_scale_r: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale
-    wkv_scale_r: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale
     wo_b_scale_r: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale
     l2_decode_swa(
         x_hc, incoming_pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
         attn_norm_weight,
-        wq_a, wq_a_scale_r, q_norm_weight, wq_b, wq_b_scale_r,
-        wkv, wkv_scale_r, kv_norm_weight,
-        attn_sink,
+        wqkv,
+        kv_norm_weight, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale_r,
         rope_cos, rope_sin,
         window_slots, window_indices,
@@ -382,7 +365,7 @@ def build_swa_specs(args):
     specs.append(TensorSpec("gathered", [args.tokens, D], torch.bfloat16, init_value=13.0))
     specs.append(ScalarSpec("num_tokens", torch.int32, args.active_tokens))
     by_name = {spec.name: spec for spec in specs}
-    return [by_name[name] for name in l3_decode_swa.param_names]
+    return [by_name[name] for name in decode_qkv_fixture_names(l3_decode_swa.param_names)]
 
 
 def golden_swa(tensors):
@@ -414,7 +397,7 @@ def golden_swa(tensors):
         query, window_kv, _ = golden_qkv_proj_rope(
             inputs["x"], inputs["wq_a"], inputs["wq_a_scale"], inputs["q_norm_weight"],
             inputs["wq_b"], inputs["wq_b_scale"], inputs["wkv"], inputs["wkv_scale"], inputs["kv_norm_weight"],
-            inputs["rope_cos"], inputs["rope_sin"], sequential_query=True,
+            inputs["rope_cos"], inputs["rope_sin"], sequential_query=True, qa_scale_alg=1,
         )
         cache, scale = _publish_quantized_cache(
             inputs["window_cache"], inputs["window_cache_scale"], window_kv, inputs["window_slots"], quantize_mxfp8_cache,
@@ -422,7 +405,7 @@ def golden_swa(tensors):
         packed_cache = pack_quantized_cache(cache, scale)
         indices = inputs["window_indices"]
         attn_out = golden_gather_sparse_attention(
-            query, indices, packed_cache, indices, packed_cache, inputs["attn_sink"], compressed_keys=0,
+            query, indices, packed_cache, indices, packed_cache, inputs["attn_sink"], compressed_keys=0, key_tile=64,
         )
         projected = golden_o_proj(
             attn_out, inputs["rope_cos"], inputs["rope_sin"], inputs["wo_a"], inputs["wo_b"], inputs["wo_b_scale"],
@@ -464,6 +447,7 @@ if __name__ == "__main__":
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--save-data", action="store_true")
     parser.add_argument("--golden-data")
+    parser.add_argument("--runtime-dir")
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
     parser.set_defaults(tokens=72, requests=12, startpos=[8192] * 12)
     args = parser.parse_args()
@@ -473,13 +457,17 @@ if __name__ == "__main__":
     args.active_tokens = args.tokens
     args.bench = False
     devices = [args.device]
+    specs = None if args.golden_data else build_swa_specs(args)
+    specs, replay_path, replay_dir, golden_fn = prepare_decode_qkv_specs(
+        specs, args, l3_decode_swa.param_names, golden_swa,
+    )
     result = run(
         a5_default_runtime="host_build_graph",
         fn=l3_decode_swa,
-        specs=build_swa_specs(args),
-        golden_fn=golden_swa,
+        specs=specs,
+        golden_fn=golden_fn,
         compare_fn={
-            "attention_hidden": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
+            "attention_hidden": ratio_allclose(atol=1e-2, rtol=1.0 / 128, max_error_ratio=0.007),
             "attention_pre_mix": ratio_allclose(atol=1e-4, rtol=1e-4),
             "window_cache": packed_cache_compare(
                 mapped_pool_ratio_allclose(
@@ -502,7 +490,10 @@ if __name__ == "__main__":
         },
         compile_only=args.compile_only,
         save_data=args.save_data,
-        golden_data=args.golden_data,
+        golden_data=replay_path,
+        runtime_dir=args.runtime_dir,
     )
+    if replay_dir is not None:
+        replay_dir.cleanup()
     if not result.passed:
         raise SystemExit(result.error or 1)

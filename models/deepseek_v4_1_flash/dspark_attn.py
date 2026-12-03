@@ -14,15 +14,20 @@ from __future__ import annotations
 import pypto.language as pl
 import torch
 
-from quant import packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
+from quant import MX_GROUP, packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
 
 from config import (
     DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
     WINDOW_CACHE_BYTES,
 )
 from hc import hc_head_norm, hc_project, hc_sinkhorn
-from flashmla import window_attention_output
-from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE, qkv_quant, q_proj, kv_proj, window_publish
+from qkv_proj_rope import NATIVE_QKV_ROW_TILE, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj
+from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE, kv_proj, window_publish
+from flashmla import attend_mxfp8
+from o_proj import (
+    DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
+    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
+)
 from qkv_proj_rope import golden_rope_interleave
 from quant import quantize_mxfp8_cache
 from rmsnorm import golden_rms_norm
@@ -114,13 +119,7 @@ def dspark_attn(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -145,32 +144,30 @@ def dspark_attn(
     post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
-    proj_payload, proj_scales, proj_rows = qkv_quant(normalized_attention, num_tokens, row_tile=80)
-    qr = pl.create_tensor([MOE_TOKENS, Q_LORA], dtype=pl.BF16)
-    q = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    q_proj(
-        proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
-        qr, q,
-        num_tokens, 80, 64, 256, 32, 80, 256, 128, 32,
+
+    output_rows = pl.tensor.dim(attention_hidden, 0)
+    padded_rows = (output_rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
+    qkv_rows = (MOE_TOKENS + NATIVE_QKV_ROW_TILE - 1) // NATIVE_QKV_ROW_TILE * NATIVE_QKV_ROW_TILE
+    q = pl.create_tensor([qkv_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    qkv_proj(
+        normalized_attention, kv_norm_weight, wqkv, rope_cos, rope_sin, window_slots,
+        window_cache, num_tokens, qkv_rows, q,
     )
-    kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
-    )
-    window_attention_output(
-        q, window_indices, window_cache, attn_sink, rope_cos, rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        x_hc, post_mix, residual_mix, attention_hidden, num_tokens,
+    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM // MX_GROUP], dtype=pl.FP8E8M0)
+    attend_mxfp8(
+        q, window_indices, window_cache, window_indices, window_cache,
+        attn_sink, rope_cos, rope_sin, attn_payload, attn_scales, num_tokens, 0,
     )
 
+    oa_payload, oa_scales = o_proj_a_mxfp8(
+        attn_payload, attn_scales, wo_a, wo_a_scale, output_rows, num_tokens, padded_rows,
+        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
+    )
+    o_proj_b_mxfp8_hc_post(
+        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, attention_hidden,
+        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+    )
     return attention_hidden, attention_pre_mix, window_cache
 
 
@@ -182,13 +179,7 @@ def l2_dspark_attn(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -208,8 +199,8 @@ def l2_dspark_attn(
     return dspark_attn(
         x_hc, incoming_pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-        wkv, wkv_scale, kv_norm_weight, attn_sink,
+        wqkv,
+        kv_norm_weight, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         rope_cos, rope_sin, window_slots, window_indices, window_cache,
         attention_pre_mix, attention_hidden,
@@ -289,7 +280,7 @@ def golden_dspark_attn(tensors):
         query, window_kv, _ = golden_qkv_proj_rope(
             inputs["x"], inputs["wq_a"], inputs["wq_a_scale"], inputs["q_norm_weight"],
             inputs["wq_b"], inputs["wq_b_scale"], inputs["wkv"], inputs["wkv_scale"], inputs["kv_norm_weight"],
-            inputs["rope_cos"], inputs["rope_sin"], sequential_query=True,
+            inputs["rope_cos"], inputs["rope_sin"], sequential_query=True, qa_scale_alg=1,
         )
         cache, scale = _publish_quantized_cache(
             inputs["window_cache"], inputs["window_cache_scale"],
@@ -386,7 +377,7 @@ def build_attention_specs(seed: int = 43):
     specs.append(TensorSpec("attention_hidden", [MOE_TOKENS, HC_MULT, D], torch.float32))
     specs.append(ScalarSpec("num_tokens", torch.int32, DSPARK_QUERY_WIDTH, compile_runtime=True))
     by_name = {spec.name: spec for spec in specs}
-    return [by_name[name] for name in inspect.signature(l2_dspark_attn._func).parameters]
+    return [by_name[name] for name in decode_qkv_fixture_names(inspect.signature(l2_dspark_attn._func).parameters)]
 
 
 def _compare_context_cache(
@@ -507,6 +498,7 @@ if __name__ == "__main__":
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--context-kv", action="store_true", help="validate context KV publication only")
     args = parser.parse_args()
     if args.context_kv:
@@ -518,11 +510,15 @@ if __name__ == "__main__":
         parser.error("DSpark native attention requires A5 device execution; simulator support is unavailable")
     from golden import mapped_pool_ratio_allclose, ratio_allclose, run
 
+    args.golden_data = None
+    specs, _, _, reference = prepare_decode_qkv_specs(
+        build_attention_specs(), args, l2_dspark_attn.param_names, golden_dspark_attn,
+    )
     result = run(
         a5_default_runtime="host_build_graph",
         fn=l2_dspark_attn,
-        specs=build_attention_specs(),
-        golden_fn=golden_dspark_attn,
+        specs=specs,
+        golden_fn=reference,
         compare_fn={
             "attention_hidden": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
             "attention_pre_mix": ratio_allclose(atol=1e-4, rtol=1e-4),
@@ -543,6 +539,7 @@ if __name__ == "__main__":
         config={"backend_type": args.backend_type, "device_id": args.device,
                 "execution_mode": args.execution_mode},
         compile_only=args.compile_only,
+        runtime_dir=args.runtime_dir,
     )
     print(result)
     if not result.passed:

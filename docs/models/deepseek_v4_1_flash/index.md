@@ -39,9 +39,9 @@ specified BF16 or FP32 types. Checkpoint metadata alone does not describe every
 runtime tensor's dtype.
 
 On Ascend 950, backbone SWA, C1A, C2A and DSpark draft attention call the same
-[CCE sparse attention kernel](../../../models/deepseek_v4_1_flash/kernels/flashmla/sparse_attention.cpp)
+[CCE sparse attention kernel](../../../models/deepseek_v4_1_flash/kernels/sparse_attention.cpp)
 through [the PyPTO extern bindings](../../../models/deepseek_v4_1_flash/flashmla.py).
-Query projection, KV publication, compression and O-A remain PyPTO DSL operators. The CCE
+Decode fuses QKV projection and SWA cache writes. Compression and O-A use PyPTO DSL operators. The CCE
 source adapts the [DeepSeek FlashMLA contributors' Ascend implementation](https://github.com/deepseek-ai/FlashMLA/tree/bfba1fdfafc28fd9eb9b8e91319033976339940c/csrc/ascend_kernels/prefill/sparse)
 under the MIT license reproduced in the kernel header.
 

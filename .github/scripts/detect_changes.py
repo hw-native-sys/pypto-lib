@@ -256,11 +256,6 @@ def select_runnable(changed, platform="a2a3"):
     seeds = [path for path in changed if path.startswith(SOURCE_PREFIXES)
              and path.endswith(".py") and not path.endswith("_draft.py")
              and os.path.isfile(path)]
-    # Native kernels are not Python import edges; start at their owning model entry.
-    native_entries = {
-        "models/deepseek_v4_1_flash/kernels/flashmla/sparse_attention.cpp": "models/deepseek_v4_1_flash/flashmla.py",
-    }
-    seeds.extend(native_entries[path] for path in changed if path in native_entries)
     selected = closure(seeds, build_reverse_graph())
     for path in changed:
         if path.startswith(SOURCE_PREFIXES) and path.endswith("/conftest.py"):
