@@ -257,7 +257,9 @@ def _rope_inputs(rows, prefill):
     extra = -2 * window
     wi = torch.full((rows, 128), -1, dtype=torch.int32)
     ci = torch.full((rows, 512), -1, dtype=torch.int32)
-    wi[1:, 0], ci[1:, 0] = 17, 29
+    wi[1::2, 0], ci[1::2, 0] = 17, 29
+    # A masked pair must leave the following live pair in its original slot.
+    wi[2::2, 2], ci[2::2, 3] = 17, 29
     values = dict(q=q.flatten(1))
     if prefill:
         values["indices"] = torch.cat((wi, torch.where(ci >= 0, ci + 128, -1)), dim=1)
