@@ -8,7 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4.1-Flash model, deployment, parallel, and shared shape configuration."""
 
-import os
 import sys
 from dataclasses import dataclass
 from typing import Literal, Optional, Tuple
@@ -262,23 +261,12 @@ PREFILL_MAX_TOKENS = 8192
 WINDOW_CACHE_GROUP = 32
 COMPRESSED_CACHE_GROUP = 16
 INDEX_CACHE_GROUP = 32
-# The decode epilogue publishes four K128 fragments, each with four E8M0 codes per head.
-DECODE_O_SCALE_GROUP = 32
-# Select before compiling decode. Prefill keeps its existing backend.
-SPARSE_ATTENTION_BACKEND = os.environ.get("PYPTO_DSV41_SPARSE_ATTENTION", "pypto")
-if SPARSE_ATTENTION_BACKEND not in ("pypto", "flashmla"):
-    raise ValueError("PYPTO_DSV41_SPARSE_ATTENTION must be 'pypto' or 'flashmla'")
-USE_FLASHMLA = SPARSE_ATTENTION_BACKEND == "flashmla"
-WINDOW_CACHE_BYTES = FLASH.head_dim + 2 * (FLASH.head_dim // WINDOW_CACHE_GROUP)
-COMPRESSED_CACHE_BYTES = FLASH.head_dim // 2 + 2 * (FLASH.head_dim // COMPRESSED_CACHE_GROUP)
-
-# Backbone decode uses the selected kernel's wire format. Prefill and the draft
-# model own separate pools and retain their original BF16 factors.
-FLASHMLA_WINDOW_BYTES = FLASH.head_dim + FLASH.head_dim // WINDOW_CACHE_GROUP
-FLASHMLA_COMPRESSED_BYTES = FLASH.head_dim // 2 + FLASH.head_dim // COMPRESSED_CACHE_GROUP
-DECODE_WINDOW_BYTES = FLASHMLA_WINDOW_BYTES if USE_FLASHMLA else WINDOW_CACHE_BYTES
-DECODE_COMPRESSED_BYTES = FLASHMLA_COMPRESSED_BYTES if USE_FLASHMLA else COMPRESSED_CACHE_BYTES
-DECODE_COMPRESSED_SCALE = "e4m3" if USE_FLASHMLA else "bf16"
+# Shared prefill/decode cache: E4M3 + UE8M0 and E2M1 + E4M3 respectively.
+WINDOW_CACHE_BYTES = FLASH.head_dim + FLASH.head_dim // WINDOW_CACHE_GROUP
+COMPRESSED_CACHE_BYTES = FLASH.head_dim // 2 + FLASH.head_dim // COMPRESSED_CACHE_GROUP
+# UB row pitch is 32-byte aligned. Only WINDOW_CACHE_BYTES are transferred.
+WINDOW_UB_BYTES = (WINDOW_CACHE_BYTES + 31) // 32 * 32
+O_SCALE_GROUP = 32
 
 
 # Shared symbolic dimensions

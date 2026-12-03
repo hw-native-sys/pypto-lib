@@ -13,9 +13,9 @@ from quant import packed_cache_compare
 
 import pypto.language as pl
 
-from quant import pack_decode_cache, unpack_quantized_cache
+from quant import pack_quantized_cache, unpack_quantized_cache
 
-from qkv_proj_rope import decode_qkv_proj, window_publish_layout
+from qkv_proj_rope import decode_qkv_proj, window_publish
 from decode_indexer import (
     c1a_index, golden_select_qli, prepare_score_metadata, select_qli,
     publish_index_rows, project_index_key,
@@ -23,11 +23,11 @@ from decode_indexer import (
 from flashmla import decode_attention_output
 from hc import hc_project, hc_sinkhorn, hc_head_norm
 from config import (
-    DECODE_COMPRESSED_SCALE, USE_FLASHMLA, CACHE_ROWS_DYN,
+    CACHE_ROWS_DYN,
     INDEX_CACHE_GROUP, FLASH as M, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN,
-    INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN, TABLE_DYN, T_DYN, DECODE_WINDOW_BYTES, DECODE_COMPRESSED_BYTES,
+    INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN, TABLE_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
-from compressor import C1A_PROJ_M_TILE, C1A_PROJ_N_TILE, c1a_compressor_project, c1a_compressor_publish_layout
+from compressor import C1A_PROJ_M_TILE, C1A_PROJ_N_TILE, c1a_compressor_project, c1a_compressor_publish
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -73,8 +73,8 @@ def decode_c1a_full(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8],
-    compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8],
+    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     request_ids: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
@@ -110,12 +110,12 @@ def decode_c1a_full(
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     qb_payload, qb_scales = decode_qkv_proj(
         x_norm, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
-        rope_cos, rope_sin, qr, query, kv_projection, num_tokens,
+        qr, query, kv_projection, num_tokens,
     )
-    window_publish_layout(
+    window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens, compact=USE_FLASHMLA,
+        num_tokens,
     )
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
@@ -124,10 +124,10 @@ def decode_c1a_full(
         weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c1a_compressor_publish_layout(
+    c1a_compressor_publish(
         projected, compressor_norm_weight, latent, compressed_rope_cos, compressed_rope_sin,
         compressed_slots, compressed_cache,
-        num_tokens, compact=USE_FLASHMLA,
+        num_tokens,
     )
     projected_key = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
     project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=8)
@@ -180,8 +180,8 @@ def l2_decode_c1a_full(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     request_ids: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
@@ -263,8 +263,8 @@ def l3_decode_c1a_full(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     request_ids: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
@@ -340,7 +340,7 @@ def golden_c1a(tensors, mode="full"):
         golden_index_key, golden_c1a_index_scores,
         golden_pool_index_scores, golden_c1a_index_topk,
     )
-    from sparse_attention import golden_gather_sparse_attention
+    from flashmla import golden_gather_sparse_attention
     from quant import quantize_mxfp4_cache, quantize_mxfp8_cache
     from quant import _publish_quantized_cache
 
@@ -382,7 +382,7 @@ def golden_c1a(tensors, mode="full"):
         rotated = golden_rope_tail(latent, a["compressed_rope_cos"], a["compressed_rope_sin"])
         compressed, compressed_scale = _publish_quantized_cache(
             compressed, compressed_scale, rotated, a["compressed_slots"],
-            lambda value: quantize_mxfp4_cache(value, 16, DECODE_COMPRESSED_SCALE, round_to_even=True),
+            lambda value: quantize_mxfp4_cache(value, 16, "e4m3", round_to_even=True),
         )
     pool_block_ids = a.get("pool_block_ids") if mode == "reindex" else None
     pool_block_counts = a.get("pool_block_counts") if mode == "reindex" else None
@@ -400,8 +400,8 @@ def golden_c1a(tensors, mode="full"):
             )
         else:
             topk = golden_c1a_index_topk(scores, physical, lengths, pool_block_counts)
-    packed_window = pack_decode_cache(window, window_scale)
-    packed_compressed = pack_decode_cache(compressed, compressed_scale)
+    packed_window = pack_quantized_cache(window, window_scale)
+    packed_compressed = pack_quantized_cache(compressed, compressed_scale)
     attn_out = golden_gather_sparse_attention(
         q, a["window_indices"], packed_window, topk, packed_compressed, a["attn_sink"],
         compressed_keys=INDEX_TOPK,
@@ -486,7 +486,7 @@ def build_c1a_specs(
     if start_pos is not None:
         window_table, window_pages = compact_window_table(start_pos, lengths)
     wc, ws = generate_quantized_cache((window_pages, 128, 1, HEAD_DIM), quantize_mxfp8_cache)
-    quantize_compressed = partial(quantize_mxfp4_cache, group_size=16, scale_format=DECODE_COMPRESSED_SCALE)
+    quantize_compressed = partial(quantize_mxfp4_cache, group_size=16, scale_format="e4m3")
     cc, cs = generate_quantized_cache((cache_pages, 128, 1, HEAD_DIM), quantize_compressed)
     values["window_cache"], values["window_cache_scale"] = wc, ws
     values["compressed_cache"], values["compressed_cache_scale"] = cc, cs
@@ -601,8 +601,8 @@ def build_c1a_specs(
     values["attn_norm_weight"] = (torch.randn(D, generator=generator) * 0.1 + 1.0).to(torch.bfloat16)
     values["output"] = torch.zeros(local_tokens, HC_MULT, D, dtype=torch.float32)
     values["next_pre_mix"] = torch.zeros(local_tokens, HC_MULT, dtype=torch.float32)
-    values["window_cache"] = pack_decode_cache(values["window_cache"], values.pop("window_cache_scale"))
-    values["compressed_cache"] = pack_decode_cache(values["compressed_cache"], values.pop("compressed_cache_scale"))
+    values["window_cache"] = pack_quantized_cache(values["window_cache"], values.pop("window_cache_scale"))
+    values["compressed_cache"] = pack_quantized_cache(values["compressed_cache"], values.pop("compressed_cache_scale"))
     names = l3_decode_c1a_full.param_names if param_names is None else param_names
     specs = [
         TensorSpec(name, list(values[name].shape), values[name].dtype, init_value=partial(torch.clone, values[name]))

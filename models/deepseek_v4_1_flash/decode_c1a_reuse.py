@@ -16,14 +16,14 @@ import pypto.language as pl
 
 from config import (
     CACHE_ROWS_DYN,
-    DECODE_MAX_TOKENS, USE_FLASHMLA, FLASH as M, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, DECODE_WINDOW_BYTES,
-    DECODE_COMPRESSED_BYTES,
+    DECODE_MAX_TOKENS, FLASH as M, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES,
+    COMPRESSED_CACHE_BYTES,
 )
 from gemm import MX_M_TILE
 from hc import hc_head_norm_mxfp8, hc_project, hc_sinkhorn
 from qkv_proj_rope import (
     DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE,
-    prepare_qb_input, q_norm_packed, qb_proj, kv_proj, window_publish_layout,
+    prepare_qb_input, q_norm_packed, qb_proj, kv_proj, window_publish,
 )
 from flashmla import decode_attention_output
 
@@ -55,7 +55,7 @@ def _c1a_reuse_qkv(
     hc_attn_scale: pl.Tensor, hc_attn_base: pl.Tensor, attn_norm_weight: pl.Tensor,
     wq_a: pl.Tensor, wq_a_scale: pl.Tensor, q_norm_weight: pl.Tensor,
     wq_b: pl.Tensor, wq_b_scale: pl.Tensor, wkv: pl.Tensor, wkv_scale: pl.Tensor,
-    rope_cos: pl.Tensor, rope_sin: pl.Tensor, next_pre_mix: pl.Tensor,
+    next_pre_mix: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32], query: pl.Out[pl.Tensor], kv_projection: pl.Out[pl.Tensor],
     post_mix: pl.Out[pl.Tensor], residual_mix: pl.Out[pl.Tensor], row_tile: pl.constexpr,
 ):
@@ -70,8 +70,7 @@ def _c1a_reuse_qkv(
     )
     q_norm_packed(projected, q_norm_weight, qb_payload, qb_scales, num_tokens)
     qb_proj(
-        qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
-        num_tokens, LOCAL_H * HEAD_DIM, 0, row_tile, 256, 128, 32, rotate_q=not USE_FLASHMLA,
+        qb_payload, wq_b, qb_scales, wq_b_scale, query, num_tokens, LOCAL_H * HEAD_DIM, 0, row_tile, 256, 128, 32,
     )
     kv_proj(
         proj_payload, proj_scales,
@@ -106,8 +105,8 @@ def decode_c1a_reuse(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8],
-    compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8],
+    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
@@ -122,20 +121,20 @@ def decode_c1a_reuse(
         _c1a_reuse_qkv(
             x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
             wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
-            rope_cos, rope_sin, next_pre_mix, num_tokens, query, kv_projection, post_mix, residual_mix,
+            next_pre_mix, num_tokens, query, kv_projection, post_mix, residual_mix,
             DECODE_Q_M_TILE,
         )
     else:
         _c1a_reuse_qkv(
             x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
             wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
-            rope_cos, rope_sin, next_pre_mix, num_tokens, query, kv_projection, post_mix, residual_mix,
+            next_pre_mix, num_tokens, query, kv_projection, post_mix, residual_mix,
             C1A_PROJ_M_TILE,
         )
-    window_publish_layout(
+    window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens, compact=USE_FLASHMLA,
+        num_tokens,
     )
     decode_attention_output(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
@@ -170,8 +169,8 @@ def l2_decode_c1a_reuse(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
@@ -224,8 +223,8 @@ def l3_decode_c1a_reuse(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],

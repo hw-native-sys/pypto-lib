@@ -34,25 +34,69 @@ operator define its executable storage and layout contracts.
 
 Quantized projection paths use MXFP8 weights and activations; routed expert
 weights use packed MXFP4. Scale tensors use the owning operator's MX layout.
-Norms, residual mixing, cache payloads, and unquantized weights retain their
+Norms, residual mixing and unquantized weights retain their
 specified BF16 or FP32 types. Checkpoint metadata alone does not describe every
 runtime tensor's dtype.
 
-On Ascend 950, set `PYPTO_DSV41_SPARSE_ATTENTION=flashmla` before the first model import (for example, before starting Python) to select
-fused attention for backbone SWA, C1A and C2A decode. The kernel adapts the
-[DeepSeek FlashMLA contributors' Ascend sparse-attention pipeline](https://github.com/deepseek-ai/FlashMLA/tree/bfba1fdfafc28fd9eb9b8e91319033976339940c/csrc/ascend_kernels/prefill/sparse)
-under its [MIT license](../../../models/deepseek_v4_1_flash/kernels/flashmla/LICENSE).
-Q-B emits unrotated BF16 heads.
-FlashMLA applies Q RoPE, sparse attention and inverse output RoPE, then writes the E4M3
-payload and one E8M0 scale per 32 channels. O-A reads both directly. The serving KV
-layout for this backend matches FlashMLA: a 528-byte window row stores 512 E4M3
-values and 16 UE8M0 codes (one per 32 channels); a 288-byte compressed row stores
-256 bytes of E2M1 pairs and 32 E4M3 scales (one per 16 channels). The compressor
-uses the rounded E4M3 scale to choose each payload nibble. Both fields are written
-directly at their mapped slot. The legacy 544/320-byte pools cannot be reused by
-this backend. Use native-format prefix pages when starting FlashMLA decode.
-Prefill and the DSpark drafter retain their native attention and pool formats. During DSpark verification,
-the target backbone uses the selected decode backend. The default is `pypto`.
+On Ascend 950, backbone SWA, C1A, C2A and DSpark draft attention call the same
+[CCE sparse attention kernel](../../../models/deepseek_v4_1_flash/kernels/flashmla/sparse_attention.cpp)
+through [the PyPTO extern bindings](../../../models/deepseek_v4_1_flash/flashmla.py).
+Query projection, KV publication, compression and O-A remain PyPTO DSL operators. The CCE
+source adapts the [DeepSeek FlashMLA contributors' Ascend implementation](https://github.com/deepseek-ai/FlashMLA/tree/bfba1fdfafc28fd9eb9b8e91319033976339940c/csrc/ascend_kernels/prefill/sparse)
+under the MIT license reproduced in the kernel header.
+
+Q-B passes unrotated BF16 heads. Attention rotates the final 32 interleaved
+pairs once, without another Q RMSNorm. It applies inverse RoPE to the result and
+writes MXFP8 payload and four K128 scale planes directly for O-A. A partially
+populated first compressed block, or a partially populated block of the wider
+draft window, applies an increased maximum before rounding probabilities to BF16.
+Dense blocks keep the deferred rescale policy.
+
+Both phases persist KV in the packed layouts below. Decode gathers physical rows directly.
+Prefill follows [DeepInfer's V4.1 KV preparation and sparse attention](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/models/v4_modules/attn.py):
+it snapshots historical SWA rows before overwriting persistent slots, stages the current
+normalized and rotated SWA in BF16 before quantization, and loads the compressed suffix
+once per KV-source segment. Only the last window of each request is persisted. Subsequent
+layers refresh their SWA slices and reuse the compressed suffix. Reindex rebuilds the
+merged indices; reuse keeps them. Prefill attention reads workspace-relative indices from
+one contiguous BF16 table and still emits MXFP8 for O-A. The workspace is temporary;
+handing the persistent pools to decode requires no conversion.
+
+All six prefill attention entries call `prefill_attention_output`, which passes the
+BF16 table to `attend_prefill_mxfp8` and the `_bf16_attention` extern:
+
+| Prefill layer | Serving implementation |
+| --- | --- |
+| SWA | [prefill_swa](../../../models/deepseek_v4_1_flash/prefill_swa.py) |
+| C1A full / reindex / reuse | [full](../../../models/deepseek_v4_1_flash/prefill_c1a_full.py), [reindex](../../../models/deepseek_v4_1_flash/prefill_c1a_reindex.py), [reuse](../../../models/deepseek_v4_1_flash/prefill_c1a_reuse.py) |
+| C2A full / reuse | [full](../../../models/deepseek_v4_1_flash/prefill_c2a_full.py); [reuse](../../../models/deepseek_v4_1_flash/prefill_c2a_reuse.py) shares the C1A reuse implementation with C2A metadata |
+
+The prefill serving inputs distinguish ordered physical load slots (`history_slots`,
+`main_slots`), the physical-to-workspace lookup for compressed selection (`main_map`),
+and per-query workspace indices (`window_indices`). A negative store slot suppresses
+persistent publication only; the current row remains visible in BF16. Any different
+encoder and replay query layouts need their own window indices, load lists and compressed
+slot lookup. The old post-attention `window_restore_slots` copy is no longer part of
+the forward ABI. Pass an allocator-owned `window_block_table` to `prepare_prefill_inputs`
+for a rolling SWA pool; resuming a request must preserve its page mapping and cache.
+If SWA history is empty or was truncated, set `swa_valid_start` to the first
+readable absolute SWA position (one value or one per request). For an empty
+window at a nonzero `start_pos`, pass `start_pos` itself. Earlier SWA rows are
+masked before page lookup; the compressed history and absolute RoPE positions
+remain available. The default, zero, keeps all available history.
+
+| Cache | Payload | Inline scales | Bytes per row |
+| --- | --- | --- | ---: |
+| SWA (including DSpark draft KV) | 512 E4M3 values | 16 UE8M0 codes, group 32 | 528 |
+| C1A and C2A | 256 bytes of E2M1 pairs, even channel in the low nibble | 32 E4M3 scales, group 16 | 288 |
+
+Compressed payloads are quantized against the rounded E4M3 scale.
+Backbone decode passes physical indices into the packed SWA and optional compressed pools.
+DSpark follows [DeepInfer's DFlash attention call](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/models/v4_modules/attn.py#L1108-L1123):
+it passes the draft window and its noncausal indices, with no compressed keys.
+Both context and draft-step KV are published in the 528-byte SWA format. In all
+paths Q-B emits unrotated BF16 and O-A consumes the fused MXFP8 result directly.
+Rebuild any prefix pages stored with the previous BF16 scale format before use.
 
 ## Attention schedule and cache ownership
 
@@ -85,9 +129,9 @@ device-side rejection sampling for target verification. Engram contributes at it
 layers. A layer follows this structure:
 
 ```text
-HC state → HC pre-mix / attention norm → Q/KV projection and RoPE
+HC state → HC pre-mix / attention norm → Q/KV projection and KV RoPE
          → cache publication / compression / selection as required
-         → sparse attention → output projection + HC post
+         → Q RoPE + sparse attention + inverse O RoPE → output projection + HC post
          → HC pre-mix / router → shared and routed experts → combine / HC post
 ```
 
@@ -146,7 +190,7 @@ shards, and return results to the row owners.
 | Layer composition | [`prefill_layer.py`](../../../models/deepseek_v4_1_flash/prefill_layer.py), [`decode_layer.py`](../../../models/deepseek_v4_1_flash/decode_layer.py) |
 | Text forward | [`prefill_fwd.py`](../../../models/deepseek_v4_1_flash/prefill_fwd.py), [`decode_fwd.py`](../../../models/deepseek_v4_1_flash/decode_fwd.py) |
 | DSpark forward | [`l3_prefill_fwd_dspark`](../../../models/deepseek_v4_1_flash/prefill_fwd.py) and [`l3_decode_fwd_dspark`](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) |
-| Shared operators | `hc.py`, `qkv_proj_rope.py`, `compressor.py`, `sparse_attention.py`, `o_proj.py`, `engram.py`, `lm_head.py`, and `sample.py` |
+| Shared operators | `hc.py`, `qkv_proj_rope.py`, `compressor.py`, `flashmla.py`, `sparse_attention.py`, `o_proj.py`, `engram.py`, `lm_head.py`, and `sample.py` |
 
 MegaMoE uploads routed FP4 weights in ZN order with per-expert DN scales.
 The upload adds six to finite supported weight exponents to compensate the
