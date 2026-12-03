@@ -332,35 +332,36 @@ def decode_encoder(
                     full_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16] = pl.slice(index_norm_weight, [INDEX_DIM], [full_source_id * INDEX_DIM])
                     full_index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN] = index_wq_b[full_source_id]
                     full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_source_id]
-                    decode_c2a_full(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        full_compressed_cache,
-                        token_to_req_indices, c2a_compressed_lens,
-                        full_index_cache, full_index_cache_scale,
-                        c2a_index_block_table, position_ids,
-                        c2a_rope_cos, c2a_rope_sin,
-                        full_c2a_compressor_wkv, full_c2a_compressor_wgate,
-                        query_start_loc, state_block_table,
-                        full_state_cache, full_compressor_norm,
-                        c2a_compressed_slots,
-                        full_index_wk, full_index_norm,
-                        full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj,
-                        topk_indices,
-                        attention_hidden, attention_pre_mix, attention_count,
-                    )
+                    with pl.graph("c2a_full_attention"):
+                        decode_c2a_full(
+                            x_hc, pre_mix,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base,
+                            layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale,
+                            layer_q_norm,
+                            layer_wq_b, layer_wq_b_scale,
+                            layer_wkv, layer_wkv_scale,
+                            layer_kv_norm,
+                            layer_sink,
+                            layer_wo_a, layer_wo_a_scale,
+                            layer_wo_b, layer_wo_b_scale,
+                            compressed_token_rope_cos, compressed_token_rope_sin,
+                            window_slots, window_indices,
+                            layer_window_cache,
+                            full_compressed_cache,
+                            token_to_req_indices, c2a_compressed_lens,
+                            full_index_cache, full_index_cache_scale,
+                            c2a_index_block_table, position_ids,
+                            c2a_rope_cos, c2a_rope_sin,
+                            full_c2a_compressor_wkv, full_c2a_compressor_wgate,
+                            query_start_loc, state_block_table,
+                            full_state_cache, full_compressor_norm,
+                            c2a_compressed_slots,
+                            full_index_wk, full_index_norm,
+                            full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj,
+                            topk_indices,
+                            attention_hidden, attention_pre_mix, attention_count,
+                        )
                 else:
                     reuse_source_id = (layer - 2) // 6
                     reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
@@ -565,33 +566,34 @@ def decode_decoder(
                     full_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16] = pl.slice(index_norm_weight, [INDEX_DIM], [full_index_source_id * INDEX_DIM])
                     full_index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN] = index_wq_b[full_index_source_id]
                     full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_index_source_id]
-                    decode_c1a_full(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        layer_compressed_cache,
-                        token_to_req_indices, c1a_compressed_lens,
-                        full_index_cache, full_index_cache_scale,
-                        c1a_index_block_table,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        c1a_compressor_wkv, full_compressor_norm,
-                        c1a_compressed_slots,
-                        full_index_wk, full_index_norm,
-                        full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj,
-                        topk_indices, pool_block_ids, pool_block_counts,
-                        attention_hidden, attention_pre_mix, attention_count,
-                    )
+                    with pl.graph("c1a_full_attention"):
+                        decode_c1a_full(
+                            x_hc, pre_mix,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base,
+                            layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale,
+                            layer_q_norm,
+                            layer_wq_b, layer_wq_b_scale,
+                            layer_wkv, layer_wkv_scale,
+                            layer_kv_norm,
+                            layer_sink,
+                            layer_wo_a, layer_wo_a_scale,
+                            layer_wo_b, layer_wo_b_scale,
+                            compressed_token_rope_cos, compressed_token_rope_sin,
+                            window_slots, window_indices,
+                            layer_window_cache,
+                            layer_compressed_cache,
+                            token_to_req_indices, c1a_compressed_lens,
+                            full_index_cache, full_index_cache_scale,
+                            c1a_index_block_table,
+                            compressed_token_rope_cos, compressed_token_rope_sin,
+                            c1a_compressor_wkv, full_compressor_norm,
+                            c1a_compressed_slots,
+                            full_index_wk, full_index_norm,
+                            full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj,
+                            topk_indices, pool_block_ids, pool_block_counts,
+                            attention_hidden, attention_pre_mix, attention_count,
+                        )
                 elif (layer - 20) % 4 == 0:
                     reindex_index_source_id = (layer - 24) // 4 + 4
                     reindex_index_cache_units = pl.slice(index_cache_pool, [2 * index_blocks_per_source, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // 2], [layer_source_id * index_blocks_per_source, 0, 0, 0])
@@ -601,30 +603,31 @@ def decode_decoder(
                     reindex_index_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(index_wq_b_scale, [Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], [((layer - 24) // 4 + 4) * (Q_LORA // MX_GROUP), 0])
                     reindex_index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN] = index_wq_b[reindex_index_source_id]
                     reindex_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[reindex_index_source_id]
-                    decode_c1a_reindex(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        layer_compressed_cache,
-                        token_to_req_indices, c1a_compressed_lens,
-                        reindex_index_cache, reindex_index_cache_scale,
-                        c1a_index_block_table,
-                        pool_block_ids, pool_block_counts,
-                        reindex_index_wq_b, reindex_index_wq_b_scale, reindex_index_weights_proj,
-                        topk_indices,
-                        attention_hidden, attention_pre_mix, attention_count,
-                    )
+                    with pl.graph("c1a_reindex_attention"):
+                        decode_c1a_reindex(
+                            x_hc, pre_mix,
+                            layer_hc_fn, layer_hc_scale, layer_hc_base,
+                            layer_norm_weight,
+                            layer_wq_a, layer_wq_a_scale,
+                            layer_q_norm,
+                            layer_wq_b, layer_wq_b_scale,
+                            layer_wkv, layer_wkv_scale,
+                            layer_kv_norm,
+                            layer_sink,
+                            layer_wo_a, layer_wo_a_scale,
+                            layer_wo_b, layer_wo_b_scale,
+                            compressed_token_rope_cos, compressed_token_rope_sin,
+                            window_slots, window_indices,
+                            layer_window_cache,
+                            layer_compressed_cache,
+                            token_to_req_indices, c1a_compressed_lens,
+                            reindex_index_cache, reindex_index_cache_scale,
+                            c1a_index_block_table,
+                            pool_block_ids, pool_block_counts,
+                            reindex_index_wq_b, reindex_index_wq_b_scale, reindex_index_weights_proj,
+                            topk_indices,
+                            attention_hidden, attention_pre_mix, attention_count,
+                        )
                 else:
                     with pl.graph("c1a_reuse_attention"):
                         decode_c1a_reuse(
