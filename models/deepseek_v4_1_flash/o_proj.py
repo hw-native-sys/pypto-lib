@@ -1753,11 +1753,19 @@ def o_proj_a_mxfp8(
                 tokens, padded_rows, 224, oa_n_tile, oa_k_tile, max_workers, row_major_input=True,
             )
         return payload, activation_scale
-    return _o_proj_a_mixed(
-        payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
-        LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
-        row_major_input=True,
-    )
+    # Each complete M256 band reuses its grouped weights across both M128 halves.
+    if oa_m_tile == 128 and rows >= 256 and rows == padded_rows and rows % 256 == 0:
+        _oa_stream_task(
+            payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+            tokens, padded_rows, 256, oa_n_tile, oa_k_tile, max_workers, row_major_input=True,
+        )
+    else:
+        payload, activation_scale = _o_proj_a_mixed(
+            payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+            LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
+            row_major_input=True,
+        )
+    return payload, activation_scale
 
 
 @pl.jit.inline(auto_scope=False)
