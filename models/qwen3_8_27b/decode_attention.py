@@ -68,25 +68,14 @@ PAGE = KV_PAGE_SIZE                             # rows per page, the cache's add
 # (batch, context, splits). The wide case carries the boundary set below across its
 # lanes; the batch-1 case is the task-starved regime, where `batch * HKV` is 4 tasks on
 # 48 cores. The last case is the only one that splits, and its batch is the smallest
-# that puts both launches over their worker counts -- 104 attend tasks over `WORKERS`
-# and 52 merge tasks over `MERGE_WORKERS` -- so a block that stopped after its first
-# task would leave the tail unwritten.
+# that puts both launches over an a2a3 allocation's widths -- 104 partial tasks over
+# its 24 clusters and 52 merge tasks over its 48 AIVs -- so a block that stopped after
+# its first task would leave the tail unwritten.
 DEFAULT_CASES = ((4, 8192, 1), (1, 320, 1), (13, 640, 2))
 
 # tiling
 SPLITS = 1              # page ranges per sequence; see the table above
 Q_PAD = 16              # the cube's M fractal: GROUP real rows live in a 16-row tile
-# Persistent blocks a launch takes: a2a3's AIC count. A task runs a QK matmul and a PV
-# matmul around its online softmax, so it holds an AIC and the AIVs paired with it, and
-# the cube count is the binding one for a mixed kernel. `batch * HKV` passes it from
-# batch 7 and reaches 512 at the batch `decode_projection.max_batch` allows; above the
-# cap the blocks walk the remaining tasks by stride. Re-sweep for other AIC counts; a5
-# exposes 32.
-WORKERS = 24
-# The split form's merge pass is the exception: it folds the partial `(m, l, acc)` states
-# with no matmul, so it is vector-only and takes the a2a3 allocation's 48 AIVs. Capping it
-# at `WORKERS` would leave half of them idle.
-MERGE_WORKERS = 48
 
 MASK_NEG = -1.0e30      # additive mask; its exp underflows to exactly zero
 # A one-column FP32 store has a four-byte row, under ptoas's 32-byte minimum, so
@@ -147,10 +136,19 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
         q_rows = pl.reshape(q, [b_dim * HQ, D])
         o_rows = pl.reshape(o, [b_dim * HQ, D])
 
+        # A task runs a QK matmul and a PV matmul around its online softmax, so it holds
+        # a cluster -- an AIC and the AIVs paired with it -- and the cluster count is the
+        # binding one for a mixed kernel. `batch * HKV` passes it from batch 7 and
+        # reaches 512 at the batch `decode_projection.max_batch` allows; `get_block_num`
+        # is the width the launch actually got, so the blocks walk the rest by stride.
         tasks = b_dim * HKV
-        for blk in pl.spmd(pl.min(tasks, WORKERS), name_hint="decode_attention",
+        # Bound, not inline: a launch width holding a call fails codegen.
+        blocks = pl.min(tasks, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        for blk in pl.spmd(blocks,
+                           name_hint="decode_attention",
                            allow_early_resolve=EARLY_RESOLVE):
-            for task in pl.range(blk, tasks, WORKERS):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for task in pl.range(blk, tasks, workers):
                 # A sequence's HKV heads stay adjacent: they read the same pages at
                 # different column ranges, so a block walking them in a row reuses what
                 # it has already loaded.
@@ -238,10 +236,16 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
         m_part = pl.create_tensor([part_rows, ML_COLS], dtype=pl.FP32)
         l_part = pl.create_tensor([part_rows, ML_COLS], dtype=pl.FP32)
 
+        # The partial pass is the same mixed work as the unsplit kernel, so it sizes on
+        # the clusters the allocation exposes.
         part_tasks = b_dim * HKV * splits
-        with pl.spmd(pl.min(part_tasks, WORKERS), name_hint="decode_attention_split",
+        # Bound, not inline: a launch width holding a call fails codegen.
+        part_blocks = pl.min(part_tasks, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        with pl.spmd(part_blocks,
+                     name_hint="decode_attention_split",
                      allow_early_resolve=EARLY_RESOLVE) as part_tid:
-            for task in pl.range(pl.tile.get_block_idx(), part_tasks, WORKERS):
+            part_workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for task in pl.range(pl.tile.get_block_idx(), part_tasks, part_workers):
                 i = task // (HKV * splits)
                 j = (task // splits) % HKV
                 s = task % splits
@@ -286,10 +290,17 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
                 m_part[pr0 : pr0 + Q_PAD, 0:ML_COLS] = pl.row_expand_mul(ones_ml, m_end)
                 l_part[pr0 : pr0 + Q_PAD, 0:ML_COLS] = pl.row_expand_mul(ones_ml, l_end)
 
+        # The merge pass is the exception: it folds the partial `(m, l, acc)` states with
+        # no matmul, so it is vector-only and sizes on the AIVs instead. Taking the
+        # cluster count here would leave the AIVs that are not paired with one idle.
         merge_tasks = b_dim * HKV
-        with pl.spmd(pl.min(merge_tasks, MERGE_WORKERS), name_hint="decode_attention_merge",
+        # Bound, not inline: a launch width holding a call fails codegen.
+        merge_blocks = pl.min(merge_tasks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        with pl.spmd(merge_blocks,
+                     name_hint="decode_attention_merge",
                      deps=[part_tid], allow_early_resolve=EARLY_RESOLVE):
-            for task in pl.range(pl.tile.get_block_idx(), merge_tasks, MERGE_WORKERS):
+            merge_workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for task in pl.range(pl.tile.get_block_idx(), merge_tasks, merge_workers):
                 i = task // HKV
                 j = task % HKV
                 base = (i * HKV + j) * splits * Q_PAD
@@ -592,9 +603,11 @@ if __name__ == "__main__":
     torch.set_num_threads(min(torch.get_num_threads(), 32))
     torch.backends.mkldnn.enabled = False
 
-    # The goldens on the host first, then the kernel on device.
-    run_attention_goldens()
+    # The host goldens are CPU-only and gated behind `--golden-only`: the device CI
+    # runner's time belongs to the device, and the cases below score their own output
+    # against this operator's Torch golden anyway.
     if args.golden_only:
+        run_attention_goldens()
         raise SystemExit(0)
     if args.rounds:
         import os

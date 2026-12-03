@@ -49,11 +49,10 @@ PAGE = KV_PAGE_SIZE                         # rows per page, the cache's address
 DEFAULT_CASES = (1, 16, 64)
 
 # tiling
-# Persistent blocks each launch takes. A task is one row copy, vector-only, so the a2a3
-# allocation's 48 AIVs are the count. The task count is the batch: 16 at a padded batch
-# of 16 and 128 at the batch `decode_projection.max_batch` allows; above the cap the
-# blocks walk the rest by stride, which is what keeps the tail sequences written.
-WORKERS = 48
+# A task is one row copy, vector-only, so both launches below take this allocation's
+# AIVs and stride by the width they were given, which is what keeps the tail sequences
+# written. The task count is the batch: 16 at a padded batch of 16 and 128 at the batch
+# `decode_projection.max_batch` allows.
 
 
 # scheduling: see `rmsnorm.EARLY_RESOLVE`, which carries the note and the measurement
@@ -80,8 +79,12 @@ def build_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
         b_dim = pl.tensor.dim(k, 0)
-        for blk in pl.spmd(pl.min(b_dim, WORKERS), name_hint="decode_kv_append"):
-            for i in pl.range(blk, b_dim, WORKERS):
+        # Bound, not inline: a launch width holding a call fails codegen.
+        blocks = pl.min(b_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks,
+                           name_hint="decode_kv_append"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for i in pl.range(blk, b_dim, workers):
                 pos = pl.cast(pl.read(seq_lens, [i]), pl.INDEX) - 1
                 p = pos // page
                 phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
@@ -120,9 +123,13 @@ def build_fused_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
         b_dim = pl.tensor.dim(k, 0)
-        for blk in pl.spmd(pl.min(b_dim, WORKERS), name_hint="decode_kv_append_fused",
+        # Bound, not inline: a launch width holding a call fails codegen.
+        blocks = pl.min(b_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks,
+                           name_hint="decode_kv_append_fused",
                            allow_early_resolve=EARLY_RESOLVE):
-            for i in pl.range(blk, b_dim, WORKERS):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for i in pl.range(blk, b_dim, workers):
                 pos = pl.cast(pl.read(seq_lens, [i]), pl.INDEX) - 1
                 p = pos // page
                 phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)

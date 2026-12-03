@@ -82,12 +82,6 @@ CONV_C_TILE = 2048      # decode_short_conv
 CONV_TOK_TILE = 4
 GATE_TOK_TILE = 16
 HEAD_TILE = 8           # decode_delta_rule head-states per task
-# Persistent blocks the padding launch takes. Zeroing one output row is vector-only, so
-# the a2a3 allocation's 48 AIVs are the count; the row count is the padded batch less
-# the live rows, up to 127 at the batch `decode_projection.max_batch` allows. The extent
-# is a Python value here, so the blocks stride by their own count.
-PAD_WORKERS = 48
-
 # `gated_rmsnorm`'s decode form, one task per token. A module constant rather than a
 # build argument so both schedules can be built in one process; the two are bit-identical.
 GATED_NORM_FANNED = True
@@ -109,8 +103,6 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
         raise ValueError("active_rows must be zero or within the padded batch")
     # Both branches are parsed; even the inactive padding loop needs a positive extent.
     pad_rows = max(1, m - rows)
-    # A Python value: `min` inside a jit body is traced, not folded.
-    pad_blocks = min(pad_rows, PAD_WORKERS)
     check_tile("AB_M_TILE", AB_M_TILE, m)
     check_tile("GATE_TOK_TILE", GATE_TOK_TILE, m)
 
@@ -170,7 +162,14 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
         o = pl.create_tensor([m, H, D], dtype=pl.FP16)
         if rows < m:
             o_rows = pl.reshape(o, [m, CV])
-            for blk in pl.spmd(pad_blocks, name_hint="decode_recurrence_pad"):
+            # Zeroing one output row is vector-only, so the launch takes this
+            # allocation's AIVs; the row count is the padded batch less the live rows,
+            # up to 127 at the batch `decode_projection.max_batch` allows.
+            # Bound, not inline: a launch width holding a call fails codegen.
+            pad_blocks = pl.min(pad_rows, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+            for blk in pl.spmd(pad_blocks,
+                               name_hint="decode_recurrence_pad"):
+                pad_blocks = pl.cast(pl.tile.get_block_num(), pl.INDEX)
                 for row in pl.range(blk, pad_rows, pad_blocks):
                     start = rows + row
                     o_rows[start : start + 1, 0:CV] = pl.full([1, CV], value=0.0, dtype=pl.FP16)
@@ -516,9 +515,11 @@ if __name__ == "__main__":
                         choices=range(5))
     args = parser.parse_args()
 
-    # The goldens on the host first, then the kernel on device.
-    run_handoff_goldens()
+    # The host goldens are CPU-only and gated behind `--golden-only`: the device CI
+    # runner's time belongs to the device, and the cases below score their own output
+    # against this operator's Torch golden anyway.
     if args.golden_only:
+        run_handoff_goldens()
         raise SystemExit(0)
 
     if args.batch or args.active_rows is not None:

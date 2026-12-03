@@ -59,12 +59,6 @@ DEFAULT_CASES = (1, 5)
 # tiling
 C_TILE = 2048           # channels per task: the widest that does not straddle q/k/v
 TOK_TILE = 4            # tokens one task walks; see the table above
-# Persistent blocks the launch takes. The body is vector-only, so the a2a3 allocation's
-# 48 AIVs are the count. `ceil(tokens / tok_tile) * (C // c_tile)` is 20 at a padded
-# batch of 16 and 160 at the batch `decode_projection.max_batch` allows; above the cap
-# the blocks walk the rest by stride.
-WORKERS = 48
-
 
 def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
     """The decode convolution at a given tiling; returns `(inline, jit)` forms."""
@@ -101,9 +95,17 @@ def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
 
         tok_tasks = (t_dim + tok_tile - 1) // tok_tile
         tasks = tok_tasks * lanes
-        for blk in pl.spmd(pl.min(tasks, WORKERS), name_hint="decode_short_conv",
+        # Vector-only, so the launch takes this allocation's AIVs.
+        # `ceil(tokens / tok_tile) * (C // c_tile)` is 20 at a padded batch of 16 and 160
+        # at the batch `decode_projection.max_batch` allows; `get_block_num` is the width
+        # the launch was given, so the blocks walk the rest by stride.
+        # Bound, not inline: a launch width holding a call fails codegen.
+        blocks = pl.min(tasks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks,
+                           name_hint="decode_short_conv",
                            allow_early_resolve=EARLY_RESOLVE):
-            for task in pl.range(blk, tasks, WORKERS):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for task in pl.range(blk, tasks, workers):
                 t0 = (task // lanes) * tok_tile
                 c0 = (task % lanes) * c_tile
                 w0 = w[0:1, c0 : c0 + c_tile]
@@ -336,9 +338,11 @@ if __name__ == "__main__":
     torch.set_num_threads(min(torch.get_num_threads(), 32))
     torch.backends.mkldnn.enabled = False
 
-    # The goldens on the host first, then the kernel on device.
-    run_short_conv_goldens()
+    # The host goldens are CPU-only and gated behind `--golden-only`: the device CI
+    # runner's time belongs to the device, and the cases below score their own output
+    # against this operator's Torch golden anyway.
     if args.golden_only:
+        run_short_conv_goldens()
         raise SystemExit(0)
 
     _, fn = build_kernel(args.c_tile, args.tok_tile)

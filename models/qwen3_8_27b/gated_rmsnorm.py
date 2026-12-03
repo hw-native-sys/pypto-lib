@@ -47,11 +47,10 @@ EARLY_RESOLVE = True
 
 # tiling
 TOK_TILE = 16           # tokens per block; 16 scalar scale writes fill one 64-byte line
-# Persistent blocks the fanned decode launch takes. The body is vector-only, so the a2a3
-# allocation's 48 AIVs are the count. One task is one token, so the count is the padded
-# decode batch, up to 128; above the cap the blocks walk the rest by stride. Each task
-# writes its own rows, so striding changes no result.
-TOKEN_WORKERS = 48
+# The fanned decode launches below are vector-only, so each takes this allocation's
+# AIVs. One task is one token, so the task count is the padded decode batch, up to 128;
+# above the launch's width the blocks walk the rest by stride, and each task writes its
+# own rows, so striding changes no result.
 LANES = 16              # amax lanes the decode form publishes; 16 FP32 is one 64-byte line
 
 # `y_scale` is a [1, T] row and not a [T] vector: an A8W8 projection reshapes its
@@ -164,8 +163,6 @@ def build_fanned_kernel(m: int, inline: bool = False):
     chain, which needs a chunk multiple -- so it is measured and gated inside
     `decode_gdn_block`.
     """
-    # A Python value: `min` inside a jit body is traced, not folded.
-    token_blocks = min(m, TOKEN_WORKERS)
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_gated_rmsnorm_fanned(
         o: pl.Tensor[[m, H, D], pl.FP16],
@@ -178,8 +175,12 @@ def build_fanned_kernel(m: int, inline: bool = False):
         o_flat = pl.reshape(o, [m, VAL_WIDTH])
         part = pl.create_tensor([m, LANES], dtype=pl.FP32)
 
-        for blk in pl.spmd(token_blocks, name_hint="gated_rmsnorm_token",
+        # Bound, not inline: a launch width holding a call fails codegen.
+        blocks = pl.min(m, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks,
+                           name_hint="gated_rmsnorm_token",
                            allow_early_resolve=EARLY_RESOLVE):
+            token_blocks = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for r0 in pl.range(blk, m, token_blocks):
                 w_row = pl.cast(pl.reshape(norm_w[:], [1, D]), target_type=pl.FP32)
                 ones_h = pl.full([H, LANES], dtype=pl.FP32, value=1.0)
@@ -267,8 +268,6 @@ def build_fanned_bf16_kernel(m: int, inline: bool = False):
 
     Bit-identical to the body above: the same operations on the same token in the same order.
     """
-    # A Python value: `min` inside a jit body is traced, not folded.
-    token_blocks = min(m, TOKEN_WORKERS)
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_gated_rmsnorm_bf16_fanned(
         o: pl.Tensor[[m, H, D], pl.FP16],
@@ -278,8 +277,12 @@ def build_fanned_bf16_kernel(m: int, inline: bool = False):
     ):
         """One task per token; `m` is the padded decode batch."""
         o_flat = pl.reshape(o, [m, VAL_WIDTH])
-        for blk in pl.spmd(token_blocks, name_hint="gated_rmsnorm_bf16_token",
+        # Bound, not inline: a launch width holding a call fails codegen.
+        blocks = pl.min(m, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks,
+                           name_hint="gated_rmsnorm_bf16_token",
                            allow_early_resolve=EARLY_RESOLVE):
+            token_blocks = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for r0 in pl.range(blk, m, token_blocks):
                 w_row = pl.cast(pl.reshape(norm_w[:], [1, D]), target_type=pl.FP32)
                 of_run = pl.cast(o_flat[r0 : r0 + 1, :], target_type=pl.FP32)

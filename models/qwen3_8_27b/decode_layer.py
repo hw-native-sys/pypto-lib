@@ -40,7 +40,7 @@ import gate_up_swiglu
 import quant_x
 import rmsnorm
 from config import LINEAR_ATTENTION, QWEN3_8_27B
-from decode_projection import CUBE_WORKERS, M_FRACTAL, check_batch, padded_batch
+from decode_projection import M_FRACTAL, check_batch, padded_batch
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -78,7 +78,7 @@ NORM_K_TILE = rmsnorm.K_TILE
 # sweep had to cover both: `gate_up_swiglu` wants the largest operand tile the 512 KiB Mat
 # buffer allows and takes 68 patches with it, while `down_proj` wants **20 patches against
 # 24 cube cores** and falls off a cliff below that -- 93.3 us at 20 blocks, 136.4 at 10,
-# 243.3 at 5. `CUBE_WORKERS` blocks walk those patches; the two counts are not the same.
+# 243.3 at 5. One block per cluster walks those patches; the two counts are not the same.
 MLP_TILES = {
     "gate_up_swiglu": (128, 512, 2),        # 68 patches, 164.0 us, 1087 GB/s at M = 16
     "down_proj": (128, 512, 2),             # 20 patches,  93.3 us,  955 GB/s at M = 16
@@ -139,13 +139,13 @@ def _build_mlp(batch: int, fanned: bool = True):
     op_gate_up = gate_up_swiglu.build_kernel(m=batch, k=C, n=INTER, inline=True,
                                              m_tile=batch, n_tile=up_n_tile, k_tile=up_k_tile,
                                              m_group=1, n_group=up_n_group,
-                                             workers=CUBE_WORKERS)
+                                             cluster_capped=True)
     # Two GM transport slots for the 16-row down projection.
     op_down = a8w8_linear.build_kernel(
         m=batch, k=INTER, n=C, name="down_proj", inline=True,
         m_tile=batch, n_tile=down_n_tile, k_tile=down_k_tile,
         m_group=1, n_group=down_n_group, ring_slots=2 if batch == 16 else 1,
-        workers=CUBE_WORKERS,
+        cluster_capped=True,
     )
 
     @pl.jit.inline

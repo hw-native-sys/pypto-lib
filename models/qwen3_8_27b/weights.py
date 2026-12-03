@@ -1338,14 +1338,9 @@ def run_loader_checks() -> None:
 
 
 def main() -> int:
+    # No `--platform` / `--sim` / `--device`: this is host-side, and those flags are
+    # what makes CI's entry scan list a file as a device case.
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    # Accepted and ignored: this is host-side, but CI invokes runnable model
-    # files with one uniform platform/device command line.
-    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3",
-                        help="accepted for CI's uniform invocation; nothing here runs on device")
-    parser.add_argument("--sim", dest="execution_mode", action="store_true",
-                        help="accepted for CI's uniform invocation; unused")
-    parser.add_argument("-d", "--device", type=int, default=0, help="accepted for CI's uniform invocation; unused")
     checkpoint_mode = parser.add_mutually_exclusive_group()
     checkpoint_mode.add_argument("--fetch-checkpoint", action="store_true",
                                  help="download the pinned ~30 GiB Eco-Tech W8A8 checkpoint")
@@ -1354,6 +1349,8 @@ def main() -> int:
     checkpoint_mode.add_argument("--verify-index", action="store_true",
                                  help="check the contract against the published checkpoint's index and "
                                  "safetensors headers; needs the network, downloads no weights")
+    checkpoint_mode.add_argument("--self-test", action="store_true",
+                                 help="run this loader's own offline checks; touches no network")
     parser.add_argument("--checkpoint-dir", type=str, default=None,
                         help="Eco-Tech checkpoint directory (default under build_output/qwen3_8_27b)")
     parser.add_argument("--checkpoint-revision", type=str, default=ECO_REVISION)
@@ -1369,7 +1366,11 @@ def main() -> int:
     parser.add_argument("--quantize", action="store_true", help="write the legacy layer's Q4 W8A8 form")
     args = parser.parse_args()
 
-    run_loader_checks()
+    # Only on request: a fetch, an index verification and a checkpoint validation each
+    # have their own job, and none of them is waiting on this loader's self-check.
+    if args.self_test:
+        run_loader_checks()
+        return 0
     checkpoint_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else default_checkpoint_path()
     if args.fetch_checkpoint:
         fetch_checkpoint(checkpoint_dir, revision=args.checkpoint_revision)

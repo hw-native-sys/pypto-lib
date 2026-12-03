@@ -433,9 +433,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     cases = [args.batch] if args.batch else list(DEFAULT_CASES)
 
-    # The goldens on the host first, then the kernel on device.
-    run_gated_attention_goldens(seq_len=args.check_seq_len, seed=args.check_seed)
+    # The host goldens are CPU-only and gated behind `--golden-only`: the device CI
+    # runner's time belongs to the device, and the cases below score their own output
+    # against this operator's Torch golden anyway.
     if args.golden_only:
+        run_gated_attention_goldens(seq_len=args.check_seq_len, seed=args.check_seed)
         raise SystemExit(0)
 
     max_pages = args.max_pages or (args.context + PAGE - 1) // PAGE

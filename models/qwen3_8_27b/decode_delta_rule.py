@@ -67,12 +67,6 @@ DEFAULT_CASES = (1, 5)
 V_TILE = 64             # value rows of one head's state per inner step
 HEAD_TILE = 8           # head-states one task walks; see the table above
 COL_REP = 16            # replication width that makes a row-to-column turn legal
-# Persistent blocks each launch takes. Both are vector-only, so the a2a3 allocation's
-# 48 AIVs are the count. The recurrence runs `tokens * (H // head_tile)` tasks -- 96 at
-# a padded batch of 16, 768 at the batch `decode_projection.max_batch` allows -- and the
-# norm one per token; above the cap the blocks walk the rest by stride.
-WORKERS = 48
-
 LANES = D // V_TILE                     # inner steps per head-state
 # Arithmetic on module constants inside a jit body is parsed into an IR expression,
 # not folded to a Python number, and `pl.full` takes a number -- so the reciprocal
@@ -119,10 +113,17 @@ def build_kernel(head_tile: int = HEAD_TILE):
         kn_gm = pl.create_tensor([qk_rows, D], dtype=pl.FP32)
         decay_gm = pl.create_tensor([t_dim, H], dtype=pl.FP32)
         # One task per token: a token's HG q rows and HG k rows are contiguous, so each
-        # norm is a [HG, D] tile, and the token's whole gate row is [1, H].
-        with pl.spmd(pl.min(t_dim, WORKERS), name_hint="decode_qk_norm",
+        # norm is a [HG, D] tile, and the token's whole gate row is [1, H]. Vector-only,
+        # so the launch takes this allocation's AIVs rather than a baked-in count, and
+        # `get_block_num` reports the width it was actually given -- the `pl.min` when
+        # the tasks are fewer than the cores -- which is the stride that covers them all.
+        # Bound, not inline: a launch width holding a call fails codegen.
+        norm_blocks = pl.min(t_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        with pl.spmd(norm_blocks,
+                     name_hint="decode_qk_norm",
                      allow_early_resolve=EARLY_RESOLVE) as norm_tid:
-            for tn in pl.range(pl.tile.get_block_idx(), t_dim, WORKERS):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for tn in pl.range(pl.tile.get_block_idx(), t_dim, workers):
                 r0 = tn * HG
                 qt = pl.cast(q_rows[r0 : r0 + HG, 0:D], target_type=pl.FP32)
                 kt = pl.cast(k_rows[r0 : r0 + HG, 0:D], target_type=pl.FP32)
@@ -143,10 +144,17 @@ def build_kernel(head_tile: int = HEAD_TILE):
         state_2d = pl.reshape(
             state, [pl.tensor.dim(state, 0) * H * D, D])
         out_rows = pl.reshape(o, [t_dim, H * D])
+        # `tokens * (H // head_tile)` tasks -- 96 at a padded batch of 16, 768 at the
+        # batch `decode_projection.max_batch` allows. Vector-only again, so the same
+        # pair: the allocation's AIVs at the launch, its own width as the stride.
         rule_tasks = t_dim * head_tasks
-        with pl.spmd(pl.min(rule_tasks, WORKERS), name_hint="decode_delta_rule",
+        # Bound, not inline: a launch width holding a call fails codegen.
+        rule_blocks = pl.min(rule_tasks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        with pl.spmd(rule_blocks,
+                     name_hint="decode_delta_rule",
                      deps=[norm_tid], allow_early_resolve=EARLY_RESOLVE):
-            for task in pl.range(pl.tile.get_block_idx(), rule_tasks, WORKERS):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for task in pl.range(pl.tile.get_block_idx(), rule_tasks, workers):
                 t = task // head_tasks
                 h0 = (task % head_tasks) * head_tile
                 row = pl.cast(pl.read(state_rows, [t]), pl.INDEX)
@@ -612,9 +620,11 @@ if __name__ == "__main__":
     torch.set_num_threads(min(torch.get_num_threads(), 32))
     torch.backends.mkldnn.enabled = False
 
-    # The goldens on the host first, then the kernel on device.
-    run_delta_rule_goldens(args.steps)
+    # The host goldens are CPU-only and gated behind `--golden-only`: the device CI
+    # runner's time belongs to the device, and the cases below score their own output
+    # against this operator's Torch golden anyway.
     if args.golden_only:
+        run_delta_rule_goldens(args.steps)
         raise SystemExit(0)
 
     for tokens in cases:

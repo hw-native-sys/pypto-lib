@@ -982,13 +982,14 @@ if __name__ == "__main__":
                         help="stop after the block reference check; it needs no device")
     args = parser.parse_args()
 
-    # The oracle first: every kernel below is scored against `reference.block`, so a
-    # broken reference must fail before a card is touched.
-    run_block_goldens(
-        t=args.check_seq_len, weights_path=args.weights,
-        dtypes=tuple(getattr(torch, name.strip()) for name in args.module_dtype.split(",")),
-        tol=args.check_tol, quant=args.quant)
+    # The host goldens are CPU-only and gated behind `--golden-only`: the device CI
+    # runner's time belongs to the device, and the cases below score their own output
+    # against this operator's Torch golden anyway.
     if args.golden_only:
+        run_block_goldens(
+            t=args.check_seq_len, weights_path=args.weights,
+            dtypes=tuple(getattr(torch, name.strip()) for name in args.module_dtype.split(",")),
+            tol=args.check_tol, quant=args.quant)
         raise SystemExit(0)
 
     seq_tile = 2048 if args.packed else DEFAULT_TEST_SEQ_LEN

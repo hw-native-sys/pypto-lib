@@ -39,11 +39,10 @@ BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 # tiling
 TOK_TILE = 16           # tokens per block; 16 scalar scale writes fill one 64-byte line
-# Persistent blocks the fanned decode launch takes. The body is vector-only, so the a2a3
-# allocation's 48 AIVs are the count. One task is one token, so the count is the padded
-# decode batch, up to 128; above the cap the blocks walk the rest by stride. Each task
-# writes its own rows, so striding changes no result.
-TOKEN_WORKERS = 48
+# The fanned decode launch below is vector-only, so it takes this allocation's AIVs.
+# One task is one token, so the task count is the padded decode batch, up to 128; above
+# the launch's width the blocks walk the rest by stride, and each task writes its own
+# rows, so striding changes no result.
 LANES = 16              # amax lanes the decode form publishes; 16 FP32 is one 64-byte line
 
 # scheduling: see `rmsnorm.EARLY_RESOLVE`, which carries the note and the measurement
@@ -117,8 +116,6 @@ def build_fanned_kernel(m: int, inline: bool = False):
     **Bit-identical to the body above**: the same operations per token in the same order, with
     the amax reassociated from 8 lanes to 16, and a maximum is exact under any association.
     """
-    # A Python value: `min` inside a jit body is traced, not folded.
-    token_blocks = min(m, TOKEN_WORKERS)
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_attn_gate_quant_fanned(
         attended: pl.Tensor[[m, ATT_WIDTH], pl.BF16],
@@ -133,8 +130,12 @@ def build_fanned_kernel(m: int, inline: bool = False):
         q_heads = pl.reshape(act_q, [head_rows, D])
         part = pl.create_tensor([m, LANES], dtype=pl.FP32)
 
-        for blk in pl.spmd(token_blocks, name_hint="attn_gate_quant_token",
+        # Bound, not inline: a launch width holding a call fails codegen.
+        blocks = pl.min(m, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks,
+                           name_hint="attn_gate_quant_token",
                            allow_early_resolve=EARLY_RESOLVE):
+            token_blocks = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for r0 in pl.range(blk, m, token_blocks):
                 h0 = r0 * HQ
                 ones_h = pl.full([HQ, LANES], dtype=pl.FP32, value=1.0)

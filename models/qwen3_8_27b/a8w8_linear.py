@@ -47,7 +47,7 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
                  inline: bool = False, m_tile: int = M_TILE, n_tile: int = N_TILE,
                  k_tile: int = K_TILE, m_group: int = M_GROUP, n_group: int = N_GROUP,
                  row_off: int = 0, k_stagger: int = 0, ring_slots: int = 1,
-                 workers: int = 0):
+                 cluster_capped: bool = False):
     """The projection at one shape.
 
     One output tile is capped near 128x128 by the cube-to-vector crossing: the
@@ -65,10 +65,10 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
     `n_group` must be even. Two accumulators keep each crossing at one tile
     while the cube works a 128x256 region from a single L1 operand.
 
-    `workers` of zero gives every patch its own block, which is what the prefill callers
-    take. A positive `workers` makes that many persistent blocks stride through the patches
-    instead, so the patch stays the size the operand buffers want while the launch stays
-    inside the cube cores the allocation has.
+    By default every patch gets its own block, which is what the prefill callers take.
+    `cluster_capped` instead takes one block per cluster this allocation exposes and
+    strides those blocks through the patches, so the patch stays the size the operand
+    buffers want while the launch stays inside the cube cores the run actually has.
 
     `k_stagger` rotates each block's K start by its own block index, so the blocks
     resident on the 24 cube cores are not all asking for the same slice of the weight at
@@ -93,11 +93,8 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
                          f"{m_group}x{n_group}")
     if n_group % 2:
         raise ValueError(f"n_group={n_group} must be even: the inner loop pairs n-tiles")
-    if workers < 0:
-        raise ValueError(f"workers={workers} must be zero or a positive block count")
     mg, ng = mb // m_group, nb // n_group
     patches = mg * ng
-    blocks = min(patches, workers) if workers else patches
 
     @(pl.jit.inline if inline else pl.jit)
     def gdn_a8w8_linear(
@@ -112,11 +109,20 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
         # (pypto#2903). `local_slot_num` keeps that reserve at one slot while
         # `ring_slots` buys transport depth in GM, so the cube need not wait for
         # the vector to free a slot before pushing the next tile.
+        if cluster_capped:
+            # Bound, not inline: a launch width holding a call fails codegen.
+            blocks = pl.min(patches, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        else:
+            blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
                            optimizations=[pl.cross_core_slot(slot_num=ring_slots,
                                                              local_slot_num=1)],
                            allow_early_resolve=EARLY_RESOLVE):
-            for patch in pl.range(blk, patches, blocks):
+            if cluster_capped:
+                stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            else:
+                stride = patches
+            for patch in pl.range(blk, patches, stride):
                 pm = (patch % mg) * m_group
                 pn = (patch // mg) * n_group
                 for gm in pl.range(m_group):
