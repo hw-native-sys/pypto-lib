@@ -45,12 +45,12 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 from pypto.ir import DistributedConfig
 
-from config import FLASH as M, EP_WORLD_SIZE, MOE_TOKENS, RECV_MAX
+from config import FLASH as M, EP_WORLD_SIZE, EXPERT_LAYERS, EXPERT_SLOTS, MOE_TOKENS, RECV_MAX
 from hc_pre import hc_pre
 from hc_post import hc_post
 from gate import gate
 from expert_shared import expert_shared
-from expert_routed import RECV_TILE, expert_routed_tile
+from expert_routed import RECV_TILE, WEIGHT_ROWS, expert_routed_tile
 
 
 # model config
@@ -66,6 +66,11 @@ N_RANKS = EP_WORLD_SIZE
 N_EXPERTS_GLOBAL = M.n_routed_experts
 N_LOCAL = N_EXPERTS_GLOBAL // N_RANKS
 N_ROUTES = T * TOPK
+
+if EXPERT_SLOTS < 0:
+    raise ValueError("EXPERT_SLOTS must be non-negative")
+OFFLOAD = EXPERT_SLOTS > 0
+WAIT_EARLY = not OFFLOAD
 
 # dispatch lanes: recv_x / recv_aux rows are [expert, source, slot], flat row
 # e * RECV_MAX + src * MAX_PER_SRC + slot
@@ -156,6 +161,9 @@ def dispatch(
                 acc = acc + count
             pl.write(recv_count_out, [e, 0], acc)
 
+    if OFFLOAD:
+        counts_ready = pl.system.task_dummy(deps=[_meta_tid])
+
     # Push x / aux to each destination lane, one block per (destination rank, local-expert
     # group); each (dst, loc_e) lane belongs to one block, filled in token-major order.
     with pl.spmd(N_RANKS * PUSH_GROUPS, name_hint="dispatch_push", allow_early_resolve=True) as _push_tid:
@@ -210,7 +218,7 @@ def dispatch(
 
     with pl.at(
         level=pl.Level.CORE_GROUP, name_hint="dispatch_wait",
-        deps=[_push_tid], allow_early_resolve=True,
+        deps=[_push_tid], allow_early_resolve=WAIT_EARLY,
     ) as _wait_tid:
         # Anchor the blocking wait to the local routing producer.
         _idx_anchor = pl.read(indices, [0, 0])
@@ -245,9 +253,14 @@ def dispatch(
                 pl.write(recv_r_route_out, [e, out_col], pl.cast(gather_route, pl.INT32))
             b = b + n
 
-    return _push_tid
+    if OFFLOAD:
+        return _push_tid, counts_ready, _gather_tid
+    else:
+        return _push_tid
 
 
+# The resident loop stays in its original JIT function for byte-identical IR.
+# Offload unrolls a single planned expert at each route submission.
 @pl.jit.inline(auto_scope=False)
 def expert_routed_scatter(
     recv_x_out: pl.Tensor[[N_LOCAL, RECV_MAX, D], pl.INT8],
@@ -256,19 +269,23 @@ def expert_routed_scatter(
     recv_count_out: pl.Tensor[[N_LOCAL, 1], pl.INT32],
     recv_r_route_out: pl.Tensor[[N_LOCAL, RECV_MAX], pl.INT32],
     recv_meta_local: pl.Tensor[[N_RANKS, N_LOCAL], pl.INT32],
-    routed_w1: pl.Tensor[[N_LOCAL, MOE_INTER, D], pl.INT8, pl.NZ],
-    routed_w1_scale: pl.Tensor[[N_LOCAL, MOE_INTER], pl.FP32],
-    routed_w3: pl.Tensor[[N_LOCAL, MOE_INTER, D], pl.INT8, pl.NZ],
-    routed_w3_scale: pl.Tensor[[N_LOCAL, MOE_INTER], pl.FP32],
-    routed_w2: pl.Tensor[[N_LOCAL, D, MOE_INTER], pl.INT8, pl.NZ],
-    routed_w2_scale: pl.Tensor[[N_LOCAL, D], pl.FP32],
+    routed_w1: pl.Tensor[[WEIGHT_ROWS, MOE_INTER, D], pl.INT8, pl.NZ],
+    routed_w1_scale: pl.Tensor[[WEIGHT_ROWS, MOE_INTER], pl.FP32],
+    routed_w3: pl.Tensor[[WEIGHT_ROWS, MOE_INTER, D], pl.INT8, pl.NZ],
+    routed_w3_scale: pl.Tensor[[WEIGHT_ROWS, MOE_INTER], pl.FP32],
+    routed_w2: pl.Tensor[[WEIGHT_ROWS, D, MOE_INTER], pl.INT8, pl.NZ],
+    routed_w2_scale: pl.Tensor[[WEIGHT_ROWS, D], pl.FP32],
     routed_y_buf: pld.DistributedTensor[[T * TOPK, D], pl.BF16],
+    expert: pl.Scalar[pl.INDEX],
 ) -> pl.Scalar[pl.TASK_ID]:
     # Per receive tile: run the routed expert, then put each row back to its source rank at
     # its route offset. Rows are src-major; the running recv_meta_local prefix splits a tile
     # across sources.
-    expert_completion_tids = pl.array.create(N_LOCAL, pl.TASK_ID)
-    for local_e in pl.parallel(N_LOCAL):
+    if not OFFLOAD:
+        expert_completion_tids = pl.array.create(N_LOCAL, pl.TASK_ID)
+    for local_e in (pl.unroll(1) if OFFLOAD else pl.parallel(N_LOCAL)):
+        if OFFLOAD:
+            local_e = expert
         tile_completion_tids = pl.array.create(RECV_MAX // RECV_TILE, pl.TASK_ID)
         expert_rows = pl.cast(pl.read(recv_count_out, [local_e, 0]), pl.INDEX)
         expert_tiles = (expert_rows + RECV_TILE - 1) // RECV_TILE
@@ -304,9 +321,13 @@ def expert_routed_scatter(
                     source_begin = source_end
             tile_completion_tids[tile] = scatter_tid
         expert_tiles_done = pl.system.task_dummy(deps=[tile_completion_tids])
-        expert_completion_tids[local_e] = expert_tiles_done
-    scatter_done = pl.system.task_dummy(deps=[expert_completion_tids[local_e] for local_e in range(N_LOCAL)])
-    return scatter_done
+        if not OFFLOAD:
+            expert_completion_tids[local_e] = expert_tiles_done
+    if OFFLOAD:
+        return expert_tiles_done
+    else:
+        scatter_done = pl.system.task_dummy(deps=[expert_completion_tids[local_e] for local_e in range(N_LOCAL)])
+        return scatter_done
 
 
 @pl.jit.inline
@@ -320,11 +341,13 @@ def combine(
     moe_epoch: pl.Scalar[pl.INT32],
     scatter_done: pl.Scalar[pl.TASK_ID],
     dispatch_push_tid: pl.Scalar[pl.TASK_ID],
+    dispatch_gather_tid: pl.Scalar[pl.TASK_ID],
 ):
     # Publish one completion after every local tile scatter retires.
     with pl.at(
         level=pl.Level.CORE_GROUP, name_hint="combine_wait",
-        deps=[scatter_done, dispatch_push_tid],
+        # Empty expert sets have no FFN reader to order the receive gather.
+        deps=[scatter_done, dispatch_push_tid, dispatch_gather_tid] if OFFLOAD else [scatter_done, dispatch_push_tid],
     ) as _cwait_tid:
         for peer in pl.range(N_RANKS):
             if peer != my_rank:
@@ -353,6 +376,19 @@ def combine(
             ffn_out[t:t + 1, :] = pl.cast(acc, target_type=pl.BF16, mode="rint")
         else:
             ffn_out[t:t + 1, :] = sh[t:t + 1, :]
+
+
+if OFFLOAD:
+    if EXPERT_SLOTS < N_LOCAL:
+        raise ValueError(f"EXPERT_SLOTS must be at least {N_LOCAL} for one slot per local expert")
+    if EXPERT_LAYERS < M.num_hidden_layers:
+        raise ValueError(f"EXPERT_LAYERS must be at least {M.num_hidden_layers} for main-model offload")
+    from expert_cache import expert_cache_shape, make_decode_expert_supply
+
+    _plan_decode, _copy_expert_slot, _finish_slots = make_decode_expert_supply(
+        N_LOCAL, EXPERT_SLOTS, EXPERT_LAYERS, D, MOE_INTER,
+    )
+    _STATE_ROWS, _STATE_COLS = expert_cache_shape(EXPERT_SLOTS, EXPERT_LAYERS, N_LOCAL)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -406,9 +442,12 @@ def moe(
     x_norm_scale = pl.create_tensor([T, 1], dtype=pl.FP32, manual_dep=True)
     indices = pl.create_tensor([T, TOPK], dtype=pl.INT32)
     weights = pl.create_tensor([T, TOPK], dtype=pl.FP32)
+    if OFFLOAD:
+        # Keep empty offload ranks anchored to x_mixed and initializing x_norm_i8 without touching gate.py.
+        gate_tokens = pl.max(num_tokens, pl.cast(1, pl.INT32))
     gate(
         x_mixed, norm_w, gate_w, gate_bias,
-        layer_id, num_tokens, tid2eid, input_ids,
+        layer_id, gate_tokens if OFFLOAD else num_tokens, tid2eid, input_ids,
         x_norm_i8, x_norm_scale, indices, weights,
     )
 
@@ -426,21 +465,71 @@ def moe(
     recv_r_route_out = pl.create_tensor([N_LOCAL, RECV_MAX], dtype=pl.INT32, manual_dep=True)
     recv_count_out = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
     recv_meta_local = pl.create_tensor([N_RANKS, N_LOCAL], dtype=pl.INT32, manual_dep=True)
-    dispatch_push_tid = dispatch(
-        indices, x_norm_i8, x_norm_scale, weights,
-        recv_x_out, recv_scale_out, recv_w_out, recv_r_route_out, recv_count_out, recv_meta_local,
-        recv_meta, recv_x, recv_aux, arrived, data_arrived,
-        num_tokens, my_rank, moe_epoch,
-    )
+    if OFFLOAD:
+        dispatch_push_tid, counts_ready, dispatch_gather_tid = dispatch(
+            indices, x_norm_i8, x_norm_scale, weights,
+            recv_x_out, recv_scale_out, recv_w_out, recv_r_route_out, recv_count_out, recv_meta_local,
+            recv_meta, recv_x, recv_aux, arrived, data_arrived,
+            num_tokens, my_rank, moe_epoch,
+        )
+    else:
+        dispatch_push_tid = dispatch(
+            indices, x_norm_i8, x_norm_scale, weights,
+            recv_x_out, recv_scale_out, recv_w_out, recv_r_route_out, recv_count_out, recv_meta_local,
+            recv_meta, recv_x, recv_aux, arrived, data_arrived,
+            num_tokens, my_rank, moe_epoch,
+        )
 
     with pl.scope():
-        scatter_done = expert_routed_scatter(
-            recv_x_out, recv_scale_out, recv_w_out, recv_count_out,
-            recv_r_route_out, recv_meta_local,
-            routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
-            routed_w2, routed_w2_scale,
-            routed_y_buf,
-        )
+        if OFFLOAD:
+            # Keep these names stable. Serving promotes the local allocations by name and binds them
+            # to the worker's persistent slot pool and the cache state initialized by initial_expert_cache.
+            slot_w1 = pl.create_tensor([EXPERT_SLOTS, MOE_INTER, D], dtype=pl.INT8, layout=pl.NZ)
+            slot_w1_scale = pl.create_tensor([EXPERT_SLOTS, MOE_INTER], dtype=pl.FP32)
+            slot_w3 = pl.create_tensor([EXPERT_SLOTS, MOE_INTER, D], dtype=pl.INT8, layout=pl.NZ)
+            slot_w3_scale = pl.create_tensor([EXPERT_SLOTS, MOE_INTER], dtype=pl.FP32)
+            slot_w2 = pl.create_tensor([EXPERT_SLOTS, D, MOE_INTER], dtype=pl.INT8, layout=pl.NZ)
+            slot_w2_scale = pl.create_tensor([EXPERT_SLOTS, D], dtype=pl.FP32)
+            slot_state = pl.create_tensor([_STATE_ROWS, _STATE_COLS], dtype=pl.INT32)
+            active_experts = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
+            active_slots = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
+            plan_counts = pl.create_tensor([2], dtype=pl.INT32)
+            planned = _plan_decode(
+                recv_count_out, layer_id, counts_ready, slot_state, active_experts, active_slots, plan_counts,
+            )
+            hit_count = pl.cast(pl.read(plan_counts, [0]), pl.INDEX)
+            active_count = pl.cast(pl.read(plan_counts, [1]), pl.INDEX)
+            completed = pl.array.create(N_LOCAL, pl.TASK_ID)
+            for route in pl.range(active_count):
+                local_e = pl.cast(pl.read(active_experts, [route, 0]), pl.INDEX)
+                slot = pl.cast(pl.read(active_slots, [route, 0]), pl.INDEX)
+                w1 = slot_w1[slot : slot + 1, :, :]
+                s1 = slot_w1_scale[slot : slot + 1, :]
+                w3 = slot_w3[slot : slot + 1, :, :]
+                s3 = slot_w3_scale[slot : slot + 1, :]
+                w2 = slot_w2[slot : slot + 1, :, :]
+                s2 = slot_w2_scale[slot : slot + 1, :]
+                if route >= hit_count:
+                    _copy_expert_slot(
+                        local_e, planned,
+                        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                        w1, s1, w3, s3, w2, s2,
+                    )
+                expert_tiles_done = expert_routed_scatter(
+                    recv_x_out, recv_scale_out, recv_w_out, recv_count_out, recv_r_route_out, recv_meta_local,
+                    w1, s1, w3, s3, w2, s2, routed_y_buf, local_e,
+                )
+                completed[route] = expert_tiles_done
+            scatter_done = pl.system.task_dummy(deps=[planned, completed])
+            scatter_done = _finish_slots(slot_state, scatter_done)
+        else:
+            scatter_done = expert_routed_scatter(
+                recv_x_out, recv_scale_out, recv_w_out, recv_count_out,
+                recv_r_route_out, recv_meta_local,
+                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                routed_w2, routed_w2_scale,
+                routed_y_buf, 0,
+            )
 
         ffn_out = pl.create_tensor([T, D], dtype=pl.BF16)
         combine(
@@ -448,7 +537,7 @@ def moe(
             ffn_out,
             routed_y_buf, combine_arrived,
             num_tokens, my_rank, moe_epoch,
-            scatter_done, dispatch_push_tid,
+            scatter_done, dispatch_push_tid, dispatch_gather_tid if OFFLOAD else dispatch_push_tid,
         )
 
         hc_post(ffn_out, x_hc, post_ffn, comb_ffn, x_next)
