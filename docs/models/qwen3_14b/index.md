@@ -136,7 +136,13 @@ Graph compilation requires a PyPTO version containing the boundary alias and
 run-invariant resource-query fixes in [PyPTO #3560](https://github.com/hw-native-sys/pypto/pull/3560).
 The attention launch retains its full-cohort hard-syncall requirement.
 
-The default single-layer golden also checks KV writeback. Appended tokens use
+The default invocation runs the one/two-layer goldens, then a single one-layer
+full decode with the same B16 fixture and the independent layer-stack reference.
+The forward check compares the input-token embedding exactly, checks sampled
+IDs against the logits argmax, and requires zero sampled-ID padding. Each
+forward replay initializes outputs with NaNs or negative IDs before dispatch.
+
+The layer goldens also check KV writeback. Appended tokens use
 BF16 relative precision (`rtol=1/128`, no outliers); cache bytes outside the
 supplied slots must remain identical. Same-state forward replays retain the
 exact FP32 logits and token-ID checks described above.

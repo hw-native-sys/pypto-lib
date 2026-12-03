@@ -799,12 +799,14 @@ def _token_embed_inline(
 ) -> pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]:
     batch = pl.tensor.dim(sampled_ids, 0)
     for b in pl.parallel(batch):
+        sampled_row = sampled_ids[b : b + 1, 0:SAMPLED_IDS_PAD]
+        hidden_row = next_hidden[b : b + 1, 0:HIDDEN]
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="token_embed"):
-            token_id = pl.read(sampled_ids, [b, 0])
+            token_id = pl.read(sampled_row, [0, 0])
             token_row = pl.cast(token_id, target_type=pl.INDEX)
             for k0 in pl.range(0, HIDDEN, EMBED_HIDDEN_CHUNK):
-                hidden_chunk = pl.slice(embed_weight, [1, EMBED_HIDDEN_CHUNK], [token_row, k0])
-                next_hidden = pl.assemble(next_hidden, hidden_chunk, [b, k0])
+                hidden_chunk = embed_weight[token_row : token_row + 1, k0 : k0 + EMBED_HIDDEN_CHUNK]
+                hidden_row[0:1, k0 : k0 + EMBED_HIDDEN_CHUNK] = hidden_chunk
     return next_hidden
 
 
@@ -815,6 +817,8 @@ def _greedy_sample_inline(
 ) -> pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]:
     batch = pl.tensor.dim(logits, 0)
     for b in pl.parallel(batch):
+        logits_row = logits[b : b + 1, 0:VOCAB]
+        sampled_row = sampled_ids[b : b + 1, 0:SAMPLED_IDS_PAD]
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="greedy_sample"):
             # Page Attention uses explicit scratch MemRefs, which intentionally
             # skips module-wide PlanMemory.  Use the tile reduction form with
@@ -832,8 +836,8 @@ def _greedy_sample_inline(
             for c in pl.range(SAMPLE_REAL_NUM_VOCAB_CHUNKS):
                 c0 = c * SAMPLE_VOCAB_CHUNK
                 local_scores = pl.load(
-                    logits,
-                    [b, c0],
+                    logits_row,
+                    [0, c0],
                     [1, SAMPLE_VOCAB_CHUNK],
                     target_memory=pl.MemorySpace.Vec,
                 )
@@ -864,8 +868,8 @@ def _greedy_sample_inline(
             chunk_base = chunk_i32 * pl.cast(SAMPLE_VOCAB_CHUNK, target_type=pl.INT32)
             chunk_base_idx = pl.cast(chunk_base, target_type=pl.INDEX)
             winning_logits = pl.load(
-                logits,
-                [pl.cast(b, pl.INDEX), chunk_base_idx],
+                logits_row,
+                [0, chunk_base_idx],
                 [1, SAMPLE_VOCAB_CHUNK],
                 target_memory=pl.MemorySpace.Vec,
             )
@@ -895,7 +899,7 @@ def _greedy_sample_inline(
                 token_id = pl.cast(0, pl.INT32)
             token_out = pl.tile.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
             pl.tile.write(token_out, [0, 0], token_id)
-            pl.store(token_out, [b, 0], sampled_ids)
+            pl.store(token_out, [0, 0], sampled_row)
     return sampled_ids
 
 
@@ -1528,14 +1532,7 @@ def _layer_graph_context():
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# On-the-fly random fixtures and Torch goldens for one/two-layer validation.
-#
-# The default `-p a2a3 -d N` run builds a deterministic RANDOM fixture, computes
-# the golden with `golden_decode_layer` (a torch reference mirroring the kernel's
-# math AND its bf16 cast points), runs one and two decode_fwd_layers
-# (hidden -> hidden, no LM head) on device through the
-# `golden/` harness (golden.run), and validates the device output against the
-# golden — no pre-generated data files needed.
+# Random fixtures for one/two-layer goldens and one-layer full-decode validation.
 #
 # Fixture scales are chosen so the (unnormalized) residual-stream output stays
 # O(1) and attention is well conditioned: large output magnitudes make the bf16
@@ -1814,7 +1811,8 @@ def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetit
     """Restore KV, validate each replay and retain observations for independent reference checks."""
     caches = [call_args[INPUT_NAMES.index(name) - 1] for name in ("k_cache", "v_cache")]
     snapshots = [cache.clone() for cache in caches]
-    logits, _, _, sampled_ids, next_hidden = call_args[-5:]
+    logits, embed_weight, sampled_ids_in, sampled_ids, next_hidden = call_args[-5:]
+    expected_hidden = embed_weight[sampled_ids_in[:, 0].long()].detach().cpu()
     observations = []
     changed_logits = 0
     changed_ids = 0
@@ -1826,6 +1824,10 @@ def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetit
             sampled_ids.fill_(-1)
             next_hidden.fill_(float("nan"))
             compiled(*call_args, config=config)
+            if not torch.equal(next_hidden.detach().cpu(), expected_hidden):
+                raise AssertionError(f"decode replay {replay + 1}: token embedding differs from input IDs")
+            if torch.count_nonzero(sampled_ids[:, 1:]).item():
+                raise AssertionError(f"decode replay {replay + 1}: sampled-ID padding is not zero")
             current_logits = logits.detach().cpu().contiguous().clone()
             current_ids = sampled_ids.detach().cpu().contiguous().clone()
             expected_logits, expected_ids = observations[0] if observations else (current_logits, current_ids)
@@ -1932,7 +1934,7 @@ if __name__ == "__main__":
         default=False,
         help="validate the fused decode_fwd (N stacked layers + on-device LM head "
         "-> logits) against a host chain reference, instead of the default "
-        "single-layer golden test.",
+        "layer goldens and one-layer full-decode validation.",
     )
     parser.add_argument("--fwd-layers", type=int, default=4, help="layer count N for --validate-fwd")
     parser.add_argument(
@@ -2006,8 +2008,7 @@ if __name__ == "__main__":
 
     set_backend_type(_backend_type(args.backend_type))
 
-    # The default golden drives a one-layer decode_fwd_layers chunk.  The smoke
-    # instead traces the production dynamic decode_fwd entry for one layer.
+    # Initial layer bounds for the default goldens and production-entry smoke.
     # Both loop bounds are Python globals read at trace time, so bind them before
     # either entry can compile.
     _CHUNK_NLAYERS = 1
@@ -2033,6 +2034,7 @@ if __name__ == "__main__":
 
     # ── Default single-layer unit test: RANDOM inputs, on-the-fly torch golden,
     # on-device run + compare, all through the golden/ harness. ──
+    default_forward_inputs = None
     if not args.validate_fwd:
         from golden import ratio_allclose, run
 
@@ -2101,11 +2103,19 @@ if __name__ == "__main__":
                 if result.error:
                     print(result.error)
                 raise SystemExit(1)
-        raise SystemExit(0)
+        # One-layer full decode reuses the original B16 fixture.
+        default_forward_inputs = [inputs[name] for name in INPUT_NAMES]
+        args.validate_fwd = True
+        args.fwd_layers = 1
+        args.batch = BATCH_PAD
+        args.decode_steps = 1
+        args.repeat_runs = 1
 
     # ── --validate-fwd: pre-generated stacked-fwd inputs from --data-dir. ──
     data_input_dir = args.data_dir / "in"
-    if data_input_dir.is_dir():
+    if default_forward_inputs is not None:
+        inputs = default_forward_inputs
+    elif data_input_dir.is_dir():
         inputs = load_inputs(data_input_dir)
     else:
         # Generate the fixture at the requested public batch: above BATCH_PAD the
