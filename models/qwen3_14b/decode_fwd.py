@@ -28,8 +28,10 @@ boundaries and model-defined compute boundaries.
 
 import argparse
 import os
+import sys
 from contextlib import nullcontext
 from pathlib import Path
+from typing import NoReturn
 
 import pypto.language as pl
 import torch
@@ -1876,7 +1878,17 @@ def _compare_feedback_ids(actual, expected, *, actual_outputs, expected_outputs,
 
 def _validate_composed_feedback(config, seed: int) -> None:
     """Run the production sampling-to-mirror path through the device-aware harness."""
+    from pypto.ir import DistributedConfig
+
     from golden import TensorSpec, ratio_allclose, run
+
+    run_config = dict(config)
+    if run_config.get("distributed_config") is None:
+        device_id = 0 if run_config.get("device_id") is None else run_config["device_id"]
+        run_config["distributed_config"] = DistributedConfig(
+            device_ids=[device_id],
+            num_sub_workers=0,
+        )
 
     inputs = random_inputs(seed=seed, batch=1, seq_lens_values=[1])
     inputs.pop("hidden_states")
@@ -1899,7 +1911,7 @@ def _validate_composed_feedback(config, seed: int) -> None:
     for replay in range(2):
         with _layer_graph_context():
             result = run(
-                fn=_feedback_validation_host, specs=specs, golden_fn=_golden_decode_feedback, config=config,
+                fn=_feedback_validation_host, specs=specs, golden_fn=_golden_decode_feedback, config=run_config,
                 runtime_dir=work_dir, rtol=5e-2, atol=5e-2,
                 compare_fn={
                     "out": ratio_allclose(atol=5e-2, rtol=5e-2, max_error_ratio=0.0),
@@ -1958,10 +1970,26 @@ def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetit
     return observations
 
 
-if __name__ == "__main__":
-    import subprocess
-    import sys
+def _exec_clean(command: list[str]) -> NoReturn:
+    sys.stdout.flush()
+    sys.stderr.flush()
 
+    try:
+        fd_names = os.listdir("/proc/self/fd")
+    except OSError:
+        fd_names = []
+    for fd_name in fd_names:
+        try:
+            fd = int(fd_name)
+            if fd > 2:
+                os.set_inheritable(fd, False)
+        except (OSError, ValueError):
+            continue
+
+    os.execv(sys.executable, command)
+
+
+if __name__ == "__main__":
     # The `golden/` harness lives at the repo root, which is not on sys.path when
     # this script is launched directly (only its own dir is). CI sets PYTHONPATH to
     # the repo root, so this insert is the standalone-run fallback.
@@ -2258,16 +2286,13 @@ if __name__ == "__main__":
                 if result.error:
                     print(result.error)
                 raise SystemExit(1)
-        # Start the L3 worker in a fresh process to avoid forking with live L2 CANN state
-        # on a2a3 (hw-native-sys/simpler#3434).
+        # Replace the L2 process and release its CANN state before L3 opens the same device.
+        # This avoids forking the L3 worker with live L2 CANN state on a2a3 (hw-native-sys/simpler#3434).
         command = [
             sys.executable, "-u", str(Path(__file__).resolve()), "--validate-feedback",
             "-p", args.backend_type, "-d", str(args.device), "--seed", str(args.seed),
         ]
-        completed = subprocess.run(command, check=False)
-        if completed.returncode:
-            raise SystemExit(completed.returncode)
-        raise SystemExit(0)
+        _exec_clean(command)
 
     # ── --validate-fwd: pre-generated stacked-fwd inputs from --data-dir. ──
     data_input_dir = args.data_dir / "in"
