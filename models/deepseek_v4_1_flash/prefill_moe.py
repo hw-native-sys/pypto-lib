@@ -531,10 +531,10 @@ def make_prefill_moe(local_experts):
         with pl.scope():
             sublayer = pl.create_tensor([t, D], dtype=pl.BF16)
             indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-            weights = pl.create_tensor([t, TOPK], dtype=pl.FP32)
+            weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
             route_tokens(
                 ffn_input, gate_weight, correction_bias, num_tokens,
-                indices, weights, n_experts=experts, topk=TOPK,
+                indices, weights, n_experts=experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
             )
 
             round_ready = fused_experts(
