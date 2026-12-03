@@ -151,6 +151,13 @@ inputs once at upload. Regenerate resident weights when upgrading a caller
 that supplied the older CANN ZN/DN buffers. Split expert operators retain
 their existing layout.
 
+Activation publication and the expert kernel must come from the same build.
+For small decode workloads, publication clears the local receive counts and
+signals peers using the existing rank-barrier epoch. The expert kernel waits
+for those arrivals before sending route metadata. It delays the shared down
+projection only when at least two waves of routed gate/up tiles can run in
+the meantime. Ranks with no routed work still complete the shared expert.
+
 The DSpark `--packed-routed-weights` switch selects the compiled parameter
 shape. Both parameter shapes use the same resident MegaMoE weight bytes.
 Recompile old MegaMoE artifacts before replaying them with this upload path.
