@@ -740,17 +740,17 @@ def indexer_test(
     inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
     inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
     inner_norm_w: pl.Tensor[[INNER_HEAD_DIM], pl.BF16],
-    idx_kv_cache: pl.InOut[
-        pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, IDX_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]
-    ],
-    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, IDX_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
     idx_block_table: pl.Tensor[[B, IDX_CACHE_MAX_BLOCKS], pl.INT32],
-    score: pl.Out[pl.Tensor[[B, S, SCORE_LEN], pl.FP32]],
-    topk_idxs: pl.Out[pl.Tensor[[B, S, SCORE_LEN], pl.INT32]],
     position_ids: pl.Tensor[[B, S], pl.INT32],
     idx_slot_mapping: pl.Tensor[[B, S], pl.INT64],
     inner_state_slot_mapping: pl.Tensor[[B, S], pl.INT64],
     kv_seq_lens: pl.Tensor[[B], pl.INT32],
+    idx_kv_cache: pl.InOut[
+        pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, IDX_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]
+    ],
+    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, IDX_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
+    score: pl.Out[pl.Tensor[[B, S, SCORE_LEN], pl.FP32]],
+    topk_idxs: pl.Out[pl.Tensor[[B, S, SCORE_LEN], pl.INT32]],
     offset: pl.Scalar[pl.INT32],
 ):
     late_dep = pl.system.task_dummy(deps=[])
@@ -796,7 +796,7 @@ def indexer_test(
         rope_swap_idx_t,
         pl.cast(1, pl.INT32),
     )
-    return (score, idx_kv_cache, idx_kv_scale, topk_idxs)
+    return idx_kv_cache, idx_kv_scale, score, topk_idxs
 
 
 def gen_shared_weight(shape, dequant_std, chan_cv):
@@ -1209,6 +1209,21 @@ def build_tensor_specs(start_pos=None):
             init_value=init_inner_norm_w,
         ),
         TensorSpec(
+            "idx_block_table",
+            [B, IDX_CACHE_MAX_BLOCKS],
+            torch.int32,
+            init_value=init_idx_block_table,
+        ),
+        TensorSpec("position_ids", [B, S], torch.int32, init_value=init_position_ids),
+        TensorSpec("idx_slot_mapping", [B, S], torch.int64, init_value=init_idx_slot_mapping),
+        TensorSpec(
+            "inner_state_slot_mapping",
+            [B, S],
+            torch.int64,
+            init_value=init_inner_state_slot_mapping,
+        ),
+        TensorSpec("kv_seq_lens", [B], torch.int32, init_value=init_kv_seq_lens),
+        TensorSpec(
             "idx_kv_cache",
             [IDX_CACHE_BLOCK_NUM, IDX_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM],
             torch.int8,
@@ -1220,24 +1235,9 @@ def build_tensor_specs(start_pos=None):
             torch.float32,
             init_value=lambda: idx_kv_sc,
         ),
-        TensorSpec(
-            "idx_block_table",
-            [B, IDX_CACHE_MAX_BLOCKS],
-            torch.int32,
-            init_value=init_idx_block_table,
-        ),
         # Outputs are fixed to SCORE_LEN; positions past cache_len are -inf for score and -1 for topk_idxs.
         TensorSpec("score", [B, S, SCORE_LEN], torch.float32),
         TensorSpec("topk_idxs", [B, S, SCORE_LEN], torch.int32),
-        TensorSpec("position_ids", [B, S], torch.int32, init_value=init_position_ids),
-        TensorSpec("idx_slot_mapping", [B, S], torch.int64, init_value=init_idx_slot_mapping),
-        TensorSpec(
-            "inner_state_slot_mapping",
-            [B, S],
-            torch.int64,
-            init_value=init_inner_state_slot_mapping,
-        ),
-        TensorSpec("kv_seq_lens", [B], torch.int32, init_value=init_kv_seq_lens),
         ScalarSpec("offset", torch.int32, OFFSET),
     ]
 

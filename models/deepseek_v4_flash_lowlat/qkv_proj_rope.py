@@ -575,7 +575,7 @@ def qkv_proj_rope_test(
         late_dep,
         TEST_Q_HEAD_BASE, Q_HEADS_LOCAL, q_rope_cos_il, q_rope_sin_signed, q_rope_swap_idx,
     )
-    return q
+    return q, kv, qr, qr_scale
 
 
 def golden_qkv_proj_rope(tensors):
