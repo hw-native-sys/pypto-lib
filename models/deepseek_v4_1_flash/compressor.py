@@ -438,6 +438,8 @@ def _pool_normalize(
     output = pl.create_tile([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     rotated = pl.create_tile([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
+        # Order any preceding TMOV/vector stores into pk/ps before loading them.
+        pl.reg.mem_bar("VST_VLD")
         full = pl.reg.full_mask(lanes=64)
         for chunk in pl.hardware_loop(8):
             a = pl.reg.load(ps, chunk * 64, lanes=64)
@@ -530,6 +532,8 @@ def _rotate_quantize(
     factors = pl.create_tile([64], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     scale_storage = pl.create_tile([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
+        # Order the preceding _pool_normalize stores into raw before loading the RoPE tail.
+        pl.reg.mem_bar("VST_VLD")
         full = pl.reg.full_mask(lanes=64)
         lower = pl.reg.active_mask(32, lanes=64)
         lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)

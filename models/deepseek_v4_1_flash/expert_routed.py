@@ -84,6 +84,7 @@ H_SCALE = MOE_INTER // MX_GROUP
 ROUTED_DEQUANT_STD = {"w1": 2.47e-2, "w2": 2.44e-2, "w3": 2.46e-2}
 
 # tiling
+MOE_CUBE_READY = 14
 RECV_ROW_TILE = 16
 RECV_SCALE_TMP_TILE = ((64 + K_SCALE + 31) // 32) * 32
 GATHER_WORKER_TILE = 48
@@ -708,6 +709,9 @@ def routed_w13_nz_cube(
     pl.func_attr({'split_aiv': True})
     weight_ring = pl.system.reserve_buffer(name='w13_weight_ring', size=fifo_bytes)
     pl.system.aic_initialize_pipe(v2c_consumer_buf=weight_ring, dir_mask=2, slot_size=W13_FIFO_SLOT_BYTES, slot_num=fifo_slots, id=0)
+    # Cube owns L1 now; grant both Vector lanes their initial V2C FIFO slots.
+    pl.system.set_intra_block(MOE_CUBE_READY, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
+    pl.system.set_intra_block(MOE_CUBE_READY + 16, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
     if not MX_UNIT_FLAGS:
@@ -832,6 +836,8 @@ def routed_w13_nz_vector(
     lane = pl.tile.get_subblock_idx()
     peer_ring = pl.system.import_peer_buffer(name='w13_weight_ring', peer_func='routed_w13_nz_cube')
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=peer_ring, dir_mask=2, slot_size=W13_FIFO_SLOT_BYTES, slot_num=fifo_slots, id=0)
+    # Gate only PIPE_MTE3 so Vector weight DMA and unpack overlap while Cube finishes prior work.
+    pl.system.wait_intra_block(MOE_CUBE_READY, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
     route_flat = pl.tensor.view(route_weights, [1, experts * stride], layout=pl.ND)
     compact_flat = pl.tensor.view(compact_weights, [1, compact_weights.shape[0]], layout=pl.ND)
     core = pl.tile.get_block_idx()
@@ -1065,6 +1071,9 @@ def routed_w2_nz_cube(
     pl.func_attr({'split_aiv': True})
     weight_ring = pl.system.reserve_buffer(name='w2_weight_ring', size=262144)
     pl.system.aic_initialize_pipe(v2c_consumer_buf=weight_ring, dir_mask=2, slot_size=65536, slot_num=4, id=0)
+    # Cube owns L1 now; grant both Vector lanes their initial V2C FIFO slots.
+    pl.system.set_intra_block(MOE_CUBE_READY, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
+    pl.system.set_intra_block(MOE_CUBE_READY + 16, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
     if not MX_UNIT_FLAGS:
@@ -1159,6 +1168,8 @@ def routed_w2_nz_vector(
     lane = pl.tile.get_subblock_idx()
     peer_ring = pl.system.import_peer_buffer(name='w2_weight_ring', peer_func='routed_w2_nz_cube')
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=peer_ring, dir_mask=2, slot_size=65536, slot_num=4, id=0)
+    # Gate only PIPE_MTE3 so Vector weight DMA and unpack overlap while Cube finishes prior work.
+    pl.system.wait_intra_block(MOE_CUBE_READY, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
     core = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
     work_base = 0
