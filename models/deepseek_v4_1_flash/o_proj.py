@@ -42,6 +42,7 @@ O_B_SCALE_COLS = LOCAL_O_WIDTH // MX_GROUP
 
 O_GROUP_ROWS = pl.dynamic("O_GROUP_ROWS")
 O_PAD_ROWS = pl.dynamic("O_PAD_ROWS")
+O_SCALE_ROWS = pl.dynamic("O_SCALE_ROWS")
 
 # tiling
 O_A_N_TILE = 256
@@ -143,12 +144,23 @@ def _requantize_o_a_panel(
     return quantized, scale
 
 
-@pl.jit.inline
-def _oa_scale_column(channel: pl.Scalar[pl.INDEX]):
-    # Row-major attention scales are ordered by fragment, head, then group of 32 channels.
-    head = channel // HEAD_DIM
-    within_head = channel % HEAD_DIM
-    return (within_head // O_A_K_TILE * LOCAL_H + head) * (O_A_K_TILE // 32) + within_head % O_A_K_TILE // 32
+@pl.jit.inline(auto_scope=False)
+def _load_oa_scales(pairs: pl.Tensor, group: pl.Scalar[pl.INDEX], row: pl.Scalar[pl.INDEX],
+                    tile_m: pl.constexpr):
+    # ND -> NZ on [K/64, M] int16 produces [M/16, K/64, 16, 2] bytes,
+    # exactly the MX_A_ZZ panel consumed by the matrix unit.
+    valid = pl.max(0, pl.min(tile_m, pl.tensor.dim(pairs, 1) - row))
+    packed: pl.Tile[[O_GROUP_IN // 64, tile_m], pl.INT16, pl.MemRef("oa_pairs"), pl.Mem.Mat] = pl.load(
+        pairs, [group * (O_GROUP_IN // 64), row], [O_GROUP_IN // 64, tile_m],
+        valid_shape=[O_GROUP_IN // 64, valid], target_memory=pl.Mem.Mat,
+    )
+    # Keep the load live when the mixed kernel reads its L1 allocation through the MX alias.
+    pl.tile.set_validshape(packed, O_GROUP_IN // 64, tile_m)
+    scales: pl.Tile[[tile_m, O_GROUP_IN // 32], pl.FP8E8M0, pl.MemRef("oa_pairs"), pl.Mem.Mat,
+                    pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create(
+        [tile_m, O_GROUP_IN // 32], pl.FP8E8M0, target_memory=pl.Mem.Mat,
+    )
+    return scales
 
 
 @pl.jit.inline(auto_scope=False)
@@ -169,7 +181,6 @@ def _o_proj_a_mixed(
 ):
     scales = pl.reshape(output_scale, [pl.tensor.dim(output, 0) // 16, output_width // 2])
     # Each packed scale band holds 16 rows or columns and 128 E8M0 codes per row or column.
-    raw_a = pl.tensor.view(activation_scale, [padded_rows, LOCAL_H * (HEAD_DIM // 32)], layout=pl.MX_A_ND)
     raw_b = pl.reshape(weight_scale, [output_width // 16, 2048])
     w: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = weight[:, :, :]
     panels = output_width // n_tile
@@ -186,21 +197,17 @@ def _o_proj_a_mixed(
                 cube_col = cube_nb * n_tile
                 acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
                 # Preload the first K256 panel.
-                a = pl.load(payload, [cube_row, cube_group * O_GROUP_IN], [row_tile, (2 * k_tile)], target_memory=pl.Mem.Mat)
-                # Keep the valid height runtime-dynamic even for constant active_rows (PTOAS#1803).
-                scale_rows = pl.max(0, pl.min(row_tile, active_rows - cube_row)) - pl.cast(worker < 0, pl.INDEX)
+                live_rows = pl.max(0, pl.min(row_tile, active_rows - cube_row))
+                a_loaded = pl.load(payload, [cube_row, cube_group * O_GROUP_IN], [row_tile, (2 * k_tile)], valid_shape=[live_rows, 2 * k_tile], target_memory=pl.Mem.Mat)
+                a = pl.set_validshape(a_loaded, row_tile, 2 * k_tile)
+                a_scales = _load_oa_scales(activation_scale, cube_group, cube_row, row_tile)
                 weight_panel = pl.load(w, [cube_group, 0, cube_col], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 b = pl.reshape(weight_panel, [(2 * k_tile), n_tile])
                 b_band = (cube_group * O_LORA + cube_col) // 16
-                # Gather each K128 scale fragment into its flat L1 slot and mark its valid extent.
-                a_buf_lo: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, _oa_scale_column(cube_group * O_GROUP_IN)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
-                a_lo = a_buf_lo
                 b_buf_lo: pl.Tile[[n_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[0], pl.Mem.Mat] = pl.tile.create([n_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat, flat_layout=True)
                 b_dst_lo = pl.tile.reshape(b_buf_lo, [n_tile // 16, (16 * k_tile // 32)])
                 b_dst_lo = pl.tile.gather_row(b_dst_lo, raw_b, [0, 0], [b_band, 0], [n_tile // 16, (16 * k_tile // 32)])
                 pl.tile.set_validshape(b_dst_lo, n_tile // 16, (16 * k_tile // 32))
-                a_buf_hi: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, _oa_scale_column(cube_group * O_GROUP_IN + k_tile)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
-                a_hi = a_buf_hi
                 b_buf_hi: pl.Tile[[n_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[1], pl.Mem.Mat] = pl.tile.create([n_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat, flat_layout=True)
                 b_dst_hi = pl.tile.reshape(b_buf_hi, [n_tile // 16, (16 * k_tile // 32)])
                 b_dst_hi = pl.tile.gather_row(b_dst_hi, raw_b, [0, 0], [b_band, (16 * k_tile // 32)], [n_tile // 16, (16 * k_tile // 32)])
@@ -211,63 +218,40 @@ def _o_proj_a_mixed(
                     next_slot = (step + 1) % 2
                     a_next = a
                     b_next = b
-                    a_lo_next = a_lo
-                    a_hi_next = a_hi
                     # Refill the alternate L1 slot after its last MTE1 read.
                     if step + 1 < O_GROUP_IN // (2 * k_tile):
                         if step >= 1:
                             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, next_slot, core_type=pl.KernelType.AIC)
                         next_k = (step + 1) * (2 * k_tile)
                         scale_byte = (step + 1) * k_tile
-                        a_next = pl.load(payload, [cube_row, cube_group * O_GROUP_IN + next_k], [row_tile, (2 * k_tile)], target_memory=pl.Mem.Mat)
+                        a_next_loaded = pl.load(payload, [cube_row, cube_group * O_GROUP_IN + next_k], [row_tile, (2 * k_tile)], valid_shape=[live_rows, 2 * k_tile], target_memory=pl.Mem.Mat)
+                        a_next = pl.set_validshape(a_next_loaded, row_tile, 2 * k_tile)
                         weight_panel_next = pl.load(w, [cube_group, next_k, cube_col], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                         b_next = pl.reshape(weight_panel_next, [(2 * k_tile), n_tile])
-                        a_buf_lo_next: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2 * next_slot], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, _oa_scale_column(cube_group * O_GROUP_IN + next_k)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
-                        a_lo_next = a_buf_lo_next
                         b_buf_lo_next: pl.Tile[[n_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[2 * next_slot], pl.Mem.Mat] = pl.tile.create([n_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat, flat_layout=True)
                         b_dst_lo_next = pl.tile.reshape(b_buf_lo_next, [n_tile // 16, (16 * k_tile // 32)])
                         b_dst_lo_next = pl.tile.gather_row(b_dst_lo_next, raw_b, [0, 0], [b_band, scale_byte], [n_tile // 16, (16 * k_tile // 32)])
                         pl.tile.set_validshape(b_dst_lo_next, n_tile // 16, (16 * k_tile // 32))
-                        a_buf_hi_next: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2 * next_slot + 1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(raw_a, [cube_row, _oa_scale_column(cube_group * O_GROUP_IN + next_k + k_tile)], [row_tile, (k_tile // 32)], valid_shape=[scale_rows, (k_tile // 32)], target_memory=pl.Mem.Mat)
-                        a_hi_next = a_buf_hi_next
                         b_buf_hi_next: pl.Tile[[n_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[2 * next_slot + 1], pl.Mem.Mat] = pl.tile.create([n_tile // 16, (16 * k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat, flat_layout=True)
                         b_dst_hi_next = pl.tile.reshape(b_buf_hi_next, [n_tile // 16, (16 * k_tile // 32)])
                         b_dst_hi_next = pl.tile.gather_row(b_dst_hi_next, raw_b, [0, 0], [b_band, scale_byte + (16 * k_tile // 32)], [n_tile // 16, (16 * k_tile // 32)])
                         pl.tile.set_validshape(b_dst_hi_next, n_tile // 16, (16 * k_tile // 32))
                         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, next_slot, core_type=pl.KernelType.AIC)
                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, panel_slot, core_type=pl.KernelType.AIC)
-                    # Stage both K128 operand sets before their two matrix operations.
+                    # Consume each K128 scale slice before extracting the next one.
                     if step > 0:
                         pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
                     left_lo: pl.Tile[[row_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(a, 0, 0, [row_tile, k_tile], target_memory=pl.Mem.Left)
                     right_lo: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b, 0, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
                     # Read each L1 slot through its fixed A or B MX layout.
-                    left_scale_lo = pl.tile.move(a_lo, target_memory=pl.Mem.LeftScale)
+                    left_scale_lo = pl.tile.extract(a_scales, 0, (step * 2) * (k_tile // 32), [row_tile, k_tile // 32], target_memory=pl.Mem.LeftScale)
                     if panel_slot == 0:
-                        a_scale_lo: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([row_tile, (k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat)
                         b_scale_lo: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([(k_tile // 32), n_tile], pl.FP8E8M0, target_memory=pl.Mem.Mat)
                         right_scale_lo = pl.tile.move(b_scale_lo, target_memory=pl.Mem.RightScale)
                     else:
-                        a_scale_lo: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[2], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([row_tile, (k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat)
                         b_scale_lo: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[2], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([(k_tile // 32), n_tile], pl.FP8E8M0, target_memory=pl.Mem.Mat)
                         right_scale_lo = pl.tile.move(b_scale_lo, target_memory=pl.Mem.RightScale)
                     pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                    if step > 0:
-                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                    left_hi: pl.Tile[[row_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(a, 0, k_tile, [row_tile, k_tile], target_memory=pl.Mem.Left)
-                    right_hi: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b, k_tile, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
-                    left_scale_hi = pl.tile.move(a_hi, target_memory=pl.Mem.LeftScale)
-                    if panel_slot == 0:
-                        a_scale_hi: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([row_tile, (k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                        b_scale_hi: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([(k_tile // 32), n_tile], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                        right_scale_hi = pl.tile.move(b_scale_hi, target_memory=pl.Mem.RightScale)
-                    else:
-                        a_scale_hi: pl.Tile[[row_tile, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_sa", slots=4)[3], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([row_tile, (k_tile // 32)], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                        b_scale_hi: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[3], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([(k_tile // 32), n_tile], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                        right_scale_hi = pl.tile.move(b_scale_hi, target_memory=pl.Mem.RightScale)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                    if step + 2 < O_GROUP_IN // (2 * k_tile):
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, panel_slot, core_type=pl.KernelType.AIC)
                     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
                     if step == 0:
                         acc = pl.matmul_mx(left_lo, left_scale_lo, right_lo, right_scale_lo)
@@ -275,14 +259,26 @@ def _o_proj_a_mixed(
                         acc = pl.matmul_mx_acc(acc, left_lo, left_scale_lo, right_lo, right_scale_lo)
                     if step + 1 < O_GROUP_IN // (2 * k_tile):
                         pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+                    if step > 0:
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+                    left_hi: pl.Tile[[row_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(a, 0, k_tile, [row_tile, k_tile], target_memory=pl.Mem.Left)
+                    right_hi: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b, k_tile, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
+                    left_scale_hi = pl.tile.extract(a_scales, 0, (step * 2 + 1) * (k_tile // 32), [row_tile, k_tile // 32], target_memory=pl.Mem.LeftScale)
+                    if panel_slot == 0:
+                        b_scale_hi: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([(k_tile // 32), n_tile], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                        right_scale_hi = pl.tile.move(b_scale_hi, target_memory=pl.Mem.RightScale)
+                    else:
+                        b_scale_hi: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_sb", slots=4)[3], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([(k_tile // 32), n_tile], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                        right_scale_hi = pl.tile.move(b_scale_hi, target_memory=pl.Mem.RightScale)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+                    if step + 2 < O_GROUP_IN // (2 * k_tile):
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, panel_slot, core_type=pl.KernelType.AIC)
                     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
                     acc = pl.matmul_mx_acc(acc, left_hi, left_scale_hi, right_hi, right_scale_hi)
                     if step + 1 < O_GROUP_IN // (2 * k_tile):
                         pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
                     a = a_next
                     b = b_next
-                    a_lo = a_lo_next
-                    a_hi = a_hi_next
                 # Publish the completed accumulator to the two quantization lanes.
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
@@ -334,7 +330,6 @@ def _oa_prefill_cube(
     peer = pl.import_peer_buffer(name="oa_acc", peer_func="_oa_prefill_vec")
     pl.aic_initialize_pipe(c2v_consumer_buf=peer, dir_mask=1, slot_size=pipe_bytes, slot_num=1)
     # Hold one packed MX_B scale panel across all row blocks of its column panel.
-    packed_a = pl.tensor.view(activation_scale, [padded_rows, LOCAL_H * (HEAD_DIM // 32)], layout=pl.MX_A_ND)
     packed_b = pl.tensor.view(weight_scale, [output_width, 128])
     worker = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
@@ -344,33 +339,13 @@ def _oa_prefill_cube(
     for panel in pl.range(worker, output_width // n_tile, workers):
         group = panel // (O_LORA // n_tile)
         column = (panel % (O_LORA // n_tile)) * n_tile
-        # Each output group reads four K128 planes, each with four codes per head.
-        plane_width = O_GROUP_IN // 128
-        group_col = group * plane_width
-        plane_stride = LOCAL_O_GROUPS * plane_width
         b_block = pl.tensor.view(packed_b, [n_tile, 128], offsets=[group * O_LORA + column, 0])
         b_scales = pl.tensor.view(b_block, [128, n_tile], layout=pl.MX_B_NN)
         resident_b = pl.load(b_scales, [0, 0], [128, n_tile], target_memory=pl.Mem.Mat)
         full_rows = padded_rows // 256 * 256
         pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
         for row in pl.range(0, full_rows, 256):
-            valid_rows = pl.max(0, pl.min(256, active_rows - row)) - pl.cast(worker < 0, pl.INDEX)
-            resident_a = pl.load(
-                packed_a, [row, group_col], [256, plane_width],
-                valid_shape=[valid_rows, plane_width], target_memory=pl.Mem.Mat,
-            )
-            second_scales = pl.load(
-                packed_a, [row, group_col + plane_stride], [256, plane_width],
-                valid_shape=[valid_rows, plane_width], target_memory=pl.Mem.Mat,
-            )
-            upper_scales = pl.load(
-                packed_a, [row, group_col + 2 * plane_stride], [256, plane_width],
-                valid_shape=[valid_rows, plane_width], target_memory=pl.Mem.Mat,
-            )
-            fourth_scales = pl.load(
-                packed_a, [row, group_col + 3 * plane_stride], [256, plane_width],
-                valid_shape=[valid_rows, plane_width], target_memory=pl.Mem.Mat,
-            )
+            panel_scales = _load_oa_scales(activation_scale, group, row, 256)
             acc = pl.create_tile([256, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
             for event in pl.unroll(2):
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, event, core_type=pl.KernelType.AIC)
@@ -381,13 +356,16 @@ def _oa_prefill_cube(
                 payload_row = row
                 payload_k = group * O_GROUP_IN + k
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                a0: pl.Tile[[256, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[0], pl.Mem.Mat] = pl.load(payload, [payload_row, payload_k], [256, (2 * k_tile)], target_memory=pl.Mem.Mat)
-                b0_3d: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[1], pl.Mem.Mat] = pl.load(weight, [group, k, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                full_live_rows = pl.max(0, pl.min(256, active_rows - row))
+                a0_loaded: pl.Tile[[256, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=4)[0], pl.Mem.Mat] = pl.load(payload, [payload_row, payload_k], [256, (2 * k_tile)], valid_shape=[full_live_rows, 2 * k_tile], target_memory=pl.Mem.Mat)
+                a0 = pl.set_validshape(a0_loaded, 256, 2 * k_tile)
+                b0_3d: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [group, k, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 b0 = pl.reshape(b0_3d, [(2 * k_tile), n_tile])
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                a1: pl.Tile[[256, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[4], pl.Mem.Mat] = pl.load(payload, [payload_row, payload_k + 2 * k_tile], [256, (2 * k_tile)], target_memory=pl.Mem.Mat)
-                b1_3d: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[5], pl.Mem.Mat] = pl.load(weight, [group, k + 2 * k_tile, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                a1_loaded: pl.Tile[[256, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=4)[2], pl.Mem.Mat] = pl.load(payload, [payload_row, payload_k + 2 * k_tile], [256, (2 * k_tile)], valid_shape=[full_live_rows, 2 * k_tile], target_memory=pl.Mem.Mat)
+                a1 = pl.set_validshape(a1_loaded, 256, 2 * k_tile)
+                b1_3d: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=4)[3], pl.Mem.Mat] = pl.load(weight, [group, k + 2 * k_tile, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 b1 = pl.reshape(b1_3d, [(2 * k_tile), n_tile])
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
                 for bank in pl.unroll(2):
@@ -396,29 +374,20 @@ def _oa_prefill_cube(
                     if bank == 1:
                         panel_a = a1
                         panel_b = b1
-                    panel_scales = resident_a
-                    if bank % 2 == 1:
-                        panel_scales = upper_scales
                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
                     for piece in pl.unroll(2):
                         scale_index = pair * 4 + bank * 2 + piece
                         scale_col = scale_index * 4
-                        left_scale_col = scale_index // 4 * (k_tile // 32)
-                        if piece == 1:
-                            if bank % 2 == 0:
-                                panel_scales = second_scales
-                            else:
-                                panel_scales = fourth_scales
                         pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, piece, core_type=pl.KernelType.AIC)
                         if piece == 0:
                             left: pl.Tile[[256, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(panel_a, 0, 0, [256, k_tile], target_memory=pl.Mem.Left)
                             right: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(panel_b, 0, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
-                            left_scale: pl.Tile[[256, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[0], pl.Mem.LeftScale] = pl.tile.extract(panel_scales, 0, left_scale_col, [256, (k_tile // 32)], target_memory=pl.Mem.LeftScale)
+                            left_scale: pl.Tile[[256, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[0], pl.Mem.LeftScale] = pl.tile.extract(panel_scales, 0, scale_col, [256, (k_tile // 32)], target_memory=pl.Mem.LeftScale)
                             right_scale: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[0], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col, 0, [(k_tile // 32), n_tile], target_memory=pl.Mem.RightScale)
                         else:
                             left: pl.Tile[[256, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(panel_a, 0, k_tile, [256, k_tile], target_memory=pl.Mem.Left)
                             right: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(panel_b, k_tile, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
-                            left_scale: pl.Tile[[256, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[2], pl.Mem.LeftScale] = pl.tile.extract(panel_scales, 0, left_scale_col, [256, (k_tile // 32)], target_memory=pl.Mem.LeftScale)
+                            left_scale: pl.Tile[[256, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[2], pl.Mem.LeftScale] = pl.tile.extract(panel_scales, 0, scale_col, [256, (k_tile // 32)], target_memory=pl.Mem.LeftScale)
                             right_scale: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[2], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col, 0, [(k_tile // 32), n_tile], target_memory=pl.Mem.RightScale)
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, piece, core_type=pl.KernelType.AIC)
                         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, piece, core_type=pl.KernelType.AIC)
@@ -439,118 +408,61 @@ def _oa_prefill_cube(
             pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
         pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
         if tile_m != 256:
-            # The tail reuses the full-tile operand slots. At M <= 128, two extra
-            # K256 weight panels and two activation panels fit beside the scales.
+            # The tail shares the two K256 operand banks with the full tile.
             pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
             row_tail = full_rows
-            valid_rows_tail = pl.max(0, pl.min(tile_m, active_rows - row_tail)) - pl.cast(worker < 0, pl.INDEX)
-            resident_a_tail = pl.load(
-                packed_a, [row_tail, group_col], [tile_m, plane_width],
-                valid_shape=[valid_rows_tail, plane_width], target_memory=pl.Mem.Mat,
-            )
-            second_scales_tail = pl.load(
-                packed_a, [row_tail, group_col + plane_stride], [tile_m, plane_width],
-                valid_shape=[valid_rows_tail, plane_width], target_memory=pl.Mem.Mat,
-            )
-            upper_scales_tail = pl.load(
-                packed_a, [row_tail, group_col + 2 * plane_stride], [tile_m, plane_width],
-                valid_shape=[valid_rows_tail, plane_width], target_memory=pl.Mem.Mat,
-            )
-            fourth_scales_tail = pl.load(
-                packed_a, [row_tail, group_col + 3 * plane_stride], [tile_m, plane_width],
-                valid_shape=[valid_rows_tail, plane_width], target_memory=pl.Mem.Mat,
-            )
+            panel_scales_tail = _load_oa_scales(activation_scale, group, row_tail, tile_m)
             acc_tail = pl.create_tile([tile_m, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
             for event_tail in pl.unroll(2):
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, event_tail, core_type=pl.KernelType.AIC)
                 pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, event_tail, core_type=pl.KernelType.AIC)
-            if tile_m <= 128:
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-            tail_group_count = 8
-            tail_step = 4 * k_tile
-            if tile_m <= 128:
-                tail_group_count = 4
-                tail_step = 8 * k_tile
-            for pair_tail in pl.range(tail_group_count):
-                k_tail = pair_tail * tail_step
+            for pair_tail in pl.range(O_GROUP_IN // (4 * k_tile)):
+                k_tail = pair_tail * (4 * k_tile)
                 payload_row_tail = row_tail
                 payload_k_tail = group * O_GROUP_IN + k_tail
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                a0_tail: pl.Tile[[tile_m, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[0], pl.Mem.Mat] = pl.load(payload, [payload_row_tail, payload_k_tail], [tile_m, (2 * k_tile)], target_memory=pl.Mem.Mat)
-                b0_3d_tail: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[1], pl.Mem.Mat] = pl.load(weight, [group, k_tail, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                tail_live_rows = pl.max(0, pl.min(tile_m, active_rows - row_tail))
+                a0_tail_loaded: pl.Tile[[tile_m, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=4)[0], pl.Mem.Mat] = pl.load(payload, [payload_row_tail, payload_k_tail], [tile_m, (2 * k_tile)], valid_shape=[tail_live_rows, 2 * k_tile], target_memory=pl.Mem.Mat)
+                a0_tail = pl.set_validshape(a0_tail_loaded, tile_m, 2 * k_tile)
+                b0_3d_tail: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [group, k_tail, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 b0_tail = pl.reshape(b0_3d_tail, [(2 * k_tile), n_tile])
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                a1_tail: pl.Tile[[tile_m, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[4], pl.Mem.Mat] = pl.load(payload, [payload_row_tail, payload_k_tail + 2 * k_tile], [tile_m, (2 * k_tile)], target_memory=pl.Mem.Mat)
-                b1_3d_tail: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[5], pl.Mem.Mat] = pl.load(weight, [group, k_tail + 2 * k_tile, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                a1_tail_loaded: pl.Tile[[tile_m, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=4)[2], pl.Mem.Mat] = pl.load(payload, [payload_row_tail, payload_k_tail + 2 * k_tile], [tile_m, (2 * k_tile)], valid_shape=[tail_live_rows, 2 * k_tile], target_memory=pl.Mem.Mat)
+                a1_tail = pl.set_validshape(a1_tail_loaded, tile_m, 2 * k_tile)
+                b1_3d_tail: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=4)[3], pl.Mem.Mat] = pl.load(weight, [group, k_tail + 2 * k_tile, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 b1_tail = pl.reshape(b1_3d_tail, [(2 * k_tile), n_tile])
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                if tile_m <= 128:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                    a2_tail: pl.Tile[[tile_m, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_tail_a", slots=2)[0], pl.Mem.Mat] = pl.load(payload, [payload_row_tail, payload_k_tail + 4 * k_tile], [tile_m, (2 * k_tile)], target_memory=pl.Mem.Mat)
-                    b2_3d_tail: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[2], pl.Mem.Mat] = pl.load(weight, [group, k_tail + 4 * k_tile, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    b2_tail = pl.reshape(b2_3d_tail, [(2 * k_tile), n_tile])
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-                    a3_tail: pl.Tile[[tile_m, (2 * k_tile)], pl.FP8E4M3FN, pl.MemRef("oa_tail_a", slots=2)[1], pl.Mem.Mat] = pl.load(payload, [payload_row_tail, payload_k_tail + 6 * k_tile], [tile_m, (2 * k_tile)], target_memory=pl.Mem.Mat)
-                    b3_3d_tail: pl.Tile[[1, (2 * k_tile), n_tile], pl.FP8E4M3FN, pl.MemRef("oa_l1", slots=6)[3], pl.Mem.Mat] = pl.load(weight, [group, k_tail + 6 * k_tile, column], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    b3_tail = pl.reshape(b3_3d_tail, [(2 * k_tile), n_tile])
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3, core_type=pl.KernelType.AIC)
-                else:
-                    a2_tail = a0_tail
-                    b2_tail = b0_tail
-                    a3_tail = a1_tail
-                    b3_tail = b1_tail
-                for bank_tail in pl.unroll(4):
-                    if bank_tail < 2 or tile_m <= 128:
-                        panel_a_tail = a0_tail
-                        panel_b_tail = b0_tail
-                        if bank_tail == 1:
-                            panel_a_tail = a1_tail
-                            panel_b_tail = b1_tail
-                        if bank_tail == 2:
-                            panel_a_tail = a2_tail
-                            panel_b_tail = b2_tail
-                        elif bank_tail == 3:
-                            panel_a_tail = a3_tail
-                            panel_b_tail = b3_tail
-                        panel_scales_tail = resident_a_tail
-                        if bank_tail % 2 == 1:
-                            panel_scales_tail = upper_scales_tail
-                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank_tail, core_type=pl.KernelType.AIC)
-                        for piece_tail in pl.unroll(2):
-                            scale_index_tail = k_tail // k_tile + bank_tail * 2 + piece_tail
-                            scale_col_tail = scale_index_tail * (k_tile // 32)
-                            left_scale_col_tail = scale_index_tail // 4 * (k_tile // 32)
-                            if piece_tail == 1:
-                                if bank_tail % 2 == 0:
-                                    panel_scales_tail = second_scales_tail
-                                else:
-                                    panel_scales_tail = fourth_scales_tail
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, piece_tail, core_type=pl.KernelType.AIC)
-                            if piece_tail == 0:
-                                left_tail: pl.Tile[[tile_m, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(panel_a_tail, 0, 0, [tile_m, k_tile], target_memory=pl.Mem.Left)
-                                right_tail: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(panel_b_tail, 0, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
-                                left_scale_tail: pl.Tile[[tile_m, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[0], pl.Mem.LeftScale] = pl.tile.extract(panel_scales_tail, 0, left_scale_col_tail, [tile_m, (k_tile // 32)], target_memory=pl.Mem.LeftScale)
-                                right_scale_tail: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[0], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col_tail, 0, [(k_tile // 32), n_tile], target_memory=pl.Mem.RightScale)
-                            else:
-                                left_tail: pl.Tile[[tile_m, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(panel_a_tail, 0, k_tile, [tile_m, k_tile], target_memory=pl.Mem.Left)
-                                right_tail: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(panel_b_tail, k_tile, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
-                                left_scale_tail: pl.Tile[[tile_m, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[2], pl.Mem.LeftScale] = pl.tile.extract(panel_scales_tail, 0, left_scale_col_tail, [tile_m, (k_tile // 32)], target_memory=pl.Mem.LeftScale)
-                                right_scale_tail: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[2], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col_tail, 0, [(k_tile // 32), n_tile], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, piece_tail, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, piece_tail, core_type=pl.KernelType.AIC)
-                            if bank_tail == 0 and piece_tail == 0 and pair_tail == 0:
-                                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                                acc_tail = pl.matmul_mx(left_tail, left_scale_tail, right_tail, right_scale_tail)
-                            else:
-                                acc_tail = pl.matmul_mx_acc(acc_tail, left_tail, left_scale_tail, right_tail, right_scale_tail)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, piece_tail, core_type=pl.KernelType.AIC)
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank_tail, core_type=pl.KernelType.AIC)
-            if tile_m <= 128:
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
+                for bank_tail in pl.unroll(2):
+                    panel_a_tail = a0_tail
+                    panel_b_tail = b0_tail
+                    if bank_tail == 1:
+                        panel_a_tail = a1_tail
+                        panel_b_tail = b1_tail
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank_tail, core_type=pl.KernelType.AIC)
+                    for piece_tail in pl.unroll(2):
+                        scale_index_tail = k_tail // k_tile + bank_tail * 2 + piece_tail
+                        scale_col_tail = scale_index_tail * (k_tile // 32)
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, piece_tail, core_type=pl.KernelType.AIC)
+                        if piece_tail == 0:
+                            left_tail: pl.Tile[[tile_m, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(panel_a_tail, 0, 0, [tile_m, k_tile], target_memory=pl.Mem.Left)
+                            right_tail: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(panel_b_tail, 0, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
+                            left_scale_tail: pl.Tile[[tile_m, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[0], pl.Mem.LeftScale] = pl.tile.extract(panel_scales_tail, 0, scale_col_tail, [tile_m, (k_tile // 32)], target_memory=pl.Mem.LeftScale)
+                            right_scale_tail: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[0], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col_tail, 0, [(k_tile // 32), n_tile], target_memory=pl.Mem.RightScale)
+                        else:
+                            left_tail: pl.Tile[[tile_m, k_tile], pl.FP8E4M3FN, pl.MemRef("oa_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(panel_a_tail, 0, k_tile, [tile_m, k_tile], target_memory=pl.Mem.Left)
+                            right_tail: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("oa_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(panel_b_tail, k_tile, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
+                            left_scale_tail: pl.Tile[[tile_m, (k_tile // 32)], pl.FP8E8M0, pl.MemRef("oa_left_scale", slots=3)[2], pl.Mem.LeftScale] = pl.tile.extract(panel_scales_tail, 0, scale_col_tail, [tile_m, (k_tile // 32)], target_memory=pl.Mem.LeftScale)
+                            right_scale_tail: pl.Tile[[(k_tile // 32), n_tile], pl.FP8E8M0, pl.MemRef("oa_right_scale", slots=3)[2], pl.Mem.RightScale] = pl.tile.extract(resident_b, scale_col_tail, 0, [(k_tile // 32), n_tile], target_memory=pl.Mem.RightScale)
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, piece_tail, core_type=pl.KernelType.AIC)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, piece_tail, core_type=pl.KernelType.AIC)
+                        if bank_tail == 0 and piece_tail == 0 and pair_tail == 0:
+                            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                            acc_tail = pl.matmul_mx(left_tail, left_scale_tail, right_tail, right_scale_tail)
+                        else:
+                            acc_tail = pl.matmul_mx_acc(acc_tail, left_tail, left_scale_tail, right_tail, right_scale_tail)
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, piece_tail, core_type=pl.KernelType.AIC)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank_tail, core_type=pl.KernelType.AIC)
             for event_tail in pl.unroll(2):
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, event_tail, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, event_tail, core_type=pl.KernelType.AIC)
@@ -1130,7 +1042,7 @@ def o_proj_a_mxfp8(
     ob_m_tile: pl.constexpr,
     max_workers: pl.constexpr,
 ):
-    """Run O-A on row-major MXFP8 attention outputs."""
+    """Load the live payload and packed scale pairs; only the Cube tiles are rounded up."""
     ob_padded_rows = _o_proj_b_padded_rows(rows, padded_rows, ob_m_tile)
     payload = pl.create_tensor([ob_padded_rows, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     activation_scale = pl.create_tensor([1, ob_padded_rows * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
@@ -1244,7 +1156,7 @@ def grouped_mxfp8_linear(
     # Bound the independent FP32 dot products to 128 token rows per contraction.
     for start in range(0, grouped.shape[0], 128):
         rows = grouped[start:start + 128]
-        activation, activation_scale = _quantize_mxfp8_activation(rows, scale_alg=0)
+        activation, activation_scale = _quantize_mxfp8_activation(rows, scale_alg=1)
         partials = torch.einsum("tgmk,gmkr->tgmr", activation.float(), weight_groups)
         partials = partials * activation_scale.unsqueeze(-1) * weight_scale.unsqueeze(0)
         result[start:start + 128] = partials.sum(dim=2)
@@ -1309,7 +1221,7 @@ def retire_prefill_signals(
 @pl.jit
 def o_proj_hc_post_validation(
     payload: pl.Tensor[[O_PAD_ROWS, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    scales: pl.Tensor[[O_PAD_ROWS, LOCAL_H * (HEAD_DIM // 32)], pl.FP8E8M0],
+    scales: pl.Tensor[[LOCAL_H * (HEAD_DIM // 64), O_SCALE_ROWS], pl.INT16],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
     wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
@@ -1324,7 +1236,7 @@ def o_proj_hc_post_validation(
     max_workers: pl.constexpr,
 ):
     payload.bind_dynamic(0, O_PAD_ROWS)
-    scales.bind_dynamic(0, O_PAD_ROWS)
+    scales.bind_dynamic(1, O_SCALE_ROWS)
     residual.bind_dynamic(0, T_DYN)
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
@@ -1344,24 +1256,24 @@ def build_o_proj_specs(active_tokens: int, *, pad_to_tile: bool, oa_m_tile: int)
     tokens = max(16, (active_tokens + 15) // 16 * 16) if pad_to_tile else active_tokens
     alignment = 32 if oa_m_tile == PREFILL_O_M_TILE else oa_m_tile
     padded = (tokens + alignment - 1) // alignment * alignment
+    scale_rows = max(16, (active_tokens + 15) // 16 * 16)
     values = {}
 
     def inputs():
         if not values:
             generator = torch.Generator().manual_seed(17)
-            from quant import encode_e8m0
             heads = torch.randn(padded, LOCAL_H, HEAD_DIM, generator=generator).bfloat16()
             # Vary exponents by row: a compact scale-panel stride would reuse another row's codes.
             heads *= torch.exp2((torch.arange(padded) % 5 - 2).float())[:, None, None]
             heads[active_tokens:] = 0
-            payload, scale = _quantize_mxfp8_activation(heads, scale_alg=0)
-            codes = encode_e8m0(scale).reshape(padded, LOCAL_H, 4, 4).transpose(1, 2)
+            payload, codes = quantize_mxfp8_upward_reference(heads)
+            codes[active_tokens:] = 0
             wo_a = torch.randn(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN, generator=generator) / O_GROUP_IN**0.5
             wo_a, wo_a_scale = quantize_grouped_mxfp8_weight(wo_a.bfloat16())
             wo_b = torch.randn(D, LOCAL_O_WIDTH, generator=generator) / LOCAL_O_WIDTH**0.5
             wo_b, wo_b_scale = quantize_mxfp8_upward_reference(wo_b)
             values.update(
-                payload=payload.reshape(padded, -1), scales=codes.reshape(padded, -1).view(torch.float8_e8m0fnu), wo_a=wo_a, wo_a_scale=wo_a_scale,
+                payload=payload.reshape(padded, -1), scales=codes[:scale_rows].reshape(scale_rows, -1).view(torch.int16).T.contiguous(), wo_a=wo_a, wo_a_scale=wo_a_scale,
                 wo_b=pack_fp8_nz(wo_b.T.contiguous()),
                 wo_b_scale=pack_mx_b_scale(wo_b_scale.T.contiguous()).view(torch.float8_e8m0fnu),
             )
@@ -1369,7 +1281,7 @@ def build_o_proj_specs(active_tokens: int, *, pad_to_tile: bool, oa_m_tile: int)
 
     shapes = (
         ("payload", [padded, LOCAL_H * HEAD_DIM], torch.float8_e4m3fn),
-        ("scales", [padded, LOCAL_H * (HEAD_DIM // 32)], torch.float8_e8m0fnu),
+        ("scales", [LOCAL_H * (HEAD_DIM // 64), scale_rows], torch.int16),
         ("wo_a", [LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], torch.float8_e4m3fn),
         ("wo_a_scale", [LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], torch.float8_e8m0fnu),
         ("wo_b", [LOCAL_O_WIDTH, D], torch.float8_e4m3fn),
@@ -1392,7 +1304,7 @@ def golden_o_proj_validation(tensors):
     from quant import unpack_fp8_nz
 
     values = tensors["payload"][:active].float().reshape(active, LOCAL_O_GROUPS, O_GROUP_IN // MX_GROUP, MX_GROUP)
-    scales = tensors["scales"][:active].view(torch.uint8).reshape(active, 4, LOCAL_H, 4).transpose(1, 2)
+    scales = tensors["scales"][:, :active].T.contiguous().view(torch.uint8)
     scales = decode_e8m0(scales.reshape(active, LOCAL_O_GROUPS, -1))
     weight = unpack_fp8_nz(tensors["wo_a"]).float().unflatten(-2, (-1, MX_GROUP))
     weight_scale = decode_e8m0(unpack_mx_b_scale(tensors["wo_a_scale"]))

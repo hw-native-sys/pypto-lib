@@ -55,7 +55,7 @@ struct Params {
     __gm__ float *attn_sink;
     __gm__ uint8_t *payload, *scales;
     __gm__ float *cos, *sin;
-    uint32_t padded;
+    uint32_t padded, scale_pitch;
     uint32_t b, rows, extra_rows, topk, extra_topk;
     uint32_t stride_indices_b, stride_extra_indices_b, stride_q_b, stride_q_h_q, stride_o_b;
     float sm_scale;
@@ -176,7 +176,7 @@ struct UnifiedBufferMemoryPlan {
         )
     ];
 
-    // Per-fragment scratch: BF16 group maxima, then reciprocal scales.
+    // Per-fragment scratch: FP32 group maxima, then reciprocal scales.
     alignas(32) float o_block_max[MMA_M_PER_V * (D_VO / SCALE_GRAN) * 4];
 
     alignas(32) uint8_t o_scale_factors[MMA_M_PER_V * (D_VO / SCALE_GRAN)];
@@ -272,10 +272,7 @@ static __simd_vf__ void get_final_denorm_vf(__ubuf__ UnifiedBufferMemoryPlan& ub
 
 template<bool HAVE_PREVIOUS_OUTPUT_ACCUM> static __simd_vf__ void output_stage0(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, uint32_t job_idx);
 template<bool HAVE_PREVIOUS_OUTPUT_ACCUM> static __simd_vf__ void output_stage1(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx, uint32_t rope_cos_sin_buf_idx);
-static __simd_vf__ void prefill_stage2(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx);
-template<bool HAVE_PREVIOUS_OUTPUT_ACCUM, bool ROTARY> static __simd_vf__ void emit_output_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, uint32_t job_idx);
-static __simd_vf__ void output_stage2(__ubuf__ UnifiedBufferMemoryPlan& ub_buf);
-
+static __simd_vf__ void output_stage2(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx);
 static __aicore__ __attribute__((always_inline)) inline void run(const Params& params, uint32_t worker, uint32_t workers, uint32_t lane);
 };
 }
@@ -292,18 +289,23 @@ __simd_vf__ void clear_pad_vf(__ubuf__ uint8_t* scratch) {
 }
 
 __aicore__ inline void pad(const Params& p, unsigned worker, unsigned workers, unsigned lane) {
-    if (p.b + worker >= p.padded) return;
+    const unsigned end = p.padded > p.scale_pitch ? p.padded : p.scale_pitch;
+    if (p.b + worker >= end) return;
     // Each AIV owns 32 heads. The accumulator scratch is dead after the final pipeline barrier.
     auto zeros = (__ubuf__ uint8_t*)0;
     clear_pad_vf(zeros);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
-    for (unsigned row = p.b + worker; row < p.padded; row += workers) {
+    for (unsigned row = p.b + worker; row < end; row += workers) {
         for (unsigned frag = 0; frag < 4; ++frag) {
-            auto payload = p.payload + uint64_t(row) * p.stride_o_b + lane * 32 * 512 + frag * 128;
-            auto scales = p.scales + uint64_t(row) * 1024 + (frag * 64 + lane * 32) * 4;
-            asc_copy_ub2gm_align(payload, zeros, 32, 128, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 512, 128);
-            asc_copy_ub2gm_align(scales, zeros, 128);
+            if (row < p.padded) {
+                auto payload = p.payload + uint64_t(row) * p.stride_o_b + lane * 32 * 512 + frag * 128;
+                asc_copy_ub2gm_align(payload, zeros, 32, 128, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 512, 128);
+            }
+            if (row < p.scale_pitch) {
+                auto scales = p.scales + ((lane * 256 + frag * 64) * p.scale_pitch + row) * 2;
+                asc_copy_ub2gm_align(scales, zeros, 64, 2, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, p.scale_pitch * 2, 32);
+            }
         }
     }
 }
@@ -991,16 +993,12 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::get_final_denorm_vf(__ubuf__ UnifiedBuff
     asc_div(denorm, denorm, row_sum, full_mask);
     vdup(denorm, 0, is_row_all_masked, MODE_MERGING);
 
-    {
-        asc_storealign(ub_buf.row_denorm[job_idx % NUM_ROW_DENORM_BUFS], denorm, full_mask);
-        if constexpr (SWA) {
-            vector_float d0, d1, d2;
-            asc_intlv(d0, d2, denorm, denorm);
-            asc_intlv(d0, d1, d0, d0);
-            asc_storealign(ub_buf.row_denorm[job_idx%NUM_ROW_DENORM_BUFS], d0, 64, full_mask);
-            asc_storealign(ub_buf.row_denorm[job_idx%NUM_ROW_DENORM_BUFS], d1, 128, full_mask);
-        }
-    }
+    // Four scale groups per K128 fragment share each head's normalizer.
+    vector_float d0, d1, d2;
+    asc_intlv(d0, d2, denorm, denorm);
+    asc_intlv(d0, d1, d0, d0);
+    asc_storealign(ub_buf.row_denorm[job_idx % NUM_ROW_DENORM_BUFS], d0, full_mask);
+    asc_storealign(ub_buf.row_denorm[job_idx % NUM_ROW_DENORM_BUFS], d1, NUM_FLOAT_IN_VEC, full_mask);
 }
 
 template<bool IS_DECODE,bool SWA>
@@ -1071,13 +1069,6 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::output_stage1(__ubuf__ UnifiedBufferMemo
                 asc_loadalign_postupdate(t, cur_cur_output_frag_ptr, NUM_FLOAT_IN_VEC);
                 asc_add(input, input, t, full_mask);
             }
-            vector_float denorm;
-            asc_loadalign_brc(denorm, ub_buf.row_denorm[job_idx % NUM_ROW_DENORM_BUFS], row);
-            asc_mul(input, input, denorm, full_mask);
-            vector_bf16 rounded;
-            vcvt(rounded, input, full_mask, ROUND_R, RS_DISABLE, PART_ODD, MODE_ZEROING);
-            input = (vector_float&)rounded;
-
             // RoPE
             if (j == OUTPUT_FRAG_D_VO / NUM_FLOAT_IN_VEC - 1) {
                 vector_float x0, x1;
@@ -1086,8 +1077,6 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::output_stage1(__ubuf__ UnifiedBufferMemo
                 asc_pair_reduce_sum(x0, x0, full_mask);
                 asc_pair_reduce_sum(x1, x1, full_mask);
                 asc_intlv(input, x0, x0, x1);
-                vcvt(rounded, input, full_mask, ROUND_R, RS_DISABLE, PART_ODD, MODE_ZEROING);
-                input = (vector_float&)rounded;
             }
 
             asc_storealign_postupdate(cur_output_accum_ptr, input, NUM_FLOAT_IN_VEC, full_mask);
@@ -1117,7 +1106,7 @@ Subroutine for the fused mode's partial O copy out stage 2
 - cast-to-fp8
 */
 template<bool IS_DECODE,bool SWA>
-__simd_vf__ void Kernel<IS_DECODE,SWA>::prefill_stage2(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx) {
+__simd_vf__ void Kernel<IS_DECODE,SWA>::output_stage2(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx) {
     __ubuf__ float* cur_block_max_ptr = ub_buf.o_block_max;
     auto full_mask = asc_create_mask_b8(PAT_ALL);
     vector_uint32_t full_254_vector;
@@ -1135,21 +1124,16 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::prefill_stage2(__ubuf__ UnifiedBufferMem
             asc_loadalign_deintlv_postupdate(block_max0, block_max1, cur_block_max_ptr, 2*NUM_FLOAT_IN_VEC);
             asc_max(block_max, block_max0, block_max1, full_mask);
 
-            vector_float denorm, one;
-            // Four copies per logical head, generated when finalizing softmax.
-            asc_loadalign(denorm, ub_buf.row_denorm[job_idx%NUM_ROW_DENORM_BUFS], 64 + i * NUM_FLOAT_IN_VEC);
-            if (o_frag_idx == NUM_OUTPUT_FRAGS-1) {
-                asc_duplicate_scalar(denorm, 1.f);
-            } else {
-                asc_mul(block_max, block_max, denorm, full_mask);
-                vector_bf16 rb;
-                vcvt(rb, block_max, full_mask, ROUND_R, RS_DISABLE, PART_ODD, MODE_ZEROING);
-                block_max = (vector_float&)rb;
-            }
+            vector_float denorm;
+            asc_loadalign(denorm, ub_buf.row_denorm[job_idx % NUM_ROW_DENORM_BUFS], i * NUM_FLOAT_IN_VEC);
+            asc_mul(block_max, block_max, denorm, full_mask);
+            // FlashMLA: ceil(log2(max(amax, 1e-4) / 448)), encoded as UE8M0.
+            asc_max_scalar(block_max, block_max, 1e-4f, full_mask);
+            asc_mul_scalar(block_max, block_max, 1.0f / 448.0f, full_mask);
             vector_uint32_t exponent;
-            asc_shiftright_scalar(exponent, (vector_uint32_t&)block_max, 23, full_mask);
-            asc_add_scalar((vector_int32_t&)exponent, (vector_int32_t&)exponent, -8, full_mask);
-            asc_max_scalar((vector_int32_t&)exponent, (vector_int32_t&)exponent, 0, full_mask);
+            asc_add_scalar((vector_int32_t&)exponent, (vector_int32_t&)block_max, -1, full_mask);
+            asc_shiftright_scalar(exponent, exponent, 23, full_mask);
+            asc_add_scalar((vector_int32_t&)exponent, (vector_int32_t&)exponent, 1, full_mask);
             asc_storealign_pack_quarter_postupdate(
                 (__ubuf__ uint32_t *&)cur_o_scale_factors_ptr,
                 exponent,
@@ -1158,15 +1142,10 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::prefill_stage2(__ubuf__ UnifiedBufferMem
             );
 
             vector_uint32_t exponent_inv;
-            vector_float chunk_mult, tmp;
+            vector_float chunk_mult;
             asc_sub(exponent_inv, full_254_vector, exponent, full_mask);
             asc_shiftleft_scalar(exponent_inv, exponent_inv, 23, full_mask);
-            vector_bool zero;
-            asc_eq_scalar(zero, exponent, 0u, full_mask);
-            vector_float zeros;
-            asc_duplicate_scalar(zeros, 0.f);
-            asc_select(chunk_mult, zeros, (vector_float&)exponent_inv, zero);
-            asc_mul(chunk_mult, chunk_mult, denorm, full_mask);
+            asc_mul(chunk_mult, (vector_float&)exponent_inv, denorm, full_mask);
 
             // Interleave so that each scale appears in `block_max` for two times
             // Since CANN does not provide `asc_storealign_intlv_postupdate`, we `postupdate` the `cur_block_max_ptr` by `asc_loadalign_deintlv_postupdate` and give a `-2 * NUM_FLOAT_IN_VEC` offset here
@@ -1180,56 +1159,15 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::prefill_stage2(__ubuf__ UnifiedBufferMem
     cur_block_max_ptr = ub_buf.o_block_max;
     __ubuf__ uint32_t* fp8_ptr = (__ubuf__ uint32_t*)(ub_buf.output_accum[0]);
     #pragma unroll 1
-    for (uint32_t row = 0; row < MMA_M_PER_V * (D_VO / OUTPUT_FRAG_D_VO - 1); row += 2) {
+    for (uint32_t row = 0; row < MMA_M_PER_V * NUM_OUTPUT_FRAGS; row += 2) {
         vector_float a0, a1, scale_inv;
         vector_fp8_e4m3fn_t a_fp8, a0_fp8, a1_fp8;
 
-        // Row `row+0`: Use 2 x storealign_pack_quarter
-        // Row `row+1`: Use `or` + `storealign_pack`
-        // Interleave those two ways to balance load between ALU (`or`) and store unit
         asc_loadalign_deintlv_postupdate(a0, a1, cur_output_accum_ptr, 2*NUM_FLOAT_IN_VEC);
         asc_loadalign_brc_elem2datablock_postupdate(scale_inv, cur_block_max_ptr, 8);
         asc_mul(a0, a0, scale_inv, full_mask);
         asc_mul(a1, a1, scale_inv, full_mask);
 
-        vector_bf16 round0, round1;
-        vcvt(round0, a0, full_mask, ROUND_R, RS_DISABLE, PART_ODD, MODE_ZEROING);
-        vcvt(round1, a1, full_mask, ROUND_R, RS_DISABLE, PART_ODD, MODE_ZEROING);
-        a0 = (vector_float&)round0;
-        a1 = (vector_float&)round1;
-        asc_float2e4m3_rn_sat(a0_fp8, a0, full_mask, ASC_DISPERSE_FIRST_QUARTER);
-        asc_float2e4m3_rn_sat(a1_fp8, a1, full_mask, ASC_DISPERSE_SECOND_QUARTER);
-        asc_or((vector_uint8_t&)a_fp8, (vector_uint8_t&)a0_fp8, (vector_uint8_t&)a1_fp8, full_mask);
-        asc_storealign_pack_postupdate(fp8_ptr, (vector_uint32_t&)a_fp8, 32, full_mask);
-
-        asc_loadalign_deintlv_postupdate(a0, a1, cur_output_accum_ptr, 2*NUM_FLOAT_IN_VEC);
-        asc_loadalign_brc_elem2datablock_postupdate(scale_inv, cur_block_max_ptr, 8);
-        asc_mul(a0, a0, scale_inv, full_mask);
-        asc_mul(a1, a1, scale_inv, full_mask);
-
-        vcvt(round0, a0, full_mask, ROUND_R, RS_DISABLE, PART_ODD, MODE_ZEROING);
-        vcvt(round1, a1, full_mask, ROUND_R, RS_DISABLE, PART_ODD, MODE_ZEROING);
-        a0 = (vector_float&)round0;
-        a1 = (vector_float&)round1;
-        asc_float2e4m3_rn_sat(a0_fp8, a0, full_mask, ASC_DISPERSE_FIRST_QUARTER);
-        asc_float2e4m3_rn_sat(a1_fp8, a1, full_mask, ASC_DISPERSE_SECOND_QUARTER);
-        asc_or((vector_uint8_t&)a_fp8, (vector_uint8_t&)a0_fp8, (vector_uint8_t&)a1_fp8, full_mask);
-        asc_storealign_pack_postupdate(fp8_ptr, (vector_uint32_t&)a_fp8, 32, full_mask);
-    }
-    #pragma unroll 1
-    for (uint32_t row = 0; row < MMA_M_PER_V; row += 2) {
-        vector_float a0, a1, scale_inv;
-        vector_fp8_e4m3fn_t a_fp8, a0_fp8, a1_fp8;
-
-        // Row `row+0`: Use 2 x storealign_pack_quarter
-        // Row `row+1`: Use `or` + `storealign_pack`
-        // Interleave those two ways to balance load between ALU (`or`) and store unit
-        asc_loadalign_deintlv_postupdate(a0, a1, cur_output_accum_ptr, 2*NUM_FLOAT_IN_VEC);
-        asc_loadalign_brc_elem2datablock_postupdate(scale_inv, cur_block_max_ptr, 8);
-        asc_mul(a0, a0, scale_inv, full_mask);
-        asc_mul(a1, a1, scale_inv, full_mask);
-
-        vector_bf16 round0, round1;
         asc_float2e4m3_rn_sat(a0_fp8, a0, full_mask, ASC_DISPERSE_FIRST_QUARTER);
         asc_float2e4m3_rn_sat(a1_fp8, a1, full_mask, ASC_DISPERSE_SECOND_QUARTER);
         asc_or((vector_uint8_t&)a_fp8, (vector_uint8_t&)a0_fp8, (vector_uint8_t&)a1_fp8, full_mask);
@@ -1245,142 +1183,35 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::prefill_stage2(__ubuf__ UnifiedBufferMem
         asc_or((vector_uint8_t&)a_fp8, (vector_uint8_t&)a0_fp8, (vector_uint8_t&)a1_fp8, full_mask);
         asc_storealign_pack_postupdate(fp8_ptr, (vector_uint32_t&)a_fp8, 32, full_mask);
     }
-}
 
-// FlashMLA's three-stage epilogue: emit normalized BF16 fragments 0..2, then the
-// inverse-rotated final fragment. A third VF consumes the per-16 maxima to encode
-// OCP group-32 scales and packs all four fragments directly for O-A.
-template<bool IS_DECODE, bool SWA>
-template <bool HAVE_PREVIOUS_OUTPUT_ACCUM, bool ROTARY>
-__simd_vf__ void Kernel<IS_DECODE,SWA>::emit_output_vf(__ubuf__ UnifiedBufferMemoryPlan &ub_buf, uint32_t output_frag_idx,
-                                                   uint32_t cur_o_frag_buf_idx, uint32_t job_idx) {
-    const auto full = asc_create_mask_b8(PAT_ALL);
-    vector_uint16_t msign;
-    asc_duplicate_scalar(msign, uint16_t(0x7fff));
-    __ubuf__ float *src = ub_buf.output_accum[output_frag_idx];
-    __ubuf__ float *add = ub_buf.cur_output_frag[cur_o_frag_buf_idx][0];
-    vector_float cosine, sine;
-    const auto fmask = asc_create_mask_b8(PAT_ALL);
-    const auto lower = asc_create_mask_b32(PAT_VL32);
-    if constexpr (ROTARY) {
-        vector_uint32_t lanes;
-        asc_arange((vector_int32_t &)lanes, 0);
-        asc_shiftleft_scalar(lanes, lanes, 27, fmask);
-        asc_shiftright_scalar(lanes, lanes, 27, fmask);
-        asc_loadalign(cosine, ub_buf.angles[job_idx % 4]);
-        asc_loadalign(sine, ub_buf.angles[job_idx % 4], 32);
-        asc_gather((vector_uint32_t &)cosine, (vector_uint32_t &)cosine, lanes);
-        asc_gather((vector_uint32_t &)sine, (vector_uint32_t &)sine, lanes);
-    }
-#pragma unroll 1
-    for (uint16_t head = 0; head < MMA_M_PER_V; ++head) {
-        vector_bfloat16_t input;
-        vector_uint16_t mag, blocks;
-        vector_float e0, e1, denorm;
-        asc_loadalign_brc(denorm, ub_buf.row_denorm[job_idx % NUM_ROW_DENORM_BUFS], head);
-        auto cur_ptr = src + head * 128;
-        asc_loadalign_deintlv_postupdate(e0, e1, cur_ptr, 128);
-        if constexpr (HAVE_PREVIOUS_OUTPUT_ACCUM) {
-            vector_float a0, a1;
-            auto add_ptr = add + head * 128;
-            asc_loadalign_deintlv_postupdate(a0, a1, add_ptr, 128);
-            asc_add(e0, e0, a0, fmask);
-            asc_add(e1, e1, a1, fmask);
-        }
-        asc_mul(e0, e0, denorm, fmask);
-        asc_mul(e1, e1, denorm, fmask);
-        vector_bfloat16_t t0, t1;
-        asc_float2bfloat16_rn(t0, e0, fmask);
-        asc_float2bfloat16_rn_v2(t1, e1, fmask);
-        asc_or((vector_uint16_t &)input, (vector_uint16_t &)t0, (vector_uint16_t &)t1, full);
-        if constexpr (ROTARY) {
-            asc_bfloat162float(e0, input, fmask, ASC_POSITION_EVEN);
-            asc_bfloat162float(e1, input, fmask, ASC_POSITION_ODD);
-            vector_float r0, r1, cross;
-            asc_mul(r0, e0, cosine, fmask);
-            asc_mul(cross, e1, sine, fmask);
-            asc_add(r0, r0, cross, fmask);
-            asc_mul(r1, e1, cosine, fmask);
-            asc_mul(cross, e0, sine, fmask);
-            asc_sub(r1, r1, cross, fmask);
-            asc_select(r0, e0, r0, lower);
-            asc_select(r1, e1, r1, lower);
-            asc_float2bfloat16_rn(t0, r0, fmask);
-            asc_float2bfloat16_rn_v2(t1, r1, fmask);
-            asc_or((vector_uint16_t &)input, (vector_uint16_t &)t0, (vector_uint16_t &)t1, full);
-        }
-        asc_and(mag, (vector_uint16_t &)input, msign, full);
-        asc_reduce_max_datablock(blocks, mag, full);
-        asc_storealign((__ubuf__ uint16_t *)ub_buf.o_block_max + output_frag_idx * 512 + head * 16, blocks,
-                       asc_create_mask_b16(PAT_VL8));
-        asc_storealign((__ubuf__ bf16 *)src, input, head * 128, full);
-    }
-}
-
-template<bool IS_DECODE, bool SWA> __simd_vf__ void Kernel<IS_DECODE,SWA>::output_stage2(__ubuf__ UnifiedBufferMemoryPlan &ub_buf) {
-    auto full = asc_create_mask_b8(PAT_ALL);
-    vector_uint16_t zero, expbias;
-    asc_duplicate_scalar(zero, uint16_t(0));
-    asc_duplicate_scalar(expbias, uint16_t(254));
-    // BF16 maxima are eight group-16 lanes per head in a 32-byte aligned line.
-    // Gather adjacent lanes to form the four group-32 maxima of each head.
-    vector_uint16_t idx, base, within;
-    asc_arange((vector_int16_t &)idx, int16_t(0));
-    asc_shiftright_scalar(base, idx, 2, full);
-    asc_shiftleft_scalar(base, base, 4, full);
-    asc_shiftleft_scalar(within, idx, 14, full);
-    asc_shiftright_scalar(within, within, 13, full);
-    asc_add(idx, base, within, full);
-    vector_uint16_t idx1;
-    asc_add_scalar(idx1, idx, uint16_t(1), full);
-#pragma unroll 1
-    for (uint16_t frag = 0; frag < 4; ++frag) {
-        auto scales = ub_buf.o_scale_factors + frag * 128;
-        auto inv = (__ubuf__ uint16_t *)ub_buf.o_block_max + frag * 256;
-        vector_uint16_t code, recip;
-        vector_uint16_t m0, m1;
-        auto maxima = (__ubuf__ uint16_t *)ub_buf.o_block_max + frag * 512;
-        m0 = asc_gather(maxima, idx, full);
-        m1 = asc_gather(maxima, idx1, full);
-        asc_max(code, m0, m1, full);
-        asc_shiftright_scalar(code, code, 7, full);
-        // UE8M0 code = max(0, floor(log2(amax)) - 8 + 127). Code zero maps payload to signed zero.
-        asc_max_scalar(code, code, uint16_t(8), full);
-        asc_add_scalar(code, code, uint16_t(-8), full);
-        asc_storealign_pack((__ubuf__ uint16_t *)scales, code, full);
-        asc_sub(recip, expbias, code, full);
-        asc_shiftleft_scalar(recip, recip, 7, full);
-        vector_bool is_zero;
-        asc_eq_scalar(is_zero, code, uint16_t(0), full);
-        asc_select(recip, zero, recip, is_zero);
-
-        asc_storealign_intlv(inv, recip, recip);
-    }
+    // Reuse the accumulator beyond the packed payload. Scatter each pair
+    // from [fragment, head, pair] to a 32-byte line in [head, fragment, pair]
+    // order, so each AIV can store its own tokens without a grid barrier.
     asc_mem_bar(VST_VLD);
-#pragma unroll 1
-    for (uint16_t frag = 0; frag < 4; ++frag) {
-        auto src = ub_buf.output_accum[frag];
-        auto inv = (__ubuf__ uint16_t *)ub_buf.o_block_max + frag * 256;
-        auto payload = (__ubuf__ uint8_t *)ub_buf.output_accum[0] + frag * (32 * 128);
-        vector_uint16_t recip;
-#pragma unroll 1
-        for (uint16_t head = 0; head < MMA_M_PER_V; ++head) {
-            vector_bfloat16_t input;
-            asc_loadalign(input, (__ubuf__ bf16 *)src, head * 128);
-            asc_loadalign_brc_elem2datablock_postupdate(recip, inv, 8);
-            asc_mul(input, input, (vector_bfloat16_t &)recip, full);
-            vector_float f0, f1;
-            auto full32 = asc_create_mask_b8(PAT_ALL);
-            asc_bfloat162float(f0, input, full32, ASC_POSITION_EVEN);
-            asc_bfloat162float(f1, input, full32, ASC_POSITION_ODD);
-            vector_fp8_e4m3fn_t out0, out1;
-            asc_float2e4m3_rn_sat(out0, f0, full32, ASC_DISPERSE_FIRST_QUARTER);
-            asc_float2e4m3_rn_sat(out1, f1, full32, ASC_DISPERSE_SECOND_QUARTER);
-            asc_or((vector_uint8_t &)out0, (vector_uint8_t &)out0, (vector_uint8_t &)out1, asc_create_mask_b8(PAT_ALL));
-            asc_storealign_pack((__ubuf__ uint32_t *)(payload + head * 128), (vector_uint32_t &)out0, full32);
-        }
-    }
+    auto pairs = (__ubuf__ uint16_t*)ub_buf.o_scale_factors;
+    auto packed = (__ubuf__ uint16_t*)ub_buf.output_accum[1];
+    auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t index, head, part;
+    asc_arange((vector_int16_t&)index, int16_t(0));
+    asc_shiftright_scalar(head, index, 1, mask);
+    vector_uint16_t bits;
+    asc_duplicate_scalar(bits, uint16_t(31));
+    asc_and(head, head, bits, mask);
+    asc_shiftleft_scalar(head, head, 7, mask);
+    asc_shiftright_scalar(part, index, 6, mask);
+    asc_shiftleft_scalar(part, part, 5, mask);
+    asc_duplicate_scalar(bits, uint16_t(1));
+    asc_and(index, index, bits, mask);
+    asc_shiftleft_scalar(index, index, 4, mask);
+    asc_add(index, index, head, mask);
+    asc_add(index, index, part, mask);
+    vector_uint16_t lo, hi;
+    asc_loadalign(lo, pairs);
+    asc_loadalign(hi, pairs, 128);
+    asc_scatter(packed, lo, index, mask);
+    asc_scatter(packed + 64, hi, index, mask);
 }
+
 __simd_vf__ inline void rotate_query_tail(__ubuf__ bf16* cur_q_frag_ptr, __ubuf__ float* angles) {
     constexpr unsigned D_ROPE = 64, FRACTAL_W = 16, MMA_M_PER_V = 32;
     auto full_mask = asc_create_mask_b16(PAT_ALL);
@@ -1888,13 +1719,11 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                         get_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx, false);
                         if (have_previous_output_accum) {
                             AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_FULL+cur_o_frag_buf_idx);
-                            if constexpr (SWA) output_stage0<true>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
-                            else emit_output_vf<true,false>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
+                            output_stage0<true>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
                             AscendC::CrossCoreSetFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_EMPTY+cur_o_frag_buf_idx);
                         } else {
                             AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_ACCUM_FULL+o_frag_idx);
-                            if constexpr (SWA) output_stage0<false>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
-                            else emit_output_vf<false,false>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
+                            output_stage0<false>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
                         }
                         rls_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx, false);
                     }
@@ -1903,13 +1732,11 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                     get_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + 3, false);
                     if (have_previous_output_accum) {
                         AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_FULL+(NUM_OUTPUT_FRAGS-1)%NUM_OUTPUT_FRAG_BUFS);
-                        if constexpr (SWA) output_stage1<true>(ub_buf, args.job_idx, args.job_idx%NUM_ROPE_COS_SIN_BUFS);
-                        else emit_output_vf<true,true>(ub_buf, 3, 3%NUM_OUTPUT_FRAG_BUFS, args.job_idx);
+                        output_stage1<true>(ub_buf, args.job_idx, args.job_idx%NUM_ROPE_COS_SIN_BUFS);
                         AscendC::CrossCoreSetFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_EMPTY+(NUM_OUTPUT_FRAGS-1)%NUM_OUTPUT_FRAG_BUFS);
                     } else {
                         AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_ACCUM_FULL+(NUM_OUTPUT_FRAGS-1));
-                        if constexpr (SWA) output_stage1<false>(ub_buf, args.job_idx, args.job_idx%NUM_ROPE_COS_SIN_BUFS);
-                        else emit_output_vf<false,true>(ub_buf, 3, 3%NUM_OUTPUT_FRAG_BUFS, args.job_idx);
+                        output_stage1<false>(ub_buf, args.job_idx, args.job_idx%NUM_ROPE_COS_SIN_BUFS);
                     }
                     if(args.batch_or_s_q_idx + NUM_ROPE_COS_SIN_BUFS * workers < params.b) set_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + args.job_idx % NUM_ROPE_COS_SIN_BUFS));
                     rls_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + 3, false);
@@ -1920,8 +1747,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                         get_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + i, false);
                     }
 
-                    if constexpr (SWA) prefill_stage2(ub_buf,args.job_idx);
-                    else output_stage2(ub_buf);
+                    output_stage2(ub_buf,args.job_idx);
 
                     #pragma unroll
                     for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) {
@@ -1934,18 +1760,11 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                             get_buf(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + i, false);
                         }
 
-                        // Layout of params.scales: [s_q][D_VO/SCALE_GRAN/4][heads][4]
-                        asc_copy_ub2gm_align(
-                            (__gm__ uint8_t*)(params.scales)
-                                + (uint64_t)args.batch_or_s_q_idx * (H_Q * D_VO / SCALE_GRAN)
-                                + (uint64_t)this_subblock_start_head_idx * 4,
-                            ub_buf.o_scale_factors,
-                            NUM_OUTPUT_FRAGS,
-                            num_this_subblock_valid_heads * (OUTPUT_FRAG_D_VO / SCALE_GRAN),
-                            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,    // Use LV because we're going to transpose it later
-                            H_Q * (OUTPUT_FRAG_D_VO / SCALE_GRAN),
-                            MMA_M_PER_V * (OUTPUT_FRAG_D_VO / SCALE_GRAN)
-                        );
+                        // Ascend FlashMLA out_sf: [head, channel_pair, padded_token] in 16-bit units.
+                        asc_copy_ub2gm_align(params.scales + (uint64_t(this_subblock_start_head_idx) * 8 * params.scale_pitch
+                            + args.batch_or_s_q_idx) * 2, (__ubuf__ uint8_t*)ub_buf.output_accum[1],
+                            num_this_subblock_valid_heads * 8, 2, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                            params.scale_pitch * 2, 32);
 
                         asc_set_ub2gm_loop_size(NUM_OUTPUT_FRAGS, 1);
                         asc_set_ub2gm_loop1_stride(MMA_M_PER_V * OUTPUT_FRAG_D_VO, OUTPUT_FRAG_D_VO);
@@ -2504,6 +2323,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
     p.stride_q_b = pitch(args, 1);
     p.stride_o_b = pitch(args, 0);
+    p.scale_pitch = pitch(args, 5);
     p.stride_q_h_q = 512;
     p.sm_scale = 0.04419417382415922f;
     uint64_t saved_ctrl = get_ctrl();

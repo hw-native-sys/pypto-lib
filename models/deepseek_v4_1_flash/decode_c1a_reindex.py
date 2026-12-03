@@ -9,7 +9,7 @@
 # ci: no-sim
 """C1A reindex decode attention with HC."""
 
-from quant import MX_GROUP, packed_cache_compare
+from quant import packed_cache_compare
 
 import pypto.language as pl
 
@@ -25,7 +25,7 @@ from qkv_proj_rope import (
     INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_QKV_ROW_TILE,
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
-from flashmla import attend_mxfp8
+from flashmla import allocate_attention_output, attend_mxfp8
 from o_proj import (
     DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
     o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
@@ -113,8 +113,7 @@ def decode_c1a_reindex(
 
     output_rows = pl.tensor.dim(output, 0)
     padded_rows = (output_rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
-    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
-    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM // MX_GROUP], dtype=pl.FP8E8M0)
+    attn_payload, attn_scales = allocate_attention_output(num_tokens)
     attend_mxfp8(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, attn_payload, attn_scales, num_tokens, INDEX_TOPK,

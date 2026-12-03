@@ -14,7 +14,7 @@ from __future__ import annotations
 import pypto.language as pl
 import torch
 
-from quant import MX_GROUP, packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
+from quant import packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
 
 from config import (
     DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
@@ -23,7 +23,7 @@ from config import (
 from hc import hc_head_norm, hc_project, hc_sinkhorn
 from qkv_proj_rope import NATIVE_QKV_ROW_TILE, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj
 from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE, kv_proj, window_publish
-from flashmla import attend_mxfp8
+from flashmla import allocate_attention_output, attend_mxfp8
 from o_proj import (
     DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
     o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
@@ -153,8 +153,7 @@ def dspark_attn(
         normalized_attention, kv_norm_weight, wqkv, rope_cos, rope_sin, window_slots,
         window_cache, num_tokens, qkv_rows, q,
     )
-    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
-    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM // MX_GROUP], dtype=pl.FP8E8M0)
+    attn_payload, attn_scales = allocate_attention_output(num_tokens)
     attend_mxfp8(
         q, window_indices, window_cache, window_indices, window_cache,
         attn_sink, rope_cos, rope_sin, attn_payload, attn_scales, num_tokens, 0,
