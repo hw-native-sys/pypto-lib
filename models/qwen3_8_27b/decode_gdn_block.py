@@ -510,12 +510,16 @@ if __name__ == "__main__":
     parser.add_argument("--weights", type=str, default=None,
                         help="one layer's BF16 linear_attn tensors; default: random weights")
     parser.add_argument("--compile-only", action="store_true", default=False)
+    parser.add_argument("--golden-only", action="store_true",
+                        help="stop after the host golden checks; they need no device")
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0,
                         choices=range(5))
     args = parser.parse_args()
 
     # The goldens on the host first, then the kernel on device.
     run_handoff_goldens()
+    if args.golden_only:
+        raise SystemExit(0)
 
     if args.batch or args.active_rows is not None:
         cases = [(args.batch or DEFAULT_CASES[0][0], args.active_rows or 0)]
@@ -524,7 +528,7 @@ if __name__ == "__main__":
 
     for batch, active_rows in cases:
         print(f"[case] decode_gdn_block batch={batch} "
-              f"active_rows={active_rows or batch}", flush=True)
+              f"active_rows={active_rows or padded_batch(batch)}", flush=True)
         result = run(
             fn=build_kernel(batch, head_tile=args.head_tile, active_rows=active_rows),
             specs=build_tensor_specs(batch=batch, weights=args.weights),
@@ -541,4 +545,5 @@ if __name__ == "__main__":
         if not result.passed:
             if result.error:
                 print(result.error)
-            raise SystemExit(f"FAILED at batch={batch} active_rows={active_rows or batch}")
+            raise SystemExit(f"FAILED at batch={batch} "
+                             f"active_rows={active_rows or padded_batch(batch)}")

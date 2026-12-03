@@ -65,9 +65,13 @@ PAGE = KV_PAGE_SIZE                             # rows per page, the cache's add
 
 # validation
 # one sequence, then the serving batch; a task is one sequence and KV head.
-# (batch, context). The wide case carries the boundary set below across its lanes; the
-# batch-1 case is the task-starved regime, where `batch * HKV` is 4 tasks on 48 cores.
-DEFAULT_CASES = ((4, 8192), (1, 320))
+# (batch, context, splits). The wide case carries the boundary set below across its
+# lanes; the batch-1 case is the task-starved regime, where `batch * HKV` is 4 tasks on
+# 48 cores. The last case is the only one that splits, and its batch is the smallest
+# that puts both launches over their worker counts -- 104 attend tasks over `WORKERS`
+# and 52 merge tasks over `MERGE_WORKERS` -- so a block that stopped after its first
+# task would leave the tail unwritten.
+DEFAULT_CASES = ((4, 8192, 1), (1, 320, 1), (13, 640, 2))
 
 # tiling
 SPLITS = 1              # page ranges per sequence; see the table above
@@ -577,29 +581,36 @@ if __name__ == "__main__":
                         help="pages per sequence; derived from --context when omitted, "
                              "because the two disagreeing is only ever a mistake")
     parser.add_argument("--compile-only", action="store_true", default=False)
-    parser.add_argument("--splits", type=int, default=SPLITS)
+    parser.add_argument("--splits", type=int, default=None,
+                        help="page ranges per sequence; each case brings its own when omitted")
     parser.add_argument("--rounds", type=int, default=0)
+    parser.add_argument("--golden-only", action="store_true",
+                        help="stop after the host golden checks; they need no device")
     args = parser.parse_args()
-    cases = [(args.batch, args.context)] if args.batch else list(DEFAULT_CASES)
+    cases = ([(args.batch, args.context, args.splits or SPLITS)] if args.batch
+             else [(b, c, args.splits or s) for b, c, s in DEFAULT_CASES])
     torch.set_num_threads(min(torch.get_num_threads(), 32))
     torch.backends.mkldnn.enabled = False
 
     # The goldens on the host first, then the kernel on device.
     run_attention_goldens()
+    if args.golden_only:
+        raise SystemExit(0)
     if args.rounds:
         import os
         os.environ["PYPTO_BENCH"] = "1"
         os.environ["PYPTO_BENCH_ROUNDS"] = str(args.rounds)
         os.environ["PYPTO_BENCH_WARMUP"] = "5"
 
-    for batch, context in cases:
+    for batch, context, splits in cases:
         max_pages = args.max_pages or (context + PAGE - 1) // PAGE
         if max_pages * PAGE < context:
             parser.error(f"--max-pages {max_pages} holds {max_pages * PAGE} tokens, "
                          f"under context {context}")
-        print(f"[case] decode_attention batch={batch} context={context}", flush=True)
+        print(f"[case] decode_attention batch={batch} context={context} splits={splits}",
+              flush=True)
         result = run(
-            fn=build_kernel(max_pages, splits=args.splits),
+            fn=build_kernel(max_pages, splits=splits),
             specs=build_tensor_specs(batch, context, max_pages),
             golden_fn=None if args.rounds else golden_fn,
             compile_only=args.compile_only,
@@ -612,9 +623,9 @@ if __name__ == "__main__":
             import statistics
             s = [x for x in result.bench.per_round("effective") if x > 0]
             if s:
-                kv = 2 * args.context * KV_WIDTH * 2 * batch
+                kv = 2 * context * KV_WIDTH * 2 * batch
                 med = statistics.median(s)
-                print(f"[bench] batch={batch} context={args.context} "
+                print(f"[bench] batch={batch} context={context} "
                       f"median={med:.1f} us  KV {kv / 1e6:.2f} MB -> {kv / med / 1e3:.1f} GB/s",
                       flush=True)
         if not result.passed:

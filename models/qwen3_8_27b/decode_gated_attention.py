@@ -422,13 +422,21 @@ if __name__ == "__main__":
     parser.add_argument("--weights", type=str, default=None,
                         help="one layer's BF16 self_attn tensors; default: random weights")
     parser.add_argument("--compile-only", action="store_true", default=False)
+    parser.add_argument("--check-seq-len", type=int, default=CHECK_SEQ,
+                        help="tokens the host reference check runs")
+    parser.add_argument("--check-seed", type=int, default=42,
+                        help="seed for the host reference check's fixture")
+    parser.add_argument("--golden-only", action="store_true",
+                        help="stop after the host golden checks; they need no device")
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0,
                         choices=range(5))
     args = parser.parse_args()
     cases = [args.batch] if args.batch else list(DEFAULT_CASES)
 
     # The goldens on the host first, then the kernel on device.
-    run_gated_attention_goldens()
+    run_gated_attention_goldens(seq_len=args.check_seq_len, seed=args.check_seed)
+    if args.golden_only:
+        raise SystemExit(0)
 
     max_pages = args.max_pages or (args.context + PAGE - 1) // PAGE
 

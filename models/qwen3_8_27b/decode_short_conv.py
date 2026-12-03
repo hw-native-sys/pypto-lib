@@ -326,6 +326,8 @@ if __name__ == "__main__":
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--compile-only", action="store_true", default=False)
+    parser.add_argument("--golden-only", action="store_true",
+                        help="stop after the host golden checks; they need no device")
     args = parser.parse_args()
     cases = [args.tokens] if args.tokens else list(DEFAULT_CASES)
     if max(cases) > args.pool_rows:
@@ -336,6 +338,8 @@ if __name__ == "__main__":
 
     # The goldens on the host first, then the kernel on device.
     run_short_conv_goldens()
+    if args.golden_only:
+        raise SystemExit(0)
 
     _, fn = build_kernel(args.c_tile, args.tok_tile)
     for tokens in cases:

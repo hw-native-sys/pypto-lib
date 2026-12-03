@@ -549,7 +549,10 @@ def _check_kernel_golden() -> bool:
 
     o_rel = _check_rel(out, o_ref)
     s_rel = _check_rel(golden_state_to_kv(state[row]), s_ref)
-    untouched = max(float((state[r] - pool[r]).abs().max())
+    # Compare the rows themselves rather than a distance: `max` keeps the running
+    # maximum when `item > current` is false, and a NaN is false against everything, so
+    # a corrupted row reached through a distance would leave this at zero.
+    untouched = all(torch.equal(state[r], pool[r])
                     for r in range(pool_rows) if r != row)
     # Control: the same oracle fed the UNtransposed state must disagree, or the check
     # proves nothing about the layout.
@@ -557,10 +560,10 @@ def _check_kernel_golden() -> bool:
                                                g.double(), initial_state=pool[row])
     blind = _check_rel(out, o_flat) <= 1e-3
 
-    ok = o_rel <= EXACT_TOL and s_rel <= EXACT_TOL and untouched == 0.0 and not blind
+    ok = o_rel <= EXACT_TOL and s_rel <= EXACT_TOL and untouched and not blind
     print(f"  [kernel golden] T={tokens} H={H} HG={HG} D={D}: o {o_rel:.3e}, "
-          f"final_state {s_rel:.3e}, other pool rows moved {untouched:.3e} "
-          f"(tol {EXACT_TOL:.0e}), transpose control "
+          f"final_state {s_rel:.3e} (tol {EXACT_TOL:.0e}), other pool rows "
+          f"{'unchanged' if untouched else 'MOVED'}, transpose control "
           f"{'BLIND' if blind else 'detects it'} -> {'PASS' if ok else 'FAIL'}")
     return ok
 
@@ -599,6 +602,8 @@ if __name__ == "__main__":
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--steps", type=int, default=128,
                         help="decode steps the module rollout walks in the self-check")
+    parser.add_argument("--golden-only", action="store_true",
+                        help="stop after the host golden checks; they need no device")
     args = parser.parse_args()
     cases = [args.tokens] if args.tokens else list(DEFAULT_CASES)
     if max(cases) > args.pool_rows:
@@ -609,6 +614,8 @@ if __name__ == "__main__":
 
     # The goldens on the host first, then the kernel on device.
     run_delta_rule_goldens(args.steps)
+    if args.golden_only:
+        raise SystemExit(0)
 
     for tokens in cases:
         print(f"[case] decode_delta_rule tokens={tokens}", flush=True)
