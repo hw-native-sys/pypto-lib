@@ -717,8 +717,9 @@ def _o_proj_a_mixed(
                 # Preload the first K256 panel.
                 if row_major_input:
                     a = pl.load(payload, [cube_row, cube_group * O_GROUP_IN], [row_tile, (2 * k_tile)], target_memory=pl.Mem.Mat)
-                    # Keep the physical stride in MX_A_ND partition lowering.
-                    scale_rows = pl.min(row_tile, padded_rows - cube_row)
+                    # Keep the valid height runtime-dynamic so MX_A_ND partition lowering
+                    # preserves the full GM row stride when padded_rows is static (PTOAS#1803).
+                    scale_rows = pl.min(row_tile, padded_rows - cube_row) - pl.cast(worker < 0, pl.INDEX)
                 else:
                     a = pl.load(payload, [input_row, 0], [row_tile, (2 * k_tile)], target_memory=pl.Mem.Mat)
                 weight_panel = pl.load(w, [cube_group, 0, cube_col], [1, (2 * k_tile), n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
@@ -931,8 +932,8 @@ def _oa_prefill_cube(
         for row in pl.range(0, full_rows, 256):
             input_row = group * padded_rows + row
             if row_major_input:
-                # A dynamic valid height preserves the full GM row stride for both plane loads.
-                valid_rows = pl.min(256, padded_rows - row)
+                # A runtime-dynamic valid height preserves the full GM row stride for both plane loads (PTOAS#1803).
+                valid_rows = pl.min(256, padded_rows - row) - pl.cast(worker < 0, pl.INDEX)
                 resident_a = pl.load(
                     packed_a, [row, group_col], [256, plane_width],
                     valid_shape=[valid_rows, plane_width], target_memory=pl.Mem.Mat,
@@ -1022,7 +1023,8 @@ def _oa_prefill_cube(
             row_tail = full_rows
             input_row_tail = group * padded_rows + row_tail
             if row_major_input:
-                valid_rows_tail = pl.min(tile_m, padded_rows - row_tail)
+                # Keep the valid height runtime-dynamic to preserve MX_A_ND row stride (PTOAS#1803).
+                valid_rows_tail = pl.min(tile_m, padded_rows - row_tail) - pl.cast(worker < 0, pl.INDEX)
                 resident_a_tail = pl.load(
                     packed_a, [row_tail, group_col], [tile_m, plane_width],
                     valid_shape=[valid_rows_tail, plane_width], target_memory=pl.Mem.Mat,
