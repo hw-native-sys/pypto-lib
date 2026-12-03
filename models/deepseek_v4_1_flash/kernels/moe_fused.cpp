@@ -1414,7 +1414,14 @@ void build_dispatch_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_
             const auto expert_idx = static_cast<uint64_t>(asc_ldcg(const_cast<__gm__ RouteId*>(topk_idx + token_topk_idx)));
             if (expert_idx < config.num_experts) {
                 const uint32_t dst_slot_idx = asc_atomic_add(expert_token_count + expert_idx, 1u);
-                staged_token_topk_idx[static_cast<uint64_t>(expert_idx) * workspace.num_src_slots_per_expert + dst_slot_idx] = token_topk_idx;
+                auto* staged_slot = staged_token_topk_idx +
+                    static_cast<uint64_t>(expert_idx) * workspace.num_src_slots_per_expert + dst_slot_idx;
+#if defined(MOE_INPUT_PREPARED)
+                *staged_slot = token_topk_idx;
+#else
+                // Different workers can write adjacent slots read through L1-bypassing loads.
+                asc_stcg(staged_slot, token_topk_idx);
+#endif
             }
         }
 
@@ -3643,9 +3650,12 @@ __aicore__ inline void publish(__gm__ uint8_t* buffer, __gm__ bfloat16_t* x,
 
     constexpr uint32_t chunks = width / 1024;
     static_assert(width % 1024 == 0);
-    // The M128 drafter can skip complete panels beyond the active token count.
-    // Keep the last partial input panel aligned for payload and scale transfers.
+#ifdef MOE_PUBLISH_ONLY
     constexpr bool kSkipInactivePanels = deep_gemm::mega_moe::layout::BLOCK_M == 128;
+#else
+    constexpr bool kSkipInactivePanels = true;
+#endif
+    // Keep the last partial input panel aligned for payload and scale transfers.
     const uint32_t panels = kSkipInactivePanels ? deep_gemm::ceil_div(active, rows) : config.num_max_tokens_per_rank / rows;
     for (uint32_t task = aiv_idx; task < panels * chunks; task += workers) {
         const uint32_t first = (task / chunks) * rows;

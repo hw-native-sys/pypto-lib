@@ -46,7 +46,7 @@ from config import EP_SIZE, SUPPORTED_EP_SIZES
 from config import MOE_TOKENS, MOE_RECV_MAX, LOCAL_T_DYN, ROUTE_T_DYN
 from config import T_DYN
 from mega_moe import forward_routed_weight_spec, specialize_mega_moe, workspace_bytes
-from gate import gate, route_tokens, gather_routing_bias, prepare_routing_bias
+from gate import gate, route_prefill_tokens, gather_routing_bias, prepare_routing_bias
 from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
 
 BIAS_DYN = pl.dynamic("PREFILL_MOE_BIAS_DYN")
@@ -532,7 +532,7 @@ def make_prefill_moe(local_experts):
             sublayer = pl.create_tensor([t, D], dtype=pl.BF16)
             indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
             weights = pl.create_tensor([t, TOPK], dtype=pl.FP32)
-            route_tokens(
+            route_prefill_tokens(
                 ffn_input, gate_weight, correction_bias, num_tokens,
                 indices, weights, n_experts=experts, topk=TOPK,
             )
