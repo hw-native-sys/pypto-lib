@@ -120,6 +120,51 @@ __aicore__ inline __gm__ T *mesh_data(__gm__ int64_t *args, int index)
 #define get_block_idx(args) get_block_idx()
 #define get_block_num(args) get_block_num()
 #ifdef __DAV_VEC__
+namespace dsv41::aux {
+constexpr int AuxPayloadWords = 8192;
+
+__aicore__ inline void retire_aux_stores()
+{
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+    dsb(DSB_DDR);
+}
+
+constexpr int AuxSignalWords = 8;
+
+__aicore__ inline __ubuf__ uint32_t* stage_aux_signal(uint32_t epoch)
+{
+    pto::Tile<pto::TileType::Vec, uint32_t, 1, AuxSignalWords> tile;
+    TASSIGN(tile, AuxPayloadWords * sizeof(uint32_t));
+    auto* words = (__ubuf__ uint32_t*)tile.data();
+    words[0] = epoch;
+#pragma unroll
+    for (int word = 1; word < AuxSignalWords; ++word) words[word] = 0;
+    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
+    return words;
+}
+
+__aicore__ inline void order_aux_signals()
+{
+    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID7);
+    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID7);
+    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
+}
+
+__aicore__ inline void store_aux_signal(__ubuf__ uint32_t* signal, __gm__ int32_t* flag)
+{
+    constexpr uint8_t WtShare = 12;  // asc_store_l2_cache_mode::WT_SHARE_FIRST_VICTIM
+    pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint32_t*>(flag), signal, 0, 1,
+                               AuxSignalWords * sizeof(uint32_t), WtShare, 0, 0);
+}
+
+__aicore__ inline void retire_aux_signal()
+{
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
+}
+}  // namespace dsv41::aux
+
 #define kernel_entry resident_mesh_sender
 #include "resident_native_mesh_send.hpp"
 #undef kernel_entry
@@ -268,15 +313,6 @@ __aicore__ __attribute__((noinline)) void run_segment(__gm__ const SegmentPacket
 #include "kernels/mk_aux_shared.hpp"
 
 namespace dsv41::aux {
-constexpr int AuxPayloadWords = 8192;
-
-__aicore__ inline void retire_aux_stores()
-{
-    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-    dsb(DSB_DDR);
-}
-
 // Pitches are in words on entry and in bytes in the DMA descriptors.
 __aicore__ __attribute__((noinline)) void send_aux_rows(
     __gm__ uint32_t* dst, __gm__ uint32_t* src, __gm__ int32_t* flag,
@@ -287,6 +323,7 @@ __aicore__ __attribute__((noinline)) void send_aux_rows(
     Tile<TileType::Vec, uint32_t, 1, AuxPayloadWords> wire;
     TASSIGN(wire, 0);
     auto* ub = (__ubuf__ uint32_t*)wire.data();
+    auto* signal = stage_aux_signal(epoch);
     for (int col = 0; col < words; col += AuxPayloadWords) {
         const int left = words - col;
         const int chunk = left < AuxPayloadWords ? left : AuxPayloadWords;
@@ -298,10 +335,10 @@ __aicore__ __attribute__((noinline)) void send_aux_rows(
         pto_copy_ubuf_to_gm_align_v2(dst + col, ub, 0, rows, bytes, WtShare, dst_pitch * sizeof(uint32_t), ub_pitch);
         if (left > AuxPayloadWords) PtoSetWaitFlag<PIPE_MTE3, PIPE_MTE2>();
     }
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
-    GM<int32_t, 1, 1> ready(flag);
-    pto::comm::TNOTIFY(ready, static_cast<int32_t>(epoch), pto::comm::NotifyOp::Set);
+    retire_aux_stores();
+    order_aux_signals();
+    store_aux_signal(signal, flag);
+    retire_aux_signal();
 }
 
 template <int SlotWords>
@@ -331,6 +368,7 @@ __aicore__ __attribute__((noinline)) bool wait_aux_peer(
         }
     }
     dsb(DSB_DDR);
+    PtoSetWaitFlag<PIPE_S, PIPE_MTE2>();
     return true;
 }
 } // namespace dsv41::aux

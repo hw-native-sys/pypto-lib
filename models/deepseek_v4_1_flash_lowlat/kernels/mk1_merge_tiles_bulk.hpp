@@ -71,6 +71,7 @@ __aicore__ inline void load_numerators(__gm__ float* base, int parts, int stride
     TLOAD(target, source);
 }
 
+template <int FactorPitch = 1>
 __tf__ __aicore__ inline void merge_factors(StatTile::TileDType __in__ input, Scalars::TileDType __out__ output,
                                            Scalars::TileDType __out__ normalization, uint16_t parts, float sink)
 {
@@ -97,7 +98,14 @@ __tf__ __aicore__ inline void merge_factors(StatTile::TileDType __in__ input, Sc
         vmaxs(maximum, maximum, sink, valid, MODE_ZEROING);
         vsub(weights, peaks, maximum, valid, MODE_ZEROING);
         vexp(weights, weights, valid, MODE_ZEROING);
-        vsts(weights, factors, 0, NORM_B32, valid);
+        if constexpr (FactorPitch == 8) {
+            vci((vector_s32&)index, 0, INC_ORDER);
+            vshls(index, index, 3u, valid, MODE_ZEROING);
+            vscatter(weights, factors, index, valid);
+        } else {
+            static_assert(FactorPitch == 1);
+            vsts(weights, factors, 0, NORM_B32, valid);
+        }
         vmul(total, sums, weights, live, MODE_ZEROING);
         vcadd(total, total, valid, MODE_ZEROING);
         vbr(sink_score, sink);
@@ -111,7 +119,7 @@ __tf__ __aicore__ inline void merge_factors(StatTile::TileDType __in__ input, Sc
     }
 }
 
-template <int Cols>
+template <int Cols, int FactorPitch = 1>
 __tf__ __aicore__ inline void reduce_numerators(
     typename Tile<TileType::Vec, float, 1, Cols>::TileDType __in__ numerators,
     Scalars::TileDType __in__ coefficients,
@@ -135,7 +143,7 @@ __tf__ __aicore__ inline void reduce_numerators(
         for (uint16_t part = 0; part < parts; ++part) {
             RegTensor<float> coefficient;
             MaskReg live;
-            vlds(coefficient, factors, part, BRC_B32);
+            vlds(coefficient, factors, part * FactorPitch, BRC_B32);
             vcmps_gt(live, coefficient, 0.0f, all);
 #pragma unroll
             for (uint16_t v = 0; v < Vectors; ++v) {

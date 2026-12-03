@@ -55,8 +55,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     }
     GM<float, 1, OutStride> dest_score(data<float>(args, 3) + row * OutStride);
     GM<int32_t, 1, OutStride> dest_token(data<int32_t>(args, 4) + row * OutStride);
-    TSTORE(dest_score, score);
-    TSTORE(dest_token, token);
+    constexpr auto fold_wt = static_cast<pto::TStoreL2Hint>(12);
+    TSTORE<fold_wt>(dest_score, score);
+    TSTORE<fold_wt>(dest_token, token);
     pipe_barrier(PIPE_ALL);
 #endif
 }

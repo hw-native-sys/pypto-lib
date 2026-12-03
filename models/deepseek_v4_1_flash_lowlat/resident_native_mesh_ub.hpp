@@ -52,13 +52,19 @@ struct AcquireShard {
     {
         const uint64_t deadline = get_sys_cnt() + 100000000ULL;
         unsigned pending = ((1u << peers) - 1u) & ~(1u << rank);
-        while (pending != 0 && get_sys_cnt() < deadline) {
-            for (int peer = 0; peer < peers; ++peer) {
-                const unsigned bit = 1u << peer;
-                if (!(pending & bit)) continue;
-                auto *flag = flags + ((slot * 3 + side) * peers + peer) * dsv41::comm::SignalPitch;
-                const auto observed = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t *>(flag), 0);
-                if (static_cast<int32_t>(observed) == expected) pending &= ~bit;
+        auto* flag_row = reinterpret_cast<__gm__ uint32_t*>(
+            flags + (slot * 3 + side) * peers * dsv41::comm::SignalPitch);
+        unsigned until_deadline = 64;
+        while (pending != 0) {
+            for (unsigned scan = pending; scan != 0; scan &= scan - 1u) {
+                const int peer = __builtin_ctz(scan);
+                auto* flag = flag_row + peer * dsv41::comm::SignalPitch;
+                const auto observed = __builtin_cce_ld_dev(flag, 0);
+                if (static_cast<int32_t>(observed) == expected) pending &= ~(1u << peer);
+            }
+            if (--until_deadline == 0 && pending != 0) {
+                if (get_sys_cnt() >= deadline) break;
+                until_deadline = 64;
             }
         }
         if (pending) {
@@ -125,10 +131,10 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
 {
     uint64_t ticks = 0;
 #ifdef __DAV_VEC__
+    auto* send_args = reinterpret_cast<__gm__ int64_t *>(send);
     const bool sends = role == 2 && (block & 1) == 0 && block < 28;
     if (sends)
-        resident_mesh_sender(reinterpret_cast<__gm__ int64_t *>(send), true, PacketRows, MeshGuardRows,
-                            MeshSelfSlot, block >> 1);
+        resident_mesh_sender(send_args, true, PacketRows, MeshGuardRows, MeshSelfSlot, block >> 1);
     auto *args = reinterpret_cast<__gm__ int64_t *>(post);
     auto *fault = mesh_data<uint32_t>(args, 15);
     if (!hc_overlap::await(notice, epoch * hc_overlap::CreditsPerEpoch)) {
@@ -154,6 +160,7 @@ __aicore__ __attribute__((noinline)) uint64_t mesh_resident(
         mesh_data<float>(args, 5), mesh_data<float>(args, 7),
         reinterpret_cast<__gm__ float *>(squares), rms, rank, peers, slot, publish == MeshPublish::BeforeResidual,
         normalize ? mesh_data<float>(args, 9) : nullptr,
+        reinterpret_cast<const __gm__ int64_t *>(send_args[10]),
     };
     constexpr int RankRows = PacketRows + MeshGuardRows;
     const AcquireShard acquire{mesh_data<int32_t>(args, 2), fault, rank, peers, slot, expected, block, role - 1};

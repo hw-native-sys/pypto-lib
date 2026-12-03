@@ -52,6 +52,53 @@ __aicore__ inline void load_panel64_numerators(__gm__ float* base, int parts, in
     TLOAD(target, source);
 }
 
+__aicore__ inline void encode_panel64(RegTensor<float>& sum, __ubuf__ float* c, __ubuf__ float* s,
+                                     __ubuf__ uint8_t* dst, RegTensor<uint32_t>& code, bool rotate)
+{
+    const MaskReg all = pset_b32(PAT_ALL);
+    const MaskReg lower = pset_b32(PAT_VL32);
+    MaskReg upper;
+    pnot(upper, lower, all);
+    RegTensor<bfloat16_t> bf;
+    if (rotate) {
+        RegTensor<float> ct, st;
+        vlds(ct, c, 0, NORM);
+        vlds(st, s, 0, NORM);
+        inverse_rotary_register(sum, ct, st, lower);
+        vcvt(bf, sum, all, ROUND_R, RS_DISABLE, PART_EVEN);
+        vcvt(sum, bf, all, PART_EVEN);
+    }
+    RegTensor<int32_t> zero, max_reciprocal, exponent;
+    vbr(zero, 0);
+    vbr(max_reciprocal, 254);
+    RegTensor<float> magnitude, lo, hi, maximum;
+    vabs(magnitude, sum, all);
+    vcmax(lo, magnitude, lower);
+    vcmax(hi, magnitude, upper);
+    vdup(lo, lo, all, POS_LOWEST, MODE_ZEROING);
+    vdup(hi, hi, all, POS_LOWEST, MODE_ZEROING);
+    vsel(maximum, lo, hi, lower);
+    vshrs(exponent, (RegTensor<int32_t>&)maximum, 23, all, MODE_ZEROING);
+    vadds(exponent, exponent, -8, all, MODE_ZEROING);
+    vmax(exponent, exponent, zero, all, MODE_ZEROING);
+    RegTensor<int32_t> reciprocal;
+    vsub(reciprocal, max_reciprocal, exponent, all);
+    vshls(reciprocal, reciprocal, 23, all);
+    MaskReg positive;
+    vcmps_gt(positive, exponent, 0, all);
+    vmul(sum, sum, (RegTensor<float>&)reciprocal, positive, MODE_ZEROING);
+    vmaxs(sum, sum, -448.0f, all, MODE_ZEROING);
+    vmins(sum, sum, 448.0f, all, MODE_ZEROING);
+    vector_f8e4m3 fp8;
+    vcvt(fp8, sum, all, ROUND_R, RS_ENABLE, PART_P0);
+    vsts((vector_u8&)fp8, dst, 0, PK4_B32, all);
+    RegTensor<uint32_t> second;
+    vdup(code, (RegTensor<uint32_t>&)exponent, all, POS_LOWEST, MODE_ZEROING);
+    vdup(second, (RegTensor<uint32_t>&)exponent, all, POS_HIGHEST, MODE_ZEROING);
+    vshls(second, second, 8u, all, MODE_ZEROING);
+    vor(code, code, second, all);
+}
+
 __tf__ __aicore__ inline void reduce_and_encode_panel64(
     PanelNumerators::TileDType __in__ numerators,
     Scalars::TileDType __in__ coefficients,
@@ -72,10 +119,6 @@ __tf__ __aicore__ inline void reduce_and_encode_panel64(
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
         const MaskReg all = pset_b32(PAT_ALL);
-        const MaskReg lower = pset_b32(PAT_VL32);
-        MaskReg upper;
-        pnot(upper, lower, all);
-        const MaskReg one = pset_b16(PAT_VL1);
         RegTensor<float> sum, inverse;
         vbr(sum, 0.0f);
         vlds(inverse, norm, 0, BRC_B32);
@@ -92,44 +135,9 @@ __tf__ __aicore__ inline void reduce_and_encode_panel64(
         RegTensor<bfloat16_t> bf;
         vcvt(bf, sum, all, ROUND_R, RS_DISABLE, PART_EVEN);
         vcvt(sum, bf, all, PART_EVEN);
-        if (rotate) {
-            RegTensor<float> ct, st;
-            vlds(ct, c, 0, NORM);
-            vlds(st, s, 0, NORM);
-            inverse_rotary_register(sum, ct, st, lower);
-            vcvt(bf, sum, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vcvt(sum, bf, all, PART_EVEN);
-        }
-        RegTensor<int32_t> zero, max_reciprocal, exponent;
-        vbr(zero, 0);
-        vbr(max_reciprocal, 254);
-        RegTensor<float> magnitude, lo, hi, maximum;
-        vabs(magnitude, sum, all);
-        vcmax(lo, magnitude, lower);
-        vcmax(hi, magnitude, upper);
-        vdup(lo, lo, all, POS_LOWEST, MODE_ZEROING);
-        vdup(hi, hi, all, POS_LOWEST, MODE_ZEROING);
-        vsel(maximum, lo, hi, lower);
-        vshrs(exponent, (RegTensor<int32_t>&)maximum, 23, all, MODE_ZEROING);
-        vadds(exponent, exponent, -8, all, MODE_ZEROING);
-        vmax(exponent, exponent, zero, all, MODE_ZEROING);
-        RegTensor<int32_t> reciprocal;
-        vsub(reciprocal, max_reciprocal, exponent, all);
-        vshls(reciprocal, reciprocal, 23, all);
-        MaskReg positive;
-        vcmps_gt(positive, exponent, 0, all);
-        vmul(sum, sum, (RegTensor<float>&)reciprocal, positive, MODE_ZEROING);
-        vmaxs(sum, sum, -448.0f, all, MODE_ZEROING);
-        vmins(sum, sum, 448.0f, all, MODE_ZEROING);
-        vector_f8e4m3 fp8;
-        vcvt(fp8, sum, all, ROUND_R, RS_ENABLE, PART_P0);
-        vsts((vector_u8&)fp8, dst, row * KTile, PK4_B32, all);
-        RegTensor<uint32_t> first, second;
-        vdup(first, (RegTensor<uint32_t>&)exponent, all, POS_LOWEST, MODE_ZEROING);
-        vdup(second, (RegTensor<uint32_t>&)exponent, all, POS_HIGHEST, MODE_ZEROING);
-        vshls(second, second, 8u, all, MODE_ZEROING);
-        vor(first, first, second, all);
-        vsts((RegTensor<uint16_t>&)first, codes, row, ONEPT_B16, one);
+        RegTensor<uint32_t> code;
+        encode_panel64(sum, c, s, dst + row * KTile, code, rotate);
+        vsts((RegTensor<uint16_t>&)code, codes, row, ONEPT_B16, pset_b16(PAT_VL1));
     }
 }
 }  // namespace
@@ -294,5 +302,216 @@ __aicore__ inline void run(mk1::StageArgs args)
     run_limited(args, args[13]);
 #endif
 }
+
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_MERGE_ROW_HEAD)
+namespace {
+constexpr int UbAlign = 32;
+constexpr int ScaleRowBytes = UbAlign;
+constexpr int FactorPitch = UbAlign / sizeof(float);
+constexpr int ScalePairs = Cols / (2 * Group);
+static_assert(ScalePairs == Panels && ScaleRowBytes == 2 * ScalePairs * sizeof(uint16_t));
+static_assert(KTile % UbAlign == 0 && (KTile / 2 * sizeof(float)) % UbAlign == 0);
+static_assert(Cols % UbAlign == 0 && (M * sizeof(uint16_t)) % UbAlign == 0);
+using WideRow = Tile<TileType::Vec, bfloat16_t, 1, Cols>;
+using WidePayload = Tile<TileType::Vec, F, 1, Cols>;
+using ScaleRow = Tile<TileType::Vec, uint8_t, 1, ScaleRowBytes>;
+using ScaleRows = Tile<TileType::Vec, uint16_t, M, ScaleRowBytes / 2, BLayout::RowMajor, DYNAMIC, ScaleRowBytes / 2>;
+using HeadScaleTiles = Tile<TileType::Vec, uint8_t, 1, Cols / Group * M>;
+using RowFactors = Tile<TileType::Vec, float, 1, AttentionMaxParts * FactorPitch>;
+
+template <int Offset, typename TileType>
+__aicore__ inline void bind_row_tile(TileType& tile)
+{
+    static_assert(Offset % UbAlign == 0);
+    TASSIGN(tile, Offset);
+    if ((reinterpret_cast<uintptr_t>(tile.data()) & (UbAlign - 1)) != 0) trap();
+}
+
+__tf__ __aicore__ inline void encode_head(
+    WideRow::TileDType __in__ value, AngleRow::TileDType __in__ cosine, AngleRow::TileDType __in__ sine,
+    WidePayload::TileDType __out__ output, ScaleRow::TileDType __out__ scales)
+{
+    auto* source = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(value);
+    auto* cos = (__ubuf__ float*)__cce_get_tile_ptr(cosine);
+    auto* sin = (__ubuf__ float*)__cce_get_tile_ptr(sine);
+    auto* payload = (__ubuf__ uint8_t*)__cce_get_tile_ptr(output);
+    auto* code = (__ubuf__ uint16_t*)__cce_get_tile_ptr(scales);
+    __VEC_SCOPE__ {
+        const MaskReg all = pset_b32(PAT_ALL);
+        const MaskReg scale_lanes = pset_b16(PAT_VL16);
+        RegTensor<uint16_t> packed, index;
+        vbr(packed, static_cast<uint16_t>(0));
+        vci((vector_s16&)index, 0, INC_ORDER);
+        for (uint16_t panel = 0; panel < Panels; ++panel) {
+            RegTensor<bfloat16_t> bf;
+            RegTensor<float> fp32;
+            vlds(bf, source, panel * KTile, UNPK_B16);
+            vcvt(fp32, bf, all, PART_EVEN);
+            RegTensor<uint32_t> pair;
+            encode_panel64(fp32, cos, sin, payload + panel * KTile, pair, panel == Panels - 1);
+            RegTensor<uint16_t> repeated;
+            vdup(repeated, (RegTensor<uint16_t>&)pair, scale_lanes, POS_LOWEST, MODE_ZEROING);
+            MaskReg lane;
+            vcmps_eq(lane, index, panel, scale_lanes);
+            vsel(packed, repeated, packed, lane);
+        }
+        vsts(packed, code, 0, NORM_B16, scale_lanes);
+    }
+}
+
+__tf__ __aicore__ inline void pack_head_scales(
+    ScaleRows::TileDType __in__ rows, HeadScaleTiles::TileDType __out__ tiles, uint16_t active)
+{
+    auto* input = (__ubuf__ uint16_t*)__cce_get_tile_ptr(rows);
+    auto* output = (__ubuf__ uint16_t*)__cce_get_tile_ptr(tiles);
+    __VEC_SCOPE__ {
+        const MaskReg lanes = pset_b16(PAT_VL16);
+        uint32_t count = active;
+        const MaskReg valid = plt_b16(count, POST_UPDATE);
+        RegTensor<uint16_t> row, index, pad;
+        vci((vector_s16&)row, 0, INC_ORDER);
+        vshls(row, row, static_cast<uint16_t>(4), lanes, MODE_ZEROING);
+        vbr(pad, static_cast<uint16_t>(ScaleOne * 257));
+        for (uint16_t panel = 0; panel < Panels; ++panel) {
+            RegTensor<uint16_t> pair;
+            vadds(index, row, panel, lanes, MODE_ZEROING);
+            vgather2(pair, input, index, valid);
+            vsel(pair, pair, pad, valid);
+            vsts(pair, output, panel * M, NORM_B16, lanes);
+        }
+    }
+}
+
+__aicore__ inline __gm__ F* head_payload(__gm__ F* data, int head, int row, int group_k)
+{
+    const int col = head * Cols;
+    return data + col / group_k * M * group_k + col % group_k + row * group_k;
+}
+
+__aicore__ inline void run_one_row_head(mk1::StageArgs args, int sparse_parts, int row, int head,
+                                        __gm__ uint8_t* scale_row)
+{
+    const int padded = args[12], extra = args[13], group_k = args[14];
+    const int win = row * AttentionWindowParts * padded + head;
+    const int cmp = row * extra * padded + head;
+    constexpr int FactorUb = AttentionMaxParts * AttentionStatsWidth * sizeof(float);
+    constexpr int DenomUb = FactorUb + AttentionMaxParts * UbAlign;
+    constexpr int CosUb = DenomUb + AttentionMaxParts * sizeof(float);
+    constexpr int SinUb = CosUb + (KTile / 2) * sizeof(float);
+    constexpr int BfUb = SinUb + (KTile / 2) * sizeof(float);
+    constexpr int PayloadUb = BfUb + Cols * sizeof(bfloat16_t);
+    constexpr int ScaleUb = PayloadUb + Cols;
+    constexpr int NumeratorsUb = ScaleUb + ScaleRowBytes;
+    static_assert(NumeratorsUb + AttentionMaxParts * Cols * sizeof(float) <= 192 * 1024);
+
+    StatTile stats;
+    RowFactors factors;
+    Scalars denom;
+    AngleRow cos, sin;
+    WideRow bf;
+    WidePayload payload;
+    ScaleRow scales;
+    using Numerators = Tile<TileType::Vec, float, 1, Cols>;
+    Numerators num;
+    bind_row_tile<0>(stats);
+    bind_row_tile<FactorUb>(factors);
+    bind_row_tile<DenomUb>(denom);
+    bind_row_tile<CosUb>(cos);
+    bind_row_tile<SinUb>(sin);
+    bind_row_tile<BfUb>(bf);
+    bind_row_tile<PayloadUb>(payload);
+    bind_row_tile<ScaleUb>(scales);
+    bind_row_tile<NumeratorsUb>(num);
+
+    load_attention_stats(mk1::data<float>(args, 1) + win * AttentionStatsWidth, AttentionWindowParts,
+                         padded * AttentionStatsWidth, 0);
+    load_attention_stats(mk1::data<float>(args, 3) + cmp * AttentionStatsWidth, sparse_parts,
+                         padded * AttentionStatsWidth, AttentionWindowParts);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    load_numerators<Cols>(mk1::data<float>(args, 0) + win * Cols, AttentionWindowParts, padded * Cols, NumeratorsUb);
+    load_numerators<Cols>(mk1::data<float>(args, 2) + cmp * Cols, sparse_parts, padded * Cols,
+                         NumeratorsUb + AttentionWindowParts * Cols * sizeof(float));
+    GlobalRow<float, KTile / 2> cos_gm(mk1::data<float>(args, 5) + row * (KTile / 2));
+    GlobalRow<float, KTile / 2> sin_gm(mk1::data<float>(args, 6) + row * (KTile / 2));
+    TLOAD(cos, cos_gm);
+    TLOAD(sin, sin_gm);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    const int parts = AttentionWindowParts + sparse_parts;
+    merge_factors<FactorPitch>(stats.data(), factors.data(), denom.data(), parts, mk1::data<float>(args, 4)[head]);
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    reduce_numerators<Cols, FactorPitch>(num.data(), factors.data(), bf.data(), parts, denom.data());
+    PtoSetWaitFlag<PIPE_V, PIPE_S>();
+    encode_head(bf.data(), cos.data(), sin.data(), payload.data(), scales.data());
+    PtoSetWaitFlag<PIPE_V, PIPE_MTE3>();
+    GlobalRow<F, Cols> output(head_payload(mk1::data<F>(args, 8), head, row, group_k));
+    GlobalRow<uint8_t, ScaleRowBytes> scratch(scale_row);
+    TSTORE(output, payload);
+    TSTORE(scratch, scales);
+}
+
+__aicore__ inline void finish_head(mk1::StageArgs args, int active, int head, int heads, __gm__ uint8_t* scratch)
+{
+    constexpr int RowPairs = ScaleRowBytes / sizeof(uint16_t);
+    constexpr int TilesUb = M * ScaleRowBytes;
+    constexpr int ZeroUb = TilesUb + Cols / Group * M;
+    ScaleRows scale_rows(active);
+    bind_row_tile<0>(scale_rows);
+    if (active) {
+        using Shape = TileShape2D<uint16_t, DYNAMIC, RowPairs>;
+        using Stride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+        auto* base = reinterpret_cast<__gm__ uint16_t*>(scratch + head * ScaleRowBytes);
+        GlobalTensor<uint16_t, Shape, Stride> rows(base, Shape(active, RowPairs),
+                                                  Stride(1, 1, 1, heads * RowPairs, 1));
+        TLOAD(scale_rows, rows);
+        PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
+    }
+    HeadScaleTiles tiles;
+    bind_row_tile<TilesUb>(tiles);
+    pack_head_scales(scale_rows.data(), tiles.data(), active);
+
+    const int inactive = M - active;
+    using ZeroBytes = Tile<TileType::Vec, uint8_t, M, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
+    using ZeroPayload = Tile<TileType::Vec, F, M, Cols, BLayout::RowMajor, DYNAMIC, Cols>;
+    ZeroBytes zero(inactive);
+    ZeroPayload payload(inactive);
+    bind_row_tile<ZeroUb>(zero);
+    bind_row_tile<ZeroUb>(payload);
+    TEXPANDS(zero, static_cast<uint8_t>(0));
+    PtoSetWaitFlag<PIPE_V, PIPE_MTE3>();
+    GlobalRow<uint8_t, Cols / Group * M> codes(mk1::data<uint8_t>(args, 9) + head * Cols / Group * M);
+    TSTORE(codes, tiles);
+    using Shape = TileShape2D<F, DYNAMIC, Cols>;
+    using Stride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+    const int group_k = args[14];
+    auto* base = head_payload(mk1::data<F>(args, 8), head, active, group_k);
+    GlobalTensor<F, Shape, Stride> padding(base, Shape(inactive, Cols), Stride(1, 1, 1, group_k, 1));
+    TSTORE(padding, payload);
+}
+}  // namespace
+
+__aicore__ __attribute__((noinline)) void run_row_heads(mk1::StageArgs args, int sparse_parts, __gm__ uint8_t* scratch)
+{
+    const int rows = args[10], heads = args[11];
+    auto* counts = mk1::data<int32_t>(args, 7);
+    const int count = counts[0];
+    const int active = count < 0 ? 0 : (count < rows ? count : rows);
+    const int worker = get_block_idx(args);
+    if (get_block_num(args) != 2 * mk1::Clusters || worker < 0 || worker >= 2 * mk1::Clusters ||
+        heads != mk1_abi::Heads || rows < 1 || rows > mk1_abi::Rows || sparse_parts < 0 || sparse_parts > args[13] ||
+        args[14] < Cols || args[14] % Cols != 0 || (reinterpret_cast<uintptr_t>(scratch) & (UbAlign - 1)) != 0) {
+        trap();
+    }
+    if (worker < active * heads) {
+        run_one_row_head(args, sparse_parts, worker / heads, worker % heads, scratch + worker * ScaleRowBytes);
+        PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
+        dsb(DSB_DDR);
+    }
+    // All AIVs rendezvous before head leaders read the row-scale scratch.
+    pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+    if (worker < heads) finish_head(args, active, worker, heads, scratch);
+}
+#endif
 
 }

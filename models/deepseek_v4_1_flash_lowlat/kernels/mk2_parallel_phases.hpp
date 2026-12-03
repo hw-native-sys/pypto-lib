@@ -73,7 +73,7 @@ __aicore__ inline void pick_route_row(Lane& lane)
     TASSIGN(picked, mk2_route::IdsUb);
     TASSIGN(values, mk2_route::WeightsUb);
     TEXPANDS(picked, static_cast<int32_t>(-1));
-    TEXPANDS(values, 0.0f);
+    // select writes all eight weight lanes, including the two padding lanes.
     mk2_route::select<Experts>(data<float>(a, GateParts) + row * Experts, data<float>(a, Bias),
                     1, 6, 1.5f, picked, values);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -226,7 +226,7 @@ __aicore__ inline void shared_only(Lane& lane, int role, __gm__ bfloat16_t* wire
         TCVT(packed, value, RoundMode::CAST_RINT);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        TSTORE(dst, packed);
+        TSTORE<dsv41::WtShareStoreHint>(dst, packed);
         set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         dsb(DSB_DDR);

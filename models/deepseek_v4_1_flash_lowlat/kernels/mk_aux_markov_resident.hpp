@@ -357,13 +357,14 @@ __aicore__ __attribute__((noinline)) void send_markov_winner(
     auto* payload = (__ubuf__ uint32_t*)pair.data();
     payload[0] = __builtin_bit_cast(uint32_t, winner.score);
     payload[1] = static_cast<uint32_t>(winner.token);
+    auto* signal = stage_aux_signal(mesh.epoch);
     PtoSetWaitFlag<PIPE_S, PIPE_MTE3>();
     constexpr uint8_t WtShare = 12;  // asc_store_l2_cache_mode::WT_SHARE_FIRST_VICTIM
     pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint32_t*>(dst), payload, 0, 1, 8, WtShare, 0, 32);
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
-    GM<int32_t, 1, 1> ready(peer_address(flag_slot(mesh, phase, mesh.rank), mesh, peer));
-    pto::comm::TNOTIFY(ready, static_cast<int32_t>(mesh.epoch), pto::comm::NotifyOp::Set);
+    retire_aux_stores();
+    order_aux_signals();
+    store_aux_signal(signal, peer_address(flag_slot(mesh, phase, mesh.rank), mesh, peer));
+    retire_aux_signal();
 }
 
 __aicore__ inline VocabWinner receive_markov_winner(const __gm__ Mesh& mesh, VocabWinner winner, int phase)

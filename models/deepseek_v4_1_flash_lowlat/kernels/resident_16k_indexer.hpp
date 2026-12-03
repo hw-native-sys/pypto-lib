@@ -103,7 +103,10 @@ __aicore__ inline void plan_long_scan(__gm__ int64_t* packet, int row)
     GlobalRow<Pool> to(out);
     GlobalRow<16> tail(out + Pool);
     TSTORE(to, ids);
-    TSTORE(tail, meta);
+    TSTORE<static_cast<pto::TStoreL2Hint>(12)>(tail, meta);
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    dsb(DSB_DDR);
 }
 
 using LongRaw = Tile<TileType::Vec, uint8_t, LongKeys, RawStride>;
@@ -712,7 +715,9 @@ __aicore__ inline void select_long_fine(const __gm__ SourceArgs& args, int row, 
     // Remote senders own other inbox slots. Retain the complete list
     // in the self slot for peers that require a subsequent page.
     GM<uint32_t, 1, Words> dst(fine_slot(args.fine, args.fine.rank, row));
-    TSTORE(dst, page);
+    TSTORE<static_cast<pto::TStoreL2Hint>(12)>(dst, page);
+    PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
+    dsb(DSB_DDR);
 }
 
 __aicore__ inline void pad_long_pool(const __gm__ SourceArgs& args, int row, LongScan shape)
@@ -826,12 +831,12 @@ __aicore__ inline void load_ranked_page(__gm__ uint32_t* src, int page_ub, int b
     PageRecords page;
     TASSIGN(page, page_ub);
     GM<uint32_t, 1, ScanPage> records(src);
-    TLOAD(page, records);
+    TLOAD<TLoadL2Hint::NotAllocKeep>(page, records);
     if (has_bound) {
         PageBound bound;
         TASSIGN(bound, bound_ub);
         GM<uint32_t, 1, 8> omitted(src + ScanPage);
-        TLOAD(bound, omitted);
+        TLOAD<TLoadL2Hint::NotAllocKeep>(bound, omitted);
     }
 }
 
@@ -871,7 +876,7 @@ __aicore__ inline void merge_long_prefix(__gm__ int64_t* args, const __gm__ Mesh
     constexpr int PendingUb = RetainedUb + Top * sizeof(uint32_t);
     WordTile<Top> result;
     TASSIGN(result, ResultUb);
-    if (row < phase2_data<int32_t>(args, 1)[1]) {
+    if (row < ::dsv41::load_device_i32(phase2_data<int32_t>(args, 1) + 1)) {
         ScoreSort sort;
         Tile<TileType::Vec, uint32_t, 1, MaxRanks * 8> bounds;
         ScoreRecords retained;
@@ -905,6 +910,8 @@ __aicore__ inline void merge_long_prefix(__gm__ int64_t* args, const __gm__ Mesh
             TASSIGN(saved, RetainedUb);
             TMOV(prefix, saved);
             PtoSetWaitFlag<PIPE_V, PIPE_MTE2>();
+            // The initial prefix poll also acquires the owner's backing row.
+            PtoSetWaitFlag<PIPE_S, PIPE_MTE2>();
             int page = Top / ScanPage;
             for (int peer = 0; peer < MaxRanks; ++peer) {
                 if (!(pending & (1U << peer))) continue;
@@ -1039,7 +1046,7 @@ __aicore__ inline void merge_long_pool(__gm__ int64_t* args, const __gm__ Mesh& 
             Tile<TileType::Vec, uint32_t, 1, Prefix> line;
             TASSIGN(line, peer * Prefix * sizeof(uint32_t));
             GM<uint32_t, 1, Prefix> from(long_pool_slot(mesh, peer, row));
-            TLOAD(line, from);
+            TLOAD<TLoadL2Hint::NotAllocKeep>(line, from);
         }
         PtoSetWaitFlag<PIPE_MTE2, PIPE_V>();
         bool dense = false;

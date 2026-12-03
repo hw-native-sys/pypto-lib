@@ -35,6 +35,7 @@ def manifest(
 
     from .pypto_direct_resident import DirectResidentManifest
 
+    extra_flags = (*extra_flags, "-DDSPARK_RESIDENT_MERGE_ROW_HEAD")
     leaf_inputs = {}
     if pypto_leaves:
         from .resident_pypto_leaves import leaf_specs

@@ -55,27 +55,15 @@ __aicore__ __attribute__((always_inline)) inline void copy_rows(
     dsb(DSB_DDR);
 }
 
-constexpr int MeshWireWords = 2560;
 constexpr int MeshSignalPitch = 32;
 
-__aicore__ __attribute__((noinline)) void send_resident_shard(
-    __gm__ float* target, __gm__ float* source, __gm__ int32_t* flag, int count, int epoch)
+__aicore__ __attribute__((noinline)) void send_resident_ready(__gm__ int32_t* flag, int epoch)
 {
-    constexpr int MaxRows = 3;
-    constexpr uint8_t WtShare = 12;  // asc_store_l2_cache_mode::WT_SHARE_FIRST_VICTIM
-    using Payload = Tile<TileType::Vec, float, MaxRows, MeshWireWords, BLayout::RowMajor, DYNAMIC, MeshWireWords>;
-    Payload ping(count);
-    TASSIGN(ping, 0);
-    GM<float, DYNAMIC, MeshWireWords> src(source, {count, MeshWireWords}, {count, MeshWireWords});
-    TLOAD(ping, src);
-    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    pto_copy_ubuf_to_gm_align_v2(
-        target, (__ubuf__ float*)ping.data(), 0, count, MeshWireWords * sizeof(float), WtShare,
-        MeshWireWords * sizeof(float), MeshWireWords * sizeof(float));
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
-    notify(flag, epoch);
+    static_assert(dsv41::aux::AuxSignalWords < MeshSignalPitch);
+    auto* signal = dsv41::aux::stage_aux_signal(static_cast<uint32_t>(epoch));
+    dsv41::aux::order_aux_signals();
+    dsv41::aux::store_aux_signal(signal, flag);
+    dsv41::aux::retire_aux_signal();
 }
 
 }  // namespace
@@ -118,12 +106,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args, bool tight, int pa
         const int peer = link + (link >= rank);
         const int first = shard * rows / shards;
         const int count = (shard + 1) * rows / shards - first;
-        auto* target = peer_view(inbox, inbox_ctx, peer) + own_offset + first * pitch;
         auto* flag = peer_view(signal, signal_ctx, peer) + (lane * 3 * ranks + shard * ranks + rank) * MeshSignalPitch;
-        if (tight && direct && shards == 2 && words == MeshWireWords && (rows == 5 || rows == 6)) {
-            send_resident_shard(target, local + first * words, flag, count, epoch);
+        if (tight && direct) {
+            send_resident_ready(flag, epoch);
             continue;
         }
+        auto* target = peer_view(inbox, inbox_ctx, peer) + own_offset + first * pitch;
 #ifdef RESIDENT_WIDE_SEND
         if (words == 2560) copy_rows<6, 2560, 2560>(target, local + first * words, count, count, pitch);
 #else

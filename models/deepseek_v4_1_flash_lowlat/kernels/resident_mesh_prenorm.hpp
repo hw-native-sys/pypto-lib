@@ -95,11 +95,23 @@ using RowsGM = GlobalTensor<T, TileShape2D<T, DYNAMIC, W>, BaseShape2D<T, DYNAMI
 template <int Columns>
 using ScalePanel = RmsRow<uint8_t, Columns / KTile * M * Groups>;
 
-template <int Columns>
+// Each writer has one aligned 32-byte slot in its half of the collapsed-input buffer.
+constexpr int SquareSlotShift = 3;
+constexpr int SquareSlotWords = 1 << SquareSlotShift;
+constexpr int SquareHalfWords = 32 * SquareSlotWords;
+static_assert(2 * SquareHalfWords <= MaxRows * Width);
+
+template <int Parts>
+using SquareSlots = RmsRow<float, ArrivalSlots / Parts * SquareSlotWords>;
+
+template <int Parts>
+using StatisticsTile = std::conditional_t<Parts == 1, RmsRow<float, ArrivalSlots>, SquareSlots<Parts>>;
+
+template <int Columns, int Parts>
 __tf__ __aicore__ void normalize_rows(
     typename RmsRow<bfloat16_t, Columns>::TileDType __in__ gain_arg,
     typename RmsRow<float, Columns>::TileDType __in__ collapsed_arg,
-    RmsRow<float, ArrivalSlots>::TileDType __in__ partial_arg,
+    typename StatisticsTile<Parts>::TileDType __in__ partial_arg,
     typename RmsRow<bfloat16_t, Columns>::TileDType __out__ normalized_arg,
     typename RmsRow<F, Columns>::TileDType __out__ payload_arg,
     typename ScalePanel<Columns>::TileDType __out__ scale_arg, uint16_t active,
@@ -117,13 +129,27 @@ __tf__ __aicore__ void normalize_rows(
         MaskReg upper;
         pnot(upper, lower, full);
         const MaskReg one_code = pset_b16(PAT_VL1);
-        // Order the preceding square gather's UB stores before the RMS loads.
-        mem_bar(VST_VLD);
+        RegTensor<uint32_t> offsets;
+        if constexpr (Parts > 1) {
+            // Lane i is writer i / Parts, with offset i % Parts within the writer's row.
+            RegTensor<uint32_t> lane, part;
+            vci((vector_s32&)lane, 0, INC_ORDER);
+            vshrs(offsets, lane, Parts == 2 ? 1u : 2u, full, MODE_ZEROING);
+            vbr(part, static_cast<uint32_t>(Parts - 1));
+            vand(part, lane, part, full, MODE_ZEROING);
+            vshls(offsets, offsets, static_cast<uint32_t>(SquareSlotShift), full, MODE_ZEROING);
+            vadd(offsets, offsets, part, full, MODE_ZEROING);
+        } else {
+            mem_bar(VST_VLD);
+        }
         for (uint16_t row = 0; row < count; ++row) {
             RegTensor<float> sum, one, inverse;
-            const MaskReg valid = pset_b32(PAT_ALL);
-            vlds(sum, partials, row * ArrivalSlots, NORM);
-            vcadd(sum, sum, valid, MODE_ZEROING);
+            if constexpr (Parts > 1) {
+                vgather2((RegTensor<uint32_t>&)sum, (__ubuf__ uint32_t*)partials + row * Parts, offsets, full);
+            } else {
+                vlds(sum, partials, row * ArrivalSlots, NORM);
+            }
+            vcadd(sum, sum, full, MODE_ZEROING);
             vmuls(sum, sum, 1.0f / Width, full, MODE_ZEROING);
             vadds(sum, sum, eps, full, MODE_ZEROING);
             vsqrt(sum, sum, full, MODE_ZEROING);
@@ -217,15 +243,6 @@ __aicore__ inline void load_statistics(const ResidentRms& rms, int scratch)
     TLOAD(sums, statistics);
 }
 
-// Each writer has one aligned 32-byte slot in its half of the collapsed-input buffer.
-constexpr int SquareSlotShift = 3;
-constexpr int SquareSlotWords = 1 << SquareSlotShift;
-constexpr int SquareHalfWords = 32 * SquareSlotWords;
-static_assert(2 * SquareHalfWords <= MaxRows * Width);
-
-template <int Parts>
-using SquareSlots = RmsRow<float, ArrivalSlots / Parts * SquareSlotWords>;
-
 template <int Count, int Parts>
 using PackedSquares = RmsRow<float, ((Count * Parts + 7) / 8) * 8>;
 
@@ -257,30 +274,6 @@ __tf__ __aicore__ void pack_squares(
     }
 }
 
-template <int Count, int Parts>
-__tf__ __aicore__ void unpack_squares(
-    RmsRow<float, ArrivalSlots>::TileDType __out__ statistics_arg,
-    typename SquareSlots<Parts>::TileDType __in__ slots_arg, uint16_t count = Count)
-{
-    auto* statistics = (__ubuf__ uint32_t*)__cce_get_tile_ptr(statistics_arg);
-    auto* slots = (__ubuf__ uint32_t*)__cce_get_tile_ptr(slots_arg);
-    __VEC_SCOPE__ {
-        const auto full = pset_b32(PAT_ALL);
-        RegTensor<uint32_t> lane, slot, part;
-        vci((vector_s32&)lane, 0, INC_ORDER);
-        vshrs(slot, lane, Parts == 2 ? 1u : 2u, full, MODE_ZEROING);
-        vbr(part, static_cast<uint32_t>(Parts - 1));
-        vand(part, lane, part, full, MODE_ZEROING);
-        vshls(slot, slot, static_cast<uint32_t>(SquareSlotShift), full, MODE_ZEROING);
-        vadd(slot, slot, part, full, MODE_ZEROING);
-        for (uint16_t row = 0; row < count; ++row) {
-            RegTensor<uint32_t> sums;
-            vgather2(sums, slots + row * Parts, slot, full);
-            vsts(sums, statistics, row * ArrivalSlots, NORM_B32, full);
-        }
-    }
-}
-
 template <int Columns, int Capacity>
 struct ResidentScratch {
     static constexpr int Norm = Columns * sizeof(bfloat16_t) + Capacity * ArrivalSlots * sizeof(float);
@@ -305,7 +298,7 @@ __aicore__ inline void store_resident_scales(
 }
 
 // Keep contracted columns and the shared row partials in UB across the RMS join.
-template <int Columns, int Capacity, bool CodesPrimed = false>
+template <int Columns, int Capacity, bool CodesPrimed = false, int Parts = 1>
 __aicore__ inline void emit_resident(
     const ResidentRms& rms, int column, int contracted, int scratch, int statistics,
     int count, int first, bool last)
@@ -319,7 +312,7 @@ __aicore__ inline void emit_resident(
     TASSIGN(codes, scratch + Layout::Scales);
     if constexpr (!CodesPrimed) TEXPANDS(codes, static_cast<uint8_t>(ScaleOne));
     RmsRow<float, Columns> input;
-    RmsRow<float, ArrivalSlots> partial;
+    StatisticsTile<Parts> partial;
     RmsRow<bfloat16_t, Columns> norm_ptr;
     RmsRow<F, Columns> quant_ptr;
     TASSIGN(input, contracted);
@@ -334,7 +327,7 @@ __aicore__ inline void emit_resident(
         TEXPANDS(norm_pad, static_cast<bfloat16_t>(0.0f));
         TEXPANDS(payload_pad, static_cast<uint8_t>(0));
     }
-    normalize_rows<Columns>(gain.data(), input.data(), partial.data(), norm_ptr.data(),
+    normalize_rows<Columns, Parts>(gain.data(), input.data(), partial.data(), norm_ptr.data(),
         quant_ptr.data(), codes.data(), rms.active, rms.epsilon, count, first);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

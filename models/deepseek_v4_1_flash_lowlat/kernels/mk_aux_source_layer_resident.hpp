@@ -287,7 +287,7 @@ struct ScanMask {
         wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID2);
         using Mask = GlobalTensor<uint32_t, TileShape2D<uint32_t, 1, Words>, BaseShape2D<uint32_t, 1, Words>>;
         Mask target(out);
-        TSTORE(target, bitmap);
+        TSTORE<dsv41::WtShareStoreHint>(target, bitmap);
     }
 };
 
@@ -1135,7 +1135,7 @@ __aicore__ inline void merge_bitmap(__gm__ int64_t* args, const __gm__ Mesh& mes
             Mask part;
             TASSIGN(part, peer * Words * sizeof(uint32_t));
             GmMask source(bitmap_slot<Keep>(mesh, peer, rows, row));
-            TLOAD(part, source);
+            TLOAD<TLoadL2Hint::NotAllocKeep>(part, source);
         }
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -1230,7 +1230,7 @@ __aicore__ inline void merge_compact(__gm__ int64_t* args, const __gm__ Mesh& me
             if (!wait_aux_peer(mesh, mesh.phase, peer, row + (Keep == 512 ? 0 : 8))) return;
             TASSIGN(input, peer * 2 * Prefix * sizeof(int32_t));
             GlobalRow<2 * Prefix> src(inbox + (peer * rows + row) * 2 * Keep);
-            TLOAD(input, src);
+            TLOAD<TLoadL2Hint::NotAllocKeep>(input, src);
         }
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);

@@ -317,6 +317,7 @@ class NativeSegments:
             w["win"], w["ws"], sparse, sparse_stats, layer("sink"), w["mdata"], w["mscale"],
             layer("wa"), layer("swa_scale"), w["odata"], w["oscale"], layer("wb"), layer("swb"),
             attn_wire, union, key_positions, positions, kv, top,
+            w["merge_scales"].address if unified and not draft and "merge_scales" in w else 0,
         ))
         send0, post0 = self._mesh("a", lid, attn_wire, x, w["attn_pre"], w["attn_x"], w["attn_z"], w["attn_sq"],
                                   draft=draft, unified=unified)

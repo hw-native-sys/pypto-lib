@@ -105,7 +105,7 @@ __aicore__ inline void ob_compute(const int64_t* input, int block, int rows, __g
         // Keep the 16-row L0C pitch and limit Fixpipe's GM extent to the live rows.
         TileAcc<float, M, ObTile, DYNAMIC> active(rows);
         TASSIGN(active, 0);
-        store_acc(active, wire + block * ObTile, OHidden);
+        store_acc_wt12(active, wire + block * ObTile, OHidden);
     } else {
         store_acc(acc, mk1::data<bfloat16_t>(args, 16) + block * ObTile, OHidden);
     }

@@ -287,7 +287,7 @@ __aicore__ inline void project_panel(const DownProjection& p, int col, const int
     if (p.bf16_wire) {
         GM<bfloat16_t, DYNAMIC, Cols> out(reinterpret_cast<__gm__ bfloat16_t*>(p.out) + offset,
                                           {p.rows, Cols}, {p.rows, p.width});
-        TSTORE(out, narrowed);
+        TSTORE<dsv41::WtShareStoreHint>(out, narrowed);
     } else {
         GM<float, DYNAMIC, Cols> out(p.out + offset, {p.rows, Cols}, {p.rows, p.width});
         TSTORE(out, tile);

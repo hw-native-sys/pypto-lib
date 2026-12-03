@@ -20,6 +20,14 @@ using ::dsv41::GM;
 #include "mxfp8_projection_m16.cpp"
 #undef kernel_entry
 
+__aicore__ inline void project_wt12(__gm__ int64_t* args)
+{
+    if (args[8] == 0 && args[9] == 64)
+        run<64, bfloat16_t, WtShareStoreHint>(args);
+    else
+        resident_engram_project(args);
+}
+
 // The last five N128 tiles are the value band. Write their six active rows
 // straight into the rank's owned communication slot during L0/L13 lookahead.
 __aicore__ inline void project_with_value_slot(__gm__ int64_t* args, __gm__ bfloat16_t* value)
@@ -40,7 +48,7 @@ __aicore__ inline void project_with_value_slot(__gm__ int64_t* args, __gm__ bflo
     } else {
         pto::TileAcc<float, M, Tile, pto::DYNAMIC> active(Rows);
         TASSIGN(active, 0);
-        store_acc(active, value + col - Keys, Band);
+        store_acc_wt12(active, value + col - Keys, Band);
     }
 }
 }
@@ -157,7 +165,10 @@ __aicore__ inline bool send_value(const __gm__ EngramArgs& a, Epoch epoch, int p
     dsv41::GM<int32_t, 1, ValueWords> dst(address);
     Tile<TileType::Vec, int32_t, 1, ValueWords> tile;
     TASSIGN(tile, 0);
-    pto::comm::TPUT(dst, src, tile);
+    TLOAD(tile, src);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    TSTORE<static_cast<pto::TStoreL2Hint>(12)>(dst, tile);
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
     notify_value(mesh, epoch, peer, false);
@@ -179,7 +190,10 @@ __aicore__ inline void send_stats(const __gm__ EngramArgs& a, Epoch epoch, int p
     Words destination(peer == mesh.rank ? slot : peer_address(slot, mesh, peer));
     Tile<TileType::Vec, int32_t, 1, StatsWords> payload;
     TASSIGN(payload, 0);
-    pto::comm::TPUT(destination, source, payload);
+    TLOAD(payload, source);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    TSTORE<static_cast<pto::TStoreL2Hint>(12)>(destination, payload);
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
     dsv41::GM<int32_t, 1, 1> ready(peer == mesh.rank ? ready_slot : peer_address(ready_slot, mesh, peer));
@@ -334,7 +348,8 @@ __aicore__ inline void gate(const __gm__ EngramArgs& a, Epoch epoch, int item, b
     }
     dsv41::GM<float, 1, 16> out(dsv41::data<float>(args, 4) + 16 * item);
     PtoSetWaitFlag<PIPE_V, PIPE_MTE3>();
-    TSTORE(out, hidden_norm);
+    constexpr auto gate_wt = static_cast<pto::TStoreL2Hint>(12);
+    TSTORE<gate_wt>(out, hidden_norm);
 }
 
 __aicore__ inline void apply(const __gm__ EngramArgs &a, Epoch epoch, int worker)

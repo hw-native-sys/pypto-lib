@@ -393,7 +393,7 @@ def leaf_specs():
         DirectResidentLeafSpec(engram_gate_denominator, "ub", (0,)),
         DirectResidentLeafSpec(engram_residual, "ub", (2560, 0, -1), (2560,)),
         DirectResidentLeafSpec(draft_context_rms, reuse_retire_barrier=True),
-        DirectResidentLeafSpec(draft_context_gather),
+        DirectResidentLeafSpec(draft_context_gather, gm_ub_offsets=(("shard", 0),)),
         DirectResidentLeafSpec(engram_weighted_dot, "ub", (0, 2560, 5120, 7680), (2560, 5120, 7680)),
         DirectResidentLeafSpec(markov_tile_fold, "ub", (0, 256, 512, 544, -1), (256, 512, 544)),
         DirectResidentLeafSpec(hc_prepare_first, "ub", (20480, 0, 20768, 20512), (20480, 20768, 20512)),

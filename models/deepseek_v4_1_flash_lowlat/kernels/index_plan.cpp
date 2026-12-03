@@ -65,7 +65,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
     Destination dst(out);
-    TSTORE(dst, plan);
-    pipe_barrier(PIPE_MTE3);
+    TSTORE<static_cast<pto::TStoreL2Hint>(12)>(dst, plan);
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    dsb(DSB_DDR);
 #endif
 }

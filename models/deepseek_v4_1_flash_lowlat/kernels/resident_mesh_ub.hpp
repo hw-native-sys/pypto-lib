@@ -49,7 +49,30 @@ struct MeshPanel {
     // A full-MIX join in MK1 or MK2 gates the next residual consumer.
     bool publish_before_residual = false;
     __gm__ float* rms_slots = nullptr;
+    const __gm__ int64_t* peer_ctx = nullptr;
 };
+
+template <int Columns>
+__aicore__ inline void pull_peer_rows(const MeshPanel& panel, int rank_rows, int first, int column, int remote)
+{
+    constexpr int RankBytes = Columns * sizeof(bfloat16_t);
+    const auto* ctx = panel.peer_ctx;
+    const int home_rank = static_cast<int>(ctx[0]);
+    const int64_t home = ctx[home_rank + 2];
+    const int first_row = panel.slot * panel.peers * rank_rows + first;
+    auto* local = panel.inbox + first_row * comm::Width + column;
+    // Pull in ring order and place each peer in its existing reduction slot.
+    int peer = panel.rank;
+    for (int step = 0; step < panel.peers; ++step) {
+        const auto delta = static_cast<uint64_t>(ctx[peer + 2] - home);
+        auto* source = reinterpret_cast<__gm__ uint16_t*>(
+            reinterpret_cast<uint64_t>(local + peer * rank_rows * comm::Width) + delta);
+        auto* target = reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(remote + peer * RankBytes));
+        pto_copy_gm_to_ubuf_align_v2(target, source, 0, 1, RankBytes, 0, 0, false,
+                                   static_cast<uint8_t>(pto::TLoadL2Hint::NotAllocKeep), 0, 0);
+        if (++peer == panel.peers) peer = 0;
+    }
+}
 
 __aicore__ inline void signal_acquired_shard()
 {
@@ -189,6 +212,14 @@ struct PanelWork {
     {
         using namespace pto;
         using namespace comm;
+        if constexpr (SelfInInbox) {
+            if (panel.peer_ctx) {
+                for (int row = 0; row < Count; ++row)
+                    pull_peer_rows<Columns>(panel, RankRows, First + row, column,
+                                            Base + row * Bank::Bytes + Bank::PanelBytes);
+                return;
+            }
+        }
         using PeerGM = GlobalTensor<Wire, TileShape2D<Wire, DYNAMIC, Columns>,
                                    BaseShape2D<Wire, DYNAMIC, DYNAMIC>>;
         for (int row = 0; row < Count; ++row) {
@@ -293,8 +324,8 @@ __aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         first.post();
         second.post();
-        if (!panel.rms.payload) return;
         retire();
+        if (!panel.rms.payload) return;
         first.capture(tap);
         second.capture(tap);
         pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
@@ -317,8 +348,8 @@ __aicore__ inline void run_panels(const MeshPanel& panel, int col, int worker,
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         first.post();
-        if (!panel.rms.payload) return;
         retire();
+        if (!panel.rms.payload) return;
         first.capture(tap);
         pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
         first.load_statistics();
@@ -394,23 +425,21 @@ struct FusedPanelWork {
                         {count * Streams, Columns}, {count * Streams, Width});
         TLOAD(res, res_gm);
 
-        using GainGM = GlobalTensor<float, TileShape2D<float, 1, Streams>, BaseShape2D<float, 1, Streams>>;
-        using MixGM = GlobalTensor<float, TileShape2D<float, 1, Streams * Streams>,
-                                   BaseShape2D<float, 1, Streams * Streams>>;
-        for (int row = 0; row < count; ++row) {
-            const int physical = first + row;
-            PostCoeff post_t, pre_t;
-            Mix mix_t;
-            TASSIGN(post_t, PostOff + row * 32);
-            TASSIGN(mix_t, MixOff + row * 64);
-            TASSIGN(pre_t, PreOff + row * 32);
-            GainGM p(panel.post + physical * Streams);
-            MixGM m(panel.mix + physical * Streams * Streams);
-            GainGM h(panel.pre + physical * Streams);
-            TLOAD(post_t, p);
-            TLOAD(mix_t, m);
-            TLOAD(pre_t, h);
-        }
+        using GainRows = Tile<TileType::Vec, float, Capacity, 8, BLayout::RowMajor, DYNAMIC, Streams>;
+        using MixRows = Tile<TileType::Vec, float, Capacity, 16, BLayout::RowMajor, DYNAMIC, Streams * Streams>;
+        using mesh_prenorm::resident::RowsGM;
+        GainRows post_coeff(count), pre_coeff(count);
+        MixRows mix_coeff(count);
+        TASSIGN(post_coeff, PostOff);
+        TASSIGN(mix_coeff, MixOff);
+        TASSIGN(pre_coeff, PreOff);
+        RowsGM<float, Streams> post_gm(panel.post + first * Streams, {count, Streams}, {count, Streams});
+        RowsGM<float, Streams * Streams> mix_gm(
+            panel.mix + first * Streams * Streams, {count, Streams * Streams}, {count, Streams * Streams});
+        RowsGM<float, Streams> pre_gm(panel.pre + first * Streams, {count, Streams}, {count, Streams});
+        TLOAD(post_coeff, post_gm);
+        TLOAD(mix_coeff, mix_gm);
+        TLOAD(pre_coeff, pre_gm);
     }
 
     __aicore__ inline void store_residual() const
@@ -428,6 +457,32 @@ struct FusedPanelWork {
     {
         using namespace pto;
         using namespace comm;
+        if constexpr (SplitPair) {
+            constexpr uint64_t OneLoop = 1ULL << 21 | 1ULL;
+            constexpr int RankBytes = Columns * sizeof(Wire);
+            // One burst per rank, one hardware loop iteration per row. The
+            // fixed UB row stride reserves MaxRanks even for smaller meshes.
+            set_loop1_stride_outtoub((uint64_t{RemoteRowBytes} << 40) | (Width * sizeof(Wire)));
+            set_loop_size_outtoub((1ULL << 21) | static_cast<uint64_t>(count));
+            if (SelfInInbox && panel.peer_ctx) {
+                pull_peer_rows<Columns>(panel, rank_rows, first, column, RemoteOff);
+            } else {
+                auto* src = panel.inbox + (panel.slot * panel.peers * rank_rows + first) * Width + column;
+                auto* dst = reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(RemoteOff));
+                pto_copy_gm_to_ubuf_align_v2(dst, reinterpret_cast<__gm__ uint16_t*>(src),
+                    0, panel.peers, RankBytes, 0, 0, false, static_cast<uint8_t>(TLoadL2Hint::NotAllocKeep),
+                    rank_rows * Width * sizeof(Wire), RankBytes);
+            }
+            set_loop_size_outtoub(OneLoop);
+            return;
+        }
+        if constexpr (SelfInInbox) {
+            if (panel.peer_ctx) {
+                for (int row = 0; row < count; ++row)
+                    pull_peer_rows<Columns>(panel, rank_rows, first + row, column, RemoteOff + row * RemoteRowBytes);
+                return;
+            }
+        }
         using PeerGM = GlobalTensor<Wire, TileShape2D<Wire, DYNAMIC, Columns>,
                                    BaseShape2D<Wire, DYNAMIC, DYNAMIC>>;
         for (int row = 0; row < count; ++row) {
@@ -528,18 +583,6 @@ struct FusedPanelWork {
         }
     }
 
-    __aicore__ inline void unpack_statistics() const
-    {
-        if constexpr (SplitPair) {
-            using namespace mesh_prenorm::resident;
-            SquareSlots<PartialWords> slots;
-            RmsRow<float, ArrivalSlots> statistics;
-            TASSIGN(slots, TapScratch);
-            TASSIGN(statistics, Statistics);
-            unpack_squares<Capacity, PartialWords>(statistics.data(), slots.data(), count);
-        }
-    }
-
     __aicore__ inline __gm__ float* square_half() const
     {
         return panel.rms_slots + (first == 0 ? 0 : mesh_prenorm::resident::SquareHalfWords);
@@ -554,8 +597,8 @@ struct FusedPanelWork {
 
     __aicore__ inline void normalize() const
     {
-        mesh_prenorm::resident::emit_resident<Columns, Capacity, true>(
-            panel.rms, column, Contracted, Scratch, Statistics, count, first, last);
+        mesh_prenorm::resident::emit_resident<Columns, Capacity, true, PartialWords>(
+            panel.rms, column, Contracted, Scratch, SplitPair ? TapScratch : Statistics, count, first, last);
     }
 
     template <typename Tap>
@@ -577,18 +620,19 @@ __aicore__ __attribute__((noinline)) void run_fused(const MeshPanel& panel, int 
     set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
     work.load_remote();
+    // Issue the scale fill while the peer DMA is in flight. Gain and the
+    // post/statistics scratch are disjoint from the scale panel in UB.
+    if (panel.rms.payload) work.prime_codes();
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     work.post();
-    if (!panel.rms.payload) return;
     retire();
+    if (!panel.rms.payload) return;
     work.capture(tap);
     pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
     work.load_statistics();
-    work.prime_codes();
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    work.unpack_statistics();
     work.normalize();
     if (panel.publish_before_residual) mesh_publication::publish_rms();
     if constexpr (SplitPair) work.store_hc_partials();

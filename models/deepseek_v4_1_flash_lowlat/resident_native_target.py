@@ -21,7 +21,7 @@ from . import resident_native_moe as moe
 from .resident_native_abi import DECODE_TAIL, DECODE_VERSION, HOST_SAMPLE_BYTES, TARGET_PACKER
 from .resident_native_engram import BANK_BYTES, BANKS, PAYLOAD_BYTES, NativeEngram
 from .resident_native_runtime import DTYPE, View
-from .resident_native_segments import NativeSegments, SOURCES, _named
+from .resident_native_segments import NativeSegments, ROWS, SOURCES, _named
 
 EPS = struct.unpack("<I", struct.pack("<f", 1e-20))[0]
 ENGRAM = (1, 14)
@@ -161,6 +161,7 @@ class NativeTarget(NativeSegments):
         if self.replicated and getattr(self.lib, "native_moe_replication", None) is None:
             raise RuntimeError("The native device image does not support MoE replication")
         work = super()._workspace()
+        work["merge_scales"] = self.rank.alloc((ROWS, 8, 32), *DTYPE["UINT8"])
         if self.target_replica_map is not None:
             work["target_replica_map"] = self.rank.upload(self.target_replica_map)
         if self.host_engram:

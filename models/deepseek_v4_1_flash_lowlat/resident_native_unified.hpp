@@ -67,13 +67,15 @@ struct Lookahead {
                     break;
                 }
             }
+            dsb(DSB_DDR);
+            PtoSetWaitFlag<PIPE_S, PIPE_MTE2>();
         }
         auto* args = reinterpret_cast<__gm__ int64_t *>(project);
         if (owned_value_slot) {
             auto* value = reinterpret_cast<__gm__ bfloat16_t *>(owned_value_slot);
             dsv41::aux::engram_project::project_with_value_slot(args, value);
         } else {
-            dsv41::aux::engram_project::resident_engram_project(args);
+            dsv41::aux::engram_project::project_wt12(args);
         }
         if (projection_ticks) *projection_ticks += get_sys_cnt() - started;
 #endif
@@ -202,10 +204,19 @@ struct ResidentMerge {
 
     const HcMergeHook &hc;
     int sparse_parts;
+#ifdef DSPARK_RESIDENT_MERGE_ROW_HEAD
+    uint64_t scale_rows = 0;
+#endif
     __aicore__ inline void operator()(int block, int role) const { hc(block, role); }
     __aicore__ inline void merge(mk1::StageArgs args) const
     {
 #ifdef DSPARK_RESIDENT_COMPACT_MERGE
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_MERGE_ROW_HEAD)
+        if (scale_rows) {
+            mk1_stage_merge::run_row_heads(args, sparse_parts, reinterpret_cast<__gm__ uint8_t*>(scale_rows));
+            return;
+        }
+#endif
         mk1_stage_merge::run_limited(args, sparse_parts);
 #else
         mk1_stage_merge::run(args);
@@ -355,7 +366,12 @@ __aicore__ inline void resident_attention(uint64_t packet, int block, int rows, 
     else if (staged_weights) mk1::preload_output_weights(back, block);
 #endif
     join();
-    mk1::back(back, block, mk1_stage_attend::PartialHeads, staged_weights, ResidentMerge{hc, parts}, rows, wire);
+    const ResidentMerge merge{hc, parts
+#if defined(__DAV_VEC__) && defined(DSPARK_RESIDENT_MERGE_ROW_HEAD)
+        , static_cast<uint64_t>(source[mk1_abi::FullDescriptorCount])
+#endif
+    };
+    mk1::back(back, block, mk1_stage_attend::PartialHeads, staged_weights, merge, rows, wire);
 }
 
 } // namespace resident
@@ -407,17 +423,19 @@ __aicore__ inline void gate_and_shared(Lane &lane)
 #endif
 
 constexpr int RouteStageReady = 5;
+static_assert(SharedDownTiles <= Router);
 
-__aicore__ inline void join_route_stage(int block, int role)
+__aicore__ inline void join_route_stage(int block, int role, bool overlap_shared_down)
 {
+    const bool signal_here = overlap_shared_down
+        ? block == Router : block == Router || (block >= Rows && block < Rows + SharedWidth / KTile);
 #ifdef __DAV_CUBE__
-    if (block == Router || (block >= Rows && block < Rows + SharedWidth / KTile))
-        wait_intra_block(PIPE_S, RouteStageReady);
+    if (signal_here) wait_intra_block(PIPE_S, RouteStageReady);
     pto::SYNCALL<pto::SyncCoreType::AICOnly>();
     set_intra_block(PIPE_S, RouteStageReady);
     set_intra_block(PIPE_S, RouteStageReady + LaneEventOffset);
 #else
-    if (role == 1 && (block == Router || (block >= Rows && block < Rows + SharedWidth / KTile))) {
+    if (!overlap_shared_down && role == 1 && signal_here) {
         pipe_barrier(PIPE_ALL);
         dsb(DSB_DDR);
         set_intra_block(PIPE_S, RouteStageReady);
@@ -435,13 +453,22 @@ __aicore__ inline void route_resident_rows(Lane &lane, int role, const __gm__ Re
     }
     if (full && replica_factor == 2) {
 #ifdef __DAV_VEC__
-        if (role == 1 && lane.block < Rows) pick_route_row<false>(lane);
-        // The router reads only the vector lanes' published route rows.
-        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
-        if (role == 1 && lane.block == Router) {
-            mk2_route::group_replicated_rows(stage_args(stage.route), replica_factor);
-        } else if (role == 1 && lane.block >= Rows && lane.block < Rows + SharedWidth / KTile) {
+        if (role == 1 && lane.block < Rows) {
+            pick_route_row<false>(lane);
+        } else if (role == 1 && lane.block < Rows + SharedWidth / KTile) {
             mk2_shared_activation::mk2_shared_activate_entry(stage_args(stage.activate));
+            pipe_barrier(PIPE_ALL);
+            dsb(DSB_DDR);
+        }
+        // Publish all route rows and all shared activation panels to their readers.
+        pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+        if (role == 1 && lane.block < SharedDownTiles) {
+            set_intra_block(PIPE_S, RouteStageReady);
+        } else if (role == 1 && lane.block == Router) {
+            mk2_route::group_replicated_rows(stage_args(stage.route), replica_factor);
+            pipe_barrier(PIPE_ALL);
+            dsb(DSB_DDR);
+            set_intra_block(PIPE_S, RouteStageReady);
         }
 #endif
         return;
@@ -500,7 +527,8 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
     TASSIGN(lut, NzLutUb);
     init_nz_lut<true>(lut.data());
 #endif
-    ahead.prepare();
+    const bool defer_main_quant = RoutedExperts == Experts && ahead.quant && !ahead.lookup;
+    if (!defer_main_quant) ahead.prepare();
     resident::join();
     const int replica_factor = stage.replica_factor;
     const bool replicated = replica_factor > 1;
@@ -512,11 +540,23 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
         dcci(active, SINGLE_CACHE_LINE);
         full = *active == Rows;
     }
+    const bool overlap_shared_down = full && replica_factor == 2;
     route_resident_rows(lane, role, stage, full, replica_factor);
     // The replicated router can assign experts while the HC lanes publish coefficients.
     if (replicated) hc(block, role);
-    // The route writers and the HC factor AIVs publish to different consumers.
-    if (replicated && full) join_route_stage(block, role);
+#ifdef __DAV_CUBE__
+    if (overlap_shared_down && block < SharedDownTiles) {
+        wait_intra_block(PIPE_S, RouteStageReady);
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        mk2_shared_down::mk2_shared_w2_entry(lane.packet(
+            args[SharedPayload], args[SharedScales], args[SharedW2], args[SharedS2], args[SharedOutput], Width));
+        dsb(DSB_DDR);
+    }
+#endif
+    // All rep2 route credits have been published before main quantization starts.
+    if (defer_main_quant) ahead.prepare();
+    if (replicated && full) join_route_stage(block, role, overlap_shared_down);
     else resident::join();
     const int active = route_count(lane);
     if (full && active == 0) {
@@ -526,6 +566,7 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
             if (role == 1) wire = resident::mesh_wire<MeshRows>(mesh_post);
         }
 #endif
+        if (defer_main_quant) resident::join();
         shared_only(lane, role, wire);
         return;
     }
@@ -537,7 +578,7 @@ __aicore__ __attribute__((noinline)) void resident_moe(uint64_t packet, int bloc
     if (!split) w2_primed = prime_w2_weights(stage_args(stage.routed_down), block);
 #endif
 #ifdef __DAV_CUBE__
-    if (!shared_down_on_idle(lane, active, !split) && block < SharedDownTiles)
+    if (!overlap_shared_down && !shared_down_on_idle(lane, active, !split) && block < SharedDownTiles)
         mk2_shared_down::mk2_shared_w2_entry(lane.packet(
             args[SharedPayload], args[SharedScales], args[SharedW2], args[SharedS2], args[SharedOutput], Width));
 #endif

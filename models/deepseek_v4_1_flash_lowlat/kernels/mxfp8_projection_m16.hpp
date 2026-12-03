@@ -30,6 +30,7 @@ constexpr int BScale = 16384;
 constexpr int WeightReady = 0;
 constexpr int WeightFree = 1;
 constexpr int LaneEventOffset = 16;
+inline constexpr auto WtShareStoreHint = static_cast<pto::TStoreL2Hint>(12);
 
 using F = float8_e4m3_t;
 using S = float8_e8m0_t;
@@ -157,7 +158,8 @@ __aicore__ inline void load_weight_scales(MatBS<NT>& bs, __gm__ S* scales, int k
     TLOAD(bs, bg);
 }
 
-template <typename T, int NT, int ValidRows = M>
+template <typename T, int NT, int ValidRows = M,
+          pto::TStoreL2Hint L2Hint = pto::TStoreL2Hint::NormalFirstVictim>
 __aicore__ inline void store_acc(TileAcc<float, M, NT, ValidRows>& acc, __gm__ T* output, int n)
 {
     using Global = GM<T, ValidRows, NT>;
@@ -165,8 +167,14 @@ __aicore__ inline void store_acc(TileAcc<float, M, NT, ValidRows>& acc, __gm__ T
     Global target(output, typename Global::Shape(rows, NT), typename Global::Stride(rows, n));
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    TSTORE(target, acc);
+    TSTORE<L2Hint>(target, acc);
     pipe_barrier(PIPE_ALL);
+}
+
+template <typename T, int NT, int ValidRows = M>
+__aicore__ inline void store_acc_wt12(TileAcc<float, M, NT, ValidRows>& acc, __gm__ T* output, int n)
+{
+    store_acc<T, NT, ValidRows, WtShareStoreHint>(acc, output, n);
 }
 
 constexpr int ProjectionK = 512;
@@ -298,7 +306,8 @@ __aicore__ inline void project_fp8_acc(
     project_fp8_acc(acc, a, as, b, bs, k, n, col, 0, k);
 }
 
-template <int NT, typename T, int Base = 0, int Slots = ProjectionSlots, int SlotBytes = ProjectionSlot>
+template <int NT, typename T, int Base = 0, int Slots = ProjectionSlots, int SlotBytes = ProjectionSlot,
+          pto::TStoreL2Hint L2Hint = pto::TStoreL2Hint::NormalFirstVictim>
 __aicore__ inline void project_fp8(
     __gm__ F* a, __gm__ S* as, __gm__ F* b, __gm__ S* bs, __gm__ T* output,
     int k, int n, int col, int output_stride, int begin, int end)
@@ -306,7 +315,7 @@ __aicore__ inline void project_fp8(
     Acc<NT> acc;
     TASSIGN(acc, 0);
     project_fp8_acc<NT, Base, Slots, SlotBytes>(acc, a, as, b, bs, k, n, col, begin, end);
-    store_acc<T, NT>(acc, output, output_stride);
+    store_acc<T, NT, M, L2Hint>(acc, output, output_stride);
 }
 
 #endif

@@ -12,7 +12,7 @@
 using namespace dsv41;
 
 #ifdef __DAV_CUBE__
-template <int NT, typename T>
+template <int NT, typename T, pto::TStoreL2Hint L2Hint = pto::TStoreL2Hint::NormalFirstVictim>
 __aicore__ inline void run(__gm__ int64_t* args)
 {
     int k = args[5];
@@ -43,11 +43,11 @@ __aicore__ inline void run(__gm__ int64_t* args)
             Output target(destination, typename Output::Shape(M, NT), typename Output::Stride(M, width));
             set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
             wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-            TSTORE(target, acc);
+            TSTORE<L2Hint>(target, acc);
             set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
             wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
         } else {
-            project_fp8<NT>(a + batch * M * k, as + batch * M * (k / Group), b + batch * k * n,
+            project_fp8<NT, T, 0, ProjectionSlots, ProjectionSlot, L2Hint>(a + batch * M * k, as + batch * M * (k / Group), b + batch * k * n,
                             bs + batch * (k / Group) * n, destination, k, n, start + col, width, begin, end);
         }
     }
