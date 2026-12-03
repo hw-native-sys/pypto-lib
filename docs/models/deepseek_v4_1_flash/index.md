@@ -190,7 +190,7 @@ shards, and return results to the row owners.
 | Layer composition | [`prefill_layer.py`](../../../models/deepseek_v4_1_flash/prefill_layer.py), [`decode_layer.py`](../../../models/deepseek_v4_1_flash/decode_layer.py) |
 | Text forward | [`prefill_fwd.py`](../../../models/deepseek_v4_1_flash/prefill_fwd.py), [`decode_fwd.py`](../../../models/deepseek_v4_1_flash/decode_fwd.py) |
 | DSpark forward | [`l3_prefill_fwd_dspark`](../../../models/deepseek_v4_1_flash/prefill_fwd.py) and [`l3_decode_fwd_dspark`](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) |
-| Shared operators | `hc.py`, `qkv_proj_rope.py`, `compressor.py`, `flashmla.py`, `sparse_attention.py`, `o_proj.py`, `engram.py`, `lm_head.py`, and `sample.py` |
+| Shared operators | `hc.py`, `qkv_proj_rope.py`, `compressor.py`, `flashmla.py`, `o_proj.py`, `engram.py`, `lm_head.py`, and `sample.py` |
 
 MegaMoE uploads routed FP4 weights in ZN order with per-expert DN scales.
 The upload adds six to finite supported weight exponents to compensate the

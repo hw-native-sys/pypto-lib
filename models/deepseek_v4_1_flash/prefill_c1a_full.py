@@ -16,11 +16,9 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from prefill_cache import (HIST_DYN, MAIN_DYN, MAP_DYN,
-                           prepare_prefill_swa, prepare_prefill_main, merge_prefill_indices)
 from utils import make_prefill_plan, prefill_store_tail
-from config import CACHE_ROWS_DYN
 from config import (
+    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, MAP_DYN,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, B_DYN, TABLE_DYN, INDEX_BLOCKS_DYN,
     INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN, CP_SIZE, PREFILL_MAX_TOKENS,
     WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
@@ -38,6 +36,7 @@ from prefill_indexer import (
     prefill_indexer, publish_c1a_index_key,
 )
 from qkv_proj_rope import (
+    prepare_prefill_swa, prepare_prefill_main,
     PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
     PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, qkv_quant,
 )
@@ -46,7 +45,7 @@ from quant import (
     quantize_mxfp4_cache, dequantize_mxfp4_cache, packed_cache_compare,
 )
 from rope_tables import precompute_rope_tables
-from flashmla import prefill_attention_output
+from flashmla import merge_prefill_indices, prefill_attention_output
 from utils import prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages
 from utils import prefill_head_tail_rows, paged_slots
 
@@ -947,9 +946,8 @@ def golden_c1a_prefill(tensors, *, mode="full"):
     """Evaluate complete requests and scatter reference outputs to CP ranks."""
     from compressor import golden_c1a_compressor
     from o_proj import golden_o_proj
-    from qkv_proj_rope import golden_qkv_proj_rope, golden_rope_interleave
+    from qkv_proj_rope import golden_window_workspace, golden_qkv_proj_rope, golden_rope_interleave
     from quant import quantize_mxfp8_cache
-    from prefill_cache import golden_window_workspace
     from flashmla import golden_gather_sparse_attention
     from quant import _publish_quantized_cache
 

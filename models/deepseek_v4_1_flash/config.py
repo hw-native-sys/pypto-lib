@@ -264,9 +264,6 @@ INDEX_CACHE_GROUP = 32
 # Shared prefill/decode cache: E4M3 + UE8M0 and E2M1 + E4M3 respectively.
 WINDOW_CACHE_BYTES = FLASH.head_dim + FLASH.head_dim // WINDOW_CACHE_GROUP
 COMPRESSED_CACHE_BYTES = FLASH.head_dim // 2 + FLASH.head_dim // COMPRESSED_CACHE_GROUP
-# UB row pitch is 32-byte aligned. Only WINDOW_CACHE_BYTES are transferred.
-WINDOW_UB_BYTES = (WINDOW_CACHE_BYTES + 31) // 32 * 32
-O_SCALE_GROUP = 32
 
 
 # Shared symbolic dimensions
@@ -278,6 +275,9 @@ B_DYN = pl.dynamic("B_DYN")
 STATE_BLOCKS_DYN = pl.dynamic("STATE_BLOCKS_DYN")
 Q_START_DYN = pl.dynamic("Q_START_DYN")
 TABLE_DYN = pl.dynamic("TABLE_DYN")
+HIST_DYN = pl.dynamic("prefill_history_capacity")
+MAIN_DYN = pl.dynamic("prefill_main_capacity")
+MAP_DYN = pl.dynamic("prefill_physical_row_capacity")
 ORI_BLOCKS_DYN = pl.dynamic("ORI_BLOCKS_DYN")
 CMP_BLOCKS_DYN = pl.dynamic("CMP_BLOCKS_DYN")
 INDEX_BLOCKS_DYN = pl.dynamic("INDEX_BLOCKS_DYN")

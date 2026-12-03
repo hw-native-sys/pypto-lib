@@ -13,17 +13,16 @@
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from prefill_cache import (HIST_DYN, MAIN_DYN, MAP_DYN,
-                           prepare_prefill_swa, prepare_prefill_main, merge_prefill_indices)
-from config import CACHE_ROWS_DYN
 from config import (
+    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, MAP_DYN,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN,
     B_DYN, TABLE_DYN, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP,
     INDEX_POOL_BLOCKS_DYN, CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
 from prefill_indexer import prefill_indexer
-from flashmla import prefill_attention_output
+from flashmla import merge_prefill_indices, prefill_attention_output
 from qkv_proj_rope import (
+    prepare_prefill_swa, prepare_prefill_main,
     PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
     PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, qkv_quant,
 )

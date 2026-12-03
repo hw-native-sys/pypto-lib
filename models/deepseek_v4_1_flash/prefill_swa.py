@@ -13,14 +13,15 @@
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from prefill_cache import HIST_DYN, MAIN_DYN, MAP_DYN, prepare_prefill_swa
 from utils import make_prefill_plan, prefill_store_tail
 from config import (
+    HIST_DYN, MAIN_DYN, MAP_DYN,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN,
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
 from flashmla import prefill_attention_output
 from qkv_proj_rope import (
+    prepare_prefill_swa,
     PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
     PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, qkv_quant,
 )
@@ -761,9 +762,8 @@ def golden_swa(tensors):
     import torch
     from hc import golden_hc_head_norm, golden_hc_mixes, golden_hc_post
     from quant import pack_quantized_cache, unpack_quantized_cache
-    from prefill_cache import golden_window_workspace
     from flashmla import golden_gather_sparse_attention
-    from qkv_proj_rope import golden_qkv_proj_rope
+    from qkv_proj_rope import golden_window_workspace, golden_qkv_proj_rope
     from o_proj import golden_o_proj
     from quant import quantize_mxfp8_cache
     from quant import _publish_quantized_cache

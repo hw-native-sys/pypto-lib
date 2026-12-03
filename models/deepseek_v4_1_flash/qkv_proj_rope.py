@@ -14,7 +14,7 @@ from __future__ import annotations
 import pypto.language as pl
 import torch
 
-from config import DECODE_MAX_TOKENS, FLASH as M
+from config import COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
 from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
@@ -1233,6 +1233,115 @@ def window_publish(
     return cache
 
 
+# DeepInfer v4_modules/attn.py: stage history before publishing overlapping window slots.
+@pl.jit.inline(auto_scope=False)
+def _materialize_row(cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor,
+                     dest: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
+    # Both formats fit one aligned UB row. Pad only the tile, never the GM record.
+    if fp4:
+        nbytes = COMPRESSED_CACHE_BYTES
+    else:
+        nbytes = WINDOW_CACHE_BYTES
+    raw = pl.tile.create([1, 544], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    raw = pl.tile.gather_row(raw, cache, [0, 0], [slot, 0], [1, 544], valid_shape=[1, nbytes])
+    flat = pl.tile.reshape(raw, [544])
+    fp8 = pl.tile.reinterpret_view(pl.tile.reinterpret_view(flat, pl.INT8), pl.FP8E4M3FN)
+    out = pl.tile.create([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    if fp4:
+        packed = pl.tile.reinterpret_view(raw, pl.FP4E2M1X2)
+    with pl.reg_scope():
+        mask = pl.reg.full_mask(lanes=128)
+        lanes = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+        if fp4:
+            sf = pl.reg.load(fp8, 256, lanes=128)
+            sf32 = pl.reg.convert(sf, dtype=pl.FP32)
+            codes = pl.reg.interpret_cast(pl.reg.convert(sf32, dtype=pl.BF16, rounding="R", saturate=False), dtype=pl.UINT16)
+            groups = pl.reg.shift_rights(lanes, 4, mask)
+            for frag in pl.unroll(4):
+                v = pl.reg.convert(pl.reg.load(packed, frag * 64, lanes=64), dtype=pl.BF16)
+                g = pl.reg.adds(groups, pl.cast(frag * 8, pl.UINT16), mask)
+                scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
+                _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
+        else:
+            raw_sf = pl.reg.load(flat, 416, lanes=128)
+            codes = pl.reg.shift_lefts(pl.reg.convert(raw_sf, dtype=pl.UINT16), 7, mask)
+            groups = pl.reg.shift_rights(lanes, 5, mask)
+            for frag in pl.unroll(4):
+                v32 = pl.reg.convert(pl.reg.load(fp8, frag * 128, lanes=128), dtype=pl.FP32)
+                v = pl.reg.convert(v32, dtype=pl.BF16, rounding="R", saturate=False)
+                g = pl.reg.adds(groups, pl.cast(96 + frag * 4, pl.UINT16), mask)
+                scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
+                _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
+    pl.store(pl.tile.reshape(out, [1, 512]), [dest, 0], kv)
+
+
+@pl.jit.inline(auto_scope=False)
+def _load_prefill_pages(pool: pl.Tensor, slots: pl.Tensor, kv: pl.Tensor, offset: pl.Scalar[pl.INDEX],
+                       count: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
+    """Slots are ordered physical source rows for this segment, not per-query top-k."""
+    flat = pl.reshape(pool, [pl.tensor.dim(pool, 0) * pl.tensor.dim(pool, 1), pl.tensor.dim(pool, 3)])
+    workers = pl.max(1, pl.min(count, 2 * pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="prefill_load_pages") as loaded:
+        lane = pl.tile.get_block_idx()
+        for row in pl.range(lane, count, workers):
+            slot = pl.read(slots, [row])
+            if slot >= 0:
+                _materialize_row(flat, pl.cast(slot, pl.INDEX), kv, offset + row, fp4)
+            elif not fp4:
+                # This SWA slice may still contain a previous layer's history.
+                kv[offset + row:offset + row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+    return loaded
+
+
+@pl.jit.inline(auto_scope=False)
+def _stage_current_swa(projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+                      kv: pl.Tensor, offset: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX]):
+    """Write transformed current SWA before lossy cache quantization, including non-retained rows."""
+    tiles = (count + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE
+    workers = pl.max(1, pl.min(tiles, 2 * pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="prefill_current_swa") as current_ready:
+        worker = pl.tile.get_block_idx()
+        gamma = pl.load(weight, [0], [HEAD_DIM], target_memory=pl.Mem.Vec)
+        for block in pl.range(worker, tiles, workers):
+            row = block * WINDOW_ROW_TILE
+            n = pl.min(WINDOW_ROW_TILE, count - row)
+            a = pl.load(projection, [row, 0], [WINDOW_ROW_TILE, HEAD_DIM], valid_shape=[n, HEAD_DIM], target_memory=pl.Mem.Vec)
+            c = pl.load(cos, [row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[n, 32], target_memory=pl.Mem.Vec)
+            s = pl.load(sin, [row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[n, 32], target_memory=pl.Mem.Vec)
+            a = pl.set_validshape(a, WINDOW_ROW_TILE, HEAD_DIM)
+            c = pl.set_validshape(c, WINDOW_ROW_TILE, 32)
+            s = pl.set_validshape(s, WINDOW_ROW_TILE, 32)
+            values = _window_transform(pl.tile.reshape(a, [WINDOW_ROW_TILE * HEAD_DIM]), gamma,
+                                       pl.tile.reshape(c, [WINDOW_ROW_TILE * 32]),
+                                       pl.tile.reshape(s, [WINDOW_ROW_TILE * 32]), n)
+            valid = pl.set_validshape(pl.tile.reshape(values, [WINDOW_ROW_TILE, HEAD_DIM]), n, HEAD_DIM)
+            pl.store(valid, [offset + row, 0], kv)
+    return current_ready
+
+
+@pl.jit.inline(auto_scope=False)
+def prepare_prefill_swa(window: pl.Tensor, history_slots: pl.Tensor, history_count: pl.Scalar[pl.INDEX],
+                        projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+                        store_slots: pl.Tensor, current_count: pl.Scalar[pl.INDEX], kv: pl.Tensor):
+    """Refresh SWA slices per layer; snapshot history before replacing overlapping ring slots."""
+    history_loaded = _load_prefill_pages(window, history_slots, kv, 0, history_count, False)
+    current_ready = _stage_current_swa(projection, weight, cos, sin, kv, history_count, current_count)
+    flat = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
+    workers = pl.max(1, pl.min(current_count, WINDOW_PUBLISH_WORKER_TILE))
+    current = pl.slice(kv, [current_count, HEAD_DIM], [history_count, 0])
+    with pl.spmd(workers, name_hint="prefill_publish_window", deps=[history_loaded, current_ready]):
+        _norm_rope_publish = norm_rope_publish(current, weight, cos, sin, store_slots, flat, current_count, transformed=True)
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def prepare_prefill_main(compressed: pl.Tensor, slots: pl.Tensor, count: pl.Scalar[pl.INDEX],
+                         kv: pl.Tensor, main_offset: pl.Scalar[pl.INDEX]):
+    """Called by a KV source after publication. Consumers keep this slice until the next source."""
+    _loaded = _load_prefill_pages(compressed, slots, kv, main_offset, count, True)
+    return kv
+
+
 @pl.jit.inline(auto_scope=False)
 def qb_proj(
     payload: pl.Tensor,
@@ -1825,6 +1934,16 @@ def golden_rope_tail(
     rope_dim = cos.shape[-1] * 2
     rotated = golden_rope_interleave(x[..., -rope_dim:], cos, sin, inverse)
     return torch.cat((x[..., :-rope_dim], rotated), dim=-1)
+
+
+def golden_window_workspace(packed_history, history_slots, current):
+    from quant import dequantize_mxfp8_cache, unpack_quantized_cache
+
+    packed = packed_history.reshape(-1, WINDOW_CACHE_BYTES)[history_slots.long().clamp_min(0)]
+    payload, scale = unpack_quantized_cache(packed, False)
+    history = dequantize_mxfp8_cache(payload, scale).bfloat16()
+    history.masked_fill_(history_slots[:, None] < 0, 0)
+    return torch.cat((history, current.reshape(-1, HEAD_DIM)))
 
 
 def golden_qkv_proj_rope(
