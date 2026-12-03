@@ -136,11 +136,15 @@ def _c1a_publish_rotate(
 def _c1a_publish_quantize(
     source: pl.Tile[[4096], pl.BF16, pl.Mem.Vec],
     rows: pl.Scalar[pl.INDEX],
+    compact: pl.constexpr = False,
 ):
     packed = pl.tile.create([4096], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
     maxima = pl.tile.create([256], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     rounded = pl.tile.create([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-    factors = pl.tile.create([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    if compact:
+        factors = pl.tile.create([512], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    else:
+        factors = pl.tile.create([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
         full = pl.reg.full_mask(lanes=64)
         lower = pl.reg.active_mask(32, lanes=64)
@@ -153,15 +157,20 @@ def _c1a_publish_quantize(
                 bf = pl.reg.load(source, row * 512 + chunk * 128, lanes=128)
                 bits = pl.reg.interpret_cast(bf, dtype=pl.UINT16)
                 abs_bits = pl.reg.bitwise_and(bits, pl.reg.broadcast(32767, lanes=128, dtype=pl.UINT16), full16)
-                compact = pl.reg.reduce_max(abs_bits, full16, group_size=16)
-                bf_max = pl.reg.interpret_cast(compact, dtype=pl.BF16)
+                group_max_bits = pl.reg.reduce_max(abs_bits, full16, group_size=16)
+                bf_max = pl.reg.interpret_cast(group_max_bits, dtype=pl.BF16)
                 _maxima_write = pl.reg.store(maxima, row * 32 + chunk * 8, bf_max)
             pl.reg.mem_bar("VST_VLD")
             maximum = pl.reg.convert(pl.reg.load(maxima, row * 32, lanes=32), dtype=pl.FP32)
             scale32 = pl.reg.maximums(pl.reg.muls(maximum, 1.0 / 6.0, scale_mask), 0.001953125, scale_mask)
-            bf_scale = pl.reg.convert(scale32, dtype=pl.BF16, rounding="R", saturate=False)
-            _factors_write = pl.reg.store(factors, row * 64, bf_scale)
-            rounded_scale = pl.reg.convert(bf_scale, dtype=pl.FP32)
+            if compact:
+                scale32 = pl.reg.minimums(scale32, 448.0, scale_mask)
+                stored_scale = pl.reg.convert(scale32, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+                _factors_write = pl.reg.store(factors, row * 64, pl.reg.interpret_cast(stored_scale, dtype=pl.UINT8))
+            else:
+                stored_scale = pl.reg.convert(scale32, dtype=pl.BF16, rounding="R", saturate=False)
+                _factors_write = pl.reg.store(factors, row * 64, stored_scale)
+            rounded_scale = pl.reg.convert(stored_scale, dtype=pl.FP32)
             _rounded_write = pl.reg.store(rounded, row * 64, rounded_scale)
             pl.reg.mem_bar("VST_VLD")
             for segment in pl.hardware_loop(8):
@@ -213,6 +222,7 @@ def _c1a_publish_flush(
     source: pl.Tensor,
     cosine: pl.Tensor,
     sine: pl.Tensor,
+    compact: pl.constexpr = False,
 ):
     # Explicit pipe events give this kernel ownership of Tile-level synchronization.
     pl.system.set_flag(pl.PipeType.S, pl.PipeType.MTE2, 0)
@@ -238,18 +248,21 @@ def _c1a_publish_flush(
     pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
     rotated = _c1a_publish_rotate(norm, pl.reshape(cosv, [512]), pl.reshape(sinv, [512]), rows)
-    payload, bf_factors = _c1a_publish_quantize(rotated, rows)
+    payload, factors = _c1a_publish_quantize(rotated, rows, compact)
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     payload_rows = pl.reshape(payload, [8, HEAD_DIM])
-    bf_factor_rows = pl.reshape(bf_factors, [8, 64])
+    factor_rows = pl.reshape(factors, [8, 64])
     for row in pl.range(rows):
         target = pl.tile.read(targets, [row])
         if target >= 0:
             value_fp4 = pl.tile.slice(payload_rows, [1, HEAD_DIM // 2], [row, 0])
             pl.store(value_fp4, [target, 0], cache)
-            factors_cmp = pl.tile.slice(bf_factor_rows, [1, 32], [row, 0])
-            scale_bytes = pl.reinterpret_view(factors_cmp, pl.UINT8)
+            factors_cmp = pl.tile.slice(factor_rows, [1, 32], [row, 0])
+            if compact:
+                scale_bytes = factors_cmp
+            else:
+                scale_bytes = pl.reinterpret_view(factors_cmp, pl.UINT8)
             pl.store(scale_bytes, [target, 256], cache_scales)
             # Cache slots may repeat. Finish both writes before publishing another slot.
             pl.system.barrier(pipe=pl.PipeType.MTE3)
@@ -269,6 +282,7 @@ def _c1a_publish_body(
     cache_scales: pl.Tensor,
     latent: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    compact: pl.constexpr = False,
 ):
     worker = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
@@ -308,14 +322,14 @@ def _c1a_publish_body(
                         pending,
                         source,
                         cosine,
-                        sine,
+                        sine, compact,
                     )
                     pending = 0
         pl.system.set_flag(pl.PipeType.S, pl.PipeType.MTE2, 0)
         pl.system.wait_flag(pl.PipeType.S, pl.PipeType.MTE2, 0)
     if pending > 0:
         cache = _c1a_publish_flush(
-            inputs, gamma, cosv, sinv, targets, tokens, latent, cache, cache_scales, pending, source, cosine, sine
+            inputs, gamma, cosv, sinv, targets, tokens, latent, cache, cache_scales, pending, source, cosine, sine, compact
         )
     return cache
 
@@ -331,9 +345,10 @@ def _c1a_compress_python(
     norm_weight: pl.Tensor,
     latent: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
+    compact: pl.constexpr = False,
 ) -> pl.Tensor:
     """Normalize, retain unrotated latent, and publish nearest-even E2M1 rows."""
-    _published = _c1a_publish_body(source, norm_weight, cosine, sine, slots, cache, cache_scales, latent, num_tokens)
+    _published = _c1a_publish_body(source, norm_weight, cosine, sine, slots, cache, cache_scales, latent, num_tokens, compact)
     return cache
 
 
@@ -345,21 +360,38 @@ def c1a_compressor_publish(
     cosine: pl.Tensor,
     sine: pl.Tensor,
     slots: pl.Tensor[[T_DYN], pl.INT64],
-    cache: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    cache: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+):
+    return c1a_compressor_publish_layout(
+        source, norm_weight, latent, cosine, sine, slots, cache,
+        num_tokens, False,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def c1a_compressor_publish_layout(
+    source: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
+    norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
+    latent: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    slots: pl.Tensor[[T_DYN], pl.INT64],
+    cache: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    compact: pl.constexpr = False,
 ):
     """Normalize and publish MXFP4 rows while retaining the unrotated latent."""
     active_tokens = pl.cast(num_tokens, pl.INT32)
     row_groups = (active_tokens + 2 * C1A_PROJ_M_TILE - 1) // (2 * C1A_PROJ_M_TILE)
     workers = pl.max(pl.min(pl.min(active_tokens, row_groups * 8), pl.system.available_cluster_count()), 1)
-    flat_cache = pl.reshape(cache, [pl.tensor.dim(cache, 0) * 128, COMPRESSED_CACHE_BYTES])
-    # Both aliases use the physical 320-byte row pitch.
-    # Payload writes [0, 256), scales write [256, 320).
+    flat_cache = pl.reshape(cache, [pl.tensor.dim(cache, 0) * 128, pl.tensor.dim(cache, 3)])
+    # Both fields share the physical cache row pitch.
     scale_cache = flat_cache
     with pl.spmd(workers, name_hint="c1a_compress_python"):
         _published = _c1a_compress_python(
             source, slots, flat_cache, scale_cache,
-            cosine, sine, norm_weight, latent, active_tokens,
+            cosine, sine, norm_weight, latent, active_tokens, compact,
         )
     return cache
 
@@ -527,9 +559,13 @@ def _rotate_quantize(
     raw: pl.Tile[[512], pl.BF16, pl.Mem.Vec],
     cosine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
     sine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
+    compact: pl.constexpr = False,
 ):
     packed = pl.create_tile([256], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-    factors = pl.create_tile([64], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    if compact:
+        factors = pl.create_tile([64], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    else:
+        factors = pl.create_tile([64], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     scale_storage = pl.create_tile([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
         # Order the preceding _pool_normalize stores into raw before loading the RoPE tail.
@@ -566,8 +602,12 @@ def _rotate_quantize(
             maximum = pl.reg.convert(bf_maximum, dtype=pl.FP32)
             raw_scale = pl.reg.muls(maximum, 1.0 / 6.0, full)
             scale = pl.reg.maximums(raw_scale, 0.001953125, full)
-            bf_scale = pl.reg.convert(scale, dtype=pl.BF16, rounding="R", saturate=False)
-            rounded_scale = pl.reg.convert(bf_scale, dtype=pl.FP32)
+            if compact:
+                scale = pl.reg.minimums(scale, 448.0, full)
+                stored_scale = pl.reg.convert(scale, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+            else:
+                stored_scale = pl.reg.convert(scale, dtype=pl.BF16, rounding="R", saturate=False)
+            rounded_scale = pl.reg.convert(stored_scale, dtype=pl.FP32)
             _scale_written = pl.reg.store(scale_storage, chunk * 64, rounded_scale)
             normalized = pl.reg.div(values, rounded_scale, full)
             magnitude = pl.reg.abs(normalized, full)
@@ -608,8 +648,12 @@ def _rotate_quantize(
         pl.reg.mem_bar("VST_VLD")
         group_indices = pl.reg.shift_lefts(lane, 4, full)
         group_scale = pl.reg.gather(scale_storage, group_indices, lower)
-        group_bf = pl.reg.convert(group_scale, dtype=pl.BF16, rounding="R", saturate=False)
-        _factors_written = pl.reg.store(factors, 0, group_bf, lower)
+        if compact:
+            group_code = pl.reg.convert(group_scale, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+            _factors_written = pl.reg.store(factors, 0, pl.reg.interpret_cast(group_code, dtype=pl.UINT8), lower)
+        else:
+            group_code = pl.reg.convert(group_scale, dtype=pl.BF16, rounding="R", saturate=False)
+            _factors_written = pl.reg.store(factors, 0, group_code, lower)
     return (packed, factors)
 
 
@@ -633,6 +677,7 @@ def _c2a_compress(
     phase_begin: pl.constexpr,
     phase_end: pl.constexpr,
     partition: pl.constexpr,
+    compact: pl.constexpr = False,
 ):
     worker = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
@@ -731,12 +776,15 @@ def _c2a_compress(
                                 cosv = pl.reshape(cosine_row, [32])
                                 sine_row = pl.load(sine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
                                 sinv = pl.reshape(sine_row, [32])
-                                payload, factors = _rotate_quantize(rotated, cosv, sinv)
+                                payload, factors = _rotate_quantize(rotated, cosv, sinv, compact)
                                 payload_row = pl.reshape(payload, [1, 256])
                                 pl.store(payload_row, [target, 0], cache_flat)
                                 factor_tile = pl.reshape(factors, [1, 64])
                                 factor_row = pl.tile.slice(factor_tile, [1, 32], [0, 0])
-                                scale_bytes = pl.reinterpret_view(factor_row, pl.UINT8)
+                                if compact:
+                                    scale_bytes = factor_row
+                                else:
+                                    scale_bytes = pl.reinterpret_view(factor_row, pl.UINT8)
                                 pl.store(scale_bytes, [target, 256], cache_flat)
                         else:
                             zero = pl.tile.full([1, 512], dtype=pl.BF16, value=0.0)
@@ -765,8 +813,34 @@ def c2a_compressor_publish(
     cosine: pl.Tensor,
     sine: pl.Tensor,
     slots: pl.Tensor[[T_DYN], pl.INT64],
-    cache: pl.Tensor[[CMP_BLOCKS_DYN, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    cache: pl.Tensor,
     partition: pl.constexpr,
+):
+    return c2a_compressor_publish_layout(
+        kv_proj, score_proj, query_start_loc, position_ids, token_to_req_indices, state_block_table, state_cache,
+        norm_weight, latent, num_tokens, cosine, sine, slots, cache,
+        partition, False,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def c2a_compressor_publish_layout(
+    kv_proj: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
+    score_proj: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
+    query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
+    position_ids: pl.Tensor[[T_DYN], pl.INT32],
+    token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
+    state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
+    state_cache: pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32],
+    norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
+    latent: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
+    num_tokens: pl.Scalar[pl.INT32],
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    slots: pl.Tensor[[T_DYN], pl.INT64],
+    cache: pl.Tensor,
+    partition: pl.constexpr,
+    compact: pl.constexpr = False,
 ):
     """Pool spans by request or token partition and publish the latest state slots."""
     active_tokens = pl.cast(num_tokens, pl.INT32)
@@ -818,7 +892,7 @@ def c2a_compressor_publish(
     native_flat = pl.reshape(native_state, [native_rows, STATE_WIDTH])
     cache_blocks = pl.tensor.dim(cache, 0)
     cache_rows = cache_blocks * C2A_STORAGE_ROWS
-    cache_flat = pl.reshape(cache, [cache_rows, COMPRESSED_CACHE_BYTES])
+    cache_flat = pl.reshape(cache, [cache_rows, pl.tensor.dim(cache, 3)])
     completed = pl.system.task_invalid()
     if partition == "token":
         token_workers = pl.max(1, pl.min((active_tokens + 15) // 16, 64))
@@ -827,7 +901,7 @@ def c2a_compressor_publish(
                 kv_proj, score_proj, native_flat, position_ids, norm_weight, latent,
                 mapped_starts, mapped_requests, mapped_blocks,
                 slots, cosine, sine, cache_flat, active_tokens, native_count,
-                phase_begin=0, phase_end=1, partition="token",
+                phase_begin=0, phase_end=1, partition="token", compact=compact,
             )
         state_workers = pl.max(1, pl.min(native_rows, 64))
         # Pooling reads historical slots before state commit overwrites them.
@@ -860,7 +934,7 @@ def c2a_compressor_publish(
                 kv_proj, score_proj, native_flat, position_ids, norm_weight, latent,
                 mapped_starts, mapped_requests, mapped_blocks,
                 slots, cosine, sine, cache_flat, active_tokens, native_count,
-                phase_begin=0, phase_end=2, partition="request",
+                phase_begin=0, phase_end=2, partition="request", compact=compact,
             )
         completed = branch_completed
     return completed

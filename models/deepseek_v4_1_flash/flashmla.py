@@ -15,12 +15,12 @@ import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
 from config import (
-    CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, DECODE_O_SCALE_GROUP, FLASH, ORI_BLOCKS_DYN, T_DYN, USE_FLASHMLA,
-    WINDOW_CACHE_BYTES,
+    CMP_BLOCKS_DYN, FLASHMLA_COMPRESSED_BYTES, DECODE_O_SCALE_GROUP, FLASH, ORI_BLOCKS_DYN, T_DYN, USE_FLASHMLA,
+    FLASHMLA_WINDOW_BYTES,
 )
 from o_proj import (
     DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
-    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
+    o_proj_a_mxfp8_layout, o_proj_b_mxfp8_hc_post,
 )
 from sparse_attention import gather_sparse_attention_mxfp8
 
@@ -78,7 +78,7 @@ def decode_attention_output(
         gather_sparse_attention_mxfp8(
             query, wi, window, ci, extra, sink, payload, scales, cos, sin, padded, active, compressed_keys=extra_keys,
         )
-    oa_payload, oa_scales = o_proj_a_mxfp8(
+    oa_payload, oa_scales = o_proj_a_mxfp8_layout(
         payload, scales, wa, sa, rows, active, padded,
         DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS, scale_fragment=128 if USE_FLASHMLA else 256,
     )
@@ -93,9 +93,9 @@ def decode_attention_output(
 def l2_flashmla_decode(
     q: pl.Tensor[[T_DYN, 32768], pl.BF16],
     wi: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    window: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, FLASHMLA_WINDOW_BYTES], pl.UINT8],
     ci: pl.Tensor[[T_DYN, 512], pl.INT32],
-    extra: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    extra: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, FLASHMLA_COMPRESSED_BYTES], pl.UINT8],
     sink: pl.Tensor[[64], pl.FP32],
     cos: pl.Tensor[[T_DYN, 32], pl.FP32],
     sin: pl.Tensor[[T_DYN, 32], pl.FP32],
@@ -108,7 +108,7 @@ def l2_flashmla_decode(
 def build_specs(rows):
     import torch
     from golden import TensorSpec
-    from quant import pack_quantized_cache, quantize_mxfp4_cache, quantize_mxfp8_cache
+    from quant import pack_decode_cache, quantize_mxfp4_cache, quantize_mxfp8_cache
 
     # Two opposite keys: after Q RoPE, neighboring heads strongly prefer different pages.
     # Without Q RoPE the queries are orthogonal to both keys. Row zero is completely masked.
@@ -123,12 +123,12 @@ def build_specs(rows):
     window = key.repeat(1, 128, 1, 1)
     extra = -2 * window
     wp, ws = quantize_mxfp8_cache(window)
-    ep, es = quantize_mxfp4_cache(extra, 16, "bf16")
+    ep, es = quantize_mxfp4_cache(extra, 16, "e4m3")
     wi = torch.full((rows, 128), -1, dtype=torch.int32)
     ci = torch.full((rows, 512), -1, dtype=torch.int32)
     wi[1:, 0], ci[1:, 0] = 17, 29
-    values = dict(q=q.flatten(1), wi=wi, window=pack_quantized_cache(wp, ws), ci=ci,
-                  extra=pack_quantized_cache(ep, es), sink=torch.full((h,), -100.0),
+    values = dict(q=q.flatten(1), wi=wi, window=pack_decode_cache(wp, ws, compact=True), ci=ci,
+                  extra=pack_decode_cache(ep, es, compact=True), sink=torch.full((h,), -100.0),
                   cos=torch.zeros(rows, 32), sin=angle_sign)
     padded = (rows + 15) // 16 * 16
     return [TensorSpec(k, v.shape, v.dtype, init_value=lambda v=v: v) for k, v in values.items()] + [

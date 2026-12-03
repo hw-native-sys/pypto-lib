@@ -17,11 +17,11 @@ import pypto.language as pl
 
 
 import pypto.language.distributed as pld
-from config import CACHE_ROWS_DYN
 from config import (
+    DECODE_COMPRESSED_SCALE, CACHE_ROWS_DYN,
     FLASH as M, MOE_TOKENS, B_DYN, T_DYN, Q_START_DYN, TABLE_DYN, ORI_BLOCKS_DYN,
     CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, STATE_BLOCKS_DYN, INDEX_CACHE_GROUP,
-    STATE_CAPACITY, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
+    STATE_CAPACITY, DECODE_WINDOW_BYTES, DECODE_COMPRESSED_BYTES,
 )
 from compressor import STATE_WIDTH
 from decode_c1a_full import decode_c1a_full
@@ -82,8 +82,8 @@ def l2_decode_layer(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8]],
     request_ids: pl.Tensor[[T_DYN], pl.INT32],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
@@ -325,8 +325,8 @@ def l3_decode_layer(
     rope_sin: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[EP_SIZE, T_DYN], pl.INT64],
     window_indices: pl.Tensor[[EP_SIZE, T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[EP_SIZE, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[EP_SIZE, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[EP_SIZE, ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[EP_SIZE, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8]],
     request_ids: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
     token_to_req_indices: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
     position_ids: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
@@ -461,7 +461,7 @@ from quant import (
     decode_e8m0, pack_mx_b_scale, unpack_mx_b_scale,
     quantize_mxfp4_cache, quantize_mxfp8_cache, dequantize_mxfp4_cache,
     quantize_mxfp4_weight, quantize_grouped_mxfp8_weight,
-    pack_quantized_cache, unpack_quantized_cache,
+    pack_decode_cache, unpack_quantized_cache,
 )
 from config import DECODE_MAX_TOKENS
 from decode_c1a_full import golden_c1a
@@ -622,11 +622,11 @@ def golden_decode_layer(
         name: value.clone() for name, value in attention_inputs.items()
         if isinstance(value, torch.Tensor)
     }
-    attention_tensors["window_cache"] = pack_quantized_cache(
+    attention_tensors["window_cache"] = pack_decode_cache(
         attention_tensors["window_cache"], attention_tensors.pop("window_cache_scale"),
     )
     if "compressed_cache" in attention_tensors:
-        attention_tensors["compressed_cache"] = pack_quantized_cache(
+        attention_tensors["compressed_cache"] = pack_decode_cache(
             attention_tensors["compressed_cache"], attention_tensors.pop("compressed_cache_scale"),
         )
     attention_tensors.update({
@@ -950,7 +950,7 @@ def _attention_values() -> dict[str, torch.Tensor | None]:
     index_wq_b = pack_fp8_nz(index_wq_b)
     window_cache, window_cache_scale = quantize_mxfp8_cache(torch.zeros(1, 128, 1, 64))
     compressed_cache, compressed_cache_scale = quantize_mxfp4_cache(
-        torch.randn(1, 128, 1, 64), group_size=16, scale_format="bf16"
+        torch.randn(1, 128, 1, 64), group_size=16, scale_format=DECODE_COMPRESSED_SCALE
     )
     index_cache, index_cache_scale = quantize_mxfp4_cache(
         torch.randn(1, 128, 1, 32), group_size=32, scale_format="e8m0"

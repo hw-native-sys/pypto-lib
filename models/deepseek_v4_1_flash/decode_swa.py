@@ -14,11 +14,12 @@ from quant import packed_cache_compare
 
 import pypto.language as pl
 
-from quant import pack_quantized_cache, unpack_quantized_cache
+from quant import pack_decode_cache, unpack_quantized_cache
 
-from config import COMPRESSED_CACHE_BYTES, DECODE_BATCH, FLASH as M, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES
+from config import USE_FLASHMLA
+from config import DECODE_COMPRESSED_BYTES, DECODE_BATCH, FLASH as M, ORI_BLOCKS_DYN, T_DYN, DECODE_WINDOW_BYTES
 from flashmla import decode_attention_output
-from qkv_proj_rope import decode_qkv_proj, window_publish
+from qkv_proj_rope import decode_qkv_proj, window_publish_layout
 from hc import hc_head_norm, hc_project, hc_sinkhorn
 
 
@@ -67,7 +68,7 @@ def decode_swa(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8],
     attention_hidden: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     attention_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
@@ -88,14 +89,14 @@ def decode_swa(
         x_norm, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin, qr, q, kv_projection, num_tokens,
     )
-    window_publish(
+    window_publish_layout(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens,
+        num_tokens, compact=USE_FLASHMLA,
     )
     # SWA has no compressed keys. Keep the unused arguments in the compressed kernel layout.
     unused_indices = pl.create_tensor([1, INDEX_TOPK], dtype=pl.INT32)
-    unused_cache = pl.create_tensor([1, 1, 1, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8)
+    unused_cache = pl.create_tensor([1, 1, 1, DECODE_COMPRESSED_BYTES], dtype=pl.UINT8)
     decode_attention_output(
         q, window_indices, window_cache, unused_indices, unused_cache,
         attn_sink, rope_cos, rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -129,7 +130,7 @@ def l2_decode_swa(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
     attention_hidden: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     attention_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
@@ -176,7 +177,7 @@ def l3_decode_swa(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
     attention_hidden: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     attention_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
@@ -253,7 +254,7 @@ def build_swa_specs(args):
         ("rope_sin", [args.tokens, ROPE_DIM // 2], torch.float32),
         ("window_slots", [args.tokens], torch.int64),
         ("window_indices", [args.tokens, 128], torch.int32),
-        ("window_cache", [pages, 128, 1, WINDOW_CACHE_BYTES], torch.uint8),
+        ("window_cache", [pages, 128, 1, DECODE_WINDOW_BYTES], torch.uint8),
     )
     values = None
     if not getattr(args, "compile_only", False) and not getattr(args, "golden_data", None):
@@ -342,7 +343,7 @@ def build_swa_specs(args):
     specs = []
     for name, shape, dtype in leaf_specs:
         if name == "window_cache":
-            cache = None if values is None else pack_quantized_cache(values[name], values["window_cache_scale"])
+            cache = None if values is None else pack_decode_cache(values[name], values["window_cache_scale"])
             initialize = None if cache is None else partial(torch.clone, cache)
         else:
             initialize = None if values is None else partial(torch.clone, values[name])
@@ -423,7 +424,7 @@ def golden_swa(tensors):
         cache, scale = _publish_quantized_cache(
             inputs["window_cache"], inputs["window_cache_scale"], window_kv, inputs["window_slots"], quantize_mxfp8_cache,
         )
-        packed_cache = pack_quantized_cache(cache, scale)
+        packed_cache = pack_decode_cache(cache, scale)
         indices = inputs["window_indices"]
         attn_out = golden_gather_sparse_attention(
             query, indices, packed_cache, indices, packed_cache, inputs["attn_sink"], compressed_keys=0,

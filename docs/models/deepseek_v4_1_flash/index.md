@@ -45,8 +45,13 @@ under its [MIT license](../../../models/deepseek_v4_1_flash/kernels/flashmla/LIC
 Q-B emits unrotated BF16 heads.
 FlashMLA applies Q RoPE, sparse attention and inverse output RoPE, then writes the E4M3
 payload and one E8M0 scale per 32 channels. O-A reads both directly. The serving KV
-layout remains 544 bytes per window row and 320 bytes per compressed row (BF16 cache
-factors). Prefill and the DSpark drafter retain their native attention paths. During DSpark verification,
+layout for this backend matches FlashMLA: a 528-byte window row stores 512 E4M3
+values and 16 UE8M0 codes (one per 32 channels); a 288-byte compressed row stores
+256 bytes of E2M1 pairs and 32 E4M3 scales (one per 16 channels). The compressor
+uses the rounded E4M3 scale to choose each payload nibble. Both fields are written
+directly at their mapped slot. The legacy 544/320-byte pools cannot be reused by
+this backend. Use native-format prefix pages when starting FlashMLA decode.
+Prefill and the DSpark drafter retain their native attention and pool formats. During DSpark verification,
 the target backbone uses the selected decode backend. The default is `pypto`.
 
 ## Attention schedule and cache ownership

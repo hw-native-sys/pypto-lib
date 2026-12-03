@@ -24,7 +24,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from config import (
-    DECODE_MAX_TOKENS, FLASH as M, MOE_TOKENS, T_DYN, USE_FLASHMLA,
+    DECODE_MAX_TOKENS, FLASH as M, MOE_TOKENS, T_DYN,
 )
 
 
@@ -1719,6 +1719,27 @@ def o_proj_a_mxfp8(
     oa_k_tile: pl.constexpr,
     ob_m_tile: pl.constexpr,
     max_workers: pl.constexpr,
+):
+    return o_proj_a_mxfp8_layout(
+        payload_all, scales_all, wo_a, wo_a_scale, rows, tokens, padded_rows,
+        oa_m_tile, oa_n_tile, oa_k_tile, ob_m_tile, max_workers, 256,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def o_proj_a_mxfp8_layout(
+    payload_all: pl.Tensor,
+    scales_all: pl.Tensor,
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
+    rows: pl.Scalar[pl.INDEX],
+    tokens: pl.Scalar[pl.INT32],
+    padded_rows: pl.Scalar[pl.INDEX],
+    oa_m_tile: pl.constexpr,
+    oa_n_tile: pl.constexpr,
+    oa_k_tile: pl.constexpr,
+    ob_m_tile: pl.constexpr,
+    max_workers: pl.constexpr,
     scale_fragment: pl.constexpr = 256,
 ):
     """Run O-A on row-major MXFP8 attention outputs."""
@@ -1784,7 +1805,7 @@ def o_proj_a_mxfp8(
         payload, activation_scale = _o_proj_a_mixed(
             payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
             LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
-            row_major_input=True,
+            row_major_input=True, scale_fragment=256,
         )
     return payload, activation_scale
 

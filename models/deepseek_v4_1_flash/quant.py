@@ -14,7 +14,7 @@ import torch
 import pypto.language as pl
 
 from config import (
-    FLASH as M, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
+    FLASH as M, USE_FLASHMLA, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
     WINDOW_CACHE_GROUP, COMPRESSED_CACHE_GROUP,
 )
 
@@ -494,13 +494,28 @@ def pack_quantized_cache(payload: torch.Tensor, scales: torch.Tensor) -> torch.T
     return torch.cat((payload.view(torch.uint8), scales.view(torch.uint8)), dim=-1)
 
 
+def pack_decode_cache(payload: torch.Tensor, scales: torch.Tensor, *, compact: bool = USE_FLASHMLA) -> torch.Tensor:
+    """Pack backbone decode rows in the format consumed by the selected backend."""
+    if not compact:
+        return pack_quantized_cache(payload, scales)
+    fp4 = payload.dtype == torch.uint8
+    if scales.shape != (*payload.shape[:-1], payload.shape[-1] // (8 if fp4 else 32)):
+        raise ValueError("Incorrect number of scale groups in decode cache")
+    if fp4:
+        codes = scales.to(torch.float8_e4m3fn).view(torch.uint8)
+    else:
+        codes = (scales.view(torch.uint8) if scales.dtype == torch.float8_e8m0fnu else
+                 (scales.to(torch.bfloat16).view(torch.int16).to(torch.int32) >> 7).to(torch.uint8))
+    return torch.cat((payload.view(torch.uint8), codes), dim=-1)
+
+
 def unpack_quantized_cache(
     cache: torch.Tensor, fp4: bool, *, head_dim: int = M.head_dim,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Expose writable payload and BF16 factor views sharing the packed storage.
+    """Expose writable payload and scale views sharing the packed storage.
 
-    Rows contain FP8 bytes or packed FP4 nibbles first, followed by BF16
-    factors. Both returned tensors retain the packed row stride; writes to
+    Rows contain FP8 bytes or packed FP4 nibbles, then legacy BF16 or native
+    one-byte factors. Both returned tensors retain the packed row stride; writes to
     either field update the original cache without allocating another pool.
     ``head_dim`` is explicit for reduced-width mathematical reference fixtures;
     device fixtures use the configured model width by default.
@@ -512,11 +527,15 @@ def unpack_quantized_cache(
         row_bytes = width + 2 * (head_dim // group)
     if head_dim <= 0 or head_dim % group:
         raise ValueError("Cache head dimension must contain complete quantization groups")
-    if cache.dtype != torch.uint8 or cache.shape[-1] != row_bytes:
+    compact = cache.shape[-1] == width + head_dim // group
+    if cache.dtype != torch.uint8 or (not compact and cache.shape[-1] != row_bytes):
         raise ValueError("Packed cache must use the configured byte-row layout")
     payload = cache[..., :width]
     if not fp4:
         payload = payload.view(torch.float8_e4m3fn)
+    if compact:
+        dtype = torch.float8_e4m3fn if fp4 else torch.float8_e8m0fnu
+        return payload, cache[..., width:].view(dtype)
     return payload, cache[..., width:].view(torch.bfloat16)
 
 
@@ -541,6 +560,8 @@ def _publish_quantized_cache(
     if rows.numel():
         row_payload, row_scale = quantize(values[valid])
         _copy_cache_rows(updated_payload, row_payload, rows)
+        if row_scale.dtype == torch.bfloat16 and updated_scale.dtype == torch.float8_e8m0fnu:
+            row_scale = (row_scale.view(torch.int16).to(torch.int32) >> 7).to(torch.uint8)
         _copy_cache_rows(updated_scale, row_scale, rows)
     return updated_payload, updated_scale
 
@@ -552,6 +573,6 @@ def packed_cache_compare(payload_compare, scale_compare, *, fp4: bool):
         actual_payload, actual_scale = unpack_quantized_cache(actual, fp4)
         expected_payload, expected_scale = unpack_quantized_cache(expected, fp4)
         payload_ok, payload_detail = payload_compare(actual_payload, expected_payload, **kwargs)
-        scale_ok, scale_detail = scale_compare(actual_scale, expected_scale, **kwargs)
+        scale_ok, scale_detail = scale_compare(actual_scale.to(torch.bfloat16), expected_scale.to(torch.bfloat16), **kwargs)
         return payload_ok and scale_ok, "\n".join(filter(None, (payload_detail, scale_detail)))
     return compare

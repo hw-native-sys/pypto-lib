@@ -5,7 +5,6 @@
 // decode Q RoPE, inverse output RoPE and MXFP8 output for O-A.
 // Copyright (c) 2025 DeepSeek. The upstream MIT license is reproduced in LICENSE.
 #define FLASHMLA_PACKED true
-#define FLASHMLA_BF16_SCALES true
 #define FLASHMLA_STORAGE uint8_t
 
 #include "intrinsic.h"
@@ -21,12 +20,12 @@
 using bf16 = bfloat16_t;
 namespace flashmla {
 enum class ModelType { V41, V41_FP4 };
-template <ModelType T, bool Bf16Scales> struct RowFormat {
+template <ModelType T> struct RowFormat {
     static constexpr bool IS_FP4 = T == ModelType::V41_FP4;
     static constexpr unsigned D_QK = 512, QUANT_TILE_SIZE = IS_FP4 ? 16 : 32;
     static constexpr unsigned QUANT_BYTES = IS_FP4 ? 256 : 512;
     static constexpr unsigned NUM_SCALES_EACH_TOKEN = D_QK / QUANT_TILE_SIZE;
-    static constexpr unsigned BYTES_PER_TOKEN = QUANT_BYTES + NUM_SCALES_EACH_TOKEN * (Bf16Scales ? 2 : 1);
+    static constexpr unsigned BYTES_PER_TOKEN = QUANT_BYTES + NUM_SCALES_EACH_TOKEN;
 };
 __aicore__ constexpr unsigned align_up(unsigned x, unsigned a) { return (x+a-1)/a*a; }
 struct Params {
@@ -58,7 +57,7 @@ __aicore__ static constexpr uint32_t constexpr_min(uint32_t a, uint32_t b) {
     return a < b ? a : b;
 }
 
-template<bool IS_DECODE, bool LEGACY_SCALES>
+template<bool IS_DECODE>
 struct Kernel {
 static constexpr uint32_t H_Q = 64, H_Q_PER_AI_CORE = 64, MMA_M = 64;
 static constexpr uint32_t INDEX_BLOCK_SIZE = 640;
@@ -69,7 +68,7 @@ static constexpr bool HAVE_Q_O_ROPE_AND_O_CAST = false;
 static constexpr bool HAVE_Q_NORM = false;
 static constexpr uint32_t NUM_HEAD_SPLITS = 1;
 static constexpr ModelType MODEL_TYPE = ModelType::V41, EXTRA_MODEL_TYPE = ModelType::V41_FP4;
-template<ModelType M> using KVCacheFormat = RowFormat<M, LEGACY_SCALES>;
+template<ModelType M> using KVCacheFormat = RowFormat<M>;
 // Model parameters
 static constexpr uint32_t D_QK = 512;
 static constexpr uint32_t D_VO = 512;
@@ -80,6 +79,7 @@ static constexpr uint32_t SCALE_GRAN = 32;
 static constexpr uint32_t NUM_SCALES_PER_TOKEN = D_QK / SCALE_GRAN;
 using FP8Format = KVCacheFormat<ModelType::V41>;
 using FP4Format = KVCacheFormat<ModelType::V41_FP4>;
+static_assert(FP8Format::BYTES_PER_TOKEN == 528 && FP4Format::BYTES_PER_TOKEN == 288);
 // GM records stay compact; MTE2 destination rows must be aligned to 32 bytes.
 static constexpr uint32_t FP8_UB_TOKEN_BYTES = align_up((uint32_t)FP8Format::BYTES_PER_TOKEN, 32u);
 static constexpr uint32_t FP4_UB_TOKEN_BYTES = align_up((uint32_t)FP4Format::BYTES_PER_TOKEN, 32u);
@@ -276,7 +276,7 @@ static __simd_vf__ void kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferMemoryPlan
 template<ModelType CACHE_MODEL_TYPE = MODEL_TYPE>
 static __simd_vf__ void kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx);
 
-template<bool IS_BLOCK0> static __simd_vf__ void softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx);
+template<bool IS_BLOCK0> static __simd_vf__ void softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx, float rescale_threshold);
 template<bool PERFORM_ADD> static __simd_vf__ void add_and_scale_o_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx);
 static __simd_vf__ void get_final_lse_and_denorm_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx, float sm_scale);
 
@@ -502,9 +502,9 @@ __aicore__ inline void cross_core_wait_flag_2aiv(uint32_t flag_id) {
 
 namespace flashmla {
 
-template<bool IS_DECODE, bool LEGACY_SCALES>
+template<bool IS_DECODE>
 template<ModelType CACHE_MODEL_TYPE>
-__simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::process_kv_index_vf(
+__simd_vf__ void Kernel<IS_DECODE>::process_kv_index_vf(
     __ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t index_buf_idx, uint32_t s_kv,
     uint32_t stride_unused, int32_t valid_len, uint32_t row_bytes
 ) {
@@ -597,8 +597,8 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::process_kv_index_vf(
     }
 }
 
-template<bool IS_DECODE, bool LEGACY_SCALES>
-__simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::clear_kv_buf_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx) {
+template<bool IS_DECODE>
+__simd_vf__ void Kernel<IS_DECODE>::clear_kv_buf_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx) {
     auto full_mask = asc_create_mask_b16(PAT_ALL);
     // No matter what `gathered_kv_t` is, we view the array as `bfloat16` to simplify code
     vector_bf16 zeros_vec;
@@ -617,8 +617,8 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::clear_kv_buf_vf(__ubuf__ Unif
 
 }
 
-template<bool IS_DECODE, bool LEGACY_SCALES>
-__simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx) {
+template<bool IS_DECODE>
+__simd_vf__ void Kernel<IS_DECODE>::kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx) {
     auto full_mask = asc_create_mask_b16(PAT_ALL);
     __ubuf__ bf16* cur_gathered_kv_ptr = ub_buf.gathered_kv[kv_buf_idx][0];
     __ubuf__ bf16* cur_gathered_kv_in_nz_ptr_0 = ub_buf.gathered_kv_in_nz;
@@ -673,22 +673,14 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::kv_nd2nz_for_prefill_vf(__ubu
     }
 }
 
-template<bool IS_DECODE, bool LEGACY_SCALES>
+template<bool IS_DECODE>
 template<ModelType CACHE_MODEL_TYPE>
-__simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx) {
+__simd_vf__ void Kernel<IS_DECODE>::kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx) {
     if constexpr (CACHE_MODEL_TYPE == ModelType::V41_FP4) {
         static_assert(HAVE_FP4 && FP4Format::D_QK == D_QK && FP4Format::QUANT_TILE_SIZE == 16);
         // V4.1 FP4: all 512 dimensions use E2M1 (even dimension in the low nibble),
         // with one E4M3 scale per 16 dimensions, including RoPE.
         auto full_mask = asc_create_mask_b8(PAT_ALL);
-        if constexpr (LEGACY_SCALES) {
-            for (uint16_t r = 0; r < B_TOPK_PER_V; ++r) {
-                vector_bf16 scales;
-                asc_loadalign(scales, (__ubuf__ bf16*)(&ub_buf.gathered_kv_fp4[kv_buf_idx][r][FP4Format::QUANT_BYTES]));
-                auto mask = asc_create_mask_b16(PAT_VL32);
-                asc_storealign((__ubuf__ bf16*)ub_buf.vf_scratchpad + r*32, scales, mask);
-            }
-        } else {
         __ubuf__ fp8_e4m3fn_t* cur_raw_scales_ptr = (__ubuf__ fp8_e4m3fn_t*)ub_buf.gathered_kv_fp4[kv_buf_idx][0] + FP4Format::QUANT_BYTES;
         __ubuf__ bf16* cur_dst_scales_ptr = (__ubuf__ bf16*)ub_buf.vf_scratchpad;
         constexpr uint32_t SCALE_LOAD_BLOCK_SIZE = FP4_UB_TOKEN_BYTES / 32;
@@ -709,7 +701,6 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::kv_dequant_and_nd2nz_for_deco
             asc_shiftright_scalar(b2, (vector_uint32_t&)p2, 16, full_mask);
             asc_or(b2, b2, (vector_uint32_t&)p3, full_mask);
             asc_storealign_intlv((__ubuf__ uint32_t*)(cur_dst_scales_ptr + row * FP4Format::NUM_SCALES_EACH_TOKEN), b0, b2);
-        }
         }
         asc_mem_bar(VST_VLD);
 
@@ -753,14 +744,6 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::kv_dequant_and_nd2nz_for_deco
         asc_shiftright_scalar(row_indices, scale_indices, 4, full_mask);
         asc_mul_scalar(row_indices, row_indices, FP8_UB_TOKEN_BYTES - NUM_SCALES_PER_TOKEN, full_mask);
         asc_add(scale_indices, row_indices, scale_indices, full_mask);
-        if constexpr (LEGACY_SCALES) {
-            for (uint16_t r = 0; r < B_TOPK_PER_V; ++r) {
-                vector_bf16 scales;
-                asc_loadalign(scales, (__ubuf__ bf16*)(&ub_buf.gathered_kv[kv_buf_idx][r][D_QK]));
-                auto mask = asc_create_mask_b16(PAT_VL16);
-                asc_storealign((__ubuf__ bf16*)ub_buf.vf_scratchpad + r*16, scales, mask);
-            }
-        } else {
         __ubuf__ uint8_t* raw_scales = (__ubuf__ uint8_t*)ub_buf.gathered_kv[kv_buf_idx][0] + FP8Format::QUANT_BYTES;
         __ubuf__ uint16_t* dst_scales = (__ubuf__ uint16_t*)ub_buf.vf_scratchpad;
         #pragma unroll 1
@@ -774,7 +757,6 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::kv_dequant_and_nd2nz_for_deco
             asc_storealign_postupdate(dst_scales, scales_bf16, NUM_BF16_IN_VEC, full_mask);
         }
 
-        }
         // Now scales are converted to BF16
         asc_mem_bar(VST_VLD);
         asc_store_align_config_post config;
@@ -826,9 +808,9 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::kv_dequant_and_nd2nz_for_deco
     }
 }
 
-template<bool IS_DECODE, bool LEGACY_SCALES>
+template<bool IS_DECODE>
 template<bool IS_BLOCK0>
-__simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx) {
+__simd_vf__ void Kernel<IS_DECODE>::softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx, float rescale_threshold) {
     // p and s are laid out in NZ
     auto full_mask = asc_create_mask_b16(PAT_ALL);
     auto vl8_mask = asc_create_mask_b32(PAT_VL8);
@@ -933,7 +915,7 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::softmax_vf(__ubuf__ UnifiedBu
         asc_duplicate(row_max_max_delta, row_max_max_delta, full_mask);    // The maximum of {new_rows_max[i] - old_row_max_for_o[i] | i = 0...MMA_M_PER_V-1} is broadcasted to every number in `row_max_max_delta`
 
         vector_bool should_rescale;
-        asc_gt_scalar(should_rescale, row_max_max_delta, RESCALE_THRESHOLD, full_mask);
+        asc_gt_scalar(should_rescale, row_max_max_delta, rescale_threshold, full_mask);
         vector_float new_row_max_for_o;
         asc_select(new_row_max_for_o, new_rows_max, old_row_max_for_o, should_rescale);
         asc_storealign(ub_buf.row_max_for_o[job_idx&1], new_row_max_for_o, full_mask);
@@ -1043,9 +1025,9 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::softmax_vf(__ubuf__ UnifiedBu
 /*
 output_accum := (cur_output_frag [+ output_accum]) * row_rescale_factor
 */
-template<bool IS_DECODE, bool LEGACY_SCALES>
+template<bool IS_DECODE>
 template<bool PERFORM_ADD>
-__simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::add_and_scale_o_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx) {
+__simd_vf__ void Kernel<IS_DECODE>::add_and_scale_o_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx) {
     auto full_mask = asc_create_mask_b32(PAT_ALL);
     // `output_accum` holds one [MMA_M_PER_V][OUTPUT_FRAG_D_VO] block per fragment, so this fragment's rows
     // are contiguous (row stride = OUTPUT_FRAG_D_VO floats).
@@ -1074,8 +1056,8 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::add_and_scale_o_vf(__ubuf__ U
     }
 }
 
-template<bool IS_DECODE, bool LEGACY_SCALES>
-__simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::get_final_lse_and_denorm_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx, float sm_scale) {
+template<bool IS_DECODE>
+__simd_vf__ void Kernel<IS_DECODE>::get_final_lse_and_denorm_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx, float sm_scale) {
     auto full_mask = asc_create_mask_b32(PAT_ALL);
     auto b32_vl8_mask = asc_create_mask_b32(PAT_VL8);
     // Only the first MMA_M_PER_V lanes hold one value per head
@@ -1139,9 +1121,9 @@ __simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::get_final_lse_and_denorm_vf(_
 output = float2bfloat16((cur_output_frag [+ output_accum]) * denorm)
 or, output = per_token_cast(rope((cur_output_frag [+ output_accum]) * denorm))
 */
-template<bool IS_DECODE, bool LEGACY_SCALES>
+template<bool IS_DECODE>
 template<bool HAVE_PREVIOUS_OUTPUT_ACCUM>
-__simd_vf__ void Kernel<IS_DECODE, LEGACY_SCALES>::get_final_output_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, uint32_t job_idx) {
+__simd_vf__ void Kernel<IS_DECODE>::get_final_output_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, uint32_t job_idx) {
     static_assert(OUTPUT_FRAG_D_VO / NUM_FLOAT_IN_VEC == 2);
 
     __ubuf__ float* cur_output_accum_ptr = ub_buf.output_accum[output_frag_idx];
@@ -1226,8 +1208,8 @@ __simd_vf__ inline void rotate_query_tail(__ubuf__ bf16* cur_q_frag_ptr, __ubuf_
     }
 }
 
-template<bool IS_DECODE, bool LEGACY_SCALES>
-__aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE, LEGACY_SCALES>::run(const Params& params, uint32_t worker, uint32_t workers, uint32_t lane) {
+template<bool IS_DECODE>
+__aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE>::run(const Params& params, uint32_t worker, uint32_t workers, uint32_t lane) {
     // The persistent executor already initialized the core and FFTS state.
 
     // An AI core processes head [this_ai_core_start_head_idx, this_ai_core_start_head_idx + H_Q_PER_AI_CORE)
@@ -1512,6 +1494,11 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE, LEGACY_S
         };
 
         uint32_t cur_run_q_rope_rope_cos_sin_buf_idx = 0u;   // Self-incremental
+        // At the window/compressed boundary, adopt a larger maximum before rounding P
+        // to BF16. Delaying this update changes short-prefix outputs after MXFP8 O-A.
+        auto rescale_threshold = [](const OuterLoopArgs& args, uint32_t block) __aicore__ {
+            return block == args.num_orig_topk_blocks ? 0.f : float(RESCALE_THRESHOLD);
+        };
         uint32_t cur_index_buf_idx_for_softmax = NUM_INDEX_BUFS - 1;
         auto run_softmax = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             bool is_last_block = kv_block_idx+1 == args.num_topk_blocks;
@@ -1526,9 +1513,9 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE, LEGACY_S
             asc_ub_dcci_single(ub_buf.row_max_max_delta);
             uint32_t ub_indices_arr_offset = (partial_kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK)) * (B_TOPK / 2);
             if (kv_block_idx == 0) {
-                softmax_vf<true>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
+                softmax_vf<true>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx, rescale_threshold(args, kv_block_idx));
             } else {
-                softmax_vf<false>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
+                softmax_vf<false>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx, rescale_threshold(args, kv_block_idx));
             }
             rls_buf(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1), false);
             set_flag(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::S_FULL));
@@ -1574,7 +1561,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE, LEGACY_S
         auto run_set_is_rescale_triggered_flag = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             if (kv_block_idx > 0) {
                 wait_flag(PIPE_V, PIPE_S, event_t(VectorCoreFlags::ROW_MAX_MAX_DELTA_FULL));
-                ss_buf.is_rescale_triggered[args.job_idx%8][kv_block_idx%8][subblock_idx] = ub_buf.row_max_max_delta[args.job_idx&1][kv_block_idx&1] > RESCALE_THRESHOLD;
+                ss_buf.is_rescale_triggered[args.job_idx%8][kv_block_idx%8][subblock_idx] = ub_buf.row_max_max_delta[args.job_idx&1][kv_block_idx&1] > rescale_threshold(args, kv_block_idx);
                 AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_V2C);
             }
         };
@@ -2167,7 +2154,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_mask_norm();
     set_vector_mask(-1, -1);
 #endif
-    if (worker < p.b) Kernel<FLASHMLA_PACKED, FLASHMLA_BF16_SCALES>::run(p, worker, workers, get_sub_block_id(args));
+    if (worker < p.b) Kernel<FLASHMLA_PACKED>::run(p, worker, workers, get_sub_block_id(args));
     pipe_barrier(PIPE_ALL);
 #if defined(__DAV_VEC__)
     output::pad(p, worker, workers, get_sub_block_id(args));

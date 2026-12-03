@@ -272,6 +272,14 @@ USE_FLASHMLA = SPARSE_ATTENTION_BACKEND == "flashmla"
 WINDOW_CACHE_BYTES = FLASH.head_dim + 2 * (FLASH.head_dim // WINDOW_CACHE_GROUP)
 COMPRESSED_CACHE_BYTES = FLASH.head_dim // 2 + 2 * (FLASH.head_dim // COMPRESSED_CACHE_GROUP)
 
+# Backbone decode uses the selected kernel's wire format. Prefill and the draft
+# model own separate pools and retain their original BF16 factors.
+FLASHMLA_WINDOW_BYTES = FLASH.head_dim + FLASH.head_dim // WINDOW_CACHE_GROUP
+FLASHMLA_COMPRESSED_BYTES = FLASH.head_dim // 2 + FLASH.head_dim // COMPRESSED_CACHE_GROUP
+DECODE_WINDOW_BYTES = FLASHMLA_WINDOW_BYTES if USE_FLASHMLA else WINDOW_CACHE_BYTES
+DECODE_COMPRESSED_BYTES = FLASHMLA_COMPRESSED_BYTES if USE_FLASHMLA else COMPRESSED_CACHE_BYTES
+DECODE_COMPRESSED_SCALE = "e4m3" if USE_FLASHMLA else "bf16"
+
 
 # Shared symbolic dimensions
 RANKS_DYN = pl.dynamic("RANKS_DYN")

@@ -14,19 +14,19 @@ from quant import packed_cache_compare
 
 import pypto.language as pl
 
-from quant import pack_quantized_cache, unpack_quantized_cache
+from quant import pack_decode_cache, unpack_quantized_cache
 
-from config import CACHE_ROWS_DYN
 
 from config import (
+    DECODE_COMPRESSED_SCALE, USE_FLASHMLA, CACHE_ROWS_DYN,
     FLASH as M, T_DYN, ORI_BLOCKS_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, B_DYN, TABLE_DYN,
     Q_START_DYN, STATE_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, STATE_CAPACITY,
-    WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
+    DECODE_WINDOW_BYTES, DECODE_COMPRESSED_BYTES,
 )
 from compressor import STATE_WIDTH, c2a_compressor_project
-from compressor import c2a_compressor_publish
+from compressor import c2a_compressor_publish_layout
 from hc import hc_head_norm, hc_project, hc_sinkhorn
-from qkv_proj_rope import decode_qkv_proj, window_publish
+from qkv_proj_rope import decode_qkv_proj, window_publish_layout
 from flashmla import decode_attention_output
 from decode_indexer import decode_c2a_indexer, prepare_score_metadata
 
@@ -79,8 +79,8 @@ def decode_c2a_full(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8],
+    compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
@@ -121,10 +121,10 @@ def decode_c2a_full(
         x_norm, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin, qr, query, kv_projection, num_tokens,
     )
-    window_publish(
+    window_publish_layout(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens,
+        num_tokens, compact=USE_FLASHMLA,
     )
 
     compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
@@ -134,10 +134,10 @@ def decode_c2a_full(
         n_tile=64, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c2a_compressor_publish(
+    c2a_compressor_publish_layout(
         compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
         state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
-        compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache, partition="request",
+        compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache, partition="request", compact=USE_FLASHMLA,
     )
 
     decode_c2a_indexer(
@@ -180,8 +180,8 @@ def l2_decode_c2a_full(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8]],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
@@ -270,8 +270,8 @@ def l3_decode_c2a_full(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, DECODE_WINDOW_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, DECODE_COMPRESSED_BYTES], pl.UINT8]],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
@@ -360,7 +360,7 @@ def _golden_c2a_publish(t, x, qr):
     # Compressed KV publication.
     rotated = golden_rope_tail(latent, t["compressed_rope_cos"], t["compressed_rope_sin"])
     compressed_slots = t["compressed_slots"].masked_fill(~publish, -1)
-    compressed_quantize = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format="bf16")
+    compressed_quantize = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format=DECODE_COMPRESSED_SCALE)
     compressed_cache, compressed_cache_scale = _publish_quantized_cache(
         t["compressed_cache"], t["compressed_cache_scale"], rotated, compressed_slots, compressed_quantize,
     )
@@ -427,8 +427,8 @@ def golden_c2a(tensors, mode="full"):
         topk_indices = t["compressed_indices"]
 
     # Sparse attention over window and compressed rows.
-    packed_window = pack_quantized_cache(window_cache, window_cache_scale)
-    packed_compressed = pack_quantized_cache(compressed_cache, compressed_cache_scale)
+    packed_window = pack_decode_cache(window_cache, window_cache_scale)
+    packed_compressed = pack_decode_cache(compressed_cache, compressed_cache_scale)
     attn_out = golden_gather_sparse_attention(
         q, t["window_indices"], packed_window, topk_indices, packed_compressed, t["attn_sink"],
         compressed_keys=INDEX_TOPK,
@@ -559,7 +559,7 @@ def build_c2a_specs(
         (window_pages, BLOCK_SIZE, 1, HEAD_DIM), quantize_mxfp8_cache,
         generator=gen, input_dtype=torch.bfloat16,
     )
-    quantize_compressed = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format="bf16")
+    quantize_compressed = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format=DECODE_COMPRESSED_SCALE)
     compressed_cache, compressed_cache_scale = generate_quantized_cache(
         (compressed_pages, storage_rows, 1, HEAD_DIM), quantize_compressed,
         generator=gen, input_dtype=torch.bfloat16,
@@ -639,8 +639,8 @@ def build_c2a_specs(
         f"window_pages={window_pages} compressed_pages={compressed_pages} "
         f"index_block_table={tuple(index_block_table.shape)}"
     )
-    values["window_cache"] = pack_quantized_cache(values["window_cache"], values.pop("window_cache_scale"))
-    values["compressed_cache"] = pack_quantized_cache(values["compressed_cache"], values.pop("compressed_cache_scale"))
+    values["window_cache"] = pack_decode_cache(values["window_cache"], values.pop("window_cache_scale"))
+    values["compressed_cache"] = pack_decode_cache(values["compressed_cache"], values.pop("compressed_cache_scale"))
     if mode == "reuse":
         source = values
         from gemm import golden_gemm_bf16_via_mxfp8_to_bf16_sequential
@@ -655,7 +655,7 @@ def build_c2a_specs(
         )
         qr = golden_rms_norm(projected, source["q_norm_weight"])
         compressed, scales, _, _, _, topk = _golden_c2a_publish(published, source["x"], qr)
-        values["compressed_cache"] = pack_quantized_cache(compressed, scales)
+        values["compressed_cache"] = pack_decode_cache(compressed, scales)
         values["compressed_indices"] = topk
         reachable = int((topk >= 0).sum())
         print(
