@@ -132,12 +132,31 @@ shards, and return results to the row owners.
 | DSpark forward | [`l3_prefill_fwd_dspark`](../../../models/deepseek_v4_1_flash/prefill_fwd.py) and [`l3_decode_fwd_dspark`](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) |
 | Shared operators | `hc.py`, `qkv_proj_rope.py`, `compressor.py`, `sparse_attention.py`, `o_proj.py`, `engram.py`, `lm_head.py`, and `sample.py` |
 
-MegaMoE uploads routed FP4 weights in ZN order with per-expert DN scales.
-The upload adds six to finite supported weight exponents to compensate the
-FP4-to-FP8 expansion; 255 is preserved and codes 249–254 are rejected.
-Shared FP8 weights use NZ with MX_B_NN scales. The split expert kernels keep
-their existing input layout. Native checkpoint loading converts directly from
-the checkpoint bytes before execution.
+MegaMoE consumes the resident byte order produced by DeepGEMM-Ascend
+`transform_weights_for_mega_moe`. Within one rank and layer, routed FP4 and
+shared FP8 data are ordered as `[expert, N-block, K/32, 256, lane]`, with
+16 bytes per FP4 lane and 32 per FP8 lane. In a gate/up block, columns 0–127
+come from W1 and 128–255 from W3. W2 uses consecutive blocks of 256 columns.
+Scale bytes follow `[expert, N-block, K/64, 256, 2]`. Only routed scales add
+six to codes 0–248 for FP4 expansion; 255 is preserved and 249–254 are
+rejected. Shared FP8 scales are not biased.
+
+The model keeps the existing W1/W3 argument sizes. For each rank and layer,
+pass the first and second **equal flat halves** of the official gate/up
+buffer in the W1 and W3 slots, respectively (likewise for their scales).
+These spans may be views into a single official allocation; no copy,
+per-expert split or device-side interleave is necessary. Pass W2 and its
+scales directly. The model fixture converts the split operator's logical
+inputs once at upload. Regenerate resident weights when upgrading a caller
+that supplied the older CANN ZN/DN buffers. Split expert operators retain
+their existing layout.
+
+Activation publication and the expert kernel must come from the same build.
+For small decode workloads, publication clears the local receive counts and
+signals peers using the existing rank-barrier epoch. The expert kernel waits
+for those arrivals before sending route metadata. It delays the shared down
+projection only when at least two waves of routed gate/up tiles can run in
+the meantime. Ranks with no routed work still complete the shared expert.
 
 The DSpark `--packed-routed-weights` switch selects the compiled parameter
 shape. Both parameter shapes use the same resident MegaMoE weight bytes.
