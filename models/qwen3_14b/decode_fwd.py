@@ -2078,7 +2078,7 @@ if __name__ == "__main__":
         help="run only the composed sampling-to-Host feedback validation in this process",
     )
     parser.add_argument("--feedback", action="store_true",
-                        help="select composed sampling-to-Host feedback for --validate-fwd")
+                        help="select composed sampling-to-Host feedback for forward validation or compile-only smoke")
     parser.add_argument("--fwd-layers", type=int, default=4, help="layer count N for --validate-fwd")
     parser.add_argument(
         "-b",
@@ -2102,8 +2102,9 @@ if __name__ == "__main__":
         "MAX_SEQ (PTO2_MANUAL_MAX_SEQ) and grows to MAX_SEQ + decode_steps - 1; the "
         "paged KV pool (block_table / slot_mapping / kc / vc) is enlarged by "
         "decode_steps tokens up front so the growing seq_lens never overflow it. "
-        "Read the device `Effective` span (kc/vc are re-uploaded per step, so it "
-        "measures decode plus token mirror at growing context, not a correct generation). The "
+        "Read the device `Effective` span. KV buffers are re-uploaded per step. "
+        "Ordinary decode is timed by default; --feedback also includes the token mirror. "
+        "This timing sweep is not a correct generation. The "
         "host-ref argmax check is skipped for N > 1.",
     )
     parser.add_argument(
@@ -2134,8 +2135,8 @@ if __name__ == "__main__":
                 "--validate-feedback cannot be combined with --enable-chip-swimlane, "
                 "--enable-dep-gen, --dep-output-dir, or --save-data"
             )
-    if args.feedback and not args.validate_fwd:
-        parser.error("--feedback requires --validate-fwd or --layer-graph")
+    if args.feedback and not (args.validate_fwd or args.smoke or args.execution_mode):
+        parser.error("--feedback requires --validate-fwd, --layer-graph, --smoke, or --sim")
     if args.strict_repeatability and (not args.validate_fwd or args.decode_steps != 1):
         parser.error("--strict-repeatability requires single-step --validate-fwd or --layer-graph")
     if args.repeat_runs < 1:
@@ -2186,15 +2187,21 @@ if __name__ == "__main__":
     if args.smoke or args.execution_mode:
         if args.layer_graph:
             _FWD_NLAYERS = args.fwd_layers
+        smoke_inputs = _decode_smoke_inputs(layers=_FWD_NLAYERS)
+        smoke_entry = decode_fwd
+        if args.feedback:
+            smoke_inputs.append(torch.empty_like(smoke_inputs[-2]))
+            smoke_entry = decode_feedback_fwd
         with _layer_graph_context():
-            compiled = decode_fwd.compile(
-                *_decode_smoke_inputs(layers=_FWD_NLAYERS),
+            compiled = smoke_entry.compile(
+                *smoke_inputs,
                 config=normalize_config(dict(
                     backend_type=args.backend_type,
                     execution_mode=args.execution_mode,
                 )),
             )
-        print(f"Compiled dynamic B{BATCH_PAD + 1} decode smoke: {compiled.output_dir}")
+        entry_name = "feedback" if args.feedback else "decode"
+        print(f"Compiled dynamic B{BATCH_PAD + 1} {entry_name} smoke: {compiled.output_dir}")
         raise SystemExit(0)
 
     # ── Default single-layer unit test: RANDOM inputs, on-the-fly torch golden,
