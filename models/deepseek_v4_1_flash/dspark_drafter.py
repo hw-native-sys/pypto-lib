@@ -706,7 +706,6 @@ def dspark_kv(
         for layer in pl.range(DSPARK_DRAFT_LAYERS):
             weight_layer = layer % weight_bank_size
             layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[weight_layer]
-            kv_projection = pl.create_tensor([context_tokens, HEAD_DIM], dtype=pl.BF16)
             layer_window_cache = window_cache[layer]
             layer_slots = context_slots[layer]
             if record_graph:
@@ -714,13 +713,13 @@ def dspark_kv(
                     dspark_context_kv(
                         payload, scales, wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer],
                         context_rope_cos, context_rope_sin, layer_slots,
-                        layer_window_cache, kv_projection, context_tokens, kv_m_tile,
+                        layer_window_cache, context_tokens, kv_m_tile,
                     )
             else:
                 dspark_context_kv(
                     payload, scales, wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer],
                     context_rope_cos, context_rope_sin, layer_slots,
-                    layer_window_cache, kv_projection, context_tokens, kv_m_tile,
+                    layer_window_cache, context_tokens, kv_m_tile,
                 )
 
 

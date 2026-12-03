@@ -17,12 +17,12 @@ import torch
 from quant import packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
 
 from config import (
-    DECODE_BATCH, DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
+    DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
     WINDOW_CACHE_BYTES,
 )
 from hc import hc_head_norm, hc_project, hc_sinkhorn
 from o_proj import DSPARK_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_hc_post
-from qkv_proj_rope import PROJ_M_TILE, qkv_quant, q_proj_rope, kv_proj, window_publish
+from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE, qkv_quant, q_proj_rope, kv_proj, window_publish
 from qkv_proj_rope import golden_rope_interleave
 from quant import quantize_mxfp8_cache
 from rmsnorm import golden_rms_norm
@@ -74,7 +74,7 @@ def dspark_cube(
     pl.system.aic_initialize_pipe(v_peer, dir_mask=1, slot_size=65536, slot_num=1, id=3)
     # Each mixed worker owns a cyclic sequence of query tokens.
     worker = pl.tile.get_block_idx()
-    stride = pl.tile.get_block_num()
+    stride = pl.max(1, pl.min(n, 32))
     for token in pl.range(worker, n, stride):
         query = pl.tile.load(q, [token * QUERY_HEAD_TILE, 0], [QUERY_HEAD_TILE, HEAD_DIM], target_memory=pl.Mem.Mat)
         # Keep all three K64 panels in L1 through their corresponding PV products.
@@ -215,7 +215,7 @@ def dspark_vector(
     pl.system.aiv_initialize_pipe(v_buf, dir_mask=1, slot_size=65536, slot_num=1, id=3)
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
-    stride = pl.tile.get_block_num()
+    stride = pl.max(1, pl.min(n, 32))
     # Convert the 128 nonnegative E4M3FN encodings once per worker.
     pairs = pl.tile.create([1, 64], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
     code_pairs = pl.reshape(pairs, [64])
@@ -401,13 +401,11 @@ def dspark_attention(
 ):
     if LOCAL_H < QUERY_HEAD_TILE:
         padded_query = pl.create_tensor([MOE_TOKENS, QUERY_HEAD_TILE * HEAD_DIM], dtype=pl.BF16)
-        pad_workers = pl.min(DECODE_BATCH, 64 // DSPARK_QUERY_WIDTH) * DSPARK_QUERY_WIDTH
-        for worker in pl.spmd(pad_workers, name_hint="dspark_pad_heads"):
-            for row in pl.range(worker, num_tokens, pl.tile.get_block_num()):
-                padded = pl.full([1, QUERY_HEAD_TILE * HEAD_DIM], dtype=pl.BF16, value=0.0)
-                active_query = query[row : row + 1, :]
-                padded[:, :LOCAL_H * HEAD_DIM] = active_query
-                padded_query[row : row + 1, :] = padded
+        for row in pl.spmd(num_tokens, name_hint="dspark_pad_heads"):
+            padded = pl.full([1, QUERY_HEAD_TILE * HEAD_DIM], dtype=pl.BF16, value=0.0)
+            active_query = query[row : row + 1, :]
+            padded[:, :LOCAL_H * HEAD_DIM] = active_query
+            padded_query[row : row + 1, :] = padded
         query_heads = pl.reshape(padded_query, [MOE_TOKENS * QUERY_HEAD_TILE, HEAD_DIM])
     else:
         query_heads = pl.reshape(query, [MOE_TOKENS * QUERY_HEAD_TILE, HEAD_DIM])
@@ -415,7 +413,7 @@ def dspark_attention(
     cache_rows = pl.reshape(cache, [cache_row_count, WINDOW_CACHE_BYTES])
     output_heads = pl.reshape(output, [MOE_TOKENS * LOCAL_H, HEAD_DIM])
     sink_heads = pl.reshape(sink, [1, LOCAL_H])
-    workers = pl.min(DECODE_BATCH, 32 // DSPARK_QUERY_WIDTH) * DSPARK_QUERY_WIDTH
+    workers = pl.max(1, pl.min(num_tokens, 32))
     with pl.spmd(workers, name_hint="dspark_attention"):
         dspark_group(query_heads, cache_rows, indices, sink_heads, output_heads, num_tokens, LOCAL_H)
 
@@ -431,17 +429,23 @@ def dspark_context_kv(
     rope_sin: pl.Tensor,
     context_slots: pl.Tensor,
     window_cache: pl.Tensor,
-    projected: pl.Tensor,
     tokens: pl.Scalar[pl.INT32],
     m_tile: pl.constexpr,
 ):
     """Project shared quantized context inputs through one layer's own weights."""
-    projected = kv_proj(
-        kv_input_payload, kv_input_scales, wkv, wkv_scale,
-        projected, tokens,
-        m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
+    capacity = pl.tensor.dim(context_slots, 0)
+    projected = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+    if m_tile == KV_BALANCED_M_TILE and pl.system.available_cluster_count() < 32:
+        projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
+                            m_tile=PROJ_M_TILE, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
+    else:
+        projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
+                            m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
+    window_publish(
+        projected, kv_norm_weight, rope_cos, rope_sin,
+        context_slots, window_cache,
+        tokens,
     )
-    window_publish(projected, kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache, tokens)
     return window_cache
 
 
@@ -465,11 +469,9 @@ def dspark_context_kv_test(
     rope_sin.bind_dynamic(0, CONTEXT_T_DYN)
     context_slots.bind_dynamic(0, CONTEXT_T_DYN)
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
-    projected = pl.create_tensor([pl.tensor.dim(context_slots, 0), HEAD_DIM], dtype=pl.BF16)
     dspark_context_kv(
-        kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_norm_weight,
-        rope_cos, rope_sin, context_slots, window_cache[1],
-        projected, num_tokens, PROJ_M_TILE,
+        kv_input_payload, kv_input_scales, wkv, wkv_scale,
+        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], num_tokens, PROJ_M_TILE,
     )
     return window_cache
 

@@ -52,7 +52,6 @@ from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
-from sparse_attention import allocate_sparse_mxfp8_workspace
 from input_pack import prepare_compressed_lens
 from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 from engram import (
@@ -275,9 +274,6 @@ def decode_encoder(
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
-    partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(
-        attention_count, compressed_keys=INDEX_TOPK,
-    )
     for layer in pl.range(0, 20):
         if has_local_work and (layer == 1 or layer == 14):
             with pl.scope():
@@ -380,7 +376,6 @@ def decode_encoder(
                             window_slots, window_indices, layer_window_cache,
                             reuse_compressed_cache, topk_indices,
                             attention_hidden, attention_pre_mix, attention_count,
-                            partial_results, merge_stats, ready_flags,
                         )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.
@@ -533,9 +528,6 @@ def decode_decoder(
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
-    partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(
-        attention_count, compressed_keys=INDEX_TOPK,
-    )
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -646,7 +638,6 @@ def decode_decoder(
                             window_slots, window_indices, layer_window_cache,
                             layer_compressed_cache, topk_indices,
                             attention_hidden, attention_pre_mix, attention_count,
-                            partial_results, merge_stats, ready_flags,
                         )
             # Idle ranks still exchange experts. Alternate buffers to carry the
             # previous layer's residual through MoE without an attention copy.

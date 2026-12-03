@@ -26,7 +26,7 @@ from qkv_proj_rope import (
     qkv_quant, q_proj_rope, kv_proj, window_publish,
 )
 from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post
-from sparse_attention import allocate_sparse_mxfp8_workspace, attend_sparse_mxfp8
+from sparse_attention import gather_sparse_attention_mxfp8
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -77,9 +77,6 @@ def decode_c2a_reuse(
     output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
-    partial_results: pl.Tensor,
-    merge_stats: pl.Tensor,
-    ready_flags: pl.Tensor,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -117,11 +114,9 @@ def decode_c2a_reuse(
     padded_rows = (tokens + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
     attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
     attn_scales = pl.create_tensor([padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
-    attend_sparse_mxfp8(
+    gather_sparse_attention_mxfp8(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, attn_payload, attn_scales,
-        rope_cos, rope_sin, padded_rows, num_tokens,
-        partial_results, merge_stats, ready_flags, compressed_keys=INDEX_TOPK,
+        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens, compressed_keys=INDEX_TOPK,
     )
     oa_payload, oa_scales = o_proj_a_mxfp8(
         attn_payload, attn_scales, wo_a, wo_a_scale, tokens, num_tokens, padded_rows,
@@ -170,7 +165,6 @@ def l2_decode_c2a_reuse(
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     compressed_cache.bind_dynamic(0, CMP_BLOCKS_DYN)
     compressed_cache.bind_dynamic(1, CACHE_ROWS_DYN)
-    partial_results, merge_stats, ready_flags = allocate_sparse_mxfp8_workspace(num_tokens, compressed_keys=INDEX_TOPK)
     return decode_c2a_reuse(
         x_hc, pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -185,7 +179,7 @@ def l2_decode_c2a_reuse(
         compressed_cache,
         compressed_indices,
         output, next_pre_mix,
-        num_tokens, partial_results, merge_stats, ready_flags,
+        num_tokens,
     )
 
 

@@ -62,7 +62,6 @@ if not PREFILL_KV_PREFETCH_FOUR_PANELS:
     elif _PREFILL_KV_M_TILES * (HEAD_DIM // 128) >= PREFILL_KV_MAX_WORKERS:
         PREFILL_KV_N_TILE = 128
 Q_NORM_FOLD = 1024
-Q_NORM_WORKER_TILE = 64
 Q_NORM_SCALE_GROUP_TILE = ((Q_LORA // 64 + 7) // 8) * 8
 WINDOW_HEAD_DIM = 512
 
@@ -338,10 +337,10 @@ def q_norm_quant(
     capacity = pl.tensor.dim(payload, 0)
     scale_rows = capacity // MX_M_TILE * (Q_LORA // 64)
     scale_blocks = pl.reshape(scales, [scale_rows, MX_M_TILE * 2])
-    # Use half-tiles for a single wave of packed groups.
+    # Use half-tiles when all packed groups fit across the available Vector cores.
     available_vectors = 2 * pl.system.available_cluster_count()
     row_tile = MX_M_TILE
-    if capacity <= (MX_M_TILE // 2) * Q_NORM_WORKER_TILE:
+    if capacity <= (MX_M_TILE // 2) * available_vectors:
         row_tile = MX_M_TILE // 2
     chunks = capacity // row_tile
     norm_workers = pl.max(pl.min(chunks, available_vectors), 1)
@@ -431,9 +430,10 @@ def qkv_quant(
     padded_rows = pl.max(projection_rows, index_rows)
     payload = pl.create_tensor([padded_rows, D], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
-    # Each worker pipelines two quantization tiles from a projection row tile.
-    quant_tiles = (row_tile // MX_M_TILE) * (D // MX_K_TILE)
-    quant_workers = pl.min((quant_tiles + 1) // 2, 2 * pl.system.available_cluster_count())
+    quant_blocks = (padded_rows // MX_M_TILE) * (D // MX_K_TILE)
+    quant_workers = pl.min(quant_blocks, 2 * pl.system.available_cluster_count())
+    if num_tokens == 72 and padded_rows == 80:
+        quant_workers = pl.min(quant_workers, 50)
     with pl.spmd(quant_workers, name_hint="qkv_quant"):
         first = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
@@ -575,9 +575,8 @@ def qa_proj(
     nz_weight: pl.Tensor[[5120, 1280], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
     raw_b = pl.tensor.view(weight_scale, [80, 2560], layout=pl.ND)
     tasks = ((tokens + m_tile - 1) // m_tile) * output_tiles
-    row_tiles = (payload.shape[0] + m_tile - 1) // m_tile
     budget = pl.min(max_workers, pl.system.available_cluster_count())
-    workers = pl.max(1, pl.min(row_tiles * output_tiles, budget))
+    workers = pl.max(1, pl.min(tasks, budget))
     for worker in pl.spmd(workers, sync_start=False, name_hint="proj_q_a"):
         scale_bands = pl.tensor.dim(activation_scale, 1) // 2560
         raw_a = pl.tensor.view(activation_scale, [scale_bands, 2560], layout=pl.ND)
@@ -867,8 +866,9 @@ def prepare_qb_input(
     qa_k_tile: pl.constexpr, qa_max_workers: pl.constexpr, qb_m_tile: pl.constexpr,
 ):
     """Project Q-A and allocate the packed activation and scale buffers for Q-B."""
-    # The input covers the final Q-A tile. Round its extent to whole Q-B tiles.
-    payload_rows = (payload.shape[0] + qb_m_tile - 1) // qb_m_tile * qb_m_tile
+    qa_rows = (tokens + qa_m_tile - 1) // qa_m_tile * qa_m_tile
+    qb_rows = (tokens + qb_m_tile - 1) // qb_m_tile * qb_m_tile
+    payload_rows = pl.max(pl.tensor.dim(payload, 0), pl.max(qa_rows, qb_rows))
     projected = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.BF16)
     projected = qa_proj(payload, wq_a, scales, wq_a_scale, projected, tokens,
                         qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile)
@@ -910,12 +910,8 @@ def q_proj_rope(
         qa_m_tile, qa_n_tile, qa_k_tile, qa_max_workers, qb_m_tile,
     )
     q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
-    qb_proj(
-        qb_payload, wq_b, qb_scales, wq_b_scale,
-        query, rope_cos, rope_sin,
-        tokens, LOCAL_H * HEAD_DIM, 0,
-        qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers,
-    )
+    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
+            tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers)
     return qb_payload, qb_scales
 
 
@@ -1197,9 +1193,10 @@ def window_publish(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     """Fuse RMSNorm, RoPE, group-32 FP8 quantization, and window cache publication."""
+    workers = pl.max(1, pl.min(num_tokens, WINDOW_PUBLISH_WORKER_TILE))
     cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
     flat_cache = pl.reshape(cache, [cache_rows, 544])
-    with pl.spmd(WINDOW_PUBLISH_WORKER_TILE, name_hint="norm_rope_pub_win"):
+    with pl.spmd(workers, name_hint="norm_rope_pub_win"):
         _published = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache, num_tokens)
     return cache
 
@@ -1284,13 +1281,14 @@ def qb_proj(
     capacity = pl.tensor.dim(payload, 0)
     row_tiles = (rows + M_TILE - 1) // M_TILE
     n_tiles = width // N_TILE
-    workers = pl.max(1, pl.min(n_tiles, pl.min(max_workers, pl.system.available_cluster_count())))
+    tasks = row_tiles * n_tiles
+    workers = pl.max(1, pl.min(tasks, pl.min(max_workers, pl.system.available_cluster_count())))
+    lanes = workers
+    if row_tiles > 1:
+        lanes = pl.max(workers // row_tiles // 2 * 2, 2)
+    base_waves = n_tiles // lanes
+    extra_lanes = n_tiles % lanes
     for worker in pl.spmd(workers, name_hint="proj_q_b", sync_start=False, optimizations=[pl.cross_core_slot(slot_num=4)]):
-        lanes = pl.cast(pl.tile.get_block_num(), pl.INDEX)
-        if row_tiles > 1:
-            lanes = pl.max(pl.tile.get_block_num() // row_tiles // 2 * 2, 2)
-        base_waves = n_tiles // lanes
-        extra_lanes = n_tiles % lanes
         # AIV0 owns the full RoPE tail and releases its UB to FIX before the first push.
         if pl.tile.get_subblock_idx() == 0:
             pl.system.set_intra_block(Q_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
@@ -1715,8 +1713,7 @@ def kv_proj(
     nz_weight: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
     columns = HEAD_DIM // n_tile
     tasks = ((tokens + m_tile - 1) // m_tile) * columns
-    row_tiles = (kv_projection.shape[0] + m_tile - 1) // m_tile
-    workers = pl.max(pl.min(row_tiles * columns, pl.min(max_workers, pl.system.available_cluster_count())), 1)
+    workers = pl.max(pl.min(tasks, pl.min(max_workers, pl.system.available_cluster_count())), 1)
     # Assign row-major tiles round-robin across the group.
     for worker in pl.spmd(workers, name_hint="proj_kv"):
         for task in pl.range(worker, tasks, pl.tile.get_block_num()):

@@ -129,10 +129,8 @@ def prefill_swa(
             attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
             attn_scales = pl.create_tensor([attn_padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
             attend_window_mxfp8(
-                q[:active, :], active_window_indices, window_cache, attn_sink,
-                attn_payload, attn_scales,
-                active_rope_cos, active_rope_sin,
-                attn_padded_rows, active,
+                q, active_window_indices, window_cache,
+                attn_sink, attn_payload, attn_scales, active_rope_cos, active_rope_sin, attn_padded_rows, active,
             )
             oa_payload, oa_scales = o_proj_a_mxfp8(
                 attn_payload, attn_scales, wo_a, wo_a_scale, active, active, attn_padded_rows,
@@ -388,10 +386,8 @@ def prefill_swa_cp(
             attn_payload = pl.create_tensor([attn_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
             attn_scales = pl.create_tensor([attn_padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
             attend_window_mxfp8(
-                q[:active, :], chunk_window_indices, window_cache, attn_sink,
-                attn_payload, attn_scales,
-                chunk_rope_cos, chunk_rope_sin,
-                attn_padded_rows, active,
+                q, chunk_window_indices, window_cache,
+                attn_sink, attn_payload, attn_scales, chunk_rope_cos, chunk_rope_sin, attn_padded_rows, active,
             )
             oa_payload, oa_scales = o_proj_a_mxfp8(
                 attn_payload, attn_scales, wo_a, wo_a_scale, active, active, attn_padded_rows,
