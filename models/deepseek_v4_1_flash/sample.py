@@ -953,6 +953,130 @@ def _markov_normalizer(weights: pl.Tensor, request: pl.Scalar[pl.INDEX]):
 
 
 @pl.jit.inline
+def _top2_scaled_logits(
+    logits: pl.Tensor,
+    row: pl.Scalar[pl.INDEX],
+    row_max: pl.Scalar[pl.FP32],
+    temperature: pl.Scalar[pl.FP32],
+):
+    """Find the two highest scaled logits, preferring lower token IDs on ties."""
+    best_score = pl.cast(FP32_NEG_INF, pl.FP32)
+    next_score = pl.cast(FP32_NEG_INF, pl.FP32)
+    best_id = pl.cast(0, pl.INT32)
+    next_id = pl.cast(1, pl.INT32)
+    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        values = pl.load(logits, [row, start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec)
+        scaled = pl.div(pl.sub(values, row_max), temperature)
+        lanes = pl.reshape(scaled, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE])
+        scratch = pl.create_tile([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        first = pl.tile.row_argmax(lanes, scratch)
+        maxima = pl.tile.create([1, ARGMAX_ROWS_TILE], pl.FP32)
+        for lane in pl.range(ARGMAX_ROWS_TILE):
+            index = pl.cast(pl.tile.read(first, [lane, 0]), pl.INDEX)
+            pl.tile.write(maxima, [0, lane], pl.tile.read(lanes, [lane, index]))
+            pl.tile.write(lanes, [lane, index], pl.cast(FP32_NEG_INF, pl.FP32))
+        second = pl.tile.row_argmax(lanes, scratch)
+        for lane in pl.range(ARGMAX_ROWS_TILE):
+            first_index = pl.tile.read(first, [lane, 0])
+            second_index = pl.tile.read(second, [lane, 0])
+            # All remaining scores in this lane may have zero exponential weight.
+            if first_index == second_index:
+                second_index = pl.cast(0, pl.INT32)
+                if first_index == 0:
+                    second_index = pl.cast(1, pl.INT32)
+            first_score = pl.tile.read(maxima, [0, lane])
+            second_score = pl.tile.read(lanes, [lane, pl.cast(second_index, pl.INDEX)])
+            base = pl.cast(start + lane * ARGMAX_WIDTH_TILE, pl.INT32)
+            first_id = base + first_index
+            second_id = base + second_index
+            if base == 0 or first_score > best_score:
+                if base == 0 or second_score > best_score:
+                    next_score = second_score
+                    next_id = second_id
+                else:
+                    next_score = best_score
+                    next_id = best_id
+                best_score = first_score
+                best_id = first_id
+            elif first_score > next_score:
+                next_score = first_score
+                next_id = first_id
+    return best_id, best_score, next_id, next_score
+
+
+@pl.jit.inline
+def _proposal_mass(
+    state: pl.Tensor,
+    slot: pl.Scalar[pl.INDEX],
+    start: pl.Scalar[pl.INDEX],
+    token: pl.Scalar[pl.INT32],
+):
+    offset = pl.cast(token, pl.INDEX)
+    words = pl.load(state, [slot, start + offset // 8 * 8], [1, 8])
+    return pl.tile.read(pl.reinterpret_view(words, pl.FP32), [0, offset % 8])
+
+
+@pl.jit.inline
+def _sample_top2_target(
+    logits: pl.Tensor,
+    row: pl.Scalar[pl.INDEX],
+    row_max: pl.Scalar[pl.FP32],
+    temperature: pl.Scalar[pl.FP32],
+    row_proposals: pl.Tensor,
+    proposal_state: pl.Tensor,
+    slot: pl.Scalar[pl.INT32],
+    seed: pl.Scalar[pl.INT32],
+    position: pl.Scalar[pl.INT32],
+):
+    best, best_score, second, second_score = _top2_scaled_logits(logits, row, row_max, temperature)
+    # Sample in ascending vocabulary order, matching the dense CDF and its tie rule.
+    lo = pl.min(best, second)
+    hi = pl.max(best, second)
+    scores = pl.full([1, 8], dtype=pl.FP32, value=0.0)
+    if lo == best:
+        pl.write(scores, [0, 0], best_score)
+        pl.write(scores, [0, 1], second_score)
+    else:
+        pl.write(scores, [0, 0], second_score)
+        pl.write(scores, [0, 1], best_score)
+    weights = pl.exp(scores)
+    lo_mass = pl.read(weights, [0, 0])
+    hi_mass = pl.read(weights, [0, 1])
+    normalizer = lo_mass + hi_mass
+    token = pl.cast(0, pl.INT32)
+    flag = pl.cast(0, pl.INT32)
+    draw = _dspark_uniform(seed, position, TARGET_STREAM)
+    if slot >= 0:
+        proposal = pl.read(row_proposals, [row, 0])
+        start = pl.cast(pl.read(row_proposals, [row, 2]), pl.INDEX)
+        src = pl.cast(slot, pl.INDEX)
+        target_mass = pl.cast(0.0, pl.FP32)
+        if proposal == lo:
+            target_mass = lo_mass
+        elif proposal == hi:
+            target_mass = hi_mass
+        q_mass = _proposal_mass(proposal_state, src, start, proposal)
+        if _dspark_uniform(seed, position, ACCEPT_STREAM) * (normalizer * q_mass) < target_mass:
+            flag = pl.cast(1, pl.INT32)
+            token = proposal
+        else:
+            flag = pl.cast(-1, pl.INT32)
+            draw = _dspark_uniform(seed, position, CORRECTION_STREAM)
+            # Only the two retained target IDs can have positive residual mass.
+            lo_draft = _proposal_mass(proposal_state, src, start, lo)
+            hi_draft = _proposal_mass(proposal_state, src, start, hi)
+            lo_mass = pl.max(lo_mass - normalizer * lo_draft, 0.0)
+            hi_mass = pl.max(hi_mass - normalizer * hi_draft, 0.0)
+    if flag <= 0:
+        total = lo_mass + hi_mass
+        if total > 0.0:
+            token = hi
+            if hi_mass == 0.0 or draw * total < lo_mass:
+                token = lo
+    return token, flag
+
+
+@pl.jit.inline
 def dspark_rejection_sample(
     logits: pl.Tensor,
     row_proposals: pl.Tensor,
@@ -980,31 +1104,37 @@ def dspark_rejection_sample(
                 row_max = _row_max(logits, row)
                 top_k = pl.read(top_ks, [row])
                 top_p = pl.read(top_ps, [row])
-                if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
-                    _filter_logits(
-                        logits, row, filtered_logits, worker, probabilities,
-                        row_max, temperature, top_k, top_p, True, True,
-                    )
-                    normalizer = _store_exp_weights(filtered_logits, residual_weights, worker)
-                else:
-                    normalizer = _verify_unfiltered_weights(
-                        logits, residual_weights, worker, row, row_max, temperature,
-                    )
                 seed = pl.read(seeds, [row])
                 position = pl.read(positions, [row])
-                if slot >= 0:
-                    proposal = pl.read(row_proposals, [row, 0])
-                    uniform = _dspark_uniform(seed, position, ACCEPT_STREAM)
-                    correction_uniform = _dspark_uniform(seed, position, CORRECTION_STREAM)
-                    proposal_start = pl.cast(pl.read(row_proposals, [row, 2]), pl.INDEX)
-                    token, accepted = _verify_stochastic_row(
-                        normalizer, residual_weights, worker, proposal, uniform,
-                        correction_uniform, proposal_state, pl.cast(slot, pl.INDEX), proposal_start,
+                if top_k == 2 and (top_p <= 0.0 or top_p >= 1.0):
+                    token, decision_flag = _sample_top2_target(
+                        logits, row, row_max, temperature, row_proposals, proposal_state, slot,
+                        seed, position,
                     )
-                    decision_flag = pl.cast(accepted * 2 - 1, pl.INT32)
                 else:
-                    uniform = _dspark_uniform(seed, position, TARGET_STREAM)
-                    token = _categorical_sample(residual_weights, worker, uniform)
+                    if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
+                        _filter_logits(
+                            logits, row, filtered_logits, worker, probabilities,
+                            row_max, temperature, top_k, top_p, True, True,
+                        )
+                        normalizer = _store_exp_weights(filtered_logits, residual_weights, worker)
+                    else:
+                        normalizer = _verify_unfiltered_weights(
+                            logits, residual_weights, worker, row, row_max, temperature,
+                        )
+                    if slot >= 0:
+                        proposal = pl.read(row_proposals, [row, 0])
+                        uniform = _dspark_uniform(seed, position, ACCEPT_STREAM)
+                        correction_uniform = _dspark_uniform(seed, position, CORRECTION_STREAM)
+                        proposal_start = pl.cast(pl.read(row_proposals, [row, 2]), pl.INDEX)
+                        token, accepted = _verify_stochastic_row(
+                            normalizer, residual_weights, worker, proposal, uniform,
+                            correction_uniform, proposal_state, pl.cast(slot, pl.INDEX), proposal_start,
+                        )
+                        decision_flag = pl.cast(accepted * 2 - 1, pl.INT32)
+                    else:
+                        uniform = _dspark_uniform(seed, position, TARGET_STREAM)
+                        token = _categorical_sample(residual_weights, worker, uniform)
             else:
                 token = _greedy_sample_logits(logits_grid, row)
                 if slot >= 0:
@@ -1181,6 +1311,9 @@ def build_rejection_specs():
     def repeat(values, dtype):
         return torch.tensor(values, dtype=dtype).repeat((SAMPLE_ROWS + len(values) - 1) // len(values))[:SAMPLE_ROWS]
 
+    # The top two IDs straddle a lane; the tied third ID starts a new tile.
+    tie_ids = [ARGMAX_WIDTH_TILE - 1, ARGMAX_WIDTH_TILE, ARGMAX_BLOCK_TILE]
+
     def target_logits():
         logits = torch.full((SAMPLE_ROWS, VOCAB), -1000.0)
         logits[:, 7] = torch.log(torch.tensor(0.25))
@@ -1192,6 +1325,11 @@ def build_rejection_specs():
             logits[rows, 7] = torch.log(torch.tensor(0.5))
             logits[rows, 23] = torch.log(torch.tensor(0.25))
             logits[rows, VOCAB - 1] = logits[rows, 23]
+        for rows in (slice(14, None, 24), slice(15, None, 24)):
+            logits[rows].fill_(-1000.0)
+            logits[rows, tie_ids] = 0.0
+        logits[16::24].fill_(-1000.0)
+        logits[16::24, VOCAB - 1] = 0.0
         return logits
 
     proposals = torch.full((SAMPLE_ROWS, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
@@ -1217,6 +1355,16 @@ def build_rejection_specs():
             proposal_probs[row, VOCAB - 1] = 0.0001
             proposal_probs[row, 1] = 0.9999
             temperatures[row], top_ks[row], top_ps[row] = 1.0, k, p
+    for first, proposed in ((14, tie_ids[2]), (15, tie_ids[1])):
+        for row in range(first, SAMPLE_ROWS, 24):
+            proposals[row, :3] = torch.tensor([proposed, row, 0])
+            proposal_probs[row].zero_()
+            proposal_probs[row, tie_ids[2]] = 0.9
+            proposal_probs[row, tie_ids[1]] = 0.1
+            temperatures[row], top_ks[row], top_ps[row] = 1.0, 2, 1.0
+    # A target-only draw retains the single nonzero weight when its runner-up underflows.
+    proposals[16::24, :3] = -1
+    temperatures[16::24], top_ks[16::24], top_ps[16::24] = 1.0, 2, 0.0
     seeds = torch.arange(SAMPLE_ROWS, dtype=torch.int32) - 3
     positions = torch.arange(SAMPLE_ROWS, dtype=torch.int32) + 65531
     return [

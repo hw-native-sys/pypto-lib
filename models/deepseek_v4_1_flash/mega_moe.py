@@ -166,8 +166,8 @@ def golden_weight_views(tensors):
 
 def _moe_block_m(ep, tokens, topk, local_experts):
     """Choose the expert M tile shared by the native kernel and symmetric workspace."""
-    # Smaller blocks give four local draft experts more work to distribute across the cube cores.
-    return 128 if (ep, tokens, topk, local_experts) == (8, 384, 3, 4) else 256
+    # Smaller blocks distribute two- and four-expert drafter workloads across the Cube cores.
+    return 128 if (ep, tokens, topk) == (8, 384, 3) and local_experts in (2, 4) else 256
 
 
 def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
