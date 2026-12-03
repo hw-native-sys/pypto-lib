@@ -652,15 +652,16 @@ def make_prefill_moe(local_experts):
                 gather_routing_bias(
                     correction_bias, row_ids, round_bias, rows_ready, n_experts=experts, refresh_row_ids=True,
                 )
-                prefill_moe(
-                    round_hidden, round_pre, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
-                    gate_weight, round_bias,
-                    routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
-                    shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-                    round_next, round_mixed, round_output,
-                    moe_workspace,
-                    active,
-                )
+                with pl.graph("prefill_moe"):
+                    prefill_moe(
+                        round_hidden, round_pre, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
+                        gate_weight, round_bias,
+                        routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+                        shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                        round_next, round_mixed, round_output,
+                        moe_workspace,
+                        active,
+                    )
                 if full_slab:
                     # HC post joins the expert and mix producers before the next slab reuses scratch.
                     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_outputs_ready") as outputs_ready:
