@@ -46,7 +46,7 @@ INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include
 def _packed_attention(
     payload: pl.Out[pl.Tensor], q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,
     scales: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor,
-    active: pl.Scalar[pl.INT32], extra_keys: pl.Scalar[pl.INT32],
+    scratch: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32], extra_keys: pl.Scalar[pl.INT32],
 ) -> pl.Tensor:
     ...
 
@@ -55,7 +55,7 @@ def _packed_attention(
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
 def _bf16_attention(
     payload: pl.Out[pl.Tensor], q: pl.Tensor, sink: pl.Tensor, kv: pl.Tensor, indices: pl.Tensor,
-    scales: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor, active: pl.Scalar[pl.INT32],
+    scales: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor, scratch: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
 ) -> pl.Tensor:
     ...
 
@@ -66,9 +66,9 @@ def attend_mxfp8(
     cos: pl.Tensor, sin: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, active: pl.Scalar[pl.INT32],
     extra_keys: pl.constexpr,
 ):
-    workers = pl.max(1, pl.min(active, pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="flashmla_decode_mxfp8"):
-        _packed_attention(payload, q, sink, window, wi, scales, cos, sin, extra, ci, active, extra_keys)
+    scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flashmla_decode_mxfp8"):
+        _packed_attention(payload, q, sink, window, wi, scales, cos, sin, extra, ci, scratch, active, extra_keys)
     return payload, scales
 
 
@@ -78,9 +78,9 @@ def attend_prefill_mxfp8(
     payload: pl.Tensor, scales: pl.Tensor, active: pl.Scalar[pl.INT32],
 ):
     """Consume DeepInfer's BF16 workspace and merged row indices; emit MXFP8 for O-A."""
-    workers = pl.max(1, pl.min(active, pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="flashmla_prefill_mxfp8"):
-        _bf16_attention(payload, q, sink, kv, indices, scales, cos, sin, active)
+    scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flashmla_prefill_mxfp8"):
+        _bf16_attention(payload, q, sink, kv, indices, scales, cos, sin, scratch, active)
     return payload, scales
 
 

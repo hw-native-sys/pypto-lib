@@ -53,7 +53,7 @@ struct Params {
     __gm__ bf16 *q, *kv, *extra_kv;
     __gm__ int *indices, *extra_indices;
     __gm__ float *attn_sink;
-    __gm__ uint8_t *payload, *scales;
+    __gm__ uint8_t *payload, *scales, *scratch;
     __gm__ float *cos, *sin;
     uint32_t padded, scale_pitch;
     uint32_t b, rows, extra_rows, topk, extra_topk;
@@ -286,6 +286,41 @@ __simd_vf__ void clear_pad_vf(__ubuf__ uint8_t* scratch) {
     asc_duplicate_scalar(zero, uint8_t(0));
     for (uint16_t block = 0; block < 16; ++block)
         asc_storealign(scratch, zero, block * 256, full);
+}
+
+// All AIVs participate in this barrier, including lanes with no query.
+// See FlashMLA kernel_body.h: transpose packed UE8M0 pairs in 16/32-row tiles.
+template<unsigned Rows>
+__aicore__ inline void transpose_scales(const Params& p, unsigned worker, unsigned workers, unsigned lane) {
+    constexpr unsigned Heads = Kernel<false>::H_Q;
+    constexpr unsigned PairsPerHead = Kernel<false>::NUM_SCALES_PER_TOKEN / 2;
+    constexpr unsigned PairsPerRow = Heads * PairsPerHead;
+    constexpr unsigned RowBytes = PairsPerRow * sizeof(uint16_t);
+    // Reuse UB and buffer IDs 8..11 after the attention pipeline drains.
+    constexpr unsigned FirstBuffer = 8;
+    if (worker >= p.b) asc_sync_inter_arrive(PIPE_MTE3, 0);
+    asc_set_ndim_loop0_stride(Rows, 1);
+    asc_set_ndim_loop1_stride(PairsPerHead * Rows, 2);
+    asc_set_ndim_loop2_stride(2 * Rows, 2 * Heads);
+    asc_set_ndim_loop3_stride(1, PairsPerRow);
+    asc_set_ndim_loop4_stride(0, 0);
+    asc_sync_inter_wait(PIPE_MTE2, 0);
+    unsigned slot = 0;
+    for (unsigned row = (worker * 2 + lane) * Rows; row < p.b; row += workers * 2 * Rows) {
+        const unsigned count = p.b - row < Rows ? p.b - row : Rows;
+        auto buf = (__ubuf__ uint16_t*)(slot * Rows * RowBytes);
+        get_buf(PIPE_MTE2, FirstBuffer + slot, false);
+        asc_ndim_copy_gm2ub(buf, (__gm__ uint16_t*)(p.scratch + uint64_t(row) * RowBytes),
+                           2, Heads, PairsPerHead / 2, count, 1, 0, 0, true,
+                           asc_load_l2_cache_mode::NOTALLOC_CLEAN);
+        rls_buf(PIPE_MTE2, FirstBuffer + slot, false);
+        get_buf(PIPE_MTE3, FirstBuffer + slot, false);
+        asc_copy_ub2gm_align(p.scales + row * 2, (__ubuf__ uint8_t*)buf, PairsPerRow, count * 2,
+                             asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, p.scale_pitch * 2, Rows * 2);
+        rls_buf(PIPE_MTE3, FirstBuffer + slot, false);
+        slot = (slot + 1) % 4;
+    }
+    pipe_barrier(PIPE_ALL);
 }
 
 __aicore__ inline void pad(const Params& p, unsigned worker, unsigned workers, unsigned lane) {
@@ -1183,33 +1218,6 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::output_stage2(__ubuf__ UnifiedBufferMemo
         asc_or((vector_uint8_t&)a_fp8, (vector_uint8_t&)a0_fp8, (vector_uint8_t&)a1_fp8, full_mask);
         asc_storealign_pack_postupdate(fp8_ptr, (vector_uint32_t&)a_fp8, 32, full_mask);
     }
-
-    // Reuse the accumulator beyond the packed payload. Scatter each pair
-    // from [fragment, head, pair] to a 32-byte line in [head, fragment, pair]
-    // order, so each AIV can store its own tokens without a grid barrier.
-    asc_mem_bar(VST_VLD);
-    auto pairs = (__ubuf__ uint16_t*)ub_buf.o_scale_factors;
-    auto packed = (__ubuf__ uint16_t*)ub_buf.output_accum[1];
-    auto mask = asc_create_mask_b16(PAT_ALL);
-    vector_uint16_t index, head, part;
-    asc_arange((vector_int16_t&)index, int16_t(0));
-    asc_shiftright_scalar(head, index, 1, mask);
-    vector_uint16_t bits;
-    asc_duplicate_scalar(bits, uint16_t(31));
-    asc_and(head, head, bits, mask);
-    asc_shiftleft_scalar(head, head, 7, mask);
-    asc_shiftright_scalar(part, index, 6, mask);
-    asc_shiftleft_scalar(part, part, 5, mask);
-    asc_duplicate_scalar(bits, uint16_t(1));
-    asc_and(index, index, bits, mask);
-    asc_shiftleft_scalar(index, index, 4, mask);
-    asc_add(index, index, head, mask);
-    asc_add(index, index, part, mask);
-    vector_uint16_t lo, hi;
-    asc_loadalign(lo, pairs);
-    asc_loadalign(hi, pairs, 128);
-    asc_scatter(packed, lo, index, mask);
-    asc_scatter(packed + 64, hi, index, mask);
 }
 
 __simd_vf__ inline void rotate_query_tail(__ubuf__ bf16* cur_q_frag_ptr, __ubuf__ float* angles) {
@@ -1306,6 +1314,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
         return {job_idx, s_q_idx, num_topk_blocks + extra_blocks, topk_length, num_topk_blocks, params.extra_topk};
     };
 
+    // FlashMLA H64: one query per cluster, round-robin in both phases.
     auto get_first_job = [&]() __aicore__ -> OuterLoopArgs {
         return _get_outer_loop_args(0u, worker);
     };
@@ -1760,11 +1769,13 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                             get_buf(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + i, false);
                         }
 
-                        // Ascend FlashMLA out_sf: [head, channel_pair, padded_token] in 16-bit units.
-                        asc_copy_ub2gm_align(params.scales + (uint64_t(this_subblock_start_head_idx) * 8 * params.scale_pitch
-                            + args.batch_or_s_q_idx) * 2, (__ubuf__ uint8_t*)ub_buf.output_accum[1],
-                            num_this_subblock_valid_heads * 8, 2, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                            params.scale_pitch * 2, 32);
+                        // FlashMLA staging order: [token, fragment, head, 4].
+                        asc_copy_ub2gm_align(params.scratch + uint64_t(args.batch_or_s_q_idx) * H_Q * NUM_SCALES_PER_TOKEN
+                                + this_subblock_start_head_idx * 4,
+                            ub_buf.o_scale_factors, NUM_OUTPUT_FRAGS, num_this_subblock_valid_heads * 4,
+                            asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, H_Q * 4, MMA_M_PER_V * 4);
+                        if (args.job_idx + 1 == my_jobs)
+                            asc_sync_inter_arrive(PIPE_MTE3, 0);
 
                         asc_set_ub2gm_loop_size(NUM_OUTPUT_FRAGS, 1);
                         asc_set_ub2gm_loop1_stride(MMA_M_PER_V * OUTPUT_FRAG_D_VO, OUTPUT_FRAG_D_VO);
@@ -2299,7 +2310,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     // paged packed KV (rank 4); prefill receives a single BF16 row table (rank 2).
     const auto* kv = reinterpret_cast<__gm__ Tensor*>(args[3]);
     const bool packed = kv->ndims == 4;
-    p.b = args[packed ? 10 : 8];
+    p.scratch = base<uint8_t>(args, packed ? 10 : 8);
+    p.b = args[packed ? 11 : 9];
     uint32_t worker = get_block_idx(args), workers = get_block_num(args);
     p.payload = base<uint8_t>(args, 0);
     p.q = base<bf16>(args, 1);
@@ -2313,9 +2325,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     p.topk = reinterpret_cast<__gm__ Tensor*>(args[4])->shapes[1];
     p.padded = reinterpret_cast<__gm__ Tensor*>(args[0])->shapes[0];
     p.stride_indices_b = pitch(args, 4);
-    if (packed && args[11] != 0) {
+    if (packed && args[12] != 0) {
         const auto* extra = reinterpret_cast<__gm__ Tensor*>(args[8]);
-        p.extra_topk = args[11];
+        p.extra_topk = args[12];
         p.extra_kv = reinterpret_cast<__gm__ bf16*>(base<uint8_t>(args, 8));
         p.extra_indices = base<int>(args, 9);
         p.extra_rows = extra->shapes[0] * extra->shapes[1];
@@ -2344,6 +2356,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
     pipe_barrier(PIPE_ALL);
 #if defined(__DAV_VEC__)
+    if (packed) output::transpose_scales<16>(p, worker, workers, get_sub_block_id(args));
+    else output::transpose_scales<32>(p, worker, workers, get_sub_block_id(args));
     output::pad(p, worker, workers, get_sub_block_id(args));
     pipe_barrier(PIPE_ALL);
 #endif
