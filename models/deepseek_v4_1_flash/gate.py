@@ -231,37 +231,22 @@ def _gate_store_routes(
 
 
 @pl.jit.inline(auto_scope=False)
-def _clear_route_rows(
-    indices: pl.Tensor,
-    weights: pl.Tensor,
-    start: pl.Scalar[pl.INDEX],
-    rows: pl.Scalar[pl.INDEX],
-    topk: pl.constexpr,
-):
-    zero = pl.tile.full([32, TOPK_PAD], dtype=pl.INT32, value=0)
-    pl.store(pl.set_validshape(zero, rows, topk), [start, 0], indices)
-    pl.store(pl.set_validshape(pl.reinterpret_view(zero, pl.FP32), rows, topk), [start, 0], weights)
-
-
-@pl.jit.inline(auto_scope=False)
 def _zero_route_tail(
     indices: pl.Tensor,
     weights: pl.Tensor,
     active_tokens: pl.Scalar[pl.INDEX],
     topk: pl.constexpr,
-    parallel_tail: pl.constexpr,
 ):
     capacity = pl.tensor.dim(indices, 0)
-    if parallel_tail:
-        blocks = (capacity - active_tokens + 31) // 32
-        for block in pl.range(pl.tile.get_block_idx(), blocks, pl.tile.get_block_num()):
-            start = active_tokens + block * 32
-            rows = pl.min(32, capacity - start)
-            _clear_route_rows(indices, weights, start, rows, topk)
-    elif pl.tile.get_block_idx() == 0:
+    if pl.tile.get_block_idx() == 0:
         for start in pl.range(active_tokens, capacity, 32):
             rows = pl.min(32, capacity - start)
-            _clear_route_rows(indices, weights, start, rows, topk)
+            zero = pl.tile.full([32, TOPK_PAD], dtype=pl.INT32, value=0)
+            zero_indices = pl.set_validshape(zero, rows, topk)
+            zero_weights = pl.reinterpret_view(zero, pl.FP32)
+            zero_weights = pl.set_validshape(zero_weights, rows, topk)
+            pl.store(zero_indices, [start, 0], indices)
+            pl.store(zero_weights, [start, 0], weights)
     return indices, weights
 
 
@@ -275,7 +260,7 @@ def _gate_select_routes_block(
     topk: pl.constexpr,
     columns: pl.constexpr,
     experts: pl.constexpr,
-    parallel_tail: pl.constexpr,
+    clear_tail: pl.constexpr,
 ):
     """Select routes for the rows assigned to this AIV block."""
     worker = pl.tile.get_block_idx()
@@ -287,7 +272,8 @@ def _gate_select_routes_block(
         raw = pl.set_validshape(pl.tile.fillpad(raw_tile), GATE_T_TILE, columns)
         prefixes, scores = _gate_rank_rows(columns, raw, gate_bias, row, 0, experts)
         _gate_store_routes(columns, prefixes, scores, indices, weights, row, valid_rows, topk)
-    _zero_route_tail(indices, weights, active_tokens, topk, parallel_tail)
+    if clear_tail:
+        _zero_route_tail(indices, weights, active_tokens, topk)
     return indices, weights
 
 
@@ -302,24 +288,21 @@ def _gate_select_routes(
     columns: pl.constexpr,
     experts: pl.constexpr,
     bulk: pl.constexpr,
-    parallel_tail: pl.constexpr,
+    clear_tail: pl.constexpr,
 ):
-    """Apply sqrt-softplus and bias, select routes, and clear the inactive output rows."""
+    """Apply sqrt-softplus and bias, select routes, and optionally clear inactive rows."""
     blocks = (active_tokens + GATE_T_TILE - 1) // GATE_T_TILE
     if T_PAD == 384 and columns == 32:
         workers = pl.max(1, pl.min(blocks, pl.min(40, pl.system.available_aiv_count())))
     elif columns == 128:
         workers = pl.max(1, pl.min(blocks, 64))
-    elif parallel_tail:
-        tail_blocks = (pl.tensor.dim(indices, 0) - active_tokens + 31) // 32
-        workers = pl.max(1, pl.min(pl.max(blocks, tail_blocks), pl.system.available_aiv_count()))
     elif bulk:
         workers = pl.max(1, pl.min(blocks, pl.system.available_aiv_count()))
     else:
         workers = pl.max(1, pl.min(blocks, ROUTE_WORKER_TILE))
     with pl.spmd(workers, name_hint="gate_select"):
         indices, weights = _gate_select_routes_block(
-            raw_scores, gate_bias, indices, weights, active_tokens, topk, columns, experts, parallel_tail,
+            raw_scores, gate_bias, indices, weights, active_tokens, topk, columns, experts, clear_tail,
         )
     return indices, weights
 
@@ -529,6 +512,7 @@ def _gate_project_and_select_routes(
     active_tokens: pl.Scalar[pl.INDEX],
     topk: pl.constexpr,
     n_experts: pl.constexpr,
+    clear_tail: pl.constexpr,
 ):
     """Project 128 experts per panel and merge three panel prefixes inside each row worker."""
     row_tiles = (active_tokens + GATE_M_TILE - 1) // GATE_M_TILE
@@ -561,7 +545,37 @@ def _gate_project_and_select_routes(
                     row_pairs = pl.tile.slice(prefixes, [GATE_T_TILE, SORT_PAD * 3], [offset, 0])
                     final_pairs = _gate_prefixes(SORT_PAD * 3, row_pairs, SORT_PAD, 3)
                     _gate_store_routes(384, final_pairs, row_scores, indices, weights, row + offset, rows, topk)
-        _zero_route_tail(indices, weights, active_tokens, topk, False)
+        if clear_tail:
+            _zero_route_tail(indices, weights, active_tokens, topk)
+    return weights
+
+
+@pl.jit.inline(auto_scope=False)
+def _route_tokens_default_tiles(
+    xg_buf: pl.Tensor[[T_PAD, D], pl.BF16],
+    gate_w: pl.Tensor,
+    bias: pl.Tensor,
+    active_tokens: pl.Scalar[pl.INDEX],
+    indices: pl.Tensor,
+    weights: pl.Tensor,
+    n_experts: pl.constexpr,
+    topk: pl.constexpr,
+    clear_tail: pl.constexpr,
+):
+    """Route active rows with the default projection tiles."""
+    if n_experts > 256 and T_PAD >= 256:
+        _gate_project_and_select_routes(xg_buf, gate_w, bias, indices, weights, active_tokens, topk, n_experts, clear_tail)
+    else:
+        # Use 16 expert columns when all projection tiles fit in one A5 wave.
+        logits = _gate_project(
+            xg_buf, gate_w, active_tokens, n_experts,
+            16 if (T_PAD // GATE_M_TILE) * ((n_experts + 15) // 16) <= 32 else GATE_N_TILE, 1024, GATE_M_TILE,
+            pl.CachePolicy.NOT_ALLOC_KEEP,
+        )
+        indices, weights = _gate_select_routes(
+            logits, bias, indices, weights, active_tokens, topk,
+            32 if n_experts <= 32 else ((n_experts + 127) // 128) * 128, n_experts, False, clear_tail,
+        )
     return weights
 
 
@@ -576,23 +590,10 @@ def route_tokens(
     n_experts: pl.constexpr = N_EXPERTS,
     topk: pl.constexpr = TOPK,
 ):
-    """Project BF16 rows and select routes from biased scores."""
+    """Write the active routes and zero the inactive rows."""
     active_tokens = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T))
     bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
-    if n_experts > 256 and T_PAD >= 256:
-        _gate_project_and_select_routes(xg_buf, gate_w, bias, indices, weights, active_tokens, topk, n_experts)
-    else:
-        # Use 16 expert columns when all projection tiles fit in one A5 wave.
-        logits = _gate_project(
-            xg_buf, gate_w, active_tokens, n_experts,
-            16 if (T_PAD // GATE_M_TILE) * ((n_experts + 15) // 16) <= 32 else GATE_N_TILE, 1024, GATE_M_TILE,
-            pl.CachePolicy.NOT_ALLOC_KEEP,
-        )
-        indices, weights = _gate_select_routes(
-            logits, bias, indices, weights, active_tokens, topk,
-            32 if n_experts <= 32 else ((n_experts + 127) // 128) * 128, n_experts, False, False,
-        )
-    return weights
+    return _route_tokens_default_tiles(xg_buf, gate_w, bias, active_tokens, indices, weights, n_experts, topk, True)
 
 
 @pl.jit.inline
@@ -606,7 +607,7 @@ def route_prefill_tokens(
     n_experts: pl.constexpr,
     topk: pl.constexpr,
 ):
-    """Project wide prefill batches and bounded replay rows with separate Cube and AIV tasks."""
+    """Write the active route prefix consumed by prefill Fused MoE."""
     active_tokens = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T))
     if n_experts > 256 and T_PAD >= GATE_BULK_MIN_ROWS and active_tokens >= GATE_BULK_MIN_ROWS:
         bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
@@ -624,10 +625,11 @@ def route_prefill_tokens(
             pl.CachePolicy.NORMAL_LAST_VICTIM,
         )
         indices, weights = _gate_select_routes(
-            replay_logits, bias, indices, weights, active_tokens, topk, 384, n_experts, True, True,
+            replay_logits, bias, indices, weights, active_tokens, topk, 384, n_experts, True, False,
         )
     else:
-        weights = route_tokens(xg_buf, gate_w, gate_bias, num_tokens, indices, weights, n_experts, topk)
+        bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
+        weights = _route_tokens_default_tiles(xg_buf, gate_w, bias, active_tokens, indices, weights, n_experts, topk, False)
     return weights
 
 
