@@ -802,12 +802,13 @@ def _token_embed_inline(
 ) -> pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]:
     batch = pl.tensor.dim(sampled_ids, 0)
     for b in pl.parallel(batch):
+        hidden_row = next_hidden[b:b + 1, 0:HIDDEN]
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="token_embed"):
             token_id = pl.read(sampled_ids, [b, 0])
             token_row = pl.cast(token_id, target_type=pl.INDEX)
             for k0 in pl.range(0, HIDDEN, EMBED_HIDDEN_CHUNK):
                 hidden_chunk = pl.slice(embed_weight, [1, EMBED_HIDDEN_CHUNK], [token_row, k0])
-                next_hidden = pl.assemble(next_hidden, hidden_chunk, [b, k0])
+                hidden_row[0:1, k0:k0 + EMBED_HIDDEN_CHUNK] = hidden_chunk
     return next_hidden
 
 
@@ -818,6 +819,7 @@ def _greedy_sample_inline(
 ) -> pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]:
     batch = pl.tensor.dim(logits, 0)
     for b in pl.parallel(batch):
+        sampled_row = sampled_ids[b:b + 1, 0:SAMPLED_IDS_PAD]
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="greedy_sample"):
             # Page Attention uses explicit scratch MemRefs, which intentionally
             # skips module-wide PlanMemory.  Use the tile reduction form with
@@ -898,7 +900,7 @@ def _greedy_sample_inline(
                 token_id = pl.cast(0, pl.INT32)
             token_out = pl.tile.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
             pl.tile.write(token_out, [0, 0], token_id)
-            pl.store(token_out, [b, 0], sampled_ids)
+            pl.store(token_out, [0, 0], sampled_row)
     return sampled_ids
 
 
@@ -1873,10 +1875,12 @@ def _compare_feedback_ids(actual, expected, *, actual_outputs, expected_outputs,
     )
     if not torch.equal(actual_outputs["host_ids"], actual_outputs["sampled_ids_out"]):
         return False, "Host token mirror differs from sampled IDs"
+    if not torch.equal(actual_outputs["sampled_ids_out"][:, 1:], expected_outputs["sampled_ids_out"][:, 1:]):
+        return False, "Sampled token padding differs from the reference"
     return True, ""
 
 
-def _validate_composed_feedback(config, seed: int) -> None:
+def _validate_composed_feedback(config, seed: int, batch: int) -> None:
     """Run the production sampling-to-mirror path through the device-aware harness."""
     from pypto.ir import DistributedConfig
 
@@ -1890,18 +1894,20 @@ def _validate_composed_feedback(config, seed: int) -> None:
             num_sub_workers=0,
         )
 
-    inputs = random_inputs(seed=seed, batch=1, seq_lens_values=[1])
+    inputs = random_inputs(seed=seed, batch=batch, seq_lens_values=[1] * batch)
     inputs.pop("hidden_states")
     generator = torch.Generator().manual_seed(seed)
     inputs["final_norm_weight"] = torch.ones((1, HIDDEN), dtype=torch.float32)
     inputs["lm_head_weight"] = torch.randn((VOCAB, HIDDEN), generator=generator).to(torch.bfloat16) * 0.02
-    inputs["out"] = torch.full((1, VOCAB), float("nan"), dtype=torch.float32)
+    inputs["out"] = torch.full((batch, VOCAB), float("nan"), dtype=torch.float32)
     inputs["embed_weight"] = torch.zeros((VOCAB, HIDDEN), dtype=torch.bfloat16)
-    inputs["embed_weight"][0] = torch.randn((HIDDEN,), generator=generator).to(torch.bfloat16)
-    inputs["sampled_ids_in"] = torch.zeros((1, SAMPLED_IDS_PAD), dtype=torch.int32)
-    inputs["sampled_ids_out"] = torch.full((1, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
-    inputs["next_hidden"] = torch.zeros((1, HIDDEN), dtype=torch.bfloat16)
-    inputs["host_ids"] = torch.full((1, SAMPLED_IDS_PAD), -2, dtype=torch.int32)
+    token_count = min(batch, REAL_VOCAB)
+    inputs["embed_weight"][:token_count] = torch.randn((token_count, HIDDEN), generator=generator).to(torch.bfloat16)
+    inputs["sampled_ids_in"] = torch.zeros((batch, SAMPLED_IDS_PAD), dtype=torch.int32)
+    inputs["sampled_ids_in"][:, 0] = torch.arange(batch, dtype=torch.int32) % REAL_VOCAB
+    inputs["sampled_ids_out"] = torch.full((batch, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
+    inputs["next_hidden"] = torch.zeros((batch, HIDDEN), dtype=torch.bfloat16)
+    inputs["host_ids"] = torch.full((batch, SAMPLED_IDS_PAD), -2, dtype=torch.int32)
     specs = [
         TensorSpec(name, list(value.shape), value.dtype, init_value=lambda value=value: value.clone())
         for name, value in inputs.items()
@@ -1922,7 +1928,7 @@ def _validate_composed_feedback(config, seed: int) -> None:
         if not result.passed:
             raise RuntimeError(result.error or "Composed feedback validation failed")
         work_dir = str(result.work_dir)
-        print(f"[decode-feedback] PASS replay {replay + 1}/2: one layer, B1, exact sampling-to-Host mirror")
+        print(f"[decode-feedback] PASS replay {replay + 1}/2: one layer, B{batch}, exact sampling-to-Host mirror")
 
 
 def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetitions: int, strict: bool,
@@ -2084,8 +2090,8 @@ if __name__ == "__main__":
         "-b",
         "--batch",
         type=int,
-        default=BATCH_PAD,
-        help="PUBLIC batch for --validate-fwd (>= 1, no upper bound). decode_fwd's\n"
+        default=None,
+        help="PUBLIC batch for --validate-fwd or --validate-feedback (>= 1). decode_fwd's\n"
         "batch axes are pl.dynamic, so one compiled program serves any value; the\n"
         "pipeline stays internally padded to BATCH_PAD rows and a larger batch runs as\n"
         "ceil(batch / BATCH_PAD) row windows. Ignored by the default single-layer test,\n"
@@ -2124,6 +2130,8 @@ if __name__ == "__main__":
         help="fail same-KV replay on any logits-byte or greedy-ID change; split-K atomic execution is not bitwise deterministic",
     )
     args = parser.parse_args()
+    if args.batch is None:
+        args.batch = 1 if args.validate_feedback else BATCH_PAD
     configure_layer_graph(args.layer_graph)
     if args.layer_golden and (args.validate_fwd or args.smoke or args.execution_mode or args.validate_feedback):
         parser.error("--layer-golden cannot be combined with --validate-fwd, --smoke, --sim, or --validate-feedback")
@@ -2180,9 +2188,11 @@ if __name__ == "__main__":
     _FWD_NLAYERS = 1
 
     if args.validate_feedback:
+        if args.batch < 1:
+            parser.error("--validate-feedback requires --batch >= 1")
         _validate_composed_feedback(
             dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
-            args.seed,
+            args.seed, batch=args.batch,
         )
         raise SystemExit(0)
 
