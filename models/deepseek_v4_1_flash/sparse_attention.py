@@ -1398,6 +1398,7 @@ def _sparse_online_softmax(
             new_l = pl.reg.load(den_flat, state_offset, lanes=SPARSE_LANE_HEAD_TILE)
             total = pl.reg.add(pl.reg.mul(old_l, alpha, heads), new_l, heads)
             _total = pl.reg.store(den_flat, state_offset, total, heads)
+            pl.reg.mem_bar("VST_VLD")
     return weights
 
 
@@ -1428,6 +1429,7 @@ def _sparse_normalize(
             denom = pl.reg.add(d, s, mask)
             norm = pl.reg.div(corr, denom, mask)
             _write = pl.reg.store(nf, 0, norm, mask)
+            pl.reg.mem_bar("VST_VLD")
     return multiplier
 
 
@@ -1487,7 +1489,7 @@ def _sparse_emit_mxfp8(
         cos_flat = pl.tile.reshape(pl.tile.slice(angles, [1, 64], [0, 0]), [64])
         sin_flat = pl.tile.reshape(pl.tile.slice(angles, [1, 64], [1, 0]), [64])
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 7)
-        with pl.reg_scope():
+        with pl.reg_scope(auto_sync=False):
             lower = pl.reg.active_mask(32, lanes=64)
             c = pl.reg.load(cos_flat, 0, lanes=64)
             s = pl.reg.load(sin_flat, 0, lanes=64)
@@ -1499,13 +1501,15 @@ def _sparse_emit_mxfp8(
                 imag = pl.reg.sub(pl.reg.mul(odd, c, lower), pl.reg.mul(even, s, lower), lower)
                 rotated, _unused = pl.reg.intlv(real, imag)
                 _rotated = pl.reg.store(src, offset, pl.reg.convert(rotated, dtype=pl.BF16, rounding="R", saturate=False))
+            pl.reg.mem_bar("VST_VLD")
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 7)
     maximum = pl.tile.slice(result, [1, SPARSE_MX_HEAD_TILE * 8], [SPARSE_LANE_HEAD_TILE, 0])
     reciprocal = pl.tile.slice(result, [1, SPARSE_MX_HEAD_TILE * 8], [SPARSE_LANE_HEAD_TILE + 1, 0])
     payload, exponents = pl.tile.quant_mx_raw(panel, maximum, reciprocal, group_axis=1)
     words = pl.reinterpret_view(payload, pl.UINT32, shape=[SPARSE_MX_HEAD_TILE * SPARSE_PV_COL_TILE // 4])
     code_words = pl.reinterpret_view(exponents, pl.UINT32, shape=[SPARSE_MX_HEAD_TILE * 2])
-    with pl.reg_scope():
+    with pl.reg_scope(auto_sync=False):
+        pl.reg.mem_bar("VST_VLD")
         full = pl.reg.full_mask(lanes=64)
         lower_codes = pl.reg.active_mask(32, lanes=64)
         lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
@@ -1581,6 +1585,7 @@ def _sparse_finish_first(
                 value = pl.reg.mul(pl.reg.load(acc, offset, lanes=128), weight, full)
                 converted = pl.reg.convert(value, dtype=pl.BF16, rounding="R", saturate=False)
                 _write = pl.reg.store(rf, offset, converted)
+        pl.reg.mem_bar("VST_VLD")
     _sparse_store_finished(result, output, scales, angles, row_start, col_start, fused)
 
 
@@ -1633,6 +1638,7 @@ def _sparse_update_channel(
                     value = pl.reg.mul(value, norm_reg, all32)
                     converted = pl.reg.convert(value, dtype=pl.BF16, rounding="R", saturate=False)
                     _write = pl.reg.store(rf, offset, converted)
+            pl.reg.mem_bar("VST_VLD")
         _sparse_store_finished(result, output, scales, angles, row_start, col_start, fused)
     else:
         with pl.reg_scope(auto_sync=False):
@@ -1649,6 +1655,7 @@ def _sparse_update_channel(
                     acc_old = pl.reg.load(prev, acc_offset, lanes=128)
                     acc_value = pl.reg.add(pl.reg.mul(acc_old, acc_corr, acc_all32), acc_value, acc_all32)
                     _write_acc = pl.reg.store(prev, acc_offset, acc_value)
+            pl.reg.mem_bar("VST_VLD")
         if last:
             _sparse_store_partial(
                 previous,
@@ -1719,6 +1726,7 @@ def _sparse_merge_panel(
                 _write = pl.reg.store(
                     res, offset, pl.reg.convert(value, dtype=pl.BF16, rounding="R", saturate=False)
                 )
+        pl.reg.mem_bar("VST_VLD")
     _sparse_store_finished(result, output, scales, angles, cut // parts * LOCAL_H + head, col, fused)
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
@@ -1780,6 +1788,7 @@ def _sparse_merge_boundary(
         den = pl.reg.add(den, pl.reg.expdif(sink_reg, maximum, heads), heads)
         _left = pl.reg.store(wlf, 0, pl.reg.div(a, den, heads))
         _right = pl.reg.store(wrf, 0, pl.reg.div(b, den, heads))
+        pl.reg.mem_bar("VST_VLD")
     if fused:
         for panel in pl.unroll(2):
             _sparse_merge_panel(
@@ -2101,7 +2110,7 @@ def _sparse_compressed_vector_body(
                                 [1, SPARSE_PART_TILE],
                             )
                         if softmax_part == 0 or tick == 3:
-                            with pl.reg_scope():
+                            with pl.reg_scope(auto_sync=False):
                                 state_mask = pl.reg.full_mask(lanes=SPARSE_LANE_HEAD_TILE)
                                 seed_m = pl.reg.broadcast(-1e30, lanes=SPARSE_LANE_HEAD_TILE, dtype=pl.FP32)
                                 seed_l = pl.reg.broadcast(0.0, lanes=SPARSE_LANE_HEAD_TILE, dtype=pl.FP32)
@@ -2118,6 +2127,7 @@ def _sparse_compressed_vector_body(
                                         seed_l,
                                         state_mask,
                                     )
+                                pl.reg.mem_bar("VST_VLD")
                         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, SPARSE_EV_SOFTMAX_IDS)
                         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, SPARSE_EV_SOFTMAX_IDS)
                         pl.system.wait_intra_block(SPARSE_FLAG_SCORE_READY, pipe=pl.PipeType.V)
@@ -2192,6 +2202,14 @@ def _sparse_compressed_vector_body(
                 partial_row = partial_slot * LOCAL_H + lane * SPARSE_LANE_HEAD_TILE
                 max_row = pl.tile.slice(maximum, [1, SPARSE_LANE_HEAD_TILE], [state_slot, 0])
                 den_row = pl.tile.slice(denominator, [1, SPARSE_LANE_HEAD_TILE], [state_slot, 0])
+                # TQUANT payload and ready_flag reuse the softmax weights UB slot; wait for
+                # any in-flight P TINSERT to retire before overwriting that UB range.
+                reuses_weights_ub = (
+                    (fused and last and (whole_queries or partial_slot < 0))
+                    or (not whole_queries and not syncall_merge and partial_slot >= 0 and partial_slot % 2 == 0)
+                )
+                if reuses_weights_ub:
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_P)
                 if last and partial_slot < 0:
                     if fused:
                         _sparse_prefetch_angles(angles, rope_cos, rope_sin, token)
@@ -2277,14 +2295,21 @@ def _sparse_compressed_vector_body(
                 if not whole_queries:
                     if not syncall_merge and partial_slot >= 0 and partial_slot % 2 == 0:
                         # Publish the leading fragment as soon as both channels and
-                        # statistics retire; the preceding worker can merge it.
+                        # statistics retire; fence prior MTE3 stores before writing the flag.
                         ready_flag = pl.tile.full([1, 16], pl.INT32, 1)
+                        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
+                        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
+                        pl.system.fence()
                         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
                         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
                         pl.tile.store(ready_flag, [2 * worker + lane, 0], flags)
                         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
                         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
                         pl.system.fence()
+                if reuses_weights_ub:
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_P)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_P)
+                    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_P)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, SPARSE_EV_SOFTMAX_IDS)
         for ev in pl.range(SPARSE_EV_RAW_BASE, SPARSE_EV_RAW_BASE + SPARSE_RAW_SLOTS):
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, ev)
