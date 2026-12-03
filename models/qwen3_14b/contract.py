@@ -38,6 +38,7 @@ _KERNEL_DIR = Path(__file__).resolve().parent
 prefill_fwd: Any | None = None
 decode_fwd: Any | None = None
 greedy_sample_fwd: Any | None = None
+decode_feedback_fwd: Any | None = None
 
 
 def _arg(
@@ -111,11 +112,17 @@ def bind_qwen3_kernel_functions(
     prefill_fwd: Any,
     decode_fwd: Any,
     greedy_sample_fwd: Any,
+    decode_feedback_fwd: Any | None = None,
 ) -> None:
-    """Bind loaded Qwen3 kernel functions to the HOST wrappers."""
+    """Bind ordinary kernels and optionally the composed feedback stage.
+
+    Omitting feedback clears any previous loader binding; stage argument
+    builders reject selecting feedback until its entry has been supplied.
+    """
     globals()["prefill_fwd"] = prefill_fwd
     globals()["decode_fwd"] = decode_fwd
     globals()["greedy_sample_fwd"] = greedy_sample_fwd
+    globals()["decode_feedback_fwd"] = decode_feedback_fwd
 
 
 @pl.jit.host
@@ -232,6 +239,65 @@ def qwen3_decode_host(
     )
     return logits, sampled_ids, next_hidden
 
+@pl.jit.host
+def qwen3_decode_feedback_host(
+    input_rms_weight: pl.Tensor,
+    wq: pl.Tensor,
+    wk: pl.Tensor,
+    wv: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    k_norm_weight: pl.Tensor,
+    seq_lens: pl.Tensor,
+    block_table: pl.Tensor,
+    slot_mapping: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor],
+    v_cache: pl.InOut[pl.Tensor],
+    wo: pl.Tensor,
+    w_gate: pl.Tensor,
+    w_up: pl.Tensor,
+    w_down: pl.Tensor,
+    post_rms_weight: pl.Tensor,
+    final_norm_weight: pl.Tensor,
+    lm_head_weight: pl.Tensor,
+    out: pl.Out[pl.Tensor],
+    embed_weight: pl.Tensor,
+    sampled_ids_in: pl.Tensor,
+    sampled_ids: pl.Out[pl.Tensor],
+    next_hidden: pl.Out[pl.Tensor],
+    host_ids: pl.Out[pl.Tensor],
+) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor]:
+    logits, sampled_ids, next_hidden, host_ids = decode_feedback_fwd(
+        input_rms_weight,
+        wq,
+        wk,
+        wv,
+        q_norm_weight,
+        k_norm_weight,
+        seq_lens,
+        block_table,
+        slot_mapping,
+        rope_cos,
+        rope_sin,
+        k_cache,
+        v_cache,
+        wo,
+        w_gate,
+        w_up,
+        w_down,
+        post_rms_weight,
+        final_norm_weight,
+        lm_head_weight,
+        out,
+        embed_weight,
+        sampled_ids_in,
+        sampled_ids,
+        next_hidden,
+        host_ids,
+    )
+    return logits, sampled_ids, next_hidden, host_ids
+
 
 @pl.jit.host
 def qwen3_greedy_sample_host(
@@ -312,6 +378,16 @@ def build_decode_compile_args(model_config: Any, runtime_config: Any) -> tuple[t
         torch.empty((dims["batch"], dims["sampled_ids"]), dtype=torch.int32),
         torch.empty((dims["batch"], dims["hidden"]), dtype=torch.bfloat16),
     )
+
+
+def build_decode_feedback_compile_args(model_config: Any, runtime_config: Any) -> tuple[torch.Tensor, ...]:
+    """Append an independent Host token mirror to the ordinary decode ABI."""
+    import torch
+
+    if decode_feedback_fwd is None:
+        raise ValueError("Qwen feedback requires a single-L2 decode feedback binding")
+    args = build_decode_compile_args(model_config, runtime_config)
+    return (*args, torch.empty_like(args[-2]))
 
 
 def build_greedy_sample_compile_args(model_config: Any, runtime_config: Any) -> tuple[torch.Tensor, ...]:
@@ -404,6 +480,20 @@ def build_decode_runtime_args(
     )
 
 
+def build_decode_feedback_runtime_args(
+    inputs: Any, static: Any, *, k_cache: Any, v_cache: Any,
+    sampled_ids_buffer: Any, next_hidden_buffer: Any, host_ids_buffer: Any,
+) -> tuple[Any, ...]:
+    """Build decode feedback arguments with an independently owned Host mirror."""
+    if decode_feedback_fwd is None:
+        raise ValueError("Qwen feedback requires a single-L2 decode feedback binding")
+    args = build_decode_runtime_args(
+        inputs, static, k_cache=k_cache, v_cache=v_cache,
+        sampled_ids_buffer=sampled_ids_buffer, next_hidden_buffer=next_hidden_buffer,
+    )
+    return (*args, host_ids_buffer)
+
+
 def build_greedy_sample_runtime_args(
     inputs: Any,
     static: Any | None = None,
@@ -427,6 +517,7 @@ def load_qwen3_kernel_modules() -> LoadedKernelModules:
         functions={
             "prefill_fwd": modules["prefill"].prefill_fwd,
             "decode_fwd": decode.decode_fwd,
+            "decode_feedback_fwd": decode.decode_feedback_fwd,
             "greedy_sample_fwd": greedy_sample.greedy_sample_fwd,
         },
         constants={
@@ -504,7 +595,7 @@ def get_qwen3_14b_contract() -> ModelContract:
     return ModelContract(
         schema_version="1",
         model=ModelId(family="qwen3", variant="14b", size="14b", quant="bf16"),
-        capabilities=("paged_kv", "chunked_prefill", "device_greedy_sampling", "device_embedding"),
+        capabilities=("paged_kv", "chunked_prefill", "device_greedy_sampling", "device_embedding", "device_token_feedback"),
         limits={
             # The padded pipeline width. It is the public-batch ceiling for
             # prefill and the standalone greedy_sample stage. DECODE is no longer
@@ -525,6 +616,7 @@ def get_qwen3_14b_contract() -> ModelContract:
         kernels={
             "prefill": _PREFILL_STAGE,
             "decode": _DECODE_STAGE,
+            "decode_feedback": _DECODE_FEEDBACK_STAGE,
             "greedy_sample": _GREEDY_SAMPLE_STAGE,
         },
         kernel_binder=bind_qwen3_kernel_functions,
@@ -679,6 +771,15 @@ _DECODE_STAGE = KernelSpec(
     host_jit_fn=qwen3_decode_host,
     compile_args_builder=build_decode_compile_args,
     runtime_args_builder=build_decode_runtime_args,
+)
+
+_DECODE_FEEDBACK_STAGE = KernelSpec(
+    name="decode_feedback",
+    public_name="qwen3_14b.decode_feedback",
+    args=(*_DECODE_ARGS, _arg("host_ids", "int32", ("BATCH", "SAMPLED_IDS_PAD"), "out")),
+    host_jit_fn=qwen3_decode_feedback_host,
+    compile_args_builder=build_decode_feedback_compile_args,
+    runtime_args_builder=build_decode_feedback_runtime_args,
 )
 
 # NOTE: this standalone stage is STATIC batch -- greedy_sample.py fixes its
