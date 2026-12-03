@@ -1959,6 +1959,7 @@ def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetit
 
 
 if __name__ == "__main__":
+    import subprocess
     import sys
 
     # The `golden/` harness lives at the repo root, which is not on sys.path when
@@ -2044,6 +2045,10 @@ if __name__ == "__main__":
         "-> logits) against a host chain reference, instead of the default "
         "single-layer golden test.",
     )
+    parser.add_argument(
+        "--validate-feedback", action="store_true", default=False,
+        help="run only the composed sampling-to-Host feedback validation in this process",
+    )
     parser.add_argument("--feedback", action="store_true",
                         help="select composed sampling-to-Host feedback for --validate-fwd")
     parser.add_argument("--fwd-layers", type=int, default=4, help="layer count N for --validate-fwd")
@@ -2089,6 +2094,18 @@ if __name__ == "__main__":
     configure_layer_graph(args.layer_graph)
     if args.layer_graph:
         args.validate_fwd = True
+    if args.validate_feedback:
+        if args.validate_fwd or args.feedback or args.smoke or args.execution_mode:
+            parser.error(
+                "--validate-feedback cannot be combined with --validate-fwd, --layer-graph, --feedback, --smoke, or --sim"
+            )
+        if args.max_seq or args.seq_lens is not None:
+            parser.error("--validate-feedback uses a fixed sequence length. Omit --max-seq and --seq-lens.")
+        if args.enable_chip_swimlane or args.enable_dep_gen or args.dep_output_dir is not None or args.save_data:
+            parser.error(
+                "--validate-feedback cannot be combined with --enable-chip-swimlane, "
+                "--enable-dep-gen, --dep-output-dir, or --save-data"
+            )
     if args.feedback and not args.validate_fwd:
         parser.error("--feedback requires --validate-fwd or --layer-graph")
     if args.strict_repeatability and (not args.validate_fwd or args.decode_steps != 1):
@@ -2126,6 +2143,13 @@ if __name__ == "__main__":
     # either entry can compile.
     _CHUNK_NLAYERS = 1
     _FWD_NLAYERS = 1
+
+    if args.validate_feedback:
+        _validate_composed_feedback(
+            dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
+            args.seed,
+        )
+        raise SystemExit(0)
 
     # Full-codegen smoke: explicit --smoke, or any *sim platform.  Compile the
     # production dynamic entry at B17, not the static B16 layer harness: the
@@ -2234,10 +2258,15 @@ if __name__ == "__main__":
                 if result.error:
                     print(result.error)
                 raise SystemExit(1)
-        _validate_composed_feedback(
-            dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
-            args.seed,
-        )
+        # Start the L3 worker in a fresh process to avoid forking with live L2 CANN state
+        # on a2a3 (hw-native-sys/simpler#3434).
+        command = [
+            sys.executable, "-u", str(Path(__file__).resolve()), "--validate-feedback",
+            "-p", args.backend_type, "-d", str(args.device), "--seed", str(args.seed),
+        ]
+        completed = subprocess.run(command, check=False)
+        if completed.returncode:
+            raise SystemExit(completed.returncode)
         raise SystemExit(0)
 
     # ── --validate-fwd: pre-generated stacked-fwd inputs from --data-dir. ──
