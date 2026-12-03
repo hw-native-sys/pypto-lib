@@ -1672,6 +1672,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             __ubuf__ int64_t* cur_ub_src_stride_in_gather2_ptr = ub_buf.src_stride_in_gather2 + (kv_block_idx_in_group*B_TOPK + subblock_idx*B_TOPK_PER_V)/2;
             get_buf(PIPE_S, VectorCoreBufIDs::PROCESSED_INDICES, false);
 
+            // A fully masked pair has a one-past-end offset. Skip its DMA but keep both UB slots.
             if constexpr (IS_DECODE) {
                 dispatch_cache_format(is_extra_kv, [&]<ModelType CACHE_MODEL_TYPE>() __aicore__ {
                     using F = KVCacheFormat<CACHE_MODEL_TYPE>;
@@ -1685,37 +1686,32 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                             F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
                             F::BYTES_PER_TOKEN, UB_TOKEN_BYTES);
                     } else {
-                    #pragma unroll
-                    for (uint32_t i = 0; i < B_TOPK_PER_V / 2; ++i) {
-                        uint64_t offset = cur_ub_global_kv_ptr_offset[i];
-                        uint32_t bursts = offset != uint64_t(is_extra_kv ? params.extra_rows : params.rows) * F::BYTES_PER_TOKEN ? 2 : 0;
-                            asc_copy_gm2ub_align(dst, kv_base + offset, bursts,
-                                F::BYTES_PER_TOKEN, 0, 0, false,
-                                asc_load_l2_cache_mode::NOTALLOC_KEEP,
-                                cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
-                        dst += 2 * UB_TOKEN_BYTES;
-                    }
+                        const uint64_t invalid_offset = uint64_t(is_extra_kv ? params.extra_rows : params.rows) * F::BYTES_PER_TOKEN;
+                        #pragma unroll
+                        for (uint32_t i = 0; i < B_TOPK_PER_V / 2; ++i) {
+                            const uint64_t offset = cur_ub_global_kv_ptr_offset[i];
+                            if (offset != invalid_offset) {
+                                asc_copy_gm2ub_align(dst, kv_base + offset, 2,
+                                    F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                    cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
+                            }
+                            dst += 2 * UB_TOKEN_BYTES;
+                        }
                     }
                 });
             } else {
-                __ubuf__ gathered_kv_t* cur_ub_gathered_kv_ptr = ub_buf.gathered_kv[kv_buf_idx][0];
-                uint64_t invalid_global_kv_ptr_offset = (uint64_t)(is_extra_kv ? params.extra_rows : params.rows) * D_QK * sizeof(bf16);
+                __ubuf__ gathered_kv_t* dst = ub_buf.gathered_kv[kv_buf_idx][0];
+                __gm__ char* kv_base = (__gm__ char*)(is_extra_kv ? params.extra_kv : params.kv);
+                const uint64_t invalid_offset = uint64_t(is_extra_kv ? params.extra_rows : params.rows) * D_QK * sizeof(bf16);
                 #pragma unroll
-                for (uint32_t i = 0; i < B_TOPK_PER_V / 2; i += 1) {
-                    uint64_t cur_global_kv_ptr_offset = cur_ub_global_kv_ptr_offset[i];
-                    __gm__ gathered_kv_t* cur_base_ptr = (__gm__ gathered_kv_t*)((__gm__ char*)(is_extra_kv ? params.extra_kv : params.kv) + cur_global_kv_ptr_offset);
-                    uint32_t n_burst = cur_global_kv_ptr_offset != invalid_global_kv_ptr_offset ? 2 : 0;
-                    asc_copy_gm2ub_align(
-                        (__ubuf__ gathered_kv_t*)cur_ub_gathered_kv_ptr,
-                        cur_base_ptr,
-                        n_burst,   // Skip the load if both indices are invalid to avoid one L2 slice being congested
-                        D_QK * sizeof(gathered_kv_t),
-                        0, 0, false,
-                        asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
-                        *(cur_ub_src_stride_in_gather2_ptr+i),
-                        D_QK * sizeof(gathered_kv_t)
-                    );
-                    cur_ub_gathered_kv_ptr += 2 * D_VO;
+                for (uint32_t i = 0; i < B_TOPK_PER_V / 2; ++i) {
+                    const uint64_t offset = cur_ub_global_kv_ptr_offset[i];
+                    if (offset != invalid_offset) {
+                        asc_copy_gm2ub_align(dst, (__gm__ gathered_kv_t*)(kv_base + offset), 2,
+                            D_QK * sizeof(gathered_kv_t), 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                            cur_ub_src_stride_in_gather2_ptr[i], D_QK * sizeof(gathered_kv_t));
+                    }
+                    dst += 2 * D_VO;
                 }
             }
 
