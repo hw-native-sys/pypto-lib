@@ -46,7 +46,7 @@ INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include
 def _packed_attention(
     payload: pl.Out[pl.Tensor], q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,
     scales: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor,
-    active: pl.Scalar[pl.INT32], extra_keys: pl.Scalar[pl.INT32],
+    scratch: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32], extra_keys: pl.Scalar[pl.INT32],
 ) -> pl.Tensor:
     ...
 
@@ -55,7 +55,7 @@ def _packed_attention(
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
 def _bf16_attention(
     payload: pl.Out[pl.Tensor], q: pl.Tensor, sink: pl.Tensor, kv: pl.Tensor, indices: pl.Tensor,
-    scales: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor, active: pl.Scalar[pl.INT32],
+    scales: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor, scratch: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
 ) -> pl.Tensor:
     ...
 
@@ -66,9 +66,9 @@ def attend_mxfp8(
     cos: pl.Tensor, sin: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, active: pl.Scalar[pl.INT32],
     extra_keys: pl.constexpr,
 ):
-    workers = pl.max(1, pl.min(active, pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="flashmla_decode_mxfp8"):
-        _packed_attention(payload, q, sink, window, wi, scales, cos, sin, extra, ci, active, extra_keys)
+    scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flashmla_decode_mxfp8"):
+        _packed_attention(payload, q, sink, window, wi, scales, cos, sin, extra, ci, scratch, active, extra_keys)
     return payload, scales
 
 
@@ -78,9 +78,9 @@ def attend_prefill_mxfp8(
     payload: pl.Tensor, scales: pl.Tensor, active: pl.Scalar[pl.INT32],
 ):
     """Consume DeepInfer's BF16 workspace and merged row indices; emit MXFP8 for O-A."""
-    workers = pl.max(1, pl.min(active, pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="flashmla_prefill_mxfp8"):
-        _bf16_attention(payload, q, sink, kv, indices, scales, cos, sin, active)
+    scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flashmla_prefill_mxfp8"):
+        _bf16_attention(payload, q, sink, kv, indices, scales, cos, sin, scratch, active)
     return payload, scales
 
 
@@ -141,14 +141,22 @@ def merge_prefill_indices(merged: pl.Tensor, window: pl.Tensor, selected: pl.Ten
 
 
 @pl.jit.inline(auto_scope=False)
+def allocate_attention_output(active: pl.Scalar[pl.INT32]):
+    """Allocate live FP8 rows and packed scale pairs with a 16-token pitch."""
+    payload = pl.create_tensor([pl.max(1, active), WIDTH], dtype=pl.FP8E4M3FN)
+    scale_rows = pl.max(16, (active + 15) // 16 * 16)
+    scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+    return payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
 def prefill_attention_output(
     q: pl.Tensor, indices: pl.Tensor, kv: pl.Tensor, sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
     wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
     residual: pl.Tensor, post: pl.Tensor, mix: pl.Tensor, output: pl.Tensor, active: pl.Scalar[pl.INT32],
 ):
     padded = (active + 31) // 32 * 32
-    payload = pl.create_tensor([padded, WIDTH], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([padded, WIDTH // MX_GROUP], dtype=pl.FP8E8M0)
+    payload, scales = allocate_attention_output(active)
     attend_prefill_mxfp8(q, indices, kv, sink, cos, sin, payload, scales, active)
     oa_payload, oa_scales = o_proj_a_mxfp8(
         payload, scales, wa, sa, active, active, padded,
@@ -169,7 +177,7 @@ def l2_flashmla_decode(
     cos: pl.Tensor[[T_DYN, 32], pl.FP32],
     sin: pl.Tensor[[T_DYN, 32], pl.FP32],
     payload: pl.Out[pl.Tensor[[PADDED, 32768], pl.FP8E4M3FN]],
-    scales: pl.Out[pl.Tensor[[PADDED, 1024], pl.FP8E8M0]],
+    scales: pl.Out[pl.Tensor[[512, PADDED], pl.INT16]],
     active: pl.Scalar[pl.INT32], start: pl.Scalar[pl.INT32], compressed_keys: pl.Scalar[pl.INT32],
 ):
     # Slice the physical inputs to exercise nonzero offsets and poisoned padding.
@@ -197,7 +205,7 @@ def l2_flashmla_prefill(
     cos: pl.Tensor[[T_DYN, 32], pl.FP32],
     sin: pl.Tensor[[T_DYN, 32], pl.FP32],
     payload: pl.Out[pl.Tensor[[PADDED, 32768], pl.FP8E4M3FN]],
-    scales: pl.Out[pl.Tensor[[PADDED, 1024], pl.FP8E8M0]],
+    scales: pl.Out[pl.Tensor[[512, PADDED], pl.INT16]],
 ):
     return attend_prefill_mxfp8(q, indices, kv, sink, cos, sin, payload, scales, pl.tensor.dim(q, 0))
 
@@ -214,10 +222,14 @@ def _rope_inputs(rows, prefill):
     q = torch.zeros(rows, h, d, dtype=torch.bfloat16)
     q[:, :, -63::2] = -256 * sign[None, :, None] * angle_sign[:, None, :]
     key = (2.0 ** ((torch.arange(d) // 32) % 7 - 3)).bfloat16()
-    # A zero group and a maximum between 448 and 512 after OCP scaling
-    # distinguish the model's scale algorithm from ceil(log2(amax / 448)).
-    key[64:96], key[96:128] = 0, 1.875
+    # Cover the scale floor, an exact 448 boundary and a value above it.
+    key[64:96], key[96:128], key[128:160] = 0, 1.875, 1.75
     key[-64::2], key[-63::2] = 1, 0
+    # A 45-degree inverse rotation raises this pair's maximum past 1.75.
+    key[-2:] = 1.5
+    cos = torch.zeros(rows, 32)
+    cos[:, -1] = 2 ** -0.5
+    angle_sign[:, -1] *= 2 ** -0.5
     window = key.repeat(1, 128, 1, 1)
     extra = -2 * window
     wi = torch.full((rows, 128), -1, dtype=torch.int32)
@@ -233,7 +245,7 @@ def _rope_inputs(rows, prefill):
         wp, ws = quantize_mxfp8_cache(window)
         ep, es = quantize_mxfp4_cache(extra, 16, "e4m3")
         values.update(wi=wi, window=pack_quantized_cache(wp, ws), ci=ci, extra=pack_quantized_cache(ep, es))
-    values.update(sink=torch.full((h,), -100.0), cos=torch.zeros(rows, 32), sin=angle_sign)
+    values.update(sink=torch.full((h,), -100.0), cos=cos, sin=angle_sign)
     return values
 
 
@@ -327,7 +339,7 @@ def build_specs(active, *, prefill=False, case="rope", start=0, compressed_keys=
     padded = max(16, (active + 15) // 16 * 16)
     specs = [TensorSpec(k, v.shape, v.dtype, init_value=v) for k, v in values.items()]
     specs += [TensorSpec("payload", (padded, WIDTH), torch.float8_e4m3fn),
-              TensorSpec("scales", (padded, WIDTH // MX_GROUP), torch.float8_e8m0fnu)]
+              TensorSpec("scales", (WIDTH // (2 * MX_GROUP), padded), torch.int16)]
     if not prefill:
         specs += [ScalarSpec("active", torch.int32, active, compile_runtime=True),
                   ScalarSpec("start", torch.int32, start, compile_runtime=True),
@@ -345,7 +357,7 @@ def golden_gather_sparse_attention(
     *,
     compressed_keys: int,
     num_tokens: int | None = None,
-    key_tile: int = 128,
+    key_tile: int = 64,
 ) -> torch.Tensor:
     """Attend packed FP8/FP4 cache rows with online BF16 PV and one final sink."""
     from quant import dequantize_mxfp4_cache, dequantize_mxfp8_cache, unpack_quantized_cache
@@ -354,7 +366,7 @@ def golden_gather_sparse_attention(
     heads = sink.numel()
     head_dim = query.shape[-1] if query.ndim == 3 else query.shape[-1] // heads
     q = query[:tokens].reshape(tokens, heads, head_dim)
-    output = torch.empty_like(q, dtype=torch.bfloat16)
+    output = torch.empty_like(q, dtype=torch.float32)
     sources = [(window, window_indices, False)]
     if compressed_keys:
         sources.append((compressed, compressed_indices[:, :compressed_keys], True))
@@ -362,6 +374,7 @@ def golden_gather_sparse_attention(
         token_end = min(token_begin + 128, tokens)
         chunk = q[token_begin:token_end].float()
         maximum = chunk.new_full(chunk.shape[:-1], -1e30)
+        scale_max = maximum
         denominator = torch.zeros_like(maximum)
         numerator = torch.zeros_like(chunk)
         for cache, indices, fp4 in sources:
@@ -383,18 +396,23 @@ def golden_gather_sparse_attention(
                 values = values.bfloat16().float().masked_fill(~valid.unsqueeze(-1), 0)
                 scores = torch.einsum("thd,tkd->thk", chunk, values) * head_dim**-0.5
                 scores = scores.masked_fill(~valid.unsqueeze(1), -1e30)
-                next_maximum = torch.maximum(maximum, scores.amax(dim=-1))
-                correction = torch.exp(maximum - next_maximum)
-                probabilities = torch.exp(scores - next_maximum.unsqueeze(-1))
+                maximum = torch.maximum(maximum, scores.amax(dim=-1))
+                # FlashMLA tracks the running maximum separately from the one used for PV.
+                # Each AIV rescales its 32 heads together when any scaled logit rises by > 6.
+                delta = (maximum - scale_max).unflatten(-1, (-1, 32))
+                rescale = (delta.amax(dim=-1, keepdim=True) > 6).expand_as(delta).flatten(-2)
+                next_scale_max = torch.where(rescale, maximum, scale_max)
+                correction = torch.exp(scale_max - next_scale_max)
+                probabilities = torch.exp(scores - next_scale_max.unsqueeze(-1))
                 probabilities = probabilities.masked_fill(~valid.unsqueeze(1), 0)
                 denominator = denominator * correction + probabilities.sum(dim=-1)
                 weighted = torch.einsum("thk,tkd->thd", probabilities.bfloat16().float(), values)
                 numerator = numerator * correction.unsqueeze(-1) + weighted
-                maximum = next_maximum
-        final_maximum = torch.maximum(maximum, sink.float())
-        correction = torch.exp(maximum - final_maximum)
+                scale_max = next_scale_max
+        final_maximum = torch.maximum(scale_max, sink.float())
+        correction = torch.exp(scale_max - final_maximum)
         denominator = denominator * correction + torch.exp(sink.float() - final_maximum)
-        output[token_begin:token_end] = (numerator * (correction / denominator).unsqueeze(-1)).bfloat16()
+        output[token_begin:token_end] = numerator * (correction / denominator).unsqueeze(-1)
     return output.reshape(query[:tokens].shape)
 
 
@@ -405,7 +423,7 @@ def fused_checks(exact):
 
     def golden(t):
         from qkv_proj_rope import golden_rope_tail
-        from quant import _quantize_mxfp8_activation, encode_e8m0
+        from quant import quantize_mxfp8_upward_e8m0
 
         n = int(t.get("active", t["q"].shape[0]))
         start = int(t.get("start", 0))
@@ -424,14 +442,15 @@ def fused_checks(exact):
         t["payload"].view(torch.uint8).zero_()
         t["scales"].view(torch.uint8).zero_()
         if n:
-            payload, scale = _quantize_mxfp8_activation(value.flatten(1), scale_alg=0)
+            payload, codes = quantize_mxfp8_upward_e8m0(value.flatten(1))
             t["payload"][:n] = payload.reshape(n, -1)
-            t["scales"][:n].view(torch.uint8).copy_(encode_e8m0(scale).reshape(n, LOCAL_H, 4, 4).transpose(1, 2).reshape(n, -1))
+            t["scales"][:, :n].copy_(codes.contiguous().view(torch.int16).T)
 
     def check(actual, expected, *, actual_outputs, **_):
         v = reference["value"]
         n = len(v)
-        if actual[n:].view(torch.uint8).count_nonzero():
+        padding = actual[:, n:] if actual.dtype == torch.int16 else actual[n:].view(torch.uint8)
+        if padding.count_nonzero():
             return False, "padded output is not zero"
         if exact or not n:
             a, b = actual.view(torch.uint8), expected.view(torch.uint8)
@@ -439,17 +458,20 @@ def fused_checks(exact):
             if actual.dtype == torch.float8_e4m3fn:
                 eq |= ((a | b) & 127) == 0
         else:
-            from quant import _ocp_e8m0_codes_from_amax
+            from quant import mxfp8_upward_exponent
+
+            def upward(amax):
+                return (mxfp8_upward_exponent(amax) + 127).to(torch.uint8)
 
             err = 0.003 + 0.03 * v.abs()
-            codes = actual_outputs["scales"][:n].view(torch.uint8).reshape(n, 4, LOCAL_H, 4).transpose(1, 2).reshape(n, -1)
-            if actual.dtype == torch.float8_e8m0fnu:
-                lo = _ocp_e8m0_codes_from_amax((v.abs() - err).clamp_min(0).amax(-1))
-                hi = _ocp_e8m0_codes_from_amax((v.abs() + err).amax(-1))
+            codes = actual_outputs["scales"][:, :n].T.contiguous().view(torch.uint8)
+            if actual.dtype == torch.int16:
+                lo = upward((v.abs() - err).clamp_min(0).amax(-1))
+                hi = upward((v.abs() + err).amax(-1))
                 eq = (codes >= lo) & (codes <= hi)
-                eq &= (v.abs().amax(-1) != 0) | (codes == 0)
+                eq &= (v.abs().amax(-1) != 0) | (codes == 105)
             else:
-                inv = torch.where(codes > 0, torch.exp2(127 - codes.float()), 0).unsqueeze(-1)
+                inv = torch.exp2(127 - codes.float()).unsqueeze(-1)
                 def rounded(x):
                     return (x * inv).clamp(-448, 448).to(torch.float8_e4m3fn).float()
                 a = actual[:n].float().reshape_as(v)

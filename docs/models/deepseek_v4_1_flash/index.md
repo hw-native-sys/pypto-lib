@@ -47,10 +47,16 @@ under the MIT license reproduced in the kernel header.
 
 Q-B passes unrotated BF16 heads. Attention rotates the final 32 interleaved
 pairs once, without another Q RMSNorm. It applies inverse RoPE to the result and
-writes MXFP8 payload and four K128 scale planes directly for O-A. A partially
-populated first compressed block, or a partially populated block of the wider
-draft window, applies an increased maximum before rounding probabilities to BF16.
-Dense blocks keep the deferred rescale policy.
+writes the FP8 payload in head order. For each 32 channels, the UE8M0 scale
+is the smallest power of two at least as large as `max(amax, 1e-4) / 448`.
+Two adjacent codes share one int16, with the lower channel group in the low byte.
+The [Ascend FlashMLA scale layout](https://github.com/deepseek-ai/FlashMLA/blob/bfba1fdfafc28fd9eb9b8e91319033976339940c/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp)
+is physically `[512, align_up(T, 16)]` for 64 heads, or logically
+`[T, 8, 64]` with token stride one in int16 units. O-A loads the scale
+pairs into L1 in MX order and bounds payload loads by the active row count.
+
+All tiles, including partially masked compressed and draft tiles, use
+FlashMLA's deferred softmax rescaling threshold of 6.
 
 Both phases persist KV in the packed layouts below. Decode gathers physical rows directly.
 Prefill follows [DeepInfer's V4.1 KV preparation and sparse attention](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/models/v4_modules/attn.py):
