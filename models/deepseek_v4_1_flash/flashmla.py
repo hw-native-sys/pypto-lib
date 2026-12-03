@@ -21,7 +21,7 @@ from config import (
     WINDOW_CACHE_BYTES,
 )
 from o_proj import (
-    DECODE_O_M_TILE, PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
+    PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
     o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
 )
 from quant import MX_GROUP
@@ -34,7 +34,7 @@ MERGE_ROWS = 16
 MERGE_MAP_ROWS = 32768
 PADDED = pl.dynamic("flashmla_padded")
 PREFILL_KV_ROWS = pl.dynamic("flashmla_kv_rows")
-KERNEL_DIR = Path(__file__).parent / "kernels" / "flashmla"
+KERNEL_DIR = Path(__file__).parent / "kernels"
 FUSED_SOURCE = KERNEL_DIR / "sparse_attention.cpp"
 CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
 INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include",
@@ -156,41 +156,6 @@ def prefill_attention_output(
     )
     return o_proj_b_mxfp8_hc_post(oa_payload, oa_scales, wb, sb, residual, post, mix, output,
                                   PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS)
-
-
-@pl.jit.inline(auto_scope=False)
-def decode_attention_output(
-    query: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ci: pl.Tensor, extra: pl.Tensor, sink: pl.Tensor,
-    cos: pl.Tensor, sin: pl.Tensor, wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
-    residual: pl.Tensor, post: pl.Tensor, mix: pl.Tensor, output: pl.Tensor,
-    active: pl.Scalar[pl.INT32], extra_keys: pl.constexpr,
-):
-    rows = pl.tensor.dim(output, 0)
-    padded = (rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
-    payload = pl.create_tensor([padded, WIDTH], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([padded, WIDTH // MX_GROUP], dtype=pl.FP8E8M0)
-    attend_mxfp8(query, wi, window, ci, extra, sink, cos, sin, payload, scales, active, extra_keys)
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        payload, scales, wa, sa, rows, active, padded,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    o_proj_b_mxfp8_hc_post(
-        oa_payload, oa_scales, wb, sb, residual, post, mix, output,
-        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
-    )
-    return output
-
-
-@pl.jit.inline(auto_scope=False)
-def window_attention_output(
-    q: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-    wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
-    residual: pl.Tensor, post: pl.Tensor, mix: pl.Tensor, output: pl.Tensor,
-    active: pl.Scalar[pl.INT32],
-):
-    """Window-only decode, including the draft window. No compressed rows are read."""
-    return decode_attention_output(q, wi, window, wi, window, sink, cos, sin, wa, sa, wb, sb,
-                                   residual, post, mix, output, active, 0)
 
 
 @pl.jit(auto_scope=False)

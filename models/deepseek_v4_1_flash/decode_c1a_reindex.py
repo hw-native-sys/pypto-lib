@@ -9,7 +9,7 @@
 # ci: no-sim
 """C1A reindex decode attention with HC."""
 
-from quant import packed_cache_compare
+from quant import MX_GROUP, packed_cache_compare
 
 import pypto.language as pl
 
@@ -20,9 +20,16 @@ from config import (
     ORI_BLOCKS_DYN, TABLE_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
 from hc import hc_head_norm, hc_project, hc_sinkhorn
-from decode_indexer import c1a_index, score_reindex
-from qkv_proj_rope import decode_qkv_proj, window_publish
-from flashmla import decode_attention_output
+from decode_indexer import c1a_index_projected, score_reindex
+from qkv_proj_rope import (
+    INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_QKV_ROW_TILE,
+    decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
+)
+from flashmla import attend_mxfp8
+from o_proj import (
+    DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
+    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
+)
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -31,7 +38,6 @@ LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
 D = M.hidden_size
 HEAD_DIM = M.head_dim
 ROPE_DIM = M.qk_rope_head_dim
-Q_LORA = M.q_lora_rank
 O_LORA = M.o_lora_rank
 O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 HC_MULT = M.hc_mult
@@ -52,13 +58,7 @@ def decode_c1a_reindex(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv: pl.Tensor[[NATIVE_INDEXED_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -78,8 +78,6 @@ def decode_c1a_reindex(
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
@@ -93,32 +91,41 @@ def decode_c1a_reindex(
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
-    query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qb_payload, qb_scales = decode_qkv_proj(
-        x_norm, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
-        qr, query, kv_projection, num_tokens,
+    index_query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+    index_query_scale = pl.create_tensor([tokens, INDEX_H * (INDEX_DIM // 32)], dtype=pl.FP8E8M0)
+    index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
+    qkv_rows = (tokens + NATIVE_QKV_ROW_TILE - 1) // NATIVE_QKV_ROW_TILE * NATIVE_QKV_ROW_TILE
+    projected_query = pl.create_tensor([qkv_rows, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
+    qkv_proj(
+        x_norm, kv_norm_weight, wqkv, rope_cos, rope_sin, window_slots,
+        window_cache, num_tokens, qkv_rows, projected_query,
     )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+    c1a_index_projected(
+        x_norm, projected_query, index_weights_proj, rope_cos, rope_sin, num_tokens,
+        index_query, index_query_scale, index_weights,
     )
-    index_query, index_query_scale, index_weights = c1a_index(
-        x_norm, index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin,
-        num_tokens,
-        qb_payload, qb_scales,
-    )
+
     score_reindex(
         index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
         index_block_table, request_ids, compressed_lens, topk_indices, pool_block_ids,
         pool_block_counts, num_tokens,
     )
-    decode_attention_output(
-        query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        x_hc, post_mix, residual_mix, output, num_tokens, INDEX_TOPK,
+
+    output_rows = pl.tensor.dim(output, 0)
+    padded_rows = (output_rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
+    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM // MX_GROUP], dtype=pl.FP8E8M0)
+    attend_mxfp8(
+        projected_query, window_indices, window_cache, topk_indices, compressed_cache,
+        attn_sink, rope_cos, rope_sin, attn_payload, attn_scales, num_tokens, INDEX_TOPK,
+    )
+    oa_payload, oa_scales = o_proj_a_mxfp8(
+        attn_payload, attn_scales, wo_a, wo_a_scale, output_rows, num_tokens, padded_rows,
+        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
+    )
+    o_proj_b_mxfp8_hc_post(
+        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, output,
+        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
     )
     return output
 
@@ -131,13 +138,7 @@ def l2_decode_c1a_reindex(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv: pl.Tensor[[NATIVE_INDEXED_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -157,8 +158,6 @@ def l2_decode_c1a_reindex(
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     pool_block_ids: pl.InOut[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
     pool_block_counts: pl.InOut[pl.Tensor[[T_DYN], pl.INT32]],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
     topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
     output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
@@ -179,9 +178,8 @@ def l2_decode_c1a_reindex(
         x_hc, pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
         attn_norm_weight,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
-        wkv, wkv_scale, kv_norm_weight,
+        wqkv,
+        kv_norm_weight,
         attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         rope_cos, rope_sin,
@@ -190,7 +188,7 @@ def l2_decode_c1a_reindex(
         request_ids, compressed_lens,
         index_cache, index_cache_scale, index_block_table,
         pool_block_ids, pool_block_counts,
-        index_wq_b, index_wq_b_scale, index_weights_proj,
+        index_weights_proj,
         topk_indices,
         output, next_pre_mix,
         num_tokens,
@@ -205,13 +203,7 @@ def l3_decode_c1a_reindex(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0],
+    wqkv: pl.Tensor[[NATIVE_INDEXED_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -231,8 +223,6 @@ def l3_decode_c1a_reindex(
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     pool_block_ids: pl.InOut[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
     pool_block_counts: pl.InOut[pl.Tensor[[T_DYN], pl.INT32]],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16],
     topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
     output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
@@ -251,18 +241,13 @@ def l3_decode_c1a_reindex(
     index_block_table.bind_dynamic(1, TABLE_DYN)
     pool_block_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
     # MX_B_NN scale views.
-    wq_a_scale_r: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale
-    wq_b_scale_r: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale
-    wkv_scale_r: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale
     wo_b_scale_r: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale
-    index_wq_b_scale_r: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN] = index_wq_b_scale
     l2_decode_c1a_reindex(
         x_hc, pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
         attn_norm_weight,
-        wq_a, wq_a_scale_r, q_norm_weight,
-        wq_b, wq_b_scale_r,
-        wkv, wkv_scale_r, kv_norm_weight,
+        wqkv,
+        kv_norm_weight,
         attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale_r,
         rope_cos, rope_sin,
@@ -271,7 +256,7 @@ def l3_decode_c1a_reindex(
         request_ids, compressed_lens,
         index_cache, index_cache_scale, index_block_table,
         pool_block_ids, pool_block_counts,
-        index_wq_b, index_wq_b_scale_r, index_weights_proj,
+        index_weights_proj,
         topk_indices,
         output, next_pre_mix,
         num_tokens,
@@ -280,7 +265,6 @@ def l3_decode_c1a_reindex(
 
 
 if __name__ == "__main__":
-    from functools import partial
     from config import BLOCK_SIZE
     from decode_c1a_full import build_c1a_specs, golden_c1a
     from golden import mapped_pool_ratio_allclose, ratio_allclose, run
@@ -316,17 +300,21 @@ if __name__ == "__main__":
     host = l3_decode_c1a_reindex
     specs = build_c1a_specs(
         "reindex", args.tokens, args.pages, args.requests, args.seed, args.case,
-        start_pos=args.startpos, query_lens=args.query_lens, param_names=host.param_names,
+        start_pos=args.startpos, query_lens=args.query_lens, param_names=decode_qkv_fixture_names(host.param_names, indexed=True),
     )
 
+    specs, replay, replay_dir, reference = prepare_decode_qkv_specs(
+        specs, args, host.param_names,
+        lambda tensors: golden_c1a(tensors, mode="reindex", qa_scale_alg=1), indexed=True,
+    )
     result = run(
         a5_default_runtime="host_build_graph",
         fn=host,
         specs=specs,
-        golden_fn=partial(golden_c1a, mode="reindex"),
+        golden_fn=reference,
         compile_only=args.compile_only,
         save_data=args.save_data,
-        golden_data=args.golden_data,
+        golden_data=replay,
         runtime_dir=args.runtime_dir,
         config=dict(
             backend_type=args.backend_type,

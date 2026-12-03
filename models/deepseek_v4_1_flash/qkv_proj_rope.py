@@ -11,6 +11,10 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import pypto.language as pl
 import torch
 
@@ -32,6 +36,23 @@ D = M.hidden_size
 HEAD_DIM = M.head_dim
 ROPE_DIM = M.qk_rope_head_dim
 Q_LORA = M.q_lora_rank
+
+QUERY_WIDTH = LOCAL_H * HEAD_DIM
+INDEX_QUERY_WIDTH = M.index_n_heads * M.index_head_dim
+QKV_WIDTH = Q_LORA + HEAD_DIM
+
+NATIVE_QKV_ROW_TILE = 16
+NATIVE_CORES = 32
+NATIVE_WEIGHT_BYTES = QKV_WIDTH * (D + D // 32) + QUERY_WIDTH * (Q_LORA + Q_LORA // 32) + 2 * Q_LORA
+NATIVE_INDEXED_WEIGHT_BYTES = NATIVE_WEIGHT_BYTES + INDEX_QUERY_WIDTH * (Q_LORA + Q_LORA // 32)
+
+KERNELS = Path(__file__).parent / "kernels"
+CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+QKV_PROJ_SOURCE = KERNELS / "qkv.cpp"
+
+INCLUDE_CANDIDATES = (KERNELS, CANN / "asc", CANN / "asc/include", CANN / "asc/include/basic_api", CANN / "include")
+INCLUDES = tuple(path for path in INCLUDE_CANDIDATES if path.is_dir())
+
 
 # tiling
 Q_B_N_TILE = 256
@@ -1906,6 +1927,60 @@ def qkv_test(
     return query_latent, query, kv_projection
 
 
+@pl.jit.extern(core_type="aiv", source=QKV_PROJ_SOURCE, include_dirs=INCLUDES)
+def _qkv_proj_prepare(
+    scales: pl.Tensor, native_scales: pl.Out[pl.Tensor],
+    cos: pl.Tensor, sin: pl.Tensor, angles: pl.Out[pl.Tensor], rows: pl.Out[pl.Tensor],
+    slots: pl.Tensor, native_slots: pl.Out[pl.Tensor], active: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    ...
+
+
+@pl.jit.extern(core_type="mixed", aic_source=QKV_PROJ_SOURCE,
+               aiv_source=QKV_PROJ_SOURCE, dual_aiv_dispatch=True, include_dirs=INCLUDES)
+def _qkv_proj(
+    x: pl.Tensor, scales: pl.Tensor, weights: pl.Tensor, kv_norm: pl.Tensor,
+    angles: pl.Tensor, rows: pl.Tensor, native_slots: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor],
+    qkv: pl.Out[pl.Tensor], qa: pl.Out[pl.Tensor], qa_scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+) -> pl.Tensor:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def qkv_proj(
+    normalized: pl.Tensor, kv_norm: pl.Tensor,
+    wqkv: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor], num_tokens: pl.Scalar[pl.INT32],
+    padded: pl.Scalar[pl.INDEX], query: pl.Out[pl.Tensor],
+):
+    """Project unrotated Q for FlashMLA and publish active window-cache rows."""
+    tokens = pl.tensor.dim(normalized, 0)
+    active = pl.max(0, pl.min(tokens, pl.cast(num_tokens, pl.INDEX)))
+    payload, scales, _ = qkv_quant(normalized, num_tokens, row_tile=NATIVE_QKV_ROW_TILE)
+    native_scales = pl.create_tensor([D // 64, padded], dtype=pl.INT16)
+    angles = pl.create_tensor([padded, ROPE_DIM], dtype=pl.FP32)
+    rows = pl.create_tensor([padded], dtype=pl.INT32)
+    native_slots = pl.create_tensor([padded], dtype=pl.INT32)
+    available_aivs = pl.system.available_aiv_count()
+    prepare_workers = pl.min(padded // NATIVE_QKV_ROW_TILE, available_aivs)
+    with pl.spmd(prepare_workers, name_hint="qkv_proj_prepare"):
+        _qkv_proj_prepare(scales, native_scales, cos, sin, angles, rows, slots, native_slots, active)
+
+    qkv = pl.create_tensor([padded, QKV_WIDTH], dtype=pl.BF16)
+    qa = pl.create_tensor([padded, Q_LORA], dtype=pl.FP8E4M3FN)
+    qa_scales = pl.create_tensor([padded, Q_LORA // 64], dtype=pl.INT16)
+
+    clusters = pl.system.available_cluster_count()
+    workers = pl.min(NATIVE_CORES, pl.min(clusters, available_aivs // 2))
+    with pl.spmd(workers, sync_start=True, name_hint="qkv_proj"):
+        _qkv_proj(
+            payload, native_scales, wqkv, kv_norm, angles, rows, native_slots,
+            window_cache, qkv, qa, qa_scales, query,
+        )
+    return query
+
+
 def golden_rope_interleave(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -1960,6 +2035,7 @@ def golden_qkv_proj_rope(
     sin: torch.Tensor,
     *,
     sequential_query: bool = False,
+    qa_scale_alg: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Project normalized query latent and shared KV, then rotate their RoPE tails."""
     from quant import unpack_fp8_nz
@@ -1971,10 +2047,10 @@ def golden_qkv_proj_rope(
     if wkv.dtype == torch.float8_e4m3fn:
         wkv = unpack_fp8_nz(wkv)
 
-    def project(value, weight, scale):
+    def project(value, weight, scale, *, scale_alg=0):
         if sequential_query and scale is not None:
-            return golden_gemm_bf16_via_mxfp8_to_bf16_sequential(value, weight, scale)
-        return golden_mxfp8_linear_grouped_sum(value, weight, scale)
+            return golden_gemm_bf16_via_mxfp8_to_bf16_sequential(value, weight, scale, scale_alg=scale_alg)
+        return golden_mxfp8_linear_grouped_sum(value, weight, scale, scale_alg=scale_alg)
 
     if wq_a_scale is not None:
         projected = golden_gemm_bf16_via_mxfp8_to_bf16_sequential(x, wq_a, wq_a_scale)
@@ -1983,7 +2059,7 @@ def golden_qkv_proj_rope(
     qr = golden_rms_norm(projected, q_norm_weight)
     head_dim = wkv.shape[-1]
     num_heads = wq_b.shape[-1] // head_dim
-    q = project(qr, wq_b, wq_b_scale).unflatten(-1, (num_heads, head_dim))
+    q = project(qr, wq_b, wq_b_scale, scale_alg=qa_scale_alg).unflatten(-1, (num_heads, head_dim))
     kv = golden_rms_norm(project(x, wkv, wkv_scale), kv_norm_weight)
     q = golden_rope_tail(q, cos, sin)
     kv = golden_rope_tail(kv, cos, sin)
@@ -2072,6 +2148,209 @@ def compare_qkv_output(actual, expected, *, inputs, **kwargs):
     passed, detail = compare(actual, expected, inputs=inputs, **kwargs)
     tail_ok = torch.equal(actual[active:], expected[active:])
     return passed and tail_ok, f"{detail}; inactive canary preserved={tail_ok}"
+
+
+
+def pack_qkv_proj_weights(
+    wq_a, wq_a_scale, wq_b, wq_b_scale, wkv, wkv_scale, q_norm_weight,
+    index_wq_b=None, index_wq_b_scale=None,
+):
+    """Pack one layer of E4M3 weights, INT16 E8M0 pairs and BF16 gamma."""
+    from quant import unpack_fp8_nz, unpack_mx_b_scale
+
+    def weight_bytes(weight):
+        return unpack_fp8_nz(weight).transpose(0, 1).contiguous().view(torch.uint8)
+
+    def scale_bytes(scale):
+        logical = unpack_mx_b_scale(scale.view(torch.uint8))
+        return torch.stack((logical[::2], logical[1::2]), dim=-1)
+
+    down = torch.cat((weight_bytes(wq_a), weight_bytes(wkv)))
+    down_scale = torch.cat((scale_bytes(wq_a_scale), scale_bytes(wkv_scale)), dim=1)
+    gamma = (q_norm_weight * 0.5).contiguous().view(torch.uint8)
+    up = weight_bytes(wq_b)
+    up_scale = scale_bytes(wq_b_scale)
+    if index_wq_b is not None:
+        up = torch.cat((up, weight_bytes(index_wq_b)))
+        up_scale = torch.cat((up_scale, scale_bytes(index_wq_b_scale)), dim=1)
+    parts = (down, down_scale, up, up_scale, gamma)
+    return torch.cat(tuple(part.flatten() for part in parts))
+
+
+
+def zero_qkv_proj_weights(shape):
+    """Initialize a packed zero-weight bank with unit MX scales."""
+    width = shape[-1]
+    up_width = QUERY_WIDTH + (INDEX_QUERY_WIDTH if width == NATIVE_INDEXED_WEIGHT_BYTES else 0)
+    if width not in (NATIVE_WEIGHT_BYTES, NATIVE_INDEXED_WEIGHT_BYTES):
+        raise ValueError("Invalid packed QKV width")
+    down_end = QKV_WIDTH * D
+    down_scale_end = down_end + QKV_WIDTH * (D // 32)
+    up_end = down_scale_end + up_width * Q_LORA
+    packed = torch.zeros(shape, dtype=torch.uint8)
+    packed[..., down_end:down_scale_end] = 127
+    packed[..., up_end:up_end + up_width * (Q_LORA // 32)] = 127
+    return packed
+
+
+def unpack_qkv_proj_weights(packed):
+    """Recover one layer's NZ weights and B-NN scales for the Torch golden."""
+    from quant import pack_fp8_nz, pack_mx_b_scale
+
+    if packed.ndim != 1 or packed.dtype != torch.uint8:
+        raise ValueError("Expected one packed uint8 QKV row")
+    width = packed.numel()
+    if width not in (NATIVE_WEIGHT_BYTES, NATIVE_INDEXED_WEIGHT_BYTES):
+        raise ValueError("Invalid packed QKV width")
+    up_width = QUERY_WIDTH + (INDEX_QUERY_WIDTH if width == NATIVE_INDEXED_WEIGHT_BYTES else 0)
+    down, down_scale, up, up_scale, gamma = packed.split((
+        QKV_WIDTH * D, QKV_WIDTH * (D // 32),
+        up_width * Q_LORA, up_width * (Q_LORA // 32), 2 * Q_LORA,
+    ))
+
+    def weight_layout(value):
+        return pack_fp8_nz(value.transpose(0, 1).contiguous().view(torch.float8_e4m3fn))
+
+    def scale_layout(value):
+        logical = value.transpose(1, 2).reshape(-1, value.shape[1])
+        return pack_mx_b_scale(logical.contiguous()).view(torch.float8_e8m0fnu)
+
+    down = down.reshape(QKV_WIDTH, D)
+    down_scale = down_scale.reshape(D // 64, QKV_WIDTH, 2)
+    up = up.reshape(up_width, Q_LORA)
+    up_scale = up_scale.reshape(Q_LORA // 64, up_width, 2)
+    weights = {
+        "wq_a": weight_layout(down[:Q_LORA]), "wq_a_scale": scale_layout(down_scale[:, :Q_LORA]),
+        "wkv": weight_layout(down[Q_LORA:]), "wkv_scale": scale_layout(down_scale[:, Q_LORA:]),
+        "wq_b": weight_layout(up[:QUERY_WIDTH]), "wq_b_scale": scale_layout(up_scale[:, :QUERY_WIDTH]),
+        "q_norm_weight": gamma.view(torch.bfloat16) * 2,
+    }
+    if width == NATIVE_INDEXED_WEIGHT_BYTES:
+        weights["index_wq_b"] = weight_layout(up[QUERY_WIDTH:])
+        weights["index_wq_b_scale"] = scale_layout(up_scale[:, QUERY_WIDTH:])
+    return weights
+
+
+QKV_UNPACKED_INPUTS = ("wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale", "wkv", "wkv_scale")
+
+
+def pack_qkv_proj_banks(weights, *, index_source_layer_ids=()):
+    """Pack rank-stacked decode weights in ordinary layer order and index-source order."""
+    index_layers = tuple(index_source_layer_ids)
+    ranks, layers = weights["wq_a"].shape[:2]
+    ordinary_layers = [0] if layers == 1 else [layer for layer in range(layers) if layer not in index_layers]
+    base_weights = {name: weights[name] for name in QKV_UNPACKED_INPUTS}
+    base_weights["q_norm_weight"] = weights["q_norm_weight"].reshape(ranks, layers, Q_LORA)
+    base_weights["wq_a_scale"] = weights["wq_a_scale"].reshape(ranks, layers, D // 32, Q_LORA)
+    base_weights["wkv_scale"] = weights["wkv_scale"].reshape(ranks, layers, D // 32, HEAD_DIM)
+    base_weights["wq_b_scale"] = weights["wq_b_scale"].reshape(ranks, layers, Q_LORA // 32, QUERY_WIDTH)
+    device = weights["wq_a"].device
+    ordinary = torch.empty((ranks, len(ordinary_layers), NATIVE_WEIGHT_BYTES), dtype=torch.uint8, device=device)
+    banks = {"wqkv": ordinary}
+    if index_layers:
+        indexed = torch.empty((ranks, len(index_layers), NATIVE_INDEXED_WEIGHT_BYTES), dtype=torch.uint8, device=device)
+        index_scale = weights["index_wq_b_scale"].reshape(ranks, len(index_layers), Q_LORA // 32, INDEX_QUERY_WIDTH)
+        banks["wqkv_indexed"] = indexed
+    for rank in range(ranks):
+        for dest, layer in enumerate(ordinary_layers):
+            layer_weights = {name: tensor[rank, layer] for name, tensor in base_weights.items()}
+            ordinary[rank, dest].copy_(pack_qkv_proj_weights(**layer_weights))
+        for source, layer in enumerate(index_layers):
+            layer_weights = {name: tensor[rank, layer % layers] for name, tensor in base_weights.items()}
+            indexed[rank, source].copy_(pack_qkv_proj_weights(
+                **layer_weights, index_wq_b=weights["index_wq_b"][rank, source],
+                index_wq_b_scale=index_scale[rank, source],
+            ))
+    return banks
+
+
+def decode_qkv_fixture_names(param_names, *, indexed=False, keep_unpacked=False):
+    """List original fixture operands and output buffers for the Torch reference."""
+    original = QKV_UNPACKED_INPUTS + (("index_wq_b", "index_wq_b_scale") if indexed else ())
+    names = [name for name in param_names if name != "wqkv"]
+    return names if keep_unpacked else names + list(original)
+
+
+def prepare_decode_qkv_specs(specs, args, param_names, golden_fn, *, indexed=False, keep_unpacked=False):
+    """Prepare the native dispatch ABI and retain original weights for the golden."""
+    from golden import ScalarSpec, TensorSpec
+
+    source = Path(args.golden_data).resolve() if args.golden_data else None
+    weight_names = QKV_UNPACKED_INPUTS + (("index_wq_b", "index_wq_b_scale") if indexed else ())
+    weight_bytes = NATIVE_INDEXED_WEIGHT_BYTES if indexed else NATIVE_WEIGHT_BYTES
+    reference_weights = {}
+    if source is not None:
+        specs = []
+        for name in param_names:
+            if name == "wqkv":
+                continue
+            if name == "num_tokens":
+                specs.append(ScalarSpec(name, torch.int32, args.tokens))
+                continue
+            path = source / "in" / f"{name}.pt"
+            if not path.is_file():
+                path = source / "out" / f"{name}.pt"
+            value = torch.load(path, mmap=True, weights_only=True)
+            specs.append(TensorSpec(name, list(value.shape), value.dtype))
+    elif not args.compile_only:
+        reference_weights = {
+            spec.name: spec.create_tensor() for spec in specs if spec.name in weight_names
+        }
+    if not keep_unpacked:
+        specs = [spec for spec in specs if spec.name not in weight_names]
+    elif reference_weights:
+        for spec in specs:
+            if spec.name in reference_weights:
+                spec.init_value = reference_weights[spec.name]
+
+    packed = None
+    packed_path = None
+    if source is not None:
+        packed_path = next(
+            (source / "in" / name for name in ("wqkv.pt", "packed_qkv.pt") if (source / "in" / name).is_file()), None,
+        )
+    if not args.compile_only:
+        if source is None:
+            weights = reference_weights
+        elif packed_path is not None:
+            packed = torch.load(packed_path, mmap=True, weights_only=True)
+        else:
+            weights = {
+                name: torch.load(source / "in" / f"{name}.pt", mmap=True, weights_only=True)
+                for name in weight_names
+            }
+        if packed is None:
+            packed = pack_qkv_proj_weights(
+                weights["wq_a"], weights["wq_a_scale"], weights["wq_b"], weights["wq_b_scale"],
+                weights["wkv"], weights["wkv_scale"], weights["q_norm_weight"],
+                weights.get("index_wq_b"), weights.get("index_wq_b_scale"),
+            )
+        if packed.shape != (weight_bytes,) or packed.dtype != torch.uint8:
+            raise ValueError("wqkv does not match the V4.1 QKV weight ABI")
+
+    by_name = {spec.name: spec for spec in specs}
+    by_name["wqkv"] = TensorSpec("wqkv", [weight_bytes], torch.uint8, init_value=packed)
+    specs = [by_name[name] for name in param_names]
+
+    def reference(tensors):
+        tensors.update(reference_weights)
+        golden_fn(tensors)
+
+    if source is None or packed is None or (source / "in" / "wqkv.pt").is_file():
+        return specs, source, None, reference
+    replay_dir = TemporaryDirectory(prefix="decode-qkv-replay-")
+    replay = Path(replay_dir.name)
+    # The packed input is added beside links so the original replay stays immutable.
+    (replay / "in").mkdir()
+    for tensor_path in (source / "in").glob("*.pt"):
+        (replay / "in" / tensor_path.name).symlink_to(tensor_path)
+    if (source / "out").is_dir():
+        (replay / "out").symlink_to(source / "out", target_is_directory=True)
+    if packed_path is None:
+        torch.save(packed, replay / "in" / "wqkv.pt")
+    else:
+        (replay / "in" / "wqkv.pt").symlink_to(packed_path)
+    return specs, replay, replay_dir, reference
 
 
 if __name__ == "__main__":

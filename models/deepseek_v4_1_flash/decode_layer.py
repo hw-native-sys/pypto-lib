@@ -30,6 +30,10 @@ from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
+from qkv_proj_rope import (
+    NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, QKV_UNPACKED_INPUTS,
+    pack_qkv_proj_weights, unpack_qkv_proj_weights,
+)
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 from decode_moe import (
     moe, EP_SIZE, N_EXPERTS, N_LOCAL_EXPERTS, MOE_WORKSPACE_BYTES,
@@ -57,6 +61,9 @@ MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
 
 
+WQKV_BYTES = pl.dynamic("decode_wqkv_bytes")
+
+
 @pl.jit
 def l2_decode_layer(
     x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
@@ -65,13 +72,7 @@ def l2_decode_layer(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv: pl.Tensor[[WQKV_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -103,8 +104,6 @@ def l2_decode_layer(
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
     topk_indices: pl.InOut[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
     pool_block_ids: pl.InOut[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
@@ -155,14 +154,15 @@ def l2_decode_layer(
     x_mixed.bind_dynamic(0, T_DYN)
     x_next.bind_dynamic(0, T_DYN)
 
+    wqkv.bind_dynamic(0, WQKV_BYTES)
+
     if layer_id < 2:
         decode_swa(
             x_hc, incoming_pre_mix,
             hc_attn_fn, hc_attn_scale, hc_attn_base,
             attn_norm_weight,
-            wq_a, wq_a_scale, q_norm_weight,
-            wq_b, wq_b_scale,
-            wkv, wkv_scale, kv_norm_weight,
+            wqkv[:NATIVE_WEIGHT_BYTES],
+            kv_norm_weight,
             attn_sink,
             wo_a, wo_a_scale, wo_b, wo_b_scale,
             rope_cos, rope_sin,
@@ -177,9 +177,8 @@ def l2_decode_layer(
                 x_hc, incoming_pre_mix,
                 hc_attn_fn, hc_attn_scale, hc_attn_base,
                 attn_norm_weight,
-                wq_a, wq_a_scale, q_norm_weight,
-                wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight,
+                wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
+                kv_norm_weight,
                 attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 rope_cos, rope_sin,
@@ -195,7 +194,7 @@ def l2_decode_layer(
                 compressor_norm_weight,
                 compressed_slots,
                 index_wk, index_norm_weight,
-                index_wq_b, index_wq_b_scale, index_weights_proj,
+                index_weights_proj,
                 topk_indices,
                 attention_hidden, attention_pre_mix,
                 attention_num_tokens,
@@ -205,9 +204,8 @@ def l2_decode_layer(
                 x_hc, incoming_pre_mix,
                 hc_attn_fn, hc_attn_scale, hc_attn_base,
                 attn_norm_weight,
-                wq_a, wq_a_scale, q_norm_weight,
-                wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight,
+                wqkv[:NATIVE_WEIGHT_BYTES],
+                kv_norm_weight,
                 attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 rope_cos, rope_sin,
@@ -222,9 +220,8 @@ def l2_decode_layer(
             x_hc, incoming_pre_mix,
             hc_attn_fn, hc_attn_scale, hc_attn_base,
             attn_norm_weight,
-            wq_a, wq_a_scale, q_norm_weight,
-            wq_b, wq_b_scale,
-            wkv, wkv_scale, kv_norm_weight,
+            wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
+            kv_norm_weight,
             attn_sink,
             wo_a, wo_a_scale, wo_b, wo_b_scale,
             rope_cos, rope_sin,
@@ -237,7 +234,7 @@ def l2_decode_layer(
             compressor_norm_weight,
             compressed_slots,
             index_wk, index_norm_weight,
-            index_wq_b, index_wq_b_scale, index_weights_proj,
+            index_weights_proj,
             topk_indices, pool_block_ids, pool_block_counts,
             attention_hidden, attention_pre_mix,
             attention_num_tokens,
@@ -247,9 +244,8 @@ def l2_decode_layer(
             x_hc, incoming_pre_mix,
             hc_attn_fn, hc_attn_scale, hc_attn_base,
             attn_norm_weight,
-            wq_a, wq_a_scale, q_norm_weight,
-            wq_b, wq_b_scale,
-            wkv, wkv_scale, kv_norm_weight,
+            wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
+            kv_norm_weight,
             attn_sink,
             wo_a, wo_a_scale, wo_b, wo_b_scale,
             rope_cos, rope_sin,
@@ -258,7 +254,7 @@ def l2_decode_layer(
             request_ids, compressed_lens,
             index_cache, index_cache_scale, index_block_table,
             pool_block_ids, pool_block_counts,
-            index_wq_b, index_wq_b_scale, index_weights_proj,
+            index_weights_proj,
             topk_indices,
             attention_hidden, attention_pre_mix,
             attention_num_tokens,
@@ -268,9 +264,8 @@ def l2_decode_layer(
             x_hc, incoming_pre_mix,
             hc_attn_fn, hc_attn_scale, hc_attn_base,
             attn_norm_weight,
-            wq_a, wq_a_scale, q_norm_weight,
-            wq_b, wq_b_scale,
-            wkv, wkv_scale, kv_norm_weight,
+            wqkv[:NATIVE_WEIGHT_BYTES],
+            kv_norm_weight,
             attn_sink,
             wo_a, wo_a_scale, wo_b, wo_b_scale,
             rope_cos, rope_sin,
@@ -308,13 +303,7 @@ def l3_decode_layer(
     hc_attn_scale: pl.Tensor[[EP_SIZE, 3], pl.FP32],
     hc_attn_base: pl.Tensor[[EP_SIZE, MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
-    wq_a: pl.Tensor[[EP_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, Q_LORA], pl.FP8E8M0],
-    q_norm_weight: pl.Tensor[[EP_SIZE, Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[EP_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[EP_SIZE, Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[EP_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, HEAD_DIM], pl.FP8E8M0],
+    wqkv: pl.Tensor[[EP_SIZE, WQKV_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[EP_SIZE, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[EP_SIZE, LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -346,8 +335,6 @@ def l3_decode_layer(
     compressed_slots: pl.Tensor[[EP_SIZE, T_DYN], pl.INT64],
     index_wk: pl.Tensor[[EP_SIZE, HEAD_DIM, INDEX_DIM], pl.BF16],
     index_norm_weight: pl.Tensor[[EP_SIZE, INDEX_DIM], pl.BF16],
-    index_wq_b: pl.Tensor[[EP_SIZE, Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[EP_SIZE, Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], pl.FP8E8M0],
     index_weights_proj: pl.Tensor[[EP_SIZE, D, INDEX_H], pl.BF16],
     topk_indices: pl.InOut[pl.Tensor[[EP_SIZE, T_DYN, INDEX_TOPK], pl.INT32]],
     pool_block_ids: pl.InOut[pl.Tensor[[EP_SIZE, T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
@@ -382,6 +369,7 @@ def l3_decode_layer(
     moe_epoch: pl.Scalar[pl.INT32],
 ):
     """Launch one complete decode Block on the EP world."""
+    wqkv.bind_dynamic(1, WQKV_BYTES)
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
     compressed_cache.bind_dynamic(1, CMP_BLOCKS_DYN)
     compressed_cache.bind_dynamic(2, CACHE_ROWS_DYN)
@@ -395,11 +383,7 @@ def l3_decode_layer(
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        wq_a_scale_rank: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
-        wq_b_scale_rank: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
-        wkv_scale_rank: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
         wo_b_scale_rank: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
-        index_wq_b_scale_rank: pl.Tensor[[Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN] = index_wq_b_scale[rank]
         routed_w1_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w1_scale[rank]
         routed_w2_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN] = routed_w2_scale[rank]
         routed_w3_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w3_scale[rank]
@@ -410,12 +394,7 @@ def l3_decode_layer(
             x_hc[rank], incoming_pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
             attn_norm_weight[rank],
-            wq_a[rank],
-            wq_a_scale_rank,
-            q_norm_weight[rank],
-            wq_b[rank], wq_b_scale_rank,
-            wkv[rank],
-            wkv_scale_rank,
+            wqkv[rank],
             kv_norm_weight[rank],
             attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale_rank,
@@ -432,7 +411,7 @@ def l3_decode_layer(
             compressor_norm_weight[rank],
             compressed_slots[rank],
             index_wk[rank], index_norm_weight[rank],
-            index_wq_b[rank], index_wq_b_scale_rank, index_weights_proj[rank],
+            index_weights_proj[rank],
             topk_indices[rank], pool_block_ids[rank], pool_block_counts[rank], compressed_indices[rank],
             attention_hidden[rank], attention_pre_mix[rank],
             hc_ffn_fn[rank], hc_ffn_scale[rank], hc_ffn_base[rank],
@@ -652,7 +631,7 @@ def golden_decode_layer(
             attention_tensors[name] = None
     else:
         golden = golden_c1a if layer.compression_ratio == 1 else golden_c2a
-        golden(attention_tensors, mode=layer.mode)
+        golden(attention_tensors, mode=layer.mode, qa_scale_alg=1)
     head_dim = attention_inputs["kv_norm_weight"].numel()
     attention_tensors["window_cache"], attention_tensors["window_cache_scale"] = unpack_quantized_cache(
         attention_tensors["window_cache"], False, head_dim=head_dim,
@@ -719,7 +698,7 @@ def _fixture_extent(dim):
     return 1
 
 
-def build_tensor_specs(layer_id=0, seed=0):
+def build_tensor_specs(layer_id=0, seed=0, *, initialize=True):
     """Build an L3 SWA decode block fixture with HC and EP MoE."""
     if decode_layer_kind(layer_id) != DecodeLayerKind.SWA:
         raise ValueError("the complete-layer fixture currently supports SWA layers 0 and 1")
@@ -741,11 +720,21 @@ def build_tensor_specs(layer_id=0, seed=0):
         {spec.name: spec for spec in decode_swa.build_swa_specs(SimpleNamespace(**dict(vars(args), seed=seed + rank)))}
         for rank in range(EP_SIZE)
     ]
-    by_name = {}
+    def wqkv_init():
+        return torch.stack([
+            pack_qkv_proj_weights(**{name: rank[name].create_tensor() for name in QKV_UNPACKED_INPUTS})
+            for rank in rank_specs
+        ])
+
+    by_name = {
+        "wqkv": TensorSpec(
+            "wqkv", [EP_SIZE, NATIVE_WEIGHT_BYTES], torch.uint8, init_value=wqkv_init, resident="stacked",
+        ),
+    }
     attention_outputs = { "attention_hidden", "attention_pre_mix", "num_tokens"}
     boundary_inputs = {"x_hc", "incoming_pre_mix", "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_weight"}
     for name, spec in rank_specs[0].items():
-        if not isinstance(spec, TensorSpec) or name in attention_outputs:
+        if not isinstance(spec, TensorSpec) or name in attention_outputs or name in QKV_UNPACKED_INPUTS:
             continue
         sources = [spec] * EP_SIZE if name in boundary_inputs else [rank[name] for rank in rank_specs]
 
@@ -759,7 +748,7 @@ def build_tensor_specs(layer_id=0, seed=0):
         "norm_weight": "ffn_norm_weight",
         "num_tokens": "moe_num_tokens",
     }
-    for spec in build_moe_specs(_fixture_moe_counts()):
+    for spec in build_moe_specs(_fixture_moe_counts(), initialize=initialize):
         if not isinstance(spec, TensorSpec) or spec.name in {"x_hc", "pre_mix"}:
             continue
         name = moe_aliases.get(spec.name, spec.name)
@@ -842,6 +831,7 @@ def golden_l3_decode_layer(tensors):
                 group[name] = value[group_base]
             else:
                 group[name] = value
+        group.update(unpack_qkv_proj_weights(group["wqkv"]))
         group["attention_hidden"] = attention_hidden[group_base]
         group["attention_pre_mix"] = attention_pre_mix[group_base]
         group["num_tokens"] = global_tokens
@@ -1116,7 +1106,7 @@ if __name__ == "__main__":
     devices = [int(device) for device in args.device.split(",") if device]
     if len(devices) != EP_SIZE:
         parser.error(f"need exactly {EP_SIZE} devices, got {devices}")
-    specs = build_tensor_specs(args.layer_id, args.seed)
+    specs = build_tensor_specs(args.layer_id, args.seed, initialize=not (args.compile_only or args.golden_data))
     counts = _fixture_moe_counts()
     exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
     result = run(
