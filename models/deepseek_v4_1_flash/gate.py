@@ -464,7 +464,8 @@ def _gate_project(
     column_tiles = (n_experts + n_tile - 1) // n_tile
     logits = pl.create_tensor([T_PAD, column_tiles * n_tile], dtype=pl.FP32)
     tasks = row_tiles * column_tiles
-    workers = pl.max(1, pl.min(column_tiles, pl.system.available_cluster_count()))
+    max_tasks = (T_PAD // GATE_M_TILE) * column_tiles
+    workers = pl.max(1, pl.min(max_tasks, pl.system.available_cluster_count()))
     with pl.spmd(workers, name_hint="gate_project"):
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, tasks, pl.tile.get_block_num()):
