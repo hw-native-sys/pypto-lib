@@ -375,7 +375,7 @@ def copy_index_metadata(matrix: pl.Tensor):
 
 @pl.jit.inline(auto_scope=False)
 def score_metadata_range(metadata: pl.Tensor):
-    """Combine adjacent partitions when a device has fewer than 32 MIX clusters."""
+    """Map each block to its interval of the 32 score partitions."""
     worker = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
     first = worker * 32 // workers
@@ -1115,10 +1115,6 @@ def _score_short_cube(
     query_rows = pl.tensor.dim(query, 0) * INDEX_H
     packed_query = pl.tensor.view(query, [query_rows, INDEX_DIM // 2])
     query_scales = pl.tensor.view(query_scale, [query_rows, _SCALE_COUNT], layout=pl.MX_A_ND)
-    worker = pl.tile.get_block_idx()
-    if worker >= 32:
-        active = pl.cast(0, pl.INT32)
-        worker = pl.cast(31, pl.INDEX)
     run_begin, first_split, end_run, end_split = score_metadata_range(metadata)
     max_visible = pl.tensor.dim(table, 1) * page_rows
     request_count = pl.tensor.dim(table, 0)
@@ -1521,14 +1517,10 @@ def _score_dense_vector(
     pl.system.set_intra_block(3, pipe=pl.PipeType.V)
     pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
     selector = pl.tile.get_block_idx() * 2 + lane
-    worker = pl.min(pl.tile.get_block_idx(), 31)
-    score_active = active
-    if pl.tile.get_block_idx() >= 32:
-        score_active = pl.cast(0, pl.INT32)
     run_begin, first_split, end_run, end_split = score_metadata_range(metadata)
     max_visible = pl.tensor.dim(table, 1) * page_rows
     request_count = pl.tensor.dim(table, 0)
-    while run_begin < score_active and run_begin <= end_run:
+    while run_begin < active and run_begin <= end_run:
         request = pl.read(request_ids, [run_begin])
         run_end = run_begin
         visible = pl.cast(0, pl.INDEX)
@@ -3355,7 +3347,7 @@ def _score_short_routes(
     workers = pl.min(32, pl.system.available_cluster_count())
     if active > 1:
         dense_scores = pl.create_tensor([tokens, width], dtype=pl.UINT16)
-        with pl.spmd(workers, name_hint="dense_score_and_topk", sync_start=True,
+        with pl.spmd(pl.system.available_cluster_count(), name_hint="dense_score_and_topk", sync_start=True,
                      deps=[route_ready]):
             dense_output = _score_dense_group(query, query_scale, weights, keys, scales, table, ids, lengths, metadata,
                                               dense_scores, active, route, 1, dense_target)
@@ -3407,7 +3399,7 @@ def _score_long_routes(
     ring_keys = pl.create_tensor([32 * 2 * _REINDEX_PANEL_BLOCKS, 512], dtype=pl.UINT8)
     ring_scales = pl.create_tensor([32 * 2 * _REINDEX_PANEL_BLOCKS, 32], dtype=pl.FP8E8M0)
     ranks = pl.create_tensor([tokens, _REINDEX_POOL_ROWS], dtype=pl.UINT16)
-    with pl.spmd(workers, name_hint="sparse_gather_score_topk", sync_start=True,
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="sparse_gather_score_topk", sync_start=True,
                  deps=[route_ready, gather_ready, ranges_ready]):
         selected = _preplanned_score_group(query, query_scale, weights, keys, scales, table, ids, lengths,
                                            pool_ids, counts, ranks, mapping, ring_keys, ring_scales, panels,
@@ -3440,7 +3432,7 @@ def _score_generic_layout(
     ring_keys = pl.create_tensor([32 * 2 * _REINDEX_PANEL_BLOCKS, 512], dtype=pl.UINT8)
     ring_scales = pl.create_tensor([32 * 2 * _REINDEX_PANEL_BLOCKS, 32], dtype=pl.FP8E8M0)
     ranks = pl.create_tensor([tokens, _REINDEX_POOL_ROWS], dtype=pl.UINT16)
-    with pl.spmd(workers, name_hint="reindex_layout_score_topk", sync_start=True,
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="reindex_layout_score_topk", sync_start=True,
                  deps=[gather_ready, ranges_ready]):
         _preplanned_score_group(query, query_scale, weights, packed_keys, packed_scales, table, ids, lengths,
                                 pool_ids, counts, ranks, mapping, ring_keys, ring_scales, panels,

@@ -30,7 +30,7 @@ operator define its executable storage and layout contracts.
 | Hyper-connections | 4 streams; persistent hidden state is FP32 |
 | Context ceiling | 1,048,576 positions, with 128-token cache pages |
 | Engram | At layers 1 and 14, prefill and decode use hash IDs to fetch FP8 embedding rows and their E8M0 scales from the owning rank's host-memory shards, then dequantize the rows on device. |
-| DSpark | 5 speculative tokens plus one verification row per request. The per-rank decode capacity is 12 requests, or 72 local verification rows. |
+| DSpark | 5 speculative tokens plus one verification row per request. The default per-rank decode capacity is 12 requests, or 72 local verification rows. |
 
 Quantized projection paths use MXFP8 weights and activations; routed expert
 weights use packed MXFP4. Scale tensors use the owning operator's MX layout.
@@ -158,7 +158,21 @@ draft KV. Use `l3_prefill_fwd` for target-only prefill. Before the first
 
 The DSpark decode fixture defaults to one request per rank. Use
 `--active-requests 12 --start-pos 8192` for 72 verification rows per rank with
-an 8K prefix.
+an 8K prefix. Set `DECODE_BATCH` in `config.py` before compiling for a
+different per-rank capacity and use the same value when replaying the
+artifact. For example, `DECODE_BATCH = 64` with `--active-requests 64`
+uses 384 verification rows per rank.
+
+In a multi-step DSpark fixture, `build_tensor_specs` keeps the fixed page tables
+and intermediate outputs on device between dispatches. Slot and generation IDs,
+Engram history, sampling controls, and accepted IDs and counts remain available
+to the host at each step. Pass `host_step_tensors=("target_c1a_table", "x_hc")`,
+for example, to update that table and inspect that output at each step.
+A caller supplying checkpoint-backed specs can apply the same placement with
+`decode_fwd_dspark.configure_decode_workspace(specs, decode_steps=n, host_step_tensors=...)`
+before preparing its worker.
+`golden.run(..., return_tensors=True)` also returns the final resident state and
+outputs after the last dispatch.
 
 The six standalone decode attention entries accept explicit request starts and
 query lengths through `--start-pos` and `--query-lens`. Both lists have one

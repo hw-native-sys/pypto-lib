@@ -803,8 +803,39 @@ def _build_fixture_engram_inputs():
     }
 
 
-def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
-    """Build a bounded decode fixture with device-resident state for multi-step runs."""
+def configure_decode_workspace(specs, *, decode_steps, host_step_tensors=()):
+    """Set workspace placement on caller-owned DSpark TensorSpecs before preparing a worker.
+
+    Multi-step calls retain rank-sharded workspace allocations between dispatches.
+    List a workspace tensor in ``host_step_tensors`` to update its page map or
+    inspect its model output on the host at each step. All other bindings,
+    including weights, recurrent state, sampling controls and tokens, are preserved.
+    """
+    workspace_tensors = {
+        "target_window_table", "target_c2a_table", "target_c1a_table", "c2a_index_block_table",
+        "c1a_index_block_table", "state_block_table", "draft_table",
+        "x_hc", "pre_mix", "position_ids", "request_ids", "window_indices", "c2a_slots", "c1a_slots",
+        "query_starts", "target_hidden_padded", "anchor_ids", "first_query_positions",
+        "context_slots", "context_rope_cos", "context_rope_sin", "query_rope_cos", "query_rope_sin",
+        "draft_head_hidden", "confidences", "committed",
+    }
+    per_step = set(host_step_tensors)
+    unknown = per_step - workspace_tensors
+    if unknown:
+        raise ValueError(f"Unknown DSpark workspace tensors: {sorted(unknown)}")
+    if decode_steps > 1:
+        for spec in specs:
+            if spec.name in workspace_tensors:
+                spec.resident = None if spec.name in per_step else "stacked"
+
+
+def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_step_tensors=()):
+    """Build a recurrent decode fixture.
+
+    For a multi-step run, pass the names of page tables changed by the host or
+    intermediate outputs inspected after every step in ``host_step_tensors``.
+    The harness can read all final outputs back with ``return_tensors=True``.
+    """
     import inspect
     import torch
 
@@ -921,7 +952,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
         "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_weight",
         "gate_weight", "correction_bias", "shared_w1_scale", "shared_w2_scale", "shared_w3_scale",
     }
-    resident_inputs = layer_weights | {f"draft_{name}" for name in layer_weights} | {
+    resident_tensors = layer_weights | {f"draft_{name}" for name in layer_weights} | {
         "target_embedding_weight", "draft_embedding_weight", "engram_wkv", "engram_wkv_scale", "engram_weight",
         "c2a_compressor_wkv", "c2a_compressor_wgate", "c1a_compressor_wkv", "compressor_norm_weight",
         "index_wk", "index_norm_weight", "index_wq_b", "index_wq_b_scale", "index_weights_proj",
@@ -932,12 +963,13 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
     }
     if decode_steps > 1:
         # Each decode step consumes the cache and slot state written by its predecessor.
-        resident_inputs.update({
+        resident_tensors.update({
             "window_cache_pool", "compressed_cache_pool", "index_cache_pool", "index_cache_scale_pool",
             "state_cache_pool", "draft_window_cache", "state_tokens", "state_meta",
         })
-    for name in resident_inputs:
+    for name in resident_tensors:
         specs[name].resident = "stacked"
+    configure_decode_workspace(specs.values(), decode_steps=decode_steps, host_step_tensors=host_step_tensors)
 
     for name in ("slot_ids", "generations", "state_meta", "state_tokens"):
         specs[name].init_value = specs[name].create_tensor()
@@ -960,7 +992,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--lm-head-tp", type=int, default=LM_HEAD_TP_SIZE, choices=SUPPORTED_LM_HEAD_TP_SIZES)
@@ -994,11 +1026,14 @@ if __name__ == "__main__":
     from pypto.ir import DistributedConfig
     from engram import zero_engram_window_sources
 
+    # Size the first ring for all verification rows and retain a power-of-two heap.
+    padded_batch = 1 << (DECODE_BATCH - 1).bit_length()
+    ring0_bytes = max(2, padded_batch // 8) * 1024**3
     config = dict(
         backend_type="a5", execution_mode=False,
         enable_chip_swimlane=args.enable_chip_swimlane,
         distributed_config=DistributedConfig(device_ids=list(devices), num_sub_workers=0),
-        ring_heap=(2 * 1024**3, 2 * 1024**3, 1024**3, 512 * 1024**2), ring_dep_pool=131072,
+        ring_heap=(ring0_bytes, 2 * 1024**3, 1024**3, 512 * 1024**2), ring_dep_pool=131072,
     )
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     specs = build_tensor_specs(args.active_requests, start_pos=args.start_pos, decode_steps=decode_steps)
