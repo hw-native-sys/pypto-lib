@@ -48,3 +48,72 @@ def test_per_step_workspace_selection_is_limited_to_workspace_tensors(name, conf
         configure_decode_workspace(specs, decode_steps=3, host_step_tensors=[name])
     assert specs[0].resident is None
     assert specs[1].resident == "stacked"
+
+
+@pytest.fixture(scope="module")
+def prefill_metadata():
+    import torch
+
+    root = Path(__file__).resolve().parents[2] / "models/deepseek_v4_1_flash"
+    names = {"window_metadata", "paged_slots", "make_prefill_plan", "prefill_store_tail"}
+    functions = [n for n in ast.parse((root / "utils.py").read_text()).body
+                 if isinstance(n, ast.FunctionDef) and n.name in names]
+    scope = {"torch": torch, "M": SimpleNamespace(sliding_window=128), "BLOCK_SIZE": 128}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(root / "utils.py"), "exec"), scope)
+    return SimpleNamespace(**{name: scope[name] for name in names})
+
+
+def test_prefill_workspace_survives_ring_wrap_and_preserves_request_boundaries(prefill_metadata):
+    import torch
+
+    lengths, starts = [130, 0, 2], [3, 100, 1]
+    wi = torch.full((132, 128), -1, dtype=torch.int32)
+    row = 0
+    for req, (n, start) in enumerate(zip(lengths, starts)):
+        for t in range(start, start + n):
+            positions = torch.arange(max(0, t - 127), t + 1)
+            wi[row, :len(positions)] = req * 128 + positions % 128
+            row += 1
+    table = torch.tensor([[2, 0], [-1, -1], [1, -1]])
+    idx, history, main, inv = prefill_metadata.make_prefill_plan(wi, lengths, starts, 4, table, 2, 67, 192)
+    assert history.tolist() == [0, 1, 2, 256]
+    assert idx[0, :5].tolist() == [0, 1, 2, 4, -1]
+    assert idx[129].tolist() == list(range(6, 134))
+    assert idx[130, :3].tolist() == [3, 134, -1]
+    assert main.tolist() == [*range(128, 192), 0, 1, 64]
+    assert torch.equal(inv[main.long()], torch.arange(67))
+    stores = prefill_metadata.prefill_store_tail(torch.arange(132), lengths)
+    assert stores[:3].tolist() == [-1, -1, 2] and stores[-2:].tolist() == [130, 131]
+
+
+def test_prefill_zero_state_and_partial_history_in_one_batch(prefill_metadata):
+    import torch
+
+    # Request 0 starts at 128 with no readable history and no allocation for its old page.
+    # Request 1 shares the batch but retains absolute rows 3 and 4 of its history.
+    pos = torch.tensor([128, 129, 5, 6])
+    req = torch.tensor([0, 0, 1, 1])
+    table = torch.tensor([[-1, 0], [2, 3]], dtype=torch.int32)
+    slots, wi, live = prefill_metadata.window_metadata(
+        pos, req, table, rolling=True, swa_valid_starts=torch.tensor([128, 3]),
+    )
+    assert slots.tolist() == [0, 1, 261, 262]
+    assert live.tolist() == [1, 2, 3, 4]
+    idx, hist, _, _ = prefill_metadata.make_prefill_plan(wi, [2, 2], [128, 5], 132)
+    assert hist.tolist() == [-1] * 130 + [259, 260]
+    assert [row[row >= 0].tolist() for row in idx] == [
+        [132], [132, 133], [130, 131, 134], [130, 131, 134, 135],
+    ]
+    # Without a zero-state cutoff the old page is required; do not hide a lost allocation.
+    with pytest.raises(ValueError, match="no physical allocation"):
+        prefill_metadata.window_metadata(pos, req, table, rolling=True)
+
+
+def test_prefill_rejects_a_later_reference_to_missing_history(prefill_metadata):
+    import torch
+
+    wi = torch.full((2, 128), -1, dtype=torch.int32)
+    wi[0, :4] = torch.tensor([-1, -1, -1, 3])
+    wi[1, :5] = torch.tensor([-1, 1, -1, 3, 4])
+    with pytest.raises(ValueError, match="later query references a historical SWA row"):
+        prefill_metadata.make_prefill_plan(wi, [2], [3], 3)

@@ -14,7 +14,7 @@ import torch
 import pypto.language as pl
 
 from config import (
-    FLASH as M, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
+    FLASH as M,
     WINDOW_CACHE_GROUP, COMPRESSED_CACHE_GROUP,
 )
 
@@ -230,7 +230,7 @@ def quantize_mxfp4_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
 
 
 def quantize_mxfp8_cache(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize the last dimension to E4M3 payload and upward power-of-two group-32 BF16 scales."""
+    """Quantize the last dimension to E4M3 payload and group-32 UE8M0 scales."""
     if value.shape[-1] % MX_GROUP:
         raise ValueError("MXFP8 cache width must be divisible by 32")
     grouped = value.float().unflatten(-1, (-1, MX_GROUP))
@@ -238,21 +238,21 @@ def quantize_mxfp8_cache(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     raw_scale = amax * (1.0 / 448.0)
     # Round positive FP32 scales upward to powers of two.
     scale_bits = (raw_scale.view(torch.int32) + 0x007FFFFF) & -0x00800000
-    scale = scale_bits.view(torch.float32).to(torch.bfloat16)
-    payload = (grouped / scale.float().unsqueeze(-1)).clamp(-448.0, 448.0)
-    return payload.flatten(-2).to(torch.float8_e4m3fn), scale
+    scale = scale_bits.view(torch.float32)
+    payload = (grouped / scale.unsqueeze(-1)).clamp(-448.0, 448.0)
+    return payload.flatten(-2).to(torch.float8_e4m3fn), (scale_bits >> 23).to(torch.uint8).view(torch.float8_e8m0fnu)
 
 
-def dequantize_mxfp8_cache(payload: torch.Tensor, scale_bf16: torch.Tensor) -> torch.Tensor:
+def dequantize_mxfp8_cache(payload: torch.Tensor, scale_codes: torch.Tensor) -> torch.Tensor:
     """Decode an MXFP8 cache tensor whose groups lie on the last dimension."""
-    scales = scale_bf16.float().repeat_interleave(MX_GROUP, dim=-1)
+    scales = scale_codes.float().repeat_interleave(MX_GROUP, dim=-1)
     return payload.float() * scales
 
 
 def quantize_mxfp4_cache(
     value: torch.Tensor, group_size: int, scale_format: str, *, round_to_even: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize the last dimension to packed E2M1 with E4M3, E8M0 or BF16 scales."""
+    """Quantize the last dimension to packed E2M1 with E4M3 or E8M0 scales."""
     if value.shape[-1] % group_size:
         raise ValueError(f"MXFP4 cache width must be divisible by {group_size}")
     grouped = value.float().unflatten(-1, (-1, group_size))
@@ -265,9 +265,6 @@ def quantize_mxfp4_cache(
         stored_scale = encode_e8m0(scale_value)
     elif scale_format == "e4m3":
         stored_scale = raw_scale.clamp(max=448.0).to(torch.float8_e4m3fn)
-        scale_value = stored_scale.float()
-    elif scale_format == "bf16":
-        stored_scale = raw_scale.to(torch.bfloat16)
         scale_value = stored_scale.float()
     else:
         raise ValueError(f"unsupported MXFP4 cache scale format {scale_format!r}")
@@ -306,7 +303,7 @@ def dequantize_mxfp4_cache(
     """Decode a packed E2M1 cache tensor with last-dimension MX groups."""
     if scale_format == "e8m0":
         scale_value = decode_e8m0(scale)
-    elif scale_format in ("e4m3", "bf16"):
+    elif scale_format == "e4m3":
         scale_value = scale.float()
     else:
         raise ValueError(f"unsupported MXFP4 cache scale format {scale_format!r}")
@@ -483,41 +480,30 @@ def unpack_mxfp4_weight_tiles(
 
 
 def pack_quantized_cache(payload: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    """Store each FP8/FP4 payload row followed by its group-wise BF16 factors."""
+    """Pack FP8/UE8M0 or paired FP4/E4M3 rows without padding in GM."""
     fp4 = payload.dtype == torch.uint8
-    head_dim = payload.shape[-1] * (2 if fp4 else 1)
-    group = COMPRESSED_CACHE_GROUP if fp4 else WINDOW_CACHE_GROUP
-    if payload.dtype not in (torch.uint8, torch.float8_e4m3fn) or head_dim % group:
-        raise ValueError("Cache payload must use the configured FP8 or packed FP4 row layout")
-    if scales.dtype != torch.bfloat16 or scales.shape != (*payload.shape[:-1], head_dim // group):
-        raise ValueError("Cache factors must use the configured BF16 group layout")
+    group_bytes = COMPRESSED_CACHE_GROUP // 2 if fp4 else WINDOW_CACHE_GROUP
+    dtype = torch.float8_e4m3fn if fp4 else torch.float8_e8m0fnu
+    if payload.dtype not in (torch.uint8, torch.float8_e4m3fn) or payload.shape[-1] % group_bytes:
+        raise ValueError("Invalid packed KV payload")
+    if scales.dtype != dtype or scales.shape != (*payload.shape[:-1], payload.shape[-1] // group_bytes):
+        raise ValueError("Incorrect KV scale format or group count")
     return torch.cat((payload.view(torch.uint8), scales.view(torch.uint8)), dim=-1)
 
 
 def unpack_quantized_cache(
     cache: torch.Tensor, fp4: bool, *, head_dim: int = M.head_dim,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Expose writable payload and BF16 factor views sharing the packed storage.
-
-    Rows contain FP8 bytes or packed FP4 nibbles first, followed by BF16
-    factors. Both returned tensors retain the packed row stride; writes to
-    either field update the original cache without allocating another pool.
-    ``head_dim`` is explicit for reduced-width mathematical reference fixtures;
-    device fixtures use the configured model width by default.
-    """
+    """Return writable payload and scale views into one native cache pool."""
     width = head_dim // 2 if fp4 else head_dim
     group = COMPRESSED_CACHE_GROUP if fp4 else WINDOW_CACHE_GROUP
-    row_bytes = COMPRESSED_CACHE_BYTES if fp4 else WINDOW_CACHE_BYTES
-    if head_dim != M.head_dim:
-        row_bytes = width + 2 * (head_dim // group)
     if head_dim <= 0 or head_dim % group:
         raise ValueError("Cache head dimension must contain complete quantization groups")
-    if cache.dtype != torch.uint8 or cache.shape[-1] != row_bytes:
+    if cache.dtype != torch.uint8 or cache.shape[-1] != width + head_dim // group:
         raise ValueError("Packed cache must use the configured byte-row layout")
-    payload = cache[..., :width]
-    if not fp4:
-        payload = payload.view(torch.float8_e4m3fn)
-    return payload, cache[..., width:].view(torch.bfloat16)
+    if fp4:
+        return cache[..., :width], cache[..., width:].view(torch.float8_e4m3fn)
+    return cache[..., :width].view(torch.float8_e4m3fn), cache[..., width:].view(torch.float8_e8m0fnu)
 
 
 def _copy_cache_rows(destination: torch.Tensor, source: torch.Tensor, rows: torch.Tensor) -> None:
@@ -552,6 +538,6 @@ def packed_cache_compare(payload_compare, scale_compare, *, fp4: bool):
         actual_payload, actual_scale = unpack_quantized_cache(actual, fp4)
         expected_payload, expected_scale = unpack_quantized_cache(expected, fp4)
         payload_ok, payload_detail = payload_compare(actual_payload, expected_payload, **kwargs)
-        scale_ok, scale_detail = scale_compare(actual_scale, expected_scale, **kwargs)
+        scale_ok, scale_detail = scale_compare(actual_scale.to(torch.bfloat16), expected_scale.to(torch.bfloat16), **kwargs)
         return payload_ok and scale_ok, "\n".join(filter(None, (payload_detail, scale_detail)))
     return compare

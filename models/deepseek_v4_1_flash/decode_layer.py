@@ -17,8 +17,8 @@ import pypto.language as pl
 
 
 import pypto.language.distributed as pld
-from config import CACHE_ROWS_DYN
 from config import (
+    CACHE_ROWS_DYN,
     FLASH as M, MOE_TOKENS, B_DYN, T_DYN, Q_START_DYN, TABLE_DYN, ORI_BLOCKS_DYN,
     CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, STATE_BLOCKS_DYN, INDEX_CACHE_GROUP,
     STATE_CAPACITY, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
@@ -950,7 +950,7 @@ def _attention_values() -> dict[str, torch.Tensor | None]:
     index_wq_b = pack_fp8_nz(index_wq_b)
     window_cache, window_cache_scale = quantize_mxfp8_cache(torch.zeros(1, 128, 1, 64))
     compressed_cache, compressed_cache_scale = quantize_mxfp4_cache(
-        torch.randn(1, 128, 1, 64), group_size=16, scale_format="bf16"
+        torch.randn(1, 128, 1, 64), group_size=16, scale_format="e4m3"
     )
     index_cache, index_cache_scale = quantize_mxfp4_cache(
         torch.randn(1, 128, 1, 32), group_size=32, scale_format="e8m0"

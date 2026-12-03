@@ -15,19 +15,15 @@ import pypto.language as pl
 
 from quant import pack_quantized_cache, unpack_quantized_cache
 
-from qkv_proj_rope import (
-    DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE,
-    qkv_quant, q_proj_rope, kv_proj, window_publish,
-)
+from qkv_proj_rope import decode_qkv_proj, window_publish
 from decode_indexer import (
     c1a_index, golden_select_qli, prepare_score_metadata, select_qli,
     publish_index_rows, project_index_key,
 )
-from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post
-from sparse_attention import gather_sparse_attention_mxfp8
+from flashmla import decode_attention_output
 from hc import hc_project, hc_sinkhorn, hc_head_norm
-from config import CACHE_ROWS_DYN
 from config import (
+    CACHE_ROWS_DYN,
     INDEX_CACHE_GROUP, FLASH as M, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN,
     INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN, TABLE_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
@@ -112,20 +108,9 @@ def decode_c1a_full(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
-    qb_payload, qb_scales = q_proj_rope(
-        proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
-        rope_cos, rope_sin,
-        qr, query,
-        num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
-        DECODE_Q_M_TILE, 256, 128, 32,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
+    qb_payload, qb_scales = decode_qkv_proj(
+        x_norm, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
+        qr, query, kv_projection, num_tokens,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
@@ -162,20 +147,10 @@ def decode_c1a_full(
         topk_indices, pool_block_ids, pool_block_counts,
         num_tokens, True, False,
     )
-    padded_rows = (tokens + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
-    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
-    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
-    gather_sparse_attention_mxfp8(
+    decode_attention_output(
         query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens, compressed_keys=INDEX_TOPK,
-    )
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        attn_payload, attn_scales, wo_a, wo_a_scale, tokens, num_tokens, padded_rows,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    o_proj_b_mxfp8_hc_post(
-        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, output,
-        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+        attn_sink, rope_cos, rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
+        x_hc, post_mix, residual_mix, output, num_tokens, INDEX_TOPK,
     )
     return output
 
@@ -365,7 +340,7 @@ def golden_c1a(tensors, mode="full"):
         golden_index_key, golden_c1a_index_scores,
         golden_pool_index_scores, golden_c1a_index_topk,
     )
-    from sparse_attention import golden_gather_sparse_attention
+    from flashmla import golden_gather_sparse_attention
     from quant import quantize_mxfp4_cache, quantize_mxfp8_cache
     from quant import _publish_quantized_cache
 
@@ -407,7 +382,7 @@ def golden_c1a(tensors, mode="full"):
         rotated = golden_rope_tail(latent, a["compressed_rope_cos"], a["compressed_rope_sin"])
         compressed, compressed_scale = _publish_quantized_cache(
             compressed, compressed_scale, rotated, a["compressed_slots"],
-            lambda value: quantize_mxfp4_cache(value, 16, "bf16", round_to_even=True),
+            lambda value: quantize_mxfp4_cache(value, 16, "e4m3", round_to_even=True),
         )
     pool_block_ids = a.get("pool_block_ids") if mode == "reindex" else None
     pool_block_counts = a.get("pool_block_counts") if mode == "reindex" else None
@@ -511,7 +486,7 @@ def build_c1a_specs(
     if start_pos is not None:
         window_table, window_pages = compact_window_table(start_pos, lengths)
     wc, ws = generate_quantized_cache((window_pages, 128, 1, HEAD_DIM), quantize_mxfp8_cache)
-    quantize_compressed = partial(quantize_mxfp4_cache, group_size=16, scale_format="bf16")
+    quantize_compressed = partial(quantize_mxfp4_cache, group_size=16, scale_format="e4m3")
     cc, cs = generate_quantized_cache((cache_pages, 128, 1, HEAD_DIM), quantize_compressed)
     values["window_cache"], values["window_cache_scale"] = wc, ws
     values["compressed_cache"], values["compressed_cache_scale"] = cc, cs

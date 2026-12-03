@@ -16,9 +16,9 @@ import pypto.language as pl
 
 from quant import pack_quantized_cache, unpack_quantized_cache
 
-from config import CACHE_ROWS_DYN
 
 from config import (
+    CACHE_ROWS_DYN,
     FLASH as M, T_DYN, ORI_BLOCKS_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, B_DYN, TABLE_DYN,
     Q_START_DYN, STATE_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, STATE_CAPACITY,
     WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
@@ -26,12 +26,8 @@ from config import (
 from compressor import STATE_WIDTH, c2a_compressor_project
 from compressor import c2a_compressor_publish
 from hc import hc_head_norm, hc_project, hc_sinkhorn
-from qkv_proj_rope import (
-    DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE,
-    qkv_quant, q_proj_rope, kv_proj, window_publish,
-)
-from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post
-from sparse_attention import gather_sparse_attention_mxfp8
+from qkv_proj_rope import decode_qkv_proj, window_publish
+from flashmla import decode_attention_output
 from decode_indexer import decode_c2a_indexer, prepare_score_metadata
 
 # model config
@@ -121,20 +117,9 @@ def decode_c2a_full(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
-    qb_payload, qb_scales = q_proj_rope(
-        proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
-        rope_cos, rope_sin,
-        qr, query,
-        num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
-        DECODE_Q_M_TILE, 256, 128, 32,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
+    qb_payload, qb_scales = decode_qkv_proj(
+        x_norm, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
+        qr, query, kv_projection, num_tokens,
     )
     window_publish(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
@@ -162,20 +147,10 @@ def decode_c2a_full(
         compressed_lens, metadata, topk_indices, num_tokens,
     )
 
-    padded_rows = (tokens + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
-    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
-    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
-    gather_sparse_attention_mxfp8(
+    decode_attention_output(
         query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens, compressed_keys=INDEX_TOPK,
-    )
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        attn_payload, attn_scales, wo_a, wo_a_scale, tokens, num_tokens, padded_rows,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    o_proj_b_mxfp8_hc_post(
-        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, output,
-        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+        attn_sink, rope_cos, rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
+        x_hc, post_mix, residual_mix, output, num_tokens, INDEX_TOPK,
     )
     return output, next_pre_mix
 
@@ -385,7 +360,7 @@ def _golden_c2a_publish(t, x, qr):
     # Compressed KV publication.
     rotated = golden_rope_tail(latent, t["compressed_rope_cos"], t["compressed_rope_sin"])
     compressed_slots = t["compressed_slots"].masked_fill(~publish, -1)
-    compressed_quantize = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format="bf16")
+    compressed_quantize = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format="e4m3")
     compressed_cache, compressed_cache_scale = _publish_quantized_cache(
         t["compressed_cache"], t["compressed_cache_scale"], rotated, compressed_slots, compressed_quantize,
     )
@@ -410,7 +385,7 @@ def golden_c2a(tensors, mode="full"):
     import torch
     from hc import golden_hc_mixes, golden_hc_collapse, golden_hc_norm, golden_hc_post
     from qkv_proj_rope import golden_qkv_proj_rope
-    from sparse_attention import golden_gather_sparse_attention
+    from flashmla import golden_gather_sparse_attention
     from o_proj import golden_o_proj
     from quant import quantize_mxfp8_cache
     from quant import _publish_quantized_cache
@@ -584,7 +559,7 @@ def build_c2a_specs(
         (window_pages, BLOCK_SIZE, 1, HEAD_DIM), quantize_mxfp8_cache,
         generator=gen, input_dtype=torch.bfloat16,
     )
-    quantize_compressed = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format="bf16")
+    quantize_compressed = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format="e4m3")
     compressed_cache, compressed_cache_scale = generate_quantized_cache(
         (compressed_pages, storage_rows, 1, HEAD_DIM), quantize_compressed,
         generator=gen, input_dtype=torch.bfloat16,

@@ -14,8 +14,8 @@ from quant import packed_cache_compare
 import pypto.language as pl
 
 
-from config import CACHE_ROWS_DYN
 from config import (
+    CACHE_ROWS_DYN,
     DECODE_MAX_TOKENS, FLASH as M, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES,
     COMPRESSED_CACHE_BYTES,
 )
@@ -25,8 +25,7 @@ from qkv_proj_rope import (
     DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE,
     prepare_qb_input, q_norm_packed, qb_proj, kv_proj, window_publish,
 )
-from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post
-from sparse_attention import gather_sparse_attention_mxfp8
+from flashmla import decode_attention_output
 
 
 
@@ -56,7 +55,7 @@ def _c1a_reuse_qkv(
     hc_attn_scale: pl.Tensor, hc_attn_base: pl.Tensor, attn_norm_weight: pl.Tensor,
     wq_a: pl.Tensor, wq_a_scale: pl.Tensor, q_norm_weight: pl.Tensor,
     wq_b: pl.Tensor, wq_b_scale: pl.Tensor, wkv: pl.Tensor, wkv_scale: pl.Tensor,
-    rope_cos: pl.Tensor, rope_sin: pl.Tensor, next_pre_mix: pl.Tensor,
+    next_pre_mix: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32], query: pl.Out[pl.Tensor], kv_projection: pl.Out[pl.Tensor],
     post_mix: pl.Out[pl.Tensor], residual_mix: pl.Out[pl.Tensor], row_tile: pl.constexpr,
 ):
@@ -71,8 +70,7 @@ def _c1a_reuse_qkv(
     )
     q_norm_packed(projected, q_norm_weight, qb_payload, qb_scales, num_tokens)
     qb_proj(
-        qb_payload, wq_b, qb_scales, wq_b_scale, query, rope_cos, rope_sin,
-        num_tokens, LOCAL_H * HEAD_DIM, 0, row_tile, 256, 128, 32,
+        qb_payload, wq_b, qb_scales, wq_b_scale, query, num_tokens, LOCAL_H * HEAD_DIM, 0, row_tile, 256, 128, 32,
     )
     kv_proj(
         proj_payload, proj_scales,
@@ -123,14 +121,14 @@ def decode_c1a_reuse(
         _c1a_reuse_qkv(
             x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
             wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
-            rope_cos, rope_sin, next_pre_mix, num_tokens, query, kv_projection, post_mix, residual_mix,
+            next_pre_mix, num_tokens, query, kv_projection, post_mix, residual_mix,
             DECODE_Q_M_TILE,
         )
     else:
         _c1a_reuse_qkv(
             x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
             wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale,
-            rope_cos, rope_sin, next_pre_mix, num_tokens, query, kv_projection, post_mix, residual_mix,
+            next_pre_mix, num_tokens, query, kv_projection, post_mix, residual_mix,
             C1A_PROJ_M_TILE,
         )
     window_publish(
@@ -138,20 +136,10 @@ def decode_c1a_reuse(
         window_slots, window_cache,
         num_tokens,
     )
-    padded_rows = (tokens + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
-    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
-    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
-    gather_sparse_attention_mxfp8(
+    decode_attention_output(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens, compressed_keys=INDEX_TOPK,
-    )
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        attn_payload, attn_scales, wo_a, wo_a_scale, tokens, num_tokens, padded_rows,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    o_proj_b_mxfp8_hc_post(
-        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, output,
-        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+        attn_sink, rope_cos, rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
+        x_hc, post_mix, residual_mix, output, num_tokens, INDEX_TOPK,
     )
     return output
 

@@ -209,19 +209,87 @@ def window_metadata(
     request_ids: torch.Tensor,
     block_table: torch.Tensor,
     window: int = M.sliding_window,
-    *, rolling: bool = False,
+    *, rolling: bool = False, swa_valid_starts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build paged write slots plus causal indices for the visible sliding window."""
+    """Return write slots, chronological SWA lanes (-1 if masked), and live key counts."""
     slots = paged_slots(positions, request_ids, block_table, rolling=rolling)
     lens = torch.minimum(positions + 1, torch.full_like(positions, window)).to(torch.int32)
     offsets = torch.arange(window, device=positions.device)
     starts = positions - lens.to(positions.dtype) + 1
     visible = starts.unsqueeze(-1) + offsets
     valid = offsets.unsqueeze(0) < lens.unsqueeze(-1)
+    if swa_valid_starts is not None:
+        # A zero-state replay can start at a positive position with no readable SWA prefix.
+        # Keep its lane positions, but never look up the stale (possibly unallocated) pages.
+        lower = swa_valid_starts[request_ids.long()]
+        valid &= visible >= lower.unsqueeze(-1)
+        lens = valid.sum(dim=1, dtype=torch.int32)
     indices = torch.full_like(visible, -1, dtype=torch.int64)
     visible_requests = request_ids.unsqueeze(-1).expand_as(visible)
     indices[valid] = paged_slots(visible[valid], visible_requests[valid], block_table, rolling=rolling)
     return slots, indices.to(torch.int32), lens
+
+
+def make_prefill_plan(window_indices, query_lens, starts, history_capacity, block_table=None,
+                      ratio=0, main_capacity=1, pool_rows=1):
+    """Translate request-order metadata, never infer a logical position from a reused ring slot."""
+    import torch
+
+    if len(query_lens) != len(starts) or ratio not in (0, 1, 2):
+        raise ValueError("expected matching requests and a V4.1 cache compression ratio")
+    history = torch.full((history_capacity,), -1, dtype=torch.int32)
+    main = torch.full((main_capacity,), -1, dtype=torch.int32)
+    inverse = torch.full((pool_rows,), -1, dtype=torch.int32)
+    indices = torch.full_like(window_indices, -1)
+    row = h = c = 0
+    for req, (n, start) in enumerate(zip(query_lens, starts)):
+        if n < 0 or start < 0 or row + n > len(indices):
+            raise ValueError("invalid packed prefill request")
+        if n == 0:
+            continue
+        retained = min(start, 127)
+        if h + retained > len(history):
+            raise ValueError("history workspace is too small")
+        first_history = window_indices[row, :retained]
+        history[h:h + retained] = first_history
+        t = torch.arange(n)[:, None]
+        width = (start + t + 1).clamp(max=128)
+        lane = torch.arange(128)
+        relative = t - width + 1 + lane
+        logical = torch.where(relative < 0, h + retained + relative, history_capacity + row + relative)
+        live = (lane < width) & (window_indices[row:row + n] >= 0)
+        if retained and (first_history < 0).any():
+            # Historical keys cannot enter the causal window after the first query.
+            # An absent source is a zero-filled, masked slot, never a live key for a later row.
+            referenced = relative[live & (relative < 0)] + retained
+            if (first_history[referenced] < 0).any():
+                raise ValueError("a later query references a historical SWA row with no physical slot")
+        indices[row:row + n] = torch.where(live, logical, -1).int()
+        if ratio:
+            page = 128 // ratio
+            logical_main = torch.arange((start + n) // ratio)
+            ids = block_table[req, logical_main // page].long()
+            physical = ids * page + logical_main % page
+            count = len(physical)
+            if (ids < 0).any() or (physical >= pool_rows).any() or c + count > main_capacity:
+                raise ValueError("compressed cache plan exceeds its page table or workspace")
+            main[c:c + count] = physical.int()
+            inverse[physical] = torch.arange(c, c + count, dtype=torch.int32)
+            c += count
+        row += n
+        h += retained
+    return indices, history, main, inverse
+
+
+def prefill_store_tail(slots, query_lens, window=128):
+    """Only the last window of each request is needed in the persistent pool."""
+    result = slots.clone()
+    begin = 0
+    for n in query_lens:
+        result[begin:begin + max(0, n - window)] = -1
+        begin += n
+    result[begin:] = -1
+    return result
 
 
 def compact_window_table(prefixes, lengths):
