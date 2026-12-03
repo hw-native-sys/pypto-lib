@@ -24,6 +24,7 @@ import in_proj_qkv
 import in_proj_z
 import short_conv
 import solve_tril
+import utils
 from chunk_h import FSTATE_DYN
 from chunk_cumsum import CHUNK_TILE
 from config import GDN_QUANT, QWEN3_8_27B
@@ -37,9 +38,13 @@ H = QWEN3_8_27B.linear_num_value_heads
 HG = QWEN3_8_27B.linear_num_key_heads
 D = QWEN3_8_27B.linear_value_head_dim
 KCONV = QWEN3_8_27B.linear_conv_kernel_dim  # convolution taps
+# The token multiple a packed total fills whole: `in_proj_qkv` keeps its patch at any
+# shape, so its `M_TILE * M_GROUP` is the floor. `in_proj_z`'s group adapts, so it does
+# not raise this.
+PACKED_SEQ_TILE = in_proj_qkv.M_TILE * in_proj_qkv.M_GROUP
 # validation
 DEFAULT_TEST_SEQ_LEN = 512
-DEFAULT_CASES = (2048, 4096)
+DEFAULT_CASES = (PACKED_SEQ_TILE, 2 * PACKED_SEQ_TILE)
 # The one-layer contract `loader_block_weights` prepares against: everything the block
 # reads keeps the model's dimensions, and the two the text contract carries but the
 # block never reads shrink to their smallest legal widths.
@@ -167,11 +172,15 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
 
 def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool = False):
     """Full GDN block with separate convolution and recurrent cache owners per row."""
-    if t % 2048 or rows < 1 or rows > t // 256:
-        raise ValueError("packed GDN block needs 2048-token total and complete 256-token rows")
+    if t % PACKED_SEQ_TILE or rows < 1 or rows > t // 256:
+        raise ValueError(f"packed GDN block needs a {PACKED_SEQ_TILE}-token total and "
+                         "complete 256-token rows")
     c, cqkv, cv, k = C, CQKV, CV, KCONV
     op_qkv = in_proj_qkv.build_kernel(t=t, inline=True, row_off=k - 1)
-    op_z = in_proj_z.build_kernel(t=t, inline=True)
+    # `in_proj_z` walks a wider patch, so its group comes down to what the shape fills --
+    # the same adaptation the unpacked builder above makes.
+    z_m_group = gcd(t // in_proj_z.M_TILE, in_proj_z.M_GROUP)
+    op_z = in_proj_z.build_kernel(t=t, m_group=z_m_group, inline=True)
     conv = dict(t=t, c=cqkv, k=k, inline=True)
     op_conv_q = short_conv.build_packed_kernel(**conv, rows=rows, c_off=0, c_out=HG * D,
                                                out_heads=HG, name="conv_q_packed")
@@ -497,7 +506,8 @@ def build_packed_tensor_specs(t: int = 2048, starts: tuple[int, ...] = (0, 256),
     import torch
     from golden import TensorSpec
 
-    if (len(starts) != len(state_rows) or starts[0] != 0 or t % 2048
+    if (len(starts) != len(state_rows) or starts[0] != 0
+            or t % PACKED_SEQ_TILE
             or any(start % 256 for start in starts)
             or any(b - a < 256 for a, b in zip(starts, starts[1:] + (t,)))
             or len(set(state_rows)) != len(state_rows)
@@ -607,25 +617,13 @@ def compare_packed_cache(name: str, state_rows: tuple[int, ...]):
     fill = -99.0 if name == "conv_state" else -1.0
 
     def compare(actual, expected, **_kwargs):
-        import torch
-
         if name not in _PACKED_TRUTH:
             return False, f"{name}: missing packed golden truth"
         for row in state_rows:
             dev = actual[row].double()
             fq = expected[row].double()
             truth = _PACKED_TRUTH[name][row].double()
-            den = torch.linalg.vector_norm(truth)
-            floor = float(torch.linalg.vector_norm(fq - truth) / den)
-            over = float(torch.linalg.vector_norm(dev - truth) / den) / floor
-            near = float(torch.linalg.vector_norm(dev - fq) / den) / floor
-            peak = torch.linalg.vector_norm(truth.reshape(truth.shape[0], -1), dim=1).max()
-            row_floor = float(torch.linalg.vector_norm(
-                (fq - truth).reshape(truth.shape[0], -1), dim=1).max() / peak)
-            row_over = float(torch.linalg.vector_norm(
-                (dev - truth).reshape(truth.shape[0], -1), dim=1).max() / peak) / row_floor
-            row_near = float(torch.linalg.vector_norm(
-                (dev - fq).reshape(truth.shape[0], -1), dim=1).max() / peak) / row_floor
+            _, over, near, _, row_over, row_near = utils.floor_ratios(dev, fq, truth)
             if not (over <= 1.15 and row_over <= 1.25 and near <= 0.50 and row_near <= 0.75):
                 return False, (f"{name} row {row}: truth {over:.3f}x floor, worst row "
                                f"{row_over:.3f}x; fake-quant {near:.3f}x, "
@@ -992,7 +990,7 @@ if __name__ == "__main__":
             tol=args.check_tol, quant=args.quant)
         raise SystemExit(0)
 
-    seq_tile = 2048 if args.packed else DEFAULT_TEST_SEQ_LEN
+    seq_tile = PACKED_SEQ_TILE if args.packed else DEFAULT_TEST_SEQ_LEN
     cases = [args.seq_len] if args.seq_len is not None else (DEFAULT_CASES if args.packed else (DEFAULT_TEST_SEQ_LEN,))
     if any(t < seq_tile or t % seq_tile for t in cases):
         parser.error(f"--seq-len must be a positive multiple of {seq_tile}")
