@@ -726,7 +726,7 @@ def markov_propose(
                 output_row = pl.cast(-1, pl.INT32)
                 slot = pl.read(slot_ids, [request])
                 if slot >= 0 and slot < batch:
-                    header = pl.load(proposal_probs, [slot, 0], [1, 8], [1, STATE_META_WIDTH])
+                    header = pl.load(proposal_probs, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
                     valid = pl.tile.read(header, [0, STATE_VALID])
                     generation = pl.tile.read(header, [0, STATE_GENERATION])
                     count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])

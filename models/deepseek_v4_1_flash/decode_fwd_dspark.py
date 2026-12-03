@@ -51,7 +51,7 @@ from markov import markov_propose
 from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE
 from input_pack import VOCAB_DYN
 from decode_metadata import (
-    WINDOW_TABLE_DYN, REJECTION_STATE_META_WIDTH,
+    STATE_ENGRAM_HISTORY_START, WINDOW_TABLE_DYN, REJECTION_STATE_META_WIDTH,
     decode_prepare, decode_accept, decode_publish,
 )
 
@@ -178,7 +178,6 @@ def l2_decode_fwd_dspark(
     c2a_slots: pl.Out[pl.Tensor[[PADDED_ROWS], pl.INT64]],
     c1a_slots: pl.Out[pl.Tensor[[PADDED_ROWS], pl.INT64]],
     query_starts: pl.Out[pl.Tensor[[DECODE_BATCH + 1], pl.INT32]],
-    engram_history: pl.Tensor[[DECODE_BATCH, ENGRAM_HISTORY], pl.INT32],
     engram_token_map: pl.Tensor[[VOCAB], pl.INT32],
     engram_multipliers: pl.Tensor[[2, ENGRAM_HISTORY + 1], pl.INT64],
     engram_primes: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
@@ -251,7 +250,6 @@ def l2_decode_fwd_dspark(
     sampling_top_ks: pl.Tensor[[TARGET_ROWS], pl.INT32],
     sampling_top_ps: pl.Tensor[[TARGET_ROWS], pl.FP32],
     sampling_seeds: pl.Tensor[[TARGET_ROWS], pl.INT32],
-    sampling_positions: pl.Tensor[[TARGET_ROWS], pl.INT32],
     target_sampled_ids: pl.Out[pl.Tensor[[TARGET_ROWS, TARGET_FWD_SAMPLED_IDS_PAD], pl.INT32]],
     accepted_ids: pl.Out[pl.Tensor[[DECODE_BATCH, STATE_OPS_ROWS], pl.INT32]],
     accepted_counts: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
@@ -381,6 +379,7 @@ def l2_decode_fwd_dspark(
     local_query_starts = pl.create_tensor([DECODE_BATCH + 1], dtype=pl.INT32)
     sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
     proposals = pl.create_tensor([TARGET_ROWS, TARGET_FWD_SAMPLED_IDS_PAD], dtype=pl.INT32)
+    local_sampling_positions = pl.create_tensor([TARGET_ROWS], dtype=pl.INT32)
     target_embedding_weight.bind_dynamic(0, VOCAB_DYN)
     target_window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
     target_c2a_table.bind_dynamic(1, FWD_C2A_TABLE_DYN)
@@ -391,13 +390,13 @@ def l2_decode_fwd_dspark(
         target_window_table, target_c2a_table, target_c1a_table, local_x_hc,
         local_pre_mix, local_position_ids, local_request_ids, local_window_slots,
         local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
-        proposals,
+        proposals, local_sampling_positions,
     )
 
     engram_ids = dspark_engram_hash(
-        state_tokens, slot_ids, active_widths,
-        engram_history, engram_token_map, engram_multipliers, engram_primes, engram_offsets,
-        ROWS, TARGET_ROWS, PADDED_ROWS, STATE_OPS_STATE_TOKEN_WIDTH,
+        state_tokens, state_meta, slot_ids, active_widths,
+        engram_token_map, engram_multipliers, engram_primes, engram_offsets,
+        ROWS, TARGET_ROWS, PADDED_ROWS, STATE_OPS_STATE_TOKEN_WIDTH, STATE_ENGRAM_HISTORY_START,
     )
 
     # Verify the draft block with the target model.
@@ -465,7 +464,7 @@ def l2_decode_fwd_dspark(
     )
     dspark_rejection_sample(
         sample_logits[:live_rows, :], proposals, state_meta, sampling_temperatures, sampling_top_ks, sampling_top_ps,
-        sampling_seeds, sampling_positions, target_sampled_ids,
+        sampling_seeds, local_sampling_positions, target_sampled_ids,
     )
     target_hidden = decode_accept(
         slot_ids, generations, active_widths, target_sampled_ids,
@@ -513,7 +512,6 @@ def l3_decode_fwd_dspark(
     c2a_slots: pl.Out[pl.Tensor[[EP_SIZE, PADDED_ROWS], pl.INT64]],
     c1a_slots: pl.Out[pl.Tensor[[EP_SIZE, PADDED_ROWS], pl.INT64]],
     query_starts: pl.Out[pl.Tensor[[EP_SIZE, DECODE_BATCH + 1], pl.INT32]],
-    engram_history: pl.Tensor[[EP_SIZE, DECODE_BATCH, ENGRAM_HISTORY], pl.INT32],
     engram_token_map: pl.Tensor[[VOCAB], pl.INT32],
     engram_multipliers: pl.Tensor[[2, ENGRAM_HISTORY + 1], pl.INT64],
     engram_primes: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
@@ -586,7 +584,6 @@ def l3_decode_fwd_dspark(
     sampling_top_ks: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.INT32],
     sampling_top_ps: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.FP32],
     sampling_seeds: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.INT32],
-    sampling_positions: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.INT32],
     target_sampled_ids: pl.Out[pl.Tensor[[EP_SIZE, TARGET_ROWS, TARGET_FWD_SAMPLED_IDS_PAD], pl.INT32]],
     accepted_ids: pl.Out[pl.Tensor[[EP_SIZE, DECODE_BATCH, STATE_OPS_ROWS], pl.INT32]],
     accepted_counts: pl.Out[pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT32]],
@@ -704,7 +701,7 @@ def l3_decode_fwd_dspark(
             target_window_table[rank], target_c2a_table[rank], target_c1a_table[rank], x_hc[rank],
             pre_mix[rank], position_ids[rank], request_ids[rank], window_slots[rank],
             window_indices[rank], c2a_slots[rank], c1a_slots[rank], query_starts[rank],
-            engram_history[rank], engram_token_map, engram_multipliers, engram_primes, engram_offsets,
+            engram_token_map, engram_multipliers, engram_primes, engram_offsets,
             engram_scales, engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             target_hidden_padded[rank], hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -723,7 +720,7 @@ def l3_decode_fwd_dspark(
             shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank], moe_num_tokens,
             attention_num_tokens, final_norm_weight[rank], lm_head_weight[rank],
             sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank],
-            sampling_seeds[rank], sampling_positions[rank],
+            sampling_seeds[rank],
             target_sampled_ids[rank], accepted_ids[rank],
             accepted_counts[rank], num_sampled[rank],
             last_sampled[rank], anchor_ids[rank], first_query_positions[rank],
@@ -764,8 +761,6 @@ def _build_fixture_engram_inputs():
     owners = torch.stack([columns[torch.randperm(len(columns), generator=generator)] % EP_SIZE for _ in range(2)])
     offsets = torch.randint(shard_rows - modulus + 1, hash_shape, generator=generator, dtype=torch.int32)
     return {
-        "engram_history": torch.randint(VOCAB, (EP_SIZE, DECODE_BATCH, ENGRAM_HISTORY), generator=generator,
-                                        dtype=torch.int32),
         "engram_token_map": torch.randperm(VOCAB, generator=generator, dtype=torch.int32),
         "engram_multipliers": torch.randint(1, 1 << 31, (2, ENGRAM_HISTORY + 1), generator=generator,
                                             dtype=torch.int64),
@@ -867,7 +862,6 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
         "lm_head_weight": 0.0,
         "markov_markov_w2": 0.0,
         "sampling_seeds": torch.arange(DECODE_BATCH, dtype=torch.int32).repeat_interleave(DECODE_SEQ).repeat(EP_SIZE, 1),
-        "sampling_positions": torch.arange(DECODE_SEQ, dtype=torch.int32).repeat(DECODE_BATCH).repeat(EP_SIZE, 1),
         "attention_num_tokens": active_requests * ROWS,
         "moe_num_tokens": active_requests * ROWS,
     }
@@ -953,6 +947,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     meta[..., state_ops.STATE_COMMITTED] = start_pos
     meta[..., state_ops.STATE_LIMIT] = limit
     meta[..., state_ops.STATE_DRAFT_COUNT] = 0
+    meta[..., STATE_ENGRAM_HISTORY_START : STATE_ENGRAM_HISTORY_START + ENGRAM_HISTORY] = -1
 
     arguments = dict(specs)
     for name, value in scalars.items():
