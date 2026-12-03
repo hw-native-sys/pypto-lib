@@ -111,7 +111,6 @@ def l2_decode_layer(
     shared_w_gate_up_scale: pl.Tensor[[2 * SHARED_INTER], pl.FP32],
     shared_w_down: pl.Tensor[[D, SHARED_INTER], pl.INT8, pl.NZ],
     shared_w_down_scale: pl.Tensor[[D], pl.FP32],
-    y: pl.Out[pl.Tensor[[T, D], pl.FP32]],
     lane_x: pld.DistributedTensor[[LANE_ROWS, D], pl.INT8],
     lane_aux: pld.DistributedTensor[[LANE_ROWS, AUX_PAD], pl.FP32],
     lane_count: pld.DistributedTensor[[N_RANKS, COUNT_PAD], pl.INT32],
@@ -120,6 +119,7 @@ def l2_decode_layer(
     return_ready: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     shared_exchange: pld.DistributedTensor[[T, D], pl.FP32],
     shared_ready: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[T, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
     num_ranks: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
@@ -179,9 +179,10 @@ def l3_decode_layer(
                 w_gate_up_scale[r],
                 w_down[r], w_down_scale[r],
                 shared_w_gate_up[r], shared_w_gate_up_scale[r], shared_w_down[r], shared_w_down_scale[r],
-                y[r], lane_x, lane_aux, lane_count, lane_ready, slot_out, return_ready, shared_exchange, shared_ready,
-                num_tokens, num_ranks,
-                r, pl.cast(call + 1, pl.INT32), device=r,
+                lane_x, lane_aux, lane_count, lane_ready, slot_out, return_ready,
+                shared_exchange, shared_ready,
+                y[r],
+                num_tokens, num_ranks, r, pl.cast(call + 1, pl.INT32), device=r,
             )
 
 

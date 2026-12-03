@@ -363,9 +363,9 @@ def kda_conv_decode(
 def kda_conv_prefill_test(
     mixed_qkv: pl.Tensor[[T_DYN, CONV_DIM], pl.BF16],
     weight: pl.Tensor[[KDA_CONV_K, CONV_DIM], pl.BF16],
-    conv_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, STATE_LEN, CONV_DIM], pl.BF16]],
     query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
     state_rows: pl.Tensor[[B_DYN, KDA_METADATA_DYN], pl.INT32],
+    conv_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, STATE_LEN, CONV_DIM], pl.BF16]],
     query: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     key: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     value: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
@@ -373,21 +373,21 @@ def kda_conv_prefill_test(
     (query, key, value, conv_state) = kda_conv_prefill(
         mixed_qkv, weight, conv_state, query_start_loc, state_rows, query, key, value,
     )
-    return query, key, value, conv_state
+    return conv_state, query, key, value
 
 
 @pl.jit
 def kda_conv_decode_test(
     mixed_qkv: pl.Tensor[[T_DYN, CONV_DIM], pl.BF16],
     weight: pl.Tensor[[KDA_CONV_K, CONV_DIM], pl.BF16],
-    conv_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, STATE_LEN, CONV_DIM], pl.BF16]],
     state_rows: pl.Tensor[[T_DYN], pl.INT32],
+    conv_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, STATE_LEN, CONV_DIM], pl.BF16]],
     query: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     key: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     value: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
 ):
     (query, key, value, conv_state) = kda_conv_decode(mixed_qkv, weight, conv_state, state_rows, query, key, value)
-    return query, key, value, conv_state
+    return conv_state, query, key, value
 
 
 @pl.jit.inline
@@ -803,12 +803,12 @@ def decode_kda_test(
     value: pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16],
     decay: pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.FP32],
     beta: pl.Tensor[[T_DYN, BETA_PAD], pl.FP32],
-    recurrent_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, LOCAL_KDA_H, KDA_DIM, KDA_DIM], pl.FP32]],
     state_rows: pl.Tensor[[T_DYN], pl.INT32],
+    recurrent_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, LOCAL_KDA_H, KDA_DIM, KDA_DIM], pl.FP32]],
     output: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
 ):
     output, recurrent_state = decode_kda(query, key, value, decay, beta, recurrent_state, state_rows, output)
-    return output, recurrent_state
+    return recurrent_state, output
 
 
 @pl.jit.inline
@@ -864,12 +864,12 @@ def verify_kda_test(
     weight: pl.Tensor[[KDA_CONV_K, CONV_DIM], pl.BF16],
     decay: pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.FP32],
     beta: pl.Tensor[[T_DYN, BETA_PAD], pl.FP32],
-    conv_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, STATE_LEN, CONV_DIM], pl.BF16]],
-    recurrent_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, LOCAL_KDA_H, KDA_DIM, KDA_DIM], pl.FP32]],
     query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
     state_rows: pl.Tensor[[B_DYN, KDA_METADATA_DYN], pl.INT32],
     restore_rows: pl.Tensor[[B_DYN], pl.INT32],
     destination_rows: pl.Tensor[[B_DYN], pl.INT32],
+    conv_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, STATE_LEN, CONV_DIM], pl.BF16]],
+    recurrent_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, LOCAL_KDA_H, KDA_DIM, KDA_DIM], pl.FP32]],
     output: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
 ):
     tokens = pl.tensor.dim(mixed_qkv, 0)
@@ -882,7 +882,7 @@ def verify_kda_test(
     conv_layers = pl.reshape(conv_state, [1, states, STATE_LEN, CONV_DIM])
     recurrent_layers = pl.reshape(recurrent_state, [1, states, LOCAL_KDA_H, KDA_DIM, KDA_DIM])
     kda_restore_states(conv_layers, recurrent_layers, restore_rows, destination_rows)
-    return output, conv_state, recurrent_state
+    return conv_state, recurrent_state, output
 
 
 @pl.jit.inline
@@ -1310,20 +1310,20 @@ def prefill_kda_test(
     value: pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16],
     decay: pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.FP32],
     beta: pl.Tensor[[T_DYN, BETA_PAD], pl.FP32],
-    recurrent_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, LOCAL_KDA_H, KDA_DIM, KDA_DIM], pl.FP32]],
     query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
     state_rows: pl.Tensor[[B_DYN, KDA_METADATA_DYN], pl.INT32],
     tri_incl: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
     tri_strict: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
     head_onehot: pl.Tensor[[LOCAL_KDA_H, BETA_PAD], pl.FP32],
     eye_wide: pl.Tensor[[CHUNK_TILE, KDA_DIM], pl.FP32],
+    recurrent_state: pl.InOut[pl.Tensor[[KDA_STATE_DYN, LOCAL_KDA_H, KDA_DIM, KDA_DIM], pl.FP32]],
     output: pl.Out[pl.Tensor[[T_DYN, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
 ):
     (output, recurrent_state) = prefill_kda(
         query, key, value, decay, beta, recurrent_state, query_start_loc, state_rows, tri_incl, tri_strict,
         head_onehot, eye_wide, output,
     )
-    return output, recurrent_state
+    return recurrent_state, output
 
 
 @pl.jit.inline
@@ -1466,12 +1466,13 @@ def conv_build_tensor_specs(
             state.normal_().mul_(0.6)
         return state.to(bf)
 
+    # A nonzero state makes a dropped state read visible.
+    conv_state = TensorSpec("conv_state", [pool_rows, STATE_LEN, CONV_DIM], bf, init_value=init_state)
+
     def common(tokens):
         return [
             TensorSpec("mixed_qkv", [tokens, CONV_DIM], bf, init_value=lambda : (torch.randn(tokens, CONV_DIM) * 0.8).to(bf)),
             TensorSpec("weight", [KDA_CONV_K, CONV_DIM], bf, init_value=lambda : (torch.randn(KDA_CONV_K, CONV_DIM) * 0.5).to(bf)),
-            # Non-zero, so a dropped state read is visible rather than a no-op.
-            TensorSpec("conv_state", [pool_rows, STATE_LEN, CONV_DIM], bf, init_value=init_state),
         ]
 
     if decode:
@@ -1484,6 +1485,7 @@ def conv_build_tensor_specs(
         )
         return common(tokens) + [
             TensorSpec("state_rows", [tokens], i32, init_value=lambda: rows),
+            conv_state,
             TensorSpec("query", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
             TensorSpec("key", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
             TensorSpec("value", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
@@ -1507,6 +1509,7 @@ def conv_build_tensor_specs(
     return common(tokens) + [
         TensorSpec("query_start_loc", [len(starts)], i32, init_value=lambda : torch.tensor(starts, dtype=torch.int32)),
         TensorSpec("state_rows", list(state_metadata.shape), i32, init_value=state_metadata),
+        conv_state,
         TensorSpec("query", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
         TensorSpec("key", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
         TensorSpec("value", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
@@ -1539,7 +1542,6 @@ def build_boundary_tensor_specs(decode: bool = False):
     specs = [
         TensorSpec("mixed_qkv", list(mixed.shape), mixed.dtype, init_value=mixed),
         TensorSpec("weight", list(weight.shape), weight.dtype, init_value=weight),
-        TensorSpec("conv_state", list(state.shape), state.dtype, init_value=state),
     ]
     if not decode:
         specs.append(
@@ -1549,6 +1551,7 @@ def build_boundary_tensor_specs(decode: bool = False):
     metadata = rows if decode else torch.stack((rows, rows, torch.full_like(rows, -1)), dim=1)
     return specs + [
         TensorSpec("state_rows", list(metadata.shape), metadata.dtype, init_value=metadata),
+        TensorSpec("conv_state", list(state.shape), state.dtype, init_value=state),
         TensorSpec("query", [tokens, LOCAL_KDA_H, KDA_DIM], torch.bfloat16),
         TensorSpec("key", [tokens, LOCAL_KDA_H, KDA_DIM], torch.bfloat16),
         TensorSpec("value", [tokens, LOCAL_KDA_H, KDA_DIM], torch.bfloat16),
@@ -2042,9 +2045,9 @@ def decode_build_tensor_specs(tokens: int = 5, *, initial_state: str = "nonzero"
         # beta carries kda_projection's cube-width padding; only the first
         # LOCAL_KDA_H columns are read.
         TensorSpec("beta", [tokens, BETA_PAD], f32, init_value=lambda: torch.rand(tokens, BETA_PAD)),
+        TensorSpec("state_rows", [tokens], i32, init_value=lambda: rows),
         # A non-zero initial state, so a kernel that silently starts from zero fails.
         TensorSpec("recurrent_state", [pool_rows, LOCAL_KDA_H, KDA_DIM, KDA_DIM], f32, init_value=init_state),
-        TensorSpec("state_rows", [tokens], i32, init_value=lambda: rows),
         TensorSpec("output", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
     ]
 
@@ -2246,8 +2249,6 @@ def prefill_build_tensor_specs(
         # beta carries kda_projection's cube-width padding; only the first
         # LOCAL_KDA_H columns are read.
         TensorSpec("beta", [tokens, BETA_PAD], f32, init_value=(lambda : torch.zeros(tokens, BETA_PAD)) if case == "nobeta" else lambda : torch.rand(tokens, BETA_PAD)),
-        # Non-zero, so a dropped carry or a transposed seed is visible.
-        TensorSpec("recurrent_state", [pool_rows, LOCAL_KDA_H, KDA_DIM, KDA_DIM], f32, init_value=init_state),
         TensorSpec("query_start_loc", [len(starts)], i32, init_value=lambda : torch.tensor(starts, dtype=torch.int32)),
         TensorSpec("state_rows", list(state_metadata.shape), i32, init_value=state_metadata),
         TensorSpec("tri_incl", [CHUNK_TILE, CHUNK_TILE], f32, init_value=lambda : torch.tril(torch.ones(CHUNK_TILE, CHUNK_TILE))),
@@ -2258,6 +2259,8 @@ def prefill_build_tensor_specs(
         # inverse works at.
         # The identity at the padded width the triangular inverse works at.
         TensorSpec("eye_wide", [CHUNK_TILE, KDA_DIM], f32, init_value=lambda : torch.nn.functional.pad(torch.eye(CHUNK_TILE), (0, KDA_DIM - CHUNK_TILE))),
+        # Non-zero, so a dropped carry or a transposed seed is visible.
+        TensorSpec("recurrent_state", [pool_rows, LOCAL_KDA_H, KDA_DIM, KDA_DIM], f32, init_value=init_state),
         TensorSpec("output", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
     ]
 
@@ -2535,12 +2538,12 @@ def verify_build_tensor_specs(requests=None, query_len=6):
         TensorSpec("weight", [KDA_CONV_K, CONV_DIM], bf, init_value=lambda: torch.randn(KDA_CONV_K, CONV_DIM).bfloat16() * 0.2),
         TensorSpec("decay", [tokens, LOCAL_KDA_H, KDA_DIM], fp, init_value=lambda: -5 * torch.rand(tokens, LOCAL_KDA_H, KDA_DIM)),
         TensorSpec("beta", [tokens, BETA_PAD], fp, init_value=lambda: torch.rand(tokens, BETA_PAD)),
-        TensorSpec("conv_state", [states, STATE_LEN, CONV_DIM], bf, init_value=lambda: torch.randn(states, STATE_LEN, CONV_DIM).bfloat16()),
-        TensorSpec("recurrent_state", [states, LOCAL_KDA_H, KDA_DIM, KDA_DIM], fp, init_value=lambda: torch.randn(states, LOCAL_KDA_H, KDA_DIM, KDA_DIM) * 0.1),
         TensorSpec("query_start_loc", list(starts.shape), torch.int32, init_value=starts),
         TensorSpec("state_rows", list(metadata.shape), torch.int32, init_value=metadata),
         TensorSpec("restore_rows", list(restore.shape), torch.int32, init_value=restore),
         TensorSpec("destination_rows", list(destinations.shape), torch.int32, init_value=destinations),
+        TensorSpec("conv_state", [states, STATE_LEN, CONV_DIM], bf, init_value=lambda: torch.randn(states, STATE_LEN, CONV_DIM).bfloat16()),
+        TensorSpec("recurrent_state", [states, LOCAL_KDA_H, KDA_DIM, KDA_DIM], fp, init_value=lambda: torch.randn(states, LOCAL_KDA_H, KDA_DIM, KDA_DIM) * 0.1),
         TensorSpec("output", [tokens, LOCAL_KDA_H, KDA_DIM], bf),
     ]
 

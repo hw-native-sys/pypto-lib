@@ -71,7 +71,7 @@ larger orchestration function.
 
 ```python
 @pl.jit.incore
-def reduce_step(inp, out, data, ...):
+def reduce_step(inp, data, signal, out, my_rank):
     local = pl.load(inp, [0, 0], [1, SIZE])
     data = pl.store(local, [0, 0], data)
     ...

@@ -140,13 +140,13 @@ def decode_indexer_step_test(
     )
     indexer_expand(selected_pools, selected_valid, tail_start, tail_count, kv_len, topk_indices)
     return (
+        raw_cache,
+        pool_cache,
+        pool_valid,
         index_q,
         index_k,
         head_weights,
         gate_scores,
-        raw_cache,
-        pool_cache,
-        pool_valid,
         selected_pools,
         selected_valid,
         topk_indices,
@@ -274,13 +274,13 @@ def indexer_prefill_step_test(
     )
     indexer_expand(selected_pools, selected_valid, tail_start, tail_count, kv_len, topk_indices)
     return (
+        raw_cache,
+        pool_cache,
+        pool_valid,
         index_q,
         index_k,
         head_weights,
         gate_scores,
-        raw_cache,
-        pool_cache,
-        pool_valid,
         selected_pools,
         selected_valid,
         topk_indices,
