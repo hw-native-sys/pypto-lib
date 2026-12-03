@@ -49,7 +49,7 @@ config.MOE_TOKENS = config.DECODE_TOKENS // TP_SIZE
 import decode_csa as csa
 import decode_hca as hca
 import decode_swa as swa
-import moe as moe_module
+import moe_common as moe_module
 import pypto.language as pl
 import pypto.language.distributed as pld
 from decode_cp_allgather import (
@@ -60,7 +60,7 @@ from decode_cp_allgather import (
 from decode_hca import decode_hca, decode_hca_tp1_bounded
 from decode_csa import decode_csa, decode_csa_tp1
 from decode_swa import decode_swa, decode_swa_tp1
-from moe import clear_moe_signals, moe
+from decode_moe import AUX_PAD, IDX_PAD, clear_moe_signals, moe
 
 
 MODEL_CONFIG = config.FLASH
@@ -136,8 +136,6 @@ MOE_INTER = moe_module.MOE_INTER
 VOCAB = moe_module.VOCAB
 TOPK = moe_module.TOPK
 RECV_MAX = moe_module.RECV_MAX
-AUX_PAD = moe_module.AUX_PAD
-IDX_PAD = moe_module.IDX_PAD
 N_ROUTES = moe_module.N_ROUTES
 
 _ATTENTION_MODULES = { "swa": swa, "hca": hca, "csa": csa, }

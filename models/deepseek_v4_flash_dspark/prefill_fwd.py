@@ -18,7 +18,7 @@ import pypto.language.distributed as pld
 from golden import run
 from pypto.ir import DistributedConfig
 
-from moe import (
+from moe_common import (
     EPLB_ABI_VERSION as EPLB_ABI_VERSION,
     EPLB_ENABLED as EPLB_ENABLED,
     NUM_REDUNDANT_EXPERTS,
@@ -34,13 +34,15 @@ from moe import (
     EPLB_LAYERS,
     EPLB_BANK_ROWS,
     N_RANKS,
-    PREFILL_MOE_FORWARD_SLOTS,
-    PREFILL_MOE_SCALE_PAD,
-    PREFILL_MOE_TOTAL_CAP,
     T,
     TOPK,
     VOCAB,
     build_tensor_specs as build_moe_tensor_specs,
+)
+from prefill_moe import (
+    PREFILL_MOE_FORWARD_SLOTS,
+    PREFILL_MOE_SCALE_PAD,
+    PREFILL_MOE_TOTAL_CAP,
     clear_prefill_moe_signals,
     prefill_moe_local,
 )
