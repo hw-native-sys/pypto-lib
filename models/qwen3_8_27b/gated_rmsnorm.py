@@ -47,6 +47,11 @@ EARLY_RESOLVE = True
 
 # tiling
 TOK_TILE = 16           # tokens per block; 16 scalar scale writes fill one 64-byte line
+# Persistent blocks the fanned decode launch takes. The body is vector-only, so the a2a3
+# allocation's 48 AIVs are the count. One task is one token, so the count is the padded
+# decode batch, up to 128; above the cap the blocks walk the rest by stride. Each task
+# writes its own rows, so striding changes no result.
+TOKEN_WORKERS = 48
 LANES = 16              # amax lanes the decode form publishes; 16 FP32 is one 64-byte line
 
 # `y_scale` is a [1, T] row and not a [T] vector: an A8W8 projection reshapes its
@@ -159,6 +164,8 @@ def build_fanned_kernel(m: int, inline: bool = False):
     chain, which needs a chunk multiple -- so it is measured and gated inside
     `decode_gdn_block`.
     """
+    # A Python value: `min` inside a jit body is traced, not folded.
+    token_blocks = min(m, TOKEN_WORKERS)
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_gated_rmsnorm_fanned(
         o: pl.Tensor[[m, H, D], pl.FP16],
@@ -171,33 +178,34 @@ def build_fanned_kernel(m: int, inline: bool = False):
         o_flat = pl.reshape(o, [m, VAL_WIDTH])
         part = pl.create_tensor([m, LANES], dtype=pl.FP32)
 
-        for r0 in pl.spmd(m, name_hint="gated_rmsnorm_token",
-                          allow_early_resolve=EARLY_RESOLVE):
-            w_row = pl.cast(pl.reshape(norm_w[:], [1, D]), target_type=pl.FP32)
-            ones_h = pl.full([H, LANES], dtype=pl.FP32, value=1.0)
-            of_run = pl.cast(o_flat[r0 : r0 + 1, :], target_type=pl.FP32)
-            of = pl.reshape(of_run, [H, D])
-            inv_rms = pl.rsqrt(pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), 1.0 / D), EPS),
-                               high_precision=True)
-            normed_bf = pl.cast(pl.row_expand_mul(of, inv_rms), target_type=pl.BF16, mode="rint")
-            normed = pl.cast(normed_bf, target_type=pl.FP32)
-            weighted_bf = pl.cast(pl.col_expand_mul(normed, w_row), target_type=pl.BF16, mode="rint")
+        for blk in pl.spmd(token_blocks, name_hint="gated_rmsnorm_token",
+                           allow_early_resolve=EARLY_RESOLVE):
+            for r0 in pl.range(blk, m, token_blocks):
+                w_row = pl.cast(pl.reshape(norm_w[:], [1, D]), target_type=pl.FP32)
+                ones_h = pl.full([H, LANES], dtype=pl.FP32, value=1.0)
+                of_run = pl.cast(o_flat[r0 : r0 + 1, :], target_type=pl.FP32)
+                of = pl.reshape(of_run, [H, D])
+                inv_rms = pl.rsqrt(pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), 1.0 / D), EPS),
+                                   high_precision=True)
+                normed_bf = pl.cast(pl.row_expand_mul(of, inv_rms), target_type=pl.BF16, mode="rint")
+                normed = pl.cast(normed_bf, target_type=pl.FP32)
+                weighted_bf = pl.cast(pl.col_expand_mul(normed, w_row), target_type=pl.BF16, mode="rint")
 
-            zf_run = pl.cast(z[r0 : r0 + 1, :], target_type=pl.FP32)
-            zf = pl.reshape(zf_run, [H, D])
-            gate = pl.div(zf, pl.add(pl.exp(pl.neg(zf)), 1.0))
-            y = pl.mul(pl.cast(weighted_bf, target_type=pl.FP32), gate)
+                zf_run = pl.cast(z[r0 : r0 + 1, :], target_type=pl.FP32)
+                zf = pl.reshape(zf_run, [H, D])
+                gate = pl.div(zf, pl.add(pl.exp(pl.neg(zf)), 1.0))
+                y = pl.mul(pl.cast(weighted_bf, target_type=pl.FP32), gate)
 
-            # the token's amax as LANES partials, clamped here so the fold inherits it
-            lane_max = pl.col_max(pl.reshape(pl.col_max(pl.abs(y)), [D // LANES, LANES]))
-            lanes = pl.maximum(lane_max, pl.full([1, LANES], dtype=pl.FP32, value=AMAX_EPS))
-            part[r0 : r0 + 1, 0:LANES] = lanes
-            amax = pl.row_max(pl.col_expand_mul(ones_h, lanes))
+                # the token's amax as LANES partials, clamped here so the fold inherits it
+                lane_max = pl.col_max(pl.reshape(pl.col_max(pl.abs(y)), [D // LANES, LANES]))
+                lanes = pl.maximum(lane_max, pl.full([1, LANES], dtype=pl.FP32, value=AMAX_EPS))
+                part[r0 : r0 + 1, 0:LANES] = lanes
+                amax = pl.row_max(pl.col_expand_mul(ones_h, lanes))
 
-            q = pl.row_expand_mul(y, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
-            q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
-            q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
-            y_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, VAL_WIDTH])
+                q = pl.row_expand_mul(y, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
+                q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
+                q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
+                y_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, VAL_WIDTH])
 
         for _solo in pl.spmd(1, name_hint="gated_rmsnorm_scale",
                              allow_early_resolve=EARLY_RESOLVE):
@@ -259,6 +267,8 @@ def build_fanned_bf16_kernel(m: int, inline: bool = False):
 
     Bit-identical to the body above: the same operations on the same token in the same order.
     """
+    # A Python value: `min` inside a jit body is traced, not folded.
+    token_blocks = min(m, TOKEN_WORKERS)
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_gated_rmsnorm_bf16_fanned(
         o: pl.Tensor[[m, H, D], pl.FP16],
@@ -268,23 +278,24 @@ def build_fanned_bf16_kernel(m: int, inline: bool = False):
     ):
         """One task per token; `m` is the padded decode batch."""
         o_flat = pl.reshape(o, [m, VAL_WIDTH])
-        for r0 in pl.spmd(m, name_hint="gated_rmsnorm_bf16_token",
-                          allow_early_resolve=EARLY_RESOLVE):
-            w_row = pl.cast(pl.reshape(norm_w[:], [1, D]), target_type=pl.FP32)
-            of_run = pl.cast(o_flat[r0 : r0 + 1, :], target_type=pl.FP32)
-            of = pl.reshape(of_run, [H, D])
-            inv_rms = pl.rsqrt(pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), 1.0 / D), EPS),
-                               high_precision=True)
-            normed_bf = pl.cast(pl.row_expand_mul(of, inv_rms), target_type=pl.BF16, mode="rint")
-            normed = pl.cast(normed_bf, target_type=pl.FP32)
-            weighted_bf = pl.cast(pl.col_expand_mul(normed, w_row), target_type=pl.BF16, mode="rint")
+        for blk in pl.spmd(token_blocks, name_hint="gated_rmsnorm_bf16_token",
+                           allow_early_resolve=EARLY_RESOLVE):
+            for r0 in pl.range(blk, m, token_blocks):
+                w_row = pl.cast(pl.reshape(norm_w[:], [1, D]), target_type=pl.FP32)
+                of_run = pl.cast(o_flat[r0 : r0 + 1, :], target_type=pl.FP32)
+                of = pl.reshape(of_run, [H, D])
+                inv_rms = pl.rsqrt(pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), 1.0 / D), EPS),
+                                   high_precision=True)
+                normed_bf = pl.cast(pl.row_expand_mul(of, inv_rms), target_type=pl.BF16, mode="rint")
+                normed = pl.cast(normed_bf, target_type=pl.FP32)
+                weighted_bf = pl.cast(pl.col_expand_mul(normed, w_row), target_type=pl.BF16, mode="rint")
 
-            zf_run = pl.cast(z[r0 : r0 + 1, :], target_type=pl.FP32)
-            zf = pl.reshape(zf_run, [H, D])
-            gate = pl.div(zf, pl.add(pl.exp(pl.neg(zf)), 1.0))
-            y_bf = pl.cast(pl.mul(pl.cast(weighted_bf, target_type=pl.FP32), gate),
-                           target_type=pl.BF16, mode="rint")
-            y[r0 : r0 + 1, :] = pl.reshape(y_bf, [1, VAL_WIDTH])
+                zf_run = pl.cast(z[r0 : r0 + 1, :], target_type=pl.FP32)
+                zf = pl.reshape(zf_run, [H, D])
+                gate = pl.div(zf, pl.add(pl.exp(pl.neg(zf)), 1.0))
+                y_bf = pl.cast(pl.mul(pl.cast(weighted_bf, target_type=pl.FP32), gate),
+                               target_type=pl.BF16, mode="rint")
+                y[r0 : r0 + 1, :] = pl.reshape(y_bf, [1, VAL_WIDTH])
         return y
 
     return _gdn_gated_rmsnorm_bf16_fanned

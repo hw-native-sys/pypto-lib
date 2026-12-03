@@ -98,21 +98,22 @@ def _banded_normal(rows: int, cols: int, seed: int, scale: float = 1.0):
         out[r0 : r0 + rows_here] = band.to(torch.bfloat16)
     return out
 
-def build_tensor_specs(t: int = BENCH_SEQ, hidden: int = HIDDEN, vocab: int = VOCAB):
+def build_tensor_specs(t: int = BENCH_SEQ):
+    """Fixtures for `t` ids. The table's shape is the kernel's, which is compiled in."""
     import torch
     from golden import TensorSpec
 
     def init_ids():
         gen = torch.Generator().manual_seed(42)
-        return torch.randint(0, vocab, (t,), generator=gen, dtype=torch.int32)
+        return torch.randint(0, VOCAB, (t,), generator=gen, dtype=torch.int32)
 
     def init_table():
-        return _banded_normal(vocab, hidden, seed=43)
+        return _banded_normal(VOCAB, HIDDEN, seed=43)
 
     return [
         TensorSpec("input_ids", [t], torch.int32, init_value=init_ids),
-        TensorSpec("embed_weight", [vocab, hidden], torch.bfloat16, init_value=init_table),
-        TensorSpec("out", [t, hidden], torch.bfloat16),
+        TensorSpec("embed_weight", [VOCAB, HIDDEN], torch.bfloat16, init_value=init_table),
+        TensorSpec("out", [t, HIDDEN], torch.bfloat16),
     ]
 
 
@@ -134,7 +135,6 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--seq-len", type=int, default=None,
                         help="one shape instead of DEFAULT_CASES")
-    parser.add_argument("--vocab", type=int, default=VOCAB)
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--runtime-dir", type=str, default=None)
@@ -148,7 +148,7 @@ if __name__ == "__main__":
         print(f"[case] embedding T={t}", flush=True)
         result = run(
             fn=qwen3_embedding_test,
-            specs=build_tensor_specs(t=t, vocab=args.vocab),
+            specs=build_tensor_specs(t=t),
             golden_fn=golden_qwen3_embedding,
             golden_data=args.golden_data,
             runtime_dir=args.runtime_dir,

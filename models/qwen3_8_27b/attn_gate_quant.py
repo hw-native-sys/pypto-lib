@@ -31,11 +31,19 @@ AMAX_EPS = GDN_QUANT.amax_eps
 # gate
 MIN_EXACT_VS_GOLDEN = 0.95      # of act_q elements identical to the float64 reference's quantisation
 # validation
-DEFAULT_CASES = (16, 32)
+# (tokens, fanned). The token-tiled body at two shapes, then the decode form above its
+# worker cap, where the strided loop has to come back for a second token: below the cap
+# a body that wrote only its first pass would still pass.
+DEFAULT_CASES = ((16, False), (32, False), (64, True))
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 # tiling
 TOK_TILE = 16           # tokens per block; 16 scalar scale writes fill one 64-byte line
+# Persistent blocks the fanned decode launch takes. The body is vector-only, so the a2a3
+# allocation's 48 AIVs are the count. One task is one token, so the count is the padded
+# decode batch, up to 128; above the cap the blocks walk the rest by stride. Each task
+# writes its own rows, so striding changes no result.
+TOKEN_WORKERS = 48
 LANES = 16              # amax lanes the decode form publishes; 16 FP32 is one 64-byte line
 
 # scheduling: see `rmsnorm.EARLY_RESOLVE`, which carries the note and the measurement
@@ -109,6 +117,8 @@ def build_fanned_kernel(m: int, inline: bool = False):
     **Bit-identical to the body above**: the same operations per token in the same order, with
     the amax reassociated from 8 lanes to 16, and a maximum is exact under any association.
     """
+    # A Python value: `min` inside a jit body is traced, not folded.
+    token_blocks = min(m, TOKEN_WORKERS)
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_attn_gate_quant_fanned(
         attended: pl.Tensor[[m, ATT_WIDTH], pl.BF16],
@@ -123,22 +133,23 @@ def build_fanned_kernel(m: int, inline: bool = False):
         q_heads = pl.reshape(act_q, [head_rows, D])
         part = pl.create_tensor([m, LANES], dtype=pl.FP32)
 
-        for r0 in pl.spmd(m, name_hint="attn_gate_quant_token",
-                          allow_early_resolve=EARLY_RESOLVE):
-            h0 = r0 * HQ
-            ones_h = pl.full([HQ, LANES], dtype=pl.FP32, value=1.0)
-            att = pl.cast(att_heads[h0 : h0 + HQ, :], target_type=pl.FP32)
-            gate = pl.cast(qg_heads[h0 : h0 + HQ, D : 2 * D], target_type=pl.FP32)
-            act = pl.div(att, pl.add(pl.exp(pl.neg(gate)), 1.0))
+        for blk in pl.spmd(token_blocks, name_hint="attn_gate_quant_token",
+                           allow_early_resolve=EARLY_RESOLVE):
+            for r0 in pl.range(blk, m, token_blocks):
+                h0 = r0 * HQ
+                ones_h = pl.full([HQ, LANES], dtype=pl.FP32, value=1.0)
+                att = pl.cast(att_heads[h0 : h0 + HQ, :], target_type=pl.FP32)
+                gate = pl.cast(qg_heads[h0 : h0 + HQ, D : 2 * D], target_type=pl.FP32)
+                act = pl.div(att, pl.add(pl.exp(pl.neg(gate)), 1.0))
 
-            lane_max = pl.col_max(pl.reshape(pl.col_max(pl.abs(act)), [D // LANES, LANES]))
-            lanes = pl.maximum(lane_max, pl.full([1, LANES], dtype=pl.FP32, value=AMAX_EPS))
-            part[r0 : r0 + 1, 0:LANES] = lanes
-            amax = pl.row_max(pl.col_expand_mul(ones_h, lanes))
+                lane_max = pl.col_max(pl.reshape(pl.col_max(pl.abs(act)), [D // LANES, LANES]))
+                lanes = pl.maximum(lane_max, pl.full([1, LANES], dtype=pl.FP32, value=AMAX_EPS))
+                part[r0 : r0 + 1, 0:LANES] = lanes
+                amax = pl.row_max(pl.col_expand_mul(ones_h, lanes))
 
-            q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
-            q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
-            q_heads[h0 : h0 + HQ, :] = pl.cast(q32, target_type=pl.INT8, mode="trunc")
+                q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
+                q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
+                q_heads[h0 : h0 + HQ, :] = pl.cast(q32, target_type=pl.INT8, mode="trunc")
 
         for _solo in pl.spmd(1, name_hint="attn_gate_quant_scale",
                              allow_early_resolve=EARLY_RESOLVE):
@@ -197,16 +208,17 @@ if __name__ == "__main__":
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--compile-only", action="store_true", default=False)
     args = parser.parse_args()
-    cases = [args.seq_len] if args.seq_len else list(DEFAULT_CASES)
+    cases = ([(args.seq_len, args.fanned)] if args.seq_len
+             else [(t, args.fanned or fanned) for t, fanned in DEFAULT_CASES])
     if len(cases) > 1 and (args.golden_data or args.runtime_dir):
         parser.error("--golden-data and --runtime-dir carry one shape; name it with --seq-len")
     if args.seq_len and args.seq_len % TOK_TILE:
         parser.error(f"--seq-len must be a multiple of TOK_TILE={TOK_TILE}")
 
-    for t in cases:
-        print(f"[case] attn_gate_quant T={t}", flush=True)
+    for t, fanned in cases:
+        print(f"[case] attn_gate_quant T={t}{' fanned' if fanned else ''}", flush=True)
         result = run(
-            fn=build_fanned_kernel(t) if args.fanned else qwen3_attn_gate_quant_test,
+            fn=build_fanned_kernel(t) if fanned else qwen3_attn_gate_quant_test,
             specs=build_tensor_specs(t=t),
             golden_fn=golden_qwen3_attn_gate_quant,
             golden_data=args.golden_data,

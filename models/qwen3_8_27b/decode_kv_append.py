@@ -44,8 +44,16 @@ KV_WIDTH = HKV * D                          # one token's K or V, flat
 PAGE = KV_PAGE_SIZE                         # rows per page, the cache's addressing unit
 
 # validation
-# one sequence, then a full padded batch; a task is one sequence.
-DEFAULT_CASES = (1, 16)
+# one sequence, a full padded batch, then a batch past the launch's worker count, where
+# a block that stopped after its first sequence would leave a later lane's cache row stale.
+DEFAULT_CASES = (1, 16, 64)
+
+# tiling
+# Persistent blocks each launch takes. A task is one row copy, vector-only, so the a2a3
+# allocation's 48 AIVs are the count. The task count is the batch: 16 at a padded batch
+# of 16 and 128 at the batch `decode_projection.max_batch` allows; above the cap the
+# blocks walk the rest by stride, which is what keeps the tail sequences written.
+WORKERS = 48
 
 
 # scheduling: see `rmsnorm.EARLY_RESOLVE`, which carries the note and the measurement
@@ -72,13 +80,14 @@ def build_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
         b_dim = pl.tensor.dim(k, 0)
-        for i in pl.spmd(b_dim, name_hint="decode_kv_append"):
-            pos = pl.cast(pl.read(seq_lens, [i]), pl.INDEX) - 1
-            p = pos // page
-            phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
-            row = phys * page + (pos - p * page)
-            k_pages[row : row + 1, :] = k[i : i + 1, :]
-            v_pages[row : row + 1, :] = v[i : i + 1, :]
+        for blk in pl.spmd(pl.min(b_dim, WORKERS), name_hint="decode_kv_append"):
+            for i in pl.range(blk, b_dim, WORKERS):
+                pos = pl.cast(pl.read(seq_lens, [i]), pl.INDEX) - 1
+                p = pos // page
+                phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
+                row = phys * page + (pos - p * page)
+                k_pages[row : row + 1, :] = k[i : i + 1, :]
+                v_pages[row : row + 1, :] = v[i : i + 1, :]
         return k_pages, v_pages
 
     return _gdn_decode_kv_append
@@ -111,14 +120,15 @@ def build_fused_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
         b_dim = pl.tensor.dim(k, 0)
-        for i in pl.spmd(b_dim, name_hint="decode_kv_append_fused",
-                         allow_early_resolve=EARLY_RESOLVE):
-            pos = pl.cast(pl.read(seq_lens, [i]), pl.INDEX) - 1
-            p = pos // page
-            phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
-            row = phys * page + (pos - p * page)
-            k_pages[row : row + 1, :] = k[i : i + 1, :]
-            v_pages[row : row + 1, :] = qkv[i : i + 1, QKV_V_BASE : QKV_V_BASE + KV_WIDTH]
+        for blk in pl.spmd(pl.min(b_dim, WORKERS), name_hint="decode_kv_append_fused",
+                           allow_early_resolve=EARLY_RESOLVE):
+            for i in pl.range(blk, b_dim, WORKERS):
+                pos = pl.cast(pl.read(seq_lens, [i]), pl.INDEX) - 1
+                p = pos // page
+                phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
+                row = phys * page + (pos - p * page)
+                k_pages[row : row + 1, :] = k[i : i + 1, :]
+                v_pages[row : row + 1, :] = qkv[i : i + 1, QKV_V_BASE : QKV_V_BASE + KV_WIDTH]
         return k_pages, v_pages
 
     return _gdn_decode_kv_append_fused

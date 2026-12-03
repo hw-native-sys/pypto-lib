@@ -48,6 +48,7 @@ import pypto.language as pl
 
 import utils
 from config import KV_PAGE_SIZE, QWEN3_8_27B
+from utils import _check, _report
 
 # Dynamic shape variables.
 B_DYN = pl.dynamic("B_DYN")                     # decode sequences, one query row each
@@ -71,6 +72,17 @@ DEFAULT_CASES = ((4, 8192), (1, 320))
 # tiling
 SPLITS = 1              # page ranges per sequence; see the table above
 Q_PAD = 16              # the cube's M fractal: GROUP real rows live in a 16-row tile
+# Persistent blocks a launch takes: a2a3's AIC count. A task runs a QK matmul and a PV
+# matmul around its online softmax, so it holds an AIC and the AIVs paired with it, and
+# the cube count is the binding one for a mixed kernel. `batch * HKV` passes it from
+# batch 7 and reaches 512 at the batch `decode_projection.max_batch` allows; above the
+# cap the blocks walk the remaining tasks by stride. Re-sweep for other AIC counts; a5
+# exposes 32.
+WORKERS = 24
+# The split form's merge pass is the exception: it folds the partial `(m, l, acc)` states
+# with no matmul, so it is vector-only and takes the a2a3 allocation's 48 AIVs. Capping it
+# at `WORKERS` would leave half of them idle.
+MERGE_WORKERS = 48
 
 MASK_NEG = -1.0e30      # additive mask; its exp underflows to exactly zero
 # A one-column FP32 store has a four-byte row, under ptoas's 32-byte minimum, so
@@ -131,47 +143,52 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
         q_rows = pl.reshape(q, [b_dim * HQ, D])
         o_rows = pl.reshape(o, [b_dim * HQ, D])
 
-        for task in pl.spmd(b_dim * HKV, name_hint="decode_attention",
-                            allow_early_resolve=EARLY_RESOLVE):
-            i = task // HKV
-            j = task % HKV
-            length = pl.cast(pl.read(seq_lens, [i]), pl.INDEX)
-            pages = (length + page - 1) // page
-            qr0 = i * HQ + j * GROUP
-            kd0 = j * D
-            q_tile = pl.slice(q_rows, [Q_PAD, D], [qr0, 0], valid_shape=[GROUP, D])
+        tasks = b_dim * HKV
+        for blk in pl.spmd(pl.min(tasks, WORKERS), name_hint="decode_attention",
+                           allow_early_resolve=EARLY_RESOLVE):
+            for task in pl.range(blk, tasks, WORKERS):
+                # A sequence's HKV heads stay adjacent: they read the same pages at
+                # different column ranges, so a block walking them in a row reuses what
+                # it has already loaded.
+                i = task // HKV
+                j = task % HKV
+                length = pl.cast(pl.read(seq_lens, [i]), pl.INDEX)
+                pages = (length + page - 1) // page
+                qr0 = i * HQ + j * GROUP
+                kd0 = j * D
+                q_tile = pl.slice(q_rows, [Q_PAD, D], [qr0, 0], valid_shape=[GROUP, D])
 
-            # The running max and sum are [Q_PAD, 1] columns seeded from a reduction,
-            # so they take the layout the reductions produce.
-            zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
-            zero_col = pl.row_max(zero_scores)
-            m_init = pl.add(zero_col, MASK_NEG)
-            acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
+                # The running max and sum are [Q_PAD, 1] columns seeded from a reduction,
+                # so they take the layout the reductions produce.
+                zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
+                zero_col = pl.row_max(zero_scores)
+                m_init = pl.add(zero_col, MASK_NEG)
+                acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
 
-            for p, (m_run, l_run, acc_run) in pl.range(
-                    pages, init_values=(m_init, zero_col, acc_init)):
-                phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
-                r0 = phys * page
-                k_tile = k_pages[r0 : r0 + page, kd0 : kd0 + D]
-                scores = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
-                # Row `page` of the table is all open, so a full page needs no branch.
-                valid = pl.min(page, length - p * page)
-                masked = pl.col_expand_add(scores, tail_mask[valid : valid + 1, 0:page])
-                m_cur = pl.row_max(masked)
-                m_new = pl.maximum(m_run, m_cur)
-                alpha = pl.exp(pl.sub(m_run, m_new))
-                probs = pl.exp(pl.row_expand_sub(masked, m_new))
-                probs_bf = pl.cast(probs, target_type=pl.BF16, mode="rint")
-                l_cur = pl.row_sum(pl.cast(probs_bf, target_type=pl.FP32))
-                l_new = pl.add(pl.mul(l_run, alpha), l_cur)
-                v_tile = v_pages[r0 : r0 + page, kd0 : kd0 + D]
-                pv = pl.matmul(probs_bf, v_tile, out_dtype=pl.FP32)
-                acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
-                m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
+                for p, (m_run, l_run, acc_run) in pl.range(
+                        pages, init_values=(m_init, zero_col, acc_init)):
+                    phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
+                    r0 = phys * page
+                    k_tile = k_pages[r0 : r0 + page, kd0 : kd0 + D]
+                    scores = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
+                    # Row `page` of the table is all open, so a full page needs no branch.
+                    valid = pl.min(page, length - p * page)
+                    masked = pl.col_expand_add(scores, tail_mask[valid : valid + 1, 0:page])
+                    m_cur = pl.row_max(masked)
+                    m_new = pl.maximum(m_run, m_cur)
+                    alpha = pl.exp(pl.sub(m_run, m_new))
+                    probs = pl.exp(pl.row_expand_sub(masked, m_new))
+                    probs_bf = pl.cast(probs, target_type=pl.BF16, mode="rint")
+                    l_cur = pl.row_sum(pl.cast(probs_bf, target_type=pl.FP32))
+                    l_new = pl.add(pl.mul(l_run, alpha), l_cur)
+                    v_tile = v_pages[r0 : r0 + page, kd0 : kd0 + D]
+                    pv = pl.matmul(probs_bf, v_tile, out_dtype=pl.FP32)
+                    acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
+                    m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
 
-            ctx = pl.row_expand_mul(acc_end, pl.recip(l_end, high_precision=True))
-            o_rows[qr0 : qr0 + GROUP, 0:D] = pl.cast(
-                pl.slice(ctx, [GROUP, D], [0, 0]), target_type=pl.BF16, mode="rint")
+                ctx = pl.row_expand_mul(acc_end, pl.recip(l_end, high_precision=True))
+                o_rows[qr0 : qr0 + GROUP, 0:D] = pl.cast(
+                    pl.slice(ctx, [GROUP, D], [0, 0]), target_type=pl.BF16, mode="rint")
         return o
 
     return (pl.jit.inline(_gdn_decode_attention) if inline
@@ -217,82 +234,84 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
         m_part = pl.create_tensor([part_rows, ML_COLS], dtype=pl.FP32)
         l_part = pl.create_tensor([part_rows, ML_COLS], dtype=pl.FP32)
 
-        with pl.spmd(b_dim * HKV * splits, name_hint="decode_attention_split",
+        part_tasks = b_dim * HKV * splits
+        with pl.spmd(pl.min(part_tasks, WORKERS), name_hint="decode_attention_split",
                      allow_early_resolve=EARLY_RESOLVE) as part_tid:
-            task = pl.tile.get_block_idx()
-            i = task // (HKV * splits)
-            j = (task // splits) % HKV
-            s = task % splits
-            length = pl.cast(pl.read(seq_lens, [i]), pl.INDEX)
-            pages = (length + page - 1) // page
-            per_split = (pages + splits - 1) // splits
-            p_lo = s * per_split
-            n_pages = pl.max(pl.min(per_split, pages - p_lo), 0)
+            for task in pl.range(pl.tile.get_block_idx(), part_tasks, WORKERS):
+                i = task // (HKV * splits)
+                j = (task // splits) % HKV
+                s = task % splits
+                length = pl.cast(pl.read(seq_lens, [i]), pl.INDEX)
+                pages = (length + page - 1) // page
+                per_split = (pages + splits - 1) // splits
+                p_lo = s * per_split
+                n_pages = pl.max(pl.min(per_split, pages - p_lo), 0)
 
-            qr0 = i * HQ + j * GROUP
-            kd0 = j * D
-            q_tile = pl.slice(q_rows, [Q_PAD, D], [qr0, 0], valid_shape=[GROUP, D])
-            zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
-            zero_col = pl.row_max(zero_scores)
-            m_init = pl.add(zero_col, MASK_NEG)
-            acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
+                qr0 = i * HQ + j * GROUP
+                kd0 = j * D
+                q_tile = pl.slice(q_rows, [Q_PAD, D], [qr0, 0], valid_shape=[GROUP, D])
+                zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
+                zero_col = pl.row_max(zero_scores)
+                m_init = pl.add(zero_col, MASK_NEG)
+                acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
 
-            for pp, (m_run, l_run, acc_run) in pl.range(
-                    n_pages, init_values=(m_init, zero_col, acc_init)):
-                p = p_lo + pp
-                phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
-                r0 = phys * page
-                k_tile = k_pages[r0 : r0 + page, kd0 : kd0 + D]
-                scores = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
-                valid = pl.min(page, length - p * page)
-                masked = pl.col_expand_add(scores, tail_mask[valid : valid + 1, 0:page])
-                m_cur = pl.row_max(masked)
-                m_new = pl.maximum(m_run, m_cur)
-                alpha = pl.exp(pl.sub(m_run, m_new))
-                probs = pl.exp(pl.row_expand_sub(masked, m_new))
-                probs_bf = pl.cast(probs, target_type=pl.BF16, mode="rint")
-                l_cur = pl.row_sum(pl.cast(probs_bf, target_type=pl.FP32))
-                l_new = pl.add(pl.mul(l_run, alpha), l_cur)
-                v_tile = v_pages[r0 : r0 + page, kd0 : kd0 + D]
-                pv = pl.matmul(probs_bf, v_tile, out_dtype=pl.FP32)
-                acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
-                m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
+                for pp, (m_run, l_run, acc_run) in pl.range(
+                        n_pages, init_values=(m_init, zero_col, acc_init)):
+                    p = p_lo + pp
+                    phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
+                    r0 = phys * page
+                    k_tile = k_pages[r0 : r0 + page, kd0 : kd0 + D]
+                    scores = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
+                    valid = pl.min(page, length - p * page)
+                    masked = pl.col_expand_add(scores, tail_mask[valid : valid + 1, 0:page])
+                    m_cur = pl.row_max(masked)
+                    m_new = pl.maximum(m_run, m_cur)
+                    alpha = pl.exp(pl.sub(m_run, m_new))
+                    probs = pl.exp(pl.row_expand_sub(masked, m_new))
+                    probs_bf = pl.cast(probs, target_type=pl.BF16, mode="rint")
+                    l_cur = pl.row_sum(pl.cast(probs_bf, target_type=pl.FP32))
+                    l_new = pl.add(pl.mul(l_run, alpha), l_cur)
+                    v_tile = v_pages[r0 : r0 + page, kd0 : kd0 + D]
+                    pv = pl.matmul(probs_bf, v_tile, out_dtype=pl.FP32)
+                    acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
+                    m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
 
-            pr0 = ((i * HKV + j) * splits + s) * Q_PAD
-            ones_ml = pl.full([Q_PAD, ML_COLS], dtype=pl.FP32, value=1.0)
-            acc_part[pr0 : pr0 + Q_PAD, 0:D] = acc_end
-            m_part[pr0 : pr0 + Q_PAD, 0:ML_COLS] = pl.row_expand_mul(ones_ml, m_end)
-            l_part[pr0 : pr0 + Q_PAD, 0:ML_COLS] = pl.row_expand_mul(ones_ml, l_end)
+                pr0 = ((i * HKV + j) * splits + s) * Q_PAD
+                ones_ml = pl.full([Q_PAD, ML_COLS], dtype=pl.FP32, value=1.0)
+                acc_part[pr0 : pr0 + Q_PAD, 0:D] = acc_end
+                m_part[pr0 : pr0 + Q_PAD, 0:ML_COLS] = pl.row_expand_mul(ones_ml, m_end)
+                l_part[pr0 : pr0 + Q_PAD, 0:ML_COLS] = pl.row_expand_mul(ones_ml, l_end)
 
-        with pl.spmd(b_dim * HKV, name_hint="decode_attention_merge", deps=[part_tid],
-                     allow_early_resolve=EARLY_RESOLVE):
-            task = pl.tile.get_block_idx()
-            i = task // HKV
-            j = task % HKV
-            base = (i * HKV + j) * splits * Q_PAD
-            zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
-            zero_col = pl.row_max(zero_scores)
-            m_init = pl.add(zero_col, MASK_NEG)
-            acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
-            for sp, (m_run, l_run, acc_run) in pl.range(
-                    splits, init_values=(m_init, zero_col, acc_init)):
-                sr0 = base + sp * Q_PAD
-                # Every column holds the same value, so the maximum is that value.
-                m_s = pl.row_max(pl.slice(m_part, [Q_PAD, ML_COLS], [sr0, 0]))
-                l_s = pl.row_max(pl.slice(l_part, [Q_PAD, ML_COLS], [sr0, 0]))
-                acc_s = pl.slice(acc_part, [Q_PAD, D], [sr0, 0])
-                m_new = pl.maximum(m_run, m_s)
-                alpha = pl.exp(pl.sub(m_run, m_new))
-                beta = pl.exp(pl.sub(m_s, m_new))
-                l_new = pl.add(pl.mul(l_run, alpha), pl.mul(l_s, beta))
-                acc_new = pl.add(pl.row_expand_mul(acc_run, alpha),
-                                 pl.row_expand_mul(acc_s, beta))
-                m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
+        merge_tasks = b_dim * HKV
+        with pl.spmd(pl.min(merge_tasks, MERGE_WORKERS), name_hint="decode_attention_merge",
+                     deps=[part_tid], allow_early_resolve=EARLY_RESOLVE):
+            for task in pl.range(pl.tile.get_block_idx(), merge_tasks, MERGE_WORKERS):
+                i = task // HKV
+                j = task % HKV
+                base = (i * HKV + j) * splits * Q_PAD
+                zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
+                zero_col = pl.row_max(zero_scores)
+                m_init = pl.add(zero_col, MASK_NEG)
+                acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
+                for sp, (m_run, l_run, acc_run) in pl.range(
+                        splits, init_values=(m_init, zero_col, acc_init)):
+                    sr0 = base + sp * Q_PAD
+                    # Every column holds the same value, so the maximum is that value.
+                    m_s = pl.row_max(pl.slice(m_part, [Q_PAD, ML_COLS], [sr0, 0]))
+                    l_s = pl.row_max(pl.slice(l_part, [Q_PAD, ML_COLS], [sr0, 0]))
+                    acc_s = pl.slice(acc_part, [Q_PAD, D], [sr0, 0])
+                    m_new = pl.maximum(m_run, m_s)
+                    alpha = pl.exp(pl.sub(m_run, m_new))
+                    beta = pl.exp(pl.sub(m_s, m_new))
+                    l_new = pl.add(pl.mul(l_run, alpha), pl.mul(l_s, beta))
+                    acc_new = pl.add(pl.row_expand_mul(acc_run, alpha),
+                                     pl.row_expand_mul(acc_s, beta))
+                    m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
 
-            qr0 = i * HQ + j * GROUP
-            ctx = pl.row_expand_mul(acc_end, pl.recip(l_end, high_precision=True))
-            o_rows[qr0 : qr0 + GROUP, 0:D] = pl.cast(
-                pl.slice(ctx, [GROUP, D], [0, 0]), target_type=pl.BF16, mode="rint")
+                qr0 = i * HQ + j * GROUP
+                ctx = pl.row_expand_mul(acc_end, pl.recip(l_end, high_precision=True))
+                o_rows[qr0 : qr0 + GROUP, 0:D] = pl.cast(
+                    pl.slice(ctx, [GROUP, D], [0, 0]), target_type=pl.BF16, mode="rint")
         return o
 
     return (pl.jit.inline(_gdn_decode_attention_split) if inline
@@ -430,6 +449,115 @@ def build_tensor_specs(batch: int = 4, context: int = 320, max_pages: int = 8,
     ]
 
 
+
+# ---------------------------------------------------------------------------
+# Reference self-check. The decode cache is a third kind of state again -- not a
+# recurrence and not a short window, but a cache that grows with the context and is
+# addressed through a block table. Both checks turn on the paging being modelled rather
+# than flattened: a contiguous cache would hide exactly the indexing error they are for.
+# ---------------------------------------------------------------------------
+
+CHECK_CONTEXT = 320     # 2.5 pages at PAGE=128, so the last one is deliberately partial
+CHECK_SHORT = 200       # a length whose last page is cached but not yet real
+EXACT_TOL = 1e-12       # float64 against float64: a mismatch is an indexing bug
+CONTROL_FLOOR = 1e-3    # a scrambled table or an unbanded run must clear this
+
+
+def _check_banded_attention() -> bool:
+    """`reference.causal_gqa_attention` banded must equal one dense causal softmax.
+
+    The paged check below scores itself against that function, so its banding -- which
+    exists only to bound host memory -- has to be exact first, or both are wrong together.
+    """
+    import torch
+
+    import reference
+
+    t = CHECK_CONTEXT
+    gen = torch.Generator().manual_seed(43)
+    q = torch.randn(t, HQ * D, generator=gen, dtype=torch.float64)
+    k = torch.randn(t, HKV * D, generator=gen, dtype=torch.float64)
+    v = torch.randn(t, HKV * D, generator=gen, dtype=torch.float64)
+    band = reference.ATTN_BAND
+    try:
+        reference.ATTN_BAND = max(1, t // 3)
+        banded = reference.causal_gqa_attention(q, k, v, HQ, HKV, D, scale=D ** -0.5)
+    finally:
+        reference.ATTN_BAND = band
+
+    qh = q.reshape(t, HQ, D).transpose(0, 1)
+    kh = k.reshape(t, HKV, D).transpose(0, 1).repeat_interleave(HQ // HKV, dim=0)
+    vh = v.reshape(t, HKV, D).transpose(0, 1).repeat_interleave(HQ // HKV, dim=0)
+    scores = (qh @ kh.transpose(-1, -2)) * D ** -0.5
+    causal = torch.ones(t, t, dtype=torch.bool).triu(diagonal=1)
+    dense = (torch.softmax(scores.masked_fill(causal, -torch.inf), dim=-1) @ vh).transpose(0, 1)
+    flat = dense.reshape(t, HQ * D)
+    rel = float((banded - flat).norm() / flat.norm())
+    ok = rel <= EXACT_TOL
+    print(f"[decode_attention] banded vs dense causal attention: {rel:.3e} "
+          f"(tol {EXACT_TOL:.0e}) -> {'PASS' if ok else 'FAIL'}", flush=True)
+    return ok
+
+
+def _check_paged_decode() -> bool:
+    """Paged decode attention must equal the chunked causal form's last row."""
+    import torch
+
+    import reference
+
+    t, scale = CHECK_CONTEXT, D ** -0.5
+    gen = torch.Generator().manual_seed(17)
+    q = torch.randn(t, HQ * D, generator=gen, dtype=torch.float32)
+    k = torch.randn(t, HKV * D, generator=gen, dtype=torch.float32)
+    v = torch.randn(t, HKV * D, generator=gen, dtype=torch.float32)
+
+    def rel(a, b):
+        return float((a.double() - b.double()).norm() / b.double().norm())
+
+    full = reference.causal_gqa_attention(q, k, v, HQ, HKV, D, scale=scale)
+
+    # The same answer through the paged path, with the pages placed away from physical
+    # zero so a kernel ignoring the block table cannot pass.
+    k_pages, v_pages, table = reference.pages_from_contiguous(k, v, PAGE, first_page=3)
+    lens = torch.tensor([t], dtype=torch.int32)
+    paged = reference.decode_gqa_attention(q[t - 1 : t], k_pages, v_pages, table, lens,
+                                           HQ, HKV, D, PAGE, scale=scale)
+    h1 = rel(paged, full[t - 1 : t])
+
+    # A shorter sequence in the same pages -- the tail of the last page is cached but not
+    # yet real, and must not be attended to.
+    short = CHECK_SHORT
+    paged_short = reference.decode_gqa_attention(
+        q[short - 1 : short], k_pages, v_pages, table,
+        torch.tensor([short], dtype=torch.int32), HQ, HKV, D, PAGE, scale=scale)
+    full_short = reference.causal_gqa_attention(q[:short], k[:short], v[:short],
+                                                HQ, HKV, D, scale=scale)
+    h2 = rel(paged_short, full_short[short - 1 : short])
+
+    # Control: a block table pointing at the wrong pages must disagree, or the first
+    # comparison proves nothing about the indexing.
+    wrong = table.clone()
+    wrong[0, 0], wrong[0, 1] = wrong[0, 1], wrong[0, 0]
+    scrambled = reference.decode_gqa_attention(q[t - 1 : t], k_pages, v_pages, wrong, lens,
+                                               HQ, HKV, D, PAGE, scale=scale)
+    h3 = rel(scrambled, full[t - 1 : t])
+
+    ok = h1 <= EXACT_TOL and h2 <= EXACT_TOL and h3 > CONTROL_FLOOR
+    print(f"[decode_attention] paged decode, HQ={HQ} HKV={HKV} D={D} page={PAGE}: "
+          f"full T={t} {h1:.3e}, partial last page {h2:.3e} (tol {EXACT_TOL:.0e}), "
+          f"scrambled block table {h3:.3e} "
+          f"({'detects it' if h3 > CONTROL_FLOOR else 'BLIND'}) "
+          f"-> {'PASS' if ok else 'FAIL'}", flush=True)
+    return ok
+
+
+def run_attention_goldens() -> None:
+    """Every host check this operator owns, the banded oracle before the paged one."""
+    _check(all([_check_banded_attention(), _check_paged_decode()]),
+           "decode_attention: a reference check failed; see the lines above")
+    _report("decode_attention reference")
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -455,6 +583,9 @@ if __name__ == "__main__":
     cases = [(args.batch, args.context)] if args.batch else list(DEFAULT_CASES)
     torch.set_num_threads(min(torch.get_num_threads(), 32))
     torch.backends.mkldnn.enabled = False
+
+    # The goldens on the host first, then the kernel on device.
+    run_attention_goldens()
     if args.rounds:
         import os
         os.environ["PYPTO_BENCH"] = "1"

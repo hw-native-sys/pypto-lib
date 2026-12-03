@@ -170,9 +170,10 @@ def padded_rows(rows: int, row_tile: int = ROW_TILE) -> int:
     return max(row_tile, (rows + row_tile - 1) // row_tile * row_tile)
 
 
-def build_tensor_specs(rows: int = ROWS, hidden: int = HIDDEN, vocab: int = VOCAB,
-                       row_tile: int = ROW_TILE):
+def build_tensor_specs(rows: int = ROWS, row_tile: int = ROW_TILE):
     """Fixtures for `rows` real rows, in a tensor padded up to `row_tile`.
+
+    The hidden size and the vocabulary are the kernel's, which is compiled at them.
 
     Padding inputs are populated; logits beyond `valid_rows` are undefined.
     """
@@ -183,61 +184,52 @@ def build_tensor_specs(rows: int = ROWS, hidden: int = HIDDEN, vocab: int = VOCA
 
     def init_residual():
         gen = torch.Generator().manual_seed(42)
-        return torch.randn(padded, hidden, generator=gen)
+        return torch.randn(padded, HIDDEN, generator=gen)
 
     def init_delta():
         gen = torch.Generator().manual_seed(45)
-        return torch.randn(padded, hidden, generator=gen).to(torch.bfloat16)
+        return torch.randn(padded, HIDDEN, generator=gen).to(torch.bfloat16)
 
     def init_norm_w():
         gen = torch.Generator().manual_seed(43)
-        return torch.randn(hidden, generator=gen).to(torch.bfloat16)
+        return torch.randn(HIDDEN, generator=gen).to(torch.bfloat16)
 
     def init_lm_w():
-        return _banded_normal(vocab, hidden, seed=44, scale=hidden ** -0.5)
+        return _banded_normal(VOCAB, HIDDEN, seed=44, scale=HIDDEN ** -0.5)
 
     return [
-        TensorSpec("residual", [padded, hidden], torch.float32, init_value=init_residual),
-        TensorSpec("delta", [padded, hidden], torch.bfloat16, init_value=init_delta),
-        TensorSpec("norm_w", [hidden], torch.bfloat16, init_value=init_norm_w),
-        TensorSpec("lm_w", [vocab, hidden], torch.bfloat16, init_value=init_lm_w),
-        TensorSpec("logits", [padded, vocab], torch.float32),
+        TensorSpec("residual", [padded, HIDDEN], torch.float32, init_value=init_residual),
+        TensorSpec("delta", [padded, HIDDEN], torch.bfloat16, init_value=init_delta),
+        TensorSpec("norm_w", [HIDDEN], torch.bfloat16, init_value=init_norm_w),
+        TensorSpec("lm_w", [VOCAB, HIDDEN], torch.bfloat16, init_value=init_lm_w),
+        TensorSpec("logits", [padded, VOCAB], torch.float32),
         # A runtime parameter, not specialised into the artifact: one compiled program has
         # to serve every row count, which is the whole point of the trim.
         ScalarSpec("valid_rows", torch.int64, rows, compile_runtime=True),
     ]
 
 
-def golden_qwen3_rms_lm_head(eps: float = EPS):
-    """The oracle at one `eps`, which must be the `eps` the kernel was built with.
-
-    A factory rather than a bare function: `build_kernel` takes `eps`, so a
-    golden reading the module constant would score any non-default build
-    against the wrong oracle.
-    """
+def golden_qwen3_rms_lm_head(tensors):
+    """The oracle at `EPS`, which is the eps the kernel is compiled with."""
     import torch
 
     import reference
 
-    def golden(tensors):
-        # The kernel narrows the normed rows to BF16 before the head, as the
-        # module does; leaving them in float64 would score the dtype rather
-        # than the kernel.
-        # The oracle and comparison cover only the written prefix of logits.
-        rows = tensors["valid_rows"]
-        # The addition in fp32, as the kernel computes it, and the norm of that sum.
-        total = (tensors["residual"][:rows].double() + tensors["delta"][:rows].double()).float()
-        normed = reference.rmsnorm(total.double(), tensors["norm_w"], eps)
-        normed_bf = normed.to(torch.bfloat16).to(reference.REF_DTYPE)
-        lm_w, out = tensors["lm_w"], tensors["logits"]
-        # Widen the weight one vocabulary band at a time. Whole, it is 9.47 GiB
-        # in float64 against 2.37 in BF16, and simulator CI runs this file at
-        # the full vocabulary.
-        for v0 in range(0, lm_w.shape[0], GOLDEN_VOCAB_BAND):
-            band = lm_w[v0 : v0 + GOLDEN_VOCAB_BAND].to(reference.REF_DTYPE)
-            out[:rows, v0 : v0 + band.shape[0]] = (normed_bf @ band.t()).to(torch.float32)
-
-    return golden
+    # The kernel narrows the normed rows to BF16 before the head, as the module does;
+    # leaving them in float64 would score the dtype rather than the kernel.
+    # The oracle and comparison cover only the written prefix of logits.
+    rows = tensors["valid_rows"]
+    # The addition in fp32, as the kernel computes it, and the norm of that sum.
+    total = (tensors["residual"][:rows].double() + tensors["delta"][:rows].double()).float()
+    normed = reference.rmsnorm(total.double(), tensors["norm_w"], EPS)
+    normed_bf = normed.to(torch.bfloat16).to(reference.REF_DTYPE)
+    lm_w, out = tensors["lm_w"], tensors["logits"]
+    # Widen the weight one vocabulary band at a time. Whole, it is 9.47 GiB
+    # in float64 against 2.37 in BF16, and simulator CI runs this file at
+    # the full vocabulary.
+    for v0 in range(0, lm_w.shape[0], GOLDEN_VOCAB_BAND):
+        band = lm_w[v0 : v0 + GOLDEN_VOCAB_BAND].to(reference.REF_DTYPE)
+        out[:rows, v0 : v0 + band.shape[0]] = (normed_bf @ band.t()).to(torch.float32)
 
 
 # The logits bound. A fixed `atol` judges the sample count rather than the kernel: at 48
@@ -280,8 +272,6 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--rows", type=int, default=None,
                         help="one shape instead of DEFAULT_CASES")
-    parser.add_argument("--eps", type=float, default=EPS)
-    parser.add_argument("--vocab", type=int, default=VOCAB)
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--runtime-dir", type=str, default=None)
@@ -295,8 +285,8 @@ if __name__ == "__main__":
         print(f"[case] rms_lm_head rows={rows}", flush=True)
         result = run(
             fn=qwen3_rms_lm_head_test,
-            specs=build_tensor_specs(rows=rows, vocab=args.vocab),
-            golden_fn=golden_qwen3_rms_lm_head(args.eps),
+            specs=build_tensor_specs(rows=rows),
+            golden_fn=golden_qwen3_rms_lm_head,
             golden_data=args.golden_data,
             runtime_dir=args.runtime_dir,
             save_data=args.save_data,

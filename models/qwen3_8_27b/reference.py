@@ -14,7 +14,7 @@ This module also provides inputs, layout conversions, and acceptance criteria.
 
 The block: the projections, the short convolution, the qk-norm and gate, the gated
 RMSNorm and `out_proj`, chained by :func:`block` from hidden states to hidden states and
-checked against the model's own `Qwen3_5GatedDeltaNet` by `test_block_reference.py`.
+checked against the model's own `Qwen3_5GatedDeltaNet` by `gdn_block.py`'s self-test.
 :func:`block` is two references in one -- on bf16 weights with no activation quantisation
 it is the float64 truth, how far a result is from the model; on int8 weights
 (:func:`quantize_weights`) with `quant_x` it is the fake-quant reference the kernels are
@@ -22,7 +22,10 @@ gated against; `quant_y` prices quantising the block's last hand-off, which they
 
 The model: :func:`text_prefill`, the embedding, both decoder-layer variants, dense
 SwiGLU, the residual paths, the final RMSNorm and the LM head, checked against
-`Qwen3_5ForConditionalGeneration` by `test_model_reference.py`.
+`Qwen3_5ForConditionalGeneration` by this file's own entry point, which runs on the host
+and needs no device:
+
+    python models/qwen3_8_27b/reference.py
 
 The references follow the model's natural layout ([T, H, D] values, [T, H] per-token
 scalars, [NCHUNK, H, D, D] states); the kernels take some of those transposed or
@@ -41,10 +44,12 @@ import torch
 import torch.nn.functional as F
 
 if __package__:
-    from .config import GDN_QUANT, Qwen38Config
+    from .config import GDN_QUANT, QWEN3_8_27B, Qwen38Config
+    from .utils import _check, _report
     from .delta_rule_reference import REF_DTYPE, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref, chunk_h_ref, chunk_o_ref
 else:
-    from config import GDN_QUANT, Qwen38Config
+    from config import GDN_QUANT, QWEN3_8_27B, Qwen38Config
+    from utils import _check, _report
     from delta_rule_reference import REF_DTYPE, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref, chunk_h_ref, chunk_o_ref
 
 MAX_THREADS = 32
@@ -508,7 +513,7 @@ def recurrent_block(x: torch.Tensor, w: dict[str, torch.Tensor], cfg: Qwen38Conf
     disappears and two states enter and leave instead. `x` is `[T, hidden]` and its
     rows are consumed in order, carrying both states; `T = 1` is the single decode
     step, and a longer `T` is the rollout that
-    :func:`test_decode_reference.check_against_chunked` compares against the chunked
+    :func:`decode_delta_rule._check_against_chunked` compares against the chunked
     path.
 
     Returns `block`'s keys plus `conv_state_out` and `state_out`. The split of work
@@ -1070,16 +1075,16 @@ def gated_attention(x: torch.Tensor, w: dict[str, torch.Tensor], cfg: Qwen38Conf
 
     **This is the module-shaped reference, and it is dense on purpose.** It keeps the
     model's natural `[T, H, D]` layout and scores every key against every query, as the
-    module does, so the two can be read side by side where `test_model_reference` checks
+    module does, so the two can be read side by side where this file's own entry checks
     `text_prefill` against `Qwen3_5ForConditionalGeneration`. The kernel-shaped
     references -- `attn_truth` and `attn_w8a8` -- take the flat layout and go through
-    `causal_gqa_attention`, which is banded; `test_attention_reference` ties the two
+    `causal_gqa_attention`, which is banded; `decode_gated_attention` ties the two
     together, and that check is worth something because the two sides compute attention
     differently.
 
     **Long sequences do not reach here.** Every caller is a reference check at a short
-    one: `test_attention_reference` at 67 tokens, `test_model_reference` at 7 on a
-    2-layer, 32-wide config, and `test_weights_contract` at 6. Prefill-length runs go
+    one: `decode_gated_attention` at 67 tokens, this file's entry at 7 on a
+    2-layer, 32-wide config, and `weights.py` at 6. Prefill-length runs go
     through the kernel-shaped references instead. The `[heads, T, T]` score tensor is
     therefore bounded by how this function is used, not by what it could cost -- it would
     be 12.9 GB at T = 8192 in float64, which is why the banded form exists for the side
@@ -1394,3 +1399,232 @@ def frob_ok(ftol: float = FTOL, diff_thd: float = DIFF_THD, pct_thd: float = PCT
 
     cmp.__name__ = "frob_ok"
     return cmp
+
+
+# ---------------------------------------------------------------------------
+# Self-test: the whole text-prefill reference against Qwen3.5's own model.
+# ---------------------------------------------------------------------------
+
+# The gate on every comparison point. Transformers deliberately takes several statistics,
+# the delta rule and the attention softmax through fp32 even when the module's parameters
+# are float64, so the gate sits above that rounding floor rather than at float64 exactness.
+MODEL_TOL = 1e-6
+MODEL_THREADS = 8
+
+
+def tiny_config() -> Qwen38Config:
+    """Architecture-exact two-layer configuration small enough for a host check.
+
+    The production model has 27.78B parameters, so building it is neither a check nor a
+    useful way to isolate a reference mistake. This keeps every structural feature -- one
+    Gated DeltaNet layer, one gated-attention layer, dense SwiGLU on both, the embedding,
+    the residual paths, the final norm and the LM head -- and shrinks the dimensions.
+
+    Shared: `decode_delta_rule`'s module-rollout check builds the same model from it.
+    """
+    return Qwen38Config(
+        name="Qwen3.8-reference-test",
+        hidden_size=32,
+        intermediate_size=48,
+        num_hidden_layers=2,
+        vocab_size=64,
+        max_position_embeddings=128,
+        rms_norm_eps=1e-6,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        full_attention_interval=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        partial_rotary_factor=0.5,
+        rope_theta=10000.0,
+        attention_bias=False,
+    )
+
+
+def transformers_model(cfg: Qwen38Config, seed: int, dtype: torch.dtype):
+    """Build the official conditional-generation class with a tiny unused vision tower."""
+    from transformers.models.qwen3_5.configuration_qwen3_5 import (
+        Qwen3_5Config,
+        Qwen3_5TextConfig,
+        Qwen3_5VisionConfig,
+    )
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+
+    text = Qwen3_5TextConfig(
+        vocab_size=cfg.vocab_size,
+        hidden_size=cfg.hidden_size,
+        intermediate_size=cfg.intermediate_size,
+        num_hidden_layers=cfg.num_hidden_layers,
+        num_attention_heads=cfg.num_attention_heads,
+        num_key_value_heads=cfg.num_key_value_heads,
+        head_dim=cfg.head_dim,
+        linear_num_value_heads=cfg.linear_num_value_heads,
+        linear_num_key_heads=cfg.linear_num_key_heads,
+        linear_key_head_dim=cfg.linear_key_head_dim,
+        linear_value_head_dim=cfg.linear_value_head_dim,
+        linear_conv_kernel_dim=cfg.linear_conv_kernel_dim,
+        layer_types=list(cfg.layer_types),
+        max_position_embeddings=cfg.max_position_embeddings,
+        rms_norm_eps=cfg.rms_norm_eps,
+        partial_rotary_factor=cfg.partial_rotary_factor,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": cfg.rope_theta,
+            "partial_rotary_factor": cfg.partial_rotary_factor,
+            # The sections sum to rotary_dim / 2. They are immaterial for text,
+            # whose temporal, height and width position streams are identical.
+            "mrope_section": [1, 1, 0],
+        },
+        attention_bias=cfg.attention_bias,
+        attention_dropout=0.0,
+        hidden_act="silu",
+        tie_word_embeddings=False,
+        use_cache=False,
+    )
+    text._attn_implementation = "eager"
+    vision = Qwen3_5VisionConfig(
+        depth=1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_heads=2,
+        in_channels=3,
+        patch_size=2,
+        spatial_merge_size=1,
+        temporal_patch_size=1,
+        out_hidden_size=cfg.hidden_size,
+        num_position_embeddings=16,
+    )
+    composite = Qwen3_5Config(
+        text_config=text,
+        vision_config=vision,
+        image_token_id=cfg.vocab_size - 3,
+        video_token_id=cfg.vocab_size - 2,
+        vision_start_token_id=cfg.vocab_size - 5,
+        vision_end_token_id=cfg.vocab_size - 4,
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(seed)
+    return Qwen3_5ForConditionalGeneration(composite).to(dtype).eval()
+
+
+def _module_tensor(output):
+    if isinstance(output, tuple):
+        output = output[0]
+    return output.detach()[0]
+
+
+def _module_forward(model, input_ids: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Run the official text path and capture the same boundaries as the reference."""
+    language_model = model.model.language_model
+    got = {}
+    handles = []
+
+    def keep(name: str) -> Callable:
+        def hook(_module, _inputs, output):
+            got[name] = _module_tensor(output)
+
+        return hook
+
+    handles.append(language_model.embed_tokens.register_forward_hook(keep("embedding")))
+    for i, layer in enumerate(language_model.layers):
+        handles.append(layer.input_layernorm.register_forward_hook(keep(f"layers.{i}.input_norm")))
+        mixer = layer.linear_attn if layer.block_type == "linear_attention" else layer.self_attn
+        handles.append(mixer.register_forward_hook(keep(f"layers.{i}.mixer")))
+        handles.append(
+            layer.post_attention_layernorm.register_forward_hook(keep(f"layers.{i}.post_attention_norm"))
+        )
+        handles.append(layer.mlp.register_forward_hook(keep(f"layers.{i}.mlp")))
+        handles.append(layer.register_forward_hook(keep(f"layers.{i}.out")))
+    handles.append(language_model.norm.register_forward_hook(keep("hidden")))
+    handles.append(model.lm_head.register_forward_hook(keep("logits")))
+
+    try:
+        with torch.no_grad():
+            model(input_ids=input_ids[None], use_cache=False, logits_to_keep=0)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return got
+
+
+def _rel_and_peak(actual: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
+    """Relative Frobenius distance and maximum absolute difference in float64."""
+    actual = actual.to(torch.float64)
+    expected = expected.to(torch.float64)
+    diff = actual - expected
+    denom = expected.norm()
+    relative = float(diff.norm() / denom) if float(denom) else float(diff.norm())
+    return relative, float(diff.abs().max())
+
+
+def run_text_prefill_goldens(seq_len: int = 7, chunk: int = 4, seed: int = 42,
+                             tol: float = MODEL_TOL) -> None:
+    """Every decoder-layer boundary and the logits, against the official module."""
+    # The real model's shape, which the tiny config below mirrors rather than replaces.
+    assert QWEN3_8_27B.layer_types == (
+        "linear_attention", "linear_attention", "linear_attention", "full_attention") * 16
+    assert QWEN3_8_27B.rotary_dim == 64
+    cfg = tiny_config()
+    model = transformers_model(cfg, seed, torch.float64)
+    weights = {name: value.detach().cpu() for name, value in model.state_dict().items()}
+    input_ids = make_text_inputs(seq_len, cfg, seed + 1)
+
+    ours = text_prefill(input_ids, weights, cfg, chunk, capture_intermediates=True)
+    theirs = _module_forward(model, input_ids)
+
+    points = ("embedding",)
+    for i in range(cfg.num_hidden_layers):
+        points += (f"layers.{i}.input_norm", f"layers.{i}.mixer",
+                   f"layers.{i}.post_attention_norm", f"layers.{i}.mlp", f"layers.{i}.out")
+    points += ("hidden", "logits")
+
+    print(f"[reference] text prefill T={seq_len}, chunk={chunk}, gate rel <= {tol:g}")
+    print(f"  {'point':<34} {'rel frob':>12} {'max |diff|':>12}")
+    passed = True
+    for name in points:
+        relative, max_diff = _rel_and_peak(ours[name], theirs[name])
+        ok = relative <= tol
+        passed &= ok
+        print(f"  {name:<34} {relative:>12.3e} {max_diff:>12.3e}  {'ok' if ok else 'FAIL'}")
+    _check(passed, "the text-prefill reference disagrees with the module; see the table above")
+    _report("text prefill reference")
+
+
+def main() -> int:
+    import argparse
+    import importlib.util
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    # Accepted and ignored: this check is host-only, but CI invokes every runnable
+    # file in a model directory with the common platform and device flags.
+    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3",
+                        help="accepted for CI's uniform invocation; nothing here runs on device")
+    parser.add_argument("--sim", dest="execution_mode", action="store_true",
+                        help="accepted for CI's uniform invocation; unused")
+    parser.add_argument("-d", "--device", type=int, default=0,
+                        help="accepted for CI's uniform invocation; unused")
+    parser.add_argument("--seq-len", type=int, default=7)
+    parser.add_argument("--chunk", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--tol", type=float, default=MODEL_TOL)
+    args = parser.parse_args()
+
+    # `transformers` is what this compares against and is not a runtime dependency of the
+    # model. Absent, there is nothing to compare and nothing wrong: say so and succeed.
+    if importlib.util.find_spec("transformers") is None:
+        print("SKIP: transformers is not installed; this check compares against "
+              "Qwen3_5ForConditionalGeneration and has nothing to run without it")
+        return 0
+
+    torch.set_num_threads(min(torch.get_num_threads(), MODEL_THREADS))
+    torch.backends.mkldnn.enabled = False
+    run_text_prefill_goldens(args.seq_len, args.chunk, args.seed, args.tol)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

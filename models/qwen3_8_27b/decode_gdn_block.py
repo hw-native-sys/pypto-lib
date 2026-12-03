@@ -53,6 +53,7 @@ import utils
 from config import QWEN3_8_27B
 import gated_rmsnorm
 from decode_projection import check_batch, check_tile, padded_batch
+from utils import _check, _report
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -65,8 +66,13 @@ KCONV = QWEN3_8_27B.linear_conv_kernel_dim  # convolution taps
 STATE_LEN = KCONV - 1
 
 # validation
-# one padded decode batch, then two; the inlined tiles are checked against it.
-DEFAULT_CASES = (16, 32)
+# (batch, active_rows); zero active rows means the whole padded batch is live. One padded
+# batch, then two, then a batch whose recurrence is partly idle -- what the serving runner
+# produces whenever fewer sequences are scheduled than the batch holds. Only that third
+# case checks the idle lanes' recurrent state is left exactly as it was found.
+# batch, then a batch whose padding exceeds the launch's worker count, so a padding
+# block has to come back for a second row rather than finishing after its first.
+DEFAULT_CASES = ((16, 0), (32, 0), (16, 10), (64, 15))
 
 # tiling, each the decode value its own module measured or `decode_projection` carries
 QUANT_GROUPS = 4        # quant_x column groups
@@ -76,6 +82,11 @@ CONV_C_TILE = 2048      # decode_short_conv
 CONV_TOK_TILE = 4
 GATE_TOK_TILE = 16
 HEAD_TILE = 8           # decode_delta_rule head-states per task
+# Persistent blocks the padding launch takes. Zeroing one output row is vector-only, so
+# the a2a3 allocation's 48 AIVs are the count; the row count is the padded batch less
+# the live rows, up to 127 at the batch `decode_projection.max_batch` allows. The extent
+# is a Python value here, so the blocks stride by their own count.
+PAD_WORKERS = 48
 
 # `gated_rmsnorm`'s decode form, one task per token. A module constant rather than a
 # build argument so both schedules can be built in one process; the two are bit-identical.
@@ -98,6 +109,8 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
         raise ValueError("active_rows must be zero or within the padded batch")
     # Both branches are parsed; even the inactive padding loop needs a positive extent.
     pad_rows = max(1, m - rows)
+    # A Python value: `min` inside a jit body is traced, not folded.
+    pad_blocks = min(pad_rows, PAD_WORKERS)
     check_tile("AB_M_TILE", AB_M_TILE, m)
     check_tile("GATE_TOK_TILE", GATE_TOK_TILE, m)
 
@@ -157,9 +170,10 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
         o = pl.create_tensor([m, H, D], dtype=pl.FP16)
         if rows < m:
             o_rows = pl.reshape(o, [m, CV])
-            for row in pl.spmd(pad_rows, name_hint="decode_recurrence_pad"):
-                start = rows + row
-                o_rows[start : start + 1, 0:CV] = pl.full([1, CV], value=0.0, dtype=pl.FP16)
+            for blk in pl.spmd(pad_blocks, name_hint="decode_recurrence_pad"):
+                for row in pl.range(blk, pad_rows, pad_blocks):
+                    start = rows + row
+                    o_rows[start : start + 1, 0:CV] = pl.full([1, CV], value=0.0, dtype=pl.FP16)
         q_live = q_conv[0:rows, 0:HG, 0:D]
         k_live = k_conv[0:rows, 0:HG, 0:D]
         v_live = v_conv[0:rows, 0:H, 0:D]
@@ -432,6 +446,53 @@ def compare_pool(name: str, live: int = 0, threshold: float = 2e-2):
     return utils.in_place_pool(name, written, threshold)
 
 
+
+# ---------------------------------------------------------------------------
+# Reference self-check. The block is where a prefill's state becomes a decode's, so the
+# hand-off between the two forms of the recurrence is checked here and nowhere else.
+# ---------------------------------------------------------------------------
+
+HANDOFF_T = 64          # tokens the prefill walks before the hand-off
+HANDOFF_CHUNK = 16      # the chunked path's chunk, and the decode tokens after it
+# Float64 against float64 with a different summation order: a real mismatch is a layout or
+# decay-convention bug, not rounding.
+HANDOFF_TOL = 1e-12
+
+
+def run_handoff_goldens() -> None:
+    """A prefill's last state must carry a decode forward exactly.
+
+    Run the chunked path over `HANDOFF_T + HANDOFF_CHUNK` tokens; separately run it over
+    the first `HANDOFF_T`, take the `final_state` an inference cache would keep, and walk
+    the remaining tokens recurrently from it. The two must agree on those rows. This is
+    the one check that exercises the interface the decode path depends on, and a layout or
+    decay-convention error shows here and nowhere else.
+    """
+    import reference
+
+    total = HANDOFF_T + HANDOFF_CHUNK
+    st = reference.make_inputs(total, H, D, HG, seed=42)
+    whole = reference.delta_rule(st["q"], st["k"], st["v"], st["beta"], st["g"], HANDOFF_CHUNK)
+
+    head = {key: value[:HANDOFF_T] for key, value in st.items()}
+    prefill = reference.delta_rule(head["q"], head["k"], head["v"], head["beta"],
+                                   head["g"], HANDOFF_CHUNK)
+    carried = prefill["final_state"]
+
+    tail = {key: value[HANDOFF_T:] for key, value in st.items()}
+    o_tail, _ = reference.recurrent_delta_rule(tail["q"], tail["k"], tail["v"],
+                                               tail["beta"], tail["g"],
+                                               initial_state=carried)
+    rel = float((o_tail.double() - whole["o"][HANDOFF_T:].double()).norm()
+                / whole["o"][HANDOFF_T:].double().norm())
+    ok = rel <= HANDOFF_TOL
+    print(f"[decode_gdn_block] prefill({HANDOFF_T}) -> decode({HANDOFF_CHUNK}) hand-off "
+          f"vs chunked({total}): {rel:.3e} (tol {HANDOFF_TOL:.0e}) "
+          f"-> {'PASS' if ok else 'FAIL'}", flush=True)
+    _check(ok, "the prefill -> decode state hand-off does not reproduce the chunked path")
+    _report("decode_gdn_block hand-off")
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -444,24 +505,33 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=None,
                         help="one shape instead of DEFAULT_CASES")
     parser.add_argument("--head-tile", type=int, default=HEAD_TILE)
-    parser.add_argument("--active-rows", type=int, default=0, help="live recurrence rows; zero uses all rows")
+    parser.add_argument("--active-rows", type=int, default=None,
+                        help="live recurrence rows; zero uses all rows")
     parser.add_argument("--weights", type=str, default=None,
                         help="one layer's BF16 linear_attn tensors; default: random weights")
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0,
                         choices=range(5))
     args = parser.parse_args()
-    cases = [args.batch] if args.batch else list(DEFAULT_CASES)
 
-    for batch in cases:
-        print(f"[case] decode_gdn_block batch={batch}", flush=True)
+    # The goldens on the host first, then the kernel on device.
+    run_handoff_goldens()
+
+    if args.batch or args.active_rows is not None:
+        cases = [(args.batch or DEFAULT_CASES[0][0], args.active_rows or 0)]
+    else:
+        cases = list(DEFAULT_CASES)
+
+    for batch, active_rows in cases:
+        print(f"[case] decode_gdn_block batch={batch} "
+              f"active_rows={active_rows or batch}", flush=True)
         result = run(
-            fn=build_kernel(batch, head_tile=args.head_tile, active_rows=args.active_rows),
+            fn=build_kernel(batch, head_tile=args.head_tile, active_rows=active_rows),
             specs=build_tensor_specs(batch=batch, weights=args.weights),
-            golden_fn=golden_decode_gdn_block(args.weights, active_rows=args.active_rows),
-            compare_fn={"out": compare_out(batch, args.weights, active_rows=args.active_rows),
+            golden_fn=golden_decode_gdn_block(args.weights, active_rows=active_rows),
+            compare_fn={"out": compare_out(batch, args.weights, active_rows=active_rows),
                         "conv_state": compare_pool("conv_state"),
-                        "state": compare_pool("state", live=args.active_rows)},
+                        "state": compare_pool("state", live=active_rows)},
             config=run_config(args.backend_type, args.execution_mode, args.device,
                               args.enable_chip_swimlane),
             rtol=1e-2,
@@ -471,4 +541,4 @@ if __name__ == "__main__":
         if not result.passed:
             if result.error:
                 print(result.error)
-            raise SystemExit(f"FAILED at batch={batch}")
+            raise SystemExit(f"FAILED at batch={batch} active_rows={active_rows or batch}")

@@ -160,7 +160,7 @@ class GdnQuant:
     # it in BF16 (`contract.py`) and both mixers match it. `in_proj_a` and `in_proj_b` stay
     # BF16 for a different reason: at 0.5 MB and
     # 0.1% of the FLOPs int8 there moves the block output by 3e-5, so BF16 costs nothing
-    # (`test_block_reference.py --quant`). The convolution's 80 KB of taps likewise.
+    # (`gdn_block.py --quant`). The convolution's 80 KB of taps likewise.
     weights: tuple[str, ...]
 
 

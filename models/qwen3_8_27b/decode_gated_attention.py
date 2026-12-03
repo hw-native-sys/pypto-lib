@@ -44,6 +44,7 @@ import decode_projection
 import qk_rmsnorm_rope
 import quant_x
 from config import QWEN3_8_27B
+from utils import _check, _report
 from decode_projection import check_batch, check_tile, padded_batch
 
 # model config
@@ -58,7 +59,9 @@ ROT = QWEN3_8_27B.rotary_dim
 
 # validation
 # one padded decode batch, then two; the inlined tiles are checked against it.
-DEFAULT_CASES = (16, 32)
+# one padded decode batch, then two, then one past the launch worker counts: the fused
+# K/V append and the fanned gate quantiser both stride only above them.
+DEFAULT_CASES = (16, 32, 64)
 
 # tiling
 QUANT_GROUPS = 4        # quant_x column groups
@@ -338,6 +341,69 @@ def compare_out():
     return compare
 
 
+
+# ---------------------------------------------------------------------------
+# Reference self-check. This block's kernels are gated against `reference.attn_w8a8` and
+# `attn_truth`, which work on the kernels' flat layout -- the score scale folded into q,
+# the gate read out of the interleaved `q_proj` columns, attention banded over query rows.
+# `reference.gated_attention` is the one `reference.py`'s own entry checks against
+# Qwen3.5's module. This ties the first to the second at the real head geometry, so the
+# kernels' golden inherits that check.
+# ---------------------------------------------------------------------------
+
+CHECK_SEQ = 67          # an odd length, so no tile boundary is landed on by accident
+# Float64 against float64 through the same maths in a different arrangement: a real
+# mismatch is a layout or scaling bug, not rounding.
+EXACT_TOL = 1e-12
+# The W8A8 chain must sit a quantisation floor away from the truth -- neither at it, which
+# would mean the quantisation was not applied, nor far off it.
+QUANT_FLOOR = (1e-3, 1e-1)
+
+
+def run_gated_attention_goldens(seq_len: int = CHECK_SEQ, seed: int = 42) -> None:
+    """The flat-layout chain against the module-checked mixer, and the W8A8 floor."""
+    import torch
+
+    import reference
+
+    cfg = QWEN3_8_27B
+    w = {name: reference.attn_inputs(name, seq_len, cfg, seed=seed)
+         for name in ("x", "w_q", "w_q_scale", "w_k", "w_k_scale", "w_v", "w_v_scale",
+                      "w_o", "w_o_scale", "q_norm_w", "k_norm_w")}
+    positions = torch.arange(seq_len)
+    cos, sin = reference.rotary_cos_sin(positions, cfg)
+
+    def rel(a, b):
+        return float((a.double() - b.double()).norm() / b.double().norm())
+
+    # The flat-layout chain against the module-checked mixer, on the same weights.
+    prefix = "layers.3.self_attn"
+    module_w = {
+        prefix + ".q_proj.weight": w["w_q"], prefix + ".q_proj.weight_scale": w["w_q_scale"],
+        prefix + ".k_proj.weight": w["w_k"], prefix + ".k_proj.weight_scale": w["w_k_scale"],
+        prefix + ".v_proj.weight": w["w_v"], prefix + ".v_proj.weight_scale": w["w_v_scale"],
+        prefix + ".o_proj.weight": w["w_o"], prefix + ".o_proj.weight_scale": w["w_o_scale"],
+        prefix + ".q_norm.weight": w["q_norm_w"], prefix + ".k_norm.weight": w["k_norm_w"],
+    }
+    theirs = reference.gated_attention(w["x"], module_w, cfg, prefix, positions)["out"]
+    ours = reference.attn_truth(w["x"], w, cos, sin, cfg)
+    chain = rel(ours, theirs)
+    chain_ok = chain <= EXACT_TOL
+
+    # The W8A8 chain sits a quantisation floor from the truth, not at it and not far off.
+    low, high = QUANT_FLOOR
+    floor = rel(reference.attn_w8a8(w["x"], w, cos, sin, cfg), ours)
+    floor_ok = low < floor < high
+
+    ok = chain_ok and floor_ok
+    print(f"[decode_gated_attention] T={seq_len} HQ={cfg.num_attention_heads} "
+          f"HKV={cfg.num_key_value_heads} D={cfg.head_dim}: attn_truth vs gated_attention "
+          f"{chain:.3e} (tol {EXACT_TOL:.0e}), attn_w8a8 floor {floor:.3e} "
+          f"(in {low:.0e}..{high:.0e}) -> {'PASS' if ok else 'FAIL'}", flush=True)
+    _check(ok, "a decode_gated_attention reference check failed; see the line above")
+    _report("decode_gated_attention reference")
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -360,6 +426,9 @@ if __name__ == "__main__":
                         choices=range(5))
     args = parser.parse_args()
     cases = [args.batch] if args.batch else list(DEFAULT_CASES)
+
+    # The goldens on the host first, then the kernel on device.
+    run_gated_attention_goldens()
 
     max_pages = args.max_pages or (args.context + PAGE - 1) // PAGE
 
