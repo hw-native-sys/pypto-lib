@@ -31,6 +31,12 @@ from config import (
 )
 
 
+def order_specs(entry, specs):
+    """Arrange component specs in the argument order of the composed kernel."""
+    positions = {name: index for index, name in enumerate(entry.param_names)}
+    return sorted(specs, key=lambda spec: positions[spec.name])
+
+
 # --- FRACTAL_NZ weight packing. ---
 # A ``pl.NZ`` parameter asserts the GM bytes are already in pto-isa fractal order:
 # c0 contiguous elements form one 32-byte C0 line, 16 rows form one fractal, and
