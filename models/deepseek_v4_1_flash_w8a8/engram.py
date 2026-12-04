@@ -366,6 +366,34 @@ def engram_token_windows(tokens: torch.Tensor, preceding: torch.Tensor, pad_id: 
     return sequence.unfold(0, depth, 1).flip((-1,))
 
 
+def engram_hash_rows(recent: torch.Tensor, multipliers: torch.Tensor, primes: torch.Tensor) -> torch.Tensor:
+    """Map current-first compressed n-grams to per-layer embedding row IDs."""
+    depth, layers = M.engram_max_ngram_size, ENGRAM_LAYERS
+    if recent.ndim != 2 or recent.shape[1] != depth:
+        raise ValueError("Provide one complete n-gram window per token")
+    if multipliers.shape != (layers, depth) or primes.shape != (layers, N_HASH_COLS):
+        raise ValueError("Invalid per-layer Engram multiplier or prime dimensions")
+    if any(t.dtype != torch.int64 for t in (recent, multipliers, primes)):
+        raise ValueError("Engram hash arithmetic requires int64 inputs")
+    products = recent[None, :, :] * multipliers[:, None, :]
+    rolling = products[..., 0]
+    parts = []
+    for shift in range(1, depth):
+        rolling = torch.bitwise_xor(rolling, products[..., shift])
+        start = (shift - 1) * M.engram_n_heads
+        parts.append(rolling[..., None] % primes[:, None, start:start + M.engram_n_heads])
+    return torch.cat(parts, dim=-1) + (primes.cumsum(-1) - primes)[:, None, :]
+
+
+def dequantize_engram_rows(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Decode selected INT8 table rows with one FP32 scale per group of 32."""
+    if codes.ndim != 2 or codes.shape[1] != HEAD_DIM or codes.dtype != torch.int8:
+        raise ValueError("Expected INT8 Engram rows with the configured head width")
+    if scales.shape != (codes.shape[0], HEAD_DIM // 32) or scales.dtype != torch.float32:
+        raise ValueError("Expected FP32 scales for every group of 32 Engram elements")
+    return (codes.unflatten(-1, (-1, 32)) * scales.unsqueeze(-1)).bfloat16().flatten(1)
+
+
 def prepare_engram_wave(hashes, capacity, read_rows):
     """Pack layer/token/head hashes. read_rows(layer_id, row_ids) supplies BF16 embeddings."""
     if capacity <= 0 or hashes.ndim != 3 or hashes.shape[0] != ENGRAM_LAYERS or hashes.shape[2] != N_HASH_COLS:

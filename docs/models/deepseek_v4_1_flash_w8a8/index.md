@@ -45,6 +45,16 @@ in the same slot across Prefill and Decode. Size the window cache for
 Both totals include the sentinel page. Compressed and Indexer tables
 continue to address the full history.
 
+To prepare Engram lookup rows, use `engram_token_windows` with the
+compressed tokens for each request, its preceding tokens and the compressed
+padding ID. Concatenate requests in graph row order and call
+`engram_hash_rows(recent, multipliers, primes)` with the model's INT64 hash
+parameters. The result has shape [layer, token, hash column]. Pass it to
+`prepare_engram_wave` for Prefill. For Decode, gather the selected rows
+for each layer and flatten the hash-column and head dimensions into
+`engram_lookup`. Use `dequantize_engram_rows` for INT8 table rows with
+group-32 FP32 scales.
+
 For dense Prefill Engram inputs, fill `engram_lookup` and set the first
 element of `engram_inverse` to zero on each rank. For compact inputs,
 supply unique BF16 rows in `engram_unique`, set the first inverse element
