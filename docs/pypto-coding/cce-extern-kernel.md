@@ -49,36 +49,25 @@ first — several traps below follow directly from it.
 `args[]` array as **all tensors first, in signature order, then all scalars**. It
 is **not** positional to the Python signature.
 
-For the fused Qwen extern, the declaration starts with the returned attention
-buffer and ends with the scalars:
+The fused Qwen extern takes 11 read-only tensors, five mutable tensors, the
+attention output, and two scalars. Its packed arguments are
 
-```python
-def paged_attention_rope_cce(
-    out, query, key_cache, value_cache, block_table, workspace, metadata,
-    q_proj, k_proj, ..., seq_lens,
-    cache_row_offset: pl.Scalar[pl.INDEX],
-    batch_offset: pl.Scalar[pl.INDEX],
-) -> ...
-```
-
-the `args[]` indices are:
-
-| args[] | value | | args[] | value |
-| --- | --- | --- | --- | --- |
-| 0 | out          | | 9  | v_proj |
-| 1 | query        | | 10 | q_norm_w |
-| 2 | key_cache    | | 11 | k_norm_w |
-| 3 | value_cache  | | 12 | rope_cos |
-| 4 | block_table  | | 13 | rope_sin |
-| 5 | workspace    | | 14 | inv_rms_states |
-| 6 | metadata     | | 15 | slot_mapping |
-| 7 | q_proj       | | 16 | seq_lens |
-| 8 | k_proj       | | **17** | **cache_row_offset (first scalar)** |
-|   |              | | **18** | **batch_offset (second scalar — LAST)** |
+| Index | Argument | Index | Argument |
+| --- | --- | --- | --- |
+| 0 | block_table | 10 | seq_lens |
+| 1 | q_proj | 11 | query |
+| 2 | k_proj | 12 | key_cache |
+| 3 | v_proj | 13 | value_cache |
+| 4 | q_norm_w | 14 | workspace |
+| 5 | k_norm_w | 15 | metadata |
+| 6 | rope_cos | 16 | out |
+| 7 | rope_sin | 17 | cache_row_offset |
+| 8 | inv_rms_states | 18 | batch_offset |
+| 9 | slot_mapping | | |
 
 The scalar `cache_row_offset` is the eighteenth parameter and lands at
 `args[17]`, and `batch_offset` follows it at `args[18]`. Read `cache_row_offset`
-at `args[7]` and you get `q_proj`'s tensor descriptor pointer
+at `args[7]` and you get `rope_sin`'s tensor descriptor pointer
 reinterpreted as an integer offset; read `seq_lens` at `args[17]` and you
 `reinterpret_cast<Tensor*>(scalar_value)` → for layer 0 that value is `0` → null
 deref → the next `DataCopy` from it **hangs the vector core** (surfaces as
@@ -98,29 +87,12 @@ and every packed scalar index shifts even when its signature position does not.
 - **Verify against the generated orchestration**, never against the Python
   signature. See §7.
 
-### Output-like parameter order is also the return ABI
+### Returning writable tensors
 
-A mixed `@pl.jit.extern` group threads its first `pl.Out` or `pl.InOut`
-parameter through a single-tensor return. This makes the relative order of
-output-like parameters observable at the call site.
-
-The broken fused signature listed `query: pl.InOut` before `out: pl.Out` and
-called it as `attn_out = paged_attention_rope_cce(...)`. Generated orchestration
-therefore contained:
-
-```cpp
-const Tensor& attn_out_ssa = q_tnd;
-```
-
-FAI still received and wrote the real output buffer, but every downstream task
-read the returned query alias. The values initially described as garbage were
-bit-exact RoPE-rotated Q.
-
-For a single-return extern with other mutable tensors, declare the intended
-return buffer as the first output-like parameter. After the fix, generated
-orchestration contains `attn_out_ssa = attn_out_tnd`. If multiple mutated
-buffers must be returned as values, use an explicitly supported multi-return
-form instead of assuming the single return selects a later `Out` parameter.
+Declare tensor parameters in the order `In`, `InOut`, `Out`. A non-empty
+return must include every writable tensor, with each slot matching its
+parameter's type. The fused Qwen extern declares `-> None` and writes into
+the supplied buffers. Its caller reads the attention result from `out`.
 
 ---
 

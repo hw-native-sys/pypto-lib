@@ -974,8 +974,6 @@ def _decode_fwd_body(  # noqa: PLR0913 — PyPTO-state fused decode body
     slot_mapping: pl.Tensor[[BATCH_DYN], pl.INT32],
     rope_cos: pl.Tensor,
     rope_sin: pl.Tensor,
-    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
-    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     wo: pl.Tensor,
     w_gate: pl.Tensor,
     w_up: pl.Tensor,
@@ -983,9 +981,11 @@ def _decode_fwd_body(  # noqa: PLR0913 — PyPTO-state fused decode body
     post_rms_weight: pl.Tensor,
     final_norm_weight: pl.Tensor,
     lm_head_weight: pl.Tensor,
-    out: pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32],
     embed_weight: pl.Tensor,
     sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    out: pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32],
     sampled_ids_out: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
     next_hidden: pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16],
 ):
@@ -1159,8 +1159,6 @@ def decode_fwd(  # noqa: PLR0913 -- public model ABI
     slot_mapping: pl.Tensor[[BATCH_DYN], pl.INT32],
     rope_cos: pl.Tensor,
     rope_sin: pl.Tensor,
-    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
-    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     wo: pl.Tensor,
     w_gate: pl.Tensor,
     w_up: pl.Tensor,
@@ -1168,24 +1166,25 @@ def decode_fwd(  # noqa: PLR0913 -- public model ABI
     post_rms_weight: pl.Tensor,
     final_norm_weight: pl.Tensor,
     lm_head_weight: pl.Tensor,
-    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     embed_weight: pl.Tensor,
     sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     sampled_ids_out: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
     next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
-):
+) -> None:
     out, sampled_ids_out, next_hidden = _decode_fwd_body(
         input_rms_weight, wq, wk, wv,
         q_norm_weight, k_norm_weight,
         seq_lens, block_table, slot_mapping,
         rope_cos, rope_sin,
-        k_cache, v_cache,
         wo, w_gate, w_up, w_down,
         post_rms_weight, final_norm_weight, lm_head_weight,
-        out, embed_weight, sampled_ids_in,
-        sampled_ids_out, next_hidden,
+        embed_weight, sampled_ids_in,
+        k_cache, v_cache,
+        out, sampled_ids_out, next_hidden,
     )
-    return out, sampled_ids_out, next_hidden
 
 
 @pl.jit
@@ -1201,8 +1200,6 @@ def decode_feedback_fwd(
     slot_mapping: pl.Tensor[[BATCH_DYN], pl.INT32],
     rope_cos: pl.Tensor,
     rope_sin: pl.Tensor,
-    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
-    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     wo: pl.Tensor,
     w_gate: pl.Tensor,
     w_up: pl.Tensor,
@@ -1210,26 +1207,27 @@ def decode_feedback_fwd(
     post_rms_weight: pl.Tensor,
     final_norm_weight: pl.Tensor,
     lm_head_weight: pl.Tensor,
-    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     embed_weight: pl.Tensor,
     sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     sampled_ids_out: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
     next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
     host_ids: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
-):
+) -> None:
     out, sampled_ids_out, next_hidden = _decode_fwd_body(
         input_rms_weight, wq, wk, wv,
         q_norm_weight, k_norm_weight,
         seq_lens, block_table, slot_mapping,
         rope_cos, rope_sin,
-        k_cache, v_cache,
         wo, w_gate, w_up, w_down,
         post_rms_weight, final_norm_weight, lm_head_weight,
-        out, embed_weight, sampled_ids_in,
-        sampled_ids_out, next_hidden,
+        embed_weight, sampled_ids_in,
+        k_cache, v_cache,
+        out, sampled_ids_out, next_hidden,
     )
     host_ids = mirror_sampled_ids_inline(sampled_ids_out, host_ids)
-    return out, sampled_ids_out, next_hidden, host_ids
 
 
 _CHUNK_NLAYERS = 8  # layers per decode_fwd_layers dispatch (chunked fused decode)
@@ -1406,15 +1404,15 @@ def decode_fwd_layers(  # noqa: PLR0913 -- public model ABI
     slot_mapping: pl.Tensor,
     rope_cos: pl.Tensor,
     rope_sin: pl.Tensor,
-    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
-    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     wo: pl.Tensor,
     w_gate: pl.Tensor,
     w_up: pl.Tensor,
     w_down: pl.Tensor,
     post_rms_weight: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     out: pl.Out[pl.Tensor],
-):
+) -> None:
     score_transfer = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.FP32)
     probability_transfer = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.BF16)
     pv_transfer = pl.create_tensor([PA_TRANSFER_ROWS, HEAD_DIM], dtype=pl.FP32)
@@ -1422,7 +1420,7 @@ def decode_fwd_layers(  # noqa: PLR0913 -- public model ABI
     # The first PA does not reuse scratch; its invalid carry is omitted from the
     # generated dependency list.  Subsequent carries come from flagged PA tasks.
     scratch_ready = pl.array.create(1, pl.TASK_ID)
-    return _decode_fwd_layers_body(
+    _decode_fwd_layers_body(
         hidden_states,
         input_rms_weight,
         wq,
@@ -1468,13 +1466,13 @@ INPUT_NAMES = (
     "slot_mapping",
     "rope_cos",
     "rope_sin",
-    "k_cache",
-    "v_cache",
     "wo",
     "w_gate",
     "w_up",
     "w_down",
     "post_rms_weight",
+    "k_cache",
+    "v_cache",
 )
 
 
@@ -1518,8 +1516,6 @@ def _decode_smoke_inputs(batch: int = BATCH_PAD + 1, layers: int = 1) -> list[to
         torch.empty([batch], dtype=torch.int32),
         torch.empty([MAX_SEQ, HEAD_DIM], dtype=torch.float32),
         torch.empty([MAX_SEQ, HEAD_DIM], dtype=torch.float32),
-        torch.empty([cache_rows, HEAD_DIM], dtype=torch.bfloat16),
-        torch.empty([cache_rows, HEAD_DIM], dtype=torch.bfloat16),
         torch.empty([layers * HIDDEN, HIDDEN], dtype=torch.bfloat16),
         torch.empty([layers * HIDDEN, INTERMEDIATE], dtype=torch.bfloat16),
         torch.empty([layers * HIDDEN, INTERMEDIATE], dtype=torch.bfloat16),
@@ -1527,9 +1523,11 @@ def _decode_smoke_inputs(batch: int = BATCH_PAD + 1, layers: int = 1) -> list[to
         torch.empty([layers, HIDDEN], dtype=torch.float32),
         torch.empty([1, HIDDEN], dtype=torch.float32),
         torch.empty([VOCAB, HIDDEN], dtype=torch.bfloat16),
-        torch.empty([batch, VOCAB], dtype=torch.float32),
         torch.empty([VOCAB, HIDDEN], dtype=torch.bfloat16),
         torch.empty([batch, SAMPLED_IDS_PAD], dtype=torch.int32),
+        torch.empty([cache_rows, HEAD_DIM], dtype=torch.bfloat16),
+        torch.empty([cache_rows, HEAD_DIM], dtype=torch.bfloat16),
+        torch.empty([batch, VOCAB], dtype=torch.float32),
         torch.empty([batch, SAMPLED_IDS_PAD], dtype=torch.int32),
         torch.empty([batch, HIDDEN], dtype=torch.bfloat16),
     ]
@@ -1834,22 +1832,44 @@ def _validate_decode_observation(logits, sampled_ids, reference_logits, label: s
 
 @pl.jit.host
 def _feedback_validation_host(
-    input_rms_weight: pl.Tensor, wq: pl.Tensor, wk: pl.Tensor, wv: pl.Tensor,
-    q_norm_weight: pl.Tensor, k_norm_weight: pl.Tensor,
-    seq_lens: pl.Tensor, block_table: pl.Tensor, slot_mapping: pl.Tensor,
-    rope_cos: pl.Tensor, rope_sin: pl.Tensor,
-    k_cache: pl.InOut[pl.Tensor], v_cache: pl.InOut[pl.Tensor],
-    wo: pl.Tensor, w_gate: pl.Tensor, w_up: pl.Tensor, w_down: pl.Tensor,
-    post_rms_weight: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
-    out: pl.Out[pl.Tensor], embed_weight: pl.Tensor, sampled_ids_in: pl.Tensor,
-    sampled_ids_out: pl.InOut[pl.Tensor], next_hidden: pl.Out[pl.Tensor], host_ids: pl.InOut[pl.Tensor],
-):
+    input_rms_weight: pl.Tensor,
+    wq: pl.Tensor,
+    wk: pl.Tensor,
+    wv: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    k_norm_weight: pl.Tensor,
+    seq_lens: pl.Tensor,
+    block_table: pl.Tensor,
+    slot_mapping: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    wo: pl.Tensor,
+    w_gate: pl.Tensor,
+    w_up: pl.Tensor,
+    w_down: pl.Tensor,
+    post_rms_weight: pl.Tensor,
+    final_norm_weight: pl.Tensor,
+    lm_head_weight: pl.Tensor,
+    embed_weight: pl.Tensor,
+    sampled_ids_in: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor],
+    v_cache: pl.InOut[pl.Tensor],
+    sampled_ids_out: pl.InOut[pl.Tensor],
+    host_ids: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+    next_hidden: pl.Out[pl.Tensor],
+) -> None:
     # InOut uploads distinct device sentinels; the production Out ABI does not upload host initializers.
-    return decode_feedback_fwd(
-        input_rms_weight, wq, wk, wv, q_norm_weight, k_norm_weight,
-        seq_lens, block_table, slot_mapping, rope_cos, rope_sin, k_cache, v_cache,
-        wo, w_gate, w_up, w_down, post_rms_weight, final_norm_weight, lm_head_weight,
-        out, embed_weight, sampled_ids_in, sampled_ids_out, next_hidden, host_ids,
+    decode_feedback_fwd(
+        input_rms_weight, wq, wk, wv,
+        q_norm_weight, k_norm_weight,
+        seq_lens, block_table, slot_mapping,
+        rope_cos, rope_sin,
+        wo, w_gate, w_up, w_down,
+        post_rms_weight, final_norm_weight, lm_head_weight,
+        embed_weight, sampled_ids_in,
+        k_cache, v_cache,
+        out, sampled_ids_out, next_hidden, host_ids,
     )
 
 
@@ -1902,10 +1922,10 @@ def _validate_composed_feedback(config, seed: int) -> None:
     inputs["sampled_ids_out"] = torch.full((1, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
     inputs["next_hidden"] = torch.zeros((1, HIDDEN), dtype=torch.bfloat16)
     inputs["host_ids"] = torch.full((1, SAMPLED_IDS_PAD), -2, dtype=torch.int32)
-    specs = [
-        TensorSpec(name, list(value.shape), value.dtype, init_value=lambda value=value: value.clone())
-        for name, value in inputs.items()
-    ]
+    specs = []
+    for name in _feedback_validation_host.param_names:
+        value = inputs[name]
+        specs.append(TensorSpec(name, list(value.shape), value.dtype, init_value=lambda value=value: value.clone()))
     # Reuse the compiled program; each harness call restores the same fixture and owns its device lease.
     work_dir = None
     for replay in range(2):
@@ -1928,10 +1948,10 @@ def _validate_composed_feedback(config, seed: int) -> None:
 def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetitions: int, strict: bool,
                         feedback: bool = False):
     """Restore KV, validate each replay and retain observations for independent reference checks."""
-    caches = [call_args[INPUT_NAMES.index(name) - 1] for name in ("k_cache", "v_cache")]
-    snapshots = [cache.clone() for cache in caches]
     decode_args = call_args[:-1] if feedback else call_args
-    logits, _, _, sampled_ids, next_hidden = decode_args[-5:]
+    k_cache, v_cache, logits, sampled_ids, next_hidden = decode_args[-5:]
+    caches = (k_cache, v_cache)
+    snapshots = [cache.clone() for cache in caches]
     host_ids = call_args[-1] if feedback else None
     observations = []
     changed_logits = 0
@@ -2341,7 +2361,7 @@ if __name__ == "__main__":
         def stack0(t, reps):  # replicate along dim 0
             return torch.cat([t] * reps, dim=0).contiguous()
 
-        hs, irw, wq_, wk_, wv_, qn, kn, sl, bt, sm, rc, rs, kc, vc, wo_, wg, wu, wd, prw = inputs
+        hs, irw, wq_, wk_, wv_, qn, kn, sl, bt, sm, rc, rs, wo_, wg, wu, wd, prw, kc, vc = inputs
         UB = args.batch
         if UB < 1:
             parser.error(f"--batch must be >= 1, got {UB}")
@@ -2374,13 +2394,7 @@ if __name__ == "__main__":
         # the kernel) is enlarged by decode_steps tokens up front so the growing
         # seq_lens never overflow it, regardless of MAX_SEQ.
         #
-        # This measures the device decode *cost* at growing context — read the
-        # device `Effective` span, not host wall-clock. kc/vc are plain host
-        # inputs (not InOut), so each dispatch re-uploads them and the on-device
-        # KV writes don't persist across steps; that is fine here because the
-        # per-step read cost tracks seq_lens exactly, and the argmax correctness
-        # check is skipped for N > 1. It is NOT a correct autoregressive
-        # generation (the KV content per step is the re-uploaded prefill KV).
+        # Each dispatch updates the stacked K/V pool for the next step.
         if _n_steps > 1:
             _grow_blocks = (MAX_SEQ + _n_steps + BLOCK_SIZE - 1) // BLOCK_SIZE
             _grow_pages = UB * _grow_blocks
@@ -2424,16 +2438,14 @@ if __name__ == "__main__":
             sm,
             rc,
             rs,
-            stack0(kc, N),
-            stack0(vc, N),
             stack0(wo_, N),
             stack0(wg, N),
             stack0(wu, N),
             stack0(wd, N),
             stack0(prw, N),
-            final_norm_w,
-            lm_head_w,
         ]
+        k_cache = stack0(kc, N)
+        v_cache = stack0(vc, N)
         logits = torch.zeros(UB, VOCAB, dtype=torch.float32)
         embed_weight = torch.zeros(VOCAB, HIDDEN, dtype=torch.bfloat16)
         sampled_ids_in = torch.zeros(UB, SAMPLED_IDS_PAD, dtype=torch.int32)
@@ -2444,7 +2456,10 @@ if __name__ == "__main__":
         sampled_ids_out = torch.zeros(UB, SAMPLED_IDS_PAD, dtype=torch.int32)
         next_hidden = torch.zeros(UB, HIDDEN, dtype=torch.bfloat16)
         host_ids = torch.full_like(sampled_ids_out, -1)
-        call_args = [*stacked, logits, embed_weight, sampled_ids_in, sampled_ids_out, next_hidden]
+        call_args = [
+            *stacked, final_norm_w, lm_head_w, embed_weight, sampled_ids_in,
+            k_cache, v_cache, logits, sampled_ids_out, next_hidden,
+        ]
         entry = decode_fwd
         if args.feedback:
             call_args.append(host_ids)
@@ -2516,7 +2531,7 @@ if __name__ == "__main__":
             _n = min(BATCH_PAD, UB - _w0)
             _hs_w = torch.zeros(BATCH_PAD, HIDDEN, dtype=hs.dtype)
             _hs_w[:_n] = hs[_w0 : _w0 + _n]
-            _win = list(stacked[: len(INPUT_NAMES) - 1])
+            _win = [*stacked, k_cache, v_cache]
             _win[_slot("seq_lens")] = sl[_w0 : _w0 + _n].contiguous()
             _win[_slot("block_table")] = bt[_w0 * _BPS : (_w0 + _n) * _BPS].contiguous()
             _win[_slot("slot_mapping")] = sm[_w0 : _w0 + _n].contiguous()
@@ -2571,8 +2586,6 @@ def qwen3_decode_host(  # noqa: PLR0913 — HOST entry over decode_fwd for servi
     slot_mapping: pl.Tensor[[BATCH_DYN], pl.INT32],
     rope_cos: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
     rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
-    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
-    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     wo: pl.Tensor[[NUM_LAYERS * HIDDEN, HIDDEN], pl.BF16],
     w_gate: pl.Tensor[[NUM_LAYERS * HIDDEN, INTERMEDIATE], pl.BF16],
     w_up: pl.Tensor[[NUM_LAYERS * HIDDEN, INTERMEDIATE], pl.BF16],
@@ -2580,13 +2593,15 @@ def qwen3_decode_host(  # noqa: PLR0913 — HOST entry over decode_fwd for servi
     post_rms_weight: pl.Tensor[[NUM_LAYERS, HIDDEN], pl.FP32],
     final_norm_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
     lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
-    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
     sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
     next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
-) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor]:
-    logits, sampled_ids, next_hidden = decode_fwd(
+) -> None:
+    decode_fwd(
         input_rms_weight,
         wq,
         wk,
@@ -2598,8 +2613,6 @@ def qwen3_decode_host(  # noqa: PLR0913 — HOST entry over decode_fwd for servi
         slot_mapping,
         rope_cos,
         rope_sin,
-        k_cache,
-        v_cache,
         wo,
         w_gate,
         w_up,
@@ -2607,13 +2620,14 @@ def qwen3_decode_host(  # noqa: PLR0913 — HOST entry over decode_fwd for servi
         post_rms_weight,
         final_norm_weight,
         lm_head_weight,
-        out,
         embed_weight,
         sampled_ids_in,
+        k_cache,
+        v_cache,
+        out,
         sampled_ids,
         next_hidden,
     )
-    return logits, sampled_ids, next_hidden
 
 
 
@@ -2630,8 +2644,6 @@ def qwen3_decode_feedback_host(
     slot_mapping: pl.Tensor[[BATCH_DYN], pl.INT32],
     rope_cos: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
     rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
-    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
-    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     wo: pl.Tensor[[NUM_LAYERS * HIDDEN, HIDDEN], pl.BF16],
     w_gate: pl.Tensor[[NUM_LAYERS * HIDDEN, INTERMEDIATE], pl.BF16],
     w_up: pl.Tensor[[NUM_LAYERS * HIDDEN, INTERMEDIATE], pl.BF16],
@@ -2639,22 +2651,23 @@ def qwen3_decode_feedback_host(
     post_rms_weight: pl.Tensor[[NUM_LAYERS, HIDDEN], pl.FP32],
     final_norm_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
     lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
-    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
     sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
     next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
     host_ids: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
-) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor]:
-    logits, sampled_ids, next_hidden, host_ids = decode_feedback_fwd(
+) -> None:
+    decode_feedback_fwd(
         input_rms_weight, wq, wk, wv,
         q_norm_weight, k_norm_weight,
         seq_lens, block_table, slot_mapping,
         rope_cos, rope_sin,
-        k_cache, v_cache,
         wo, w_gate, w_up, w_down,
         post_rms_weight, final_norm_weight, lm_head_weight,
-        out, embed_weight, sampled_ids_in,
-        sampled_ids, next_hidden, host_ids,
+        embed_weight, sampled_ids_in,
+        k_cache, v_cache,
+        out, sampled_ids, next_hidden, host_ids,
     )
-    return logits, sampled_ids, next_hidden, host_ids
