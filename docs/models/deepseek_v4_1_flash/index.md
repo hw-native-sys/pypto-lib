@@ -240,6 +240,19 @@ before preparing its worker.
 `golden.run(..., return_tensors=True)` also returns the final resident state and
 outputs after the last dispatch.
 
+The low-latency resident launcher uses the model's direct-resident
+builder with stock PyPTO. Set `DSPARK_RESIDENT_GENERATED_DIR` to the generated
+resident headers, `DSPARK_RESIDENT_BRIDGE_DIR` to the percounter launch barrier
+header directory, and `PYPTO_PROG_BUILD_DIR` to the artifact cache. The model
+binds the resulting host extension to the rank's existing stream and packet
+arena during setup. Set `DSPARK_RESIDENT_LEGACY_CTYPES=1` before setup and pass
+the legacy host library to select the comparison arm.
+
+The direct artifact enables all 29 PyPTO-generated sub-kernels by default. Set
+`DSPARK_STAGE2_PYPTO_LEAVES=0` before rank setup to compile the native-only
+comparison arm under the same typed host launcher. The selector is a build
+input and produces a distinct cache entry.
+
 The six standalone decode attention entries accept explicit request starts and
 query lengths through `--start-pos` and `--query-lens`. Both lists have one
 comma-separated value per request. Their lengths and sum determine the request
