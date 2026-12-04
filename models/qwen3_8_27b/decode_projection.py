@@ -85,12 +85,6 @@ def padded_batch(batch: int) -> int:
 BF16_MODULES = frozenset({"out_proj"})
 
 
-# Persistent cube blocks a decode launch takes: a2a3's AIC count. A decode projection has
-# one row tile, so its patches lie along N alone, and the widest of them ask for more
-# blocks than the allocation has cores. Re-sweep for other AIC counts; a5 exposes 32.
-CUBE_WORKERS = 24
-
-
 # a2a3's two on-chip buffers that a decode matmul grows into, because `m_tile` is the batch
 #. They cap it, and both are reached at the same value.
 ACC_BYTES = 131072          # accumulator
@@ -180,10 +174,10 @@ def build_kernel(module: str, batch: int, inline: bool = False):
         return out_proj.build_kernel(m, k, n, name=module, inline=inline, m_tile=m,
                                         n_tile=n_tile, k_tile=k_tile, m_group=1,
                                         n_group=n_group, k_stagger=0, ring_slots=1,
-                                        workers=CUBE_WORKERS)
+                                        cluster_capped=True)
     return a8w8_linear.build_kernel(m, k, n, name=module, inline=inline, m_tile=m,
                                     n_tile=n_tile, k_tile=k_tile, m_group=1,
-                                    n_group=n_group, workers=CUBE_WORKERS)
+                                    n_group=n_group, cluster_capped=True)
 
 
 def fuse_qkv_weight(q_w, k_w, v_w, q_scale, k_scale, v_scale):

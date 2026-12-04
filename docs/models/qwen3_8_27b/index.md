@@ -248,7 +248,7 @@ depthwise convolution, the qk-norm and gate, the gated RMSNorm and `out_proj`, r
 line by line from `Qwen3_5GatedDeltaNet` in `transformers`. That block chain is what
 every operator and the composed block are scored against, so it
 is itself checked against the model's own module:
-[test_block_reference.py](../../../models/qwen3_8_27b/test_block_reference.py)
+[gdn_block.py](../../../models/qwen3_8_27b/gdn_block.py)'s own entry
 runs `Qwen3_5GatedDeltaNet` on the same hidden states and weights and compares
 the two at every projection, after the delta rule, after the norm and at the
 output. With the module in float64 the projections agree exactly and everything
@@ -261,7 +261,7 @@ The block has a float64 reference and a fake-quant reference. The fake-quant
 reference uses per-channel INT8 QKV and Z weights and per-token INT8 hidden
 states. The gated norm and output projection use BF16. Reference validation
 measures device error against both the fake-quant output and the float64
-reference. `test_block_reference.py --quant` also measures the effect of
+reference. `gdn_block.py --quant` also measures the effect of
 quantizing the normed activations separately.
 
 Two weight sets serve that check and every later one: random weights drawn the
@@ -286,15 +286,18 @@ aligned and whose requests are 256-token aligned. `--weights` takes the
 original floating-point layer, which is what the quantization floor is
 measured against.
 
-The block reference check needs no NPU, only `transformers` (5.17.0), and skips with a message if it is absent. `weights.py` needs `--fetch` the first time, since it pulls from the checkpoint:
+The reference checks need no NPU, only `transformers` (5.17.0), and skip with a message if it is absent. Each decode operator runs its own under `--golden-only`, which stops before the device cases; `weights.py --self-test` runs the loader's. `weights.py` needs `--fetch` the first time, since it pulls from the checkpoint:
 
 ```bash
+python models/qwen3_8_27b/weights.py --self-test
+python models/qwen3_8_27b/reference.py
+python models/qwen3_8_27b/decode_delta_rule.py --golden-only
 python models/qwen3_8_27b/weights.py --layer 0 --fetch
 python models/qwen3_8_27b/weights.py --quantize
-python models/qwen3_8_27b/test_block_reference.py --seq-len 8192
-python models/qwen3_8_27b/test_block_reference.py --seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt
-python models/qwen3_8_27b/test_block_reference.py --seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt --quant
-python models/qwen3_8_27b/test_block_reference.py --module-dtype float64,bfloat16
+python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192
+python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt
+python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt --quant
+python models/qwen3_8_27b/gdn_block.py --golden-only --module-dtype float64,bfloat16
 ```
 
 The example commands invoke validation scripts directly. Device validation

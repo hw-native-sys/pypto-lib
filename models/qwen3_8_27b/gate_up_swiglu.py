@@ -68,14 +68,15 @@ def build_kernel(m: int = BENCH_SEQ, k: int = HIDDEN, n: int = INTER, name: str 
                  inline: bool = False, m_tile: int = M_TILE, n_tile: int = N_TILE,
                  k_tile: int = K_TILE, m_group: int = M_GROUP, n_group: int = N_GROUP,
                  act_dtype=pl.BF16, k_stagger: int = 0, ring_slots: int = 1,
-                 workers: int = 0):
+                 cluster_capped: bool = False):
     """Both projections and the activation at one shape.
 
     `act_dtype` is `pl.BF16` for the shipping form and `pl.FP32` for the
     control: same fusion, no added rounding, and no storage saving, so a
     disagreement between the two is the rounding and nothing else.
 
-    `workers` splits the block count from the patch count; see `a8w8_linear.build_kernel`.
+    `cluster_capped` splits the block count from the patch count; see
+    `a8w8_linear.build_kernel`.
     """
     if m % m_tile or n % n_tile or k % k_tile:
         raise ValueError(f"m={m} must be a multiple of m_tile={m_tile}, "
@@ -84,19 +85,16 @@ def build_kernel(m: int = BENCH_SEQ, k: int = HIDDEN, n: int = INTER, name: str 
     if mb % m_group or nb % n_group:
         raise ValueError(f"the {mb}x{nb} output tiles must divide by the patch "
                          f"{m_group}x{n_group}")
-    if workers < 0:
-        raise ValueError(f"workers={workers} must be zero or a positive block count")
     mg, ng = mb // m_group, nb // n_group
     patches = mg * ng
-    blocks = min(patches, workers) if workers else patches
     row_tile = m_tile // AIV_LANES
 
     jit = pl.jit.inline if inline else pl.jit
 
-    # Two bodies rather than one with a flag, the same shape of duplication
-    # `gated_rmsnorm` carries and for the same reason: a `@pl.jit` body cannot
-    # branch on a Python flag, and the FP32 form has to omit a cast the DSL
-    # rejects as a no-op rather than perform it.
+    # Two bodies rather than one, the same shape of duplication `gated_rmsnorm`
+    # carries: the FP32 form has to omit a cast the DSL rejects as a no-op rather
+    # than perform it. A Python flag does fold inside a body -- `cluster_capped`
+    # below picks a launch width that way -- but it cannot drop an op from one arm.
     @jit
     def gdn_gate_up_swiglu(
         a_q: pl.Tensor[[m, k], pl.INT8],
@@ -107,10 +105,19 @@ def build_kernel(m: int = BENCH_SEQ, k: int = HIDDEN, n: int = INTER, name: str 
         w_up_scale: pl.Tensor[[n], pl.FP32],
         act: pl.Out[pl.Tensor[[m, n], pl.BF16]],
     ):
+        if cluster_capped:
+            # Bound, not inline: a launch width holding a call fails codegen.
+            blocks = pl.min(patches, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        else:
+            blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
                            optimizations=[pl.cross_core_slot(slot_num=ring_slots, local_slot_num=1)],
                            allow_early_resolve=EARLY_RESOLVE):
-            for patch in pl.range(blk, patches, blocks):
+            if cluster_capped:
+                stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            else:
+                stride = patches
+            for patch in pl.range(blk, patches, stride):
                 pm = (patch % mg) * m_group
                 pn = (patch // mg) * n_group
                 for gm in pl.range(m_group):
@@ -160,10 +167,19 @@ def build_kernel(m: int = BENCH_SEQ, k: int = HIDDEN, n: int = INTER, name: str 
         w_up_scale: pl.Tensor[[n], pl.FP32],
         act: pl.Out[pl.Tensor[[m, n], pl.FP32]],
     ):
+        if cluster_capped:
+            # Bound, not inline: a launch width holding a call fails codegen.
+            blocks = pl.min(patches, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        else:
+            blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
                            optimizations=[pl.cross_core_slot(slot_num=ring_slots, local_slot_num=1)],
                            allow_early_resolve=EARLY_RESOLVE):
-            for patch in pl.range(blk, patches, blocks):
+            if cluster_capped:
+                stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            else:
+                stride = patches
+            for patch in pl.range(blk, patches, stride):
                 pm = (patch % mg) * m_group
                 pn = (patch // mg) * n_group
                 for gm in pl.range(m_group):

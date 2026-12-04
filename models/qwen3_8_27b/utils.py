@@ -9,6 +9,17 @@
 """Comparators this model's validation entries share. Host only; no kernels here."""
 
 
+
+def _check(condition: bool, message: str) -> None:
+    """Fail a host golden check with the reason, not a bare traceback."""
+    if not condition:
+        raise AssertionError(message)
+
+
+def _report(name: str) -> None:
+    print(f"[GOLDEN] PASS {name}")
+
+
 def rel_frobenius(threshold: float, label: str):
     """Relative Frobenius norm against the reference, with the peak reported.
 

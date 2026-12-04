@@ -33,6 +33,7 @@ incoming token.
 import pypto.language as pl
 
 from config import QWEN3_8_27B
+from utils import _check, _report
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                     # decode tokens, one per sequence
@@ -58,7 +59,6 @@ DEFAULT_CASES = (1, 5)
 # tiling
 C_TILE = 2048           # channels per task: the widest that does not straddle q/k/v
 TOK_TILE = 4            # tokens one task walks; see the table above
-
 
 def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
     """The decode convolution at a given tiling; returns `(inline, jit)` forms."""
@@ -94,54 +94,64 @@ def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
         cs2 = pl.reshape(conv_state, [pl.tensor.dim(conv_state, 0) * STATE_LEN, C])
 
         tok_tasks = (t_dim + tok_tile - 1) // tok_tile
-        for task in pl.spmd(tok_tasks * lanes, name_hint="decode_short_conv",
-                            allow_early_resolve=EARLY_RESOLVE):
-            t0 = (task // lanes) * tok_tile
-            c0 = (task % lanes) * c_tile
-            w0 = w[0:1, c0 : c0 + c_tile]
-            w1 = w[1:2, c0 : c0 + c_tile]
-            w2 = w[2:3, c0 : c0 + c_tile]
-            w3 = w[3:4, c0 : c0 + c_tile]
-            for i in pl.unroll(tok_tile):
-                t = t0 + i
-                # A batch that is not a multiple of tok_tile leaves the tail of the last
-                # task idle rather than reading past the end. The trip count is a
-                # compile-time constant, so the loop is unrolled, and this is the only
-                # runtime test in the body.
-                if t < t_dim:
-                    row = pl.cast(pl.read(state_rows, [t]), pl.INDEX)
-                    srow = row * STATE_LEN
-                    st0 = pl.cast(pl.slice(cs2, [1, c_tile], [srow, c0]), target_type=pl.FP32)
-                    st1 = pl.cast(pl.slice(cs2, [1, c_tile], [srow + 1, c0]), target_type=pl.FP32)
-                    st2 = pl.cast(pl.slice(cs2, [1, c_tile], [srow + 2, c0]), target_type=pl.FP32)
-                    xt_bf = pl.slice(x, [1, c_tile], [t, c0])
-                    xt = pl.cast(xt_bf, target_type=pl.FP32)
-                    acc = pl.add(pl.add(pl.mul(st0, w0), pl.mul(st1, w1)),
-                                 pl.add(pl.mul(st2, w2), pl.mul(xt, w3)))
-                    # silu as acc / (1 + exp(-acc)): one pass fewer than recip + mul,
-                    # and the reciprocal is used once, so the divide simply removes an
-                    # op. Same spelling as the prefill kernel.
-                    den = pl.add(pl.exp(pl.neg(acc)), 1.0)
-                    out_tile = pl.cast(pl.div(acc, den), target_type=pl.BF16, mode="rint")
-                    if c0 < KEY_WIDTH:
-                        q_flat[t : t + 1, c0 : c0 + c_tile] = out_tile
-                    elif c0 < 2 * KEY_WIDTH:
-                        qk = c0 - KEY_WIDTH
-                        k_flat[t : t + 1, qk : qk + c_tile] = out_tile
-                    else:
-                        vc = c0 - 2 * KEY_WIDTH
-                        v_flat[t : t + 1, vc : vc + c_tile] = out_tile
+        tasks = tok_tasks * lanes
+        # Vector-only, so the launch takes this allocation's AIVs.
+        # `ceil(tokens / tok_tile) * (C // c_tile)` is 20 at a padded batch of 16 and 160
+        # at the batch `decode_projection.max_batch` allows; `get_block_num` is the width
+        # the launch was given, so the blocks walk the rest by stride.
+        # Bound, not inline: a launch width holding a call fails codegen.
+        blocks = pl.min(tasks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks,
+                           name_hint="decode_short_conv",
+                           allow_early_resolve=EARLY_RESOLVE):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for task in pl.range(blk, tasks, workers):
+                t0 = (task // lanes) * tok_tile
+                c0 = (task % lanes) * c_tile
+                w0 = w[0:1, c0 : c0 + c_tile]
+                w1 = w[1:2, c0 : c0 + c_tile]
+                w2 = w[2:3, c0 : c0 + c_tile]
+                w3 = w[3:4, c0 : c0 + c_tile]
+                for i in pl.unroll(tok_tile):
+                    t = t0 + i
+                    # A batch that is not a multiple of tok_tile leaves the tail of the last
+                    # task idle rather than reading past the end. The trip count is a
+                    # compile-time constant, so the loop is unrolled, and this is the only
+                    # runtime test in the body.
+                    if t < t_dim:
+                        row = pl.cast(pl.read(state_rows, [t]), pl.INDEX)
+                        srow = row * STATE_LEN
+                        st0 = pl.cast(pl.slice(cs2, [1, c_tile], [srow, c0]), target_type=pl.FP32)
+                        st1 = pl.cast(pl.slice(cs2, [1, c_tile], [srow + 1, c0]), target_type=pl.FP32)
+                        st2 = pl.cast(pl.slice(cs2, [1, c_tile], [srow + 2, c0]), target_type=pl.FP32)
+                        xt_bf = pl.slice(x, [1, c_tile], [t, c0])
+                        xt = pl.cast(xt_bf, target_type=pl.FP32)
+                        acc = pl.add(pl.add(pl.mul(st0, w0), pl.mul(st1, w1)),
+                                     pl.add(pl.mul(st2, w2), pl.mul(xt, w3)))
+                        # silu as acc / (1 + exp(-acc)): one pass fewer than recip + mul,
+                        # and the reciprocal is used once, so the divide simply removes an
+                        # op. Same spelling as the prefill kernel.
+                        den = pl.add(pl.exp(pl.neg(acc)), 1.0)
+                        out_tile = pl.cast(pl.div(acc, den), target_type=pl.BF16, mode="rint")
+                        if c0 < KEY_WIDTH:
+                            q_flat[t : t + 1, c0 : c0 + c_tile] = out_tile
+                        elif c0 < 2 * KEY_WIDTH:
+                            qk = c0 - KEY_WIDTH
+                            k_flat[t : t + 1, qk : qk + c_tile] = out_tile
+                        else:
+                            vc = c0 - 2 * KEY_WIDTH
+                            v_flat[t : t + 1, vc : vc + c_tile] = out_tile
 
-                    # Shift the window. Every source is one of the FP32 tiles above, so
-                    # all three rows are loaded before any is overwritten -- row
-                    # srow+1 is both a source and a destination, so the order is
-                    # load-bearing. Casting FP32 back to BF16 is exact here: these
-                    # values came from BF16, and BF16 -> FP32 -> BF16 round-trips.
-                    cs2[srow : srow + 1, c0 : c0 + c_tile] = pl.cast(
-                        st1, target_type=pl.BF16, mode="rint")
-                    cs2[srow + 1 : srow + 2, c0 : c0 + c_tile] = pl.cast(
-                        st2, target_type=pl.BF16, mode="rint")
-                    cs2[srow + 2 : srow + 3, c0 : c0 + c_tile] = xt_bf
+                        # Shift the window. Every source is one of the FP32 tiles above, so
+                        # all three rows are loaded before any is overwritten -- row
+                        # srow+1 is both a source and a destination, so the order is
+                        # load-bearing. Casting FP32 back to BF16 is exact here: these
+                        # values came from BF16, and BF16 -> FP32 -> BF16 round-trips.
+                        cs2[srow : srow + 1, c0 : c0 + c_tile] = pl.cast(
+                            st1, target_type=pl.BF16, mode="rint")
+                        cs2[srow + 1 : srow + 2, c0 : c0 + c_tile] = pl.cast(
+                            st2, target_type=pl.BF16, mode="rint")
+                        cs2[srow + 2 : srow + 3, c0 : c0 + c_tile] = xt_bf
         return q, k, v, conv_state
 
     return pl.jit.inline(_gdn_decode_short_conv), pl.jit(_gdn_decode_short_conv)
@@ -227,6 +237,76 @@ def build_tensor_specs(tokens: int = 5, pool_rows: int = POOL_ROWS):
     ]
 
 
+
+# ---------------------------------------------------------------------------
+# Reference self-check. The convolution's decode state is one of the two a decode step
+# carries, and it is a different kind from the delta rule's: it holds raw stream rows, so
+# the prefill hand-off is a slice of the conv's own input rather than something a prefill
+# kernel has to emit. All three checks below turn on that being true.
+# ---------------------------------------------------------------------------
+
+CHECK_T = 32            # tokens the chunked path walks
+CHECK_HEAD = 24         # tokens prefilled before the hand-off
+EXACT_TOL = 1e-12       # float64 against float64: a mismatch is a layout bug, not rounding
+MODULE_TOL = 1e-5       # their fp32 against our float64
+
+
+def run_short_conv_goldens() -> None:
+    """`reference.recurrent_short_conv` against the chunked form, a hand-off and the module."""
+    import torch
+
+    import reference
+
+    c, k, t = C, K, CHECK_T
+    gen = torch.Generator().manual_seed(5)
+    x = torch.randn(t, c, generator=gen, dtype=torch.float32)
+    w = torch.randn(c, k, generator=gen, dtype=torch.float32) * 0.3
+
+    def rel(a, b):
+        return float((a.double() - b.double()).norm() / b.double().norm())
+
+    # From a zero state the recurrent form must equal the chunked one.
+    chunked = reference.short_conv(x, w)
+    stepped, _state = reference.recurrent_short_conv(x, w)
+    g1 = rel(stepped, chunked)
+
+    # The hand-off. Prefill the first `CHECK_HEAD` tokens, carry the last K-1 STREAM rows,
+    # and step the rest; the result must match the whole-sequence prefill on those rows.
+    carried = x[CHECK_HEAD - (k - 1) : CHECK_HEAD]
+    tail, ours_state = reference.recurrent_short_conv(x[CHECK_HEAD:], w, initial_state=carried)
+    g2 = rel(tail, chunked[CHECK_HEAD:])
+
+    try:
+        from transformers.models.qwen3_5.modeling_qwen3_5 import causal_conv1d_update
+    except ImportError:
+        print(f"[decode_short_conv] C={c} K={k}: vs chunked {g1:.3e}, hand-off {g2:.3e} "
+              f"(tol {EXACT_TOL:.0e}); module comparison SKIPPED, qwen3_5 unavailable "
+              f"-> {'PASS' if g1 <= EXACT_TOL and g2 <= EXACT_TOL else 'FAIL'}", flush=True)
+        _check(g1 <= EXACT_TOL and g2 <= EXACT_TOL,
+               "the recurrent convolution does not reproduce the chunked one")
+        _report("decode_short_conv reference (module comparison skipped)")
+        return
+
+    # Against transformers' own update function, which keeps the state channel-major --
+    # the transpose is the whole point of the comparison.
+    weight_param = torch.nn.Parameter(w.clone())
+    their_state = carried.t().contiguous().unsqueeze(0).clone()
+    theirs = torch.zeros(t - CHECK_HEAD, c, dtype=torch.float64)
+    for i in range(t - CHECK_HEAD):
+        step = x[CHECK_HEAD + i].reshape(1, c, 1)
+        out = causal_conv1d_update(step, their_state, weight_param, None, "silu")
+        theirs[i] = out.reshape(c).double()
+    g3 = rel(tail, theirs)
+    g3_state = rel(their_state[0].t().double(), ours_state)
+
+    ok = g1 <= EXACT_TOL and g2 <= EXACT_TOL and g3 <= MODULE_TOL and g3_state <= MODULE_TOL
+    print(f"[decode_short_conv] C={c} K={k}: vs chunked {g1:.3e}, hand-off {g2:.3e} "
+          f"(tol {EXACT_TOL:.0e}), vs causal_conv1d_update o {g3:.3e} state {g3_state:.3e} "
+          f"(tol {MODULE_TOL:.0e}, their fp32) -> {'PASS' if ok else 'FAIL'}", flush=True)
+    _check(ok, "a decode_short_conv reference check failed; see the line above")
+    _report("decode_short_conv reference")
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -248,6 +328,8 @@ if __name__ == "__main__":
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--compile-only", action="store_true", default=False)
+    parser.add_argument("--golden-only", action="store_true",
+                        help="stop after the host golden checks; they need no device")
     args = parser.parse_args()
     cases = [args.tokens] if args.tokens else list(DEFAULT_CASES)
     if max(cases) > args.pool_rows:
@@ -255,6 +337,13 @@ if __name__ == "__main__":
                      "one token per state row")
     torch.set_num_threads(min(torch.get_num_threads(), 32))
     torch.backends.mkldnn.enabled = False
+
+    # The host goldens are CPU-only and gated behind `--golden-only`: the device CI
+    # runner's time belongs to the device, and the cases below score their own output
+    # against this operator's Torch golden anyway.
+    if args.golden_only:
+        run_short_conv_goldens()
+        raise SystemExit(0)
 
     _, fn = build_kernel(args.c_tile, args.tok_tile)
     for tokens in cases:

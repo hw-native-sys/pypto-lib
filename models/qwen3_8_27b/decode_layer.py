@@ -39,8 +39,8 @@ import decode_short_conv
 import gate_up_swiglu
 import quant_x
 import rmsnorm
-from config import QWEN3_8_27B
-from decode_projection import CUBE_WORKERS, M_FRACTAL, check_batch, padded_batch
+from config import LINEAR_ATTENTION, QWEN3_8_27B
+from decode_projection import M_FRACTAL, check_batch, padded_batch
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -62,7 +62,9 @@ ROT = decode_gated_attention.ROT
 PAGE = decode_kv_append.PAGE
 
 # validation
-# one padded decode batch, then two, for whichever mixer --kind selects.
+# one padded decode batch, then two, for each mixer. The default sweeps both: the GDN
+# layer and the attention layer share the norms and the MLP but no mixer code at all, so
+# one of them passing says nothing about the other.
 DEFAULT_CASES = (16, 32)
 
 # tiling: each stage's own decode value
@@ -76,7 +78,7 @@ NORM_K_TILE = rmsnorm.K_TILE
 # sweep had to cover both: `gate_up_swiglu` wants the largest operand tile the 512 KiB Mat
 # buffer allows and takes 68 patches with it, while `down_proj` wants **20 patches against
 # 24 cube cores** and falls off a cliff below that -- 93.3 us at 20 blocks, 136.4 at 10,
-# 243.3 at 5. `CUBE_WORKERS` blocks walk those patches; the two counts are not the same.
+# 243.3 at 5. One block per cluster walks those patches; the two counts are not the same.
 MLP_TILES = {
     "gate_up_swiglu": (128, 512, 2),        # 68 patches, 164.0 us, 1087 GB/s at M = 16
     "down_proj": (128, 512, 2),             # 20 patches,  93.3 us,  955 GB/s at M = 16
@@ -137,13 +139,13 @@ def _build_mlp(batch: int, fanned: bool = True):
     op_gate_up = gate_up_swiglu.build_kernel(m=batch, k=C, n=INTER, inline=True,
                                              m_tile=batch, n_tile=up_n_tile, k_tile=up_k_tile,
                                              m_group=1, n_group=up_n_group,
-                                             workers=CUBE_WORKERS)
+                                             cluster_capped=True)
     # Two GM transport slots for the 16-row down projection.
     op_down = a8w8_linear.build_kernel(
         m=batch, k=INTER, n=C, name="down_proj", inline=True,
         m_tile=batch, n_tile=down_n_tile, k_tile=down_k_tile,
         m_group=1, n_group=down_n_group, ring_slots=2 if batch == 16 else 1,
-        workers=CUBE_WORKERS,
+        cluster_capped=True,
     )
 
     @pl.jit.inline
@@ -598,8 +600,8 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--kind", type=str, default="gdn", choices=KINDS,
-                        help="which mixer the layer is built around")
+    parser.add_argument("--kind", type=str, default=None, choices=KINDS,
+                        help="which mixer the layer is built around; both by default")
     parser.add_argument("--batch", type=int, default=None,
                         help="one shape instead of DEFAULT_CASES")
     parser.add_argument("--head-tile", type=int, default=decode_gdn_block.HEAD_TILE,
@@ -615,32 +617,43 @@ if __name__ == "__main__":
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0,
                         choices=range(5))
     args = parser.parse_args()
+    if args.kind:
+        kinds = [args.kind]
+    elif args.real_layer is not None:
+        # A real layer has one mixer and only that one is on disk: layer 0 is linear
+        # attention and `weights.py --fetch` has no `self_attn` group to give it. The
+        # both-mixer sweep is for the synthetic fixtures.
+        kinds = ["gdn" if QWEN3_8_27B.layer_types[args.real_layer] == LINEAR_ATTENTION
+                 else "attn"]
+    else:
+        kinds = list(KINDS)
     cases = [args.batch] if args.batch else list(DEFAULT_CASES)
 
-    paths = ({} if args.real_layer is None
-             else weights.layer_paths(args.real_layer, args.kind))
-    build_kwargs, spec_kwargs = {}, {}
-    if args.kind == "gdn":
-        build_kwargs["head_tile"] = args.head_tile
-    else:
-        max_pages = args.max_pages or (args.context + PAGE - 1) // PAGE
-        build_kwargs.update(max_pages=max_pages, splits=args.splits)
-        spec_kwargs.update(context=args.context, max_pages=max_pages)
+    for kind in kinds:
+        paths = ({} if args.real_layer is None
+                 else weights.layer_paths(args.real_layer, kind))
+        build_kwargs, spec_kwargs = {}, {}
+        if kind == "gdn":
+            build_kwargs["head_tile"] = args.head_tile
+        else:
+            max_pages = args.max_pages or (args.context + PAGE - 1) // PAGE
+            build_kwargs.update(max_pages=max_pages, splits=args.splits)
+            spec_kwargs.update(context=args.context, max_pages=max_pages)
 
-    for batch in cases:
-        print(f"[case] decode_layer batch={batch}", flush=True)
-        result = run(
-            fn=build_kernel(args.kind, batch, **build_kwargs),
-            specs=build_tensor_specs(args.kind, batch=batch, **paths, **spec_kwargs),
-            golden_fn=golden_decode_layer(args.kind),
-            compare_fn=compare_fns(args.kind),
-            config=run_config(args.backend_type, args.execution_mode, args.device,
-                              args.enable_chip_swimlane),
-            rtol=1e-2,
-            atol=1e-2,
-            compile_only=args.compile_only,
-        )
-        if not result.passed:
-            if result.error:
-                print(result.error)
-            raise SystemExit(f"FAILED at batch={batch}")
+        for batch in cases:
+            print(f"[case] decode_layer kind={kind} batch={batch}", flush=True)
+            result = run(
+                fn=build_kernel(kind, batch, **build_kwargs),
+                specs=build_tensor_specs(kind, batch=batch, **paths, **spec_kwargs),
+                golden_fn=golden_decode_layer(kind),
+                compare_fn=compare_fns(kind),
+                config=run_config(args.backend_type, args.execution_mode, args.device,
+                                  args.enable_chip_swimlane),
+                rtol=1e-2,
+                atol=1e-2,
+                compile_only=args.compile_only,
+            )
+            if not result.passed:
+                if result.error:
+                    print(result.error)
+                raise SystemExit(f"FAILED at kind={kind} batch={batch}")

@@ -33,10 +33,11 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, k: int = K, n: int = N,
                  inline: bool = False, m_tile: int = M_TILE, n_tile: int = N_TILE,
                  k_tile: int = K_TILE, m_group: int | None = None, n_group: int = N_GROUP,
                  *, name: str = "out_proj", k_stagger: int = K_STAGGER,
-                 ring_slots: int = RING_SLOTS, workers: int = 0):
+                 ring_slots: int = RING_SLOTS, cluster_capped: bool = False):
     """The projection at one shape.
 
-    `workers` splits the block count from the patch count; see `a8w8_linear.build_kernel`.
+    `cluster_capped` splits the block count from the patch count; see
+    `a8w8_linear.build_kernel`.
 
     A block walks an `m_group` by `n_group` patch of output tiles rather than
     one, for the reasons `a8w8_linear` gives: it keeps the operands off the bus
@@ -54,11 +55,8 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, k: int = K, n: int = N,
                          f"{m_group}x{n_group}")
     if n_group % 2:
         raise ValueError(f"n_group={n_group} must be even: the inner loop pairs n-tiles")
-    if workers < 0:
-        raise ValueError(f"workers={workers} must be zero or a positive block count")
     mg, ng = mb // m_group, nb // n_group
     patches = mg * ng
-    blocks = min(patches, workers) if workers else patches
 
     @(pl.jit.inline if inline else pl.jit)
     def gdn_out_proj(
@@ -70,10 +68,19 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, k: int = K, n: int = N,
         # it do not fit the vector buffer (pypto#2903). `local_slot_num` holds that
         # reserve at one slot while `ring_slots` buys depth in GM, so the cube need
         # not wait for the vector to free a slot before pushing the next tile.
+        if cluster_capped:
+            # Bound, not inline: a launch width holding a call fails codegen.
+            blocks = pl.min(patches, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        else:
+            blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
                            optimizations=[pl.cross_core_slot(slot_num=ring_slots,
                                                              local_slot_num=1)]):
-            for patch in pl.range(blk, patches, blocks):
+            if cluster_capped:
+                stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            else:
+                stride = patches
+            for patch in pl.range(blk, patches, stride):
                 pm = (patch % mg) * m_group
                 pn = (patch // mg) * n_group
                 for gm in pl.range(m_group):
