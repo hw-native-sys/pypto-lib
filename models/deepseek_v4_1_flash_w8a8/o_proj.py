@@ -118,6 +118,34 @@ def combine_prefill_reference_partials(partials: pl.Tensor, output: pl.Tensor, n
     return output
 
 
+@pl.jit.inline(auto_scope=False)
+def project_two_row_groups(
+    rotated: pl.Tensor,
+    weights: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
+    projected: pl.Tensor,
+):
+    """Schedule all O-A groups in one launch for two live Decode rows."""
+    panels = O_LORA // O_A_N_TILE
+    workers = pl.min(LOCAL_O_GROUPS * panels, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="proj_o_a_two_rows"):
+        worker = pl.tile.get_block_idx()
+        for group in pl.range(LOCAL_O_GROUPS):
+            for panel in pl.range(panels):
+                if (group * panels + panel) % workers == worker:
+                    column = panel * O_A_N_TILE
+                    seed = pl.tile.create([16, O_A_N_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc, compact=True)
+                    acc = pl.set_validshape(seed, 2, O_A_N_TILE)
+                    for k in pl.pipeline(0, O_GROUP_IN, K_TILE, stage=1):
+                        left = pl.load(rotated, [0, group * O_GROUP_IN + k], [16, K_TILE], valid_shape=[2, K_TILE])
+                        block = pl.load(weights, [group, k, column], [1, K_TILE, O_A_N_TILE], target_memory=pl.MemorySpace.Mat)
+                        right = pl.reshape(block, [K_TILE, O_A_N_TILE])
+                        acc = pl.matmul_acc(acc, left, right, init_cond=(k == 0))
+                    projected = pl.store(pl.set_validshape(acc, 2, O_A_N_TILE), [0, group * O_LORA + column], projected)
+    return projected
+
+
+
+
 
 
 
@@ -175,33 +203,36 @@ def make_native_project_output(*, prefill, b1_rotated):
                     LOCAL_H, HEAD_DIM, "inverse_rope_o", True, True,
                 )
         projected = pl.create_tensor([tokens, LOCAL_O_WIDTH], dtype=pl.BF16)
-        for group in pl.parallel(LOCAL_O_GROUPS):
-            source_col = pl.cast(group * O_GROUP_IN, pl.INT32)
-            output_col = pl.cast(group * O_LORA, pl.INT32)
-            if prefill and num_tokens >= PREFILL_O_M_TILE:
-                prefill_bf16_native(
-                    rotated, wo_a[group], projected, num_tokens,
-                    O_GROUP_IN, O_LORA, PREFILL_O_N_TILE, K_TILE, 24, "proj_o_a",
-                    source_col, output_col, PREFILL_O_M_TILE, stages=2, weight_offset=0,
-                )
-            elif not prefill and num_tokens == 1:
-                gemm_bf16_native(
-                    rotated, wo_a[group], projected, num_tokens,
-                    O_GROUP_IN, O_LORA, O_A_N_TILE, DECODE_B1_O_A_K_TILE, 24, "proj_o_a",
-                    source_col, output_col, 16, stages=2, weight_offset=0,
-                )
-            elif num_tokens >= 64:
-                gemm_bf16_native(
-                    rotated, wo_a[group], projected, num_tokens,
-                    O_GROUP_IN, O_LORA, 256, K_TILE, 24, "proj_o_a",
-                    source_col, output_col, 64, stages=1, weight_offset=0,
-                )
-            else:
-                gemm_bf16_native(
-                    rotated, wo_a[group], projected, num_tokens,
-                    O_GROUP_IN, O_LORA, O_A_N_TILE, K_TILE, 24, "proj_o_a",
-                    source_col, output_col, 16, stages=1, weight_offset=0,
-                )
+        if not prefill and TP_SIZE == 1 and num_tokens == 2:
+            projected = project_two_row_groups(rotated, wo_a, projected)
+        else:
+            for group in pl.parallel(LOCAL_O_GROUPS):
+                source_col = pl.cast(group * O_GROUP_IN, pl.INT32)
+                output_col = pl.cast(group * O_LORA, pl.INT32)
+                if prefill and num_tokens >= PREFILL_O_M_TILE:
+                    prefill_bf16_native(
+                        rotated, wo_a[group], projected, num_tokens,
+                        O_GROUP_IN, O_LORA, PREFILL_O_N_TILE, K_TILE, 24, "proj_o_a",
+                        source_col, output_col, PREFILL_O_M_TILE, stages=2, weight_offset=0,
+                    )
+                elif not prefill and num_tokens == 1:
+                    gemm_bf16_native(
+                        rotated, wo_a[group], projected, num_tokens,
+                        O_GROUP_IN, O_LORA, O_A_N_TILE, DECODE_B1_O_A_K_TILE, 24, "proj_o_a",
+                        source_col, output_col, 16, stages=2, weight_offset=0,
+                    )
+                elif num_tokens >= 64:
+                    gemm_bf16_native(
+                        rotated, wo_a[group], projected, num_tokens,
+                        O_GROUP_IN, O_LORA, 256, K_TILE, 24, "proj_o_a",
+                        source_col, output_col, 64, stages=1, weight_offset=0,
+                    )
+                else:
+                    gemm_bf16_native(
+                        rotated, wo_a[group], projected, num_tokens,
+                        O_GROUP_IN, O_LORA, O_A_N_TILE, K_TILE, 24, "proj_o_a",
+                        source_col, output_col, 16, stages=1, weight_offset=0,
+                    )
         if TP_SIZE == 1:
             partials = pl.create_tensor([REFERENCE_TP, tokens, D], dtype=pl.BF16)
             reference_part(projected, wo_b, partials[0], num_tokens, 0, 0)

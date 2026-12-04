@@ -475,6 +475,11 @@ def expert_routed_compute(
                     payload, scale, w2, scale2, chunk_dest, active_rows, MOE_INTER, D,
                     "routed_down", 128, 256, True, PREFILL_ROUTED_DOWN_ROW_TILE,
                 )
+    elif not prefill and TP_SIZE == 4 and count > 1 and count <= 16:
+        _prefill_expert_single_tile(
+            source, source_scale, route_weights, w1, scale1, w3, scale3, w2, scale2,
+            output, pl.cast(count, pl.INDEX), 16, True,
+        )
     else:
         capacity = pl.max(16, (count + 15) // 16 * 16)
         hidden = pl.create_tensor([capacity, MOE_INTER], dtype=pl.BF16)
