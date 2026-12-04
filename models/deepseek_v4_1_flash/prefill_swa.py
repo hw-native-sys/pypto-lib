@@ -21,6 +21,7 @@ from config import (
 )
 from flashmla import prefill_attention_projection
 from qkv_proj_rope import (
+    pack_prefill_qa_window, prefill_qkv_proj, prefill_q_norm, qb_proj, _prepare_prefill_swa_columns,
     prepare_prefill_swa,
     PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
     PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, qkv_quant,
@@ -55,16 +56,49 @@ WORKER_TILE = 64
 
 
 @pl.jit.inline(auto_scope=False)
+def prefill_swa_query(
+    projected: pl.Tensor, wq_norm: pl.Tensor, wq_b: pl.Tensor, wq_b_scale: pl.Tensor, attn_sink: pl.Tensor,
+    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    kv_work: pl.Tensor, q_window_indices: pl.Tensor, q_rope_cos: pl.Tensor, q_rope_sin: pl.Tensor,
+    active: pl.Scalar[pl.INT32], output: pl.Tensor,
+    gathered: pl.Scalar[pl.TASK_ID],
+):
+    q_capacity = pl.tensor.dim(output, 0)
+    if active > 0:
+        padded_query_rows = (active + 255) // 256 * 256
+        active_rope_cos = pl.slice(q_rope_cos, [active, ROPE_DIM // 2], [0, 0])
+        active_rope_sin = pl.slice(q_rope_sin, [active, ROPE_DIM // 2], [0, 0])
+        active_window_indices = pl.slice(q_window_indices, [active, 128], [0, 0])
+        q = pl.create_tensor([padded_query_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+        _latent, payload, scales = prefill_q_norm(projected, wq_norm, 0, active, write_latent=False)
+        qb_proj(payload, wq_b, scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0, 128, 256, 128, 32)
+        # Keep the full query and attention output in separate scope-depth rings.
+        with pl.scope():
+            output_view = output[0:active, :]
+            _output, _output_ready = prefill_attention_projection(
+                q, active_window_indices, kv_work, attn_sink, active_rope_cos, active_rope_sin,
+                wo_a, wo_a_scale, wo_b, wo_b_scale, output_view, active,
+            )
+
+    if active < q_capacity:
+        # An empty CP shard must finish gathering before the output can retire the peer signals.
+        with pl.spmd(32, name_hint="prefill_swa_zero_padding", deps=[gathered]):
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(active + worker, q_capacity, 32):
+                zero_output = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                output[row:row + 1, :] = zero_output
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
 def prefill_swa(
     # Q projection weights.
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv_a: pl.Tensor[[D, Q_LORA + HEAD_DIM], pl.FP8E4M3FN],
+    wqkv_a_scale: pl.Tensor[[D // 32, Q_LORA + HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     wq_norm: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     # KV projection weights and attention sink.
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
@@ -91,53 +125,20 @@ def prefill_swa(
     output: pl.Tensor[[T_DYN, D], pl.BF16],
 ):
     """Compute SWA on one rank with shared normalized Q/KV inputs."""
-    q_capacity = pl.tensor.dim(kv_hidden, 0)
     zero_bf16_padding(kv_hidden, kv_token_count)
+    projected = prefill_qkv_proj(kv_hidden, wqkv_a, wqkv_a_scale, kv_token_count)
     if kv_token_count > 0:
-        kv_capacity = pl.tensor.dim(kv_hidden, 0)
-        kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
-        kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256,
-        )
-        kv_proj(
-            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-        )
         history_rows = pl.tensor.dim(history_slots, 0)
-        _prepare_prefill_swa = prepare_prefill_swa(window_cache, history_slots, history_rows, kv_projection, wkv_norm,
-                            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work)
-        main_offset = history_rows + kv_token_count
-        active = kv_token_count
-        padded_query_rows = (active + 255) // 256 * 256
-        active_rope_cos = pl.slice(kv_rope_cos, [active, ROPE_DIM // 2], [0, 0])
-        active_rope_sin = pl.slice(kv_rope_sin, [active, ROPE_DIM // 2], [0, 0])
-        active_window_indices = pl.slice(q_window_indices, [active, 128], [0, 0])
-        q_latent = pl.create_tensor([padded_query_rows, Q_LORA], dtype=pl.BF16)
-        q = pl.create_tensor([padded_query_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        q_input_payload = pl.slice(kv_input_payload, [padded_query_rows, D], [0, 0])
-        q_input_scales = pl.slice(kv_input_scales, [1, padded_query_rows * (D // 32)], [0, 0])
-        q_proj(
-            q_input_payload, q_input_scales,
-            wq_a, wq_a_scale, wq_norm,
-            wq_b, wq_b_scale,
-            q_latent, q,
-            active, 256, 256, 64, 24, 128, 256, 128, 32,
+        _prepare_prefill_swa = _prepare_prefill_swa_columns(
+            window_cache, history_slots, history_rows, projected, wkv_norm,
+            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA,
         )
-        # Keep the full query and attention output in separate scope-depth rings.
-        with pl.scope():
-            output_view = output[0:active, :]
-            _output, _output_ready = prefill_attention_projection(
-                    q, active_window_indices, kv_work, attn_sink, active_rope_cos, active_rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output_view, active,
-            )
-
-    if kv_token_count < q_capacity:
-        with pl.spmd(32, name_hint="prefill_swa_zero_padding"):
-            worker = pl.tile.get_block_idx()
-            for row in pl.range(kv_token_count + worker, q_capacity, 32):
-                zero_output = pl.full([1, D], dtype=pl.BF16, value=0.0)
-                output[row:row + 1, :] = zero_output
-    return output
+    window_dependency = pl.system.task_invalid()
+    return prefill_swa_query(
+        projected, wq_norm, wq_b, wq_b_scale, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, kv_work,
+        q_window_indices, kv_rope_cos, kv_rope_sin, kv_token_count, output,
+        window_dependency,
+    )
 
 
 
@@ -203,9 +204,10 @@ def l2_prefill_swa(
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
         mhc_payload, mhc_scales,
     )
+    wqkv_a, wqkv_a_scale = pack_prefill_qa_window(wq_a, wq_a_scale, wkv, wkv_scale)
     prefill_swa(
-        wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
-        wkv, wkv_scale, wkv_norm, attn_sink,
+        wqkv_a, wqkv_a_scale, wq_norm, wq_b, wq_b_scale,
+        wkv_norm, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         history_slots, main_slots, main_map, kv_work, merged_work, True, q_window_indices,
         kv_rope_cos, kv_rope_sin, kv_write_slots, active_tokens, window_cache,

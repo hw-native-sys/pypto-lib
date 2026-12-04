@@ -35,6 +35,7 @@ from prefill_indexer import (
     publish_c2a_index_key,
 )
 from qkv_proj_rope import (
+    pack_prefill_qa_window, prefill_qkv_proj, prefill_q_norm, qb_proj, _prepare_prefill_swa_columns,
     prepare_prefill_swa, prepare_prefill_main,
     PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
     PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, qkv_quant,
@@ -77,14 +78,12 @@ WORKER_TILE = 64
 @pl.jit.inline(auto_scope=False)
 def prefill_c2a_full(
     # Q projection weights.
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv_a: pl.Tensor[[D, Q_LORA + HEAD_DIM], pl.FP8E4M3FN],
+    wqkv_a_scale: pl.Tensor[[D // 32, Q_LORA + HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     wq_norm: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     # KV projection weights and attention sink.
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
@@ -141,17 +140,12 @@ def prefill_c2a_full(
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         kv_capacity = pl.tensor.dim(kv_hidden, 0)
-        kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
-        kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256,
-        )
-        kv_proj(
-            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-        )
+        projected = prefill_qkv_proj(kv_hidden, wqkv_a, wqkv_a_scale, kv_token_count)
         history_rows = pl.tensor.dim(history_slots, 0)
-        _prepare_prefill_swa = prepare_prefill_swa(window_cache, history_slots, history_rows, kv_projection, wkv_norm,
-                            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work)
+        _prepare_prefill_swa = _prepare_prefill_swa_columns(
+            window_cache, history_slots, history_rows, projected, wkv_norm,
+            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA,
+        )
         main_offset = history_rows + kv_token_count
         compressor_kv = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.FP32)
         compressor_score = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.FP32)
@@ -183,19 +177,9 @@ def prefill_c2a_full(
             chunk_compressed_lens = pl.slice(q_compressed_lens, [active], [start])
             chunk_topk_indices = pl.slice(q_topk_indices, [active, INDEX_TOPK], [start, 0])
             q_input_payload_padded_rows = (active + 255) // 256 * 256
-            q_latent = pl.create_tensor([q_input_payload_padded_rows, Q_LORA], dtype=pl.BF16)
             q = pl.create_tensor([q_input_payload_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-            # Q and KV consume the same M16-packed activations on the unsharded path.
-            q_input_payload = pl.slice(kv_input_payload, [q_input_payload_padded_rows, D], [start, 0])
-            scale_columns = q_input_payload_padded_rows * (D // 32)
-            q_input_scales = pl.slice(kv_input_scales, [1, scale_columns], [0, start * (D // 32)])
-            qb_payload, qb_scales = q_proj(
-                q_input_payload, q_input_scales,
-                wq_a, wq_a_scale, wq_norm,
-                wq_b, wq_b_scale,
-                q_latent, q,
-                active, 256, 256, 64, 24, 128, 256, 128, 32,
-            )
+            q_latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=True)
+            qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0, 128, 256, 128, 32)
             _index_ready = prefill_indexer(
                 qb_payload, qb_scales,
                 chunk_hidden, q_latent, chunk_request_ids, chunk_compressed_lens,
@@ -321,9 +305,10 @@ def l2_prefill_c2a_full(
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
         mhc_payload, mhc_scales,
     )
+    wqkv_a, wqkv_a_scale = pack_prefill_qa_window(wq_a, wq_a_scale, wkv, wkv_scale)
     prefill_c2a_full(
-        wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
-        wkv, wkv_scale, wkv_norm, attn_sink,
+        wqkv_a, wqkv_a_scale, wq_norm, wq_b, wq_b_scale,
+        wkv_norm, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         w_compressor_kv, w_compressor_gate, w_compressor_norm,
         w_index_k, w_index_norm,
