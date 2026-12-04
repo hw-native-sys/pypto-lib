@@ -17,7 +17,7 @@ import torch
 from quant import packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
 
 from config import (
-    DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
+    BLOCK_SIZE, DECODE_BATCH, DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
     WINDOW_CACHE_BYTES,
 )
 from hc import hc_head_norm, hc_project, hc_sinkhorn
@@ -301,7 +301,7 @@ def golden_dspark_attn(tensors):
 
 
 def build_attention_specs(seed: int = 43):
-    """Build five shared-history queries, HC inputs and runtime specifications."""
+    """Build shared-history queries, HC inputs and runtime specifications."""
     import torch
     from golden import ScalarSpec, TensorSpec
     import inspect
@@ -310,6 +310,8 @@ def build_attention_specs(seed: int = 43):
     from quant import pack_fp8_nz, pack_mx_b_scale
     from quant import quantize_mxfp8_upward_reference, quantize_grouped_mxfp8_weight
     from quant import quantize_mxfp8_cache
+    from rope_tables import precompute_rope_tables
+    from utils import DECODE_FIXTURE_PREFIX, compact_window_table, paged_slots
 
     gen = torch.Generator().manual_seed(seed)
 
@@ -329,9 +331,13 @@ def build_attention_specs(seed: int = 43):
     qb = pack_fp8_nz(qb)
     kv = pack_fp8_nz(kv)
     ob = pack_fp8_nz(ob)
-    cache, cache_scale = quantize_mxfp8_cache(rand(DSPARK_QUERY_WIDTH + 1, 128, 1, HEAD_DIM).to(torch.bfloat16))
+    prefix = DECODE_FIXTURE_PREFIX
+    query_width = DSPARK_QUERY_WIDTH
+    active = DECODE_BATCH * query_width
+    table, pages = compact_window_table([prefix] * DECODE_BATCH, [query_width] * DECODE_BATCH)
+    cache, cache_scale = quantize_mxfp8_cache(rand(pages, BLOCK_SIZE, 1, HEAD_DIM).to(torch.bfloat16))
     hc_inputs = make_hc_inputs(MOE_TOKENS, seed, "random")
-    hc_inputs["x_hc"][DSPARK_QUERY_WIDTH:] = 0
+    hc_inputs["x_hc"][active:] = 0
     values = dict(
         x_hc=hc_inputs["x_hc"], incoming_pre_mix=hc_inputs["pre_mix"],
         hc_attn_fn=hc_inputs["hc_attn_fn"], hc_attn_scale=hc_inputs["hc_attn_scale"],
@@ -344,37 +350,32 @@ def build_attention_specs(seed: int = 43):
     wo_a = (rand(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN) / math.sqrt(O_GROUP_IN)).to(torch.bfloat16)
     values["wo_a"], values["wo_a_scale"] = quantize_grouped_mxfp8_weight(wo_a)
     values.update(wo_b=ob, wo_b_scale=obs)
-    positions = torch.arange(2, 2 + DSPARK_QUERY_WIDTH)
-    frequencies = 10000.0 ** (-torch.arange(0, ROPE_DIM, 2).float() / ROPE_DIM)
-    angles = positions.float()[:, None] * frequencies
-    values["rope_cos"] = angles.cos()
-    values["rope_sin"] = angles.sin()
-    values["window_slots"] = 128 + positions
-    indices = torch.full((DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH), -1, dtype=torch.int32)
-    # Contiguous panels in both lanes, followed by a partial panel.
-    visible_keys = FLASH.sliding_window + DSPARK_QUERY_WIDTH
-    indices[0, :visible_keys] = torch.arange(128, 128 + visible_keys, dtype=torch.int32)
-    # Irregular physical slots across decode, gather, K64 and lane boundaries.
-    boundary_columns = torch.tensor([0, 15, 16, 31, 32, 63, 64, 95, 96, 127, 128, 191])
-    boundary_slots = torch.tensor([127, 128, 255, 256, 383, 384, 511, 512, 639, 640, 767, 0], dtype=torch.int32)
-    indices[1, boundary_columns] = boundary_slots
-    indices[2, boundary_columns] = boundary_slots.flip(0)
-    indices[2, 95] = indices[2, 96]
-    # Only lane one contributes; the last query remains fully masked.
-    indices[3, 96:128] = torch.arange(512, 544, dtype=torch.int32)
-    indices[3, 191] = 767
+    end = prefix + query_width
+    positions = torch.arange(prefix, end).repeat(DECODE_BATCH)
+    requests = torch.arange(DECODE_BATCH).repeat_interleave(query_width)
+    cos, sin = precompute_rope_tables(end, compressed_attention=False)
+    values["rope_cos"] = cos[positions]
+    values["rope_sin"] = sin[positions]
+    values["window_slots"] = paged_slots(positions, requests, table)
+    visible_start = max(0, prefix - FLASH.sliding_window)
+    visible = torch.arange(visible_start, end).expand(DECODE_BATCH, -1)
+    owners = torch.arange(DECODE_BATCH).unsqueeze(1).expand_as(visible)
+    shared_slots = paged_slots(visible.flatten(), owners.flatten(), table)
+    shared_indices = shared_slots.reshape_as(visible).to(torch.int32)
+    indices = torch.full((active, DSPARK_SWA_INDEX_WIDTH), -1, dtype=torch.int32)
+    indices[:, :visible.shape[1]] = shared_indices.repeat_interleave(query_width, dim=0)
     values["window_indices"] = indices
     for name in ("rope_cos", "rope_sin", "window_slots", "window_indices"):
         current = values[name]
         fill = -1 if name in ("window_slots", "window_indices") else 0
         padded = torch.full((MOE_TOKENS, *current.shape[1:]), fill, dtype=current.dtype)
-        padded[:DSPARK_QUERY_WIDTH] = current
+        padded[:active] = current
         values[name] = padded
     values["window_cache"] = pack_quantized_cache(cache, cache_scale)
     specs = [TensorSpec(name, list(value.shape), value.dtype, init_value=value) for name, value in values.items()]
     specs.append(TensorSpec("attention_pre_mix", [MOE_TOKENS, HC_MULT], torch.float32))
     specs.append(TensorSpec("attention_hidden", [MOE_TOKENS, HC_MULT, D], torch.float32))
-    specs.append(ScalarSpec("num_tokens", torch.int32, DSPARK_QUERY_WIDTH, compile_runtime=True))
+    specs.append(ScalarSpec("num_tokens", torch.int32, active, compile_runtime=True))
     by_name = {spec.name: spec for spec in specs}
     return [by_name[name] for name in decode_qkv_fixture_names(inspect.signature(l2_dspark_attn._func).parameters)]
 

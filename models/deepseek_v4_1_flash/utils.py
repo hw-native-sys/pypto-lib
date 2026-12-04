@@ -14,6 +14,9 @@ import config as C
 from config import BLOCK_SIZE, FLASH as M
 
 
+DECODE_FIXTURE_PREFIX = 8192
+
+
 def forward_replay_weight_shapes(runtime_dir):
     """Read tensor shapes from a saved distributed forward before specializing its inputs."""
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
@@ -21,52 +24,6 @@ def forward_replay_weight_shapes(runtime_dir):
     compiled = DistributedCompiledProgram.from_dir(runtime_dir)
     parameters, _, _ = compiled._get_metadata()
     return {p.name.removesuffix("__ssa_v0"): tuple(p.shape) for p in parameters if p.shape is not None}
-
-
-def parse_decode_startpos(value):
-    """Parse one absolute starting position per request."""
-    import argparse
-
-    try:
-        positions = [int(item) for item in value.split(",")]
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("start-pos must be a comma-separated list of integers") from error
-    if not positions:
-        raise argparse.ArgumentTypeError("start-pos must contain at least one position")
-    max_start = M.max_position_embeddings - 1
-    if any(position < 0 or position > max_start for position in positions):
-        raise argparse.ArgumentTypeError(f"positions must be in [0, {max_start}]")
-    return positions
-
-
-def parse_decode_query_lens(value):
-    """Parse positive query lengths in request order."""
-    import argparse
-
-    try:
-        lengths = [int(item) for item in value.split(",")]
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("query-lens must be a comma-separated list of integers") from error
-    if any(length <= 0 for length in lengths):
-        raise argparse.ArgumentTypeError("query-lens must contain positive lengths")
-    return lengths
-
-
-def configure_decode_workload(args, parser):
-    """Resolve query lengths, packed token count, and absolute position bounds."""
-    if args.startpos is None:
-        if args.query_lens is not None:
-            parser.error("--query-lens requires --start-pos")
-        return
-    args.requests = len(args.startpos)
-    if args.query_lens is None:
-        args.query_lens = [C.DECODE_SEQ] * args.requests
-    if len(args.query_lens) != args.requests:
-        parser.error("--query-lens must contain one length per --start-pos value")
-    args.tokens = sum(args.query_lens)
-    ends = [pos + length for pos, length in zip(args.startpos, args.query_lens)]
-    if max(ends) > M.max_position_embeddings:
-        parser.error("a query block exceeds max_position_embeddings")
 
 
 def parse_prefill_groups(value):

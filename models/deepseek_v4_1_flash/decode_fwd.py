@@ -117,7 +117,7 @@ DECODE_MAX_TOKENS = DECODE_MAX_TOKENS
 STATE_CAPACITY = STATE_CAPACITY
 
 FIXTURE_BATCH = C.DECODE_BATCH
-FIXTURE_SEQUENCE = 6
+FIXTURE_SEQUENCE = C.DECODE_SEQ
 FIXTURE_TOKENS = FIXTURE_BATCH * FIXTURE_SEQUENCE
 
 
@@ -1022,7 +1022,7 @@ def l3_decode_fwd(
     prefill caches alias these pools by flattening their source/page dimensions.
 
     attention_num_tokens is the active row count on each independent attention rank.
-    Decode uses padded 80-row local x_hc/pre_mix slabs, with up to 72 active rows.
+    Decode uses local x_hc/pre_mix slabs sized to MOE_TOKENS.
     Idle ranks use zero counts, -1 publication slots and empty query ranges;
     they still participate in EP collectives. Each new token starts from its
     embedding and identity pre-mix. After layer 39, x_hc/pre_mix retain the

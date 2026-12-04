@@ -11,7 +11,7 @@ operators.
 
 | Field | Current priority |
 | --- | --- |
-| Performance target | 72-token decode and 1,024-token standalone prefill attention (DP1/CP1), using full attention weights. Apply optimizations to the shared implementation across all attention layers and adapt all affected callers. |
+| Performance target | Decode with 4 query tokens per request, batch sizes 8, 16, 32, and 64, 128K context, and an EP64-equivalent MoE workload. Prefill with DP1/CP1 attention using full attention weights, a single 2,048-token chunk after a 128K prefix, and an EP8-equivalent MoE workload. Apply optimizations to the shared implementation across all attention layers and adapt all affected callers. |
 | Deferred performance work | Performance tuning for other token counts and prefill parallel configurations remains secondary to these targets; correctness and the shared fused output projection / HC-post implementation remain required. |
 | Compatibility requirements | Preserve correctness and interface contracts for already supported paths, including other token counts and DP/CP configurations. Update affected callers to use revised shared implementations. The optimized C++ routed FFN requires A5 device execution; simulation requests fail explicitly rather than selecting a different numerical implementation. |
 
@@ -30,7 +30,7 @@ operator define its executable storage and layout contracts.
 | Hyper-connections | 4 streams; persistent hidden state is FP32 |
 | Context ceiling | 1,048,576 positions, with 128-token cache pages |
 | Engram | At layers 1 and 14, prefill and decode use hash IDs to fetch FP8 embedding rows and their E8M0 scales from the owning rank's host-memory shards, then dequantize the rows on device. |
-| DSpark | 5 speculative tokens plus one verification row per request. The default per-rank decode capacity is 12 requests, or 72 local verification rows. |
+| DSpark | 3 speculative tokens plus one verification row per request. The default per-rank decode capacity is 16 requests, or 64 local verification rows. |
 
 Quantized projection paths use MXFP8 weights and activations; routed expert
 weights use packed MXFP4. Scale tensors use the owning operator's MX layout.
@@ -151,9 +151,9 @@ Attention entries own chunk scheduling and dependencies around that shared
 implementation. MoE dispatches local token rows to EP expert owners and combines
 the results back into the local HC state.
 
-DSpark K=5 uses rejection sampling. Callers retain the INT32
+DSpark K=3 uses rejection sampling. Callers retain the INT32
 `state_meta` tensor with `REJECTION_STATE_META_WIDTH` columns per request
-slot across bootstrap and decode. The state includes five full-vocabulary
+slot across bootstrap and decode. The state includes three full-vocabulary
 FP32 proposal distributions. The first draft block uses the same proposal
 sampler as subsequent decode iterations.
 
@@ -223,11 +223,11 @@ draft KV. Use `l3_prefill_fwd` for target-only prefill. Before the first
   to `0`, then set `STATE_VALID` to `1`.
 
 The DSpark decode fixture defaults to one request per rank. Use
-`--active-requests 12 --start-pos 8192` for 72 verification rows per rank with
+`--active-requests 16 --start-pos 8192` for 64 verification rows per rank with
 an 8K prefix. Set `DECODE_BATCH` in `config.py` before compiling for a
 different per-rank capacity and use the same value when replaying the
 artifact. For example, `DECODE_BATCH = 64` with `--active-requests 64`
-uses 384 verification rows per rank.
+uses 256 verification rows per rank.
 
 In a multi-step DSpark fixture, `build_tensor_specs` keeps the fixed page tables
 and intermediate outputs on device between dispatches. Slot and generation IDs,
@@ -243,9 +243,8 @@ outputs after the last dispatch.
 The six standalone decode attention entries accept explicit request starts and
 query lengths through `--start-pos` and `--query-lens`. Both lists have one
 comma-separated value per request. Their lengths and sum determine the request
-and token counts; the default batch of 12 and 72-token workload are not limits
-for these standalone entries. For example, batch 64 with four query tokens per
-request uses 64 starting positions and 64 query lengths of `4` (256 tokens).
+and token counts. For example, batch 64 with four query tokens per request
+uses 64 starting positions and 64 query lengths of `4` (256 tokens).
 Query blocks must remain within the model position range.
 
 For prefill attention, `--tokens` is capacity per DP group, before CP partitioning.

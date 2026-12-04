@@ -31,7 +31,8 @@ def parse_expert_token():
     experts = int(values["--experts-per-rank"]) if "--experts-per-rank" in values else None
     tokens = values.get("--num-tokens-per-rank", values.get("--num-tokens", str(config.MOE_TOKENS)))
     counts = [int(value) for value in tokens.split(",")]
-    return experts, max(config.MOE_TOKENS, max(counts))
+    capacity = max(1, max(counts)) if __name__ == "__main__" else max(config.MOE_TOKENS, max(counts))
+    return experts, capacity
 
 
 # Resolve entry dimensions before importing kernels.
