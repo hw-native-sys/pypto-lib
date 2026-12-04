@@ -45,7 +45,16 @@ from config import FLASH as M
 from config import EP_SIZE, SUPPORTED_EP_SIZES
 from config import MOE_TOKENS, MOE_RECV_MAX, LOCAL_T_DYN, ROUTE_T_DYN
 from mega_moe import forward_routed_weight_spec, specialize_mega_moe, workspace_bytes
-from gate import gate, route_tokens, gather_routing_bias, prepare_routing_bias
+from gate import (
+    GATE_PREFILL_SHORT_ROWS,
+    GATE_PREFILL_SPLITK_CLUSTERS,
+    GATE_SPLITK_EXPERTS,
+    copy_replay_routing_bias,
+    gather_routing_bias,
+    make_fused_router,
+    make_quantized_gate,
+    prepare_routing_bias,
+)
 from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
 
 BIAS_DYN = pl.dynamic("PREFILL_MOE_BIAS_DYN")
@@ -66,6 +75,7 @@ HC_MULT = M.hc_mult
 HC_DIM = M.hc_dim
 MIX_HC = M.mix_hc
 N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
+_quantized_gate = make_quantized_gate(N_EXPERTS)
 TOPK = M.num_experts_per_tok
 MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
@@ -418,9 +428,9 @@ def split_prefill_moe(
         x_norm_scale = pl.create_tensor([1, t * (D // MX_GROUP)], dtype=pl.FP8E8M0)
         indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
         weights = pl.create_tensor([t, TOPK], dtype=pl.FP32)
-        gate(
+        _quantized_gate(
             ffn_input, gate_weight, correction_bias, num_tokens,
-            x_norm_mx, x_norm_scale, indices, weights, n_experts=N_EXPERTS, topk=TOPK,
+            x_norm_mx, x_norm_scale, indices, weights, topk=TOPK,
         )
         dispatch_indices = indices
 
@@ -488,6 +498,7 @@ def split_prefill_moe(
 def make_prefill_moe(local_experts):
     """Bind prefill routing, expert weights and slab packing to one expert count."""
     experts = EP_SIZE * local_experts
+    route = make_fused_router(experts)
     fused_experts = specialize_mega_moe(local_experts, TOPK)
 
     @pl.jit.inline(auto_scope=False)
@@ -504,9 +515,9 @@ def make_prefill_moe(local_experts):
     ):
         indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
         weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
-        route_tokens(
+        route(
             normalized, gate_weight, correction_bias, num_tokens, indices, weights,
-            n_experts=experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
+            n_experts=experts, topk=TOPK, capacity=MOE_TOKENS,
         )
         return fused_experts(
             indices, normalized, weights, output,
@@ -549,11 +560,21 @@ def make_prefill_moe(local_experts):
                 bias_rows = pl.min(pl.tensor.dim(correction_bias, 0) // experts, MOE_TOKENS)
                 bias_tile_rows = bias_rows
                 if bias_rows > 1:
-                    bias_tile_rows = (bias_rows + 15) // 16 * 16
+                    active_bias_rows = pl.min(bias_rows, pl.max(2, active))
+                    bias_tile_rows = (active_bias_rows + 15) // 16 * 16
                 round_bias = pl.create_tensor([bias_tile_rows * experts], dtype=pl.FP32)
-                gather_routing_bias(
-                    correction_bias, row_ids, round_bias, rows_ready, n_experts=experts, refresh_row_ids=True,
-                )
+                copy_replay_bias = False
+                if experts == GATE_SPLITK_EXPERTS and MOE_TOKENS == 8192:
+                    copy_replay_bias = (
+                        active > 0 and active <= GATE_PREFILL_SHORT_ROWS
+                        and pl.system.available_cluster_count() == GATE_PREFILL_SPLITK_CLUSTERS
+                    )
+                if copy_replay_bias:
+                    copy_replay_routing_bias(correction_bias, round_bias, offset, active, rows_ready, experts)
+                else:
+                    gather_routing_bias(
+                        correction_bias, row_ids, round_bias, rows_ready, n_experts=experts, refresh_row_ids=True,
+                    )
                 if full_slab:
                     round_source = pl.slice(normalized, [MOE_TOKENS, D], [offset, 0])
                     round_output = pl.slice(output, [MOE_TOKENS, D], [offset, 0])
