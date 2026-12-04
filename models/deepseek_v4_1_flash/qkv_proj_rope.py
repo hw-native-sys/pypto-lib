@@ -1460,28 +1460,28 @@ def _qb_prefill_projection(
                     next_col = col + 256
                     next_scale = scale_b
                     w = w0
-                    a0: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a0"), pl.Mem.Left] = pl.tile.extract(
+                    a0 = pl.tile.extract(
                         activation, 0, 0, [128, 128], target_memory=pl.Mem.Left,
                     )
-                    b0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
+                    b0 = pl.tile.extract(
                         w, 0, 0, [128, 256], target_memory=pl.Mem.Right,
                     )
-                    sa0: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa0"), pl.Mem.LeftScale] = pl.tile.extract(
+                    sa0 = pl.tile.extract(
                         scale_a, 0, 0, [128, 4], target_memory=pl.Mem.LeftScale,
                     )
-                    sb0: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
+                    sb0 = pl.tile.extract(
                         scale_b, 0, 0, [4, 256], target_memory=pl.Mem.RightScale,
                     )
-                    a1: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a3"), pl.Mem.Left] = pl.tile.extract(
+                    a1 = pl.tile.extract(
                         activation, 0, 128, [128, 128], target_memory=pl.Mem.Left,
                     )
-                    b1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
+                    b1 = pl.tile.extract(
                         w, 128, 0, [128, 256], target_memory=pl.Mem.Right,
                     )
-                    sa1: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa3"), pl.Mem.LeftScale] = pl.tile.extract(
+                    sa1 = pl.tile.extract(
                         scale_a, 0, 4, [128, 4], target_memory=pl.Mem.LeftScale,
                     )
-                    sb1: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
+                    sb1 = pl.tile.extract(
                         scale_b, 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
                     )
                     acc: pl.Tile[[128, 256], pl.FP32, pl.MemRef("qb_acc", slots=2)[panel % 2], pl.Mem.Acc] = pl.matmul_mx(a0, sa0, b0, sb0)
@@ -1498,28 +1498,28 @@ def _qb_prefill_projection(
                             w = w3
                         else:
                             w = w4
-                        a0: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a1"), pl.Mem.Left] = pl.tile.extract(
+                        a0 = pl.tile.extract(
                             activation, 0, (2 * pair + 0) * 128, [128, 128], target_memory=pl.Mem.Left,
                         )
-                        b0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
+                        b0 = pl.tile.extract(
                             w, 0, 0, [128, 256], target_memory=pl.Mem.Right,
                         )
-                        sa0: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa1"), pl.Mem.LeftScale] = pl.tile.extract(
+                        sa0 = pl.tile.extract(
                             scale_a, 0, (2 * pair + 0) * 4, [128, 4], target_memory=pl.Mem.LeftScale,
                         )
-                        sb0: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
+                        sb0 = pl.tile.extract(
                             scale_b, (2 * pair + 0) * 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
                         )
-                        a1: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a2"), pl.Mem.Left] = pl.tile.extract(
+                        a1 = pl.tile.extract(
                             activation, 0, (2 * pair + 1) * 128, [128, 128], target_memory=pl.Mem.Left,
                         )
-                        b1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
+                        b1 = pl.tile.extract(
                             w, 128, 0, [128, 256], target_memory=pl.Mem.Right,
                         )
-                        sa1: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa2"), pl.Mem.LeftScale] = pl.tile.extract(
+                        sa1 = pl.tile.extract(
                             scale_a, 0, (2 * pair + 1) * 4, [128, 4], target_memory=pl.Mem.LeftScale,
                         )
-                        sb1: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
+                        sb1 = pl.tile.extract(
                             scale_b, (2 * pair + 1) * 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
                         )
                         acc = pl.matmul_mx_acc(acc, a0, sa0, b0, sb0)
