@@ -77,6 +77,7 @@ def decode_prepare(
     logit_row_indices: pl.Tensor[[PADDED_ROWS], pl.INT32],
     proposals: pl.Out[pl.Tensor[[TARGET_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     sampling_positions: pl.Out[pl.Tensor[[TARGET_ROWS], pl.INT32]],
+    submitted_requests: pl.Scalar[pl.INDEX],
 ):
     """Publish the draft block and prepare its target verification rows."""
     embedding_weight.bind_dynamic(0, VOCAB_DYN)
@@ -116,7 +117,7 @@ def decode_prepare(
                 width = pl.cast(0, pl.INT32)
                 published = pl.cast(0, pl.INT32)
                 slot = pl.read(slot_ids, [request])
-                if slot >= 0 and slot < DECODE_BATCH:
+                if request < submitted_requests and slot >= 0 and slot < DECODE_BATCH:
                     header = pl.load(state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
                     valid = pl.tile.read(header, [0, STATE_VALID])
                     generation = pl.tile.read(header, [0, STATE_GENERATION])

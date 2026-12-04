@@ -701,51 +701,21 @@ def markov_propose(
     slot_ids: pl.Tensor,
     generations: pl.Tensor,
     proposal_owner: pl.Tensor,
+    submitted_requests: pl.Scalar[pl.INDEX],
     publish_to_state: pl.constexpr,
 ):
     """Select the sampler from the live requests' proposal temperatures."""
     batch = pl.tensor.dim(anchor_ids, 0)
+    anchors = pl.reshape(anchor_ids, [batch])
+    ids_out = pl.reshape(draft_ids, [batch, DSPARK_QUERY_WIDTH])
+    conf_out = pl.reshape(confidences, [batch, DSPARK_QUERY_WIDTH])
     padded = (batch + 15) // 16 * 16
     hidden = pl.reshape(head_hidden, [batch * DSPARK_QUERY_WIDTH, D])
     base = pl.reshape(base_logits, [batch, DSPARK_QUERY_WIDTH * VOCAB])
     probability_rows = pl.create_tensor([batch], dtype=pl.INT32)
-    flat_owners = pl.reshape(proposal_owner, [1, batch])
+    slots = pl.tensor.dim(proposal_owner, 0)
+    flat_owners = pl.reshape(proposal_owner, [1, slots])
     route = pl.create_tensor([16], dtype=pl.INT32)
-    for _worker in pl.spmd(1, name_hint="markov_sampling_mode"):
-        stochastic = pl.cast(0, pl.INT32)
-        need_probs = pl.cast(1, pl.INT32)
-        owners = pl.tile.full([1, PROPOSAL_OWNER_TILE], pl.INT32, -1)
-        if publish_to_state:
-            need_probs = pl.cast(0, pl.INT32)
-        for request in pl.range(batch):
-            first = request * DECODE_SEQ
-            if pl.read(temperatures, [first]) >= SAMPLING_EPS:
-                stochastic = pl.cast(1, pl.INT32)
-            output_row = pl.cast(request, pl.INT32)
-            if publish_to_state:
-                for step in pl.unroll(DSPARK_QUERY_WIDTH):
-                    if pl.read(temperatures, [first + step]) >= SAMPLING_EPS:
-                        need_probs = pl.cast(1, pl.INT32)
-                output_row = pl.cast(-1, pl.INT32)
-                slot = pl.read(slot_ids, [request])
-                if slot >= 0 and slot < batch:
-                    header = pl.load(proposal_probs, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
-                    valid = pl.tile.read(header, [0, STATE_VALID])
-                    generation = pl.tile.read(header, [0, STATE_GENERATION])
-                    count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])
-                    anchor = pl.tile.read(header, [0, STATE_ANCHOR])
-                    limit = pl.tile.read(header, [0, STATE_LIMIT])
-                    expected = pl.read(generations, [request])
-                    owner = pl.tile.read(owners, [0, slot])
-                    if valid == 1 and generation == expected and count == 0 and owner < 0:
-                        if anchor + DSPARK_QUERY_WIDTH < limit:
-                            output_row = slot
-                            pl.tile.write(owners, [0, slot], pl.cast(request, pl.INT32))
-            pl.write(probability_rows, [request], output_row)
-        pl.write(route, [0], stochastic)
-        pl.write(route, [1], need_probs)
-        if publish_to_state:
-            pl.store(pl.set_validshape(owners, 1, batch), [0, 0], flat_owners)
     clusters = pl.system.available_cluster_count()
     partials = pl.create_tensor([batch, clusters * PARTIAL_STRIDE], dtype=pl.INT32)
     embedding = pl.create_tensor([padded, MARKOV_RANK], dtype=pl.BF16)
@@ -759,14 +729,52 @@ def markov_propose(
     partial_maxima = pl.create_tensor([clusters, padded], dtype=pl.FP32)
     row_stats = pl.create_tensor([batch, 16], dtype=pl.FP32)
     masses = pl.create_tensor([batch, VOCAB // PROPOSAL_PANEL_WIDTH * PROPOSAL_MASS_STRIDE], dtype=pl.FP32)
-    with pl.spmd(clusters, name_hint="markov_propose", sync_start=True):
-        _markov_proposal_group(
-            base, hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
-            temperatures, top_ks, top_ps, seeds, first_positions, scores_grid,
-            probability_rows, route, proposal_probs,
-            embedding, scores, filtered, weights, row_stats, partial_maxima, partials, masses,
-            draft_state, greedy_drafts, confidence_state, draft_ids, confidences, publish_to_state,
-        )
+    with pl.graph("dspark_markov_proposal"):
+        for _worker in pl.spmd(1, name_hint="markov_sampling_mode"):
+            stochastic = pl.cast(0, pl.INT32)
+            need_probs = pl.cast(1, pl.INT32)
+            owners = pl.tile.full([1, PROPOSAL_OWNER_TILE], pl.INT32, -1)
+            if publish_to_state:
+                need_probs = pl.cast(0, pl.INT32)
+            for request in pl.range(batch):
+                output_row = pl.cast(request, pl.INT32)
+                if publish_to_state:
+                    output_row = pl.cast(-1, pl.INT32)
+                if request < submitted_requests:
+                    first = request * DECODE_SEQ
+                    if pl.read(temperatures, [first]) >= SAMPLING_EPS:
+                        stochastic = pl.cast(1, pl.INT32)
+                    if publish_to_state:
+                        for step in pl.unroll(DSPARK_QUERY_WIDTH):
+                            if pl.read(temperatures, [first + step]) >= SAMPLING_EPS:
+                                need_probs = pl.cast(1, pl.INT32)
+                        slot = pl.read(slot_ids, [request])
+                        if slot >= 0 and slot < slots:
+                            header = pl.load(proposal_probs, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
+                            valid = pl.tile.read(header, [0, STATE_VALID])
+                            generation = pl.tile.read(header, [0, STATE_GENERATION])
+                            count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])
+                            anchor = pl.tile.read(header, [0, STATE_ANCHOR])
+                            limit = pl.tile.read(header, [0, STATE_LIMIT])
+                            expected = pl.read(generations, [request])
+                            owner = pl.tile.read(owners, [0, slot])
+                            if valid == 1 and generation == expected and count == 0 and owner < 0:
+                                if anchor + DSPARK_QUERY_WIDTH < limit:
+                                    output_row = slot
+                                    pl.tile.write(owners, [0, slot], pl.cast(request, pl.INT32))
+                pl.write(probability_rows, [request], output_row)
+            pl.write(route, [0], stochastic)
+            pl.write(route, [1], need_probs)
+            if publish_to_state:
+                pl.store(pl.set_validshape(owners, 1, slots), [0, 0], flat_owners)
+        with pl.spmd(clusters, name_hint="markov_propose", sync_start=True):
+            _markov_proposal_group(
+                base, hidden, anchors, markov_w1, markov_w2, confidence_weight,
+                temperatures, top_ks, top_ps, seeds, first_positions, scores_grid,
+                probability_rows, route, proposal_probs,
+                embedding, scores, filtered, weights, row_stats, partial_maxima, partials, masses,
+                draft_state, greedy_drafts, confidence_state, ids_out, conf_out, publish_to_state,
+            )
     return draft_ids, confidences, proposal_probs
 
 
@@ -790,10 +798,12 @@ def markov_proposal_test(
     anchor_ids.bind_dynamic(0, B_DYN)
     # Dense output uses request rows. The slot operands are unused in this specialization.
     return markov_propose(
-        base_logits, head_hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
+        base_logits, head_hidden, anchor_ids,
+        markov_w1, markov_w2, confidence_weight,
         temperatures, top_ks, top_ps, seeds, first_positions,
-        draft_ids, confidences, proposal_probs, first_positions, first_positions, first_positions,
-        publish_to_state=False,
+        draft_ids, confidences, proposal_probs,
+        first_positions, first_positions, first_positions,
+        pl.tensor.dim(anchor_ids, 0), publish_to_state=False,
     )
 
 

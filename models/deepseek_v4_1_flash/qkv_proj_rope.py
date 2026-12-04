@@ -1950,7 +1950,7 @@ def qkv_proj(
     qa_scales = pl.create_tensor([rows, Q_LORA // 64], dtype=pl.INT16)
 
     clusters = pl.system.available_cluster_count()
-    workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.system.available_aiv_count() // 2))
+    workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.max(1, pl.system.available_aiv_count() // 2)))
     with pl.spmd(workers, sync_start=True, name_hint="qkv_proj"):
         _qkv_proj(
             payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
