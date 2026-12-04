@@ -373,7 +373,16 @@ def greedy_sample(
                 dtype=pl.FP32,
                 value=-3.402823e38,
             )
-            for chunk in pl.range(GREEDY_NUM_VOCAB_CHUNKS):
+            # Each vector reduction produces eight neighboring chunk maxima.
+            for panel in pl.range(GREEDY_NUM_VOCAB_CHUNKS // 8):
+                start = panel * 8 * GREEDY_VOCAB_CHUNK
+                panel_scores = pl.tile.load(logits, [row, start], [1, 8 * GREEDY_VOCAB_CHUNK])
+                matrix = pl.reshape(panel_scores, [8, GREEDY_VOCAB_CHUNK])
+                scratch = pl.create_tile([8, GREEDY_VOCAB_CHUNK], dtype=pl.FP32)
+                maxima = pl.reshape(pl.row_max(matrix, tmp_tile=scratch), [1, 8])
+                for lane in pl.range(8):
+                    pl.write(chunk_maxima, [0, panel * 8 + lane], pl.tile.read(maxima, [0, lane]))
+            for chunk in pl.range(GREEDY_NUM_VOCAB_CHUNKS // 8 * 8, GREEDY_NUM_VOCAB_CHUNKS):
                 chunk_start = chunk * GREEDY_VOCAB_CHUNK
                 scores = logits[
                     row : row + 1,
