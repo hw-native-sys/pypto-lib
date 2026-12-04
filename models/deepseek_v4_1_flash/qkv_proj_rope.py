@@ -1379,14 +1379,17 @@ def qb_proj(
     max_workers: pl.constexpr,
 ):
     """Project unrotated Q using the full-tile schedule on supported prefill shapes."""
-    if (
-        M_TILE == 128 and N_TILE == 256 and K_TILE == 128 and width == 32768
-        and (
-            (rows == 4096 and max_workers >= 32 and pl.system.available_cluster_count() == 32)
-            or ((rows == 1024 or rows == 4096) and (max_workers == 20 or max_workers == 24)
-                and pl.system.available_cluster_count() >= max_workers)
-        )
-    ):
+    # Fold static tile and capacity checks before outlining full-tile loads and stores.
+    use_prefill = False
+    if M_TILE == 128 and N_TILE == 256 and K_TILE == 128:
+        if output.shape[0] >= M_TILE:
+            if payload.shape[0] >= M_TILE:
+                use_prefill = width == 32768 and (
+                    (rows == 4096 and max_workers >= 32 and pl.system.available_cluster_count() == 32)
+                    or ((rows == 1024 or rows == 4096) and (max_workers == 20 or max_workers == 24)
+                        and pl.system.available_cluster_count() >= max_workers)
+                )
+    if use_prefill:
         output = _qb_prefill_projection(
             payload, packed_weight, activation_scale, weight_scale, output, rows, row_start, max_workers,
         )
