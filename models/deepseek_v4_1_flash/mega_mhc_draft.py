@@ -435,6 +435,7 @@ def _mega_mhc_quantize_band(
         carrier = pl.reinterpret_view(quant, pl.INT8, shape=[1, D])
         data = pl.reinterpret_view(carrier, pl.FP8E4M3FN)
         pl.store(data, [row, 0], payload)
+        pl.store(pl.reshape(norm, [1, D]), [row, 0], normalized)
     pairs = pl.reinterpret_view(sf, pl.INT16, shape=[16, D // 64])
     columns = pl.transpose(pairs, 0, 1)
     band = pl.set_validshape(columns, D // 64, rows)
