@@ -264,11 +264,11 @@ def l3_decode_c1a_reindex(
 
 
 if __name__ == "__main__":
-    from config import BLOCK_SIZE
+    from config import BLOCK_SIZE, DECODE_BATCH, DECODE_SEQ
     from decode_c1a_full import build_c1a_specs, golden_c1a
     from golden import mapped_pool_ratio_allclose, ratio_allclose, run
 
-    from utils import configure_decode_workload, parse_decode_query_lens, parse_decode_startpos
+    from utils import DECODE_FIXTURE_PREFIX
 
     import argparse
 
@@ -278,10 +278,16 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
-    startpos_help = "one starting position per request; omitted: default validation workload"
-    parser.add_argument("--start-pos", "--startpos", dest="startpos", type=parse_decode_startpos, help=startpos_help)
-    query_help = "one query length per start-pos; omitted: config.DECODE_SEQ each"
-    parser.add_argument("--query-lens", type=parse_decode_query_lens, help=query_help)
+    parser.add_argument(
+        "--start-pos", "--startpos", dest="startpos",
+        type=lambda value: [int(part) for part in value.split(",")],
+        default=[DECODE_FIXTURE_PREFIX] * DECODE_BATCH,
+        help="comma-separated prefix lengths per request",
+    )
+    parser.add_argument(
+        "--query-lens", type=lambda value: [int(part) for part in value.split(",")],
+        help="comma-separated query lengths per request (default: config.DECODE_SEQ each)",
+    )
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--case", choices=["random", "ragged", "masked", "sink"], default="random")
     parser.add_argument("--compile-only", action="store_true", default=False)
@@ -290,12 +296,19 @@ if __name__ == "__main__":
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
-    parser.set_defaults(tokens=1, requests=1, pages=8)
     args = parser.parse_args()
-    configure_decode_workload(args, parser)
-    if args.startpos is not None:
-        max_end = max(pos + length for pos, length in zip(args.startpos, args.query_lens))
-        args.pages = (max_end + 127) // 128
+    args.requests = len(args.startpos)
+    if args.query_lens is None:
+        args.query_lens = [DECODE_SEQ] * args.requests
+    if len(args.query_lens) != args.requests:
+        parser.error("--query-lens must contain one length per --start-pos value")
+    if any(length <= 0 for length in args.query_lens):
+        parser.error("--query-lens must contain positive lengths")
+    ends = [pos + length for pos, length in zip(args.startpos, args.query_lens)]
+    if min(args.startpos) < 0 or max(ends) > M.max_position_embeddings:
+        parser.error("query blocks must fit the model position range")
+    args.tokens = sum(args.query_lens)
+    args.pages = (max(ends) + BLOCK_SIZE - 1) // BLOCK_SIZE
     host = l3_decode_c1a_reindex
     specs = build_c1a_specs(
         "reindex", args.tokens, args.pages, args.requests, args.seed, args.case,

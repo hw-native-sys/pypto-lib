@@ -442,7 +442,7 @@ from quant import (
     quantize_mxfp4_weight, quantize_grouped_mxfp8_weight,
     pack_quantized_cache, unpack_quantized_cache,
 )
-from config import DECODE_MAX_TOKENS
+from config import DECODE_BATCH, DECODE_MAX_TOKENS
 from decode_c1a_full import golden_c1a
 from decode_c2a_full import golden_c2a
 from decode_swa import golden_swa
@@ -713,7 +713,7 @@ def build_tensor_specs(layer_id=0, seed=0, *, initialize=True):
     global_tokens = DECODE_MAX_TOKENS
     args = SimpleNamespace(
         tokens=global_tokens, active_tokens=global_tokens, capacity=MOE_TOKENS,
-        requests=min(global_tokens, 8), dp=1,
+        requests=DECODE_BATCH, dp=1,
         seed=seed, epochs=1, bench=False, pages=1, case="mixed",
     )
     rank_specs = [

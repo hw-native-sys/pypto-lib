@@ -1083,7 +1083,7 @@ def build_tensor_specs(num_tokens: int = MOE_TOKENS):
 
 
 
-def build_slab_specs(counts, *, token_bias=False):
+def build_slab_specs(counts, *, token_bias=False, balanced_routing=False):
     """Build independent nonzero prompt rows per rank with bounded MoE weights."""
     specs = build_tensor_specs(MOE_TOKENS)
     generator = torch.Generator().manual_seed(73)
@@ -1099,6 +1099,14 @@ def build_slab_specs(counts, *, token_bias=False):
             spec.init_value = pre
         elif spec.name == "num_tokens":
             spec.init_value = counts
+        elif spec.name == "correction_bias" and balanced_routing:
+            slots = torch.arange(SLAB_CAPACITY * TOPK).view(1, SLAB_CAPACITY, TOPK)
+            rank_offsets = torch.arange(EP_SIZE).view(EP_SIZE, 1, 1)
+            experts = (slots + rank_offsets) % N_EXPERTS
+            bias = torch.full((EP_SIZE, SLAB_CAPACITY, N_EXPERTS), -1.0, dtype=torch.float32)
+            bias.scatter_(2, experts, 4.0)
+            spec.shape = [EP_SIZE, SLAB_CAPACITY * N_EXPERTS]
+            spec.init_value = bias.flatten(1)
         elif spec.name == "correction_bias" and token_bias:
             text_bias = _route_bias()
             vision_bias = text_bias.roll(TOPK)
@@ -1410,10 +1418,12 @@ if __name__ == "__main__":
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--log-level", type=str, default=None)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--token-bias", action="store_true", help="mixed text/vision routing in slab validation")
+    routing = parser.add_mutually_exclusive_group()
+    routing.add_argument("--token-bias", action="store_true", help="mixed text/vision routing in slab validation")
+    routing.add_argument("--balanced-routing", action="store_true", help="spread slab rows evenly across experts")
     args = parser.parse_args()
-    if args.token_bias and not VALIDATE_SLABS:
-        parser.error("--token-bias requires --entry slabs")
+    if (args.token_bias or args.balanced_routing) and not VALIDATE_SLABS:
+        parser.error("--token-bias and --balanced-routing require --entry slabs")
 
     torch.manual_seed(args.seed)
     device_ids = [int(d) for d in args.device.split(",") if d != ""]
@@ -1443,7 +1453,7 @@ if __name__ == "__main__":
             counts = counts.expand(EP_SIZE).clone()
         if counts.numel() != EP_SIZE or bool(((counts < 0) | (counts > SLAB_CAPACITY)).any()):
             parser.error("slab counts must provide an active prefix in [0, capacity] per rank")
-        specs = build_slab_specs(counts, token_bias=args.token_bias)
+        specs = build_slab_specs(counts, token_bias=args.token_bias, balanced_routing=args.balanced_routing)
         golden_fn = golden_moe_slabs
         compare_fn = {
             "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
