@@ -159,8 +159,6 @@ class DynamicCase:
 
 @pl.jit
 def paged_attention_pypto_dynamic(
-    key_cache: pl.InOut[pl.Tensor],
-    value_cache: pl.InOut[pl.Tensor],
     block_table: pl.Tensor,
     seq_lens: pl.Tensor,
     inv_rms_states: pl.Tensor,
@@ -172,9 +170,11 @@ def paged_attention_pypto_dynamic(
     v_proj: pl.Tensor,
     q_norm_w: pl.Tensor,
     k_norm_w: pl.Tensor,
-    layer_cache_base_token_rows: pl.Scalar[pl.INDEX],
+    key_cache: pl.InOut[pl.Tensor],
+    value_cache: pl.InOut[pl.Tensor],
     out: pl.Out[pl.Tensor],
-) -> pl.Tensor:
+    layer_cache_base_token_rows: pl.Scalar[pl.INDEX],
+) -> None:
     """Allocate fused Phase-0/PA scratch and launch the PyPTO helper."""
     active_batch = pl.tensor.dim(seq_lens, 0)
     q_tnd_flat = pl.create_tensor([active_batch * NUM_HEADS, HEAD_DIM], dtype=pl.BF16)
@@ -216,7 +216,6 @@ def paged_attention_pypto_dynamic(
         mlp_out_seed_tid,
         scratch_ready_tid,
     )
-    return out
 
 
 def _validate_case(case: DynamicCase) -> None:
@@ -562,18 +561,6 @@ def build_specs(
 
     return [
         TensorSpec(
-            "key_cache",
-            cache_shape,
-            torch.bfloat16,
-            init_value=initializer("key_cache"),
-        ),
-        TensorSpec(
-            "value_cache",
-            cache_shape,
-            torch.bfloat16,
-            init_value=initializer("value_cache"),
-        ),
-        TensorSpec(
             "block_table",
             [case.batch * case.max_blocks_per_seq],
             torch.int32,
@@ -639,15 +626,27 @@ def build_specs(
             torch.float32,
             init_value=initializer("k_norm_w"),
         ),
-        ScalarSpec(
-            "layer_cache_base_token_rows",
-            torch.int64,
-            case.layer_cache_base_token_rows,
+        TensorSpec(
+            "key_cache",
+            cache_shape,
+            torch.bfloat16,
+            init_value=initializer("key_cache"),
+        ),
+        TensorSpec(
+            "value_cache",
+            cache_shape,
+            torch.bfloat16,
+            init_value=initializer("value_cache"),
         ),
         TensorSpec(
             "out",
             [case.batch, NUM_HEADS, HEAD_DIM],
             torch.bfloat16,
+        ),
+        ScalarSpec(
+            "layer_cache_base_token_rows",
+            torch.int64,
+            case.layer_cache_base_token_rows,
         ),
     ]
 
