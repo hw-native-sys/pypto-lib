@@ -3624,24 +3624,24 @@ namespace v41_official_entry {
 
 #if defined(MOE_HC_POST) && !defined(MOE_PUBLISH_ONLY)
 // Decode HC-fused signature:
-// 0: indices, 1: weights, 2..13: expert/shared weights (12), 14: workspace,
-// 15: residual, 16: post_mix, 17: residual_mix, 18: next_hidden, 19: active_tokens, 20: peer_table
+// 0: indices, 1: weights, 2..13: expert/shared weights (12), 14: residual,
+// 15: post_mix, 16: residual_mix, 17: workspace, 18: next_hidden, 19: active_tokens, 20: peer_table
 constexpr uint32_t kRouteWeightsArg = 1;
 constexpr uint32_t kFirstWeightArg = 2;
-constexpr uint32_t kWorkspaceArg = 14;
-constexpr uint32_t kResidualArg = 15;
-constexpr uint32_t kPostMixArg = 16;
-constexpr uint32_t kResidualMixArg = 17;
+constexpr uint32_t kResidualArg = 14;
+constexpr uint32_t kPostMixArg = 15;
+constexpr uint32_t kResidualMixArg = 16;
+constexpr uint32_t kWorkspaceArg = 17;
 constexpr uint32_t kNextHiddenArg = 18;
 constexpr uint32_t kActiveTokensArg = 19;
 #elif !defined(MOE_PUBLISH_ONLY)
 // Standard MegaMoE signature:
-// 0: indices, 1: x, 2: weights, 3..14: expert/shared weights (12), 15: output, 16: workspace,
+// 0: indices, 1: x, 2: weights, 3..14: expert/shared weights (12), 15: workspace, 16: output,
 // 17: active_tokens, 18: peer_table
 constexpr uint32_t kRouteWeightsArg = 2;
 constexpr uint32_t kFirstWeightArg = 3;
-constexpr uint32_t kOutputArg = 15;
-constexpr uint32_t kWorkspaceArg = 16;
+constexpr uint32_t kWorkspaceArg = 15;
+constexpr uint32_t kOutputArg = 16;
 constexpr uint32_t kActiveTokensArg = 17;
 #endif
 #if !defined(MOE_PUBLISH_ONLY)
@@ -3668,16 +3668,14 @@ __aicore__ inline void acquire_metadata(__gm__ int64_t* args)
     static_assert(offsetof(Tensor, start_offset) + sizeof(uint64_t) <= 64);
     static_assert(offsetof(Tensor, shapes) + sizeof(Tensor::shapes) <= 128);
     #pragma unroll
-    for (uint32_t index = 0; index < kWorkspaceArg; ++index)
-        dcci(reinterpret_cast<__gm__ Tensor*>(args[index]), SINGLE_CACHE_LINE);
+    for (uint32_t index = 0; index < kActiveTokensArg; ++index)
+        if (index != kWorkspaceArg)
+            dcci(reinterpret_cast<__gm__ Tensor*>(args[index]), SINGLE_CACHE_LINE);
     dcci(reinterpret_cast<__gm__ uint8_t*>(args[0]) + 64, SINGLE_CACHE_LINE);
     dcci(reinterpret_cast<__gm__ uint8_t*>(args[kFirstWeightArg]) + 64, SINGLE_CACHE_LINE);
     dcci(reinterpret_cast<__gm__ uint8_t*>(args[kFirstWeightArg + 6]) + 64, SINGLE_CACHE_LINE);
     dcci(reinterpret_cast<__gm__ uint8_t*>(args[kWorkspaceArg]) + 64, SINGLE_CACHE_LINE);
 #if defined(MOE_HC_POST)
-    #pragma unroll
-    for (uint32_t index = kResidualArg; index <= kNextHiddenArg; ++index)
-        dcci(reinterpret_cast<__gm__ Tensor*>(args[index]), SINGLE_CACHE_LINE);
     dcci(reinterpret_cast<__gm__ uint8_t*>(args[kResidualArg]) + 64, SINGLE_CACHE_LINE);
     dcci(reinterpret_cast<__gm__ uint8_t*>(args[kNextHiddenArg]) + 64, SINGLE_CACHE_LINE);
 #else
@@ -3807,22 +3805,22 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 #endif
     set_ctrl(ctrl);
 #else
-    // Standard input publication: 0: normalized, 1: output, 2: workspace, 3: active_tokens, 4: peer_table
+    // Standard input publication: 0: normalized, 1: workspace, 2: output, 3: active_tokens, 4: peer_table
     for (uint32_t i = 0; i < 3; ++i) {
         auto* desc = reinterpret_cast<__gm__ uint8_t*>(args[i]);
         dcci(desc, SINGLE_CACHE_LINE);
         dcci(desc + 64, SINGLE_CACHE_LINE);
     }
     if (dimension(args, 0, 0) != MOE_TOKENS || dimension(args, 0, 1) != MOE_HIDDEN ||
-        dimension(args, 1, 0) != MOE_TOKENS || dimension(args, 1, 1) != MOE_HIDDEN ||
-        dimension(args, 2, 0) < static_cast<int64_t>(workspace.get_num_bytes())) trap();
-    const auto sym = bind_pypto_sym_buffer<MOE_EP, workspace.get_num_bytes()>(args, 2, 4);
+        dimension(args, 1, 0) < static_cast<int64_t>(workspace.get_num_bytes()) ||
+        dimension(args, 2, 0) != MOE_TOKENS || dimension(args, 2, 1) != MOE_HIDDEN) trap();
+    const auto sym = bind_pypto_sym_buffer<MOE_EP, workspace.get_num_bytes()>(args, 1, 4);
     const uint32_t active = active_tokens(static_cast<int32_t>(args[3]));
     const uint64_t ctrl = get_ctrl();
     asc_init();
     v41_official_input::publish<workspace, true>(
         sym.template get_base_ptr<__gm__ uint8_t*>(),
-        data<bfloat16_t>(args, 0), data<bfloat16_t>(args, 1),
+        data<bfloat16_t>(args, 0), data<bfloat16_t>(args, 2),
         active, get_block_idx(args), workers);
 #ifdef __DAV_VEC__
     {

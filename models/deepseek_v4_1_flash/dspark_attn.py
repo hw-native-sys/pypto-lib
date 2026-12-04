@@ -193,9 +193,9 @@ def l2_dspark_attn(
     attention_pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
     attention_hidden: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Dispatch the production DSpark attention composition."""
-    return dspark_attn(
+    dspark_attn(
         x_hc, incoming_pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
         wqkv,

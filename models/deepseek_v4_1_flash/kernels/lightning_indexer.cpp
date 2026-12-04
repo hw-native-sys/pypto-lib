@@ -3055,7 +3055,8 @@ __aicore__ inline void topk_select_run(uint32_t valid_len, uint32_t topk, __gm__
 
 // PyPTO attention and candidate-pool writeback.
 namespace {
-enum Argument { kScoresArg, kLengthsArg, kIndicesArg, kTableArg, kRequestsArg, kModeArg, kActiveArg, kSortedArg, kPageRowsArg };
+constexpr int kPoolIndicesArg = 2;
+enum Argument { kScoresArg, kLengthsArg, kTableArg, kRequestsArg, kAttentionIndicesArg, kModeArg, kActiveArg, kSortedArg, kPageRowsArg };
 template <typename T>
 __aicore__ inline __gm__ T* tensor_data(__gm__ int64_t* args, int slot) {
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[slot]);
@@ -3147,9 +3148,10 @@ template <typename Policy, bool kAttentionOutput, bool kSortedIndex>
 static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* args, uint32_t topk, int64_t active) {
     using namespace topk_select_ascend;
     auto scores_tensor = reinterpret_cast<__gm__ Tensor*>(args[kScoresArg]);
-    auto indices_tensor = reinterpret_cast<__gm__ Tensor*>(args[kIndicesArg]);
+    constexpr int indices_arg = kAttentionOutput ? kAttentionIndicesArg : kPoolIndicesArg;
+    auto indices_tensor = reinterpret_cast<__gm__ Tensor*>(args[indices_arg]);
     auto scores = tensor_data<bfloat16_t>(args, kScoresArg);
-    auto indices = tensor_data<int32_t>(args, kIndicesArg);
+    auto indices = tensor_data<int32_t>(args, indices_arg);
     const int64_t tokens = scores_tensor->shapes[0];
     const int64_t score_stride = scores_tensor->strides[0];
     const int64_t index_stride = indices_tensor->strides[0];
@@ -3560,7 +3562,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
     if (args[3] == kPool) {
         using namespace topk_select_ascend;
-        const int64_t capacity = reinterpret_cast<__gm__ Tensor*>(args[kIndicesArg])->shapes[1];
+        const int64_t capacity = reinterpret_cast<__gm__ Tensor*>(args[kPoolIndicesArg])->shapes[1];
         const int64_t active = args[4];
         if (capacity <= 512) select_rows<Topk512Config, false, true>(args, capacity, active);
         else if (capacity <= 1024) select_rows<Topk1024Config, false, true>(args, capacity, active);

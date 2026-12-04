@@ -252,8 +252,8 @@ def _zero_route_tail(
 def _gate_select_routes_block(
     raw_scores: pl.Tensor,
     gate_bias: pl.Tensor,
-    indices: pl.Tensor,
-    weights: pl.Tensor,
+    indices: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
     active_tokens: pl.Scalar[pl.INDEX],
     topk: pl.constexpr,
     columns: pl.constexpr,

@@ -718,13 +718,13 @@ def l2_prefill_moe(
     shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
+    moe_workspace: pld.DistributedTensor,
+    num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     next_pre_mix: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32]],
     x_mixed: pl.Out[pl.Tensor[[LOCAL_T_DYN, D], pl.BF16]],
     x_next: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
-    moe_workspace: pld.DistributedTensor,
-    num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     ep_rank: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32]:
+) -> None:
     x_hc.bind_dynamic(0, LOCAL_T_DYN)
     pre_mix.bind_dynamic(0, LOCAL_T_DYN)
     next_pre_mix.bind_dynamic(0, LOCAL_T_DYN)
@@ -740,7 +740,6 @@ def l2_prefill_moe(
         next_pre_mix, x_mixed, x_next,
         moe_workspace, local_num_tokens,
     )
-    return x_next
 
 
 @pl.jit
@@ -765,13 +764,13 @@ def l2_prefill_moe_slabs(
     shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
+    moe_workspace: pld.DistributedTensor,
+    num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     next_pre_mix: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32]],
     x_mixed: pl.Out[pl.Tensor[[LOCAL_T_DYN, D], pl.BF16]],
     x_next: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
-    moe_workspace: pld.DistributedTensor,
-    num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     ep_rank: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32]:
+) -> None:
     """Validate bounded MoE slabs on each rank."""
     correction_bias.bind_dynamic(0, BIAS_DYN)
     capacity = pl.tensor.dim(x_hc, 0)
@@ -797,7 +796,6 @@ def l2_prefill_moe_slabs(
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_slabs_complete", deps=[completed]):
         anchor = pl.read(x_next, [0, 0, 0])
         pl.write(x_next, [0, 0, 0], anchor)
-    return x_next
 
 
 @pl.jit.host
@@ -822,10 +820,10 @@ def l3_prefill_moe(
     shared_w2_scale: pl.Tensor[[EP_SIZE, MOE_INTER // MX_GROUP, D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
+    num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     next_pre_mix: pl.Out[pl.Tensor[[EP_SIZE, VALIDATION_TOKENS, HC_MULT], pl.FP32]],
     x_mixed: pl.Out[pl.Tensor[[EP_SIZE, VALIDATION_TOKENS, D], pl.BF16]],
     x_next: pl.Out[pl.Tensor[[EP_SIZE, VALIDATION_TOKENS, HC_MULT, D], pl.FP32]],
-    num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
 ):
     """EP host driver for the HC-wrapped Flash MoE block."""
@@ -855,9 +853,10 @@ def l3_prefill_moe(
                 routed_w1[r], routed_w1_scale_r, routed_w2[r], routed_w2_scale_r,
                 routed_w3[r], routed_w3_scale_r, shared_w1[r], shared_w1_scale_r,
                 shared_w2[r], shared_w2_scale_r, shared_w3[r], shared_w3_scale_r,
-                next_pre_mix[r], x_mixed[r], x_next[r],
                 moe_workspace,
-                num_tokens, r, device=r,
+                num_tokens,
+                next_pre_mix[r], x_mixed[r], x_next[r],
+                r, device=r,
             )
     else:
         for r in pl.range(rank_count):
@@ -881,9 +880,10 @@ def l3_prefill_moe(
                 routed_w1[r], routed_w1_scale_r, routed_w2[r], routed_w2_scale_r,
                 routed_w3[r], routed_w3_scale_r, shared_w1[r], shared_w1_scale_r,
                 shared_w2[r], shared_w2_scale_r, shared_w3[r], shared_w3_scale_r,
-                next_pre_mix[r], x_mixed[r], x_next[r],
                 moe_workspace,
-                num_tokens, r, device=r,
+                num_tokens,
+                next_pre_mix[r], x_mixed[r], x_next[r],
+                r, device=r,
             )
 
 
@@ -1023,12 +1023,9 @@ def build_tensor_specs(num_tokens: int = MOE_TOKENS):
     base_specs = _build_moe_tensor_specs(num_tokens)
     common_specs = [
         spec for spec in base_specs
-        if spec.name not in {"x", "output", "num_tokens", "moe_epoch"}
+        if spec.name not in {"x", "output", "moe_epoch"}
     ]
-    runtime_specs = [
-        spec for spec in base_specs
-        if spec.name in {"num_tokens", "moe_epoch"}
-    ]
+    epoch_spec = next(spec for spec in base_specs if spec.name == "moe_epoch")
 
     generator = torch.Generator().manual_seed(3)
     magnitudes = (0.5 + torch.arange(MOE_TOKENS) % 4).reshape(1, -1, 1, 1)
@@ -1071,9 +1068,8 @@ def build_tensor_specs(num_tokens: int = MOE_TOKENS):
     next_pre_mix_spec = TensorSpec('next_pre_mix', [EP_SIZE, MOE_TOKENS, HC_MULT], torch.float32)
     x_mixed_spec = TensorSpec('x_mixed', [EP_SIZE, MOE_TOKENS, D], torch.bfloat16)
     x_next_spec = TensorSpec('x_next', [EP_SIZE, MOE_TOKENS, HC_MULT, D], torch.float32)
-    # MoE ABI order: HC inputs, weights, outputs, runtime inputs.
     output_specs = [next_pre_mix_spec, x_mixed_spec, x_next_spec]
-    specs = hc_specs + common_specs + output_specs + runtime_specs
+    specs = hc_specs + common_specs + output_specs + [epoch_spec]
     for spec in specs:
         if spec.name in {
             "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base",

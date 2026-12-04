@@ -44,19 +44,22 @@ INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include
 @pl.jit.extern(core_type="mixed", aic_source=FUSED_SOURCE, aiv_source=FUSED_SOURCE,
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
 def _packed_attention(
-    payload: pl.Out[pl.Tensor], q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,
-    scales: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor,
-    scratch: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32], extra_keys: pl.Scalar[pl.INT32],
-) -> pl.Tensor:
+    q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,
+    cos: pl.Tensor, sin: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor,
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
+    active: pl.Scalar[pl.INT32], extra_keys: pl.Scalar[pl.INT32],
+) -> None:
     ...
 
 
 @pl.jit.extern(core_type="mixed", aic_source=FUSED_SOURCE, aiv_source=FUSED_SOURCE,
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
 def _bf16_attention(
-    payload: pl.Out[pl.Tensor], q: pl.Tensor, sink: pl.Tensor, kv: pl.Tensor, indices: pl.Tensor,
-    scales: pl.Out[pl.Tensor], cos: pl.Tensor, sin: pl.Tensor, scratch: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
-) -> pl.Tensor:
+    q: pl.Tensor, sink: pl.Tensor, kv: pl.Tensor, indices: pl.Tensor,
+    cos: pl.Tensor, sin: pl.Tensor,
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
+    active: pl.Scalar[pl.INT32],
+) -> None:
     ...
 
 
@@ -68,7 +71,7 @@ def attend_mxfp8(
 ):
     scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flashmla_decode_mxfp8"):
-        _packed_attention(payload, q, sink, window, wi, scales, cos, sin, extra, ci, scratch, active, extra_keys)
+        _packed_attention(q, sink, window, wi, cos, sin, extra, ci, payload, scales, scratch, active, extra_keys)
     return payload, scales
 
 
@@ -80,7 +83,7 @@ def attend_prefill_mxfp8(
     """Consume DeepInfer's BF16 workspace and merged row indices; emit MXFP8 for O-A."""
     scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flashmla_prefill_mxfp8"):
-        _bf16_attention(payload, q, sink, kv, indices, scales, cos, sin, scratch, active)
+        _bf16_attention(q, sink, kv, indices, cos, sin, payload, scales, scratch, active)
     return payload, scales
 
 

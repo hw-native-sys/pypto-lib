@@ -281,10 +281,10 @@ def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, 
 def _specialize_moe_input(local_experts, topk, packed_routed_weights):
     @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry="publish")
     def _publish_moe_input(
-        normalized: pl.Tensor, output: pl.Out[pl.Tensor], workspace: pl.InOut[pld.DistributedTensor],
+        normalized: pl.Tensor, workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
         active_tokens: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor:
-        return output
+    ) -> None:
+        ...
 
     return _publish_moe_input
 
@@ -312,10 +312,10 @@ def specialize_decode_mega_moe(local_experts, topk, packed_routed_weights=False)
         shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
         shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
         shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-        workspace: pl.InOut[pld.DistributedTensor],
-        active_tokens: pl.Scalar[pl.INT32],
         residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
+        workspace: pl.InOut[pld.DistributedTensor],
         next_hidden: pl.Out[pl.Tensor],
+        active_tokens: pl.Scalar[pl.INT32],
     ) -> tuple[pld.DistributedTensor, pl.Tensor]:
         return workspace, next_hidden
 
@@ -337,10 +337,10 @@ def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, sep
         shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
         shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
         shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-        output: pl.Out[pl.Tensor], workspace: pl.InOut[pld.DistributedTensor],
+        workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
         active_tokens: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor:
-        return output
+    ) -> None:
+        ...
 
     @pl.jit.inline(auto_scope=False)
     def mega_moe(
@@ -365,14 +365,14 @@ def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, sep
     ):
         if separate_input:
             with pl.spmd(pl.system.available_aiv_count(), name_hint="moe_publish_input"):
-                _publish_moe_input(normalized, output, workspace, num_tokens)
+                _publish_moe_input(normalized, workspace, output, num_tokens)
         # The workspace InOut dependency orders the mixed kernel after local publication.
         with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="moe_fused") as ready:
-            output = _fused_experts(
+            _fused_experts(
                 indices, normalized, weights,
                 w1, w1_scale, w3, w3_scale, w2, w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                output, workspace, num_tokens,
+                workspace, output, num_tokens,
             )
         return ready
 
@@ -400,8 +400,8 @@ def local_compute_test(
     shared_w3_scale: pl.Tensor[[K_SCALE, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     shared_w2: pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN],
     shared_w2_scale: pl.Tensor[[H_SCALE, D], pl.FP8E8M0, pl.MX_B_NN],
-    routed_y: pl.InOut[pl.Tensor[[N_LOCAL_EXPERTS * RECV_MAX, D], pl.BF16]],
     workspace: pld.DistributedTensor,
+    routed_y: pl.InOut[pl.Tensor[[N_LOCAL_EXPERTS * RECV_MAX, D], pl.BF16]],
     rank: pl.Scalar[pl.INT32],
 ):
     """Validate expert rows through the production EP pipeline."""
@@ -484,7 +484,7 @@ def distributed_compute_test(
             normalized[rank], recv_weights[rank], recv_expert_count[rank],
             routed_w1_packed[rank], w1_scale, routed_w3_packed[rank], w3_scale, routed_w2_packed[rank], w2_scale,
             shared_w1[rank], sw1_scale, shared_w3[rank], sw3_scale, shared_w2[rank], sw2_scale,
-            routed_y[rank], workspace, rank, device=rank,
+            workspace, routed_y[rank], rank, device=rank,
         )
 
 

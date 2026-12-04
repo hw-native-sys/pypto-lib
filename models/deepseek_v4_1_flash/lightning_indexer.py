@@ -110,7 +110,7 @@ def _score_candidates(
     block_scores: pl.Out[pl.Tensor],
     mode: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT64],
-) -> pl.Tensor:
+) -> None:
     ...
 
 

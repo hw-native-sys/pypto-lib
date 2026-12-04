@@ -709,7 +709,7 @@ def _dspark_prefill_context_kv_rank(
     kv_norm_weight: pl.Tensor[[DSPARK_DRAFT_LAYERS, HEAD_DIM], pl.BF16],
     window_cache: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, C.ORI_BLOCKS_DYN,
                                        BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-):
+) -> None:
     dspark_kv(
         target_hidden, main_proj_weight, main_proj_scale, main_norm_weight, num_tokens, context_slots,
         context_rope_cos, context_rope_sin, wkv, wkv_scale, kv_norm_weight, window_cache,

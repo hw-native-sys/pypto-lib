@@ -697,8 +697,8 @@ def routed_w13_nz_cube(
     w1_scale: pl.Tensor,
     w3: pl.Tensor,
     w3_scale: pl.Tensor,
-    pair: pl.InOut[pl.Tensor],
     route_weights: pl.Tensor,
+    pair: pl.InOut[pl.Tensor],
     compact_weights: pl.InOut[pl.Tensor],
     experts: pl.constexpr,
     stride: pl.constexpr,
@@ -761,7 +761,7 @@ def routed_w13_nz_cube(
     # Publish the final BF16 store before SwiGLU can read this worker's panels.
     pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0)
     pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0)
-    return pair
+    return pair, compact_weights
 
 
 @pl.jit.inline(auto_scope=False)
@@ -824,8 +824,8 @@ def routed_w13_nz_vector(
     w1_scale: pl.Tensor,
     w3: pl.Tensor,
     w3_scale: pl.Tensor,
-    pair: pl.InOut[pl.Tensor],
     route_weights: pl.Tensor,
+    pair: pl.InOut[pl.Tensor],
     compact_weights: pl.InOut[pl.Tensor],
     experts: pl.constexpr,
     stride: pl.constexpr,
@@ -870,7 +870,7 @@ def routed_w13_nz_vector(
                 compact_flat = pl.store(route, [0, out_row], compact_flat)
         work_base = work_base + panels
         active_base = active_base + count
-    return compact_weights
+    return pair, compact_weights
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -882,20 +882,20 @@ def routed_w13_nz_group(
     w1_scale: pl.Tensor,
     w3: pl.Tensor,
     w3_scale: pl.Tensor,
-    pair: pl.InOut[pl.Tensor],
     route_weights: pl.Tensor,
+    pair: pl.InOut[pl.Tensor],
     compact_weights: pl.InOut[pl.Tensor],
     experts: pl.constexpr,
     stride: pl.constexpr,
     fifo_slots: pl.constexpr,
 ):
     # K512 leaves room for the fifth weight slot on the short cached path.
-    pair = routed_w13_nz_cube(
-        x, x_scale, counts, w1, w1_scale, w3, w3_scale, pair, route_weights, compact_weights, experts, stride,
+    pair, compact_weights = routed_w13_nz_cube(
+        x, x_scale, counts, w1, w1_scale, w3, w3_scale, route_weights, pair, compact_weights, experts, stride,
         fifo_slots, W13_FIFO_SLOT_BYTES * fifo_slots, 512 if fifo_slots == 5 else W13_A_STAGE_K,
     )
-    compact_weights = routed_w13_nz_vector(
-        x, x_scale, counts, w1, w1_scale, w3, w3_scale, pair, route_weights, compact_weights, experts, stride,
+    pair, compact_weights = routed_w13_nz_vector(
+        x, x_scale, counts, w1, w1_scale, w3, w3_scale, route_weights, pair, compact_weights, experts, stride,
         fifo_slots, pl.CachePolicy.NORMAL_FIRST_VICTIM if fifo_slots == 5 else pl.CachePolicy.BYPASS,
     )
     return pair, compact_weights
@@ -1232,8 +1232,10 @@ def _expert_routed_output(
     w13_blocks = pl.min(w13_workers, mixed_clusters)
     with pl.spmd(w13_blocks, name_hint="routed_w13") as w13_ready:
         pair, compact_weights = routed_w13_nz_group(
-            x, x_scale, counts, w1, w1_scale, w3, w3_scale, pair,
-            weights, compact_weights, experts, stride, 5 if MOE_TOKENS <= 80 and experts <= 12 else 4,
+            x, x_scale, counts, w1, w1_scale, w3, w3_scale,
+            weights,
+            pair,
+            compact_weights, experts, stride, 5 if MOE_TOKENS <= 80 and experts <= 12 else 4,
         )
 
     payload = pl.create_tensor([((row_capacity + MX_M_TILE - 1) // MX_M_TILE) * MX_M_TILE, hidden], dtype=pl.FP8E4M3FN)
