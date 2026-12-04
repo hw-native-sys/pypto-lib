@@ -118,8 +118,8 @@ class KernelDecode:
             patch.object(decode_fwd, "_compile", side_effect=build_error),
             patch.object(JITArtifactStore, "get_or_build", side_effect=build_error),
         ):
-            logits, _, _ = decode_fwd(*self.args)
-        return logits
+            decode_fwd(*self.args)
+        return self.values["out"]
 
     def check_kv(self, table):
         pages_in_use = set()
