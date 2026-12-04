@@ -1379,16 +1379,15 @@ def qb_proj(
     max_workers: pl.constexpr,
 ):
     """Project unrotated Q using the full-tile schedule on supported prefill shapes."""
-    # Fold static tile and capacity checks before outlining full-tile loads and stores.
+    # Fold static checks before outlining a kernel that writes full 128-row tiles.
     use_prefill = False
     if M_TILE == 128 and N_TILE == 256 and K_TILE == 128:
         if output.shape[0] >= M_TILE:
-            if payload.shape[0] >= M_TILE:
-                use_prefill = width == 32768 and (
-                    (rows == 4096 and max_workers >= 32 and pl.system.available_cluster_count() == 32)
-                    or ((rows == 1024 or rows == 4096) and (max_workers == 20 or max_workers == 24)
-                        and pl.system.available_cluster_count() >= max_workers)
-                )
+            use_prefill = width == 32768 and (
+                (rows == 4096 and max_workers >= 32 and pl.system.available_cluster_count() == 32)
+                or ((rows == 1024 or rows == 4096) and (max_workers == 20 or max_workers == 24)
+                    and pl.system.available_cluster_count() >= max_workers)
+            )
     if use_prefill:
         output = _qb_prefill_projection(
             payload, packed_weight, activation_scale, weight_scale, output, rows, row_start, max_workers,
@@ -1436,7 +1435,8 @@ def _qb_prefill_projection(
                 row = block_row * 128
                 first_wave = pl.max(0, first - block_row * 32)
                 last_wave = pl.min(32, last - block_row * 32)
-            activation = pl.load(payload, [row, 0], [128, Q_LORA], target_memory=pl.Mem.Mat)
+            payload_block = pl.tensor.view(payload, [128, Q_LORA], offsets=[row, 0])
+            activation = pl.load(payload_block, [0, 0], [128, Q_LORA], target_memory=pl.Mem.Mat)
             packed_scale = pl.tensor.view(scale_matrix, [128, 40], offsets=[row, 0])
             scale_view = pl.tensor.view(packed_scale, [128, 40], layout=pl.MX_A_ZZ)
             scale_a = pl.load(scale_view, [0, 0], [128, 40], target_memory=pl.Mem.Mat)
