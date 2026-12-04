@@ -63,7 +63,9 @@ cache_tmp="$(mktemp "$(dirname "$cached_wheel")/.triton-wheel.XXXXXX")"
 cp "$wheel_path" "$cache_tmp"
 mv -f "$cache_tmp" "$cached_wheel"
 python -m pip install --no-deps "$wheel_path"
-SETUPTOOLS_SCM_PRETEND_VERSION=0.20.2rc1 COMPILE_CUSTOM_KERNELS=0 \
+# This A3-only build runs before device allocation. Supplying the target
+# keeps vLLM-Ascend metadata generation from probing npu-smi during setup.
+SOC_VERSION=ascend910_9391 SETUPTOOLS_SCM_PRETEND_VERSION=0.20.2rc1 COMPILE_CUSTOM_KERNELS=0 \
     python -m pip install --no-build-isolation --no-deps -e "$ascend"
 
 # vLLM-Ascend declares torch-npu 2.10.0. Use the supported PyPTO
