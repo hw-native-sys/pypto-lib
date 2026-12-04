@@ -379,6 +379,25 @@ def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, sep
     return mega_moe
 
 
+def compare_active_moe_rows(counts, compare, *, zero_tail=False):
+    """Apply the error budget per rank and optionally require zero output padding."""
+    active_rows = [int(count) for count in counts]
+
+    def compare_ranks(actual, expected, **kwargs):
+        if actual.shape != expected.shape:
+            return False, "MoE output shape mismatch"
+        for rank, active in enumerate(active_rows):
+            if active:
+                ok, detail = compare(actual[rank, :active], expected[rank, :active], **kwargs)
+                if not ok:
+                    return False, f"rank {rank} active rows [:{active}] failed\n{detail}"
+            if zero_tail and bool(actual[rank, active:].count_nonzero()):
+                return False, f"rank {rank} has nonzero inactive output"
+        return True, ""
+
+    return compare_ranks
+
+
 # Kernel used by the independent, guarded expert-row validation below.
 _validation_moe = specialize_mega_moe(N_LOCAL_EXPERTS, TOPK)
 

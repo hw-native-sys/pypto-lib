@@ -1387,7 +1387,6 @@ constexpr uint32_t kNarrowTileRows = 32;
 constexpr uint32_t kCompactTileRows = 64;
 constexpr uint32_t kMediumTileRows = 128;
 constexpr uint32_t kMaxTileRows = 256;
-constexpr uint32_t kScaleBandRows = 16;
 constexpr uint32_t kHeads = 64;
 constexpr uint32_t kQWidth = kHeads * kKVLatentDim;
 constexpr uint32_t kIndexedQWidth = kQWidth + 32 * 128;
@@ -1416,7 +1415,9 @@ template<uint32_t QueryWidth, uint32_t TileRows, bool SingleTile, bool FullWorke
 __aicore__ inline void qkv(
     __gm__ int64_t* args, __gm__ Tensor* scale_desc, __gm__ Tensor* query_desc, uint32_t core, uint32_t workers, uint32_t lane
 ) {
-    const uint32_t rows_count = scale_desc->shapes[1];
+    const uint32_t shape_m = query_desc->shapes[0];
+    // Scale storage is contiguous [hidden / 64, pitch]; pitch can exceed logical M.
+    const uint32_t x_sf_stride = scale_desc->shapes[1];
     constexpr uint32_t up_scale_offset = kUpOffset + QueryWidth * kQLoraDim;
     constexpr uint32_t gamma_offset = up_scale_offset + QueryWidth * (kQLoraDim / 32);
     __gm__ float8_e4m3_t* x = nullptr;
@@ -1461,16 +1462,16 @@ __aicore__ inline void qkv(
         page_stride = cache_desc->strides[0];
     }
 #endif
-    qkv_projection<TileRows, SingleTile, FullWorkers>(x, wa, x_sf, wa_sf, qkv_scratch, rows_count, rows_count, core, workers, lane);
+    qkv_projection<TileRows, SingleTile, FullWorkers>(x, wa, x_sf, wa_sf, qkv_scratch, shape_m, x_sf_stride, core, workers, lane);
     q_projection<QueryWidth, TileRows, SingleTile, FullWorkers>(
-        qa, wb, qa_sf, wb_sf, query, rows_count, qkv_scratch, qw, kw, rope_table, rows, slots, cache,
+        qa, wb, qa_sf, wb_sf, query, shape_m, qkv_scratch, qw, kw, rope_table, rows, slots, cache,
         num_slots, slots_per_page, page_stride, kEps, 0.0f, core, workers, lane);
 }
 template<uint32_t QueryWidth, bool FullWorkers>
 __aicore__ inline void dispatch_qkv(
     __gm__ int64_t* args, __gm__ Tensor* scale_desc, __gm__ Tensor* query_desc, uint32_t core, uint32_t workers, uint32_t lane
 ) {
-    const uint32_t rows = scale_desc->shapes[1];
+    const uint32_t rows = query_desc->shapes[0];
     if (rows <= kNarrowTileRows) {
         qkv<QueryWidth, kNarrowTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
     } else if (rows <= kCompactTileRows) {
@@ -1497,133 +1498,6 @@ __aicore__ inline void project(__gm__ int64_t* args, uint32_t core, uint32_t wor
         dispatch_qkv<kQWidth, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
 }
 
-#if defined(__DAV_VEC__)
-constexpr auto kStore = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
-constexpr uint32_t kSlotScanRows = 256;
-
-__simd_vf__ inline void suppress_earlier_slots(
-    __ubuf__ int64_t* targets, __ubuf__ int64_t* scan, __ubuf__ uint32_t* native_slots,
-    uint32_t first, uint32_t target_count, uint32_t scan_first, uint32_t scan_count
-) {
-    constexpr uint32_t kRowsPerVector = sizeof(vector_uint32_t) / sizeof(uint32_t);
-    const auto full = asc_create_mask_b32(PAT_ALL);
-    uint32_t one_lane = 1;
-    const auto single = asc_update_mask_b32(one_lane);
-    vector_int32_t lane;
-    asc_arange(lane, int32_t(0));
-    const auto indices = reinterpret_cast<vector_uint32_t&>(lane);
-    vector_uint32_t zero, one, no_slot;
-    asc_duplicate_scalar(zero, uint32_t(0), full);
-    asc_duplicate_scalar(one, uint32_t(1), full);
-    asc_duplicate_scalar(no_slot, uint32_t(-1), full);
-
-    auto* target_words = reinterpret_cast<__ubuf__ uint32_t*>(targets);
-    auto* scan_words = reinterpret_cast<__ubuf__ uint32_t*>(scan);
-    uint32_t remaining = scan_count;
-    for (uint32_t offset = 0; offset < scan_count; offset += kRowsPerVector) {
-        const auto active = asc_update_mask_b32(remaining);
-        vector_uint32_t low, high, rows;
-        asc_loadalign_deintlv(low, high, scan_words + 2 * offset);
-        asc_add_scalar(rows, indices, scan_first + offset, full);
-        for (uint32_t i = 0; i < target_count; ++i) {
-            vector_uint32_t target_low, target_high, votes, index;
-            asc_loadalign_brc(target_low, target_words + 2 * i);
-            asc_loadalign_brc(target_high, target_words + 2 * i + 1);
-            vector_bool later, low_equal, equal;
-            asc_gt_scalar(later, rows, first + i, active);
-            asc_eq(low_equal, low, target_low, later);
-            asc_eq(equal, high, target_high, low_equal);
-            asc_select(votes, one, zero, equal);
-            asc_reduce_max(votes, votes, full);
-            const auto shadowed = asc_eq_scalar(votes, uint32_t(1), single);
-            asc_duplicate_scalar(index, i, single);
-            asc_scatter(native_slots, no_slot, index, shadowed);
-        }
-    }
-}
-
-__aicore__ inline void prepare(__gm__ int64_t* args, uint32_t core, uint32_t workers) {
-    constexpr uint32_t kPairGroups = kHidden / 64;
-    constexpr uint32_t kBandBytes = kScaleBandRows * (kHidden / 32);
-    constexpr uint32_t kPairBandBytes = kScaleBandRows * sizeof(int16_t);
-    constexpr uint32_t kHalfRopeBytes = (kRopeDim / 2) * sizeof(float);
-    const uint32_t padded = tensor(args, 4)->shapes[1];
-    const uint32_t active = args[8];
-    auto* src = ptr<uint8_t>(args, 0);
-    auto* cos = ptr<float>(args, 1);
-    auto* sin = ptr<float>(args, 2);
-    auto* slots = ptr<int64_t>(args, 3);
-    auto* dst = ptr<uint8_t>(args, 4);
-    auto* angles = ptr<float>(args, 5);
-    auto* rows = ptr<int32_t>(args, 6);
-    auto* native_slots = ptr<int32_t>(args, 7);
-    auto* ub_scales = reinterpret_cast<__ubuf__ uint8_t*>(0);
-    auto* ub_angles = reinterpret_cast<__ubuf__ float*>(4096);
-    auto* ub_rows = reinterpret_cast<__ubuf__ int32_t*>(8192);
-    auto* ub_native_slots = ub_rows + kScaleBandRows;
-    auto* ub_slots = reinterpret_cast<__ubuf__ int64_t*>(ub_native_slots + kScaleBandRows);
-    auto* ub_scan = reinterpret_cast<__ubuf__ int64_t*>(9216);
-
-    for (uint32_t band = core; band < padded / kScaleBandRows; band += workers) {
-        asc_copy_gm2ub_align(ub_scales, src + band * kBandBytes, kBandBytes);
-        const uint32_t first = band * kScaleBandRows;
-        const uint32_t count = first < active ? min(active - first, kScaleBandRows) : 0;
-        if (count > 0) {
-            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub_slots),
-                reinterpret_cast<__gm__ uint8_t*>(slots + first), count * sizeof(int64_t));
-            notify(PipeEvent<PIPE_MTE2, PIPE_S>{0});
-            wait(PipeEvent<PIPE_MTE2, PIPE_S>{0});
-        }
-        for (uint32_t i = 0; i < kScaleBandRows; ++i) {
-            const uint32_t row = first + i;
-            auto* ub_row = ub_angles + i * kRopeDim;
-            if (row < active) {
-                const int64_t slot = ub_slots[i];
-                ub_native_slots[i] = slot >= 0 && slot <= 0x7fffffff ? static_cast<int32_t>(slot) : -1;
-                asc_copy_gm2ub_align(ub_row, cos + row * (kRopeDim / 2), kHalfRopeBytes);
-                asc_copy_gm2ub_align(ub_row + kRopeDim / 2, sin + row * (kRopeDim / 2), kHalfRopeBytes);
-            } else {
-                ub_native_slots[i] = -1;
-                for (uint32_t col = 0; col < kRopeDim; ++col)
-                    ub_row[col] = 0.0f;
-            }
-            ub_rows[i] = row;
-        }
-        // Suppress earlier writers before projection assigns rows to different cores.
-        if (count > 0 && first + 1 < active) {
-            auto* writable_slots = reinterpret_cast<__ubuf__ uint32_t*>(ub_native_slots);
-            notify(PipeEvent<PIPE_S, PIPE_V>{0});
-            wait(PipeEvent<PIPE_S, PIPE_V>{0});
-            suppress_earlier_slots(ub_slots, ub_slots, writable_slots, first, count, first, count);
-            for (uint32_t start = first + count; start < active; start += kSlotScanRows) {
-                const uint32_t rows_to_scan = min(active - start, kSlotScanRows);
-                asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub_scan),
-                    reinterpret_cast<__gm__ uint8_t*>(slots + start), rows_to_scan * sizeof(int64_t));
-                notify(PipeEvent<PIPE_MTE2, PIPE_V>{0});
-                wait(PipeEvent<PIPE_MTE2, PIPE_V>{0});
-                suppress_earlier_slots(ub_slots, ub_scan, writable_slots, first, count, start, rows_to_scan);
-                notify(PipeEvent<PIPE_V, PIPE_MTE2>{0});
-                wait(PipeEvent<PIPE_V, PIPE_MTE2>{0});
-            }
-            notify(PipeEvent<PIPE_V, PIPE_MTE3>{0});
-            wait(PipeEvent<PIPE_V, PIPE_MTE3>{0});
-        }
-        notify(PipeEvent<PIPE_MTE2, PIPE_MTE3>{0});
-        wait(PipeEvent<PIPE_MTE2, PIPE_MTE3>{0});
-        notify(PipeEvent<PIPE_S, PIPE_MTE3>{0});
-        wait(PipeEvent<PIPE_S, PIPE_MTE3>{0});
-        asc_copy_ub2gm_align(dst + band * kPairBandBytes, ub_scales, kPairGroups, kPairBandBytes,
-                            kStore, padded * sizeof(int16_t), kPairBandBytes);
-        asc_copy_ub2gm_align(angles + first * kRopeDim, ub_angles, kScaleBandRows * kRopeDim * sizeof(float));
-        asc_copy_ub2gm_align(rows + first, ub_rows, kScaleBandRows * sizeof(int32_t));
-        asc_copy_ub2gm_align(native_slots + first, ub_native_slots, kScaleBandRows * sizeof(int32_t));
-        notify(PipeEvent<PIPE_MTE3, PIPE_MTE2>{0});
-        wait(PipeEvent<PIPE_MTE3, PIPE_MTE2>{0});
-        notify(PipeEvent<PIPE_MTE3, PIPE_S>{0});
-        wait(PipeEvent<PIPE_MTE3, PIPE_S>{0});
-    }
-}
-#endif
 }  // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
@@ -1632,32 +1506,19 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     const auto ctrl = get_ctrl();
     asc_init();
 #if defined(__DAV_VEC__)
-    // The first operand identifies the task layout and is always rank two.
-    auto* first = reinterpret_cast<__gm__ Tensor*>(args[0]);
-    dcci(first, SINGLE_CACHE_LINE);
-    const bool is_prepare = first->shapes[0] == 1;
-    const bool is_projection = !is_prepare && first->shapes[1] == kHidden;
-    if (is_prepare) {
-        prepare(args, core, workers);
-    }
     const auto lane = get_sub_block_id(args);
-    if (is_projection) {
 #else
     constexpr uint32_t lane = 0;
-    {
 #endif
-        if (workers == kNumAICores)
-            project<true>(args, core, workers, lane);
-        else
-            project<false>(args, core, workers, lane);
-    }
+    if (workers == kNumAICores)
+        project<true>(args, core, workers, lane);
+    else
+        project<false>(args, core, workers, lane);
     asc_sync_pipe(PIPE_ALL);
 #if defined(__DAV_VEC__)
-    if (is_projection) {
-        constexpr uint64_t unit_loop = (uint64_t{1} << 21) | 1;
-        set_loop_size_ubtoout(unit_loop);
-        set_loop_size_outtoub(unit_loop);
-    }
+    constexpr uint64_t unit_loop = (uint64_t{1} << 21) | 1;
+    set_loop_size_ubtoout(unit_loop);
+    set_loop_size_outtoub(unit_loop);
 #endif
     set_ctrl(ctrl);
 }

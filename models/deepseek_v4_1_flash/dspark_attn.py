@@ -14,21 +14,25 @@ from __future__ import annotations
 import pypto.language as pl
 import torch
 
-from quant import packed_cache_compare, pack_quantized_cache, unpack_quantized_cache
+from quant import decode_window_cache_compare, pack_quantized_cache, unpack_quantized_cache
 
 from config import (
-    BLOCK_SIZE, DECODE_BATCH, DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN,
+    BLOCK_SIZE, DECODE_BATCH, DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN, T_DYN,
     WINDOW_CACHE_BYTES,
 )
-from hc import hc_head_norm, hc_project, hc_sinkhorn
-from qkv_proj_rope import NATIVE_QKV_ROW_TILE, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj
-from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE, kv_proj, window_publish
-from flashmla import allocate_attention_output, attend_mxfp8
-from o_proj import (
-    DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
-    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
+from hc import (
+    build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
-from qkv_proj_rope import golden_rope_interleave
+from qkv_proj_rope import (
+    DECODE_ROPE_ROWS_DYN, KV_BALANCED_M_TILE, NATIVE_WEIGHT_BYTES, PROJ_M_TILE,
+    decode_qkv_fixture_names, golden_rope_interleave, kv_proj, prepare_decode_qkv_specs,
+    qkv_proj, window_publish,
+)
+from flashmla import decode_mla
+from o_proj import (
+    DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_PROJ_MAX_WORKERS,
+    o_proj_a_mxfp8, o_proj_b_mxfp8,
+)
 from quant import quantize_mxfp8_cache
 from rmsnorm import golden_rms_norm
 
@@ -113,12 +117,8 @@ def dspark_context_kv_test(
 
 @pl.jit.inline(auto_scope=False)
 def dspark_attn(
-    x_hc: pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32],
-    incoming_pre_mix: pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32],
-    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[3], pl.FP32],
-    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[D], pl.BF16],
+    payload: pl.Tensor[[T_DYN, D], pl.FP8E4M3FN],
+    scales: pl.Tensor,
     wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
@@ -126,54 +126,45 @@ def dspark_attn(
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
     wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
-    rope_cos: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[MOE_TOKENS], pl.INT64],
-    window_indices: pl.Tensor[[MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
+    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
+    qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
+    window_slots: pl.Tensor[[T_DYN], pl.INT32],
+    window_indices: pl.Tensor[[T_DYN, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
     window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    attention_pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
-    attention_hidden: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
+    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    """Run HC pre-mix, query attention, output projection, and HC post."""
-    window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
-    normalized_attention = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
-    hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, normalized_attention, worker_limit=64)
-    inv_rms, partials = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64)
-
-    post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
-    residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
-
-    output_rows = pl.tensor.dim(attention_hidden, 0)
+    """Run native QKV, sparse attention and O projection."""
+    tokens = pl.tensor.dim(payload, 0)
+    output_rows = pl.tensor.dim(output, 0)
     padded_rows = (output_rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
-    qkv_rows = (MOE_TOKENS + NATIVE_QKV_ROW_TILE - 1) // NATIVE_QKV_ROW_TILE * NATIVE_QKV_ROW_TILE
-    q = pl.create_tensor([qkv_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
-        normalized_attention, kv_norm_weight, wqkv, rope_cos, rope_sin, window_slots,
-        window_cache, num_tokens, qkv_rows, q,
+        payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
+        window_slots, window_cache, tokens, q,
     )
-    attn_payload, attn_scales = allocate_attention_output(num_tokens)
-    attend_mxfp8(
+    attn_payload, attn_scales = decode_mla(
         q, window_indices, window_cache, window_indices, window_cache,
-        attn_sink, rope_cos, rope_sin, attn_payload, attn_scales, num_tokens, 0,
+        attn_sink, rope_cos, rope_sin, num_tokens, 0,
     )
 
     oa_payload, oa_scales = o_proj_a_mxfp8(
         attn_payload, attn_scales, wo_a, wo_a_scale, output_rows, num_tokens, padded_rows,
         DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
     )
-    o_proj_b_mxfp8_hc_post(
-        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, attention_hidden,
-        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
-    )
-    return attention_hidden, attention_pre_mix, window_cache
+    o_proj_b_mxfp8(oa_payload, oa_scales, wo_b, wo_b_scale, output, DECODE_O_M_TILE)
+    return output
 
 
 @pl.jit(auto_scope=False)
 def l2_dspark_attn(
-    x_hc: pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32],
-    incoming_pre_mix: pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32],
+    previous: pl.Tensor[[T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16],
+    prev_post_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    pre_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
     hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
@@ -185,24 +176,37 @@ def l2_dspark_attn(
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
     wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
-    rope_cos: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[MOE_TOKENS], pl.INT64],
-    window_indices: pl.Tensor[[MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
+    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
+    qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
+    window_slots: pl.Tensor[[T_DYN], pl.INT32],
+    window_indices: pl.Tensor[[T_DYN, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
     window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    attention_pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
-    attention_hidden: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
+    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
-) -> None:
-    """Dispatch the production DSpark attention composition."""
-    dspark_attn(
-        x_hc, incoming_pre_mix,
+):
+    previous.bind_dynamic(0, T_DYN)
+    qkv_rope_table.bind_dynamic(0, DECODE_ROPE_ROWS_DYN)
+    window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
+    mhc_rows = pl.tensor.dim(previous, 0)
+    normalized = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
+    payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
+    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
+    scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
+    mega_mhc(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        wqkv,
-        kv_norm_weight, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale,
-        rope_cos, rope_sin, window_slots, window_indices, window_cache,
-        attention_pre_mix, attention_hidden,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+        normalized, payload, scales,
+    )
+    dspark_attn(
+        payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos,
+        rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
         num_tokens,
     )
 
@@ -273,13 +277,13 @@ def golden_dspark_attn(tensors):
     inputs = dict(tensors, x=normalized, window_cache=payload, window_cache_scale=factors)
     for name in ("x", "rope_cos", "rope_sin", "window_slots", "window_indices"):
         inputs[name] = inputs[name][:active]
-    projection = torch.zeros((MOE_TOKENS, D), dtype=torch.bfloat16)
+    projection = torch.zeros_like(tensors["x_hc"][:, 0], dtype=torch.bfloat16)
     packed_cache = tensors["window_cache"]
     if active:
         query, window_kv, _ = golden_qkv_proj_rope(
             inputs["x"], inputs["wq_a"], inputs["wq_a_scale"], inputs["q_norm_weight"],
             inputs["wq_b"], inputs["wq_b_scale"], inputs["wkv"], inputs["wkv_scale"], inputs["kv_norm_weight"],
-            inputs["rope_cos"], inputs["rope_sin"], sequential_query=True, qa_scale_alg=1,
+            inputs["rope_cos"], inputs["rope_sin"], sequential_query=True, qa_scale_alg=1, input_scale_alg=1,
         )
         cache, scale = _publish_quantized_cache(
             inputs["window_cache"], inputs["window_cache_scale"],
@@ -296,15 +300,15 @@ def golden_dspark_attn(tensors):
             wo_a_scale=inputs["wo_a_scale"], sequential_projection=True,
         )
         projection[:active].copy_(projected)
+    tensors["attention_output"] = projection
     tensors["attention_hidden"].copy_(golden_hc_post(projection, tensors["x_hc"], post, residual))
     tensors["window_cache"].copy_(packed_cache)
 
 
-def build_attention_specs(seed: int = 43):
+def build_attention_specs(seed: int = 43, *, param_names=None):
     """Build shared-history queries, HC inputs and runtime specifications."""
     import torch
     from golden import ScalarSpec, TensorSpec
-    import inspect
     from hc import make_hc_inputs
     import math
     from quant import pack_fp8_nz, pack_mx_b_scale
@@ -377,7 +381,7 @@ def build_attention_specs(seed: int = 43):
     specs.append(TensorSpec("attention_hidden", [MOE_TOKENS, HC_MULT, D], torch.float32))
     specs.append(ScalarSpec("num_tokens", torch.int32, active, compile_runtime=True))
     by_name = {spec.name: spec for spec in specs}
-    return [by_name[name] for name in decode_qkv_fixture_names(inspect.signature(l2_dspark_attn._func).parameters)]
+    return [by_name[name] for name in param_names] if param_names is not None else specs
 
 
 def _compare_context_cache(
@@ -508,11 +512,18 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args.execution_mode:
         parser.error("DSpark native attention requires A5 device execution; simulator support is unavailable")
-    from golden import mapped_pool_ratio_allclose, ratio_allclose, run
+    from golden import ratio_allclose, run
 
     args.golden_data = None
+    fixture_names = decode_qkv_fixture_names(l2_dspark_attn.param_names)
+    original = build_attention_specs(param_names=decode_attention_fixture_inputs(fixture_names))
+    original = build_decode_attention_hc_specs(original, fixture_names, 43, trim_rows=DECODE_BATCH * DSPARK_QUERY_WIDTH)
+
+    def golden(tensors):
+        golden_decode_attention_hc(tensors, golden_dspark_attn, swa_outputs=True)
+
     specs, _, _, reference = prepare_decode_qkv_specs(
-        build_attention_specs(), args, l2_dspark_attn.param_names, golden_dspark_attn,
+        original, args, l2_dspark_attn.param_names, golden,
     )
     result = run(
         a5_default_runtime="host_build_graph",
@@ -520,21 +531,12 @@ if __name__ == "__main__":
         specs=specs,
         golden_fn=reference,
         compare_fn={
-            "attention_hidden": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
-            "attention_pre_mix": ratio_allclose(atol=1e-4, rtol=1e-4),
-            "window_cache": packed_cache_compare(
-                mapped_pool_ratio_allclose(
-                    "window_slots", pool_name="window cache", mapping_shape=(MOE_TOKENS,),
-                    block_size=128, leading_rank_axis=False,
-                    atol=2 ** -9, rtol=2 ** -3, max_error_ratio=0.01,
-                ),
-                mapped_pool_ratio_allclose(
-                    "window_slots", pool_name="window cache scale", mapping_shape=(MOE_TOKENS,),
-                    block_size=128, leading_rank_axis=False,
-                    atol=0.0, rtol=0.0, max_error_ratio=0.0,
-                ),
-                fp4=False,
-            ),
+            "output": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
+            "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_residual_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_residual": ratio_allclose(atol=5e-4, rtol=8e-3, max_error_ratio=1e-3),
+            "window_cache": decode_window_cache_compare(DECODE_BATCH * DSPARK_QUERY_WIDTH),
         },
         config={"backend_type": args.backend_type, "device_id": args.device,
                 "execution_mode": args.execution_mode},

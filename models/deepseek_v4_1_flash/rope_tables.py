@@ -56,6 +56,12 @@ def prepare_forward_rope_tables(sequence_length: int) -> tuple[torch.Tensor, tor
     return torch.stack((base_cos, compressed_cos)), torch.stack((base_sin, compressed_sin))
 
 
+def prepare_decode_rope_tables(sequence_length: int) -> torch.Tensor:
+    """Build contiguous FP32 [cos | sin] rows for both decode RoPE profiles."""
+    cosine, sine = prepare_forward_rope_tables(sequence_length)
+    return torch.cat((cosine, sine), dim=-1)
+
+
 ROPE_ROWS_DYN = pl.dynamic("ROPE_ROWS_DYN")
 
 
