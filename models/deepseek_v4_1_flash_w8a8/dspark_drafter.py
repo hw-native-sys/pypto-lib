@@ -154,7 +154,7 @@ def draft_sublayer(
         )
     decode_tp_output_post(
         attention_output, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
-        x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input,
+        x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input, False,
     )
     return attention_hidden, attention_pre_mix
 
@@ -300,16 +300,17 @@ def l2_drafter(
                 recv_meta, recv_x, recv_weights, arrived, data_arrived,
                 routed_output, combine_arrived, ffn_input, ffn_owned, pre_mix, ffn_post, ffn_residual,
                 local_gate_inputs, local_gate_indices, local_gate_weights,
-                local_moe_tokens, rank, rank % TP_SIZE, layer + 1, ffn_reuse_deps, False, False, MOE_TOKENS,
-                route_payload, route_scales, source_mask, local_experts=N_LOCAL_EXPERTS, top_k=TOPK,
+                local_moe_tokens, rank, rank % TP_SIZE, layer + 1, ffn_reuse_deps, ffn_reuse_deps,
+                False, False, MOE_TOKENS, route_payload, route_scales, source_mask,
+                False, False, pl.const(0, pl.INDEX), local_experts=N_LOCAL_EXPERTS, top_k=TOPK,
             )
             prefill_ffn_restore(
                 attention_hidden, ffn_owned, ffn_post, ffn_residual,
                 ffn_window, ffn_arrived, x_mixed, x_hc,
                 rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, local_moe_tokens, layer + 1,
-                prefill=False,
+                prefill=False, local_b4=False,
             )
-    clear_moe_signals(x_hc, arrived, data_arrived, combine_arrived, anchor_indices=(0, 0, 0))
+    clear_moe_signals(x_hc, arrived, data_arrived, combine_arrived, (0, 0, 0), False)
     retire_prefill_signals(x_hc, output_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     retire_prefill_signals(x_hc, ffn_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     hc_head(x_hc, pre_mix, draft_hidden)

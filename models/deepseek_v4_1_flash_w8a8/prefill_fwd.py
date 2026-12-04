@@ -353,19 +353,19 @@ def _prefill_moe(
     norm_weight: pl.Tensor[[D], pl.BF16],
     gate_weight: pl.Tensor[[N_EXPERTS, D], pl.FP32],
     correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w1: pl.Tensor[[LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w1_scale: pl.Tensor[
         [LOCAL_EXPERTS * (1), MOE_INTER],
         pl.FP32,
         pl.ND,
     ],
-    routed_w2: pl.Tensor[[LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
+    routed_w2: pl.Tensor[[LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT],
     routed_w2_scale: pl.Tensor[
         [LOCAL_EXPERTS * (1), D],
         pl.FP32,
         pl.ND,
     ],
-    routed_w3: pl.Tensor[[LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w3: pl.Tensor[[LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w3_scale: pl.Tensor[
         [LOCAL_EXPERTS * (1), MOE_INTER],
         pl.FP32,
@@ -472,8 +472,9 @@ def _prefill_moe(
                 recv_meta, recv_x, recv_weights, arrived, data_arrived,
                 routed_output, combine_arrived, ffn_input, owned, round_next, post, residual,
                 local_gate_inputs, local_gate_indices, local_gate_weights,
-                active, ep_rank, ep_rank % TP_SIZE, epoch, completion, True, True, MOE_TOKENS,
-                local_payload, local_scales, pl.const(0, pl.INDEX), local_experts=LOCAL_EXPERTS, top_k=TOPK,
+                active, ep_rank, ep_rank % TP_SIZE, epoch, completion, completion, True, True, MOE_TOKENS,
+                local_payload, local_scales, pl.const(0, pl.INDEX), False, False, pl.const(0, pl.INDEX),
+                local_experts=LOCAL_EXPERTS, top_k=TOPK,
             )
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_counts") as counts_ready:
                 for counter in pl.range(3):
@@ -493,7 +494,7 @@ def _prefill_moe(
                 prefill_ffn_restore(
                     round_hidden, owned, post, residual, ffn_window, ffn_arrived,
                     round_mixed, round_output, ep_rank // TP_SIZE * TP_SIZE, ep_rank % TP_SIZE, active, epoch,
-                    prefill=True,
+                    prefill=True, local_b4=False,
                 )
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_round_complete") as completed:
                 hidden_anchor = pl.read(round_output, [0, 0, 0])
@@ -551,11 +552,11 @@ def l2_prefill_fwd(
     ffn_norm_weight: pl.Tensor[[N_LAYERS * D], pl.BF16],
     gate_weight: pl.Tensor[[N_LAYERS * N_EXPERTS, D], pl.FP32],
     correction_bias: pl.Tensor[[N_LAYERS * N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w1: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w1_scale: pl.Tensor[[N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
-    routed_w2: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
+    routed_w2: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT],
     routed_w2_scale: pl.Tensor[[N_LAYERS * (LOCAL_EXPERTS * (1)), D], pl.FP32],
-    routed_w3: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w3: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w3_scale: pl.Tensor[[N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
     shared_w13: pl.Tensor[[N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
     shared_w1_scale: pl.Tensor[[N_LAYERS * (1), MOE_INTER], pl.FP32],
@@ -745,11 +746,11 @@ def l2_prefill_fwd(
         layer_index_weights: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND] = index_weights_proj[index_source]
         layer_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.FP32] = pl.slice(gate_weight, [N_EXPERTS, D], [layer * N_EXPERTS, 0])
         layer_gate_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [layer * N_EXPERTS])
-        layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, MOE_INTER, D], pl.INT8] = pl.slice(routed_w1, [LOCAL_EXPERTS, MOE_INTER, D], [layer * LOCAL_EXPERTS, 0, 0])
+        layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT] = pl.slice(routed_w1, [LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], [layer * LOCAL_EXPERTS, 0, 0])
         layer_routed_w1_scale: pl.Tensor[[LOCAL_EXPERTS * (1), MOE_INTER], pl.FP32, pl.ND] = pl.slice(routed_w1_scale, [LOCAL_EXPERTS * (1), MOE_INTER], [layer * (LOCAL_EXPERTS * (1)), 0])
-        layer_routed_w2: pl.Tensor[[LOCAL_EXPERTS, D, MOE_INTER], pl.INT8] = pl.slice(routed_w2, [LOCAL_EXPERTS, D, MOE_INTER], [layer * LOCAL_EXPERTS, 0, 0])
+        layer_routed_w2: pl.Tensor[[LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT] = pl.slice(routed_w2, [LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], [layer * LOCAL_EXPERTS, 0, 0])
         layer_routed_w2_scale: pl.Tensor[[LOCAL_EXPERTS * (1), D], pl.FP32, pl.ND] = pl.slice(routed_w2_scale, [LOCAL_EXPERTS * (1), D], [layer * (LOCAL_EXPERTS * (1)), 0])
-        layer_routed_w3: pl.Tensor[[LOCAL_EXPERTS, MOE_INTER, D], pl.INT8] = pl.slice(routed_w3, [LOCAL_EXPERTS, MOE_INTER, D], [layer * LOCAL_EXPERTS, 0, 0])
+        layer_routed_w3: pl.Tensor[[LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT] = pl.slice(routed_w3, [LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], [layer * LOCAL_EXPERTS, 0, 0])
         layer_routed_w3_scale: pl.Tensor[[LOCAL_EXPERTS * (1), MOE_INTER], pl.FP32, pl.ND] = pl.slice(routed_w3_scale, [LOCAL_EXPERTS * (1), MOE_INTER], [layer * (LOCAL_EXPERTS * (1)), 0])
         if layer == 20:
             with pl.scope():
@@ -876,7 +877,7 @@ def l2_prefill_fwd(
     gather_rows(source_hidden, identity_rows, output_hidden, gather_ready, D)
     gather_rows(final_pre, identity_rows, pre_mix_out, gather_ready, HIDDEN_TILE)
     retire_prefill_signals(x_hc_out, ffn_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
-    clear_moe_signals(x_hc_out, arrived, data_arrived, combine_arrived, anchor_indices=(0, 0, 0))
+    clear_moe_signals(x_hc_out, arrived, data_arrived, combine_arrived, (0, 0, 0), False)
     retire_prefill_signals(x_hc_out, attention_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     final_logits, final_sampled_ids = prefill_final_output(
         final_hidden, final_pre, final_norm_weight, lm_head_weight,
@@ -927,11 +928,11 @@ def l3_prefill_fwd(
     ffn_norm_weight: pl.Tensor[[RANKS, N_LAYERS * D], pl.BF16],
     gate_weight: pl.Tensor[[RANKS, N_LAYERS * N_EXPERTS, D], pl.FP32],
     correction_bias: pl.Tensor[[RANKS, N_LAYERS * N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w1: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w1_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
-    routed_w2: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
+    routed_w2: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT],
     routed_w2_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), D], pl.FP32],
-    routed_w3: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w3: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w3_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
     shared_w13: pl.Tensor[[RANKS, N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
     shared_w1_scale: pl.Tensor[[RANKS, N_LAYERS * (1), MOE_INTER], pl.FP32],

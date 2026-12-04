@@ -811,8 +811,8 @@ def _attention_tile(
         swap_tmp = pl.create_tile([1, heads * 64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
         swapped = pl.tile.gather(pl.reshape(tail, [1, heads * 64]), swap, swap_tmp)
         coeff_tmp = pl.create_tile([1, 64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-        cos = pl.tile.gather(pl.load(rope_cos, [0, 0], [1, 32]), pair_index, coeff_tmp)
-        sin = pl.mul(pl.tile.gather(pl.load(rope_sin, [0, 0], [1, 32]), pair_index, coeff_tmp), sign)
+        cos = pl.tile.gather(pl.load(rope_cos, [index_row, 0], [1, 32]), pair_index, coeff_tmp)
+        sin = pl.mul(pl.tile.gather(pl.load(rope_sin, [index_row, 0], [1, 32]), pair_index, coeff_tmp), sign)
         direct = pl.col_expand_mul(tail, cos)
         cross = pl.col_expand_mul(pl.reshape(swapped, [heads, 64]), sin)
         rotated = pl.cast(pl.add(direct, cross), pl.BF16, mode="rint")
@@ -1947,9 +1947,29 @@ def attend_decode_selected(
     rope_cos: pl.Tensor[[T_DYN, 32], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, 32], pl.FP32],
 ):
-    """Apply inverse RoPE during the final write of single-token sparse attention."""
-    if num_tokens == 1:
-        tokens = pl.tensor.dim(query, 0)
+    """Fuse inverse RoPE for one row or a full TP1 two-row tile."""
+    tokens = pl.tensor.dim(query, 0)
+    if TP_SIZE == 1 and num_tokens == 2 and tokens == 2:
+        cache_rows = pl.tensor.dim(selected, 0) * SELECTED_KEYS
+        qflat = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
+        kflat = pl.reshape(selected, [cache_rows, HEAD_DIM])
+        oflat = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
+        sink_row = pl.reshape(sink, [1, LOCAL_H])
+        head_tiles = LOCAL_H // HEAD_TILE
+        tasks = 2 * head_tiles
+        workers = pl.min(pl.min(tasks, worker_limit), pl.system.available_cluster_count())
+        with pl.spmd(workers, name_hint="sparse_online_two_row_rope", deps=[selected_ready],
+                     optimizations=[pl.cross_core_slot(slot_num=1)]) as attended:
+            worker = pl.tile.get_block_idx()
+            for block in pl.range(worker, tasks, workers):
+                row = block // head_tiles
+                head = block % head_tiles * HEAD_TILE
+                _attention_tile(
+                    qflat, kflat, indices, sink_row, oflat, row * LOCAL_H + head,
+                    row * SELECTED_KEYS, row, head, HEAD_TILE, SELECTED_KEYS,
+                    key_tile, False, rope_cos, rope_sin, True,
+                )
+    elif num_tokens == 1:
         cache_rows = pl.tensor.dim(selected, 0) * SELECTED_KEYS
         qflat = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
         kflat = pl.reshape(selected, [cache_rows, HEAD_DIM])

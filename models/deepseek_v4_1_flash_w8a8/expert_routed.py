@@ -532,6 +532,14 @@ def expert_routed_compute(
     return output
 
 
+if PACKED_ROUTED_WEIGHTS:
+    from legacy_nz_routed import expert_routed_compute as _scatter_routed_compute
+else:
+    _scatter_routed_compute = expert_routed_compute
+
+
+
+
 @pl.jit.inline(auto_scope=False)
 def expert_routed_scatter(
     recv_x: pl.Tensor,
@@ -550,6 +558,10 @@ def expert_routed_scatter(
     prefill: pl.constexpr,
     routes_per_source: pl.constexpr,
     recv_capacity: pl.constexpr,
+    combine_arrived: pld.DistributedTensor,
+    my_rank: pl.Scalar[pl.INT32],
+    moe_epoch: pl.Scalar[pl.INT32],
+    route_signals: pl.Scalar[pl.BOOL],
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
     """Compute compact INT8 expert rows and return weighted outputs to their owners."""
@@ -568,7 +580,7 @@ def expert_routed_scatter(
             output = pl.create_tensor([padded_count, D], dtype=pl.BF16)
             scale2 = pl.slice(routed_w2_scale, [1, D], [expert, 0])
             route_weights = pl.slice(recv_weights, [1, padded_count], [0, offset])
-            expert_routed_compute(
+            _scatter_routed_compute(
                 source, source_scale, route_weights,
                 routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
                 output, count, prefill,
@@ -584,6 +596,14 @@ def expert_routed_scatter(
                         dst=routed_output, peer=source_rank, src=output,
                         dst_offsets=[route, 0], src_offsets=[row, 0], shape=[1, D],
                     )
+                    if not prefill and TP_SIZE == 1:
+                        # The gate selects each expert at most once per input
+                        # row. This path has one input row per source rank.
+                        if route_signals and source_rank != my_rank:
+                            pld.system.notify(
+                                target=combine_arrived, peer=source_rank,
+                                offsets=[my_rank, expert, 0], value=moe_epoch, op=pld.NotifyOp.Set,
+                            )
             completion[expert] = returned
     return pl.system.task_dummy(deps=[completion])
 

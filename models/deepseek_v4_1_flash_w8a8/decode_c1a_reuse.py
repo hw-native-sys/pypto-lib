@@ -94,6 +94,7 @@ def make_decode_reuse(gather_name, *, return_pre):
         attention_epoch: pl.Scalar[pl.INT32],
         selected: pl.Tensor[[LOCAL_T_DYN, 640, HEAD_DIM], pl.BF16],
         indices: pl.Tensor[[LOCAL_T_DYN, 640], pl.INT32],
+        local_b4: pl.Scalar[pl.BOOL] = False,
     ):
         tokens = pl.tensor.dim(x_hc, 0)
         post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
@@ -132,7 +133,7 @@ def make_decode_reuse(gather_name, *, return_pre):
         )
         decode_tp_output_post(
             attn_out, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
-            x_hc, post_mix, residual_mix, next_pre_mix, output, ffn_input,
+            x_hc, post_mix, residual_mix, next_pre_mix, output, ffn_input, local_b4,
         )
         if return_pre:
             return output, next_pre_mix

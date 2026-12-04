@@ -73,6 +73,7 @@ def decode_swa(
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    local_b4: pl.Scalar[pl.BOOL] = False,
 ):
     """Run one SWA attention sublayer and emit the staggered mix for the next sublayer."""
     tokens = pl.tensor.dim(x_hc, 0)
@@ -101,10 +102,10 @@ def decode_swa(
     )
     if num_tokens > 0:
         decode_swa_o_proj_ordered(
-            attended, swa_wo_a, swa_wo_b, rope_cos, rope_sin, attention_output, num_tokens,
+            attended, swa_wo_a, swa_wo_b, rope_cos, rope_sin, attention_output, num_tokens, local_b4,
         )
     decode_tp_output_post(
         attention_output, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
-        x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input,
+        x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input, local_b4,
     )
     return attention_hidden, attention_pre_mix

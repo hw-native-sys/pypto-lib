@@ -489,6 +489,9 @@ def _finish_decode_q(
             256, False, 16, rope_cos, rope_sin, True,
             ROPE_DIM, HEAD_DIM - ROPE_DIM - Q_B_N_TILE, 1,
         )
+    elif TP_SIZE == 1 and num_tokens == 2 and HEAD_DIM == 512 and ROPE_DIM == 64:
+        project_qb_two_rows(qb_payload, qb_scales, wq_b, wq_b_scale, query,
+                            rope_cos, rope_sin, Q_LORA, LOCAL_H)
     elif num_tokens > 16:
         gemm_int8_tiled_nz(
             qb_payload, qb_scales, wq_b, wq_b_scale, query, num_tokens,
