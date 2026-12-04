@@ -164,9 +164,8 @@ def golden_weight_views(tensors):
             for name, value in tensors.items()}
 
 
-def _moe_block_m(ep, tokens, topk, local_experts):
-    """Choose the expert M tile shared by the native kernel and symmetric workspace."""
-    # Smaller blocks distribute two- and four-expert drafter workloads across the Cube cores.
+def _moe_routed_m_tile(ep, tokens, topk, local_experts):
+    """Choose the logical routed M-block split within 256-row physical blocks."""
     return 128 if (ep, tokens, topk) == (8, 384, 3) and local_experts in (2, 4) else 256
 
 
@@ -181,6 +180,9 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
         raise ValueError("TopK/expert count is outside the model contract")
     offset = 0
 
+    def ceil_div(value, divisor):
+        return (value + divisor - 1) // divisor
+
     def align(value, multiple):
         return (value + multiple - 1) // multiple * multiple
 
@@ -191,31 +193,35 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
 
     def fp8(rows, columns):
         allocate(rows * columns, 1, 512)
-        allocate(rows * ((columns + 63) // 64), 2, 512)
+        allocate(rows * ceil_div(columns, 64), 2, 512)
 
-    block_m = _moe_block_m(ep, tokens, topk, local_experts)
-    max_blocks = (ep * tokens * topk + block_m - 1) // block_m + local_experts
-    ring_blocks = min(max_blocks, 128 if hidden // 256 <= 16 else 32)
-    shared_blocks = (tokens + block_m - 1) // block_m
-    counters = shared_blocks + max_blocks
-    full_rows, ring_rows = max_blocks * block_m, ring_blocks * block_m
-    src_indices = experts * tokens * topk
-    allocate(3, 4, 512)  # sync.grid_sync_count
-    allocate(2, 16, 512)  # sync.rank_barriers
-    allocate(32 * experts, 4, 512)  # metadata.worker_expert_count
-    allocate(experts, 4)  # metadata.total_expert_count
-    allocate(ep, 128)  # metadata.combine_ready_prefix
-    allocate(experts, 4)  # metadata.expert_recv_count
-    allocate(local_experts, 512)  # metadata.expert_recv_count_sum
-    allocate(1, 4, 128)  # metadata.num_m_blocks_certificate
-    allocate(src_indices, 8, 512)  # metadata.src_token_metadata
-    allocate(src_indices, 4, 512)  # metadata.staged_token_topk_idx
-    fp8(tokens, hidden)  # input.acts
-    allocate(tokens * topk, 8, 512)  # input.topk_idx
-    allocate(tokens * topk, 4, 512)  # input.topk_weights
-    allocate(4 * counters, 128)  # progress.blocks
+    block_m = 256
+    routed_m_tile = _moe_routed_m_tile(ep, tokens, topk, local_experts)
+    max_m_blocks = ceil_div(ep * tokens * topk, routed_m_tile) + local_experts
+    shared_m_blocks = ceil_div(tokens, block_m)
+    max_progress_blocks = shared_m_blocks + max_m_blocks
+    compute_blocks = 1 + ceil_div(32, hidden // 256) + ceil_div(96, intermediate // 128)
+    ring_blocks = min(max_m_blocks, align(compute_blocks + 32, 16))
+    full_rows, ring_rows = max_m_blocks * block_m, ring_blocks * block_m
+    src_slots_per_expert = align(tokens * topk, 16)
+    src_indices = experts * src_slots_per_expert
+    src_m_end_gm_stride = align(align(ep, 8), 32)
+    recv_count_rank_stride = align(local_experts, 32)
+
+    allocate(1, 128)  # dispatch_epoch
+    allocate(1, 128)  # retired
+    allocate(4, 128)  # partial_barriers
+    allocate(ep, 128)  # combine_ready_prefix
+    allocate(ep * recv_count_rank_stride, 4, 128)  # expert_recv_count
+    allocate(1, 4, 128)  # routed_m_block_count
+    allocate(16 * max_progress_blocks, 128)  # progress.blocks
     allocate(32, 128)  # progress.num_issued_gemms
     allocate(32, 128)  # progress.metadata_ready
+    allocate(local_experts * src_m_end_gm_stride, 4, 512)  # expert_src_m_end
+    allocate(local_experts, 128)  # expert_src_m_stride
+    allocate(src_indices, 8, 512)  # src_token_metadata
+    allocate(src_indices, 4, 512)  # expert_token_topk_idx
+    fp8(tokens, hidden)  # input.acts
     fp8(ring_rows, hidden)  # routed.l1_acts
     allocate(full_rows, 4, 512)  # routed.topk_weights
     allocate(full_rows, 4, 512)  # routed.src_metadata
@@ -223,7 +229,7 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
     allocate(ring_rows * hidden, 2, 512)  # routed.output
     allocate((topk + 1) * tokens * hidden, 2, 512)  # combine_input
     fp8(align(tokens, block_m), intermediate)  # shared_l2_acts
-    allocate(tokens * topk, 4, 512)  # route_m_blocks
+    allocate(tokens * topk, 4, 512)  # token_dst_metadata
     return align(offset, 2 * 1024 * 1024)
 
 
@@ -233,10 +239,11 @@ def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, 
         raise ValueError("unsupported token capacity for packed routed weights")
     kernels = Path(__file__).parent / "kernels"
     values = dict(MOE_EP=EP_WORLD_SIZE, MOE_EXPERTS=local_experts, MOE_TOKENS=MOE_TOKENS,
-                  MOE_BLOCK_M=_moe_block_m(EP_WORLD_SIZE, MOE_TOKENS, topk, local_experts),
                   MOE_TOPK=topk, MOE_HIDDEN=D, MOE_INTER=MOE_INTER, MOE_PACKED_ROUTED_WEIGHTS=int(packed_routed_weights))
-    if entry == "publish":
+    if entry in ("publish", "decode_publish"):
         values["MOE_PUBLISH_ONLY"] = 1
+        if entry == "decode_publish":
+            values["MOE_HC_POST"] = 1
     elif entry in ("prepared", "decode"):
         values["MOE_INPUT_PREPARED"] = 1
         if entry == "decode":
@@ -264,7 +271,7 @@ def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, 
             path = (base / relative).resolve()
             if path.is_dir() and path not in include_dirs:
                 include_dirs.append(path)
-    if entry == "publish":
+    if entry in ("publish", "decode_publish"):
         return pl.jit.extern(core_type="aiv", source=wrapper, include_dirs=tuple(include_dirs))
     return pl.jit.extern(core_type="mixed", aic_source=wrapper, aiv_source=wrapper,
                          dual_aiv_dispatch=True, include_dirs=tuple(include_dirs))
@@ -283,24 +290,36 @@ def _specialize_moe_input(local_experts, topk, packed_routed_weights):
 
 
 @lru_cache(maxsize=None)
+def _specialize_decode_moe_input(local_experts, topk, packed_routed_weights):
+    @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry="decode_publish")
+    def _publish_decode_moe_input(
+        normalized: pl.Tensor, workspace: pl.InOut[pld.DistributedTensor],
+        active_tokens: pl.Scalar[pl.INT32],
+    ) -> pld.DistributedTensor:
+        return workspace
+
+    return _publish_decode_moe_input
+
+
+@lru_cache(maxsize=None)
 def specialize_decode_mega_moe(local_experts, topk, packed_routed_weights=False):
     """Bind decode input publication and the expert kernel that writes the next HC state."""
     @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry="decode")
     def _fused_experts_hc_post(
-        indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
+        indices: pl.Tensor, weights: pl.Tensor,
         w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
         w2: pl.Tensor, w2_scale: pl.Tensor,
         shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
         shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
         shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-        output: pl.Out[pl.Tensor], workspace: pl.InOut[pld.DistributedTensor],
+        workspace: pl.InOut[pld.DistributedTensor],
         active_tokens: pl.Scalar[pl.INT32],
         residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
         next_hidden: pl.Out[pl.Tensor],
-    ) -> tuple[pl.Tensor, pld.DistributedTensor, pl.Tensor]:
-        return output, workspace, next_hidden
+    ) -> tuple[pld.DistributedTensor, pl.Tensor]:
+        return workspace, next_hidden
 
-    publish_input = _specialize_moe_input(local_experts, topk, packed_routed_weights)
+    publish_input = _specialize_decode_moe_input(local_experts, topk, packed_routed_weights)
     return publish_input, _fused_experts_hc_post
 
 

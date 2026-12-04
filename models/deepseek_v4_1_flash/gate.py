@@ -288,20 +288,20 @@ def _gate_select_routes(
     capacity: pl.constexpr,
     bulk: pl.constexpr,
     clear_tail: pl.constexpr,
+    reserve_quant_workers: pl.constexpr,
 ):
     """Apply sqrt-softplus and bias, select routes, and optionally clear inactive rows."""
     blocks = (active_tokens + GATE_T_TILE - 1) // GATE_T_TILE
+    aiv_cap = pl.system.available_aiv_count()
     padded_rows = ((capacity + GATE_M_TILE - 1) // GATE_M_TILE) * GATE_M_TILE
-    if padded_rows == 384 and columns == 32:
-        workers = pl.max(1, pl.min(blocks, pl.min(40, pl.system.available_aiv_count())))
-    elif columns == 128:
-        workers = pl.max(1, pl.min(blocks, 64))
-    elif bulk:
-        workers = pl.max(1, pl.min(blocks, pl.system.available_aiv_count()))
-    elif capacity > 80:
-        workers = pl.max(1, pl.min(blocks, 24))
+    if bulk:
+        workers = pl.max(1, pl.min(blocks, aiv_cap))
+    elif not reserve_quant_workers or columns == 128 or capacity <= 80:
+        workers = pl.max(1, pl.min(blocks, pl.min(64, aiv_cap)))
+    elif padded_rows == 384 and columns == 32:
+        workers = pl.max(1, pl.min(blocks, pl.min(40, aiv_cap)))
     else:
-        workers = pl.max(1, pl.min(blocks, 64))
+        workers = pl.max(1, pl.min(blocks, pl.min(24, aiv_cap)))
     with pl.spmd(workers, name_hint="gate_select"):
         indices, weights = _gate_select_routes_block(
             raw_scores, gate_bias, indices, weights, active_tokens, topk, columns, experts, clear_tail,
@@ -448,6 +448,34 @@ def quantize_expert_input(
     return x_norm_mx, x_norm_scale
 
 
+def _decode_gate_tile(capacity: int, n_experts: int) -> tuple[int, int, int]:
+    """Choose fractal-aligned single-wave (m_tile, n_tile, k_tile) for router GEMM."""
+    padded_rows = ((capacity + GATE_M_TILE - 1) // GATE_M_TILE) * GATE_M_TILE
+    expert_fractals = (n_experts + 15) // 16
+    candidates = (
+        (16, 16),
+        (32, 16),
+        (48, 16),
+        (16, 32),
+        (32, 32),
+        (16, 64),
+        (48, 32),
+        (64, 64),
+    )
+    m_tile = GATE_M_TILE
+    n_tile = GATE_N_TILE if expert_fractals % 2 == 0 else GATE_M_TILE
+    for cand_m, cand_n in candidates:
+        if (
+            padded_rows % cand_m == 0
+            and expert_fractals % (cand_n // 16) == 0
+            and (padded_rows // cand_m) * (expert_fractals // (cand_n // 16)) <= 32
+        ):
+            m_tile, n_tile = cand_m, cand_n
+            break
+    k_tile = 256 if (m_tile > 32 or n_tile > 32) else (512 if (m_tile > 16 or n_tile > 16) else 1024)
+    return m_tile, n_tile, k_tile
+
+
 @pl.jit.inline(auto_scope=False)
 def _gate_project_tile(
     x: pl.Tensor,
@@ -458,21 +486,25 @@ def _gate_project_tile(
     k_tile: pl.constexpr,
     m_tile: pl.constexpr,
     weight_cache: pl.constexpr,
+    dynamic_rows: pl.constexpr,
 ):
     """Project one row group onto a contiguous expert panel."""
     width = pl.tensor.dim(x, 1)
     valid = pl.min(columns, pl.tensor.dim(gate_w, 0) - column)
-    if m_tile == GATE_M_TILE:
-        acc = pl.create_tile([m_tile, columns], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-    else:
+    if dynamic_rows:
         acc = pl.create_tile([m_tile, columns], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
+    else:
+        acc = pl.create_tile([m_tile, columns], dtype=pl.FP32, target_memory=pl.Mem.Acc)
     valid_rows = pl.min(m_tile, pl.tensor.dim(x, 0) - row)
     for k0 in pl.pipeline(0, width, k_tile, stage=2):
-        if m_tile == GATE_M_TILE:
-            left = pl.load(x, [row, k0], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-        else:
+        if dynamic_rows:
             left = pl.load(x, [row, k0], [m_tile, k_tile], valid_shape=[valid_rows, k_tile], target_memory=pl.Mem.Mat)
-        right = pl.load(gate_w, [column, k0], [columns, k_tile], valid_shape=[valid, k_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
+        else:
+            left = pl.load(x, [row, k0], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+        right = pl.load(
+            gate_w, [column, k0], [columns, k_tile], valid_shape=[valid, k_tile],
+            target_memory=pl.Mem.Mat, cache=weight_cache,
+        )
         right = pl.tile.transpose_view(right)
         acc = pl.tile.matmul_acc(acc, left, right, init_cond=k0 == 0)
     return acc
@@ -480,9 +512,16 @@ def _gate_project_tile(
 
 @pl.jit.inline(auto_scope=False)
 def _gate_project(
-    xg_buf: pl.Tensor, gate_w: pl.Tensor, active_tokens: pl.Scalar[pl.INDEX],
-    n_experts: pl.constexpr, n_tile: pl.constexpr, k_tile: pl.constexpr, m_tile: pl.constexpr,
-    capacity: pl.constexpr, weight_cache: pl.constexpr,
+    xg_buf: pl.Tensor,
+    gate_w: pl.Tensor,
+    active_tokens: pl.Scalar[pl.INDEX],
+    n_experts: pl.constexpr,
+    n_tile: pl.constexpr,
+    k_tile: pl.constexpr,
+    m_tile: pl.constexpr,
+    capacity: pl.constexpr,
+    weight_cache: pl.constexpr,
+    dynamic_rows: pl.constexpr,
 ):
     """Project the active token rows onto the router experts."""
     padded_rows = ((capacity + GATE_M_TILE - 1) // GATE_M_TILE) * GATE_M_TILE
@@ -496,12 +535,12 @@ def _gate_project(
         for block in pl.range(worker, tasks, pl.tile.get_block_num()):
             row = block // column_tiles * m_tile
             col = block % column_tiles * n_tile
-            acc = _gate_project_tile(xg_buf, gate_w, row, col, n_tile, k_tile, m_tile, weight_cache)
-            if m_tile == GATE_M_TILE:
-                pl.store(acc, [row, col], logits)
-            else:
+            acc = _gate_project_tile(xg_buf, gate_w, row, col, n_tile, k_tile, m_tile, weight_cache, dynamic_rows)
+            if dynamic_rows:
                 rows = pl.min(m_tile, padded_rows - row)
                 pl.store(pl.set_validshape(acc, rows, n_tile), [row, col], logits)
+            else:
+                pl.store(acc, [row, col], logits)
     return logits
 
 
@@ -516,6 +555,7 @@ def _gate_project_and_select_routes(
     topk: pl.constexpr,
     n_experts: pl.constexpr,
     clear_tail: pl.constexpr,
+    weight_cache: pl.constexpr,
 ):
     """Project 128 experts per panel and merge three panel prefixes inside each row worker."""
     row_tiles = (active_tokens + GATE_M_TILE - 1) // GATE_M_TILE
@@ -529,7 +569,7 @@ def _gate_project_and_select_routes(
             scores = pl.create_tile([GATE_M_TILE, 384], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             for panel in pl.range(3):
                 col = panel * 128
-                acc = _gate_project_tile(xg_buf, gate_w, row, col, 128, 256, GATE_M_TILE, pl.CachePolicy.NOT_ALLOC_KEEP)
+                acc = _gate_project_tile(xg_buf, gate_w, row, col, 128, 256, GATE_M_TILE, weight_cache, False)
                 raw = pl.tile.move(acc, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box)
                 raw = pl.tile.move(raw, target_memory=pl.Mem.Vec)
                 raw = pl.set_validshape(pl.tile.fillpad(raw), GATE_M_TILE, 128)
@@ -554,7 +594,7 @@ def _gate_project_and_select_routes(
 
 
 @pl.jit.inline
-def route_tokens(
+def _route_tokens(
     xg_buf: pl.Tensor,
     gate_w: pl.Tensor,
     gate_bias: pl.Tensor,
@@ -565,6 +605,7 @@ def route_tokens(
     topk: pl.constexpr,
     capacity: pl.constexpr,
     fused_prefill: pl.constexpr,
+    reserve_quant_workers: pl.constexpr,
 ):
     """Select gate tiles and write routes for the consumer's active rows."""
     padded_rows = ((capacity + GATE_M_TILE - 1) // GATE_M_TILE) * GATE_M_TILE
@@ -579,36 +620,62 @@ def route_tokens(
             xg_buf, gate_w, active_tokens, n_experts,
             384 if capacity >= GATE_BULK_MIN_ROWS else 192,
             GATE_BULK_K_TILE, 128 if capacity >= GATE_BULK_MIN_ROWS else 64,
-            capacity, pl.CachePolicy.NORMAL_LAST_VICTIM,
+            capacity, pl.CachePolicy.NORMAL_LAST_VICTIM, True,
         )
         indices, weights = _gate_select_routes(
-            bulk_logits, bias, indices, weights, active_tokens, topk, 384, n_experts, capacity, True, False,
+            bulk_logits, bias, indices, weights, active_tokens, topk, 384, n_experts, capacity, True, False, False,
         )
     elif fused_prefill and n_experts > 256 and capacity >= GATE_BULK_MIN_ROWS and active_tokens <= GATE_REPLAY_MAX_ROWS:
         replay_logits = _gate_project(
             xg_buf, gate_w, active_tokens, n_experts, GATE_REPLAY_N_TILE, GATE_BULK_K_TILE, GATE_REPLAY_M_TILE,
-            capacity, pl.CachePolicy.NORMAL_LAST_VICTIM,
+            capacity, pl.CachePolicy.NORMAL_LAST_VICTIM, True,
         )
         indices, weights = _gate_select_routes(
-            replay_logits, bias, indices, weights, active_tokens, topk, 384, n_experts, capacity, True, False,
+            replay_logits, bias, indices, weights, active_tokens, topk, 384, n_experts, capacity, True, False, False,
         )
     elif n_experts > 256 and padded_rows >= 256:
         _gate_project_and_select_routes(
             xg_buf, gate_w, bias, indices, weights, active_tokens, topk, n_experts, not fused_prefill,
+            pl.CachePolicy.NOT_ALLOC_KEEP if fused_prefill else (
+                pl.CachePolicy.DEFAULT if capacity > 80 else pl.CachePolicy.NOT_ALLOC_KEEP
+            ),
         )
     else:
-        # Use 16 expert columns when all projection tiles fit in one A5 wave.
         default_logits = _gate_project(
             xg_buf, gate_w, active_tokens, n_experts,
-            16 if ((capacity + GATE_M_TILE - 1) // GATE_M_TILE) * ((n_experts + 15) // 16) <= 32 else GATE_N_TILE,
-            1024, GATE_M_TILE, capacity, pl.CachePolicy.NOT_ALLOC_KEEP,
+            _decode_gate_tile(capacity, n_experts)[1],
+            _decode_gate_tile(capacity, n_experts)[2],
+            _decode_gate_tile(capacity, n_experts)[0],
+            capacity,
+            pl.CachePolicy.DEFAULT if capacity > 80 else pl.CachePolicy.NOT_ALLOC_KEEP,
+            False,
         )
         indices, weights = _gate_select_routes(
             default_logits, bias, indices, weights, active_tokens, topk,
             32 if n_experts <= 32 else ((n_experts + 127) // 128) * 128,
-            n_experts, capacity, False, not fused_prefill,
+            n_experts, capacity, False, not fused_prefill, reserve_quant_workers,
         )
     return weights
+
+
+@pl.jit.inline
+def route_tokens(
+    xg_buf: pl.Tensor,
+    gate_w: pl.Tensor,
+    gate_bias: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    indices: pl.Tensor,
+    weights: pl.Tensor,
+    n_experts: pl.constexpr,
+    topk: pl.constexpr,
+    capacity: pl.constexpr,
+    fused_prefill: pl.constexpr,
+):
+    """Select gate tiles and write routes for the consumer's active rows."""
+    return _route_tokens(
+        xg_buf, gate_w, gate_bias, num_tokens, indices, weights,
+        n_experts, topk, capacity, fused_prefill, False,
+    )
 
 
 @pl.jit.inline
@@ -625,7 +692,10 @@ def gate(
     topk: pl.constexpr = TOPK,
 ):
     quantize_expert_input(xg_buf, x_norm_mx, x_norm_scale)
-    return route_tokens(xg_buf, gate_w, gate_bias, num_tokens, indices, weights, n_experts, topk, T, False)
+    return _route_tokens(
+        xg_buf, gate_w, gate_bias, num_tokens, indices, weights,
+        n_experts, topk, T, False, True,
+    )
 
 
 def _gate_validation_entry(experts):
