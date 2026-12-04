@@ -229,7 +229,11 @@ def csa_compact_caches(
     main_rows = pl.create_tensor([cache_pages, BLOCK_SIZE, 1, HEAD], dtype=pl.BF16)
     index_rows = pl.create_tensor([cache_pages, BLOCK_SIZE, 1, INDEX_HEAD], dtype=pl.INT8)
     index_scales = pl.create_tensor([cache_pages, BLOCK_SIZE, 1, 1], dtype=pl.FP32)
-    compressor_ratio4(local_x, starts, checkpoints, main_scratch, main_table, wkv, wgate, ape, norm, local_cos, local_sin, main_rows, positions, private_cache_slots, private_state_slots)
+    compressor_ratio4(
+        local_x, starts, checkpoints, main_table, wkv, wgate, ape, norm, local_cos, local_sin, positions,
+        private_cache_slots, private_state_slots,
+        main_scratch, main_rows,
+    )
     index_done = pl.array.create(1, pl.TASK_ID)
     prefill_indexer_compressor(local_x, starts, checkpoints, index_scratch, index_table, iwkv, iwgate, iape, inorm, local_cos, local_sin, hadamard, index_rows, index_scales, positions, private_cache_slots, private_state_slots, index_done)
     main_flat = pl.reshape(main_rows, [local // C4, HEAD])

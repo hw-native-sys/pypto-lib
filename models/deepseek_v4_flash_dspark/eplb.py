@@ -203,12 +203,6 @@ def _make_eplb_transfer_layer(*, ranks: int, local_slots: int, hidden_size: int,
 
     @pl.jit
     def eplb_transfer_layer(
-        w1: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
-        w1_scale: pl.InOut[pl.Tensor[[C, I], pl.FP32]],
-        w3: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
-        w3_scale: pl.InOut[pl.Tensor[[C, I], pl.FP32]],
-        w2: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
-        w2_scale: pl.InOut[pl.Tensor[[C, D], pl.FP32]],
         sources: pl.Tensor[[R, C, 2], pl.INT32],
         changed: pl.Tensor[[R, C], pl.INT32],
         receive_w1: pld.DistributedTensor[[C, W], pl.INT8],
@@ -219,6 +213,12 @@ def _make_eplb_transfer_layer(*, ranks: int, local_slots: int, hidden_size: int,
         receive_w2_scale: pld.DistributedTensor[[C, D], pl.FP32],
         sources_done: pld.DistributedTensor[[R, 1], pl.INT32],
         installed: pld.DistributedTensor[[R, 1], pl.INT32],
+        w1: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
+        w1_scale: pl.InOut[pl.Tensor[[C, I], pl.FP32]],
+        w3: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
+        w3_scale: pl.InOut[pl.Tensor[[C, I], pl.FP32]],
+        w2: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
+        w2_scale: pl.InOut[pl.Tensor[[C, D], pl.FP32]],
         my_rank: pl.Scalar[pl.INT32],
         epoch: pl.Scalar[pl.INT32],
     ):
@@ -314,14 +314,14 @@ def make_eplb_transfer(*, ranks: int, local_slots: int, hidden_size: int, interm
 
     @pl.jit.host
     def l3_eplb_transfer_layer(
+        sources: pl.Tensor[[R, R, C, 2], pl.INT32],
+        changed: pl.Tensor[[R, R, C], pl.INT32],
         w1: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w1_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
         w3: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w3_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
         w2: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w2_scale: pl.InOut[pl.Tensor[[R, C, D], pl.FP32]],
-        sources: pl.Tensor[[R, R, C, 2], pl.INT32],
-        changed: pl.Tensor[[R, R, C], pl.INT32],
         epoch: pl.Scalar[pl.INT32],
     ):
         """EPLB HOST ABI v1: six-tensor migration and completion epochs."""
@@ -343,10 +343,10 @@ def make_eplb_transfer(*, ranks: int, local_slots: int, hidden_size: int, interm
             sources_done = pld.window(sources_done_buf, [R, 1], dtype=pl.INT32)
             installed = pld.window(installed_buf, [R, 1], dtype=pl.INT32)
             eplb_transfer_layer(
-                w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
                 sources[rank], changed[rank],
                 receive_w1, receive_w1_scale, receive_w3, receive_w3_scale, receive_w2, receive_w2_scale,
                 sources_done, installed,
+                w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
                 rank, epoch, device=rank,
             )
         return w1, w1_scale, w3, w3_scale, w2, w2_scale
@@ -373,14 +373,14 @@ def make_eplb_transfer_rounds(*, rounds: int, ranks: int, local_slots: int,
 
     @pl.jit.host
     def l3_eplb_transfer_rounds(
+        sources: pl.Tensor[[R, rounds, R, C, 2], pl.INT32],
+        changed: pl.Tensor[[R, rounds, R, C], pl.INT32],
         w1: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w1_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
         w3: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w3_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
         w2: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w2_scale: pl.InOut[pl.Tensor[[R, C, D], pl.FP32]],
-        sources: pl.Tensor[[R, rounds, R, C, 2], pl.INT32],
-        changed: pl.Tensor[[R, rounds, R, C], pl.INT32],
         epoch0: pl.Scalar[pl.INT32],
     ):
         receive_w1_buf = pld.alloc_window_buffer([C, W], dtype=pl.INT8)
@@ -403,10 +403,10 @@ def make_eplb_transfer_rounds(*, rounds: int, ranks: int, local_slots: int,
                 sources_done = pld.window(sources_done_buf, [R, 1], dtype=pl.INT32)
                 installed = pld.window(installed_buf, [R, 1], dtype=pl.INT32)
                 eplb_transfer_layer(
-                    w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
                     sources[rank, round_idx], changed[rank, round_idx],
                     receive_w1, receive_w1_scale, receive_w3, receive_w3_scale, receive_w2, receive_w2_scale,
                     sources_done, installed,
+                    w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
                     rank, epoch, device=rank,
                 )
         return w1, w1_scale, w3, w3_scale, w2, w2_scale
@@ -593,14 +593,14 @@ def build_transfer_specs(*, ranks: int, local_slots: int, hidden_size: int,
     sources = plan_sources.unsqueeze(1).repeat(1, R, 1, 1, 1).permute(1, 0, 2, 3, 4).contiguous()
 
     return [
+        TensorSpec("sources", [R, rounds, R, C, 2], torch.int32, init_value=lambda: sources),
+        TensorSpec("changed", [R, rounds, R, C], torch.int32, init_value=lambda: changed),
         TensorSpec("w1", [R, C, W], torch.int8, init_value=lambda: w1),
         TensorSpec("w1_scale", [R, C, I], torch.float32, init_value=lambda: w1_scale),
         TensorSpec("w3", [R, C, W], torch.int8, init_value=lambda: w3),
         TensorSpec("w3_scale", [R, C, I], torch.float32, init_value=lambda: w3_scale),
         TensorSpec("w2", [R, C, W], torch.int8, init_value=lambda: w2),
         TensorSpec("w2_scale", [R, C, D], torch.float32, init_value=lambda: w2_scale),
-        TensorSpec("sources", [R, rounds, R, C, 2], torch.int32, init_value=lambda: sources),
-        TensorSpec("changed", [R, rounds, R, C], torch.int32, init_value=lambda: changed),
         ScalarSpec("epoch0", torch.int32, 1),
     ]
 

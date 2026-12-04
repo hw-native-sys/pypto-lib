@@ -32,6 +32,12 @@ from config import (
 )
 
 
+def ordered_specs(entry, specs):
+    """Return assembled fixture specs in the entry's positional argument order."""
+    positions = {name: index for index, name in enumerate(entry.param_names)}
+    return sorted(specs, key=lambda spec: positions[spec.name])
+
+
 # --- Paged-KV metadata lowering. ---
 def checkpoint_ends_tensor(checkpoints, *, starts, lengths):
     """Pack ordered boundaries into bounded request-local projection tiles."""
