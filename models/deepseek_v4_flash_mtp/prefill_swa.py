@@ -50,6 +50,8 @@ from prefill_sparse_attn import (
 )
 from utils import build_rope_tables
 
+from prefill_plan import cp_tile_tokens
+
 import pypto.language as pl
 
 from config import (
@@ -798,8 +800,8 @@ def _cp_swa_stage_sources(
     prior_dep: pl.Scalar[pl.TASK_ID],
 ):
     """Stage one logical segment from persistent/predecessor/current sources."""
-    prefix = pl.read(segment_starts_t, [0])
     with pl.spmd(SHARED_STAGE_ROWS // SHARED_STAGE_ROW_TILE, name_hint="gather_kv", deps=[prior_dep]) as gather_tid:
+        prefix = pl.read(segment_starts_t, [0])
         block = pl.tile.get_block_idx()
         # Reverse the block order, as the per-query gather did, so the rows the
         # first query wave consumes are staged by the earliest-scheduled blocks.
@@ -927,6 +929,9 @@ def prefill_attention_swa(
     cache_owner_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     tail_epoch: pl.Scalar[pl.INT32],
+    request_start: pl.Scalar[pl.INT32],
+    first_tokens: pl.Scalar[pl.INT32],
+    second_tokens: pl.Scalar[pl.INT32],
 ):
     """CP-SWA attention math (inline). Shared by the standalone rank child
     and the layer composition child. Inlining avoids child-in-child nesting
@@ -940,7 +945,7 @@ def prefill_attention_swa(
             history_raw[row:row + 8, :] = pl.full([8, HEAD_DIM], dtype=pl.BF16, value=0.0)
     history_ready_tid = history_seed_tid
     history_phases = pl.cast(0, pl.INT32)
-    if pl.read(segment_starts_t, [0]) > 0:
+    if request_start > 0:
         history_ready_tid = _cp_swa_history_exchange(
             kv_cache, history_slots, hidden_tail_window, ready, consumed, history_raw,
             cache_owner_rank, my_rank, tail_epoch,
@@ -977,7 +982,7 @@ def prefill_attention_swa(
     for hc_part in pl.unroll(LOCAL_PARTS):
         hc_active = pl.cast(0, pl.INT32)
         for hc_tile in pl.unroll(MAX_SEGMENT_TILES):
-            hc_active = hc_active + pl.read(overlay_active_lengths, [hc_part, hc_tile, 1])
+            hc_active = hc_active + cp_tile_tokens(first_tokens, second_tokens, hc_part, hc_tile, TAIL_ROWS)
         hc_rows = pl.min(SEGMENT_ROWS, pl.max(16, ((hc_active + 15) // 16) * 16))
         hc_offset = hc_part * SEGMENT_ROWS
         q_positions = pl.slice(q_pos_flat, [hc_rows], [hc_offset])
@@ -1008,7 +1013,7 @@ def prefill_attention_swa(
     for q_part in pl.unroll(LOCAL_PARTS):
         q_active = pl.cast(0, pl.INT32)
         for q_tile in pl.unroll(MAX_SEGMENT_TILES):
-            q_active = q_active + pl.read(overlay_active_lengths, [q_part, q_tile, 1])
+            q_active = q_active + cp_tile_tokens(first_tokens, second_tokens, q_part, q_tile, TAIL_ROWS)
         q_rows = pl.min(SEGMENT_ROWS, pl.max(16, ((q_active + 15) // 16) * 16))
         q_offset = q_part * SEGMENT_ROWS
         q_input = pl.slice(normed, [q_rows, D], [q_offset, 0])
@@ -1151,7 +1156,7 @@ def prefill_attention_swa(
     for kv_part in pl.unroll(LOCAL_PARTS):
         kv_active = pl.cast(0, pl.INT32)
         for kv_tile in pl.unroll(MAX_SEGMENT_TILES):
-            kv_active = kv_active + pl.read(overlay_active_lengths, [kv_part, kv_tile, 1])
+            kv_active = kv_active + cp_tile_tokens(first_tokens, second_tokens, kv_part, kv_tile, TAIL_ROWS)
         kv_current_rows = pl.min(SEGMENT_ROWS, ((kv_active + 15) // 16) * 16)
         kv_rows = TAIL_ROWS + kv_current_rows
         kv_offset = kv_part * ROWS_PER_AUGMENTED_PART
@@ -1267,10 +1272,10 @@ def prefill_attention_swa(
     # Staging reuse waits for the prior heads merge, independently of projection.
     part0_active = pl.cast(0, pl.INT32)
     for p0_tile in pl.unroll(MAX_SEGMENT_TILES):
-        part0_active = part0_active + pl.read(overlay_active_lengths, [0, p0_tile, 1])
+        part0_active = part0_active + cp_tile_tokens(first_tokens, second_tokens, 0, p0_tile, TAIL_ROWS)
     part1_active = pl.cast(0, pl.INT32)
     for p1_tile in pl.unroll(MAX_SEGMENT_TILES):
-        part1_active = part1_active + pl.read(overlay_active_lengths, [1, p1_tile, 1])
+        part1_active = part1_active + cp_tile_tokens(first_tokens, second_tokens, 1, p1_tile, TAIL_ROWS)
 
     x_out_flat = pl.reshape(x_out, [LOCAL_ROWS, HC_MULT, D])
     q_part0 = pl.slice(q, [SEGMENT_ROWS, H, HEAD_DIM], [0, 0, 0])
@@ -1381,6 +1386,12 @@ def prefill_cp_swa_rank(
     """Standalone CP-SWA rank child. Delegates to the inline core so the
     standalone test preserves the original @pl.jit entry point."""
     completion_token = pl.create_tensor([NUM_LOCAL_TILES, 1, 8], dtype=pl.FP32)
+    # Standalone PROGRAM callers supply host-visible scheduling metadata.
+    first_tokens = pl.cast(0, pl.INT32)
+    second_tokens = pl.cast(0, pl.INT32)
+    for tile in pl.range(MAX_SEGMENT_TILES):
+        first_tokens = first_tokens + pl.read(overlay_active_lengths, [0, tile, 1])
+        second_tokens = second_tokens + pl.read(overlay_active_lengths, [1, tile, 1])
     result = prefill_attention_swa(
         x_hc,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w,
@@ -1395,6 +1406,7 @@ def prefill_cp_swa_rank(
         final_win_seg_src, final_win_row_src, final_slot_mapping,
         hidden_tail_window, ready, consumed,
         x_out, completion_token, pl.read(cache_owner_rank_t, [0]), my_rank, tail_epoch,
+        pl.read(segment_starts_t, [0]), first_tokens, second_tokens,
     )
 
     # No credit retirement here, matching prefill_hca and prefill_csa. This is a

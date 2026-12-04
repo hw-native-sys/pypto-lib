@@ -55,6 +55,12 @@ MAX_SEGMENT_TILES = (
     min(4, max(1, -(-_REQUEST_TOKENS // (NUM_SEGMENTS * TAIL_ROWS)))) if _REQUEST_TOKENS > 0 else 4
 )
 CP_PREFILL_CMP_BLOCK_NUM = NUM_SEGMENTS * MAX_SEGMENT_TILES
+# The logical request bound can be smaller than the padded CP storage. Keep
+# both: routing needs the former, while attention addresses the latter.
+REQUEST_TOKEN_CAPACITY = (
+    min(_REQUEST_TOKENS, NUM_SEGMENTS * MAX_SEGMENT_TILES * TAIL_ROWS)
+    if _REQUEST_TOKENS > 0 else NUM_SEGMENTS * MAX_SEGMENT_TILES * TAIL_ROWS
+)
 
 # Rank-major tail-window rows.
 CP_TAIL_WINDOW_ROWS = NUM_SEGMENTS * TAIL_ROWS

@@ -25,8 +25,10 @@ from config import (
     PREFILL_CMP_MAX_BLOCKS,
     PREFILL_ORI_BLOCK_NUM,
     PREFILL_SEQ,
+    PREFILL_HOST_PLAN,
 )
 from prefill_indexer import INDEXER_TOPK_CAP
+from prefill_cp_zigzag import REQUEST_TOKEN_CAPACITY
 from hc_post import hc_post_prefill, hc_post_prefill_split
 
 # Dynamic shape variables.
@@ -119,7 +121,14 @@ ROPE_DIM_F = float(ROPE_DIM)
 ROPE_DIM_INV = 1.0 / ROPE_DIM
 HEAD_DIM_F = float(HEAD_DIM)
 NOPE_DIM_F = float(NOPE_DIM)
-PREFILL_ATTN_BLOCKS = (PREFILL_SPARSE_TOPK + PREFILL_ATTN_TILE - 1) // PREFILL_ATTN_TILE
+# The Host-planned path admits only fresh requests within this static bound.
+# A ratio-4 request cannot supply more compressed positions than this; the
+# indexer's remaining output entries are invalid and need no gather storage.
+_PREFILL_LIVE_TOPK = (
+    min(PREFILL_SPARSE_TOPK, WIN + (REQUEST_TOKEN_CAPACITY + 3) // 4)
+    if PREFILL_HOST_PLAN else PREFILL_SPARSE_TOPK
+)
+PREFILL_ATTN_BLOCKS = (_PREFILL_LIVE_TOPK + PREFILL_ATTN_TILE - 1) // PREFILL_ATTN_TILE
 PREFILL_SPARSE_PAD = PREFILL_ATTN_BLOCKS * PREFILL_ATTN_TILE
 COMPRESSED_ATTN_BLOCKS = PREFILL_ATTN_BLOCKS - 1
 COMPRESSED_STATS_BLOCKS = max(COMPRESSED_ATTN_BLOCKS, 1)
@@ -138,7 +147,7 @@ PACKED_INIT_TILES = 4   # query tiles zeroed per native_hca_packed_init block
 STAGED_SWA_QUERIES_PER_BLOCK = 6
 STAGED_SWA_QUERY_STATS_ROWS = STAGED_SWA_QUERY_TILE * H  # compact (query, head) layout
 STAGED_SWA_ROPE_CS_T_TILE = 32
-STAGED_SWA_PROJ_A_ROW_TILE = 256
+STAGED_SWA_PROJ_A_ROW_TILE = 128 if PREFILL_HOST_PLAN else 256
 STAGED_SWA_PROJ_B_ROW_TILE = 128
 STAGED_SWA_PROJ_B_D_TILE = 512
 STAGED_SWA_PB_DSLABS = D // STAGED_SWA_PROJ_B_D_TILE
@@ -161,7 +170,15 @@ HCA_HIST_PACK_ROW_TILE = 16   # packed-history destination rows per block
 HCA_HIST_MASK_TOKEN_TILE = HCA_HIST_PACK_ROW_TILE
 HCA_QUERY_TILE = 6
 HCA_ATTN_TILE = 128
-HCA_MAX_COMPRESSED_ROWS = (M.max_position_embeddings + HCA_COMPRESS_RATIO - 1) // HCA_COMPRESS_RATIO
+HCA_MAX_COMPRESSED_ROWS = (
+    ((REQUEST_TOKEN_CAPACITY if PREFILL_HOST_PLAN else M.max_position_embeddings)
+     + HCA_COMPRESS_RATIO - 1) // HCA_COMPRESS_RATIO
+)
+# Physical scratch must cover full initialization and attention tiles. Logical
+# visibility remains bounded by each query position and the request length.
+HCA_MAX_COMPRESSED_ROWS = (
+    (HCA_MAX_COMPRESSED_ROWS + HCA_ATTN_TILE - 1) // HCA_ATTN_TILE * HCA_ATTN_TILE
+)
 HCA_CMP_WORK_COUNT = (HCA_MAX_COMPRESSED_ROWS + HCA_ATTN_TILE - 1) // HCA_ATTN_TILE
 HCA_CMP_PAD_ROWS = HCA_CMP_WORK_COUNT * HCA_ATTN_TILE
 
@@ -1731,41 +1748,50 @@ def hca_attn(
     predecessor_rows = pl.min(WIN, pl.max(predecessor_rows, 0))
     completion = pl.array.create(1, pl.TASK_ID)
     completion[0] = compressed_ready_dep
-    with pl.scope():
-        o_packed_heads = pl.create_tensor([packed_head_rows, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
-        # Persistent workers zero fixed-size tiles; each fill already uses 128 KB of UB.
-        packed_blocks = packed_head_rows // (STAGED_SWA_QUERY_TILE * PACKED_INIT_TILES)
-        packed_workers = pl.min(packed_blocks, 4)
-        with pl.spmd(packed_workers, name_hint="native_hca_packed_init", deps=[raw_ready_dep]) as packed_init_tid:
-            packed_worker = pl.tile.get_block_idx()
-            for packed_blk in pl.range(packed_worker, packed_blocks, packed_workers):
-                for packed_i in pl.range(PACKED_INIT_TILES):
-                    packed_row = (packed_blk * PACKED_INIT_TILES + packed_i) * STAGED_SWA_QUERY_TILE
-                    packed_fill = pl.full([STAGED_SWA_QUERY_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
-                    o_packed_heads[packed_row : packed_row + STAGED_SWA_QUERY_TILE, 0:HEAD_DIM] = packed_fill
+    # No query rows means there is no attention output to compute. Still join
+    # cache completion and define the output so downstream empty-rank paths
+    # retain the same dependencies and never consume uninitialized memory.
+    if PREFILL_HOST_PLAN and active == 0:
+        with pl.spmd(token_rows, name_hint="hca_attn_empty", deps=[raw_ready_dep, compressed_ready_dep, o_proj_weight_dep]) as empty_tid:
+            empty_row = pl.tile.get_block_idx()
+            attn_out[empty_row:empty_row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+        completion[0] = empty_tid
+    else:
+        with pl.scope():
+            o_packed_heads = pl.create_tensor([packed_head_rows, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
+            # Persistent workers zero fixed-size tiles; each fill already uses 128 KB of UB.
+            packed_blocks = packed_head_rows // (STAGED_SWA_QUERY_TILE * PACKED_INIT_TILES)
+            packed_workers = pl.min(packed_blocks, 4)
+            with pl.spmd(packed_workers, name_hint="native_hca_packed_init", deps=[raw_ready_dep]) as packed_init_tid:
+                packed_worker = pl.tile.get_block_idx()
+                for packed_blk in pl.range(packed_worker, packed_blocks, packed_workers):
+                    for packed_i in pl.range(PACKED_INIT_TILES):
+                        packed_row = (packed_blk * PACKED_INIT_TILES + packed_i) * STAGED_SWA_QUERY_TILE
+                        packed_fill = pl.full([STAGED_SWA_QUERY_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                        o_packed_heads[packed_row : packed_row + STAGED_SWA_QUERY_TILE, 0:HEAD_DIM] = packed_fill
 
-        o_packed_heads, heads_dep = _hca_heads(
-            q,
-            full_kv,
-            predecessor_rows,
-            cmp_kv,
-            cmp_block_table,
-            position_ids,
-            attn_sink,
-            active,
-            freqs_cos,
-            freqs_sin,
-            o_packed_heads,
-            packed_init_tid,
-            raw_ready_dep,
-            compressed_ready_dep,
-        )
-        o_proj_dep = pl.system.task_dummy(deps=[heads_dep, o_proj_weight_dep])
-        _attn_out, act_tid = _staged_attn_o_proj(
-            o_packed_heads, wo_a, wo_b, wo_b_scale, attn_out,
-            o_proj_dep, STAGED_QUANT_T_TILE, PROJ_B_ACT_TASK_T_TILE,
-        )
-        completion[0] = act_tid
+            o_packed_heads, heads_dep = _hca_heads(
+                q,
+                full_kv,
+                predecessor_rows,
+                cmp_kv,
+                cmp_block_table,
+                position_ids,
+                attn_sink,
+                active,
+                freqs_cos,
+                freqs_sin,
+                o_packed_heads,
+                packed_init_tid,
+                raw_ready_dep,
+                compressed_ready_dep,
+            )
+            o_proj_dep = pl.system.task_dummy(deps=[heads_dep, o_proj_weight_dep])
+            _attn_out, act_tid = _staged_attn_o_proj(
+                o_packed_heads, wo_a, wo_b, wo_b_scale, attn_out,
+                o_proj_dep, STAGED_QUANT_T_TILE, PROJ_B_ACT_TASK_T_TILE,
+            )
+            completion[0] = act_tid
 
     return completion[0]
 
@@ -1800,52 +1826,61 @@ def physical_sparse_attn(
     active = pl.min(token_rows, pl.max(active, 0))
     completion = pl.array.create(1, pl.TASK_ID)
     completion[0] = compressed_ready_dep
-    with pl.scope():
-        o_packed_heads = pl.create_tensor([packed_head_rows, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
-        # Persistent workers zero fixed-size tiles; each fill already uses 128 KB of UB.
-        packed_blocks = packed_head_rows // (STAGED_SWA_QUERY_TILE * PACKED_INIT_TILES)
-        packed_workers = pl.min(packed_blocks, 4)
-        packed_init_tids = pl.array.create(1, pl.TASK_ID)
-        packed_init_dep = pl.system.task_invalid()
-        packed_init_tids[0] = packed_init_dep
-        if active < projection_rows:
-            with pl.spmd(packed_workers, name_hint="physical_sparse_packed_init") as padding_init_tid:
-                packed_worker = pl.tile.get_block_idx()
-                for packed_blk in pl.range(packed_worker, packed_blocks, packed_workers):
-                    for packed_i in pl.range(PACKED_INIT_TILES):
-                        packed_row = (packed_blk * PACKED_INIT_TILES + packed_i) * STAGED_SWA_QUERY_TILE
-                        # Group-local head rows; the merge overwrites every active token.
-                        packed_group_row = packed_row % (projection_rows * HEADS_PER_GROUP)
-                        if packed_group_row + STAGED_SWA_QUERY_TILE > active * HEADS_PER_GROUP:
-                            packed_fill = pl.full([STAGED_SWA_QUERY_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
-                            o_packed_heads[packed_row : packed_row + STAGED_SWA_QUERY_TILE, 0:HEAD_DIM] = packed_fill
-            packed_init_tids[0] = padding_init_tid
-        packed_init_tid = packed_init_tids[0]
+    # No query rows means there is no attention output to compute. Still join
+    # cache completion and define the output so downstream empty-rank paths
+    # retain the same dependencies and never consume uninitialized memory.
+    if PREFILL_HOST_PLAN and active == 0:
+        with pl.spmd(token_rows, name_hint="physical_sparse_attn_empty", deps=[raw_ready_dep, compressed_ready_dep]) as empty_tid:
+            empty_row = pl.tile.get_block_idx()
+            attn_out[empty_row:empty_row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+        completion[0] = empty_tid
+    else:
+        with pl.scope():
+            o_packed_heads = pl.create_tensor([packed_head_rows, HEAD_DIM], dtype=pl.BF16, manual_dep=True)
+            # Persistent workers zero fixed-size tiles; each fill already uses 128 KB of UB.
+            packed_blocks = packed_head_rows // (STAGED_SWA_QUERY_TILE * PACKED_INIT_TILES)
+            packed_workers = pl.min(packed_blocks, 4)
+            packed_init_tids = pl.array.create(1, pl.TASK_ID)
+            packed_init_dep = pl.system.task_invalid()
+            packed_init_tids[0] = packed_init_dep
+            if active < projection_rows:
+                with pl.spmd(packed_workers, name_hint="physical_sparse_packed_init") as padding_init_tid:
+                    packed_worker = pl.tile.get_block_idx()
+                    for packed_blk in pl.range(packed_worker, packed_blocks, packed_workers):
+                        for packed_i in pl.range(PACKED_INIT_TILES):
+                            packed_row = (packed_blk * PACKED_INIT_TILES + packed_i) * STAGED_SWA_QUERY_TILE
+                            # Group-local head rows; the merge overwrites every active token.
+                            packed_group_row = packed_row % (projection_rows * HEADS_PER_GROUP)
+                            if packed_group_row + STAGED_SWA_QUERY_TILE > active * HEADS_PER_GROUP:
+                                packed_fill = pl.full([STAGED_SWA_QUERY_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                                o_packed_heads[packed_row : packed_row + STAGED_SWA_QUERY_TILE, 0:HEAD_DIM] = packed_fill
+                packed_init_tids[0] = padding_init_tid
+            packed_init_tid = packed_init_tids[0]
 
-        o_packed_heads, heads_tid = _physical_sparse_heads(
-            q,
-            ori_kv,
-            swa_indices,
-            cmp_kv,
-            cmp_block_table,
-            cmp_indices,
-            compressed_prefix_lengths,
-            valid_block_mask,
-            attn_sink,
-            active,
-            freqs_cos,
-            freqs_sin,
-            o_packed_heads,
-            packed_init_tid,
-            raw_ready_dep,
-            compressed_ready_dep,
-            CONTIGUOUS_CMP_PAGES=CONTIGUOUS_CMP_PAGES,
-        )
-        _attn_out, projection_tid = _staged_attn_o_proj(
-            o_packed_heads, wo_a, wo_b, wo_b_scale, attn_out,
-            heads_tid, 64, 64,
-        )
-        completion[0] = projection_tid
+            o_packed_heads, heads_tid = _physical_sparse_heads(
+                q,
+                ori_kv,
+                swa_indices,
+                cmp_kv,
+                cmp_block_table,
+                cmp_indices,
+                compressed_prefix_lengths,
+                valid_block_mask,
+                attn_sink,
+                active,
+                freqs_cos,
+                freqs_sin,
+                o_packed_heads,
+                packed_init_tid,
+                raw_ready_dep,
+                compressed_ready_dep,
+                CONTIGUOUS_CMP_PAGES=CONTIGUOUS_CMP_PAGES,
+            )
+            _attn_out, projection_tid = _staged_attn_o_proj(
+                o_packed_heads, wo_a, wo_b, wo_b_scale, attn_out,
+                heads_tid, 64, 64,
+            )
+            completion[0] = projection_tid
 
     # PR #1073 publishes the final output dependency after leaving the
     # tile-local scope.  Keep that exact post-0.60 lifetime pattern here.
