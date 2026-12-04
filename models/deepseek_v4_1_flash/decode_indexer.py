@@ -5331,7 +5331,14 @@ def mapped_fp4_cache_compare(
                 changes = low_changed | high_changed
             count = int(torch.count_nonzero(changes))
             if count:
-                return False, f"{pool_name}: E2M1 sign changed in {count} byte(s)"
+                positions = sign_changed.nonzero()[changes != 0][:4]
+                examples = []
+                for position in positions.tolist():
+                    coordinate = tuple(position)
+                    actual_byte = int(a[coordinate])
+                    expected_byte = int(e[coordinate])
+                    examples.append(f"{coordinate} actual=0x{actual_byte:02x} golden=0x{expected_byte:02x}")
+                return False, f"{pool_name}: E2M1 sign changed in {count} byte(s): " + "; ".join(examples)
         low_distance = ((a & 7) - (e & 7)).abs()
         high_distance = (((a >> 4) & 7) - ((e >> 4) & 7)).abs()
         invalid = (low_distance > 1) | (high_distance > 1)
