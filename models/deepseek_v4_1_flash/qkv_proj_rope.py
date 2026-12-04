@@ -1442,16 +1442,16 @@ def _qb_prefill_projection(
                 band = pl.tensor.view(b_packed, [16, 640], offsets=[col_base // 16, 0])
                 scale_view_b = pl.tensor.view(band, [40, 256], layout=pl.MX_B_NN)
                 scale_b = pl.load(scale_view_b, [0, 0], [40, 256], target_memory=pl.Mem.Mat)
-                w0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[0], pl.Mem.Mat] = pl.load(
+                w0 = pl.load(
                     weight, [0, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                 )
-                w1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[1], pl.Mem.Mat] = pl.load(
+                w1 = pl.load(
                     weight, [256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                 )
-                w2: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[2], pl.Mem.Mat] = pl.load(
+                w2 = pl.load(
                     weight, [2 * 256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                 )
-                w3: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[3], pl.Mem.Mat] = pl.load(
+                w3 = pl.load(
                     weight, [3 * 256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                 )
                 # Prefetch the next N panel while the current K strip is in flight.
@@ -1486,7 +1486,7 @@ def _qb_prefill_projection(
                     )
                     acc: pl.Tile[[128, 256], pl.FP32, pl.MemRef("qb_acc", slots=2)[panel % 2], pl.Mem.Acc] = pl.matmul_mx(a0, sa0, b0, sb0)
                     acc = pl.matmul_mx_acc(acc, a1, sa1, b1, sb1)
-                    w4: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[panel % 4], pl.Mem.Mat] = pl.load(
+                    w4 = pl.load(
                         weight, [4 * 256, col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                     )
                     for pair in pl.unroll(1, 5):
@@ -1526,22 +1526,22 @@ def _qb_prefill_projection(
                         acc = pl.matmul_mx_acc(acc, a1, sa1, b1, sb1)
                         if panel < 3:
                             if pair == 1:
-                                w0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 1) % 4], pl.Mem.Mat] = pl.load(
+                                w0 = pl.load(
                                     weight, [0 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                                 )
                             elif pair == 2:
-                                w1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 2) % 4], pl.Mem.Mat] = pl.load(
+                                w1 = pl.load(
                                     weight, [1 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                                 )
                                 band = pl.tensor.view(b_packed, [16, 640], offsets=[next_col // 16, 0])
                                 scale_view_b = pl.tensor.view(band, [40, 256], layout=pl.MX_B_NN)
                                 next_scale = pl.load(scale_view_b, [0, 0], [40, 256], target_memory=pl.Mem.Mat)
                             elif pair == 3:
-                                w2: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 3) % 4], pl.Mem.Mat] = pl.load(
+                                w2 = pl.load(
                                     weight, [2 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                                 )
                             else:
-                                w3: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 4) % 4], pl.Mem.Mat] = pl.load(
+                                w3 = pl.load(
                                     weight, [3 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                                 )
                     output = pl.store(acc, [row_start + row, col], output, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
