@@ -29,7 +29,9 @@ SOFTWARE.
 #include "tensor.h"
 #include "intrinsic.h"
 #include <cstdint>
+#include <type_traits>
 #include <c_api/asc_simd.h>
+#include <pto/pto-inst.hpp>
 
 namespace qkv_device {
 
@@ -121,10 +123,6 @@ struct operand_ptr {
         return r;
     }
 
-    constexpr __aicore__ operand_ptr<ptr_t, elem_t> as_mad_aligned(uint64_t shape_mn, uint64_t shape_k) const {
-        constexpr auto FRAC_K = get_frac_k<dtype_t>();
-        return operand_ptr<ptr_t, elem_t>(aligned(shape_mn, FRAC_MN), aligned(shape_k, FRAC_K), addr);
-    }
 };
 
 template <typename ptr_t, typename elem_t>
@@ -150,9 +148,6 @@ struct result_ptr {
         return r;
     }
 
-    constexpr __aicore__ result_ptr<ptr_t, elem_t> as_mad_aligned(uint64_t shape_m, uint64_t shape_n) const {
-        return result_ptr<ptr_t, elem_t>(aligned(shape_m, FRAC_MN), aligned(shape_n, FRAC_MN), addr);
-    }
 };
 
 template <typename T> using l1_ptr = operand_ptr<__cbuf__ T*, T>;
@@ -161,100 +156,159 @@ template <typename T> using l0b_ptr = operand_ptr<__cb__ T*, T>;
 template <typename T> using l0c_ptr = result_ptr<__cc__ T*, T>;
 template <typename T> using ub_ptr = result_ptr<__ubuf__ T*, T>;
 
-template <typename T>
-__aicore__ inline void copy_gm_to_ub(
-    ub_ptr<T> dst, __gm__ T* src, uint32_t rows, uint32_t row_bytes,
-    uint64_t src_stride_bytes, uint32_t dst_stride_bytes,
-    asc_load_l2_cache_mode cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-) {
-    asc_copy_gm2ub_align(dst.ptr(), src, rows, row_bytes, 0, 0, false, cache, src_stride_bytes, dst_stride_bytes);
+#if defined(__DAV_VEC__)
+template <uint32_t Rows, uint32_t Cols, asc_load_l2_cache_mode Cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+          typename T>
+__aicore__ inline void load_ub_rows(uintptr_t dst, __gm__ T* src, uint32_t rows, uint64_t src_stride) {
+    using Vec = pto::Tile<pto::TileType::Vec, T, Rows, Cols, pto::BLayout::RowMajor,
+                          pto::DYNAMIC, Cols>;
+    using Shape = pto::Shape<1, 1, 1, pto::DYNAMIC, Cols>;
+    using Stride = pto::Stride<1, 1, 1, pto::DYNAMIC, 1>;
+    constexpr auto hint = Cache == asc_load_l2_cache_mode::NOTALLOC_KEEP
+                              ? pto::TLoadL2Hint::NotAllocKeep : pto::TLoadL2Hint::NormalFirstVictim;
+    Vec tile(rows);
+    pto::TASSIGN(tile, dst);
+    pto::GlobalTensor<T, Shape, Stride> source(src, Shape(rows), Stride(src_stride));
+    pto::TLOAD<hint>(tile, source);
 }
 
-template <uint32_t Rows, uint32_t Cols>
-__aicore__ inline void load_nd_activation(uintptr_t dst, __gm__ float8_e4m3_t* src, uint32_t rows, uint64_t stride) {
-    asc_set_gm2l1_nz_para((uint64_t{Rows} << 32) | (uint64_t{1} << 16) | 1);
-    asc_copy_gm2l1_nd2nz(reinterpret_cast<__cbuf__ float8_e4m3_t*>(dst), src, stride,
-                        asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, rows, Cols, 0, false);
+template <uint32_t Capacity, typename T>
+__aicore__ inline void load_ub_prefix(__ubuf__ T* dst, __gm__ T* src, uint32_t count) {
+    using Vec = pto::Tile<pto::TileType::Vec, T, 1, Capacity, pto::BLayout::RowMajor, 1, pto::DYNAMIC>;
+    using Shape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
+    using Stride = pto::Stride<1, 1, 1, Capacity, 1>;
+    Vec tile(count);
+    pto::TASSIGN(tile, reinterpret_cast<uintptr_t>(dst));
+    pto::GlobalTensor<T, Shape, Stride> source(src, Shape(count));
+    pto::TLOAD(tile, source);
 }
 
-template <uint32_t Rows, uint32_t Cols>
-__aicore__ inline void load_nz_activation(uintptr_t dst, __gm__ float8_e4m3_t* src, uint32_t rows, uint64_t stride) {
-    // QA stores each C0 panel at the stride of the full token batch.
-    asc_set_gm2l1_loop_size(1, 1);
-    asc_set_gm2l1_loop1_stride(0, stride);
-    asc_set_gm2l1_loop2_stride(0, 0);
-    asc_copy_gm2l1_align(reinterpret_cast<__cbuf__ uint8_t*>(dst), reinterpret_cast<__gm__ uint8_t*>(src),
-                        Cols / kDataBlockBytes, rows * kDataBlockBytes, 0, 0, false,
-                        asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, stride, Rows * kDataBlockBytes);
+template <uint32_t Rows, int Cols, bool Partial = false, typename T>
+__aicore__ inline void store_ub_rows(__gm__ T* dst, __ubuf__ T* src, uint32_t cols = Cols, uint64_t dst_stride = Cols) {
+    using Vec = pto::Tile<pto::TileType::Vec, T, Rows, Cols, pto::BLayout::RowMajor,
+                          Rows, Partial ? pto::DYNAMIC : Cols>;
+    using Shape = pto::Shape<1, 1, 1, Rows, Partial ? pto::DYNAMIC : Cols>;
+    using Stride = pto::Stride<1, 1, 1, pto::DYNAMIC, 1>;
+    Vec tile;
+    Shape shape;
+    if constexpr (Partial) {
+        tile.SetValidCol(cols);
+        shape = Shape(cols);
+    }
+    pto::TASSIGN(tile, reinterpret_cast<uintptr_t>(src));
+    pto::GlobalTensor<T, Shape, Stride> target(dst, shape, Stride(dst_stride));
+    pto::TSTORE(target, tile);
 }
 
-template <uint32_t Pairs, asc_load_l2_cache_mode Cache, Major M>
-__aicore__ inline void load_mx_scales(uintptr_t dst, gm_ptr<int16_t, M> src, uint32_t columns, uint32_t pairs) {
-    asc_set_gm2l1_nz_para((uint64_t{Pairs} << 32) | (uint64_t{1} << 16) | 1);
-    auto* local = reinterpret_cast<__cbuf__ int16_t*>(dst);
-    const uint64_t stride = src.stride_outer * sizeof(int16_t);
-    if constexpr (M == Major::K) {
-        asc_copy_gm2l1_dn2nz(local, src.ptr(), stride, Cache, pairs, columns, 0, false);
+template <uint32_t L1Rows, uint32_t HalfRows, uint32_t K>
+__aicore__ inline void insert_weight_half(uintptr_t dst, uintptr_t src, uint32_t lane) {
+    // The VF produces one padded UB row per K fractal. View each as a contiguous DMA burst.
+    constexpr uint32_t Bursts = K / kDataBlockBytes;
+    constexpr uint32_t HalfBytes = HalfRows * kDataBlockBytes;
+    using Vec = pto::Tile<pto::TileType::Vec, int8_t, Bursts, HalfBytes + kDataBlockBytes,
+                          pto::BLayout::RowMajor, Bursts, HalfBytes>;
+    using Mat = pto::Tile<pto::TileType::Mat, int8_t, Bursts, L1Rows * kDataBlockBytes,
+                          pto::BLayout::RowMajor>;
+    Vec input;
+    Mat output;
+    pto::TASSIGN(input, src);
+    pto::TASSIGN(output, dst);
+    pto::TINSERT(output, input, 0, lane * HalfBytes);
+}
+#endif
+
+#if defined(__DAV_CUBE__)
+template <uint32_t Rows, uint32_t Cols, pto::Layout Layout>
+__aicore__ inline void load_activation(uintptr_t dst, __gm__ float8_e4m3_t* src, uint32_t rows, uint64_t src_stride) {
+    using Mat = pto::Tile<pto::TileType::Mat, float8_e4m3_t, Rows, Cols, pto::BLayout::ColMajor,
+                          pto::DYNAMIC, Cols, pto::SLayout::RowMajor, 512>;
+    Mat tile(rows);
+    pto::TASSIGN(tile, dst);
+    if constexpr (Layout == pto::Layout::ND) {
+        using Shape = pto::Shape<1, 1, 1, pto::DYNAMIC, Cols>;
+        using Stride = pto::Stride<1, 1, 1, pto::DYNAMIC, 1>;
+        pto::GlobalTensor<float8_e4m3_t, Shape, Stride> source(src, Shape(rows), Stride(src_stride));
+        pto::TLOAD(tile, source);
     } else {
-        asc_copy_gm2l1_nd2nz(local, src.ptr(), stride, Cache, pairs, columns, 0, false);
+        // QA stores each C0 panel at the stride of the full token batch.
+        using Shape = pto::Shape<1, Cols / kDataBlockBytes, 1, FRAC_MN, kDataBlockBytes>;
+        using Stride = pto::Stride<1, pto::DYNAMIC, 1, 1, 1>;
+        pto::GlobalTensor<float8_e4m3_t, Shape, Stride, pto::Layout::NZ> source(src, Shape(), Stride(src_stride));
+        pto::TLOAD(tile, source);
     }
 }
 
-template <typename T>
-__aicore__ inline void copy_l1_to_l0a(l0a_ptr<T> dst, l1_ptr<T> src, uint64_t mn_idx, uint64_t k_idx) {
-    constexpr uint32_t FRAC_K = get_frac_k<T>();
-    asc_copy_l12l0a(dst.ptr(), src.ptr(), mn_idx / FRAC_MN, k_idx / FRAC_K, dst.shape_mn / FRAC_MN,
-                    dst.shape_k / FRAC_K, src.shape_mn / FRAC_MN, dst.shape_mn / FRAC_MN);
+template <uint32_t Columns, uint32_t Pairs, asc_load_l2_cache_mode Cache, Major M>
+__aicore__ inline void load_mx_scales(uintptr_t dst, gm_ptr<int16_t, M> src, uint32_t columns, uint32_t pairs) {
+    // Both operand scale buffers use the same [C0 rows, scale pair] fractal in L1.
+    using Mat = pto::Tile<pto::TileType::Mat, float8_e8m0_t, 2 * Pairs, Columns, pto::BLayout::ColMajor,
+                          pto::DYNAMIC, pto::DYNAMIC, pto::SLayout::ColMajor, 32>;
+    constexpr auto layout = M == Major::K ? pto::Layout::MX_B_DN : pto::Layout::MX_B_ND;
+    constexpr auto hint = Cache == asc_load_l2_cache_mode::NOTALLOC_KEEP
+                              ? pto::TLoadL2Hint::NotAllocKeep : pto::TLoadL2Hint::NormalFirstVictim;
+    using Shape = pto::TileShape2D<float8_e8m0_t, pto::DYNAMIC, pto::DYNAMIC, layout>;
+    using Stride = pto::BaseShape2D<float8_e8m0_t, pto::DYNAMIC, pto::DYNAMIC, layout>;
+    Mat tile(2 * pairs, columns);
+    pto::TASSIGN(tile, dst);
+    // BaseShape2D takes a byte-scale K extent for DN and a column pitch for ND.
+    const uint64_t scale_extent = M == Major::K ? 2 * src.stride_outer : 2 * pairs;
+    const uint64_t column_pitch = M == Major::K ? columns : src.stride_outer;
+    pto::GlobalTensor<float8_e8m0_t, Shape, Stride, layout> source(
+        src.template ptr<float8_e8m0_t>(), Shape(2 * pairs, columns), Stride(scale_extent, column_pitch));
+    pto::TLOAD<hint>(tile, source);
+}
+#endif
+
+#if defined(__DAV_CUBE__)
+template <bool Left, uint32_t SrcRows, uint32_t SrcK, uint32_t DstRows, uint32_t DstK>
+__aicore__ inline void extract_operand(uintptr_t dst, uintptr_t src, uint32_t rows, uint32_t row, uint32_t k) {
+    constexpr auto order = Left ? pto::BLayout::ColMajor : pto::BLayout::RowMajor;
+    constexpr auto fractal = Left ? pto::SLayout::RowMajor : pto::SLayout::ColMajor;
+    using Mat = pto::Tile<pto::TileType::Mat, float8_e4m3_t, Left ? SrcRows : SrcK, Left ? SrcK : SrcRows,
+                          order, Left ? SrcRows : SrcK, Left ? SrcK : SrcRows, fractal, 512>;
+    using LeftTile = pto::TileLeftCompact<float8_e4m3_t, DstRows, DstK, pto::DYNAMIC, DstK>;
+    using RightTile = pto::TileRightCompact<float8_e4m3_t, DstK, DstRows, DstK, pto::DYNAMIC>;
+    using Operand = std::conditional_t<Left, LeftTile, RightTile>;
+    Mat input;
+    Operand output(rows);
+    pto::TASSIGN(input, src);
+    pto::TASSIGN(output, dst);
+    pto::TEXTRACT(output, input, Left ? row : k, Left ? k : row);
 }
 
-template <typename T>
-__aicore__ inline void copy_l1_to_l0b(l0b_ptr<T> dst, l1_ptr<T> src, uint64_t mn_idx, uint64_t k_idx) {
-    constexpr uint32_t FRAC_K = get_frac_k<T>();
-    asc_copy_l12l0b(dst.ptr(), src.ptr(), mn_idx / FRAC_MN, k_idx / FRAC_K, dst.shape_mn / FRAC_MN,
-                    dst.shape_k / FRAC_K, src.shape_mn / FRAC_MN, dst.shape_mn / FRAC_MN);
+template <bool Left, uint32_t SrcRows, uint32_t SrcPairs, uint32_t DstRows, uint32_t DstK>
+__aicore__ inline void extract_scales(uintptr_t operand, uintptr_t src, uint32_t rows, uint32_t row, uint32_t pair) {
+    constexpr uint32_t SrcScales = 2 * SrcPairs;
+    constexpr uint32_t DstScales = DstK / 32;
+    constexpr uint32_t MatRows = Left ? SrcRows : SrcScales;
+    constexpr uint32_t MatCols = Left ? SrcScales : SrcRows;
+    constexpr auto order = Left ? pto::BLayout::RowMajor : pto::BLayout::ColMajor;
+    constexpr auto fractal = Left ? pto::SLayout::RowMajor : pto::SLayout::ColMajor;
+    using Mat = pto::Tile<pto::TileType::Mat, float8_e8m0_t, MatRows, MatCols,
+                          order, MatRows, MatCols, fractal, 32>;
+    using LeftScale = pto::TileLeftScaleCompact<float8_e8m0_t, DstRows, DstScales, pto::DYNAMIC, DstScales>;
+    using RightScale = pto::TileRightScaleCompact<float8_e8m0_t, DstScales, DstRows, DstScales, pto::DYNAMIC>;
+    using Scale = std::conditional_t<Left, LeftScale, RightScale>;
+    Mat input;
+    Scale output(rows);
+    pto::TASSIGN(input, src);
+    pto::TASSIGN(output, operand / MX_ADDR_DIV);
+    pto::TEXTRACT(output, input, Left ? row : 2 * pair, Left ? 2 * pair : row);
 }
 
-template <typename T>
-__aicore__ inline void copy_l1_to_l0a_mx(
-    l0a_ptr<T> l0a, l1_ptr<int16_t> sf_l1,
-    uint64_t m_idx, uint16_t k_idx,
-    uint32_t eff_k = 0
+template <uint32_t Rows, uint32_t Cols, pto::TStoreL2Hint Hint>
+__aicore__ inline void store_projection(
+    __gm__ bfloat16_t* dst, uintptr_t src, uint32_t rows, uint32_t cols, uint64_t dst_stride
 ) {
-    uint16_t sf_pairs = (eff_k ? eff_k : l0a.shape_k) / MX_SF_DIVISOR;
-    asc_copy_l12l0a_mx(l0a.addr / MX_ADDR_DIV, sf_l1.ptr<fp8_e8m0_t>(),
-                       /* x_start */ m_idx / FRAC_MN,
-                       /* y_start */ k_idx,
-                       /* x_step */ l0a.shape_mn / FRAC_MN,
-                       /* y_step */ sf_pairs,
-                       /* src_stride */ sf_l1.shape_k,
-                       /* dst_stride */ sf_pairs);
+    using Acc = pto::TileAccCompact<float, Rows, Cols, pto::DYNAMIC, pto::DYNAMIC>;
+    using Shape = pto::Shape<1, 1, 1, pto::DYNAMIC, pto::DYNAMIC>;
+    using Stride = pto::Stride<1, 1, 1, pto::DYNAMIC, 1>;
+    Acc tile(rows, cols);
+    pto::TASSIGN(tile, src);
+    pto::GlobalTensor<bfloat16_t, Shape, Stride> output(dst, Shape(rows, cols), Stride(dst_stride));
+    pto::TSTORE<Hint, pto::STPhase::Final>(output, tile);
 }
-
-template <typename T>
-__aicore__ inline void copy_l1_to_l0b_mx(
-    l0b_ptr<T> l0b, l1_ptr<int16_t> sf_l1,
-    uint64_t m_idx, uint16_t k_idx,
-    uint32_t eff_k = 0
-) {
-    uint16_t sf_pairs = (eff_k ? eff_k : l0b.shape_k) / MX_SF_DIVISOR;
-    asc_copy_l12l0b_mx(l0b.addr / MX_ADDR_DIV, sf_l1.ptr<fp8_e8m0_t>(),
-                       /* x_start */ m_idx / FRAC_MN,
-                       /* y_start */ k_idx,
-                       /* x_step */ l0b.shape_mn / FRAC_MN,
-                       /* y_step */ sf_pairs,
-                       /* src_stride */ sf_l1.shape_k,
-                       /* dst_stride */ sf_pairs);
-}
-
-__aicore__ inline void copy_l0c_to_gm(
-    __gm__ bfloat16_t* dst, l0c_ptr<float> src, uint32_t rows, uint32_t cols,
-    uint64_t dst_stride, asc_store_l2_cache_mode cache
-) {
-    asc_set_l0c2gm_nz2nd(1, 0, 0);
-    asc_copy_l0c2gm(dst, src.ptr(), cols, rows, dst_stride, src.shape_m, cache,
-                    asc_unit_flag_mode::ENABLE_UPDATE, asc_quant_mode::F322BF16,
-                    asc_relu_pre_mode::NONE, false, true, false, false);
-}
+#endif
 
 template <pipe_t kSrc, pipe_t kDst>
 struct PipeEvent {
@@ -790,8 +844,10 @@ __aicore__ inline void stage_qkv_weight(
                 n_idx = n_block_idx * BLOCK_N + subblock_idx * kHalfN;
             }
         }
-        copy_gm_to_ub(ub_raw[step_idx % kNumRawStages], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * SHAPE_K + k_block_idx(step_idx) * BLOCK_K,
-                      kHalfN, BLOCK_K, SHAPE_K, BLOCK_K, kL2CtrlB);
+#if defined(__DAV_VEC__)
+        load_ub_rows<kHalfN, BLOCK_K, kL2CtrlB>(
+            ub_raw[step_idx % kNumRawStages].addr, reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * SHAPE_K + k_block_idx(step_idx) * BLOCK_K, kHalfN, SHAPE_K);
+#endif
         notify<PIPE_MTE2, PIPE_V>(kRawFull, step_idx % kNumRawStages);
     };
 
@@ -813,8 +869,9 @@ __aicore__ inline void stage_qkv_weight(
         }
         wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
         wait_intra_block(PIPE_MTE3, subblock_idx, kWeightFreeEventBase + l1_stage_idx);
-        asc_copy_ub2l1(l1[l1_stage_idx].ptr() + subblock_idx * kHalfN * FRAC_K, ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K,
-                       kHalfN, 1, kHalfN);
+#if defined(__DAV_VEC__)
+        insert_weight_half<BLOCK_N, kHalfN, BLOCK_K>(l1[l1_stage_idx].addr, ub_nz[nz_stage_idx].addr, subblock_idx);
+#endif
         set_intra_block(PIPE_MTE3, subblock_idx, kWeightReadyEventBase + l1_stage_idx);
         notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
     }
@@ -848,19 +905,23 @@ struct QWeightLayout {
 template <uint32_t BLOCK_M, uint32_t BLOCK_N, asc_load_l2_cache_mode kL2CtrlB>
 __aicore__ inline void prestage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t core_idx, uint32_t subblock_idx) {
     using Layout = QWeightLayout<BLOCK_N>;
-    constexpr uint32_t BLOCK_K = Layout::BLOCK_K, FRAC_K = Layout::FRAC_K, kHalfN = Layout::kHalfN;
+    constexpr uint32_t BLOCK_K = Layout::BLOCK_K, kHalfN = Layout::kHalfN;
     static_assert(Layout::kRaw[1].addr >= Layout::kTransformEnd and Layout::kNumNZStages <= kTransformDone.base and Layout::kEnd <= UBSizeBytes);
     constexpr l1_ptr<uint8_t> l1(BLOCK_N, BLOCK_K, BLOCK_M * kQLoraDim);
     const uint32_t n_idx = core_idx * BLOCK_N + subblock_idx * kHalfN;
-    copy_gm_to_ub(Layout::kRaw[1], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim,
-                  kHalfN, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
+#if defined(__DAV_VEC__)
+    load_ub_rows<kHalfN, BLOCK_K, kL2CtrlB>(
+        Layout::kRaw[1].addr, reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim, kHalfN, kQLoraDim);
+#endif
     notify<PIPE_MTE2, PIPE_V>(kRawFull, 1);
     wait<PIPE_MTE2, PIPE_V>(kRawFull, 1);
     vf_nd_to_nz<kHalfN, BLOCK_K>(Layout::kRaw[1].ptr(), Layout::kNZ[0].ptr());
     notify<PIPE_V, PIPE_MTE2>(kRawEmpty, 1);
     notify<PIPE_V, PIPE_MTE3>(kNZFull, 0);
     wait<PIPE_V, PIPE_MTE3>(kNZFull, 0);
-    asc_copy_ub2l1(l1[0].ptr() + subblock_idx * kHalfN * FRAC_K, Layout::kNZ[0].ptr(), BLOCK_K / FRAC_K, kHalfN, 1, kHalfN);
+#if defined(__DAV_VEC__)
+    insert_weight_half<BLOCK_N, kHalfN, BLOCK_K>(l1[0].addr, Layout::kNZ[0].addr, subblock_idx);
+#endif
     set_intra_block(PIPE_MTE3, subblock_idx, kWeightReadyEventBase);
     notify<PIPE_MTE3, PIPE_V>(kNZEmpty, 0);
     wait<PIPE_MTE3, PIPE_V>(kNZEmpty, 0);
@@ -871,9 +932,12 @@ __aicore__ inline void prestage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t
 template <uint32_t BLOCK_N, asc_load_l2_cache_mode kL2CtrlB>
 __aicore__ inline void prefetch_q_weight(__gm__ float8_e4m3_t* weights, uint32_t core_idx, uint32_t subblock_idx) {
     using Layout = QWeightLayout<BLOCK_N>;
+    constexpr uint32_t kHalfN = Layout::kHalfN;
     const uint32_t n_idx = core_idx * BLOCK_N + subblock_idx * Layout::kHalfN;
-    copy_gm_to_ub(Layout::kRaw[1], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + Layout::BLOCK_K,
-                  Layout::kHalfN, Layout::BLOCK_K, kQLoraDim, Layout::BLOCK_K, kL2CtrlB);
+#if defined(__DAV_VEC__)
+    load_ub_rows<kHalfN, Layout::BLOCK_K, kL2CtrlB>(
+        Layout::kRaw[1].addr, reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + Layout::BLOCK_K, Layout::kHalfN, kQLoraDim);
+#endif
     notify<PIPE_MTE2, PIPE_V>(kRawFull, 1);
 }
 
@@ -883,7 +947,7 @@ __aicore__ inline void stage_q_weight(
     __gm__ float8_e4m3_t* weights, uint32_t shape_m, uint32_t core_idx, uint32_t workers, uint32_t subblock_idx
 ) {
     using Layout = QWeightLayout<BLOCK_N>;
-    constexpr uint32_t BLOCK_K = Layout::BLOCK_K, FRAC_K = Layout::FRAC_K;
+    constexpr uint32_t BLOCK_K = Layout::BLOCK_K;
     constexpr uint32_t kHalfN = Layout::kHalfN, kNumKBlocks = kQLoraDim / BLOCK_K;
     constexpr uint32_t kNumRawStages = Layout::kNumRawStages, kNumNZStages = Layout::kNumNZStages;
     constexpr uint32_t kNumNWaves = ceil_div(SHAPE_N, kNumAICores * BLOCK_N);
@@ -903,8 +967,10 @@ __aicore__ inline void stage_q_weight(
         const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
         const uint32_t wave_idx = kSingleMBlock ? step_idx / kNumKBlocks : step_idx / kNumKBlocks % waves;
         const uint32_t n_idx = wave_idx * workers * BLOCK_N + (2 * core_idx + subblock_idx) * half_n;
-        copy_gm_to_ub(ub_raw[raw_stage_idx], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + step_idx % kNumKBlocks * BLOCK_K,
-                      half_n, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
+#if defined(__DAV_VEC__)
+        load_ub_rows<kHalfN, BLOCK_K, kL2CtrlB>(
+            ub_raw[raw_stage_idx].addr, reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + step_idx % kNumKBlocks * BLOCK_K, half_n, kQLoraDim);
+#endif
         notify<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
     };
 
@@ -930,8 +996,12 @@ __aicore__ inline void stage_q_weight(
         }
         wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
         wait_intra_block(PIPE_MTE3, subblock_idx, kWeightFreeEventBase + l1_stage_idx);
-        asc_copy_ub2l1(l1[l1_stage_idx].ptr() + subblock_idx * half_n * FRAC_K, ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K,
-                       half_n, 1, BLOCK_N - half_n);
+#if defined(__DAV_VEC__)
+        if (not kHasTailWave or half_n == kHalfN)
+            insert_weight_half<BLOCK_N, kHalfN, BLOCK_K>(l1[l1_stage_idx].addr, ub_nz[nz_stage_idx].addr, subblock_idx);
+        else if constexpr (kHasTailWave)
+            insert_weight_half<BLOCK_N, kTailHalfN, BLOCK_K>(l1[l1_stage_idx].addr, ub_nz[nz_stage_idx].addr, subblock_idx);
+#endif
         set_intra_block(PIPE_MTE3, subblock_idx, kWeightReadyEventBase + l1_stage_idx);
         notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
     }
@@ -943,14 +1013,32 @@ __aicore__ inline void stage_q_weight(
     set_intra_block(PIPE_MTE3, subblock_idx, kWeightDrainEvent);
 }
 
-template <uint32_t K>
-__aicore__ inline void matmul_mx(
-    l0c_ptr<float> out, l0a_ptr<float8_e4m3_t> left, l0b_ptr<float8_e4m3_t> right,
+#if defined(__DAV_CUBE__)
+template<uint32_t TileM, uint32_t TileN, uint32_t TileK>
+__aicore__ inline void pto_mad(
+    uintptr_t out, uintptr_t left, uintptr_t right,
     uint32_t m, uint32_t n, bool final, bool initialize
 ) {
-    const auto unit_flag = final ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP;
-    asc_mmad_mx(out.ptr(), left.ptr(), right.ptr(), m, K, n, unit_flag, true, false, initialize);
+    constexpr uint32_t ScaleK = TileK / 32;
+    pto::TileLeft<float8_e4m3_t, TileM, TileK, -1, TileK> a(m);
+    pto::TileRight<float8_e4m3_t, TileK, TileN, TileK, -1> b(n);
+    pto::TileLeftScale<float8_e8m0_t, TileM, ScaleK, -1, ScaleK> sa(m);
+    pto::TileRightScale<float8_e8m0_t, ScaleK, TileN, ScaleK, -1> sb(n);
+    pto::TileAcc<float, TileM, TileN, -1, -1> c(m, n);
+    pto::TASSIGN(a, left);
+    pto::TASSIGN(b, right);
+    pto::TASSIGN(sa, pto::GetScaleAddr(a.data()));
+    pto::TASSIGN(sb, pto::GetScaleAddr(b.data()));
+    pto::TASSIGN(c, out);
+    if (initialize) {
+        pto::TMATMUL_MX<pto::AccPhase::Partial>(c, a, sa, b, sb);
+    } else if (final) {
+        pto::TMATMUL_MX<pto::AccPhase::Final>(c, c, a, sa, b, sb);
+    } else {
+        pto::TMATMUL_MX<pto::AccPhase::Partial>(c, c, a, sa, b, sb);
+    }
 }
+#endif
 
 // Project X into the Q and KV latent representations
 template <uint32_t kTileM, bool kSingleMBlock, bool kFullWorkers>
@@ -972,7 +1060,7 @@ __aicore__ __forceinline__ void qkv_projection(
     constexpr bool kOneTask = kSingleMBlock && kFullWorkers;
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+    constexpr auto kL2CtrlStoreCd = pto::TStoreL2Hint::NormalFirstVictim;
     const gm_ptr<int16_t, Major::MN> gm_sfa(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf));
     const gm_ptr<int16_t, Major::MN> gm_sfb(SHAPE_N, reinterpret_cast<uintptr_t>(wa_sf));
 
@@ -1014,22 +1102,28 @@ __aicore__ __forceinline__ void qkv_projection(
             const auto sfa = gm_sfa.index(m_idx, 0);
             const auto sfb = gm_sfb.index(n_idx, 0);
             const uint32_t actual_m = scheduler.get_actual_m(m_block_idx);
-            auto l0c_tile = l0c[0].as_mad_aligned(actual_m, BLOCK_N);
+            const auto l0c_tile = l0c[0].addr;
             for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx, l0_stage_idx = (l0_stage_idx + 1) % kNumL0Stages) {
                 const uint32_t k_idx = k_block_idx * BLOCK_K, l1_stage_idx = k_block_idx % kNumL1Stages;
                 const auto sf_pair_idx = uint16_t(l1_stage_idx * kSFPairsPerKBlock);
 
                 // Load data and 4-block scale chunks from GM to L1
                 wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
-                load_nd_activation<BLOCK_M, BLOCK_K>(
+#if defined(__DAV_CUBE__)
+                load_activation<BLOCK_M, BLOCK_K, pto::Layout::ND>(
                     l1a[l1_stage_idx].addr, a.index(0, k_idx).ptr(), actual_m, a.stride_outer);
+#endif
                 notify<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
                 if (l1_stage_idx == 0) {
                     wait<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
-                    load_mx_scales<kChunkSFK, kL2CtrlA>(
+#if defined(__DAV_CUBE__)
+                    load_mx_scales<BLOCK_M, kChunkSFK, kL2CtrlA>(
                         l1_sfa[sf_stage_idx].addr, sfa.index(0, k_block_idx * kSFPairsPerKBlock), actual_m, kChunkSFK);
-                    load_mx_scales<kChunkSFK, kL2CtrlB>(
+#endif
+#if defined(__DAV_CUBE__)
+                    load_mx_scales<BLOCK_N, kChunkSFK, kL2CtrlB>(
                         l1_sfb[sf_stage_idx].addr, sfb.index(0, k_block_idx * kSFPairsPerKBlock), BLOCK_N, kChunkSFK);
+#endif
                     notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
                 }
 
@@ -1037,28 +1131,40 @@ __aicore__ __forceinline__ void qkv_projection(
                 wait_intra_block(PIPE_MTE1, 1, kWeightReadyEventBase + l1_stage_idx);
                 wait<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
-                auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, BLOCK_K);
-                auto l0b_tile = l0b[l0_stage_idx].as_mad_aligned(BLOCK_N, BLOCK_K);
+                const auto l0a_tile = l0a[l0_stage_idx].addr;
+                const auto l0b_tile = l0b[l0_stage_idx].addr;
 
                 wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
-                copy_l1_to_l0a(l0a_tile, l1a[l1_stage_idx], 0, 0);
-                copy_l1_to_l0b(l0b_tile, l1b[l1_stage_idx], 0, 0);
+#if defined(__DAV_CUBE__)
+                extract_operand<true, BLOCK_M, BLOCK_K, BLOCK_M, BLOCK_K>(
+                    l0a_tile, l1a[l1_stage_idx].addr, actual_m, 0, 0);
+                extract_operand<false, BLOCK_N, BLOCK_K, BLOCK_N, BLOCK_K>(
+                    l0b_tile, l1b[l1_stage_idx].addr, BLOCK_N, 0, 0);
+#endif
                 if (l1_stage_idx == 0)
                     wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
-                copy_l1_to_l0a_mx(l0a_tile, l1_sfa[sf_stage_idx], 0, sf_pair_idx, BLOCK_K);
-                copy_l1_to_l0b_mx(l0b_tile, l1_sfb[sf_stage_idx], 0, sf_pair_idx, BLOCK_K);
+#if defined(__DAV_CUBE__)
+                extract_scales<true, BLOCK_M, kChunkSFK, BLOCK_M, BLOCK_K>(
+                    l0a_tile, l1_sfa[sf_stage_idx].addr, actual_m, 0, sf_pair_idx);
+                extract_scales<false, BLOCK_N, kChunkSFK, BLOCK_N, BLOCK_K>(
+                    l0b_tile, l1_sfb[sf_stage_idx].addr, BLOCK_N, 0, sf_pair_idx);
+#endif
                 notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
 
                 wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
-                matmul_mx<BLOCK_K>(
+#if defined(__DAV_CUBE__)
+                pto_mad<BLOCK_M, BLOCK_N, BLOCK_K>(
                     l0c_tile, l0a_tile, l0b_tile, actual_m, BLOCK_N,
                     k_block_idx == kNumKBlocks - 1, k_block_idx == 0);
+#endif
                 notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
 
                 // Store the final accumulated tile directly from L0C to GM
+#if defined(__DAV_CUBE__)
                 if (k_block_idx == kNumKBlocks - 1)
-                    copy_l0c_to_gm(gm_d.index(m_idx, n_idx).ptr(),
-                                   l0c_tile, actual_m, BLOCK_N, gm_d.stride_outer, kL2CtrlStoreCd);
+                    store_projection<BLOCK_M, BLOCK_N, kL2CtrlStoreCd>(
+                        gm_d.index(m_idx, n_idx).ptr(), l0c_tile, actual_m, BLOCK_N, gm_d.stride_outer);
+#endif
 
                 // Release L1 data and completed scale chunks
                 set_intra_block(PIPE_MTE1, 0, kWeightFreeEventBase + l1_stage_idx);
@@ -1115,7 +1221,7 @@ __aicore__ __forceinline__ void q_projection(
     constexpr uint32_t kNumL1Stages = kNumMaxL1Stages < 4 ? kNumMaxL1Stages : 4;
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+    constexpr auto kL2CtrlStoreCd = pto::TStoreL2Hint::NotAllocClean;
 
     constexpr uint32_t kBlockSFK = BLOCK_K / MX_SF_DIVISOR, kRemainingSFK = kShapeSFK - kBlockSFK;
     const gm_ptr<int16_t, Major::K> gm_sfa_first(kBlockSFK, reinterpret_cast<uintptr_t>(qa_sf));
@@ -1152,8 +1258,10 @@ __aicore__ __forceinline__ void q_projection(
         set_intra_blocks<PIPE_MTE1, kNumL1Stages - 1, kWeightFreeEventBase + 1>(1);
 
         // Preload the first B scales while arriving on idle PIPE_FIX as each Q slice finishes
-        load_mx_scales<kShapeSFK, kL2CtrlB>(
+#if defined(__DAV_CUBE__)
+        load_mx_scales<BLOCK_N, kShapeSFK, kL2CtrlB>(
             l1_sfb[0].addr, gm_sfb.index(core_idx * BLOCK_N, 0), BLOCK_N, kShapeSFK);
+#endif
         wait_intra_block(PIPE_FIX, 0, kQFirstReadyEvent);
         asc_sync_inter_arrive(PIPE_FIX, 1);
         wait_intra_block(PIPE_FIX, 0, kQReadyEvent);
@@ -1178,25 +1286,33 @@ __aicore__ __forceinline__ void q_projection(
                     // Load data from GM to L1
                     wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                     if (first_n)
-                        load_nz_activation<BLOCK_M, BLOCK_K>(
+#if defined(__DAV_CUBE__)
+                        load_activation<BLOCK_M, BLOCK_K, pto::Layout::NZ>(
                             l1a[k_block_idx].addr, gm_a.index(k_idx, uint64_t(m_idx) * kDataBlockBytes).ptr(),
                             actual_m, uint64_t(shape_m) * kDataBlockBytes);
+#endif
                     notify<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
                     // Load first-block and remaining Q scales separately on the initial N tile
                     if (k_block_idx == 0) {
                         wait<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
                         if (first_n)
-                            load_mx_scales<kShapeSFK, kL2CtrlA>(
+#if defined(__DAV_CUBE__)
+                            load_mx_scales<BLOCK_M, kShapeSFK, kL2CtrlA>(
                                 l1_sfa[m_sf_stage_idx].addr, gm_sfa_first.index(m_idx, 0), actual_m, kBlockSFK);
+#endif
                         if (m_idx > 0 or not first_n)
-                            load_mx_scales<kShapeSFK, kL2CtrlB>(
+#if defined(__DAV_CUBE__)
+                            load_mx_scales<BLOCK_N, kShapeSFK, kL2CtrlB>(
                                 l1_sfb[sf_stage_idx].addr, gm_sfb.index(n_idx, 0), tile_n, kShapeSFK);
+#endif
                         notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
                     }
                     if (first_n and k_block_idx == 1) {
-                        load_mx_scales<kShapeSFK, kL2CtrlA>(
+#if defined(__DAV_CUBE__)
+                        load_mx_scales<BLOCK_M, kShapeSFK, kL2CtrlA>(
                             l1_sfa[m_sf_stage_idx].offset_bytes(kBlockSFK * kDataBlockBytes).addr, gm_sfa_remaining.index(m_idx, 0), actual_m, kRemainingSFK);
+#endif
                         notify<PIPE_MTE2, PIPE_MTE1>(kRemainingSFFull);
                     }
 
@@ -1212,42 +1328,55 @@ __aicore__ __forceinline__ void q_projection(
                             if (MAD_N < BLOCK_N and tile_n == BLOCK_N)
                                 wait_intra_block(PIPE_MTE1, n_mad_idx / MAD_N, kWeightReadyEventBase + l1_stage_idx);
                             const auto mad_m = min(actual_m - m_mad_idx, MAD_M), mad_n = min(tile_n, MAD_N);
-                            auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(mad_m, mad_n);
+                            const auto l0c_tile = l0c[cd_stage_idx].addr;
 
                             for (uint32_t k_mad_idx = 0, l0_stage_idx = 0; k_mad_idx < BLOCK_K; k_mad_idx += MAD_K, ++ l0_stage_idx) {
                                 const auto sf_pair_idx = uint16_t((k_idx + k_mad_idx) / MX_SF_DIVISOR);
-                                auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(mad_m, MAD_K);
-                                auto l0b_tile = l0b[l0_stage_idx].as_mad_aligned(mad_n, MAD_K);
+                                const auto l0a_tile = l0a[l0_stage_idx].addr;
+                                const auto l0b_tile = l0b[l0_stage_idx].addr;
 
                                 wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
+#if defined(__DAV_CUBE__)
                                 if (n_mad_idx == 0)
-                                    copy_l1_to_l0a(l0a_tile, l1a[k_block_idx], m_mad_idx, k_mad_idx);
+                                    extract_operand<true, BLOCK_M, BLOCK_K, MAD_M, MAD_K>(
+                                        l0a_tile, l1a[k_block_idx].addr, mad_m, m_mad_idx, k_mad_idx);
                                 if (m_mad_idx == 0)
-                                    copy_l1_to_l0b(l0b_tile, l1b[l1_stage_idx], n_mad_idx, k_mad_idx);
+                                    extract_operand<false, BLOCK_N, BLOCK_K, MAD_N, MAD_K>(
+                                        l0b_tile, l1b[l1_stage_idx].addr, mad_n, n_mad_idx, k_mad_idx);
+#endif
 
                                 // Wait for scales only after issuing L0 data copies
                                 if (k_block_idx == 0 and m_mad_idx == 0 and n_mad_idx == 0 and k_mad_idx == 0)
                                     wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
                                 if (first_n and k_block_idx == 1 and m_mad_idx == 0 and n_mad_idx == 0 and k_mad_idx == 0)
                                     wait<PIPE_MTE2, PIPE_MTE1>(kRemainingSFFull);
+#if defined(__DAV_CUBE__)
                                 if (n_mad_idx == 0)
-                                    copy_l1_to_l0a_mx(l0a_tile, l1_sfa[m_sf_stage_idx], m_mad_idx, sf_pair_idx, MAD_K);
+                                    extract_scales<true, BLOCK_M, kShapeSFK, MAD_M, MAD_K>(
+                                        l0a_tile, l1_sfa[m_sf_stage_idx].addr, mad_m, m_mad_idx, sf_pair_idx);
                                 if (m_mad_idx == 0)
-                                    copy_l1_to_l0b_mx(l0b_tile, l1_sfb[sf_stage_idx], n_mad_idx, sf_pair_idx, MAD_K);
+                                    extract_scales<false, BLOCK_N, kShapeSFK, MAD_N, MAD_K>(
+                                        l0b_tile, l1_sfb[sf_stage_idx].addr, mad_n, n_mad_idx, sf_pair_idx);
+#endif
                                 notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
 
                                 wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
-                                matmul_mx<MAD_K>(
+#if defined(__DAV_CUBE__)
+                                pto_mad<MAD_M, MAD_N, MAD_K>(
                                     l0c_tile, l0a_tile, l0b_tile, mad_m, mad_n,
                                     k_block_idx == kNumKBlocks - 1 && k_mad_idx + MAD_K >= BLOCK_K,
                                     k_block_idx == 0 && k_mad_idx == 0);
+#endif
                                 notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
                             }
 
                             // Store the final accumulated tile directly from L0C to GM
+#if defined(__DAV_CUBE__)
                             if (k_block_idx == kNumKBlocks - 1)
-                                copy_l0c_to_gm(gm_d.index(m_idx + m_mad_idx, n_idx + n_mad_idx).ptr(),
-                                               l0c_tile, mad_m, mad_n, gm_d.stride_outer, kL2CtrlStoreCd);
+                                store_projection<MAD_M, MAD_N, kL2CtrlStoreCd>(
+                                    gm_d.index(m_idx + m_mad_idx, n_idx + n_mad_idx).ptr(),
+                                    l0c_tile, mad_m, mad_n, gm_d.stride_outer);
+#endif
                         }
                     }
 
@@ -1275,13 +1404,17 @@ __aicore__ __forceinline__ void q_projection(
             const auto metadata = Layout::kMetadata.ptr();
             const auto load_rope = [&](uint32_t row_base, uint32_t num_rows) __aicore__ {
                 if constexpr (not kIsQ) {
-                    asc_copy_gm2ub_align(metadata, positions + row_base, num_rows * sizeof(int32_t));
-                    asc_copy_gm2ub_align(metadata + kNumRows, slots + row_base, num_rows * sizeof(int32_t));
+#if defined(__DAV_VEC__)
+                    load_ub_prefix<kNumRows>(metadata, positions + row_base, num_rows);
+                    load_ub_prefix<kNumRows>(metadata + kNumRows, slots + row_base, num_rows);
+#endif
                     notify<PIPE_MTE2, PIPE_S>(kMetadataFull);
                     wait<PIPE_MTE2, PIPE_S>(kMetadataFull);
                     for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
                         const int32_t position = uint32_t(metadata[kNumRows + row_idx]) < num_slots ? metadata[row_idx] : 0;
-                        asc_copy_gm2ub_align(Layout::kCosSin.ptr() + row_idx * kRopeDim, cos_sin + uint64_t(position) * kRopeDim, kRopeDim * sizeof(float));
+#if defined(__DAV_VEC__)
+                        load_ub_prefix<kRopeDim>(Layout::kCosSin.ptr() + row_idx * kRopeDim, cos_sin + uint64_t(position) * kRopeDim, kRopeDim);
+#endif
                     }
                 }
             };
@@ -1291,7 +1424,9 @@ __aicore__ __forceinline__ void q_projection(
             const uint32_t num_rows_per_core = kFullWorkers ? rows_per_worker : min(rows_per_worker, kNumRows);
             const uint32_t first_row = core_idx * num_rows_per_core;
             if (first_row < shape_m) {
-                asc_copy_gm2ub_align(Layout::kNormWeight.ptr(), kIsQ ? qw : kw, kLatentDim * sizeof(bfloat16_t));
+#if defined(__DAV_VEC__)
+                load_ub_prefix<kLatentDim>(Layout::kNormWeight.ptr(), kIsQ ? qw : kw, kLatentDim);
+#endif
                 load_rope(first_row, min(num_rows_per_core, shape_m - first_row));
             }
             prestage_q_weight<BLOCK_M, BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
@@ -1310,8 +1445,10 @@ __aicore__ __forceinline__ void q_projection(
                     load_rope(row_base, num_rows);
 
                 // Load QKV activations and overlap second-block weight prefetch
-                copy_gm_to_ub(Layout::kInput, qkv + uint64_t(row_base) * kQKVDim + (kIsQ ? 0 : kQLoraDim), num_rows,
-                              kLatentDim * sizeof(bfloat16_t), kQKVDim * sizeof(bfloat16_t), kLatentDim * sizeof(bfloat16_t));
+#if defined(__DAV_VEC__)
+                load_ub_rows<kNumRows, kLatentDim>(
+                    Layout::kInput.addr, qkv + uint64_t(row_base) * kQKVDim + (kIsQ ? 0 : kQLoraDim), num_rows, kQKVDim);
+#endif
                 notify<PIPE_MTE2, PIPE_V>(kTransformFull);
                 if (row_base == first_row)
                     prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
@@ -1328,9 +1465,11 @@ __aicore__ __forceinline__ void q_projection(
                                              block_h / kDataBlockBytes, num_rows * kDataBlockBytes,
                                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                                              uint64_t(shape_m) * kDataBlockBytes, (num_rows | 1) * kDataBlockBytes);
-                        asc_copy_ub2gm_align(qa_sf + uint64_t(sf_begin) * shape_m + uint64_t(row_base) * slice_sf_k,
-                                             reinterpret_cast<__ubuf__ int16_t*>(Layout::kSF.ptr() + kNumRows * sf_begin), 1,
-                                             num_rows * slice_sf_k * sizeof(int16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+#if defined(__DAV_VEC__)
+                        store_ub_rows<1, kNumRows * (kQLoraDim - BLOCK_K) / MX_SF_DIVISOR, true>(
+                            qa_sf + uint64_t(sf_begin) * shape_m + uint64_t(row_base) * slice_sf_k,
+                            Layout::kSF.template ptr<int16_t>() + kNumRows * sf_begin, num_rows * slice_sf_k);
+#endif
                     };
                     vf_transform<true, 0, BLOCK_K>(num_rows, eps_hi, eps_lo);
                     store_q_slice(0, BLOCK_K);
@@ -1350,9 +1489,9 @@ __aicore__ __forceinline__ void q_projection(
                             const uint64_t offset_bytes = uint64_t(slot_idx / cache_block_size) * cache_page_stride_bytes +
                                                           uint64_t(slot_idx % cache_block_size) * kKVCacheSlotBytes;
                             auto* output = Layout::kOutput.template ptr<uint8_t>() + row_idx * kOutputStride;
-                            asc_copy_ub2gm_align(cache + offset_bytes, output,
-                                                 1, kKVCacheSlotBytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                                                 kKVCacheSlotBytes, kKVCacheSlotBytes);
+#if defined(__DAV_VEC__)
+                            store_ub_rows<1, Layout::kOutputStride, true>(cache + offset_bytes, output, kKVCacheSlotBytes);
+#endif
                         }
                     }
                 }
