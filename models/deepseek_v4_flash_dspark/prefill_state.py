@@ -194,7 +194,7 @@ def store_prefill_tail(
                     for offset in pl.range(first, length):
                         position = start + offset
                         pl.write(positions, [slot, position % TAIL_ROWS], pl.cast(position, pl.INT32))
-    return pl.reshape(flat_tail, [leases, TAIL_ROWS, MAIN_DIM]), positions
+    return tail, positions
 
 
 @pl.jit
