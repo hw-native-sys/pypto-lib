@@ -434,7 +434,7 @@ def _prefill_moe(
         prepare_prefill_routes(
             ffn_input_rows, norm_weight, gate_weight, correction_bias,
             gate_inputs, owner_payload, owner_scales, gate_indices, gate_weights,
-            num_tokens, ep_rank % TP_SIZE, LOCAL_MOE_ROWS,
+            num_tokens, ep_rank % TP_SIZE, LOCAL_MOE_ROWS, local_experts=LOCAL_EXPERTS, top_k=TOPK,
         )
     for round_id in pl.range(rounds):
         with pl.scope():
@@ -473,7 +473,7 @@ def _prefill_moe(
                 routed_output, combine_arrived, ffn_input, owned, round_next, post, residual,
                 local_gate_inputs, local_gate_indices, local_gate_weights,
                 active, ep_rank, ep_rank % TP_SIZE, epoch, completion, True, True, MOE_TOKENS,
-                local_payload, local_scales, pl.const(0, pl.INDEX),
+                local_payload, local_scales, pl.const(0, pl.INDEX), local_experts=LOCAL_EXPERTS, top_k=TOPK,
             )
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_counts") as counts_ready:
                 for counter in pl.range(3):
@@ -617,6 +617,8 @@ def l2_prefill_fwd(
     ffn_arrived: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
     sample_dp_mask: pl.Scalar[pl.INT32],
+    tap_row_indices: pl.Tensor[[TAP_ROWS_DYN], pl.INT32],
+    target_hidden: pl.InOut[pl.Tensor[[TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
 ):
     """Run both CED stages and retire communication signals after the decoder."""
     compressed_cache.bind_dynamic(1, PAGES)
@@ -697,6 +699,8 @@ def l2_prefill_fwd(
         current_slot = _hidden_slot(layer, first_layer, layer, CAPACITY)
         next_slot = _hidden_slot(layer + 1, first_layer, layer, CAPACITY)
         hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [current_slot, 0, 0])
+        if layer >= 37 and layer <= 39:
+            capture_tap(hidden, tap_row_indices, target_hidden, layer - 37)
         delayed_pre = pl.slice(pre_pair, [CAPACITY, HC_MULT], [current_slot, 0])
         next_hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [next_slot, 0, 0])
         next_pre = pl.slice(pre_pair, [CAPACITY, HC_MULT], [next_slot, 0])
@@ -972,6 +976,8 @@ def l3_prefill_fwd(
     pre_mix_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32]],
     logits: pl.Out[pl.Tensor[[RANKS, 16, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[RANKS, 16, 8], pl.INT32]],
+    tap_row_indices: pl.Tensor[[RANKS, TAP_ROWS_DYN], pl.INT32],
+    target_hidden: pl.InOut[pl.Tensor[[RANKS, TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
     execute_layers: ExecutionFlag = 1,
     sample_dp_mask: ExecutionFlag = (1 << C.DP_SIZE) - 1,
 ):
@@ -1102,7 +1108,7 @@ def l3_prefill_fwd(
                 attention_window, attention_arrived,
                 head_hidden, head_hidden_done, head_logits, head_logits_done,
                 ffn_window, ffn_arrived,
-                rank, sample_dp_mask, device=rank,
+                rank, sample_dp_mask, tap_row_indices[rank], target_hidden[rank], device=rank,
             )
 
 

@@ -550,11 +550,12 @@ def expert_routed_scatter(
     prefill: pl.constexpr,
     routes_per_source: pl.constexpr,
     recv_capacity: pl.constexpr,
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
     """Compute compact INT8 expert rows and return weighted outputs to their owners."""
     scales = pl.reshape(recv_mx_scale, [recv_capacity, 1])
-    completion = pl.array.create(N_LOCAL_EXPERTS, pl.TASK_ID)
-    for expert in pl.parallel(N_LOCAL_EXPERTS):
+    completion = pl.array.create(local_experts, pl.TASK_ID)
+    for expert in pl.parallel(local_experts):
         completion[expert] = pl.system.task_dummy(deps=[input_ready])
         count = pl.read(recv_expert_count, [expert, 0])
         if count > 0:
