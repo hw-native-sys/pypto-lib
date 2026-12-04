@@ -1,8 +1,8 @@
 # Qwen3.8-27B
 
-`models/qwen3_8_27b/` implements the W8A8 Gated DeltaNet block, including
-checkpoint-compatible projections and separate convolution and recurrent
-state for each packed request.
+`models/qwen3_8_27b/` implements the W8A8 Gated DeltaNet block and decode
+layers for both Gated DeltaNet and gated attention. The composed decode
+entry uses resident convolution, recurrent and paged K/V caches.
 
 Qwen3.8-27B interleaves three Gated DeltaNet layers with one gated-attention
 layer, `LLLA` repeated sixteen times over 64 layers, so 48 of its layers run the
@@ -248,7 +248,7 @@ depthwise convolution, the qk-norm and gate, the gated RMSNorm and `out_proj`, r
 line by line from `Qwen3_5GatedDeltaNet` in `transformers`. That block chain is what
 every operator and the composed block are scored against, so it
 is itself checked against the model's own module:
-[test_block_reference.py](../../../models/qwen3_8_27b/test_block_reference.py)
+[gdn_block.py](../../../models/qwen3_8_27b/gdn_block.py)'s own entry
 runs `Qwen3_5GatedDeltaNet` on the same hidden states and weights and compares
 the two at every projection, after the delta rule, after the norm and at the
 output. With the module in float64 the projections agree exactly and everything
@@ -261,7 +261,7 @@ The block has a float64 reference and a fake-quant reference. The fake-quant
 reference uses per-channel INT8 QKV and Z weights and per-token INT8 hidden
 states. The gated norm and output projection use BF16. Reference validation
 measures device error against both the fake-quant output and the float64
-reference. `test_block_reference.py --quant` also measures the effect of
+reference. `gdn_block.py --quant` also measures the effect of
 quantizing the normed activations separately.
 
 Two weight sets serve that check and every later one: random weights drawn the
@@ -286,17 +286,62 @@ aligned and whose requests are 256-token aligned. `--weights` takes the
 original floating-point layer, which is what the quantization floor is
 measured against.
 
-The block reference check needs no NPU, only `transformers` (5.17.0), and skips with a message if it is absent. `weights.py` needs `--fetch` the first time, since it pulls from the checkpoint:
+The reference checks need no NPU, only `transformers` (5.17.0), and skip with a message if it is absent. Each decode operator runs its own under `--golden-only`, which stops before the device cases; `weights.py --self-test` runs the loader's. `weights.py` needs `--fetch` the first time, since it pulls from the checkpoint:
 
 ```bash
+python models/qwen3_8_27b/weights.py --self-test
+python models/qwen3_8_27b/reference.py
+python models/qwen3_8_27b/decode_delta_rule.py --golden-only
 python models/qwen3_8_27b/weights.py --layer 0 --fetch
 python models/qwen3_8_27b/weights.py --quantize
-python models/qwen3_8_27b/test_block_reference.py --seq-len 8192
-python models/qwen3_8_27b/test_block_reference.py --seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt
-python models/qwen3_8_27b/test_block_reference.py --seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt --quant
-python models/qwen3_8_27b/test_block_reference.py --module-dtype float64,bfloat16
+python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192
+python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt
+python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt --quant
+python models/qwen3_8_27b/gdn_block.py --golden-only --module-dtype float64,bfloat16
 ```
 
 The example commands invoke validation scripts directly. Device validation
 compiles and runs the kernel. The CPU block reference defaults to random
 weights and accepts an extracted layer for real-weight validation.
+
+`decode_layer.py` scores both mixer forms and the MLP against the Torch chain at
+random and real weights. `decode_fwd.py` is a smoke entry over the composed host
+program serving compiles: it builds and runs it, without a golden.
+
+```bash
+python models/qwen3_8_27b/decode_layer.py -p a2a3 -d "$TASK_DEVICE" --kind attn
+python models/qwen3_8_27b/decode_fwd.py -p a2a3 -d "$TASK_DEVICE"
+python models/qwen3_8_27b/decode_fwd.py -p a2a3 --groups 16 --compile-only
+```
+
+## How the decode path was optimized
+
+[Qwen3.8-27B decode optimization](optimization.md) follows the tuning of the
+decode path in order — the weight-stream regime and its tiles, the fused
+attention projection, the vector stages that lose their token axis at a decode
+batch, the recurrence and convolution task counts, the attention page splits, the
+MLP, and the one precision decision — with the measurement behind each constant
+the kernels ship with.
+
+## Composed decode serving entry
+
+`decode_fwd.build_kernel` composes consecutive groups of three GDN layers and one
+full-attention layer. The serving adapter uses all sixteen groups in one NPU
+submission, between the existing embedding and final-head programs. Inputs use
+stacked weights, layer-major state-row mappings and per-layer attention page
+tables; cache pools remain resident and inactive rows use private scratch slots.
+The caller must keep `group_start` and the selected group count within the stacked
+weight extent.
+
+The optional `active_rows` build argument restricts the GDN recurrence to a live
+prefix, while matrix and convolution stages keep their padded extent. Inactive
+recurrence outputs are zeroed and their state rows remain untouched. The default,
+zero, processes all padded rows. Serving builds one- and two-row variants at
+`ACTIVE_HEAD_TILE`, which it reads from this module, and keeps the padded decoder
+for larger active batches. Runtime argument shapes and cache ownership are
+unchanged. The standalone GDN block exposes `--active-rows` for reference
+validation.
+
+The composition reuses the decode layer operators without changing arithmetic or
+precision, so this model's numbers are validated per layer rather than over the
+stack.

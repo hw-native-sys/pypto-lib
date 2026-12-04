@@ -114,7 +114,11 @@ including the greedy token for a near-tied logit pair. FP32 residual carry,
 KV layout, Graph parameter directions and the prefill implementation retain
 their existing contracts.
 
-`--layer-graph` selects production forward validation. A single-step forward
+`--layer-graph` selects production forward validation. Ordinary decode remains
+the default for forward validation, timing and dependency capture. Add
+`--feedback` to exercise the composed sampling-to-Host mirror entry; each
+replay seeds the device IDs and Host mirror with distinct sentinels and
+requires their complete INT32 tensors to match exactly. A single-step forward
 (`--validate-fwd` or `--layer-graph`) restores initial KV before each replay,
 requires finite FP32 logits and validates every replay against the first
 with the existing forward tolerance (`rtol=atol=0.05`, no outliers). Sampled
@@ -140,6 +144,25 @@ The default single-layer golden also checks KV writeback. Appended tokens use
 BF16 relative precision (`rtol=1/128`, no outliers); cache bytes outside the
 supplied slots must remain identical. Same-state forward replays retain the
 exact FP32 logits and token-ID checks described above.
+
+### Device token feedback
+
+`decode_fwd.qwen3_decode_feedback_host` extends the ordinary decode ABI with
+an independent INT32 `host_ids` output. The `decode_feedback` contract stage
+exposes the same interface to contract-based callers. Both entries submit one
+`decode_feedback_fwd` L2 execution containing the shared decode computation
+and an inline copy of sampled token rows into the Host mirror; K/V remain `InOut`. The default model validation checks token mirrors
+exactly at B1/B16/B17 and runs a one-layer B1 composed feedback check twice
+through the golden harness, alongside the layer goldens. `--validate-fwd --feedback` runs
+the composed feedback entry and checks the Host mirror against sampled IDs
+on every replay, alongside the existing logits and independent reference checks.
+
+A caller may retain `sampled_ids` as a device output and bind that buffer as
+the successor's `sampled_ids_in`, while delivering `host_ids` to the client.
+The caller must preserve device dependency ordering and keep every input,
+output and mirror alive until all corresponding consumers finish. The Lib
+entry does not schedule requests or decide when buffers can be recycled.
+Ordinary decode remains available for Host-token execution.
 
 ### Quantized and compressed variants
 

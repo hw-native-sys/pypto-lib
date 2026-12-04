@@ -84,6 +84,7 @@ H_SCALE = MOE_INTER // MX_GROUP
 ROUTED_DEQUANT_STD = {"w1": 2.47e-2, "w2": 2.44e-2, "w3": 2.46e-2}
 
 # tiling
+MOE_CUBE_READY = 14
 RECV_ROW_TILE = 16
 RECV_SCALE_TMP_TILE = ((64 + K_SCALE + 31) // 32) * 32
 GATHER_WORKER_TILE = 48
@@ -696,8 +697,8 @@ def routed_w13_nz_cube(
     w1_scale: pl.Tensor,
     w3: pl.Tensor,
     w3_scale: pl.Tensor,
-    pair: pl.InOut[pl.Tensor],
     route_weights: pl.Tensor,
+    pair: pl.InOut[pl.Tensor],
     compact_weights: pl.InOut[pl.Tensor],
     experts: pl.constexpr,
     stride: pl.constexpr,
@@ -708,6 +709,9 @@ def routed_w13_nz_cube(
     pl.func_attr({'split_aiv': True})
     weight_ring = pl.system.reserve_buffer(name='w13_weight_ring', size=fifo_bytes)
     pl.system.aic_initialize_pipe(v2c_consumer_buf=weight_ring, dir_mask=2, slot_size=W13_FIFO_SLOT_BYTES, slot_num=fifo_slots, id=0)
+    # Cube owns L1 now; grant both Vector lanes their initial V2C FIFO slots.
+    pl.system.set_intra_block(MOE_CUBE_READY, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
+    pl.system.set_intra_block(MOE_CUBE_READY + 16, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
     if not MX_UNIT_FLAGS:
@@ -757,7 +761,7 @@ def routed_w13_nz_cube(
     # Publish the final BF16 store before SwiGLU can read this worker's panels.
     pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0)
     pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0)
-    return pair
+    return pair, compact_weights
 
 
 @pl.jit.inline(auto_scope=False)
@@ -820,8 +824,8 @@ def routed_w13_nz_vector(
     w1_scale: pl.Tensor,
     w3: pl.Tensor,
     w3_scale: pl.Tensor,
-    pair: pl.InOut[pl.Tensor],
     route_weights: pl.Tensor,
+    pair: pl.InOut[pl.Tensor],
     compact_weights: pl.InOut[pl.Tensor],
     experts: pl.constexpr,
     stride: pl.constexpr,
@@ -832,6 +836,8 @@ def routed_w13_nz_vector(
     lane = pl.tile.get_subblock_idx()
     peer_ring = pl.system.import_peer_buffer(name='w13_weight_ring', peer_func='routed_w13_nz_cube')
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=peer_ring, dir_mask=2, slot_size=W13_FIFO_SLOT_BYTES, slot_num=fifo_slots, id=0)
+    # Gate only PIPE_MTE3 so Vector weight DMA and unpack overlap while Cube finishes prior work.
+    pl.system.wait_intra_block(MOE_CUBE_READY, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
     route_flat = pl.tensor.view(route_weights, [1, experts * stride], layout=pl.ND)
     compact_flat = pl.tensor.view(compact_weights, [1, compact_weights.shape[0]], layout=pl.ND)
     core = pl.tile.get_block_idx()
@@ -864,7 +870,7 @@ def routed_w13_nz_vector(
                 compact_flat = pl.store(route, [0, out_row], compact_flat)
         work_base = work_base + panels
         active_base = active_base + count
-    return compact_weights
+    return pair, compact_weights
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -876,20 +882,20 @@ def routed_w13_nz_group(
     w1_scale: pl.Tensor,
     w3: pl.Tensor,
     w3_scale: pl.Tensor,
-    pair: pl.InOut[pl.Tensor],
     route_weights: pl.Tensor,
+    pair: pl.InOut[pl.Tensor],
     compact_weights: pl.InOut[pl.Tensor],
     experts: pl.constexpr,
     stride: pl.constexpr,
     fifo_slots: pl.constexpr,
 ):
     # K512 leaves room for the fifth weight slot on the short cached path.
-    pair = routed_w13_nz_cube(
-        x, x_scale, counts, w1, w1_scale, w3, w3_scale, pair, route_weights, compact_weights, experts, stride,
+    pair, compact_weights = routed_w13_nz_cube(
+        x, x_scale, counts, w1, w1_scale, w3, w3_scale, route_weights, pair, compact_weights, experts, stride,
         fifo_slots, W13_FIFO_SLOT_BYTES * fifo_slots, 512 if fifo_slots == 5 else W13_A_STAGE_K,
     )
-    compact_weights = routed_w13_nz_vector(
-        x, x_scale, counts, w1, w1_scale, w3, w3_scale, pair, route_weights, compact_weights, experts, stride,
+    pair, compact_weights = routed_w13_nz_vector(
+        x, x_scale, counts, w1, w1_scale, w3, w3_scale, route_weights, pair, compact_weights, experts, stride,
         fifo_slots, pl.CachePolicy.NORMAL_FIRST_VICTIM if fifo_slots == 5 else pl.CachePolicy.BYPASS,
     )
     return pair, compact_weights
@@ -1065,6 +1071,9 @@ def routed_w2_nz_cube(
     pl.func_attr({'split_aiv': True})
     weight_ring = pl.system.reserve_buffer(name='w2_weight_ring', size=262144)
     pl.system.aic_initialize_pipe(v2c_consumer_buf=weight_ring, dir_mask=2, slot_size=65536, slot_num=4, id=0)
+    # Cube owns L1 now; grant both Vector lanes their initial V2C FIFO slots.
+    pl.system.set_intra_block(MOE_CUBE_READY, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
+    pl.system.set_intra_block(MOE_CUBE_READY + 16, pipe=pl.PipeType.MTE1, core_type=pl.KernelType.AIC)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
     if not MX_UNIT_FLAGS:
@@ -1159,6 +1168,8 @@ def routed_w2_nz_vector(
     lane = pl.tile.get_subblock_idx()
     peer_ring = pl.system.import_peer_buffer(name='w2_weight_ring', peer_func='routed_w2_nz_cube')
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=peer_ring, dir_mask=2, slot_size=65536, slot_num=4, id=0)
+    # Gate only PIPE_MTE3 so Vector weight DMA and unpack overlap while Cube finishes prior work.
+    pl.system.wait_intra_block(MOE_CUBE_READY, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
     core = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
     work_base = 0
@@ -1221,8 +1232,10 @@ def _expert_routed_output(
     w13_blocks = pl.min(w13_workers, mixed_clusters)
     with pl.spmd(w13_blocks, name_hint="routed_w13") as w13_ready:
         pair, compact_weights = routed_w13_nz_group(
-            x, x_scale, counts, w1, w1_scale, w3, w3_scale, pair,
-            weights, compact_weights, experts, stride, 5 if MOE_TOKENS <= 80 and experts <= 12 else 4,
+            x, x_scale, counts, w1, w1_scale, w3, w3_scale,
+            weights,
+            pair,
+            compact_weights, experts, stride, 5 if MOE_TOKENS <= 80 and experts <= 12 else 4,
         )
 
     payload = pl.create_tensor([((row_capacity + MX_M_TILE - 1) // MX_M_TILE) * MX_M_TILE, hidden], dtype=pl.FP8E4M3FN)

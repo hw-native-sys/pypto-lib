@@ -35,6 +35,7 @@ from expert_routed import (
 from input_pack import pack_x_hc
 from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, make_decode_moe
 
+from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from dspark_attn import dspark_attn, dspark_context_kv
 from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
 from qkv_proj_rope import qkv_quant
@@ -57,10 +58,10 @@ if _shape_options.runtime_dir and (
 ):
     _replay_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir)
     _draft_prefix = "draft_" if "draft_main_proj_weight" in _replay_shapes else ""
-    _replay_wq_a = _replay_shapes.get(_draft_prefix + "wq_a")
+    _replay_qkv = _replay_shapes.get(_draft_prefix + "wqkv")
     _replay_routed_w1 = _replay_shapes.get(_draft_prefix + "routed_w1")
-    if _replay_wq_a is not None:
-        _default_bank_size = _replay_wq_a[1]
+    if _replay_qkv is not None:
+        _default_bank_size = _replay_qkv[1]
     if _replay_routed_w1 is not None:
         _default_packed = _replay_routed_w1[-1] == FP4_PANEL_ROWS * MX_PACKED_LANE_COLS
 if _shape_options.draft_experts_per_rank <= 0 or EP_SIZE * _shape_options.draft_experts_per_rank < DSPARK_NUM_EXPERTS_PER_TOK:
@@ -243,8 +244,8 @@ def dspark_proj(
         padded_rows = (batch_rows + PROJ_M_TILE - 1) // PROJ_M_TILE * PROJ_M_TILE
         payload = pl.create_tensor([padded_rows, MAIN_IN], dtype=pl.FP8E4M3FN)
         scales = pl.create_tensor([1, PROJ_ROWS_PER_LAUNCH * (MAIN_IN // MX_GROUP)], dtype=pl.FP8E8M0)
-        with pl.spmd(workers, name_hint="dspark_projection_mix", sync_start=True):
-            with pl.at(level=pl.Level.CORE_GROUP):
+        with pl.spmd(workers, name_hint="dspark_proj", sync_start=True):
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="dspark_proj"):
                 worker = pl.tile.get_block_idx()
                 block_workers = pl.tile.get_block_num()
                 for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
@@ -566,13 +567,7 @@ def dspark_query(
     hc_attn_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, 3], pl.FP32],
     hc_attn_base: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D], pl.BF16],
-    wq_a: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, Q_LORA], pl.FP8E8M0],
-    q_norm_weight: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, HEAD_DIM], pl.FP8E8M0],
+    wqkv: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
@@ -629,9 +624,6 @@ def dspark_query(
         initialize_balanced_routes(force_topk, query_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     for layer in pl.range(DSPARK_DRAFT_LAYERS):
         weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
-        layer_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[weight_layer]
-        layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[weight_layer]
-        layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[weight_layer]
         layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[weight_layer]
         layer_routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w1_scale[weight_layer]
         layer_routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN] = routed_w2_scale[weight_layer]
@@ -646,14 +638,13 @@ def dspark_query(
         with pl.graph("draft_attention"):
             dspark_attn(
                 x_hc, pre_mix,
-                hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer],
-                attn_norm_weight[weight_layer],
-                wq_a[weight_layer], layer_wq_a_scale, q_norm_weight[weight_layer],
-                wq_b[weight_layer], layer_wq_b_scale,
-                wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer], attn_sink[weight_layer],
+                hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer], attn_norm_weight[weight_layer],
+                wqkv[weight_layer],
+                kv_norm_weight[weight_layer], attn_sink[weight_layer],
                 wo_a[weight_layer], wo_a_scale[weight_layer], wo_b[weight_layer], layer_wo_b_scale,
                 rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], layer_window_cache,
-                attention_pre_mix, attention_hidden, query_tokens,
+                attention_pre_mix, attention_hidden,
+                query_tokens,
             )
 
         with pl.graph("draft_moe"):
@@ -737,7 +728,7 @@ def _dspark_prefill_context_kv_rank(
     kv_norm_weight: pl.Tensor[[DSPARK_DRAFT_LAYERS, HEAD_DIM], pl.BF16],
     window_cache: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, C.ORI_BLOCKS_DYN,
                                        BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-):
+) -> None:
     dspark_kv(
         target_hidden, main_proj_weight, main_proj_scale, main_norm_weight,
         num_tokens, context_slots, context_rope_cos, context_rope_sin,

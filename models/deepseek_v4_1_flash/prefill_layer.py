@@ -32,8 +32,8 @@ LOCAL_CAPACITY = max(
 )
 C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _shape_options.moe_tokens))
 
-from config import CACHE_ROWS_DYN
 from config import (
+    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, MAP_DYN,
     FLASH as M, CP_SIZE, EP_SIZE, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, CMP_BLOCKS_DYN,
     PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES, MOE_TOKENS,
 )
@@ -91,12 +91,12 @@ def l2_prefill_layer_ffn(
     shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
+    moe_workspace: pld.DistributedTensor,
+    num_tokens: pl.Tensor[[1], pl.INT32],
     next_pre_mix: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32]],
     ffn_input: pl.Out[pl.Tensor[[LOCAL_T_DYN, D], pl.BF16]],
     output: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
-    moe_workspace: pld.DistributedTensor,
-    num_tokens: pl.Tensor[[1], pl.INT32],
-) -> pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32]:
+) -> None:
     """Run local HC and bounded EP MoE slabs."""
     capacity = pl.tensor.dim(hc_output, 0)
     slab_hidden = pl.create_tensor([2 * MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
@@ -118,7 +118,6 @@ def l2_prefill_layer_ffn(
         slab_hidden, slab_pre, slab_mixed, slab_rows,
         initialized, active, capacity=LOCAL_CAPACITY,
     )
-    return output
 
 
 @pl.jit.host
@@ -146,6 +145,9 @@ def l3_prefill_layer(
     wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
     wo_b: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 32, D], pl.FP8E8M0],
+    history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
+    main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
+    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, T_DYN, 128], pl.INT32],
     q_compressed_indices: pl.Tensor[[RANKS_DYN, T_DYN, INDEX_TOPK], pl.INT32],
     # Global KV metadata and cache.
@@ -153,13 +155,8 @@ def l3_prefill_layer(
     kv_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Compressed and index caches.
     compressed_cache: pl.Tensor[[RANKS_DYN, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
-    # Outputs.
-    kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
-    hc_output: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, D], pl.FP32]],
-    hc_next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT], pl.FP32]],
     hc_ffn_fn: pl.Tensor[[RANKS_DYN, MIX_HC, HC_DIM], pl.FP32],
     hc_ffn_scale: pl.Tensor[[RANKS_DYN, 3], pl.FP32],
     hc_ffn_base: pl.Tensor[[RANKS_DYN, MIX_HC], pl.FP32],
@@ -178,6 +175,11 @@ def l3_prefill_layer(
     shared_w2_scale: pl.Tensor[[RANKS_DYN, MOE_INTER // MX_GROUP, D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[RANKS_DYN, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[RANKS_DYN, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
+    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    # Outputs.
+    kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
+    hc_output: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, D], pl.FP32]],
+    hc_next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT], pl.FP32]],
     next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT], pl.FP32]],
     ffn_input: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
     output: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, D], pl.FP32]],
@@ -201,11 +203,11 @@ def l3_prefill_layer(
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], rank_wo_b_scale,
-            q_window_indices[rank],
+            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
             q_compressed_indices[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
-            window_cache[rank],
             compressed_cache[rank],
+            window_cache[rank],
             kv_hidden[rank],
             hc_output[rank], hc_next_pre_mix[rank],
             device=rank,
@@ -231,10 +233,11 @@ def l3_prefill_layer(
             routed_w1[rank], routed_w1_scale_r, routed_w2[rank], routed_w2_scale_r,
             routed_w3[rank], routed_w3_scale_r, shared_w1[rank], shared_w1_scale_r,
             shared_w2[rank], shared_w2_scale_r, shared_w3[rank], shared_w3_scale_r,
-            next_pre_mix[rank], ffn_input[rank], output[rank],
             moe_workspace,
-            kv_token_count[rank], device=rank,
+            kv_token_count[rank],
+            next_pre_mix[rank], ffn_input[rank], output[rank], device=rank,
         )
+
 
 
 @pl.jit.host
@@ -265,6 +268,9 @@ def l3_prefill_layer_cp(
     # Local Q metadata.
     q_rope_cos: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     q_rope_sin: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
+    history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
+    main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
+    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, 128], pl.INT32],
     q_compressed_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
     q_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
@@ -273,15 +279,10 @@ def l3_prefill_layer_cp(
     kv_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Compressed and index caches.
     compressed_cache: pl.Tensor[[RANKS_DYN, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     kv_restore_indices: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
-    # Outputs.
-    kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
-    hc_output: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
-    hc_next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT], pl.FP32]],
     hc_ffn_fn: pl.Tensor[[RANKS_DYN, MIX_HC, HC_DIM], pl.FP32],
     hc_ffn_scale: pl.Tensor[[RANKS_DYN, 3], pl.FP32],
     hc_ffn_base: pl.Tensor[[RANKS_DYN, MIX_HC], pl.FP32],
@@ -300,6 +301,11 @@ def l3_prefill_layer_cp(
     shared_w2_scale: pl.Tensor[[RANKS_DYN, MOE_INTER // MX_GROUP, D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[RANKS_DYN, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[RANKS_DYN, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
+    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    # Outputs.
+    kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
+    hc_output: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
+    hc_next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT], pl.FP32]],
     next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT], pl.FP32]],
     ffn_input: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, D], pl.BF16]],
     output: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
@@ -329,12 +335,12 @@ def l3_prefill_layer_cp(
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], rank_wo_b_scale,
             q_rope_cos[rank], q_rope_sin[rank],
-            q_window_indices[rank],
+            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
             q_compressed_indices[rank], q_token_count[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
-            window_cache[rank],
             compressed_cache[rank],
             cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
+            window_cache[rank],
             kv_hidden[rank],
             hc_output[rank], hc_next_pre_mix[rank],
             device=rank,
@@ -360,10 +366,11 @@ def l3_prefill_layer_cp(
             routed_w1[rank], routed_w1_scale_r, routed_w2[rank], routed_w2_scale_r,
             routed_w3[rank], routed_w3_scale_r, shared_w1[rank], shared_w1_scale_r,
             shared_w2[rank], shared_w2_scale_r, shared_w3[rank], shared_w3_scale_r,
-            next_pre_mix[rank], ffn_input[rank], output[rank],
             moe_workspace,
-            q_token_count[rank], device=rank,
+            q_token_count[rank],
+            next_pre_mix[rank], ffn_input[rank], output[rank], device=rank,
         )
+
 
 def build_layer_specs(args, entry):
     """Compose attention fixtures with the shared MoE weight fixture."""

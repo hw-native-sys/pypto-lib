@@ -63,7 +63,7 @@ try:
     from decode_sparse_attn_hca import hca_visible_cmp_columns
     import decode_hca as hca
     import decode_swa as swa
-    import moe as moe_module
+    import moe_common as moe_module
     import pypto.language as pl
     import pypto.language.distributed as pld
     from decode_cp_allgather import (
@@ -89,7 +89,7 @@ try:
     )
     from lookup_embedding import VOCAB_DYN as EMBED_VOCAB_DYN
     from lookup_embedding import lookup_embedding
-    from moe import clear_moe_signals, moe
+    from decode_moe import AUX_PAD, IDX_PAD, clear_moe_signals, moe
     from rmsnorm import rms_norm
 finally:
     del sys.argv[_parallel_argv_length:]
@@ -145,8 +145,6 @@ MOE_INTER = moe_module.MOE_INTER
 VOCAB = moe_module.VOCAB
 TOPK = moe_module.TOPK
 RECV_MAX = moe_module.RECV_MAX
-AUX_PAD = moe_module.AUX_PAD
-IDX_PAD = moe_module.IDX_PAD
 N_ROUTES = moe_module.N_ROUTES
 
 HCA_B_DYN = hca.B_DYN

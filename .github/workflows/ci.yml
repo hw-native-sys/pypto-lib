@@ -261,7 +261,7 @@ jobs:
           build-namespace: ${{ matrix.platform }}-ci
           pip-cache-name: pip-${{ matrix.platform }}
           toolchain: bundle
-          torch-version: 'torch==2.10.0'
+          torch-version: ${{ matrix.platform == 'a5' && 'torch==2.14.1+cpu' || 'torch==2.10.0' }}
 
       - name: Run device tests
         uses: ./.github/actions/run-device-tests

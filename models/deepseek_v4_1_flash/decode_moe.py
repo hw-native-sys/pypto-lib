@@ -31,7 +31,8 @@ def parse_expert_token():
     experts = int(values["--experts-per-rank"]) if "--experts-per-rank" in values else None
     tokens = values.get("--num-tokens-per-rank", values.get("--num-tokens", str(config.MOE_TOKENS)))
     counts = [int(value) for value in tokens.split(",")]
-    return experts, max(config.MOE_TOKENS, max(counts))
+    capacity = max(1, max(counts)) if __name__ == "__main__" else max(config.MOE_TOKENS, max(counts))
+    return experts, capacity
 
 
 # Resolve entry dimensions before importing kernels.
@@ -56,7 +57,7 @@ from expert_routed import (
     ROUTED_CUBE_WORKER_TILE, ROUTED_VECTOR_WORKER_TILE, dispatch,
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, expert_routed_scatter,
 )
-from hc import PRE_NORM_STORE_T_TILE, hc_pre_moe, hc_sinkhorn, hc_post
+from hc import PRE_NORM_STORE_T_TILE, hc_pre_moe, hc_sinkhorn, hc_sinkhorn_workers, hc_post
 
 
 # model config
@@ -337,10 +338,9 @@ def split_moe(
 
 def make_decode_moe(local_experts, topk, packed_routed_weights=False):
     """Wire HC and routing to the fused experts specialized for this entry."""
-    # On the four-local-expert EP8 drafter, six rows of HC collapse share each AIV tile.
-    collapse_row_tile = 6 if (EP_SIZE, MOE_TOKENS, topk, local_experts) == (8, 384, 3, 4) else PRE_NORM_STORE_T_TILE
-    # Larger decode capacities use the independently scheduled HC post.
-    fuse_hc_post = MOE_TOKENS <= 80
+    collapse_row_tile = 6 if MOE_TOKENS == 384 else PRE_NORM_STORE_T_TILE
+    fuse_hc_post = MOE_TOKENS <= 512
+    publish_workers = 48 if MOE_TOKENS <= 512 else 64
     if fuse_hc_post:
         publish_input, fused_hc = specialize_decode_mega_moe(local_experts, topk, packed_routed_weights)
         fused_experts = None
@@ -386,7 +386,14 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
         inv_rms, partials = hc_pre_moe(
             x_hc, pre_mix, norm_weight, x_norm, x_mixed, num_tokens, hc_ffn_fn, collapse_row_tile,
         )
-        hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
+        if fuse_hc_post:
+            pub_workers = pl.min(publish_workers, pl.system.available_aiv_count())
+            with pl.spmd(pub_workers, name_hint="moe_publish_input"):
+                moe_workspace = publish_input(x_norm, moe_workspace, num_tokens)
+        hc_sinkhorn_workers(
+            inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
+            16 if MOE_TOKENS <= 512 else 64,
+        )
 
         # MoE transport and routed-result scope.
         with pl.scope():
@@ -394,25 +401,23 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
             weights = pl.create_tensor([t, topk], dtype=pl.FP32)
             route_tokens(
                 x_norm, gate_weight, correction_bias, num_tokens,
-                indices, weights, n_experts=EP_SIZE * local_experts, topk=topk,
+                indices, weights, n_experts=EP_SIZE * local_experts, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
             )
             if BALANCED_ROUTING:
                 dispatch_indices = force_topk
             else:
                 dispatch_indices = indices
 
-            sublayer = pl.create_tensor([t, D], dtype=pl.BF16)
             if fuse_hc_post:
-                with pl.spmd(pl.system.available_aiv_count(), name_hint="moe_publish_input"):
-                    publish_input(x_norm, sublayer, moe_workspace, num_tokens)
                 with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="moe_fused"):
-                    sublayer, moe_workspace, x_next = fused_hc(
-                        dispatch_indices, x_norm, weights,
+                    moe_workspace, x_next = fused_hc(
+                        dispatch_indices, weights,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                        sublayer, moe_workspace, num_tokens, x_hc, post_mix, residual_mix, x_next,
+                        x_hc, post_mix, residual_mix, moe_workspace, x_next, num_tokens,
                     )
             else:
+                sublayer = pl.create_tensor([t, D], dtype=pl.BF16)
                 fused_experts(
                     dispatch_indices, x_norm, weights, sublayer,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
@@ -458,14 +463,14 @@ def l2_moe(
     shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
-    x_mixed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
-    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     moe_workspace: pld.DistributedTensor,
     num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     ep_rank: pl.Scalar[pl.INT32],
     force_topk: pl.Tensor[[MOE_TOKENS, TOPK], pl.INT32],
-) -> pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]:
+    next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
+    x_mixed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
+) -> None:
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
     next_pre_mix.bind_dynamic(0, T_DYN)
@@ -481,7 +486,6 @@ def l2_moe(
         next_pre_mix, x_mixed, x_next,
         moe_workspace, local_num_tokens, force_topk,
     )
-    return x_next
 
 
 @pl.jit.host
@@ -506,12 +510,12 @@ def l3_moe(
     shared_w2_scale: pl.Tensor[[EP_SIZE, MOE_INTER // MX_GROUP, D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
-    next_pre_mix: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT], pl.FP32]],
-    x_mixed: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, D], pl.BF16]],
-    x_next: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT, D], pl.FP32]],
     num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
     force_topk: pl.Tensor[[EP_SIZE, MOE_TOKENS, TOPK], pl.INT32],
+    next_pre_mix: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT], pl.FP32]],
+    x_mixed: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, D], pl.BF16]],
+    x_next: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT, D], pl.FP32]],
 ):
     """EP host driver for the HC-wrapped Flash MoE block."""
     moe_workspace_buf = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
@@ -532,9 +536,9 @@ def l3_moe(
             routed_w1[r], routed_w1_scale_r, routed_w2[r], routed_w2_scale_r,
             routed_w3[r], routed_w3_scale_r, shared_w1[r], shared_w1_scale_r,
             shared_w2[r], shared_w2_scale_r, shared_w3[r], shared_w3_scale_r,
-            next_pre_mix[r], x_mixed[r], x_next[r],
             moe_workspace,
-            num_tokens, r, force_topk[r], device=r,
+            num_tokens, r, force_topk[r],
+            next_pre_mix[r], x_mixed[r], x_next[r], device=r,
         )
 
 

@@ -7,6 +7,8 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 """Shared Index-Q projection and native paged lightning indexer bindings."""
+from __future__ import annotations
+
 import os
 from pathlib import Path
 
@@ -21,6 +23,8 @@ INDEX_H = FLASH.index_n_heads
 INDEX_DIM = FLASH.index_head_dim
 Q_LORA = FLASH.q_lora_rank
 QUERY_WIDTH = INDEX_H * INDEX_DIM
+ATTENTION_QUERY_WIDTH = FLASH.num_attention_heads * FLASH.head_dim
+PROJECTED_INDEX_Q_TILE = 16
 
 # tiling
 INDEX_Q_M_TILE = 80
@@ -106,7 +110,7 @@ def _score_candidates(
     block_scores: pl.Out[pl.Tensor],
     mode: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT64],
-) -> pl.Tensor:
+) -> None:
     ...
 
 
@@ -145,6 +149,179 @@ def score_paged(
             _score_candidates(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, scores, block_scores, SCORE_CANDIDATES, active_rows)
         else:
             _score(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, scores, active_rows, SCORE)
+
+
+
+
+@pl.jit.inline(auto_scope=False)
+def _pack_index_query_tile(
+    raw: pl.Tile[[tile_rows, INDEX_DIM], pl.FP32, pl.Mem.Vec],  # noqa: F821
+    cos_rows: pl.Tile[[tile_rows + 1, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
+    sin_rows: pl.Tile[[tile_rows + 1, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
+    rows: pl.Scalar[pl.INDEX],
+    tile_rows: pl.constexpr,
+):
+    source_vec = pl.reshape(raw, [tile_rows * INDEX_DIM])
+    cos_tile = pl.set_validshape(cos_rows, tile_rows + 1, 32)
+    sin_tile = pl.set_validshape(sin_rows, tile_rows + 1, 32)
+    cos_vec = pl.reshape(cos_tile, [(tile_rows + 1) * 32])
+    sin_vec = pl.reshape(sin_tile, [(tile_rows + 1) * 32])
+    packed = pl.create_tile([tile_rows * 64], dtype=pl.UINT8, target_memory=pl.MemorySpace.Vec)
+    # Reserve one full register after the last active scale word.
+    scale_words = pl.create_tile([(tile_rows + 8) * 8], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec)
+    # The UB inputs, payload, and scale output occupy disjoint ranges.
+    with pl.reg_scope(auto_sync=False):
+        q_mask = pl.reg.full_mask(lanes=64)
+        q_single = pl.reg.active_mask(1, lanes=64)
+        q_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        q_one = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
+        q_low_bit = pl.reg.bitwise_and(q_lane, q_one)
+        q_pair_index = pl.reg.shift_lefts(q_low_bit, 5, q_mask)
+        q_fp4_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
+        q_fp4_one = pl.reg.broadcast(1, lanes=64, dtype=pl.INT32)
+        q_fp4_normal_min = pl.reg.broadcast(2, lanes=64, dtype=pl.INT32)
+        q_fp4_max = pl.reg.broadcast(7, lanes=64, dtype=pl.INT32)
+        for token_row in pl.hardware_loop(rows):
+            r1_cos = pl.reg.load(cos_vec, token_row * 32, lanes=64)
+            r1_sin = pl.reg.load(sin_vec, token_row * 32, lanes=64)
+            r0_mask = pl.reg.full_mask(lanes=64)
+            r0_first = pl.reg.active_mask(32, lanes=64)
+            r0_raw = pl.reg.load(source_vec, token_row * INDEX_DIM + 0, lanes=64)
+            r0_values = pl.reg.convert(r0_raw, dtype=pl.FP32)
+            r0_magnitude = pl.reg.abs(r0_values)
+            r0_group_max = pl.reg.reduce_max(r0_magnitude, r0_mask, group_size=32)
+            r0_maximum = pl.reg.group_broadcast(r0_group_max, lanes=64)
+            r0_minimum = pl.reg.broadcast(6.0 * 2.0**-126, lanes=64, dtype=pl.FP32)
+            r0_maximum = pl.reg.maximum(r0_maximum, r0_minimum)
+            r0_raw_scale = pl.reg.muls(r0_maximum, 1.0 / 6.0, r0_mask)
+            r0_scale_bits = pl.reg.interpret_cast(r0_raw_scale, dtype=pl.INT32)
+            r0_scale_bits = pl.reg.adds(r0_scale_bits, 8388607, r0_mask)
+            r0_exponent = pl.reg.shift_rights(r0_scale_bits, 23, r0_mask)
+            r0_inverse_bias = pl.reg.broadcast(254, lanes=64, dtype=pl.INT32)
+            r0_inverse_exp = pl.reg.sub(r0_inverse_bias, r0_exponent)
+            r0_inverse_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
+            r0_inverse_exp = pl.reg.maximum(r0_inverse_exp, r0_inverse_zero)
+            r0_factor_bits = pl.reg.shift_lefts(r0_inverse_exp, 23, r0_mask)
+            r0_factor = pl.reg.interpret_cast(r0_factor_bits, dtype=pl.FP32)
+            r0_normalized = pl.reg.mul(r0_values, r0_factor)
+            r0_magnitude = pl.reg.abs(r0_normalized)
+            # Round the normal FP4 mantissa at bit 22 and handle subnormals separately.
+            r0_magnitude_bits = pl.reg.interpret_cast(r0_magnitude, dtype=pl.INT32)
+            r0_rounded_bits = pl.reg.adds(r0_magnitude_bits, 2097152, r0_mask)
+            r0_normal = pl.reg.shift_rights(r0_rounded_bits, 22, r0_mask)
+            r0_normal = pl.reg.adds(r0_normal, -252, r0_mask)
+            r0_normal = pl.reg.maximum(r0_normal, q_fp4_normal_min)
+            r0_normal = pl.reg.minimum(r0_normal, q_fp4_max)
+            r0_nonzero = pl.reg.compares(r0_magnitude, 0.25, r0_mask, predicate="ge")
+            r0_is_normal = pl.reg.compares(r0_magnitude, 0.75, r0_mask, predicate="ge")
+            r0_small = pl.reg.select(r0_nonzero, q_fp4_one, q_fp4_zero)
+            r0_codes = pl.reg.select(r0_is_normal, r0_normal, r0_small)
+            r0_value_bits = pl.reg.interpret_cast(r0_normalized, dtype=pl.INT32)
+            r0_sign = pl.reg.shift_rights(r0_value_bits, 28, r0_mask)
+            r0_sign_mask = pl.reg.broadcast(8, lanes=64, dtype=pl.INT32)
+            r0_sign = pl.reg.bitwise_and(r0_sign, r0_sign_mask)
+            r0_codes = pl.reg.bitwise_or(r0_codes, r0_sign)
+            r0_even_codes, r0_odd_codes = pl.reg.dintlv(r0_codes, r0_codes, r0_mask)
+            r0_odd_codes = pl.reg.shift_lefts(r0_odd_codes, 4, r0_mask)
+            r0_packed_codes = pl.reg.bitwise_or(r0_even_codes, r0_odd_codes)
+            r1_mask = pl.reg.full_mask(lanes=64)
+            r1_first = pl.reg.active_mask(32, lanes=64)
+            r1_raw = pl.reg.load(source_vec, token_row * INDEX_DIM + 64, lanes=64)
+            r1_values = pl.reg.convert(r1_raw, dtype=pl.FP32)
+            r1_even, r1_odd = pl.reg.dintlv(r1_values, r1_values, r1_mask)
+            r1_ec = pl.reg.mul(r1_even, r1_cos, r1_first)
+            r1_os = pl.reg.mul(r1_odd, r1_sin, r1_first)
+            r1_es = pl.reg.mul(r1_even, r1_sin, r1_first)
+            r1_oc = pl.reg.mul(r1_odd, r1_cos, r1_first)
+            r1_real = pl.reg.sub(r1_ec, r1_os)
+            r1_imag = pl.reg.add(r1_es, r1_oc)
+            r1_rotated, r1_unused = pl.reg.intlv(r1_real, r1_imag, r1_mask)
+            r1_values = r1_rotated
+            r1_magnitude = pl.reg.abs(r1_values)
+            r1_group_max = pl.reg.reduce_max(r1_magnitude, r1_mask, group_size=32)
+            r1_maximum = pl.reg.group_broadcast(r1_group_max, lanes=64)
+            r1_minimum = pl.reg.broadcast(6.0 * 2.0**-126, lanes=64, dtype=pl.FP32)
+            r1_maximum = pl.reg.maximum(r1_maximum, r1_minimum)
+            r1_raw_scale = pl.reg.muls(r1_maximum, 1.0 / 6.0, r1_mask)
+            r1_scale_bits = pl.reg.interpret_cast(r1_raw_scale, dtype=pl.INT32)
+            r1_scale_bits = pl.reg.adds(r1_scale_bits, 8388607, r1_mask)
+            r1_exponent = pl.reg.shift_rights(r1_scale_bits, 23, r1_mask)
+            r1_inverse_bias = pl.reg.broadcast(254, lanes=64, dtype=pl.INT32)
+            r1_inverse_exp = pl.reg.sub(r1_inverse_bias, r1_exponent)
+            r1_inverse_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
+            r1_inverse_exp = pl.reg.maximum(r1_inverse_exp, r1_inverse_zero)
+            r1_factor_bits = pl.reg.shift_lefts(r1_inverse_exp, 23, r1_mask)
+            r1_factor = pl.reg.interpret_cast(r1_factor_bits, dtype=pl.FP32)
+            r1_normalized = pl.reg.mul(r1_values, r1_factor)
+            r1_magnitude = pl.reg.abs(r1_normalized)
+            # Round the normal FP4 mantissa at bit 22 and handle subnormals separately.
+            r1_magnitude_bits = pl.reg.interpret_cast(r1_magnitude, dtype=pl.INT32)
+            r1_rounded_bits = pl.reg.adds(r1_magnitude_bits, 2097152, r1_mask)
+            r1_normal = pl.reg.shift_rights(r1_rounded_bits, 22, r1_mask)
+            r1_normal = pl.reg.adds(r1_normal, -252, r1_mask)
+            r1_normal = pl.reg.maximum(r1_normal, q_fp4_normal_min)
+            r1_normal = pl.reg.minimum(r1_normal, q_fp4_max)
+            r1_nonzero = pl.reg.compares(r1_magnitude, 0.25, r1_mask, predicate="ge")
+            r1_is_normal = pl.reg.compares(r1_magnitude, 0.75, r1_mask, predicate="ge")
+            r1_small = pl.reg.select(r1_nonzero, q_fp4_one, q_fp4_zero)
+            r1_codes = pl.reg.select(r1_is_normal, r1_normal, r1_small)
+            r1_value_bits = pl.reg.interpret_cast(r1_normalized, dtype=pl.INT32)
+            r1_sign = pl.reg.shift_rights(r1_value_bits, 28, r1_mask)
+            r1_sign_mask = pl.reg.broadcast(8, lanes=64, dtype=pl.INT32)
+            r1_sign = pl.reg.bitwise_and(r1_sign, r1_sign_mask)
+            r1_codes = pl.reg.bitwise_or(r1_codes, r1_sign)
+            r1_even_codes, r1_odd_codes = pl.reg.dintlv(r1_codes, r1_codes, r1_mask)
+            r1_odd_codes = pl.reg.shift_lefts(r1_odd_codes, 4, r1_mask)
+            r1_packed_codes = pl.reg.bitwise_or(r1_even_codes, r1_odd_codes)
+            # Join the duplicated packed halves into one 64-byte payload.
+            payload_codes = pl.reg.select(r0_first, r0_packed_codes, r1_packed_codes)
+            payload_signed = pl.reg.convert(payload_codes, dtype=pl.INT8, saturate=False)
+            payload_bytes = pl.reg.interpret_cast(payload_signed, dtype=pl.UINT8)
+            _payload_written = pl.reg.store(packed, token_row * 64, payload_bytes, q_mask)
+            # Pack four E8M0 exponents into one 32-bit word.
+            r0_pair_scale = pl.reg.gather_lanes(r0_exponent, q_pair_index)
+            r0_lo_scale, r0_hi_scale = pl.reg.dintlv(r0_pair_scale, r0_pair_scale, q_mask)
+            r0_shifted_scale = pl.reg.shift_lefts(r0_hi_scale, 8, q_mask)
+            r0_packed_scale = pl.reg.bitwise_or(r0_lo_scale, r0_shifted_scale)
+            r1_pair_scale = pl.reg.gather_lanes(r1_exponent, q_pair_index)
+            r1_lo_scale, r1_hi_scale = pl.reg.dintlv(r1_pair_scale, r1_pair_scale, q_mask)
+            r1_shifted_scale = pl.reg.shift_lefts(r1_hi_scale, 8, q_mask)
+            r1_packed_scale = pl.reg.bitwise_or(r1_lo_scale, r1_shifted_scale)
+            r1_scale_word = pl.reg.shift_lefts(r1_packed_scale, 16, q_mask)
+            scale_word = pl.reg.bitwise_or(r0_packed_scale, r1_scale_word)
+            _scale_written = pl.reg.store(scale_words, token_row * 8, scale_word, q_single)
+    return packed, scale_words
+
+
+@pl.jit.inline(auto_scope=False)
+def pack_projected_index_query(
+    projected: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
+    output: pl.Tensor, output_scale: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+):
+    """Apply index RoPE and MXFP4 quantization to the appended BF16 Q_B."""
+    with pl.spmd(INDEX_H, name_hint="index_q_rope_fp4"):
+        head = pl.tile.get_block_idx()
+        for row in pl.range(0, num_tokens, PROJECTED_INDEX_Q_TILE):
+            rows = pl.min(PROJECTED_INDEX_Q_TILE, num_tokens - row)
+            cos_rows = pl.tile.load(cosine, [row, 0], [PROJECTED_INDEX_Q_TILE + 1, 32], valid_shape=[rows, 32])
+            sin_rows = pl.tile.load(sine, [row, 0], [PROJECTED_INDEX_Q_TILE + 1, 32], valid_shape=[rows, 32])
+            cos_rows = pl.tile.fillpad_inplace(cos_rows)
+            sin_rows = pl.tile.fillpad_inplace(sin_rows)
+            raw = pl.tile.load(projected, [row, ATTENTION_QUERY_WIDTH + head * INDEX_DIM], [PROJECTED_INDEX_Q_TILE, INDEX_DIM],
+                               valid_shape=[rows, INDEX_DIM])
+            raw = pl.tile.fillpad_inplace(raw)
+            raw = pl.set_validshape(raw, PROJECTED_INDEX_Q_TILE, INDEX_DIM)
+            raw_fp32 = pl.tile.cast(raw, pl.FP32)
+            packed, scale_words = _pack_index_query_tile(raw_fp32, cos_rows, sin_rows, rows, PROJECTED_INDEX_Q_TILE)
+            payload_tile = pl.reshape(packed, [PROJECTED_INDEX_Q_TILE, 64])
+            payload_valid = pl.set_validshape(payload_tile, rows, 64)
+            output = pl.tile.store(payload_valid, [row, head * 64], output)
+            scale_matrix = pl.reshape(scale_words, [PROJECTED_INDEX_Q_TILE + 8, 8])
+            scale_tile = pl.reinterpret_view(scale_matrix, pl.UINT8)
+            encoded = pl.reinterpret_view(scale_tile, pl.FP8E8M0)
+            scale_valid = pl.set_validshape(encoded, rows, 4)
+            output_scale = pl.tile.store(scale_valid, [row, head * 4], output_scale)
+    return output, output_scale
 
 
 @pl.jit.inline(auto_scope=False)
@@ -240,131 +417,9 @@ def _project_index_query_tiles(
                             row = begin + lane * (row_tile // 2)
                             rows = pl.max(0, pl.min(row_tile // 2, num_tokens - row))
                             if rows > 0:
-                                source_vec = pl.reshape(raw, [row_tile // 2 * INDEX_DIM])
-                                packed = pl.create_tile([row_tile // 2 * 64], dtype=pl.UINT8, target_memory=pl.MemorySpace.Vec)
-                                # Reserve one full register after the last active scale word.
-                                scale_words = pl.create_tile([(row_tile // 2 + 8) * 8], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec)
-                                # The UB inputs, payload, and scale output occupy disjoint ranges.
-                                with pl.reg_scope(auto_sync=False):
-                                    q_mask = pl.reg.full_mask(lanes=64)
-                                    q_single = pl.reg.active_mask(1, lanes=64)
-                                    q_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-                                    q_one = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
-                                    q_low_bit = pl.reg.bitwise_and(q_lane, q_one)
-                                    q_pair_index = pl.reg.shift_lefts(q_low_bit, 5, q_mask)
-                                    q_fp4_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-                                    q_fp4_one = pl.reg.broadcast(1, lanes=64, dtype=pl.INT32)
-                                    q_fp4_normal_min = pl.reg.broadcast(2, lanes=64, dtype=pl.INT32)
-                                    q_fp4_max = pl.reg.broadcast(7, lanes=64, dtype=pl.INT32)
-                                    for token_row in pl.hardware_loop(rows):
-                                        r1_cos = pl.reg.load(cos_rows, token_row * 32, lanes=64)
-                                        r1_sin = pl.reg.load(sin_rows, token_row * 32, lanes=64)
-                                        r0_mask = pl.reg.full_mask(lanes=64)
-                                        r0_first = pl.reg.active_mask(32, lanes=64)
-                                        r0_raw = pl.reg.load(source_vec, token_row * INDEX_DIM + 0, lanes=64)
-                                        r0_values = pl.reg.convert(r0_raw, dtype=pl.FP32)
-                                        r0_magnitude = pl.reg.abs(r0_values)
-                                        r0_group_max = pl.reg.reduce_max(r0_magnitude, r0_mask, group_size=32)
-                                        r0_maximum = pl.reg.group_broadcast(r0_group_max, lanes=64)
-                                        r0_minimum = pl.reg.broadcast(6.0 * 2.0**-126, lanes=64, dtype=pl.FP32)
-                                        r0_maximum = pl.reg.maximum(r0_maximum, r0_minimum)
-                                        r0_raw_scale = pl.reg.muls(r0_maximum, 1.0 / 6.0, r0_mask)
-                                        r0_scale_bits = pl.reg.interpret_cast(r0_raw_scale, dtype=pl.INT32)
-                                        r0_scale_bits = pl.reg.adds(r0_scale_bits, 8388607, r0_mask)
-                                        r0_exponent = pl.reg.shift_rights(r0_scale_bits, 23, r0_mask)
-                                        r0_inverse_bias = pl.reg.broadcast(254, lanes=64, dtype=pl.INT32)
-                                        r0_inverse_exp = pl.reg.sub(r0_inverse_bias, r0_exponent)
-                                        r0_inverse_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-                                        r0_inverse_exp = pl.reg.maximum(r0_inverse_exp, r0_inverse_zero)
-                                        r0_factor_bits = pl.reg.shift_lefts(r0_inverse_exp, 23, r0_mask)
-                                        r0_factor = pl.reg.interpret_cast(r0_factor_bits, dtype=pl.FP32)
-                                        r0_normalized = pl.reg.mul(r0_values, r0_factor)
-                                        r0_magnitude = pl.reg.abs(r0_normalized)
-                                        # Round the normal FP4 mantissa at bit 22 and handle subnormals separately.
-                                        r0_magnitude_bits = pl.reg.interpret_cast(r0_magnitude, dtype=pl.INT32)
-                                        r0_rounded_bits = pl.reg.adds(r0_magnitude_bits, 2097152, r0_mask)
-                                        r0_normal = pl.reg.shift_rights(r0_rounded_bits, 22, r0_mask)
-                                        r0_normal = pl.reg.adds(r0_normal, -252, r0_mask)
-                                        r0_normal = pl.reg.maximum(r0_normal, q_fp4_normal_min)
-                                        r0_normal = pl.reg.minimum(r0_normal, q_fp4_max)
-                                        r0_nonzero = pl.reg.compares(r0_magnitude, 0.25, r0_mask, predicate="ge")
-                                        r0_is_normal = pl.reg.compares(r0_magnitude, 0.75, r0_mask, predicate="ge")
-                                        r0_small = pl.reg.select(r0_nonzero, q_fp4_one, q_fp4_zero)
-                                        r0_codes = pl.reg.select(r0_is_normal, r0_normal, r0_small)
-                                        r0_value_bits = pl.reg.interpret_cast(r0_normalized, dtype=pl.INT32)
-                                        r0_sign = pl.reg.shift_rights(r0_value_bits, 28, r0_mask)
-                                        r0_sign_mask = pl.reg.broadcast(8, lanes=64, dtype=pl.INT32)
-                                        r0_sign = pl.reg.bitwise_and(r0_sign, r0_sign_mask)
-                                        r0_codes = pl.reg.bitwise_or(r0_codes, r0_sign)
-                                        r0_even_codes, r0_odd_codes = pl.reg.dintlv(r0_codes, r0_codes, r0_mask)
-                                        r0_odd_codes = pl.reg.shift_lefts(r0_odd_codes, 4, r0_mask)
-                                        r0_packed_codes = pl.reg.bitwise_or(r0_even_codes, r0_odd_codes)
-                                        r1_mask = pl.reg.full_mask(lanes=64)
-                                        r1_first = pl.reg.active_mask(32, lanes=64)
-                                        r1_raw = pl.reg.load(source_vec, token_row * INDEX_DIM + 64, lanes=64)
-                                        r1_values = pl.reg.convert(r1_raw, dtype=pl.FP32)
-                                        r1_even, r1_odd = pl.reg.dintlv(r1_values, r1_values, r1_mask)
-                                        r1_ec = pl.reg.mul(r1_even, r1_cos, r1_first)
-                                        r1_os = pl.reg.mul(r1_odd, r1_sin, r1_first)
-                                        r1_es = pl.reg.mul(r1_even, r1_sin, r1_first)
-                                        r1_oc = pl.reg.mul(r1_odd, r1_cos, r1_first)
-                                        r1_real = pl.reg.sub(r1_ec, r1_os)
-                                        r1_imag = pl.reg.add(r1_es, r1_oc)
-                                        r1_rotated, r1_unused = pl.reg.intlv(r1_real, r1_imag, r1_mask)
-                                        r1_values = r1_rotated
-                                        r1_magnitude = pl.reg.abs(r1_values)
-                                        r1_group_max = pl.reg.reduce_max(r1_magnitude, r1_mask, group_size=32)
-                                        r1_maximum = pl.reg.group_broadcast(r1_group_max, lanes=64)
-                                        r1_minimum = pl.reg.broadcast(6.0 * 2.0**-126, lanes=64, dtype=pl.FP32)
-                                        r1_maximum = pl.reg.maximum(r1_maximum, r1_minimum)
-                                        r1_raw_scale = pl.reg.muls(r1_maximum, 1.0 / 6.0, r1_mask)
-                                        r1_scale_bits = pl.reg.interpret_cast(r1_raw_scale, dtype=pl.INT32)
-                                        r1_scale_bits = pl.reg.adds(r1_scale_bits, 8388607, r1_mask)
-                                        r1_exponent = pl.reg.shift_rights(r1_scale_bits, 23, r1_mask)
-                                        r1_inverse_bias = pl.reg.broadcast(254, lanes=64, dtype=pl.INT32)
-                                        r1_inverse_exp = pl.reg.sub(r1_inverse_bias, r1_exponent)
-                                        r1_inverse_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-                                        r1_inverse_exp = pl.reg.maximum(r1_inverse_exp, r1_inverse_zero)
-                                        r1_factor_bits = pl.reg.shift_lefts(r1_inverse_exp, 23, r1_mask)
-                                        r1_factor = pl.reg.interpret_cast(r1_factor_bits, dtype=pl.FP32)
-                                        r1_normalized = pl.reg.mul(r1_values, r1_factor)
-                                        r1_magnitude = pl.reg.abs(r1_normalized)
-                                        # Round the normal FP4 mantissa at bit 22 and handle subnormals separately.
-                                        r1_magnitude_bits = pl.reg.interpret_cast(r1_magnitude, dtype=pl.INT32)
-                                        r1_rounded_bits = pl.reg.adds(r1_magnitude_bits, 2097152, r1_mask)
-                                        r1_normal = pl.reg.shift_rights(r1_rounded_bits, 22, r1_mask)
-                                        r1_normal = pl.reg.adds(r1_normal, -252, r1_mask)
-                                        r1_normal = pl.reg.maximum(r1_normal, q_fp4_normal_min)
-                                        r1_normal = pl.reg.minimum(r1_normal, q_fp4_max)
-                                        r1_nonzero = pl.reg.compares(r1_magnitude, 0.25, r1_mask, predicate="ge")
-                                        r1_is_normal = pl.reg.compares(r1_magnitude, 0.75, r1_mask, predicate="ge")
-                                        r1_small = pl.reg.select(r1_nonzero, q_fp4_one, q_fp4_zero)
-                                        r1_codes = pl.reg.select(r1_is_normal, r1_normal, r1_small)
-                                        r1_value_bits = pl.reg.interpret_cast(r1_normalized, dtype=pl.INT32)
-                                        r1_sign = pl.reg.shift_rights(r1_value_bits, 28, r1_mask)
-                                        r1_sign_mask = pl.reg.broadcast(8, lanes=64, dtype=pl.INT32)
-                                        r1_sign = pl.reg.bitwise_and(r1_sign, r1_sign_mask)
-                                        r1_codes = pl.reg.bitwise_or(r1_codes, r1_sign)
-                                        r1_even_codes, r1_odd_codes = pl.reg.dintlv(r1_codes, r1_codes, r1_mask)
-                                        r1_odd_codes = pl.reg.shift_lefts(r1_odd_codes, 4, r1_mask)
-                                        r1_packed_codes = pl.reg.bitwise_or(r1_even_codes, r1_odd_codes)
-                                        # Join the duplicated packed halves into one 64-byte payload.
-                                        payload_codes = pl.reg.select(r0_first, r0_packed_codes, r1_packed_codes)
-                                        payload_signed = pl.reg.convert(payload_codes, dtype=pl.INT8, saturate=False)
-                                        payload_bytes = pl.reg.interpret_cast(payload_signed, dtype=pl.UINT8)
-                                        _payload_written = pl.reg.store(packed, token_row * 64, payload_bytes, q_mask)
-                                        # Pack four E8M0 exponents into one 32-bit word.
-                                        r0_pair_scale = pl.reg.gather_lanes(r0_exponent, q_pair_index)
-                                        r0_lo_scale, r0_hi_scale = pl.reg.dintlv(r0_pair_scale, r0_pair_scale, q_mask)
-                                        r0_shifted_scale = pl.reg.shift_lefts(r0_hi_scale, 8, q_mask)
-                                        r0_packed_scale = pl.reg.bitwise_or(r0_lo_scale, r0_shifted_scale)
-                                        r1_pair_scale = pl.reg.gather_lanes(r1_exponent, q_pair_index)
-                                        r1_lo_scale, r1_hi_scale = pl.reg.dintlv(r1_pair_scale, r1_pair_scale, q_mask)
-                                        r1_shifted_scale = pl.reg.shift_lefts(r1_hi_scale, 8, q_mask)
-                                        r1_packed_scale = pl.reg.bitwise_or(r1_lo_scale, r1_shifted_scale)
-                                        r1_scale_word = pl.reg.shift_lefts(r1_packed_scale, 16, q_mask)
-                                        scale_word = pl.reg.bitwise_or(r0_packed_scale, r1_scale_word)
-                                        _scale_written = pl.reg.store(scale_words, token_row * 8, scale_word, q_single)
+                                packed, scale_words = _pack_index_query_tile(
+                                    raw, cos_rows, sin_rows, rows, row_tile // 2,
+                                )
                                 payload_tile = pl.reshape(packed, [row_tile // 2, 64])
                                 payload_valid = pl.set_validshape(payload_tile, rows, 64)
                                 output = pl.tile.store(payload_valid, [row, block * 128 + head * 64], output)

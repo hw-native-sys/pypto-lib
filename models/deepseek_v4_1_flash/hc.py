@@ -60,9 +60,10 @@ POST_WORKER_TILE = 64
 
 
 @pl.jit.inline
-def hc_sinkhorn(
+def hc_sinkhorn_workers(
     inv_rms: pl.Tensor, partials: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
     pre_mix: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
+    worker_limit: pl.constexpr,
 ):
     """Normalize six HC matrices per worker, keeping all four rows in registers."""
     tokens = pl.tensor.dim(pre_mix, 0)
@@ -72,10 +73,10 @@ def hc_sinkhorn(
     bias_flat = pl.reshape(base, [1, MIX_HC])
     comb_flat = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
     blocks = (tokens + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
-    workers = pl.min(blocks, SINKHORN_WORKER_TILE)
+    workers = pl.max(1, pl.min(blocks, pl.min(worker_limit, pl.system.available_aiv_count())))
     with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
         worker = pl.tile.get_block_idx()
-        for block in pl.range(worker, blocks, workers):
+        for block in pl.range(worker, blocks, pl.tile.get_block_num()):
             start = block * SINKHORN_T_TILE
             rows = pl.min(SINKHORN_T_TILE, tokens - start)
             p0 = pl.load(partials, [start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
@@ -313,6 +314,16 @@ def hc_sinkhorn(
             pl.store(comb, [start, 0], comb_flat)
     return ready
 
+
+@pl.jit.inline
+def hc_sinkhorn(
+    inv_rms: pl.Tensor, partials: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
+    pre_mix: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
+):
+    """Normalize six HC matrices per worker with the default attention worker cap."""
+    return hc_sinkhorn_workers(
+        inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, SINKHORN_WORKER_TILE,
+    )
 
 
 @pl.jit.inline
@@ -930,7 +941,7 @@ def l2_hc_pre(
     pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
-):
+) -> None:
     """Validate the shared HcPre computation."""
     x_hc.bind_dynamic(0, T_DYN)
     incoming_pre_mix.bind_dynamic(0, T_DYN)
@@ -941,7 +952,6 @@ def l2_hc_pre(
     inv_rms, partials = hc_project(x_hc, function, rms_worker_limit=64)
     hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix)
     hc_head(x_hc, incoming_pre_mix, output, worker_limit=64)
-    return output
 
 
 def build_l2_hc_pre_specs(batch: int = 33, sequence: int = 1):
