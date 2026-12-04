@@ -16,7 +16,6 @@ from config import CP_SIZE, PREFILL_MAX_TOKENS, FLASH as M, LOCAL_T_DYN, T_DYN
 
 # Model config.
 D = M.hidden_size
-HC_DIM = M.hc_dim
 HC_MULT = M.hc_mult
 
 # Tiling.
@@ -146,19 +145,23 @@ def prefill_cp_gather_hc(
     epoch: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID],
     group_size: pl.constexpr,
+    streams: pl.constexpr,
+    mix_width: pl.constexpr,
 ):
     """Gather local HC shards into scheduler order using the CP restoration map."""
     local_rows = pl.tensor.dim(local_hidden, 0)
     rows = pl.tensor.dim(hidden, 0)
-    local_flat = pl.reshape(local_hidden, [local_rows, HC_DIM])
-    global_flat = pl.reshape(hidden, [rows, HC_DIM])
-    padded_pre = pl.create_tensor([local_rows, 16], dtype=pl.FP32)
+    hidden_width = streams * D
+    mx_width = (mix_width + 15) // 16 * 16
+    local_flat = pl.reshape(local_hidden, [local_rows, hidden_width])
+    global_flat = pl.reshape(hidden, [rows, hidden_width])
+    padded_pre = pl.create_tensor([local_rows, mx_width], dtype=pl.FP32)
     with pl.spmd(1, name_hint="cp_hc_pack", deps=[ready]) as packed:
         writer = pl.tile.get_block_idx()
         for row in pl.range(writer, local_rows):
-            for lane in pl.range(16):
+            for lane in pl.range(mx_width):
                 value = pl.cast(0.0, pl.FP32)
-                if lane < HC_MULT:
+                if lane < mix_width:
                     value = pl.read(local_pre_mix, [row, lane])
                 pl.write(padded_pre, [row, lane], value)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hc_reuse", deps=[packed]) as reusable:
@@ -167,11 +170,11 @@ def prefill_cp_gather_hc(
     with pl.spmd(32, name_hint="cp_hc_publish", deps=[reusable]) as published:
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, local_rows, 32):
-            for column in pl.range(0, HC_DIM, D):
+            for column in pl.range(0, hidden_width, D):
                 published_value = pl.tile.load(local_flat, [row, column], [1, D])
                 pld.tile.remote_store(published_value, window, peer=group_base + cp_rank, offsets=[row, column])
-            coefficients = pl.tile.load(padded_pre, [row, 0], [1, 16])
-            pld.tile.remote_store(coefficients, window, peer=group_base + cp_rank, offsets=[row, HC_DIM])
+            coefficients = pl.tile.load(padded_pre, [row, 0], [1, mx_width])
+            pld.tile.remote_store(coefficients, window, peer=group_base + cp_rank, offsets=[row, hidden_width])
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hc_announce", deps=[published]) as announced:
         for peer in pl.range(group_size):
             pld.system.notify(arrived, peer=group_base + peer, offsets=[cp_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
@@ -182,7 +185,7 @@ def prefill_cp_gather_hc(
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, rows, 32):
             source = pl.read(restore_indices, [row])
-            for column in pl.range(0, HC_DIM, D):
+            for column in pl.range(0, hidden_width, D):
                 if source >= 0:
                     owner = source // local_rows
                     offset = source % local_rows
@@ -197,12 +200,12 @@ def prefill_cp_gather_hc(
             if source >= 0:
                 owner = source // local_rows
                 offset = source % local_rows
-                coefficients = pld.tile.remote_load(window, peer=group_base + owner, offsets=[offset, HC_DIM], shape=[1, 16])
-                for lane in pl.range(HC_MULT):
+                coefficients = pld.tile.remote_load(window, peer=group_base + owner, offsets=[offset, hidden_width], shape=[1, mx_width])
+                for lane in pl.range(mix_width):
                     value = pl.tile.read(coefficients, [0, lane])
                     pl.write(pre_mix, [row, lane], value)
             else:
-                for lane in pl.range(HC_MULT):
+                for lane in pl.range(mix_width):
                     pl.write(pre_mix, [row, lane], pl.cast(0.0, pl.FP32))
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hc_release", deps=[copied, mix_copied]) as released:
         for peer in pl.range(group_size):

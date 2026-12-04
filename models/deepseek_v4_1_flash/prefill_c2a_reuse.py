@@ -10,6 +10,7 @@
 """C2A reuse prefill."""
 
 
+from hc import golden_prefill_attention_hc
 from config import CP_SIZE, PREFILL_MAX_TOKENS
 from prefill_c1a_reuse import Q_TILE, l3_prefill_c1a_reuse, l3_prefill_c1a_reuse_cp
 
@@ -63,7 +64,7 @@ if __name__ == "__main__":
         a5_default_runtime="host_build_graph",
         fn=entry,
         specs=build_c2a_specs(args, entry, mode="reuse"),
-        golden_fn=functools.partial(golden_c2a_prefill, mode="reuse"),
+        golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, functools.partial(golden_c2a_prefill, mode="reuse")),
         compile_only=args.compile_only,
         save_data=args.save_data,
         golden_data=args.golden_data,
@@ -77,8 +78,11 @@ if __name__ == "__main__":
         ),
         compare_fn={
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
-            "hc_next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
-            "hc_output": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
+            "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_residual_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_residual": ratio_allclose(atol=5e-4, rtol=8e-3),
+            "output": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
             "window_cache": packed_cache_compare(
                 mapped_pool_ratio_allclose(
                     "kv_write_slots", pool_name="window_cache",

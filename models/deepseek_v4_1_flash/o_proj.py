@@ -570,23 +570,25 @@ def _o_b_hc_decode(
     payload: pl.Tensor, weight: pl.Tensor, activation_scale: pl.Tensor, weight_scale: pl.Tensor,
     residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor, output: pl.Tensor,
     rows: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX],
-    row_tile: pl.constexpr, n_tile: pl.constexpr, cube_k: pl.constexpr, hc_rows: pl.constexpr,
+    row_tile: pl.constexpr, n_tile: pl.constexpr, cube_k: pl.constexpr, hc_rows: pl.constexpr, fuse_hc: pl.constexpr,
 ):
     """Project the decode rows with one 160-column tile per worker step."""
     weight_nz: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
     scale_width = pl.tensor.dim(activation_scale, 1)
     packed_scales = pl.reshape(activation_scale, [scale_width])
-    residual_count = pl.tensor.dim(residual, 0)
-    mix_count = pl.tensor.dim(residual_mix, 0)
-    out_count = pl.tensor.dim(output, 0)
-    residual_rows = pl.reshape(residual, [residual_count * HC_MULT, D])
-    mix_rows = pl.reshape(residual_mix, [mix_count, HC_MULT * HC_MULT])
-    output_rows = pl.reshape(output, [out_count * HC_MULT, D])
+    if fuse_hc:
+        residual_count = pl.tensor.dim(residual, 0)
+        mix_count = pl.tensor.dim(residual_mix, 0)
+        out_count = pl.tensor.dim(output, 0)
+        residual_rows = pl.reshape(residual, [residual_count * HC_MULT, D])
+        mix_rows = pl.reshape(residual_mix, [mix_count, HC_MULT * HC_MULT])
+        output_rows = pl.reshape(output, [out_count * HC_MULT, D])
     with pl.spmd(workers, name_hint="proj_o_b_hc_post", optimizations=[pl.cross_core_slot(slot_num=1)]) as ready:
-        # Each Vector lane grants its initial UB slot when it owns the worker.
-        pl.system.set_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
-        pl.system.wait_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
-        pl.system.wait_intra_block(O_B_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+        if fuse_hc:
+            # Each Vector lane grants its initial UB slot when it owns the worker.
+            pl.system.set_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+            pl.system.wait_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(O_B_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
         worker = pl.tile.get_block_idx()
         group_count = pl.tile.get_block_num()
         column_limit = ((D // n_tile + group_count - 1 - worker) // group_count) * n_tile
@@ -679,94 +681,99 @@ def _o_b_hc_decode(
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
-                    start = row + lane * (row_tile // 2)
-                    valid = pl.max(0, pl.min(row_tile // 2, rows - start))
-                    streams = pl.tile.load(residual_rows, [start * HC_MULT, col], [hc_rows * HC_MULT, n_tile], valid_shape=[valid * HC_MULT, n_tile], target_memory=pl.Mem.Vec)
-                    post = pl.tile.load(post_mix, [start, 0], [hc_rows, POST_STRIDE], valid_shape=[valid, HC_MULT], target_memory=pl.Mem.Vec)
-                    matrix = pl.tile.load(mix_rows, [start, 0], [hc_rows, HC_MULT * HC_MULT], valid_shape=[valid, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
-                    half = pl.aiv_shard(acc)
-                    rounded = pl.cast(half, target_type=pl.BF16, mode="rint")
-                    flat = pl.tile.reshape(rounded, [row_tile // 2 * n_tile])
-                    # Process eight rows per vector call and keep all four HC results in the hardware loop.
-                    for group in pl.unroll(hc_rows // 8):
-                        if valid >= (group + 1) * 8:
+                if fuse_hc:
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                        start = row + lane * (row_tile // 2)
+                        valid = pl.max(0, pl.min(row_tile // 2, rows - start))
+                        streams = pl.tile.load(residual_rows, [start * HC_MULT, col], [hc_rows * HC_MULT, n_tile], valid_shape=[valid * HC_MULT, n_tile], target_memory=pl.Mem.Vec)
+                        post = pl.tile.load(post_mix, [start, 0], [hc_rows, POST_STRIDE], valid_shape=[valid, HC_MULT], target_memory=pl.Mem.Vec)
+                        matrix = pl.tile.load(mix_rows, [start, 0], [hc_rows, HC_MULT * HC_MULT], valid_shape=[valid, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
+                        half = pl.aiv_shard(acc)
+                        rounded = pl.cast(half, target_type=pl.BF16, mode="rint")
+                        flat = pl.tile.reshape(rounded, [row_tile // 2 * n_tile])
+                        # Process eight rows per vector call and keep all four HC results in the hardware loop.
+                        for group in pl.unroll(hc_rows // 8):
+                            if valid >= (group + 1) * 8:
+                                with pl.reg_scope():
+                                    mask = pl.reg.full_mask(lanes=64)
+                                    for local in pl.hardware_loop(8):
+                                        local_row = group * 8 + local
+                                        row_offset = local_row * HC_MULT * n_tile
+                                        # Load all inputs for columns 0:64, 64:128 and 96:160 before the overlapping stores.
+                                        raw_low = pl.reg.load(flat, local_row * n_tile, lanes=64)
+                                        x_low = pl.reg.convert(raw_low, dtype=pl.FP32)
+                                        r0_low = pl.reg.load(streams, row_offset, lanes=64)
+                                        r1_low = pl.reg.load(streams, row_offset + n_tile, lanes=64)
+                                        r2_low = pl.reg.load(streams, row_offset + 2 * n_tile, lanes=64)
+                                        r3_low = pl.reg.load(streams, row_offset + 3 * n_tile, lanes=64)
+                                        raw_mid = pl.reg.load(flat, local_row * n_tile + 64, lanes=64)
+                                        x_mid = pl.reg.convert(raw_mid, dtype=pl.FP32)
+                                        r0_mid = pl.reg.load(streams, row_offset + 64, lanes=64)
+                                        r1_mid = pl.reg.load(streams, row_offset + n_tile + 64, lanes=64)
+                                        r2_mid = pl.reg.load(streams, row_offset + 2 * n_tile + 64, lanes=64)
+                                        r3_mid = pl.reg.load(streams, row_offset + 3 * n_tile + 64, lanes=64)
+                                        raw_high = pl.reg.load(flat, local_row * n_tile + 96, lanes=64)
+                                        x_high = pl.reg.convert(raw_high, dtype=pl.FP32)
+                                        r0_high = pl.reg.load(streams, row_offset + 96, lanes=64)
+                                        r1_high = pl.reg.load(streams, row_offset + n_tile + 96, lanes=64)
+                                        r2_high = pl.reg.load(streams, row_offset + 2 * n_tile + 96, lanes=64)
+                                        r3_high = pl.reg.load(streams, row_offset + 3 * n_tile + 96, lanes=64)
+                                        for h in pl.hardware_loop(HC_MULT):
+                                            post_weight = pl.reg.broadcast(pl.reg.load(post, local_row * POST_STRIDE + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                            out_low = pl.reg.mul(x_low, post_weight, mask)
+                                            out_mid = pl.reg.mul(x_mid, post_weight, mask)
+                                            out_high = pl.reg.mul(x_high, post_weight, mask)
+                                            mix0_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                            out_low = pl.reg.mula(out_low, r0_low, mix0_weight, mask)
+                                            out_mid = pl.reg.mula(out_mid, r0_mid, mix0_weight, mask)
+                                            out_high = pl.reg.mula(out_high, r0_high, mix0_weight, mask)
+                                            mix1_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                            out_low = pl.reg.mula(out_low, r1_low, mix1_weight, mask)
+                                            out_mid = pl.reg.mula(out_mid, r1_mid, mix1_weight, mask)
+                                            out_high = pl.reg.mula(out_high, r1_high, mix1_weight, mask)
+                                            mix2_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + 2 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                            out_low = pl.reg.mula(out_low, r2_low, mix2_weight, mask)
+                                            out_mid = pl.reg.mula(out_mid, r2_mid, mix2_weight, mask)
+                                            out_high = pl.reg.mula(out_high, r2_high, mix2_weight, mask)
+                                            mix3_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + 3 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                            out_low = pl.reg.mula(out_low, r3_low, mix3_weight, mask)
+                                            out_mid = pl.reg.mula(out_mid, r3_mid, mix3_weight, mask)
+                                            out_high = pl.reg.mula(out_high, r3_high, mix3_weight, mask)
+                                            _stored = pl.reg.store(streams, row_offset + h * n_tile, out_low)
+                                            _stored = pl.reg.store(streams, row_offset + h * n_tile + 64, out_mid)
+                                            _stored = pl.reg.store(streams, row_offset + h * n_tile + 96, out_high)
+                        # Finish the active rows beyond the last full group.
+                        if valid % 8 != 0:
                             with pl.reg_scope():
-                                mask = pl.reg.full_mask(lanes=64)
-                                for local in pl.hardware_loop(8):
-                                    local_row = group * 8 + local
-                                    row_offset = local_row * HC_MULT * n_tile
-                                    # Load all inputs for columns 0:64, 64:128 and 96:160 before the overlapping stores.
-                                    raw_low = pl.reg.load(flat, local_row * n_tile, lanes=64)
-                                    x_low = pl.reg.convert(raw_low, dtype=pl.FP32)
-                                    r0_low = pl.reg.load(streams, row_offset, lanes=64)
-                                    r1_low = pl.reg.load(streams, row_offset + n_tile, lanes=64)
-                                    r2_low = pl.reg.load(streams, row_offset + 2 * n_tile, lanes=64)
-                                    r3_low = pl.reg.load(streams, row_offset + 3 * n_tile, lanes=64)
-                                    raw_mid = pl.reg.load(flat, local_row * n_tile + 64, lanes=64)
-                                    x_mid = pl.reg.convert(raw_mid, dtype=pl.FP32)
-                                    r0_mid = pl.reg.load(streams, row_offset + 64, lanes=64)
-                                    r1_mid = pl.reg.load(streams, row_offset + n_tile + 64, lanes=64)
-                                    r2_mid = pl.reg.load(streams, row_offset + 2 * n_tile + 64, lanes=64)
-                                    r3_mid = pl.reg.load(streams, row_offset + 3 * n_tile + 64, lanes=64)
-                                    raw_high = pl.reg.load(flat, local_row * n_tile + 96, lanes=64)
-                                    x_high = pl.reg.convert(raw_high, dtype=pl.FP32)
-                                    r0_high = pl.reg.load(streams, row_offset + 96, lanes=64)
-                                    r1_high = pl.reg.load(streams, row_offset + n_tile + 96, lanes=64)
-                                    r2_high = pl.reg.load(streams, row_offset + 2 * n_tile + 96, lanes=64)
-                                    r3_high = pl.reg.load(streams, row_offset + 3 * n_tile + 96, lanes=64)
-                                    for h in pl.hardware_loop(HC_MULT):
-                                        post_weight = pl.reg.broadcast(pl.reg.load(post, local_row * POST_STRIDE + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                        out_low = pl.reg.mul(x_low, post_weight, mask)
-                                        out_mid = pl.reg.mul(x_mid, post_weight, mask)
-                                        out_high = pl.reg.mul(x_high, post_weight, mask)
-                                        mix0_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                        out_low = pl.reg.mula(out_low, r0_low, mix0_weight, mask)
-                                        out_mid = pl.reg.mula(out_mid, r0_mid, mix0_weight, mask)
-                                        out_high = pl.reg.mula(out_high, r0_high, mix0_weight, mask)
-                                        mix1_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                        out_low = pl.reg.mula(out_low, r1_low, mix1_weight, mask)
-                                        out_mid = pl.reg.mula(out_mid, r1_mid, mix1_weight, mask)
-                                        out_high = pl.reg.mula(out_high, r1_high, mix1_weight, mask)
-                                        mix2_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + 2 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                        out_low = pl.reg.mula(out_low, r2_low, mix2_weight, mask)
-                                        out_mid = pl.reg.mula(out_mid, r2_mid, mix2_weight, mask)
-                                        out_high = pl.reg.mula(out_high, r2_high, mix2_weight, mask)
-                                        mix3_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + 3 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                        out_low = pl.reg.mula(out_low, r3_low, mix3_weight, mask)
-                                        out_mid = pl.reg.mula(out_mid, r3_mid, mix3_weight, mask)
-                                        out_high = pl.reg.mula(out_high, r3_high, mix3_weight, mask)
-                                        _stored = pl.reg.store(streams, row_offset + h * n_tile, out_low)
-                                        _stored = pl.reg.store(streams, row_offset + h * n_tile + 64, out_mid)
-                                        _stored = pl.reg.store(streams, row_offset + h * n_tile + 96, out_high)
-                    # Finish the active rows beyond the last full group.
-                    if valid % 8 != 0:
-                        with pl.reg_scope():
-                            mask_tail = pl.reg.full_mask(lanes=n_tile)
-                            for extra in pl.hardware_loop(valid % 8):
-                                rr_tail = valid // 8 * 8 + extra
-                                r_off_tail = rr_tail * HC_MULT * n_tile
-                                projection_tail = pl.reg.load(flat, rr_tail * n_tile, lanes=n_tile)
-                                x_tail = pl.reg.convert(projection_tail, dtype=pl.FP32)
-                                r0_tail = pl.reg.load(streams, r_off_tail, lanes=n_tile)
-                                r1_tail = pl.reg.load(streams, r_off_tail + n_tile, lanes=n_tile)
-                                r2_tail = pl.reg.load(streams, r_off_tail + 2 * n_tile, lanes=n_tile)
-                                r3_tail = pl.reg.load(streams, r_off_tail + 3 * n_tile, lanes=n_tile)
-                                for h_tail in pl.unroll(HC_MULT):
-                                    c0_tail = pl.reg.broadcast(pl.reg.load(post, rr_tail * POST_STRIDE + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
-                                    c1_tail = pl.reg.broadcast(pl.reg.load(matrix, rr_tail * HC_MULT * HC_MULT + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
-                                    c2_tail = pl.reg.broadcast(pl.reg.load(matrix, rr_tail * HC_MULT * HC_MULT + HC_MULT + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
-                                    c3_tail = pl.reg.broadcast(pl.reg.load(matrix, rr_tail * HC_MULT * HC_MULT + 2 * HC_MULT + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
-                                    c4_tail = pl.reg.broadcast(pl.reg.load(matrix, rr_tail * HC_MULT * HC_MULT + 3 * HC_MULT + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
-                                    value_tail = pl.reg.mul(x_tail, c0_tail, mask_tail)
-                                    value_tail = pl.reg.mula(value_tail, r0_tail, c1_tail, mask_tail)
-                                    value_tail = pl.reg.mula(value_tail, r1_tail, c2_tail, mask_tail)
-                                    value_tail = pl.reg.mula(value_tail, r2_tail, c3_tail, mask_tail)
-                                    value_tail = pl.reg.mula(value_tail, r3_tail, c4_tail, mask_tail)
-                                    _stored_tail = pl.reg.store(streams, r_off_tail + h_tail * n_tile, value_tail)
-                    result = pl.tile.reshape(streams, [hc_rows * HC_MULT, n_tile])
-                    result = pl.set_validshape(result, valid * HC_MULT, n_tile)
-                    pl.tile.store(result, [start * HC_MULT, col], output_rows)
+                                mask_tail = pl.reg.full_mask(lanes=n_tile)
+                                for extra in pl.hardware_loop(valid % 8):
+                                    rr_tail = valid // 8 * 8 + extra
+                                    r_off_tail = rr_tail * HC_MULT * n_tile
+                                    projection_tail = pl.reg.load(flat, rr_tail * n_tile, lanes=n_tile)
+                                    x_tail = pl.reg.convert(projection_tail, dtype=pl.FP32)
+                                    r0_tail = pl.reg.load(streams, r_off_tail, lanes=n_tile)
+                                    r1_tail = pl.reg.load(streams, r_off_tail + n_tile, lanes=n_tile)
+                                    r2_tail = pl.reg.load(streams, r_off_tail + 2 * n_tile, lanes=n_tile)
+                                    r3_tail = pl.reg.load(streams, r_off_tail + 3 * n_tile, lanes=n_tile)
+                                    for h_tail in pl.unroll(HC_MULT):
+                                        c0_tail = pl.reg.broadcast(pl.reg.load(post, rr_tail * POST_STRIDE + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
+                                        c1_tail = pl.reg.broadcast(pl.reg.load(matrix, rr_tail * HC_MULT * HC_MULT + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
+                                        c2_tail = pl.reg.broadcast(pl.reg.load(matrix, rr_tail * HC_MULT * HC_MULT + HC_MULT + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
+                                        c3_tail = pl.reg.broadcast(pl.reg.load(matrix, rr_tail * HC_MULT * HC_MULT + 2 * HC_MULT + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
+                                        c4_tail = pl.reg.broadcast(pl.reg.load(matrix, rr_tail * HC_MULT * HC_MULT + 3 * HC_MULT + h_tail, lanes=1), lanes=n_tile, dtype=pl.FP32)
+                                        value_tail = pl.reg.mul(x_tail, c0_tail, mask_tail)
+                                        value_tail = pl.reg.mula(value_tail, r0_tail, c1_tail, mask_tail)
+                                        value_tail = pl.reg.mula(value_tail, r1_tail, c2_tail, mask_tail)
+                                        value_tail = pl.reg.mula(value_tail, r2_tail, c3_tail, mask_tail)
+                                        value_tail = pl.reg.mula(value_tail, r3_tail, c4_tail, mask_tail)
+                                        _stored_tail = pl.reg.store(streams, r_off_tail + h_tail * n_tile, value_tail)
+                        result = pl.tile.reshape(streams, [hc_rows * HC_MULT, n_tile])
+                        result = pl.set_validshape(result, valid * HC_MULT, n_tile)
+                        pl.tile.store(result, [start * HC_MULT, col], output_rows)
+                else:
+                    project_rows = pl.min(row_tile, rows - row)
+                    projected = pl.set_validshape(acc, project_rows, n_tile)
+                    pl.tile.store(projected, [row, col], output)
                 # Finish the FIFO transfer before reusing the accumulator.
                 pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return output, ready
@@ -778,7 +785,8 @@ def _o_b_hc_prefill(
     residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor, output: pl.Tensor,
     rows: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX],
     row_tile: pl.constexpr, n_tile: pl.constexpr, cube_k: pl.constexpr, hc_rows: pl.constexpr, k_tile: pl.constexpr, auto_vf_sync: pl.constexpr, l1_banks: pl.constexpr,
-    weight_cache: pl.constexpr, residual_cache: pl.constexpr,
+    weight_cache: pl.constexpr, residual_cache: pl.constexpr, fuse_hc: pl.constexpr,
+    task_name: pl.constexpr,
 ):
     """Assign each worker a strided sequence of 256-row by 160-column tiles."""
     weight_nz: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
@@ -786,19 +794,21 @@ def _o_b_hc_prefill(
     scale_rows = scale_width // O_B_SCALE_COLS
     scale_backing = pl.reshape(activation_scale, [scale_rows, O_B_SCALE_COLS])
     packed_weight_scale = pl.tensor.view(weight_scale, [D, O_B_SCALE_COLS], layout=pl.ND)
-    residual_count = pl.tensor.dim(residual, 0)
-    mix_count = pl.tensor.dim(residual_mix, 0)
-    out_count = pl.tensor.dim(output, 0)
-    residual_rows = pl.reshape(residual, [residual_count * HC_MULT, D])
-    mix_rows = pl.reshape(residual_mix, [mix_count, HC_MULT * HC_MULT])
-    output_rows = pl.reshape(output, [out_count * HC_MULT, D])
-    with pl.spmd(workers, name_hint="proj_o_b_hc_post", optimizations=[pl.cross_core_slot(slot_num=1)]) as ready:
+    if fuse_hc:
+        residual_count = pl.tensor.dim(residual, 0)
+        mix_count = pl.tensor.dim(residual_mix, 0)
+        out_count = pl.tensor.dim(output, 0)
+        residual_rows = pl.reshape(residual, [residual_count * HC_MULT, D])
+        mix_rows = pl.reshape(residual_mix, [mix_count, HC_MULT * HC_MULT])
+        output_rows = pl.reshape(output, [out_count * HC_MULT, D])
+    with pl.spmd(workers, name_hint=task_name, optimizations=[pl.cross_core_slot(slot_num=1)]) as ready:
         if row_tile == 128:
             pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
         # Each Vector lane grants its initial UB slot when it owns the worker.
-        pl.system.set_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
-        pl.system.wait_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
-        pl.system.wait_intra_block(O_B_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+        if fuse_hc:
+            pl.system.set_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+            pl.system.wait_intra_block(O_B_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(O_B_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
         worker = pl.tile.get_block_idx()
         workers_in_group = pl.tile.get_block_num()
         tile_count = ((rows + O_B_ROW_TILE - 1) // O_B_ROW_TILE) * (D // n_tile)
@@ -902,79 +912,84 @@ def _o_b_hc_prefill(
                     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
-                    half = pl.aiv_shard(acc)
-                    flat = pl.tile.reshape(half, [row_tile // 2 * n_tile])
-                    start = subrow + lane * (row_tile // 2)
-                    valid = pl.max(0, pl.min(row_tile // 2, rows - start))
-                    for group in pl.range(0, valid, hc_rows):
-                        count = pl.min(hc_rows, valid - group)
-                        row_base = start + group
-                        streams = pl.tile.load(residual_rows, [row_base * HC_MULT, col], [hc_rows * HC_MULT, n_tile], valid_shape=[count * HC_MULT, n_tile], target_memory=pl.Mem.Vec, cache=residual_cache)
-                        post = pl.tile.load(post_mix, [row_base, 0], [hc_rows, POST_STRIDE], valid_shape=[count, HC_MULT], target_memory=pl.Mem.Vec)
-                        matrix = pl.tile.load(mix_rows, [row_base, 0], [hc_rows, HC_MULT * HC_MULT], valid_shape=[count, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
-                        with pl.reg_scope(auto_sync=auto_vf_sync):
-                            mask = pl.reg.full_mask(lanes=64)
-                            middle_mask = pl.reg.active_mask(32, lanes=64)
-                            for local_row in pl.hardware_loop(count):
-                                row_offset = local_row * HC_MULT * n_tile
-                                # Load all residual lanes before the in-place HC updates.
-                                raw_low = pl.reg.load(flat, (group + local_row) * n_tile, lanes=64)
-                                rounded_low = pl.reg.convert(raw_low, dtype=pl.BF16, rounding="R", saturate=False)
-                                x_low = pl.reg.convert(rounded_low, dtype=pl.FP32)
-                                r0_low = pl.reg.load(streams, row_offset, lanes=64)
-                                r1_low = pl.reg.load(streams, row_offset + n_tile, lanes=64)
-                                r2_low = pl.reg.load(streams, row_offset + 2 * n_tile, lanes=64)
-                                r3_low = pl.reg.load(streams, row_offset + 3 * n_tile, lanes=64)
-                                raw_mid = pl.reg.load(flat, (group + local_row) * n_tile + 64, lanes=64)
-                                rounded_mid = pl.reg.convert(raw_mid, dtype=pl.BF16, rounding="R", saturate=False)
-                                x_mid = pl.reg.convert(rounded_mid, dtype=pl.FP32)
-                                r0_mid = pl.reg.load(streams, row_offset + 64, lanes=64)
-                                r1_mid = pl.reg.load(streams, row_offset + n_tile + 64, lanes=64)
-                                r2_mid = pl.reg.load(streams, row_offset + 2 * n_tile + 64, lanes=64)
-                                r3_mid = pl.reg.load(streams, row_offset + 3 * n_tile + 64, lanes=64)
-                                raw_high = pl.reg.load(flat, (group + local_row) * n_tile + 96, lanes=64)
-                                rounded_high = pl.reg.convert(raw_high, dtype=pl.BF16, rounding="R", saturate=False)
-                                x_high = pl.reg.convert(rounded_high, dtype=pl.FP32)
-                                r0_high = pl.reg.load(streams, row_offset + 96, lanes=64)
-                                r1_high = pl.reg.load(streams, row_offset + n_tile + 96, lanes=64)
-                                r2_high = pl.reg.load(streams, row_offset + 2 * n_tile + 96, lanes=64)
-                                r3_high = pl.reg.load(streams, row_offset + 3 * n_tile + 96, lanes=64)
-                                # Finish loading the four residual streams before writing this row in place.
+                if fuse_hc:
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                        half = pl.aiv_shard(acc)
+                        flat = pl.tile.reshape(half, [row_tile // 2 * n_tile])
+                        start = subrow + lane * (row_tile // 2)
+                        valid = pl.max(0, pl.min(row_tile // 2, rows - start))
+                        for group in pl.range(0, valid, hc_rows):
+                            count = pl.min(hc_rows, valid - group)
+                            row_base = start + group
+                            streams = pl.tile.load(residual_rows, [row_base * HC_MULT, col], [hc_rows * HC_MULT, n_tile], valid_shape=[count * HC_MULT, n_tile], target_memory=pl.Mem.Vec, cache=residual_cache)
+                            post = pl.tile.load(post_mix, [row_base, 0], [hc_rows, POST_STRIDE], valid_shape=[count, HC_MULT], target_memory=pl.Mem.Vec)
+                            matrix = pl.tile.load(mix_rows, [row_base, 0], [hc_rows, HC_MULT * HC_MULT], valid_shape=[count, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
+                            with pl.reg_scope(auto_sync=auto_vf_sync):
+                                mask = pl.reg.full_mask(lanes=64)
+                                middle_mask = pl.reg.active_mask(32, lanes=64)
+                                for local_row in pl.hardware_loop(count):
+                                    row_offset = local_row * HC_MULT * n_tile
+                                    # Load all residual lanes before the in-place HC updates.
+                                    raw_low = pl.reg.load(flat, (group + local_row) * n_tile, lanes=64)
+                                    rounded_low = pl.reg.convert(raw_low, dtype=pl.BF16, rounding="R", saturate=False)
+                                    x_low = pl.reg.convert(rounded_low, dtype=pl.FP32)
+                                    r0_low = pl.reg.load(streams, row_offset, lanes=64)
+                                    r1_low = pl.reg.load(streams, row_offset + n_tile, lanes=64)
+                                    r2_low = pl.reg.load(streams, row_offset + 2 * n_tile, lanes=64)
+                                    r3_low = pl.reg.load(streams, row_offset + 3 * n_tile, lanes=64)
+                                    raw_mid = pl.reg.load(flat, (group + local_row) * n_tile + 64, lanes=64)
+                                    rounded_mid = pl.reg.convert(raw_mid, dtype=pl.BF16, rounding="R", saturate=False)
+                                    x_mid = pl.reg.convert(rounded_mid, dtype=pl.FP32)
+                                    r0_mid = pl.reg.load(streams, row_offset + 64, lanes=64)
+                                    r1_mid = pl.reg.load(streams, row_offset + n_tile + 64, lanes=64)
+                                    r2_mid = pl.reg.load(streams, row_offset + 2 * n_tile + 64, lanes=64)
+                                    r3_mid = pl.reg.load(streams, row_offset + 3 * n_tile + 64, lanes=64)
+                                    raw_high = pl.reg.load(flat, (group + local_row) * n_tile + 96, lanes=64)
+                                    rounded_high = pl.reg.convert(raw_high, dtype=pl.BF16, rounding="R", saturate=False)
+                                    x_high = pl.reg.convert(rounded_high, dtype=pl.FP32)
+                                    r0_high = pl.reg.load(streams, row_offset + 96, lanes=64)
+                                    r1_high = pl.reg.load(streams, row_offset + n_tile + 96, lanes=64)
+                                    r2_high = pl.reg.load(streams, row_offset + 2 * n_tile + 96, lanes=64)
+                                    r3_high = pl.reg.load(streams, row_offset + 3 * n_tile + 96, lanes=64)
+                                    # Finish loading the four residual streams before writing this row in place.
+                                    if not auto_vf_sync:
+                                        pl.reg.mem_bar("VLD_VST")
+                                    for h in pl.hardware_loop(HC_MULT):
+                                        post_weight = pl.reg.broadcast(pl.reg.load(post, local_row * POST_STRIDE + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                        out_low = pl.reg.mul(x_low, post_weight, mask)
+                                        out_mid = pl.reg.mul(x_mid, post_weight, mask)
+                                        out_high = pl.reg.mul(x_high, post_weight, mask)
+                                        mix0_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                        out_low = pl.reg.mula(out_low, r0_low, mix0_weight, mask)
+                                        out_mid = pl.reg.mula(out_mid, r0_mid, mix0_weight, mask)
+                                        out_high = pl.reg.mula(out_high, r0_high, mix0_weight, mask)
+                                        mix1_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                        out_low = pl.reg.mula(out_low, r1_low, mix1_weight, mask)
+                                        out_mid = pl.reg.mula(out_mid, r1_mid, mix1_weight, mask)
+                                        out_high = pl.reg.mula(out_high, r1_high, mix1_weight, mask)
+                                        mix2_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + 2 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                        out_low = pl.reg.mula(out_low, r2_low, mix2_weight, mask)
+                                        out_mid = pl.reg.mula(out_mid, r2_mid, mix2_weight, mask)
+                                        out_high = pl.reg.mula(out_high, r2_high, mix2_weight, mask)
+                                        mix3_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + 3 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
+                                        out_low = pl.reg.mula(out_low, r3_low, mix3_weight, mask)
+                                        out_mid = pl.reg.mula(out_mid, r3_mid, mix3_weight, mask)
+                                        out_high = pl.reg.mula(out_high, r3_high, mix3_weight, mask)
+                                        _stored = pl.reg.store(streams, row_offset + h * n_tile, out_low)
+                                        if auto_vf_sync:
+                                            _stored = pl.reg.store(streams, row_offset + h * n_tile + 64, out_mid)
+                                        else:
+                                            _stored = pl.reg.store(streams, row_offset + h * n_tile + 64, out_mid, middle_mask)
+                                        _stored = pl.reg.store(streams, row_offset + h * n_tile + 96, out_high)
                                 if not auto_vf_sync:
-                                    pl.reg.mem_bar("VLD_VST")
-                                for h in pl.hardware_loop(HC_MULT):
-                                    post_weight = pl.reg.broadcast(pl.reg.load(post, local_row * POST_STRIDE + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                    out_low = pl.reg.mul(x_low, post_weight, mask)
-                                    out_mid = pl.reg.mul(x_mid, post_weight, mask)
-                                    out_high = pl.reg.mul(x_high, post_weight, mask)
-                                    mix0_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                    out_low = pl.reg.mula(out_low, r0_low, mix0_weight, mask)
-                                    out_mid = pl.reg.mula(out_mid, r0_mid, mix0_weight, mask)
-                                    out_high = pl.reg.mula(out_high, r0_high, mix0_weight, mask)
-                                    mix1_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                    out_low = pl.reg.mula(out_low, r1_low, mix1_weight, mask)
-                                    out_mid = pl.reg.mula(out_mid, r1_mid, mix1_weight, mask)
-                                    out_high = pl.reg.mula(out_high, r1_high, mix1_weight, mask)
-                                    mix2_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + 2 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                    out_low = pl.reg.mula(out_low, r2_low, mix2_weight, mask)
-                                    out_mid = pl.reg.mula(out_mid, r2_mid, mix2_weight, mask)
-                                    out_high = pl.reg.mula(out_high, r2_high, mix2_weight, mask)
-                                    mix3_weight = pl.reg.broadcast(pl.reg.load(matrix, local_row * HC_MULT * HC_MULT + 3 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                                    out_low = pl.reg.mula(out_low, r3_low, mix3_weight, mask)
-                                    out_mid = pl.reg.mula(out_mid, r3_mid, mix3_weight, mask)
-                                    out_high = pl.reg.mula(out_high, r3_high, mix3_weight, mask)
-                                    _stored = pl.reg.store(streams, row_offset + h * n_tile, out_low)
-                                    if auto_vf_sync:
-                                        _stored = pl.reg.store(streams, row_offset + h * n_tile + 64, out_mid)
-                                    else:
-                                        _stored = pl.reg.store(streams, row_offset + h * n_tile + 64, out_mid, middle_mask)
-                                    _stored = pl.reg.store(streams, row_offset + h * n_tile + 96, out_high)
-                            if not auto_vf_sync:
-                                pl.reg.mem_bar("VV_ALL")
-                        result = pl.tile.reshape(streams, [hc_rows * HC_MULT, n_tile])
-                        result = pl.set_validshape(result, count * HC_MULT, n_tile)
-                        pl.tile.store(result, [row_base * HC_MULT, col], output_rows)
+                                    pl.reg.mem_bar("VV_ALL")
+                            result = pl.tile.reshape(streams, [hc_rows * HC_MULT, n_tile])
+                            result = pl.set_validshape(result, count * HC_MULT, n_tile)
+                            pl.tile.store(result, [row_base * HC_MULT, col], output_rows)
+                else:
+                    project_rows = pl.min(row_tile, rows - subrow)
+                    projected = pl.set_validshape(acc, project_rows, n_tile)
+                    pl.tile.store(projected, [subrow, col], output)
                 # FIX finishes reading L0C before the next matrix operation reuses it.
                 if row_tile == 128:
                     pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
@@ -997,26 +1012,26 @@ def o_proj_b_hc_post(
     if m_tile == 80:
         output, ready = _o_b_hc_decode(
             payload, weight, activation_scale, weight_scale, residual, post_mix, residual_mix, output,
-            rows, workers, m_tile, n_tile, k_tile, 40,
+            rows, workers, m_tile, n_tile, k_tile, 40, fuse_hc=True,
         )
     elif m_tile == 128:
         if rows % m_tile == 0:
             output, ready = _o_b_hc_prefill(
                 payload, weight, activation_scale, weight_scale, residual, post_mix, residual_mix, output,
                 rows, workers, m_tile, n_tile, k_tile, HC_ROW_TILE, 4 * k_tile, auto_vf_sync=False, l1_banks=3,
-                weight_cache=pl.CachePolicy.NORMAL_LAST_VICTIM, residual_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+                weight_cache=pl.CachePolicy.NORMAL_LAST_VICTIM, residual_cache=pl.CachePolicy.NOT_ALLOC_KEEP, fuse_hc=True, task_name="proj_o_b_hc_post",
             )
         else:
             output, ready = _o_b_hc_prefill(
                 payload, weight, activation_scale, weight_scale, residual, post_mix, residual_mix, output,
                 rows, workers, m_tile, n_tile, k_tile, HC_ROW_TILE, 4 * k_tile, auto_vf_sync=True, l1_banks=2,
-                weight_cache=pl.CachePolicy.DEFAULT, residual_cache=pl.CachePolicy.DEFAULT,
+                weight_cache=pl.CachePolicy.DEFAULT, residual_cache=pl.CachePolicy.DEFAULT, fuse_hc=True, task_name="proj_o_b_hc_post",
             )
     else:
         output, ready = _o_b_hc_prefill(
             payload, weight, activation_scale, weight_scale, residual, post_mix, residual_mix, output,
             rows, workers, m_tile, n_tile, k_tile, HC_ROW_TILE, 2 * k_tile, auto_vf_sync=m_tile != O_B_ROW_TILE, l1_banks=2,
-            weight_cache=pl.CachePolicy.DEFAULT, residual_cache=pl.CachePolicy.DEFAULT,
+            weight_cache=pl.CachePolicy.DEFAULT, residual_cache=pl.CachePolicy.DEFAULT, fuse_hc=True, task_name="proj_o_b_hc_post",
         )
     return output, ready
 
@@ -1106,6 +1121,30 @@ def o_proj_a_mxfp8(
             LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
         )
     return payload, activation_scale
+
+
+@pl.jit.inline(auto_scope=False)
+def o_proj_b_mxfp8(
+    payload: pl.Tensor, activation_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    output: pl.Out[pl.Tensor], ob_m_tile: pl.constexpr,
+):
+    """Project O-A's MXFP8 output into BF16 before residual mixing."""
+    rows = pl.tensor.dim(output, 0)
+    workers = pl.min(O_PROJ_MAX_WORKERS, pl.system.available_cluster_count())
+    workers = pl.max(1, pl.min(((rows + ob_m_tile - 1) // ob_m_tile) * (D // O_B_N_TILE), workers))
+    if ob_m_tile == 80:
+        _o_b_hc_decode(
+            payload, wo_b, activation_scale, wo_b_scale, output, output, output, output,
+            rows, workers, ob_m_tile, O_B_N_TILE, O_B_K_TILE, 40, fuse_hc=False,
+        )
+    else:
+        _o_b_hc_prefill(
+            payload, wo_b, activation_scale, wo_b_scale, output, output, output, output,
+            rows, workers, ob_m_tile, O_B_N_TILE, O_B_K_TILE, HC_ROW_TILE, 4 * O_B_K_TILE,
+            auto_vf_sync=True, l1_banks=2, weight_cache=pl.CachePolicy.DEFAULT,
+            residual_cache=pl.CachePolicy.DEFAULT, fuse_hc=False, task_name="proj_o_b_hc_post",
+        )
+    return output
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1210,16 +1249,23 @@ def retire_prefill_signals(
     group_base: pl.Scalar[pl.INT32],
     group_rank: pl.Scalar[pl.INT32],
     group_size: pl.constexpr,
+    projected: pl.constexpr,
 ):
     """Clear ready and consumed signals at a serialized entry boundary."""
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_signal_retire", allow_early_resolve=False):
-        anchor = pl.read(completion_anchor, [0, 0, 0])
+        if projected:
+            anchor = pl.read(completion_anchor, [0, 0])
+        else:
+            anchor = pl.read(completion_anchor, [0, 0, 0])
         for peer in pl.range(group_size):
             pld.system.notify(
                 arrived, peer=group_base + group_rank, offsets=[peer, 0],
                 value=0, op=pld.NotifyOp.Set,
             )
-        pl.write(completion_anchor, [0, 0, 0], anchor)
+        if projected:
+            pl.write(completion_anchor, [0, 0], anchor)
+        else:
+            pl.write(completion_anchor, [0, 0, 0], anchor)
     return completion_anchor
 
 

@@ -41,7 +41,7 @@ QUERY_WIDTH = LOCAL_H * HEAD_DIM
 INDEX_QUERY_WIDTH = M.index_n_heads * M.index_head_dim
 QKV_WIDTH = Q_LORA + HEAD_DIM
 
-NATIVE_QKV_ROW_TILE = 16
+DECODE_ROPE_ROWS_DYN = pl.dynamic("DECODE_ROPE_ROWS_DYN")
 NATIVE_CORES = 32
 NATIVE_WEIGHT_BYTES = QKV_WIDTH * (D + D // 32) + QUERY_WIDTH * (Q_LORA + Q_LORA // 32) + 2 * Q_LORA
 NATIVE_INDEXED_WEIGHT_BYTES = NATIVE_WEIGHT_BYTES + INDEX_QUERY_WIDTH * (Q_LORA + Q_LORA // 32)
@@ -1927,15 +1927,6 @@ def qkv_test(
     return query_latent, query, kv_projection
 
 
-@pl.jit.extern(core_type="aiv", source=QKV_PROJ_SOURCE, include_dirs=INCLUDES)
-def _qkv_proj_prepare(
-    scales: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
-    native_scales: pl.Out[pl.Tensor], angles: pl.Out[pl.Tensor], rows: pl.Out[pl.Tensor],
-    native_slots: pl.Out[pl.Tensor], active: pl.Scalar[pl.INDEX],
-) -> None:
-    ...
-
-
 @pl.jit.extern(core_type="mixed", aic_source=QKV_PROJ_SOURCE,
                aiv_source=QKV_PROJ_SOURCE, dual_aiv_dispatch=True, include_dirs=INCLUDES)
 def _qkv_proj(
@@ -1949,33 +1940,20 @@ def _qkv_proj(
 
 @pl.jit.inline(auto_scope=False)
 def qkv_proj(
-    normalized: pl.Tensor, kv_norm: pl.Tensor,
-    wqkv: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
-    window_cache: pl.InOut[pl.Tensor], num_tokens: pl.Scalar[pl.INT32],
-    padded: pl.Scalar[pl.INDEX], query: pl.Out[pl.Tensor],
+    payload: pl.Tensor, native_scales: pl.Tensor, kv_norm: pl.Tensor,
+    wqkv: pl.Tensor, rope_table: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor], rows: pl.Scalar[pl.INDEX], query: pl.Out[pl.Tensor],
 ):
-    """Project unrotated Q for FlashMLA and publish active window-cache rows."""
-    tokens = pl.tensor.dim(normalized, 0)
-    active = pl.max(0, pl.min(tokens, pl.cast(num_tokens, pl.INDEX)))
-    payload, scales, _ = qkv_quant(normalized, num_tokens, row_tile=NATIVE_QKV_ROW_TILE)
-    native_scales = pl.create_tensor([D // 64, padded], dtype=pl.INT16)
-    angles = pl.create_tensor([padded, ROPE_DIM], dtype=pl.FP32)
-    rows = pl.create_tensor([padded], dtype=pl.INT32)
-    native_slots = pl.create_tensor([padded], dtype=pl.INT32)
-    available_aivs = pl.system.available_aiv_count()
-    prepare_workers = pl.min(padded // NATIVE_QKV_ROW_TILE, available_aivs)
-    with pl.spmd(prepare_workers, name_hint="qkv_proj_prepare"):
-        _qkv_proj_prepare(scales, cos, sin, slots, native_scales, angles, rows, native_slots, active)
-
-    qkv = pl.create_tensor([padded, QKV_WIDTH], dtype=pl.BF16)
-    qa = pl.create_tensor([padded, Q_LORA], dtype=pl.FP8E4M3FN)
-    qa_scales = pl.create_tensor([padded, Q_LORA // 64], dtype=pl.INT16)
+    """Project logical rows using a contiguous INT16 scale backing and native RoPE metadata."""
+    qkv = pl.create_tensor([rows, QKV_WIDTH], dtype=pl.BF16)
+    qa = pl.create_tensor([rows, Q_LORA], dtype=pl.FP8E4M3FN)
+    qa_scales = pl.create_tensor([rows, Q_LORA // 64], dtype=pl.INT16)
 
     clusters = pl.system.available_cluster_count()
-    workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.max(1, available_aivs // 2)))
+    workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.max(1, pl.system.available_aiv_count() // 2)))
     with pl.spmd(workers, sync_start=True, name_hint="qkv_proj"):
         _qkv_proj(
-            payload, native_scales, wqkv, kv_norm, angles, rows, native_slots,
+            payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
             window_cache, qkv, qa, qa_scales, query,
         )
     return query
@@ -2036,6 +2014,7 @@ def golden_qkv_proj_rope(
     *,
     sequential_query: bool = False,
     qa_scale_alg: int = 0,
+    input_scale_alg: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Project normalized query latent and shared KV, then rotate their RoPE tails."""
     from quant import unpack_fp8_nz
@@ -2053,14 +2032,14 @@ def golden_qkv_proj_rope(
         return golden_mxfp8_linear_grouped_sum(value, weight, scale, scale_alg=scale_alg)
 
     if wq_a_scale is not None:
-        projected = golden_gemm_bf16_via_mxfp8_to_bf16_sequential(x, wq_a, wq_a_scale)
+        projected = golden_gemm_bf16_via_mxfp8_to_bf16_sequential(x, wq_a, wq_a_scale, scale_alg=input_scale_alg)
     else:
-        projected = golden_mxfp8_linear_grouped_sum(x, wq_a, wq_a_scale)
+        projected = golden_mxfp8_linear_grouped_sum(x, wq_a, wq_a_scale, scale_alg=input_scale_alg)
     qr = golden_rms_norm(projected, q_norm_weight)
     head_dim = wkv.shape[-1]
     num_heads = wq_b.shape[-1] // head_dim
     q = project(qr, wq_b, wq_b_scale, scale_alg=qa_scale_alg).unflatten(-1, (num_heads, head_dim))
-    kv = golden_rms_norm(project(x, wkv, wkv_scale), kv_norm_weight)
+    kv = golden_rms_norm(project(x, wkv, wkv_scale, scale_alg=input_scale_alg), kv_norm_weight)
     q = golden_rope_tail(q, cos, sin)
     kv = golden_rope_tail(kv, cos, sin)
     return q, kv, qr
@@ -2290,6 +2269,10 @@ def prepare_decode_qkv_specs(specs, args, param_names, golden_fn, *, indexed=Fal
             path = source / "in" / f"{name}.pt"
             if not path.is_file():
                 path = source / "out" / f"{name}.pt"
+            if not path.is_file():
+                raise ValueError(
+                    f"Replay bundle lacks required tensor {name!r}. Regenerate it with --save-data at this revision."
+                )
             value = torch.load(path, mmap=True, weights_only=True)
             specs.append(TensorSpec(name, list(value.shape), value.dtype))
     elif not args.compile_only:

@@ -21,13 +21,14 @@ from config import (
     WINDOW_CACHE_BYTES,
 )
 from o_proj import (
-    PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
-    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
+    HC_ROW_TILE, PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
+    _o_b_hc_prefill, o_proj_a_mxfp8,
 )
 from quant import MX_GROUP
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
 WIDTH = LOCAL_H * HEAD_DIM
+D = FLASH.hidden_size
 WINDOW_KEYS, INDEX_TOPK = FLASH.sliding_window, FLASH.index_topk
 
 MERGE_ROWS = 16
@@ -43,7 +44,7 @@ INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include
 
 @pl.jit.extern(core_type="mixed", aic_source=FUSED_SOURCE, aiv_source=FUSED_SOURCE,
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
-def _packed_attention(
+def decode_mla_kernel(
     q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,
     cos: pl.Tensor, sin: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor,
     payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
@@ -54,7 +55,7 @@ def _packed_attention(
 
 @pl.jit.extern(core_type="mixed", aic_source=FUSED_SOURCE, aiv_source=FUSED_SOURCE,
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
-def _bf16_attention(
+def prefill_mla_kernel(
     q: pl.Tensor, sink: pl.Tensor, kv: pl.Tensor, indices: pl.Tensor,
     cos: pl.Tensor, sin: pl.Tensor,
     payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
@@ -64,26 +65,29 @@ def _bf16_attention(
 
 
 @pl.jit.inline(auto_scope=False)
-def attend_mxfp8(
+def decode_mla(
     q: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ci: pl.Tensor, extra: pl.Tensor, sink: pl.Tensor,
-    cos: pl.Tensor, sin: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, active: pl.Scalar[pl.INT32],
-    extra_keys: pl.constexpr,
+    cos: pl.Tensor, sin: pl.Tensor, active: pl.Scalar[pl.INT32], extra_keys: pl.constexpr,
 ):
+    """Run decode FlashMLA and return its MXFP8 activations and scale backing."""
+    payload = pl.create_tensor([pl.max(1, active), WIDTH], dtype=pl.FP8E4M3FN)
+    scale_rows = pl.max(16, (active + 15) // 16 * 16)
+    scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
     scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flashmla_decode_mxfp8"):
-        _packed_attention(q, sink, window, wi, cos, sin, extra, ci, payload, scales, scratch, active, extra_keys)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flash_mla"):
+        decode_mla_kernel(q, sink, window, wi, cos, sin, extra, ci, payload, scales, scratch, active, extra_keys)
     return payload, scales
 
 
 @pl.jit.inline(auto_scope=False)
-def attend_prefill_mxfp8(
+def prefill_mla(
     q: pl.Tensor, indices: pl.Tensor, kv: pl.Tensor, sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
     payload: pl.Tensor, scales: pl.Tensor, active: pl.Scalar[pl.INT32],
 ):
     """Consume DeepInfer's BF16 workspace and merged row indices; emit MXFP8 for O-A."""
     scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flashmla_prefill_mxfp8"):
-        _bf16_attention(q, sink, kv, indices, cos, sin, payload, scales, scratch, active)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flash_mla"):
+        prefill_mla_kernel(q, sink, kv, indices, cos, sin, payload, scales, scratch, active)
     return payload, scales
 
 
@@ -144,33 +148,32 @@ def merge_prefill_indices(merged: pl.Tensor, window: pl.Tensor, selected: pl.Ten
 
 
 @pl.jit.inline(auto_scope=False)
-def allocate_attention_output(active: pl.Scalar[pl.INT32]):
-    """Allocate live FP8 rows and packed scale pairs with a 16-token pitch."""
+def prefill_attention_projection(
+    q: pl.Tensor, indices: pl.Tensor, kv: pl.Tensor, sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
+    output: pl.Tensor, active: pl.Scalar[pl.INT32],
+):
+    padded = (active + 31) // 32 * 32
     payload = pl.create_tensor([pl.max(1, active), WIDTH], dtype=pl.FP8E4M3FN)
     scale_rows = pl.max(16, (active + 15) // 16 * 16)
     scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-    return payload, scales
-
-
-@pl.jit.inline(auto_scope=False)
-def prefill_attention_output(
-    q: pl.Tensor, indices: pl.Tensor, kv: pl.Tensor, sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-    wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
-    residual: pl.Tensor, post: pl.Tensor, mix: pl.Tensor, output: pl.Tensor, active: pl.Scalar[pl.INT32],
-):
-    padded = (active + 31) // 32 * 32
-    payload, scales = allocate_attention_output(active)
-    attend_prefill_mxfp8(q, indices, kv, sink, cos, sin, payload, scales, active)
+    prefill_mla(q, indices, kv, sink, cos, sin, payload, scales, active)
     oa_payload, oa_scales = o_proj_a_mxfp8(
         payload, scales, wa, sa, active, active, padded,
         PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_PROJ_MAX_WORKERS,
     )
-    return o_proj_b_mxfp8_hc_post(oa_payload, oa_scales, wb, sb, residual, post, mix, output,
-                                  PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS)
+    tasks = ((active + PREFILL_O_M_TILE - 1) // PREFILL_O_M_TILE) * (D // O_B_N_TILE)
+    workers = pl.max(1, pl.min(tasks, pl.min(O_PROJ_MAX_WORKERS, pl.system.available_cluster_count())))
+    return _o_b_hc_prefill(
+        oa_payload, wb, oa_scales, sb, output, output, output, output,
+        active, workers, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, HC_ROW_TILE, 2 * O_B_K_TILE,
+        auto_vf_sync=False, l1_banks=2, weight_cache=pl.CachePolicy.DEFAULT,
+        residual_cache=pl.CachePolicy.DEFAULT, fuse_hc=False, task_name="proj_o_b",
+    )
 
 
 @pl.jit(auto_scope=False)
-def l2_flashmla_decode(
+def l2_decode_mla(
     q: pl.Tensor[[T_DYN, 32768], pl.BF16],
     wi: pl.Tensor[[T_DYN, 128], pl.INT32],
     window: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
@@ -190,17 +193,18 @@ def l2_flashmla_decode(
     compressed_indices = ci[start:end, :]
     cosine = cos[start:end, :]
     sine = sin[start:end, :]
+    extra_keys = INDEX_TOPK
     if compressed_keys == 0:
-        attend_mxfp8(query, window_indices, window, compressed_indices, extra, sink,
-                     cosine, sine, payload, scales, active, 0)
-    else:
-        attend_mxfp8(query, window_indices, window, compressed_indices, extra, sink,
-                     cosine, sine, payload, scales, active, INDEX_TOPK)
+        extra_keys = 0
+    scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flash_mla"):
+        decode_mla_kernel(query, sink, window, window_indices, cosine, sine, extra,
+                          compressed_indices, payload, scales, scratch, active, extra_keys)
     return payload, scales
 
 
 @pl.jit(auto_scope=False)
-def l2_flashmla_prefill(
+def l2_prefill_mla(
     q: pl.Tensor[[T_DYN, 32768], pl.BF16],
     indices: pl.Tensor[[T_DYN, 640], pl.INT32],
     kv: pl.Tensor[[PREFILL_KV_ROWS, 512], pl.BF16],
@@ -210,7 +214,7 @@ def l2_flashmla_prefill(
     payload: pl.Out[pl.Tensor[[PADDED, 32768], pl.FP8E4M3FN]],
     scales: pl.Out[pl.Tensor[[512, PADDED], pl.INT16]],
 ):
-    return attend_prefill_mxfp8(q, indices, kv, sink, cos, sin, payload, scales, pl.tensor.dim(q, 0))
+    return prefill_mla(q, indices, kv, sink, cos, sin, payload, scales, pl.tensor.dim(q, 0))
 
 
 def _rope_inputs(rows, prefill):
@@ -367,6 +371,7 @@ def golden_gather_sparse_attention(
 
     tokens = query.shape[0] if num_tokens is None else num_tokens
     heads = sink.numel()
+    head_group = min(32, heads)
     head_dim = query.shape[-1] if query.ndim == 3 else query.shape[-1] // heads
     q = query[:tokens].reshape(tokens, heads, head_dim)
     output = torch.empty_like(q, dtype=torch.float32)
@@ -402,7 +407,7 @@ def golden_gather_sparse_attention(
                 maximum = torch.maximum(maximum, scores.amax(dim=-1))
                 # FlashMLA tracks the running maximum separately from the one used for PV.
                 # Each AIV rescales its 32 heads together when any scaled logit rises by > 6.
-                delta = (maximum - scale_max).unflatten(-1, (-1, 32))
+                delta = (maximum - scale_max).unflatten(-1, (-1, head_group))
                 rescale = (delta.amax(dim=-1, keepdim=True) > 6).expand_as(delta).flatten(-2)
                 next_scale_max = torch.where(rescale, maximum, scale_max)
                 correction = torch.exp(scale_max - next_scale_max)
@@ -522,7 +527,7 @@ if __name__ == "__main__":
         print(f"[FlashMLA] {prefill=} {case=} {n=} {start=} {keys=}", flush=True)
         golden, checks = fused_checks(case in ("rope", "codes") or n <= 1)
         result = run(
-            l2_flashmla_prefill if prefill else l2_flashmla_decode,
+            l2_prefill_mla if prefill else l2_decode_mla,
             build_specs(n, prefill=prefill, case=case, start=start, compressed_keys=keys),
             golden_fn=golden, compare_fn=checks,
             config=dict(backend_type=args.platform, execution_mode=False, device_id=args.device),
