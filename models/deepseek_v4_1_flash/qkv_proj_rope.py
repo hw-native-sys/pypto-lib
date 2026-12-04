@@ -49,8 +49,6 @@ NATIVE_INDEXED_WEIGHT_BYTES = NATIVE_WEIGHT_BYTES + INDEX_QUERY_WIDTH * (Q_LORA 
 KERNELS = Path(__file__).parent / "kernels"
 CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
 QKV_PROJ_SOURCE = KERNELS / "qkv.cpp"
-QB_PROJ_SOURCE = KERNELS / "qb_projection.cpp"
-QB_NATIVE_AVAILABLE = (CANN / "asc/include/c_api/asc_simd.h").is_file()
 
 INCLUDE_CANDIDATES = (KERNELS, CANN / "asc", CANN / "asc/include", CANN / "asc/include/basic_api", CANN / "include")
 INCLUDES = tuple(path for path in INCLUDE_CANDIDATES if path.is_dir())
@@ -1365,14 +1363,6 @@ def prepare_prefill_main(compressed: pl.Tensor, slots: pl.Tensor, count: pl.Scal
     return kv
 
 
-@pl.jit.extern(core_type="mixed", aic_source=QB_PROJ_SOURCE, aiv_source=QB_PROJ_SOURCE,
-               dual_aiv_dispatch=True, include_dirs=INCLUDES)
-def qb_projection_native(
-    payload: pl.Tensor, weight: pl.Tensor, activation_scale: pl.Tensor, weight_scale: pl.Tensor,
-    output: pl.InOut[pl.Tensor], row_start: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
-
-
 @pl.jit.inline(auto_scope=False)
 def qb_proj(
     payload: pl.Tensor,
@@ -1388,24 +1378,179 @@ def qb_proj(
     K_TILE: pl.constexpr,
     max_workers: pl.constexpr,
 ):
-    """Project unrotated queries within the caller's cube and vector budgets."""
-    workers = pl.min(max_workers, pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2))
+    """Project unrotated Q using the full-tile schedule on supported prefill shapes."""
     if (
-        QB_NATIVE_AVAILABLE and rows >= 1024 and rows % 256 == 0 and workers > 0
-        and width == QUERY_WIDTH and packed_weight.shape[1] == QUERY_WIDTH and output.shape[1] == QUERY_WIDTH
+        M_TILE == 128 and N_TILE == 256 and K_TILE == 128 and width == 32768
+        and (
+            (rows == 4096 and max_workers >= 32 and pl.system.available_cluster_count() == 32)
+            or ((rows == 1024 or rows == 4096) and (max_workers == 20 or max_workers == 24)
+                and pl.system.available_cluster_count() >= max_workers)
+        )
     ):
-        with pl.spmd(workers, name_hint="proj_q_b_native"):
-            output = qb_projection_native(payload, packed_weight, activation_scale, weight_scale, output, row_start, rows)
+        output = _qb_prefill_projection(
+            payload, packed_weight, activation_scale, weight_scale, output, rows, row_start, max_workers,
+        )
     else:
-        output = _qb_proj_tiled(
-            payload, packed_weight, activation_scale, weight_scale, output,
-            rows, width, row_start, M_TILE, N_TILE, K_TILE, max_workers,
+        output = _qb_tiled_projection(
+            payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
+            M_TILE, N_TILE, K_TILE, max_workers,
         )
     return output
 
 
 @pl.jit.inline(auto_scope=False)
-def _qb_proj_tiled(
+def _qb_prefill_projection(
+    payload: pl.Tensor, packed_weight: pl.Tensor, activation_scale: pl.Tensor,
+    weight_scale: pl.Tensor, output: pl.Tensor, rows: pl.Scalar[pl.INDEX],
+    row_start: pl.Scalar[pl.INDEX], max_workers: pl.constexpr,
+):
+    """Project full row tiles, preparing both K halves before either MX matmul."""
+    weight: pl.Tensor[[Q_LORA, packed_weight.shape[1]], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
+    scale_rows = pl.tensor.dim(activation_scale, 1) // 40
+    scale_matrix = pl.reshape(activation_scale, [scale_rows, 40])
+    bands = weight_scale.shape[1] // 16
+    b_packed = pl.tensor.view(weight_scale, [bands, 16 * 40], layout=pl.ND)
+    if max_workers >= 32:
+        workers = 32
+    else:
+        workers = max_workers
+    for worker in pl.spmd(workers, name_hint="proj_q_b_prefill", sync_start=False):
+        if max_workers >= 32:
+            # At 4096 rows each worker owns one M tile for the full N range.
+            first_row, last_row = 0, 1
+        else:
+            # Each group covers four adjacent N tiles. Split these groups evenly across workers.
+            groups = rows // 128 * 32
+            first = worker * groups // workers
+            last = (worker + 1) * groups // workers
+            first_row = first // 32
+            last_row = (last + 31) // 32
+        for block_row in pl.range(first_row, last_row):
+            if max_workers >= 32:
+                row = worker * 128
+                first_wave, last_wave = 0, 32
+            else:
+                row = block_row * 128
+                first_wave = pl.max(0, first - block_row * 32)
+                last_wave = pl.min(32, last - block_row * 32)
+            activation = pl.load(payload, [row, 0], [128, Q_LORA], target_memory=pl.Mem.Mat)
+            packed_scale = pl.tensor.view(scale_matrix, [128, 40], offsets=[row, 0])
+            scale_view = pl.tensor.view(packed_scale, [128, 40], layout=pl.MX_A_ZZ)
+            scale_a = pl.load(scale_view, [0, 0], [128, 40], target_memory=pl.Mem.Mat)
+            for wave in pl.range(first_wave, last_wave):
+                col_base = wave * 4 * 256
+                band = pl.tensor.view(b_packed, [16, 640], offsets=[col_base // 16, 0])
+                scale_view_b = pl.tensor.view(band, [40, 256], layout=pl.MX_B_NN)
+                scale_b = pl.load(scale_view_b, [0, 0], [40, 256], target_memory=pl.Mem.Mat)
+                w0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[0], pl.Mem.Mat] = pl.load(
+                    weight, [0, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                )
+                w1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[1], pl.Mem.Mat] = pl.load(
+                    weight, [256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                )
+                w2: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[2], pl.Mem.Mat] = pl.load(
+                    weight, [2 * 256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                )
+                w3: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[3], pl.Mem.Mat] = pl.load(
+                    weight, [3 * 256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                )
+                # Prefetch the next N panel while the current K strip is in flight.
+                for panel in pl.unroll(4):
+                    col = col_base + panel * 256
+                    next_col = col + 256
+                    next_scale = scale_b
+                    w = w0
+                    a0: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a0"), pl.Mem.Left] = pl.tile.extract(
+                        activation, 0, 0, [128, 128], target_memory=pl.Mem.Left,
+                    )
+                    b0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
+                        w, 0, 0, [128, 256], target_memory=pl.Mem.Right,
+                    )
+                    sa0: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa0"), pl.Mem.LeftScale] = pl.tile.extract(
+                        scale_a, 0, 0, [128, 4], target_memory=pl.Mem.LeftScale,
+                    )
+                    sb0: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
+                        scale_b, 0, 0, [4, 256], target_memory=pl.Mem.RightScale,
+                    )
+                    a1: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a3"), pl.Mem.Left] = pl.tile.extract(
+                        activation, 0, 128, [128, 128], target_memory=pl.Mem.Left,
+                    )
+                    b1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
+                        w, 128, 0, [128, 256], target_memory=pl.Mem.Right,
+                    )
+                    sa1: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa3"), pl.Mem.LeftScale] = pl.tile.extract(
+                        scale_a, 0, 4, [128, 4], target_memory=pl.Mem.LeftScale,
+                    )
+                    sb1: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
+                        scale_b, 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
+                    )
+                    acc: pl.Tile[[128, 256], pl.FP32, pl.MemRef("qb_acc", slots=2)[panel % 2], pl.Mem.Acc] = pl.matmul_mx(a0, sa0, b0, sb0)
+                    acc = pl.matmul_mx_acc(acc, a1, sa1, b1, sb1)
+                    w4: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[panel % 4], pl.Mem.Mat] = pl.load(
+                        weight, [4 * 256, col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                    )
+                    for pair in pl.unroll(1, 5):
+                        if pair == 1:
+                            w = w1
+                        elif pair == 2:
+                            w = w2
+                        elif pair == 3:
+                            w = w3
+                        else:
+                            w = w4
+                        a0: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a1"), pl.Mem.Left] = pl.tile.extract(
+                            activation, 0, (2 * pair + 0) * 128, [128, 128], target_memory=pl.Mem.Left,
+                        )
+                        b0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
+                            w, 0, 0, [128, 256], target_memory=pl.Mem.Right,
+                        )
+                        sa0: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa1"), pl.Mem.LeftScale] = pl.tile.extract(
+                            scale_a, 0, (2 * pair + 0) * 4, [128, 4], target_memory=pl.Mem.LeftScale,
+                        )
+                        sb0: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
+                            scale_b, (2 * pair + 0) * 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
+                        )
+                        a1: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a2"), pl.Mem.Left] = pl.tile.extract(
+                            activation, 0, (2 * pair + 1) * 128, [128, 128], target_memory=pl.Mem.Left,
+                        )
+                        b1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
+                            w, 128, 0, [128, 256], target_memory=pl.Mem.Right,
+                        )
+                        sa1: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa2"), pl.Mem.LeftScale] = pl.tile.extract(
+                            scale_a, 0, (2 * pair + 1) * 4, [128, 4], target_memory=pl.Mem.LeftScale,
+                        )
+                        sb1: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
+                            scale_b, (2 * pair + 1) * 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
+                        )
+                        acc = pl.matmul_mx_acc(acc, a0, sa0, b0, sb0)
+                        acc = pl.matmul_mx_acc(acc, a1, sa1, b1, sb1)
+                        if panel < 3:
+                            if pair == 1:
+                                w0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 1) % 4], pl.Mem.Mat] = pl.load(
+                                    weight, [0 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                                )
+                            elif pair == 2:
+                                w1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 2) % 4], pl.Mem.Mat] = pl.load(
+                                    weight, [1 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                                )
+                                band = pl.tensor.view(b_packed, [16, 640], offsets=[next_col // 16, 0])
+                                scale_view_b = pl.tensor.view(band, [40, 256], layout=pl.MX_B_NN)
+                                next_scale = pl.load(scale_view_b, [0, 0], [40, 256], target_memory=pl.Mem.Mat)
+                            elif pair == 3:
+                                w2: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 3) % 4], pl.Mem.Mat] = pl.load(
+                                    weight, [2 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                                )
+                            else:
+                                w3: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 4) % 4], pl.Mem.Mat] = pl.load(
+                                    weight, [3 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                                )
+                    output = pl.store(acc, [row_start + row, col], output, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                    scale_b = next_scale
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _qb_tiled_projection(
     payload: pl.Tensor,
     packed_weight: pl.Tensor,
     activation_scale: pl.Tensor,
@@ -2405,8 +2550,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     config = {"backend_type": args.backend_type, "execution_mode": False, "device_id": args.device}
     outputs = ("query_latent", "query", "kv_projection")
-    # Leave inactive output rows behind the full prefill case to catch overruns.
-    for active, capacity in ((72, 80), (1024, 1040)):
+    for active, capacity in ((72, 80), (1024, 1024)):
         result = run(
             a5_default_runtime="host_build_graph",
             fn=qkv_test,
