@@ -564,13 +564,13 @@ def _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds):
         TensorSpec("shared_w3_scale",  [N_RANKS, MOE_INTER],             torch.float32, init_value=lambda: _shared_weights()["shared_w3_scale"]),
         TensorSpec("shared_w2",        [N_RANKS, D, MOE_INTER],          torch.int8,    init_value=lambda: _shared_weights()["shared_w2"]),
         TensorSpec("shared_w2_scale",  [N_RANKS, D],                     torch.float32, init_value=lambda: _shared_weights()["shared_w2_scale"]),
-        # Expose unwritten rows in the standalone InOut result.
-        TensorSpec("x_next", x_hc_shape, torch.float32, init_value=float("nan") if retain_round_axis else None),
         TensorSpec("eplb_mapping", [N_RANKS, EPLB_BANK_ROWS, N_RANKS], torch.int32, init_value=init_eplb_mapping),
         TensorSpec("eplb_replicas", [N_RANKS, EPLB_BANK_ROWS], torch.int32, init_value=init_eplb_replicas),
+        TensorSpec("eplb_control", [N_RANKS, 2], torch.int32, init_value=init_eplb_control),
+        # Expose unwritten rows in the standalone InOut result.
+        TensorSpec("x_next", x_hc_shape, torch.float32, init_value=float("nan") if retain_round_axis else None),
         TensorSpec("eplb_load", [N_RANKS, EPLB_LAYERS, META_SLOTS], torch.int32,
                    init_value=lambda: torch.zeros(N_RANKS, EPLB_LAYERS, META_SLOTS, dtype=torch.int32)),
-        TensorSpec("eplb_control", [N_RANKS, 2], torch.int32, init_value=init_eplb_control),
         ScalarSpec("layer_id",         torch.int32,                      layer_id),
         ScalarSpec("num_tokens",       torch.int32,                      num_tokens),
     ]
