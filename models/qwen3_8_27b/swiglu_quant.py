@@ -81,7 +81,7 @@ def _qwen3_swiglu_quant(
             q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
             q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
             act_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, INTER])
-    return act_q
+    return act_q, act_scale
 
 
 qwen3_swiglu_quant = pl.jit.inline(_qwen3_swiglu_quant)

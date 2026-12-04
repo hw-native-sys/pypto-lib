@@ -68,9 +68,9 @@ def _gdn_chunk_h_final(
     row_base: pl.Tensor[[T_DYN], pl.INT32],
     state_rows: pl.Tensor[[ROWS_DYN], pl.INT32],
     row_ends: pl.Tensor[[ROWS_DYN], pl.INT32],
+    final_state: pl.InOut[pl.Tensor[[FSTATE_DYN, H, D, D], pl.FP32]],
     state: pl.Out[pl.Tensor[[STATE_DYN, D], pl.FP16]],
     v_new: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
-    final_state: pl.InOut[pl.Tensor[[FSTATE_DYN, H, D, D], pl.FP32]],
 ):
     """Resume and publish the recurrent state for every cache owner this call carries.
 
@@ -188,7 +188,7 @@ def _gdn_chunk_h_final(
         for v0 in pl.range(0, D, HANDOFF_TILE):
             band = pl.slice(published, [D, HANDOFF_TILE], [crow, v0])
             fs_2d[frow + v0 : frow + v0 + HANDOFF_TILE, 0:D] = pl.transpose(band, 0, 1)
-    return state, v_new, final_state
+    return final_state, state, v_new
 
 
 gdn_chunk_h_final = pl.jit.inline(_gdn_chunk_h_final)
@@ -328,9 +328,8 @@ def build_final_tensor_specs(t: int = BENCH_SEQ, starts: tuple[int, ...] = (0,),
                    init_value=lambda: torch.tensor(state_rows, dtype=torch.int32)),
         TensorSpec("row_ends", [len(ends)], torch.int32,
                    init_value=lambda: torch.tensor(ends, dtype=torch.int32)),
-    ] + base[5:] + [
         TensorSpec("final_state", [pool_rows, H, D, D], torch.float32, init_value=pool),
-    ]
+    ] + base[5:]
 
 
 def golden_gdn_chunk_h_final(tensors):

@@ -91,8 +91,8 @@ def build_kernel(head_tile: int = HEAD_TILE):
         v: pl.Tensor[[T_DYN, H, D], pl.BF16],
         beta: pl.Tensor[[T_DYN, H], pl.FP32],
         g: pl.Tensor[[T_DYN, H], pl.FP32],
-        state: pl.InOut[pl.Tensor[[DSTATE_DYN, H, D, D], pl.FP32]],
         state_rows: pl.Tensor[[T_DYN], pl.INT32],
+        state: pl.InOut[pl.Tensor[[DSTATE_DYN, H, D, D], pl.FP32]],
         o: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
     ):
         """`state_rows` must name a distinct pool row per token; the tasks are independent."""
@@ -205,7 +205,7 @@ def build_kernel(head_tile: int = HEAD_TILE):
                     ocol = h * D + v0
                     out_rows[t : t + 1, ocol : ocol + V_TILE] = pl.cast(
                         pl.slice(rowed, [1, V_TILE], [0, 0]), target_type=pl.FP16, mode="rint")
-        return o, state
+        return state, o
 
     return pl.jit.inline(_gdn_decode_delta_rule), pl.jit(_gdn_decode_delta_rule)
 
@@ -296,11 +296,11 @@ def build_tensor_specs(tokens: int = 5, pool_rows: int = POOL_ROWS):
         TensorSpec("g", [tokens, H], f32,
                    init_value=lambda: torch.nn.functional.logsigmoid(
                        torch.randn(tokens, H, generator=gen(5)))),
+        TensorSpec("state_rows", [tokens], i32, init_value=lambda: rows),
         # A non-zero initial state, so a kernel that silently starts from zero fails,
         # at the magnitude a real rollout reaches rather than unit noise.
         TensorSpec("state", [pool_rows, H, D, D], f32,
                    init_value=lambda: torch.randn(pool_rows, H, D, D, generator=gen(6)) * 0.3),
-        TensorSpec("state_rows", [tokens], i32, init_value=lambda: rows),
         TensorSpec("o", [tokens, H, D], f16),
     ]
 

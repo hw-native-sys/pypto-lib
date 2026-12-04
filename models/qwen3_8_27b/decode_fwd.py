@@ -155,8 +155,9 @@ def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
                 linear_0(
                     residual_out, mlp_out, norm_in_w_0, norm_post_w_0,
                     w_qkv_0, w_qkv_scale_0, w_z_0, w_z_scale_0, w_ab_0, conv_w_0,
-                    a_log_0, dt_bias_0, norm_w_0, w_out_0, state_rows_0, conv_state, final_state,
+                    a_log_0, dt_bias_0, norm_w_0, w_out_0, state_rows_0,
                     w_gate_0, w_gate_scale_0, w_up_0, w_up_scale_0, w_down_0, w_down_scale_0,
+                    conv_state, final_state,
                     residual_b, delta_b,
                 )
 
@@ -183,8 +184,9 @@ def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
                 linear_1(
                     residual_b, delta_b, norm_in_w_1, norm_post_w_1,
                     w_qkv_1, w_qkv_scale_1, w_z_1, w_z_scale_1, w_ab_1, conv_w_1,
-                    a_log_1, dt_bias_1, norm_w_1, w_out_1, state_rows_1, conv_state, final_state,
+                    a_log_1, dt_bias_1, norm_w_1, w_out_1, state_rows_1,
                     w_gate_1, w_gate_scale_1, w_up_1, w_up_scale_1, w_down_1, w_down_scale_1,
+                    conv_state, final_state,
                     residual_out, mlp_out,
                 )
 
@@ -211,8 +213,9 @@ def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
                 linear_2(
                     residual_out, mlp_out, norm_in_w_2, norm_post_w_2,
                     w_qkv_2, w_qkv_scale_2, w_z_2, w_z_scale_2, w_ab_2, conv_w_2,
-                    a_log_2, dt_bias_2, norm_w_2, w_out_2, state_rows_2, conv_state, final_state,
+                    a_log_2, dt_bias_2, norm_w_2, w_out_2, state_rows_2,
                     w_gate_2, w_gate_scale_2, w_up_2, w_up_scale_2, w_down_2, w_down_scale_2,
+                    conv_state, final_state,
                     residual_b, delta_b,
                 )
 
@@ -235,11 +238,12 @@ def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
                 full(
                     residual_b, delta_b, norm_in_w_3, norm_post_w_3,
                     decode_w_qkv_3, decode_w_qkv_scale_3, q_norm_w_3, k_norm_w_3, rope_cos, rope_sin,
-                    pages, seq_lens, tail_mask, w_o_3, w_o_scale_3, k_pages, v_pages,
+                    pages, seq_lens, tail_mask, w_o_3, w_o_scale_3,
                     w_gate_3, w_gate_scale_3, w_up_3, w_up_scale_3, w_down_3, w_down_scale_3,
+                    k_pages, v_pages,
                     residual_out, mlp_out,
                 )
-        return residual_out, mlp_out, conv_state, final_state, k_pages, v_pages
+        return conv_state, final_state, k_pages, v_pages, residual_out, mlp_out
 
     return qwen3_decode_fwd
 

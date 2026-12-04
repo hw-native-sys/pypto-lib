@@ -117,7 +117,7 @@ def build_kernel(row_tile: int = ROW_TILE, group: int = GROUP, tok_tile: int = T
             soft = pl.log(pl.add(pl.exp(pl.minimum(shifted, SOFTPLUS_LINEAR)), 1.0))
             soft = pl.maximum(soft, shifted)
             g[t0 : t0 + tok_tile, :] = pl.col_expand_mul(soft, decay_row)
-        return q_out
+        return q_out, k_out, beta, g
 
     return _gdn_qk_norm_gate
 

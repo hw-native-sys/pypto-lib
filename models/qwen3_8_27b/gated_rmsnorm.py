@@ -134,7 +134,7 @@ def _gdn_gated_rmsnorm(
             q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
             q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
             y_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, VAL_WIDTH])
-    return y_q
+    return y_q, y_scale
 
 
 gdn_gated_rmsnorm = pl.jit.inline(_gdn_gated_rmsnorm)
