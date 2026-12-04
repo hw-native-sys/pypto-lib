@@ -49,6 +49,8 @@ NATIVE_INDEXED_WEIGHT_BYTES = NATIVE_WEIGHT_BYTES + INDEX_QUERY_WIDTH * (Q_LORA 
 KERNELS = Path(__file__).parent / "kernels"
 CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
 QKV_PROJ_SOURCE = KERNELS / "qkv.cpp"
+QB_PROJ_SOURCE = KERNELS / "qb_projection.cpp"
+QB_NATIVE_AVAILABLE = (CANN / "asc/include/c_api/asc_simd.h").is_file()
 
 INCLUDE_CANDIDATES = (KERNELS, CANN / "asc", CANN / "asc/include", CANN / "asc/include/basic_api", CANN / "include")
 INCLUDES = tuple(path for path in INCLUDE_CANDIDATES if path.is_dir())
@@ -1363,8 +1365,47 @@ def prepare_prefill_main(compressed: pl.Tensor, slots: pl.Tensor, count: pl.Scal
     return kv
 
 
+@pl.jit.extern(core_type="mixed", aic_source=QB_PROJ_SOURCE, aiv_source=QB_PROJ_SOURCE,
+               dual_aiv_dispatch=True, include_dirs=INCLUDES)
+def qb_projection_native(
+    payload: pl.Tensor, weight: pl.Tensor, activation_scale: pl.Tensor, weight_scale: pl.Tensor,
+    output: pl.InOut[pl.Tensor], row_start: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+) -> pl.Tensor: ...
+
+
 @pl.jit.inline(auto_scope=False)
 def qb_proj(
+    payload: pl.Tensor,
+    packed_weight: pl.Tensor,
+    activation_scale: pl.Tensor,
+    weight_scale: pl.Tensor,
+    output: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX],
+    width: pl.Scalar[pl.INDEX],
+    row_start: pl.Scalar[pl.INDEX],
+    M_TILE: pl.constexpr,
+    N_TILE: pl.constexpr,
+    K_TILE: pl.constexpr,
+    max_workers: pl.constexpr,
+):
+    """Project unrotated queries within the caller's cube and vector budgets."""
+    workers = pl.min(max_workers, pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2))
+    if (
+        QB_NATIVE_AVAILABLE and rows >= 1024 and rows % 256 == 0 and workers > 0
+        and width == QUERY_WIDTH and packed_weight.shape[1] == QUERY_WIDTH and output.shape[1] == QUERY_WIDTH
+    ):
+        with pl.spmd(workers, name_hint="proj_q_b_native"):
+            output = qb_projection_native(payload, packed_weight, activation_scale, weight_scale, output, row_start, rows)
+    else:
+        output = _qb_proj_tiled(
+            payload, packed_weight, activation_scale, weight_scale, output,
+            rows, width, row_start, M_TILE, N_TILE, K_TILE, max_workers,
+        )
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _qb_proj_tiled(
     payload: pl.Tensor,
     packed_weight: pl.Tensor,
     activation_scale: pl.Tensor,
@@ -2364,7 +2405,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     config = {"backend_type": args.backend_type, "execution_mode": False, "device_id": args.device}
     outputs = ("query_latent", "query", "kv_projection")
-    for active, capacity in ((72, 80), (1024, 1024)):
+    # Leave inactive output rows behind the full prefill case to catch overruns.
+    for active, capacity in ((72, 80), (1024, 1040)):
         result = run(
             a5_default_runtime="host_build_graph",
             fn=qkv_test,
