@@ -69,7 +69,7 @@ def decode_prepare(
     pre_mix: pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32],
     position_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     request_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
-    window_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
+    window_slots: pl.Tensor[[PADDED_ROWS], pl.INT32],
     window_indices: pl.Tensor[[PADDED_ROWS, WINDOW], pl.INT32],
     c2a_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
     c1a_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
@@ -193,7 +193,7 @@ def decode_prepare(
             element_request_ids = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(element_request_ids, [0, 0], mapped_request)
             pl.store(pl.set_validshape(element_request_ids, 1, 1), [0, row], flat_request_ids)
-            window_slot = pl.cast(-1, pl.INT64)
+            window_slot = pl.cast(-1, pl.INT32)
             c2a_slot = pl.cast(-1, pl.INT64)
             c1a_slot = pl.cast(-1, pl.INT64)
             if mapped_request >= 0 and position >= 0:
@@ -201,7 +201,7 @@ def decode_prepare(
                 if table_pages > 0:
                     physical = pl.read(window_table, [request, page % table_pages])
                     if physical >= 0:
-                        window_slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+                        window_slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT32)
                 if page < c1a_pages:
                     physical = pl.read(c1a_table, [request, page])
                     if physical >= 0:
@@ -211,7 +211,7 @@ def decode_prepare(
                     physical = pl.read(c2a_table, [request, compressed // C2A_STORAGE_ROWS])
                     if physical >= 0:
                         c2a_slot = pl.cast(physical * C2A_STORAGE_ROWS + compressed % C2A_STORAGE_ROWS, pl.INT64)
-            element_window_slots = pl.tile.create([1, 4], pl.INT64)
+            element_window_slots = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(element_window_slots, [0, 0], window_slot)
             pl.store(pl.set_validshape(element_window_slots, 1, 1), [0, row], flat_window_slots)
             element_c2a_slots = pl.tile.create([1, 4], pl.INT64)
@@ -441,7 +441,7 @@ def decode_publish(
     local_target_hidden: pl.Tensor[[PADDED_ROWS, MAIN_IN], pl.BF16],
     local_position_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     local_request_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
-    local_window_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
+    local_window_slots: pl.Tensor[[PADDED_ROWS], pl.INT32],
     local_window_indices: pl.Tensor[[PADDED_ROWS, WINDOW], pl.INT32],
     local_c2a_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
     local_c1a_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
@@ -475,7 +475,8 @@ def decode_publish(
                     pl.write(pre_mix, [metadata_row, stream], value)
                 pl.write(position_ids, [metadata_row], pl.read(local_position_ids, [metadata_row]))
                 pl.write(request_ids, [metadata_row], pl.read(local_request_ids, [metadata_row]))
-                pl.write(window_slots, [metadata_row], pl.read(local_window_slots, [metadata_row]))
+                window_slot = pl.cast(pl.read(local_window_slots, [metadata_row]), pl.INT64)
+                pl.write(window_slots, [metadata_row], window_slot)
                 pl.write(c2a_slots, [metadata_row], pl.read(local_c2a_slots, [metadata_row]))
                 pl.write(c1a_slots, [metadata_row], pl.read(local_c1a_slots, [metadata_row]))
             for request in pl.range(DECODE_BATCH + 1):

@@ -15,7 +15,7 @@ import pypto.language as pl
 
 from config import (
     FLASH as M,
-    WINDOW_CACHE_GROUP, COMPRESSED_CACHE_GROUP,
+    BLOCK_SIZE, WINDOW_CACHE_GROUP, COMPRESSED_CACHE_GROUP,
 )
 
 
@@ -531,6 +531,29 @@ def _publish_quantized_cache(
         _copy_cache_rows(updated_payload, row_payload, rows)
         _copy_cache_rows(updated_scale, row_scale, rows)
     return updated_payload, updated_scale
+
+
+def decode_window_cache_compare(tokens: int) -> Callable:
+    """Accept equivalent payload/scale encodings on written rows and preserve unwritten bytes."""
+    from golden import ratio_allclose
+    from golden.validation import _mapped_pool_compare
+
+    compare_values = ratio_allclose(atol=2 ** -9, rtol=2 ** -3, max_error_ratio=1e-4)
+
+    def compare_written_rows(actual, expected, **kwargs):
+        actual_values = dequantize_mxfp8_cache(*unpack_quantized_cache(actual, False))
+        expected_values = dequantize_mxfp8_cache(*unpack_quantized_cache(expected, False))
+        return compare_values(actual_values, expected_values, **kwargs)
+
+    return _mapped_pool_compare(
+        "window_slots",
+        mapping_shape=(tokens,),
+        block_size=BLOCK_SIZE,
+        leading_rank_axis=False,
+        pool_name="window cache",
+        mapped_compare=compare_written_rows,
+        comparator_name="decode_window_cache_compare",
+    )
 
 
 def packed_cache_compare(payload_compare, scale_compare, *, fp4: bool):

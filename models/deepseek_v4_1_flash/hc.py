@@ -10,6 +10,8 @@
 """V4.1 HC coefficient generation, stream collapse, residual expansion, and final collapse."""
 
 import math
+import os
+from pathlib import Path
 
 import pypto.language as pl
 import torch
@@ -57,6 +59,52 @@ PRE_T_TILE = 8
 PRE_NORM_T_TILE = 4
 PRE_NORM_STORE_T_TILE = 2
 POST_WORKER_TILE = 64
+
+
+MHC_SOURCE = Path(__file__).parent / "kernels" / "mhc.cpp"
+_CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+MHC_INCLUDES = tuple(
+    path for path in (_CANN / "asc", _CANN / "asc/include", _CANN / "asc/include/basic_api", _CANN / "include")
+    if path.is_dir()
+)
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=MHC_SOURCE, aiv_source=MHC_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)
+def _mega_mhc(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
+    workspace: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+):
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def mega_mhc(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+) -> None:
+    """Write lazy HC state, BF16 normalization, and native MXFP8 activations."""
+    rows = pl.tensor.dim(previous, 0)
+    workspace_rows = (rows + 63) // 64 * 64
+    workspace = pl.create_tensor([workspace_rows * 8 * (MIX_HC + 2)], dtype=pl.FP32)
+    # FFTS notifications need all available clusters to participate.
+    workers = pl.system.available_cluster_count()
+    with pl.spmd(workers, sync_start=True, name_hint="mega_mhc"):
+        _mega_mhc(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix, payload, normalized, workspace, scales,
+        )
 
 
 @pl.jit.inline
@@ -413,6 +461,81 @@ _NORM_MX = 4
 HC_MX_SCALE_GROUPS = D // 32
 
 
+@pl.jit.inline(auto_scope=False)
+def _hc_quantize_native_row(
+    normalized: pl.Tile[[1, D], pl.BF16, pl.Mem.Vec],
+    sf: pl.Tile[[16, HC_MX_SCALE_GROUPS], pl.UINT8, pl.Mem.Vec],
+    local: pl.Scalar[pl.INDEX],
+):
+    """Round each group scale upward to match the native MegaMHC activation."""
+    source = pl.reshape(normalized, [D])
+    payload = pl.create_tile([D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+    sf_flat = pl.reshape(sf, [16 * HC_MX_SCALE_GROUPS])
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        groups = pl.reg.full_mask(lanes=2)
+        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        parity = pl.reg.bitwise_and(lanes, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), full)
+        group_lanes = pl.reg.shift_lefts(parity, 5, full)
+        for band in pl.hardware_loop(HC_MX_SCALE_GROUPS // 32):
+            zeros = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+            for pair, (codes,) in pl.hardware_loop(16, init_values=(zeros,)):
+                offset = (band * 16 + pair) * 64
+                values = pl.reg.convert(pl.reg.load(source, offset, lanes=64), dtype=pl.FP32)
+                maximum = pl.reg.reduce_max(pl.reg.abs(values, full), full, group_size=32)
+                ratio = pl.reg.muls(pl.reg.maximums(maximum, 1.0e-4, groups), 1.0 / 448.0, groups)
+                bits = pl.reg.interpret_cast(ratio, dtype=pl.INT32)
+                exponent = pl.reg.shift_rights(pl.reg.adds(bits, 8388607, groups), 23, groups)
+                inverse = pl.reg.adds(pl.reg.muls(exponent, -1, groups), 254, groups)
+                inverse_bits = pl.reg.shift_lefts(inverse, 23, groups)
+                inverse_scale = pl.reg.interpret_cast(inverse_bits, dtype=pl.FP32)
+                scaled = pl.reg.mul(values, pl.reg.group_broadcast(inverse_scale, lanes=64), full)
+                fp8 = pl.reg.convert(scaled, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+                _payload = pl.reg.store(payload, offset, pl.reg.interpret_cast(fp8, dtype=pl.INT8))
+                expanded = pl.reg.group_broadcast(pl.reg.interpret_cast(exponent, dtype=pl.UINT32), lanes=64)
+                repeated = pl.reg.gather_lanes(expanded, group_lanes)
+                before = pl.reg.active_mask(pair * 2, lanes=64)
+                through = pl.reg.active_mask(pair * 2 + 2, lanes=64)
+                updated = pl.reg.select(pl.reg.mask_xor(before, through), repeated, codes)
+                codes = pl.yield_(updated)
+            byte_codes = pl.reg.convert(codes, dtype=pl.UINT8, saturate=False)
+            _scales = pl.reg.store(
+                sf_flat, local * HC_MX_SCALE_GROUPS + band * 32, byte_codes, pl.reg.active_mask(32, lanes=64),
+            )
+    return pl.reshape(payload, [1, D])
+
+
+@pl.jit.inline(auto_scope=False)
+def _hc_quantize_native(normalized: pl.Tensor, payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor]):
+    """Store normalized HC rows in the native QKV activation layout."""
+    rows = pl.tensor.dim(normalized, 0)
+    workers = pl.min((rows + PRE_NORM_T_TILE - 1) // PRE_NORM_T_TILE, pl.system.available_aiv_count())
+    with pl.spmd(pl.max(1, workers), name_hint="hc_quantize_native"):
+        block = pl.tile.get_block_idx()
+        for start in pl.range(block * PRE_NORM_T_TILE, rows, workers * PRE_NORM_T_TILE):
+            sf_tile = pl.tile.full([16, HC_MX_SCALE_GROUPS], dtype=pl.UINT8, value=0)
+            valid = pl.min(PRE_NORM_T_TILE, rows - start)
+            for local in pl.range(valid):
+                row = start + local
+                norm = pl.load(normalized, [row, 0], [1, D])
+                packed = _hc_quantize_native_row(norm, sf_tile, local)
+                pl.store(pl.reinterpret_view(packed, pl.FP8E4M3FN), [row, 0], payload)
+            codes = pl.reshape(sf_tile, [1, 16 * HC_MX_SCALE_GROUPS])
+            scratch = pl.create_tile([1, 64 + HC_MX_SCALE_GROUPS], dtype=pl.UINT8)
+            zz = pl.tmov_x2zz(codes, scratch, group_axis=1, dst_rows=16, dst_cols=HC_MX_SCALE_GROUPS)
+            packed_pairs = pl.create_tile([D // 64, 16], dtype=pl.INT16, target_memory=pl.Mem.Vec)
+            words = pl.reshape(packed_pairs, [D // 64 * 16])
+            flat_codes = pl.reshape(zz, [D // 64 * 32])
+            with pl.reg_scope():
+                mask = pl.reg.full_mask(lanes=16)
+                for group in pl.hardware_loop(D // 64):
+                    pair_codes = pl.reg.load(flat_codes, group * 32, lanes=32)
+                    pair_words = pl.reg.interpret_cast(pair_codes, dtype=pl.INT16)
+                    _stored = pl.reg.store(words, group * 16, pair_words, mask)
+            band = pl.set_validshape(packed_pairs, D // 64, PRE_NORM_T_TILE)
+            pl.store(band, [0, start], scales)
+
+
 @pl.jit.inline
 def _hc_collapse_rows(
     x_hc: pl.Tensor,
@@ -661,6 +784,78 @@ def hc_head_norm(
 
 
 @pl.jit.inline(auto_scope=False)
+def prefill_hc_pre(
+    hidden: pl.Tensor, incoming_pre: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    normalized: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor,
+):
+    """Normalize expanded HC streams and compute the shifted HC state."""
+    rows = pl.tensor.dim(hidden, 0)
+    with pl.spmd(32, name_hint="prefill_hc_residual"):
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, rows, 32):
+            for stream in pl.range(HC_MULT):
+                value = hidden[row:row + 1, stream:stream + 1, :]
+                rounded = pl.cast(value, pl.BF16, mode="rint")
+                residual[row:row + 1, stream:stream + 1, :] = rounded
+                hidden[row:row + 1, stream:stream + 1, :] = pl.cast(rounded, pl.FP32)
+    hc_head_norm(hidden, incoming_pre, norm_weight, normalized, worker_limit=64)
+    inv_rms, partials = hc_project(hidden, function, rms_worker_limit=64)
+    pre_flat = pl.reshape(pre_mix, [rows, HC_MULT])
+    post_flat = pl.reshape(post_mix, [rows, HC_MULT])
+    hc_sinkhorn(inv_rms, partials, scale, base, pre_flat, post_flat, residual_mix)
+
+
+@pl.jit.inline(auto_scope=False)
+def decode_hc_pre(
+    hidden: pl.Tensor, incoming_pre: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    residual: pl.Out[pl.Tensor], pre: pl.Out[pl.Tensor],
+    post: pl.Out[pl.Tensor], mix: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+):
+    """Prepare the first Attention input from an expanded HC stream."""
+    rows = pl.tensor.dim(hidden, 0)
+    rounded = pl.create_tensor([rows, HC_MULT, D], dtype=pl.FP32)
+    workers = pl.min(rows, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="decode_hc_residual"):
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, rows, workers):
+            for stream in pl.range(HC_MULT):
+                value = hidden[row:row + 1, stream:stream + 1, :]
+                bf16 = pl.cast(value, pl.BF16, mode="rint")
+                residual[row:row + 1, stream:stream + 1, :] = bf16
+                rounded[row:row + 1, stream:stream + 1, :] = pl.cast(bf16, pl.FP32)
+
+    flat_pre = pl.reshape(pre, [rows, HC_MULT])
+    flat_post = pl.reshape(post, [rows, HC_MULT])
+    inv_rms, partials = hc_project(rounded, function, rms_worker_limit=64)
+    hc_sinkhorn(inv_rms, partials, scale, base, flat_pre, flat_post, mix)
+
+    hc_head_norm(rounded, incoming_pre, norm_weight, normalized, worker_limit=64)
+    _hc_quantize_native(normalized, payload, scales)
+
+
+@pl.jit.inline(auto_scope=False)
+def finish_decode_hc(
+    previous: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor,
+    post: pl.Tensor, mix: pl.Tensor, hidden: pl.Out[pl.Tensor],
+    pre_mix: pl.Out[pl.Tensor],
+):
+    """Materialize the final HC residual and retain the shifted mix for the head."""
+    hc_post(previous, residual, post, mix, hidden, deps=None, dep_count=0)
+    rows = pl.tensor.dim(previous, 0)
+    pre_rows = pl.reshape(pre, [rows, HC_MULT])
+    workers = pl.min(rows, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="decode_hc_head_mix"):
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, rows, workers):
+            coeff = pl.load(pre_rows, [row, 0], [1, HC_PAD], valid_shape=[1, HC_MULT])
+            pl.store(coeff, [row, 0], pre_mix)
+
+
+@pl.jit.inline(auto_scope=False)
 def hc_head_norm_store(
     x_hc: pl.Tensor,
     pre_mix: pl.Tensor,
@@ -737,10 +932,14 @@ def _hc_post_block(
         for segment in pl.hardware_loop(D_TILE // 64):
             offset = segment * 64
             x = pl.reg.convert(pl.reg.load(x_tile, offset, lanes=64), dtype=pl.FP32)
-            r0 = pl.reg.load(residual, offset, lanes=64)
-            r1 = pl.reg.load(residual, D_TILE + offset, lanes=64)
-            r2 = pl.reg.load(residual, 2 * D_TILE + offset, lanes=64)
-            r3 = pl.reg.load(residual, 3 * D_TILE + offset, lanes=64)
+            r0_value = pl.reg.load(residual, offset, lanes=64)
+            r0 = pl.reg.convert(r0_value, dtype=pl.FP32)
+            r1_value = pl.reg.load(residual, D_TILE + offset, lanes=64)
+            r1 = pl.reg.convert(r1_value, dtype=pl.FP32)
+            r2_value = pl.reg.load(residual, 2 * D_TILE + offset, lanes=64)
+            r2 = pl.reg.convert(r2_value, dtype=pl.FP32)
+            r3_value = pl.reg.load(residual, 3 * D_TILE + offset, lanes=64)
+            r3 = pl.reg.convert(r3_value, dtype=pl.FP32)
             for stream in pl.unroll(stream_tile):
                 h = out_base + stream
                 c0 = pl.reg.broadcast(pl.reg.load(post, h, lanes=1), lanes=64, dtype=pl.FP32)
@@ -865,6 +1064,141 @@ def golden_hc_post(
         coefficient = residual_mix[..., stream, :].double().unsqueeze(-1)
         value = (value.double() + source * coefficient).float()
     return value.to(residual.dtype)
+
+
+_DECODE_HC_FIXTURE_NAMES = (
+    "previous", "residual", "prev_post_mix", "prev_residual_mix", "pre_mix",
+    "output", "next_residual", "next_post_mix", "next_residual_mix", "next_pre_mix",
+)
+
+
+def decode_attention_fixture_inputs(fixture_names):
+    """Select operands provided by the existing cache and weight fixtures."""
+    generated = (*_DECODE_HC_FIXTURE_NAMES, "qkv_rope_table", "qkv_positions")
+    return [name for name in fixture_names if name not in generated]
+
+
+def build_decode_attention_hc_specs(specs, fixture_names, seed, *, trim_rows=None):
+    """Prepare lazy HC state and native KV metadata for standalone decode."""
+    from golden import TensorSpec
+
+    by_name = {spec.name: spec for spec in specs}
+    scalar = by_name["num_tokens"]
+    active = int(scalar.value)
+    cosine = by_name["rope_cos"].create_tensor()
+    sine = by_name["rope_sin"].create_tensor()
+    slots = by_name["window_slots"].create_tensor()
+    rows = cosine.shape[0] if trim_rows is None else trim_rows
+    cosine, sine, slots = cosine[:rows], sine[:rows], slots[:rows]
+    if trim_rows is not None:
+        indices = by_name["window_indices"].create_tensor()[:rows].contiguous()
+        by_name["window_indices"] = TensorSpec("window_indices", list(indices.shape), indices.dtype, init_value=indices)
+    generator = torch.Generator().manual_seed(seed + 1)
+    native_slots = torch.full((rows,), -1, dtype=torch.int32)
+    last_writer = {slot: row for row, slot in enumerate(slots[:active].tolist()) if 0 <= slot <= 0x7fffffff}
+    for slot, row in last_writer.items():
+        native_slots[row] = slot
+    values = {
+        "previous": torch.randn(rows, D, generator=generator).bfloat16(),
+        "residual": torch.randn(rows, HC_MULT, D, generator=generator).bfloat16(),
+        "pre_mix": torch.randn(rows, HC_MULT, 1, generator=generator).sigmoid(),
+        "prev_post_mix": torch.randn(rows, HC_MULT, 1, generator=generator).sigmoid() * 2,
+        "prev_residual_mix": torch.randn(rows, HC_MULT, HC_MULT, generator=generator).softmax(dim=-1),
+        "output": torch.zeros(rows, D, dtype=torch.bfloat16),
+        "next_residual": torch.zeros(rows, HC_MULT, D, dtype=torch.bfloat16),
+        "next_post_mix": torch.zeros(rows, HC_MULT, 1),
+        "next_pre_mix": torch.zeros(rows, HC_MULT, 1),
+        "next_residual_mix": torch.zeros(rows, HC_MULT, HC_MULT),
+        "rope_cos": cosine,
+        "rope_sin": sine,
+        "window_slots": native_slots,
+    }
+    if "qkv_rope_table" not in by_name:
+        values["qkv_rope_table"] = torch.cat((cosine, sine), dim=1)
+        values["qkv_positions"] = torch.arange(rows, dtype=torch.int32)
+    for name, value in values.items():
+        by_name[name] = TensorSpec(name, list(value.shape), value.dtype, init_value=value)
+    return [by_name[name] for name in fixture_names]
+
+
+def golden_decode_attention_hc(tensors, reference_fn, *, swa_outputs=False):
+    """Materialize the incoming post, compute the next mixes, and check the BF16 projection."""
+    residual = golden_hc_post(
+        tensors["previous"], tensors["residual"], tensors["prev_post_mix"].squeeze(-1), tensors["prev_residual_mix"],
+    )
+    tensors["next_residual"].copy_(residual)
+    pre, post, comb = golden_hc_mixes(
+        residual, tensors["hc_attn_fn"], tensors["hc_attn_scale"], tensors["hc_attn_base"],
+    )
+    tensors["next_pre_mix"].copy_(pre.unsqueeze(-1))
+    tensors["next_post_mix"].copy_(post.unsqueeze(-1))
+    tensors["next_residual_mix"].copy_(comb)
+    reference = dict(tensors)
+    reference["x_hc"] = residual.float()
+    reference["pre_mix"] = tensors["pre_mix"].squeeze(-1)
+    reference["output"] = torch.empty_like(reference["x_hc"])
+    reference["next_pre_mix"] = torch.empty_like(pre)
+    if swa_outputs:
+        reference["incoming_pre_mix"] = reference["pre_mix"]
+        reference["attention_hidden"] = reference["output"]
+        reference["attention_pre_mix"] = reference["next_pre_mix"]
+    reference_fn(reference)
+    tensors["output"].copy_(reference["attention_output"])
+
+
+def build_prefill_hc_specs(specs, param_names, seed, *, residual_name="hc_input", pre_mix_name="hc_pre_mix"):
+    """Prepare rank-local lazy HC inputs for the standalone prefill entry."""
+    from golden import TensorSpec
+
+    by_name = {spec.name: spec for spec in specs}
+    residual = by_name[residual_name]
+    incoming_mix = by_name[pre_mix_name]
+    ranks, rows = residual.shape[:2]
+
+    def previous():
+        generator = torch.Generator().manual_seed(seed + 1)
+        return (0.125 * torch.randn(ranks, rows, D, generator=generator)).bfloat16()
+    mix_shape = (ranks, rows, HC_MULT, 1)
+    matrix_shape = (ranks, rows, HC_MULT, HC_MULT)
+    values = {
+        "previous": ((ranks, rows, D), torch.bfloat16, previous),
+        "residual": (residual.shape, torch.bfloat16, lambda: residual.create_tensor().bfloat16()),
+        "prev_post_mix": (mix_shape, torch.float32, lambda: torch.full(mix_shape, 0.5)),
+        "prev_residual_mix": (matrix_shape, torch.float32, lambda: torch.eye(HC_MULT).expand(matrix_shape).contiguous()),
+        "pre_mix": (mix_shape, torch.float32, lambda: incoming_mix.create_tensor().unsqueeze(-1).contiguous()),
+        "output": ((ranks, rows, D), torch.bfloat16, None),
+        "next_residual": (residual.shape, torch.bfloat16, None),
+        "next_post_mix": (mix_shape, torch.float32, None),
+        "next_residual_mix": (matrix_shape, torch.float32, None),
+        "next_pre_mix": (mix_shape, torch.float32, None),
+    }
+    for name, (shape, dtype, init) in values.items():
+        by_name[name] = TensorSpec(name, list(shape), dtype, init_value=init, resident="stacked")
+    return [by_name[name] for name in param_names]
+
+
+def golden_prefill_hc(tensors, weights):
+    """Materialize the incoming post and validate the next rank-local HC state."""
+    residual = golden_hc_post(
+        tensors["previous"], tensors["residual"], tensors["prev_post_mix"].squeeze(-1),
+        tensors["prev_residual_mix"],
+    )
+    tensors["next_residual"].copy_(residual)
+    for rank, rows in enumerate(residual):
+        pre, post, mix = golden_hc_mixes(rows, *(tensors[name][rank] for name in weights))
+        tensors["next_pre_mix"][rank].copy_(pre.unsqueeze(-1))
+        tensors["next_post_mix"][rank].copy_(post.unsqueeze(-1))
+        tensors["next_residual_mix"][rank].copy_(mix)
+    return residual
+
+
+def golden_prefill_attention_hc(tensors, reference_fn):
+    residual = golden_prefill_hc(tensors, ("hc_attn_fn", "hc_attn_scale", "hc_attn_base"))
+    reference = dict(tensors)
+    reference["hc_input"] = residual.float()
+    reference["hc_pre_mix"] = tensors["pre_mix"].squeeze(-1)
+    reference["attention_projection"] = tensors["output"]
+    reference_fn(reference)
 
 
 def golden_l2_hc_pre(tensors):
