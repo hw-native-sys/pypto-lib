@@ -1378,24 +1378,18 @@ def qb_proj(
     K_TILE: pl.constexpr,
     max_workers: pl.constexpr,
 ):
-    """Project unrotated Q using the full-tile schedule on supported prefill shapes."""
-    # Fold static checks before outlining a kernel that writes full 128-row tiles.
-    use_prefill = False
-    if M_TILE == 128 and N_TILE == 256 and K_TILE == 128:
-        if output.shape[0] >= M_TILE:
-            use_prefill = width == 32768 and (
-                (rows == 4096 and max_workers >= 32 and pl.system.available_cluster_count() == 32)
-                or ((rows == 1024 or rows == 4096) and (max_workers == 20 or max_workers == 24)
-                    and pl.system.available_cluster_count() >= max_workers)
-            )
-    if use_prefill:
+    """Project unrotated Q with the same MX pipeline for full and partial row tiles."""
+    n_tiles = width // N_TILE
+    # Narrow outputs spread single panels across workers before grouping four for prefetch.
+    if n_tiles % 4 == 0 and n_tiles >= 4 * max_workers:
         output = _qb_prefill_projection(
-            payload, packed_weight, activation_scale, weight_scale, output, rows, row_start, max_workers,
+            payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
+            M_TILE, N_TILE, K_TILE, max_workers, 4,
         )
     else:
-        output = _qb_tiled_projection(
+        output = _qb_prefill_projection(
             payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
-            M_TILE, N_TILE, K_TILE, max_workers,
+            M_TILE, N_TILE, K_TILE, max_workers, 1,
         )
     return output
 
@@ -1404,93 +1398,92 @@ def qb_proj(
 def _qb_prefill_projection(
     payload: pl.Tensor, packed_weight: pl.Tensor, activation_scale: pl.Tensor,
     weight_scale: pl.Tensor, output: pl.Tensor, rows: pl.Scalar[pl.INDEX],
-    row_start: pl.Scalar[pl.INDEX], max_workers: pl.constexpr,
+    width: pl.Scalar[pl.INDEX], row_start: pl.Scalar[pl.INDEX],
+    M_TILE: pl.constexpr, N_TILE: pl.constexpr, K_TILE: pl.constexpr,
+    max_workers: pl.constexpr, panels_per_wave: pl.constexpr,
 ):
-    """Project full row tiles, preparing both K halves before either MX matmul."""
+    """Divide the M/N grid into contiguous groups of panels, reusing A across each row."""
     weight: pl.Tensor[[Q_LORA, packed_weight.shape[1]], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
     scale_rows = pl.tensor.dim(activation_scale, 1) // 40
     scale_matrix = pl.reshape(activation_scale, [scale_rows, 40])
     bands = weight_scale.shape[1] // 16
     b_packed = pl.tensor.view(weight_scale, [bands, 16 * 40], layout=pl.ND)
-    if max_workers >= 32:
-        workers = 32
-    else:
-        workers = max_workers
+    waves_per_row = width // N_TILE // panels_per_wave
+    row_tiles = (rows + M_TILE - 1) // M_TILE
+    total_waves = row_tiles * waves_per_row
+    workers = pl.max(1, pl.min(total_waves, pl.min(max_workers, pl.system.available_cluster_count())))
     for worker in pl.spmd(workers, name_hint="proj_q_b_prefill", sync_start=False):
-        if max_workers >= 32:
-            # At 4096 rows each worker owns one M tile for the full N range.
-            first_row, last_row = 0, 1
-        else:
-            # Each group covers four adjacent N tiles. Split these groups evenly across workers.
-            groups = rows // 128 * 32
-            first = worker * groups // workers
-            last = (worker + 1) * groups // workers
-            first_row = first // 32
-            last_row = (last + 31) // 32
-        for block_row in pl.range(first_row, last_row):
-            if max_workers >= 32:
-                row = worker * 128
-                first_wave, last_wave = 0, 32
-            else:
-                row = block_row * 128
-                first_wave = pl.max(0, first - block_row * 32)
-                last_wave = pl.min(32, last - block_row * 32)
-            payload_block = pl.tensor.view(payload, [128, Q_LORA], offsets=[row, 0])
-            activation = pl.load(payload_block, [0, 0], [128, Q_LORA], target_memory=pl.Mem.Mat)
-            packed_scale = pl.tensor.view(scale_matrix, [128, 40], offsets=[row, 0])
-            scale_view = pl.tensor.view(packed_scale, [128, 40], layout=pl.MX_A_ZZ)
-            scale_a = pl.load(scale_view, [0, 0], [128, 40], target_memory=pl.Mem.Mat)
+        first = worker * total_waves // workers
+        last = (worker + 1) * total_waves // workers
+        # The grid may be empty when the requested width contains no complete N tile.
+        row_stride = pl.max(1, waves_per_row)
+        for block_row in pl.range(first // row_stride, (last + row_stride - 1) // row_stride):
+            row = block_row * M_TILE
+            first_wave = pl.max(0, first - block_row * row_stride)
+            last_wave = pl.min(waves_per_row, last - block_row * row_stride)
+            valid_rows = pl.min(M_TILE, rows - row)
+            load_rows = pl.min(M_TILE, pl.tensor.dim(payload, 0) - row)
+            payload_block = pl.tensor.view(payload, [M_TILE, Q_LORA], offsets=[row, 0])
+            activation = pl.load(payload_block, [0, 0], [M_TILE, Q_LORA], valid_shape=[load_rows, Q_LORA],
+                                 target_memory=pl.Mem.Mat)
+            activation = pl.set_validshape(activation, M_TILE, Q_LORA)
+            packed_scale = pl.tensor.view(scale_matrix, [M_TILE, 40], offsets=[row, 0])
+            scale_view = pl.tensor.view(packed_scale, [M_TILE, 40], layout=pl.MX_A_ZZ)
+            scale_a = pl.load(scale_view, [0, 0], [M_TILE, 40], valid_shape=[load_rows, 40],
+                              target_memory=pl.Mem.Mat)
+            scale_a = pl.set_validshape(scale_a, M_TILE, 40)
+            # Keep the first two K fragments in dedicated L0 slots across all N panels.
+            a_k0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a0"), pl.Mem.Left] = pl.tile.extract(
+                activation, 0, 0, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
+            )
+            sa_k0: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa0"), pl.Mem.LeftScale] = pl.tile.extract(
+                scale_a, 0, 0, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
+            )
+            a_k1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a3"), pl.Mem.Left] = pl.tile.extract(
+                activation, 0, K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
+            )
+            sa_k1: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa3"), pl.Mem.LeftScale] = pl.tile.extract(
+                scale_a, 0, K_TILE // 32, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
+            )
             for wave in pl.range(first_wave, last_wave):
-                col_base = wave * 4 * 256
-                band = pl.tensor.view(b_packed, [16, 640], offsets=[col_base // 16, 0])
-                scale_view_b = pl.tensor.view(band, [40, 256], layout=pl.MX_B_NN)
-                scale_b = pl.load(scale_view_b, [0, 0], [40, 256], target_memory=pl.Mem.Mat)
-                w0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[0], pl.Mem.Mat] = pl.load(
-                    weight, [0, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                col_base = wave * panels_per_wave * N_TILE
+                band = pl.tensor.view(b_packed, [N_TILE // 16, 16 * 40], offsets=[col_base // 16, 0])
+                scale_view_b = pl.tensor.view(band, [40, N_TILE], layout=pl.MX_B_NN)
+                scale_b = pl.load(scale_view_b, [0, 0], [40, N_TILE], target_memory=pl.Mem.Mat)
+                w0: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[0], pl.Mem.Mat] = pl.load(
+                    weight, [0, col_base], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                 )
-                w1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[1], pl.Mem.Mat] = pl.load(
-                    weight, [256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                w1: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[1], pl.Mem.Mat] = pl.load(
+                    weight, [2 * K_TILE, col_base], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                 )
-                w2: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[2], pl.Mem.Mat] = pl.load(
-                    weight, [2 * 256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                w2: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[2], pl.Mem.Mat] = pl.load(
+                    weight, [2 * (2 * K_TILE), col_base], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                 )
-                w3: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[3], pl.Mem.Mat] = pl.load(
-                    weight, [3 * 256, col_base], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                w3: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[3], pl.Mem.Mat] = pl.load(
+                    weight, [3 * (2 * K_TILE), col_base], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                 )
                 # Prefetch the next N panel while the current K strip is in flight.
-                for panel in pl.unroll(4):
-                    col = col_base + panel * 256
-                    next_col = col + 256
+                for panel in pl.unroll(panels_per_wave):
+                    col = col_base + panel * N_TILE
+                    next_col = col + N_TILE
                     next_scale = scale_b
                     w = w0
-                    a0: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a0"), pl.Mem.Left] = pl.tile.extract(
-                        activation, 0, 0, [128, 128], target_memory=pl.Mem.Left,
+                    b0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
+                        w, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right,
                     )
-                    b0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
-                        w, 0, 0, [128, 256], target_memory=pl.Mem.Right,
+                    sb0: pl.Tile[[K_TILE // 32, N_TILE], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
+                        scale_b, 0, 0, [K_TILE // 32, N_TILE], target_memory=pl.Mem.RightScale,
                     )
-                    sa0: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa0"), pl.Mem.LeftScale] = pl.tile.extract(
-                        scale_a, 0, 0, [128, 4], target_memory=pl.Mem.LeftScale,
+                    b1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
+                        w, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right,
                     )
-                    sb0: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
-                        scale_b, 0, 0, [4, 256], target_memory=pl.Mem.RightScale,
+                    sb1: pl.Tile[[K_TILE // 32, N_TILE], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
+                        scale_b, K_TILE // 32, 0, [K_TILE // 32, N_TILE], target_memory=pl.Mem.RightScale,
                     )
-                    a1: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a3"), pl.Mem.Left] = pl.tile.extract(
-                        activation, 0, 128, [128, 128], target_memory=pl.Mem.Left,
-                    )
-                    b1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
-                        w, 128, 0, [128, 256], target_memory=pl.Mem.Right,
-                    )
-                    sa1: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa3"), pl.Mem.LeftScale] = pl.tile.extract(
-                        scale_a, 0, 4, [128, 4], target_memory=pl.Mem.LeftScale,
-                    )
-                    sb1: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
-                        scale_b, 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
-                    )
-                    acc: pl.Tile[[128, 256], pl.FP32, pl.MemRef("qb_acc", slots=2)[panel % 2], pl.Mem.Acc] = pl.matmul_mx(a0, sa0, b0, sb0)
-                    acc = pl.matmul_mx_acc(acc, a1, sa1, b1, sb1)
-                    w4: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[panel % 4], pl.Mem.Mat] = pl.load(
-                        weight, [4 * 256, col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                    acc: pl.Tile[[M_TILE, N_TILE], pl.FP32, pl.MemRef("qb_acc", slots=2)[panel % 2], pl.Mem.Acc] = pl.matmul_mx(a_k0, sa_k0, b0, sb0)
+                    acc = pl.matmul_mx_acc(acc, a_k1, sa_k1, b1, sb1)
+                    w4: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[panel % 4], pl.Mem.Mat] = pl.load(
+                        weight, [4 * (2 * K_TILE), col], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                     )
                     for pair in pl.unroll(1, 5):
                         if pair == 1:
@@ -1501,415 +1494,55 @@ def _qb_prefill_projection(
                             w = w3
                         else:
                             w = w4
-                        a0: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a1"), pl.Mem.Left] = pl.tile.extract(
-                            activation, 0, (2 * pair + 0) * 128, [128, 128], target_memory=pl.Mem.Left,
+                        a0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a1"), pl.Mem.Left] = pl.tile.extract(
+                            activation, 0, (2 * pair + 0) * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
                         )
-                        b0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
-                            w, 0, 0, [128, 256], target_memory=pl.Mem.Right,
+                        b0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
+                            w, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right,
                         )
-                        sa0: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa1"), pl.Mem.LeftScale] = pl.tile.extract(
-                            scale_a, 0, (2 * pair + 0) * 4, [128, 4], target_memory=pl.Mem.LeftScale,
+                        sa0: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa1"), pl.Mem.LeftScale] = pl.tile.extract(
+                            scale_a, 0, (2 * pair + 0) * (K_TILE // 32), [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
                         )
-                        sb0: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
-                            scale_b, (2 * pair + 0) * 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
+                        sb0: pl.Tile[[K_TILE // 32, N_TILE], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
+                            scale_b, (2 * pair + 0) * (K_TILE // 32), 0, [K_TILE // 32, N_TILE], target_memory=pl.Mem.RightScale,
                         )
-                        a1: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("qb_a2"), pl.Mem.Left] = pl.tile.extract(
-                            activation, 0, (2 * pair + 1) * 128, [128, 128], target_memory=pl.Mem.Left,
+                        a1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a2"), pl.Mem.Left] = pl.tile.extract(
+                            activation, 0, (2 * pair + 1) * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
                         )
-                        b1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
-                            w, 128, 0, [128, 256], target_memory=pl.Mem.Right,
+                        b1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
+                            w, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right,
                         )
-                        sa1: pl.Tile[[128, 4], pl.FP8E8M0, pl.MemRef("qb_sa2"), pl.Mem.LeftScale] = pl.tile.extract(
-                            scale_a, 0, (2 * pair + 1) * 4, [128, 4], target_memory=pl.Mem.LeftScale,
+                        sa1: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa2"), pl.Mem.LeftScale] = pl.tile.extract(
+                            scale_a, 0, (2 * pair + 1) * (K_TILE // 32), [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
                         )
-                        sb1: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
-                            scale_b, (2 * pair + 1) * 4, 0, [4, 256], target_memory=pl.Mem.RightScale,
+                        sb1: pl.Tile[[K_TILE // 32, N_TILE], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
+                            scale_b, (2 * pair + 1) * (K_TILE // 32), 0, [K_TILE // 32, N_TILE], target_memory=pl.Mem.RightScale,
                         )
                         acc = pl.matmul_mx_acc(acc, a0, sa0, b0, sb0)
                         acc = pl.matmul_mx_acc(acc, a1, sa1, b1, sb1)
-                        if panel < 3:
+                        if panel + 1 < panels_per_wave:
                             if pair == 1:
-                                w0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 1) % 4], pl.Mem.Mat] = pl.load(
-                                    weight, [0 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                                w0: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 1) % 4], pl.Mem.Mat] = pl.load(
+                                    weight, [0, next_col], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                                 )
                             elif pair == 2:
-                                w1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 2) % 4], pl.Mem.Mat] = pl.load(
-                                    weight, [1 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                                w1: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 2) % 4], pl.Mem.Mat] = pl.load(
+                                    weight, [2 * K_TILE, next_col], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                                 )
-                                band = pl.tensor.view(b_packed, [16, 640], offsets=[next_col // 16, 0])
-                                scale_view_b = pl.tensor.view(band, [40, 256], layout=pl.MX_B_NN)
-                                next_scale = pl.load(scale_view_b, [0, 0], [40, 256], target_memory=pl.Mem.Mat)
+                                band = pl.tensor.view(b_packed, [N_TILE // 16, 16 * 40], offsets=[next_col // 16, 0])
+                                scale_view_b = pl.tensor.view(band, [40, N_TILE], layout=pl.MX_B_NN)
+                                next_scale = pl.load(scale_view_b, [0, 0], [40, N_TILE], target_memory=pl.Mem.Mat)
                             elif pair == 3:
-                                w2: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 3) % 4], pl.Mem.Mat] = pl.load(
-                                    weight, [2 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                                w2: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 3) % 4], pl.Mem.Mat] = pl.load(
+                                    weight, [2 * (2 * K_TILE), next_col], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                                 )
                             else:
-                                w3: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 4) % 4], pl.Mem.Mat] = pl.load(
-                                    weight, [3 * 256, next_col], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
+                                w3: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[(panel + 4) % 4], pl.Mem.Mat] = pl.load(
+                                    weight, [3 * (2 * K_TILE), next_col], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
                                 )
-                    output = pl.store(acc, [row_start + row, col], output, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                    valid_acc = pl.set_validshape(acc, valid_rows, N_TILE)
+                    output = pl.store(valid_acc, [row_start + row, col], output)
                     scale_b = next_scale
-    return output
-
-
-@pl.jit.inline(auto_scope=False)
-def _qb_tiled_projection(
-    payload: pl.Tensor,
-    packed_weight: pl.Tensor,
-    activation_scale: pl.Tensor,
-    weight_scale: pl.Tensor,
-    output: pl.Tensor,
-    rows: pl.Scalar[pl.INDEX],
-    width: pl.Scalar[pl.INDEX],
-    row_start: pl.Scalar[pl.INDEX],
-    M_TILE: pl.constexpr,
-    N_TILE: pl.constexpr,
-    K_TILE: pl.constexpr,
-    max_workers: pl.constexpr,
-):
-    """Project the full M/N grid with strided N tiles assigned to each row lane."""
-    weight: pl.Tensor[[Q_LORA, packed_weight.shape[1]], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
-    scale_width = Q_LORA // 32
-    scale_rows = pl.tensor.dim(activation_scale, 1) // scale_width
-    scale_matrix = pl.reshape(activation_scale, [scale_rows, scale_width])
-    b_bands = weight_scale.shape[1] // 16
-    b_packed = pl.tensor.view(weight_scale, [b_bands, 16 * scale_width], layout=pl.ND)
-    # Reuse K0 and K1 across N panels in slots 0 and 3. Stream K2..K9 through slots 1 and 2.
-    capacity = pl.tensor.dim(payload, 0)
-    row_tiles = (rows + M_TILE - 1) // M_TILE
-    n_tiles = width // N_TILE
-    tasks = row_tiles * n_tiles
-    workers = pl.max(1, pl.min(tasks, pl.min(max_workers, pl.system.available_cluster_count())))
-    lanes = workers
-    if row_tiles > 1:
-        lanes = pl.max(workers // row_tiles // 2 * 2, 2)
-    base_waves = n_tiles // lanes
-    extra_lanes = n_tiles % lanes
-    for worker in pl.spmd(workers, name_hint="proj_q_b", sync_start=False):
-        for task in pl.range(worker, row_tiles * lanes, workers):
-            row = 0
-            n_lane = worker
-            if row_tiles > 1:
-                row = task // lanes * M_TILE
-                n_lane = task % lanes
-            # The NZ view needs an explicit nonnegative bound after the lane selection.
-            n_lane = pl.max(0, n_lane)
-            valid_rows = pl.min(M_TILE, rows - row)
-            load_rows = pl.min(M_TILE, capacity - row)
-            full_a = pl.load(payload, [row, 0], [M_TILE, Q_LORA], valid_shape=[load_rows, Q_LORA], target_memory=pl.Mem.Mat)
-            full_a = pl.set_validshape(full_a, M_TILE, Q_LORA)
-            packed = pl.tensor.view(scale_matrix, [M_TILE, scale_width], offsets=[row, 0])
-            sa = pl.tensor.view(packed, [M_TILE, scale_width], layout=pl.MX_A_ZZ)
-            sa_full = pl.load(sa, [0, 0], [M_TILE, scale_width], valid_shape=[load_rows, scale_width], target_memory=pl.Mem.Mat)
-            sa_full = pl.set_validshape(sa_full, M_TILE, scale_width)
-            n_stride = pl.max(lanes, 1)
-            waves = base_waves
-            if n_lane < extra_lanes:
-                waves = base_waves + 1
-            for wave in pl.range((waves + 3) // 4):
-                if wave * 4 + 3 < waves:
-                    col_g0 = (n_lane + (wave * 4 + 0) * n_stride) * N_TILE
-                    col_g1 = (n_lane + (wave * 4 + 1) * n_stride) * N_TILE
-                    col_g2 = (n_lane + (wave * 4 + 2) * n_stride) * N_TILE
-                    col_g3 = (n_lane + (wave * 4 + 3) * n_stride) * N_TILE
-                    sb_bytes_g0 = pl.tensor.view(b_packed, [N_TILE // 16, 16 * scale_width], offsets=[col_g0 // 16, 0])
-                    sb_view_g0 = pl.tensor.view(sb_bytes_g0, [scale_width, N_TILE], layout=pl.MX_B_NN)
-                    sb_full_g0 = pl.load(sb_view_g0, [0, 0], [scale_width, N_TILE], target_memory=pl.Mem.Mat)
-                    b_pre_0_g0: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [0, col_g0], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    b_pre_1_g0: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [(2 * K_TILE), col_g0], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    b_next_0_g0: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[2], pl.Mem.Mat] = pl.load(weight, [2 * (2 * K_TILE), col_g0], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    b_next_1_g0: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[3], pl.Mem.Mat] = pl.load(weight, [3 * (2 * K_TILE), col_g0], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_0_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[0], pl.Mem.Left] = pl.tile.extract(full_a, 0, 0, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_0_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_0_g0, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_0_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[0], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 0, [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_0_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 0, 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0: pl.Tile[[M_TILE, N_TILE], pl.FP32, pl.MemRef("qb_acc", slots=2)[0], pl.Mem.Acc] = pl.matmul_mx(a_l0_0_g0, sa_l0_0_g0, b_l0_0_g0, sb_l0_0_g0)
-                    a_l0_1_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[3], pl.Mem.Left] = pl.tile.extract(full_a, 0, K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_1_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_0_g0, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_1_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[6], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_1_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_1_g0, sa_l0_1_g0, b_l0_1_g0, sb_l0_1_g0)
-                    b_next_2_g0: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [4 * (2 * K_TILE), col_g0], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_2_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 2 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_2_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_1_g0, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_2_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 2 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_2_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 2 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_2_g0, sa_l0_2_g0, b_l0_2_g0, sb_l0_2_g0)
-                    a_l0_3_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 3 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_3_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_1_g0, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_3_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 3 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_3_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 3 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_3_g0, sa_l0_3_g0, b_l0_3_g0, sb_l0_3_g0)
-                    b_pre_0_g1: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [0, col_g1], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_4_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 4 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_4_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_0_g0, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_4_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 4 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_4_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 4 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_4_g0, sa_l0_4_g0, b_l0_4_g0, sb_l0_4_g0)
-                    a_l0_5_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 5 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_5_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_0_g0, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_5_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 5 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_5_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 5 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_5_g0, sa_l0_5_g0, b_l0_5_g0, sb_l0_5_g0)
-                    b_pre_1_g1: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[2], pl.Mem.Mat] = pl.load(weight, [(2 * K_TILE), col_g1], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    sb_bytes_g1 = pl.tensor.view(b_packed, [N_TILE // 16, 16 * scale_width], offsets=[col_g1 // 16, 0])
-                    sb_view_g1 = pl.tensor.view(sb_bytes_g1, [scale_width, N_TILE], layout=pl.MX_B_NN)
-                    sb_full_g1 = pl.load(sb_view_g1, [0, 0], [scale_width, N_TILE], target_memory=pl.Mem.Mat)
-                    a_l0_6_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 6 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_6_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_1_g0, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_6_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 6 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_6_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 6 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_6_g0, sa_l0_6_g0, b_l0_6_g0, sb_l0_6_g0)
-                    a_l0_7_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 7 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_7_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_1_g0, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_7_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 7 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_7_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 7 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_7_g0, sa_l0_7_g0, b_l0_7_g0, sb_l0_7_g0)
-                    b_next_0_g1: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[3], pl.Mem.Mat] = pl.load(weight, [2 * (2 * K_TILE), col_g1], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_8_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 8 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_8_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_2_g0, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_8_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 8 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_8_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 8 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_8_g0, sa_l0_8_g0, b_l0_8_g0, sb_l0_8_g0)
-                    a_l0_9_g0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 9 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_9_g0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_2_g0, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_9_g0: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 9 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_9_g0: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g0, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g0 = pl.matmul_mx_acc(acc_g0, a_l0_9_g0, sa_l0_9_g0, b_l0_9_g0, sb_l0_9_g0)
-                    b_next_1_g1: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [3 * (2 * K_TILE), col_g1], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    valid_acc = pl.set_validshape(acc_g0, valid_rows, N_TILE)
-                    output = pl.store(valid_acc, [row_start + row, col_g0], output)
-                    a_l0_0_g1, sa_l0_0_g1 = a_l0_0_g0, sa_l0_0_g0
-                    b_l0_0_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_0_g1, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sb_l0_0_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 0, 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1: pl.Tile[[M_TILE, N_TILE], pl.FP32, pl.MemRef("qb_acc", slots=2)[1], pl.Mem.Acc] = pl.matmul_mx(a_l0_0_g1, sa_l0_0_g1, b_l0_0_g1, sb_l0_0_g1)
-                    a_l0_1_g1, sa_l0_1_g1 = a_l0_1_g0, sa_l0_1_g0
-                    b_l0_1_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_0_g1, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sb_l0_1_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_1_g1, sa_l0_1_g1, b_l0_1_g1, sb_l0_1_g1)
-                    b_next_2_g1: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [4 * (2 * K_TILE), col_g1], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_2_g1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 2 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_2_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_1_g1, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_2_g1: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 2 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_2_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 2 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_2_g1, sa_l0_2_g1, b_l0_2_g1, sb_l0_2_g1)
-                    a_l0_3_g1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 3 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_3_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_1_g1, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_3_g1: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 3 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_3_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 3 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_3_g1, sa_l0_3_g1, b_l0_3_g1, sb_l0_3_g1)
-                    b_pre_0_g2: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[2], pl.Mem.Mat] = pl.load(weight, [0, col_g2], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_4_g1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 4 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_4_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_0_g1, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_4_g1: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 4 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_4_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 4 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_4_g1, sa_l0_4_g1, b_l0_4_g1, sb_l0_4_g1)
-                    a_l0_5_g1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 5 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_5_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_0_g1, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_5_g1: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 5 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_5_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 5 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_5_g1, sa_l0_5_g1, b_l0_5_g1, sb_l0_5_g1)
-                    b_pre_1_g2: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[3], pl.Mem.Mat] = pl.load(weight, [(2 * K_TILE), col_g2], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    sb_bytes_g2 = pl.tensor.view(b_packed, [N_TILE // 16, 16 * scale_width], offsets=[col_g2 // 16, 0])
-                    sb_view_g2 = pl.tensor.view(sb_bytes_g2, [scale_width, N_TILE], layout=pl.MX_B_NN)
-                    sb_full_g2 = pl.load(sb_view_g2, [0, 0], [scale_width, N_TILE], target_memory=pl.Mem.Mat)
-                    a_l0_6_g1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 6 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_6_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_1_g1, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_6_g1: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 6 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_6_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 6 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_6_g1, sa_l0_6_g1, b_l0_6_g1, sb_l0_6_g1)
-                    a_l0_7_g1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 7 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_7_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_1_g1, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_7_g1: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 7 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_7_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 7 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_7_g1, sa_l0_7_g1, b_l0_7_g1, sb_l0_7_g1)
-                    b_next_0_g2: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [2 * (2 * K_TILE), col_g2], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_8_g1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 8 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_8_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_2_g1, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_8_g1: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 8 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_8_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 8 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_8_g1, sa_l0_8_g1, b_l0_8_g1, sb_l0_8_g1)
-                    a_l0_9_g1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 9 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_9_g1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_2_g1, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_9_g1: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 9 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_9_g1: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g1, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g1 = pl.matmul_mx_acc(acc_g1, a_l0_9_g1, sa_l0_9_g1, b_l0_9_g1, sb_l0_9_g1)
-                    b_next_1_g2: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [3 * (2 * K_TILE), col_g2], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    valid_acc = pl.set_validshape(acc_g1, valid_rows, N_TILE)
-                    output = pl.store(valid_acc, [row_start + row, col_g1], output)
-                    a_l0_0_g2, sa_l0_0_g2 = a_l0_0_g0, sa_l0_0_g0
-                    b_l0_0_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_0_g2, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sb_l0_0_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 0, 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2: pl.Tile[[M_TILE, N_TILE], pl.FP32, pl.MemRef("qb_acc", slots=2)[0], pl.Mem.Acc] = pl.matmul_mx(a_l0_0_g2, sa_l0_0_g2, b_l0_0_g2, sb_l0_0_g2)
-                    a_l0_1_g2, sa_l0_1_g2 = a_l0_1_g0, sa_l0_1_g0
-                    b_l0_1_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_0_g2, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sb_l0_1_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_1_g2, sa_l0_1_g2, b_l0_1_g2, sb_l0_1_g2)
-                    b_next_2_g2: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[2], pl.Mem.Mat] = pl.load(weight, [4 * (2 * K_TILE), col_g2], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_2_g2: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 2 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_2_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_1_g2, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_2_g2: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 2 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_2_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 2 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_2_g2, sa_l0_2_g2, b_l0_2_g2, sb_l0_2_g2)
-                    a_l0_3_g2: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 3 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_3_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_1_g2, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_3_g2: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 3 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_3_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 3 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_3_g2, sa_l0_3_g2, b_l0_3_g2, sb_l0_3_g2)
-                    b_pre_0_g3: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[3], pl.Mem.Mat] = pl.load(weight, [0, col_g3], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_4_g2: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 4 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_4_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_0_g2, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_4_g2: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 4 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_4_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 4 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_4_g2, sa_l0_4_g2, b_l0_4_g2, sb_l0_4_g2)
-                    a_l0_5_g2: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 5 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_5_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_0_g2, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_5_g2: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 5 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_5_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 5 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_5_g2, sa_l0_5_g2, b_l0_5_g2, sb_l0_5_g2)
-                    b_pre_1_g3: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [(2 * K_TILE), col_g3], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    sb_bytes_g3 = pl.tensor.view(b_packed, [N_TILE // 16, 16 * scale_width], offsets=[col_g3 // 16, 0])
-                    sb_view_g3 = pl.tensor.view(sb_bytes_g3, [scale_width, N_TILE], layout=pl.MX_B_NN)
-                    sb_full_g3 = pl.load(sb_view_g3, [0, 0], [scale_width, N_TILE], target_memory=pl.Mem.Mat)
-                    a_l0_6_g2: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 6 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_6_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_1_g2, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_6_g2: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 6 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_6_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 6 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_6_g2, sa_l0_6_g2, b_l0_6_g2, sb_l0_6_g2)
-                    a_l0_7_g2: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 7 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_7_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_1_g2, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_7_g2: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 7 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_7_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 7 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_7_g2, sa_l0_7_g2, b_l0_7_g2, sb_l0_7_g2)
-                    b_next_0_g3: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [2 * (2 * K_TILE), col_g3], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_8_g2: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 8 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_8_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_2_g2, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_8_g2: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 8 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_8_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 8 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_8_g2, sa_l0_8_g2, b_l0_8_g2, sb_l0_8_g2)
-                    a_l0_9_g2: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 9 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_9_g2: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_2_g2, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_9_g2: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 9 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_9_g2: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g2, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g2 = pl.matmul_mx_acc(acc_g2, a_l0_9_g2, sa_l0_9_g2, b_l0_9_g2, sb_l0_9_g2)
-                    b_next_1_g3: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[2], pl.Mem.Mat] = pl.load(weight, [3 * (2 * K_TILE), col_g3], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    valid_acc = pl.set_validshape(acc_g2, valid_rows, N_TILE)
-                    output = pl.store(valid_acc, [row_start + row, col_g2], output)
-                    a_l0_0_g3, sa_l0_0_g3 = a_l0_0_g0, sa_l0_0_g0
-                    b_l0_0_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_0_g3, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sb_l0_0_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 0, 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3: pl.Tile[[M_TILE, N_TILE], pl.FP32, pl.MemRef("qb_acc", slots=2)[1], pl.Mem.Acc] = pl.matmul_mx(a_l0_0_g3, sa_l0_0_g3, b_l0_0_g3, sb_l0_0_g3)
-                    a_l0_1_g3, sa_l0_1_g3 = a_l0_1_g0, sa_l0_1_g0
-                    b_l0_1_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_0_g3, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sb_l0_1_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_1_g3, sa_l0_1_g3, b_l0_1_g3, sb_l0_1_g3)
-                    b_next_2_g3: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[3], pl.Mem.Mat] = pl.load(weight, [4 * (2 * K_TILE), col_g3], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                    a_l0_2_g3: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 2 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_2_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_1_g3, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_2_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 2 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_2_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 2 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_2_g3, sa_l0_2_g3, b_l0_2_g3, sb_l0_2_g3)
-                    a_l0_3_g3: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 3 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_3_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_1_g3, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_3_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 3 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_3_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 3 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_3_g3, sa_l0_3_g3, b_l0_3_g3, sb_l0_3_g3)
-                    a_l0_4_g3: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 4 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_4_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_0_g3, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_4_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 4 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_4_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 4 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_4_g3, sa_l0_4_g3, b_l0_4_g3, sb_l0_4_g3)
-                    a_l0_5_g3: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 5 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_5_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_0_g3, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_5_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 5 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_5_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 5 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_5_g3, sa_l0_5_g3, b_l0_5_g3, sb_l0_5_g3)
-                    a_l0_6_g3: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 6 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_6_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_1_g3, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_6_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 6 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_6_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 6 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_6_g3, sa_l0_6_g3, b_l0_6_g3, sb_l0_6_g3)
-                    a_l0_7_g3: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 7 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_7_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_1_g3, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_7_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 7 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_7_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 7 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_7_g3, sa_l0_7_g3, b_l0_7_g3, sb_l0_7_g3)
-                    a_l0_8_g3: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 8 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_8_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_2_g3, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_8_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 8 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_8_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 8 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_8_g3, sa_l0_8_g3, b_l0_8_g3, sb_l0_8_g3)
-                    a_l0_9_g3: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[2], pl.Mem.Left] = pl.tile.extract(full_a, 0, 9 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                    b_l0_9_g3: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_2_g3, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                    sa_l0_9_g3: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[4], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 9 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                    sb_l0_9_g3: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_g3, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                    acc_g3 = pl.matmul_mx_acc(acc_g3, a_l0_9_g3, sa_l0_9_g3, b_l0_9_g3, sb_l0_9_g3)
-                    valid_acc = pl.set_validshape(acc_g3, valid_rows, N_TILE)
-                    output = pl.store(valid_acc, [row_start + row, col_g3], output)
-                else:
-                    for remainder in pl.range(4):
-                        if wave * 4 + remainder < waves:
-                            col_tail4 = (n_lane + (wave * 4 + remainder) * n_stride) * N_TILE
-                            sb_bytes_tail4 = pl.tensor.view(b_packed, [N_TILE // 16, 16 * scale_width], offsets=[col_tail4 // 16, 0])
-                            sb_view_tail4 = pl.tensor.view(sb_bytes_tail4, [scale_width, N_TILE], layout=pl.MX_B_NN)
-                            sb_full_tail4 = pl.load(sb_view_tail4, [0, 0], [scale_width, N_TILE], target_memory=pl.Mem.Mat)
-                            b_pre_0_tail4: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [0, col_tail4], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                            b_pre_1_tail4: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [(2 * K_TILE), col_tail4], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                            a_l0_0_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 0, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_0_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_0_tail4, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_0_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 0, [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_0_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 0, 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4: pl.Tile[[M_TILE, N_TILE], pl.FP32, pl.MemRef("qb_acc", slots=2)[0], pl.Mem.Acc] = pl.matmul_mx(a_l0_0_tail4, sa_l0_0_tail4, b_l0_0_tail4, sb_l0_0_tail4)
-                            a_l0_1_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[3], pl.Mem.Left] = pl.tile.extract(full_a, 0, K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_1_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_0_tail4, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_1_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[6], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_1_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_1_tail4, sa_l0_1_tail4, b_l0_1_tail4, sb_l0_1_tail4)
-                            b_next_0_tail4: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [2 * (2 * K_TILE), col_tail4], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                            a_l0_2_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 2 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_2_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_pre_1_tail4, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_2_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 2 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_2_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 2 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_2_tail4, sa_l0_2_tail4, b_l0_2_tail4, sb_l0_2_tail4)
-                            a_l0_3_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[3], pl.Mem.Left] = pl.tile.extract(full_a, 0, 3 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_3_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_pre_1_tail4, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_3_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[6], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 3 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_3_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 3 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_3_tail4, sa_l0_3_tail4, b_l0_3_tail4, sb_l0_3_tail4)
-                            b_next_1_tail4: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[1], pl.Mem.Mat] = pl.load(weight, [3 * (2 * K_TILE), col_tail4], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                            a_l0_4_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 4 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_4_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_0_tail4, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_4_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 4 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_4_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 4 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_4_tail4, sa_l0_4_tail4, b_l0_4_tail4, sb_l0_4_tail4)
-                            a_l0_5_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[3], pl.Mem.Left] = pl.tile.extract(full_a, 0, 5 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_5_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_0_tail4, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_5_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[6], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 5 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_5_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 5 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_5_tail4, sa_l0_5_tail4, b_l0_5_tail4, sb_l0_5_tail4)
-                            b_next_2_tail4: pl.Tile[[(2 * K_TILE), N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[0], pl.Mem.Mat] = pl.load(weight, [4 * (2 * K_TILE), col_tail4], [(2 * K_TILE), N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                            a_l0_6_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 6 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_6_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_1_tail4, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_6_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 6 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_6_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 6 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_6_tail4, sa_l0_6_tail4, b_l0_6_tail4, sb_l0_6_tail4)
-                            a_l0_7_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[3], pl.Mem.Left] = pl.tile.extract(full_a, 0, 7 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_7_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_1_tail4, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_7_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[6], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 7 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_7_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 7 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_7_tail4, sa_l0_7_tail4, b_l0_7_tail4, sb_l0_7_tail4)
-                            a_l0_8_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[1], pl.Mem.Left] = pl.tile.extract(full_a, 0, 8 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_8_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b_next_2_tail4, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_8_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[2], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 8 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_8_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 8 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_8_tail4, sa_l0_8_tail4, b_l0_8_tail4, sb_l0_8_tail4)
-                            a_l0_9_tail4: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("a_l0", slots=4)[3], pl.Mem.Left] = pl.tile.extract(full_a, 0, 9 * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left)
-                            b_l0_9_tail4: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b_next_2_tail4, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right)
-                            sa_l0_9_tail4: pl.Tile[[M_TILE, (K_TILE // 32)], pl.FP8E8M0, pl.MemRef("sa_l0", slots=8)[6], pl.Mem.LeftScale] = pl.tile.extract(sa_full, 0, 9 * (K_TILE // 32), [M_TILE, (K_TILE // 32)], target_memory=pl.Mem.LeftScale)
-                            sb_l0_9_tail4: pl.Tile[[(K_TILE // 32), N_TILE], pl.FP8E8M0, pl.MemRef("sb_l0", slots=4)[2], pl.Mem.RightScale] = pl.tile.extract(sb_full_tail4, 9 * (K_TILE // 32), 0, [(K_TILE // 32), N_TILE], target_memory=pl.Mem.RightScale)
-                            acc_tail4 = pl.matmul_mx_acc(acc_tail4, a_l0_9_tail4, sa_l0_9_tail4, b_l0_9_tail4, sb_l0_9_tail4)
-                            valid_acc = pl.set_validshape(acc_tail4, valid_rows, N_TILE)
-                            output = pl.store(valid_acc, [row_start + row, col_tail4], output)
     return output
 
 
