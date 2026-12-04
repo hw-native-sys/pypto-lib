@@ -1618,6 +1618,74 @@ def hc_post_block(
 
 
 @pl.jit.inline
+def hc_post_prefill_run(
+    sublayer: pl.Tensor,
+    residual: pl.Tensor,
+    post_mix: pl.Tensor,
+    residual_mix: pl.Tensor,
+    output: pl.Tensor,
+    deps: pl.Array[2, pl.TASK_ID],
+    bypass_input_cache: pl.constexpr = False,
+):
+    """Run Prefill mHC-post with a cache policy suited to the row count."""
+    t_dim = pl.tensor.dim(sublayer, 0)
+    residual_flat = pl.reshape(residual, [t_dim, HC_DIM])
+    residual_mix_flat = pl.reshape(residual_mix, [t_dim, HC_MULT * HC_MULT])
+    output_flat = pl.reshape(output, [t_dim, HC_DIM])
+    tiles = t_dim * (D // PREFILL_POST_D_TILE)
+    workers = pl.min(pl.min(tiles, PREFILL_POST_WORKERS), pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="hc_post_prefill", deps=[deps]):
+        worker = pl.tile.get_block_idx()
+        begin = worker * tiles // workers
+        end = (worker + 1) * tiles // workers
+        for block in pl.pipeline(begin, end, stage=2):
+            token = block // (D // PREFILL_POST_D_TILE)
+            d0 = (block % (D // PREFILL_POST_D_TILE)) * PREFILL_POST_D_TILE
+            if bypass_input_cache:
+                hidden = pl.load(
+                    sublayer, [token, d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+                residual0 = pl.load(
+                    residual_flat, [token, d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+                residual1 = pl.load(
+                    residual_flat, [token, D + d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+                residual2 = pl.load(
+                    residual_flat, [token, 2 * D + d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+                residual3 = pl.load(
+                    residual_flat, [token, 3 * D + d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+            else:
+                hidden = pl.load(sublayer, [token, d0], [1, PREFILL_POST_D_TILE])
+                residual0 = pl.load(residual_flat, [token, d0], [1, PREFILL_POST_D_TILE])
+                residual1 = pl.load(residual_flat, [token, D + d0], [1, PREFILL_POST_D_TILE])
+                residual2 = pl.load(residual_flat, [token, 2 * D + d0], [1, PREFILL_POST_D_TILE])
+                residual3 = pl.load(residual_flat, [token, 3 * D + d0], [1, PREFILL_POST_D_TILE])
+            update = pl.cast(hidden, pl.FP32)
+            for out_h in pl.unroll(HC_MULT):
+                post_weight = pl.read(post_mix, [token, out_h])
+                weight0 = pl.read(residual_mix_flat, [token, out_h])
+                weight1 = pl.read(residual_mix_flat, [token, HC_MULT + out_h])
+                weight2 = pl.read(residual_mix_flat, [token, 2 * HC_MULT + out_h])
+                weight3 = pl.read(residual_mix_flat, [token, 3 * HC_MULT + out_h])
+                value = pl.mul(update, post_weight)
+                value = pl.add(value, pl.mul(residual0, weight0))
+                value = pl.add(value, pl.mul(residual1, weight1))
+                value = pl.add(value, pl.mul(residual2, weight2))
+                value = pl.add(value, pl.mul(residual3, weight3))
+                pl.store(value, [token, out_h * D + d0], output_flat)
+
+
+
+
+@pl.jit.inline
 def hc_post(
     sublayer: pl.Tensor,
     residual: pl.Tensor,
@@ -1629,38 +1697,17 @@ def hc_post(
 ):
     """Mix all four residual streams after the supplied producer dependencies."""
     t_dim = pl.tensor.dim(sublayer, 0)
-    residual_flat = pl.reshape(residual, [t_dim, HC_DIM])
-    residual_mix_flat = pl.reshape(residual_mix, [t_dim, HC_MULT * HC_MULT])
-    output_flat = pl.reshape(output, [t_dim, HC_DIM])
     if prefill:
-        # Each hidden tile supplies all four output streams.
-        tiles = t_dim * (D // PREFILL_POST_D_TILE)
-        workers = pl.min(pl.min(tiles, PREFILL_POST_WORKERS), pl.system.available_aiv_count())
-        with pl.spmd(workers, name_hint="hc_post_prefill", deps=[deps]):
-            worker = pl.tile.get_block_idx()
-            begin = worker * tiles // workers
-            end = (worker + 1) * tiles // workers
-            for block in pl.pipeline(begin, end, stage=2):
-                token = block // (D // PREFILL_POST_D_TILE)
-                d0 = (block % (D // PREFILL_POST_D_TILE)) * PREFILL_POST_D_TILE
-                hidden = pl.load(sublayer, [token, d0], [1, PREFILL_POST_D_TILE])
-                update = pl.cast(hidden, pl.FP32)
-                residual0 = pl.load(residual_flat, [token, d0], [1, PREFILL_POST_D_TILE])
-                residual1 = pl.load(residual_flat, [token, D + d0], [1, PREFILL_POST_D_TILE])
-                residual2 = pl.load(residual_flat, [token, 2 * D + d0], [1, PREFILL_POST_D_TILE])
-                residual3 = pl.load(residual_flat, [token, 3 * D + d0], [1, PREFILL_POST_D_TILE])
-                for out_h in pl.unroll(HC_MULT):
-                    post_weight = pl.read(post_mix, [token, out_h])
-                    weight0 = pl.read(residual_mix_flat, [token, out_h])
-                    weight1 = pl.read(residual_mix_flat, [token, HC_MULT + out_h])
-                    weight2 = pl.read(residual_mix_flat, [token, 2 * HC_MULT + out_h])
-                    weight3 = pl.read(residual_mix_flat, [token, 3 * HC_MULT + out_h])
-                    value = pl.mul(update, post_weight)
-                    value = pl.add(value, pl.mul(residual0, weight0))
-                    value = pl.add(value, pl.mul(residual1, weight1))
-                    value = pl.add(value, pl.mul(residual2, weight2))
-                    value = pl.add(value, pl.mul(residual3, weight3))
-                    pl.store(value, [token, out_h * D + d0], output_flat)
+        if t_dim >= 2048:
+            hc_post_prefill_run(
+                sublayer, residual, post_mix, residual_mix, output, deps,
+                bypass_input_cache=True,
+            )
+        else:
+            hc_post_prefill_run(
+                sublayer, residual, post_mix, residual_mix, output, deps,
+                bypass_input_cache=False,
+            )
     else:
         hc_post_decode(
             sublayer, residual, post_mix, residual_mix, output, deps=deps,

@@ -99,6 +99,16 @@ TOPK_PAIR_WIDTH = 2 * INDEX_TOPK
 TOPK_GROUP_LEAVES = 2
 TOPK_ORDER_BITS = 14
 TOPK_ORDER_WIDTH = 1 << TOPK_ORDER_BITS
+
+
+WIDE_POOL_BASE_KEYS = 4 * TOPK_ORDER_WIDTH  # Two banks of packed BF16 pairs.
+
+
+WIDE_POOL_TAIL_KEYS = TOPK_ORDER_WIDTH // 2
+
+
+
+
 TOPK_KEY_BIAS = (1 << 23) + TOPK_ORDER_WIDTH - 1
 IDX_SCALES = INDEX_DIM // 32
 IDX_PACKED = INDEX_DIM // 2
@@ -1013,8 +1023,9 @@ def _gather_pool_scores(
 def _gather_wide_pool_scores(
     scores: pl.Tensor, pool_ids: pl.Tensor, counts: pl.Tensor, lengths: pl.Tensor,
     compact: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID],
+    extra_band: pl.constexpr,
 ):
-    """Cache up to 64K BF16 scores in two banks of 32-bit pairs, once per query."""
+    """Gather candidate scores from two 32K BF16 banks and an optional 8K tail."""
     width = pl.tensor.dim(scores, 1)
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="prefill_pool_pair_scores", deps=[ready]) as gathered:
@@ -1032,10 +1043,15 @@ def _gather_wide_pool_scores(
         for token in pl.range(worker, num_tokens, workers):
             first_bank = pl.load(scores, [token, 0], [1, 2 * TOPK_ORDER_WIDTH])
             second_bank = pl.load(scores, [token, 2 * TOPK_ORDER_WIDTH], [1, 2 * TOPK_ORDER_WIDTH],
-                                  valid_shape=[1, width - 2 * TOPK_ORDER_WIDTH])
+                                  valid_shape=[1, pl.min(2 * TOPK_ORDER_WIDTH, width - 2 * TOPK_ORDER_WIDTH)])
             lo = pl.reinterpret_view(first_bank, pl.INT32, shape=[1, TOPK_ORDER_WIDTH])
             hi = pl.reinterpret_view(pl.tile.fillpad(second_bank, pad_value=pl.PadValue.zero),
                                      pl.INT32, shape=[1, TOPK_ORDER_WIDTH])
+            if extra_band:
+                tail_bank = pl.load(scores, [token, WIDE_POOL_BASE_KEYS], [1, WIDE_POOL_TAIL_KEYS],
+                                    valid_shape=[1, width - WIDE_POOL_BASE_KEYS])
+                tail = pl.reinterpret_view(pl.tile.fillpad(tail_bank, pad_value=pl.PadValue.zero),
+                                           pl.INT32, shape=[1, WIDE_POOL_TAIL_KEYS // 2])
             count = pl.min(pl.tensor.dim(pool_ids, 1), pl.max(0, pl.read(counts, [token])))
             visible = pl.min(width, pl.max(0, pl.read(lengths, [token])))
             for first in pl.range(0, count, 128):
@@ -1049,7 +1065,13 @@ def _gather_wide_pool_scores(
                 lower = pl.tile.fillpad(pl.tile.gather(lo, bank_index, pair_tmp), pad_value=pl.PadValue.zero)
                 upper = pl.tile.fillpad(pl.tile.gather(hi, bank_index, pair_tmp), pad_value=pl.PadValue.zero)
                 high = pl.tile.cmps(pl.cast(safe, pl.FP32), TOPK_ORDER_WIDTH * 1.0, cmp_type=5)
-                selected = pl.reinterpret_view(pl.tile.select(high, upper, lower), pl.BF16, shape=[1, 1024])
+                packed = pl.tile.select(high, upper, lower)
+                if extra_band:
+                    tail_index = pl.maximum(pl.sub(safe, WIDE_POOL_BASE_KEYS // 2), 0)
+                    last = pl.tile.fillpad(pl.tile.gather(tail, tail_index, pair_tmp), pad_value=pl.PadValue.zero)
+                    in_tail = pl.tile.cmps(pl.cast(safe, pl.FP32), WIDE_POOL_BASE_KEYS * 0.5, cmp_type=5)
+                    packed = pl.tile.select(in_tail, last, packed)
+                selected = pl.reinterpret_view(packed, pl.BF16, shape=[1, 1024])
                 logical = pl.add(pl.shls(pl.tile.gather(src, pair_lanes, key_tmp), 1), offsets)
                 room = pl.add(pl.mul(logical, -1), pl.cast(visible - 1, pl.INT32))
                 valid = pl.tile.cmps(pl.cast(pl.minimum(logical, room), pl.FP32), 0.0, cmp_type=5)
@@ -1196,7 +1218,9 @@ def _score_sparse_pool(
                         weighted = pl.row_expand_mul(relu, factors)
                         rounded = pl.cast(pl.cast(weighted, pl.BF16, mode="rint"), pl.FP32)
                         reduce_tmp = pl.create_tile([INDEX_H, 128], dtype=pl.FP32)
-                        scores = pl.cast(pl.cast(pl.col_sum(rounded, tmp_tile=reduce_tmp), pl.BF16, mode="rint"), pl.FP32)
+                        # Gathering and masking do not depend on the sum's precision;
+                        # round once when publishing the compact BF16 score.
+                        scores = pl.col_sum(rounded, tmp_tile=reduce_tmp)
                         selected = pl.load(blocks, [row, slot + lane * 8], [1, 8])
                         gather_tmp = pl.create_tile([1, 64], dtype=pl.INT32)
                         block_ids = pl.tile.gather(selected, groups, gather_tmp)
@@ -1205,7 +1229,8 @@ def _score_sparse_pool(
                         chosen = pl.tile.gather(scores, aligned, gather_tmp)
                         remaining = pl.add(pl.mul(logical, -1), pl.cast(row_length - 1, pl.INT32))
                         mask = pl.tile.cmps(pl.cast(pl.minimum(logical, remaining), pl.FP32), 0.0, cmp_type=5)
-                        pl.store(pl.tile.select(mask, chosen, invalid), [row, panel * 128 + lane * 64], output)
+                        compact = pl.cast(pl.tile.select(mask, chosen, invalid), pl.BF16, mode="rint")
+                        pl.store(compact, [row, panel * 128 + lane * 64], output)
     return scored
 
 
@@ -2545,6 +2570,37 @@ def _scan_request_lengths(lengths: pl.Tensor, first: pl.Scalar[pl.INDEX], rows: 
 
 
 @pl.jit.inline(auto_scope=False)
+def _score_chunk_peaks(lengths: pl.Tensor, first: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
+                       chunk: pl.Scalar[pl.INDEX], parts: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID]):
+    """Publish one maximum visible length per score chunk, including an unaligned suffix."""
+    peaks = pl.create_tensor([pl.max(1, parts), 16], dtype=pl.INT32)
+    if parts > 0:
+        flat = pl.reshape(lengths, [1, pl.tensor.dim(lengths, 0)])
+        workers = pl.min(parts, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prefill_index_chunk_peaks", deps=[ready]):
+            for part in pl.range(pl.tile.get_block_idx(), parts, workers):
+                start = part * chunk
+                count = pl.min(chunk, active - start)
+                lanes = pl.tile.full([1, 256], dtype=pl.FP32, value=0.0)
+                for offset in pl.range(0, count, 256):
+                    valid = pl.min(256, count - offset)
+                    raw = pl.load(flat, [0, first + start + offset], [1, 256], valid_shape=[1, valid])
+                    values = pl.cast(pl.tile.fillpad(raw, pad_value=pl.PadValue.zero), pl.FP32)
+                    lanes = pl.maximum(lanes, values)
+                reduced = pl.col_max(pl.reshape(lanes, [32, 8]))
+                peak = pl.cast(0, pl.INT32)
+                for lane in pl.unroll(8):
+                    peak = pl.max(peak, pl.cast(pl.tile.read(reduced, [0, lane]), pl.INT32))
+                # Give each writer its own cache line.
+                record = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+                pl.tile.write(record, [0, 0], peak)
+                pl.store(record, [part, 0], peaks)
+    return peaks
+
+
+
+
+@pl.jit.inline(auto_scope=False)
 def published_pool_covers_history(lengths: pl.Tensor, count: pl.Scalar[pl.INT32],
                                  table_pages: pl.Scalar[pl.INDEX], pool_cols: pl.Scalar[pl.INDEX]):
     """Check coverage for a candidate pool published by the full indexer in this replay."""
@@ -2580,6 +2636,8 @@ def _index_request_run(
     first: pl.Scalar[pl.INDEX],
     request: pl.Scalar[pl.INDEX],
     request_max: pl.Scalar[pl.INT32],
+    pool_max: pl.Scalar[pl.INT32],
+    pool_total: pl.Scalar[pl.INT32],
     pool: pl.constexpr,
     c2a: pl.constexpr,
 ):
@@ -2623,13 +2681,14 @@ def _index_request_run(
     skewed_pool = pl.cast(False, pl.BOOL)
     direct_only = pl.cast(False, pl.BOOL)
     if pool:
-        max_blocks = pl.cast(0, pl.INDEX)
-        total_blocks = pl.cast(0, pl.INDEX)
         slots = pl.tensor.dim(pool_ids, 1)
-        for token in pl.range(first, first + num_tokens):
-            blocks = pl.min(slots, pl.max(0, pl.read(pool_counts, [token])))
-            max_blocks = pl.max(max_blocks, blocks)
-            total_blocks = total_blocks + blocks
+        max_blocks = pl.cast(pl.max(0, pool_max), pl.INDEX)
+        total_blocks = pl.cast(pool_total, pl.INDEX)
+        if pool_max < 0:
+            for token in pl.range(first, first + num_tokens):
+                blocks = pl.min(slots, pl.max(0, pl.read(pool_counts, [token])))
+                max_blocks = pl.max(max_blocks, blocks)
+                total_blocks = total_blocks + blocks
         width = pl.max(1, max_blocks) * CANDIDATE_BLOCK_SIZE
         total_keys = total_blocks * CANDIDATE_BLOCK_SIZE
         padded_keys = width * num_tokens
@@ -2643,14 +2702,16 @@ def _index_request_run(
         if TOPK_ORDER_WIDTH < history_width and history_width <= 2 * TOPK_ORDER_WIDTH:
             reuse_scores = num_tokens >= INDEX_POOL_QUERY_TILE and width * 2 >= history_width
         if 2 * TOPK_ORDER_WIDTH < history_width and pages <= TOPK_CACHED_PAGES:
-            # Four queries amortize the ordered score pass when the pool covers a quarter of the keys.
-            # For sparser pools, only decode the request once if enough candidates will reuse it.
-            wide_pool = num_tokens >= INDEX_SCORE_SHARED_QUERIES and total_keys * 4 >= history_width * num_tokens
+            # Four queries share the scan at quarter coverage. A full pool also amortizes
+            # the next 8K of history; the gather has exactly that much extra capacity.
+            full_pool = max_blocks == CANDIDATE_TOPK_BLOCKS and total_keys == padded_keys
+            wide_pool = (num_tokens >= INDEX_SCORE_SHARED_QUERIES
+                         and history_width <= WIDE_POOL_BASE_KEYS + WIDE_POOL_TAIL_KEYS
+                         and (total_keys * 4 >= history_width * num_tokens or full_pool))
             sparse_pool = (not wide_pool and num_tokens >= INDEX_SCORE_SHARED_QUERIES
                            and padded_keys >= history_width)
             reuse_scores = wide_pool or sparse_pool
-            if (reuse_scores and num_tokens >= 32 and num_tokens % 4 == 0
-                    and max_blocks == CANDIDATE_TOPK_BLOCKS and total_keys == padded_keys):
+            if reuse_scores and num_tokens >= 32 and num_tokens % 4 == 0 and full_pool:
                 # A difference rejects reuse cheaply. Only the full device check may enable it.
                 middle = pl.min(CANDIDATE_TOPK_BLOCKS // 2, slots - 1)
                 late = pl.min(CANDIDATE_TOPK_BLOCKS - 2, slots - 1)
@@ -2746,7 +2807,9 @@ def _index_request_run(
                 chunk = pl.min(active, INDEX_MAX_LOGITS_BYTES // (width * 4) // 4 * 4)
                 score_width = 1
             elif sparse_pool:
-                chunk = pl.min(active, pl.max(4, INDEX_MAX_LOGITS_BYTES // (width * 4) // 4 * 4))
+                # The scorer already rounds the head sum to BF16 for ranking.
+                chunk = pl.min(active, pl.max(4, INDEX_MAX_LOGITS_BYTES // (width * 2) // 4 * 4))
+                score_width = 1
             elif clean_pages or wide_pool:
                 # Bound the compact FP32 ranks and the dense BF16 scores together.
                 score_bytes = width * 4 + decoded_rows * 2
@@ -2756,7 +2819,7 @@ def _index_request_run(
             chunk = chunk // INDEX_SCORE_SHARED_QUERIES * INDEX_SCORE_SHARED_QUERIES
         # The score Cube can start the next chunk while the AIVs gather and rank this one.
         # Both chunks read resident Q and K, and each owns a dense/compact scratch bank.
-        overlap = (pool and wide_pool and not shared_pool and chunk < active
+        overlap = (pool and (wide_pool or sparse_pool) and not shared_pool and chunk < active
                    and 128 <= active and active <= INDEX_RESIDENT_QUERY_ROWS)
         bank_rows = chunk
         bank_columns = pl.cast(1, pl.INDEX)
@@ -2767,11 +2830,30 @@ def _index_request_run(
         if overlap:
             # Balance the final chunk and keep both banks together inside the usual logits budget.
             capacity_per_bank = pl.max(4, INDEX_MAX_LOGITS_BYTES // (width * 4 + decoded_rows * 2) // 8 * 4)
+            if sparse_pool:
+                capacity_per_bank = pl.max(4, INDEX_MAX_LOGITS_BYTES // (width * 2) // 8 * 4)
             parts = (active + capacity_per_bank - 1) // capacity_per_bank
             chunk = ((active + parts - 1) // parts + 3) // 4 * 4
             bank_rows = chunk * 2
+            if not sparse_pool:
+                dense_rows = bank_rows
+                bank_columns = decoded_rows
+        if pool and sparse_pool and not shared_pool:
             dense_rows = bank_rows
-            bank_columns = decoded_rows
+            bank_columns = width
+        peak_parts = pl.cast(0, pl.INDEX)
+        if c2a or (not pool and streaming):
+            if pool or chunk < active:
+                parts = (active + chunk - 1) // chunk
+                if streaming or pool:
+                    peak_parts = parts
+                else:
+                    # Dense C2A only asks whether a chunk contains any row longer than Top-K.
+                    # A long first row proves it does; a short one needs the exact reduction.
+                    for part in pl.range(parts):
+                        if pl.read(lengths, [first + short_count + part * chunk]) <= INDEX_TOPK:
+                            peak_parts = parts
+        chunk_peaks = _score_chunk_peaks(lengths, first + short_count, active, chunk, peak_parts, ready)
         scores = pl.create_tensor([bank_rows, score_width], dtype=pl.FP32)
         dense_banks = pl.create_tensor([dense_rows, bank_columns], dtype=pl.BF16)
         bank_free = pl.array.create(2, pl.TASK_ID)
@@ -2820,12 +2902,10 @@ def _index_request_run(
                 query = pl.slice(query_buffer, [query_rows, INDEX_QUERY_WIDTH], [source_row, 0])
                 weights = pl.slice(weight_buffer, [rows, INDEX_H], [source_row, 0])
                 maximum_visible = pl.cast(0, pl.INDEX)
-                if streaming or c2a:
-                    if not pool and rows == active:
-                        maximum_visible = visible
-                    else:
-                        for token in pl.range(rows):
-                            maximum_visible = pl.max(maximum_visible, pl.read(chunk_lengths, [token]))
+                if c2a or (not pool and streaming):
+                    maximum_visible = visible
+                    if peak_parts > 0:
+                        maximum_visible = pl.cast(pl.read(chunk_peaks, [offset // chunk, 0]), pl.INDEX)
                     maximum_visible = pl.min(maximum_visible, width)
                 chunk_ready = completion[0]
                 if overlap:
@@ -2872,9 +2952,15 @@ def _index_request_run(
                                 pool_page_limit=TOPK_CACHED_PAGES, pool_pairs=True,
                             )
                         elif sparse_pool:
-                            scoring[0] = _score_sparse_pool(
+                            candidate_scores = pl.slice(dense_banks, [rows, width], [bank * chunk, 0])
+                            sparse_scored = _score_sparse_pool(
                                 query, weights, decoded_keys, table, chunk_pool, chunk_counts, chunk_lengths,
-                                chunk_scores, request, cache_pages, count, prepared, skewed_pool,
+                                candidate_scores, request, cache_pages, count, prepared, skewed_pool,
+                            )
+                            scoring[0] = _select_paged_topk(
+                                candidate_scores, chunk_lengths, chunk_requests, table, chunk_pool, chunk_counts, cache_pages,
+                                chunk_output, count, sparse_scored, pool=True, c2a=False, direct_short=False, bf_scores=True,
+                                pool_page_limit=TOPK_CACHED_PAGES, pool_pairs=False,
                             )
                         elif wide_pool or (clean_pages and rows % INDEX_SCORE_SHARED_QUERIES == 0):
                             band_scores = pl.slice(dense_banks, [query_rows, decoded_rows], [bank * chunk, 0])
@@ -2891,9 +2977,16 @@ def _index_request_run(
                                     band_ready = _mask_missing_score_pages(
                                         band_scores, owner_table, chunk_requests, cache_pages, 0, query_rows, 0, band_ready, False,
                                     )
-                                scoring[0] = _gather_wide_pool_scores(
-                                    band_scores, chunk_pool, chunk_counts, chunk_lengths, chunk_scores, count, band_ready,
-                                )
+                                if decoded_rows > WIDE_POOL_BASE_KEYS:
+                                    scoring[0] = _gather_wide_pool_scores(
+                                        band_scores, chunk_pool, chunk_counts, chunk_lengths, chunk_scores, count, band_ready,
+                                        extra_band=True,
+                                    )
+                                else:
+                                    scoring[0] = _gather_wide_pool_scores(
+                                        band_scores, chunk_pool, chunk_counts, chunk_lengths, chunk_scores, count, band_ready,
+                                        extra_band=False,
+                                    )
                             else:
                                 scoring[0] = _gather_pool_scores(
                                     band_scores, chunk_pool, chunk_counts, chunk_lengths, chunk_scores, count, band_ready,
@@ -2943,7 +3036,7 @@ def _index_request_run(
                 score_ready = scoring[0]
                 selection = pl.array.create(1, pl.TASK_ID)
                 selection[0] = score_ready
-                if pool and shared_pool:
+                if pool and (shared_pool or sparse_pool):
                     selection[0] = score_ready
                 elif not pool and streaming:
                     if c2a and maximum_visible <= INDEX_TOPK:
@@ -2952,7 +3045,7 @@ def _index_request_run(
                             cache_pages, chunk_output, count, score_ready, pool=False, c2a=True, direct_short=False,
                             bf_scores=False, pool_page_limit=2 * TOPK_ORDER_WIDTH // 128, pool_pairs=False,
                         )
-                elif pool and (wide_pool or sparse_pool or skewed_pool):
+                elif pool and (wide_pool or skewed_pool):
                     selection[0] = _select_paged_topk(
                         chunk_scores, chunk_lengths, chunk_requests, table, chunk_pool, chunk_counts, cache_pages,
                         chunk_output, count, score_ready, pool=True, c2a=False, direct_short=False, bf_scores=False,
@@ -3051,7 +3144,7 @@ def _index_fragmented_request(
     finished = _index_request_run(
         packed_x, packed_payload, packed_scales, packed_requests, packed_lengths, cache, cache_scale, table,
         packed_cos, packed_sin, wq, wscale, wp, packed_ids, packed_counts, selected,
-        pl.cast(rows, pl.INT32), gathered, 0, pl.min(request, slots - 1), request_max, pool=pool, c2a=c2a,
+        pl.cast(rows, pl.INT32), gathered, 0, pl.min(request, slots - 1), request_max, -1, 0, pool=pool, c2a=c2a,
     )
     return _restore_index_rows(
         row_map, selected, packed_ids, packed_counts, output, ids, counts, rows, finished,
@@ -3544,23 +3637,25 @@ def _packed_index_queries(
 
 @pl.jit.inline(auto_scope=False)
 def _summarize_request_tiles(
-    requests: pl.Tensor, lengths: pl.Tensor, tiles: pl.Scalar[pl.INDEX],
-    tiles_per_slot: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
+    requests: pl.Tensor, lengths: pl.Tensor, counts: pl.Tensor, tiles: pl.Scalar[pl.INDEX],
+    capacity: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID], pool: pl.constexpr,
 ):
-    """Verify rectangular request runs and read their peak lengths in parallel."""
+    """Publish each uniform tile's owner, peak history and candidate workload."""
     # Only full, active request tiles reach this path. Keep that extent dynamic
     # when compiling small-capacity graphs where the branch is unreachable.
     rows = tiles * 256
     row_ids = pl.reshape(pl.slice(requests, [rows], [0]), [1, rows])
     row_lengths = pl.reshape(pl.slice(lengths, [rows], [0]), [1, rows])
+    if pool:
+        row_counts = pl.reshape(pl.slice(counts, [rows], [0]), [1, rows])
     summary = pl.create_tensor([tiles, 16], dtype=pl.INT32)
     workers = pl.min(tiles, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="prefill_index_request_tiles", deps=[ready]):
         zeros = pl.tile.full([1, 256], pl.FP32, 0.0)
         for tile in pl.range(pl.tile.get_block_idx(), tiles, workers):
-            owners = pl.cast(pl.load(row_ids, [0, tile * 256], [1, 256]), pl.FP32)
-            expected = pl.cast(pl.cast(tile // tiles_per_slot, pl.INT32), pl.FP32)
-            equal = pl.tile.cmps(owners, expected, cmp_type=0)
+            owners = pl.load(row_ids, [0, tile * 256], [1, 256])
+            owner = pl.tile.read(owners, [0, 0])
+            equal = pl.tile.cmps(pl.cast(owners, pl.FP32), pl.cast(owner, pl.FP32), cmp_type=0)
             bad = pl.tile.select(equal, zeros, 1.0)
             mismatches = pl.col_max(pl.reshape(bad, [32, 8]))
             raw = pl.cast(pl.load(row_lengths, [0, tile * 256], [1, 256]), pl.FP32)
@@ -3571,8 +3666,24 @@ def _summarize_request_tiles(
                 mismatch = pl.max(mismatch, pl.cast(pl.tile.read(mismatches, [0, lane]), pl.INT32))
                 peak = pl.max(peak, pl.cast(pl.tile.read(peaks, [0, lane]), pl.INT32))
             record = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
-            pl.tile.write(record, [0, 0], mismatch)
+            if mismatch != 0:
+                owner = pl.cast(-1, pl.INT32)
+            pl.tile.write(record, [0, 0], owner)
             pl.tile.write(record, [0, 1], peak)
+            if pool:
+                raw_counts = pl.load(row_counts, [0, tile * 256], [1, 256])
+                bounded = pl.minimum(pl.maximum(raw_counts, 0), pl.cast(capacity, pl.INT32))
+                values = pl.reshape(pl.cast(bounded, pl.FP32), [32, 8])
+                # Even a whole tile of full 2048-block pools sums exactly in FP32.
+                sums = pl.col_sum(values)
+                largest = pl.col_max(values)
+                total = pl.cast(0, pl.INT32)
+                maximum = pl.cast(0, pl.INT32)
+                for lane in pl.unroll(8):
+                    total = total + pl.cast(pl.tile.read(sums, [0, lane]), pl.INT32)
+                    maximum = pl.max(maximum, pl.cast(pl.tile.read(largest, [0, lane]), pl.INT32))
+                pl.tile.write(record, [0, 2], maximum)
+                pl.tile.write(record, [0, 3], total)
             pl.store(record, [tile, 0], summary)
     return summary
 
@@ -3617,12 +3728,18 @@ def _index_request_groups(
         starts = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
         ends = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
         maxima = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
+        pool_maxima = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
+        pool_totals = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
         for lane in pl.range(group_slots):
             sizes[lane] = 0
             starts[lane] = num_tokens
             ends[lane] = 0
             maxima[lane] = 0
+            if pool:
+                pool_maxima[lane] = -1
+                pool_totals[lane] = 0
         buckets = pl.cast(1, pl.INDEX)
+        pipeline_requests = False
         if slots == 1:
             sizes[0] = num_tokens
             starts[0] = 0
@@ -3631,32 +3748,60 @@ def _index_request_groups(
             buckets = pl.cast(3, pl.INDEX)
             scan_rows = pl.cast(num_tokens, pl.INDEX)
             direct_prefix = pl.cast(0, pl.INDEX)
-            if slots <= INDEX_REQUEST_TILE and num_tokens >= slots * 256 and num_tokens % (slots * 256) == 0:
+            if slots <= INDEX_REQUEST_TILE and num_tokens >= 256 and num_tokens % 256 == 0:
                 tiles = pl.cast(num_tokens // 256, pl.INDEX)
-                per_slot = tiles // slots
-                summary = _summarize_request_tiles(request_ids, lengths, tiles, per_slot, ready)
-                rectangular = True
+                per_slot = pl.max(1, tiles // slots)
+                summary = _summarize_request_tiles(request_ids, lengths, pool_counts, tiles, pl.tensor.dim(pool_ids, 1), ready, pool)
+                rectangular = tiles % slots == 0
+                uniform_tiles = True
                 first_long = pl.array.create(1, pl.INDEX)
                 first_long[0] = per_slot
                 for tile in pl.range(tiles):
                     tile_peak = pl.read(summary, [tile, 1])
-                    if pl.read(summary, [tile, 0]) != 0 or tile_peak > TOPK_CACHED_PAGES * 128:
+                    owner = pl.read(summary, [tile, 0])
+                    if owner < 0 or owner >= slots:
+                        uniform_tiles = False
+                    if owner != tile // per_slot or tile_peak > TOPK_CACHED_PAGES * 128:
                         rectangular = False
                     if tile_peak > INDEX_TOPK:
                         first_long[0] = pl.min(first_long[0], tile % per_slot)
+                if uniform_tiles:
+                    # Includes a DP advancing one late slot, permuted runs and
+                    # repeated owners. A mixed tile retains the scalar fallback.
+                    for tile in pl.range(tiles):
+                        owner = pl.read(summary, [tile, 0])
+                        sizes[owner] = sizes[owner] + 256
+                        starts[owner] = pl.cast(pl.min(starts[owner], tile * 256), pl.INT32)
+                        ends[owner] = pl.cast((tile + 1) * 256, pl.INT32)
+                        maxima[owner] = pl.max(maxima[owner], pl.read(summary, [tile, 1]))
+                        if pool:
+                            pool_maxima[owner] = pl.max(pool_maxima[owner], pl.read(summary, [tile, 2]))
+                            pool_totals[owner] = pool_totals[owner] + pl.read(summary, [tile, 3])
+                    scan_rows = pl.cast(0, pl.INDEX)
                 if rectangular:
                     span = pl.cast(per_slot * 256, pl.INT32)
+                    # Two disjoint candidate consumers may overlap decode and ranking.
+                    # Bound the two resident decoded caches to 64 MiB in total.
+                    if pool and slots >= 2 and span <= 512 and pl.tensor.dim(table, 1) <= 1024:
+                        pipeline_requests = True
                     for slot in pl.range(slots):
-                        sizes[slot] = span
-                        starts[slot] = pl.cast(slot * span, pl.INT32)
-                        ends[slot] = pl.cast((slot + 1) * span, pl.INT32)
-                        for tile in pl.range(slot * per_slot, (slot + 1) * per_slot):
-                            maxima[slot] = pl.cast(pl.max(maxima[slot], pl.read(summary, [tile, 1])), pl.INT32)
+                        if pool and pipeline_requests:
+                            capacity = pl.tensor.dim(pool_ids, 1)
+                            row = slot * span
+                            # Random full pools over a large history saturate the gather
+                            # path on one request. Page locality is only a scheduling hint.
+                            if (capacity > 1 and maxima[slot] > 4 * capacity * CANDIDATE_BLOCK_SIZE
+                                    and pl.read(pool_counts, [row]) == capacity
+                                    and pl.read(pool_counts, [row + 1]) == capacity):
+                                middle = capacity // 2
+                                late = capacity - 2
+                                if (pl.read(pool_ids, [row, middle]) // 16 != pl.read(pool_ids, [row + 1, middle]) // 16
+                                        and pl.read(pool_ids, [row, late]) // 16 != pl.read(pool_ids, [row + 1, late]) // 16):
+                                    pipeline_requests = False
                     # Every row in each skipped tile fits in Top-K, including nonmonotonic histories.
                     prefix_tiles = first_long[0]
                     if prefix_tiles < per_slot and prefix_tiles * 4 >= per_slot:
                         direct_prefix = prefix_tiles * 256
-                    scan_rows = pl.cast(0, pl.INDEX)
             for token in pl.range(scan_rows):
                 request_id = pl.read(request_ids, [token])
                 if request_id < 0 or request_id >= slots:
@@ -3672,8 +3817,10 @@ def _index_request_groups(
                 lowest_peak = pl.tensor.dim(table, 1) * 128
                 aligned = sizes[slots] == 0
                 resident_slots = pl.cast(1, pl.INDEX)
+                first_live_slot = pl.cast(slots, pl.INDEX)
                 for lane in pl.range(slots):
                     if sizes[lane] > 0:
+                        first_live_slot = pl.min(first_live_slot, lane)
                         resident_slots = lane + 1
                         peak = pl.max(peak, maxima[lane])
                         lowest_peak = pl.min(lowest_peak, maxima[lane])
@@ -3689,6 +3836,22 @@ def _index_request_groups(
                 long_batch = (aligned and width > INDEX_STREAM_KEYS and width <= TOPK_CACHED_PAGES * 128
                               and lowest_peak * 2 >= peak and num_tokens <= INDEX_RESIDENT_QUERY_ROWS)
                 masks_needed = False
+                if long_batch and first_live_slot > 0 and resident_slots == first_live_slot + 1:
+                    # A DP may advance a whole chunk in a later slot while earlier requests
+                    # are idle. Decode and score only the active request's logical pages.
+                    local_owners = pl.create_tensor([num_tokens], dtype=pl.INT32)
+                    local_table = pl.create_tensor([1, width // 128], dtype=pl.INT32)
+                    source = done[0]
+                    mapped = _copy_active_index_table(request_ids, table, local_owners, local_table, first_live_slot, source)
+                    present = _packed_pages_present(local_table, pl.tensor.dim(cache, 0), width, mapped, 1)
+                    done[0] = _packed_long_bands(
+                        x, latent_payload, latent_scales, local_owners, lengths, cache, cache_scale, local_table, cos, sin,
+                        query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
+                        num_tokens, width, mapped, c2a=c2a, slots=1, variable_band=True,
+                        mask_holes=not present, permuted_runs=False, crop_pages=False,
+                    )
+                    buckets = pl.cast(0, pl.INDEX)
+                    long_batch = False
                 if long_batch:
                     long_batch = _packed_pages_present(table, pl.tensor.dim(cache, 0), width, ready, resident_slots)
                     if mask_window and c2a and not long_batch:
@@ -3759,6 +3922,9 @@ def _index_request_groups(
                             num_tokens, width, packed_entry, c2a=c2a, cube=False, score_type=pl.FP32,
                         )
                     buckets = pl.cast(0, pl.INDEX)
+        outstanding = pl.array.create(2, pl.TASK_ID)
+        outstanding[0] = done[0]
+        outstanding[1] = done[0]
         for bucket in pl.range(buckets):
             for lane in pl.range(group_slots):
                 visible = maxima[lane]
@@ -3770,14 +3936,21 @@ def _index_request_groups(
                         end = pl.cast(ends[lane], pl.INDEX)
                         request = base + lane
                         entry = done[0]
+                        if pipeline_requests:
+                            entry = outstanding[lane % 2]
                         safe_request = pl.min(request, slots - 1)
                         count = pl.cast(rows, pl.INT32)
                         if end - first == rows:
+                            maximum_blocks = pl.cast(-1, pl.INT32)
+                            total_blocks = pl.cast(0, pl.INT32)
+                            if pool:
+                                maximum_blocks = pool_maxima[lane]
+                                total_blocks = pool_totals[lane]
                             done[0] = _index_request_run(
                                 x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table,
                                 cos, sin, query_weight, query_weight_scale, weight_projection,
                                 pool_ids, pool_counts, output, count, entry, first, safe_request, visible,
-                                pool=pool, c2a=c2a,
+                                maximum_blocks, total_blocks, pool=pool, c2a=c2a,
                             )
                         else:
                             done[0] = _index_fragmented_request(
@@ -3785,6 +3958,12 @@ def _index_request_groups(
                                 cos, sin, query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts,
                                 output, rows, first, end, request, slots, visible, entry, pool=pool, c2a=c2a,
                             )
+                        if pipeline_requests:
+                            outstanding[lane % 2] = done[0]
+        if pipeline_requests:
+            joined0 = outstanding[0]
+            joined1 = outstanding[1]
+            done[0] = pl.system.task_dummy(deps=[joined0, joined1])
     return done[0]
 
 
@@ -4252,6 +4431,9 @@ CASES = {
     "pool-quartets-tail": (131072, [(1, 131039 + i) for i in range(33)]),
     # Reuse both dense/compact scratch banks with holes, a partial key block and an odd query tail.
     "pool-bank-tail": (65536, [(1, 65020 + i) for i in range(517)]),
+    # Three requests span a partial 8K score bank, its final key, and the first page beyond it.
+    "pool-bank-extension": (131072, [(0, 65537 + i) for i in range(5)] +
+                            [(1, 73724 + i) for i in range(5)] + [(2, 73729 + i) for i in range(5)]),
     "published-covered": (32768, [(0, 512), (0, 16383), (0, 16384)]),
     "published-partial": (32768, [(0, 16384), (1, 16385)]),
     "published-pool": (65536, [(2, 32767), (2, 32768), (2, 32769), (1, 1025), (1, 513)]),
@@ -4486,6 +4668,10 @@ def make_specs(case):
             dense = True
         if case in PACKED_LONG_CASES:
             dense = not case.endswith("-hole")
+        if case.endswith("-late-slot-hole"):
+            table[:7].fill_(-1)
+            table[7, 128] = -1
+            table[7, -1] = pages
         if case == "pool-long-holes":
             keep = table[:, (0, 258)].clone()
             table.fill_(-1)
@@ -4579,7 +4765,7 @@ def make_specs(case):
                     selected[-9] += 1
                 if case == "pool-quartets-tail" and token == len(runs) - 1:
                     selected[-1] = blocks - 1
-            if case == "pool-bank-tail":
+            if case in {"pool-bank-tail", "pool-bank-extension"}:
                 selected = torch.linspace(0, blocks - 1, capacity, dtype=torch.float64).long().tolist()
             if case in {"pool-row-skew", "pool-row-skew-far", "pool-short-only"}:
                 size = (0, 1, 37, 63, 64, 16, 17, 8)[token % 8]
@@ -4677,6 +4863,25 @@ def _golden_head_weights(t):
 def _same_bf16_bits(actual, expected, **_):
     differences = (actual.view(torch.int16) != expected.view(torch.int16)).sum().item()
     return differences == 0, f"{differences}/{actual.numel()} differing BF16 head weights"
+
+
+TRACE_ROUTES = {
+    "c2a-dense-chunk-peaks-tail": ("prefill_index_chunk_peaks",),
+    "c2a-chunk-peaks-tail": ("prefill_index_chunk_peaks",),
+    "c1a-chunk-peaks-tail": ("prefill_index_chunk_peaks",),
+    "pool-bank-tail": ("prefill_pool_pair_scores", "prefill_index_paged_topk"),
+    "pool-bank-extension": ("prefill_pool_pair_scores", "prefill_pool_candidate_scores"),
+    "pool-quartets": ("prefill_pool_check_quartets", "prefill_index_cube_scores"),
+    "pool-quartets-delta": ("prefill_pool_check_quartets", "prefill_pool_candidate_scores"),
+    "pool-quartets-tail": ("prefill_pool_candidate_scores",),
+    "pool-long-holes": ("prefill_pool_pair_scores", "prefill_pool_candidate_scores"),
+    "pool-long-sparse": ("prefill_pool_candidate_scores",),
+    "pool-row-skew": ("prefill_pool_candidate_scores", "prefill_pool_direct_rows"),
+    "pool-row-skew-far": ("prefill_pool_gather", "prefill_index_paged_topk"),
+    "pool-short-only": ("prefill_pool_direct_rows",),
+}
+
+
 
 
 def validate_packed_indexer():

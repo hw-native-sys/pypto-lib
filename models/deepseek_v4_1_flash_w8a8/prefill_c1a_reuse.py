@@ -85,8 +85,10 @@ def prefill_c1a_reuse_attention(
     tp_rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    page_storage: pl.Tensor,
     scatter_output: pl.constexpr = False,
     shared_prefix: pl.Scalar[pl.INT32] = -1,
+    refresh_pages: pl.Scalar[pl.INT32] = 2,
 ):
     """Read published ratio-1 Top-K rows and compute packed-prefill C1A."""
     tokens = pl.tensor.dim(x, 0)
@@ -116,12 +118,13 @@ def prefill_c1a_reuse_attention(
         window_ready = prefill_publish_window(window_kv, window_slots, window_cache, window_cache_scale, num_tokens, source_ready)
 
         attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        attend_packed(
+        attend_packed_with_directory(
             query,
             window_indices, window_cache, window_cache_scale,
             compressed_indices, compressed_cache, compressed_cache_scale,
             attn_sink, attended,
             num_tokens, window_ready, KEY_TILE, TOKEN_TILE, shared_prefix=shared_prefix,
+            page_storage=page_storage, refresh_pages=refresh_pages,
         )
         o_proj(
             attended, wo_a, wo_b, rope_cos, rope_sin, partial, num_tokens,
@@ -221,6 +224,7 @@ def l2_prefill_c1a_reuse_sharded(
     )
     prefill_c1a_reuse_attention(
         attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, compressed_indices, output_window, output_arrived, attn_output, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, active, attention_epoch, scatter_output=True,
+        page_storage=prefill_directory_storage(active, pl.tensor.dim(window_cache, 0), pl.tensor.dim(compressed_cache, 0)),
     )
     prefill_sp_post(attn_output, x_hc, post_mix, residual_mix, x_hc_out, next_pre_mix, rank % TP_SIZE, active)
     retire_prefill_signals(x_hc_out, input_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
@@ -352,6 +356,7 @@ def prefill_c1a_reuse(
             rms_norm_tiled(hidden, attn_norm_weight, attn_input, norm_block, norm_tokens, output_fp32=False, compensated=False)
     prefill_c1a_reuse_attention(
         attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, compressed_indices, output_window, output_arrived, attn_out, group_base, tp_rank, num_tokens, attention_epoch, scatter_output=False,
+        page_storage=prefill_directory_storage(num_tokens, pl.tensor.dim(window_cache, 0), pl.tensor.dim(compressed_cache, 0)),
     )
     hc_post_deps = pl.array.create(2, pl.TASK_ID)
     hc_post(

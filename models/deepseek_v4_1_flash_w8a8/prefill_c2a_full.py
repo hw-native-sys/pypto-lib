@@ -122,7 +122,9 @@ def prefill_c2a_full_attention(
     partial: pl.Tensor[[T_DYN, D], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    page_storage: pl.Tensor,
     shared_prefix: pl.Scalar[pl.INT32] = -1,
+    refresh_pages: pl.Scalar[pl.INT32] = 2,
 ):
     """Return replicated output for standalone C2A attention callers."""
     with pl.at(
@@ -185,10 +187,11 @@ def prefill_c2a_full_attention(
 
     attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     cache_published = pl.system.task_dummy(deps=[select_tid, state_tid, window_publish_tid, compressed_publish_tid])
-    attended = attend_packed(
+    attended = attend_packed_with_directory(
         query, window_indices, window_cache, window_cache_scale, topk_indices,
         compressed_cache, compressed_cache_scale, attn_sink, attended, num_tokens, cache_published,
         key_tile=PACKED_KEY_TILE, token_tile=128, shared_prefix=shared_prefix,
+        page_storage=page_storage, refresh_pages=refresh_pages,
     )
 
     o_proj(
@@ -300,6 +303,7 @@ def prefill_c2a_full_sp(
     if num_tokens > 0:
         prefill_c2a_full_attention(
             attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, token_to_req_indices, compressed_lens, index_cache, index_cache_scale, index_block_table, position_ids, compressed_rope_cos, compressed_rope_sin, compressor_wkv, compressor_wgate, query_start_loc, state_block_table, state_cache, compressor_norm_weight, compressed_slots, index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_arrived, partial, num_tokens, attention_epoch,
+            page_storage=prefill_directory_storage(num_tokens, pl.tensor.dim(window_cache, 0), pl.tensor.dim(compressed_cache, 0)),
         )
     prefill_sp_output_reduce_scatter(
         partial, output_window, output_arrived, attn_output,

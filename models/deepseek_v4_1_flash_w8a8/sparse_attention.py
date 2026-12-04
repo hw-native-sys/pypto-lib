@@ -2531,40 +2531,86 @@ def _attend_page_stripes(
 
 
 @pl.jit.inline(auto_scope=False)
+def _attend_remap_tiles(
+    query: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ws: pl.Tensor, ci: pl.Tensor,
+    compressed: pl.Tensor, cs: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
+    wforward: pl.Tensor, wreverse: pl.Tensor, cforward: pl.Tensor, creverse: pl.Tensor,
+    wrows: pl.Scalar[pl.INDEX], crows: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32],
+    capacity: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
+):
+    # Keep all selected KV resident. Only the translated query indices need
+    # a rolling buffer. Each query still reduces its keys in their input order.
+    dw = pl.create_tensor([wrows, HEAD_DIM], dtype=pl.BF16)
+    dc = pl.create_tensor([crows, HEAD_DIM], dtype=pl.BF16)
+    wr, cr = decode_packed_caches(window, ws, compressed, cs, dw, dc, ready, wforward, cforward, True)
+    decoded = pl.system.task_dummy(deps=[wr, cr])
+    local_wi = pl.create_tensor([capacity, WINDOW_KEYS], dtype=pl.INT32)
+    local_ci = pl.create_tensor([capacity, INDEX_TOPK], dtype=pl.INT32)
+    parts, keys, scores, probs, values, ffts = _stream_buffers(capacity)
+    previous = ready
+    for first in pl.range(0, active, capacity):
+        rows = pl.min(pl.cast(active, pl.INDEX) - first, capacity)
+        n = pl.cast(rows, pl.INT32)
+        wids = pl.slice(wi, [rows, WINDOW_KEYS], [first, 0])
+        cids = pl.slice(ci, [rows, INDEX_TOPK], [first, 0])
+        wi_tile = pl.slice(local_wi, [rows, WINDOW_KEYS], [0, 0])
+        ci_tile = pl.slice(local_ci, [rows, INDEX_TOPK], [0, 0])
+        wready = rebase_selected_pages(wids, wreverse, wi_tile, n, previous, WINDOW_KEYS)
+        cready = rebase_selected_pages(cids, creverse, ci_tile, n, previous, INDEX_TOPK)
+        indices = pl.system.task_dummy(deps=[wready, cready])
+        q = pl.slice(query, [rows, LOCAL_H * HEAD_DIM], [first, 0])
+        out = pl.slice(output, [rows, LOCAL_H * HEAD_DIM], [first, 0])
+        previous = _stream_decoded_core(q, dw, dc, wi_tile, ci_tile, sink, out, n, decoded, indices,
+                                        q, out, 0, 1, False, parts, keys, scores, probs, values, ffts)
+    return previous
+
+
+
+
+@pl.jit.inline(auto_scope=False)
 def _attend_selected_pages(
     query: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ws: pl.Tensor, ci: pl.Tensor,
     compressed: pl.Tensor, cs: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
     active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID],
     workspace_rows: pl.Scalar[pl.INDEX], stripe_workspace_rows: pl.Scalar[pl.INDEX],
+    page_storage: pl.Tensor[[PLAN_WORDS], pl.INT32], refresh_pages: pl.Scalar[pl.INT32],
 ):
-    wforward, wreverse, wcount, wplan = plan_selected_pages(wi, active, pl.tensor.dim(window, 0), ready, 128)
-    cforward, creverse, ccount, cplan = plan_selected_pages(ci, active, pl.tensor.dim(compressed, 0), ready, INDEX_TOPK)
+    wp = pl.tensor.dim(window, 0)
+    cp = pl.tensor.dim(compressed, 0)
+    wforward, wreverse, wcount, wplan = selected_page_directory(
+        wi, active, wp, ready, WINDOW_KEYS, page_storage, 0, pl.cast(refresh_pages == 2, pl.INT32),
+    )
+    cforward, creverse, ccount, cplan = selected_page_directory(
+        ci, active, cp, ready, INDEX_TOPK, page_storage, directory_words(wp), refresh_pages,
+    )
     wrows = pl.cast(pl.read(wcount, [0]), pl.INDEX) * 128
     crows = pl.cast(pl.read(ccount, [0]), pl.INDEX) * 128
+    plan_ready = pl.system.task_dummy(deps=[wplan, cplan])
+    # workspace_rows already charges all active rows of translated INT32
+    # indices and rounds the available KV space down to a page. Removing one
+    # query's indices releases SELECTED_KEYS * 4 bytes for the same arena.
+    extra_bytes = pl.max(wrows + crows - workspace_rows, 0) * (2 * HEAD_DIM)
+    release = (extra_bytes + SELECTED_KEYS * 4 - 1) // (SELECTED_KEYS * 4)
+    remap_capacity = pl.cast(active, pl.INDEX) - release
     shared_rows = active
-    if wrows + crows > workspace_rows and (
-        stripe_workspace_rows < 2 * PAGE_ROWS or
-        wrows + crows > pl.cast(active, pl.INDEX) * PREFILL_STRIPE_REUSE_ROWS_PER_QUERY
-    ):
+    if wrows + crows <= workspace_rows or (workspace_rows >= 2 * PAGE_ROWS and remap_capacity >= PAGE_ROWS):
+        capacity = pl.cast(active, pl.INDEX)
+        if wrows + crows > workspace_rows:
+            chunks = (active + remap_capacity - 1) // remap_capacity
+            capacity = (active + chunks - 1) // chunks
+        _attend_remap_tiles(query, wi, window, ws, ci, compressed, cs, sink, output,
+                            wforward, wreverse, cforward, creverse, wrows, crows, active, capacity, plan_ready)
+    elif (stripe_workspace_rows < 2 * PAGE_ROWS or
+          wrows + crows > pl.cast(active, pl.INDEX) * PREFILL_STRIPE_REUSE_ROWS_PER_QUERY):
         shared_rows = pl.cast(0, pl.INT32)
     else:
         local_wi = pl.create_tensor([active, 128], dtype=pl.INT32)
         local_ci = pl.create_tensor([active, INDEX_TOPK], dtype=pl.INT32)
         wi_ready = rebase_selected_pages(wi, wreverse, local_wi, active, wplan, 128)
         ci_ready = rebase_selected_pages(ci, creverse, local_ci, active, cplan, INDEX_TOPK)
-        plan_ready = pl.system.task_dummy(deps=[wplan, cplan])
         ids_ready = pl.system.task_dummy(deps=[wi_ready, ci_ready])
-        if wrows + crows <= workspace_rows:
-            decoded_w = pl.create_tensor([wrows, HEAD_DIM], dtype=pl.BF16)
-            decoded_c = pl.create_tensor([crows, HEAD_DIM], dtype=pl.BF16)
-            wr, cr = decode_packed_caches(window, ws, compressed, cs, decoded_w, decoded_c,
-                                           plan_ready, wforward, cforward, True)
-            keys_ready = pl.system.task_dummy(deps=[wr, cr])
-            _stream_decoded_kv(query, decoded_w, decoded_c, local_wi, local_ci, sink, output, active,
-                               keys_ready, ids_ready)
-        else:
-            _attend_page_stripes(query, local_wi, window, ws, local_ci, compressed, cs, sink, output,
-                                 wforward, cforward, wrows, crows, active, ids_ready, stripe_workspace_rows)
+        _attend_page_stripes(query, local_wi, window, ws, local_ci, compressed, cs, sink, output,
+                             wforward, cforward, wrows, crows, active, ids_ready, stripe_workspace_rows)
     return output, shared_rows
 
 
@@ -2608,11 +2654,24 @@ def _prefill_shared_budgets(active: pl.Scalar[pl.INT32], wpages: pl.Scalar[pl.IN
     stages = pl.min(rows, STREAM_WORKER_TILE) * STREAM_SLOTS
     free = PREFILL_KV_WORKSPACE_BYTES - STREAM_CONTROL_BYTES - stages * STREAM_STAGE_BYTES - rows * 4
     banks = (wpages + DIRECTORY_WIDTH - 1) // DIRECTORY_WIDTH + (cpages + DIRECTORY_WIDTH - 1) // DIRECTORY_WIDTH
-    directory_bytes = 4 * (banks * DIRECTORY_WIDTH * (pl.min(rows, MAP_WORKERS) + 2) + wpages + cpages + 2)
+    directory_bytes = 4 * (banks * DIRECTORY_WIDTH * (pl.min(rows, MAP_WORKERS) + 1)
+                           + directory_words(wpages) + directory_words(cpages))
     compact_free = free - directory_bytes - rows * SELECTED_KEYS * 4
     stripe_rows = pl.min(rows, PREFILL_STRIPE_QUERY_ROWS)
     stripe_bytes = stripe_rows * 4 * (LOCAL_H * (HEAD_DIM + 2) + SELECTED_KEYS)
     return _available_kv_rows(free), _available_kv_rows(compact_free), _available_kv_rows(compact_free - stripe_bytes)
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_directory_storage(active: pl.Scalar[pl.INT32], wp: pl.Scalar[pl.INDEX], cp: pl.Scalar[pl.INDEX]):
+    dense, _, _ = _prefill_shared_budgets(active, wp, cp)
+    words = pl.cast(1, pl.INDEX)
+    if (wp + cp) * PAGE_ROWS > dense:
+        words = directory_words(wp) + directory_words(cp)
+    storage = pl.create_tensor([words], dtype=pl.INT32)
+    return storage
+
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2625,7 +2684,7 @@ def reuse_prefill_kv(cache_rows: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INT32])
 
 
 @pl.jit.inline(auto_scope=False)
-def attend_packed(
+def attend_packed_with_directory(
     query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
     window: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM], pl.UINT8],
@@ -2639,6 +2698,7 @@ def attend_packed(
     source_ready: pl.Scalar[pl.TASK_ID],
     key_tile: pl.constexpr,
     token_tile: pl.constexpr,
+    page_storage: pl.Tensor[[PLAN_WORDS], pl.INT32], refresh_pages: pl.Scalar[pl.INT32] = 2,
     shared_prefix: pl.Scalar[pl.INT32] = -1,
 ):
     marker = pl.create_tensor([1, 16], dtype=pl.FP32)
@@ -2666,7 +2726,7 @@ def attend_packed(
         elif compact_rows >= 2 * PAGE_ROWS:
             output, shared = _attend_selected_pages(
                 query, window_indices, window, window_scale, compressed_indices, compressed, compressed_scale,
-                sink, output, shared, ready, compact_rows, stripe_rows,
+                sink, output, shared, ready, compact_rows, stripe_rows, page_storage, refresh_pages,
             )
         else:
             shared = pl.cast(0, pl.INT32)
@@ -2697,6 +2757,23 @@ def attend_packed(
                     sink, out, selected, indices, count, ready, key_tile,
                 )
     return output
+
+
+
+
+@pl.jit.inline(auto_scope=False)
+def attend_packed(
+    query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor, window_scale: pl.Tensor,
+    compressed_indices: pl.Tensor, compressed: pl.Tensor, compressed_scale: pl.Tensor,
+    sink: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    source_ready: pl.Scalar[pl.TASK_ID], key_tile: pl.constexpr, token_tile: pl.constexpr,
+    shared_prefix: pl.Scalar[pl.INT32] = -1,
+):
+    storage = prefill_directory_storage(num_tokens, pl.tensor.dim(window, 0), pl.tensor.dim(compressed, 0))
+    return attend_packed_with_directory(
+        query, window_indices, window, window_scale, compressed_indices, compressed, compressed_scale,
+        sink, output, num_tokens, source_ready, key_tile, token_tile, storage, 2, shared_prefix,
+    )
 
 
 @pl.jit.inline(auto_scope=False)

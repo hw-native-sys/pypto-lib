@@ -116,9 +116,11 @@ def prefill_c1a_reindex_attention(
     tp_rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    page_storage: pl.Tensor,
     scatter_output: pl.constexpr = False,
     use_candidates: pl.constexpr = True,
     shared_prefix: pl.Scalar[pl.INT32] = -1,
+    refresh_pages: pl.Scalar[pl.INT32] = 2,
 ):
     """Refresh ratio-1 Top-K rows inside a supplied candidate set."""
     tokens = pl.tensor.dim(x, 0)
@@ -158,12 +160,13 @@ def prefill_c1a_reindex_attention(
         attention_ready = pl.system.task_dummy(deps=[window_ready, indexer_completion])
 
         attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        attend_packed(
+        attend_packed_with_directory(
             query,
             window_indices, window_cache, window_cache_scale,
             topk_indices, compressed_cache, compressed_cache_scale,
             attn_sink, attended,
             num_tokens, attention_ready, KEY_TILE, TOKEN_TILE, shared_prefix=shared_prefix,
+            page_storage=page_storage, refresh_pages=refresh_pages,
         )
         o_proj(
             attended, wo_a, wo_b, rope_cos, rope_sin, partial, num_tokens,
@@ -300,6 +303,7 @@ def l2_prefill_c1a_reindex_sharded(
                 topk_indices[row:row + 1, :] = pl.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
     prefill_c1a_reindex_attention(
         attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, attn_output, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, active, attention_epoch, scatter_output=True, use_candidates=True,
+        page_storage=prefill_directory_storage(active, pl.tensor.dim(window_cache, 0), pl.tensor.dim(compressed_cache, 0)),
     )
     prefill_sp_post(attn_output, x_hc, post_mix, residual_mix, x_hc_out, next_pre_mix, rank % TP_SIZE, active)
     retire_prefill_signals(x_hc_out, input_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
@@ -483,6 +487,7 @@ def prefill_c1a_reindex(
             rms_norm_tiled(hidden, attn_norm_weight, attn_input, norm_block, norm_tokens, output_fp32=False, compensated=False)
     prefill_c1a_reindex_attention(
         attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, attn_out, group_base, tp_rank, num_tokens, attention_epoch, scatter_output=False, use_candidates=True,
+        page_storage=prefill_directory_storage(num_tokens, pl.tensor.dim(window_cache, 0), pl.tensor.dim(compressed_cache, 0)),
     )
     hc_post_deps = pl.array.create(2, pl.TASK_ID)
     hc_post(
