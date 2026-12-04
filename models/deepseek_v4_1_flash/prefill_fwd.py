@@ -1491,6 +1491,7 @@ def l2_prefill_fwd_dspark(
         dspark_target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
         draft_num_tokens, draft_context_slots, draft_context_rope_cos, draft_context_rope_sin,
         draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache, DSPARK_DRAFT_LAYERS, KV_M_TILE,
+        record_graph=False,
     )
 
 
