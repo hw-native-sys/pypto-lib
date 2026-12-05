@@ -73,9 +73,10 @@ def publish_index_rows(
     """Publish normalized and rotated MXFP4 index keys with one writer per page."""
     slot_capacity = pl.tensor.dim(slots, 0)
     slots_matrix = pl.reshape(slots, [1, slot_capacity])
-    row_groups = (num_tokens + 95) // 96
-    workers = pl.max(1, pl.min(pl.min(num_tokens, row_groups * 4), pl.system.available_cluster_count()))
-    cache_rows = pl.tensor.dim(cache, 0) * pl.tensor.dim(cache, 1)
+    row_groups = (num_tokens + INDEX_KEY_ROW_TILE - 1) // INDEX_KEY_ROW_TILE
+    workers = pl.max(1, pl.min(row_groups, pl.system.available_aiv_count()))
+    page_rows = pl.tensor.dim(cache, 1)
+    cache_rows = pl.tensor.dim(cache, 0) * page_rows
     cache_flat = pl.reshape(cache, [cache_rows, INDEX_DIM // 2])
     scale_flat = pl.reshape(scales, [cache_rows, _SCALE_COUNT])
     with pl.spmd(workers, name_hint="idx_k_norm_rope_publish"):
@@ -115,7 +116,7 @@ def publish_index_rows(
                 slot_i64 = pl.tile.read(slots_buffer, [0, slot_lane])
                 if slot_i64 >= 0:
                     slot = pl.cast(slot_i64, pl.INDEX)
-                    if (slot // 128) % workers == worker:
+                    if (slot // page_rows) % workers == worker:
                         targets[pending] = slot_i64
                         loaded_source = pl.tile.gather_row(
                             source_batch, source,
