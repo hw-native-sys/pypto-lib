@@ -1502,9 +1502,12 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                     if constexpr (F::IS_FP4) dst = ub_buf.gathered_kv_fp4[kv_buf_idx][0];
                     else dst = (__ubuf__ uint8_t*)ub_buf.gathered_kv[kv_buf_idx][0];
                     __gm__ uint8_t* kv_base = (__gm__ uint8_t*)(is_extra_kv ? params.extra_kv : params.kv);
+                    // Adjacent decode queries reuse their request's sliding-window rows.
+                    const auto cache_mode = is_extra_kv ? asc_load_l2_cache_mode::NOTALLOC_KEEP
+                                                       : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
                     if (!is_extra_kv && params.topk == 128 && ub_buf.window_is_contiguous) {
                         asc_copy_gm2ub_align(dst, kv_base + cur_ub_global_kv_ptr_offset[0], B_TOPK_PER_V,
-                            F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                            F::BYTES_PER_TOKEN, 0, 0, false, cache_mode,
                             F::BYTES_PER_TOKEN, UB_TOKEN_BYTES);
                     } else {
                         const uint64_t invalid_offset = uint64_t(is_extra_kv ? params.extra_rows : params.rows) * F::BYTES_PER_TOKEN;
@@ -1513,7 +1516,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                             const uint64_t offset = cur_ub_global_kv_ptr_offset[i];
                             if (offset != invalid_offset) {
                                 asc_copy_gm2ub_align(dst, kv_base + offset, 2,
-                                    F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                    F::BYTES_PER_TOKEN, 0, 0, false, cache_mode,
                                     cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
                             }
                             dst += 2 * UB_TOKEN_BYTES;
