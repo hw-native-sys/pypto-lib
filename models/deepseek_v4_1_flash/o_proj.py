@@ -1115,6 +1115,11 @@ def o_proj_a_mxfp8(
             payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
             tokens, padded_rows, 256, oa_n_tile, oa_k_tile, max_workers,
         )
+    elif oa_m_tile == 80 and rows > 80 and rows <= 128:
+        payload, activation_scale = _o_proj_a_mixed(
+            payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+            LOCAL_O_WIDTH, tokens, 128, 128, oa_n_tile, oa_k_tile, max_workers,
+        )
     else:
         payload, activation_scale = _o_proj_a_mixed(
             payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
@@ -1132,7 +1137,13 @@ def o_proj_b_mxfp8(
     rows = pl.tensor.dim(output, 0)
     workers = pl.min(O_PROJ_MAX_WORKERS, pl.system.available_cluster_count())
     workers = pl.max(1, pl.min(((rows + ob_m_tile - 1) // ob_m_tile) * (D // O_B_N_TILE), workers))
-    if ob_m_tile == 80:
+    # A single M128 tile consumes the output weights once for a short second M80 band.
+    if ob_m_tile == 80 and rows > 80 and rows <= 128:
+        _o_b_hc_decode(
+            payload, wo_b, activation_scale, wo_b_scale, output, output, output, output,
+            rows, workers, 128, O_B_N_TILE, O_B_K_TILE, 64, fuse_hc=False,
+        )
+    elif ob_m_tile == 80:
         _o_b_hc_decode(
             payload, wo_b, activation_scale, wo_b_scale, output, output, output, output,
             rows, workers, ob_m_tile, O_B_N_TILE, O_B_K_TILE, 40, fuse_hc=False,
