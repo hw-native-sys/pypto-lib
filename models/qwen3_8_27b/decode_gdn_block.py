@@ -153,7 +153,7 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
         q_conv = pl.create_tensor([m, HG, D], dtype=pl.BF16)
         k_conv = pl.create_tensor([m, HG, D], dtype=pl.BF16)
         v_conv = pl.create_tensor([m, H, D], dtype=pl.BF16)
-        conv(qkv, conv_w, conv_state, state_rows, q_conv, k_conv, v_conv)
+        conv(qkv, conv_w, state_rows, conv_state, q_conv, k_conv, v_conv)
 
         beta = pl.create_tensor([m, H], dtype=pl.FP32)
         g = pl.create_tensor([m, H], dtype=pl.FP32)
@@ -180,13 +180,13 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
         g_live = g[0:rows, 0:H]
         state_rows_live = state_rows[0:rows]
         o_live = o[0:rows, 0:H, 0:D]
-        delta(q_live, k_live, v_live, beta_live, g_live, state, state_rows_live, o_live)
+        delta(q_live, k_live, v_live, beta_live, g_live, state_rows_live, state, o_live)
 
         y = pl.create_tensor([m, CV], dtype=pl.BF16)
         norm(o, z, norm_w, y)
 
         op_out(y, w_out, out)
-        return out
+        return conv_state, state, out
 
     return decode_gdn_block
 

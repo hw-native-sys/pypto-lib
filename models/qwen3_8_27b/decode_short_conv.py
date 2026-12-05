@@ -70,8 +70,8 @@ def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
     def _gdn_decode_short_conv(
         x: pl.Tensor[[T_DYN, C], pl.BF16],
         w: pl.Tensor[[K, C], pl.FP32],
-        conv_state: pl.InOut[pl.Tensor[[CSTATE_DYN, STATE_LEN, C], pl.BF16]],
         state_rows: pl.Tensor[[T_DYN], pl.INT32],
+        conv_state: pl.InOut[pl.Tensor[[CSTATE_DYN, STATE_LEN, C], pl.BF16]],
         q: pl.Out[pl.Tensor[[T_DYN, HG, D], pl.BF16]],
         k: pl.Out[pl.Tensor[[T_DYN, HG, D], pl.BF16]],
         v: pl.Out[pl.Tensor[[T_DYN, H, D], pl.BF16]],
@@ -152,7 +152,7 @@ def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
                         cs2[srow + 1 : srow + 2, c0 : c0 + c_tile] = pl.cast(
                             st2, target_type=pl.BF16, mode="rint")
                         cs2[srow + 2 : srow + 3, c0 : c0 + c_tile] = xt_bf
-        return q, k, v, conv_state
+        return conv_state, q, k, v
 
     return pl.jit.inline(_gdn_decode_short_conv), pl.jit(_gdn_decode_short_conv)
 
@@ -226,11 +226,11 @@ def build_tensor_specs(tokens: int = 5, pool_rows: int = POOL_ROWS):
                    init_value=lambda: torch.randn(tokens, C, generator=gen(1)).to(bf)),
         TensorSpec("w", [K, C], f32,
                    init_value=lambda: torch.randn(K, C, generator=gen(2)) * 0.3),
+        TensorSpec("state_rows", [tokens], i32, init_value=lambda: rows),
         # A non-zero window, so a kernel that silently starts from zero fails.
         TensorSpec("conv_state", [pool_rows, STATE_LEN, C], bf,
                    init_value=lambda: torch.randn(pool_rows, STATE_LEN, C,
                                                   generator=gen(3)).to(bf)),
-        TensorSpec("state_rows", [tokens], i32, init_value=lambda: rows),
         TensorSpec("q", [tokens, HG, D], bf),
         TensorSpec("k", [tokens, HG, D], bf),
         TensorSpec("v", [tokens, H, D], bf),

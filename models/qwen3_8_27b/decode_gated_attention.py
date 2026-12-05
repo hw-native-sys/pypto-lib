@@ -173,7 +173,7 @@ def build_kernel(batch: int, max_pages: int, splits: int | None = None,
         gate_quant(attended, qg, act_q, act_scale)
 
         op_out(act_q, act_scale, w_out, w_out_scale, out)
-        return out
+        return k_pages, v_pages, out
 
     return decode_gated_attention
 

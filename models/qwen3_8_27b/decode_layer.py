@@ -225,14 +225,14 @@ def build_gdn_kernel(batch: int, head_tile: int = decode_gdn_block.HEAD_TILE,
         norm_w: pl.Tensor[[D], pl.BF16],
         w_out: pl.Tensor[[C, CV], pl.BF16],
         state_rows: pl.Tensor[[m], pl.INT32],
-        conv_state: pl.InOut[pl.Tensor[[decode_short_conv.CSTATE_DYN, STATE_LEN, CQKV], pl.BF16]],
-        state: pl.InOut[pl.Tensor[[decode_delta_rule.DSTATE_DYN, H, D, D], pl.FP32]],
         w_gate: pl.Tensor[[INTER, C], pl.INT8],
         w_gate_scale: pl.Tensor[[INTER], pl.FP32],
         w_up: pl.Tensor[[INTER, C], pl.INT8],
         w_up_scale: pl.Tensor[[INTER], pl.FP32],
         w_down: pl.Tensor[[C, INTER], pl.INT8],
         w_down_scale: pl.Tensor[[C], pl.FP32],
+        conv_state: pl.InOut[pl.Tensor[[decode_short_conv.CSTATE_DYN, STATE_LEN, CQKV], pl.BF16]],
+        state: pl.InOut[pl.Tensor[[decode_delta_rule.DSTATE_DYN, H, D, D], pl.FP32]],
         residual_out: pl.Out[pl.Tensor[[m, C], pl.FP32]],
         mlp_out: pl.Out[pl.Tensor[[m, C], pl.BF16]],
     ):
@@ -249,7 +249,7 @@ def build_gdn_kernel(batch: int, head_tile: int = decode_gdn_block.HEAD_TILE,
         norm_post(resid_mixer, mixer_out, norm_post_w, residual_out, mlp_in)
 
         mlp(mlp_in, w_gate, w_gate_scale, w_up, w_up_scale, w_down, w_down_scale, mlp_out)
-        return residual_out, mlp_out
+        return conv_state, state, residual_out, mlp_out
 
     return decode_gdn_layer
 
@@ -279,14 +279,14 @@ def build_attn_kernel(batch: int, max_pages: int, splits: int | None = None,
         tail_mask: pl.Tensor[[PAGE + 1, PAGE], pl.FP32],
         w_out: pl.Tensor[[C, ATT_WIDTH], pl.INT8],
         w_out_scale: pl.Tensor[[C], pl.FP32],
-        k_pages: pl.InOut[pl.Tensor[[decode_kv_append.KVROWS_DYN, KV_WIDTH], pl.BF16]],
-        v_pages: pl.InOut[pl.Tensor[[decode_kv_append.KVROWS_DYN, KV_WIDTH], pl.BF16]],
         w_gate: pl.Tensor[[INTER, C], pl.INT8],
         w_gate_scale: pl.Tensor[[INTER], pl.FP32],
         w_up: pl.Tensor[[INTER, C], pl.INT8],
         w_up_scale: pl.Tensor[[INTER], pl.FP32],
         w_down: pl.Tensor[[C, INTER], pl.INT8],
         w_down_scale: pl.Tensor[[C], pl.FP32],
+        k_pages: pl.InOut[pl.Tensor[[decode_kv_append.KVROWS_DYN, KV_WIDTH], pl.BF16]],
+        v_pages: pl.InOut[pl.Tensor[[decode_kv_append.KVROWS_DYN, KV_WIDTH], pl.BF16]],
         residual_out: pl.Out[pl.Tensor[[m, C], pl.FP32]],
         mlp_out: pl.Out[pl.Tensor[[m, C], pl.BF16]],
     ):
@@ -304,7 +304,7 @@ def build_attn_kernel(batch: int, max_pages: int, splits: int | None = None,
         norm_post(resid_mixer, mixer_out, norm_post_w, residual_out, mlp_in)
 
         mlp(mlp_in, w_gate, w_gate_scale, w_up, w_up_scale, w_down, w_down_scale, mlp_out)
-        return residual_out, mlp_out
+        return k_pages, v_pages, residual_out, mlp_out
 
     return decode_attn_layer
 
@@ -353,15 +353,20 @@ def build_tensor_specs(kind: str, batch: int = 16, weights: str | None = None,
     if kind == "gdn":
         mixer_specs = decode_gdn_block.build_tensor_specs(batch=batch, weights=weights,
                                                           **mixer_kwargs)
+        cache_names = ("conv_state", "state")
     elif kind == "attn":
         mixer_specs = decode_gated_attention.build_tensor_specs(batch=batch, weights=weights,
                                                                 **mixer_kwargs)
+        cache_names = ("k_pages", "v_pages")
     else:
         raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
     mlp_specs = mlp.build_tensor_specs(t=m, weights=mlp_weights)
 
     def inner(specs):
         return [spec for spec in specs if spec.name not in ("x", "out")]
+
+    mixer_inputs = [spec for spec in inner(mixer_specs) if spec.name not in cache_names]
+    cache_specs = [spec for spec in mixer_specs if spec.name in cache_names]
 
     def draw(offset, dtype):
         def make():
@@ -384,7 +389,7 @@ def build_tensor_specs(kind: str, batch: int = 16, weights: str | None = None,
                    init_value=norm_param("input_layernorm.weight", 2)),
         TensorSpec("norm_post_w", [C], torch.bfloat16,
                    init_value=norm_param("post_attention_layernorm.weight", 3)),
-    ] + inner(mixer_specs) + inner(mlp_specs) + [
+    ] + mixer_inputs + inner(mlp_specs) + cache_specs + [
         TensorSpec("residual_out", [m, C], torch.float32),
         TensorSpec("mlp_out", [m, C], torch.bfloat16),
     ])

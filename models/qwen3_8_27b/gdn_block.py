@@ -160,7 +160,7 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
         gdn_gated_rmsnorm_bf16(o, z, norm_w, y)
 
         op_out(y, w_out, out)
-        return out, conv_state, final_state
+        return conv_state, final_state, out
 
     return gdn_block
 
@@ -247,7 +247,7 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
         y = pl.create_tensor([t, cv], dtype=pl.BF16)
         gdn_gated_rmsnorm_bf16(o, z, norm_w, y)
         op_out(y, w_out, out)
-        return out, conv_state, final_state
+        return conv_state, final_state, out
 
     return gdn_block_packed
 
