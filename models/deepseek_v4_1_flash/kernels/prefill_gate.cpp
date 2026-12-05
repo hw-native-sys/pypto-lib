@@ -25,16 +25,17 @@
 
 namespace deepseek_v41_prefill_gate {
 
-enum class GateMode { Replay, Mid, Large };
+enum class GateMode { Replay, Mid, Large, Direct };
 
 template <GateMode Mode>
 struct GateConfig {
     static constexpr bool Replay = Mode == GateMode::Replay;
     static constexpr bool Large = Mode == GateMode::Large;
+    static constexpr bool Direct = Mode == GateMode::Direct;
     static constexpr int Hidden = 5120;
-    static constexpr int Experts = Replay ? FUSED_GATE_REPLAY_EXPERTS : 384;
-    static constexpr int Slices = Large ? 2 : 8;
-    static constexpr int Routes = Replay ? FUSED_GATE_TOPK : 6;
+    static constexpr int Experts = Replay || Direct ? FUSED_GATE_REPLAY_EXPERTS : 384;
+    static constexpr int Slices = Direct ? 1 : (Large ? 2 : 8);
+    static constexpr int Routes = Replay || Direct ? FUSED_GATE_TOPK : 6;
     static constexpr int TokenTile = Replay ? 96 : (Large ? 256 : 128);
     static constexpr int ExpertTile = Replay ? Experts / 4 : Experts / 2;
     static constexpr int CubeWorkers = 32;
@@ -43,9 +44,24 @@ struct GateConfig {
     static constexpr int LoadK = 128;
     static constexpr int MadK = Replay ? LoadK : 64;
     static constexpr int VectorRows = Replay ? 3 : 8;
+    static constexpr int PipeBytes = 0;
 };
 
 using ActiveConfig = GateConfig<GateMode::PREFILL_GATE_MODE>;
+
+template <typename Config, int M>
+struct DirectTile : Config {
+    static constexpr int TokenTile = M;
+    static constexpr int ExpertTile = Config::Experts;
+    static constexpr int LoadK = Config::Experts == 128 ? 512 : 256;
+    static constexpr int MadK = Config::Experts == 128 ? 256 : 64;
+    static constexpr int LaneRows = M / 2;
+    // Each slot stores one half of the accumulator in each AIV's local UB.
+    static constexpr int SlotBytes = LaneRows * ExpertTile * sizeof(float);
+    static constexpr int Slots = M > 64 ? 1 : 2;
+    static constexpr int PipeBytes = Slots * SlotBytes;
+    using Pipe = pto::TPipe<0, pto::Direction::DIR_C2V, SlotBytes, Slots, Slots, false>;
+};
 
 template <typename T>
 __aicore__ inline __gm__ T* TensorData(__gm__ Tensor* tensor)
@@ -96,11 +112,11 @@ struct CubeGate {
     static constexpr int LeftBytes = TokenTile * MadK * sizeof(bfloat16_t);
     static constexpr int RightBytes = ExpertTile * MadK * sizeof(bfloat16_t);
     static constexpr int AccBytes = TokenTile * ExpertTile * sizeof(float);
-    static constexpr int WeightSlots = Config::Large ? 2 : Chunks;
-    static constexpr int AccSlots = Config::Replay || Config::Large ? 1 : 2;
+    static constexpr int WeightSlots = Config::Large || Config::Direct ? 2 : Chunks;
+    static constexpr int AccSlots = Config::Replay || Config::Large || Config::Direct ? 1 : 2;
     static_assert(2 * ABytes + WeightSlots * BBytes <= 512 * 1024);
-    static_assert(2 * LeftBytes <= 64 * 1024);
-    static_assert(2 * RightBytes <= 64 * 1024);
+    static_assert((Config::Direct ? 1 : 2) * LeftBytes <= 64 * 1024);
+    static_assert((Config::Direct ? 1 : 2) * RightBytes <= 64 * 1024);
     static_assert(AccSlots * AccBytes <= 256 * 1024);
 
     using A = Tile<TileType::Mat, bfloat16_t, TokenTile, LoadK, BLayout::ColMajor,
@@ -114,7 +130,8 @@ struct CubeGate {
     using Right = Tile<TileType::Right, bfloat16_t, MadK, ExpertTile, BLayout::RowMajor,
                        MadK, ExpertTile, SLayout::ColMajor, 512, PadValue::Null, CompactMode::Normal>;
     using Acc = Tile<TileType::Acc, float, TokenTile, ExpertTile, BLayout::ColMajor,
-                     -1, -1, SLayout::RowMajor, 1024, PadValue::Null, CompactMode::Normal>;
+                     -1, -1, SLayout::RowMajor, 1024, PadValue::Null,
+                     Config::Direct && TokenTile == 16 ? CompactMode::Null : CompactMode::Normal>;
     template <bool Dense>
     using InStride = pto::Stride<1, 1, 1, Dense ? Hidden : -1, 1>;
     using InAShape = Shape<1, 1, 1, -1, LoadK>;
@@ -175,7 +192,15 @@ struct CubeGate {
         BT rhs;
         TASSIGN(lhs, static_cast<uint64_t>(Slot * ABytes));
         TASSIGN(rhs, static_cast<uint64_t>(2 * ABytes + WeightSlot * BBytes));
-        if constexpr (Config::Replay) {
+        if constexpr (Config::Direct) {
+            GATE_SLOT_EVENT(wait_flag, PIPE_MTE2, PIPE_MTE1, Slot)
+            IssueDirect<0, Slot, First>(acc, lhs, rhs, rows);
+            IssueDirect<1, Slot, false>(acc, lhs, rhs, rows);
+            if constexpr (LoadK == 4 * MadK) {
+                IssueDirect<2, Slot, false>(acc, lhs, rhs, rows);
+                IssueDirect<3, Slot, false>(acc, lhs, rhs, rows);
+            }
+        } else if constexpr (Config::Replay) {
             Left left(rows);
             Right right;
             TASSIGN(left, static_cast<uint64_t>(Slot * LeftBytes));
@@ -199,6 +224,31 @@ struct CubeGate {
             IssueHalf<0, Slot, AccSlot, First>(acc, lhs, rhs, rows);
             IssueHalf<1, Slot, AccSlot, false>(acc, lhs, rhs, rows);
         }
+    }
+
+    template <int Fragment, int Slot, bool First>
+    static __aicore__ inline void IssueDirect(Acc& acc, A& lhs, BT& rhs, int rows)
+    {
+        constexpr uint16_t K = Fragment * MadK;
+        Left left(rows);
+        Right right;
+        TASSIGN(left, static_cast<uint64_t>(0));
+        TASSIGN(right, static_cast<uint64_t>(0));
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        TEXTRACT(left, lhs, static_cast<uint16_t>(0), K);
+        TEXTRACT(right, rhs, K, static_cast<uint16_t>(0));
+        if constexpr (K + MadK == LoadK) {
+            GATE_SLOT_EVENT(set_flag, PIPE_MTE1, PIPE_MTE2, Slot)
+        }
+        set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+        wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+        if constexpr (First) {
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+            TMATMUL(acc, left, right);
+        } else {
+            TMATMUL_ACC(acc, acc, left, right);
+        }
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     }
 
     template <bool Dense, int Index, int WaveParity, int AccSlot, bool FirstWave>
@@ -345,6 +395,56 @@ struct CubeGate {
         }
     }
 
+    template <bool Dense>
+    static __aicore__ inline void ProjectDirect(
+        __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, int active,
+        int input_rows, int worker, int workers, InputStrides strides)
+    {
+        typename Config::Pipe pipe(nullptr, 0, 0);
+        const int tiles = (active + TokenTile - 1) / TokenTile;
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        for (int block = worker; block < tiles; block += workers) {
+            const int row = block * TokenTile;
+            const int rows = input_rows - row < TokenTile ? input_rows - row : TokenTile;
+            auto* panel = x + row * strides.activation;
+            Prefetch<Dense, 0, 0, true>(panel, weight, rows, strides);
+            Prefetch<Dense, 1, 1, true>(panel + LoadK, weight + LoadK, rows, strides);
+            Acc acc(rows, ExpertTile);
+            TASSIGN(acc, static_cast<uint64_t>(0));
+            StreamChunks<Dense>(acc, panel, weight, rows, panel, 0, strides);
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            acc.SetValidShape(TokenTile, ExpertTile);
+            TPUSH<typename Config::Pipe, Acc, TileSplitAxis::TILE_UP_DOWN>(pipe, acc);
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        }
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    }
+
+    static __aicore__ inline void RunDirect(__gm__ int64_t* args)
+    {
+        auto* activation = reinterpret_cast<__gm__ Tensor*>(args[0]);
+        auto* weight = reinterpret_cast<__gm__ Tensor*>(args[1]);
+        auto* x = TensorData<bfloat16_t>(activation);
+        auto* w = TensorData<bfloat16_t>(weight);
+        const int active = static_cast<int>(args[5]);
+        const int worker = get_block_idx(args);
+        const int workers = get_block_num(args);
+        const int x_stride = RowStride(activation);
+        const int w_stride = RowStride(weight);
+        if (x_stride == Hidden && w_stride == Hidden) {
+            ProjectDirect<true>(x, w, active, activation->shapes[0], worker, workers, {Hidden, Hidden});
+        } else {
+            ProjectDirect<false>(x, w, active, activation->shapes[0], worker, workers, {x_stride, w_stride});
+        }
+    }
+
     static __aicore__ __attribute__((always_inline)) inline void Run(__gm__ int64_t* args)
     {
         auto activation = reinterpret_cast<__gm__ Tensor*>(args[0]);
@@ -372,6 +472,25 @@ struct CubeGate {
     }
 };
 
+template <typename Config>
+__aicore__ inline void LaunchDirectCube(__gm__ int64_t* args)
+{
+    const int tile_rows = static_cast<int>(args[6]);
+    if (tile_rows == 16) {
+        CubeGate<DirectTile<Config, 16>>::RunDirect(args);
+    } else if (tile_rows == 32) {
+        CubeGate<DirectTile<Config, 32>>::RunDirect(args);
+    } else if (tile_rows == 64) {
+        CubeGate<DirectTile<Config, 64>>::RunDirect(args);
+    } else if constexpr (Config::Experts == 384) {
+        if (tile_rows == 96) {
+            CubeGate<DirectTile<Config, 96>>::RunDirect(args);
+        } else {
+            CubeGate<DirectTile<Config, 128>>::RunDirect(args);
+        }
+    }
+}
+
 #undef GATE_SLOT_EVENT
 } // namespace deepseek_v41_prefill_gate
 
@@ -380,7 +499,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     using namespace deepseek_v41_prefill_gate;
     set_atomic_none();
     set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
-    CubeGate<ActiveConfig>::Run(args);
+    if constexpr (ActiveConfig::Direct) {
+        LaunchDirectCube<ActiveConfig>(args);
+    } else {
+        CubeGate<ActiveConfig>::Run(args);
+    }
     pipe_barrier(PIPE_ALL);
 }
 
@@ -391,6 +514,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 namespace deepseek_v41_prefill_gate_aiv {
 using namespace pto;
 using namespace deepseek_v41_prefill_gate_math;
+using deepseek_v41_prefill_gate::DirectTile;
+using deepseek_v41_prefill_gate::RowStride;
+using deepseek_v41_prefill_gate::TensorData;
 
 template <typename T, int R, int C>
 using Global = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<1, 1, 1, -1, 1>, Layout::ND>;
@@ -398,9 +524,9 @@ using Global = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<1, 1, 1, -1, 1>
 template <typename Config>
 struct VectorWorkspace {
     static constexpr uint64_t ScoreBytes = Config::VectorRows * Config::Experts * sizeof(float);
-    static constexpr uint64_t PartialBytes = Config::Slices * ScoreBytes;
+    static constexpr uint64_t PartialBytes = Config::Direct ? 0 : Config::Slices * ScoreBytes;
     static constexpr uint64_t RegisterStoreBytes = Lanes * sizeof(float);
-    static constexpr uint64_t IdAddress = 0;
+    static constexpr uint64_t IdAddress = Config::PipeBytes;
     static constexpr uint64_t TokenBiasAddress = IdAddress + ScoreBytes;
     static constexpr uint64_t ScoreAddress = TokenBiasAddress + ScoreBytes;
     static constexpr uint64_t BiasedAddress = ScoreAddress + ScoreBytes;
@@ -484,6 +610,122 @@ __aicore__ __attribute__((always_inline)) inline void StoreRoutes(
     TSTORE(out_i, output_indices);
     TSTORE(out_w, output_weights);
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+}
+
+template <typename Config>
+__aicore__ inline void RouteDirect(__gm__ int64_t* args)
+{
+    constexpr int Rows = Config::VectorRows;
+    constexpr int Experts = Config::Experts;
+    constexpr int Routes = Config::Routes;
+    constexpr int TileRows = Config::TokenTile;
+    constexpr int LaneRows = Config::LaneRows;
+    constexpr int ScoreElements = Rows * Experts;
+    using Workspace = VectorWorkspace<Config>;
+    using LaneTile = Vec<float, LaneRows, Experts>;
+
+    auto* bias_tensor = reinterpret_cast<__gm__ Tensor*>(args[2]);
+    auto* index_tensor = reinterpret_cast<__gm__ Tensor*>(args[3]);
+    auto* weight_tensor = reinterpret_cast<__gm__ Tensor*>(args[4]);
+    auto* bias = TensorData<float>(bias_tensor);
+    auto* indices = TensorData<int32_t>(index_tensor);
+    auto* weights = TensorData<float>(weight_tensor);
+    const int bias_rows = bias_tensor->shapes[0];
+    const int bias_stride = RowStride(bias_tensor);
+    const int index_stride = RowStride(index_tensor);
+    const int weight_stride = RowStride(weight_tensor);
+    const int active = static_cast<int>(args[5]);
+    const int worker = get_block_idx(args);
+    const int workers = get_block_num(args);
+    const int lane_offset = get_sub_block_id(args) * LaneRows;
+    const int tiles = (active + TileRows - 1) / TileRows;
+
+    Vec<uint32_t, 1, Experts> range(1, Experts);
+    Vec<uint32_t, Rows, Experts> ids(Rows, Experts);
+    Vec<uint32_t, 1, ScoreElements> flat_ids(1, ScoreElements);
+    TASSIGN(range, Workspace::TokenBiasAddress);
+    TASSIGN(ids, Workspace::IdAddress);
+    TASSIGN(flat_ids, Workspace::IdAddress);
+    TCI<decltype(range), uint32_t, 0>(range, 0);
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    TCOLEXPAND(ids, range);
+
+    ScoreTile<Rows> shared_bias(Rows, Experts), token_bias(Rows, Experts);
+    TASSIGN(shared_bias, Workspace::SharedBiasAddress);
+    TASSIGN(token_bias, Workspace::TokenBiasAddress);
+    if (bias_rows == 1) {
+        ScoreTile<1> one_row(1, Experts);
+        TASSIGN(one_row, Workspace::OneRowAddress);
+        Global<float, 1, Experts> input(
+            bias, Shape<1, 1, 1, 1, Experts>(), pto::Stride<1, 1, 1, -1, 1>(1, 1, 1, Experts, 1));
+        TLOAD(one_row, input);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        TCOLEXPAND(shared_bias, one_row);
+    }
+
+    ScoreTile<Rows> scores(Rows, Experts), biased(Rows, Experts);
+    PairTile<Rows> pairs(Rows, 2 * Experts);
+    Vec<float, 1, 2 * ScoreElements> flat_pairs(1, 2 * ScoreElements);
+    Vec<float, 1, ScoreElements> flat_biased(1, ScoreElements);
+    IndexTile<Rows> output_indices(Rows, Routes);
+    WeightTile<Rows> output_weights(Rows, Routes);
+    TASSIGN(scores, Workspace::ScoreAddress);
+    TASSIGN(biased, Workspace::BiasedAddress);
+    TASSIGN(pairs, Workspace::PairAddress);
+    TASSIGN(flat_biased, Workspace::BiasedAddress);
+    TASSIGN(flat_pairs, Workspace::PairAddress);
+    TASSIGN(output_indices, Workspace::IndexAddress);
+    TASSIGN(output_weights, Workspace::WeightAddress);
+
+    typename Config::Pipe pipe(nullptr, 0, 0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    for (int block = worker; block < tiles; block += workers) {
+        LaneTile lane(LaneRows, Experts);
+        TPOP<typename Config::Pipe, LaneTile, TileSplitAxis::TILE_UP_DOWN>(pipe, lane);
+        const int first = block * TileRows + lane_offset;
+        const int live = active - first < LaneRows ? active - first : LaneRows;
+        for (int offset = 0; offset < live; offset += Rows) {
+            PartialTile<Rows, false, 1> raw(1, ScoreElements);
+            TASSIGN(raw, reinterpret_cast<uint64_t>(lane.data() + offset * Experts));
+            if (bias_rows == 1) {
+                Score<Rows, false, 1>(raw.data(), shared_bias.data(), scores.data(), biased.data());
+            } else {
+                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                LoadTokenBias<Config>(token_bias, bias, first + offset, bias_rows, bias_stride);
+                Score<Rows, false, 1>(raw.data(), token_bias.data(), scores.data(), biased.data());
+            }
+            TSORT32(flat_pairs, flat_biased, flat_ids);
+            const int valid = live - offset < Rows ? live - offset : Rows;
+            StoreRoutes<Rows, Routes, true>(
+                pairs, scores, output_indices, output_weights, indices, weights, first + offset,
+                valid, index_stride, weight_stride);
+        }
+        // Both AIV lanes retire every Cube tile, including an inactive tail lane.
+        TFREE<typename Config::Pipe, TileSplitAxis::TILE_UP_DOWN>(pipe);
+    }
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+}
+
+template <typename Config>
+__aicore__ inline void LaunchDirectVector(__gm__ int64_t* args)
+{
+    const int tile_rows = static_cast<int>(args[6]);
+    if (tile_rows == 16) {
+        RouteDirect<DirectTile<Config, 16>>(args);
+    } else if (tile_rows == 32) {
+        RouteDirect<DirectTile<Config, 32>>(args);
+    } else if (tile_rows == 64) {
+        RouteDirect<DirectTile<Config, 64>>(args);
+    } else if constexpr (Config::Experts == 384) {
+        if (tile_rows == 96) {
+            RouteDirect<DirectTile<Config, 96>>(args);
+        } else {
+            RouteDirect<DirectTile<Config, 128>>(args);
+        }
+    }
 }
 
 #define GATE_LARGE_SLOT_FLAG(op, from, to, slot) \
@@ -816,6 +1058,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     set_mask_norm();
     set_vector_mask(-1, -1);
     set_ctrl(sbitset1(get_ctrl(), 60));
+    if constexpr (ActiveConfig::Direct) {
+        deepseek_v41_prefill_gate_aiv::LaunchDirectVector<ActiveConfig>(args);
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
     auto bias = reinterpret_cast<__gm__ Tensor*>(args[2]);
     auto partials = reinterpret_cast<__gm__ Tensor*>(args[3]);
     auto indices = reinterpret_cast<__gm__ Tensor*>(args[4]);

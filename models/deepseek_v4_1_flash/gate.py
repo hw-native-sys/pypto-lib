@@ -44,6 +44,8 @@ GATE_PREFILL_NARROW_K_TILE = 512
 GATE_PREFILL_WIDE_K_TILE = 256
 GATE_PREFILL_FUSED_CLUSTER_LIMIT_ROWS = 8192
 GATE_PREFILL_FUSED_CLUSTER_LIMIT = 26
+GATE_DIRECT_WIDE_M_TILE = 96
+GATE_DIRECT_MAX_M_TILE = 128
 GATE_PREFILL_SPLITK_CLUSTERS = 32
 GATE_SPLITK_EXPERTS = 384
 GATE_PREFILL_NATIVE = D == 5120 and N_EXPERTS == 384 and ROUTE_SCALE == 1.5
@@ -1082,7 +1084,7 @@ def _prefill_gate_external(*, mode: str, narrow_topk: int = 0):
         Path(temporary.name).replace(source)
     return pl.jit.extern(
         core_type="mixed", aic_source=source, aiv_source=source,
-        dual_aiv_dispatch=mode == "Large", include_dirs=(kernels,),
+        dual_aiv_dispatch=mode in ("Large", "Direct"), include_dirs=(kernels,),
     )
 
 
@@ -1204,6 +1206,33 @@ def _gate_prefill_large_native(
     return weights
 
 
+@_prefill_gate_external(mode="Direct")
+def _gate_direct_384_native(
+    xg_buf: pl.Tensor, gate_w: pl.Tensor, bias: pl.Tensor,
+    indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    active_tokens: pl.Scalar[pl.INDEX], tile_rows: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return weights
+
+
+@_prefill_gate_external(mode="Direct", narrow_topk=TOPK)
+def _gate_direct_128_native(
+    xg_buf: pl.Tensor, gate_w: pl.Tensor, bias: pl.Tensor,
+    indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    active_tokens: pl.Scalar[pl.INDEX], tile_rows: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return weights
+
+
+@_prefill_gate_external(mode="Direct", narrow_topk=DSPARK_NUM_EXPERTS_PER_TOK)
+def _gate_direct_draft_native(
+    xg_buf: pl.Tensor, gate_w: pl.Tensor, bias: pl.Tensor,
+    indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    active_tokens: pl.Scalar[pl.INDEX], tile_rows: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return weights
+
+
 @pl.jit.inline(auto_scope=False)
 def _gate_prefill_strided(
     xg_buf: pl.Tensor,
@@ -1244,6 +1273,30 @@ def _gate_prefill_strided(
 
 
 @pl.jit.inline(auto_scope=False)
+def _launch_gate_direct(
+    xg_buf: pl.Tensor,
+    gate_w: pl.Tensor,
+    bias: pl.Tensor,
+    indices: pl.Tensor,
+    weights: pl.Tensor,
+    active_tokens: pl.Scalar[pl.INDEX],
+    n_experts: pl.constexpr,
+    topk: pl.constexpr,
+    m_tile: pl.Scalar[pl.INDEX],
+    groups: pl.Scalar[pl.INDEX],
+):
+    row_tiles = (active_tokens + m_tile - 1) // m_tile
+    workers = pl.max(1, pl.min(row_tiles, groups))
+    with pl.spmd(workers, name_hint="gate_project_select_direct"):
+        if n_experts == GATE_SPLITK_EXPERTS:
+            _gate_direct_384_native(xg_buf, gate_w, bias, indices, weights, active_tokens, m_tile)
+        elif topk == DSPARK_NUM_EXPERTS_PER_TOK:
+            _gate_direct_draft_native(xg_buf, gate_w, bias, indices, weights, active_tokens, m_tile)
+        else:
+            _gate_direct_128_native(xg_buf, gate_w, bias, indices, weights, active_tokens, m_tile)
+
+
+@pl.jit.inline(auto_scope=False)
 def _gate_prefill_direct(
     xg_buf: pl.Tensor,
     gate_w: pl.Tensor,
@@ -1255,7 +1308,35 @@ def _gate_prefill_direct(
     topk: pl.constexpr,
     capacity: pl.constexpr,
 ):
-    if active_tokens > GATE_PREFILL_SHORT_ROWS:
+    use_native = D == 5120 and ROUTE_SCALE == 1.5 and (
+        (n_experts == GATE_SPLITK_EXPERTS and topk == 6)
+        or (n_experts == DSPARK_N_ROUTED_EXPERTS and (topk == TOPK or topk == DSPARK_NUM_EXPERTS_PER_TOK))
+    )
+    if use_native:
+        groups = pl.min(pl.system.available_cluster_count(), pl.max(1, pl.system.available_aiv_count() // 2))
+        groups = pl.max(1, groups)
+        if active_tokens >= GATE_PREFILL_FUSED_CLUSTER_LIMIT_ROWS:
+            groups = pl.min(groups, GATE_PREFILL_FUSED_CLUSTER_LIMIT)
+        m_tile = pl.cast(GATE_PREFILL_SHORT_M_TILE, pl.INDEX)
+        if active_tokens > GATE_PREFILL_SHORT_ROWS:
+            if capacity >= 4096 and capacity % 64 == 0:
+                m_tile = pl.cast(64, pl.INDEX)
+                if n_experts == GATE_SPLITK_EXPERTS:
+                    # Choose the smallest row tile that attains the minimum number of passes.
+                    rows_base = groups * 64
+                    rows_wide = groups * GATE_DIRECT_WIDE_M_TILE
+                    rows_max = groups * GATE_DIRECT_MAX_M_TILE
+                    passes_base = (active_tokens + rows_base - 1) // rows_base
+                    passes_wide = (active_tokens + rows_wide - 1) // rows_wide
+                    passes_max = (active_tokens + rows_max - 1) // rows_max
+                    if passes_max < passes_wide:
+                        m_tile = pl.cast(GATE_DIRECT_MAX_M_TILE, pl.INDEX)
+                    elif passes_wide < passes_base:
+                        m_tile = pl.cast(GATE_DIRECT_WIDE_M_TILE, pl.INDEX)
+            elif capacity % 32 == 0:
+                m_tile = pl.cast(32, pl.INDEX)
+        _launch_gate_direct(xg_buf, gate_w, bias, indices, weights, active_tokens, n_experts, topk, m_tile, groups)
+    elif active_tokens > GATE_PREFILL_SHORT_ROWS:
         _launch_gate_dsl(
             xg_buf, gate_w, bias, indices, weights, active_tokens, active_tokens,
             n_experts, topk, _prefill_large_gate_m_tile(capacity),
