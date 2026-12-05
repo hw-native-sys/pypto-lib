@@ -46,7 +46,7 @@ GATE_PREFILL_FUSED_CLUSTER_LIMIT_ROWS = 8192
 GATE_PREFILL_FUSED_CLUSTER_LIMIT = 26
 GATE_PREFILL_SPLITK_CLUSTERS = 32
 GATE_SPLITK_EXPERTS = 384
-GATE_PREFILL_MID_NATIVE = D == 5120 and N_EXPERTS == 384 and ROUTE_SCALE == 1.5
+GATE_PREFILL_NATIVE = D == 5120 and N_EXPERTS == 384 and ROUTE_SCALE == 1.5
 GATE_SPLITK_REPLAY_M_TILE = 96
 GATE_SPLITK_REPLAY_MAX_M_TILE = 144
 GATE_SPLITK_REPLAY_N_TILE = 96
@@ -62,6 +62,7 @@ GATE_SPLITK_CREDIT = 5
 GATE_SPLITK_AIV1 = 16
 GATE_SPLITK_SHORT_ROWS = 1024
 GATE_SPLITK_SHORT_SLICES = 8
+GATE_SPLITK_LARGE_SLICES = 2
 GATE_SPLITK_MID_K_CHUNKS = D // GATE_SPLITK_SHORT_SLICES // GATE_SPLITK_K_TILE
 GATE_PARTIAL_TOKEN_MAJOR = 0
 GATE_PARTIAL_STRIDED = 1
@@ -678,7 +679,7 @@ def _prefill_large_gate_m_tile(capacity: int) -> int:
 
 
 def _prefill_replay_gate_m_tile(capacity: int, topk: int) -> int:
-    if GATE_PREFILL_MID_NATIVE and capacity <= GATE_SPLITK_REPLAY_M_TILE and topk == 6:
+    if GATE_PREFILL_NATIVE and capacity <= GATE_SPLITK_REPLAY_M_TILE and topk == 6:
         return GATE_M_TILE
     padded_replay = (GATE_PREFILL_SHORT_ROWS + GATE_SPLITK_REPLAY_M_TILE - 1) // GATE_SPLITK_REPLAY_M_TILE
     padded_replay *= GATE_SPLITK_REPLAY_M_TILE
@@ -1059,10 +1060,10 @@ def _launch_gate_dsl(
     return weights
 
 
-def _prefill_gate_external(*, replay: bool, narrow_topk: int = 0):
+def _prefill_gate_external(*, mode: str, narrow_topk: int = 0):
     """Bind the Cube and vector entries of one native Gate variant."""
     kernels = Path(__file__).resolve().parent / "kernels"
-    text = f'#define PREFILL_GATE_REPLAY {int(replay)}\n'
+    text = f'#define PREFILL_GATE_MODE {mode}\n'
     if narrow_topk:
         text += f'#define FUSED_GATE_REPLAY_EXPERTS {DSPARK_N_ROUTED_EXPERTS}\n'
         text += f'#define FUSED_GATE_TOPK {narrow_topk}\n'
@@ -1079,10 +1080,13 @@ def _prefill_gate_external(*, replay: bool, narrow_topk: int = 0):
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as temporary:
             temporary.write(text)
         Path(temporary.name).replace(source)
-    return pl.jit.extern(core_type="mixed", aic_source=source, aiv_source=source, include_dirs=(kernels,))
+    return pl.jit.extern(
+        core_type="mixed", aic_source=source, aiv_source=source,
+        dual_aiv_dispatch=mode == "Large", include_dirs=(kernels,),
+    )
 
 
-@_prefill_gate_external(replay=True)
+@_prefill_gate_external(mode="Replay")
 def _gate_prefill_replay_native(
     xg_buf: pl.Tensor,
     gate_w: pl.Tensor,
@@ -1095,7 +1099,7 @@ def _gate_prefill_replay_native(
     return weights
 
 
-@_prefill_gate_external(replay=True, narrow_topk=DSPARK_NUM_EXPERTS_PER_TOK)
+@_prefill_gate_external(mode="Replay", narrow_topk=DSPARK_NUM_EXPERTS_PER_TOK)
 def _gate_draft_replay_native(
     xg_buf: pl.Tensor,
     gate_w: pl.Tensor,
@@ -1108,7 +1112,7 @@ def _gate_draft_replay_native(
     return weights
 
 
-@_prefill_gate_external(replay=True, narrow_topk=TOPK)
+@_prefill_gate_external(mode="Replay", narrow_topk=TOPK)
 def _gate_narrow_replay_native(
     xg_buf: pl.Tensor,
     gate_w: pl.Tensor,
@@ -1159,7 +1163,7 @@ def _gate_prefill_replay(
     row_tiles = (active_tokens + m_tile - 1) // m_tile
     plane_rows = pl.min(pl.tensor.dim(xg_buf, 0), row_tiles * m_tile)
     if (
-        GATE_PREFILL_MID_NATIVE and topk == 6
+        GATE_PREFILL_NATIVE and topk == 6
         and (capacity <= GATE_SPLITK_REPLAY_M_TILE or m_tile == GATE_SPLITK_REPLAY_M_TILE)
     ):
         partials = pl.create_tensor([plane_rows, GATE_SPLITK_EXPERTS * GATE_SPLITK_SHORT_SLICES], dtype=pl.FP32)
@@ -1174,8 +1178,21 @@ def _gate_prefill_replay(
     return weights
 
 
-@_prefill_gate_external(replay=False)
+@_prefill_gate_external(mode="Mid")
 def _gate_prefill_mid_native(
+    xg_buf: pl.Tensor,
+    gate_w: pl.Tensor,
+    bias: pl.Tensor,
+    partials: pl.Out[pl.Tensor],
+    indices: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    active_tokens: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    return weights
+
+
+@_prefill_gate_external(mode="Large")
+def _gate_prefill_large_native(
     xg_buf: pl.Tensor,
     gate_w: pl.Tensor,
     bias: pl.Tensor,
@@ -1205,12 +1222,18 @@ def _gate_prefill_strided(
     plane_rows = pl.min(pl.tensor.dim(xg_buf, 0), row_tiles * m_tile)
     if k_slices == GATE_SPLITK_SHORT_SLICES:
         plane_rows = short_capacity
-        if GATE_PREFILL_MID_NATIVE and topk == 6:
+    native_mid = GATE_PREFILL_NATIVE and topk == 6 and k_slices == GATE_SPLITK_SHORT_SLICES
+    native_large = GATE_PREFILL_NATIVE and topk == 6 and k_slices == GATE_SPLITK_LARGE_SLICES
+    # Keep the DSL two-slice schedule for shared bias.
+    if native_mid or (native_large and pl.tensor.dim(bias, 0) > 1):
+        if k_slices == GATE_SPLITK_SHORT_SLICES:
             plane_rows = (plane_rows + GATE_SPLITK_T_TILE - 1) // GATE_SPLITK_T_TILE * GATE_SPLITK_T_TILE
-    if GATE_PREFILL_MID_NATIVE and k_slices == GATE_SPLITK_SHORT_SLICES and topk == 6:
         partials = pl.create_tensor([k_slices * plane_rows, GATE_SPLITK_EXPERTS], dtype=pl.FP32)
         with pl.spmd(GATE_PREFILL_SPLITK_CLUSTERS, sync_start=True, name_hint="gate_project_select_splitk"):
-            _gate_prefill_mid_native(xg_buf, gate_w, bias, partials, indices, weights, active_tokens)
+            if k_slices == GATE_SPLITK_SHORT_SLICES:
+                _gate_prefill_mid_native(xg_buf, gate_w, bias, partials, indices, weights, active_tokens)
+            else:
+                _gate_prefill_large_native(xg_buf, gate_w, bias, partials, indices, weights, active_tokens)
     else:
         _launch_gate_dsl(
             xg_buf, gate_w, bias, indices, weights, active_tokens, plane_rows,
@@ -1310,7 +1333,7 @@ def route_fused_tokens(
             )
         else:
             _gate_prefill_strided(
-                xg_buf, gate_w, bias, indices, weights, active_tokens, topk, 2,
+                xg_buf, gate_w, bias, indices, weights, active_tokens, topk, GATE_SPLITK_LARGE_SLICES,
                 GATE_SPLITK_M_TILE, GATE_SPLITK_SHORT_ROWS,
             )
     return weights
