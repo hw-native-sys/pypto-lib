@@ -1294,15 +1294,16 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
         return {job_idx, s_q_idx, num_topk_blocks + extra_blocks, topk_length, num_topk_blocks, params.extra_topk};
     };
 
-    // FlashMLA H64: one query per cluster, round-robin in both phases.
+    // Adjacent decode queries of a request reuse many of the same KV pages.
+    const uint32_t query_step = IS_DECODE ? 1u : workers;
+    const uint32_t first_query = IS_DECODE ? worker * (params.b / workers) + min(worker, params.b % workers) : worker;
     auto get_first_job = [&]() __aicore__ -> OuterLoopArgs {
-        return _get_outer_loop_args(0u, worker);
+        return _get_outer_loop_args(0u, first_query);
     };
 
     auto get_next_job = [&](const OuterLoopArgs &cur_job) __aicore__ -> OuterLoopArgs {
-        const uint32_t total_q = params.b;
-        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + workers;
-        if (nxt_s_q_idx >= total_q) {
+        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + query_step;
+        if (cur_job.job_idx + 1 >= my_jobs) {
             return OuterLoopArgs {
                 cur_job.job_idx + 1,
                 0xFFFFFFFFu
@@ -1721,7 +1722,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                         AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_ACCUM_FULL+(NUM_OUTPUT_FRAGS-1));
                         output_stage1<false>(ub_buf, args.job_idx, args.job_idx%NUM_ROPE_COS_SIN_BUFS);
                     }
-                    if(args.batch_or_s_q_idx + NUM_ROPE_COS_SIN_BUFS * workers < params.b) set_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + args.job_idx % NUM_ROPE_COS_SIN_BUFS));
+                    if(args.job_idx + NUM_ROPE_COS_SIN_BUFS < my_jobs) set_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + args.job_idx % NUM_ROPE_COS_SIN_BUFS));
                     rls_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + 3, false);
 
                 } else {
