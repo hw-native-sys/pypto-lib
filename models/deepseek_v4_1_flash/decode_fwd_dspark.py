@@ -41,7 +41,11 @@ import dspark_drafter as draft
 import markov
 import decode_metadata as state_ops
 from decode_fwd import decode_fwd
-from engram import ENGRAM_HISTORY, dspark_engram_hash
+from engram import (
+    ENGRAM_PAYLOAD_INIT, ENGRAM_SCALES_INIT, ENGRAM_STORAGE,
+    ENGRAM_GROUP_SIZE, ENGRAM_HISTORY,
+    add_engram_arguments, dspark_engram_hash, engram_projection_codegen, validate_engram_group,
+)
 from hc import hc_head_norm, hc_head_norm_store
 from lm_head import VOCAB, lm_head
 from sample import dspark_rejection_sample
@@ -73,7 +77,7 @@ STATE_OPS_STATE_TOKEN_WIDTH = state_ops.STATE_TOKEN_WIDTH
 STATE_OPS_ROWS = state_ops.ROWS
 TARGET_FWD_T_DYN = target_fwd.T_DYN
 TARGET_FWD_ENGRAM_K = target_fwd.ENGRAM_K
-TARGET_FWD_KV_OUT = target_fwd.KV_OUT
+TARGET_FWD_ENGRAM_WEIGHT_N = target_fwd.ENGRAM_WEIGHT_N
 TARGET_FWD_ENGRAM_ROWS = target_fwd.ENGRAM_ROWS
 TARGET_FWD_ENGRAM_SHARD_ROWS = target_fwd.ENGRAM_SHARD_ROWS
 TARGET_FWD_N_HASH_COLS = target_fwd.N_HASH_COLS
@@ -178,8 +182,8 @@ def l2_decode_fwd_dspark(
     engram_offsets: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], pl.UINT8],
-    engram_wkv: pl.Tensor[[2, TARGET_FWD_ENGRAM_K, TARGET_FWD_KV_OUT], pl.FP8E4M3FN],
-    engram_wkv_scale: pl.Tensor[[2 * (TARGET_FWD_ENGRAM_K // 32), TARGET_FWD_KV_OUT], pl.FP8E8M0],
+    engram_wkv: pl.Tensor[[2, TARGET_FWD_ENGRAM_K, TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    engram_wkv_scale: pl.Tensor[[2 * (TARGET_FWD_ENGRAM_K // 32), TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
     hc_attn_fn: pl.Tensor[[TARGET_FWD_WEIGHT_BANK_SIZE * TARGET_FWD_MIX_HC, TARGET_FWD_HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[TARGET_FWD_WEIGHT_BANK_SIZE * 3], pl.FP32],
@@ -522,10 +526,8 @@ def l3_decode_fwd_dspark(
     engram_multipliers: pl.Tensor[[2, ENGRAM_HISTORY + 1], pl.INT64],
     engram_primes: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
     engram_offsets: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], pl.UINT8],
-    engram_wkv: pl.Tensor[[EP_SIZE, 2, TARGET_FWD_ENGRAM_K, TARGET_FWD_KV_OUT], pl.FP8E4M3FN],
-    engram_wkv_scale: pl.Tensor[[EP_SIZE, 2 * (TARGET_FWD_ENGRAM_K // 32), TARGET_FWD_KV_OUT], pl.FP8E8M0],
+    engram_wkv: pl.Tensor[[EP_SIZE, 2, TARGET_FWD_ENGRAM_K, TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    engram_wkv_scale: pl.Tensor[[EP_SIZE, 2 * (TARGET_FWD_ENGRAM_K // 32), TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[EP_SIZE, 2, HC_MULT, D], pl.FP32],
     hc_attn_fn: pl.Tensor[[EP_SIZE, TARGET_FWD_WEIGHT_BANK_SIZE * TARGET_FWD_MIX_HC, TARGET_FWD_HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[EP_SIZE, TARGET_FWD_WEIGHT_BANK_SIZE * 3], pl.FP32],
@@ -674,6 +676,14 @@ def l3_decode_fwd_dspark(
     draft_head_hidden.bind_dynamic(1, DRAFT_B_DYN)
     draft_ids.bind_dynamic(1, MARKOV_B_DYN)
     confidences.bind_dynamic(1, MARKOV_B_DYN)
+    engram_payload_buffer = pld.alloc_window_buffer(
+        [2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
+        memory_source=ENGRAM_STORAGE, init=ENGRAM_PAYLOAD_INIT,
+    )
+    engram_scales_buffer = pld.alloc_window_buffer(
+        [2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8,
+        memory_source=ENGRAM_STORAGE, init=ENGRAM_SCALES_INIT,
+    )
     target_fwd_moe_workspace_buffer = pld.alloc_window_buffer([TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     draft_moe_workspace_buf = pld.alloc_window_buffer([DRAFT_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     sample_hidden_buffer = pld.alloc_window_buffer([TARGET_FWD_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
@@ -685,6 +695,8 @@ def l3_decode_fwd_dspark(
     markov_logits_window_buf = pld.alloc_window_buffer([MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
     markov_logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
+        engram_payload = pld.window(engram_payload_buffer, [2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8)
+        engram_scales = pld.window(engram_scales_buffer, [2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
         target_fwd_moe_workspace = pld.window(target_fwd_moe_workspace_buffer, [TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         sampling_hidden_window = pld.window(sample_hidden_buffer, [TARGET_FWD_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
         sampling_hidden_done = pld.window(sample_hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
@@ -763,11 +775,15 @@ def _build_fixture_engram_inputs():
 
     generator = torch.Generator().manual_seed(166)
     shard_rows = TARGET_FWD_ENGRAM_SHARD_ROWS
-    modulus = next(prime for prime in (251, 127, 61, 31, 13, 7, 3, 2, 1) if prime <= shard_rows)
+    primes = (
+        67_108_859, 16_777_213, 4_194_301, 1_048_573, 262_139, 65_521, 16_381, 4_093,
+        251, 127, 61, 31, 13, 7, 3, 2, 1,
+    )
+    modulus = next(prime for prime in primes if prime <= shard_rows)
     hash_shape = (2, TARGET_FWD_N_HASH_COLS)
     columns = torch.arange(TARGET_FWD_N_HASH_COLS, dtype=torch.int32)
     # Give each shard the same number of columns per layer.
-    owners = torch.stack([columns[torch.randperm(len(columns), generator=generator)] % EP_SIZE for _ in range(2)])
+    owners = torch.stack([columns[torch.randperm(len(columns), generator=generator)] % ENGRAM_GROUP_SIZE for _ in range(2)])
     offsets = torch.randint(shard_rows - modulus + 1, hash_shape, generator=generator, dtype=torch.int32)
     return {
         "engram_token_map": torch.randperm(VOCAB, generator=generator, dtype=torch.int32),
@@ -916,8 +932,6 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     specs = {}
     scalars = {}
     for name, param in inspect.signature(entry._func).parameters.items():
-        if name in ("engram_scales", "engram_payload"):
-            continue
         ann = param.annotation
         if not hasattr(ann, "shape"):
             scalars[name] = 1
@@ -1021,11 +1035,12 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", default=",".join(map(str, range(EP_SIZE))))
     parser.add_argument("--balanced-routing", action="store_true")
     parser.add_argument("--packed-routed-weights", action=argparse.BooleanOptionalAction, default=False, help="pack resident routed FP4 weights for target and draft")
-    parser.add_argument("--engram-table-rows", type=int, default=TARGET_FWD_ENGRAM_ROWS)
+    add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
     args = parser.parse_args()
+    validate_engram_group(parser, EP_SIZE)
     if not 1 <= args.active_requests <= DECODE_BATCH:
         parser.error(f"--active-requests must be between 1 and {DECODE_BATCH}")
     if (args.ep, args.dp) != (EP_SIZE, EP_SIZE):
@@ -1051,10 +1066,13 @@ if __name__ == "__main__":
     )
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     specs = build_tensor_specs(args.active_requests, start_pos=args.start_pos, decode_steps=decode_steps)
-    with zero_engram_window_sources(len(devices), TARGET_FWD_ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
+    with (
+        engram_projection_codegen(),
+        zero_engram_window_sources(len(devices), TARGET_FWD_ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources,
+    ):
         result = run(
             a5_default_runtime="host_build_graph",
-            fn=l3_decode_fwd_dspark,
+            fn=l3_decode_fwd_dspark if args.runtime_dir else l3_decode_fwd_dspark.specialize(),
             specs=specs,
             golden_fn=None,
             config=config,

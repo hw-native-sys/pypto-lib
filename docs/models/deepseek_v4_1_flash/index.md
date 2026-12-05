@@ -49,6 +49,17 @@ ranks in both phases, and the vocabulary projection can be sharded independently
 model to propose three tokens. The target model verifies the draft and applies
 rejection sampling.
 
+### Engram storage
+
+`--engram-lookup host|device` selects Host or NPU memory for Engram tables.
+Host is the default. `--engram-storage` is an alias. The projection uses
+the table's original MXFP8 values and scales. Pack weights with
+`engram.pack_engram_projection` before upload.
+
+Recompile when changing lookup backing, `--engram-parallel-size`, or
+`--engram-table-rows`.
+Lookup IDs are relative to each contiguous Engram group when grouping is enabled.
+
 ## Vision
 
 The [vision encoder](../../../models/deepseek_v4_1_flash/vision.py) is a BF16 ViT
