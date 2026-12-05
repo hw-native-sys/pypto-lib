@@ -62,7 +62,9 @@ from hc import hc_head, hc_post, mega_mhc, prefill_hc_pre
 from input_pack import gather_rows, pack_x_hc
 from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows, prepare_forward_rope_tables
 from engram import (
-    ENGRAM_K, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, KV_OUT, N_HASH_COLS,
+    ENGRAM_PAYLOAD_INIT, ENGRAM_SCALES_INIT, ENGRAM_STORAGE,
+    add_engram_arguments, engram_projection_codegen, validate_engram_group,
+    ENGRAM_K, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
     engram, zero_engram_window_sources,
 )
 from utils import paged_slots, window_metadata
@@ -577,8 +579,8 @@ def prefill_fwd(
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
-    engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
-    engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT], pl.FP8E8M0],
+    engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
     embedding_ids: pl.Tensor[[CAPACITY], pl.INT64],
     initial_pre: pl.Tensor[[CAPACITY, HC_MULT], pl.FP32],
@@ -1153,8 +1155,8 @@ def l2_prefill_fwd(
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
-    engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
-    engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT], pl.FP8E8M0],
+    engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
     embedding_ids: pl.Tensor[[CAPACITY], pl.INT64],
     initial_pre: pl.Tensor[[CAPACITY, HC_MULT], pl.FP32],
@@ -1294,10 +1296,8 @@ def l2_prefill_fwd(
 def l3_prefill_fwd(
     embedding: pl.Tensor[[RANKS, CAPACITY, D], pl.BF16],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
-    engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
-    engram_wkv_scale: pl.Tensor[[RANKS, 2 * (ENGRAM_K // 32), KV_OUT], pl.FP8E8M0],
+    engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    engram_wkv_scale: pl.Tensor[[RANKS, 2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[RANKS, 2, HC_MULT, D], pl.FP32],
     embedding_ids: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
     initial_pre: pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32],
@@ -1402,6 +1402,14 @@ def l3_prefill_fwd(
     c1a_index_block_table.bind_dynamic(1, B_DYN)
     c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
     query_start_loc.bind_dynamic(2, Q_START_DYN)
+    engram_payload_buffer = pld.alloc_window_buffer(
+        [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
+        memory_source=ENGRAM_STORAGE, init=ENGRAM_PAYLOAD_INIT,
+    )
+    engram_scales_buffer = pld.alloc_window_buffer(
+        [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8,
+        memory_source=ENGRAM_STORAGE, init=ENGRAM_SCALES_INIT,
+    )
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     attention_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
     attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
@@ -1412,6 +1420,8 @@ def l3_prefill_fwd(
     head_logits_buffer = pld.alloc_window_buffer([16, VOCAB], dtype=pl.BF16)
     head_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
+        engram_payload = pld.window(engram_payload_buffer, [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8)
+        engram_scales = pld.window(engram_scales_buffer, [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         attention_window = pld.window(attention_window_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
         attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
@@ -1469,8 +1479,8 @@ def l2_prefill_fwd_dspark(
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
-    engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
-    engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT], pl.FP8E8M0],
+    engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
     embedding_ids: pl.Tensor[[CAPACITY], pl.INT64],
     initial_pre: pl.Tensor[[CAPACITY, HC_MULT], pl.FP32],
@@ -1627,10 +1637,8 @@ def l2_prefill_fwd_dspark(
 def l3_prefill_fwd_dspark(
     embedding: pl.Tensor[[RANKS, CAPACITY, D], pl.BF16],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
-    engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, KV_OUT], pl.FP8E4M3FN],
-    engram_wkv_scale: pl.Tensor[[RANKS, 2 * (ENGRAM_K // 32), KV_OUT], pl.FP8E8M0],
+    engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    engram_wkv_scale: pl.Tensor[[RANKS, 2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[RANKS, 2, HC_MULT, D], pl.FP32],
     embedding_ids: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
     initial_pre: pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32],
@@ -1748,6 +1756,14 @@ def l3_prefill_fwd_dspark(
     c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
     query_start_loc.bind_dynamic(2, Q_START_DYN)
     draft_window_cache.bind_dynamic(2, ORI_BLOCKS_DYN)
+    engram_payload_buffer = pld.alloc_window_buffer(
+        [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
+        memory_source=ENGRAM_STORAGE, init=ENGRAM_PAYLOAD_INIT,
+    )
+    engram_scales_buffer = pld.alloc_window_buffer(
+        [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8,
+        memory_source=ENGRAM_STORAGE, init=ENGRAM_SCALES_INIT,
+    )
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     attention_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
     attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
@@ -1758,6 +1774,8 @@ def l3_prefill_fwd_dspark(
     head_logits_buffer = pld.alloc_window_buffer([16, VOCAB], dtype=pl.BF16)
     head_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
+        engram_payload = pld.window(engram_payload_buffer, [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8)
+        engram_scales = pld.window(engram_scales_buffer, [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         attention_window = pld.window(attention_window_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
         attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
@@ -1883,10 +1901,8 @@ def l3_generation_head(
         )
 
 
-# Engram windows are bound by the distributed runtime, outside the golden spec list.
-_ENGRAM_WINDOWS = ("engram_scales", "engram_payload")
-PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd.param_names if name not in _ENGRAM_WINDOWS)
-DSPARK_PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd_dspark.param_names if name not in _ENGRAM_WINDOWS)
+PREFILL_TENSORS = l3_prefill_fwd.param_names
+DSPARK_PREFILL_TENSORS = l3_prefill_fwd_dspark.param_names
 
 
 def forward_weight_layouts(local_experts: int, *, layers: int):
@@ -1904,8 +1920,8 @@ def forward_weight_layouts(local_experts: int, *, layers: int):
     index_width = M.index_n_heads * M.index_head_dim
     c2a_sources = sum(M.compress_ratios[source] == 2 for source in M.kv_source_layer_ids)
     return {
-        "engram_wkv": ((2, ENGRAM_K, KV_OUT), torch.float8_e4m3fn),
-        "engram_wkv_scale": ((2 * (ENGRAM_K // 32), KV_OUT), torch.float8_e8m0fnu),
+        "engram_wkv": ((2, ENGRAM_K, ENGRAM_WEIGHT_N), torch.float8_e4m3fn),
+        "engram_wkv_scale": ((2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N), torch.float8_e8m0fnu),
         "engram_weight": ((2, M.hc_mult, d), torch.float32),
         "hc_attn_fn": ((layers * M.mix_hc, M.hc_dim), torch.float32),
         "hc_attn_scale": ((layers * 3,), torch.float32),
@@ -2393,7 +2409,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-seq-len", type=int, help="reserved history length per request, shared by all chunks")
     parser.add_argument("--moe-tokens", type=int, default=MOE_TOKENS)
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(RANKS)))
-    parser.add_argument("--engram-table-rows", type=int, default=ENGRAM_ROWS)
+    add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir")
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
@@ -2401,6 +2417,7 @@ if __name__ == "__main__":
     parser.add_argument("--enable-scope-stats", action="store_true")
     parser.add_argument("--log-level", default=None)
     args = parser.parse_args()
+    validate_engram_group(parser, RANKS)
     if args.execution_mode:
         parser.error("this forward entry requires hardware; --sim is unsupported")
     requested_layout = (args.lm_head_tp, args.ep, args.dp, args.experts_per_rank, args.capacity)
@@ -2422,10 +2439,13 @@ if __name__ == "__main__":
         ring_heap=(SMOKE_RING_HEAP_BYTES,) * 4, ring_dep_pool=131072,
         distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
     )
-    with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
+    with (
+        engram_projection_codegen(),
+        zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources,
+    ):
         result = run(
             a5_default_runtime="host_build_graph",
-            fn=l3_prefill_fwd_dspark,
+            fn=l3_prefill_fwd_dspark if args.runtime_dir else l3_prefill_fwd_dspark.specialize(),
             specs=specs,
             golden_fn=None,
             config=config,
