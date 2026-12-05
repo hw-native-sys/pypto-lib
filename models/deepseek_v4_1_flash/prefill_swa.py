@@ -68,10 +68,10 @@ def prefill_swa(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Query indices.
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
@@ -165,10 +165,10 @@ def l2_prefill_swa(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Query indices.
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
@@ -238,10 +238,10 @@ def l3_prefill_swa(
     wkv_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 32, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[RANKS_DYN, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Query indices.
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
@@ -268,13 +268,12 @@ def l3_prefill_swa(
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        rank_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
         l2_prefill_swa(
             previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], w_attn_norm[rank],
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
-            wo_a[rank], wo_a_scale[rank], wo_b[rank], rank_wo_b_scale,
+            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank], window_cache[rank],
             kv_hidden[rank], output[rank], next_residual[rank], next_post_mix[rank], next_residual_mix[rank], next_pre_mix[rank],
@@ -298,10 +297,10 @@ def prefill_swa_cp(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Local Q metadata.
     q_rope_cos: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -434,10 +433,10 @@ def l2_prefill_swa_cp(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Local Q metadata.
     q_rope_cos: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -525,10 +524,10 @@ def l3_prefill_swa_cp(
     wkv_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 32, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[RANKS_DYN, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Local Q metadata.
     q_rope_cos: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     q_rope_sin: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -568,13 +567,12 @@ def l3_prefill_swa_cp(
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        rank_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
         l2_prefill_swa_cp(
             previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], w_attn_norm[rank],
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
-            wo_a[rank], wo_a_scale[rank], wo_b[rank], rank_wo_b_scale,
+            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             q_rope_cos[rank], q_rope_sin[rank],
             history_slots[rank], main_slots[rank], main_map[rank],
             q_window_indices[rank], q_token_count[rank],
@@ -596,7 +594,7 @@ def build_swa_specs(args, entry):
     from hc import make_hc_inputs
     from quant import (
         pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache,
-        quantize_mxfp8_cache, quantize_mxfp8_upward_reference, quantize_grouped_mxfp8_weight,
+        quantize_mxfp8_cache, quantize_mxfp8_upward_reference, quantize_o_projection_weight,
     )
     from utils import (
         prefill_head_tail_rows, prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages,
@@ -639,11 +637,10 @@ def build_swa_specs(args, entry):
                 qa, qas = weight(D, Q_LORA)
                 qb, qbs = weight(Q_LORA, LOCAL_H * HEAD_DIM)
                 kv, kvs = weight(D, HEAD_DIM)
-                ob, obs = weight(LOCAL_O_WIDTH, D)
+                ob, obs = quantize_o_projection_weight(rand(D, LOCAL_O_WIDTH) / math.sqrt(LOCAL_O_WIDTH))
                 qa = pack_fp8_nz(qa)
                 qb = pack_fp8_nz(qb)
                 kv = pack_fp8_nz(kv)
-                ob = pack_fp8_nz(ob)
                 inputs = dict(
                     wq_a=qa, wq_a_scale=qas, q_norm_weight=(rand(Q_LORA) * 0.1 + 1).to(torch.bfloat16),
                     wq_b=qb, wq_b_scale=qbs,
@@ -652,7 +649,7 @@ def build_swa_specs(args, entry):
                     wo_b=ob, wo_b_scale=obs,
                 )
                 wo_a = (rand(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN) / math.sqrt(O_GROUP_IN)).to(torch.bfloat16)
-                inputs['wo_a'], inputs['wo_a_scale'] = quantize_grouped_mxfp8_weight(wo_a)
+                inputs['wo_a'], inputs['wo_a_scale'] = quantize_o_projection_weight(wo_a)
                 gen = torch.Generator().manual_seed(seed + 1000)
                 input_lengths = torch.tensor(lengths, dtype=torch.int64)
                 prefixes = torch.tensor(starts[dp_rank], dtype=torch.int64)
@@ -738,10 +735,10 @@ def build_swa_specs(args, entry):
         TensorSpec("wkv_scale", [ranks, D // 32, HEAD_DIM], mx),
         TensorSpec("wkv_norm", [ranks, HEAD_DIM], bf),
         TensorSpec("attn_sink", [ranks, LOCAL_H], torch.float32),
-        TensorSpec("wo_a", [ranks, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], fp),
-        TensorSpec("wo_a_scale", [ranks, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], mx),
-        TensorSpec("wo_b", [ranks, LOCAL_O_WIDTH, D], fp),
-        TensorSpec("wo_b_scale", [ranks, LOCAL_O_WIDTH // 32, D], mx),
+        TensorSpec("wo_a", [ranks, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], fp),
+        TensorSpec("wo_a_scale", [ranks, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], torch.int16),
+        TensorSpec("wo_b", [ranks, D, LOCAL_O_WIDTH], fp),
+        TensorSpec("wo_b_scale", [ranks, LOCAL_O_WIDTH // 64, D], torch.int16),
         TensorSpec("q_rope_cos", [ranks, local_tokens, ROPE_DIM // 2], torch.float32),
         TensorSpec("q_rope_sin", [ranks, local_tokens, ROPE_DIM // 2], torch.float32),
         TensorSpec("history_slots", [ranks, history_capacity], torch.int32),

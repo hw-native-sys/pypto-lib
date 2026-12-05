@@ -24,10 +24,7 @@ from decode_indexer import (
     publish_index_rows, project_index_key,
 )
 from flashmla import decode_mla
-from o_proj import (
-    DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_PROJ_MAX_WORKERS,
-    o_proj_a_mxfp8, o_proj_b_mxfp8,
-)
+from o_proj import mx_o_projection
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
@@ -65,10 +62,10 @@ def decode_c1a_full(
     wqkv: pl.Tensor[[NATIVE_INDEXED_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
@@ -138,17 +135,13 @@ def decode_c1a_full(
         num_tokens, True, False,
     )
 
-    output_rows = pl.tensor.dim(output, 0)
-    padded_rows = (output_rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
     attn_payload, attn_scales = decode_mla(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
     )
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        attn_payload, attn_scales, wo_a, wo_a_scale, output_rows, num_tokens, padded_rows,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
+    mx_o_projection(
+        attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
-    o_proj_b_mxfp8(oa_payload, oa_scales, wo_b, wo_b_scale, output, DECODE_O_M_TILE)
     return output
 
 
@@ -166,10 +159,10 @@ def l2_decode_c1a_full(
     wqkv: pl.Tensor[[NATIVE_INDEXED_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
@@ -247,10 +240,10 @@ def l3_decode_c1a_full(
     wqkv: pl.Tensor[[NATIVE_INDEXED_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
@@ -294,12 +287,10 @@ def l3_decode_c1a_full(
     index_block_table.bind_dynamic(0, B_DYN)
     index_block_table.bind_dynamic(1, TABLE_DYN)
     pool_block_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
-    # MX_B_NN scale views.
-    wo_b_scale_r: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale
     l2_decode_c1a_full(
         previous, residual, prev_post_mix, prev_residual_mix, pre_mix, hc_attn_fn, hc_attn_scale,
         hc_attn_base, attn_norm_weight, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b,
-        wo_b_scale_r, rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices,
+        wo_b_scale, rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices,
         request_ids, compressed_lens, index_block_table, compressed_rope_cos, compressed_rope_sin, compressor_wkv,
         compressor_norm_weight, compressed_slots, index_wk, index_norm_weight,
         index_weights_proj, window_cache, compressed_cache, index_cache, index_cache_scale,
@@ -460,13 +451,13 @@ def build_c1a_specs(
     from functools import partial
     from golden import ScalarSpec, TensorSpec
     from decode_indexer import index_pool_block_capacity
-    from quant import generate_quantized_cache, quantize_grouped_mxfp8_weight, quantize_mxfp4_cache, quantize_mxfp8_cache
+    from quant import generate_quantized_cache, quantize_o_projection_weight, quantize_mxfp4_cache, quantize_mxfp8_cache
     from utils import compact_window_table, packed_query_lengths
     from rope_tables import precompute_rope_tables
     import math
 
     TOKENS, PAGES, REQUESTS = tokens, pages, requests
-    from quant import pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale
+    from quant import pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_o_projection_weight
 
     cache_pages = PAGES * REQUESTS if start_pos is not None else PAGES
     torch.manual_seed(seed)
@@ -481,18 +472,21 @@ def build_c1a_specs(
         "wo_b": (LOCAL_O_WIDTH, D),
     }
     for name, (k, n) in shapes.items():
-        values[name] = torch.randn(k, n).to(torch.float8_e4m3fn)
-        if name in ("wq_a", "wq_b", "wkv", "wo_b"):
-            values[name] = pack_fp8_nz(values[name])
         exponent = round(127 - math.log2(k) / 2)
-        weight_scale_codes = torch.full((k // 32, n), exponent, dtype=torch.uint8)
-        values[name + "_scale"] = pack_mx_b_scale(weight_scale_codes).view(torch.float8_e8m0fnu)
+        if name == "wo_b":
+            values[name], values[name + "_scale"] = pack_o_projection_weight(
+                torch.randn(k, n).T.to(torch.float8_e4m3fn), torch.full((n, k // 32), exponent, dtype=torch.uint8)
+            )
+        else:
+            values[name] = pack_fp8_nz(torch.randn(k, n).to(torch.float8_e4m3fn))
+            codes = torch.full((k // 32, n), exponent, dtype=torch.uint8)
+            values[name + "_scale"] = pack_mx_b_scale(codes).view(torch.float8_e8m0fnu)
     values["x"] = torch.randn(TOKENS, D, dtype=torch.bfloat16)
     values["q_norm_weight"] = torch.ones(Q_LORA, dtype=torch.bfloat16)
     values["kv_norm_weight"] = torch.ones(HEAD_DIM, dtype=torch.bfloat16)
     values["attn_sink"] = torch.randn(LOCAL_H)
     values["wo_a"] = (torch.randn(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN) / math.sqrt(O_GROUP_IN)).to(torch.bfloat16)
-    values["wo_a"], values["wo_a_scale"] = quantize_grouped_mxfp8_weight(values["wo_a"])
+    values["wo_a"], values["wo_a_scale"] = quantize_o_projection_weight(values["wo_a"])
     positions = torch.arange(PAGES * 128 - 1, PAGES * 128 - TOKENS - 1, -1)
     if start_pos is not None:
         positions = torch.cat([torch.arange(pos, pos + length) for pos, length in zip(start_pos, lengths)])

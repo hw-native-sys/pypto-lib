@@ -37,6 +37,13 @@ from shared compressed KV caches. Layer numbers are zero-based.
 Projection weights use MXFP8 and routed expert weights use MXFP4. Sliding-window
 KV uses FP8 and compressed KV uses FP4.
 
+The shared [output projection](../../../models/deepseek_v4_1_flash/o_proj.py)
+consumes the attention payload and paired scales directly and writes the plain
+BF16 `attention_output` that MegaMHC consumes. Store O-A and O-B weights as
+contiguous E4M3 `[8, 1024, 4096]` and `[5120, 8192]` tensors, respectively.
+Their scales are contiguous INT16 pairs in `[8, 64, 1024]` and `[128, 5120]`
+order, with the lower K group in the low byte.
+
 ## Prefill and decode
 
 [Prefill](../../../models/deepseek_v4_1_flash/prefill_fwd.py) builds the KV caches
