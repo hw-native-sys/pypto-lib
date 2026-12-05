@@ -299,9 +299,15 @@ def pack_projected_index_query(
     output: pl.Tensor, output_scale: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
 ):
     """Apply index RoPE and MXFP4 quantization to the appended BF16 Q_B."""
-    with pl.spmd(INDEX_H, name_hint="index_q_rope_fp4"):
-        head = pl.tile.get_block_idx()
-        for row in pl.range(0, num_tokens, PROJECTED_INDEX_Q_TILE):
+    row_tiles = (num_tokens + PROJECTED_INDEX_Q_TILE - 1) // PROJECTED_INDEX_Q_TILE
+    tiles = row_tiles * INDEX_H
+    # Leave vector workers available for the concurrent index key publication.
+    available = pl.system.available_aiv_count()
+    workers = pl.max(1, pl.min(tiles, available - available // 4))
+    with pl.spmd(workers, name_hint="index_q_rope_fp4"):
+        for tile in pl.range(pl.tile.get_block_idx(), tiles, pl.tile.get_block_num()):
+            head = tile % INDEX_H
+            row = tile // INDEX_H * PROJECTED_INDEX_Q_TILE
             rows = pl.min(PROJECTED_INDEX_Q_TILE, num_tokens - row)
             cos_rows = pl.tile.load(cosine, [row, 0], [PROJECTED_INDEX_Q_TILE + 1, 32], valid_shape=[rows, 32])
             sin_rows = pl.tile.load(sine, [row, 0], [PROJECTED_INDEX_Q_TILE + 1, 32], valid_shape=[rows, 32])
