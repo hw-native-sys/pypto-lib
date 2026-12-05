@@ -80,10 +80,10 @@ def l2_decode_layer(
     wqkv: pl.Tensor[[WQKV_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[T_DYN, ROPE_DIM], pl.FP32],
@@ -325,10 +325,10 @@ def l3_decode_layer(
     wqkv: pl.Tensor[[EP_SIZE, WQKV_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[EP_SIZE, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[EP_SIZE, LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[EP_SIZE, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[EP_SIZE, LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[EP_SIZE, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[EP_SIZE, LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM], pl.FP32],
@@ -409,7 +409,6 @@ def l3_decode_layer(
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        wo_b_scale_rank: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
         routed_w1_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w1_scale[rank]
         routed_w2_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN] = routed_w2_scale[rank]
         routed_w3_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w3_scale[rank]
@@ -423,7 +422,7 @@ def l3_decode_layer(
             wqkv[rank],
             kv_norm_weight[rank],
             attn_sink[rank],
-            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale_rank,
+            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             rope_cos[rank], rope_sin[rank], qkv_rope_table[rank], qkv_positions[rank],
             window_slots[rank], window_indices[rank],
             request_ids[rank], token_to_req_indices[rank],
@@ -466,7 +465,7 @@ from typing import Any, Mapping
 from quant import (
     decode_e8m0, pack_mx_b_scale, unpack_mx_b_scale,
     quantize_mxfp4_cache, quantize_mxfp8_cache, dequantize_mxfp4_cache,
-    quantize_mxfp4_weight, quantize_grouped_mxfp8_weight,
+    quantize_mxfp4_weight, quantize_o_projection_weight,
     pack_quantized_cache, unpack_quantized_cache,
 )
 from config import DECODE_BATCH, DECODE_MAX_TOKENS
@@ -949,11 +948,11 @@ def _attention_values() -> dict[str, torch.Tensor | None]:
     wq_a, wq_a_scale = _mxfp8_weight(64, 64)
     wq_b, wq_b_scale = _mxfp8_weight(64, 128)
     wkv, wkv_scale = _mxfp8_weight(64, 64)
-    wo_b, wo_b_scale = _mxfp8_weight(64, 64)
+    wo_b = torch.randn(64, 64).clamp(-448, 448).to(torch.float8_e4m3fn)
+    wo_b_scale = torch.full((1, 64), 0x7F7F, dtype=torch.int16)
     wq_a = pack_fp8_nz(wq_a)
     wq_b = pack_fp8_nz(wq_b)
     wkv = pack_fp8_nz(wkv)
-    wo_b = pack_fp8_nz(wo_b)
     index_wq_b, index_wq_b_scale = _mxfp8_weight(64, 16 * 32)
     index_wq_b = pack_fp8_nz(index_wq_b)
     window_cache, window_cache_scale = quantize_mxfp8_cache(torch.zeros(1, 128, 1, 64))
@@ -1010,7 +1009,7 @@ def _attention_values() -> dict[str, torch.Tensor | None]:
         "index_wq_b_scale": index_wq_b_scale,
         "index_weights_proj": pack_bf16_nz(torch.randn(64, 16, dtype=torch.bfloat16)),
     }
-    values["wo_a"], values["wo_a_scale"] = quantize_grouped_mxfp8_weight(values["wo_a"])
+    values["wo_a"], values["wo_a_scale"] = quantize_o_projection_weight(values["wo_a"])
     return values
 
 

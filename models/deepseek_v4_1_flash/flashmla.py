@@ -20,10 +20,7 @@ from config import (
     CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, FLASH, ORI_BLOCKS_DYN, T_DYN,
     WINDOW_CACHE_BYTES,
 )
-from o_proj import (
-    HC_ROW_TILE, PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
-    _o_b_hc_prefill, o_proj_a_mxfp8,
-)
+from o_proj import mx_o_projection
 from quant import MX_GROUP
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
@@ -153,23 +150,11 @@ def prefill_attention_projection(
     wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
     output: pl.Tensor, active: pl.Scalar[pl.INT32],
 ):
-    padded = (active + 31) // 32 * 32
     payload = pl.create_tensor([pl.max(1, active), WIDTH], dtype=pl.FP8E4M3FN)
     scale_rows = pl.max(16, (active + 15) // 16 * 16)
     scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
     prefill_mla(q, indices, kv, sink, cos, sin, payload, scales, active)
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        payload, scales, wa, sa, active, active, padded,
-        PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    tasks = ((active + PREFILL_O_M_TILE - 1) // PREFILL_O_M_TILE) * (D // O_B_N_TILE)
-    workers = pl.max(1, pl.min(tasks, pl.min(O_PROJ_MAX_WORKERS, pl.system.available_cluster_count())))
-    return _o_b_hc_prefill(
-        oa_payload, wb, oa_scales, sb, output, output, output, output,
-        active, workers, PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, HC_ROW_TILE, 2 * O_B_K_TILE,
-        auto_vf_sync=False, l1_banks=2, weight_cache=pl.CachePolicy.DEFAULT,
-        residual_cache=pl.CachePolicy.DEFAULT, fuse_hc=False, task_name="proj_o_b",
-    )
+    return mx_o_projection(payload, scales, wa, sa, wb, sb, output, active, prefill=True)
 
 
 @pl.jit(auto_scope=False)

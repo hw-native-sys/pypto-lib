@@ -566,3 +566,28 @@ def packed_cache_compare(payload_compare, scale_compare, *, fp4: bool):
         scale_ok, scale_detail = scale_compare(actual_scale.to(torch.bfloat16), expected_scale.to(torch.bfloat16), **kwargs)
         return payload_ok and scale_ok, "\n".join(filter(None, (payload_detail, scale_detail)))
     return compare
+
+
+def pack_o_projection_weight(weight_nt: torch.Tensor, codes_nt: torch.Tensor):
+    """Bind E4M3 [..., N, K] with checkpoint bytes or already packed K-major INT16 pairs."""
+    if weight_nt.ndim < 2 or weight_nt.dtype != torch.float8_e4m3fn or weight_nt.shape[-1] % 64:
+        raise ValueError("expected an E4M3 [..., N, K] weight with K divisible by 64")
+    *leading, n, k = weight_nt.shape
+    if codes_nt.dtype == torch.int16:
+        if codes_nt.shape != (*leading, k // 64, n):
+            raise ValueError("expected K-major scale pairs in [..., K/64, N] order")
+        return weight_nt.contiguous(), codes_nt.contiguous()
+    if codes_nt.dtype not in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)):
+        raise ValueError("expected byte-sized MX32 scale codes or packed INT16 pairs")
+    if codes_nt.shape != (*leading, n, k // 32):
+        raise ValueError("expected one scale byte per 32 consecutive K elements")
+    codes = codes_nt.contiguous()
+    if codes.storage_offset() % 2:
+        codes = codes.clone()
+    pairs = codes.view(torch.int16)
+    return weight_nt.contiguous(), pairs.transpose(-2, -1).contiguous()
+
+
+def quantize_o_projection_weight(weight: torch.Tensor):
+    """Quantize an unblocked O weight directly to NT payload and K-major scale pairs."""
+    return pack_o_projection_weight(*quantize_mxfp8_upward_reference(weight))

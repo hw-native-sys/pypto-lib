@@ -123,10 +123,10 @@ def prefill_c1a_full(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     w_compressor_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
@@ -283,10 +283,10 @@ def l2_prefill_c1a_full(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     w_compressor_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
@@ -400,10 +400,10 @@ def l3_prefill_c1a_full(
     wkv_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 32, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[RANKS_DYN, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.BF16],
     w_compressor_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
@@ -461,7 +461,6 @@ def l3_prefill_c1a_full(
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        rank_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
         rank_w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ] = w_compressor_kv[rank]
         rank_w_index_k: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ] = w_index_k[rank]
         rank_w_index_q: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN, pl.NZ] = w_index_q[rank]
@@ -472,7 +471,7 @@ def l3_prefill_c1a_full(
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], w_attn_norm[rank],
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
-            wo_a[rank], wo_a_scale[rank], wo_b[rank], rank_wo_b_scale,
+            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             rank_w_compressor_kv, w_compressor_norm[rank],
             rank_w_index_k, w_index_norm[rank],
             rank_w_index_q, rank_w_index_q_scale, rank_w_index_score,
@@ -507,10 +506,10 @@ def prefill_c1a_full_cp(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     w_compressor_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
@@ -712,10 +711,10 @@ def l2_prefill_c1a_full_cp(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     w_compressor_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
@@ -846,10 +845,10 @@ def l3_prefill_c1a_full_cp(
     wkv_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 32, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[RANKS_DYN, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.BF16],
     w_compressor_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
@@ -918,7 +917,6 @@ def l3_prefill_c1a_full_cp(
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        rank_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
         rank_w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ] = w_compressor_kv[rank]
         rank_w_index_k: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ] = w_index_k[rank]
         rank_w_index_q: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN, pl.NZ] = w_index_q[rank]
@@ -929,7 +927,7 @@ def l3_prefill_c1a_full_cp(
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], w_attn_norm[rank],
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
-            wo_a[rank], wo_a_scale[rank], wo_b[rank], rank_wo_b_scale,
+            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             rank_w_compressor_kv, w_compressor_norm[rank],
             rank_w_index_k, w_index_norm[rank],
             rank_w_index_q, rank_w_index_q_scale, rank_w_index_score,
@@ -1083,7 +1081,7 @@ def build_c1a_specs(args, entry, *, mode="full"):
     import math
 
     from golden import ScalarSpec, TensorSpec
-    from quant import quantize_grouped_mxfp8_weight, quantize_mxfp8_cache, quantize_mxfp8_upward_reference
+    from quant import quantize_o_projection_weight, quantize_mxfp8_cache, quantize_mxfp8_upward_reference
     from utils import packed_query_lengths, window_metadata
 
     if mode not in ("full", "reindex", "reuse"):
@@ -1133,11 +1131,10 @@ def build_c1a_specs(args, entry, *, mode="full"):
                 qa, qas = weight(D, Q_LORA)
                 qb, qbs = weight(Q_LORA, LOCAL_H * HEAD_DIM)
                 kv, kvs = weight(D, HEAD_DIM)
-                ob, obs = weight(LOCAL_O_WIDTH, D)
+                ob, obs = quantize_o_projection_weight(rand(D, LOCAL_O_WIDTH) / math.sqrt(LOCAL_O_WIDTH))
                 qa = pack_fp8_nz(qa)
                 qb = pack_fp8_nz(qb)
                 kv = pack_fp8_nz(kv)
-                ob = pack_fp8_nz(ob)
                 inputs = dict(
                     wq_a=qa, wq_a_scale=qas, q_norm_weight=(rand(Q_LORA) * 0.1 + 1).to(torch.bfloat16),
                     wq_b=qb, wq_b_scale=qbs,
@@ -1145,7 +1142,7 @@ def build_c1a_specs(args, entry, *, mode="full"):
                     attn_sink=rand(LOCAL_H) * 2,
                 )
                 wo_a = (rand(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN) / math.sqrt(O_GROUP_IN)).to(torch.bfloat16)
-                inputs["wo_a"], inputs["wo_a_scale"] = quantize_grouped_mxfp8_weight(wo_a)
+                inputs["wo_a"], inputs["wo_a_scale"] = quantize_o_projection_weight(wo_a)
                 inputs.update(wo_b=ob, wo_b_scale=obs)
                 gen = torch.Generator().manual_seed(seed + 1000)
                 input_lengths = torch.tensor(packed_query_lengths(tokens, input_requests, query_lens), dtype=torch.int64)
@@ -1306,10 +1303,10 @@ def build_c1a_specs(args, entry, *, mode="full"):
         TensorSpec("wkv_scale", [ranks, D // 32, HEAD_DIM], mx),
         TensorSpec("wkv_norm", [ranks, HEAD_DIM], bf),
         TensorSpec("attn_sink", [ranks, LOCAL_H], torch.float32),
-        TensorSpec("wo_a", [ranks, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], fp),
-        TensorSpec("wo_a_scale", [ranks, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], mx),
-        TensorSpec("wo_b", [ranks, LOCAL_O_WIDTH, D], fp),
-        TensorSpec("wo_b_scale", [ranks, LOCAL_O_WIDTH // 32, D], mx),
+        TensorSpec("wo_a", [ranks, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], fp),
+        TensorSpec("wo_a_scale", [ranks, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], torch.int16),
+        TensorSpec("wo_b", [ranks, D, LOCAL_O_WIDTH], fp),
+        TensorSpec("wo_b_scale", [ranks, LOCAL_O_WIDTH // 64, D], torch.int16),
         TensorSpec("w_compressor_kv", [ranks, D, HEAD_DIM], bf),
         TensorSpec("w_compressor_norm", [ranks, HEAD_DIM], bf),
         TensorSpec("w_index_k", [ranks, HEAD_DIM, INDEX_DIM], bf),
