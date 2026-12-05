@@ -38,8 +38,9 @@ from config import (
     PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES, MOE_TOKENS,
 )
 from prefill_c1a_reuse import (
-    l2_prefill_c1a_reuse, l2_prefill_c1a_reuse_cp, l3_prefill_c1a_reuse, l3_prefill_c1a_reuse_cp,
+    l2_prefill_c1a_reuse_packed, l2_prefill_c1a_reuse_cp_packed, l3_prefill_c1a_reuse, l3_prefill_c1a_reuse_cp,
 )
+from prefill_c1a_reuse import packed_attention_specs, golden_packed_attention
 from prefill_c2a_full import build_c2a_specs
 from prefill_c2a_full import golden_c2a_prefill
 from prefill_moe import (
@@ -138,14 +139,12 @@ def l3_prefill_layer(
     hc_attn_base: pl.Tensor[[RANKS_DYN, MIX_HC], pl.FP32],
     w_attn_norm: pl.Tensor[[RANKS_DYN, D], pl.BF16],
     # Q projection weights.
-    wq_a: pl.Tensor[[RANKS_DYN, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[RANKS_DYN, D // 32, Q_LORA], pl.FP8E8M0],
+    wqkv_a: pl.Tensor[[RANKS_DYN, D, Q_LORA + HEAD_DIM], pl.FP8E4M3FN],
+    wqkv_a_scale: pl.Tensor[[RANKS_DYN, D // 32, Q_LORA + HEAD_DIM], pl.FP8E8M0],
     wq_norm: pl.Tensor[[RANKS_DYN, Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS_DYN, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[RANKS_DYN, Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
     # KV projection weights and attention sink.
-    wkv: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[RANKS_DYN, D // 32, HEAD_DIM], pl.FP8E8M0],
     wkv_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],
     # Output projection weights.
@@ -205,14 +204,13 @@ def l3_prefill_layer(
 
 
     for rank in pl.range(pld.world_size()):
-        rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
+        rank_wqkv_a_scale: pl.Tensor[[D // 32, Q_LORA + HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wqkv_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
-        rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        l2_prefill_c1a_reuse(
+        l2_prefill_c1a_reuse_packed(
             previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], w_attn_norm[rank],
-            wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
-            wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
+            wqkv_a[rank], rank_wqkv_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
+            wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
             q_compressed_indices[rank],
@@ -263,14 +261,12 @@ def l3_prefill_layer_cp(
     hc_attn_base: pl.Tensor[[RANKS_DYN, MIX_HC], pl.FP32],
     w_attn_norm: pl.Tensor[[RANKS_DYN, D], pl.BF16],
     # Q projection weights.
-    wq_a: pl.Tensor[[RANKS_DYN, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[RANKS_DYN, D // 32, Q_LORA], pl.FP8E8M0],
+    wqkv_a: pl.Tensor[[RANKS_DYN, D, Q_LORA + HEAD_DIM], pl.FP8E4M3FN],
+    wqkv_a_scale: pl.Tensor[[RANKS_DYN, D // 32, Q_LORA + HEAD_DIM], pl.FP8E8M0],
     wq_norm: pl.Tensor[[RANKS_DYN, Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS_DYN, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[RANKS_DYN, Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
     # KV projection weights and attention sink.
-    wkv: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[RANKS_DYN, D // 32, HEAD_DIM], pl.FP8E8M0],
     wkv_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],
     # Output projection weights.
@@ -315,7 +311,7 @@ def l3_prefill_layer_cp(
     shared_w3_scale: pl.Tensor[[RANKS_DYN, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
     window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Outputs.
-    kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
+    local_kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, D], pl.BF16]],
     attn_output: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, D], pl.BF16]],
     attn_residual: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.BF16]],
     attn_post_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, 1], pl.FP32]],
@@ -341,14 +337,13 @@ def l3_prefill_layer_cp(
     for rank in pl.range(pld.world_size()):
         cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
         cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
-        rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
+        rank_wqkv_a_scale: pl.Tensor[[D // 32, Q_LORA + HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wqkv_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
-        rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        l2_prefill_c1a_reuse_cp(
+        l2_prefill_c1a_reuse_cp_packed(
             previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], w_attn_norm[rank],
-            wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
-            wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
+            wqkv_a[rank], rank_wqkv_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
+            wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             q_rope_cos[rank], q_rope_sin[rank],
             history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
@@ -356,7 +351,7 @@ def l3_prefill_layer_cp(
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
             compressed_cache[rank],
             cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
-            window_cache[rank], kv_hidden[rank],
+            window_cache[rank], local_kv_hidden[rank],
             attn_output[rank], attn_residual[rank], attn_post_mix[rank], attn_residual_mix[rank], attn_pre_mix[rank],
             device=rank,
         )
@@ -408,7 +403,7 @@ def build_layer_specs(args, entry):
             spec.name = "w_ffn_norm"
         spec.resident = "stacked"
         specs.append(spec)
-    by_name = {spec.name: spec for spec in specs}
+    by_name = packed_attention_specs(specs)
     return [by_name[name] for name in entry.param_names]
 
 
@@ -427,7 +422,7 @@ def golden_layer(tensors):
         next_post_mix=tensors["attn_post_mix"], next_residual_mix=tensors["attn_residual_mix"],
         next_pre_mix=tensors["attn_pre_mix"],
     )
-    golden_prefill_attention_hc(attention, lambda values: golden_c2a_prefill(values, mode="reuse"))
+    golden_prefill_attention_hc(attention, lambda values: golden_packed_attention(values, golden_c2a_prefill))
     golden_lazy_prefill_moe(layer_moe_tensors(tensors, tensors))
 
 
@@ -508,7 +503,7 @@ if __name__ == "__main__":
         a5_default_runtime="host_build_graph",
         fn=entry, specs=build_layer_specs(args, entry), golden_fn=golden_layer,
         compare_fn={
-            "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+            ("local_kv_hidden" if CP_SIZE > 1 else "kv_hidden"): ratio_allclose(atol=1e-4, rtol=1.0 / 128),
             "attn_output": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
             "attn_residual": ratio_allclose(atol=5e-4, rtol=8e-3),
             "attn_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),

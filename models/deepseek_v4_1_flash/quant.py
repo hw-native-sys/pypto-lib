@@ -162,6 +162,71 @@ def unpack_mx_b_scale(scale: torch.Tensor) -> torch.Tensor:
     return logical.contiguous().reshape(*leading, k_groups, output_dim)
 
 
+def pack_qa_window_weights(wq_a, wq_a_scale, wkv, wkv_scale):
+    """Join already physically packed projections per layer/rank (optional leading axes)."""
+    shape = wq_a.shape[:-2]
+    expected = ((5120, 1280), (160, 1280), (5120, 512), (160, 512))
+    for value, tail in zip((wq_a, wq_a_scale, wkv, wkv_scale), expected):
+        if value.shape != (*shape, *tail) or value.device != wq_a.device or value.element_size() != 1:
+            raise ValueError(f"expected {(*shape, *tail)} one-byte packed input on {wq_a.device}, got {value.shape}")
+    if wq_a.dtype != torch.float8_e4m3fn or wkv.dtype != torch.float8_e4m3fn:
+        raise ValueError("packed Q-A and window KV weights must use FP8 E4M3FN")
+    if wq_a_scale.dtype != torch.float8_e8m0fnu or wkv_scale.dtype != torch.float8_e8m0fnu:
+        raise ValueError("packed Q-A and window KV scales must use E8M0")
+
+    def join(q, kv):
+        # NZ has outer N/32 blocks, MX_B_NN has outer N/16 blocks. Join whole
+        # physical blocks at 1280 before restoring the logical [K,N] descriptor.
+        raw = torch.cat([q.reshape(*shape, -1).view(torch.uint8),
+                         kv.reshape(*shape, -1).view(torch.uint8)], dim=-1)
+        return raw.reshape(*shape, q.shape[-2], 1792).view(q.dtype)
+
+    return join(wq_a, wkv), join(wq_a_scale, wkv_scale)
+
+
+def packed_qa_window_specs(inputs):
+    """Build packed weights once from rank-local weights or multi-layer forward banks."""
+    from dataclasses import replace
+
+    specs = {spec.name: spec for spec in inputs}
+    qa, qa_scale, kv, kv_scale = (specs[name] for name in ("wq_a", "wq_a_scale", "wkv", "wkv_scale"))
+    leading = qa.shape[:-2]
+    k, q_width = qa.shape[-2:]
+    width = q_width + kv.shape[-1]
+    joined = {}
+
+    def initialize(index):
+        if index not in joined:
+            weight, scale = pack_qa_window_weights(
+                qa.create_tensor(), qa_scale.create_tensor().reshape(*leading, k // 32, q_width),
+                kv.create_tensor(), kv_scale.create_tensor().reshape(*leading, k // 32, kv.shape[-1]),
+            )
+            joined[0] = weight
+            joined[1] = scale.reshape(*qa_scale.shape[:-1], width)
+        return joined[index]
+
+    for index, source, other, name in ((0, qa, kv, "wqkv_a"), (1, qa_scale, kv_scale, "wqkv_a_scale")):
+        value = source.init_value
+        # The full-forward smoke fixture broadcasts constant weights across a large bank.
+        if not isinstance(value, (int, float)) or not isinstance(other.init_value, (int, float)) or value != other.init_value:
+            value = lambda index=index: initialize(index)
+        specs[name] = replace(source, name=name, shape=[*source.shape[:-1], width], init_value=value)
+    return specs
+
+
+def unpack_qa_window_inputs(tensors):
+    """Expose the two physical blocks to the split-weight Torch reference."""
+    original = dict(tensors)
+    for suffix in ("", "_scale"):
+        packed = tensors["wqkv_a" + suffix]
+        leading = packed.shape[:-2]
+        k = packed.shape[-2]
+        flat = packed.reshape(*leading, -1)
+        original["wq_a" + suffix] = flat[..., :k * 1280].contiguous().reshape(*leading, k, 1280)
+        original["wkv" + suffix] = flat[..., k * 1280:].contiguous().reshape(*leading, k, 512)
+    return original
+
+
 def _nearest_fp4_indices(values: torch.Tensor, *, round_to_even: bool = False) -> torch.Tensor:
     table = FP4_VALUES[:8].to(values.device)
     magnitude = values.abs().unsqueeze(-1)

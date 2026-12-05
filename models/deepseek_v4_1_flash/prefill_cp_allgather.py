@@ -35,6 +35,26 @@ def prefill_cp_gather_rows(
     group_size: pl.constexpr,
 ):
     """Push token shards into global-row receive slots and gather from the local window."""
+    return _prefill_cp_gather_rows(
+        local_hidden, input_window, input_arrived, hidden, group_base,
+        cp_rank, num_tokens, attention_epoch, group_size, D,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_cp_gather_rows(
+    local_hidden: pl.Tensor,
+    input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    input_arrived: pld.DistributedTensor,
+    hidden: pl.Tensor,
+    group_base: pl.Scalar[pl.INT32],
+    cp_rank: pl.Scalar[pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+    attention_epoch: pl.Scalar[pl.INT32],
+    group_size: pl.constexpr,
+    width: pl.constexpr,
+):
+    """Push token shards into global-row receive slots and gather from the local window."""
     local_tokens = pl.tensor.dim(local_hidden, 0)
     tokens = pl.tensor.dim(hidden, 0)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_reuse", allow_early_resolve=False) as reuse_tid:
@@ -49,13 +69,14 @@ def prefill_cp_gather_rows(
         for block in pl.range(worker, (active + GATHER_ROW_TILE - 1) // GATHER_ROW_TILE, 64):
             row = block * GATHER_ROW_TILE
             target_row = cp_rank * local_tokens + row
-            if row + GATHER_ROW_TILE <= active:
-                publish_value = pl.load(local_hidden, [row, 0], [GATHER_ROW_TILE, D])
+            # A statically short shard cannot form a full tile, even in an untaken device branch.
+            if local_tokens >= GATHER_ROW_TILE and row + GATHER_ROW_TILE <= active:
+                publish_value = pl.load(local_hidden, [row, 0], [GATHER_ROW_TILE, width])
                 for peer in pl.range(group_size):
                     pld.tile.remote_store(publish_value, input_window, group_base + peer, [target_row, 0])
             else:
                 for tail in pl.range(row, active):
-                    tail_publish = pl.load(local_hidden, [tail, 0], [1, D])
+                    tail_publish = pl.load(local_hidden, [tail, 0], [1, width])
                     for peer in pl.range(group_size):
                         target_tail = cp_rank * local_tokens + tail
                         pld.tile.remote_store(tail_publish, input_window, group_base + peer, [target_tail, 0])
@@ -75,14 +96,14 @@ def prefill_cp_gather_rows(
         for block in pl.range(worker, (tokens + GATHER_ROW_TILE - 1) // GATHER_ROW_TILE, 64):
             row = block * GATHER_ROW_TILE
             if row + GATHER_ROW_TILE <= num_tokens:
-                value = pld.tile.remote_load(input_window, local_peer, [row, 0], [GATHER_ROW_TILE, D])
+                value = pld.tile.remote_load(input_window, local_peer, [row, 0], [GATHER_ROW_TILE, width])
                 hidden = pl.store(value, [row, 0], hidden)
             else:
                 for tail in pl.range(row, pl.min(row + GATHER_ROW_TILE, tokens)):
                     if tail < num_tokens:
-                        tail_value = pld.tile.remote_load(input_window, local_peer, [tail, 0], [1, D])
+                        tail_value = pld.tile.remote_load(input_window, local_peer, [tail, 0], [1, width])
                     else:
-                        tail_value = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+                        tail_value = pl.tile.full([1, width], dtype=pl.BF16, value=0.0)
                     hidden = pl.store(tail_value, [tail, 0], hidden)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_release", deps=[copy_tid]) as release_tid:
         for peer in pl.range(group_size):
@@ -112,12 +133,32 @@ def prefill_cp_input_allgather(
     group_size: pl.constexpr,
 ):
     """Gather padded rank-major rows and restore the global scheduled token order."""
+    return _prefill_cp_input_allgather(
+        local_hidden, input_window, input_arrived, restore_indices, hidden,
+        group_base, cp_rank, attention_epoch, group_size, D,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_cp_input_allgather(
+    local_hidden: pl.Tensor,
+    input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    input_arrived: pld.DistributedTensor,
+    restore_indices: pl.Tensor,
+    hidden: pl.Tensor,
+    group_base: pl.Scalar[pl.INT32],
+    cp_rank: pl.Scalar[pl.INT32],
+    attention_epoch: pl.Scalar[pl.INT32],
+    group_size: pl.constexpr,
+    width: pl.constexpr,
+):
+    """Gather padded rank-major rows and restore the global scheduled token order."""
     local_rows = pl.tensor.dim(local_hidden, 0)
     gathered_rows = local_rows * group_size
-    rank_hidden = pl.create_tensor([gathered_rows, D], dtype=pl.BF16)
-    rank_hidden, gathered = prefill_cp_gather_rows(
+    rank_hidden = pl.create_tensor([gathered_rows, width], dtype=pl.BF16)
+    rank_hidden, gathered = _prefill_cp_gather_rows(
         local_hidden, input_window, input_arrived, rank_hidden,
-        group_base, cp_rank, gathered_rows, attention_epoch, group_size=group_size,
+        group_base, cp_rank, gathered_rows, attention_epoch, group_size=group_size, width=width,
     )
     rows = pl.tensor.dim(hidden, 0)
     with pl.spmd(32, name_hint="cp_restore_hidden", deps=[gathered]) as restored:
@@ -127,7 +168,7 @@ def prefill_cp_input_allgather(
             if source >= 0:
                 hidden[row:row + 1, :] = rank_hidden[source:source + 1, :]
             else:
-                hidden[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                hidden[row:row + 1, :] = pl.full([1, width], dtype=pl.BF16, value=0.0)
     return hidden, restored
 
 

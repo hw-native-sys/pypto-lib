@@ -25,6 +25,7 @@ import config as C
 _shape_parser = argparse.ArgumentParser(add_help=False)
 _shape_parser.add_argument("--compile-only", action="store_true")
 _shape_parser.add_argument("--runtime-dir")
+_shape_parser.add_argument("--qa-window-weight-layout", choices=("packed", "split"))
 _shape_parser.add_argument("--weight-bank-size", type=int, choices=(1, C.FLASH.num_hidden_layers))
 _shape_parser.add_argument("--ep", type=int, default=2, choices=[2, 4, 8])
 _shape_parser.add_argument("--capacity", type=int, default=128)
@@ -82,6 +83,7 @@ from prefill_c1a_full import (
 from prefill_swa import (
     prefill_swa,
     prefill_swa_cp,
+    prefill_swa_query,
 )
 from o_proj import retire_prefill_signals
 from prefill_c2a_full import (
@@ -91,11 +93,11 @@ from prefill_c2a_full import (
 from prefill_c1a_reindex import (
     prefill_c1a_reindex,
     prefill_c1a_reindex_cp,
+    prefill_reindex_query,
 )
-from prefill_c1a_reuse import (
-    prefill_c1a_reuse,
-    prefill_c1a_reuse_cp,
-)
+from prefill_c1a_reuse import prefill_c1a_reuse_cp, prefill_c1a_reuse_cp_packed, prefill_c1a_reuse_packed
+from qkv_proj_rope import pack_prefill_qa_window, prefill_cp_qkv_window
+from quant import packed_qa_window_specs
 from rmsnorm import rms_norm
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 
@@ -141,16 +143,22 @@ if N_EXPERTS % 16:
     _shape_parser.error("--experts-per-rank must give a total expert count aligned to 16")
 _standalone_smoke = __name__ == "__main__" and not _shape_options.compile_only
 WEIGHT_BANK_SIZE = _shape_options.weight_bank_size
-if WEIGHT_BANK_SIZE is None:
-    if _shape_options.runtime_dir:
-        from utils import forward_replay_weight_shapes
+QA_WEIGHT_LAYOUT = _shape_options.qa_window_weight_layout
+if _shape_options.runtime_dir:
+    from utils import forward_replay_weight_shapes
 
-        weight_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir)
-        if "wq_a" not in weight_shapes or weight_shapes["wq_a"][1] not in (1, N_LAYERS):
-            _shape_parser.error("could not infer the prefill weight-bank size from --runtime-dir")
-        WEIGHT_BANK_SIZE = weight_shapes["wq_a"][1]
-    else:
-        WEIGHT_BANK_SIZE = 1 if _standalone_smoke else N_LAYERS
+    qa_shape = forward_replay_weight_shapes(_shape_options.runtime_dir).get("wq_a", ())
+    if len(qa_shape) != 4 or qa_shape[1] not in (1, N_LAYERS) or qa_shape[-1] not in (Q_LORA, Q_LORA + HEAD_DIM):
+        _shape_parser.error("invalid prefill Q-A weight-bank shape in --runtime-dir")
+    saved_layout = "split" if qa_shape[-1] == Q_LORA else "packed"
+    if WEIGHT_BANK_SIZE not in (None, qa_shape[1]) or QA_WEIGHT_LAYOUT not in (None, saved_layout):
+        _shape_parser.error("Q-A weight-bank options disagree with --runtime-dir")
+    WEIGHT_BANK_SIZE, QA_WEIGHT_LAYOUT = qa_shape[1], saved_layout
+if WEIGHT_BANK_SIZE is None:
+    WEIGHT_BANK_SIZE = 1 if _standalone_smoke else N_LAYERS
+# Serving binds its resident split decode bank. The model driver packs once at weight preparation.
+QA_WEIGHT_LAYOUT = QA_WEIGHT_LAYOUT or ("packed" if __name__ == "__main__" else "split")
+QA_BANK_WIDTH = Q_LORA + HEAD_DIM if QA_WEIGHT_LAYOUT == "packed" else Q_LORA
 REPLAY_STREAMS = HC_MULT + 1
 REPLAY_MIX_WIDTH = HC_MULT * HC_MULT + 2 * HC_MULT
 HC_WINDOW_WIDTH = REPLAY_STREAMS * D + (REPLAY_MIX_WIDTH + 15) // 16 * 16
@@ -162,10 +170,24 @@ DRAFT_CACHE_SENTINEL = 71
 
 
 @pl.jit.inline(auto_scope=False)
+def _use_prepared_weights(
+    qa: pl.Tensor[[D, Q_LORA + HEAD_DIM], pl.FP8E4M3FN],
+    qa_scale: pl.Tensor[[D // MX_GROUP, Q_LORA + HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    kv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN], kv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+):
+    return qa, qa_scale
+
+
+_prefill_projection_weights = pack_prefill_qa_window if QA_BANK_WIDTH == Q_LORA else _use_prepared_weights
+
+
+@pl.jit.inline(auto_scope=False)
 def prefill_attention(
     q_hidden: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
+    qa_bank: pl.Tensor[[D, QA_BANK_WIDTH], pl.FP8E4M3FN],
     wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    qa_scale_bank: pl.Tensor[[D // MX_GROUP, QA_BANK_WIDTH], pl.FP8E8M0, pl.MX_B_NN],
     q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
@@ -228,11 +250,12 @@ def prefill_attention(
     mode: pl.Scalar[pl.INT32],
     c1a_phase: pl.constexpr,
 ):
+    wqkv_a, wqkv_a_scale = _prefill_projection_weights(qa_bank, qa_scale_bank, wkv, wkv_scale)
     if not c1a_phase:
         if mode == 0:
             prefill_swa(
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
+                wqkv_a, wqkv_a_scale, q_norm_weight, wq_b, wq_b_scale,
+                kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
@@ -240,8 +263,8 @@ def prefill_attention(
             )
         elif mode == 1:
             prefill_c2a_full(
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
+                wqkv_a, wqkv_a_scale, q_norm_weight, wq_b, wq_b_scale,
+                kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 compressor_wkv, compressor_wgate, compressor_norm_weight,
                 index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
@@ -255,20 +278,17 @@ def prefill_attention(
                 topk_indices,
             )
         elif mode == 2:
-            prefill_c1a_reuse(
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices,
-                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache,
-                q_hidden, output,
+            prefill_c1a_reuse_packed(
+                q_hidden, wqkv_a, wqkv_a_scale, q_norm_weight, wq_b, wq_b_scale, kv_norm_weight, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale, history_slots, main_slots, main_map, kv_work, merged_work, False,
+                q_window_indices, topk_indices, rope_cos, rope_sin, num_tokens,
+                rope_cos, rope_sin, window_slots, num_tokens, window_cache, compressed_cache, output,
             )
     else:
         if mode == 3:
             prefill_c1a_full(
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
+                wqkv_a, wqkv_a_scale, q_norm_weight, wq_b, wq_b_scale,
+                kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 compressor_wkv, compressor_norm_weight,
                 index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
@@ -282,8 +302,8 @@ def prefill_attention(
             )
         elif mode == 4:
             prefill_c1a_reindex(
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
+                wqkv_a, wqkv_a_scale, q_norm_weight, wq_b, wq_b_scale,
+                kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 index_wq_b, index_wq_b_scale, index_weights_proj,
                 history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, q_request_ids, q_compressed_lens,
@@ -294,14 +314,11 @@ def prefill_attention(
                 topk_indices,
             )
         elif mode == 5:
-            prefill_c1a_reuse(
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices,
-                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache,
-                q_hidden, output,
+            prefill_c1a_reuse_packed(
+                q_hidden, wqkv_a, wqkv_a_scale, q_norm_weight, wq_b, wq_b_scale, kv_norm_weight, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale, history_slots, main_slots, main_map, kv_work, merged_work, False,
+                q_window_indices, topk_indices, rope_cos, rope_sin, num_tokens,
+                rope_cos, rope_sin, window_slots, num_tokens, window_cache, compressed_cache, output,
             )
     return output
 
@@ -310,7 +327,9 @@ def prefill_attention(
 def prefill_attention_cp(
     q_hidden: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
+    qa_bank: pl.Tensor[[D, QA_BANK_WIDTH], pl.FP8E4M3FN],
     wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    qa_scale_bank: pl.Tensor[[D // MX_GROUP, QA_BANK_WIDTH], pl.FP8E8M0, pl.MX_B_NN],
     q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
@@ -373,7 +392,9 @@ def prefill_attention_cp(
     mode: pl.Scalar[pl.INT32],
     c1a_phase: pl.constexpr,
 ):
-    if not c1a_phase:
+    # The full-hidden schedule keeps inter-layer ordering when a CP rank owns no query rows.
+    # Use the global token count so every rank selects the same collective.
+    if num_tokens < CP_SIZE and (mode == 0 or mode == 2 or mode == 4 or mode == 5):
         if mode == 0:
             prefill_swa_cp(
                 q_hidden,
@@ -385,6 +406,49 @@ def prefill_attention_cp(
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 kv_hidden, output,
+            )
+        elif mode == 4:
+            prefill_c1a_reindex_cp(
+                q_hidden,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+                wkv, wkv_scale, kv_norm_weight, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale,
+                index_wq_b, index_wq_b_scale, index_weights_proj,
+                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, q_request_ids, q_compressed_lens,
+                pool_block_ids, pool_block_counts,
+                local_tokens,
+                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
+                compressed_cache, index_cache, index_cache_scale, c1a_index_block_table,
+                output_window, output_arrived,
+                kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+                kv_hidden, output,
+                topk_indices,
+            )
+        else:
+            prefill_c1a_reuse_cp(
+                q_hidden,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+                wkv, wkv_scale, kv_norm_weight, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale,
+                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices, local_tokens,
+                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
+                compressed_cache,
+                output_window, output_arrived,
+                kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+                kv_hidden, output,
+            )
+    elif not c1a_phase:
+        if mode == 0:
+            wqkv_a, wqkv_a_scale = _prefill_projection_weights(qa_bank, qa_scale_bank, wkv, wkv_scale)
+            projected, gathered = prefill_cp_qkv_window(
+                q_hidden, wqkv_a, wqkv_a_scale, local_tokens, kv_norm_weight, rope_cos, rope_sin,
+                window_slots, num_tokens, history_slots, window_cache, kv_work, output_window, output_arrived,
+                kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+            )
+            prefill_swa_query(
+                projected, q_norm_weight, wq_b, wq_b_scale, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                kv_work, q_window_indices, q_rope_cos, q_rope_sin, local_tokens, output,
+                gathered,
             )
         elif mode == 1:
             prefill_c2a_full_cp(
@@ -406,17 +470,13 @@ def prefill_attention_cp(
                 topk_indices,
             )
         elif mode == 2:
-            prefill_c1a_reuse_cp(
-                q_hidden,
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices, local_tokens,
-                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache,
-                output_window, output_arrived,
-                kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
+            wqkv_a, wqkv_a_scale = _prefill_projection_weights(qa_bank, qa_scale_bank, wkv, wkv_scale)
+            prefill_c1a_reuse_cp_packed(
+                q_hidden, wqkv_a, wqkv_a_scale, q_norm_weight, wq_b, wq_b_scale, kv_norm_weight, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale, history_slots, main_slots, main_map, kv_work, merged_work, False,
+                q_window_indices, topk_indices, q_rope_cos, q_rope_sin, local_tokens,
+                rope_cos, rope_sin, window_slots, num_tokens, window_cache, compressed_cache, output,
+                output_window, output_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
             )
     else:
         if mode == 3:
@@ -438,34 +498,29 @@ def prefill_attention_cp(
                 publish_compressed=False,
             )
         elif mode == 4:
-            prefill_c1a_reindex_cp(
-                q_hidden,
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                index_wq_b, index_wq_b_scale, index_weights_proj,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, q_request_ids, q_compressed_lens,
-                pool_block_ids, pool_block_counts,
-                local_tokens,
-                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache, index_cache, index_cache_scale, c1a_index_block_table,
-                output_window, output_arrived,
+            wqkv_a, wqkv_a_scale = _prefill_projection_weights(qa_bank, qa_scale_bank, wkv, wkv_scale)
+            projected, gathered = prefill_cp_qkv_window(
+                q_hidden, wqkv_a, wqkv_a_scale, local_tokens, kv_norm_weight, rope_cos, rope_sin,
+                window_slots, num_tokens, history_slots, window_cache, kv_work, output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
-                topk_indices,
+            )
+            prefill_reindex_query(
+                q_hidden, projected, q_norm_weight, wq_b, wq_b_scale, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                index_wq_b, index_wq_b_scale, index_weights_proj, main_slots, main_map,
+                pl.tensor.dim(history_slots, 0) + num_tokens, kv_work, merged_work, False,
+                q_window_indices, q_request_ids, q_compressed_lens, pool_block_ids, pool_block_counts,
+                q_rope_cos, q_rope_sin, local_tokens, compressed_cache, index_cache, index_cache_scale,
+                c1a_index_block_table, output, topk_indices,
+                gathered,
             )
         elif mode == 5:
-            prefill_c1a_reuse_cp(
-                q_hidden,
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices, local_tokens,
-                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache,
-                output_window, output_arrived,
-                kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
+            wqkv_a, wqkv_a_scale = _prefill_projection_weights(qa_bank, qa_scale_bank, wkv, wkv_scale)
+            prefill_c1a_reuse_cp_packed(
+                q_hidden, wqkv_a, wqkv_a_scale, q_norm_weight, wq_b, wq_b_scale, kv_norm_weight, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale, history_slots, main_slots, main_map, kv_work, merged_work, False,
+                q_window_indices, topk_indices, q_rope_cos, q_rope_sin, local_tokens,
+                rope_cos, rope_sin, window_slots, num_tokens, window_cache, compressed_cache, output,
+                output_window, output_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
             )
     return output
 
@@ -589,8 +644,8 @@ def prefill_fwd(
     hc_attn_scale: pl.Tensor[[WEIGHT_BANK_SIZE * 3], pl.FP32],
     hc_attn_base: pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
-    wq_a: pl.Tensor[[WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0],
+    wq_a: pl.Tensor[[WEIGHT_BANK_SIZE, D, QA_BANK_WIDTH], pl.FP8E4M3FN],
+    wq_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), QA_BANK_WIDTH], pl.FP8E8M0],
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
@@ -849,9 +904,17 @@ def prefill_fwd(
         layer_q_norm: pl.Tensor[[Q_LORA], pl.BF16] = q_norm_weight[q_norm_offset : q_norm_offset + Q_LORA]
         kv_norm_offset = weight_layer * HEAD_DIM
         layer_kv_norm: pl.Tensor[[HEAD_DIM], pl.BF16] = kv_norm_weight[kv_norm_offset : kv_norm_offset + HEAD_DIM]
-        layer_wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN] = wq_a[weight_layer]
         hidden_scale_offset = weight_layer * (D // MX_GROUP)
-        layer_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[hidden_scale_offset : hidden_scale_offset + D // MX_GROUP]
+        layer_qa_bank: pl.Tensor[[D, QA_BANK_WIDTH], pl.FP8E4M3FN] = wq_a[weight_layer]
+        raw_scale_bank = wq_a_scale[hidden_scale_offset : hidden_scale_offset + D // MX_GROUP]
+        layer_qa_scale: pl.Tensor[[D // MX_GROUP, QA_BANK_WIDTH], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[hidden_scale_offset : hidden_scale_offset + D // MX_GROUP]
+        # The original QA occupies the leading complete N blocks of both physical layouts.
+        qa_blocks = pl.reshape(layer_qa_bank, [QA_BANK_WIDTH, D])
+        qa_prefix = pl.slice(qa_blocks, [Q_LORA, D], [0, 0])
+        layer_wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN] = pl.reshape(qa_prefix, [D, Q_LORA])
+        scale_blocks = pl.reshape(raw_scale_bank, [QA_BANK_WIDTH, D // MX_GROUP])
+        scale_prefix = pl.slice(scale_blocks, [Q_LORA, D // MX_GROUP], [0, 0])
+        layer_wq_a_scale = pl.reshape(scale_prefix, [D // MX_GROUP, Q_LORA])
         layer_wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN] = wq_b[weight_layer]
         query_scale_offset = weight_layer * (Q_LORA // MX_GROUP)
         layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[query_scale_offset : query_scale_offset + Q_LORA // MX_GROUP]
@@ -998,7 +1061,7 @@ def prefill_fwd(
             if layer >= 20:
                 prefill_attention_entry(
                     q_hidden,
-                    layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                    layer_wq_a, layer_qa_bank, layer_wq_a_scale, layer_qa_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
                     layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
                     layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[output_scale_offset : output_scale_offset + LOCAL_O_WIDTH // 64],
                     rope_cos[rope_slot], rope_sin[rope_slot], window_slots[stage], history_slots[stage],
@@ -1019,7 +1082,7 @@ def prefill_fwd(
             else:
                 prefill_attention_entry(
                     q_hidden,
-                    layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                    layer_wq_a, layer_qa_bank, layer_wq_a_scale, layer_qa_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
                     layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
                     layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[output_scale_offset : output_scale_offset + LOCAL_O_WIDTH // 64],
                     rope_cos[rope_slot], rope_sin[rope_slot], window_slots[stage], history_slots[stage],
@@ -1164,8 +1227,8 @@ def l2_prefill_fwd(
     hc_attn_scale: pl.Tensor[[WEIGHT_BANK_SIZE * 3], pl.FP32],
     hc_attn_base: pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
-    wq_a: pl.Tensor[[WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0],
+    wq_a: pl.Tensor[[WEIGHT_BANK_SIZE, D, QA_BANK_WIDTH], pl.FP8E4M3FN],
+    wq_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), QA_BANK_WIDTH], pl.FP8E8M0],
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
@@ -1305,8 +1368,8 @@ def l3_prefill_fwd(
     hc_attn_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * 3], pl.FP32],
     hc_attn_base: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * D], pl.BF16],
-    wq_a: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0],
+    wq_a: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, QA_BANK_WIDTH], pl.FP8E4M3FN],
+    wq_a_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), QA_BANK_WIDTH], pl.FP8E8M0],
     q_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
@@ -1488,8 +1551,8 @@ def l2_prefill_fwd_dspark(
     hc_attn_scale: pl.Tensor[[WEIGHT_BANK_SIZE * 3], pl.FP32],
     hc_attn_base: pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
-    wq_a: pl.Tensor[[WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0],
+    wq_a: pl.Tensor[[WEIGHT_BANK_SIZE, D, QA_BANK_WIDTH], pl.FP8E4M3FN],
+    wq_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), QA_BANK_WIDTH], pl.FP8E8M0],
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
@@ -1646,8 +1709,8 @@ def l3_prefill_fwd_dspark(
     hc_attn_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * 3], pl.FP32],
     hc_attn_base: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * D], pl.BF16],
-    wq_a: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0],
+    wq_a: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, QA_BANK_WIDTH], pl.FP8E4M3FN],
+    wq_a_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), QA_BANK_WIDTH], pl.FP8E8M0],
     q_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
@@ -2264,7 +2327,19 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
         if name in resident_inputs:
             spec.resident = "stacked"
         specs.append(spec)
-    return specs
+    if QA_BANK_WIDTH == Q_LORA:
+        return specs
+    return prepare_prefill_weight_specs(specs)
+
+
+def prepare_prefill_weight_specs(specs):
+    """Store packed NZ weights and MX scales under the existing forward ABI names."""
+    from dataclasses import replace
+
+    packed = packed_qa_window_specs(specs)
+    replacements = {name: replace(packed[target], name=name)
+                    for name, target in (("wq_a", "wqkv_a"), ("wq_a_scale", "wqkv_a_scale"))}
+    return [replacements.get(spec.name, spec) for spec in specs]
 
 
 def _check_chunk_history_layout():
@@ -2403,6 +2478,8 @@ if __name__ == "__main__":
     parser.add_argument("--experts-per-rank", type=int, default=LOCAL_EXPERTS, help="routed experts on each EP rank")
     bank_help = "layer weight sets (default: 1 for smoke, full layer count for --compile-only)"
     parser.add_argument("--weight-bank-size", type=int, choices=(1, N_LAYERS), default=WEIGHT_BANK_SIZE, help=bank_help)
+    parser.add_argument("--qa-window-weight-layout", choices=("packed", "split"), default=QA_WEIGHT_LAYOUT,
+                        help="physical Q-A bank format (standalone default: packed; existing serving banks: split)")
     parser.add_argument("--requests", type=int, default=1)
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths per DP, e.g. '17,15;32'")
     parser.add_argument("--start-pos", type=parse_prefill_groups, help="request prefix lengths per DP")
