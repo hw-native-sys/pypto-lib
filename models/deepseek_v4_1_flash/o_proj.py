@@ -37,6 +37,8 @@ O_PAD_ROWS = pl.dynamic("O_PAD_ROWS")
 O_SCALE_ROWS = pl.dynamic("O_SCALE_ROWS")
 WORKERS = 32
 PAD_ROWS = 256
+# Prefill chunks of at most this many rows take the single mixed launch that decode uses.
+ONE_LAUNCH_ROWS = 1792
 
 
 @pl.jit.inline(auto_scope=False)
@@ -3410,10 +3412,10 @@ def mx_o_projection(
 ):
     """Fused Wv, MXFP8 requant and O-B; returns y and the task that completes it.
 
-    Decode uses one mixed launch over all 32 clusters (a full-cluster barrier needs every producer
-    co-resident). Prefill, or any smaller cluster count, runs Wv with requantization and O-B as two
-    dependent launches. Rows at or beyond `active_rows` keep their contents, except that an empty
-    projection zeroes every row of y.
+    With all 32 clusters, decode and prefill chunks of at most ONE_LAUNCH_ROWS rows use one mixed
+    launch (a full-cluster barrier needs every producer co-resident). Longer prefill chunks, or any
+    smaller cluster count, run Wv with requantization and O-B as two dependent launches. Rows at or
+    beyond `active_rows` keep their contents, except that an empty projection zeroes every row of y.
     """
     rows = pl.tensor.dim(y, 0)
     active = pl.cast(active_rows, pl.INDEX)
@@ -3425,7 +3427,7 @@ def mx_o_projection(
         # runtime-shaped window keeps one kernel interface for all callers: a statically shaped y with
         # fewer rows than the largest tile still compiles every dispatch path.
         target = pl.slice(y, [active, D], [0, 0])
-        if not prefill and pl.system.available_cluster_count() == WORKERS:
+        if pl.system.available_cluster_count() == WORKERS and ((not prefill) or active <= ONE_LAUNCH_ROWS):
             done = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, True, True, None, 0)
         else:
             ready = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, False, True, None, 0)
@@ -3662,7 +3664,11 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--tokens", type=int, help="active rows for a single case")
     parser.add_argument("--unpadded", action="store_true", help="size the output to exactly the active rows")
-    parser.add_argument("--prefill", action="store_true", help="exercise consecutive Wv and O-B instead of fused decode")
+    parser.add_argument(
+        "--prefill",
+        action="store_true",
+        help="prompt path: one mixed launch up to ONE_LAUNCH_ROWS rows, consecutive Wv and O-B above",
+    )
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", help="replay this precompiled build directory instead of compiling")
     parser.add_argument("--save-data", action="store_true")
@@ -3673,6 +3679,7 @@ if __name__ == "__main__":
         (0, True, False), (1, True, False), (17, True, False), (72, False, False), (80, False, False),
         (80, False, True), (81, False, False), (129, True, False), (129, True, True),
         (256, False, False), (384, False, False), (1025, False, True),
+        (ONE_LAUNCH_ROWS + 1, False, True),
     )
     if args.tokens is not None:
         cases = ((args.tokens, not args.unpadded, args.prefill),)
