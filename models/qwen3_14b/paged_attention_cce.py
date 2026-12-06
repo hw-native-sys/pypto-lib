@@ -126,11 +126,11 @@ def paged_attention_cce(
     key_cache: pl.Tensor,
     value_cache: pl.Tensor,
     block_table: pl.Tensor,
-    out: pl.Out[pl.Tensor],
     workspace: pl.InOut[pl.Tensor],
     metadata: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
     cache_row_offset: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
+) -> None: ...
 
 
 @pl.jit.extern(
@@ -141,15 +141,7 @@ def paged_attention_cce(
     dual_aiv_dispatch=True,
 )
 def paged_attention_rope_cce(
-    # This single-result extern binds its return to the first Out/InOut
-    # parameter. Keep the real FAI output first instead of returning query.
-    out: pl.Out[pl.Tensor],
-    query: pl.InOut[pl.Tensor],
-    key_cache: pl.InOut[pl.Tensor],
-    value_cache: pl.InOut[pl.Tensor],
     block_table: pl.Tensor,
-    workspace: pl.InOut[pl.Tensor],
-    metadata: pl.InOut[pl.Tensor],
     q_proj: pl.Tensor,
     k_proj: pl.Tensor,
     v_proj: pl.Tensor,
@@ -160,13 +152,16 @@ def paged_attention_rope_cce(
     inv_rms_states: pl.Tensor,
     slot_mapping: pl.Tensor,
     seq_lens: pl.Tensor,
+    query: pl.InOut[pl.Tensor],
+    key_cache: pl.InOut[pl.Tensor],
+    value_cache: pl.InOut[pl.Tensor],
+    workspace: pl.InOut[pl.Tensor],
+    metadata: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
     cache_row_offset: pl.Scalar[pl.INDEX],
-    # First public batch row served by this call. The whole-batch inputs
-    # (seq_lens, slot_mapping, block_table) are indexed from here; the per-row
-    # buffers the caller slices itself stay 0-based. Scalars pack after every
-    # tensor, so this lands at args[18] -- see kernel/fai_body.hpp.
+    # First public row of the whole-batch seq_lens, slot_mapping, and block_table inputs.
     batch_offset: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
+) -> None: ...
 
 
 @pl.jit.extern(
@@ -256,14 +251,14 @@ def qwen_decode_attention_cce(
         sync_start=True,
         deps=[tiling_tid],
     ) as _attention_tid:
-        out = paged_attention_cce(
+        paged_attention_cce(
             query,
             key_cache,
             value_cache,
             block_table,
-            out,
             workspace,
             metadata,
+            out,
             0,
         )
     return out
@@ -292,10 +287,12 @@ def qwen_decode_attention_cache_offset_test(
     # Bound to its own SSA value: an unbound expression reaching an extern arg is
     # not a variable the orchestration codegen can pack.
     batch_count = pl.cast(pl.tensor.dim(seq_lens, 0), pl.INT32)
+    tiling_max_blocks = pl.cast(max_blocks_per_seq, pl.INT32)
+    tiling_num_blocks = pl.cast(layer_num_blocks, pl.INT32)
     tiling_tid = build_paged_attention_metadata(
         seq_lens,
-        pl.cast(max_blocks_per_seq, pl.INT32),
-        pl.cast(layer_num_blocks, pl.INT32),
+        tiling_max_blocks,
+        tiling_num_blocks,
         metadata,
         0,
         batch_count,
@@ -309,14 +306,14 @@ def qwen_decode_attention_cache_offset_test(
         sync_start=True,
         deps=[tiling_tid],
     ) as _attention_tid:
-        out = paged_attention_cce(
+        paged_attention_cce(
             query,
             key_cache,
             value_cache,
             block_table,
-            out,
             workspace,
             metadata,
+            out,
             cache_row_offset,
         )
     return out

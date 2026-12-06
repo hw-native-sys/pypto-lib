@@ -65,8 +65,6 @@ _PREFILL_ARGS = (
     _arg("rope_sin", "fp32", ("MAX_SEQ", "D")),
     _arg("block_table", "int32", ("BLOCK_TABLE_FLAT",)),
     _arg("slot_mapping", "int32", ("PREFILL_TOKENS",)),
-    _arg("k_cache", "bf16", ("KV_CACHE_ROWS", "D"), "inout"),
-    _arg("v_cache", "bf16", ("KV_CACHE_ROWS", "D"), "inout"),
     _arg("wo", "bf16", ("L*H", "H")),
     _arg("w_gate", "bf16", ("L*H", "I")),
     _arg("w_up", "bf16", ("L*H", "I")),
@@ -75,6 +73,8 @@ _PREFILL_ARGS = (
     _arg("final_norm_weight", "fp32", (1, "H")),
     _arg("lm_head_weight", "bf16", ("VOCAB", "H")),
     _arg("embed_weight", "bf16", ("VOCAB", "H")),
+    _arg("k_cache", "bf16", ("KV_CACHE_ROWS", "D"), "inout"),
+    _arg("v_cache", "bf16", ("KV_CACHE_ROWS", "D"), "inout"),
     _arg("out", "fp32", ("BATCH", "VOCAB"), "out"),
 )
 
@@ -90,8 +90,6 @@ _DECODE_ARGS = (
     _arg("slot_mapping", "int32", ("BATCH",)),
     _arg("rope_cos", "fp32", ("MAX_SEQ", "D")),
     _arg("rope_sin", "fp32", ("MAX_SEQ", "D")),
-    _arg("k_cache", "bf16", ("KV_CACHE_ROWS", "D"), "inout"),
-    _arg("v_cache", "bf16", ("KV_CACHE_ROWS", "D"), "inout"),
     _arg("wo", "bf16", ("L*H", "H")),
     _arg("w_gate", "bf16", ("L*H", "I")),
     _arg("w_up", "bf16", ("L*H", "I")),
@@ -99,9 +97,11 @@ _DECODE_ARGS = (
     _arg("post_rms_weight", "fp32", ("L", "H")),
     _arg("final_norm_weight", "fp32", (1, "H")),
     _arg("lm_head_weight", "bf16", ("VOCAB", "H")),
-    _arg("out", "fp32", ("BATCH", "VOCAB"), "out"),
     _arg("embed_weight", "bf16", ("VOCAB", "H")),
     _arg("sampled_ids_in", "int32", ("BATCH", "SAMPLED_IDS_PAD")),
+    _arg("k_cache", "bf16", ("KV_CACHE_ROWS", "D"), "inout"),
+    _arg("v_cache", "bf16", ("KV_CACHE_ROWS", "D"), "inout"),
+    _arg("out", "fp32", ("BATCH", "VOCAB"), "out"),
     _arg("sampled_ids", "int32", ("BATCH", "SAMPLED_IDS_PAD"), "out"),
     _arg("next_hidden", "bf16", ("BATCH", "H"), "out"),
 )
@@ -141,8 +141,6 @@ def qwen3_prefill_host(
     rope_sin: pl.Tensor,
     block_table: pl.Tensor,
     slot_mapping: pl.Tensor,
-    k_cache: pl.Tensor,
-    v_cache: pl.Tensor,
     wo: pl.Tensor,
     w_gate: pl.Tensor,
     w_up: pl.Tensor,
@@ -151,9 +149,11 @@ def qwen3_prefill_host(
     final_norm_weight: pl.Tensor,
     lm_head_weight: pl.Tensor,
     embed_weight: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor],
+    v_cache: pl.InOut[pl.Tensor],
     out: pl.Out[pl.Tensor],
-) -> pl.Tensor:
-    return prefill_fwd(
+) -> None:
+    prefill_fwd(
         input_ids,
         seq_lens,
         chunk_lens,
@@ -168,16 +168,16 @@ def qwen3_prefill_host(
         rope_sin,
         block_table,
         slot_mapping,
-        k_cache,
-        v_cache,
         wo,
-        post_rms_weight,
         w_gate,
         w_up,
         w_down,
+        post_rms_weight,
         final_norm_weight,
         lm_head_weight,
         embed_weight,
+        k_cache,
+        v_cache,
         out,
     )
 
@@ -195,8 +195,6 @@ def qwen3_decode_host(
     slot_mapping: pl.Tensor,
     rope_cos: pl.Tensor,
     rope_sin: pl.Tensor,
-    k_cache: pl.Tensor,
-    v_cache: pl.Tensor,
     wo: pl.Tensor,
     w_gate: pl.Tensor,
     w_up: pl.Tensor,
@@ -204,13 +202,15 @@ def qwen3_decode_host(
     post_rms_weight: pl.Tensor,
     final_norm_weight: pl.Tensor,
     lm_head_weight: pl.Tensor,
-    out: pl.Out[pl.Tensor],
     embed_weight: pl.Tensor,
     sampled_ids_in: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor],
+    v_cache: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
     sampled_ids: pl.Out[pl.Tensor],
     next_hidden: pl.Out[pl.Tensor],
-) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor]:
-    logits, sampled_ids, next_hidden = decode_fwd(
+) -> None:
+    decode_fwd(
         input_rms_weight,
         wq,
         wk,
@@ -222,8 +222,6 @@ def qwen3_decode_host(
         slot_mapping,
         rope_cos,
         rope_sin,
-        k_cache,
-        v_cache,
         wo,
         w_gate,
         w_up,
@@ -231,13 +229,14 @@ def qwen3_decode_host(
         post_rms_weight,
         final_norm_weight,
         lm_head_weight,
-        out,
         embed_weight,
         sampled_ids_in,
+        k_cache,
+        v_cache,
+        out,
         sampled_ids,
         next_hidden,
     )
-    return logits, sampled_ids, next_hidden
 
 @pl.jit.host
 def qwen3_decode_feedback_host(
@@ -252,8 +251,6 @@ def qwen3_decode_feedback_host(
     slot_mapping: pl.Tensor,
     rope_cos: pl.Tensor,
     rope_sin: pl.Tensor,
-    k_cache: pl.InOut[pl.Tensor],
-    v_cache: pl.InOut[pl.Tensor],
     wo: pl.Tensor,
     w_gate: pl.Tensor,
     w_up: pl.Tensor,
@@ -261,14 +258,16 @@ def qwen3_decode_feedback_host(
     post_rms_weight: pl.Tensor,
     final_norm_weight: pl.Tensor,
     lm_head_weight: pl.Tensor,
-    out: pl.Out[pl.Tensor],
     embed_weight: pl.Tensor,
     sampled_ids_in: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor],
+    v_cache: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
     sampled_ids: pl.Out[pl.Tensor],
     next_hidden: pl.Out[pl.Tensor],
     host_ids: pl.Out[pl.Tensor],
-) -> tuple[pl.Tensor, pl.Tensor, pl.Tensor, pl.Tensor]:
-    logits, sampled_ids, next_hidden, host_ids = decode_feedback_fwd(
+) -> None:
+    decode_feedback_fwd(
         input_rms_weight,
         wq,
         wk,
@@ -280,8 +279,6 @@ def qwen3_decode_feedback_host(
         slot_mapping,
         rope_cos,
         rope_sin,
-        k_cache,
-        v_cache,
         wo,
         w_gate,
         w_up,
@@ -289,14 +286,15 @@ def qwen3_decode_feedback_host(
         post_rms_weight,
         final_norm_weight,
         lm_head_weight,
-        out,
         embed_weight,
         sampled_ids_in,
+        k_cache,
+        v_cache,
+        out,
         sampled_ids,
         next_hidden,
         host_ids,
     )
-    return logits, sampled_ids, next_hidden, host_ids
 
 
 @pl.jit.host
@@ -329,8 +327,6 @@ def build_prefill_compile_args(model_config: Any, runtime_config: Any) -> tuple[
         torch.empty((dims["max_seq"], dims["head_dim"]), dtype=torch.float32),
         torch.empty((dims["batch"] * dims["block_table_stride"],), dtype=torch.int32),
         torch.empty((total_tokens,), dtype=torch.int32),
-        torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
-        torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
         torch.empty((dims["layers"] * dims["hidden"], dims["hidden"]), dtype=torch.bfloat16),
         torch.empty((dims["layers"] * dims["hidden"], dims["intermediate"]), dtype=torch.bfloat16),
         torch.empty((dims["layers"] * dims["hidden"], dims["intermediate"]), dtype=torch.bfloat16),
@@ -339,6 +335,8 @@ def build_prefill_compile_args(model_config: Any, runtime_config: Any) -> tuple[
         torch.empty((1, dims["hidden"]), dtype=torch.float32),
         torch.empty((dims["vocab"], dims["hidden"]), dtype=torch.bfloat16),
         torch.empty((dims["vocab"], dims["hidden"]), dtype=torch.bfloat16),
+        torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
+        torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
         torch.empty((dims["batch"], dims["vocab"]), dtype=torch.float32),
     )
 
@@ -363,8 +361,6 @@ def build_decode_compile_args(model_config: Any, runtime_config: Any) -> tuple[t
         torch.empty((dims["batch"],), dtype=torch.int32),
         torch.empty((dims["max_seq"], dims["head_dim"]), dtype=torch.float32),
         torch.empty((dims["max_seq"], dims["head_dim"]), dtype=torch.float32),
-        torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
-        torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
         torch.empty((dims["layers"] * dims["hidden"], dims["hidden"]), dtype=torch.bfloat16),
         torch.empty((dims["layers"] * dims["hidden"], dims["intermediate"]), dtype=torch.bfloat16),
         torch.empty((dims["layers"] * dims["hidden"], dims["intermediate"]), dtype=torch.bfloat16),
@@ -372,9 +368,11 @@ def build_decode_compile_args(model_config: Any, runtime_config: Any) -> tuple[t
         torch.empty((dims["layers"], dims["hidden"]), dtype=torch.float32),
         torch.empty((1, dims["hidden"]), dtype=torch.float32),
         torch.empty((dims["vocab"], dims["hidden"]), dtype=torch.bfloat16),
-        torch.empty((dims["batch"], dims["vocab"]), dtype=torch.float32),
         torch.empty((dims["vocab"], dims["hidden"]), dtype=torch.bfloat16),
         torch.empty((dims["batch"], dims["sampled_ids"]), dtype=torch.int32),
+        torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
+        torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
+        torch.empty((dims["batch"], dims["vocab"]), dtype=torch.float32),
         torch.empty((dims["batch"], dims["sampled_ids"]), dtype=torch.int32),
         torch.empty((dims["batch"], dims["hidden"]), dtype=torch.bfloat16),
     )
@@ -426,8 +424,6 @@ def build_prefill_runtime_args(
         static.rope_sin,
         inputs.block_table,
         inputs.slot_mapping,
-        k_cache,
-        v_cache,
         weights["decode_wo"],
         weights["decode_w_gate"],
         weights["decode_w_up"],
@@ -436,6 +432,8 @@ def build_prefill_runtime_args(
         static.final_norm_weight,
         static.padded_lm_head_weight,
         static.padded_embed_weight,
+        k_cache,
+        v_cache,
         logits,
     )
 
@@ -463,8 +461,6 @@ def build_decode_runtime_args(
         inputs.slot_mapping,
         static.rope_cos,
         static.rope_sin,
-        k_cache,
-        v_cache,
         weights["decode_wo"],
         weights["decode_w_gate"],
         weights["decode_w_up"],
@@ -472,9 +468,11 @@ def build_decode_runtime_args(
         weights["decode_post_rms_weight"],
         static.final_norm_weight,
         static.padded_lm_head_weight,
-        inputs.logits,
         static.padded_embed_weight,
         inputs.token_ids,
+        k_cache,
+        v_cache,
+        inputs.logits,
         sampled_ids_buffer,
         next_hidden_buffer,
     )

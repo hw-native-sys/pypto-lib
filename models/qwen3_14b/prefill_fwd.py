@@ -1492,19 +1492,19 @@ def _prefill_fwd(
     rope_sin: pl.Tensor[[MAX_SEQ, HEAD_DIM], pl.FP32],
     block_table: pl.Tensor[[BLOCK_TABLE_FLAT_DYN], pl.INT32],
     slot_mapping: pl.Tensor[[PREFILL_TOKENS_DYN], pl.INT32],
-    k_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
-    v_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
     wo: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, HIDDEN], pl.BF16],
-    post_rms_weight: pl.Tensor[[LAYER_DYN, HIDDEN], pl.FP32],
     w_gate: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
     w_up: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
     w_down: pl.Tensor[[LAYER_INTER_ROWS_DYN, HIDDEN], pl.BF16],
+    post_rms_weight: pl.Tensor[[LAYER_DYN, HIDDEN], pl.FP32],
     final_norm_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
     lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
     embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
-    out: pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32],
     host_chunk_lens: pl.Tensor[[BATCH_DYN], pl.INT32],
     host_chunk_offsets: pl.Tensor[[BATCH_DYN], pl.INT32],
+    k_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
+    v_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
+    out: pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32],
     DRAIN_WINDOW: pl.constexpr,
 ) -> pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]:
     input_ids.bind_dynamic(0, PREFILL_TOKENS_DYN)
@@ -1763,19 +1763,19 @@ def prefill_fwd(
     rope_sin: pl.Tensor[[MAX_SEQ, HEAD_DIM], pl.FP32],
     block_table: pl.Tensor[[BLOCK_TABLE_FLAT_DYN], pl.INT32],
     slot_mapping: pl.Tensor[[PREFILL_TOKENS_DYN], pl.INT32],
-    k_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
-    v_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
     wo: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, HIDDEN], pl.BF16],
-    post_rms_weight: pl.Tensor[[LAYER_DYN, HIDDEN], pl.FP32],
     w_gate: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
     w_up: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
     w_down: pl.Tensor[[LAYER_INTER_ROWS_DYN, HIDDEN], pl.BF16],
+    post_rms_weight: pl.Tensor[[LAYER_DYN, HIDDEN], pl.FP32],
     final_norm_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
     lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
     embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
-) -> pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]:
-    return _prefill_fwd(
+) -> None:
+    _prefill_fwd(
         input_ids,
         seq_lens,
         chunk_lens,
@@ -1790,19 +1790,19 @@ def prefill_fwd(
         rope_sin,
         block_table,
         slot_mapping,
-        k_cache,
-        v_cache,
         wo,
-        post_rms_weight,
         w_gate,
         w_up,
         w_down,
+        post_rms_weight,
         final_norm_weight,
         lm_head_weight,
         embed_weight,
-        out,
         chunk_lens,
         chunk_offsets,
+        k_cache,
+        v_cache,
+        out,
         True,
     )
 
@@ -1823,21 +1823,21 @@ def _prefill_fwd_hbg(
     rope_sin: pl.Tensor[[MAX_SEQ, HEAD_DIM], pl.FP32],
     block_table: pl.Tensor[[BLOCK_TABLE_FLAT_DYN], pl.INT32],
     slot_mapping: pl.Tensor[[PREFILL_TOKENS_DYN], pl.INT32],
-    k_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
-    v_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
     wo: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, HIDDEN], pl.BF16],
-    post_rms_weight: pl.Tensor[[LAYER_DYN, HIDDEN], pl.FP32],
     w_gate: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
     w_up: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
     w_down: pl.Tensor[[LAYER_INTER_ROWS_DYN, HIDDEN], pl.BF16],
+    post_rms_weight: pl.Tensor[[LAYER_DYN, HIDDEN], pl.FP32],
     final_norm_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
     lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
     embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
-    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     host_chunk_lens: pl.Tensor[[BATCH_DYN], pl.INT32],
     host_chunk_offsets: pl.Tensor[[BATCH_DYN], pl.INT32],
-) -> pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]:
-    return _prefill_fwd(
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
+) -> None:
+    _prefill_fwd(
         input_ids,
         seq_lens,
         chunk_lens,
@@ -1852,19 +1852,19 @@ def _prefill_fwd_hbg(
         rope_sin,
         block_table,
         slot_mapping,
-        k_cache,
-        v_cache,
         wo,
-        post_rms_weight,
         w_gate,
         w_up,
         w_down,
+        post_rms_weight,
         final_norm_weight,
         lm_head_weight,
         embed_weight,
-        out,
         host_chunk_lens,
         host_chunk_offsets,
+        k_cache,
+        v_cache,
+        out,
         False,
     )
 
@@ -2043,26 +2043,26 @@ def build_tensor_specs(
                    init_value=init_block_table),
         TensorSpec("slot_mapping", [total_tokens], torch.int32,
                    init_value=init_slot_mapping),
-        TensorSpec("k_cache", [cache_rows, head_dim], torch.bfloat16,
-                   init_value=init_k_cache),
-        TensorSpec("v_cache", [cache_rows, head_dim], torch.bfloat16,
-                   init_value=init_v_cache),
         TensorSpec("wo", [num_layers * hidden_size, hidden_size], torch.bfloat16,
                    init_value=init_wo),
-        TensorSpec("post_rms_weight", [num_layers, hidden_size], torch.float32,
-                   init_value=init_post_rms_weight),
         TensorSpec("w_gate", [num_layers * hidden_size, intermediate_size], torch.bfloat16,
                    init_value=init_w_gate),
         TensorSpec("w_up", [num_layers * hidden_size, intermediate_size], torch.bfloat16,
                    init_value=init_w_up),
         TensorSpec("w_down", [num_layers * intermediate_size, hidden_size], torch.bfloat16,
                    init_value=init_w_down),
+        TensorSpec("post_rms_weight", [num_layers, hidden_size], torch.float32,
+                   init_value=init_post_rms_weight),
         TensorSpec("final_norm_weight", [1, hidden_size], torch.float32,
                    init_value=init_final_norm_weight),
         TensorSpec("lm_head_weight", [vocab, hidden_size], torch.bfloat16,
                    init_value=init_lm_head_weight),
         TensorSpec("embed_weight", [vocab, hidden_size], torch.bfloat16,
                    init_value=init_embed_weight),
+        TensorSpec("k_cache", [cache_rows, head_dim], torch.bfloat16,
+                   init_value=init_k_cache),
+        TensorSpec("v_cache", [cache_rows, head_dim], torch.bfloat16,
+                   init_value=init_v_cache),
         TensorSpec("out", [batch, vocab], torch.float32),
     ]
 
@@ -2341,20 +2341,16 @@ def _run_hbg_golden(device: int):
     specs = build_tensor_specs(
         batch=2, max_seq=64, num_layers=1, use_max_seq=True, chunk_start=16, chunk_size=16,
     )
-    post_rms_weight = next(spec for spec in specs if spec.name == "post_rms_weight")
-    specs.remove(post_rms_weight)
-    # The HOST entry takes the MLP weights before the post-attention RMS weight.
-    final_norm_index = next(index for index, spec in enumerate(specs) if spec.name == "final_norm_weight")
-    specs.insert(final_norm_index, post_rms_weight)
     control_specs = [
         replace(spec, name=f"host_{spec.name}")
         for spec in specs if spec.name in ("chunk_lens", "chunk_offsets")
     ]
+    specs_by_name = {spec.name: spec for spec in (*specs, *control_specs)}
     runtime = "host_build_graph"
     with passes.PassContext([], runtime=passes.runtime_kind_from_name(runtime)):
         return run(
             fn=qwen3_prefill_hbg_host,
-            specs=[*specs, *control_specs],
+            specs=[specs_by_name[name] for name in qwen3_prefill_hbg_host.param_names],
             golden_fn=golden_qwen3_14b_prefill,
             config=dict(
                 backend_type="a2a3",
@@ -2474,8 +2470,6 @@ def qwen3_prefill_host(  # noqa: PLR0913 — HOST entry over prefill_fwd for ser
     rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
     block_table: pl.Tensor[[BLOCK_TABLE_FLAT_DYN], pl.INT32],
     slot_mapping: pl.Tensor[[PREFILL_TOKENS_DYN], pl.INT32],
-    k_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
-    v_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
     wo: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, HIDDEN], pl.BF16],
     w_gate: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
     w_up: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
@@ -2484,9 +2478,11 @@ def qwen3_prefill_host(  # noqa: PLR0913 — HOST entry over prefill_fwd for ser
     final_norm_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
     lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
     embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
     out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
-) -> pl.Tensor:
-    return prefill_fwd(
+) -> None:
+    prefill_fwd(
         input_ids,
         seq_lens,
         chunk_lens,
@@ -2501,16 +2497,16 @@ def qwen3_prefill_host(  # noqa: PLR0913 — HOST entry over prefill_fwd for ser
         rope_sin,
         block_table,
         slot_mapping,
-        k_cache,
-        v_cache,
         wo,
-        post_rms_weight,
         w_gate,
         w_up,
         w_down,
+        post_rms_weight,
         final_norm_weight,
         lm_head_weight,
         embed_weight,
+        k_cache,
+        v_cache,
         out,
     )
 
@@ -2531,8 +2527,6 @@ def qwen3_prefill_hbg_host(  # noqa: PLR0913 — separate HOST control tensors f
     rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
     block_table: pl.Tensor[[BLOCK_TABLE_FLAT_DYN], pl.INT32],
     slot_mapping: pl.Tensor[[PREFILL_TOKENS_DYN], pl.INT32],
-    k_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
-    v_cache: pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
     wo: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, HIDDEN], pl.BF16],
     w_gate: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
     w_up: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
@@ -2541,11 +2535,13 @@ def qwen3_prefill_hbg_host(  # noqa: PLR0913 — separate HOST control tensors f
     final_norm_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
     lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
     embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
-    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     host_chunk_lens: pl.Tensor[[BATCH_DYN], pl.INT32],
     host_chunk_offsets: pl.Tensor[[BATCH_DYN], pl.INT32],
-) -> pl.Tensor:
-    return _prefill_fwd_hbg(
+    k_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[KV_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16]],
+    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
+) -> None:
+    _prefill_fwd_hbg(
         input_ids,
         seq_lens,
         chunk_lens,
@@ -2560,19 +2556,19 @@ def qwen3_prefill_hbg_host(  # noqa: PLR0913 — separate HOST control tensors f
         rope_sin,
         block_table,
         slot_mapping,
-        k_cache,
-        v_cache,
         wo,
-        post_rms_weight,
         w_gate,
         w_up,
         w_down,
+        post_rms_weight,
         final_norm_weight,
         lm_head_weight,
         embed_weight,
-        out,
         host_chunk_lens,
         host_chunk_offsets,
+        k_cache,
+        v_cache,
+        out,
     )
 
 
