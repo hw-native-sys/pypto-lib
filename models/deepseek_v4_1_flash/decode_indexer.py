@@ -44,6 +44,7 @@ INDEX_PROJ_K_TILE = 256
 INDEX_KEY_BYTE_TILE = 256
 INDEX_KEY_ROW_TILE = 8
 INDEX_KEY_SLOT_TILE = 32
+INDEX_KEY_PLAN_HEADER = 16  # Start each owner's row pairs on a 128-byte boundary.
 SCORE_TILE = 256
 SCORE_RUN_TILE = 6
 SCORE_ROWS_TILE = SCORE_RUN_TILE * INDEX_H
@@ -79,6 +80,26 @@ def publish_index_rows(
     cache_rows = pl.tensor.dim(cache, 0) * page_rows
     cache_flat = pl.reshape(cache, [cache_rows, INDEX_DIM // 2])
     scale_flat = pl.reshape(scales, [cache_rows, _SCALE_COUNT])
+    # Each owner records matching (source row, physical slot) pairs in input order.
+    # Align adjacent worker regions to a cache line for independent scalar writes.
+    pitch = INDEX_KEY_PLAN_HEADER + row_groups * (2 * INDEX_KEY_ROW_TILE)
+    plan = pl.create_tensor([workers, pitch], dtype=pl.INT64)
+    with pl.spmd(workers, name_hint="plan_index_key_rows"):
+        owner = pl.tile.get_block_idx()
+        matches = pl.cast(0, pl.INDEX)
+        for start in pl.range(0, num_tokens, INDEX_KEY_SLOT_TILE):
+            live = pl.min(INDEX_KEY_SLOT_TILE, num_tokens - start)
+            chunk = pl.load(slots_matrix, [0, start], [1, INDEX_KEY_SLOT_TILE], valid_shape=[1, live])
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+            for lane in pl.range(live):
+                slot_id = pl.tile.read(chunk, [0, lane])
+                if slot_id >= 0 and (pl.cast(slot_id, pl.INDEX) // page_rows) % workers == owner:
+                    pl.write(plan, [owner, INDEX_KEY_PLAN_HEADER + matches * 2], pl.cast(start + lane, pl.INT64))
+                    pl.write(plan, [owner, INDEX_KEY_PLAN_HEADER + matches * 2 + 1], slot_id)
+                    matches = matches + 1
+        pl.write(plan, [owner, 0], pl.cast(matches, pl.INT64))
+        pl.system.cacheinvalid()
     with pl.spmd(workers, name_hint="idx_k_norm_rope_publish"):
         worker = pl.tile.get_block_idx()
         gamma_tile = pl.load(weight, [0], [INDEX_DIM], target_memory=pl.MemorySpace.Vec)
@@ -96,43 +117,31 @@ def publish_index_rows(
         )
         payload_batch = pl.tile.full([INDEX_KEY_ROW_TILE, INDEX_KEY_BYTE_TILE], dtype=pl.UINT8, value=0)
         scale_batch = pl.tile.full([INDEX_KEY_ROW_TILE, INDEX_KEY_BYTE_TILE], dtype=pl.UINT8, value=0)
-        slots_buffer = pl.tile.create([1, INDEX_KEY_SLOT_TILE], pl.INT64, target_memory=pl.MemorySpace.Vec)
         targets = pl.array.create(INDEX_KEY_ROW_TILE, pl.INT64)
-        for (batch_cursor,) in pl.while_(init_values=(pl.cast(0, pl.INDEX),)):
-            pl.cond(batch_cursor < num_tokens)
-            for (scan_cursor, pending) in pl.while_(init_values=(batch_cursor, pl.cast(0, pl.INDEX))):
-                pl.cond(scan_cursor < num_tokens and pending < INDEX_KEY_ROW_TILE)
-                next_pending = pending
-                slot_lane = scan_cursor % INDEX_KEY_SLOT_TILE
-                if slot_lane == 0:
-                    slot_count = pl.min(INDEX_KEY_SLOT_TILE, num_tokens - scan_cursor)
-                    loaded_slots = pl.tile.gather_row(
-                        slots_buffer, slots_matrix,
-                        [0, 0], [0, scan_cursor], [1, INDEX_KEY_SLOT_TILE],
-                        valid_shape=[1, slot_count],
-                    )
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
-                slot_i64 = pl.tile.read(slots_buffer, [0, slot_lane])
-                if slot_i64 >= 0:
-                    slot = pl.cast(slot_i64, pl.INDEX)
-                    if (slot // page_rows) % workers == worker:
-                        targets[pending] = slot_i64
-                        loaded_source = pl.tile.gather_row(
-                            source_batch, source,
-                            [pending, 0], [scan_cursor, 0], [1, INDEX_DIM],
-                        )
-                        loaded_cosine = pl.tile.gather_row(
-                            cosine_batch, cosine,
-                            [pending, 0], [scan_cursor, 0], [1, ROPE_DIM // 2],
-                        )
-                        loaded_sine = pl.tile.gather_row(
-                            sine_batch, sine,
-                            [pending, 0], [scan_cursor, 0], [1, ROPE_DIM // 2],
-                        )
-                        next_pending = pending + 1
-                next_scan = scan_cursor + 1
-                final_scan, final_pending = pl.yield_(next_scan, next_pending)
+        header = pl.load(plan, [worker, 0], [1, INDEX_KEY_PLAN_HEADER])
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+        matches = pl.cast(pl.tile.read(header, [0, 0]), pl.INDEX)
+        for start in pl.range(0, matches, INDEX_KEY_ROW_TILE):
+            final_pending = pl.min(INDEX_KEY_ROW_TILE, matches - start)
+            entries = pl.load(
+                plan, [worker, INDEX_KEY_PLAN_HEADER + 2 * start], [1, 2 * INDEX_KEY_ROW_TILE],
+                valid_shape=[1, 2 * final_pending],
+            )
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+            for pending in pl.range(final_pending):
+                scan_cursor = pl.cast(pl.tile.read(entries, [0, pending * 2]), pl.INDEX)
+                targets[pending] = pl.tile.read(entries, [0, pending * 2 + 1])
+                loaded_source = pl.tile.gather_row(
+                    source_batch, source, [pending, 0], [scan_cursor, 0], [1, INDEX_DIM],
+                )
+                loaded_cosine = pl.tile.gather_row(
+                    cosine_batch, cosine, [pending, 0], [scan_cursor, 0], [1, ROPE_DIM // 2],
+                )
+                loaded_sine = pl.tile.gather_row(
+                    sine_batch, sine, [pending, 0], [scan_cursor, 0], [1, ROPE_DIM // 2],
+                )
             if final_pending > 0:
                 source_values = pl.reshape(source_batch, [INDEX_KEY_ROW_TILE * INDEX_DIM])
                 cosine_values = pl.reshape(cosine_batch, [INDEX_KEY_ROW_TILE * (ROPE_DIM // 2)])
@@ -322,7 +331,6 @@ def publish_index_rows(
                     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 7)
                 pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
                 pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
-            next_batch_cursor = pl.yield_(final_scan)
         pl.system.barrier(pipe=pl.PipeType.ALL)
     return cache, scales
 
