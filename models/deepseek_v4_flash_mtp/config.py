@@ -291,3 +291,7 @@ EP_WORLD_SIZE = 8  # deployment EP world size (demo overrides to 1)
 DECODE_RECV_MAX = EP_WORLD_SIZE * DECODE_TOKENS
 PREFILL_RECV_MAX = EP_WORLD_SIZE * PREFILL_TOKENS
 RECV_MAX = DECODE_RECV_MAX
+
+# Expert offload constants (0 selects resident routed experts)
+EXPERT_SLOTS = 0
+EXPERT_LAYERS = FLASH.num_hidden_layers + FLASH.num_nextn_predict_layers

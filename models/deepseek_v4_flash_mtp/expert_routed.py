@@ -12,6 +12,7 @@
 import pypto.language as pl
 
 from config import FLASH as M, DECODE_BATCH, DECODE_SEQ, INT8_SCALE_MAX, INT8_AMAX_EPS, EP_WORLD_SIZE, RECV_MAX
+from config import EXPERT_SLOTS
 
 
 # model config
@@ -22,6 +23,12 @@ D = M.hidden_size
 MOE_INTER = M.moe_intermediate_size
 SWIGLU_LIMIT = M.swiglu_limit
 N_LOCAL_EXPERTS = M.n_routed_experts // EP_WORLD_SIZE
+
+if EXPERT_SLOTS < 0:
+    raise ValueError("EXPERT_SLOTS must be non-negative")
+OFFLOAD = EXPERT_SLOTS > 0
+WEIGHT_ROWS = 1 if OFFLOAD else N_LOCAL_EXPERTS
+EARLY_W2 = not OFFLOAD
 
 # tiling
 RECV_TILE = 16
@@ -41,17 +48,18 @@ W2_ACT_INNER = 8
 assert RECV_MAX % RECV_TILE == 0, "RECV_MAX must be a whole number of RECV_TILE row-tiles"
 
 
+# Offload passes one-row weight and scale slot subviews. Row zero holds this expert's weights.
 @pl.jit.inline(auto_scope=False)
 def expert_routed_tile(
     recv_x: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX, D], pl.INT8],
     recv_scale_dq: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
     recv_weights: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
-    routed_w1: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
-    routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER], pl.FP32],
-    routed_w3: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
-    routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER], pl.FP32],
-    routed_w2: pl.Tensor[[N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8, pl.NZ],
-    routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS, D], pl.FP32],
+    routed_w1: pl.Tensor[[WEIGHT_ROWS, MOE_INTER, D], pl.INT8, pl.NZ],
+    routed_w1_scale: pl.Tensor[[WEIGHT_ROWS, MOE_INTER], pl.FP32],
+    routed_w3: pl.Tensor[[WEIGHT_ROWS, MOE_INTER, D], pl.INT8, pl.NZ],
+    routed_w3_scale: pl.Tensor[[WEIGHT_ROWS, MOE_INTER], pl.FP32],
+    routed_w2: pl.Tensor[[WEIGHT_ROWS, D, MOE_INTER], pl.INT8, pl.NZ],
+    routed_w2_scale: pl.Tensor[[WEIGHT_ROWS, D], pl.FP32],
     recv_y_tile: pl.Tensor[[RECV_TILE, D], pl.BF16],
     local_e: pl.Scalar[pl.INDEX],
     tile_row: pl.Scalar[pl.INDEX],
@@ -76,7 +84,10 @@ def expert_routed_tile(
                 gate_acc = pl.create_tensor([1, RECV_TILE, MM_INTER_TILE], dtype=pl.INT32)
                 for k0 in pl.pipeline(0, D, K_TILE, stage=2):
                     x_k = recv_x_flat[flat_tile_row : flat_tile_row + RECV_TILE, k0 : k0 + K_TILE]
-                    w1_k = routed_w1[local_e : local_e + 1, n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
+                    if OFFLOAD:
+                        w1_k = routed_w1[0:1, n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
+                    else:
+                        w1_k = routed_w1[local_e : local_e + 1, n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
                     gate_acc = pl.matmul_acc(gate_acc, x_k, w1_k, b_trans=True, init_cond=(k0 == 0))
                 gate_tile_i32[:, n0 : n0 + MM_INTER_TILE] = pl.reshape(gate_acc, [RECV_TILE, MM_INTER_TILE])
 
@@ -89,7 +100,10 @@ def expert_routed_tile(
                 up_acc = pl.create_tensor([1, RECV_TILE, MM_INTER_TILE], dtype=pl.INT32)
                 for uk0 in pl.pipeline(0, D, K_TILE, stage=2):
                     x_u = recv_x_flat[flat_tile_row : flat_tile_row + RECV_TILE, uk0 : uk0 + K_TILE]
-                    w3_k = routed_w3[local_e : local_e + 1, u0 : u0 + MM_INTER_TILE, uk0 : uk0 + K_TILE]
+                    if OFFLOAD:
+                        w3_k = routed_w3[0:1, u0 : u0 + MM_INTER_TILE, uk0 : uk0 + K_TILE]
+                    else:
+                        w3_k = routed_w3[local_e : local_e + 1, u0 : u0 + MM_INTER_TILE, uk0 : uk0 + K_TILE]
                     up_acc = pl.matmul_acc(up_acc, x_u, w3_k, b_trans=True, init_cond=(uk0 == 0))
                 up_tile_i32[:, u0 : u0 + MM_INTER_TILE] = pl.reshape(up_acc, [RECV_TILE, MM_INTER_TILE])
 
@@ -103,8 +117,12 @@ def expert_routed_tile(
                 up_2d_i32 = up_tile_i32[:, a0 : a0 + ACT_INTER_TILE]
                 recv_x_scale_row = recv_scale_dq[local_e : local_e + 1, tile_row : tile_row + RECV_TILE]
                 recv_x_scale_tile = pl.reshape(recv_x_scale_row, [RECV_TILE, 1])
-                w1_scale_chunk = routed_w1_scale[local_e : local_e + 1, a0 : a0 + ACT_INTER_TILE]
-                w3_scale_chunk = routed_w3_scale[local_e : local_e + 1, a0 : a0 + ACT_INTER_TILE]
+                if OFFLOAD:
+                    w1_scale_chunk = routed_w1_scale[0:1, a0 : a0 + ACT_INTER_TILE]
+                    w3_scale_chunk = routed_w3_scale[0:1, a0 : a0 + ACT_INTER_TILE]
+                else:
+                    w1_scale_chunk = routed_w1_scale[local_e : local_e + 1, a0 : a0 + ACT_INTER_TILE]
+                    w3_scale_chunk = routed_w3_scale[local_e : local_e + 1, a0 : a0 + ACT_INTER_TILE]
                 gate_2d = pl.cast(gate_2d_i32, target_type=pl.FP32, mode="none")
                 up_2d = pl.cast(up_2d_i32, target_type=pl.FP32, mode="none")
                 gate_2d = pl.col_expand_mul(pl.row_expand_mul(gate_2d, recv_x_scale_tile), w1_scale_chunk)
@@ -136,7 +154,7 @@ def expert_routed_tile(
                 h_tile_i8[:, k1 : k1 + QUANT_TILE] = pl.cast(eh_q_half, target_type=pl.INT8, mode="trunc")
 
     y_i32 = pl.create_tensor([RECV_TILE, D], dtype=pl.INT32)
-    with pl.spmd(D // (W2_INNER * D_OUT_TILE), name_hint="exp_w2_mm", allow_early_resolve=True):
+    with pl.spmd(D // (W2_INNER * D_OUT_TILE), name_hint="exp_w2_mm", allow_early_resolve=EARLY_W2):
         pl.set_cache_policy(routed_w2, pl.CachePolicy.BYPASS)
         wb_idx = pl.tile.get_block_idx()
         d_base = wb_idx * (W2_INNER * D_OUT_TILE)
@@ -145,11 +163,14 @@ def expert_routed_tile(
             y_acc = pl.create_tensor([1, RECV_TILE, D_OUT_TILE], dtype=pl.INT32)
             for k0 in pl.pipeline(0, MOE_INTER, INTER_K_TILE, stage=2):
                 h_k = h_tile_i8[:, k0 : k0 + INTER_K_TILE]
-                w2_k = routed_w2[local_e : local_e + 1, d0 : d0 + D_OUT_TILE, k0 : k0 + INTER_K_TILE]
+                if OFFLOAD:
+                    w2_k = routed_w2[0:1, d0 : d0 + D_OUT_TILE, k0 : k0 + INTER_K_TILE]
+                else:
+                    w2_k = routed_w2[local_e : local_e + 1, d0 : d0 + D_OUT_TILE, k0 : k0 + INTER_K_TILE]
                 y_acc = pl.matmul_acc(y_acc, h_k, w2_k, b_trans=True, init_cond=(k0 == 0))
             y_i32[:, d0 : d0 + D_OUT_TILE] = pl.reshape(y_acc, [RECV_TILE, D_OUT_TILE])
 
-    with pl.spmd(D // (W2_ACT_INNER * D_OUT_ACT_TILE), name_hint="exp_w2_act", allow_early_resolve=True) as w2_act_tid:
+    with pl.spmd(D // (W2_ACT_INNER * D_OUT_ACT_TILE), name_hint="exp_w2_act", allow_early_resolve=EARLY_W2) as w2_act_tid:
         db_idx = pl.tile.get_block_idx()
         act_d_base = db_idx * (W2_ACT_INNER * D_OUT_ACT_TILE)
         w_row_blk = recv_weights[local_e : local_e + 1, tile_row : tile_row + RECV_TILE]
@@ -158,7 +179,10 @@ def expert_routed_tile(
         for dg in pl.pipeline(W2_ACT_INNER, stage=2):
             act_d0 = act_d_base + dg * D_OUT_ACT_TILE
             y_2d_i32 = y_i32[:, act_d0 : act_d0 + D_OUT_ACT_TILE]
-            w2_scale_chunk = routed_w2_scale[local_e : local_e + 1, act_d0 : act_d0 + D_OUT_ACT_TILE]
+            if OFFLOAD:
+                w2_scale_chunk = routed_w2_scale[0:1, act_d0 : act_d0 + D_OUT_ACT_TILE]
+            else:
+                w2_scale_chunk = routed_w2_scale[local_e : local_e + 1, act_d0 : act_d0 + D_OUT_ACT_TILE]
             y_2d = pl.cast(y_2d_i32, target_type=pl.FP32, mode="none")
             y_2d = pl.col_expand_mul(pl.row_expand_mul(y_2d, row_scale_blk), w2_scale_chunk)
             recv_y_tile[:, act_d0 : act_d0 + D_OUT_ACT_TILE] = pl.cast(y_2d, target_type=pl.BF16, mode="rint")
