@@ -100,6 +100,7 @@ from rmsnorm import rms_norm
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 
 # Dynamic shape variables.
+VOCAB_DYN = pl.dynamic("PREFILL_VOCAB_DYN")
 BIAS_DYN = pl.dynamic("PREFILL_FORWARD_BIAS_DYN")
 PAGES = pl.dynamic("PREFILL_HISTORY_PAGES")
 WINDOW_PAGES = pl.dynamic("PREFILL_WINDOW_PAGES")
@@ -575,7 +576,7 @@ def prefill_replay_hc(
 
 @pl.jit.inline(auto_scope=False)
 def prefill_fwd(
-    embedding: pl.Tensor[[CAPACITY, D], pl.BF16],
+    embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
@@ -782,7 +783,7 @@ def prefill_fwd(
             gather_rows(rope_cos[0], q_rows[0], q_rope_cos[0], rows_ready, column_tile=32, refresh_row_ids=False)
             gather_rows(rope_sin[0], q_rows[0], q_rope_sin[0], rows_ready, column_tile=32, refresh_row_ids=False)
 
-    pack_x_hc(embedding_ids, embedding, x_hc_out, hidden_tile=D)
+    pack_x_hc(embedding_ids, embedding_weight, x_hc_out, hidden_tile=D)
     gather_ready = pl.system.task_dummy(deps=[])
     gather_rows(initial_pre, identity_rows, pre_mix_out, gather_ready, column_tile=16, refresh_row_ids=False)
 
@@ -1150,7 +1151,7 @@ def prefill_fwd(
 
 @pl.jit(auto_scope=False)
 def l2_prefill_fwd(
-    embedding: pl.Tensor[[CAPACITY, D], pl.BF16],
+    embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
@@ -1251,7 +1252,7 @@ def l2_prefill_fwd(
     rank: pl.Scalar[pl.INT32],
 ) -> None:
     prefill_fwd(
-        embedding,
+        embedding_weight,
         engram_ids, engram_scales, engram_payload,
         engram_wkv, engram_wkv_scale, engram_weight,
         embedding_ids, initial_pre, identity_rows,
@@ -1293,7 +1294,7 @@ def l2_prefill_fwd(
 
 @pl.jit.host
 def l3_prefill_fwd(
-    embedding: pl.Tensor[[RANKS, CAPACITY, D], pl.BF16],
+    embedding_weight: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
     engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[RANKS, 2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
@@ -1388,6 +1389,7 @@ def l3_prefill_fwd(
     Supply base then compressed RoPE tables covering the retained history. Logit rows index decoder replay.
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
+    embedding_weight.bind_dynamic(1, VOCAB_DYN)
     correction_bias.bind_dynamic(1, BIAS_DYN)
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
@@ -1431,7 +1433,7 @@ def l3_prefill_fwd(
         head_logits = pld.window(head_logits_buffer, [16, VOCAB], dtype=pl.BF16)
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_fwd(
-            embedding[rank],
+            embedding_weight[rank],
             engram_ids[rank], engram_scales, engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             embedding_ids[rank], initial_pre[rank], identity_rows[rank],
@@ -1474,7 +1476,7 @@ def l3_prefill_fwd(
 
 @pl.jit(auto_scope=False)
 def l2_prefill_fwd_dspark(
-    embedding: pl.Tensor[[CAPACITY, D], pl.BF16],
+    embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
@@ -1586,7 +1588,7 @@ def l2_prefill_fwd_dspark(
     rank: pl.Scalar[pl.INT32],
 ) -> None:
     prefill_fwd(
-        embedding,
+        embedding_weight,
         engram_ids, engram_scales, engram_payload,
         engram_wkv, engram_wkv_scale, engram_weight,
         embedding_ids, initial_pre, identity_rows,
@@ -1634,7 +1636,7 @@ def l2_prefill_fwd_dspark(
 
 @pl.jit.host
 def l3_prefill_fwd_dspark(
-    embedding: pl.Tensor[[RANKS, CAPACITY, D], pl.BF16],
+    embedding_weight: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
     engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[RANKS, 2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
@@ -1741,6 +1743,7 @@ def l3_prefill_fwd_dspark(
     Provide DSpark context slots and RoPE rows aligned to the decoder replay.
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
+    embedding_weight.bind_dynamic(1, VOCAB_DYN)
     correction_bias.bind_dynamic(1, BIAS_DYN)
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
@@ -1785,7 +1788,7 @@ def l3_prefill_fwd_dspark(
         head_logits = pld.window(head_logits_buffer, [16, VOCAB], dtype=pl.BF16)
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_fwd_dspark(
-            embedding[rank],
+            embedding_weight[rank],
             engram_ids[rank], engram_scales, engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             embedding_ids[rank], initial_pre[rank], identity_rows[rank],
@@ -1972,7 +1975,8 @@ def forward_weight_layouts(local_experts: int, *, layers: int):
 
 
 def prepare_prefill_inputs(
-    embedding: torch.Tensor,
+    embedding_weight: torch.Tensor,
+    embedding_ids: torch.Tensor,
     capacity: int,
     *,
     start_pos: int | Sequence[int] = 0,
@@ -1988,11 +1992,13 @@ def prepare_prefill_inputs(
     A positive bound masks stale SWA state only; continuation still needs its compressed KV
     and compressor state. Keep the bound when submitting later chunks of the same replay.
     """
-    if embedding.ndim != 2 or embedding.shape[1] != M.hidden_size:
-        raise ValueError("embedding must have shape [current tokens, hidden size]")
+    if embedding_weight.ndim != 2 or embedding_weight.shape[1] != M.hidden_size:
+        raise ValueError("embedding_weight must have shape [vocab_size, hidden_size]")
+    if embedding_ids.ndim != 1:
+        raise ValueError("embedding_ids must be a 1-D token ID tensor")
     if not isinstance(capacity, Integral) or isinstance(capacity, bool) or capacity < 16 or capacity % 16:
         raise ValueError("prefill capacity must be an integer multiple of 16")
-    count = embedding.shape[0]
+    count = embedding_ids.shape[0]
     if not 0 <= count <= capacity <= C.PREFILL_MAX_TOKENS:
         raise ValueError("current rows must fit the configured prefill capacity")
     lengths = [count] if query_lens is None else list(query_lens)
@@ -2107,9 +2113,9 @@ def prepare_prefill_inputs(
         c2a_table, 2, main_cap, addressable,
     )
     values = {
-        "embedding": pad(embedding),
+        "embedding_weight": embedding_weight,
         "engram_ids": torch.full((2 * capacity * N_HASH_COLS, 1), -1, dtype=torch.int32),
-        "embedding_ids": torch.arange(capacity, dtype=torch.int64),
+        "embedding_ids": pad(embedding_ids.to(torch.int64), 0),
         "initial_pre": initial_pre,
         "identity_rows": pad(torch.arange(count, dtype=torch.int32), -1),
         "counts": torch.tensor([count, count], dtype=torch.int32),
@@ -2202,18 +2208,19 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
     rank_values = []
     for dp_rank, (group, prefixes) in enumerate(zip(lengths, starts)):
         count = sum(group)
-        embedding = torch.full((count, D), 0.125 * (dp_rank + 1), dtype=torch.bfloat16)
-        positions = torch.arange(count)
-        embedding[:, 0] = (positions % 64 + 1).float() / 512
-        embedding[:, 1] = (positions // 64).float() / 2048
+        embedding_weight = torch.full((max(1, CAPACITY), D), 0.125 * (dp_rank + 1), dtype=torch.bfloat16)
+        positions = torch.arange(embedding_weight.shape[0])
+        embedding_weight[:, 0] = (positions % 64 + 1).float() / 512
+        embedding_weight[:, 1] = (positions // 64).float() / 2048
+        token_ids = torch.arange(count, dtype=torch.int64)
         previous = None
         if any(prefixes):
             previous = prepare_prefill_inputs(
-                embedding[:0], CAPACITY, query_lens=[0] * len(group),
+                embedding_weight, token_ids[:0], CAPACITY, query_lens=[0] * len(group),
                 request_capacity=request_capacity, max_seq_len=max_seq_len,
             )
         values = prepare_prefill_inputs(
-            embedding, CAPACITY, query_lens=group, start_pos=prefixes,
+            embedding_weight, token_ids, CAPACITY, query_lens=group, start_pos=prefixes,
             request_capacity=request_capacity, max_seq_len=max_seq_len, cache_state=previous,
         )
         values["engram_ids"][:2 * N_HASH_COLS, 0] = 0
@@ -2466,9 +2473,10 @@ if __name__ == "__main__":
         expected_tap = torch.zeros((RANKS, CAPACITY, D), dtype=torch.bfloat16)
         active_rows = specs[DSPARK_PREFILL_TENSORS.index("counts")].init_value[:, 1].tolist()
         replay = specs[DSPARK_PREFILL_TENSORS.index("replay_rows")].init_value
-        embeddings = specs[DSPARK_PREFILL_TENSORS.index("embedding")].init_value
+        emb_table = specs[DSPARK_PREFILL_TENSORS.index("embedding_weight")].init_value
+        emb_ids = specs[DSPARK_PREFILL_TENSORS.index("embedding_ids")].init_value
         for rank, count in enumerate(active_rows):
-            expected_tap[rank, :count] = embeddings[rank, replay[rank, :count].long()]
+            expected_tap[rank, :count] = emb_table[rank, emb_ids[rank, replay[rank, :count].long()]]
             final_hc = result.tensors["x_hc_out"][rank, :count].bfloat16()
             expected_hc = expected_tap[rank, :count, None, :].expand_as(final_hc)
             if not torch.equal(final_hc, expected_hc):
