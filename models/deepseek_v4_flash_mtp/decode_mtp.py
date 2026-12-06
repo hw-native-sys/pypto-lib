@@ -104,7 +104,6 @@ def _decode_mtp(
     gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     swa_slot_mapping: pl.Tensor[[T], pl.INT64],
     swa_indices: pl.Tensor[[T, WIN], pl.INT32],
     swa_lens: pl.Tensor[[T], pl.INT32],
@@ -142,12 +141,6 @@ def _decode_mtp(
     sampling_top_ks: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     sampling_seeds: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     sampling_positions: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
-    hidden_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],
-    next_pre_hc_hidden: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
-    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[
-        pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]
-    ],
     recv_meta: pld.DistributedTensor[[N_RANKS, N_LOCAL], pl.INT32],
     recv_x: pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8],
     recv_aux: pld.DistributedTensor[[N_LOCAL * RECV_MAX, AUX_PAD], pl.FP32],
@@ -159,9 +152,16 @@ def _decode_mtp(
     lm_head_hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
     lm_head_logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32],
     lm_head_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    hidden_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],
+    next_pre_hc_hidden: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[
+        pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]
+    ],
     my_rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[T, HC_MULT, D], pl.BF16]:
+) -> None:
     freqs_cos.bind_dynamic(1, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(1, ROPE_ROWS_DYN)
     swa_freqs_cos = pl.create_tensor([T, ROPE_HEAD_DIM], dtype=pl.BF16)
@@ -186,9 +186,10 @@ def _decode_mtp(
             wq_a, wq_b, wq_b_scale,
             wkv, gamma_cq, gamma_ckv,
             swa_freqs_cos, swa_freqs_sin,
-            kv_cache, swa_slot_mapping, swa_indices, swa_lens,
+            swa_slot_mapping, swa_indices, swa_lens,
             position_ids,
             attn_sink, wo_a, wo_b, wo_b_scale,
+            kv_cache,
             x_attn,
         )
 
@@ -216,13 +217,12 @@ def _decode_mtp(
         lm_head_with_sampling(
             hidden_out, lm_head_weight, logit_row_indices,
             sampling_temperatures, sampling_top_ks, sampling_seeds, sampling_positions,
-            logits, sampled_ids,
             lm_head_hidden_window, lm_head_hidden_done,
             lm_head_logits_window, lm_head_logits_done,
+            logits, sampled_ids,
             my_rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE,
             my_rank % LM_HEAD_TP_SIZE, LM_HEAD_COMM_EPOCH,
         )
-    return hidden_out
 
 
 decode_mtp = pl.jit.inline(auto_scope=False)(_decode_mtp)
@@ -254,7 +254,6 @@ def l3_decode_mtp(
     gamma_ckv: pl.Tensor[[N_RANKS, HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[N_RANKS, 2, ROPE_ROWS_DYN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[N_RANKS, 2, ROPE_ROWS_DYN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     swa_slot_mapping: pl.Tensor[[N_RANKS, T], pl.INT64],
     swa_indices: pl.Tensor[[N_RANKS, T, WIN], pl.INT32],
     swa_lens: pl.Tensor[[N_RANKS, T], pl.INT32],
@@ -291,13 +290,14 @@ def l3_decode_mtp(
     sampling_top_ks: pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS], pl.INT32],
     sampling_seeds: pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS], pl.INT32],
     sampling_positions: pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS], pl.INT32],
+    logit_row_indices: pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     hidden_out: pl.Out[pl.Tensor[[N_RANKS, T, D], pl.BF16]],
     next_pre_hc_hidden: pl.Out[pl.Tensor[[N_RANKS, T, HC_MULT, D], pl.FP32]],
     logits: pl.Out[pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32]],
     sampled_ids: pl.Out[
         pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]
     ],
-    logit_row_indices: pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS], pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
 ):
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
@@ -336,7 +336,7 @@ def l3_decode_mtp(
             wq_a[r], wq_b[r], wq_b_scale[r],
             wkv[r], gamma_cq[r], gamma_ckv[r],
             freqs_cos[r], freqs_sin[r],
-            kv_cache[r], swa_slot_mapping[r], swa_indices[r], swa_lens[r],
+            swa_slot_mapping[r], swa_indices[r], swa_lens[r],
             attn_sink[r], wo_a[r], wo_b[r], wo_b_scale[r],
             hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r],
             norm_w[r], gate_w[r], gate_bias[r],
@@ -349,11 +349,12 @@ def l3_decode_mtp(
             lm_head_weight[r], logit_row_indices[r],
             sampling_temperatures[r], sampling_top_ks[r],
             sampling_seeds[r], sampling_positions[r],
-            hidden_out[r], next_pre_hc_hidden[r], logits[r], sampled_ids[r],
             recv_meta, recv_x, recv_aux,
             arrived, data_arrived, routed_y_buf, combine_arrived,
             lm_head_hidden_window, lm_head_hidden_done,
             lm_head_logits_window, lm_head_logits_done,
+            kv_cache[r],
+            hidden_out[r], next_pre_hc_hidden[r], logits[r], sampled_ids[r],
             r, num_tokens,
             device=r,
         )
@@ -500,7 +501,7 @@ def _mtp_head_specs():
 def build_tensor_specs(start_pos=DECODE_START_POS, num_tokens=T, ori_block_num=ORI_BLOCK_NUM):
     import torch
     from golden import ScalarSpec, TensorSpec
-    from utils import build_rope_tables, pack_nz, resolve_start_positions
+    from utils import build_rope_tables, order_specs, pack_nz, resolve_start_positions
 
     projection_specs = _projection_specs()
     mtp_head_specs = _mtp_head_specs()
@@ -734,7 +735,7 @@ def build_tensor_specs(start_pos=DECODE_START_POS, num_tokens=T, ori_block_num=O
     )
     specs.append(row_indices_spec)
     specs.append(ScalarSpec("num_tokens", torch.int32, num_tokens))
-    return specs
+    return order_specs(l3_decode_mtp, specs)
 
 
 def golden_decode_mtp(tensors):

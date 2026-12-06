@@ -67,7 +67,7 @@ from prefill_sparse_attn import (
     build_tensor_specs as build_sparse_attn_tensor_specs,
 )
 from qkv_proj_rope import KV_PREFILL_RMS_T_TILE, build_tensor_specs as build_qkv_tensor_specs, rope_prepare
-from utils import build_rope_tables
+from utils import build_rope_tables, order_specs
 
 import pypto.language as pl
 
@@ -1131,10 +1131,7 @@ def prefill_cp_hca_rank(
     cmp_wgate: pl.Tensor[[HEAD_DIM, D], pl.BF16],
     cmp_ape: pl.Tensor[[COMPRESS_RATIO, HEAD_DIM], pl.FP32],
     cmp_norm_w: pl.Tensor[[HEAD_DIM], pl.BF16],
-    compress_state: pl.InOut[pl.Tensor[[HCA_STATE_BLOCKS_DYN, HCA_STATE_BLOCK_SIZE, COMPRESS_STATE_DIM], pl.FP32]],
     compress_state_block_table: pl.Tensor[[HCA_STATE_MAX_BLOCKS], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[PREFILL_CMP_MAX_BLOCKS], pl.INT32],
     segment_starts_t: pl.Tensor[[NUM_SEGMENTS], pl.INT32],
     segment_active_lengths: pl.Tensor[[LOCAL_PARTS], pl.INT32],
@@ -1168,14 +1165,17 @@ def prefill_cp_hca_rank(
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
-    x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
     cache_owner_rank_t: pl.Tensor[[1], pl.INT32],
+    compress_state: pl.InOut[pl.Tensor[[HCA_STATE_BLOCKS_DYN, HCA_STATE_BLOCK_SIZE, COMPRESS_STATE_DIM], pl.FP32]],
+    kv_cache: pl.InOut[pl.Tensor[[RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    cmp_kv: pl.InOut[pl.Tensor[[CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
     my_rank: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Standalone CP-HCA rank child. Delegates to the inline core so the
     standalone test preserves the original @pl.jit entry point."""
     completion_token = pl.create_tensor([NUM_LOCAL_TILES, 1, 8], dtype=pl.FP32)
-    return prefill_attention_hca(
+    prefill_attention_hca(
         x_hc,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w,
         wq_a, wq_b, wq_b_scale, wkv, gamma_cq, gamma_ckv,
@@ -1221,10 +1221,7 @@ def prefill_cp_hca_test(
     cmp_wgate: pl.Tensor[[HEAD_DIM, D], pl.BF16],
     cmp_ape: pl.Tensor[[COMPRESS_RATIO, HEAD_DIM], pl.FP32],
     cmp_norm_w: pl.Tensor[[HEAD_DIM], pl.BF16],
-    compress_state: pl.InOut[pl.Tensor[[CP_SIZE, HCA_STATE_BLOCKS_DYN, HCA_STATE_BLOCK_SIZE, COMPRESS_STATE_DIM], pl.FP32]],
     compress_state_block_table: pl.Tensor[[CP_SIZE, HCA_STATE_MAX_BLOCKS], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[CP_SIZE, CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[CP_SIZE, PREFILL_CMP_MAX_BLOCKS], pl.INT32],
     segment_starts_t: pl.Tensor[[NUM_SEGMENTS], pl.INT32],
     segment_active_lengths: pl.Tensor[[CP_SIZE, LOCAL_PARTS], pl.INT32],
@@ -1255,6 +1252,9 @@ def prefill_cp_hca_test(
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
+    compress_state: pl.InOut[pl.Tensor[[CP_SIZE, HCA_STATE_BLOCKS_DYN, HCA_STATE_BLOCK_SIZE, COMPRESS_STATE_DIM], pl.FP32]],
+    kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    cmp_kv: pl.InOut[pl.Tensor[[CP_SIZE, CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     x_out: pl.Out[pl.Tensor[[CP_SIZE, LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
 ):
     hidden_tail_buf = pld.alloc_window_buffer([CP_TAIL_WINDOW_ROWS, D], dtype=pl.BF16)
@@ -1286,10 +1286,8 @@ def prefill_cp_hca_test(
             gamma_cq, gamma_ckv,
             freqs_cos, freqs_sin,
             cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
-            compress_state[rank],
             compress_state_block_table[rank],
-            kv_cache[rank],
-            cmp_kv[rank], cmp_block_table[rank],
+            cmp_block_table[rank],
             segment_starts_t, segment_active_lengths[rank],
             owner_segments_t[rank],
             predecessor_segments[rank],
@@ -1298,7 +1296,6 @@ def prefill_cp_hca_test(
             history_cmp_rows[rank],
             query_positions[rank],
             overlay_active_lengths[rank],
-
             segment_tail_positions,
             snapshot_positions[rank],
             snapshot_valid[rank],
@@ -1316,8 +1313,11 @@ def prefill_cp_hca_test(
             compact_ready, compact_consumed,
             attn_sink,
             wo_a, wo_b, wo_b_scale,
-            x_out[rank],
             cache_owner_rank_t[rank],
+            compress_state[rank],
+            kv_cache[rank],
+            cmp_kv[rank],
+            x_out[rank],
             rank,
             device=rank,
         )
@@ -1516,10 +1516,8 @@ def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = No
         "owners": metadata["owner_segments"].tolist(),
         "final_segment": int(metadata["final_segment"]),
     }
-    owner_spec = TensorSpec("cache_owner_rank_t", [cp_size, 1], torch.int32, init_value=0)
-    head_position = next(i for i, spec in enumerate(specs) if spec.name == "attn_sink")
-    specs.insert(head_position, owner_spec)
-    return specs
+    specs.append(TensorSpec("cache_owner_rank_t", [cp_size, 1], torch.int32, init_value=0))
+    return order_specs(prefill_cp_hca_test, specs)
 
 
 def _visible_cmp_indices(positions):
