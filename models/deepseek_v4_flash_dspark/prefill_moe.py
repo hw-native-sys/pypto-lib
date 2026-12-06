@@ -745,8 +745,8 @@ def prefill_moe_combine_y_put(
     reverse_send_counts: pl.Tensor[[N_RANKS, 1], pl.INT32],
     recv_expert_counts: pl.Tensor[[N_RANKS, N_LOCAL], pl.INT32],
     expert_counts: pl.Tensor[[N_LOCAL, 1], pl.INT32],
-    reverse_target: pl.InOut[pld.DistributedTensor[[PREFILL_MOE_TOTAL_CAP, D], pl.BF16]],
     expert_y: pl.Tensor[[PREFILL_MOE_GROUPED_TOTAL_CAP, D], pl.BF16],
+    reverse_target: pl.InOut[pld.DistributedTensor[[PREFILL_MOE_TOTAL_CAP, D], pl.BF16]],
     expert_group: pl.Scalar[pl.INDEX],
     my_rank: pl.Scalar[pl.INT32],
 ):
@@ -800,13 +800,17 @@ def _prefill_moe_reverse_exchange(
         expert_group_tid = pl.system.task_dummy(deps=[expert_tids[expert_group * PREFILL_REVERSE_EXPERT_TILE + offset] for offset in range(PREFILL_REVERSE_EXPERT_TILE)])
         if False:
             prefill_moe_combine_y_put(
-                reverse_send_counts, recv_expert_counts, expert_counts, reverse_target, expert_y, expert_group, my_rank,
+                reverse_send_counts, recv_expert_counts, expert_counts, expert_y,
+                reverse_target,
+                expert_group, my_rank,
             )
         # Groups write disjoint rows. Counts follow the previous wave, and notification joins every put.
         _, reverse_put_tid = pl.spmd_submit(
             self.prefill_moe_combine_y_put,  # noqa: F821 - materialized by @pl.jit
-            reverse_send_counts, recv_expert_counts, expert_counts, pl.no_dep(reverse_target),
-            expert_y, expert_group, my_rank,
+            reverse_send_counts, recv_expert_counts, expert_counts,
+            expert_y,
+            pl.no_dep(reverse_target),
+            expert_group, my_rank,
             core_num=workers, deps=[expert_group_tid, counts_tid],
         )
         reverse_put_tids[expert_group] = reverse_put_tid

@@ -476,8 +476,8 @@ def decode_o_proj_tp1_hc(
 
 @pl.jit.incore
 def o_group_a2a_gather(
-    local_groups_out: pl.Out[pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16]],
     exchange_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
+    local_groups_out: pl.Out[pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16]],
     group_t: pl.Scalar[pl.INT32],
 ):
     """Copy exchanged attention groups into the local projection buffer."""
@@ -518,10 +518,12 @@ def o_group_a2a(
     # Specialize the explicit SPMD callee on a scratch output.
     if False:
         gather_specialize = pl.create_tensor([ATTENTION_WINDOW_ROWS, O_GROUP_IN], dtype=pl.BF16)
-        o_group_a2a_gather(gather_specialize, exchange_window, group_t)
+        o_group_a2a_gather(exchange_window, gather_specialize, group_t)
     local_groups_out, gather_tid = pl.spmd_submit(
         self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
-        local_groups_out, pl.no_dep(exchange_window), group_t,
+        pl.no_dep(exchange_window),
+        local_groups_out,
+        group_t,
         core_num=ATTENTION_PUBLISH_WORKERS, deps=[wait_tid],
     )
 
@@ -566,13 +568,13 @@ def o_group_a2a(
 @pl.jit
 def l2_o_group_a2a(
     attention_grouped: pl.Tensor[[O_GROUPS * LOCAL_T_PAD, O_GROUP_IN], pl.BF16],
-    attention_local_groups: pl.InOut[pl.Tensor[[LOCAL_O_GROUPS * GROUP_T_PAD, O_GROUP_IN], pl.BF16]],
     attention_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
     attention_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    attention_local_groups: pl.InOut[pl.Tensor[[LOCAL_O_GROUPS * GROUP_T_PAD, O_GROUP_IN], pl.BF16]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     local_t: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Publish one grouped token tile per O-group, then exchange it on one TP rank."""
     with pl.spmd(ATTENTION_PUBLISH_WORKERS, name_hint="o_group_a2a_fixture_publish") as publish_tid:
         worker = pl.tile.get_block_idx()
@@ -612,7 +614,6 @@ def l2_o_group_a2a(
         publish_tid,
         ATTENTION_PUBLISH_WORKERS,
     )
-    return attention_local_groups, attention_signal
 
 
 @pl.jit.host
@@ -629,8 +630,9 @@ def l3_o_group_a2a(
         attention_window = pld.window(attention_window_buf, [ATTENTION_WINDOW_ROWS, O_GROUP_IN], dtype=pl.BF16)
         attention_signal = pld.window(attention_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
         l2_o_group_a2a(
-            attention_grouped[rank], attention_local_groups[rank],
+            attention_grouped[rank],
             attention_window, attention_signal,
+            attention_local_groups[rank],
             0, rank, local_t, device=rank,
         )
 
@@ -683,8 +685,8 @@ def golden_o_group_a2a(tensors):
 
 @pl.jit.incore
 def tp_o_rs_reduce(
-    local_out: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     reduce_window: pld.DistributedTensor[[O_WINDOW_ROWS, D], pl.BF16],
+    local_out: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     local_t: pl.Scalar[pl.INT32],
 ):
     """Sum the received O-projection partials for the local tokens."""
@@ -912,10 +914,12 @@ def o_proj_reduce_scatter(
     if False:
         reduce_output_rows = pl.tensor.dim(local_out, 0)
         reduce_specialize = pl.create_tensor([reduce_output_rows, D], dtype=pl.BF16)
-        tp_o_rs_reduce(reduce_specialize, reduce_window, local_t)
+        tp_o_rs_reduce(reduce_window, reduce_specialize, local_t)
     local_out, reduce_tid = pl.spmd_submit(
         self.tp_o_rs_reduce,  # noqa: F821 - materialized by @pl.jit
-        local_out, pl.no_dep(reduce_window), local_t,
+        pl.no_dep(reduce_window),
+        local_out,
+        local_t,
         core_num=O_RS_REDUCE_WORKERS, deps=[wait_tid],
     )
 
@@ -963,18 +967,17 @@ def l2_o_proj_reduce_scatter(
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[LOCAL_O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
-    local_out: pl.InOut[pl.Tensor[[LOCAL_T_PAD, D], pl.BF16]],
-    local_t: pl.Scalar[pl.INT32],
     reduce_window: pld.DistributedTensor[[O_WINDOW_ROWS, D], pl.BF16],
     reduce_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    local_out: pl.InOut[pl.Tensor[[LOCAL_T_PAD, D], pl.BF16]],
+    local_t: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Project one rank's O groups and reduce the token rows to their owners."""
     local_out, reduce_signal = o_proj_reduce_scatter(
         attention, wo_a, wo_b, wo_b_scale,
         local_t, local_out, reduce_window, reduce_signal, 0, tp_rank,
     )
-    return local_out, reduce_signal
 
 
 @pl.jit.host
@@ -994,7 +997,9 @@ def l3_o_proj_reduce_scatter(
         reduce_signal = pld.window(signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
         l2_o_proj_reduce_scatter(
             attention[rank], wo_a[rank], wo_b[rank], wo_b_scale[rank],
-            local_out[rank], local_t, reduce_window, reduce_signal, rank, device=rank,
+            reduce_window, reduce_signal,
+            local_out[rank],
+            local_t, rank, device=rank,
         )
 
 

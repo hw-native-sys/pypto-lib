@@ -890,15 +890,12 @@ def moe_test(
     shared_w3_scale: pl.Tensor[[MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
     shared_w2_scale: pl.Tensor[[D], pl.FP32],
-    # final output
-    x_next: pl.InOut[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     # EPLB placement: per-rank placement table, replica counts, load history,
     # and [route epoch, publish-enable] control.
     eplb_mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
     eplb_replicas: pl.Tensor[[EPLB_BANK_ROWS], pl.INT32],
     eplb_load: pl.Tensor[[EPLB_LAYERS, META_SLOTS], pl.INT32],
     eplb_control: pl.Tensor[[2], pl.INT32],
-    retired_signals: pl.InOut[pl.Tensor[[3, N_RANKS], pl.INT32]],
     # windows
     recv_meta: pld.DistributedTensor[[N_RANKS, META_SLOTS], pl.INT32],
     recv_x: pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8],
@@ -908,6 +905,9 @@ def moe_test(
     data_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    # final output
+    x_next: pl.InOut[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    retired_signals: pl.InOut[pl.Tensor[[3, N_RANKS], pl.INT32]],
     # scalars last: runtime TaskArgs forbids a tensor arg after a scalar arg.
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
@@ -980,16 +980,16 @@ def l3_moe(
     shared_w3_scale: pl.Tensor[[N_RANKS, MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[N_RANKS, D, MOE_INTER], pl.INT8],
     shared_w2_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
-    x_next: pl.InOut[pl.Tensor[[MOE_ROUNDS, N_RANKS, T, HC_MULT, D], pl.FP32]],
     eplb_mapping: pl.Tensor[[N_RANKS, EPLB_BANK_ROWS, N_RANKS], pl.INT32],
     eplb_replicas: pl.Tensor[[N_RANKS, EPLB_BANK_ROWS], pl.INT32],
-    eplb_load: pl.InOut[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
     eplb_control: pl.Tensor[[N_RANKS, 2], pl.INT32],
+    x_next: pl.InOut[pl.Tensor[[MOE_ROUNDS, N_RANKS, T, HC_MULT, D], pl.FP32]],
+    eplb_load: pl.InOut[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
     retired_signals: pl.InOut[pl.Tensor[[N_RANKS, 3, N_RANKS], pl.INT32]],
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     output_tokens: pl.Scalar[pl.INT32],
-):
+) -> None:
     recv_meta_buf = pld.alloc_window_buffer([N_RANKS, META_SLOTS], dtype=pl.INT32)
     recv_x_buf = pld.alloc_window_buffer([N_LOCAL * RECV_MAX, D], dtype=pl.INT8)
     recv_aux_buf = pld.alloc_window_buffer([N_LOCAL * RECV_MAX, AUX_PAD], dtype=pl.FP32)
@@ -1018,11 +1018,11 @@ def l3_moe(
                 routed_w2[r], routed_w2_scale[r],
                 shared_w1[r], shared_w1_scale[r], shared_w3[r], shared_w3_scale[r],
                 shared_w2[r], shared_w2_scale[r],
-                x_next[round_id, r],
                 eplb_mapping[r], eplb_replicas[r], eplb_load[r], eplb_control[r],
-                retired_signals[r],
                 recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived,
                 routed_y_buf, combine_arrived,
+                x_next[round_id, r],
+                retired_signals[r],
                 layer_id, num_tokens, output_tokens, r, moe_epoch, finalize_moe,
                 device=r,
             )
