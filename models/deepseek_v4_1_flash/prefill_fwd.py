@@ -1996,6 +1996,10 @@ def prepare_prefill_inputs(
         raise ValueError("embedding_weight must have shape [vocab_size, hidden_size]")
     if embedding_ids.ndim != 1:
         raise ValueError("embedding_ids must be a 1-D token ID tensor")
+    if embedding_ids.numel() and (
+        int(embedding_ids.min()) < 0 or int(embedding_ids.max()) >= embedding_weight.shape[0]
+    ):
+        raise ValueError("embedding_ids must index rows of embedding_weight")
     if not isinstance(capacity, Integral) or isinstance(capacity, bool) or capacity < 16 or capacity % 16:
         raise ValueError("prefill capacity must be an integer multiple of 16")
     count = embedding_ids.shape[0]
@@ -2208,11 +2212,16 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
     rank_values = []
     for dp_rank, (group, prefixes) in enumerate(zip(lengths, starts)):
         count = sum(group)
-        embedding_weight = torch.full((max(1, CAPACITY), D), 0.125 * (dp_rank + 1), dtype=torch.bfloat16)
-        positions = torch.arange(embedding_weight.shape[0])
+        vocab_rows = max(1, CAPACITY) + 17
+        embedding_weight = torch.full((vocab_rows, D), 0.125 * (dp_rank + 1), dtype=torch.bfloat16)
+        positions = torch.arange(vocab_rows)
         embedding_weight[:, 0] = (positions % 64 + 1).float() / 512
         embedding_weight[:, 1] = (positions // 64).float() / 2048
-        token_ids = torch.arange(count, dtype=torch.int64)
+        # Use nonsequential, repeated IDs across a vocabulary table whose size differs from
+        # CAPACITY so positional lookup cannot match ID-based gathering.
+        token_ids = (torch.arange(count, dtype=torch.int64) * 7 + 3) % vocab_rows
+        if count >= 2:
+            token_ids[1] = token_ids[0]
         previous = None
         if any(prefixes):
             previous = prepare_prefill_inputs(
