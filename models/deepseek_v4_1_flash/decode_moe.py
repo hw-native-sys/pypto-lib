@@ -47,7 +47,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts
 
 
 from config import FLASH as M, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
-from gate import gate, route_tokens
+from gate import gate, make_fused_router
 from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
 from mega_moe import (
     FP4_PANEL_ROWS, forward_routed_weight_spec,
@@ -347,6 +347,7 @@ W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
 def make_decode_moe(local_experts, topk, packed_routed_weights=False):
     """Specialize routing and the BF16 experts for the caller's EP layout."""
     experts = EP_SIZE * local_experts
+    route = make_fused_router(experts)
     panel_rows = FP4_PANEL_ROWS if packed_routed_weights else 1
     panel_bytes = panel_rows * MX_PACKED_LANE_COLS
     w1_rows = MX_W1_PACKED_ROWS // panel_rows
@@ -381,9 +382,9 @@ def make_decode_moe(local_experts, topk, packed_routed_weights=False):
         """Route normalized tokens and return the BF16 sum of shared and routed experts."""
         indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
         weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
-        route_tokens(
+        route(
             x_norm, gate_weight, correction_bias, num_tokens,
-            indices, weights, n_experts=experts, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
+            indices, weights, n_experts=experts, topk=topk, capacity=MOE_TOKENS,
         )
         if BALANCED_ROUTING:
             dispatch_indices = force_topk
