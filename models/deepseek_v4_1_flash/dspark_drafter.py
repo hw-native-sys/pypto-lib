@@ -669,16 +669,13 @@ def dspark_query(
             layer_wo_a = wo_a[weight_layer]
             layer_wo_a_scale = wo_a_scale[weight_layer]
             layer_wo_b = wo_b[weight_layer]
-            layer_padded_slots = padded_slots[layer]
-            layer_padded_indices = padded_indices[layer]
-            layer_window_cache = window_cache[layer]
             with pl.graph("draft_attention"):
                 dspark_attn(
                     payload, scales, layer_wqkv,
                     layer_kv_norm_weight, layer_attn_sink,
                     layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[weight_layer],
-                    rope_cos, rope_sin, draft_rope_table, qkv_positions, layer_padded_slots,
-                    layer_padded_indices, layer_window_cache,
+                    rope_cos, rope_sin, draft_rope_table, qkv_positions, padded_slots[layer],
+                    padded_indices[layer], window_cache[layer],
                     attention_output, query_tokens,
                 )
             ffn_rows = pl.tensor.dim(attention_output, 0)
