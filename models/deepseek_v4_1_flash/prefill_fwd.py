@@ -36,7 +36,7 @@ _MAX_CHUNK_TOKENS = 4096
 CAPACITY = _shape_options.capacity
 CP_SIZE = C.CP_SIZE
 LOCAL_CAPACITY = 2 * ((CAPACITY + 2 * CP_SIZE - 1) // (2 * CP_SIZE))
-HC_PRE_ROW_TILE = 32 if LOCAL_CAPACITY <= 32 else 64 if LOCAL_CAPACITY <= 128 else 128
+HC_PRE_ROW_TILE = 64 if LOCAL_CAPACITY <= 128 else 128
 C.DP_SIZE = C.EP_SIZE // CP_SIZE
 DP_SIZE = C.DP_SIZE
 if C.EP_SIZE % CP_SIZE or _shape_options.dp not in (None, DP_SIZE):

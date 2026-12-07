@@ -670,7 +670,7 @@ def dspark_query(
                 hc_pre(
                     layer_residual, pre_mix, hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer],
                     attn_norm_weight[weight_layer], attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
-                    32 if MOE_TOKENS <= 32 else 64 if MOE_TOKENS <= 128 else 128,
+                    64 if MOE_TOKENS <= 128 else 128,
                 )
             else:
                 mega_mhc(
