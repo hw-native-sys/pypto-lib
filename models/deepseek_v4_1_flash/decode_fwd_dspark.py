@@ -292,7 +292,7 @@ def l2_decode_fwd_dspark(
     state_cache_pool: pl.InOut[pl.Tensor[[TARGET_FWD_FWD_STATE_BLOCKS_DYN, TARGET_FWD_STATE_CAPACITY, TARGET_FWD_STATE_WIDTH], pl.FP32]],
     draft_window_cache: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, DRAFT_ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     active_widths: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
-    x_hc: pl.Out[pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.FP32]],
+    x_hc: pl.Out[pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.BF16]],
     pre_mix: pl.Out[pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32]],
     position_ids: pl.Out[pl.Tensor[[PADDED_ROWS], pl.INT32]],
     request_ids: pl.Out[pl.Tensor[[PADDED_ROWS], pl.INT32]],
@@ -332,7 +332,7 @@ def l2_decode_fwd_dspark(
 
     # Propose the current draft block.
     proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
-    draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
+    draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
     draft_pre_mix = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     dspark_query(
         slot_ids, generations, state_tokens, state_meta, draft_table, draft_rope_table,
@@ -383,7 +383,7 @@ def l2_decode_fwd_dspark(
     )
 
     # Prepare target rows from the anchor and draft tokens.
-    local_x_hc = pl.create_tensor([PADDED_ROWS, HC_MULT, D], dtype=pl.FP32)
+    local_x_hc = pl.create_tensor([PADDED_ROWS, HC_MULT, D], dtype=pl.BF16)
     local_pre_mix = pl.create_tensor([PADDED_ROWS, HC_MULT], dtype=pl.FP32)
     local_position_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
     local_request_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
@@ -628,7 +628,7 @@ def l3_decode_fwd_dspark(
     state_cache_pool: pl.InOut[pl.Tensor[[EP_SIZE, TARGET_FWD_FWD_STATE_BLOCKS_DYN, TARGET_FWD_STATE_CAPACITY, TARGET_FWD_STATE_WIDTH], pl.FP32]],
     draft_window_cache: pl.InOut[pl.Tensor[[DRAFT_EP_SIZE, DSPARK_DRAFT_LAYERS, DRAFT_ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     active_widths: pl.Out[pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT32]],
-    x_hc: pl.Out[pl.Tensor[[EP_SIZE, PADDED_ROWS, HC_MULT, D], pl.FP32]],
+    x_hc: pl.Out[pl.Tensor[[EP_SIZE, PADDED_ROWS, HC_MULT, D], pl.BF16]],
     pre_mix: pl.Out[pl.Tensor[[EP_SIZE, PADDED_ROWS, HC_MULT], pl.FP32]],
     position_ids: pl.Out[pl.Tensor[[EP_SIZE, PADDED_ROWS], pl.INT32]],
     request_ids: pl.Out[pl.Tensor[[EP_SIZE, PADDED_ROWS], pl.INT32]],
@@ -827,7 +827,7 @@ def _draft_hc_head_reference():
     from hc import golden_hc_collapse, golden_hc_mixes, golden_hc_post
 
     embedding, bias = _draft_hc_fixture()
-    residual = embedding.expand(HC_MULT, D).float()
+    residual = embedding.expand(HC_MULT, D).bfloat16()
     fn = torch.zeros(FLASH.mix_hc, FLASH.hc_dim)
     scale = torch.zeros(3)
     base = torch.zeros(FLASH.mix_hc)
@@ -835,10 +835,10 @@ def _draft_hc_head_reference():
     for _ in range(DSPARK_DRAFT_LAYERS):
         base[:HC_MULT] = 0
         _, attn_post, attn_mix = golden_hc_mixes(residual, fn, scale, base)
-        residual = golden_hc_post(zero_branch, residual.bfloat16().float(), attn_post, attn_mix)
+        residual = golden_hc_post(zero_branch, residual, attn_post, attn_mix)
         base[:HC_MULT] = bias
         pre, moe_post, moe_mix = golden_hc_mixes(residual, fn, scale, base)
-        residual = golden_hc_post(zero_branch, residual.bfloat16().float(), moe_post, moe_mix)
+        residual = golden_hc_post(zero_branch, residual, moe_post, moe_mix)
     return golden_hc_collapse(residual, pre).bfloat16()
 
 

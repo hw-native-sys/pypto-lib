@@ -147,6 +147,7 @@ def prefill_cp_gather_hc(
     group_size: pl.constexpr,
     streams: pl.constexpr,
     mix_width: pl.constexpr,
+    cast_hidden: pl.constexpr,
 ):
     """Gather local HC shards into scheduler order using the CP restoration map."""
     local_rows = pl.tensor.dim(local_hidden, 0)
@@ -172,7 +173,11 @@ def prefill_cp_gather_hc(
         for row in pl.range(worker, local_rows, 32):
             for column in pl.range(0, hidden_width, D):
                 published_value = pl.tile.load(local_flat, [row, column], [1, D])
-                pld.tile.remote_store(published_value, window, peer=group_base + cp_rank, offsets=[row, column])
+                if cast_hidden:
+                    widened = pl.cast(published_value, pl.FP32)
+                    pld.tile.remote_store(widened, window, peer=group_base + cp_rank, offsets=[row, column])
+                else:
+                    pld.tile.remote_store(published_value, window, peer=group_base + cp_rank, offsets=[row, column])
             coefficients = pl.tile.load(padded_pre, [row, 0], [1, mx_width])
             pld.tile.remote_store(coefficients, window, peer=group_base + cp_rank, offsets=[row, hidden_width])
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hc_announce", deps=[published]) as announced:
@@ -192,7 +197,11 @@ def prefill_cp_gather_hc(
                     restored_value = pld.tile.remote_load(window, peer=group_base + owner, offsets=[offset, column], shape=[1, D])
                 else:
                     restored_value = pl.tile.full([1, D], dtype=pl.FP32, value=0.0)
-                global_flat = pl.store(restored_value, [row, column], global_flat)
+                if cast_hidden:
+                    narrowed = pl.cast(restored_value, pl.BF16, mode="rint")
+                    global_flat = pl.store(narrowed, [row, column], global_flat)
+                else:
+                    global_flat = pl.store(restored_value, [row, column], global_flat)
     with pl.spmd(1, name_hint="cp_hc_restore_mix", deps=[received]) as mix_copied:
         writer = pl.tile.get_block_idx()
         for row in pl.range(writer, rows):

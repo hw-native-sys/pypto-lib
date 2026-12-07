@@ -1727,7 +1727,7 @@ struct NormQuantEpilogue {
         asc_lock(PIPE_MTE3, kSFBufOffset + stage_idx);
         asc_copy_ub2gm_align(gm_y_sf.index(m_idx - sub_m_idx, h_idx / MX_SF_DIVISOR).ptr(), ub_y_sf[stage_idx].ptr(),
                              kIsSFRowMajor ? sub_m_idx + 1 : kNumSFPairsPerRow, (kIsSFRowMajor ? kNumSFPairsPerRow : sub_m_idx + 1) * sizeof(uint16_t),
-                             asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, gm_y_sf.stride_outer * sizeof(uint16_t), ub_y_sf.shape_n * sizeof(uint16_t));
+                             kIsSFRowMajor ? static_cast<asc_store_l2_cache_mode>(12) : asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, gm_y_sf.stride_outer * sizeof(uint16_t), ub_y_sf.shape_n * sizeof(uint16_t));
         asc_unlock(PIPE_MTE3, kSFBufOffset + stage_idx);
     }
 
@@ -1827,7 +1827,7 @@ struct NormQuantEpilogue {
         // Store the requested BF16/FP8 outputs
         asc_lock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
         kStoreFP8 ? copy_ub_to_gm(gm_y_fp8.index(m_idx, h_idx).ptr(), ub_y_fp8_ptr, num_rows, BLOCK_H,
-                                  SHAPE_H, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+                                  SHAPE_H, kIsSFRowMajor ? static_cast<asc_store_l2_cache_mode>(12) : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
         (kStoreBF16 and not (kSplitNormQuant and use_block)) ? copy_ub_to_gm(gm_y_bf16.index(m_idx, h_idx).ptr(), ub_y_bf16_ptr, num_rows, BLOCK_H,
                                   SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
         // MTE3 FIFO also completes the early block BF16 store before slot 0 is reused
@@ -3248,14 +3248,14 @@ __aicore__ __gm__ T* mhc_data(__gm__ int64_t* slots, int index) {
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
-template <uint32_t NormH, uint32_t CoeffStages, uint32_t EpilogueM, bool MixOnTail, uint32_t MainM>
+template <bool kRowMajor, uint32_t NormH, uint32_t CoeffStages, uint32_t EpilogueM, bool MixOnTail, uint32_t MainM>
 __aicore__ inline void launch(const KernelArgs& args, uint32_t worker, uint32_t lane, uint32_t workers) {
     using deep_gemm::mega_mhc::mega_mhc_kernel;
     if (args.norm_args.shape_m % MainM == 0) {
-        mega_mhc_kernel<20480, NormH, CoeffStages, false, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, true>(
+        mega_mhc_kernel<20480, NormH, CoeffStages, kRowMajor, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, true>(
             args, worker, lane, workers);
     } else {
-        mega_mhc_kernel<20480, NormH, CoeffStages, false, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, false>(
+        mega_mhc_kernel<20480, NormH, CoeffStages, kRowMajor, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, false>(
             args, worker, lane, workers);
     }
     // ACL retires the hardware invocation per launch. The persistent runtime
@@ -3273,6 +3273,7 @@ __aicore__ inline uint32_t busiest_rows(uint32_t rows, uint32_t tile, uint32_t a
     return rows / chunk * tile + min(rows % chunk, tile);
 }
 
+template <bool kRowMajor>
 __aicore__ inline void dispatch(const KernelArgs& args, uint32_t worker, uint32_t lane, uint32_t workers) {
     const uint32_t rows = args.norm_args.shape_m;
     const uint32_t aic_cores_per_split = workers / kNumKSplits;
@@ -3283,28 +3284,28 @@ __aicore__ inline void dispatch(const KernelArgs& args, uint32_t worker, uint32_
                          busiest_rows(rows, 16, aic_cores_per_split) >= 16;
     if (tuning_rows <= 80) {
         if (use_m16)
-            launch<1024, 1, 8, true, 16>(args, worker, lane, workers);
+            launch<kRowMajor, 1024, 1, 8, true, 16>(args, worker, lane, workers);
         else
-            launch<1024, 1, 8, true, 32>(args, worker, lane, workers);
+            launch<kRowMajor, 1024, 1, 8, true, 32>(args, worker, lane, workers);
     } else if (tuning_rows <= 96) {
-        launch<1280, 1, 8, true, 32>(args, worker, lane, workers);
+        launch<kRowMajor, 1280, 1, 8, true, 32>(args, worker, lane, workers);
     } else if (tuning_rows <= 128) {
-        launch<1024, 1, 16, true, 32>(args, worker, lane, workers);
+        launch<kRowMajor, 1024, 1, 16, true, 32>(args, worker, lane, workers);
     } else if (tuning_rows < 160) {
-        launch<1024, 2, 16, true, 32>(args, worker, lane, workers);
+        launch<kRowMajor, 1024, 2, 16, true, 32>(args, worker, lane, workers);
     } else if (tuning_rows == 160) {
-        launch<1024, 3, 16, true, 16>(args, worker, lane, workers);
+        launch<kRowMajor, 1024, 3, 16, true, 16>(args, worker, lane, workers);
     } else if (tuning_rows <= 192) {
-        launch<1280, 3, 16, true, 16>(args, worker, lane, workers);
+        launch<kRowMajor, 1280, 3, 16, true, 16>(args, worker, lane, workers);
     } else {
         switch (deep_gemm::ceil_div(min(rows, tokens_per_chunk), aic_cores_per_split * 32)) {
-            case 2: launch<1280, 2, 16, false, 32>(args, worker, lane, workers); break;
-            case 3: launch<1280, 3, 16, false, 32>(args, worker, lane, workers); break;
-            case 4: launch<1280, 4, 16, false, 32>(args, worker, lane, workers); break;
-            case 5: launch<1280, 5, 16, false, 32>(args, worker, lane, workers); break;
-            case 6: launch<1280, 6, 16, false, 32>(args, worker, lane, workers); break;
-            case 7: launch<1280, 7, 16, false, 32>(args, worker, lane, workers); break;
-            default: launch<1280, 8, 16, false, 32>(args, worker, lane, workers); break;
+            case 2: launch<kRowMajor, 1280, 2, 16, false, 32>(args, worker, lane, workers); break;
+            case 3: launch<kRowMajor, 1280, 3, 16, false, 32>(args, worker, lane, workers); break;
+            case 4: launch<kRowMajor, 1280, 4, 16, false, 32>(args, worker, lane, workers); break;
+            case 5: launch<kRowMajor, 1280, 5, 16, false, 32>(args, worker, lane, workers); break;
+            case 6: launch<kRowMajor, 1280, 6, 16, false, 32>(args, worker, lane, workers); break;
+            case 7: launch<kRowMajor, 1280, 7, 16, false, 32>(args, worker, lane, workers); break;
+            default: launch<kRowMajor, 1280, 8, 16, false, 32>(args, worker, lane, workers); break;
         }
     }
 }
@@ -3315,7 +3316,19 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     constexpr uint32_t hidden = 5120;
     constexpr float eps = 1e-6f;
     const uint32_t rows = reinterpret_cast<__gm__ Tensor*>(slots[0])->shapes[0];
-    const uint32_t scale_pitch = (rows + 3) / 4 * 4;
+    const bool moe_input = slots[18] != 0;
+    if (moe_input) {
+        // The payload and scale regions belong to a fixed-capacity window.
+        const int64_t payload_bytes = slots[17] - slots[16];
+        if (payload_bytes < 0 || static_cast<uint64_t>(rows) * hidden > static_cast<uint64_t>(payload_bytes))
+            trap();
+    }
+    const int residual_slot = moe_input ? 10 : 9;
+    const uint32_t scale_pitch = moe_input ? hidden / 64 : (rows + 3) / 4 * 4;
+    const auto* output_base = mhc_data<uint8_t>(slots, moe_input ? 9 : 13);
+    const auto fp8_addr = reinterpret_cast<uintptr_t>(output_base) + (moe_input ? slots[16] : 0);
+    const auto sf_addr = moe_input ? reinterpret_cast<uintptr_t>(output_base) + slots[17]
+                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, 16));
     const auto ctrl = get_ctrl();
     const KernelArgs args{
         .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
@@ -3324,12 +3337,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         .norm_args = {
             .shape_m = rows,
             .weight = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 8))},
-            .new_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 9))},
+            .new_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, residual_slot))},
             .eps = eps,
             .scale = 1.0f,
             .y_bf16 = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 14))},
-            .y_fp8 = {hidden, uintptr_t(mhc_data<float8_e4m3_t>(slots, 13))},
-            .y_sf = {hidden / 64, uintptr_t(mhc_data<uint16_t>(slots, 16))},
+            .y_fp8 = {hidden, fp8_addr},
+            .y_sf = {hidden / 64, sf_addr},
             .y_sf_stride = scale_pitch,
         },
         .gm_layer_input = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 0))},
@@ -3339,9 +3352,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         .mix_args = {
             .scales = {3, uintptr_t(mhc_data<float>(slots, 6))},
             .bases = {24, uintptr_t(mhc_data<float>(slots, 7))},
-            .new_prev_mix = {4, uintptr_t(mhc_data<float>(slots, 10))},
-            .new_post_mix = {4, uintptr_t(mhc_data<float>(slots, 11))},
-            .new_comb_res_mix = {4, uintptr_t(mhc_data<float>(slots, 12)), 16},
+            .new_prev_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 1))},
+            .new_post_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 2))},
+            .new_comb_res_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 3)), 16},
             .hc_norm_eps = eps,
             .hc_pre_eps = eps,
             .hc_post_scale = 2.0f,
@@ -3357,7 +3370,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t workers = get_block_num(slots);
     const uint32_t compute_workers = workers - workers % kNumKSplits;
     if (rows != 0 && worker < compute_workers) {
-        dispatch(args, worker, lane, compute_workers);
+        if (moe_input)
+            dispatch<true>(args, worker, lane, compute_workers);
+        else
+            dispatch<false>(args, worker, lane, compute_workers);
 #if defined(__DAV_VEC__)
     } else if (rows != 0) {
         // FFTS waits cover the whole launch, including lanes without a K partition.
@@ -3375,5 +3391,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
 #endif
     }
     asc_sync_pipe(PIPE_ALL);
+#if defined(__DAV_VEC__)
+    if (moe_input) dsb(DSB_DDR);
+#endif
     set_ctrl(ctrl);
 }
