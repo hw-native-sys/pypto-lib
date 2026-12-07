@@ -12,7 +12,6 @@
 
 import argparse
 import inspect
-from pathlib import Path
 
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -37,7 +36,7 @@ from input_pack import pack_x_hc
 from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe
 
 from hc import hc_post, mega_mhc, hc_pre, mega_mhc_moe
-from qkv_proj_rope import INCLUDES, NATIVE_WEIGHT_BYTES
+from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from dspark_attn import dspark_attn
 from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
 from qkv_proj_rope import WINDOW_ROW_TILE, _window_postprocess, qkv_quant
@@ -107,13 +106,10 @@ WINDOW_CONTEXT_ROW_TILE = 4
 CONTEXT_DECODE_PUBLISH_ROW_TILE = WINDOW_CONTEXT_SMALL_ROW_TILE if CONTEXT_DECODE_ROWS <= 128 else WINDOW_CONTEXT_ROW_TILE
 
 # Projection tiles.
-PROJ_MIN_M_TILE = 32
 PROJ_MAX_M_TILE = 256
 PROJ_N_TILE = 160
-PROJ_SCALE_PAIRS = MAIN_IN // (2 * MX_GROUP)
 QUANT_M_TILE = 32
 QUANT_K_TILE = 1024
-KERNELS = Path(__file__).parent / "kernels"
 
 
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
@@ -130,48 +126,6 @@ draft_megamoe = specialize_megamoe(
 )
 
 
-def dspark_proj_m_tile(rows: int) -> int:
-    return min(PROJ_MAX_M_TILE, max(PROJ_MIN_M_TILE, 1 << (rows - 1).bit_length()))
-
-
-@pl.jit.extern(core_type="aiv", source=KERNELS / "dspark_proj_quant.cpp", include_dirs=INCLUDES)
-def dspark_quant(
-    hidden: pl.Tensor,
-    payload: pl.Out[pl.Tensor],
-    scales: pl.Out[pl.Tensor],
-):
-    ...
-
-
-@pl.jit.extern(core_type="aic", source=KERNELS / "dspark_proj_gemm.cpp", include_dirs=INCLUDES)
-def _dspark_proj_gemm(
-    payload: pl.Tensor,
-    weight: pl.Tensor,
-    scales: pl.Tensor,
-    weight_scales: pl.Tensor,
-    projected: pl.Out[pl.Tensor],
-):
-    ...
-
-
-@pl.jit.inline(auto_scope=False)
-def dspark_proj(
-    target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
-    main_proj_weight: pl.Tensor[[D, MAIN_IN], pl.FP8E4M3FN],
-    main_proj_scale: pl.Tensor[[PROJ_SCALE_PAIRS, D], pl.INT16],
-    projected: pl.Tensor,
-    padded_rows: pl.Scalar[pl.INDEX],
-):
-    """Quantize context rows and project with K-contiguous ND weights."""
-    payload = pl.create_tensor([padded_rows, MAIN_IN], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([PROJ_SCALE_PAIRS, padded_rows], dtype=pl.INT16)
-    with pl.spmd(64, name_hint="dspark_quant"):
-        dspark_quant(target_hidden, payload, scales)
-    with pl.spmd(pl.min(D // PROJ_N_TILE, pl.system.available_cluster_count()), name_hint="dspark_proj"):
-        _dspark_proj_gemm(payload, main_proj_weight, scales, main_proj_scale, projected)
-
-
-# PyPTO reference for context projection.
 @pl.jit.inline
 def _quantize_payload(
     source: pl.Tile[[QUANT_M_TILE, QUANT_K_TILE], pl.BF16, pl.Mem.Vec],
@@ -249,34 +203,24 @@ def _quantize_payload(
 def _pack_projection_scale(
     row_pairs: pl.Tile[[QUANT_M_TILE * QUANT_K_TILE // 64], pl.UINT16, pl.Mem.Vec],
     pairs: pl.Tile[[QUANT_M_TILE * QUANT_K_TILE // 64], pl.UINT16, pl.Mem.Vec],
-    native_sf: pl.constexpr,
 ):
     with pl.reg_scope(auto_sync=False):
         lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
         full = pl.reg.full_mask(lanes=128)
-        if native_sf:
-            row_id = pl.reg.bitwise_and(lane, pl.reg.broadcast(31, lanes=128, dtype=pl.UINT16))
-            row_offset = pl.reg.shift_lefts(row_id, 4, full)
-            pair = pl.reg.shift_rights(lane, 5, full)
-            gather_idx = pl.reg.bitwise_or(row_offset, pair)
-            for group in pl.unroll(4):
-                gathered = pl.reg.gather(row_pairs, gather_idx, full, base_offset=group * 4)
-                _out = pl.reg.store(pairs, offset=group * 128, value=gathered)
-        else:
-            row_id_zz = pl.reg.bitwise_and(lane, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16))
-            row_offset_zz = pl.reg.shift_lefts(row_id_zz, 4, full)
-            pair_zz = pl.reg.shift_rights(lane, 4, full)
-            gather_idx_zz = pl.reg.bitwise_or(row_offset_zz, pair_zz)
-            for panel in pl.unroll(2):
-                for group in pl.unroll(2):
-                    gathered_zz = pl.reg.gather(row_pairs, gather_idx_zz, full, base_offset=panel * 256 + group * 8)
-                    _out_zz = pl.reg.store(pairs, offset=panel * 256 + group * 128, value=gathered_zz)
+        row_id_zz = pl.reg.bitwise_and(lane, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16))
+        row_offset_zz = pl.reg.shift_lefts(row_id_zz, 4, full)
+        pair_zz = pl.reg.shift_rights(lane, 4, full)
+        gather_idx_zz = pl.reg.bitwise_or(row_offset_zz, pair_zz)
+        for panel in pl.unroll(2):
+            for group in pl.unroll(2):
+                gathered_zz = pl.reg.gather(row_pairs, gather_idx_zz, full, base_offset=panel * 256 + group * 8)
+                _out_zz = pl.reg.store(pairs, offset=panel * 256 + group * 128, value=gathered_zz)
     # The returned byte vector is reshaped by the caller for its GM layout.
     scale_bytes = pl.reinterpret_view(pairs, pl.UINT8, shape=[QUANT_M_TILE * QUANT_K_TILE // MX_GROUP])
     return pl.reinterpret_view(scale_bytes, pl.FP8E8M0)
 
 
-def dspark_proj_py_tiling(rows: int) -> tuple[int, int, int, int]:
+def dspark_proj_tiling(rows: int) -> tuple[int, int, int, int]:
     m_tile = min(PROJ_MAX_M_TILE, max(QUANT_M_TILE, 1 << (rows - 1).bit_length()))
     mad_n_tile = 80 if m_tile == 256 else 160
     n_pad_tile = (mad_n_tile + 31) // 32 * 32
@@ -286,8 +230,6 @@ def dspark_proj_py_tiling(rows: int) -> tuple[int, int, int, int]:
 
 @pl.jit.inline(auto_scope=False)
 def _quantize_context(
-    M_TILE: pl.constexpr,
-    native_sf: pl.constexpr,
     target_hidden: pl.Tensor,
     payload: pl.Tensor,
     scales: pl.Tensor,
@@ -335,15 +277,11 @@ def _quantize_context(
                 pairs: pl.Tile[[QUANT_M_TILE*QUANT_K_TILE//64], pl.UINT16, pl.MemRef("native_gather_pairs"), pl.Mem.Vec] = pl.create_tile(
                     [QUANT_M_TILE * QUANT_K_TILE // 64], dtype=pl.UINT16, target_memory=pl.Mem.Vec,
                 )
-                sc = _pack_projection_scale(row_pairs, pairs, native_sf)
+                sc = _pack_projection_scale(row_pairs, pairs)
                 pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
                 pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
-                if native_sf:
-                    packed = pl.reshape(sc, [QUANT_K_TILE // 64, QUANT_M_TILE * 2])
-                    scales = pl.store(packed, [k // 64, row * 2], scales, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-                else:
-                    packed_zz = pl.reshape(sc, [2, QUANT_M_TILE * QUANT_K_TILE // 64])
-                    scales = pl.store(packed_zz, [row // 16, k // MX_GROUP * 16], scales, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                packed_zz = pl.reshape(sc, [2, QUANT_M_TILE * QUANT_K_TILE // 64])
+                scales = pl.store(packed_zz, [row // 16, k // MX_GROUP * 16], scales, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
                 pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
@@ -551,7 +489,7 @@ def _project(
 
 
 @pl.jit.inline(auto_scope=False)
-def dspark_proj_py(
+def dspark_proj(
     target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
     main_proj_weight: pl.Tensor[[D, MAIN_IN], pl.FP8E4M3FN],
     main_proj_scale: pl.Tensor[[MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
@@ -569,9 +507,9 @@ def dspark_proj_py(
         padded_rows = (num_tokens + m_tile - 1) // m_tile * m_tile
     payload = pl.create_tensor([padded_rows, MAIN_IN], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([padded_rows // 16, 16 * (MAIN_IN // MX_GROUP)], dtype=pl.FP8E8M0)
-    with pl.spmd(pl.min(64, pl.system.available_aiv_count()), name_hint="dspark_quant"):
+    with pl.spmd(64, name_hint="dspark_quant"):
         worker = pl.tile.get_block_idx()
-        _quantize_context(m_tile, False, target_hidden, payload, scales, num_tokens, padded_rows, worker)
+        _quantize_context(target_hidden, payload, scales, num_tokens, padded_rows, worker)
     with pl.spmd(pl.min(pl.system.available_cluster_count(), D // PROJ_N_TILE), name_hint="dspark_proj"):
         worker = pl.tile.get_block_idx()
         _project(m_tile, mad_n_tile, n_pad_tile, scale_k_tile, single_m_block,
@@ -1035,10 +973,30 @@ def context_norm_rope_publish(
 
 
 @pl.jit.inline(auto_scope=False)
+def _dspark_proj_dynamic(
+    target_hidden: pl.Tensor,
+    weight: pl.Tensor,
+    scales: pl.Tensor,
+    projected: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX],
+    padded_rows: pl.Scalar[pl.INDEX],
+):
+    """Dispatch a dynamic context to the corresponding static projection."""
+    if padded_rows == QUANT_M_TILE:
+        dspark_proj(target_hidden, weight, scales, projected, rows, QUANT_M_TILE, 160, 160, 480, True)
+    elif padded_rows == 64:
+        dspark_proj(target_hidden, weight, scales, projected, rows, 64, 160, 160, 480, True)
+    elif padded_rows == 128:
+        dspark_proj(target_hidden, weight, scales, projected, rows, 128, 160, 160, 392, True)
+    else:
+        dspark_proj(target_hidden, weight, scales, projected, rows, PROJ_MAX_M_TILE, 80, 96, 64, False)
+
+
+@pl.jit.inline(auto_scope=False)
 def dspark_kv(
     target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
     main_proj_weight: pl.Tensor[[D, MAIN_IN], pl.FP8E4M3FN],
-    main_proj_scale: pl.Tensor[[PROJ_SCALE_PAIRS, D], pl.INT16],
+    main_proj_scale: pl.Tensor[[MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     main_norm_weight: pl.Tensor[[D], pl.BF16],
     num_tokens: pl.Tensor[[1], pl.INT32],
     context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, T_DYN], pl.INT64],
@@ -1050,10 +1008,15 @@ def dspark_kv(
     window_cache: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, C.ORI_BLOCKS_DYN,
                                        BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     weight_bank_size: pl.constexpr,
-    proj_m_tile: pl.Scalar[pl.INDEX],
+    proj_m_tile: pl.constexpr,
+    proj_mad_n_tile: pl.constexpr,
+    proj_n_pad_tile: pl.constexpr,
+    proj_scale_k_tile: pl.constexpr,
+    proj_single_m_block: pl.constexpr,
     kv_m_tile: pl.constexpr,
     kv_n_tile: pl.constexpr,
     kv_publish_row_tile: pl.constexpr,
+    proj_dynamic: pl.constexpr,
 ):
     target_hidden.bind_dynamic(0, T_DYN)
     context_slots.bind_dynamic(1, T_DYN)
@@ -1062,9 +1025,25 @@ def dspark_kv(
     if pl.read(num_tokens, [0]) > 0:
         context_tokens = pl.tensor.dim(target_hidden, 0)
         # RMS consumes only the active context rows.
-        proj_rows = (context_tokens + proj_m_tile - 1) // proj_m_tile * proj_m_tile
+        proj_rows = proj_m_tile
+        if proj_dynamic:
+            proj_rows = (context_tokens + PROJ_MAX_M_TILE - 1) // PROJ_MAX_M_TILE * PROJ_MAX_M_TILE
+            if context_tokens <= QUANT_M_TILE:
+                proj_rows = QUANT_M_TILE
+            elif context_tokens <= 64:
+                proj_rows = 64
+            elif context_tokens <= 128:
+                proj_rows = 128
+        elif not proj_single_m_block:
+            proj_rows = (context_tokens + proj_m_tile - 1) // proj_m_tile * proj_m_tile
         projected = pl.create_tensor([proj_rows, D], dtype=pl.BF16)
-        dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, proj_rows)
+        if proj_dynamic:
+            _dspark_proj_dynamic(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens, proj_rows)
+        else:
+            dspark_proj(
+                target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens,
+                proj_m_tile, proj_mad_n_tile, proj_n_pad_tile, proj_scale_k_tile, proj_single_m_block,
+            )
         main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
         rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
         payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
@@ -1114,7 +1093,7 @@ def dspark_context_kv_layers(
 def _dspark_prefill_context_kv_rank(
     target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
     main_proj_weight: pl.Tensor[[D, MAIN_IN], pl.FP8E4M3FN],
-    main_proj_scale: pl.Tensor[[PROJ_SCALE_PAIRS, D], pl.INT16],
+    main_proj_scale: pl.Tensor[[MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     main_norm_weight: pl.Tensor[[D], pl.BF16],
     num_tokens: pl.Tensor[[1], pl.INT32],
     context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, T_DYN], pl.INT64],
@@ -1126,19 +1105,12 @@ def _dspark_prefill_context_kv_rank(
     window_cache: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, C.ORI_BLOCKS_DYN,
                                        BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
 ) -> None:
-    rows = pl.tensor.dim(target_hidden, 0)
-    proj_m_tile = PROJ_MAX_M_TILE
-    if rows <= PROJ_MIN_M_TILE:
-        proj_m_tile = PROJ_MIN_M_TILE
-    elif rows <= 64:
-        proj_m_tile = 64
-    elif rows <= 128:
-        proj_m_tile = 128
     dspark_kv(
         target_hidden, main_proj_weight, main_proj_scale, main_norm_weight,
         num_tokens, context_slots, context_rope_cos, context_rope_sin,
         wkv, wkv_scale, kv_norm_weight, window_cache,
-        DSPARK_DRAFT_LAYERS, proj_m_tile, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
+        DSPARK_DRAFT_LAYERS, PROJ_MAX_M_TILE, 80, 96, 64, False, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
+        proj_dynamic=True,
     )
 
 
@@ -1151,7 +1123,7 @@ l2_dspark_prefill_context_kv_rank = pl.jit(auto_scope=False)(
 def l3_dspark_prefill_context_kv(
     target_hidden: pl.Tensor[[C.EP_SIZE, T_DYN, MAIN_IN], pl.BF16],
     main_proj_weight: pl.Tensor[[C.EP_SIZE, D, MAIN_IN], pl.FP8E4M3FN],
-    main_proj_scale: pl.Tensor[[C.EP_SIZE, PROJ_SCALE_PAIRS, D], pl.INT16],
+    main_proj_scale: pl.Tensor[[C.EP_SIZE, MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     main_norm_weight: pl.Tensor[[C.EP_SIZE, D], pl.BF16],
     num_tokens: pl.Tensor[[C.EP_SIZE, 1], pl.INT32],
     context_slots: pl.Tensor[[C.EP_SIZE, DSPARK_DRAFT_LAYERS, T_DYN], pl.INT64],
@@ -1198,7 +1170,6 @@ def build_context_kv_specs():
         "fp8e4m3fn": torch.float8_e4m3fn,
         "fp8e8m0": torch.float8_e8m0fnu,
         "fp32": torch.float32,
-        "int16": torch.int16,
         "int32": torch.int32,
         "int64": torch.int64,
         "uint8": torch.uint8,
@@ -1225,7 +1196,6 @@ def build_context_kv_specs():
     # The shared main projection produces constant signed rows. Distinct bank
     # signs, magnitudes and output-group scales survive RMS normalization.
     params["main_proj_weight"].init_value = 1
-    params["main_proj_scale"].init_value = 0x7F7F
     layer = torch.arange(DSPARK_DRAFT_LAYERS)[:, None, None]
     k_group = torch.arange(D // MX_GROUP)[None, :, None]
     n_group = (torch.arange(HEAD_DIM) // MX_GROUP)[None, None, :]
