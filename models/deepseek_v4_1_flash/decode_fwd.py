@@ -59,7 +59,7 @@ from hc import decode_hc_pre, finish_decode_hc, hc_post, mega_mhc
 from input_pack import prepare_compressed_lens
 from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 from engram import (
-    ENGRAM_PAYLOAD_INIT, ENGRAM_SCALES_INIT, ENGRAM_STORAGE,
+    ENGRAM_STORAGE,
     add_engram_arguments, engram_projection_codegen, validate_engram_group,
     ENGRAM_K, ENGRAM_LOOKUPS_DYN, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
     build_random_engram_ids, engram, zero_engram_window_sources,
@@ -971,6 +971,8 @@ def l2_decode_fwd(
 @pl.jit.host
 def l3_decode_fwd(
     engram_ids: pl.Tensor[[EP_SIZE, 2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
+    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
     engram_wkv: pl.Tensor[[EP_SIZE, 2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[EP_SIZE, 2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[EP_SIZE, 2, HC_MULT, D], pl.FP32],
@@ -1119,18 +1121,8 @@ def l3_decode_fwd(
     position_ids.bind_dynamic(1, T_DYN)
     qkv_rope_tables.bind_dynamic(2, ROPE_ROWS_DYN)
     engram_ids.bind_dynamic(1, ENGRAM_LOOKUPS_DYN)
-    engram_payload_buffer = pld.alloc_window_buffer(
-        [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
-        memory_source=ENGRAM_STORAGE, init=ENGRAM_PAYLOAD_INIT,
-    )
-    engram_scales_buffer = pld.alloc_window_buffer(
-        [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8,
-        memory_source=ENGRAM_STORAGE, init=ENGRAM_SCALES_INIT,
-    )
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     for rank in pl.range(pld.world_size()):
-        engram_payload = pld.window(engram_payload_buffer, [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8)
-        engram_scales = pld.window(engram_scales_buffer, [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         l2_decode_fwd(
             engram_ids[rank], engram_scales, engram_payload,
@@ -1240,6 +1232,8 @@ def build_tensor_specs(*, sparse_zero_routed=False):
     request_ids = torch.nn.functional.pad(request_ids, (0, MOE_TOKENS - FIXTURE_TOKENS), value=-1)
     position_ids = torch.nn.functional.pad(position_ids, (0, MOE_TOKENS - FIXTURE_TOKENS), value=-1)
     for name in l3_decode_fwd.param_names:
+        if name in ("engram_scales", "engram_payload"):
+            continue
         annotation = signature.parameters[name].annotation
         shape = [_fixture_extent(dim) for dim in annotation.shape]
         dtype = _torch_dtype(annotation.dtype)
@@ -1348,6 +1342,7 @@ if __name__ == "__main__":
             compile_only=args.compile_only,
             runtime_dir=args.runtime_dir,
             window_sources=sources,
+            window_memory_source=ENGRAM_STORAGE,
             persistent=True,
             reset_persistent_windows=False,
             return_tensors=True,

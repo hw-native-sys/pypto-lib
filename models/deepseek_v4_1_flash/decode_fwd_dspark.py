@@ -42,7 +42,7 @@ import markov
 import decode_metadata as state_ops
 from decode_fwd import decode_fwd
 from engram import (
-    ENGRAM_PAYLOAD_INIT, ENGRAM_SCALES_INIT, ENGRAM_STORAGE,
+    ENGRAM_STORAGE,
     ENGRAM_GROUP_SIZE, ENGRAM_HISTORY,
     add_engram_arguments, dspark_engram_hash, engram_projection_codegen, validate_engram_group,
 )
@@ -526,6 +526,8 @@ def l3_decode_fwd_dspark(
     engram_multipliers: pl.Tensor[[2, ENGRAM_HISTORY + 1], pl.INT64],
     engram_primes: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
     engram_offsets: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
+    engram_scales: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], pl.UINT8],
     engram_wkv: pl.Tensor[[EP_SIZE, 2, TARGET_FWD_ENGRAM_K, TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[EP_SIZE, 2 * (TARGET_FWD_ENGRAM_K // 32), TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[EP_SIZE, 2, HC_MULT, D], pl.FP32],
@@ -676,14 +678,6 @@ def l3_decode_fwd_dspark(
     draft_head_hidden.bind_dynamic(1, DRAFT_B_DYN)
     draft_ids.bind_dynamic(1, MARKOV_B_DYN)
     confidences.bind_dynamic(1, MARKOV_B_DYN)
-    engram_payload_buffer = pld.alloc_window_buffer(
-        [2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
-        memory_source=ENGRAM_STORAGE, init=ENGRAM_PAYLOAD_INIT,
-    )
-    engram_scales_buffer = pld.alloc_window_buffer(
-        [2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8,
-        memory_source=ENGRAM_STORAGE, init=ENGRAM_SCALES_INIT,
-    )
     target_fwd_moe_workspace_buffer = pld.alloc_window_buffer([TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     draft_moe_workspace_buf = pld.alloc_window_buffer([DRAFT_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     sample_hidden_buffer = pld.alloc_window_buffer([TARGET_FWD_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
@@ -695,8 +689,6 @@ def l3_decode_fwd_dspark(
     markov_logits_window_buf = pld.alloc_window_buffer([MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
     markov_logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        engram_payload = pld.window(engram_payload_buffer, [2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8)
-        engram_scales = pld.window(engram_scales_buffer, [2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
         target_fwd_moe_workspace = pld.window(target_fwd_moe_workspace_buffer, [TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         sampling_hidden_window = pld.window(sample_hidden_buffer, [TARGET_FWD_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
         sampling_hidden_done = pld.window(sample_hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
@@ -932,6 +924,8 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     specs = {}
     scalars = {}
     for name, param in inspect.signature(entry._func).parameters.items():
+        if name in ("engram_scales", "engram_payload"):
+            continue
         ann = param.annotation
         if not hasattr(ann, "shape"):
             scalars[name] = 1
@@ -1081,6 +1075,7 @@ if __name__ == "__main__":
             compile_only=args.compile_only,
             runtime_dir=args.runtime_dir,
             window_sources=sources,
+            window_memory_source=ENGRAM_STORAGE,
             persistent=True,
             reset_persistent_windows=False,
             return_tensors=True,

@@ -1261,6 +1261,7 @@ def _run_l3_resident(
     compare_fn: dict[str, Callable],
     benchmark_enabled: bool | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    window_memory_source: str = "host",
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     readback_outputs: bool = False,
@@ -1359,7 +1360,7 @@ def _run_l3_resident(
             external_tensors: dict[str, Any] = {}
             try:
                 if external_windows:
-                    if window_sources is None:
+                    if window_memory_source == "host" and window_sources is None:
                         raise ValueError("external Host windows require window_sources")
                     from pypto.runtime import DomainBufferSpec  # noqa: PLC0415
 
@@ -1371,7 +1372,7 @@ def _run_l3_resident(
                     external_domain = rt.create_comm_domain(
                         members=tuple(range(world_size)),
                         buffers=buffers,
-                        memory_source="host",
+                        memory_source=window_memory_source,
                         workspace_engines=(),
                         window_sources=window_sources,
                     )
@@ -1697,6 +1698,7 @@ def _run_pipeline(
     save_data: bool,
     a5_default_runtime: str | None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    window_memory_source: str = "host",
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
@@ -1845,6 +1847,7 @@ def _run_pipeline(
                     cfg, golden_outputs, rtol, atol, compare_fn,
                     benchmark_enabled=benchmark_enabled,
                     window_sources=window_sources,
+                    window_memory_source=window_memory_source,
                     persistent=persistent,
                     reset_persistent_windows=reset_persistent_windows,
                     readback_outputs=return_tensors,
@@ -1858,6 +1861,7 @@ def _run_pipeline(
             device_dispatch(
                 compiled, specs, tensors, scalar_specs_eff, cfg,
                 readback_outputs=golden_outputs is not None or return_tensors, window_sources=window_sources,
+                window_memory_source=window_memory_source,
                 persistent=persistent, reset_persistent_windows=reset_persistent_windows,
             )
         else:
@@ -1998,6 +2002,7 @@ def run(
     save_data: bool = False,
     a5_default_runtime: str | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    window_memory_source: str = "host",
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
@@ -2099,6 +2104,7 @@ def run(
             save_data=save_data,
             a5_default_runtime=a5_default_runtime,
             window_sources=window_sources,
+            window_memory_source=window_memory_source,
             persistent=persistent,
             reset_persistent_windows=reset_persistent_windows,
             return_tensors=return_tensors,
