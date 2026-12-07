@@ -22,9 +22,11 @@ def mirror_sampled_ids_inline(
 ) -> pl.Tensor:
     """Copy device sampling output into the same dispatch's Host mirror."""
     for row in pl.parallel(pl.tensor.dim(sampled_ids, 0)):
+        sampled_row = sampled_ids[row:row + 1, 0:SAMPLED_IDS_PAD]
+        host_row = host_ids[row:row + 1, 0:SAMPLED_IDS_PAD]
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="token_mirror"):
-            tokens = pl.load(sampled_ids, [row, 0], [1, SAMPLED_IDS_PAD])
-            host_ids = pl.store(tokens, [row, 0], host_ids)
+            tokens = pl.load(sampled_row, [0, 0], [1, SAMPLED_IDS_PAD])
+            pl.store(tokens, [0, 0], host_row)
     return host_ids
 
 

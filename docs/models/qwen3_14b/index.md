@@ -161,6 +161,8 @@ exactly at B1/B16/B17 and runs a one-layer B1 composed feedback check twice
 through the golden harness, alongside the layer goldens. `--validate-fwd --feedback` runs
 the composed feedback entry and checks the Host mirror against sampled IDs
 on every replay, alongside the existing logits and independent reference checks.
+`--validate-feedback --batch N` checks the one-layer composed path at the
+requested batch; omitting `--batch` retains the B1 default.
 
 A caller may retain `sampled_ids` as a device output and bind that buffer as
 the successor's `sampled_ids_in`, while delivering `host_ids` to the client.
