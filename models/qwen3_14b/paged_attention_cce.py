@@ -244,7 +244,8 @@ def qwen_decode_attention_cce(
         batch_count,
         pa_tiling_seed,
     )
-    attention_core_num = DEFAULT_BLOCK_DIM
+    # Cap sync_start at the available clusters and the workspace/barrier capacity.
+    attention_core_num = pl.min(DEFAULT_BLOCK_DIM, pl.system.available_cluster_count())
     with pl.spmd(
         attention_core_num,
         name_hint="fa_fused",
@@ -299,7 +300,8 @@ def qwen_decode_attention_cache_offset_test(
         pa_tiling_seed,
     )
     cache_row_offset = layer_num_blocks * BLOCK_SIZE * NUM_KV_HEADS
-    attention_core_num = DEFAULT_BLOCK_DIM
+    # Cap sync_start at the available clusters and the workspace/barrier capacity.
+    attention_core_num = pl.min(DEFAULT_BLOCK_DIM, pl.system.available_cluster_count())
     with pl.spmd(
         attention_core_num,
         name_hint="fa_fused",
