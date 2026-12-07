@@ -19,8 +19,9 @@ from pypto._artifact_contract import ArtifactExecutionMode
 from pypto.jit._artifact_manifest import ArtifactState
 from pypto.runtime import CompileOptions
 from pypto.runtime.kernel.session import KernelConfig
-from decode_fwd import decode_fwd
-from models.qwen3_14b.contract import build_decode_compile_args, get_qwen3_14b_contract
+from golden.runner import _strip_ssa_suffix
+from decode_fwd import configure_layer_graph, decode_logits
+from models.qwen3_14b.contract import build_decode_logits_compile_args, get_qwen3_14b_contract
 from qwen_model import BATCH, HEAD_DIM, HEADS, LAYERS, MAX_SEQ_LEN, PAGE, SMOKE_CACHE_PAGES, normalize_library_path
 
 RUNTIMES = {"tmr": "tensormap_and_ringbuffer", "hbg": "host_build_graph"}
@@ -28,9 +29,9 @@ RUNTIMES = {"tmr": "tensormap_and_ringbuffer", "hbg": "host_build_graph"}
 
 def decode_samples(model_config, pages):
     runtime = SimpleNamespace(max_batch_size=BATCH, max_seq_len=MAX_SEQ_LEN, page_size=PAGE)
-    specs = get_qwen3_14b_contract().kernels["decode"].args
+    specs = get_qwen3_14b_contract().kernels["decode_logits"].args
     with torch.device("meta"):
-        samples = build_decode_compile_args(model_config, runtime)
+        samples = build_decode_logits_compile_args(model_config, runtime)
         kv = torch.empty((LAYERS * pages * PAGE * HEADS, HEAD_DIM), dtype=torch.bfloat16)
     return tuple(
         kv if spec.name in ("k_cache", "v_cache") else sample
@@ -48,22 +49,29 @@ def main():
     samples = decode_samples(model, SMOKE_CACHE_PAGES)
     pypto.configure_cache(pypto.CacheConfig(enabled=True, root=args.output.resolve() / "jit-cache"))
     for name, runtime in RUNTIMES.items():
+        configure_layer_graph(name == "hbg")
         # The stock JIT spelling for compile() selects Program artifacts.
-        # Resolve the Kernel entry on the CPU for this isolated experiment.
-        artifact, _, _ = decode_fwd._resolve_compiled(
+        # Prepare the Kernel specialization before device allocation.
+        artifact, _, _ = decode_logits._resolve_compiled(
             samples,
             {"config": CompileOptions()},
             _contract=ArtifactExecutionMode.KERNEL,
             _kernel_config=KernelConfig("a2a3", runtime, 0),
         )
         if artifact._artifact_runtime is None:
-            raise RuntimeError(f"{runtime}: the stock PyPTO cache could not publish the specialization")
+            reason = pypto.cache_stats().last_bypass_reason
+            raise RuntimeError(f"{runtime}: Kernel cache publication failed: {reason}")
         artifact.load()
         handle = artifact._artifact_runtime.handle
         if handle.spec.state is not ArtifactState.BINARY_READY:
             raise RuntimeError(f"{runtime}: the original PyPTO cache did not publish device binaries")
         metadata = handle.directory / "compiled_meta.json"
-        directions = {p["name"]: p["direction"] for p in json.loads(metadata.read_text())["params"]}
+        params = json.loads(metadata.read_text())["params"]
+        specs = get_qwen3_14b_contract().kernels["decode_logits"].args
+        names = [_strip_ssa_suffix(param["name"]) for param in params]
+        if names != [spec.name for spec in specs]:
+            raise RuntimeError(f"{runtime}: logits-only parameter order differs from its contract")
+        directions = {name: param["direction"] for name, param in zip(names, params, strict=True)}
         if any(directions.get(k) != "InOut" for k in ("k_cache", "v_cache")):
             raise RuntimeError(f"{runtime}: generated K/V cache parameters must be InOut")
         (args.output / f"{name}-artifact.txt").write_text(str(metadata) + "\n")

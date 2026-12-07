@@ -19,7 +19,7 @@ import torch
 import pypto
 import pypto.torch
 from pypto.jit._persistent import JITArtifactStore
-from decode_fwd import decode_fwd
+from decode_fwd import configure_layer_graph, decode_logits
 from compile_decode import RUNTIMES, decode_samples
 from models.qwen3_14b.contract import get_qwen3_14b_contract
 from qwen_model import (
@@ -52,6 +52,7 @@ HBG_HEAP_BYTES = 384 * 1024 * 1024
 class KernelDecode:
     def __init__(self, runtime, weights, caches, device, model_config):
         self.device = device
+        configure_layer_graph(runtime == "hbg")
         self.page_count = caches[0].shape[1]
         self.closed = False
         self.audited_steps = 0
@@ -62,7 +63,7 @@ class KernelDecode:
             "k_cache": caches[0].view(-1, HEAD_DIM),
             "v_cache": caches[1].view(-1, HEAD_DIM),
         }
-        specs = get_qwen3_14b_contract().kernels["decode"].args
+        specs = get_qwen3_14b_contract().kernels["decode_logits"].args
         samples = decode_samples(model_config, self.page_count)
         for spec, sample in zip(specs, samples, strict=True):
             name = spec.name
@@ -115,10 +116,10 @@ class KernelDecode:
         build_error = RuntimeError("Stock-PyPTO validation requires the off-device cache entry")
         # Preserve stock execution and fail immediately if the test would compile on-card.
         with (
-            patch.object(decode_fwd, "_compile", side_effect=build_error),
+            patch.object(decode_logits, "_compile", side_effect=build_error),
             patch.object(JITArtifactStore, "get_or_build", side_effect=build_error),
         ):
-            decode_fwd(*self.args)
+            decode_logits(*self.args)
         return self.values["out"]
 
     def check_kv(self, table):

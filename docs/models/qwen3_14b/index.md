@@ -90,6 +90,18 @@ decomposition to the mixed AIC/AIV software pipeline.
 `decode_fwd_layers` in the same file is the same fused body over a contiguous
 layer *chunk* with no LM head, for callers that compose the stack externally.
 
+#### Logits-only decode
+
+`decode_logits` shares embedding, the decode layer stack and the LM head with
+`decode_fwd`. Its 24-argument ABI produces FP32 logits and the embedding output;
+K/V remain `InOut`. The `decode_logits` contract stage supplies matching compile
+and runtime argument builders. Both vLLM Kernel modes consume this entry and
+retain vLLM as the final sampler. Program full/feedback entries continue to
+produce their sampled IDs and optional Host mirror.
+
+Use `--validate-logits --batch N` for an isolated case, optionally with
+`--layer-graph` for HBG. Compile-only smoke also traces the 24-argument entry.
+
 #### HBG layer Graphs
 
 The decode entry supports a layer-Graph form selected before compilation by
@@ -224,8 +236,8 @@ shared packed weights and KV views.
 | TMR | Native vLLM prefill, then Lib TMR decode | Native vLLM prefill, then graph-replayed Lib TMR decode |
 | HBG | Native vLLM prefill, then Lib HBG decode | Native vLLM prefill, then graph-replayed Lib HBG decode |
 
-`compile_decode.py` builds TMR and HBG Kernel artifacts from the Lib checkout
-under test. `run_smoke.sh` runs eager and capture against each artifact, producing
+`compile_decode.py` builds TMR and HBG logits-only Kernel artifacts from the
+Lib checkout under test. `run_smoke.sh` runs eager and capture against each artifact, producing
 four logs and result JSON files. Each case runs 16 requests with five input
 tokens and eight expected output tokens. Native prefill produces the first
 token and seven Lib decode steps produce the rest. Every decode step checks
@@ -261,10 +273,8 @@ from the BF16 native model weights.
 
 This is a pinned single-device BF16, synchronous B16 smoke. It excludes prefix
 caching, chunked prefill, quantization, speculative decoding and distributed
-execution. The current execution path calls Simpler directly; migration to
-PyPTO's public eager and capture entries follows their respective mainline
-availability. This smoke does not establish long-request or Clean performance
-qualification.
+execution. Both modes use public PyPTO Torch Kernel dispatch. This smoke does
+not establish long-request or Clean performance qualification.
 
 ## How it was optimized
 
