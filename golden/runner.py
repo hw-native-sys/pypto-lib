@@ -1360,7 +1360,7 @@ def _run_l3_resident(
             external_tensors: dict[str, Any] = {}
             try:
                 if external_windows:
-                    if window_sources is None:
+                    if window_memory_source == "host" and window_sources is None:
                         raise ValueError("external Host windows require window_sources")
                     from pypto.runtime import DomainBufferSpec  # noqa: PLC0415
 
@@ -1861,6 +1861,7 @@ def _run_pipeline(
             device_dispatch(
                 compiled, specs, tensors, scalar_specs_eff, cfg,
                 readback_outputs=golden_outputs is not None or return_tensors, window_sources=window_sources,
+                window_memory_source=window_memory_source,
                 persistent=persistent, reset_persistent_windows=reset_persistent_windows,
             )
         else:
