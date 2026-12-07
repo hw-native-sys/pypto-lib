@@ -354,11 +354,10 @@ def decode_encoder(
                     full_index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ] = index_wk[full_source_id]
                     full_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16] = pl.slice(index_norm_weight, [INDEX_DIM], [full_source_id * INDEX_DIM])
                     full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_source_id]
-                    layer_indexed_wqkv = wqkv_indexed[full_source_id]
                     with pl.graph("c2a_full_attention"):
                         decode_c2a_full(
                             attn_norm, payload, scales,
-                            layer_indexed_wqkv,
+                            wqkv_indexed[full_source_id],
                             layer_kv_norm,
                             layer_sink,
                             layer_wo_a, layer_wo_a_scale,
@@ -594,11 +593,10 @@ def decode_decoder(
                     full_index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ] = index_wk[full_index_source_id]
                     full_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16] = pl.slice(index_norm_weight, [INDEX_DIM], [full_index_source_id * INDEX_DIM])
                     full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_index_source_id]
-                    layer_indexed_wqkv = wqkv_indexed[full_index_source_id]
                     with pl.graph("c1a_full_attention"):
                         decode_c1a_full(
                             attn_norm, payload, scales,
-                            layer_indexed_wqkv,
+                            wqkv_indexed[full_index_source_id],
                             layer_kv_norm,
                             layer_sink,
                             layer_wo_a, layer_wo_a_scale,
@@ -625,11 +623,10 @@ def decode_decoder(
                     reindex_index_cache_scale_units = pl.slice(index_cache_scale_pool, [2 * index_blocks_per_source, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // INDEX_CACHE_GROUP], [layer_source_id * index_blocks_per_source, 0, 0, 0])
                     reindex_index_cache_scale = pl.reshape(reindex_index_cache_scale_units, [index_blocks_per_source, C1A_STORAGE_ROWS, 1, INDEX_DIM // INDEX_CACHE_GROUP])
                     reindex_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[reindex_index_source_id]
-                    layer_indexed_wqkv = wqkv_indexed[reindex_index_source_id]
                     with pl.graph("c1a_reindex_attention"):
                         decode_c1a_reindex(
                             attn_norm, payload, scales,
-                            layer_indexed_wqkv,
+                            wqkv_indexed[reindex_index_source_id],
                             layer_kv_norm,
                             layer_sink,
                             layer_wo_a, layer_wo_a_scale,
@@ -649,11 +646,10 @@ def decode_decoder(
                 else:
                     indexed_layers_before = C2A_SOURCE_COUNT + 1 + (layer - 20) // 4
                     ordinary_weight_layer = (layer - indexed_layers_before) % QKV_WEIGHT_BANK_SIZE
-                    layer_wqkv = wqkv[ordinary_weight_layer]
                     with pl.graph("c1a_reuse_attention"):
                         decode_c1a_reuse(
                             payload, scales,
-                            layer_wqkv,
+                            wqkv[ordinary_weight_layer],
                             layer_kv_norm,
                             layer_sink,
                             layer_wo_a, layer_wo_a_scale,
