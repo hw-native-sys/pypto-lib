@@ -1,9 +1,48 @@
+// Standalone HC performance reference; not used by the model's execution path.
+// Adapted from DeepInfer 68f0edbe7f273b2465303b014a5b763b0d3643df.
+// SPDX-License-Identifier: Apache-2.0
+// DeepInfer license: https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/LICENSE
+// Provide TileLang 0.1.15's src/tl_templates/ascend directory as an include path,
+// together with the CANN SDK and PyPTO runtime headers.
+
 // Standalone extraction of the DeepInfer CANN device body.
 // Retain vector functions, buffer versions, events, and logical block assignment.
 #include "tensor.h"
 #include "intrinsic.h"
-#include "cann_vf/ascend_fp8.h"
-#include "cann_vf/simd_inst.h"
+#include "ascend_fp8.h"
+#include "simd_inst.h"
+#include <pto/pto-inst.hpp>
+
+namespace hc_dma {
+template <typename T, int Rows, int Cols>
+using UbTile = pto::Tile<pto::TileType::Vec, T, Rows, Cols,
+                         pto::BLayout::RowMajor, Rows, Cols>;
+
+template <typename T, int Rows, int Cols, int Pitch>
+using GmTile = pto::GlobalTensor<T, pto::Shape<1, 1, 1, Rows, Cols>,
+                                pto::Stride<Rows * Pitch, Rows * Pitch, Rows * Pitch, Pitch, 1>,
+                                pto::Layout::ND>;
+
+template <int Rows, int Cols, int Pitch = Cols, typename T>
+__aicore__ inline void load(__ubuf__ T* ub, __gm__ T* gm)
+{
+    UbTile<T, Rows, Cols> tile;
+    pto::TASSIGN(tile, reinterpret_cast<uint64_t>(ub));
+    GmTile<T, Rows, Cols, Pitch> view(gm);
+    pto::TLOAD(tile, view);
+}
+
+template <int Rows, int Cols, int Pitch = Cols, typename T>
+__aicore__ inline void store(__gm__ T* gm, __ubuf__ T* ub)
+{
+    // All outer dimensions are singleton and this schedule leaves the
+    // UB-to-GM loop registers in normal mode. Emit only the PTO store burst.
+    using Source = UbTile<T, Rows, Cols>;
+    using Destination = GmTile<T, Rows, Cols, Pitch>;
+    pto::TStoreInstr<Source, Destination, pto::TStoreL2Hint::NotAllocClean>(
+        gm, ub, Rows, Cols * sizeof(T), Pitch * sizeof(T), Cols * sizeof(T));
+}
+}
 __simd_vf__ inline void mhc_post_fwd_asc_kernel_simd_vf_0(__ubuf__ uint8_t* buf_dyn_shmem, int32_t comb_res_mix_ub_version_counter_1) {
   vector_f32 comb_mix[16];
   vector_f32 post_mix[4];
@@ -100,10 +139,10 @@ static __aicore__ void mhc_post_fwd_asc_kernel(__gm__ float* comb_res_mix, __gm_
   for (int32_t w = 0; w < ((num_tokens + 31) >> 5); ++w) {
     if ((((w * 64) + ((int32_t)block_idx)) / num_tokens) < 2) {
       asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) + (comb_res_mix_ub_version_counter_1 % 3))));
-      asc_copy_gm2ub_align((__ubuf__ uint8_t*)((&(((__ubuf__ float*)buf_dyn_shmem)[((((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 16) + ((comb_res_mix_ub_version_counter_1 % 3) * 16)) + 34560)]))), (__gm__ uint8_t*)((&(comb_res_mix[((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)16)]))), 1, 64, 0, 0, 0, static_cast<asc_load_l2_cache_mode>(0), 64, 64);
+      hc_dma::load<1, 64>((__ubuf__ uint8_t*)((&(((__ubuf__ float*)buf_dyn_shmem)[((((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 16) + ((comb_res_mix_ub_version_counter_1 % 3) * 16)) + 34560)]))), (__gm__ uint8_t*)((&(comb_res_mix[((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)16)]))));
       asc_copy_gm2ub_align((__ubuf__ uint8_t*)((&(((__ubuf__ float*)buf_dyn_shmem)[((((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 8) + ((comb_res_mix_ub_version_counter_1 % 3) * 8)) + 34608)]))), (__gm__ uint8_t*)((&(post_layer_mix[((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)4)]))), 1, 16, 0, 0, 0, static_cast<asc_load_l2_cache_mode>(0), 16, 16);
-      asc_copy_gm2ub_align((__ubuf__ uint8_t*)((&(((__ubuf__ bfloat16_t*)buf_dyn_shmem)[(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 10240) + ((comb_res_mix_ub_version_counter_1 % 3) * 10240))]))), (__gm__ uint8_t*)((&(residual[(((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)20480) + ((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) / ((int64_t)num_tokens)) * (int64_t)2560))]))), 4, 5120, 0, 0, 0, static_cast<asc_load_l2_cache_mode>(0), 10240, 5120);
-      asc_copy_gm2ub_align((__ubuf__ uint8_t*)((&(((__ubuf__ bfloat16_t*)buf_dyn_shmem)[((((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 2560) + ((comb_res_mix_ub_version_counter_1 % 3) * 2560)) + 61440)]))), (__gm__ uint8_t*)((&(x[(((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)5120) + ((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) / ((int64_t)num_tokens)) * (int64_t)2560))]))), 1, 5120, 0, 0, 0, static_cast<asc_load_l2_cache_mode>(0), 5120, 5120);
+      hc_dma::load<4, 5120, 10240>((__ubuf__ uint8_t*)((&(((__ubuf__ bfloat16_t*)buf_dyn_shmem)[(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 10240) + ((comb_res_mix_ub_version_counter_1 % 3) * 10240))]))), (__gm__ uint8_t*)((&(residual[(((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)20480) + ((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) / ((int64_t)num_tokens)) * (int64_t)2560))]))));
+      hc_dma::load<1, 5120>((__ubuf__ uint8_t*)((&(((__ubuf__ bfloat16_t*)buf_dyn_shmem)[((((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 2560) + ((comb_res_mix_ub_version_counter_1 % 3) * 2560)) + 61440)]))), (__gm__ uint8_t*)((&(x[(((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)5120) + ((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) / ((int64_t)num_tokens)) * (int64_t)2560))]))));
       asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) + (comb_res_mix_ub_version_counter_1 % 3))));
       asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) + (comb_res_mix_ub_version_counter_1 % 3))));
       asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) + (comb_res_mix_ub_version_counter_1 % 3))));
@@ -111,7 +150,7 @@ static __aicore__ void mhc_post_fwd_asc_kernel(__gm__ float* comb_res_mix, __gm_
       asc_sync_notify(PIPE_V, PIPE_MTE3, static_cast<event_t>(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) + (comb_res_mix_ub_version_counter_1 % 3))));
       asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) + (comb_res_mix_ub_version_counter_1 % 3))));
       asc_sync_wait(PIPE_V, PIPE_MTE3, static_cast<event_t>(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) + (comb_res_mix_ub_version_counter_1 % 3))));
-      asc_copy_ub2gm_align((__gm__ uint8_t*)((&(out[(((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)20480) + ((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) / ((int64_t)num_tokens)) * (int64_t)2560))]))), (__ubuf__ uint8_t*)((&(((__ubuf__ bfloat16_t*)buf_dyn_shmem)[((((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 10240) + ((comb_res_mix_ub_version_counter_1 % 3) * 10240)) + 30720)]))), 4, 5120, static_cast<asc_store_l2_cache_mode>(4), 10240, 5120);
+      hc_dma::store<4, 5120, 10240>((__gm__ uint8_t*)((&(out[(((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) % ((int64_t)num_tokens)) * (int64_t)20480) + ((((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)block_idx))) / ((int64_t)num_tokens)) * (int64_t)2560))]))), (__ubuf__ uint8_t*)((&(((__ubuf__ bfloat16_t*)buf_dyn_shmem)[((((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) * 10240) + ((comb_res_mix_ub_version_counter_1 % 3) * 10240)) + 30720)]))));
       asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(((3 & ((comb_res_mix_ub_version_counter_1 % 3) >> 31)) + (comb_res_mix_ub_version_counter_1 % 3))));
       comb_res_mix_ub_version_counter_1 = (comb_res_mix_ub_version_counter_1 + 1);
     }
