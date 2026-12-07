@@ -884,17 +884,50 @@ def prepare_qb_input(
     payload: pl.Tensor, scales: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor,
     tokens: pl.Scalar[pl.INT32], qa_m_tile: pl.constexpr, qa_n_tile: pl.constexpr,
     qa_k_tile: pl.constexpr, qa_max_workers: pl.constexpr, qb_m_tile: pl.constexpr,
+    input_rows: pl.Scalar[pl.INDEX],
 ):
     """Project Q-A and allocate the packed activation and scale buffers for Q-B."""
     qa_rows = (tokens + qa_m_tile - 1) // qa_m_tile * qa_m_tile
     qb_rows = (tokens + qb_m_tile - 1) // qb_m_tile * qb_m_tile
-    payload_rows = pl.max(pl.tensor.dim(payload, 0), pl.max(qa_rows, qb_rows))
+    payload_rows = pl.max(input_rows, pl.max(qa_rows, qb_rows))
     projected = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.BF16)
     projected = qa_proj(payload, wq_a, scales, wq_a_scale, projected, tokens,
                         qa_max_workers, qa_m_tile, qa_n_tile, qa_k_tile)
     qb_payload = pl.create_tensor([payload_rows, Q_LORA], dtype=pl.FP8E4M3FN)
     qb_scales = pl.create_tensor([1, payload_rows * (Q_LORA // 32)], dtype=pl.FP8E8M0)
     return projected, qb_payload, qb_scales
+
+
+@pl.jit.inline(auto_scope=False)
+def q_proj_with_input_rows(
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    wq_a: pl.Tensor,
+    wq_a_scale: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor,
+    query_latent: pl.Tensor,
+    query: pl.Tensor,
+    tokens: pl.Scalar[pl.INT32],
+    qa_m_tile: pl.constexpr,
+    qa_n_tile: pl.constexpr,
+    qa_k_tile: pl.constexpr,
+    qa_max_workers: pl.constexpr,
+    qb_m_tile: pl.constexpr,
+    qb_n_tile: pl.constexpr,
+    qb_k_tile: pl.constexpr,
+    qb_max_workers: pl.constexpr,
+    input_rows: pl.Scalar[pl.INDEX],
+):
+    """Project query heads using the caller's input extent for Q-B allocation."""
+    projected, qb_payload, qb_scales = prepare_qb_input(
+        payload, scales, wq_a, wq_a_scale, tokens,
+        qa_m_tile, qa_n_tile, qa_k_tile, qa_max_workers, qb_m_tile, input_rows,
+    )
+    q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
+    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers)
+    return qb_payload, qb_scales
 
 
 @pl.jit.inline(auto_scope=False)
@@ -919,13 +952,11 @@ def q_proj(
     qb_max_workers: pl.constexpr,
 ):
     """Project the latent and unrotated BF16 query heads."""
-    projected, qb_payload, qb_scales = prepare_qb_input(
-        payload, scales, wq_a, wq_a_scale, tokens,
-        qa_m_tile, qa_n_tile, qa_k_tile, qa_max_workers, qb_m_tile,
+    return q_proj_with_input_rows(
+        payload, scales, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+        query_latent, query, tokens, qa_m_tile, qa_n_tile, qa_k_tile, qa_max_workers,
+        qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers, pl.tensor.dim(payload, 0),
     )
-    q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
-    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers)
-    return qb_payload, qb_scales
 
 
 @pl.jit.inline(auto_scope=False)
@@ -939,7 +970,7 @@ def decode_qkv_proj(
     payload, scales, _padded_rows = qkv_quant(x_norm, tokens, row_tile=DECODE_Q_M_TILE)
     projected, qb_payload, qb_scales = prepare_qb_input(
         payload, scales, wq_a, wq_a_scale, tokens,
-        DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32, DECODE_Q_M_TILE,
+        DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32, DECODE_Q_M_TILE, pl.tensor.dim(payload, 0),
     )
     q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
     qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, tokens, LOCAL_H * HEAD_DIM, 0, DECODE_Q_M_TILE, 256, 128, 32)
