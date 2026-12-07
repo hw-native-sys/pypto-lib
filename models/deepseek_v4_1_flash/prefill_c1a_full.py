@@ -666,6 +666,11 @@ def prefill_c1a_full_cp(
                     pool_row = pl.slice(chunk_pool_block_ids, [1, POOL_TILE], [row, 0], valid_shape=[1, pool_capacity])
                     q_pool_block_ids[start + row:start + row + 1, :] = pool_row
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="collect_pool_counts") as counts_tid:
+                for line in pl.range(0, active, 16):
+                    pl.system.cacheinvalid(chunk_pool_block_counts, [1], [line])
+                if active > 0:
+                    pl.system.cacheinvalid(chunk_pool_block_counts, [1], [active - 1])
+                    pl.system.fence()
                 for row in pl.range(active):
                     count = pl.read(chunk_pool_block_counts, [row])
                     pl.write(q_pool_block_counts, [start + row], count)

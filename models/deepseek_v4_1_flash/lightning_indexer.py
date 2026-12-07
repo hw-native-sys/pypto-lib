@@ -358,6 +358,8 @@ def _project_index_query_tiles(
         block_num = pl.tile.get_block_num()
         waves = (INDEX_H // 2 + block_num - 1) // block_num
         if guarded:
+            pl.system.cacheinvalid(route, [1], [0])
+            pl.system.fence()
             if pl.read(route, [0]) == 0:
                 waves = pl.cast(0, pl.INDEX)
         for wave in pl.range(waves):

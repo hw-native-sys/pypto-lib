@@ -167,6 +167,8 @@ def _gemm_bf16_to_bf16(
         worker = pl.tile.get_block_idx()
         active_blocks = blocks
         if guarded:
+            pl.system.cacheinvalid(route, [1], [0])
+            pl.system.fence()
             if pl.read(route, [0]) == 0:
                 active_blocks = pl.cast(0, pl.INDEX)
         for block in pl.range(worker, active_blocks, task_workers):

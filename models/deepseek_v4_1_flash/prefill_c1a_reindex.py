@@ -501,6 +501,11 @@ def prefill_c1a_reindex_cp(
                     pool_row = pl.slice(q_pool_block_ids, [1, POOL_TILE], [source_row, 0], valid_shape=[1, pool_capacity])
                     chunk_pool_block_ids[row:row + 1, :] = pool_row
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="stage_query_metadata", deps=[chunk_done]):
+                for line in pl.range(0, active, 16):
+                    pl.system.cacheinvalid(q_pool_block_counts, [1], [start + line])
+                if active > 0:
+                    pl.system.cacheinvalid(q_pool_block_counts, [1], [start + active - 1])
+                    pl.system.fence()
                 for row in pl.range(active):
                     request_ids_value = pl.read(q_request_ids, [start + row])
                     pl.write(chunk_request_ids, [row], request_ids_value)

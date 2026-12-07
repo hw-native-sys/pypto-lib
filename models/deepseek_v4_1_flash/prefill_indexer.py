@@ -73,6 +73,22 @@ C1A_ALL_FIT, C1A_PAGED_PAIRED, C1A_PAGED_SINGLE, C1A_POOL_PAIRED, C1A_POOL_SINGL
 INDEX_SCORE_POSITIONS_DYN = pl.dynamic("INDEX_SCORE_POSITIONS_DYN")
 
 
+@pl.jit.inline
+def _invalidate_scalar_1d(tensor: pl.Tensor, count: pl.Scalar[pl.INDEX]):
+    """Invalidate every 64-byte cache line spanned by `tensor[0:count]` (int32)."""
+    for line in pl.range(0, count, 16):
+        pl.system.cacheinvalid(tensor, [1], [line])
+    if count > 0:
+        pl.system.cacheinvalid(tensor, [1], [count - 1])
+
+
+@pl.jit.inline
+def _invalidate_route(route: pl.Tensor[[1], pl.INT32]):
+    """Invalidate the single cache line carrying the device-written route tag."""
+    pl.system.cacheinvalid(route, [1], [0])
+    pl.system.fence()
+
+
 @pl.jit.inline(auto_scope=False)
 def _quantize_index_query_latent(
     latent: pl.Tensor,
@@ -87,6 +103,7 @@ def _quantize_index_query_latent(
     with pl.spmd(16, name_hint="prefill_index_input_quant", deps=[ready]) as quantized:
         worker = pl.tile.get_block_idx()
         blocks = padded_rows // 16 * (Q_LORA // 256)
+        _invalidate_route(route)
         if pl.read(route, [0]) == 0:
             blocks = pl.cast(0, pl.INDEX)
         for block in pl.range(worker, blocks, 16):
@@ -121,6 +138,7 @@ def _index_query_carrier(
         worker = pl.tile.get_block_idx()
         lut = fp4_e4m3_lut()
         active_tokens = num_tokens
+        _invalidate_route(route)
         mode = pl.read(route, [0])
         if mode == 0 or mode == C1A_NATIVE:
             active_tokens = pl.cast(0, pl.INT32)
@@ -609,6 +627,7 @@ def _scale_index_weights(
     with pl.spmd(scale_workers, name_hint="c1a_index_weights_scale") as weights_tid:
         worker = pl.tile.get_block_idx()
         active_blocks = scale_blocks
+        _invalidate_route(route)
         mode = pl.read(route, [0])
         if mode == 0 or mode == C1A_NATIVE:
             active_blocks = pl.cast(0, pl.INDEX)
@@ -657,6 +676,12 @@ def _prefill_index_scores(
         pl.write(prefix, [0], pl.cast(total, pl.INT32))
         active_groups = groups
         if required_mode != 0:
+            pl.system.cacheinvalid(route, [1], [0])
+        if pool:
+            _invalidate_scalar_1d(pool_counts, pl.cast(num_tokens, pl.INDEX))
+        if required_mode != 0 or pool:
+            pl.system.fence()
+        if required_mode != 0:
             if pl.read(route, [0]) != required_mode:
                 active_groups = pl.cast(0, pl.INDEX)
         for group in pl.range(active_groups):
@@ -679,6 +704,7 @@ def _prefill_index_scores(
         worker = pl.tile.get_block_idx()
         active_tokens = num_tokens
         if required_mode != 0:
+            _invalidate_route(route)
             if pl.read(route, [0]) != required_mode:
                 active_tokens = pl.cast(0, pl.INT32)
         for work in pl.range(worker, active_tokens * output_panels, 32):
@@ -704,6 +730,7 @@ def _prefill_index_scores(
         decode_lut = fp4_e4m3_lut()
         active_cache_rows = cache_rows
         if required_mode != 0:
+            _invalidate_route(route)
             if pl.read(route, [0]) != required_mode:
                 active_cache_rows = pl.cast(0, pl.INDEX)
         for decode_row in pl.range(decode_worker * 64, active_cache_rows, 8 * 64):
@@ -732,6 +759,12 @@ def _prefill_index_scores(
     with pl.spmd(workers, name_hint="prefill_index_mx_scores", deps=[plan_tid, clear_tid, decoded_tid],
                  optimizations=[pl.cross_core_slot(slot_num=2)]) as score_tid:
         worker = pl.tile.get_block_idx()
+        if required_mode != 0:
+            pl.system.cacheinvalid(route, [1], [0])
+        _invalidate_scalar_1d(prefix, prefix_rows)
+        if pool:
+            _invalidate_scalar_1d(pool_counts, pl.cast(num_tokens, pl.INDEX))
+        pl.system.fence()
         work_items = pl.cast(0, pl.INDEX)
         if required_mode == 0:
             work_items = pl.cast(pl.read(prefix, [groups]), pl.INDEX)
@@ -787,6 +820,14 @@ def _prefill_index_scores(
                 carrier = pl.tile.full([INDEX_DIM, tile_n], dtype=pl.INT8, value=0)
             raw_scale = pl.tile.full([1, tile_n * 4], dtype=pl.INT8, value=127)
             valid_lanes = pl.tile.full([1, tile_n], dtype=pl.INT32, value=0)
+            if pool:
+                slot_begin = begin // 8
+                slot_end = pl.min(capacity, slot_begin + tile_n // part_rows)
+                if slot_begin < slot_end:
+                    for slot_line in pl.range(slot_begin, slot_end, 16):
+                        pl.system.cacheinvalid(pool_ids, [1, 1], [token, slot_line])
+                    pl.system.cacheinvalid(pool_ids, [1, 1], [token, slot_end - 1])
+                    pl.system.fence()
             for part in pl.range(tile_n // part_rows):
                 if pool:
                     slot = begin // 8 + part
@@ -969,6 +1010,7 @@ def _select_short_c1a_topk(
         tie = pl.sub(pl.tile.full([1, 1024], dtype=pl.INT32, value=1023), lanes)
         empty = pl.tile.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
         active_tokens = num_tokens
+        _invalidate_route(route)
         mode = pl.read(route, [0])
         if bf16_scores:
             if mode != C1A_NATIVE:
@@ -1063,6 +1105,10 @@ def _select_c1a_topk(
     arena = pl.create_tensor([arena_rows, TOPK_PAIR_WIDTH], dtype=pl.FP32)
     with pl.spmd(64, name_hint="prefill_index_topk_groups", deps=[ready]) as group_tid:
         worker = pl.tile.get_block_idx()
+        pl.system.cacheinvalid(route, [1], [0])
+        if pool:
+            _invalidate_scalar_1d(pool_counts, pl.cast(num_tokens, pl.INDEX))
+        pl.system.fence()
         active_tokens = num_tokens
         if pl.read(route, [0]) == C1A_ALL_FIT or pl.read(route, [0]) == C1A_NATIVE:
             active_tokens = pl.cast(0, pl.INT32)
@@ -1090,6 +1136,10 @@ def _select_c1a_topk(
                     _merge_topk_pairs(arena, scratch, scratch + 1, root)
     with pl.spmd(64, name_hint="prefill_index_topk_merge", deps=[group_tid]) as selected:
         worker = pl.tile.get_block_idx()
+        pl.system.cacheinvalid(route, [1], [0])
+        if pool:
+            _invalidate_scalar_1d(pool_counts, pl.cast(num_tokens, pl.INDEX))
+        pl.system.fence()
         active_tokens = num_tokens
         if pl.read(route, [0]) == C1A_ALL_FIT or pl.read(route, [0]) == C1A_NATIVE:
             active_tokens = pl.cast(0, pl.INT32)
@@ -1404,9 +1454,16 @@ def _map_pool_rows(
             token = start + row
             request = pl.read(requests, [token])
             length = pl.max(0, pl.read(lengths, [token]))
+            pl.system.cacheinvalid(pool_counts, [1], [token])
+            pl.system.fence()
             count = pl.min(pl.max(0, pl.read(pool_counts, [token])), pl.tensor.dim(pool_ids, 1))
             written = pl.cast(0, pl.INDEX)
             if request >= 0 and request < pl.tensor.dim(table, 0):
+                if count > 0:
+                    for slot_line in pl.range(0, count, 16):
+                        pl.system.cacheinvalid(pool_ids, [1, 1], [token, slot_line])
+                    pl.system.cacheinvalid(pool_ids, [1, 1], [token, count - 1])
+                    pl.system.fence()
                 for slot in pl.range(count):
                     block = pl.read(pool_ids, [token, slot])
                     logical = pl.cast(block, pl.INDEX) * CANDIDATE_BLOCK_SIZE
@@ -1445,6 +1502,7 @@ def _select_all_pool_rows(
     workers = pl.min(64, num_tokens)
     with pl.spmd(workers, name_hint="prefill_c1a_all_pool_rows", deps=[ready]) as selected:
         worker = pl.tile.get_block_idx()
+        _invalidate_route(route)
         if pl.read(route, [0]) == C1A_ALL_FIT:
             _map_pool_rows(
                 pool_ids, pool_counts, lengths, requests, table, cache_pages, page_rows, output,
@@ -1502,6 +1560,8 @@ def _prefill_pool_is_dense(
     flat_counts = pl.reshape(pool_counts, [1, pl.tensor.dim(pool_counts, 0)])
     with pl.spmd(32, name_hint="prefill_pool_plan", deps=[ready]) as planned:
         worker = pl.tile.get_block_idx()
+        _invalidate_scalar_1d(pool_counts, pl.cast(num_tokens, pl.INDEX))
+        pl.system.fence()
         dense = pl.cast(1, pl.INT32)
         # The ranked routes only need density and pairing for a chunk that overflows.
         all_fit = _pool_counts_fit(flat_counts, capacity, num_tokens)
@@ -1582,6 +1642,7 @@ def _group_prefill_index_queries(
         worker = pl.tile.get_block_idx()
         # Each worker owns whole 64-byte lines of request indices.
         active_tokens = num_tokens
+        _invalidate_route(route)
         if pl.read(route, [0]) != C1A_NATIVE:
             active_tokens = pl.cast(0, pl.INT32)
         for begin in pl.range(worker * 16, active_tokens, workers * 16):
@@ -1599,6 +1660,7 @@ def _group_prefill_index_queries(
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="c1a_group_score_bounds", deps=[ready]) as bounds_ready:
         # Every boundary is a distinct virtual request. The native scheduler
         # can walk complete KV splits without crossing the next core's queries.
+        _invalidate_route(route)
         for core in pl.range(33):
             first_group = (groups * pl.min(core, PREFILL_SCORE_WORKERS)) // PREFILL_SCORE_WORKERS
             # A boundary at num_tokens describes an empty interval to the native scorer.
@@ -1713,6 +1775,13 @@ def _plan_c1a_score_route(
         pool_flags = page_flags
         classify_ready = pending[0]
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_c1a_score_route", deps=[classify_ready]) as planned:
+        if pool:
+            pl.system.cacheinvalid(pool_flags, [1, 1], [0, 0])
+        if allow_native != 0:
+            for worker in pl.range(16):
+                pl.system.cacheinvalid(page_flags, [1, 1], [worker, 0])
+        if pool or allow_native != 0:
+            pl.system.fence()
         dense = pl.cast(1, pl.INT32)
         all_fit = pl.cast(0, pl.INT32)
         pool_paired = pl.cast(1, pl.INT32)

@@ -903,13 +903,36 @@ __host_aicore__ constexpr uint32_t mqa_request_context_len(uint32_t q, uint32_t 
     return context_len;
 }
 
+__aicore__ inline void invalidate_gm_u32_span(__gm__ uint32_t* base, uint32_t count) {
+    if (count == 0)
+        return;
+    for (uint32_t i = 0; i < count; i += 16)
+        dcci(base + i, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(base + count - 1, cache_line_t::SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+}
+
 template <uint32_t kNumQTokensPerBlock>
 __aicore__ inline PagedMQARequestInfo make_paged_mqa_request(uint32_t q, uint32_t num_q_tokens,
                                                              __gm__ uint32_t* context_lens,
                                                              __gm__ uint32_t* indices) {
+    uintptr_t last_idx_line = reinterpret_cast<uintptr_t>(indices + q) & ~uintptr_t(63);
+    dcci(indices + q, cache_line_t::SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+    const uint32_t first_idx = indices[q];
     uint32_t count = 1;
-    while (q + count < num_q_tokens && indices[q + count] == indices[q])
+    while (q + count < num_q_tokens) {
+        const uintptr_t cur_line = reinterpret_cast<uintptr_t>(indices + q + count) & ~uintptr_t(63);
+        if (cur_line != last_idx_line) {
+            last_idx_line = cur_line;
+            dcci(indices + q + count, cache_line_t::SINGLE_CACHE_LINE);
+            dsb(DSB_DDR);
+        }
+        if (indices[q + count] != first_idx)
+            break;
         ++count;
+    }
+    invalidate_gm_u32_span(context_lens + q, count);
     return {
         .q_token_start=q,
         .num_q_tokens=count,
@@ -950,12 +973,19 @@ struct PagedMQALogitsScheduler {
         kv_page_stride_bytes(kv_page_stride_bytes),
         sf_page_stride_bytes(sf_page_stride_bytes) {
         const uint32_t metadata_idx = core_id * 2;
+        invalidate_gm_u32_span(metadata + metadata_idx, 4);
         q_token_idx = metadata[metadata_idx];
         kv_split_idx = metadata[metadata_idx + 1];
         end_q_token_idx = metadata[metadata_idx + 2];
         end_kv_split_idx = metadata[metadata_idx + 3];
-        if (!done())
+        if (!done()) {
             request = make_paged_mqa_request<kNumQTokensPerBlock>(q_token_idx, num_q_tokens, context_lens, indices);
+            const uint32_t pages = ceil_div(request.context_len, kPageSize);
+            const uint32_t span = pages < block_table_row_stride ? pages : block_table_row_stride;
+            invalidate_gm_u32_span(
+                block_table + static_cast<uint64_t>(indices[request.q_token_start]) * block_table_row_stride,
+                span);
+        }
     }
 
     __aicore__ bool done() const {
@@ -980,8 +1010,14 @@ struct PagedMQALogitsScheduler {
                 break;
             q_token_idx = request.q_token_start + request.num_q_tokens;
             kv_split_idx = 0;
-            if (!done())
+            if (!done()) {
                 request = make_paged_mqa_request<kNumQTokensPerBlock>(q_token_idx, num_q_tokens, context_lens, indices);
+                const uint32_t pages = ceil_div(request.context_len, kPageSize);
+                const uint32_t span = pages < block_table_row_stride ? pages : block_table_row_stride;
+                invalidate_gm_u32_span(
+                    block_table + static_cast<uint64_t>(indices[request.q_token_start]) * block_table_row_stride,
+                    span);
+            }
         }
         return false;
     }
