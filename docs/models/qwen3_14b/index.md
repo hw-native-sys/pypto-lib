@@ -199,9 +199,11 @@ produces the next token without a host round trip.
 
 [weights.py](../../../models/qwen3_14b/weights.py) prepares the kernel-ready
 weight layout and [contract.py](../../../models/qwen3_14b/contract.py) — colocated
-with the entry points it names — registers the prefill, decode, and
-greedy-sample stages, their compile-time argument builders, and the ABI
-constants an external runtime needs.
+with the entry points it names — registers prefill, decode, decode feedback,
+and greedy sampling. The prefill and decode forward entries return `None`.
+Supply the read-only inputs first, then the K/V caches (`InOut`), then the
+output buffers. Read logits and sampled IDs from the buffers named by the
+stage's argument spec.
 
 ### vLLM Kernel smoke
 
