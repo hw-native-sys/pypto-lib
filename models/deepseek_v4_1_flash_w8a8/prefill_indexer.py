@@ -3290,8 +3290,13 @@ def _mask_missing_score_pages(
 ):
     """Mask a missing logical page for all its queries before ranking scores or candidate blocks."""
     rows = pl.tensor.dim(scores, 0)
-    first_slot = row_begin // rows_per_slot
-    last_slot = (row_begin + rows - 1) // rows_per_slot
+    run = rows_per_slot
+    if permuted_runs:
+        # The caller proves that each owner has one contiguous, four-row-aligned run.
+        # Use the actual owners when a 128-row window crosses a request boundary.
+        run = pl.cast(128, pl.INDEX)
+    first_slot = row_begin // run
+    last_slot = (row_begin + rows - 1) // run
     first_page = key_begin // 128
     page_count = pl.min(pl.tensor.dim(scores, 1) // 128, pl.tensor.dim(table, 1) - first_page)
     work = (last_slot - first_slot + 1) * page_count
@@ -3301,15 +3306,24 @@ def _mask_missing_score_pages(
         for item in pl.range(pl.tile.get_block_idx(), work, workers):
             slot = first_slot + item // page_count
             page = item % page_count
+            first_row = pl.max(0, slot * run - row_begin)
+            stop = pl.min(rows, (slot + 1) * run - row_begin)
             owner = slot
+            mixed = False
             if permuted_runs:
-                owner = pl.cast(pl.read(owners, [slot * rows_per_slot]), pl.INDEX)
-            physical = pl.read(table, [owner, first_page + page])
-            if physical < 0 or physical >= cache_pages:
-                first_row = pl.max(0, slot * rows_per_slot - row_begin)
-                stop = pl.min(rows, (slot + 1) * rows_per_slot - row_begin)
+                owner = pl.cast(pl.read(owners, [row_begin + first_row]), pl.INDEX)
+                mixed = owner != pl.read(owners, [row_begin + stop - 1])
+            if mixed:
                 for row in pl.range(first_row, stop, 4):
-                    pl.store(floor, [row, page * 128], scores)
+                    row_owner = pl.read(owners, [row_begin + row])
+                    physical = pl.read(table, [row_owner, first_page + page])
+                    if physical < 0 or physical >= cache_pages:
+                        pl.store(floor, [row, page * 128], scores)
+            else:
+                physical = pl.read(table, [owner, first_page + page])
+                if physical < 0 or physical >= cache_pages:
+                    for row in pl.range(first_row, stop, 4):
+                        pl.store(floor, [row, page * 128], scores)
     return masked
 
 
@@ -3710,7 +3724,6 @@ def _index_request_groups(
     ready: pl.Scalar[pl.TASK_ID],
     pool: pl.constexpr,
     c2a: pl.constexpr,
-    mask_window: pl.constexpr = False,
 ):
     """Group packed queries by request and its maximum visible compressed history."""
     done = pl.array.create(1, pl.TASK_ID)
@@ -3854,21 +3867,16 @@ def _index_request_groups(
                     long_batch = False
                 if long_batch:
                     long_batch = _packed_pages_present(table, pl.tensor.dim(cache, 0), width, ready, resident_slots)
-                    if mask_window and c2a and not long_batch:
-                        # Packed query runs can occur in any slot order. Equal run sizes
-                        # give each score row its owner even when a chunk splits a run.
+                    if c2a and not long_batch:
                         masks_needed = True
-                        for lane in pl.range(resident_slots):
-                            if sizes[lane] * resident_slots != num_tokens:
-                                masks_needed = False
-                        long_batch = masks_needed
+                        long_batch = True
                 if long_batch:
                     packed_entry = done[0]
                     done[0] = _packed_long_bands(
                         x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table, cos, sin,
                         query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
                         num_tokens, width, packed_entry, c2a=c2a, slots=resident_slots, variable_band=False,
-                        mask_holes=masks_needed, permuted_runs=mask_window and c2a, crop_pages=False,
+                        mask_holes=masks_needed, permuted_runs=c2a, crop_pages=False,
                     )
                     buckets = pl.cast(0, pl.INDEX)
                 elif (aligned and width > INDEX_STREAM_KEYS and width <= TOPK_CACHED_PAGES * 128
@@ -4123,7 +4131,7 @@ def prefill_indexer(
             done[0] = _index_request_groups(
                 x, latent_payload, latent_scales, owners, lengths, cache, cache_scale, local_table, cos, sin,
                 query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
-                num_tokens, mapped, pool=False, c2a=c2a, mask_window=c2a,
+                num_tokens, mapped, pool=False, c2a=c2a,
             )
             handled = True
         elif low >= 0 and high < slots and num_tokens >= 512 and num_tokens <= INDEX_RESIDENT_QUERY_ROWS:
@@ -4165,7 +4173,7 @@ def prefill_indexer(
         done[0] = _index_request_groups(
             x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table, cos, sin,
             query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
-            num_tokens, ready, pool=pool, c2a=c2a, mask_window=False,
+            num_tokens, ready, pool=pool, c2a=c2a,
         )
     return done[0]
 
@@ -4179,7 +4187,7 @@ def _prefill_indexer_narrow(
 ):
     return _index_request_groups(
         x, payload, scales, requests, lengths, cache, cache_scale, table, cos, sin, wq, ws, wp,
-        ids, counts, output, num_tokens, ready, pool=pool, c2a=c2a, mask_window=False,
+        ids, counts, output, num_tokens, ready, pool=pool, c2a=c2a,
     )
 
 
@@ -4688,6 +4696,10 @@ def make_specs(case):
                 table[slot, (peak + 127) // 128:] = -1
             if case.endswith("-hole"):
                 table[2, 128] = pages
+        elif case in ("c2a-packed-unequal-hole", "c2a-packed-fragmented-hole"):
+            for slot in (0, 2, 3):
+                table[slot, slot::13] = -1
+                table[slot, 129 - slot] = pages
         elif case.endswith("-permuted-hole"):
             table[61, 18] = -1
             table[64, 128] = pages
@@ -4866,6 +4878,7 @@ def _same_bf16_bits(actual, expected, **_):
 
 
 TRACE_ROUTES = {
+    "c2a-packed-unequal-hole": ("prefill_index_mask_missing_pages", "prefill_index_stream_topk"),
     "c2a-dense-chunk-peaks-tail": ("prefill_index_chunk_peaks",),
     "c2a-chunk-peaks-tail": ("prefill_index_chunk_peaks",),
     "c1a-chunk-peaks-tail": ("prefill_index_chunk_peaks",),
