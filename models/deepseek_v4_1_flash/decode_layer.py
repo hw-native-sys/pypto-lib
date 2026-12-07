@@ -30,15 +30,15 @@ from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
-from hc import build_decode_attention_hc_specs, golden_decode_attention_hc, mega_mhc
+from hc import build_decode_attention_hc_specs, golden_decode_attention_hc, mega_mhc, mega_mhc_moe
 from qkv_proj_rope import (
     NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, QKV_UNPACKED_INPUTS,
     pack_qkv_proj_weights, unpack_qkv_proj_weights,
 )
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 from decode_moe import (
-    BALANCED_ROUTING, EP_SIZE, N_EXPERTS, N_LOCAL_EXPERTS, MOE_WORKSPACE_BYTES,
-    decode_moe, initialize_balanced_routes,
+    BALANCED_ROUTING, EP_SIZE, N_EXPERTS, N_LOCAL_EXPERTS, MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+    decode_megamoe, initialize_balanced_routes, route_decode_megamoe,
 )
 
 
@@ -287,27 +287,21 @@ def l2_decode_layer(
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     mhc_rows = pl.tensor.dim(attention_output, 0)
     ffn_input = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
-    mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
-    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
-    mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
-    mega_mhc(
+    mega_mhc_moe(
         attention_output, attention_residual, attention_pre, attention_post, attention_mix,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-        ffn_input, mhc_payload, mhc_scales,
+        ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
     )
-    decode_moe(
-        ffn_input,
-        gate_weight,
-        correction_bias,
-        routed_w1, routed_w1_scale,
-        routed_w2, routed_w2_scale,
-        routed_w3, routed_w3_scale,
-        shared_w1, shared_w1_scale,
-        shared_w2, shared_w2_scale,
-        shared_w3, shared_w3_scale,
-        output,
-        moe_workspace, local_moe_tokens, force_topk,
+    moe_indices, moe_weights = route_decode_megamoe(
+        ffn_input, gate_weight, correction_bias, local_moe_tokens, force_topk,
+        N_LOCAL_EXPERTS, TOPK,
+    )
+    decode_megamoe(
+        moe_indices, ffn_input, moe_weights, output,
+        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+        shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+        moe_workspace, local_moe_tokens,
     )
 
 

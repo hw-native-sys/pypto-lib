@@ -169,8 +169,8 @@ def _moe_routed_m_tile(ep, tokens, topk, local_experts):
     return 128 if (ep, tokens, topk) == (8, 384, 3) and local_experts in (2, 4) else 256
 
 
-def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
-    """Size the symmetric workspace for the routed experts and one shared expert."""
+def workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate):
+    """Return workspace bytes and the offsets of its input payload and scales."""
     if ep not in (2, 4, 8) or local_experts <= 0 or tokens <= 0 or tokens % 16:
         raise ValueError("Invalid EP, expert count or physical token capacity")
     if hidden % 256 or intermediate % 256 or topk <= 0:
@@ -221,6 +221,8 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
     allocate(local_experts, 128)  # expert_src_m_stride
     allocate(src_indices, 8, 512)  # src_token_metadata
     allocate(src_indices, 4, 512)  # expert_token_topk_idx
+    input_payload = align(offset, 512)
+    input_scales = align(input_payload + tokens * hidden, 512)
     fp8(tokens, hidden)  # input.acts
     fp8(ring_rows, hidden)  # routed.l1_acts
     allocate(full_rows, 4, 512)  # routed.topk_weights
@@ -230,31 +232,34 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
     allocate((topk + 1) * tokens * hidden, 2, 512)  # combine_input
     fp8(align(tokens, block_m), intermediate)  # shared_l2_acts
     allocate(tokens * topk, 4, 512)  # token_dst_metadata
-    return align(offset, 2 * 1024 * 1024)
+    return align(offset, 2 * 1024 * 1024), input_payload, input_scales
 
 
-def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, entry="fused"):
+def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
+    return workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate)[0]
+
+
+def _megamoe_external_kernel(local_experts, topk, packed_routed_weights=False, *, entry="megamoe"):
     """Prepare a content-addressed, shape-specialized native entry."""
     if packed_routed_weights and MOE_TOKENS > 80 and MOE_TOKENS not in (192, 384):
         raise ValueError("unsupported token capacity for packed routed weights")
     kernels = Path(__file__).parent / "kernels"
     values = dict(MOE_EP=EP_WORLD_SIZE, MOE_EXPERTS=local_experts, MOE_TOKENS=MOE_TOKENS,
                   MOE_TOPK=topk, MOE_HIDDEN=D, MOE_INTER=MOE_INTER, MOE_PACKED_ROUTED_WEIGHTS=int(packed_routed_weights))
-    if entry in ("publish", "decode_publish"):
+    if entry == "publish":
         values["MOE_PUBLISH_ONLY"] = 1
-        if entry == "decode_publish":
-            values["MOE_HC_POST"] = 1
-    elif entry in ("prepared", "decode"):
+    elif entry == "prepared":
         values["MOE_INPUT_PREPARED"] = 1
-        if entry == "decode":
-            values["MOE_HC_POST"] = 1
+        _, payload_offset, scale_offset = workspace_layout(EP_WORLD_SIZE, local_experts, MOE_TOKENS, topk, D, MOE_INTER)
+        values["MOE_INPUT_PAYLOAD_OFFSET"] = payload_offset
+        values["MOE_INPUT_SCALE_OFFSET"] = scale_offset
     text = "".join(f"#define {name} {value}\n" for name, value in values.items())
-    text += '#include "moe_fused.cpp"\n'
+    text += '#include "megamoe.cpp"\n'
     digest = hashlib.sha256(text.encode())
-    for name in ("moe_fused.cpp", "mx_quant.hpp"):
+    for name in ("megamoe.cpp", "mx_quant.hpp"):
         digest.update((kernels / name).read_bytes())
     cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-    directory = cache / "pypto-lib" / "moe-fused" / digest.hexdigest()
+    directory = cache / "pypto-lib" / "megamoe" / digest.hexdigest()
     wrapper = directory / "entry.cpp"
     if not wrapper.exists():
         directory.mkdir(parents=True, exist_ok=True)
@@ -262,7 +267,7 @@ def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, 
         temporary.write_text(text)
         temporary.replace(wrapper)
     elif wrapper.read_text() != text:
-        raise RuntimeError("Fused MoE source cache mismatch")
+        raise RuntimeError("MegaMoE source cache mismatch")
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest"))
     from pypto.runtime import pto_isa_include_dir
     include_dirs = [kernels, pto_isa_include_dir()]
@@ -271,66 +276,19 @@ def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, 
             path = (base / relative).resolve()
             if path.is_dir() and path not in include_dirs:
                 include_dirs.append(path)
-    if entry in ("publish", "decode_publish"):
+    if entry == "publish":
         return pl.jit.extern(core_type="aiv", source=wrapper, include_dirs=tuple(include_dirs))
     return pl.jit.extern(core_type="mixed", aic_source=wrapper, aiv_source=wrapper,
                          dual_aiv_dispatch=True, include_dirs=tuple(include_dirs))
 
 
 @lru_cache(maxsize=None)
-def _specialize_moe_input(local_experts, topk, packed_routed_weights):
-    @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry="publish")
-    def _publish_moe_input(
-        normalized: pl.Tensor, workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
-        active_tokens: pl.Scalar[pl.INT32],
-    ) -> None:
-        ...
-
-    return _publish_moe_input
-
-
-@lru_cache(maxsize=None)
-def _specialize_decode_moe_input(local_experts, topk, packed_routed_weights):
-    @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry="decode_publish")
-    def _publish_decode_moe_input(
-        normalized: pl.Tensor, workspace: pl.InOut[pld.DistributedTensor],
-        active_tokens: pl.Scalar[pl.INT32],
-    ) -> pld.DistributedTensor:
-        return workspace
-
-    return _publish_decode_moe_input
-
-
-@lru_cache(maxsize=None)
-def specialize_decode_mega_moe(local_experts, topk, packed_routed_weights=False):
-    """Bind decode input publication and the expert kernel that writes the next HC state."""
-    @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry="decode")
-    def _fused_experts_hc_post(
-        indices: pl.Tensor, weights: pl.Tensor,
-        w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
-        w2: pl.Tensor, w2_scale: pl.Tensor,
-        shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
-        shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
-        shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-        residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
-        workspace: pl.InOut[pld.DistributedTensor],
-        next_hidden: pl.Out[pl.Tensor],
-        active_tokens: pl.Scalar[pl.INT32],
-    ) -> tuple[pld.DistributedTensor, pl.Tensor]:
-        return workspace, next_hidden
-
-    publish_input = _specialize_decode_moe_input(local_experts, topk, packed_routed_weights)
-    return publish_input, _fused_experts_hc_post
-
-
-@lru_cache(maxsize=None)
-def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, separate_input=False):
+def specialize_megamoe(local_experts, topk, packed_routed_weights=False, *, prepared_input=False):
     """Bind the model entry's local expert count and route width to its mixed-core kernel."""
-    _publish_moe_input = _specialize_moe_input(local_experts, topk, packed_routed_weights) if separate_input else None
-    entry = "prepared" if separate_input else "fused"
+    entry = "prepared" if prepared_input else "megamoe"
 
-    @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry=entry)
-    def _fused_experts(
+    @_megamoe_external_kernel(local_experts, topk, packed_routed_weights, entry=entry)
+    def _megamoe(
         indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
         w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
         w2: pl.Tensor, w2_scale: pl.Tensor,
@@ -343,7 +301,7 @@ def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, sep
         ...
 
     @pl.jit.inline(auto_scope=False)
-    def mega_moe(
+    def megamoe(
         indices: pl.Tensor,
         normalized: pl.Tensor,
         weights: pl.Tensor,
@@ -355,20 +313,17 @@ def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, sep
         w2: pl.Tensor,
         w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         shared_w1: pl.Tensor,
-        shared_w1_scale: pl.Tensor,
+        shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         shared_w3: pl.Tensor,
-        shared_w3_scale: pl.Tensor,
+        shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         shared_w2: pl.Tensor,
-        shared_w2_scale: pl.Tensor,
+        shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         workspace: pld.DistributedTensor,
         num_tokens: pl.Scalar[pl.INT32],
     ):
-        if separate_input:
-            with pl.spmd(pl.system.available_aiv_count(), name_hint="moe_publish_input"):
-                _publish_moe_input(normalized, workspace, output, num_tokens)
-        # The workspace InOut dependency orders the mixed kernel after local publication.
-        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="moe_fused") as ready:
-            _fused_experts(
+        # The workspace InOut dependency orders the mixed kernel after MegaMHC.
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="megamoe") as ready:
+            _megamoe(
                 indices, normalized, weights,
                 w1, w1_scale, w3, w3_scale, w2, w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
@@ -376,7 +331,7 @@ def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, sep
             )
         return ready
 
-    return mega_moe
+    return megamoe
 
 
 def compare_active_moe_rows(counts, compare, *, zero_tail=False):
@@ -399,7 +354,7 @@ def compare_active_moe_rows(counts, compare, *, zero_tail=False):
 
 
 # Kernel used by the independent, guarded expert-row validation below.
-_validation_moe = specialize_mega_moe(N_LOCAL_EXPERTS, TOPK)
+_validation_moe = specialize_megamoe(N_LOCAL_EXPERTS, TOPK)
 
 
 @pl.jit(auto_scope=False)
