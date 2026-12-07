@@ -37,9 +37,9 @@ from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, route_decod
 
 from hc import hc_post, mega_mhc, hc_pre, mega_mhc_moe
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
-from dspark_attn import dspark_attn, dspark_context_kv
+from dspark_attn import dspark_attn
 from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
-from qkv_proj_rope import qkv_quant
+from qkv_proj_rope import WINDOW_ROW_TILE, _window_postprocess, qkv_quant
 from utils import forward_replay_weight_shapes
 
 
@@ -95,6 +95,15 @@ TOPK = DSPARK_NUM_EXPERTS_PER_TOK
 MAIN_IN = DSPARK_DRAFT_LAYERS * D
 DSPARK_WINDOW = FLASH.sliding_window
 
+
+# Context KV tiles.
+CONTEXT_KV_WIDTH = DSPARK_DRAFT_LAYERS * HEAD_DIM
+CONTEXT_DECODE_ROWS = DECODE_BATCH * C.DECODE_SEQ
+CONTEXT_DECODE_M_TILE = 32 if CONTEXT_DECODE_ROWS <= 32 else 64 if CONTEXT_DECODE_ROWS <= 128 else 128
+CONTEXT_DECODE_N_TILE = 64 if CONTEXT_DECODE_ROWS <= 64 else 128
+WINDOW_CONTEXT_SMALL_ROW_TILE = 2
+WINDOW_CONTEXT_ROW_TILE = 4
+CONTEXT_DECODE_PUBLISH_ROW_TILE = WINDOW_CONTEXT_SMALL_ROW_TILE if CONTEXT_DECODE_ROWS <= 128 else WINDOW_CONTEXT_ROW_TILE
 
 # Projection tiles.
 PROJ_M_TILE = 80
@@ -721,6 +730,157 @@ def dspark_query(
 
 
 @pl.jit.inline(auto_scope=False)
+def dspark_context_kv_proj(
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv_projection: pl.Tensor,
+    tokens: pl.Scalar[pl.INT32],
+    m_tile: pl.constexpr,
+    n_tile: pl.constexpr,
+    k_tile: pl.constexpr,
+    weight_width: pl.constexpr,
+):
+    """Project all draft KV heads into contiguous layer-major rows in one AIC launch."""
+    groups = k_tile // 32
+    scale_width = D // 32
+    activation_bytes = pl.tensor.dim(scales, 1)
+    a_bytes = pl.tensor.view(scales, [activation_bytes], layout=pl.ND)
+    b_bytes = pl.tensor.view(wkv_scale, [scale_width * weight_width], layout=pl.ND)
+    nz_weight: pl.Tensor[[D, weight_width], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
+    columns = CONTEXT_KV_WIDTH // n_tile
+    tasks = ((tokens + m_tile - 1) // m_tile) * columns
+    workers = pl.max(pl.min(tasks, pl.min(32, pl.system.available_cluster_count())), 1)
+    # Assign row-major tiles round-robin across the group.
+    for worker in pl.spmd(workers, name_hint="context_kv_proj"):
+        for task in pl.range(worker, tasks, pl.tile.get_block_num()):
+            row = task // columns * m_tile
+            col = task % columns * n_tile
+            weight_col = col
+            if weight_width != CONTEXT_KV_WIDTH:
+                weight_col = (task % (weight_width // n_tile)) * n_tile
+            valid_rows = pl.min(m_tile, tokens - row)
+            a_window = pl.tensor.view(a_bytes, [m_tile * scale_width], offsets=[row * scale_width])
+            a_scales = pl.tensor.view(a_window, [m_tile, scale_width], layout=pl.MX_A_ZZ)
+            b_window = pl.tensor.view(b_bytes, [n_tile * scale_width], offsets=[weight_col * scale_width])
+            b_scales = pl.tensor.view(b_window, [scale_width, n_tile], layout=pl.MX_B_NN)
+            # Prefetch four K payload panels per cycle and reuse the scale tiles across cycles.
+            acc = pl.tile.create([m_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            full_sa = pl.load(a_scales, [0, 0], [m_tile, D // 32], target_memory=pl.Mem.Mat)
+            full_sb = pl.load(b_scales, [0, 0], [D // 32, n_tile], target_memory=pl.Mem.Mat)
+            for slot in pl.unroll(2):
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
+            for cycle in pl.range(D // (4 * k_tile)):
+                # Keep four payload panels per operand in contiguous L1 slots.
+                if cycle > 0:
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+                k = cycle * (4 * k_tile)
+                a0: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[0], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+                b0: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[0], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+                if cycle > 0:
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+                k = cycle * (4 * k_tile) + k_tile
+                a1: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[1], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+                b1: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[1], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+                if cycle > 0:
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+                k = cycle * (4 * k_tile) + 2 * k_tile
+                a2: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[2], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+                b2: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[2], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
+                if cycle > 0:
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
+                k = cycle * (4 * k_tile) + 3 * k_tile
+                a3: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[3], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+                b3: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[3], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3, core_type=pl.KernelType.AIC)
+                for bank in pl.unroll(4):
+                    a, b = a0, b0
+                    if bank == 1:
+                        a, b = a1, b1
+                    elif bank == 2:
+                        a, b = a2, b2
+                    elif bank == 3:
+                        a, b = a3, b3
+                    slot = bank % 2
+                    k_group = (cycle * 4 + bank) * groups
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
+                    left: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_left", slots=2)[slot], pl.Mem.Left] = pl.tile.extract(a, 0, 0, [m_tile, k_tile], target_memory=pl.Mem.Left)
+                    # A5 derives the MX scale address from the payload address divided by 16.
+                    left_scale: pl.Tile[[m_tile, k_tile // 32], pl.FP8E8M0, pl.MemRef("kv_decode_left_scale", slots=3)[2 * slot], pl.Mem.LeftScale] = pl.tile.extract(full_sa, 0, k_group, [m_tile, k_tile // 32], target_memory=pl.Mem.LeftScale)
+                    right: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_right", slots=2)[slot], pl.Mem.Right] = pl.tile.extract(b, 0, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
+                    right_scale: pl.Tile[[k_tile // 32, n_tile], pl.FP8E8M0, pl.MemRef("kv_decode_right_scale", slots=3)[2 * slot], pl.Mem.RightScale] = pl.tile.extract(full_sb, k_group, 0, [k_tile // 32, n_tile], target_memory=pl.Mem.RightScale)
+                    if cycle + 1 < D // (4 * k_tile):
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank, core_type=pl.KernelType.AIC)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
+                    if bank == 0 and cycle == 0:
+                        acc = pl.matmul_mx(left, left_scale, right, right_scale)
+                    else:
+                        acc = pl.matmul_mx_acc(acc, left, left_scale, right, right_scale)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
+            for slot in pl.unroll(2):
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            valid = pl.set_validshape(acc, valid_rows, n_tile)
+            layer_row = col // HEAD_DIM * tokens + row
+            layer_col = col % HEAD_DIM
+            kv_projection = pl.store(valid, [layer_row, layer_col], kv_projection)
+            # Finish this tile before loading the next tile into the same L1 banks.
+            if task + pl.tile.get_block_num() < tasks:
+                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+        # Wait for the final output store before this worker returns.
+        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+    return kv_projection
+
+
+@pl.jit.incore
+def context_norm_rope_publish(
+    source: pl.Tensor,
+    weight: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    slots: pl.Tensor,
+    cache: pl.InOut[pl.Tensor],
+    rows: pl.Scalar[pl.INT32],
+    row_tile: pl.constexpr,
+):
+    """Transform contiguous token tiles and publish their unique cache slots."""
+    gamma = pl.load(weight, [0], [HEAD_DIM], target_memory=pl.Mem.Vec)
+    tiles = (rows + row_tile - 1) // row_tile
+    for tile in pl.range(pl.tile.get_block_idx(), tiles, pl.tile.get_block_num()):
+        base = tile * row_tile
+        count = pl.min(row_tile, rows - base)
+        v = pl.load(source, [base, 0], [WINDOW_ROW_TILE, HEAD_DIM], valid_shape=[count, HEAD_DIM], target_memory=pl.Mem.Vec)
+        c = pl.load(cosine, [base, 0], [WINDOW_ROW_TILE, 32], valid_shape=[count, 32], target_memory=pl.Mem.Vec)
+        s = pl.load(sine, [base, 0], [WINDOW_ROW_TILE, 32], valid_shape=[count, 32], target_memory=pl.Mem.Vec)
+        targets = pl.load(slots, [base], [WINDOW_ROW_TILE], valid_shape=[count], target_memory=pl.Mem.Vec)
+        raw = pl.reshape(pl.set_validshape(v, WINDOW_ROW_TILE, HEAD_DIM), [WINDOW_ROW_TILE * HEAD_DIM])
+        cos = pl.reshape(pl.set_validshape(c, WINDOW_ROW_TILE, 32), [WINDOW_ROW_TILE * 32])
+        sin = pl.reshape(pl.set_validshape(s, WINDOW_ROW_TILE, 32), [WINDOW_ROW_TILE * 32])
+        payload, factors = _window_postprocess(raw, gamma, cos, sin, row_tile)
+        payload_rows = pl.reshape(payload, [WINDOW_ROW_TILE, HEAD_DIM])
+        code_rows = pl.reshape(factors, [WINDOW_ROW_TILE, 32])
+        for i in pl.range(count):
+            slot = pl.tile.read(targets, [i])
+            if slot >= 0:
+                value = pl.tile.slice(payload_rows, [1, HEAD_DIM], [i, 0])
+                tail = pl.tile.slice(code_rows, [1, 32], [i, 0])
+                record = pl.tile.create([1, HEAD_DIM + 32], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+                record = pl.tile.assemble(record, value, [0, 0])
+                record = pl.tile.assemble(record, tail, [0, HEAD_DIM])
+                _data = pl.store(pl.set_validshape(record, 1, WINDOW_CACHE_BYTES), [slot, 0], cache)
+    return cache
+
+
+@pl.jit.inline(auto_scope=False)
 def dspark_kv(
     target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
     main_proj_weight: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
@@ -737,7 +897,8 @@ def dspark_kv(
                                        BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     weight_bank_size: pl.constexpr,
     kv_m_tile: pl.constexpr,
-    record_graph: pl.constexpr,
+    kv_n_tile: pl.constexpr,
+    kv_publish_row_tile: pl.constexpr,
 ):
     target_hidden.bind_dynamic(0, T_DYN)
     context_slots.bind_dynamic(1, T_DYN)
@@ -750,26 +911,47 @@ def dspark_kv(
         dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens)
         rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
         payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
-        for layer in pl.range(DSPARK_DRAFT_LAYERS):
-            weight_layer = layer % weight_bank_size
-            layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[weight_layer]
-            layer_window_cache = window_cache[layer]
-            layer_slots = context_slots[layer]
-            layer_wkv = wkv[weight_layer]
-            layer_kv_norm_weight = kv_norm_weight[weight_layer]
-            if record_graph:
-                with pl.graph("draft_context_kv"):
-                    dspark_context_kv(
-                        payload, scales, layer_wkv, layer_wkv_scale, layer_kv_norm_weight,
-                        context_rope_cos, context_rope_sin, layer_slots,
-                        layer_window_cache, context_tokens, kv_m_tile,
-                    )
-            else:
-                dspark_context_kv(
-                    payload, scales, layer_wkv, layer_wkv_scale, layer_kv_norm_weight,
-                    context_rope_cos, context_rope_sin, layer_slots,
-                    layer_window_cache, context_tokens, kv_m_tile,
-                )
+        _cache = dspark_context_kv_layers(payload, scales, wkv, wkv_scale, kv_norm_weight, context_slots,
+                                         context_rope_cos, context_rope_sin, window_cache, context_tokens,
+                                         weight_bank_size, kv_m_tile, kv_n_tile, kv_publish_row_tile)
+
+
+@pl.jit.inline(auto_scope=False)
+def dspark_context_kv_layers(
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    slots: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    cache: pl.Tensor,
+    tokens: pl.Scalar[pl.INT32],
+    weight_bank_size: pl.constexpr,
+    m_tile: pl.constexpr,
+    n_tile: pl.constexpr,
+    publish_row_tile: pl.constexpr,
+):
+    """Project all three draft layers with a single AIC launch and publish layer-local cache rows."""
+    # NZ weights and MX_B_NN scales are contiguous in output-column block order.
+    merged_wkv = pl.reshape(wkv, [D, weight_bank_size * HEAD_DIM])
+    merged_scale = pl.reshape(wkv_scale, [D // MX_GROUP, weight_bank_size * HEAD_DIM])
+    projected = pl.create_tensor([DSPARK_DRAFT_LAYERS * tokens, HEAD_DIM], dtype=pl.BF16)
+    projected = dspark_context_kv_proj(payload, scales, merged_wkv, merged_scale, projected, tokens,
+                                      m_tile=m_tile, n_tile=n_tile, k_tile=256, weight_width=weight_bank_size * HEAD_DIM)
+    tiles = (tokens + publish_row_tile - 1) // publish_row_tile
+    available_vectors = 2 * pl.system.available_cluster_count()
+    workers = pl.max(1, pl.min(tiles, available_vectors))
+    for layer in pl.range(DSPARK_DRAFT_LAYERS):
+        layer_projection = projected[layer * tokens:(layer + 1) * tokens, :]
+        layer_weight = kv_norm_weight[layer % weight_bank_size]
+        layer_slots = slots[layer]
+        layer_cache = cache[layer]
+        flat_cache = pl.reshape(layer_cache, [pl.tensor.dim(layer_cache, 0) * BLOCK_SIZE, WINDOW_CACHE_BYTES])
+        with pl.spmd(workers, name_hint="context_norm_rope_publish"):
+            _published = context_norm_rope_publish(layer_projection, layer_weight, cosine, sine, layer_slots, flat_cache, tokens, publish_row_tile)
+    return cache
 
 
 def _dspark_prefill_context_kv_rank(
@@ -791,7 +973,7 @@ def _dspark_prefill_context_kv_rank(
         target_hidden, main_proj_weight, main_proj_scale, main_norm_weight,
         num_tokens, context_slots, context_rope_cos, context_rope_sin,
         wkv, wkv_scale, kv_norm_weight, window_cache,
-        DSPARK_DRAFT_LAYERS, KV_M_TILE, record_graph=False,
+        DSPARK_DRAFT_LAYERS, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
     )
 
 
@@ -840,10 +1022,11 @@ def build_context_kv_specs():
     """Build bounded inputs to check context KV writes across ranks."""
     from golden import TensorSpec
     from pypto.ir.param_info import block_nz_shape
+    from quant import pack_fp8_nz, pack_mx_b_scale
 
     dynamic_sizes = {
         "DSPARK_CONTEXT_T_DYN": 6,
-        "ORI_BLOCKS_DYN": 1,
+        "ORI_BLOCKS_DYN": 2,
     }
     dtypes = {
         "bfloat16": torch.bfloat16,
@@ -866,38 +1049,75 @@ def build_context_kv_specs():
         specs.append(TensorSpec(name, shape, dtype, init_value=initial))
     params = {spec.name: spec for spec in specs}
     rows = params["target_hidden"].shape[1]
-    counts = torch.arange(EP_SIZE, dtype=torch.int32) % rows + 1
+    counts = (torch.arange(EP_SIZE, dtype=torch.int32) + rows - 2) % rows + 1
     if EP_SIZE > 1:
         counts[-1] = 0
     params["num_tokens"].init_value = counts[:, None]
     signs = 1 - 2 * ((torch.arange(EP_SIZE)[:, None] + torch.arange(rows)) % 2)
     hidden = signs[:, :, None].expand(-1, -1, MAIN_IN)
     params["target_hidden"].init_value = hidden.to(torch.bfloat16).contiguous()
-    for name in ("main_proj_weight", "wkv", "kv_norm_weight"):
-        params[name].init_value = 1
+    # The shared main projection produces constant signed rows. Distinct bank
+    # signs, magnitudes and output-group scales survive RMS normalization.
+    params["main_proj_weight"].init_value = 1
+    layer = torch.arange(DSPARK_DRAFT_LAYERS)[:, None, None]
+    k_group = torch.arange(D // MX_GROUP)[None, :, None]
+    n_group = (torch.arange(HEAD_DIM) // MX_GROUP)[None, None, :]
+    sign = 1 - 2 * ((n_group + layer) % (layer + 2) == 0).to(torch.int32)
+    sign = sign * (1 - 2 * ((k_group + layer) % 17 == 0).to(torch.int32))
+    magnitude = 1 + (k_group + layer) % 2
+    weight = (sign * magnitude).repeat_interleave(MX_GROUP, dim=1).to(torch.float8_e4m3fn)
+    weight = weight.unsqueeze(0).expand(EP_SIZE, -1, -1, -1).contiguous()
+    params["wkv"].init_value = pack_fp8_nz(weight)
+    codes = 126 + (n_group + layer) % 3 + k_group % 2
+    codes = codes.to(torch.uint8).unsqueeze(0).expand(EP_SIZE, -1, -1, -1).contiguous()
+    params["wkv_scale"].init_value = pack_mx_b_scale(codes).view(torch.float8_e8m0fnu)
+    norm = torch.exp2(torch.arange(DSPARK_DRAFT_LAYERS, dtype=torch.float32) - 1)
+    norm = norm[None, :, None].expand(EP_SIZE, -1, HEAD_DIM).contiguous()
+    params["kv_norm_weight"].init_value = norm.bfloat16()
+
+    # Exercise quarter-turn RoPE, invalid slots, page boundaries and idle ranks.
+    cos = torch.ones(EP_SIZE, rows, ROPE_DIM // 2, dtype=torch.float32)
+    sin = torch.zeros_like(cos)
+    cos[:, ::2] = 0
+    sin[:, ::2] = 1
+    params["context_rope_cos"].init_value = cos
+    params["context_rope_sin"].init_value = sin
     slots = torch.full(params["context_slots"].shape, -1, dtype=torch.int64)
+    addresses = torch.tensor([0, BLOCK_SIZE - 1, BLOCK_SIZE, 2 * BLOCK_SIZE - 1, 1, BLOCK_SIZE + 1])
     for rank, count in enumerate(counts.tolist()):
-        # Keep valid addresses on the idle rank to exercise the num_tokens guard.
         mapped = count or rows
-        for layer in range(DSPARK_DRAFT_LAYERS):
-            slots[rank, layer, :mapped] = layer + DSPARK_DRAFT_LAYERS * torch.arange(mapped)
+        for layer_id in range(DSPARK_DRAFT_LAYERS):
+            slots[rank, layer_id, :mapped] = (addresses[:mapped] + layer_id * 3) % (2 * BLOCK_SIZE)
+            if count > 2:
+                slots[rank, layer_id, 1] = -1
     params["context_slots"].init_value = slots
     params["window_cache"].init_value = 71
     return specs
 
 
 def golden_context_kv(values):
-    from quant import pack_quantized_cache, quantize_mxfp8_cache
+    from quant import decode_e8m0, pack_quantized_cache, quantize_mxfp8_cache, unpack_fp8_nz, unpack_mx_b_scale
+    from qkv_proj_rope import golden_rope_interleave
+    from rmsnorm import golden_rms_norm
 
     cache = values["window_cache"]
     for rank, count in enumerate(values["num_tokens"].flatten().tolist()):
         if count:
-            # All-one projections and unit RMS weights preserve each constant row's sign.
-            rows = values["target_hidden"][rank, :count, :1].expand(-1, HEAD_DIM)
-            packed = pack_quantized_cache(*quantize_mxfp8_cache(rows))
+            # All-one main projection and unit normalization produce signed unit rows.
+            signs = values["target_hidden"][rank, :count, :1].float()
             for layer in range(DSPARK_DRAFT_LAYERS):
+                weight = unpack_fp8_nz(values["wkv"][rank, layer]).float()
+                scale = decode_e8m0(unpack_mx_b_scale(values["wkv_scale"][rank, layer]))
+                projected = signs * (weight * scale.repeat_interleave(MX_GROUP, dim=0)).sum(dim=0)
+                normalized = golden_rms_norm(projected.bfloat16(), values["kv_norm_weight"][rank, layer])
+                cos = values["context_rope_cos"][rank, :count]
+                sin = values["context_rope_sin"][rank, :count]
+                rotated = golden_rope_interleave(normalized[:, -ROPE_DIM:], cos, sin)
+                kv = torch.cat((normalized[:, :-ROPE_DIM], rotated), dim=-1)
                 slots = values["context_slots"][rank, layer, :count]
-                cache[rank, layer].view(-1, WINDOW_CACHE_BYTES)[slots] = packed
+                active = slots >= 0
+                packed = pack_quantized_cache(*quantize_mxfp8_cache(kv[active]))
+                cache[rank, layer].view(-1, WINDOW_CACHE_BYTES)[slots[active]] = packed
 
 
 if __name__ == "__main__":
