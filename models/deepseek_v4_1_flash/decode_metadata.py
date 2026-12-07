@@ -269,8 +269,7 @@ def decode_accept(
     first_query_positions: pl.Tensor[[DECODE_BATCH], pl.INT32],
     target_hidden_padded: pl.Tensor[[PADDED_ROWS, MAIN_IN], pl.BF16],
     block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, TABLE_DYN], pl.INT32],
-    rope_cos_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
-    rope_sin_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
+    rope_table: pl.Tensor[[ROPE_ROWS_DYN, 2 * ROPE_HALF], pl.FP32],
     context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, TARGET_ROWS], pl.INT64],
     context_rope_cos: pl.Tensor[[TARGET_ROWS, ROPE_HALF], pl.FP32],
     context_rope_sin: pl.Tensor[[TARGET_ROWS, ROPE_HALF], pl.FP32],
@@ -279,13 +278,12 @@ def decode_accept(
 ):
     """Accept proposals by slot owner and publish each request's context and query rows."""
     block_tables.bind_dynamic(2, TABLE_DYN)
-    rope_cos_table.bind_dynamic(0, ROPE_ROWS_DYN)
-    rope_sin_table.bind_dynamic(0, ROPE_ROWS_DYN)
+    rope_table.bind_dynamic(0, ROPE_ROWS_DYN)
     flat_slot_ids = pl.reshape(slot_ids, [1, DECODE_BATCH])
     flat_generations = pl.reshape(generations, [1, DECODE_BATCH])
     flat_widths = pl.reshape(active_widths, [1, DECODE_BATCH])
     table_blocks = pl.tensor.dim(block_tables, 2)
-    rope_rows = pl.tensor.dim(rope_cos_table, 0)
+    rope_rows = pl.tensor.dim(rope_table, 0)
     flat_accepted_counts = pl.reshape(accepted_counts, [1, DECODE_BATCH])
     flat_num_sampled = pl.reshape(num_sampled, [1, DECODE_BATCH])
     flat_last_sampled = pl.reshape(last_sampled, [1, DECODE_BATCH])
@@ -392,8 +390,8 @@ def decode_accept(
                     pl.store(zero_context, [context_base, 0], context_rope_cos)
                     pl.store(zero_context, [context_base, 0], context_rope_sin)
                 if context_count > 0:
-                    cos_context = pl.load(rope_cos_table, [context_start, 0], [ROWS, ROPE_HALF], [context_count, ROPE_HALF])
-                    sin_context = pl.load(rope_sin_table, [context_start, 0], [ROWS, ROPE_HALF], [context_count, ROPE_HALF])
+                    cos_context = pl.load(rope_table, [context_start, 0], [ROWS, ROPE_HALF], [context_count, ROPE_HALF])
+                    sin_context = pl.load(rope_table, [context_start, ROPE_HALF], [ROWS, ROPE_HALF], [context_count, ROPE_HALF])
                     pl.store(cos_context, [context_base + context_skip, 0], context_rope_cos)
                     pl.store(sin_context, [context_base + context_skip, 0], context_rope_sin)
                 query_count = pl.max(0, pl.min(DSPARK_QUERY_WIDTH, rope_rows - first))
@@ -402,8 +400,8 @@ def decode_accept(
                     pl.store(zero_query, [query_base, 0], query_rope_cos)
                     pl.store(zero_query, [query_base, 0], query_rope_sin)
                 if first > 0 and query_count > 0:
-                    cos_query = pl.load(rope_cos_table, [first, 0], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
-                    sin_query = pl.load(rope_sin_table, [first, 0], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
+                    cos_query = pl.load(rope_table, [first, 0], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
+                    sin_query = pl.load(rope_table, [first, ROPE_HALF], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
                     pl.store(cos_query, [query_base, 0], query_rope_cos)
                     pl.store(sin_query, [query_base, 0], query_rope_sin)
                 ids = pl.tile.full([1, 8], dtype=pl.INT32, value=-1)

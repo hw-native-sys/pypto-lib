@@ -430,9 +430,6 @@ def l2_decode_fwd_dspark(
     state_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_STATE_BLOCKS_DYN)
     draft_table.bind_dynamic(2, STATE_OPS_TABLE_DYN)
     draft_rope_table.bind_dynamic(0, STATE_OPS_ROPE_ROWS_DYN)
-    draft_rope_rows = pl.tensor.dim(draft_rope_table, 0)
-    draft_cos = pl.slice(draft_rope_table, [draft_rope_rows, STATE_OPS_ROPE_HALF], [0, 0])
-    draft_sin = pl.slice(draft_rope_table, [draft_rope_rows, STATE_OPS_ROPE_HALF], [0, STATE_OPS_ROPE_HALF])
     decode_fwd(
         engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         wqkv, wqkv_indexed,
@@ -480,7 +477,7 @@ def l2_decode_fwd_dspark(
         slot_ids, generations, active_widths, target_sampled_ids,
         state_tokens, state_meta, accepted_ids, accepted_counts,
         num_sampled, last_sampled, anchor_ids, first_query_positions,
-        local_target_hidden_padded, draft_table, draft_cos, draft_sin,
+        local_target_hidden_padded, draft_table, draft_rope_table,
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
     )
 
