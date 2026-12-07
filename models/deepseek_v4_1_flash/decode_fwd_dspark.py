@@ -65,6 +65,8 @@ from decode_metadata import (
 ROWS = DECODE_SEQ
 TARGET_ROWS = DECODE_BATCH * ROWS
 PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
+DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K = draft.dspark_proj_tiling(TARGET_ROWS)
+DRAFT_PROJ_SINGLE_M = TARGET_ROWS <= DRAFT_PROJ_M_TILE
 DRAFT_CONTEXT_KV_M_TILE = draft.CONTEXT_DECODE_M_TILE if TARGET_ROWS <= 256 else (
     KV_BALANCED_M_TILE if 4 * PROJ_M_TILE < TARGET_ROWS <= 4 * KV_BALANCED_M_TILE else PROJ_M_TILE
 )
@@ -237,7 +239,7 @@ def l2_decode_fwd_dspark(
     sampling_seeds: pl.Tensor[[TARGET_ROWS], pl.INT32],
     draft_table: pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, STATE_OPS_TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[STATE_OPS_ROPE_ROWS_DYN, 2 * STATE_OPS_ROPE_HALF], pl.FP32],
-    draft_main_proj_weight: pl.Tensor[[DRAFT_MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
+    draft_main_proj_weight: pl.Tensor[[D, DRAFT_MAIN_IN], pl.FP8E4M3FN],
     draft_main_proj_scale: pl.Tensor[[DRAFT_MAIN_IN // DRAFT_MX_GROUP, D], pl.FP8E8M0],
     draft_main_norm_weight: pl.Tensor[[D], pl.BF16],
     draft_embedding_weight: pl.Tensor[[DRAFT_VOCAB, D], pl.BF16],
@@ -489,7 +491,9 @@ def l2_decode_fwd_dspark(
         target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
         attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
         draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-        DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
+        DRAFT_WEIGHT_BANK_SIZE, DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K,
+        DRAFT_PROJ_SINGLE_M, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
+        proj_dynamic=False,
     )
     if LM_HEAD_TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
@@ -572,7 +576,7 @@ def l3_decode_fwd_dspark(
     sampling_seeds: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.INT32],
     draft_table: pl.Tensor[[EP_SIZE, DSPARK_DRAFT_LAYERS, DECODE_BATCH, STATE_OPS_TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[EP_SIZE, STATE_OPS_ROPE_ROWS_DYN, 2 * STATE_OPS_ROPE_HALF], pl.FP32],
-    draft_main_proj_weight: pl.Tensor[[DRAFT_EP_SIZE, DRAFT_MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
+    draft_main_proj_weight: pl.Tensor[[DRAFT_EP_SIZE, D, DRAFT_MAIN_IN], pl.FP8E4M3FN],
     draft_main_proj_scale: pl.Tensor[[DRAFT_EP_SIZE, DRAFT_MAIN_IN // DRAFT_MX_GROUP, D], pl.FP8E8M0],
     draft_main_norm_weight: pl.Tensor[[DRAFT_EP_SIZE, D], pl.BF16],
     draft_embedding_weight: pl.Tensor[[DRAFT_EP_SIZE, DRAFT_VOCAB, D], pl.BF16],
