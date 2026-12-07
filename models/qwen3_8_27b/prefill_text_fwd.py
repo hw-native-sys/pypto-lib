@@ -135,13 +135,13 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
         page_bases: pl.Tensor[[rows], pl.INT32],
         visible_pages: pl.Tensor[[rows], pl.INT32],
         block_table: pl.Tensor[[rows, max_pages], pl.INT32],
+        final_norm_w: pl.Tensor[[C], pl.BF16],
+        lm_w: pl.Tensor[[VOCAB, C], pl.BF16],
+        logit_ids: pl.Tensor[[rows_pad], pl.INT32],
         conv_state: pl.InOut[pl.Tensor[[short_conv.CSTATE_DYN, KCONV - 1, CQKV], pl.BF16]],
         final_state: pl.InOut[pl.Tensor[[FSTATE_DYN, H, DV, DV], pl.FP32]],
         k_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
         v_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
-        final_norm_w: pl.Tensor[[C], pl.BF16],
-        lm_w: pl.Tensor[[VOCAB, C], pl.BF16],
-        logit_ids: pl.Tensor[[rows_pad], pl.INT32],
         residual_out: pl.Out[pl.Tensor[[t, C], pl.FP32]],
         mlp_out: pl.Out[pl.Tensor[[t, C], pl.BF16]],
         logits: pl.Out[pl.Tensor[[rows_pad, VOCAB], pl.FP32]],
@@ -183,7 +183,7 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
                 head_delta[row : row + 1, 0:C] = mlp_out[src : src + 1, 0:C]
 
         head(head_resid, head_delta, final_norm_w, lm_w, logits, valid_rows)
-        return residual_out, mlp_out, logits, conv_state, final_state, k_pages, v_pages
+        return conv_state, final_state, k_pages, v_pages, residual_out, mlp_out, logits
 
     return qwen3_prefill_text_fwd
 
@@ -256,13 +256,13 @@ def build_l3_kernel(t: int, *, rows: int, max_pages: int, kv_layer_stride: int,
         page_bases: pl.Tensor[[rows], pl.INT32],
         visible_pages: pl.Tensor[[rows], pl.INT32],
         block_table: pl.Tensor[[rows, pages], pl.INT32],
+        final_norm_w: pl.Tensor[[C], pl.BF16],
+        lm_w: pl.Tensor[[VOCAB, C], pl.BF16],
+        logit_ids: pl.Tensor[[logit_rows], pl.INT32],
         conv_state: pl.InOut[pl.Tensor[[state_count, KCONV - 1, CQKV], pl.BF16]],
         final_state: pl.InOut[pl.Tensor[[state_count, H, DV, DV], pl.FP32]],
         k_pages: pl.InOut[pl.Tensor[[kv_rows, KV_WIDTH], pl.BF16]],
         v_pages: pl.InOut[pl.Tensor[[kv_rows, KV_WIDTH], pl.BF16]],
-        final_norm_w: pl.Tensor[[C], pl.BF16],
-        lm_w: pl.Tensor[[VOCAB, C], pl.BF16],
-        logit_ids: pl.Tensor[[logit_rows], pl.INT32],
         residual_out: pl.Out[pl.Tensor[[t, C], pl.FP32]],
         mlp_out: pl.Out[pl.Tensor[[t, C], pl.BF16]],
         logits: pl.Out[pl.Tensor[[logit_rows, VOCAB], pl.FP32]],
@@ -275,9 +275,9 @@ def build_l3_kernel(t: int, *, rows: int, max_pages: int, kv_layer_stride: int,
             norm_w, w_out, w_q, w_q_scale, w_k, w_k_scale, w_v, w_v_scale,
             w_o, w_o_scale, q_norm_w, k_norm_w, tril, mask_strict, eye, m_diag,
             m_low, rope_cos, rope_sin, mask_bias, row_base, row_owner, row_ends, state_rows,
-            page_bases, visible_pages, block_table,
-            conv_state, final_state, k_pages, v_pages, final_norm_w, lm_w,
-            logit_ids, residual_out, mlp_out, logits, valid_rows,
+            page_bases, visible_pages, block_table, final_norm_w, lm_w, logit_ids,
+            conv_state, final_state, k_pages, v_pages,
+            residual_out, mlp_out, logits, valid_rows,
         )
 
     return l3_prefill_fwd
@@ -339,8 +339,12 @@ def build_tensor_specs(t: int = DEFAULT_SEQ, groups: int = GROUPS, chunk: int = 
                                                  page_base=page_base, max_pages=max_pages,
                                                  kv_layer_stride=kv_layer_stride, resume=resume,
                                                  starts=starts, bases=bases)
+    # The head's tensors are In, so they declare before the stack's mutable caches and the
+    # signature stays In, InOut, Out.
+    caches = ("conv_state", "final_state", "k_pages", "v_pages")
     carried = [spec for spec in stack_specs
-               if spec.name not in ("residual", "delta", "residual_out", "mlp_out")]
+               if spec.name not in ("residual", "delta", "residual_out", "mlp_out", *caches)]
+    cache_specs = [spec for spec in stack_specs if spec.name in caches]
     outputs = [spec for spec in stack_specs if spec.name in ("residual_out", "mlp_out")]
     # Zero, not the stack's drawn residual: the stream starts at the embedding, so the
     # first layer's addition has to produce the embedding itself.
@@ -369,7 +373,7 @@ def build_tensor_specs(t: int = DEFAULT_SEQ, groups: int = GROUPS, chunk: int = 
         TensorSpec("lm_w", [VOCAB, C], torch.bfloat16, init_value=lm_init),
         TensorSpec("logit_ids", [padded], torch.int32,
                    init_value=lambda: logit_id_table(t, logit_rows, starts=starts if len(starts) > 1 else None)),
-    ] + outputs + [
+    ] + cache_specs + outputs + [
         head_specs["logits"],
         head_specs["valid_rows"],
     ])

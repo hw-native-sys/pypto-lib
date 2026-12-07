@@ -272,8 +272,9 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
                          w_qkv_0, w_qkv_scale_0, w_z_0, w_z_scale_0, w_ab_0, conv_w_0,
                          a_log_0, dt_bias_0, norm_w_0, w_out_0,
                          tril, mask_strict, eye, m_diag, m_low, row_base, row_owner, row_ends,
-                         state_rows_0, conv_state, final_state,
+                         state_rows_0,
                          w_gate_0, w_gate_scale_0, w_up_0, w_up_scale_0, w_down_0, w_down_scale_0,
+                         conv_state, final_state,
                          resid_b, delta_b)
 
             # Linear attention, slot 1: the scratch pair back into the output pair.
@@ -301,8 +302,9 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
                          w_qkv_1, w_qkv_scale_1, w_z_1, w_z_scale_1, w_ab_1, conv_w_1,
                          a_log_1, dt_bias_1, norm_w_1, w_out_1,
                          tril, mask_strict, eye, m_diag, m_low, row_base, row_owner, row_ends,
-                         state_rows_1, conv_state, final_state,
+                         state_rows_1,
                          w_gate_1, w_gate_scale_1, w_up_1, w_up_scale_1, w_down_1, w_down_scale_1,
+                         conv_state, final_state,
                          residual_out, mlp_out)
 
             # Linear attention, slot 2: the output pair into the scratch pair again.
@@ -330,8 +332,9 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
                          w_qkv_2, w_qkv_scale_2, w_z_2, w_z_scale_2, w_ab_2, conv_w_2,
                          a_log_2, dt_bias_2, norm_w_2, w_out_2,
                          tril, mask_strict, eye, m_diag, m_low, row_base, row_owner, row_ends,
-                         state_rows_2, conv_state, final_state,
+                         state_rows_2,
                          w_gate_2, w_gate_scale_2, w_up_2, w_up_scale_2, w_down_2, w_down_scale_2,
+                         conv_state, final_state,
                          resid_b, delta_b)
 
             # Full attention, the group's fourth layer: back into the output pair, which
@@ -358,11 +361,11 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
                 full(resid_b, delta_b, norm_in_a, norm_post_a,
                      w_q_a, w_q_scale_a, w_k_a, w_k_scale_a, w_v_a, w_v_scale_a,
                      w_o_a, w_o_scale_a, q_norm_w_a, k_norm_w_a, rope_cos, rope_sin, mask_bias, row_base, row_owner,
-                     page_bases, visible_pages, block_table, group * kv_layer_stride,
-                     k_pages, v_pages,
+                     page_bases, visible_pages, block_table,
                      w_gate_a, w_gate_scale_a, w_up_a, w_up_scale_a, w_down_a, w_down_scale_a,
+                     group * kv_layer_stride, k_pages, v_pages,
                      residual_out, mlp_out)
-        return residual_out, mlp_out, conv_state, final_state, k_pages, v_pages
+        return conv_state, final_state, k_pages, v_pages, residual_out, mlp_out
 
     return qwen3_prefill_fwd
 

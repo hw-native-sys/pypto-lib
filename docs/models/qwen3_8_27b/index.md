@@ -39,7 +39,7 @@ prefill extent, owner count, decode batch and resident cache extents:
 
 | Module | Entry factory | Computation |
 | --- | --- | --- |
-| [prefill_text_fwd.py](../../../models/qwen3_8_27b/prefill_text_fwd.py) | `build_l3_kernel(t, rows=..., max_pages=..., kv_layer_stride=..., state_count=...)` | Packed text prefill, selected logits and updated caches |
+| [prefill_text_fwd.py](../../../models/qwen3_8_27b/prefill_text_fwd.py) | `build_l3_kernel(t, rows=..., max_pages=..., kv_layer_stride=..., state_count=...)` | Packed text prefill, updated caches and selected logits |
 | [decode_fwd.py](../../../models/qwen3_8_27b/decode_fwd.py) | `build_l3_kernel(batch, max_pages=..., kv_rows=..., state_count=..., active_rows=...)` | Decoder layers over stacked weights and layer-specific cache descriptors |
 | [embedding.py](../../../models/qwen3_8_27b/embedding.py) | `build_l3_kernel(batch)` | Token embedding |
 | [rms_lm_head.py](../../../models/qwen3_8_27b/rms_lm_head.py) | `build_l3_kernel(batch)` | Final normalization and vocabulary logits |
@@ -47,6 +47,9 @@ prefill extent, owner count, decode batch and resident cache extents:
 Each factory returns a `pl.jit.host` entry calling the existing L2 compute
 implementation. The forward entries declare convolution, recurrent and K/V
 cache tensors as `pl.InOut`; serving keeps these buffers device-resident.
+Parameters are declared as inputs, then `pl.InOut`, then outputs, with scalars
+last, and every writable tensor comes back in that declaration order, so a
+caller building the call positionally passes the caches before the outputs.
 Weights stack on the row axis in global-layer order for common tensors,
 GDN-layer order for linear-attention tensors, and attention-layer order for
 full-attention tensors. The caller owns request metadata and cache allocation.
@@ -165,8 +168,10 @@ mixer in the rest of a decoder layer: the input norm, the mixer, the
 post-attention norm and the MLP. Each norm is `rmsnorm`'s fused add-and-norm,
 which reads the running residual and the previous stage's delta and writes both
 the new residual and the normed stream, so **the layer boundary sits one
-addition behind the module boundary**: `(residual, delta)` in,
-`(residual_out, mlp_out)` out. The residual runs in FP32 and everything else in
+addition behind the module boundary**: it takes the `(residual, delta)` pair
+and leaves the `(residual_out, mlp_out)` pair for the next layer. The caches it
+updates are declared and returned ahead of that pair, as above. The residual
+runs in FP32 and everything else in
 BF16 -- bf16 has eight mantissa bits, and a 64-layer accumulation would spend
 half of them. `--kind gdn` composes `gdn_block`, `--kind attn` composes
 `gated_attention`, and both are gated against `reference.residual_layer`, which

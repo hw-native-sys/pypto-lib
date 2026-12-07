@@ -153,7 +153,7 @@ def build_kernel(t: int, max_pages: int, rows: int = 1, inline: bool = False):
         act_scale = pl.create_tensor([1, t], dtype=pl.FP32)
         qwen3_attn_gate_quant(attended, qg, act_q, act_scale)
         op_o(act_q, act_scale, w_o, w_o_scale, out)
-        return out, k_pages, v_pages
+        return k_pages, v_pages, out
 
     return qwen3_gated_attention
 

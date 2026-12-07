@@ -130,14 +130,14 @@ def build_packed_gdn_kernel(t: int, rows: int, chunk: int = CHUNK_TILE,
         row_owner: pl.Tensor[[t], pl.INT32],
         row_ends: pl.Tensor[[rows], pl.INT32],
         state_rows: pl.Tensor[[rows], pl.INT32],
-        conv_state: pl.InOut[pl.Tensor[[short_conv.CSTATE_DYN, KCONV - 1, CQKV], pl.BF16]],
-        final_state: pl.InOut[pl.Tensor[[FSTATE_DYN, H, DV, DV], pl.FP32]],
         w_gate: pl.Tensor[[INTER, C], pl.INT8],
         w_gate_scale: pl.Tensor[[INTER], pl.FP32],
         w_up: pl.Tensor[[INTER, C], pl.INT8],
         w_up_scale: pl.Tensor[[INTER], pl.FP32],
         w_down: pl.Tensor[[C, INTER], pl.INT8],
         w_down_scale: pl.Tensor[[C], pl.FP32],
+        conv_state: pl.InOut[pl.Tensor[[short_conv.CSTATE_DYN, KCONV - 1, CQKV], pl.BF16]],
+        final_state: pl.InOut[pl.Tensor[[FSTATE_DYN, H, DV, DV], pl.FP32]],
         residual_out: pl.Out[pl.Tensor[[t, C], pl.FP32]],
         mlp_out: pl.Out[pl.Tensor[[t, C], pl.BF16]],
     ):
@@ -153,7 +153,7 @@ def build_packed_gdn_kernel(t: int, rows: int, chunk: int = CHUNK_TILE,
         mlp_in = pl.create_tensor([t, C], dtype=pl.BF16)
         norm_post(resid_mixer, mixer_out, norm_post_w, residual_out, mlp_in)
         op_mlp(mlp_in, w_gate, w_gate_scale, w_up, w_up_scale, w_down, w_down_scale, mlp_out)
-        return residual_out, mlp_out, conv_state, final_state
+        return conv_state, final_state, residual_out, mlp_out
 
     return qwen3_prefill_gdn_layer_packed
 
@@ -191,15 +191,15 @@ def build_packed_attn_kernel(t: int, rows: int, max_pages: int,
         page_bases: pl.Tensor[[rows], pl.INT32],
         visible_pages: pl.Tensor[[rows], pl.INT32],
         block_table: pl.Tensor[[rows, max_pages], pl.INT32],
-        layer_base: pl.Scalar[pl.INDEX],
-        k_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
-        v_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
         w_gate: pl.Tensor[[INTER, C], pl.INT8],
         w_gate_scale: pl.Tensor[[INTER], pl.FP32],
         w_up: pl.Tensor[[INTER, C], pl.INT8],
         w_up_scale: pl.Tensor[[INTER], pl.FP32],
         w_down: pl.Tensor[[C, INTER], pl.INT8],
         w_down_scale: pl.Tensor[[C], pl.FP32],
+        layer_base: pl.Scalar[pl.INDEX],
+        k_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
+        v_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
         residual_out: pl.Out[pl.Tensor[[t, C], pl.FP32]],
         mlp_out: pl.Out[pl.Tensor[[t, C], pl.BF16]],
     ):
@@ -215,7 +215,7 @@ def build_packed_attn_kernel(t: int, rows: int, max_pages: int,
         mlp_in = pl.create_tensor([t, C], dtype=pl.BF16)
         norm_post(resid_mixer, mixer_out, norm_post_w, residual_out, mlp_in)
         op_mlp(mlp_in, w_gate, w_gate_scale, w_up, w_up_scale, w_down, w_down_scale, mlp_out)
-        return residual_out, mlp_out, k_pages, v_pages
+        return k_pages, v_pages, residual_out, mlp_out
 
     return qwen3_prefill_attn_layer_packed
 
@@ -258,8 +258,17 @@ def build_tensor_specs(kind: str, t: int = BENCH_SEQ, weights: str | None = None
         raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
     mlp_specs = mlp.build_tensor_specs(t=t, weights=mlp_weights)
 
+    # The layer declares its own In tensors, then the MLP's, then the mixer's mutable
+    # cache and the offset that addresses it, so the signature stays In, InOut, Out.
+    carried = ("layer_base", "conv_state", "final_state", "k_pages", "v_pages")
+
     def inner(specs):
         return [spec for spec in specs if spec.name not in ("x", "out")]
+
+    def split(specs):
+        held = inner(specs)
+        return ([spec for spec in held if spec.name not in carried],
+                [spec for spec in held if spec.name in carried])
 
     def draw(offset, dtype):
         def make():
@@ -275,6 +284,7 @@ def build_tensor_specs(kind: str, t: int = BENCH_SEQ, weights: str | None = None
             return (torch.randn(C, generator=gen) * NORM_W_SCALE).to(torch.bfloat16)
         return make
 
+    mixer_in, mixer_carried = split(mixer_specs)
     return ([
         TensorSpec("residual", [t, C], torch.float32, init_value=draw(0, torch.float32)),
         TensorSpec("delta", [t, C], torch.bfloat16, init_value=draw(1, torch.bfloat16)),
@@ -282,7 +292,7 @@ def build_tensor_specs(kind: str, t: int = BENCH_SEQ, weights: str | None = None
                    init_value=norm_param("input_layernorm.weight", 2)),
         TensorSpec("norm_post_w", [C], torch.bfloat16,
                    init_value=norm_param("post_attention_layernorm.weight", 3)),
-    ] + inner(mixer_specs) + inner(mlp_specs) + [
+    ] + mixer_in + inner(mlp_specs) + mixer_carried + [
         TensorSpec("residual_out", [t, C], torch.float32),
         TensorSpec("mlp_out", [t, C], torch.bfloat16),
     ])
