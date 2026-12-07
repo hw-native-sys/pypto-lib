@@ -3487,6 +3487,33 @@ __aicore__ inline Global<T> global(__gm__ T* pointer, uint32_t rows, uint32_t co
                      typename Global<T>::Stride(1, 1, 1, stride, 1));
 }
 
+template <const auto& workspace>
+__aicore__ inline void zero_output_tail(__gm__ bfloat16_t* output, uint32_t active, uint32_t aiv_idx, uint32_t workers) {
+#ifdef __DAV_VEC__
+    constexpr auto& config = workspace.config;
+    constexpr uint32_t width = config.hidden;
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+    constexpr uint32_t tail_rows = 8;
+    const uint32_t first_tail_panel = active / tail_rows;
+    for (uint32_t first = (first_tail_panel + aiv_idx) * tail_rows; first < config.num_max_tokens_per_rank;
+         first += workers * tail_rows) {
+        const uint32_t tail_begin = first > active ? first : active;
+        if (tail_begin < first + tail_rows) {
+            Vec<bfloat16_t, tail_rows, width> zeros(first + tail_rows - tail_begin, width);
+            TASSIGN(zeros, 0);
+            TEXPANDS(zeros, bfloat16_t{0});
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+            auto tail = global(output + tail_begin * width, first + tail_rows - tail_begin, width, width);
+            TSTORE(tail, zeros);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+        }
+    }
+#endif
+}
+
 // Quantize only active row panels with contiguous 1D DMAs and double-buffered UB stages.
 template <const auto& workspace, bool kZeroOutputTail>
 __aicore__ inline void publish(__gm__ uint8_t* buffer, __gm__ bfloat16_t* x,
@@ -3550,27 +3577,8 @@ __aicore__ inline void publish(__gm__ uint8_t* buffer, __gm__ bfloat16_t* x,
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
 
-    if constexpr (kZeroOutputTail) {
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-        constexpr uint32_t tail_rows = 8;
-        const uint32_t first_tail_panel = active / tail_rows;
-        for (uint32_t first = (first_tail_panel + aiv_idx) * tail_rows; first < config.num_max_tokens_per_rank;
-             first += workers * tail_rows) {
-            const uint32_t tail_begin = first > active ? first : active;
-            if (tail_begin < first + tail_rows) {
-                Vec<bfloat16_t, tail_rows, width> zeros(first + tail_rows - tail_begin, width);
-                TASSIGN(zeros, 0);
-                TEXPANDS(zeros, bfloat16_t{0});
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-                auto tail = global(output + tail_begin * width, first + tail_rows - tail_begin, width, width);
-                TSTORE(tail, zeros);
-                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-            }
-        }
-    }
+    if constexpr (kZeroOutputTail)
+        zero_output_tail<workspace>(output, active, aiv_idx, workers);
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
 #else
@@ -3715,6 +3723,10 @@ __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTo
     constexpr auto& workspace = deep_gemm::mega_moe::layout::kWorkspace<
         MOE_EP, MOE_EP * MOE_EXPERTS, 1, MOE_TOKENS,
         MOE_TOPK, MOE_HIDDEN, MOE_INTER>;
+#if defined(MOE_INPUT_PREPARED)
+    static_assert(workspace.input.acts.data.offset == MOE_INPUT_PAYLOAD_OFFSET);
+    static_assert(workspace.input.acts.sf.offset == MOE_INPUT_SCALE_OFFSET);
+#endif
     constexpr uint64_t workspace_bytes = workspace.get_num_bytes();
     acquire_metadata(args);
     const auto sym = bind_pypto_sym_buffer<MOE_EP, workspace_bytes>(args, kWorkspaceArg, kPeerTableArg);
@@ -3748,6 +3760,12 @@ __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTo
     v41_official_input::publish<workspace, true>(
         buffer_ptr, data<bfloat16_t>(args, 1), output, active, 2 * core + lane, topology.vectors());
     v41_official_input::publication_fence<workspace>(buffer_ptr, sym.rank_idx, core, lane, topology);
+#else
+    v41_official_input::zero_output_tail<workspace>(output, active, 2 * core + lane, topology.vectors());
+#ifdef __DAV_VEC__
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+#endif
 #endif
     const auto weights = deep_gemm::mega_moe::layout::make_original_weights(
         data<uint8_t>(args, kFirstWeightArg), data<uint8_t>(args, kFirstWeightArg + 1),

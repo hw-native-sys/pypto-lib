@@ -43,7 +43,7 @@ from prefill_c1a_reuse import (
 from prefill_c2a_full import build_c2a_specs
 from prefill_c2a_full import golden_c2a_prefill
 from prefill_moe import (
-    N_LOCAL_EXPERTS, prefill_moe_slabs, build_tensor_specs as build_moe_specs, golden_lazy_prefill_moe,
+    N_LOCAL_EXPERTS, prefill_megamoe_slabs, build_tensor_specs as build_moe_specs, golden_lazy_prefill_moe,
     MOE_WORKSPACE_BYTES,
 )
 from hc import golden_prefill_attention_hc, mega_mhc
@@ -117,11 +117,11 @@ def l2_prefill_layer_ffn(
         normalized, ffn_payload, ffn_scales,
     )
     started = pl.system.task_dummy(deps=[])
-    completed = prefill_moe_slabs(
+    completed = prefill_megamoe_slabs(
         normalized, gate_weight, correction_bias,
         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        output, moe_workspace, active, started, capacity=LOCAL_CAPACITY,
+        output, moe_workspace, active, started, capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS,
     )
 
 

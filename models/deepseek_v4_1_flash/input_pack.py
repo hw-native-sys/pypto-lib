@@ -54,10 +54,11 @@ def prepare_compressed_lens(
 def gather_rows(
     source: pl.Tensor[[SOURCE_ROWS, ROW_WIDTH], pl.FP32],
     row_ids: pl.Tensor[[TOKEN_DYN], pl.INT32],
-    output: pl.Tensor[[TOKEN_DYN, ROW_WIDTH], pl.FP32],
+    output: pl.Tensor,
     source_ready: pl.Scalar[pl.TASK_ID],
     column_tile: pl.constexpr = HIDDEN_TILE,
     refresh_row_ids: pl.constexpr = False,
+    dtype: pl.constexpr = pl.FP32,
 ):
     """Gather rows after source_ready; negative IDs produce zero padding."""
     rows = pl.tensor.dim(output, 0)
@@ -74,7 +75,7 @@ def gather_rows(
                     value = pl.load(source, [source_row, col], [1, column_tile], valid_shape=[1, active])
                     pl.store(value, [row, col], output)
                 else:
-                    empty = pl.tile.full([1, column_tile], dtype=pl.FP32, value=0.0)
+                    empty = pl.tile.full([1, column_tile], dtype=dtype, value=0.0)
                     pl.store(pl.set_validshape(empty, 1, active), [row, col], output)
     return output
 
@@ -83,9 +84,9 @@ def gather_rows(
 def pack_x_hc(
     input_ids: pl.Tensor[[TOKEN_DYN], pl.INT64],
     embed_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
-    x_hc: pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32],
+    x_hc: pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.BF16],
     hidden_tile: pl.constexpr = HIDDEN_TILE,
-) -> pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32]:
+) -> pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.BF16]:
     """Look up token embeddings and replicate them across the HC lanes."""
     token_count = pl.tensor.dim(input_ids, 0)
     vocab_rows = pl.tensor.dim(embed_weight, 0)
@@ -99,13 +100,7 @@ def pack_x_hc(
             token_id = pl.tensor.read(input_ids, [token_idx])
             safe_token_id = pl.max(pl.min(token_id, vocab_rows - 1), 0)
             token_row = pl.cast(safe_token_id, target_type=pl.INDEX)
-            hidden_chunk = pl.cast(
-                embed_weight[
-                    token_row : token_row + 1,
-                    hidden_offset : hidden_offset + hidden_tile,
-                ],
-                target_type=pl.FP32,
-            )
+            hidden_chunk = embed_weight[token_row:token_row + 1, hidden_offset:hidden_offset + hidden_tile]
             for hc_idx in pl.range(HC_MULT):
                 x_hc_row = token_idx * HC_MULT + hc_idx
                 x_hc_flat[

@@ -203,9 +203,9 @@ def _engram_gate_masked(
     out: pl.Tensor,
     lookup: pl.Tensor[[T_DYN, ENGRAM_K], pl.BF16],
 ):
-    """Run PyPTO gating and preserve zero-lookup FP32 residual rows."""
+    """Run PyPTO gating and preserve zero-lookup BF16 residual rows."""
     tokens = pl.tensor.dim(x, 0)
-    original = pl.create_tensor([tokens, HC_MULT * D], dtype=pl.FP32)
+    original = pl.create_tensor([tokens, HC_MULT * D], dtype=pl.BF16)
     hidden = pl.reshape(x, [tokens, HC_MULT * D])
     with pl.spmd(tokens, name_hint="engram_save_residual") as saved_ready:
         row = pl.tile.get_block_idx()
@@ -244,7 +244,9 @@ def _engram_gate_masked(
             updated = pl.load(output, [row, column], [8, 512], valid_shape=[valid_rows, 512])
             updated_full = pl.set_validshape(updated, 8, 512)
             saved_full = pl.set_validshape(saved, 8, 512)
-            restored = pl.tile.select(active, updated_full, saved_full)
+            updated_fp32 = pl.cast(updated_full, pl.FP32)
+            saved_fp32 = pl.cast(saved_full, pl.FP32)
+            restored = pl.cast(pl.tile.select(active, updated_fp32, saved_fp32), pl.BF16)
             restored_rows = pl.set_validshape(restored, valid_rows, 512)
             pl.store(restored_rows, [row, column], output)
     return out
@@ -713,7 +715,7 @@ def engram(
     if tokens > 0:
         kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
         if mask_zero_rows:
-            # Prefill restores unrounded FP32 residuals for zero BF16 lookup rows.
+            # Prefill restores original BF16 residuals for zero BF16 lookup rows.
             lookup = pl.create_tensor([tokens, ENGRAM_K], dtype=pl.BF16)
         else:
             lookup = pl.slice(kv, [tokens, ENGRAM_K], [0, 0])
@@ -755,11 +757,11 @@ def build_random_engram_ids(ranks, capacity, active_tokens, table_rows):
 
 @pl.jit.inline(auto_scope=False)
 def _engram_gate_row(
-    hidden: pl.Tile[[D], pl.FP32, pl.Mem.Vec],
+    hidden: pl.Tile[[D], pl.BF16, pl.Mem.Vec],
     key: pl.Tile[[D], pl.BF16, pl.Mem.Vec],
     value: pl.Tile[[D], pl.BF16, pl.Mem.Vec],
     weight: pl.Tile[[D], pl.FP32, pl.Mem.Vec],
-    output: pl.Tile[[D], pl.FP32, pl.Mem.Vec],
+    output: pl.Tile[[D], pl.BF16, pl.Mem.Vec],
 ):
     """Compute the gate and round the updated residual to BF16."""
     with pl.reg_scope():
@@ -773,8 +775,8 @@ def _engram_gate_row(
         for chunk in pl.hardware_loop(D // 128):
             even = chunk * 128
             odd = even + 64
-            xv_even = pl.reg.load(hidden, even, lanes=64)
-            xv_odd = pl.reg.load(hidden, odd, lanes=64)
+            xv_even = pl.reg.convert(pl.reg.load(hidden, even, lanes=64), dtype=pl.FP32)
+            xv_odd = pl.reg.convert(pl.reg.load(hidden, odd, lanes=64), dtype=pl.FP32)
             kb_even = pl.reg.load(key, even, lanes=64)
             kb_odd = pl.reg.load(key, odd, lanes=64)
             kv_even = pl.reg.convert(kb_even, dtype=pl.FP32)
@@ -856,14 +858,13 @@ def _engram_gate_row(
         root = pl.reg.adds(root, 1.0, full)
         gate = pl.reg.div(x_one, root, full)
         for chunk in pl.hardware_loop(D // 64):
-            xv = pl.reg.load(hidden, chunk * 64, lanes=64)
+            xv = pl.reg.convert(pl.reg.load(hidden, chunk * 64, lanes=64), dtype=pl.FP32)
             vb = pl.reg.load(value, chunk * 64, lanes=64)
             vv = pl.reg.convert(vb, dtype=pl.FP32)
             y = pl.reg.mul(vv, gate, full)
             y = pl.reg.add(xv, y, full)
             rounded = pl.reg.convert(y, dtype=pl.BF16, rounding="R", saturate=False)
-            y = pl.reg.convert(rounded, dtype=pl.FP32)
-            _written = pl.reg.store(output, chunk * 64, y, full)
+            _written = pl.reg.store(output, chunk * 64, rounded, full)
     return output
 
 
@@ -871,8 +872,8 @@ def _engram_gate_row(
 def engram_gate(
     kv: pl.Tensor[[T_DYN, KV_OUT], pl.BF16],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
-    x: pl.Tensor[[T_DYN * HC_MULT, D], pl.FP32],
-    out: pl.Out[pl.Tensor[[T_DYN * HC_MULT, D], pl.FP32]],
+    x: pl.Tensor[[T_DYN * HC_MULT, D], pl.BF16],
+    out: pl.Out[pl.Tensor[[T_DYN * HC_MULT, D], pl.BF16]],
     tokens: pl.Scalar[pl.INDEX],
 ):
     """Apply the per-copy gate with cached weights."""
@@ -890,7 +891,7 @@ def engram_gate(
             hidden = pl.reshape(hidden_raw, [D])
             key = pl.reshape(key_raw, [D])
             value = pl.reshape(value_raw, [D])
-            output = pl.create_tile([D], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            output = pl.create_tile([D], dtype=pl.BF16, target_memory=pl.Mem.Vec)
             output = _engram_gate_row(hidden, key, value, gain, output)
             pl.store(pl.reshape(output, [1, D]), [work, 0], out)
     return out
@@ -899,8 +900,8 @@ def engram_gate(
 @pl.jit.inline(auto_scope=False)
 def _load_engram_gate_pair(
     kv: pl.Tensor[[T_DYN, KV_OUT], pl.BF16],
-    x: pl.Tensor[[T_DYN * (HC_MULT // 2), 2 * D], pl.FP32],
-    hidden: pl.Tile[[2, 2 * D], pl.FP32, pl.Mem.Vec],
+    x: pl.Tensor[[T_DYN * (HC_MULT // 2), 2 * D], pl.BF16],
+    hidden: pl.Tile[[2, 2 * D], pl.BF16, pl.Mem.Vec],
     key: pl.Tile[[2, 2 * D], pl.BF16, pl.Mem.Vec],
     value: pl.Tile[[2, D], pl.BF16, pl.Mem.Vec],
     work: pl.Scalar[pl.INDEX], slot: pl.Scalar[pl.INDEX],
@@ -915,8 +916,8 @@ def _load_engram_gate_pair(
 def engram_gate_pairs(
     kv: pl.Tensor[[T_DYN, KV_OUT], pl.BF16],
     weight: pl.Tensor[[HC_MULT // 2, 2 * D], pl.FP32],
-    x: pl.Tensor[[T_DYN * (HC_MULT // 2), 2 * D], pl.FP32],
-    out: pl.Out[pl.Tensor[[T_DYN * HC_MULT, D], pl.FP32]],
+    x: pl.Tensor[[T_DYN * (HC_MULT // 2), 2 * D], pl.BF16],
+    out: pl.Out[pl.Tensor[[T_DYN * HC_MULT, D], pl.BF16]],
     tokens: pl.Scalar[pl.INDEX],
 ):
     """Prefetch the next pair into a separate UB slot while consuming the current pair."""
@@ -924,11 +925,11 @@ def engram_gate_pairs(
     workers = pl.tile.get_block_num()
     total = tokens * 2
     if first < total:
-        hidden = pl.create_tile([2, 2 * D], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        hidden = pl.create_tile([2, 2 * D], dtype=pl.BF16, target_memory=pl.Mem.Vec)
         key = pl.create_tile([2, 2 * D], dtype=pl.BF16, target_memory=pl.Mem.Vec)
         value = pl.create_tile([2, D], dtype=pl.BF16, target_memory=pl.Mem.Vec)
         gain = pl.tile.load(weight, [first % 2, 0], [1, 2 * D], target_memory=pl.Mem.Vec)
-        output = pl.create_tile([2, D], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        output = pl.create_tile([2, D], dtype=pl.BF16, target_memory=pl.Mem.Vec)
         hidden, key, value = _load_engram_gate_pair(kv, x, hidden, key, value, first, 0)
         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
@@ -982,8 +983,8 @@ def l2_engram(
     wkv: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[ENGRAM_K // 32, ENGRAM_WEIGHT_N], pl.FP8E8M0],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
-    x: pl.Tensor[[2, T_DYN, HC_MULT, D], pl.FP32],
-    out: pl.Out[pl.Tensor[[2, T_DYN, HC_MULT, D], pl.FP32]],
+    x: pl.Tensor[[2, T_DYN, HC_MULT, D], pl.BF16],
+    out: pl.Out[pl.Tensor[[2, T_DYN, HC_MULT, D], pl.BF16]],
 ):
     """Run both Engram layers through the full device path."""
     for layer in pl.range(2):
@@ -999,8 +1000,8 @@ def l3_engram(
     wkv: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[ENGRAM_K // 32, ENGRAM_WEIGHT_N], pl.FP8E8M0],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
-    x: pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.FP32],
-    out: pl.Out[pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.FP32]],
+    x: pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.BF16],
+    out: pl.Out[pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.BF16]],
 ):
     """Dispatch the full Engram validation on each participating rank."""
     table_buffer = pld.alloc_window_buffer(
@@ -1044,8 +1045,8 @@ def l3_engram_device(
     wkv: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[ENGRAM_K // 32, ENGRAM_WEIGHT_N], pl.FP8E8M0],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
-    x: pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.FP32],
-    out: pl.Out[pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.FP32]],
+    x: pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.BF16],
+    out: pl.Out[pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.BF16]],
 ):
     """Validate Device-backed lookup with nonzero per-rank fixture data."""
     ranks = pld.world_size()
@@ -1091,15 +1092,15 @@ def build_tensor_specs(ranks, tokens):
     weights, packed_scales = pack_engram_projection(weights.view(torch.float8_e4m3fn), packed_scales)
 
     def init_x():
-        return torch.randn(ranks, 2, tokens, HC_MULT, D, generator=torch.Generator().manual_seed(9))
+        return torch.randn(ranks, 2, tokens, HC_MULT, D, generator=torch.Generator().manual_seed(9), dtype=torch.bfloat16)
 
     specs = [
         TensorSpec("ids", list(ids.shape), ids.dtype, init_value=ids),
         TensorSpec("wkv", list(weights.shape), weights.dtype, init_value=weights),
         TensorSpec("wkv_scale", list(packed_scales.shape), packed_scales.dtype, init_value=packed_scales),
         TensorSpec("weight", [HC_MULT, D], torch.float32, init_value=1.0),
-        TensorSpec("x", [ranks, 2, tokens, HC_MULT, D], torch.float32, init_value=init_x),
-        TensorSpec("out", [ranks, 2, tokens, HC_MULT, D], torch.float32),
+        TensorSpec("x", [ranks, 2, tokens, HC_MULT, D], torch.bfloat16, init_value=init_x),
+        TensorSpec("out", [ranks, 2, tokens, HC_MULT, D], torch.bfloat16),
     ]
     return specs, payload, scales
 
@@ -1108,7 +1109,7 @@ def golden_engram(tensors, *, payload, scales):
     """Compute the full Engram residual from the same sharded table."""
     from quant import unpack_mx_b_scale
 
-    hidden = tensors["x"]
+    hidden = tensors["x"].float()
     ranks, layers_count, tokens = hidden.shape[:3]
     row_ids = tensors["ids"].reshape(ranks, layers_count, tokens, N_HASH_COLS).long()
     valid = row_ids >= 0

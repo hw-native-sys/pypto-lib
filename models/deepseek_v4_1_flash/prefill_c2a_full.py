@@ -24,7 +24,7 @@ from config import (
     WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
 from compressor import c2a_compressor_project, c2a_compressor_publish, STATE_WIDTH
-from hc import build_prefill_hc_specs, golden_prefill_attention_hc, mega_mhc
+from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
 )
@@ -1332,7 +1332,7 @@ def build_c2a_specs(args, entry, *, mode="full"):
     specs.append(ScalarSpec("attention_epoch", torch.int32, 1, compile_runtime=True, benchmark_step=None))
     by_name = {spec.name: spec for spec in specs}
     if "previous" in entry.param_names:
-        return build_prefill_hc_specs(specs, entry.param_names, args.seed)
+        return build_stacked_hc_specs(specs, entry.param_names, args.seed)
     return [by_name[name] for name in entry.param_names]
 
 

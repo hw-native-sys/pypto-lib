@@ -27,7 +27,7 @@ from qkv_proj_rope import (
 )
 from o_proj import retire_prefill_signals
 from hc import (
-    build_prefill_hc_specs, golden_prefill_attention_hc, mega_mhc, zero_bf16_padding,
+    build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc, zero_bf16_padding,
 )
 from prefill_cp_allgather import prefill_cp_input_allgather
 
@@ -765,7 +765,7 @@ def build_swa_specs(args, entry):
     ]
     by_name = {spec.name: spec for spec in specs}
     if "previous" in entry.param_names:
-        return build_prefill_hc_specs(specs, entry.param_names, args.seed)
+        return build_stacked_hc_specs(specs, entry.param_names, args.seed)
     return [by_name[name] for name in entry.param_names]
 
 

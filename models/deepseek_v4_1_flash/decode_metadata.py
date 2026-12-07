@@ -65,7 +65,7 @@ def decode_prepare(
     window_table: pl.Tensor[[DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32],
     c2a_table: pl.Tensor[[DECODE_BATCH, C2A_TABLE_DYN], pl.INT32],
     c1a_table: pl.Tensor[[DECODE_BATCH, C1A_TABLE_DYN], pl.INT32],
-    x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.FP32],
+    x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.BF16],
     pre_mix: pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32],
     position_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     request_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
@@ -437,7 +437,7 @@ def decode_accept(
 
 @pl.jit.inline(auto_scope=False)
 def decode_publish(
-    local_x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.FP32],
+    local_x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.BF16],
     local_pre_mix: pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32],
     local_target_hidden: pl.Tensor[[PADDED_ROWS, MAIN_IN], pl.BF16],
     local_position_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
@@ -447,7 +447,7 @@ def decode_publish(
     local_c2a_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
     local_c1a_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
     local_query_starts: pl.Tensor[[DECODE_BATCH + 1], pl.INT32],
-    x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.FP32],
+    x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.BF16],
     pre_mix: pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32],
     target_hidden: pl.Tensor[[PADDED_ROWS, MAIN_IN], pl.BF16],
     position_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
