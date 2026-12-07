@@ -57,7 +57,7 @@ from config import (
     LM_HEAD_TP_SIZE, MOE_TOKENS, PREFILL_MAX_TOKENS,
     DSPARK_DRAFT_LAYERS, DSPARK_LAST_TARGET_LAYER, DSPARK_TARGET_LAYER_IDS,
 )
-from dspark_drafter import KV_M_TILE, dspark_kv
+from dspark_drafter import KV_M_TILE, WINDOW_CONTEXT_ROW_TILE, dspark_kv
 from prefill_cp_allgather import prefill_cp_gather_hc
 from hc import hc_capture, hc_head_norm, mega_mhc, hc_post, hc_pre
 from input_pack import gather_rows, pack_x_hc
@@ -1612,8 +1612,8 @@ def l2_prefill_fwd_dspark(
     dspark_kv(
         dspark_target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
         draft_num_tokens, draft_context_slots, draft_context_rope_cos, draft_context_rope_sin,
-        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache, DSPARK_DRAFT_LAYERS, KV_M_TILE,
-        record_graph=False,
+        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
+        DSPARK_DRAFT_LAYERS, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
     )
 
 

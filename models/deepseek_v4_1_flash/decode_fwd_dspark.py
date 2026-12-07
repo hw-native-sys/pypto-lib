@@ -65,7 +65,10 @@ from decode_metadata import (
 ROWS = DECODE_SEQ
 TARGET_ROWS = DECODE_BATCH * ROWS
 PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
-DRAFT_CONTEXT_KV_M_TILE = KV_BALANCED_M_TILE if 4 * PROJ_M_TILE < TARGET_ROWS <= 4 * KV_BALANCED_M_TILE else PROJ_M_TILE
+DRAFT_CONTEXT_KV_M_TILE = draft.CONTEXT_DECODE_M_TILE if TARGET_ROWS <= 256 else (
+    KV_BALANCED_M_TILE if 4 * PROJ_M_TILE < TARGET_ROWS <= 4 * KV_BALANCED_M_TILE else PROJ_M_TILE
+)
+DRAFT_CONTEXT_KV_N_TILE = draft.CONTEXT_DECODE_N_TILE if TARGET_ROWS <= 256 else 64
 D = FLASH.hidden_size
 HC_MULT = FLASH.hc_mult
 DRAFT_MOE_TOKENS = draft.MOE_TOKENS
@@ -485,20 +488,12 @@ def l2_decode_fwd_dspark(
     )
 
     # Write draft KV for the accepted context.
-    if DRAFT_CONTEXT_KV_M_TILE == KV_BALANCED_M_TILE and pl.system.available_cluster_count() < 32:
-        dspark_kv(
-            target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-            attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
-            draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-            DRAFT_WEIGHT_BANK_SIZE, PROJ_M_TILE, record_graph=True,
-        )
-    else:
-        dspark_kv(
-            target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-            attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
-            draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-            DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE, record_graph=True,
-        )
+    dspark_kv(
+        target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
+        attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
+        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
+        DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
+    )
     if LM_HEAD_TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
             anchor = pl.read(accepted_counts, [0])

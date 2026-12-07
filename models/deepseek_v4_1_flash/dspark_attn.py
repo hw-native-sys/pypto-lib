@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
-"""DSpark context KV publication and sliding-window attention with HC pre/post processing."""
+"""DSpark sliding-window attention with HC pre/post processing."""
 
 from __future__ import annotations
 
@@ -24,20 +24,11 @@ from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
 from qkv_proj_rope import (
-    DECODE_ROPE_ROWS_DYN, KV_BALANCED_M_TILE, NATIVE_WEIGHT_BYTES, PROJ_M_TILE,
-    decode_qkv_fixture_names, golden_rope_interleave, kv_proj, prepare_decode_qkv_specs,
-    qkv_proj, window_publish,
+    DECODE_ROPE_ROWS_DYN, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import decode_mla
 from o_proj import mx_o_projection
-from quant import quantize_mxfp8_cache
-from rmsnorm import golden_rms_norm
 
-
-# Dynamic shape variables.
-CONTEXT_T_DYN = pl.dynamic("DSPARK_CONTEXT_T_DYN")
-CONTEXT_PAYLOAD_T_DYN = pl.dynamic("DSPARK_CONTEXT_PAYLOAD_T_DYN")
-CONTEXT_SCALE_T_DYN = pl.dynamic("DSPARK_CONTEXT_SCALE_T_DYN")
 
 # model config
 HC_MULT = FLASH.hc_mult
@@ -52,64 +43,6 @@ O_GROUP_IN = FLASH.num_attention_heads * HEAD_DIM // FLASH.o_groups
 O_LORA = FLASH.o_lora_rank
 Q_LORA = FLASH.q_lora_rank
 ROPE_DIM = FLASH.qk_rope_head_dim
-
-
-@pl.jit.inline(auto_scope=False)
-def dspark_context_kv(
-    kv_input_payload: pl.Tensor,
-    kv_input_scales: pl.Tensor,
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    kv_norm_weight: pl.Tensor,
-    rope_cos: pl.Tensor,
-    rope_sin: pl.Tensor,
-    context_slots: pl.Tensor,
-    window_cache: pl.Tensor,
-    tokens: pl.Scalar[pl.INT32],
-    m_tile: pl.constexpr,
-):
-    """Project shared quantized context inputs through one layer's own weights."""
-    capacity = pl.tensor.dim(context_slots, 0)
-    projected = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
-    if m_tile == KV_BALANCED_M_TILE and pl.system.available_cluster_count() < 32:
-        projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
-                            m_tile=PROJ_M_TILE, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
-    else:
-        projected = kv_proj(kv_input_payload, kv_input_scales, wkv, wkv_scale, projected, tokens,
-                            m_tile=m_tile, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
-    window_publish(
-        projected, kv_norm_weight, rope_cos, rope_sin,
-        context_slots, window_cache,
-        tokens,
-    )
-    return window_cache
-
-
-@pl.jit
-def dspark_context_kv_test(
-    kv_input_payload: pl.Tensor[[CONTEXT_PAYLOAD_T_DYN, D], pl.FP8E4M3FN],
-    kv_input_scales: pl.Tensor[[1, CONTEXT_SCALE_T_DYN], pl.FP8E8M0],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    rope_cos: pl.Tensor[[CONTEXT_T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[CONTEXT_T_DYN, ROPE_DIM // 2], pl.FP32],
-    context_slots: pl.Tensor[[CONTEXT_T_DYN], pl.INT64],
-    window_cache: pl.InOut[pl.Tensor[[3, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    num_tokens: pl.Scalar[pl.INT32],
-):
-    """Publish through a middle-layer view while retaining both guard layers."""
-    kv_input_payload.bind_dynamic(0, CONTEXT_PAYLOAD_T_DYN)
-    kv_input_scales.bind_dynamic(1, CONTEXT_SCALE_T_DYN)
-    rope_cos.bind_dynamic(0, CONTEXT_T_DYN)
-    rope_sin.bind_dynamic(0, CONTEXT_T_DYN)
-    context_slots.bind_dynamic(0, CONTEXT_T_DYN)
-    window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
-    dspark_context_kv(
-        kv_input_payload, kv_input_scales, wkv, wkv_scale,
-        kv_norm_weight, rope_cos, rope_sin, context_slots, window_cache[1], num_tokens, PROJ_M_TILE,
-    )
-    return window_cache
 
 
 @pl.jit.inline(auto_scope=False)
@@ -202,52 +135,6 @@ def l2_dspark_attn(
         rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
         num_tokens,
     )
-
-
-def golden_context_kv_cache(
-    payload: torch.Tensor,
-    activation_scale: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor | None,
-    norm_weight: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    slots: torch.Tensor,
-    cache: torch.Tensor,
-    cache_scale: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Publish one draft layer's context KV into its own MXFP8 SWA cache."""
-    from quant import decode_e8m0, unpack_fp8_nz, unpack_mx_b_scale
-
-    if weight.dtype == torch.float8_e4m3fn:
-        weight = unpack_fp8_nz(weight)
-    if slots.shape != payload.shape[:1]:
-        raise ValueError("context slots must have one entry per token")
-    if cache.shape[:-1] != cache_scale.shape[:-1] or cache.shape[-1] != cache_scale.shape[-1] * 32:
-        raise ValueError("context cache payload and scale shapes disagree")
-    active = slots >= 0
-    rows = slots[active].long()
-    cache_rows = cache.numel() // cache.shape[-1]
-    if rows.numel() and (int(rows.max()) >= cache_rows or rows.unique().numel() != rows.numel()):
-        raise ValueError("context slots must be in range and unique")
-    updated_cache = cache.clone()
-    updated_scale = cache_scale.clone()
-    if rows.numel():
-        activation = payload.float().unflatten(-1, (-1, 32))
-        weight_groups = weight.float().unflatten(0, (-1, 32))
-        partials = torch.einsum("...gk,gkn->...gn", activation, weight_groups)
-        scales_a = decode_e8m0(activation_scale)
-        scales_b = decode_e8m0(unpack_mx_b_scale(weight_scale))
-        partials = partials * scales_a.unsqueeze(-1) * scales_b
-        projected = partials.sum(dim=-2).to(torch.bfloat16)
-        projected = golden_rms_norm(projected, norm_weight)
-        rope_dim = cos.shape[-1] * 2
-        rotated = golden_rope_interleave(projected[..., -rope_dim:], cos, sin)
-        kv = torch.cat((projected[..., :-rope_dim], rotated), dim=-1)
-        payload, scale = quantize_mxfp8_cache(kv[active])
-        updated_cache.reshape(-1, cache.shape[-1])[rows] = payload
-        updated_scale.view(torch.uint8).reshape(-1, cache_scale.shape[-1])[rows] = scale.view(torch.uint8)
-    return updated_cache, updated_scale
 
 
 def golden_dspark_attn(tensors):
@@ -375,116 +262,6 @@ def build_attention_specs(seed: int = 43, *, param_names=None):
     return [by_name[name] for name in param_names] if param_names is not None else specs
 
 
-def _compare_context_cache(
-    _actual,
-    _expected,
-    *,
-    actual_outputs,
-    expected_outputs,
-    inputs,
-    **_kwargs,
-):
-    from quant import dequantize_mxfp8_cache
-
-    slots = inputs["context_slots"][:int(inputs["num_tokens"])]
-    layer_rows = actual_outputs["window_cache"].shape[1] * 128
-    active = slots[slots >= 0].long().unique() + layer_rows
-    actual_payload, actual_scale = unpack_quantized_cache(actual_outputs["window_cache"], False)
-    expected_payload, expected_scale = unpack_quantized_cache(expected_outputs["window_cache"], False)
-    actual = dequantize_mxfp8_cache(actual_payload, actual_scale).reshape(-1, HEAD_DIM)
-    expected = dequantize_mxfp8_cache(expected_payload, expected_scale).reshape(-1, HEAD_DIM)
-    error_norm = (actual[active].float() - expected[active].float()).norm()
-    expected_norm = expected[active].float().norm().clamp_min(1e-12)
-    relative_l2 = error_norm / expected_norm
-    inactive = torch.ones(actual.shape[0], dtype=torch.bool)
-    inactive[active] = False
-    untouched = all(
-        torch.equal(
-            actual_field.contiguous().view(torch.uint8).reshape(actual.shape[0], -1)[inactive],
-            expected_field.contiguous().view(torch.uint8).reshape(actual.shape[0], -1)[inactive],
-        )
-        for actual_field, expected_field in ((actual_payload, expected_payload), (actual_scale, expected_scale))
-    )
-    passed = bool(torch.isfinite(relative_l2) and relative_l2 <= 0.05 and untouched)
-    detail = f"active context KV relative L2={relative_l2.item():.6g}; inactive rows unchanged={untouched}"
-    return passed, detail
-
-
-def run_context_kv_case(*, device_id: int = 0, compile_only: bool = False, execution_mode: bool = False):
-    """Validate context KV publication and untouched guard layers."""
-    from golden import ScalarSpec, TensorSpec, run
-    from quant import pack_fp8_nz, pack_mx_b_scale, pack_mx_a_scale, unpack_mx_a_scale
-    from quant import _quantize_mxfp8_activation, encode_e8m0
-
-    torch.manual_seed(42)
-    tokens = 8
-    main_x = torch.randn(tokens, D, dtype=torch.bfloat16) * 0.1
-    padded_rows = (tokens + 79) // 80 * 80
-    activation, activation_scale = _quantize_mxfp8_activation(main_x, scale_alg=0)
-    input_payload = torch.zeros(padded_rows, D, dtype=torch.float8_e4m3fn)
-    input_payload[:tokens] = activation.flatten(-2)
-    scale_codes = torch.zeros(padded_rows, D // 32, dtype=torch.uint8)
-    scale_codes[:tokens] = encode_e8m0(activation_scale)
-    input_scales = pack_mx_a_scale(scale_codes).reshape(1, -1).view(torch.float8_e8m0fnu)
-    weight = (torch.randn(D, HEAD_DIM) * 0.01).to(torch.float8_e4m3fn)
-    weight = pack_fp8_nz(weight)
-    weight_scale = pack_mx_b_scale(torch.full((D // 32, HEAD_DIM), 127, dtype=torch.uint8))
-    weight_scale = weight_scale.view(torch.float8_e8m0fnu)
-    cos = torch.ones(tokens, ROPE_DIM // 2)
-    sin = torch.zeros_like(cos)
-    sin[0].fill_(1.0)
-    cos[0].zero_()
-    cache = torch.empty(3, 2, 128, 1, HEAD_DIM)
-    cache_scale = torch.empty((3, 2, 128, 1, HEAD_DIM // 32), dtype=torch.bfloat16)
-    for layer in range(3):
-        cache[layer].fill_((layer + 1) * 0.25)
-        cache_scale[layer].fill_(2.0 ** (layer + 2))
-    cache = cache.to(torch.float8_e4m3fn)
-    slots = torch.tensor([0, 1, 127, 128, 255, -1, -1, -1], dtype=torch.int64)
-
-    def golden(values):
-        cache_payload, cache_factors = unpack_quantized_cache(values["window_cache"][1], False)
-        active = int(values["num_tokens"])
-        codes = values["kv_input_scales"].view(torch.uint8).reshape(-1, D // 32)
-        activation_codes = unpack_mx_a_scale(codes)[:active]
-        payload, scale = golden_context_kv_cache(
-            values["kv_input_payload"][:active], activation_codes,
-            values["wkv"], values["wkv_scale"], values["kv_norm_weight"],
-            values["rope_cos"][:active], values["rope_sin"][:active],
-            values["context_slots"][:active],
-            cache_payload, cache_factors,
-        )
-        values["window_cache"][1].copy_(pack_quantized_cache(payload, scale))
-
-    packed_cache = pack_quantized_cache(cache, cache_scale.to(torch.float8_e8m0fnu))
-    specs = [
-        TensorSpec("kv_input_payload", list(input_payload.shape), torch.float8_e4m3fn, init_value=input_payload),
-        TensorSpec("kv_input_scales", list(input_scales.shape), torch.float8_e8m0fnu, init_value=input_scales),
-        TensorSpec("wkv", [D, HEAD_DIM], torch.float8_e4m3fn, init_value=weight),
-        TensorSpec("wkv_scale", [D // 32, HEAD_DIM], torch.float8_e8m0fnu, init_value=weight_scale),
-        TensorSpec("kv_norm_weight", [HEAD_DIM], torch.bfloat16, init_value=1.0),
-        TensorSpec("rope_cos", [tokens, ROPE_DIM // 2], torch.float32, init_value=cos),
-        TensorSpec("rope_sin", [tokens, ROPE_DIM // 2], torch.float32, init_value=sin),
-        TensorSpec("context_slots", [tokens], torch.int64, init_value=slots),
-        TensorSpec("window_cache", [3, 2, 128, 1, WINDOW_CACHE_BYTES], torch.uint8, init_value=packed_cache),
-        ScalarSpec("num_tokens", torch.int32, tokens, compile_runtime=True),
-    ]
-    compare = {"window_cache": _compare_context_cache}
-    result = run(
-        a5_default_runtime="host_build_graph",
-        fn=dspark_context_kv_test,
-        specs=specs,
-        golden_fn=golden,
-        compare_fn=compare,
-        config={"backend_type": "a5", "device_id": device_id,
-                "execution_mode": execution_mode},
-        compile_only=compile_only,
-    )
-    print(result)
-    if not result.passed:
-        raise SystemExit(1)
-
-
 if __name__ == "__main__":
     import argparse
 
@@ -494,13 +271,7 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
-    parser.add_argument("--context-kv", action="store_true", help="validate context KV publication only")
     args = parser.parse_args()
-    if args.context_kv:
-        run_context_kv_case(
-            device_id=args.device, compile_only=args.compile_only, execution_mode=args.execution_mode,
-        )
-        raise SystemExit(0)
     if args.execution_mode:
         parser.error("DSpark native attention requires A5 device execution; simulator support is unavailable")
     from golden import ratio_allclose, run
