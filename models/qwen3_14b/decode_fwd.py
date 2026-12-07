@@ -922,15 +922,14 @@ def _decode_layer_graph(
     q_layer_limit: pl.Scalar[pl.INT32],
 ):
     """Record one layer with external completion edges and Graph-local task IDs."""
-    with pl.graph("qwen_decoder_layer", deps=[prev_out_tid[0], prev_normed_tid[0], scratch_ready[0], q_seed_ready[0]]) as layer_done:
+    with pl.graph(
+        "qwen_decoder_layer", prestage_roots=True,
+        deps=[prev_out_tid[0], prev_normed_tid[0], scratch_ready[0], q_seed_ready[0]],
+    ) as layer_done:
         layer_scratch_ready = pl.array.create(1, pl.TASK_ID)
         layer_prev_out_tid = pl.array.create(1, pl.TASK_ID)
         layer_prev_normed_tid = pl.array.create(1, pl.TASK_ID)
-        layer_scratch_ready[0] = pl.system.task_dummy(deps=[])
-        layer_prev_out_tid[0] = pl.system.task_dummy(deps=[])
-        layer_prev_normed_tid[0] = pl.system.task_dummy(deps=[])
         layer_q_seed_ready = pl.array.create(1, pl.TASK_ID)
-        layer_q_seed_ready[0] = layer_prev_normed_tid[0]
         out = _decode_layer(
             hidden_states, input_rms_weight, wq, wk, wv, q_norm_w, k_norm_w,
             window_seq_lens, window_block_table, window_slot_mapping,
@@ -1228,6 +1227,7 @@ def decode_feedback_fwd(
         out, embed_weight, sampled_ids_in,
         sampled_ids_out, next_hidden,
     )
+    host_ids.bind_dynamic(0, BATCH_DYN)
     host_ids = mirror_sampled_ids_inline(sampled_ids_out, host_ids)
     return out, sampled_ids_out, next_hidden, host_ids
 
@@ -1343,7 +1343,7 @@ def _decode_fwd_layers_body(  # noqa: PLR0913 — PyPTO-state chunk body
         layer_cache_base_token_rows = i * layer_cache_rows
         q_norm_w = pl.slice(q_norm_weight, [1, HEAD_DIM], [i, 0])
         k_norm_w = pl.slice(k_norm_weight, [1, HEAD_DIM], [i, 0])
-        cur = _decode_layer(
+        cur = _decode_layer_dispatch(
             cur,
             input_rms_weight,
             wq,
@@ -2114,6 +2114,10 @@ if __name__ == "__main__":
         help="persist inputs + golden for replay (off: large fixtures)",
     )
     parser.add_argument("--layer-graph", action="store_true", help="compile the decode stack as HBG layer Graphs")
+    parser.add_argument(
+        "--layer-golden", action="store_true",
+        help="run independent one/two-layer output and KV goldens; combine with --layer-graph for HBG",
+    )
     parser.add_argument("--repeat-runs", type=int, default=3, help="same-KV observations for single-step forward validation")
     parser.add_argument(
         "--strict-repeatability", action="store_true",
@@ -2121,7 +2125,9 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     configure_layer_graph(args.layer_graph)
-    if args.layer_graph:
+    if args.layer_golden and (args.validate_fwd or args.smoke or args.execution_mode or args.validate_feedback):
+        parser.error("--layer-golden cannot be combined with --validate-fwd, --smoke, --sim, or --validate-feedback")
+    if args.layer_graph and not args.layer_golden:
         args.validate_fwd = True
     if args.validate_feedback:
         if args.validate_fwd or args.feedback or args.smoke or args.execution_mode:
@@ -2266,29 +2272,30 @@ if __name__ == "__main__":
                     layer_inputs["wv"][HIDDEN:].zero_()
             print(f"[decode_fwd] golden layers={layer_count} identity_residual={identity_residual}")
             specs = _build_specs(layer_inputs)
-            result = run(
-                fn=decode_fwd_layers,
-                specs=specs,
-                golden_fn=golden_decode_layer,
-                config=dict(
-                    dump_passes=False,
-                    save_kernels=args.dep_output_dir is not None,
-                    save_kernels_dir=str(args.dep_output_dir.resolve()) if args.dep_output_dir is not None else None,
-                    backend_type=args.backend_type,
-                    execution_mode=args.execution_mode,
-                    device_id=args.device,
-                    enable_chip_swimlane=args.enable_chip_swimlane,
-                    enable_dep_gen=args.enable_dep_gen,
-                ),
-                rtol=3e-3,
-                atol=3e-3,
-                compare_fn={
-                    "out": ratio_allclose(atol=3e-3, rtol=3e-3, max_error_ratio=0.02),
-                    "k_cache": _compare_decode_cache,
-                    "v_cache": _compare_decode_cache,
-                },
-                save_data=args.save_data,
-            )
+            with _layer_graph_context():
+                result = run(
+                    fn=decode_fwd_layers,
+                    specs=specs,
+                    golden_fn=golden_decode_layer,
+                    config=dict(
+                        dump_passes=False,
+                        save_kernels=args.dep_output_dir is not None,
+                        save_kernels_dir=str(args.dep_output_dir.resolve()) if args.dep_output_dir is not None else None,
+                        backend_type=args.backend_type,
+                        execution_mode=args.execution_mode,
+                        device_id=args.device,
+                        enable_chip_swimlane=args.enable_chip_swimlane,
+                        enable_dep_gen=args.enable_dep_gen,
+                    ),
+                    rtol=3e-3,
+                    atol=3e-3,
+                    compare_fn={
+                        "out": ratio_allclose(atol=3e-3, rtol=3e-3, max_error_ratio=0.02),
+                        "k_cache": _compare_decode_cache,
+                        "v_cache": _compare_decode_cache,
+                    },
+                    save_data=args.save_data,
+                )
             if not result.passed:
                 if result.error:
                     print(result.error)
