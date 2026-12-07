@@ -81,9 +81,7 @@ def build_kernel(rows: int = 1, inline: bool = False):
         beta: pl.Tensor[[H, T_DYN], pl.FP32],
         tril: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
         mask_strict: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
-        eye: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
-        m_diag: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
-        m_low: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
+        neg_eye_block: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
         row_base: pl.Tensor[[T_DYN], pl.INT32],
         state_rows: pl.Tensor[[rows], pl.INT32],
         row_ends: pl.Tensor[[rows], pl.INT32],
@@ -105,7 +103,7 @@ def build_kernel(rows: int = 1, inline: bool = False):
         a = pl.create_tensor([t_dim, H, CHUNK_TILE], dtype=pl.FP16)
         gdn_scaled_dot_kkt(k, beta, g_sum, mask_strict, a)
         a_inv = pl.create_tensor([t_dim, H, CHUNK_TILE], dtype=pl.FP16)
-        gdn_solve_tril(a, eye, m_diag, m_low, a_inv)
+        gdn_solve_tril(a, neg_eye_block, a_inv)
         w = pl.create_tensor([t_dim, H, D], dtype=pl.FP16)
         u = pl.create_tensor([t_dim, H, D], dtype=pl.FP16)
         gdn_wy_fast(k, v, a_inv, beta, g_sum, w, u)
@@ -201,12 +199,8 @@ def build_tensor_specs(t: int = BENCH_SEQ, resume: bool = False,
         TensorSpec("tril", [CHUNK_TILE, CHUNK_TILE], torch.float32, init_value=init_tril),
         TensorSpec("mask_strict", [CHUNK_TILE, CHUNK_TILE], torch.float32,
                    init_value=init_mask_strict),
-        TensorSpec("eye", [CHUNK_TILE, CHUNK_TILE], torch.float16,
-                   init_value=lambda: solve_tril.eye_block(CHUNK_TILE)),
-        TensorSpec("m_diag", [CHUNK_TILE, CHUNK_TILE], torch.float16,
-                   init_value=lambda: solve_tril.blk_masks()[0]),
-        TensorSpec("m_low", [CHUNK_TILE, CHUNK_TILE], torch.float16,
-                   init_value=lambda: solve_tril.blk_masks()[1]),
+        TensorSpec("neg_eye_block", [CHUNK_TILE, CHUNK_TILE], torch.float16,
+                   init_value=lambda: solve_tril.neg_eye_block(CHUNK_TILE)),
         TensorSpec("row_base", [t], torch.int32,
                    init_value=lambda: row_base_table(t, starts)),
         TensorSpec("state_rows", [len(state_rows)], torch.int32,

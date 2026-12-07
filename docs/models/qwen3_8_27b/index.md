@@ -40,7 +40,7 @@ the block runs them.
 | --- | --- |
 | [chunk_cumsum.py](../../../models/qwen3_8_27b/chunk_cumsum.py) | chunk-local prefix sum of the gate logits |
 | [scaled_dot_kkt.py](../../../models/qwen3_8_27b/scaled_dot_kkt.py) | the gated key-key matrix `A`, strictly lower triangular |
-| [solve_tril.py](../../../models/qwen3_8_27b/solve_tril.py) | `(I + A)^-1` per chunk, with FP32 diagonal inversion and block substitution |
+| [solve_tril.py](../../../models/qwen3_8_27b/solve_tril.py) | `(I + A)^-1` per chunk with FP16 cube operands and FP32 accumulation |
 | [wy_fast.py](../../../models/qwen3_8_27b/wy_fast.py) | the WY representation, `W` and `U` |
 | [chunk_h.py](../../../models/qwen3_8_27b/chunk_h.py) | the inter-chunk state recurrence and `V_new` |
 | [chunk_o_pipe.py](../../../models/qwen3_8_27b/chunk_o_pipe.py) | the chunk output, inter-chunk plus intra-chunk, as an explicit cube/vector pipeline |
@@ -63,8 +63,8 @@ references come from.
 `solve_tril` is the delta-rule triangular inversion of
 [arXiv:2605.21325](https://arxiv.org/abs/2605.21325).
 
-FP32 inversion and block substitution preserve precision for correlated keys,
-including repeated-token prompts. The kernel publishes the inverse in FP16.
+The kernel casts FP32 accumulator tiles to FP16 on L0C-to-L1 transfers
+and publishes the inverse in FP16.
 
 ## The layer
 

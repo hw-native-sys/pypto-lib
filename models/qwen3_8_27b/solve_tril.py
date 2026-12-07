@@ -6,11 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Gated DeltaNet unit-triangular inverse with FP32 block substitution and an FP16 output.
-
-Diagonal blocks use nilpotent doubling. Lower blocks satisfy
-T[i,j] = -T[i,i] @ sum(A[i,k] @ T[k,j], k=j..i-1).
-"""
+"""Cube-only Gated DeltaNet triangular inverse with FP32 accumulators and FP16 operands."""
 import pypto.language as pl
 import torch
 
@@ -30,7 +26,8 @@ D = QWEN3_8_27B.linear_value_head_dim       # head dimension; unused here, drawn
 
 # tiling
 A_WIDTH = H * CHUNK_TILE
-BLOCK_TILE = 16         # diagonal inversion and substitution tile
+BLOCK_TILE = 16         # diagonal inversion tile
+MERGE_LEVELS = (CHUNK_TILE // BLOCK_TILE).bit_length() - 1
 
 # validation
 # One chunk, the cross-chunk recurrence, then eight chunks. The token count must be a
@@ -39,85 +36,110 @@ DEFAULT_CASES = (128, 256, 1024)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 
-# Diagonal doubling requires a power-of-two block that exactly partitions the chunk.
-if BLOCK_TILE & (BLOCK_TILE - 1) or BLOCK_TILE < 4 or CHUNK_TILE % BLOCK_TILE or BLOCK_TILE >= CHUNK_TILE:
-    raise ValueError(f"BLOCK_TILE must be a power of two in [4, {CHUNK_TILE}), got {BLOCK_TILE}")
-ND_IN = BLOCK_TILE.bit_length() - 2          # X updates for (I + D)^-1, since D^BLOCK_TILE = 0
+# Diagonal doubling and pairwise merges require power-of-two tile sizes.
+if BLOCK_TILE & (BLOCK_TILE - 1) or CHUNK_TILE & (CHUNK_TILE - 1) or not 4 <= BLOCK_TILE < CHUNK_TILE:
+    raise ValueError(f"Expected power-of-two tiles with 4 <= {BLOCK_TILE} < {CHUNK_TILE}")
+ND_IN = BLOCK_TILE.bit_length() - 2          # X updates for (I + A_diag)^-1
 
 
 def _gdn_solve_tril(
     a_in: pl.Tensor[[T_DYN, H, CHUNK_TILE], pl.FP16],
-    eye: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
-    m_diag: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
-    m_low: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
+    neg_eye_block: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
     t_out: pl.Out[pl.Tensor[[T_DYN, H, CHUNK_TILE], pl.FP16]],
 ):
-    """The token count must be a multiple of CHUNK_TILE; a block walks one whole chunk."""
+    """Invert I + A per chunk and head, with A strictly lower triangular."""
     a_in.bind_dynamic(0, T_DYN)
     t_out.bind_dynamic(0, T_DYN)
     t_dim = pl.tensor.dim(a_in, 0)
+    chunks = t_dim // CHUNK_TILE
     a_flat = pl.reshape(a_in, [t_dim, A_WIDTH])
     t_flat = pl.reshape(t_out, [t_dim, A_WIDTH])
-    # FP32 scratch holds the diagonal inverses and successive lower block distances.
-    inverse = pl.create_tensor([t_dim, A_WIDTH], dtype=pl.FP32)
-    for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_zero"):
+    inverse = pl.create_tensor([t_dim, A_WIDTH], dtype=pl.FP16)
+
+    for c0 in pl.spmd(chunks, name_hint="solve_diag"):
         t0 = c0 * CHUNK_TILE
-        for hh in pl.range(H):
-            col = hh * CHUNK_TILE
-            zeros = pl.full([CHUNK_TILE, CHUNK_TILE], dtype=pl.FP32, value=0.0)
-            inverse[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE] = zeros
-    for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_diag", optimizations=[pl.cross_core_slot(slot_num=32)]):
-        t0 = c0 * CHUNK_TILE
+        neg_eye = pl.tile.load(neg_eye_block, [0, 0], [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat)
+        neg_left = pl.tile.move(neg_eye, pl.Mem.Left)
+        neg_right = pl.tile.move(neg_eye, pl.Mem.Right)
         for hh in pl.range(H):
             col = hh * CHUNK_TILE
             for b0 in pl.range(0, CHUNK_TILE, BLOCK_TILE):
-                ident32 = pl.cast(eye[:BLOCK_TILE, :BLOCK_TILE], target_type=pl.FP32)
                 row0 = t0 + b0
                 col0 = col + b0
-                block16 = a_flat[row0 : row0 + BLOCK_TILE, col0 : col0 + BLOCK_TILE]
-                dm16 = pl.mul(block16, m_diag[:BLOCK_TILE, :BLOCK_TILE])
-                dm = pl.cast(dm16, target_type=pl.FP32)
-                nd = pl.matmul(dm, ident32, out_dtype=pl.FP32)
-                xa = pl.matmul_acc(nd, ident32, ident32)
-                xc = pl.add(xa, 0.0)
-                yb = pl.matmul(dm, dm, out_dtype=pl.FP32)
-                yc = pl.add(yb, 0.0)
+                block = pl.tile.load(a_flat, [row0, col0], [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat)
+                block_left = pl.tile.move(block, pl.Mem.Left)
+                block_right = pl.tile.move(block, pl.Mem.Right)
+
+                # Seed X = I - A_diag with (-I) @ (-I) + (-I) @ A_diag.
+                x = pl.tile.matmul(neg_left, neg_right)
+                x = pl.tile.matmul_acc(x, neg_left, block_right)
+                y = pl.tile.matmul(block_left, block_right)
                 for _ in pl.unroll(ND_IN - 1):
-                    xa = pl.matmul_acc(xa, xc, yc)
-                    xc = pl.add(xa, 0.0)
-                    yb = pl.matmul(yc, yc, out_dtype=pl.FP32)
-                    yc = pl.add(yb, 0.0)
-                xd = pl.matmul_acc(xa, xc, yc)
-                inverse[row0 : row0 + BLOCK_TILE, col0 : col0 + BLOCK_TILE] = xd
-    # Block distances are expanded before SPMD dispatch.
-    for distance in pl.unroll(1, CHUNK_TILE // BLOCK_TILE):
-        for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_lower", optimizations=[pl.cross_core_slot(slot_num=4)]):
+                    x_mat = pl.tile.extract(x, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
+                    x_left = pl.tile.move(x_mat, pl.Mem.Left)
+                    y_mat = pl.tile.extract(y, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
+                    y_right = pl.tile.move(y_mat, pl.Mem.Right)
+                    x = pl.tile.matmul_acc(x, x_left, y_right)
+                    y_left = pl.tile.move(y_mat, pl.Mem.Left)
+                    y = pl.tile.matmul(y_left, y_right)
+                x_mat = pl.tile.extract(x, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
+                x_left = pl.tile.move(x_mat, pl.Mem.Left)
+                y_mat = pl.tile.extract(y, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
+                y_right = pl.tile.move(y_mat, pl.Mem.Right)
+                x = pl.tile.matmul_acc(x, x_left, y_right)
+
+                # Refine the inverse with X @ (2I - (I + A_diag) @ X).
+                x_mat = pl.tile.extract(x, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
+                x_left = pl.tile.move(x_mat, pl.Mem.Left)
+                x_right = pl.tile.move(x_mat, pl.Mem.Right)
+                neg_block = pl.tile.matmul(neg_left, block_right)
+                neg_mat = pl.tile.assemble(block, neg_block, [0, 0])
+                neg_block_left = pl.tile.move(neg_mat, pl.Mem.Left)
+                residual = pl.tile.matmul(neg_left, neg_right)
+                residual = pl.tile.matmul_acc(residual, neg_left, neg_right)
+                residual = pl.tile.matmul_acc(residual, neg_left, x_right)
+                residual = pl.tile.matmul_acc(residual, neg_block_left, x_right)
+                residual_mat = pl.tile.assemble(neg_mat, residual, [0, 0])
+                residual_right = pl.tile.move(residual_mat, pl.Mem.Right)
+                x = pl.tile.matmul(x_left, residual_right)
+                pl.tile.store(x, [row0, col0], inverse)
+                pl.tile.store(x, [row0, col0], t_flat)
+
+    # The lower-left quadrant of each pair is inv_bottom @ (-A21) @ inv_top.
+    for level in pl.unroll(MERGE_LEVELS):
+        merge_tile = BLOCK_TILE << level
+        for c0 in pl.spmd(chunks, name_hint="solve_merge"):
             t0 = c0 * CHUNK_TILE
+            merge_neg_eye = pl.tile.load(neg_eye_block, [0, 0], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
+            merge_neg_left = pl.tile.move(merge_neg_eye, pl.Mem.Left)
+            zero = pl.tile.load(neg_eye_block, [0, merge_tile], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
+            zero_right = pl.tile.move(zero, pl.Mem.Right)
+            upper = pl.tile.matmul(merge_neg_left, zero_right)
             for hh in pl.range(H):
                 col = hh * CHUNK_TILE
-                for jj in pl.range(CHUNK_TILE // BLOCK_TILE - distance):
-                    ii = jj + distance
-                    i0 = ii * BLOCK_TILE
-                    j0 = jj * BLOCK_TILE
-                    row0 = t0 + i0
-                    diag_col = col + i0
-                    target_col = col + j0
-                    a_row_half = a_flat[row0 : row0 + BLOCK_TILE, col : col + CHUNK_TILE]
-                    a_row = pl.cast(a_row_half, target_type=pl.FP32)
-                    inv_col = inverse[t0 : t0 + CHUNK_TILE, target_col : target_col + BLOCK_TILE]
-                    # Unwritten lower blocks and block-upper entries are zero.
-                    accum = pl.matmul(a_row, inv_col, out_dtype=pl.FP32)
-                    neg_sum = pl.mul(accum, -1.0)
-                    inv_ii = inverse[row0 : row0 + BLOCK_TILE, diag_col : diag_col + BLOCK_TILE]
-                    inv_ij = pl.matmul(inv_ii, neg_sum, out_dtype=pl.FP32)
-                    inverse[row0 : row0 + BLOCK_TILE, target_col : target_col + BLOCK_TILE] = inv_ij
-    for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_store"):
-        t0 = c0 * CHUNK_TILE
-        for hh in pl.range(H):
-            col = hh * CHUNK_TILE
-            inv32 = inverse[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE]
-            inv16 = pl.cast(inv32, target_type=pl.FP16, mode="rint")
-            t_flat[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE] = inv16
+                for b0 in pl.range(0, CHUNK_TILE, 2 * merge_tile):
+                    row0 = t0 + b0
+                    col0 = col + b0
+                    row1 = row0 + merge_tile
+                    col1 = col0 + merge_tile
+                    off_diag = pl.tile.load(a_flat, [row1, col0], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
+                    off_right = pl.tile.move(off_diag, pl.Mem.Right)
+                    neg_off = pl.tile.matmul(merge_neg_left, off_right)
+                    neg_off_mat = pl.tile.assemble(off_diag, neg_off, [0, 0])
+                    neg_off_right = pl.tile.move(neg_off_mat, pl.Mem.Right)
+                    bottom = pl.tile.load(inverse, [row1, col1], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
+                    bottom_left = pl.tile.move(bottom, pl.Mem.Left)
+                    product = pl.tile.matmul(bottom_left, neg_off_right)
+                    product_mat = pl.tile.assemble(neg_off_mat, product, [0, 0])
+                    product_left = pl.tile.move(product_mat, pl.Mem.Left)
+                    top = pl.tile.load(inverse, [row0, col0], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
+                    top_right = pl.tile.move(top, pl.Mem.Right)
+                    lower = pl.tile.matmul(product_left, top_right)
+                    if level < MERGE_LEVELS - 1:
+                        pl.tile.store(upper, [row0, col1], inverse)
+                        pl.tile.store(lower, [row1, col0], inverse)
+                    pl.tile.store(upper, [row0, col1], t_flat)
+                    pl.tile.store(lower, [row1, col0], t_flat)
     return t_out
 
 
@@ -125,16 +147,9 @@ gdn_solve_tril = pl.jit.inline(_gdn_solve_tril)
 gdn_solve_tril_test = pl.jit(_gdn_solve_tril)
 
 
-def blk_masks(chunk: int = CHUNK_TILE, block: int = BLOCK_TILE):
-    """The negated diagonal-block and lower-block masks in the shared stage interface."""
-    i = torch.arange(chunk)[:, None] // block
-    j = torch.arange(chunk)[None, :] // block
-    return -(i == j).to(torch.float16), -(i > j).to(torch.float16)
-
-
-def eye_block(chunk: int):
-    """The chunk identity; its leading block seeds diagonal inversion."""
-    return torch.eye(chunk, dtype=torch.float16)
+def neg_eye_block(chunk: int):
+    """The negative chunk identity shared by diagonal inversion and recursive merges."""
+    return -torch.eye(chunk, dtype=torch.float16)
 
 
 _INPUTS: dict = {}
@@ -173,15 +188,11 @@ def build_tensor_specs(t: int = BENCH_SEQ, input_case: str = "random"):
 
         return make
 
+    eye_shape = [CHUNK_TILE, CHUNK_TILE]
     return [
         TensorSpec("a_in", [t, H, CHUNK_TILE], torch.float16,
                    init_value=draw("a16")),
-        TensorSpec("eye", [CHUNK_TILE, CHUNK_TILE], torch.float16,
-                   init_value=lambda: eye_block(CHUNK_TILE)),
-        TensorSpec("m_diag", [CHUNK_TILE, CHUNK_TILE], torch.float16,
-                   init_value=lambda: blk_masks()[0]),
-        TensorSpec("m_low", [CHUNK_TILE, CHUNK_TILE], torch.float16,
-                   init_value=lambda: blk_masks()[1]),
+        TensorSpec("neg_eye_block", eye_shape, torch.float16, init_value=lambda: neg_eye_block(CHUNK_TILE)),
         TensorSpec("t_out", [t, H, CHUNK_TILE], torch.float16),
     ]
 
