@@ -914,6 +914,102 @@ def _score_single_paged_query(
     return scored
 
 
+@pl.jit.inline(auto_scope=False)
+def _score_expanded_request_pages(
+    query: pl.Tensor, query_scale: pl.Tensor, weights: pl.Tensor,
+    cache: pl.Tensor, cache_scale: pl.Tensor, block_table: pl.Tensor,
+    request_ids: pl.Tensor, lengths: pl.Tensor, output: pl.Tensor,
+    cache_ready: pl.Scalar[pl.TASK_ID], query_ready: pl.Scalar[pl.TASK_ID],
+    weights_ready: pl.Scalar[pl.TASK_ID], active: pl.Scalar[pl.INT32], skip_threshold: pl.constexpr, unpack_rows: pl.constexpr,
+):
+    chunks_per_page = 128 // unpack_rows
+    width = pl.tensor.dim(output, 1)
+    pages = (width + 127) // 128
+    table_width = pl.tensor.dim(block_table, 1)
+    request_count = pl.tensor.dim(block_table, 0)
+    cache_pages = pl.tensor.dim(cache, 0)
+    stride = pages * 128
+    rows = pl.cast(active, pl.INDEX)
+    values = pl.create_tensor([rows * INDEX_H, INDEX_DIM], dtype=pl.BF16)
+    head_weights = pl.create_tensor([1, rows * INDEX_H], dtype=pl.BF16)
+    keys = pl.create_tensor([rows * stride, INDEX_DIM], dtype=pl.BF16)
+    key_codes = pl.reshape(cache, [cache_pages * 128, INDEX_DIM // 2])
+    scale_codes = pl.reshape(cache_scale, [1, cache_pages * 128 * _SCALE_COUNT])
+    query_tid = _predecode_index_queries(query, query_scale, weights, values, head_weights,
+                                        active, query_ready, weights_ready)
+    unpack_workers = pl.min(48, pl.system.available_aiv_count())
+    with pl.spmd(unpack_workers, name_hint="idx_expand_pair_keys", deps=[cache_ready]) as unpacked:
+        worker = pl.tile.get_block_idx()
+        pair_table = _index_fp4_pairs()
+        for row in pl.range(rows):
+            index = pl.read(request_ids, [row])
+            visible = pl.min(width, pl.read(lengths, [row]))
+            if visible > skip_threshold and index >= 0 and index < request_count:
+                total_blocks = pl.min(table_width, (visible + 127) // 128) * chunks_per_page
+                first = (worker + unpack_workers - (row * pages * chunks_per_page) % unpack_workers) % unpack_workers
+                for block in pl.range(first, total_blocks, unpack_workers):
+                    page = pl.read(block_table, [index, block // chunks_per_page])
+                    if page >= 0 and page < cache_pages:
+                        physical = page * 128 + (block % chunks_per_page) * unpack_rows
+                        payload = pl.load(key_codes, [physical, 0], [unpack_rows, INDEX_DIM // 2],
+                                          target_memory=pl.MemorySpace.Vec)
+                        factors = pl.load(scale_codes, [0, physical * _SCALE_COUNT], [1, unpack_rows * _SCALE_COUNT],
+                                          target_memory=pl.MemorySpace.Vec)
+                        decoded = _index_key_score_tile(payload, factors, pair_table, unpack_rows)
+                        pl.store(decoded, [row * stride + block * unpack_rows, 0], keys)
+    workers = pl.min(24, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="idx_score_expanded_pair", sync_start=True,
+                 deps=[unpacked, query_tid]) as scored:
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(rows):
+            request = pl.read(request_ids, [row])
+            visible = pl.min(width, pl.read(lengths, [row]))
+            q = pl.load(values, [row * INDEX_H, 0], [INDEX_H, INDEX_DIM], target_memory=pl.MemorySpace.Mat)
+            for _ in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
+                w = pl.load(head_weights, [0, row * INDEX_H], [1, INDEX_H])
+                head_weight = pl.reshape(pl.cast(w, pl.FP32), [INDEX_H, 1])
+                lanes = pl.cast(pl.tile.arange(0, [1, 64], dtype=pl.INT32), pl.FP32)
+                invalid = pl.reinterpret_view(pl.tile.full([1, 64], dtype=pl.INT32, value=-8388608), pl.FP32)
+            first = (worker + workers - (row * pages) % workers) % workers
+            for panel in pl.range(first, pages, workers):
+                begin = panel * 128
+                page = pl.cast(-1, pl.INT32)
+                if visible > skip_threshold and begin < visible:
+                    if request >= 0 and request < request_count and panel < table_width:
+                        page = pl.read(block_table, [request, panel])
+                if page >= 0 and page < cache_pages:
+                    key_tile = pl.load(keys, [row * stride + begin, 0], [128, INDEX_DIM],
+                                       target_memory=pl.MemorySpace.Mat)
+                    dot = pl.matmul(q, pl.tile.transpose_view(key_tile), out_dtype=pl.FP32)
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
+                        product = pl.aiv_shard(dot)
+                        rounded = pl.cast(product, pl.BF16, mode="rint")
+                        relu = pl.maximum(pl.cast(rounded, pl.FP32), 0.0)
+                        weighted = pl.row_expand_mul(relu, head_weight)
+                        weighted = pl.cast(pl.cast(weighted, pl.BF16, mode="rint"), pl.FP32)
+                        score = pl.tile.slice(weighted, [1, 64], [0, 0])
+                        for pair in pl.unroll(15):
+                            left = pl.tile.slice(weighted, [1, 64], [1 + 2 * pair, 0])
+                            right = pl.tile.slice(weighted, [1, 64], [2 + 2 * pair, 0])
+                            score = pl.add(score, pl.add(left, right))
+                        score = pl.add(score, pl.tile.slice(weighted, [1, 64], [31, 0]))
+                        score = pl.cast(pl.cast(score, pl.BF16, mode="rint"), pl.FP32)
+                        position = begin + lane * 64
+                        if position < width:
+                            edge = pl.cast(pl.cast(visible - position, pl.INT32), pl.FP32)
+                            mask = pl.tile.cmps(lanes, edge, cmp_type=2)
+                            kept = pl.tile.select(mask, score, invalid)
+                            pl.store(pl.set_validshape(kept, 1, pl.min(64, width - position)), [row, position], output)
+                else:
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
+                        position = begin + lane * 64
+                        if position < width:
+                            pl.store(pl.set_validshape(invalid, 1, pl.min(64, width - position)), [row, position], output)
+    return scored
+
+
+
+
 def make_index_scores(skip_short=False, request_workers=32):
     """Score all paged histories with native FP4 request groups."""
     skip_threshold = INDEX_TOPK if skip_short else 0
@@ -945,11 +1041,13 @@ def make_index_scores(skip_short=False, request_workers=32):
         scales_flat = pl.reshape(index_cache_scale, [1, cache_rows * 4])
         query_flat = pl.reshape(query, [capacity * INDEX_H, INDEX_DIM // 2])
         query_scales_flat = pl.reshape(query_scale, [1, capacity * INDEX_H * 4])
-        if TP_SIZE == 1 and num_tokens == 2 and width >= 32768:
-            score_tid = _score_expanded_pair_pages(
+        if (TP_SIZE == 1 and num_tokens == 2 and width >= 32768) or (
+            TP_SIZE == 4 and skip_short and num_tokens == 8 and 65536 <= width and width <= 65664
+        ):
+            score_tid = _score_expanded_request_pages(
                 query, query_scale, weights, index_cache, index_cache_scale,
                 block_table, request_ids, lengths, output, cache_ready, query_ready, weights_ready,
-                skip_threshold, 128,
+                num_tokens, skip_threshold, 128,
             )
         elif num_tokens == 1 and width <= C1A_REQUEST_GROUP_SCORE_WIDTH:
             score_tid = _score_single_paged_query(
