@@ -15,6 +15,7 @@ from pathlib import Path
 
 
 import argparse
+import runpy
 
 import pypto.language as pl
 import torch
@@ -4457,9 +4458,38 @@ PACKED_LONG_CASES = {
     f"{mode}-packed-long-{kind}": (32768, [(slot, 16417 + 129 * slot + i) for slot in (2, 0, 1, 3) for i in range(32)])
     for mode in ("c1a", "c2a") for kind in ("balanced", "ties", "hole")
 }
+# Two 128-row windows cross owner boundaries. Slot 1 is idle and short rows
+# exercise direct mapping while other rows of the same request need scoring.
+for name, spans in (
+    ("unequal", ((3, 124), (0, 12), (2, 124))),
+    ("fragmented", ((3, 60), (0, 12), (3, 64), (2, 124))),
+):
+    PACKED_LONG_CASES[f"c2a-packed-{name}-hole"] = (
+        32768, [(slot, (0, 128, 512, 513)[row] if row < 4 else 16513 + slot + row)
+                for slot, count in spans for row in range(count)],
+    )
+# The second dense C2A chunk starts with a short row but still needs scoring.
+PACKED_LONG_CASES["c2a-dense-chunk-peaks-tail"] = (
+    16384, [(0, 9), (0, 16384)] + [(0, 255)] * 1023
+    + [(0, 33), (0, 1025), (0, 129), (0, 1)],
+)
+
 # Cover an odd number of bands, buffer reuse on a fourth band, and the
 # 32-request window that fits in a single 16K score band. All have a page tail.
 for mode in ("c1a", "c2a"):
+    # One short prefix row, two 384-row score chunks and a four-row tail.
+    # The middle chunk is all short. Both long peaks precede their chunk's end.
+    PACKED_LONG_CASES[f"{mode}-chunk-peaks-tail"] = (
+        32768, [(0, 33), (0, 16385)] + [(0, 255)] * 383 + [(0, 511)] * 384
+        + [(0, 0), (0, 24577), (0, 129), (0, 1)],
+    )
+    # A full tile fits in Top-K only when its maximum does. One request has a
+    # 513-key outlier between two short rows; the other requests can skip more.
+    prefix_runs = [(slot, 513 if slot == 1 and row == 300 else
+                    (min(512, row + 1) if row < 512 else 513 + row - 512))
+                   for slot in range(3) for row in range(1024)]
+    PACKED_LONG_CASES[f"{mode}-workload-short-prefix"] = (2048, prefix_runs)
+    PACKED_LONG_CASES[f"{mode}-workload-short-prefix-hole"] = (2048, prefix_runs)
     for batch, visible, case_name in ((8, 33025, "three-bands"), (16, 49281, "four-bands-ties"),
                                       (32, 12289, "one-band")):
         runs = [(slot, visible + 3 * slot + i) for slot in reversed(range(batch)) for i in range(128 // batch)]
@@ -4486,6 +4516,17 @@ for case_name, (batch, rows_per_request, table_width, visible) in C2A_INTERVAL_C
 # A wide table whose active IDs have a nonzero origin. Compare physical indices
 # and C1A candidate rows even when interior pages are missing or scores tie.
 for mode in ("c1a", "c2a"):
+    # A later DP slot owns every live row. Earlier slots may have no pages or
+    # still contain pages from completed requests.
+    for suffix in ("late-slot", "late-slot-hole"):
+        PACKED_LONG_CASES[f"{mode}-workload-{suffix}"] = (32768, [(7, 32768 - 127 + i) for i in range(128)])
+    # A request can reappear after another full tile; the fallback must also
+    # detect a single different owner between otherwise identical endpoints.
+    tiled = [(owner, (33, 512, 513, 1025)[row % 4]) for owner in (3, 1, 3) for row in range(256)]
+    mixed = list(tiled)
+    mixed[127] = (2, 1023)
+    for name, runs in (("tile-runs", tiled), ("tile-mixed", mixed)):
+        PACKED_LONG_CASES[f"{mode}-workload-{name}"] = (2048, runs)
     for name, peak in (("bands", 16401), ("mixed-ties", 17025), ("dense", 1153), ("long-hole", 16513),
                        ("permuted-hole", 16513)):
         runs = [(slot, peak + row + slot) for slot in (64, 61, 63, 62) for row in range(32)]
@@ -4540,6 +4581,8 @@ for mode in ("c1a", "c2a"):
                 for row in range(128 // batch)]
         PACKED_LONG_CASES[f"{mode}-workload-ragged-b{batch}"] = (131200, runs)
 CASES.update(PACKED_LONG_CASES)
+for name in ("tile-runs", "tile-mixed"):
+    CASES[f"pool-{name}"] = PACKED_LONG_CASES[f"c1a-workload-{name}"]
 FULL_BATCH_CASES = {
     f"{mode}-b{batch}-{history}": (batch, history == "mixed", 2 if mode == "c2a" else 1)
     for mode in ("c1a", "c2a")
@@ -4883,6 +4926,27 @@ TRACE_ROUTES = {
 }
 
 
+def _check_indexer_trace(root, expected):
+    root = Path(root)
+    kernels = runpy.run_path(str(root / "kernel_config.py"))["KERNELS"]
+    names = {kernel["func_id"]: kernel["name"] for kernel in kernels}
+    tasks = json.loads((root / "dfx_outputs" / "deps.json").read_text())["tasks"]
+    executed = {names[kernel] for task in tasks for kernel in task["kernel_ids"] if kernel >= 0}
+    missing = [prefix for prefix in expected if not any(name.startswith(prefix) for name in executed)]
+    forbidden = []
+    if expected == TRACE_ROUTES["pool-quartets"]:
+        forbidden.extend(name for name in executed if name.startswith(("prefill_pool_candidate_scores", "prefill_pool_pair_scores")))
+    if "prefill_pool_gather" not in expected:
+        forbidden.extend(name for name in executed if name.startswith("prefill_pool_gather")
+                         and not name.startswith("prefill_pool_gather_scores"))
+    if expected == ("prefill_pool_direct_rows",):
+        forbidden.extend(name for name in executed if name.startswith(
+            ("prefill_index_query", "c1a_mx_projection", "prefill_index_mx_scores", "prefill_pool_candidate_scores",
+             "prefill_index_cube_scores", "prefill_index_paged_topk")))
+    if missing or forbidden:
+        raise AssertionError(f"Indexer routing regression: missing={missing}, unexpected={forbidden}")
+
+
 def validate_packed_indexer():
     global _POOL, _C2A, _ATTEND, _PUBLISHED
     parser = argparse.ArgumentParser(description=__doc__)
@@ -4904,6 +4968,9 @@ def validate_packed_indexer():
     exact = ratio_allclose(atol=0, rtol=0, max_error_ratio=0)
     cfg = dict(backend_type="a2a3", execution_mode=args.sim, device_id=args.device, ring_heap=1024 * 1024**2,
                enable_chip_swimlane=args.enable_chip_swimlane)
+    verify_route = args.case in TRACE_ROUTES and not (args.compile_only or args.sim)
+    if verify_route:
+        cfg["enable_dep_gen"] = True
     if args.output:
         cfg.update(save_kernels=True, save_kernels_dir=args.output)
     if args.case in HEAD_CASES:
@@ -4928,6 +4995,8 @@ def validate_packed_indexer():
     )
     if not result.passed:
         raise SystemExit(result.error or 1)
+    if verify_route:
+        _check_indexer_trace(result.work_dir, TRACE_ROUTES[args.case])
 
 
 if __name__ == "__main__" and any(arg == "--case" or arg.startswith("--case=") for arg in sys.argv[1:]):
