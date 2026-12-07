@@ -9,6 +9,9 @@
 # ci: no-sim
 """DeepSeek-V4.1 A5 MoE router: BF16 input, MX quantization, projection, and top-k weights."""
 
+import os
+from pathlib import Path
+
 import pypto.language as pl
 import torch
 import torch.nn.functional as F
@@ -47,6 +50,109 @@ MX_SCALE_GROUPS = D // MX_GROUP
 QUANT_WORKER_TILE = 24 if T > 80 else 64
 TOPK_PAD = 8
 SORT_PAD = TOPK_PAD * 2
+
+MEGA_GATE_SOURCE = Path(__file__).parent / "kernels" / "mega_gate.cpp"
+_CANN_GATE = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+MEGA_GATE_INCLUDES = tuple(dict.fromkeys(
+    path.resolve()
+    for base in (_CANN_GATE / "compiler", _CANN_GATE, _CANN_GATE / (os.uname().machine + "-linux"))
+    for relative in ("asc", "asc/include", "asc/include/basic_api", "include")
+    for path in (MEGA_GATE_SOURCE.parent, base / relative)
+    if path.is_dir()
+))
+
+
+def _pick_mega_gate_config(capacity: int, n_experts: int, hidden: int = D, cores: int = 32):
+    """Select (block_m, block_n, block_k, k_splits) for single-wave Split-K router projection."""
+    m_pad = max(16, ((capacity + 15) // 16) * 16)
+    n_pad = max(16, ((n_experts + 15) // 16) * 16)
+    best = None
+    for k_splits in (1, 2, 4, 8):
+        if hidden % k_splits != 0:
+            continue
+        shape_k = hidden // k_splits
+        if shape_k % 64 != 0:
+            continue
+        block_k = 256
+        for block_m in (16, 32, 48, 64, 80, 96, 128):
+            if block_m > m_pad and block_m > 16:
+                continue
+            for block_n in (16, 32, 48, 64, 80, 96, 128, 192):
+                if block_n > min(192, n_pad) and block_n > 16:
+                    continue
+                m_blocks = (capacity + block_m - 1) // block_m
+                n_blocks = (n_experts + block_n - 1) // block_n
+                tasks = m_blocks * n_blocks * k_splits
+                waves = (tasks + cores - 1) // cores
+                eff_m = min(block_m, m_pad)
+                eff_n = min(block_n, n_pad)
+                mac_cycles = ((eff_m + 15) // 16) * ((eff_n + 15) // 16) * (shape_k // 16)
+                dma_cycles = (
+                    (eff_m * shape_k * 2) / 256.0
+                    + (eff_n * shape_k * 2) / 128.0
+                    + ((shape_k + block_k - 1) // block_k) * 16.0
+                )
+                fix_cycles = (eff_m * eff_n * 4) / 64.0 + 30.0
+                aic_cycles = waves * (max(mac_cycles, dma_cycles) + fix_cycles)
+                scratch_cycles = (2.0 * capacity * n_pad * k_splits * 4) / (cores * 128.0)
+                rows_per_aiv = (capacity + 2 * cores - 1) // (2 * cores)
+                vec_chunks = (n_experts + 63) // 64
+                aiv_cycles = rows_per_aiv * (k_splits * vec_chunks * 6.0 + 45.0 * vec_chunks)
+                key = (aic_cycles + scratch_cycles + aiv_cycles, waves, k_splits, -block_m, -block_n)
+                if best is None or key < best[0]:
+                    best = (key, (block_m, block_n, block_k, k_splits))
+    return best[1]
+
+
+def _mega_gate_scratch_elems(capacity: int, n_experts: int) -> int:
+    """Size the FP32 Split-K partial buffer for _mega_gate."""
+    _, _, _, k_splits = _pick_mega_gate_config(capacity, n_experts, D)
+    stride = ((n_experts + 15) // 16) * 16
+    return capacity * k_splits * stride
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=MEGA_GATE_SOURCE, aiv_source=MEGA_GATE_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MEGA_GATE_INCLUDES,
+)
+def _mega_gate(
+    x: pl.Tensor,
+    gate_w: pl.Tensor,
+    gate_bias: pl.Tensor,
+    scratch: pl.Out[pl.Tensor],
+    indices: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    block_m: pl.Scalar[pl.INT32],
+    block_n: pl.Scalar[pl.INT32],
+    k_splits: pl.Scalar[pl.INT32],
+    clear_tail: pl.Scalar[pl.INT32],
+) -> None:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def _launch_mega_gate(
+    xg_buf: pl.Tensor,
+    gate_w: pl.Tensor,
+    bias: pl.Tensor,
+    indices: pl.Tensor,
+    weights: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    block_m: pl.constexpr,
+    block_n: pl.constexpr,
+    k_splits: pl.constexpr,
+    scratch_elems: pl.constexpr,
+    clear_tail: pl.constexpr,
+):
+    scratch = pl.create_tensor([scratch_elems], dtype=pl.FP32)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mega_gate"):
+        _mega_gate(
+            xg_buf, gate_w, bias, scratch, indices, weights,
+            num_tokens, pl.cast(block_m, pl.INT32), pl.cast(block_n, pl.INT32),
+            pl.cast(k_splits, pl.INT32), pl.cast(clear_tail, pl.INT32),
+        )
+    return weights
 
 
 @pl.jit.inline
@@ -615,7 +721,13 @@ def _route_tokens(
         bulk_min_rows = GATE_BULK_MIN_ROWS
     else:
         bulk_min_rows = GATE_SMALL_BULK_MIN_ROWS
-    if fused_prefill and n_experts > 256 and padded_rows >= bulk_min_rows and active_tokens >= bulk_min_rows:
+    if not fused_prefill and capacity <= 512 and n_experts <= 384 and topk <= 16:
+        _launch_mega_gate(
+            xg_buf, gate_w, bias, indices, weights, num_tokens,
+            _pick_mega_gate_config(capacity, n_experts)[0], _pick_mega_gate_config(capacity, n_experts)[1],
+            _pick_mega_gate_config(capacity, n_experts)[3], _mega_gate_scratch_elems(capacity, n_experts), 1,
+        )
+    elif fused_prefill and n_experts > 256 and padded_rows >= bulk_min_rows and active_tokens >= bulk_min_rows:
         bulk_logits = _gate_project(
             xg_buf, gate_w, active_tokens, n_experts,
             384 if capacity >= GATE_BULK_MIN_ROWS else 192,
