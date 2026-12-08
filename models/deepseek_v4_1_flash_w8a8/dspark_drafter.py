@@ -10,6 +10,7 @@
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+
 from config import FLASH as M, DSPARK as S, TP_SIZE, EP_SIZE
 from config import T_DYN, LOCAL_T_DYN, QA_KV_DTYPE
 from dspark_attention import draft_attention
@@ -19,73 +20,31 @@ from o_proj import decode_o_proj_nz, decode_tp_output_post, retire_prefill_signa
 from moe import moe_sublayer, prefill_ffn_restore, clear_moe_signals
 from lm_head import _final_norm, lm_head_with_sampling, GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD
 
-
 D = M.hidden_size
-
-
 HC_MULT = M.hc_mult
-
-
 HC_DIM = M.hc_dim
-
-
 MIX_HC = M.mix_hc
-
-
 HEAD_DIM = M.head_dim
-
-
 ROPE_DIM = M.qk_rope_head_dim
-
-
 Q_LORA = M.q_lora_rank
-
-
 LOCAL_H = M.num_attention_heads // TP_SIZE
-
-
 LOCAL_O_GROUPS = M.o_groups // TP_SIZE
-
-
 LOCAL_O_WIDTH = LOCAL_O_GROUPS * M.o_lora_rank
-
-
 O_GROUP_IN = M.num_attention_heads * HEAD_DIM // M.o_groups
-
-
 O_LORA = M.o_lora_rank
-
-
 MOE_INTER = M.moe_intermediate_size
-
-
 N_LAYERS = S.layers
-
-
 N_EXPERTS = S.experts
-
-
 N_LOCAL_EXPERTS = S.local_experts
-
-
 TOPK = S.top_k
-
-
 VOCAB = M.vocab_size
-
-
 VOCAB_PER_TP = VOCAB // TP_SIZE
-
-
+CAPACITY = 16
+DECODE_CAPACITY = CAPACITY
+MOE_TOKENS = CAPACITY
 CACHE_ROWS = S.context_pages * 128
-
-
 ROUTED_RECV_ROWS = EP_SIZE * MOE_TOKENS * TOPK + N_LOCAL_EXPERTS * 16
-
-
 AUX_WIDTH = 8
-
-
 SIGNAL_PAD = 128
 
 
@@ -472,55 +431,3 @@ def l3_drafter(
                 device=rank,
             )
     return logits, sampled_ids, draft_hidden
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -9,6 +9,7 @@
 """Token-sharded packed-prefill SWA with local mHC and head-TP attention."""
 
 
+from o_proj import ATTN_PARTIAL_WIDTH
 import pypto.language as pl
 import pypto.language.distributed as pld
 from sparse_attention import attend_shared_cache_direct, decode_shared_cache_after_publish, prefill_publish_window
@@ -52,7 +53,7 @@ def prefill_swa_attention(
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM], pl.UINT8],
     window_cache_scale: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM // WINDOW_CACHE_GROUP], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    partial: pl.Tensor[[T_DYN, D], pl.BF16],
+    partial: pl.Tensor[[T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
 ):

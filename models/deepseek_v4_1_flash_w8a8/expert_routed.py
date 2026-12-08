@@ -8,6 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4.1 routed expert compute with distributed scatter."""
 
+from config import PACKED_ROUTED_WEIGHTS
+from config import TP_SIZE
+from expert_panels import expert_nz_down
+from expert_panels import expert_nz_product
+from expert_panels import hot_expert_tile_offsets
+from expert_panels import pack_expert_nz_panels
 import argparse
 import json
 from pathlib import Path
@@ -46,14 +52,6 @@ PREFILL_WIDE_GATE_CHUNK = 2048
 
 
 PREFILL_WIDE_ACT_TILE = 768
-
-
-
-
-
-
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -389,10 +387,6 @@ def prefill_expert_tile_dispatch(
     return output
 
 
-
-
-
-
 @pl.jit.inline(auto_scope=False)
 def prefill_expert_compute(
     source: pl.Tensor, source_scale: pl.Tensor, route_weights: pl.Tensor,
@@ -425,8 +419,6 @@ PREFILL_WIDE_DOWN_N_TILE = 128
 PREFILL_WIDE_DOWN_K_TILE = 256
 
 
-
-
 PREFILL_ROUTED_GATE_ROW_TILE = 128
 PREFILL_ROUTED_GATE_N_TILE = 64
 
@@ -437,13 +429,7 @@ PREFILL_PAIRED_MAX_ROWS = 192
 PREFILL_TILE_TAIL = PREFILL_FUSED_MAX_ROWS if TP_SIZE == 1 else PREFILL_PAIRED_MAX_ROWS - PREFILL_FUSED_MAX_ROWS
 
 
-
-
 PREFILL_WIDE_GATE_MIN_ROWS = 768
-
-
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -536,8 +522,6 @@ if PACKED_ROUTED_WEIGHTS:
     from legacy_nz_routed import expert_routed_compute as _scatter_routed_compute
 else:
     _scatter_routed_compute = expert_routed_compute
-
-
 
 
 @pl.jit.inline(auto_scope=False)

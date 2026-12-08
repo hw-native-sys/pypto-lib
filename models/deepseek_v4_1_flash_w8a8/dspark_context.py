@@ -9,33 +9,20 @@
 """Project accepted target taps and publish three independent BF16 drafter KV histories."""
 
 import pypto.language as pl
+
 from config import FLASH as M, DSPARK as S
 from gemm import make_gemm_bf16_native
-from qkv_proj_rope import kv_proj_rope
+from qkv_proj_rope import normalize_rotate_kv
 from rmsnorm import rms_norm_tiled
 
-
 ROWS = pl.dynamic("DSPARK_CONTEXT_ROWS")
-
-
 D = M.hidden_size
-
-
 K = M.head_dim
-
-
 ROPE = M.qk_rope_head_dim // 2
-
-
 TAPS = S.tap_width
-
-
 LAYERS = S.layers
-
-
 CACHE_ROWS = S.context_pages * 128
-
-
+kv_projection_gemm = make_gemm_bf16_native(k_subtile=0, weight_k=D, weight_n=K)
 main_projection = make_gemm_bf16_native(k_subtile=0, weight_k=TAPS, weight_n=D)
 
 
@@ -85,14 +72,13 @@ def context_stage(
     for worker in pl.spmd(norm_workers, name_hint="dspark_context_norm"):
         for tile in pl.range(worker, (active + 7) // 8, norm_workers):
             rms_norm_tiled(rounded, main_norm, context, tile, active, False, False)
-    scales = pl.create_tensor([rows, 1], dtype=pl.FP32)
-    weight_scale = pl.create_tensor([1, K], dtype=pl.FP32)
     for layer in pl.range(LAYERS):
         kv_projection = pl.create_tensor([rows, K], dtype=pl.BF16)
         kv = pl.create_tensor([rows, K], dtype=pl.BF16)
         gamma = kv_norm_weight[layer * K:(layer + 1) * K]
-        kv_proj_rope(context, scales, wkv[layer], weight_scale, gamma,
-                     rope_cos, rope_sin, kv_projection, kv, active)
+        kv_projection_gemm(context, wkv[layer], kv_projection, active, D, K, 128, 256, 24,
+                           "dspark_context_kv", 0, 0, 16, 2, 0)
+        kv = normalize_rotate_kv(kv_projection, gamma, rope_cos, rope_sin, kv, active)
         publish_context(kv, slots, cache[layer], active)
     return cache
 
@@ -133,25 +119,64 @@ def golden_context(taps, main_proj, main_norm, wkv, kv_norm, rope_cos, rope_sin)
     return torch.stack(outputs)
 
 
+def validate(*, sim=False, compile_only=False, device=0):
+    import torch
+    from golden import TensorSpec, run
+    from golden.validation import ratio_allclose
+    from quant import pack_bf16_nz
+    from utils import prepare_forward_rope_tables
+    from dspark_state import context_slots
+
+    torch.set_num_threads(8)
+    generator = torch.Generator().manual_seed(1017)
+    taps = torch.randn((16, TAPS), generator=generator).bfloat16()
+    projection = torch.randn((D, TAPS), generator=generator, dtype=torch.bfloat16) * TAPS**-0.5
+    norm = torch.ones(D, dtype=torch.bfloat16)
+    wkv = torch.randn((LAYERS, K, D), generator=generator, dtype=torch.bfloat16) * D**-0.5
+    gamma = torch.ones((LAYERS, K), dtype=torch.bfloat16)
+    cosine, sine = prepare_forward_rope_tables(256, None)
+    positions = torch.arange(127, 143, dtype=torch.int32)
+    slots = context_slots(positions.long())
+    slots[3:] = -1
+    initial = torch.randn((LAYERS, CACHE_ROWS, K), generator=generator).bfloat16()
+    values = {
+        "taps": taps, "main_proj": pack_bf16_nz(projection.t()), "main_norm": norm,
+        "wkv": pack_bf16_nz(wkv.transpose(-1, -2)), "kv_norm_weight": gamma.flatten(),
+        "rope_cos": cosine[0, positions.long()], "rope_sin": sine[0, positions.long()],
+        "slots": slots, "count": torch.tensor([6], dtype=torch.int32), "cache": initial,
+    }
+
+    def golden(tensors):
+        output = golden_context(taps[:6], projection, norm, wkv, gamma,
+                                values["rope_cos"][:6], values["rope_sin"][:6])
+        for row in range(6):
+            if slots[row] >= 0:
+                tensors["cache"][:, slots[row]] = output[:, row]
+
+    def compare_cache(actual, expected, **kwargs):
+        published = slots[slots >= 0].long()
+        untouched = torch.ones(CACHE_ROWS, dtype=torch.bool)
+        untouched[published] = False
+        if not torch.equal(actual[:, untouched], expected[:, untouched]):
+            return False, "context publication changed an unselected cache row"
+        compare = ratio_allclose(atol=1e-4, rtol=1.0 / 128)
+        return compare(actual[:, published], expected[:, published], **kwargs)
+
+    specs = [TensorSpec(name, value.shape, value.dtype, init_value=value) for name, value in values.items()]
+    result = run(context_stage, specs, golden_fn=golden, compile_only=compile_only,
+                 config=dict(backend_type="a2a3", execution_mode=sim, device_id=device),
+                 compare_fn={"cache": compare_cache})
+    if not result.passed:
+        raise RuntimeError(result.error)
 
 
+if __name__ == "__main__":
+    import argparse
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--sim", action="store_true")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    args = parser.parse_args()
+    validate(sim=args.sim, compile_only=args.compile_only, device=args.device)

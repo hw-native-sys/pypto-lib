@@ -9,7 +9,6 @@
 """V4.1 HC coefficient generation, stream collapse, residual expansion, and final collapse."""
 
 
-
 import math
 
 import pypto.language as pl
@@ -715,7 +714,6 @@ def hc_project_decode(
                 acc = pl.matmul_acc(acc, linear_x_tile, w_tile, b_trans=True, init_cond=(kb == 0))
             partial = split * t_linear + t0
             mixes_partials[partial : partial + LINEAR_T_TILE, 0:MIX_PAD] = acc
-
 
 
 @pl.jit.inline
@@ -1656,8 +1654,6 @@ def hc_post_prefill_run(
                 pl.store(value, [token, out_h * D + d0], output_flat)
 
 
-
-
 @pl.jit.inline
 def hc_post(
     sublayer: pl.Tensor,
@@ -1916,7 +1912,6 @@ def l2_hc_post(
     hc_post_deps = pl.array.create(2, pl.TASK_ID)
     hc_post(sublayer, residual, post_mix, residual_mix, output, deps=hc_post_deps, prefill=True)
     return output
-
 
 
 @pl.jit

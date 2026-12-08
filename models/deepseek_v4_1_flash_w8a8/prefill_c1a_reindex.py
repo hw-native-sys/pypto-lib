@@ -9,6 +9,9 @@
 """Packed-prefill C1A reindex attention wired through delayed mHC mixing."""
 
 
+from o_proj import ATTN_PARTIAL_WIDTH
+from sparse_attention import attend_packed_with_directory
+from sparse_attention import prefill_directory_storage
 import pypto.language as pl
 import pypto.language.distributed as pld
 from config import (
@@ -22,7 +25,7 @@ from hc import hc_post, prefill_sp_post
 from hc import hc_pre
 from rmsnorm import rms_norm_tiled
 from sparse_attention import (
-    KEY_TILE, TOKEN_TILE, attend_packed, prefill_publish_window,
+    KEY_TILE, TOKEN_TILE, prefill_publish_window,
 )
 from prefill_c1a_full import (
     COMMON_INPUT_NAMES,
@@ -34,9 +37,6 @@ from prefill_indexer import model_prefill_indexer
 
 
 # model config
-
-
-prefill_indexer = prefill_indexer_for_capacity(MAX_BATCH_PER_DP)
 
 
 LOCAL_H = M.num_attention_heads // TP_SIZE
@@ -151,7 +151,7 @@ def prefill_c1a_reindex_attention(
             window_kv, window_slots, window_cache, window_cache_scale, num_tokens, cache_ready,
         )
 
-        indexer_completion = prefill_indexer(
+        indexer_completion = model_prefill_indexer(
             x, qb_payload, qb_scales, request_ids, compressed_lens,
             index_cache, index_cache_scale, index_block_table,
             rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
@@ -239,7 +239,7 @@ def l2_prefill_c1a_reindex_sharded(
     x_hc_out: pl.Out[pl.Tensor[[SP_T_DYN, HC_MULT, D], pl.FP32]],
     input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     input_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     num_tokens: pl.Tensor[[1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
@@ -395,13 +395,13 @@ def l3_prefill_c1a_reindex_sharded(
     x_hc_out.bind_dynamic(1, SP_T_DYN)
     input_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
     input_signal_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
-    output_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    output_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     output_signal_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     # These signal windows are fresh on every standalone launch.
     for rank in pl.range(pld.world_size()):
         input_window = pld.window(input_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
         input_arrived = pld.window(input_signal_buffer, [TP_SIZE, 1], dtype=pl.INT32)
-        output_window = pld.window(output_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        output_window = pld.window(output_buffer, [PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         output_arrived = pld.window(output_signal_buffer, [TP_SIZE, 1], dtype=pl.INT32)
         wq_a_scale_r: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND] = wq_a_scale[rank]
         wq_b_scale_r: pl.Tensor[[1, LOCAL_H * HEAD_DIM], pl.FP32, pl.ND] = wq_b_scale[rank]
@@ -458,7 +458,7 @@ def prefill_c1a_reindex(
     ],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     hidden: pl.Tensor[[T_DYN, D], pl.BF16],
     attn_input: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -543,7 +543,7 @@ def l2_prefill_c1a_reindex(
     ],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
     topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     hidden: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],

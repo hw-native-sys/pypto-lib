@@ -20,6 +20,9 @@ One attention sublayer of the text backbone, in the order the official ``Block.f
 with it.
 """
 
+from o_proj import ATTN_PARTIAL_WIDTH
+from sparse_attention import attend_packed_with_directory
+from sparse_attention import prefill_directory_storage
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
@@ -43,13 +46,10 @@ from hc import prefill_sp_post
 from rmsnorm import rms_norm_tiled
 from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
 from qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
-from sparse_attention import PACKED_KEY_TILE, attend_packed, prefill_publish_window
+from sparse_attention import PACKED_KEY_TILE, prefill_publish_window
 from prefill_indexer import model_prefill_indexer, publish_c2a_index_key
 
 # model config
-
-
-prefill_indexer = prefill_indexer_for_capacity(MAX_BATCH_PER_DP)
 
 
 LOCAL_H = M.num_attention_heads // TP_SIZE
@@ -119,7 +119,7 @@ def prefill_c2a_full_attention(
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    partial: pl.Tensor[[T_DYN, D], pl.BF16],
+    partial: pl.Tensor[[T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
     page_storage: pl.Tensor,
@@ -254,7 +254,7 @@ def prefill_c2a_full_sp(
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     input_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     attn_input: pl.Tensor[[T_DYN, D], pl.BF16],
     attn_output: pl.Tensor[[SP_T_DYN, D], pl.BF16],
@@ -293,7 +293,7 @@ def prefill_c2a_full_sp(
         group_base, tp_rank, num_tokens, attention_epoch,
     )
     group_tokens = pl.tensor.dim(attn_input, 0)
-    partial = pl.create_tensor([group_tokens, D], dtype=pl.BF16)
+    partial = pl.create_tensor([group_tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     topk_tiles = group_tokens
     topk_workers = pl.max(1, pl.min(topk_tiles, pl.system.available_aiv_count()))
     for topk_worker in pl.spmd(topk_workers, name_hint="sp_topk_padding"):
@@ -464,7 +464,7 @@ def l2_prefill_c2a_full(
     x_hc_out: pl.Out[pl.Tensor[[SP_T_DYN, HC_MULT, D], pl.FP32]],
     input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     input_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Tensor[[1], pl.INT32],

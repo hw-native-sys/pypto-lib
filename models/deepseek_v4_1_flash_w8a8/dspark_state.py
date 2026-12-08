@@ -9,9 +9,8 @@
 """Single-request greedy acceptance and absolute-position drafter metadata."""
 
 from dataclasses import dataclass
+
 from config import DSPARK as S, BLOCK_SIZE
-
-
 
 
 @dataclass(frozen=True)
@@ -105,16 +104,6 @@ def validate():
         if not bool((indices == indices[0]).all()):
             raise RuntimeError("drafter query rows must share the noncausal key set")
     print(f"DSPARK_STATE_PASS acceptance_cases={cases}")
-
-
-
-
-
-
-
-
-
-
 
 
 if __name__ == "__main__":

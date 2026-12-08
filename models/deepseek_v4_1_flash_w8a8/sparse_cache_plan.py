@@ -1,28 +1,22 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
 """Build a compact directory from physical row IDs already selected by Prefill."""
 
 import pypto.language as pl
 
 
 PAGE_ROWS = 128
-
-
 DIRECTORY_WIDTH = 2048
-
-
 DIRECTORY_SHIFT = 11
-
-
 MAP_WORKERS = 24
-
-
 DIRECTORY_ALIGN = 16  # INT32 words in one scalar-write cache line on A3.
-
-
 PLAN_WORDS = pl.dynamic("V41_PLAN_WORDS")
-
-
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -155,14 +149,6 @@ def selected_page_directory(
     return forward, reverse, count, planned
 
 
-
-
-
-
-
-
-
-
 @pl.jit.inline(auto_scope=False)
 def plan_selected_pages(
     ids: pl.Tensor, active: pl.Scalar[pl.INT32], physical_pages: pl.Scalar[pl.INDEX],
@@ -235,10 +221,6 @@ def _rebase_resident_directory(
     return remapped
 
 
-
-
-
-
 @pl.jit.inline(auto_scope=False)
 def rebase_selected_pages(
     ids: pl.Tensor, reverse: pl.Tensor, result: pl.Tensor, active: pl.Scalar[pl.INT32],
@@ -273,17 +255,3 @@ def select_row_stripe(
             selected_ids = pl.tile.select(inside_end, pl.maximum(relative, -1), missing)
             pl.tile.store(selected_ids, [row, 0], output)
     return selected
-
-
-
-
-
-
-
-
-
-
-
-
-
-

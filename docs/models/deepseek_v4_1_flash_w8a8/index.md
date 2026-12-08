@@ -1,7 +1,7 @@
 # DeepSeek V4.1 Flash W8A8 Prefill and Decode on A3
 
 The Prefill and Decode forward operators each compose 40 layers on 16 A3
-devices (DP4/TP4/EP16). Callers supply prepared rank-local weight tensors,
+devices (EP16, with TP1/DP16, TP2/DP8 or TP4/DP4). Callers supply prepared rank-local weight tensors,
 quantization scales, packed request metadata and paged cache buffers. Prefill
 supports six attention modes. Decode has separate encoder and decoder schedules.
 
@@ -24,6 +24,19 @@ map each active request to its own physical pages. The default Q-A and KV
 projection weights use INT8. For prepared BF16 projections, call
 `config.configure(input_dtype="BF16", rms_norm_eps=...)` with the source
 model's epsilon before importing either forward module.
+
+For a packed Decode graph, set `tp`, `request_slots` and `decode_capacity`
+in the same configuration call. The supported capacities are 16, 32 and
+80 rows. TP2 with four slots and TP4 with eight slots use transposed NZ
+routed weights. The default TP4 graph uses ND routed weights. Allocate
+eight state slots per state block. The target forward entries accept a
+tap-row map and a BF16 output buffer for taps from layers 37, 38 and 39.
+Use negative tap-row indices for rows the caller does not need.
+
+The optional K=5 DSpark path exposes separate entries for context
+publication (`l3_context`), the three draft layers (`l3_drafter`) and
+Markov sampling (`l3_markov`). The caller owns the drafter's KV cache
+and supplies its prepared weight tensors.
 
 The executable entries use deterministic synthetic inputs. From the repository
 root, set `PYTHONPATH` and pass one allocated A3 device to each command.

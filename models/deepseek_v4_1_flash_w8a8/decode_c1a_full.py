@@ -9,6 +9,7 @@
 """C1A full decode attention with mHC."""
 
 
+from o_proj import ATTN_PARTIAL_WIDTH
 import pypto.language as pl
 import pypto.language.distributed as pld
 from config import TP_SIZE
@@ -177,7 +178,7 @@ def decode_c1a_full(
     attend_decode_selected(
         query, selected, indices, attn_sink, attended, num_tokens, gather_tid, 64, ATTEND_WORKER_TILE, rope_cos, rope_sin,
     )
-    attn_out = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    attn_out = pl.create_tensor([tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     o_proj(
         attended, wo_a, wo_b, rope_cos, rope_sin, attn_out, num_tokens,
     )

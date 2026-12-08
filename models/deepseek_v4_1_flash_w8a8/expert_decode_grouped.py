@@ -1,42 +1,31 @@
 # Copyright (c) PyPTO Contributors.
-# Licensed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in the root directory.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
 """Grouped W8A8 routed experts for two Decode rows per expert-parallel source."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+
 from quant import VEC_M_TILE, _checkpoint_codes
 from config import PACKED_ROUTED_WEIGHTS, EP_SIZE, FLASH as M, N_LOCAL_EXPERTS
 from expert_routed import PREFILL_ACT_TILE
 
 
 D = M.hidden_size
-
-
 MOE_INTER = M.moe_intermediate_size
-
-
 SWIGLU_LIMIT = M.swiglu_limit
-
-
 EXPERT_ROWS = 16
-
-
+# An expert receives at most one route from each of the two rows per source.
 MAX_GROUPS = N_LOCAL_EXPERTS * ((2 * EP_SIZE + EXPERT_ROWS - 1) // EXPERT_ROWS)
-
-
 GATE_N = 128
-
-
 GATE_K = 512
-
-
 DOWN_N = 256
-
-
 DOWN_K = 256
-
-
 VECTORS_PER_GROUP = EXPERT_ROWS // VEC_M_TILE
 
 
@@ -297,7 +286,6 @@ def _down_nd(
 
 _down = _down_nz if PACKED_ROUTED_WEIGHTS else _down_nd
 
-
 @pl.jit.inline(auto_scope=False)
 def grouped_decode_experts(
     recv_x: pl.Tensor,
@@ -340,41 +328,3 @@ def grouped_decode_experts(
                     src_offsets=[group * EXPERT_ROWS + row, 0], shape=[1, D],
                 )
     return returned
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

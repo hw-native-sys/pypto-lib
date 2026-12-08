@@ -23,9 +23,20 @@ _attention = AttentionFormat()
 _bound = False
 
 
-def configure(*, input_dtype, rms_norm_eps):
+def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, request_slots=1,
+              decode_capacity=None):
     """Select the prepared Q-A/KV tensor format before importing any operator."""
-    global _attention
+    global _attention, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY
+    if tp not in SUPPORTED_TP_SIZES or ep != EP_SIZE or dp not in (None, EP_SIZE // tp):
+        raise ValueError("A3 requires TP1/2/4 and DP * TP = EP = 16")
+    if not 1 <= request_slots <= MAX_PACKED_REQUESTS_PER_DP:
+        raise ValueError("request_slots must be between 1 and 32")
+    capacity = DECODE_INPUT_MAX_TOKENS if decode_capacity is None else decode_capacity
+    if capacity not in DECODE_CAPACITIES or request_slots > capacity:
+        raise ValueError("decode_capacity must cover the request slots and be one of " + str(DECODE_CAPACITIES))
+    packed = (tp, request_slots) in ((2, 4), (4, 8))
+    if _bound and (tp, packed, capacity) != (TP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY):
+        raise ValueError("Configure the graph before importing the model operators")
     if input_dtype not in ("I8", "BF16"):
         raise ValueError("input_dtype must be I8 or BF16")
     if not math.isfinite(rms_norm_eps) or rms_norm_eps <= 0:
@@ -34,6 +45,8 @@ def configure(*, input_dtype, rms_norm_eps):
     if _bound and requested != _attention:
         raise ValueError("Configure attention precision before importing the model operators")
     _attention = requested
+    TP_SIZE, DP_SIZE = tp, EP_SIZE // tp
+    PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY = packed, capacity
 
 
 @dataclass(frozen=True)
@@ -258,7 +271,11 @@ _DEFAULT_FLASH = DeepSeekV41Config(
 
 
 BLOCK_SIZE = 128
-STATE_CAPACITY = 4
+STATE_CAPACITY = 8
+MAX_PACKED_REQUESTS_PER_DP = 32
+LOGIT_ROWS_PER_RANK = 16
+SAMPLED_IDS_PAD = 8
+TP1_COMPACT_RECV_MIN_ROWS = 1024
 MAX_BATCH_PER_DP = 12
 DSPARK_SPEC_TOKENS = 5
 DSPARK_DRAFT_LAYERS = 3
@@ -279,6 +296,8 @@ SWA_LAYER_COUNT = 2
 SHARED_NZ_PANEL = 64
 
 # Parallel configuration.
+SUPPORTED_TP_SIZES = (1, 2, 4)
+PACKED_ROUTED_WEIGHTS = False
 TP_SIZE = 4
 DP_SIZE = 4
 EP_SIZE = DP_SIZE * TP_SIZE
@@ -286,6 +305,33 @@ N_LOCAL_EXPERTS = _DEFAULT_FLASH.n_routed_experts // EP_SIZE
 
 
 DECODE_INPUT_MAX_TOKENS = (DECODE_MAX_TOKENS + 15) // 16 * 16
+
+
+DECODE_CAPACITIES = (16, MAX_PACKED_REQUESTS_PER_DP, DECODE_INPUT_MAX_TOKENS)
+DECODE_CAPACITY = DECODE_INPUT_MAX_TOKENS
+
+
+@dataclass(frozen=True)
+class DSparkConfig:
+    """1017 drafter dimensions independent of the target's expert topology."""
+
+    layers: int = 3
+    experts: int = 128
+    top_k: int = 3
+    local_experts: int = 8
+    query_rows: int = 5
+    verify_rows: int = 6
+    noise_token: int = 128799
+    markov_rank: int = 256
+    tap_layers: Tuple[int, ...] = (37, 38, 39)
+    tap_width: int = 15360
+    context_rows: int = 128
+    context_pages: int = 3
+    attention_indices: int = 192
+    weight_layout: str = "v41-a3-dspark-1017-bf16-head-v1"
+
+
+DSPARK = DSparkConfig()
 
 
 # Symbolic extents and kernel types are shared across model operators.
@@ -303,6 +349,14 @@ _KERNEL_TYPES = {
 def __getattr__(name):
     """Load kernel types on first use and share each symbolic extent across kernels."""
     global _bound
+    if name in {"ROUTED_LAYOUT", "ROUTED_UP_K", "ROUTED_UP_N", "ROUTED_DOWN_K", "ROUTED_DOWN_N"}:
+        _bound = True
+        if name == "ROUTED_LAYOUT":
+            _KERNEL_TYPES[name] = "NZ" if PACKED_ROUTED_WEIGHTS else "ND"
+        else:
+            up_k = _DEFAULT_FLASH.hidden_size if PACKED_ROUTED_WEIGHTS else _DEFAULT_FLASH.moe_intermediate_size
+            up_n = _DEFAULT_FLASH.moe_intermediate_size if PACKED_ROUTED_WEIGHTS else _DEFAULT_FLASH.hidden_size
+            return up_k if name in {"ROUTED_UP_K", "ROUTED_DOWN_N"} else up_n
     if name in {"ATTENTION_FORMAT", "BF16_QA_KV", "FLASH", "QA_KV_DTYPE"}:
         _bound = True
         if name == "ATTENTION_FORMAT":

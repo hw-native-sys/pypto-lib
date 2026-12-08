@@ -11,21 +11,13 @@
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+
 from config import FLASH
 
-
 D = FLASH.hidden_size
-
-
 TOPK = FLASH.num_experts_per_tok
-
-
 AUX_WIDTH = 8
-
-
 RECV_TILE = 16
-
-
 PEER_MASK_WIDTH = 16
 
 
@@ -145,15 +137,3 @@ def dispatch_decode_pair(
                 pl.store(weight_tile, [0, start + first], weight_out)
                 pl.store(route_tile, [0, start + first], routes_out)
     return gathered, x_out
-
-
-
-
-
-
-
-
-
-
-
-

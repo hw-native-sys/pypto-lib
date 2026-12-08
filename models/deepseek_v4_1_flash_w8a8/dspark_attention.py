@@ -9,34 +9,18 @@
 """Attend a noncausal five-query window over the drafter's private BF16 pages."""
 
 import pypto.language as pl
+
 from config import FLASH as M, DSPARK as S, TP_SIZE
 from dspark_context import publish_context
 from sparse_attention import attention_tile
 
-
-
-
 T = pl.dynamic("DSPARK_QUERY_CAPACITY")
-
-
 D = M.head_dim
-
-
 H = M.num_attention_heads // TP_SIZE
-
-
 KEYS = S.attention_indices
-
-
 CACHE_ROWS = S.context_pages * 128
-
-
 HEAD_TILE = 16
-
-
 KEY_TILE = 64
-
-
 QUERY_ROWS = S.query_rows
 
 
@@ -134,7 +118,7 @@ def validate(*, sim=False, compile_only=False, device=0):
 
         specs = [TensorSpec(name, value.shape, value.dtype, init_value=value) for name, value in values.items()]
         result = run(attention_stage, specs, golden_fn=golden, compile_only=compile_only,
-                     config=dict(platform="a2a3sim" if sim else "a2a3", device_id=device),
+                     config=dict(backend_type="a2a3", execution_mode=sim, device_id=device),
                      compare_fn={"cache": ratio_allclose(atol=0, rtol=0, max_error_ratio=0),
                                  "output": ratio_allclose(atol=2e-3, rtol=1.0 / 64, valid_rows=S.query_rows)})
         if not result.passed:
@@ -142,34 +126,13 @@ def validate(*, sim=False, compile_only=False, device=0):
         print(f"DSPARK_ATTENTION_PASS position={position}", flush=True)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--sim", action="store_true")
+    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
     parser.add_argument("--compile-only", action="store_true")
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("-d", "--device", type=int, default=0)
     args = parser.parse_args()
     validate(sim=args.sim, compile_only=args.compile_only, device=args.device)

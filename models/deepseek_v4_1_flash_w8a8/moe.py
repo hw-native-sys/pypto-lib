@@ -8,6 +8,14 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4.1 MoE with compact TP owner rows and mHC."""
 
+from config import PACKED_ROUTED_WEIGHTS
+from config import TP1_COMPACT_RECV_MIN_ROWS
+from dispatch_decode_pair import dispatch_decode_pair
+from expert_decode_grouped import grouped_decode_experts
+from o_proj import decode_local_output_post_token
+from o_proj import decode_local_tp_post
+from o_proj import decode_tp_owned_rows_post
+from o_proj import prefill_tp_gather_ffn_rows
 import pypto.language as pl
 import pypto.language.distributed as pld
 
@@ -502,8 +510,6 @@ def _defer_route(combine_arrived: pld.DistributedTensor, expert_id: pl.Scalar[pl
         )
 
 
-
-
 @pl.jit.inline
 def combine_scattered(
     shared_output: pl.Tensor[[SLAB_T_DYN, D], pl.BF16],
@@ -755,12 +761,6 @@ def _no_paired_experts(
 _paired_expert_return = (
     _return_paired_experts if TP_SIZE == 1 or PACKED_ROUTED_WEIGHTS else _no_paired_experts
 )
-
-
-
-
-
-
 
 
 @pl.jit.inline(auto_scope=False)

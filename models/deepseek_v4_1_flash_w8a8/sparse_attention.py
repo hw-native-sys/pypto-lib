@@ -8,6 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """PyPTO sparse MLA with packed-cache dequantization and sink-aware Cube attention."""
 
+from sparse_cache_plan import PLAN_WORDS
+from sparse_cache_plan import directory_words
+from sparse_cache_plan import selected_page_directory
 import math
 from collections.abc import Callable
 from pathlib import Path
@@ -305,8 +308,6 @@ STREAM_DIRECT_WINDOW = 8
 
 
 STREAM_DIRECT_WINDOW_F32 = float(STREAM_DIRECT_WINDOW)
-
-
 
 
 STREAM_KEY_READY = 0
@@ -2585,8 +2586,6 @@ def _attend_remap_tiles(
     return previous
 
 
-
-
 @pl.jit.inline(auto_scope=False)
 def _attend_selected_pages(
     query: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ws: pl.Tensor, ci: pl.Tensor,
@@ -2692,8 +2691,6 @@ def prefill_directory_storage(active: pl.Scalar[pl.INT32], wp: pl.Scalar[pl.INDE
     return storage
 
 
-
-
 @pl.jit.inline(auto_scope=False)
 def reuse_prefill_kv(cache_rows: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INT32]):
     amortized = pl.min(cache_rows, PREFILL_KV_WORKSPACE_ROWS)
@@ -2777,8 +2774,6 @@ def attend_packed_with_directory(
                     sink, out, selected, indices, count, ready, key_tile,
                 )
     return output
-
-
 
 
 @pl.jit.inline(auto_scope=False)

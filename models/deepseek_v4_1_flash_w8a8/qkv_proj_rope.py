@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Shared V4.1 Q/KV projection, normalization, and RoPE stages."""
 
+from decode_wide_qb import project_qb_two_rows
 import pypto.language as pl
 import torch
 from config import BF16_QA_KV, T_DYN, TP_SIZE
@@ -631,19 +632,10 @@ def q_proj_rope(
 
 
 @pl.jit.inline(auto_scope=False)
-def kv_proj_rope(
-    payload: pl.Tensor,
-    scales: pl.Tensor,
-    wkv: pl.Tensor,
-    wkv_scale: pl.Tensor,
-    kv_norm_weight: pl.Tensor,
-    rope_cos: pl.Tensor,
-    rope_sin: pl.Tensor,
-    kv_projection: pl.Tensor,
-    window_kv: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
+def normalize_rotate_kv(
+    kv_projection: pl.Tensor, kv_norm_weight: pl.Tensor, rope_cos: pl.Tensor, rope_sin: pl.Tensor,
+    window_kv: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
 ):
-    _project_kv(payload, scales, wkv, wkv_scale, kv_projection, num_tokens, True)
     if num_tokens >= 64:
         window_kv = normalize_rotate_prefill_kv(
             kv_projection, kv_norm_weight,
@@ -659,6 +651,24 @@ def kv_proj_rope(
             window_kv, window_kv, rope_cos, rope_sin, 0, num_tokens,
             1, HEAD_DIM, "rope_kv", False, False,
         )
+    return window_kv
+
+
+@pl.jit.inline(auto_scope=False)
+def kv_proj_rope(
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    kv_projection: pl.Tensor,
+    window_kv: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    _project_kv(payload, scales, wkv, wkv_scale, kv_projection, num_tokens, True)
+    window_kv = normalize_rotate_kv(kv_projection, kv_norm_weight, rope_cos, rope_sin, window_kv, num_tokens)
     return kv_projection, window_kv
 
 

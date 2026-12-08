@@ -520,8 +520,6 @@ def make_gate_validation(n_experts=N_EXPERTS, top_k=TOPK):
     return l2_gate
 
 
-
-
 l2_gate = make_gate_validation()
 
 

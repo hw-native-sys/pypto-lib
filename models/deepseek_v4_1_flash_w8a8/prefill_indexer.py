@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Prefill C1A and C2A index-key preparation, paged scoring, and selection."""
 
+from config import B_DYN
+from config import TABLE_DYN
 import sys
 from pathlib import Path
 
@@ -105,8 +107,6 @@ WIDE_POOL_BASE_KEYS = 4 * TOPK_ORDER_WIDTH  # Two banks of packed BF16 pairs.
 
 
 WIDE_POOL_TAIL_KEYS = TOPK_ORDER_WIDTH // 2
-
-
 
 
 TOPK_KEY_BIAS = (1 << 23) + TOPK_ORDER_WIDTH - 1
@@ -791,8 +791,6 @@ def _project_index_query(
     return query_tid
 
 
-
-
 @pl.jit.inline(auto_scope=False)
 def prepare_prefill_index_query(
     x: pl.Tensor, latent_payload: pl.Tensor, latent_scales: pl.Tensor,
@@ -1125,8 +1123,6 @@ def _shared_pool_quartets(ids: pl.Tensor, lengths: pl.Tensor, first: pl.Scalar[p
     return shared
 
 
-
-
 @pl.jit.inline(auto_scope=False)
 def _score_sparse_pool(
     query: pl.Tensor, weights: pl.Tensor, decoded: pl.Tensor, table: pl.Tensor,
@@ -1232,10 +1228,6 @@ def _score_sparse_pool(
                         compact = pl.cast(pl.tile.select(mask, chosen, invalid), pl.BF16, mode="rint")
                         pl.store(compact, [row, panel * 128 + lane * 64], output)
     return scored
-
-
-
-
 
 
 @pl.jit.inline
@@ -2598,8 +2590,6 @@ def _score_chunk_peaks(lengths: pl.Tensor, first: pl.Scalar[pl.INDEX], active: p
     return peaks
 
 
-
-
 @pl.jit.inline(auto_scope=False)
 def published_pool_covers_history(lengths: pl.Tensor, count: pl.Scalar[pl.INT32],
                                  table_pages: pl.Scalar[pl.INDEX], pool_cols: pl.Scalar[pl.INDEX]):
@@ -3476,8 +3466,6 @@ def _prepare_packed_index_suffixes(
         x, wp, weights, live, ready, compact=True, suffix=suffix, prefix=prefix,
     )
     return q_ready, w_ready
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -4893,8 +4881,6 @@ TRACE_ROUTES = {
     "pool-row-skew-far": ("prefill_pool_gather", "prefill_index_paged_topk"),
     "pool-short-only": ("prefill_pool_direct_rows",),
 }
-
-
 
 
 def validate_packed_indexer():

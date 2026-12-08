@@ -9,6 +9,9 @@
 """Packed-prefill C2A Reuse wired through mHC."""
 
 
+from o_proj import ATTN_PARTIAL_WIDTH
+from sparse_attention import attend_packed_with_directory
+from sparse_attention import prefill_directory_storage
 import pypto.language as pl
 import pypto.language.distributed as pld
 
@@ -25,7 +28,7 @@ from prefill_c2a_full import (
     CMP_PACKED, CMP_SCALES,
 )
 from qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
-from sparse_attention import PACKED_KEY_TILE, attend_packed, prefill_publish_window
+from sparse_attention import PACKED_KEY_TILE, prefill_publish_window
 from rmsnorm import rms_norm_tiled
 
 
@@ -71,7 +74,7 @@ def prefill_c2a_reuse_attention(
     ],
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    partial: pl.Tensor[[T_DYN, D], pl.BF16],
+    partial: pl.Tensor[[T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
     page_storage: pl.Tensor,
@@ -319,7 +322,7 @@ def l2_prefill_c2a_reuse(
     x_hc_out: pl.Out[pl.Tensor[[SP_T_DYN, HC_MULT, D], pl.FP32]],
     input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     input_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Tensor[[1], pl.INT32],

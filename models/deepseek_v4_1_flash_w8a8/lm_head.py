@@ -32,9 +32,11 @@ its inputs or launching another host dispatch with the same resident buffers.
 The A3 head uses TP4 within each of four DP groups.
 """
 
+from config import EP_SIZE
+from config import SUPPORTED_TP_SIZES
+import config as C
 import sys
 from pathlib import Path
-
 
 
 import pypto.language as pl

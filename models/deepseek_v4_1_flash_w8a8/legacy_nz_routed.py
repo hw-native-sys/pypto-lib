@@ -9,40 +9,25 @@
 
 import pypto.language as pl
 
-import pypto.language as pl
 from config import FLASH as M, TP_SIZE
 from gemm import EXPERT_K_TILE, EXPERT_N_TILE, gemm_int8_tiled_nz
 from legacy_nz_gemm import expert_down, expert_swiglu
-from legacy_nz_prefill import PREFILL_FUSED_MAX_ROWS, PREFILL_WIDE_GATE_CHUNK, _prefill_expert_single_tile, prefill_expert_compute, prefill_expert_tile_dispatch, prefill_wide_routed_activation
+from legacy_nz_prefill import (
+    PREFILL_FUSED_MAX_ROWS, PREFILL_WIDE_GATE_CHUNK, _prefill_expert_single_tile, prefill_expert_compute,
+    prefill_expert_tile_dispatch, prefill_wide_routed_activation,
+)
 
 
 D = M.hidden_size
-
-
 MOE_INTER = M.moe_intermediate_size
-
-
 SWIGLU_LIMIT = M.swiglu_limit
-
-
 EXPERT_ROWS_DYN = pl.dynamic("A3_EXPERT_ROWS_DYN")
-
-
+# These tile choices describe the NZ fallback used by the TP2/TP4 packed graphs.
 PREFILL_ROUTED_DOWN_ROW_TILE = 128
-
-
 PREFILL_ROUTED_GATE_ROW_TILE = 128
-
-
 PREFILL_ROUTED_GATE_N_TILE = 64
-
-
 PREFILL_PAIRED_MAX_ROWS = 192
-
-
 PREFILL_PAIRED_TAIL = PREFILL_PAIRED_MAX_ROWS - PREFILL_FUSED_MAX_ROWS
-
-
 PREFILL_WIDE_GATE_MIN_ROWS = 4096
 
 
@@ -125,25 +110,3 @@ def expert_routed_compute(
             hidden, w2, scale2, output, count, MOE_INTER, D, "routed_down", False, prefill, PREFILL_ROUTED_DOWN_ROW_TILE,
         )
     return output
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

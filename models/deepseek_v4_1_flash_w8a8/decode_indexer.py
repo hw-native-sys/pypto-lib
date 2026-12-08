@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Decode indexer query preparation, key publication, scoring, and TopK."""
 
+from config import TP_SIZE
 from pathlib import Path
 
 
@@ -1008,8 +1009,6 @@ def _score_expanded_request_pages(
     return scored
 
 
-
-
 def make_index_scores(skip_short=False, request_workers=32):
     """Score all paged histories with native FP4 request groups."""
     skip_threshold = INDEX_TOPK if skip_short else 0
@@ -1468,6 +1467,9 @@ def _make_index_topk_pairs(query_rows=False, stable_bf16=False, shard_ties=False
     return sort_leaf, merge_rows
 
 
+_sort_long_index_leaf, _ = _make_index_topk_pairs(shard_ties=True)
+
+
 @pl.jit.inline(auto_scope=False)
 def _select_long_index_topk(scores: pl.Tensor, table: pl.Tensor, requests: pl.Tensor,
                            output: pl.Tensor, active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID]):
@@ -1534,8 +1536,6 @@ def _select_long_index_topk(scores: pl.Tensor, table: pl.Tensor, requests: pl.Te
             physical = pl.add(pl.mul(pl.tile.gather(pages, page, tmp), 128), pl.sub(safe, pl.mul(page, 128)))
             pl.store(pl.tile.select(present, physical, -1), [token, 0], output)
     return done
-
-
 
 
 _sort_index_topk_leaf, _merge_index_topk_rows = _make_index_topk_pairs()
@@ -1641,8 +1641,6 @@ def _select_scored_c1a_topk(scores: pl.Tensor, table: pl.Tensor, requests: pl.Te
         standard_tid = select_index_topk(scores, table, requests, output, active, ready)
         selected = pl.yield_(standard_tid)
     return selected
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2308,8 +2306,6 @@ def _select_scored_c2a_topk(scores: pl.Tensor, table: pl.Tensor, requests: pl.Te
         standard = select_c2a_stable_bf16_topk(scores, table, requests, lengths, output, active, ready)
         selected = pl.yield_(standard)
     return selected
-
-
 
 
 @pl.jit.inline(auto_scope=False)

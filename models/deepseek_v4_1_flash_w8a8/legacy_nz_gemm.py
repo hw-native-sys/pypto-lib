@@ -10,9 +10,9 @@
 """Matmul helpers for routed expert weights stored in NZ layout."""
 
 import pypto.language as pl
+
 from quant import quantize_projection_activation
 from gemm import PREFILL_EXPERT_DOWN_N_TILE, PREFILL_EXPERT_LARGE_M_TILE, gemm_int8_tiled_nz, make_gemm_int8_tiled_nz
-
 
 decode_gemm_int8_tiled_nz = make_gemm_int8_tiled_nz(k_stages=1, pipe_slots=2)
 
@@ -199,13 +199,3 @@ def expert_down(
     else:
         gemm_int8(payload, scale, weight, weight_scale, output, count, width, output_width, hint, 128, 256, output_major)
     return output
-
-
-
-
-
-
-
-
-
-

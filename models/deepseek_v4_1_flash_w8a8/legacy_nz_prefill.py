@@ -9,52 +9,26 @@
 """Prefill W8A8 expert projections with fused SwiGLU and activation quantization."""
 
 import pypto.language as pl
-from models.deepseek_v4_1_flash_a3.activation_quant import VEC_M_TILE, _prefill_quant_params
-from models.deepseek_v4_1_flash_a3.config import FLASH as M
+
+from quant import VEC_M_TILE, _prefill_quant_params
+from config import FLASH as M
 
 
 D = M.hidden_size
-
-
 MOE_INTER = M.moe_intermediate_size
-
-
 SWIGLU_LIMIT = M.swiglu_limit
 
-
 PREFILL_GATE_UP_N_TILE = 128
-
-
 PREFILL_GATE_UP_K_TILE = 512
-
-
 PREFILL_ACT_TILE = 256
-
-
 PREFILL_QUANT_TILE = 768
-
-
 PREFILL_DOWN_N_TILE = 256
-
-
 PREFILL_DOWN_K_TILE = 256
-
-
 PREFILL_DOWN_ACT_TILE = 512
-
-
 PREFILL_ROW_TILE = 16
-
-
 PREFILL_FUSED_MAX_ROWS = 128
-
-
 PREFILL_WIDE_GATE_N_TILE = 256
-
-
 PREFILL_WIDE_GATE_K_TILE = 256
-
-
 PREFILL_WIDE_GATE_CHUNK = 2048
 
 
@@ -396,45 +370,3 @@ def prefill_expert_compute(
         source, source_scale, route_weights, w1, scale1, w3, scale3, w2, scale2,
         output, count, weighted, PREFILL_FUSED_MAX_ROWS,
     )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

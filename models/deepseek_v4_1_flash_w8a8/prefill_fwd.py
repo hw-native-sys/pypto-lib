@@ -9,6 +9,16 @@
 # ci: no-sim
 """Compose the forty-layer W8A8 A3 prefill with TP4 heads and EP16 experts."""
 
+from config import ROUTED_DOWN_K
+from config import ROUTED_DOWN_N
+from config import ROUTED_LAYOUT
+from config import ROUTED_UP_K
+from config import ROUTED_UP_N
+from dspark_taps import TAP_ROWS_DYN
+from dspark_taps import TAP_WIDTH
+from dspark_taps import capture_tap
+from o_proj import ATTN_PARTIAL_WIDTH
+from sparse_attention import prefill_directory_storage
 import argparse
 
 import pypto.language as pl
@@ -27,7 +37,7 @@ from config import (
 )
 
 from hc import hc_post
-from hc import hc_head, hc_pre, hc_pre_prefill, zero_bf16_padding
+from hc import hc_head, hc_pre_prefill, zero_bf16_padding
 from input_pack import HIDDEN_TILE, gather_rows, pack_x_hc, prepare_compressed_lens
 from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
 from engram import ENGRAM_K, KV_OUT, prefill_engram_from_rows
@@ -162,8 +172,6 @@ def _shared_prefill_prefix(starts: pl.Tensor[[Q_START_DYN], pl.INT32], logical_r
 
 
 PACKED_ATTN_ROWS = pl.dynamic("V41_PACKED_ATTN_ROWS")
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -308,12 +316,6 @@ def _fill_packed_mix_tail(mix: pl.Tensor, rows: pl.Scalar[pl.INDEX], ready: pl.S
             tile = pl.col_expand(pl.tile.create([16, 8], dtype=pl.FP32), pl.set_validshape(seed, 1, 8))
             for block in pl.range(worker, blocks, workers):
                 pl.store(pl.set_validshape(tile, 16, HC_MULT), [rows + block * 16, 0], mix)
-
-
-
-
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -586,8 +588,8 @@ def l2_prefill_fwd(
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
     c1a_index_block_table: pl.Tensor[[B_DYN, C1A_TABLE_DYN], pl.INT32],
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[40, PAGES, 128, 1, 512], pl.UINT8]],
-    window_scales: pl.InOut[pl.Tensor[[40, PAGES, 128, 1, 16], pl.BF16]],
+    window_cache: pl.InOut[pl.Tensor[[40, WINDOW_PAGES, 128, 1, 512], pl.UINT8]],
+    window_scales: pl.InOut[pl.Tensor[[40, WINDOW_PAGES, 128, 1, 16], pl.BF16]],
     compressed_cache: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 256], pl.UINT8]],
     compressed_scales: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 32], pl.BF16]],
     index_cache: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 64], pl.UINT8]],
@@ -608,7 +610,7 @@ def l2_prefill_fwd(
     data_arrived: pld.DistributedTensor[[RANKS, LOCAL_EXPERTS, 128], pl.INT32],
     routed_output: pld.DistributedTensor[[MOE_TOKENS * TOPK, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[RANKS, LOCAL_EXPERTS, 128], pl.INT32],
-    attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
+    attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     attention_arrived: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
     head_hidden: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
@@ -622,6 +624,7 @@ def l2_prefill_fwd(
     target_hidden: pl.InOut[pl.Tensor[[TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
 ):
     """Run both CED stages and retire communication signals after the decoder."""
+    window_cache.bind_dynamic(1, WINDOW_PAGES)
     compressed_cache.bind_dynamic(1, PAGES)
     pool_block_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
     state_cache.bind_dynamic(1, STATE_BLOCKS_DYN)
@@ -979,8 +982,8 @@ def l3_prefill_fwd(
     sampled_ids: pl.Out[pl.Tensor[[RANKS, 16, 8], pl.INT32]],
     tap_row_indices: pl.Tensor[[RANKS, TAP_ROWS_DYN], pl.INT32],
     target_hidden: pl.InOut[pl.Tensor[[RANKS, TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
-    execute_layers: ExecutionFlag = 1,
-    sample_dp_mask: ExecutionFlag = (1 << C.DP_SIZE) - 1,
+    execute_layers: pl.constexpr = 1,
+    sample_dp_mask: pl.constexpr = (1 << C.DP_SIZE) - 1,
 ):
     """Append one DP4/TP4/EP16 chunk and return its final state/logits.
 

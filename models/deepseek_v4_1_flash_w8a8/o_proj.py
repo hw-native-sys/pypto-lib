@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """A3 inverse RoPE, grouped BF16 output projections and TP reductions."""
 
+from config import PACKED_ROUTED_WEIGHTS
 from pathlib import Path
 
 
@@ -40,8 +41,6 @@ ATTN_SHARDS_PER_RANK = 2 if TP_SIZE == 2 else 1
 
 
 ATTN_PARTIAL_WIDTH = D * ATTN_SHARDS_PER_RANK
-
-
 
 
 HEAD_DIM = M.head_dim
@@ -98,8 +97,6 @@ def _combine_reference_panels(
                 total = pl.add(total, pl.cast(value, pl.FP32))
             pl.store(pl.cast(total, pl.BF16, mode="rint"), [row, col], output)
     return output
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -217,12 +214,6 @@ def project_one_row_groups(
     return projected
 
 
-
-
-
-
-
-
 @pl.jit.inline(auto_scope=False)
 def project_two_row_groups(
     rotated: pl.Tensor,
@@ -333,20 +324,6 @@ def project_two_row_reference_reduce(
                 result = pl.cast(total, pl.BF16, mode="rint")
                 output = pl.store(pl.set_validshape(result, 2, DECODE_B1_O_B_N_TILE), [0, column], output)
     return output
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def make_native_project_output(*, prefill, b1_rotated):
@@ -615,12 +592,6 @@ def _swa_ordered_groups_fallback(
     return projected
 
 
-
-
-
-
-
-
 @pl.jit.inline(auto_scope=False)
 def decode_swa_o_proj_ordered(
     attended: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
@@ -743,8 +714,6 @@ def prefill_tp_gather_ffn_rows(
         owned, window, arrived, output, group_base, tp_rank,
         num_tokens, epoch, pl.cast(0, pl.INDEX), True, 1, D,
     )
-
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1090,12 +1059,6 @@ def decode_local_tp_post(
                 hc_post_collapse_tile(update, residual_flat, post_mix, residual_mix_flat, output_flat,
                                       row, col, incoming, secondary, TP_COLUMNS)
     return output
-
-
-
-
-
-
 
 
 @pl.jit.inline(auto_scope=False)

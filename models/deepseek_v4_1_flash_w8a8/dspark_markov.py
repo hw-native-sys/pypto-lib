@@ -9,23 +9,16 @@
 """Generate five chained greedy drafts and confidence values from independent MTP logits."""
 
 import pypto.language as pl
+
 from config import FLASH as M, DSPARK as S
 from gemm import make_gemm_bf16_native
 from lm_head import greedy_sample
 
-
 D = M.hidden_size
-
-
 V = M.vocab_size
-
-
 R = S.markov_rank
-
-
 STEPS = S.query_rows
-
-
+CAPACITY = 16
 markov_projection = make_gemm_bf16_native(k_subtile=0, weight_k=R, weight_n=V)
 
 
@@ -111,17 +104,48 @@ def golden_markov(hidden, base_logits, embedding, head, confidence_weight, ancho
     return torch.tensor(drafts, dtype=torch.int32), torch.stack(confidence)
 
 
+def validate(*, sim=False, compile_only=False, device=0):
+    import torch
+    from golden import TensorSpec, run
+    from golden.validation import ratio_allclose
+    from quant import pack_bf16_nz
+
+    torch.set_num_threads(8)
+    generator = torch.Generator().manual_seed(1017)
+    hidden = torch.randn((CAPACITY, D), generator=generator).bfloat16()
+    logits = torch.randn((CAPACITY, V), generator=generator) * 5
+    embedding = torch.randn((V, R), generator=generator, dtype=torch.bfloat16)
+    head = torch.randn((V, R), generator=generator, dtype=torch.bfloat16) * R**-0.5
+    confidence_weight = torch.randn((1, D + R), generator=generator) * (D + R)**-0.5
+    anchor = torch.full((8,), 11, dtype=torch.int32)
+    values = {"hidden": hidden, "base_logits": logits, "embedding": embedding,
+              "head": pack_bf16_nz(head.t()), "confidence_weight": confidence_weight, "anchor": anchor,
+              "draft_ids": torch.zeros((STEPS, 8), dtype=torch.int32),
+              "confidence": torch.zeros((STEPS, 8), dtype=torch.float32)}
+
+    def golden(tensors):
+        ids, confidence = golden_markov(hidden, logits, embedding, head, confidence_weight, int(anchor[0]))
+        tensors["draft_ids"][:, 0] = ids
+        tensors["confidence"].copy_(confidence[:, None].expand(-1, 8))
+
+    def compare_ids(actual, expected, **kwargs):
+        return ratio_allclose(atol=0, rtol=0, max_error_ratio=0)(actual[:, 0], expected[:, 0], **kwargs)
+
+    specs = [TensorSpec(name, value.shape, value.dtype, init_value=value) for name, value in values.items()]
+    result = run(markov_stage, specs, golden_fn=golden, compile_only=compile_only,
+                 config=dict(backend_type="a2a3", execution_mode=sim, device_id=device),
+                 compare_fn={"draft_ids": compare_ids, "confidence": ratio_allclose(atol=1e-5, rtol=1e-4)})
+    if not result.passed:
+        raise RuntimeError(result.error)
 
 
+if __name__ == "__main__":
+    import argparse
 
-
-
-
-
-
-
-
-
-
-
-
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--sim", action="store_true")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    args = parser.parse_args()
+    validate(sim=args.sim, compile_only=args.compile_only, device=args.device)
