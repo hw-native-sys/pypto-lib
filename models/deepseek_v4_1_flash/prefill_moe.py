@@ -44,7 +44,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= config.EP_SIZ
 from config import FLASH as M
 from config import EP_SIZE, SUPPORTED_EP_SIZES
 from config import MOE_TOKENS, MOE_RECV_MAX, LOCAL_T_DYN, ROUTE_T_DYN
-from mega_moe import forward_routed_weight_spec, specialize_megamoe, workspace_bytes
+from mega_moe import forward_routed_weight_spec, pack_prefill_w13_specs, specialize_megamoe, workspace_bytes
 from gate import gate, route_tokens, gather_routing_bias, prepare_routing_bias
 from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
 
@@ -75,7 +75,11 @@ MX_GROUP = M.weight_block_size[0]
 _entry_parser = argparse.ArgumentParser(add_help=False)
 _entry_parser.add_argument("--entry", choices=("local", "slabs"), default="slabs")
 _entry_parser.add_argument("--slab-capacity", type=int, default=(2 * MOE_TOKENS + 16))
+_entry_parser.add_argument("--packed-prefill-w13", action="store_true")
 _entry_options = _entry_parser.parse_known_args()[0]
+PACKED_PREFILL_W13 = _entry_options.packed_prefill_w13
+PREFILL_W13_ROWS = MX_W1_PACKED_ROWS // 2 if PACKED_PREFILL_W13 else MX_W1_PACKED_ROWS
+PREFILL_W13_COLS = MX_PACKED_LANE_COLS * 2 if PACKED_PREFILL_W13 else MX_PACKED_LANE_COLS
 VALIDATE_SLABS = _entry_options.entry == "slabs"
 SLAB_CAPACITY = _entry_options.slab_capacity
 VALIDATION_TOKENS = SLAB_CAPACITY if VALIDATE_SLABS else MOE_TOKENS
@@ -465,8 +469,8 @@ def prefill_moe(
     return round_ready
 
 
-_prefill_megamoe_native = specialize_megamoe(N_LOCAL_EXPERTS, TOPK)
-_forward_megamoe_native = specialize_megamoe(FORWARD_LOCAL_EXPERTS, TOPK)
+_prefill_megamoe_native = specialize_megamoe(N_LOCAL_EXPERTS, TOPK, packed_prefill_w13=PACKED_PREFILL_W13)
+_forward_megamoe_native = specialize_megamoe(FORWARD_LOCAL_EXPERTS, TOPK, packed_prefill_w13=PACKED_PREFILL_W13)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -588,11 +592,11 @@ def l2_prefill_megamoe(
     norm_weight: pl.Tensor[[D], pl.BF16],
     gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[BIAS_DYN], pl.FP32],
-    routed_w1: pl.Tensor[[N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w1: pl.Tensor[[N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     routed_w2: pl.Tensor[[N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN],
-    routed_w3: pl.Tensor[[N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w3: pl.Tensor[[N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
@@ -652,11 +656,11 @@ def l3_prefill_megamoe(
     norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
     gate_weight: pl.Tensor[[EP_SIZE, N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[EP_SIZE, BIAS_DYN], pl.FP32],
-    routed_w1: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w1: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     routed_w2: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w2_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
-    routed_w3: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w3: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w3_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w1: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w1_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
@@ -829,6 +833,8 @@ def _build_moe_tensor_specs(num_tokens: int = MOE_TOKENS):
         if spec.name.startswith(("routed_w", "shared_w")):
             specs[index] = forward_routed_weight_spec(spec.name, spec.shape, spec.dtype, spec.init_value, False,
                                                        local_experts=N_LOCAL_EXPERTS)
+    if PACKED_PREFILL_W13:
+        pack_prefill_w13_specs(specs)
     return specs
 
 
@@ -1191,6 +1197,7 @@ if __name__ == "__main__":
     parser.add_argument("--moe-epoch", type=int, default=1)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
+    parser.add_argument("--packed-prefill-w13", action="store_true", help="prepack fused Prefill W1/W3 at upload")
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--enable-dep-gen", action="store_true")

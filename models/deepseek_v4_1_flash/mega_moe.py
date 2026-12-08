@@ -116,6 +116,51 @@ def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, 
     return result.permute(0, 3, 1, 2, 4, 5).contiguous().reshape(upload_shape)
 
 
+def _prefill_w13_bank_upload(tensors, first, up, bank, shape, zero_weights):
+    from golden.spec import SparseZero
+
+    weights = (tensors[first], tensors[up])
+    if all(isinstance(zero, SparseZero) and zero.owns(weight) for zero, weight in zip(zero_weights, weights, strict=True)):
+        return weights[bank].view(shape)
+
+    n_tiles = MOE_INTER // 128
+    k_tiles = D // 256
+    n_start = bank * (n_tiles // 2)
+    n_end = n_start + n_tiles // 2
+    result = torch.empty(shape, dtype=weights[0].dtype, device=weights[0].device)
+    # Each K32 group stores 128 W1 columns followed by 128 W3 columns.
+    panels = result.reshape(-1, n_tiles // 2, k_tiles, 8, 256, 16)
+    for half, weight in enumerate(weights):
+        checkpoint = weight.reshape(-1, MOE_INTER // 256, k_tiles, 128, 2, 128)
+        for expert, tile in enumerate(checkpoint):
+            pairs = tile.permute(0, 4, 1, 2, 3).reshape(MOE_INTER // 2, k_tiles, 128, 2)
+            lo, hi = pairs[n_start * 64:n_end * 64].unbind(-1)
+            even = (lo & 15) | ((hi & 15) << 4)
+            odd = (lo >> 4) | (hi & 240)
+            raw = torch.stack((even, odd), dim=1).reshape(MOE_INTER // 2, D // 2)
+            zn = pack_checkpoint_zn(raw).reshape(k_tiles, 8, n_tiles // 2, 128, 16)
+            panels[expert, ..., half * 128:(half + 1) * 128, :].copy_(zn.permute(2, 0, 1, 3, 4))
+    return result
+
+
+def pack_prefill_w13_specs(specs):
+    """Upload two W13 banks while retaining canonical checkpoint and golden weights."""
+    from functools import partial
+
+    by_name = {spec.name: spec for spec in specs}
+    names = ("routed_w1", "routed_w3")
+    zero_weights = tuple(by_name[name].init_value for name in names)
+    for bank, name in enumerate(names):
+        spec = by_name[name]
+        leading = spec.upload_shape[:-2]
+        rows, columns = spec.upload_shape[-2:]
+        shape = [*leading, rows // 2, columns * 2]
+        spec.upload_shape = shape
+        spec.pack_for_upload = partial(_prefill_w13_bank_upload, first=names[0], up=names[1],
+                                       bank=bank, shape=shape, zero_weights=zero_weights)
+    return specs
+
+
 def use_packed_decode_weights(capacity, local_experts, topk):
     """Select the decode panel layout from the active shape specialization."""
     if capacity <= 80:
@@ -247,13 +292,15 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
     return workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate)[0]
 
 
-def _megamoe_external_kernel(local_experts, topk, packed_routed_weights=False, *, entry="megamoe"):
+def _megamoe_external_kernel(local_experts, topk, packed_routed_weights=False, *, entry="megamoe", packed_prefill_w13=False):
     """Prepare a content-addressed, shape-specialized native entry."""
     if packed_routed_weights and MOE_TOKENS > 80 and not 128 <= MOE_TOKENS <= 384:
         raise ValueError("unsupported token capacity for packed routed weights")
     kernels = Path(__file__).parent / "kernels"
     values = dict(MOE_EP=EP_WORLD_SIZE, MOE_EXPERTS=local_experts, MOE_TOKENS=MOE_TOKENS,
                   MOE_TOPK=topk, MOE_HIDDEN=D, MOE_INTER=MOE_INTER, MOE_PACKED_ROUTED_WEIGHTS=int(packed_routed_weights))
+    if packed_prefill_w13:
+        values["MOE_PACKED_PREFILL_W13"] = 1
     if entry == "publish":
         values["MOE_PUBLISH_ONLY"] = 1
     elif entry == "prepared":
@@ -291,11 +338,13 @@ def _megamoe_external_kernel(local_experts, topk, packed_routed_weights=False, *
 
 
 @lru_cache(maxsize=None)
-def specialize_megamoe(local_experts, topk, packed_routed_weights=False, *, prepared_input=False):
+def specialize_megamoe(local_experts, topk, packed_routed_weights=False, *, prepared_input=False, packed_prefill_w13=False):
     """Bind the model entry's local expert count and route width to its mixed-core kernel."""
     entry = "prepared" if prepared_input else "megamoe"
 
-    @_megamoe_external_kernel(local_experts, topk, packed_routed_weights, entry=entry)
+    @_megamoe_external_kernel(
+        local_experts, topk, packed_routed_weights, entry=entry, packed_prefill_w13=packed_prefill_w13,
+    )
     def _megamoe(
         indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
         w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,

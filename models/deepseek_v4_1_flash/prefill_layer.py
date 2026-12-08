@@ -44,10 +44,10 @@ from prefill_c2a_full import build_c2a_specs
 from prefill_c2a_full import golden_c2a_prefill
 from prefill_moe import (
     N_LOCAL_EXPERTS, prefill_megamoe_slabs, build_tensor_specs as build_moe_specs, golden_lazy_prefill_moe,
-    MOE_WORKSPACE_BYTES,
+    MOE_WORKSPACE_BYTES, PREFILL_W13_ROWS, PREFILL_W13_COLS,
 )
 from hc import golden_prefill_attention_hc, mega_mhc
-from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
+from expert_routed import MX_PACKED_LANE_COLS, MX_W2_PACKED_ROWS
 
 
 # model config
@@ -83,11 +83,11 @@ def l2_prefill_layer_ffn(
     w_ffn_norm: pl.Tensor[[D], pl.BF16],
     gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w1: pl.Tensor[[N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     routed_w2: pl.Tensor[[N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN],
-    routed_w3: pl.Tensor[[N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w3: pl.Tensor[[N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
@@ -170,11 +170,11 @@ def l3_prefill_layer(
     w_ffn_norm: pl.Tensor[[RANKS_DYN, D], pl.BF16],
     gate_weight: pl.Tensor[[RANKS_DYN, N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[RANKS_DYN, N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w1: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     routed_w2: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w2_scale: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
-    routed_w3: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w3: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w3_scale: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w1: pl.Tensor[[RANKS_DYN, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w1_scale: pl.Tensor[[RANKS_DYN, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
@@ -301,11 +301,11 @@ def l3_prefill_layer_cp(
     w_ffn_norm: pl.Tensor[[RANKS_DYN, D], pl.BF16],
     gate_weight: pl.Tensor[[RANKS_DYN, N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[RANKS_DYN, N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w1: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     routed_w2: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w2_scale: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
-    routed_w3: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w3: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS, PREFILL_W13_ROWS, PREFILL_W13_COLS], pl.UINT8],
     routed_w3_scale: pl.Tensor[[RANKS_DYN, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w1: pl.Tensor[[RANKS_DYN, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w1_scale: pl.Tensor[[RANKS_DYN, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
@@ -481,6 +481,7 @@ if __name__ == "__main__":
     parser.add_argument("--ep", type=int, default=EP_SIZE, choices=[2, 4, 8])
     parser.add_argument("--tokens", type=int, default=_shape_options.tokens, help="token capacity per DP group")
     parser.add_argument("--moe-tokens", type=int, default=_shape_options.moe_tokens)
+    parser.add_argument("--packed-prefill-w13", action="store_true", help="prepack routed W1/W3 for Prefill")
     parser.add_argument("--requests", type=int, default=1, help="request count per DP when query-lens is omitted")
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths, e.g. '17,15;32'")
     parser.add_argument("--start-pos", type=parse_prefill_groups, help="request prefix lengths, e.g. '127,0;256'")

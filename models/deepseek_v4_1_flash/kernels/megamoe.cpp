@@ -1703,11 +1703,21 @@ AICORE inline void load_routed_panel(uint32_t raw_address, __gm__ const uint8_t*
                                   0, n_block * 256, k_begin, cache_hint);
         return;
     }
+#if defined(MOE_PACKED_PREFILL_W13)
+    // The two weight arguments each hold half of the interleaved W13 N blocks.
+    const uint32_t blocks_per_bank = output_n / 256;
+    const bool upper_bank = n_block >= blocks_per_bank;
+    const auto* bank = upper_bank ? up : first;
+    const uint32_t bank_block = upper_bank ? n_block - blocks_per_bank : n_block;
+    load_zn_tile<BlockK, 256>(raw_address, bank, expert, input_k, output_n,
+                              0, bank_block * 256, k_begin, cache_hint);
+#else
     const uint32_t column = n_block * 128;
     load_zn_tile<BlockK, 128>(raw_address, first, expert, input_k, output_n,
                               0, column, k_begin, cache_hint);
     load_zn_tile<BlockK, 128>(raw_address, up, expert, input_k, output_n,
                               128, column, k_begin, cache_hint);
+#endif
 }
 
 template <uint32_t BlockK>
