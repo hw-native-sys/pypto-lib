@@ -56,6 +56,60 @@ ranks in both phases, and the vocabulary projection can be sharded independently
 model to propose three tokens. The target model verifies the draft and applies
 rejection sampling.
 
+### Sampling ABI
+
+Prefill and the ordinary generation head share compact sampling with a fixed
+TopK candidate width of 1,024. The sampling inputs are per request:
+
+| Tensor | Shape | Dtype |
+| --- | --- | --- |
+| `sampling_temperatures` | `[N]` | FP32 |
+| `sampling_top_ps` | `[N]` | FP32 |
+| `sampling_top_ks` | `[N]` | INT32 |
+| `sampling_seeds` | `[N]` | INT64 |
+| `sampling_positions` | `[N]` | INT32 |
+
+The caller supplies positive temperatures, top-p thresholds in (0, 1], and
+top-k limits of -1 (disabled) or positive integers. Normalize temperatures
+below 1e-5 to 1e-5 with top-p of 1 and top-k of -1 before uploading the
+controls. Seeds carry the original unsigned 64-bit values as INT64 bit
+patterns.
+
+Prefill accepts the actual request extent `N` for the sampling controls and
+sampled IDs. The caller pads the LM-head row-index list with -1 to its aligned
+capacity. Select the rank-local request capacity with `--max-requests`; the
+LM-head row capacity is rounded up to a multiple of 16.
+
+DSpark proposes three tokens per request. Its batch capacity `B` is
+configured in [`config.py`](../../../models/deepseek_v4_1_flash/config.py).
+Draft and target sampling share the per-request temperatures, top-p
+thresholds, and seeds of shape `[B]`. DSpark uses the fixed candidate width
+without an additional per-request top-k limit. The caller supplies logical
+`slot_ids` and `generations`; the device maintains current sampling positions
+in recurrent state. Markov confidence weights use BF16.
+
+The per-rank persistent MTP pool contains 65 physical slots (64 request slots
+and reserved slot 0), with three rows per slot:
+
+| Tensor | Shape | Dtype |
+| --- | --- | --- |
+| `mtp_token_ids_pool` | `[195]` | INT32 |
+| `mtp_confidence_pool` | `[195]` | FP32 |
+| `mtp_logprobs_index_pool` | `[195, 1024]` | INT32 |
+| `mtp_logprobs_pool` | `[195, 1024]` | FP32 |
+
+Logical slot `s` maps to physical slot `s+1`; zero-based proposal `j` is stored
+at row `(s+1)*3+j`. Initialize each reserved slot-0 row with token
+`vocab_size-1`, confidence 1, candidate IDs `[vocab_size-1, 1, ..., 1023]`,
+and log probabilities `[0, -inf, ...]`. Other rows hold the proposal
+tokens, confidence scores, unsorted candidate IDs, and normalized log probabilities.
+
+The distributed entry adds an `EP_SIZE` leading dimension to the per-rank
+shapes. Recompile the model and reinitialize the MTP state when migrating
+from the previous dense sampling ABI. The ordinary sampling ABI also requires
+INT64 seeds; recompile generation and prefill artifacts using the previous
+INT32 seed interface.
+
 ### Engram storage
 
 `--engram-lookup host|device` selects Host or NPU memory for Engram tables.

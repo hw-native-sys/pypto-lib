@@ -14,7 +14,6 @@ from config import BLOCK_SIZE, C2A_STORAGE_ROWS, DECODE_BATCH, DECODE_SEQ
 from config import DSPARK_QUERY_WIDTH, DSPARK_DRAFT_LAYERS, FLASH, TABLE_DYN
 from lm_head import SAMPLED_IDS_PAD
 from input_pack import VOCAB_DYN, pack_x_hc
-from sample import VOCAB
 
 
 # Dynamic shape variables.
@@ -34,8 +33,7 @@ STATE_LIMIT = 5
 STATE_ENGRAM_HISTORY_START = 6
 STATE_ENGRAM_HISTORY_WIDTH = 3
 STATE_META_WIDTH = STATE_ENGRAM_HISTORY_START + STATE_ENGRAM_HISTORY_WIDTH
-STATE_PROPOSAL_START = 16
-REJECTION_STATE_META_WIDTH = STATE_PROPOSAL_START + DSPARK_QUERY_WIDTH * VOCAB
+REJECTION_STATE_META_WIDTH = 16
 STATE_TOKEN_WIDTH = ROWS
 ROPE_HALF = FLASH.qk_rope_head_dim // 2
 TARGET_ROWS = DECODE_BATCH * ROWS
@@ -151,8 +149,8 @@ def decode_prepare(
                                 pair = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=-1)
                                 pl.write(pair, [0, 0], pl.cast(token, pl.INT32))
                                 pl.write(pair, [0, 1], pl.cast(slot, pl.INT32))
-                                start = STATE_PROPOSAL_START + (offset - 1) * VOCAB
-                                pl.write(pair, [0, 2], pl.cast(start, pl.INT32))
+                                pool_row = (slot + 1) * DSPARK_QUERY_WIDTH + offset - 1
+                                pl.write(pair, [0, 2], pl.cast(pool_row, pl.INT32))
                                 proposals[proposal_row : proposal_row + 1, :] = pair
                         if offset == 0 and owner == request:
                             drafts = pl.load(draft_ids, [request, 0], [1, 8], [1, DSPARK_QUERY_WIDTH])
