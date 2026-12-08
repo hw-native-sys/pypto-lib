@@ -113,7 +113,6 @@ def decode_layer(
     freqs_sin: pl.Tensor[[T, ROPE_HEAD_DIM], pl.BF16],
     cmp_freqs_cos: pl.Tensor[[B, HALF_ROPE], pl.FP32],
     cmp_freqs_sin: pl.Tensor[[B, HALF_ROPE], pl.FP32],
-    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     block_table: pl.Tensor[[B, ORI_TABLE_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[T], pl.INT64],
     window_swa_indices: pl.Tensor[[T, SWA_WIN], pl.INT32],
@@ -197,7 +196,6 @@ def decode_layer(
     shared_w3_scale: pl.Tensor[[MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
     shared_w2_scale: pl.Tensor[[D], pl.FP32],
-    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     recv_meta: pld.DistributedTensor[[N_RANKS, N_LOCAL], pl.INT32],
     recv_x: pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8],
     recv_aux: pld.DistributedTensor[[N_LOCAL * RECV_MAX, AUX_PAD], pl.FP32],
@@ -205,9 +203,11 @@ def decode_layer(
     data_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[T, HC_MULT, D], pl.FP32]:
+) -> None:
     hca_compress_state_block_table.bind_dynamic(1, HCA_STATE_TABLE_BLOCKS_DYN)
     csa_compress_state_block_table.bind_dynamic(1, CSA_MAIN_STATE_TABLE_BLOCKS_DYN)
     csa_inner_compress_state_block_table.bind_dynamic(1, CSA_INNER_STATE_TABLE_BLOCKS_DYN)
@@ -221,9 +221,9 @@ def decode_layer(
             hc_attn_fn, hc_attn_scale, hc_attn_base,
             attn_norm_w, wq_a, wq_b, wq_b_scale,
             wkv, gamma_cq, gamma_ckv, freqs_cos, freqs_sin,
-            kv_cache,
             swa_slot_mapping, swa_indices, swa_lens, position_ids,
             attn_sink, wo_a, wo_b, wo_b_scale,
+            kv_cache,
             x_attn,
         )
     elif layer_id % 2 == 1:
@@ -234,11 +234,12 @@ def decode_layer(
             wkv, gamma_cq, gamma_ckv, freqs_cos, freqs_sin, cmp_freqs_cos, cmp_freqs_sin,
             hca_cmp_wkv, hca_cmp_wgate, hca_cmp_ape, hca_cmp_norm_w,
             hca_compress_state, hca_compress_state_block_table,
-            kv_cache, hca_cmp_kv, hca_cmp_block_table,
+            hca_cmp_kv, hca_cmp_block_table,
             ori_slot_mapping, window_swa_indices, window_swa_lens,
             hca_cmp_slot_mapping, hca_state_slot_mapping,
             position_ids, kv_seq_lens,
             attn_sink, wo_a, wo_b, wo_b_scale,
+            kv_cache,
             x_attn,
         )
     else:
@@ -252,13 +253,14 @@ def decode_layer(
             csa_idx_wq_b, csa_idx_wq_b_scale, csa_weights_proj, csa_hadamard_idx,
             csa_inner_wkv, csa_inner_wgate, csa_inner_ape, csa_inner_norm_w,
             csa_inner_compress_state, csa_inner_compress_state_block_table,
-            kv_cache, csa_cmp_kv, csa_cmp_block_table,
+            csa_cmp_kv, csa_cmp_block_table,
             idx_kv_cache, idx_kv_scale, idx_block_table,
             ori_slot_mapping, window_swa_indices, window_swa_lens,
             csa_cmp_slot_mapping, csa_idx_slot_mapping,
             csa_state_slot_mapping, csa_inner_state_slot_mapping,
             position_ids, kv_seq_lens,
             attn_sink, wo_a, wo_b, wo_b_scale,
+            kv_cache,
             x_attn,
         )
 
@@ -276,7 +278,6 @@ def decode_layer(
         layer_id, pl.const(T, pl.INT32), my_rank, pl.const(1, pl.INT32),
     )
     clear_moe_signals(x_next, arrived, data_arrived, combine_arrived)
-    return x_next
 
 
 
@@ -297,7 +298,6 @@ def l3_decode_layer(
     freqs_sin: pl.Tensor[[N_RANKS, T, ROPE_HEAD_DIM], pl.BF16],
     cmp_freqs_cos: pl.Tensor[[N_RANKS, B, HALF_ROPE], pl.FP32],
     cmp_freqs_sin: pl.Tensor[[N_RANKS, B, HALF_ROPE], pl.FP32],
-    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     block_table: pl.Tensor[[N_RANKS, B, ORI_TABLE_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[N_RANKS, T], pl.INT64],
     window_swa_indices: pl.Tensor[[N_RANKS, T, SWA_WIN], pl.INT32],
@@ -387,6 +387,7 @@ def l3_decode_layer(
     shared_w3_scale: pl.Tensor[[N_RANKS, MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[N_RANKS, D, MOE_INTER], pl.INT8],
     shared_w2_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
+    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     x_next: pl.Out[pl.Tensor[[N_RANKS, T, HC_MULT, D], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
 ):
@@ -418,7 +419,7 @@ def l3_decode_layer(
             attn_norm_w[r], wq_a[r], wq_b[r], wq_b_scale[r],
             wkv[r], gamma_cq[r], gamma_ckv[r], freqs_cos[r], freqs_sin[r],
             cmp_freqs_cos[r], cmp_freqs_sin[r],
-            kv_cache[r], block_table[r],
+            block_table[r],
             ori_slot_mapping[r],
             window_swa_indices[r], window_swa_lens[r],
             swa_slot_mapping[r],
@@ -444,9 +445,10 @@ def l3_decode_layer(
             routed_w2[r], routed_w2_scale[r],
             shared_w1[r], shared_w1_scale[r], shared_w3[r], shared_w3_scale[r],
             shared_w2[r], shared_w2_scale[r],
-            x_next[r],
             recv_meta, recv_x, recv_aux, arrived, data_arrived,
             routed_y_buf, combine_arrived,
+            kv_cache[r],
+            x_next[r],
             layer_id, r,
             device=r,
         )
@@ -686,6 +688,13 @@ def _attention_kind_for_layer(layer_id):
     raise ValueError(f"unsupported compress ratio {ratio} for layer_id={layer_id}")
 
 
+
+def order_specs(entry, specs):
+    """Order fixture specs to match the entry parameter order."""
+    positions = {name: index for index, name in enumerate(entry.param_names)}
+    return sorted(specs, key=lambda spec: positions[spec.name])
+
+
 def build_tensor_specs(start_pos=DECODE_START_POS, layer_id=10):
     import torch
     from utils import block_table
@@ -882,7 +891,7 @@ def build_tensor_specs(start_pos=DECODE_START_POS, layer_id=10):
         TensorSpec("x_next", [N_RANKS, T, HC_MULT, D], torch.float32),
         ScalarSpec("layer_id", torch.int32, layer_id),
     ])
-    return specs
+    return order_specs(l3_decode_layer, specs)
 
 
 if __name__ == "__main__":

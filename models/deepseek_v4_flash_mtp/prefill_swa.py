@@ -130,7 +130,6 @@ def _prefill_mtp_attention_swa(
     gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     block_table: pl.Tensor[[BLOCK_TABLE_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[T], pl.INT64],
     position_ids: pl.Tensor[[T], pl.INT32],
@@ -138,6 +137,7 @@ def _prefill_mtp_attention_swa(
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
+    kv_cache: pl.InOut[pl.Tensor[[BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     x_out: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
 ):
@@ -469,7 +469,6 @@ def build_tensor_specs(
         TensorSpec("gamma_ckv", [HEAD_DIM], torch.bfloat16, init_value=init_gamma_ckv),
         TensorSpec("freqs_cos", [MAX_SEQ_LEN, ROPE_HEAD_DIM], torch.bfloat16, init_value=init_freqs_cos),
         TensorSpec("freqs_sin", [MAX_SEQ_LEN, ROPE_HEAD_DIM], torch.bfloat16, init_value=init_freqs_sin),
-        TensorSpec("kv_cache", [BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], torch.bfloat16, init_value=init_kv_cache),
         TensorSpec("block_table", [BLOCK_TABLE_BLOCKS], torch.int32, init_value=init_block_table),
         TensorSpec("ori_slot_mapping", [T], torch.int64, init_value=init_ori_slot_mapping),
         TensorSpec("position_ids", [T], torch.int32, init_value=init_position_ids),
@@ -477,6 +476,7 @@ def build_tensor_specs(
         TensorSpec("wo_a", [O_GROUPS, O_LORA, O_GROUP_IN], torch.bfloat16, init_value=lambda: pack_nz(init_wo_a().to(torch.bfloat16))),
         TensorSpec("wo_b", [O_GROUPS, D, O_LORA], torch.int8, init_value=lambda: wo_b_nz),
         TensorSpec("wo_b_scale", [D], torch.float32, init_value=lambda: wo_b_scale),
+        TensorSpec("kv_cache", [BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], torch.bfloat16, init_value=init_kv_cache),
         TensorSpec("x_out", [T, HC_MULT, D], torch.float32),
         ScalarSpec("num_tokens", torch.int32, num_tokens),
     ]
@@ -1350,7 +1350,6 @@ def prefill_cp_swa_rank(
     gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[RAW_BLOCKS_DYN, BLOCK_ROWS, 1, HEAD_DIM], pl.BF16]],
     history_slots: pl.Tensor[[TAIL_ROWS], pl.INT32],
     attn_sink: pl.Tensor[[H], pl.FP32],
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
@@ -1373,15 +1372,16 @@ def prefill_cp_swa_rank(
     hidden_tail_window: pld.DistributedTensor[[CP_TAIL_WINDOW_ROWS, D], pl.BF16],
     ready: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     consumed: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
-    x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
     cache_owner_rank_t: pl.Tensor[[1], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[RAW_BLOCKS_DYN, BLOCK_ROWS, 1, HEAD_DIM], pl.BF16]],
+    x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
     my_rank: pl.Scalar[pl.INT32],
     tail_epoch: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Standalone CP-SWA rank child. Delegates to the inline core so the
     standalone test preserves the original @pl.jit entry point."""
     completion_token = pl.create_tensor([NUM_LOCAL_TILES, 1, 8], dtype=pl.FP32)
-    result = prefill_attention_swa(
+    prefill_attention_swa(
         x_hc,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w,
         wq_a, wq_b, wq_b_scale, wkv, gamma_cq, gamma_ckv,
@@ -1413,7 +1413,6 @@ def prefill_cp_swa_rank(
     # mean), every leg's golden PASS: retiring gave 1512 / 1615 / 4332 us, not
     # retiring 1244 / 1252 / 1254 against a true kernel time of 1205-1211 us. The
     # arms do not overlap and only the second is a usable kernel number.
-    return result
 
 
 @pl.jit.host
@@ -1431,7 +1430,6 @@ def prefill_cp_swa_test(
     gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, RAW_BLOCKS_DYN, BLOCK_ROWS, 1, HEAD_DIM], pl.BF16]],
     history_slots: pl.Tensor[[CP_SIZE, TAIL_ROWS], pl.INT32],
     cache_owner_rank_t: pl.Tensor[[CP_SIZE, 1], pl.INT32],
     attn_sink: pl.Tensor[[H], pl.FP32],
@@ -1452,6 +1450,7 @@ def prefill_cp_swa_test(
     final_win_seg_src: pl.Tensor[[TAIL_ROWS], pl.INT32],
     final_win_row_src: pl.Tensor[[TAIL_ROWS], pl.INT32],
     final_slot_mapping: pl.Tensor[[TAIL_ROWS], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, RAW_BLOCKS_DYN, BLOCK_ROWS, 1, HEAD_DIM], pl.BF16]],
     x_out: pl.Out[pl.Tensor[[CP_SIZE, LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
 ):
     """Launch one CP-SWA child per rank."""
@@ -1467,7 +1466,7 @@ def prefill_cp_swa_test(
             x_hc[rank],
             hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w,
             wq_a, wq_b, wq_b_scale, wkv, gamma_cq, gamma_ckv,
-            freqs_cos, freqs_sin, kv_cache[rank], history_slots[rank],
+            freqs_cos, freqs_sin, history_slots[rank],
             attn_sink, wo_a, wo_b, wo_b_scale,
             segment_starts_t, segment_tail_positions,
             predecessor_segments[rank],
@@ -1477,7 +1476,9 @@ def prefill_cp_swa_test(
             reverse_index, owner_rank_table,
             final_win_seg_src, final_win_row_src, final_slot_mapping,
             window, ready, consumed,
-            x_out[rank], cache_owner_rank_t[rank], rank, pl.cast(0, pl.INT32),
+            cache_owner_rank_t[rank],
+            kv_cache[rank],
+            x_out[rank], rank, pl.cast(0, pl.INT32),
             device=rank,
         )
 
@@ -1543,7 +1544,6 @@ def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = No
         "freqs_cos", "freqs_sin",
     ):
         specs.append(TensorSpec(name, list(base[name].shape), base[name].dtype, init_value=base[name]))
-    specs.append(TensorSpec("kv_cache", list(cache.shape), torch.bfloat16, init_value=cache, resident="stacked"))
     history_slots = torch.full((cp_size, TAIL_ROWS), -1, dtype=torch.int32)
     for row in range(TAIL_ROWS):
         position = prefix - TAIL_ROWS + row
@@ -1578,6 +1578,7 @@ def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = No
     specs.append(TensorSpec("owner_rank_table", list(owner_rank.shape), owner_rank.dtype, init_value=owner_rank))
     for name in ("final_win_seg_src", "final_win_row_src", "final_slot_mapping"):
         specs.append(TensorSpec(name, list(meta[name].shape), meta[name].dtype, init_value=meta[name]))
+    specs.append(TensorSpec("kv_cache", list(cache.shape), torch.bfloat16, init_value=cache, resident="stacked"))
     specs.append(TensorSpec("x_out", list(x.shape), torch.float32, resident="stacked"))
     return specs, ctx
 
