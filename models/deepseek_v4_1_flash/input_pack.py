@@ -100,11 +100,9 @@ def pack_x_hc(
             token_id = pl.tensor.read(input_ids, [token_idx])
             safe_token_id = pl.max(pl.min(token_id, vocab_rows - 1), 0)
             token_row = pl.cast(safe_token_id, target_type=pl.INDEX)
-            hidden_chunk = embed_weight[token_row:token_row + 1, hidden_offset:hidden_offset + hidden_tile]
-            for hc_idx in pl.range(HC_MULT):
-                x_hc_row = token_idx * HC_MULT + hc_idx
-                x_hc_flat[
-                    x_hc_row : x_hc_row + 1,
-                    hidden_offset : hidden_offset + hidden_tile,
-                ] = hidden_chunk
+            hidden_chunk = pl.load(embed_weight, [token_row, hidden_offset], [1, hidden_tile])
+            storage = pl.create_tile([HC_MULT, hidden_tile], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+            expanded = pl.tile.col_expand(storage, hidden_chunk)
+            x_hc_row = token_idx * HC_MULT
+            pl.store(expanded, [x_hc_row, hidden_offset], x_hc_flat)
     return x_hc

@@ -47,6 +47,7 @@ QUERY_ROWS = DECODE_BATCH * DSPARK_QUERY_WIDTH
 
 # tiling
 PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
+PACK_X_HC_TILE = D if PADDED_ROWS >= 64 else D // 2 if PADDED_ROWS >= 32 else D // 4
 PREPARE_STARTS = DECODE_BATCH + 1
 REQUEST_TILE = (DECODE_BATCH + 7) // 8 * 8
 PUBLISH_META_TILE = 8
@@ -249,7 +250,7 @@ def decode_prepare(
                 element_pre_mix = pl.tile.create([1, 8], pl.FP32)
                 pl.tile.write(element_pre_mix, [0, 0], value)
                 pl.store(pl.set_validshape(element_pre_mix, 1, 1), [row, lane], pre_mix)
-    pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=512)
+    pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=PACK_X_HC_TILE)
     return x_hc, pre_mix, active_widths
 
 

@@ -96,6 +96,9 @@ MAIN_IN = DSPARK_DRAFT_LAYERS * D
 DSPARK_WINDOW = FLASH.sliding_window
 
 
+# Input packing tile.
+PACK_X_HC_TILE = D if MOE_TOKENS >= 64 else D // 2 if MOE_TOKENS >= 32 else D // 4
+
 # Context KV tiles.
 CONTEXT_KV_WIDTH = DSPARK_DRAFT_LAYERS * HEAD_DIM
 CONTEXT_DECODE_ROWS = DECODE_BATCH * C.DECODE_SEQ
@@ -725,7 +728,7 @@ def dspark_query(
             padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix,
             submitted_requests,
         )
-        pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=512)
+        pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=PACK_X_HC_TILE)
 
     batch = pl.tensor.dim(anchor_ids, 0)
     query_tokens = batch * DSPARK_QUERY_WIDTH
