@@ -73,6 +73,8 @@ MID_D_ACT_TILE = 512 if MOE_TOKENS <= 8 else 256
 
 assert RECV_MAX % RECV_TILE == 0, "RECV_MAX must be a whole number of RECV_TILE row-tiles"
 
+EXPERT_GROUP_TILE = 1
+
 
 @pl.jit.incore
 def _gate_up_python(
