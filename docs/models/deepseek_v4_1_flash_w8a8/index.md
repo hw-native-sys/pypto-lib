@@ -33,10 +33,18 @@ eight state slots per state block. The target forward entries accept a
 tap-row map and a BF16 output buffer for taps from layers 37, 38 and 39.
 Use negative tap-row indices for rows the caller does not need.
 
+For dense Prefill Engram inputs, fill `engram_lookup` and set the first
+element of `engram_inverse` to zero on each rank. For compact inputs,
+supply unique BF16 rows in `engram_unique`, set the first inverse element
+to the active token count plus one, and append the dictionary row indices
+in layer, token and hash-head order. Prefill restores the active lookup
+and zeroes its padding before the first layer.
+
 The optional K=5 DSpark path exposes separate entries for context
 publication (`l3_context`), the three draft layers (`l3_drafter`) and
 Markov sampling (`l3_markov`). The caller owns the drafter's KV cache
-and supplies its prepared weight tensors.
+and supplies its prepared weight tensors. Use a separate TP4/DP4/EP16
+single-request graph with the checkpoint's BF16 Q-A/KV format for DSpark.
 
 The executable entries use deterministic synthetic inputs. From the repository
 root, set `PYTHONPATH` and pass one allocated A3 device to each command.

@@ -27,6 +27,8 @@ D = M.hidden_size
 HC_MULT = M.hc_mult
 N_HASH_COLS = (M.engram_max_ngram_size - 1) * M.engram_n_heads  # 24
 HEAD_DIM = M.engram_head_dim  # 256
+DICT_ROWS_PER_TOKEN = 2
+ENGRAM_LAYERS = len(M.engram_layer_ids)
 ENGRAM_K = N_HASH_COLS * HEAD_DIM  # 6144 flattened lookup width
 KV_OUT = (HC_MULT + 1) * D  # 5 * 5120 = 25600
 CLAMP = 1e-6
@@ -46,6 +48,31 @@ D_TILE = 512
 ROT_TILE = 32
 ROT_M_TILE = 64
 ROT_WORKER_TILE = 24
+
+
+@pl.jit.inline(auto_scope=False)
+def restore_wave(table: pl.Tensor, inverse: pl.Tensor, lookup: pl.Tensor):
+    """Restore both Engram layers into the resident projection input, including zero padding."""
+    encoded = pl.read(inverse, [0])
+    if encoded > 0:
+        count = encoded - 1
+        capacity = pl.tensor.dim(lookup, 1)
+        flat = pl.reshape(lookup, [ENGRAM_LAYERS * capacity * N_HASH_COLS, HEAD_DIM])
+        workers = pl.min(ENGRAM_LAYERS * capacity, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prefill_engram_restore"):
+            worker = pl.tile.get_block_idx()
+            for block in pl.range(worker, ENGRAM_LAYERS * capacity, workers):
+                token = block % capacity
+                if token < count:
+                    start = ((block // capacity) * count + token) * N_HASH_COLS + 1
+                    for head in pl.range(N_HASH_COLS):
+                        row = pl.read(inverse, [start + head])
+                        value = pl.load(table, [row, 0], [1, HEAD_DIM])
+                        pl.store(value, [block * N_HASH_COLS + head, 0], flat)
+                else:
+                    zeros = pl.tile.full([N_HASH_COLS, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                    pl.store(zeros, [block * N_HASH_COLS, 0], flat)
+    return lookup
 
 
 @pl.jit.inline
@@ -322,6 +349,35 @@ def l2_prefill_engram(
     output.bind_dynamic(0, T_DYN)
     prefill_engram_from_rows(lookup, wkv_weight, weight, rotation, source, output)
     return output
+
+
+def prepare_engram_wave(hashes, capacity, read_rows):
+    """Pack layer/token/head hashes. read_rows(layer_id, row_ids) supplies BF16 embeddings."""
+    if capacity <= 0 or hashes.ndim != 3 or hashes.shape[0] != ENGRAM_LAYERS or hashes.shape[2] != N_HASH_COLS:
+        raise ValueError("Expect Engram hashes with shape [layers, active tokens, hash heads]")
+    count = hashes.shape[1]
+    if count > capacity:
+        raise ValueError("Active Engram rows exceed the Prefill capacity")
+    if not count:
+        return {"engram_inverse": torch.ones(1, dtype=torch.int32)}
+    limit = capacity * DICT_ROWS_PER_TOKEN
+    if hashes.numel() <= limit or torch.unique(hashes[0, :, 0]).numel() * 2 <= count:
+        unique, inverse, size = [], [], 0
+        for layer_ids in hashes:
+            rows, indices = torch.unique(layer_ids.flatten(), sorted=True, return_inverse=True)
+            if size + rows.numel() > limit:
+                break
+            unique.append(rows)
+            inverse.append(indices.int() + size)
+            size += rows.numel()
+        else:
+            table = torch.cat([read_rows(layer, rows) for layer, rows in zip(M.engram_layer_ids, unique, strict=True)])
+            header = torch.tensor([count + 1], dtype=torch.int32)
+            return {"engram_unique": table, "engram_inverse": torch.cat([header, *inverse])}
+    lookup = torch.zeros((ENGRAM_LAYERS, capacity, ENGRAM_K), dtype=torch.bfloat16)
+    for slot, layer in enumerate(M.engram_layer_ids):
+        lookup[slot, :count] = read_rows(layer, hashes[slot].flatten()).reshape(count, ENGRAM_K)
+    return {"engram_lookup": lookup, "engram_inverse": torch.zeros(1, dtype=torch.int32)}
 
 
 def golden_engram(tensors, *, packed_weight=False):

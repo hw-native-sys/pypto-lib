@@ -40,7 +40,10 @@ from hc import hc_post
 from hc import hc_head, hc_pre_prefill, zero_bf16_padding
 from input_pack import HIDDEN_TILE, gather_rows, pack_x_hc, prepare_compressed_lens
 from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
-from engram import ENGRAM_K, KV_OUT, prefill_engram_from_rows
+from engram import (
+    DICT_ROWS_PER_TOKEN, ENGRAM_K, HEAD_DIM as ENGRAM_WIDTH, KV_OUT, N_HASH_COLS as ENGRAM_HEADS,
+    prefill_engram_from_rows, restore_wave,
+)
 from lm_head import GROUP_LOGIT_ROWS, prefill_final_output
 from moe import moe_sublayer, prefill_ffn_restore
 from moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals
@@ -517,7 +520,9 @@ def _prefill_moe(
 @pl.jit(auto_scope=False)
 def l2_prefill_fwd(
     embedding: pl.Tensor[[CAPACITY, D], pl.BF16],
-    engram_lookup: pl.Tensor[[2, CAPACITY, ENGRAM_K], pl.BF16],
+    engram_lookup: pl.InOut[pl.Tensor[[2, CAPACITY, ENGRAM_K], pl.BF16]],
+    engram_unique: pl.Tensor[[CAPACITY * DICT_ROWS_PER_TOKEN, ENGRAM_WIDTH], pl.BF16],
+    engram_inverse: pl.Tensor[[1 + 2 * CAPACITY * ENGRAM_HEADS], pl.INT32],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT], pl.BF16, pl.NZ],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
     engram_rotation: pl.Tensor[[D // 32, 32, 32], pl.FP32],
@@ -641,6 +646,7 @@ def l2_prefill_fwd(
     compressed_cos = pl.create_tensor([CAPACITY, 32], dtype=pl.FP32)
     compressed_sin = pl.create_tensor([CAPACITY, 32], dtype=pl.FP32)
     encoder_count = pl.read(counts, [0])
+    restore_wave(engram_unique, engram_inverse, engram_lookup)
     decoder_count = pl.read(counts, [1])
     logical_cache_rows = (pl.tensor.dim(c1a_index_block_table, 1) + 1) * 2 * 128
     encoder_shared = _shared_prefill_prefix(query_start_loc[0], logical_cache_rows)
@@ -894,7 +900,9 @@ def l2_prefill_fwd(
 @pl.jit.host
 def l3_prefill_fwd(
     embedding: pl.Tensor[[RANKS, CAPACITY, D], pl.BF16],
-    engram_lookup: pl.Tensor[[RANKS, 2, CAPACITY, ENGRAM_K], pl.BF16],
+    engram_lookup: pl.InOut[pl.Tensor[[RANKS, 2, CAPACITY, ENGRAM_K], pl.BF16]],
+    engram_unique: pl.Tensor[[RANKS, CAPACITY * DICT_ROWS_PER_TOKEN, ENGRAM_WIDTH], pl.BF16],
+    engram_inverse: pl.Tensor[[RANKS, 1 + 2 * CAPACITY * ENGRAM_HEADS], pl.INT32],
     engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, KV_OUT], pl.BF16, pl.NZ],
     engram_weight: pl.Tensor[[RANKS, 2, HC_MULT, D], pl.FP32],
     engram_rotation: pl.Tensor[[RANKS, D // 32, 32, 32], pl.FP32],
@@ -1079,7 +1087,8 @@ def l3_prefill_fwd(
         head_logits_done = pld.window(head_logits_done_buffer, [TP_SIZE, 1], dtype=pl.INT32)
         if execute_layers != 0:
             l2_prefill_fwd(
-                embedding[rank], engram_lookup[rank], engram_wkv[rank], engram_weight[rank], engram_rotation[rank],
+                embedding[rank], engram_lookup[rank], engram_unique[rank], engram_inverse[rank],
+                engram_wkv[rank], engram_weight[rank], engram_rotation[rank],
                 embedding_ids[rank], initial_pre[rank], identity_rows[rank],
                 hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], attn_norm_weight[rank],
                 wq_a[rank], wq_a_scale[rank], q_norm_weight[rank], wq_b[rank],
