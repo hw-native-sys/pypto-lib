@@ -190,7 +190,7 @@ def decode_cp_hca_projection_allgather_step(
         )
     group_out, _readback_tid = pl.spmd_submit(
         self.cp_hca_projection_allgather_readback,  # noqa: F821 - materialized by @pl.jit
-        group_out, pl.no_dep(gather_window), pl.no_dep(gather_signal),
+        group_out, gather_window, gather_signal,
         group_base, tp_rank, group_rows, full_rows,
         core_num=READBACK_WORKERS, deps=[_payload_wait_tid],
     )

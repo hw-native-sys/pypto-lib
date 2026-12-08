@@ -805,7 +805,7 @@ def _prefill_moe_reverse_exchange(
         # Groups write disjoint rows. Counts follow the previous wave, and notification joins every put.
         _, reverse_put_tid = pl.spmd_submit(
             self.prefill_moe_combine_y_put,  # noqa: F821 - materialized by @pl.jit
-            reverse_send_counts, recv_expert_counts, expert_counts, pl.no_dep(reverse_target),
+            reverse_send_counts, recv_expert_counts, expert_counts, reverse_target,
             expert_y, expert_group, my_rank,
             core_num=workers, deps=[expert_group_tid, counts_tid],
         )

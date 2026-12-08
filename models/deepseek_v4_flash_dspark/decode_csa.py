@@ -613,7 +613,7 @@ def _decode_csa(
             attention_local_flat,
             attention_window, attention_signal,
             group_base, tp_rank, local_t,
-            publish_tid, ATTENTION_PUBLISH_WORKERS,
+            publish_tid, publish_tid, ATTENTION_PUBLISH_WORKERS,
         )
 
         attention_local_groups = pl.reshape(attention_local_flat, [LOCAL_O_GROUPS, GROUP_T_PAD, O_GROUP_IN])

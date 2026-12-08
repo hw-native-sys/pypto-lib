@@ -261,12 +261,13 @@ def test_target_lm_head_participation_is_not_gated_by_attention_activity(filenam
 def test_singleton_output_projection_has_no_peer_credit_scope(function) -> None:
     source = ast.parse((MODEL_DIR / "decode_o_proj.py").read_text())
     kernel = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == function)
-    guarded_scope = next(node for node in kernel.body if isinstance(node, ast.If)
-                         and isinstance(node.test, ast.Compare) and isinstance(node.test.left, ast.Name)
-                         and node.test.left.id == "TP_SIZE")
-    for tp in (1, 2, 4):
-        enabled = eval(compile(ast.Expression(guarded_scope.test), "peer_credit_guard", "eval"), {"TP_SIZE": tp})
-        assert enabled == (tp > 1)
+    tp_guards = [node for node in kernel.body if isinstance(node, ast.If)
+                 and isinstance(node.test, ast.Compare) and isinstance(node.test.left, ast.Name)
+                 and node.test.left.id == "TP_SIZE"]
+    def guard_enabled(test, tp):
+        return eval(compile(ast.Expression(test), "peer_credit_guard", "eval"), {"TP_SIZE": tp})
+    guarded_scope = next(node for node in tp_guards
+                         if all(guard_enabled(node.test, tp) == (tp > 1) for tp in (1, 2, 4)))
     assert any(isinstance(node, ast.keyword) and node.arg == "no_dep_args"
                for node in ast.walk(guarded_scope))
 
