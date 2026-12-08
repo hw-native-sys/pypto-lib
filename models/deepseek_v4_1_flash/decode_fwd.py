@@ -67,7 +67,7 @@ from engram import (
     build_random_engram_ids, engram, zero_engram_window_sources,
 )
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
-from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, use_packed_decode_weights, workspace_layout, specialize_megamoe
+from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout
 from decode_moe import (
     BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
 )
@@ -108,9 +108,6 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
-megamoe = specialize_megamoe(
-    N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, prepared_input=True,
-)
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
 N_LAYERS = M.num_hidden_layers
 C2A_SOURCE_COUNT = 3
@@ -429,7 +426,7 @@ def decode_encoder(
                     moe_indices, ffn_input, moe_weights, moe_output,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
                     ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                    moe_workspace, local_moe_tokens,
+                    moe_workspace, local_moe_tokens, prepared_input=True,
                 )
     return token_rope_cos, token_rope_sin
 
@@ -697,7 +694,7 @@ def decode_decoder(
                     moe_indices, ffn_input, moe_weights, moe_output,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
                     ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                    moe_workspace, local_moe_tokens,
+                    moe_workspace, local_moe_tokens, prepared_input=True,
                 )
     if has_local_work:
         hc_post(previous, moe_residual, moe_post, moe_mix, x_hc, D // 2, None, 0)

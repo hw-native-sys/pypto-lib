@@ -28,7 +28,7 @@ from decode_metadata import (
     STATE_TOKEN_WIDTH, STATE_VALID,
 )
 from rmsnorm import rms_norm
-from mega_moe import FP4_PANEL_ROWS, use_packed_decode_weights, workspace_layout, specialize_megamoe
+from mega_moe import FP4_PANEL_ROWS, megamoe, use_packed_decode_weights, workspace_layout
 from expert_routed import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
 )
@@ -124,9 +124,6 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
-draft_megamoe = specialize_megamoe(
-    N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, prepared_input=True,
-)
 
 
 @pl.jit.inline
@@ -861,7 +858,7 @@ def dspark_query(
                 )
             else:
                 mega_mhc(
-                    moe_output, moe_residual, moe_pre, moe_post, moe_mix,
+                    moe_output[:query_tokens, :], moe_residual, moe_pre, moe_post, moe_mix,
                     hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer],
                     attn_norm_weight[weight_layer], attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                 )
@@ -887,7 +884,7 @@ def dspark_query(
             if layer == DSPARK_DRAFT_LAYERS - 1:
                 next_pre = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT, 1])
             mega_mhc_moe(
-                attention_output, layer_residual, attn_pre, attn_post, attn_mix,
+                attention_output[:query_tokens, :], layer_residual, attn_pre, attn_post, attn_mix,
                 hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer], ffn_norm_weight[weight_layer],
                 moe_residual, next_pre, moe_post, moe_mix,
                 ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
@@ -906,11 +903,11 @@ def dspark_query(
                 ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
                 N_LOCAL_EXPERTS, TOPK,
             )
-            draft_megamoe(
+            megamoe(
                 moe_indices, ffn_input, moe_weights, moe_output,
                 layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
                 layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
-                moe_workspace, query_tokens,
+                moe_workspace, query_tokens, prepared_input=True,
             )
     if query_tokens > 0:
         hc_post(moe_output, moe_residual, moe_post, moe_mix, x_hc, D // 2, None, 0)
