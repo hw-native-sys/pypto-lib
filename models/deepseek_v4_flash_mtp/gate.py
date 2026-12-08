@@ -73,7 +73,7 @@ def make_gate(token_tile_rows=GATE_M_TILE, hidden_tile_cols=GATE_D_TILE, norm_ro
         x_norm_scale: pl.Out[pl.Tensor[[GATE_T_DYN, 1], pl.FP32]],
         indices: pl.Out[pl.Tensor[[GATE_T_DYN, TOPK], pl.INT32]],
         weights: pl.Out[pl.Tensor[[GATE_T_DYN, TOPK], pl.FP32]],
-    ):
+    ) -> None:
         x_mixed.bind_dynamic(0, GATE_T_DYN)
         input_ids.bind_dynamic(0, GATE_T_DYN)
         x_norm_i8.bind_dynamic(0, GATE_T_DYN)
@@ -300,7 +300,6 @@ def make_gate(token_tile_rows=GATE_M_TILE, hidden_tile_cols=GATE_D_TILE, norm_ro
         # The @pl.inline parser requires inline call expressions to have a return
         # value. weights is convenient because it's already pl.Out and reads as
         # the same SSA name on the caller side.
-        return weights
 
 
     return _gate
