@@ -184,6 +184,7 @@ def expert_routed_test(
     routed_w2: pl.Tensor[[N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8, pl.NZ],
     routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS, D], pl.FP32],
     recv_y: pl.Out[pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX, D], pl.BF16]],
+    offload: pl.constexpr = False,
 ):
     recv_y_flat = pl.reshape(recv_y, [N_LOCAL_EXPERTS * RECV_MAX, D])
     for local_e in pl.parallel(N_LOCAL_EXPERTS):
@@ -195,52 +196,26 @@ def expert_routed_test(
             flat_tile_row = local_e * RECV_MAX + tile_row
             with pl.scope():
                 recv_y_tile = pl.create_tensor([RECV_TILE, D], dtype=pl.BF16)
-                expert_routed_tile(
-                    recv_x, recv_scale_dq, recv_weights,
-                    routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-                    recv_y_tile,
-                    local_e, tile_row, valid_rows, False, True,
-                )
-                recv_y_flat[flat_tile_row : flat_tile_row + RECV_TILE, :] = recv_y_tile
-    return recv_y
-
-
-@pl.jit(auto_scope=False)
-def expert_routed_slot_test(
-    recv_x: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX, D], pl.INT8],
-    recv_scale_dq: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
-    recv_weights: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
-    recv_expert_count: pl.Tensor[[N_LOCAL_EXPERTS, 1], pl.INT32],
-    routed_w1: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
-    routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER], pl.FP32],
-    routed_w3: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
-    routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER], pl.FP32],
-    routed_w2: pl.Tensor[[N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8, pl.NZ],
-    routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS, D], pl.FP32],
-    recv_y: pl.Out[pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX, D], pl.BF16]],
-):
-    recv_y_flat = pl.reshape(recv_y, [N_LOCAL_EXPERTS * RECV_MAX, D])
-    for local_e in pl.parallel(N_LOCAL_EXPERTS):
-        n_rows = pl.cast(pl.read(recv_expert_count, [local_e, 0]), pl.INDEX)
-        n_tiles = (n_rows + RECV_TILE - 1) // RECV_TILE
-        w1 = pl.slice(routed_w1, [1, MOE_INTER, D], [local_e, 0, 0])
-        s1 = pl.slice(routed_w1_scale, [1, MOE_INTER], [local_e, 0])
-        w3 = pl.slice(routed_w3, [1, MOE_INTER, D], [local_e, 0, 0])
-        s3 = pl.slice(routed_w3_scale, [1, MOE_INTER], [local_e, 0])
-        w2 = pl.slice(routed_w2, [1, D, MOE_INTER], [local_e, 0, 0])
-        s2 = pl.slice(routed_w2_scale, [1, D], [local_e, 0])
-        for tile in pl.parallel(n_tiles):
-            tile_row = tile * RECV_TILE
-            valid_rows = pl.min(RECV_TILE, n_rows - tile_row)
-            flat_tile_row = local_e * RECV_MAX + tile_row
-            with pl.scope():
-                recv_y_tile = pl.create_tensor([RECV_TILE, D], dtype=pl.BF16)
-                expert_routed_tile(
-                    recv_x, recv_scale_dq, recv_weights,
-                    w1, s1, w3, s3, w2, s2,
-                    recv_y_tile,
-                    local_e, tile_row, valid_rows, True, False,
-                )
+                if offload:
+                    w1 = pl.slice(routed_w1, [1, MOE_INTER, D], [local_e, 0, 0])
+                    s1 = pl.slice(routed_w1_scale, [1, MOE_INTER], [local_e, 0])
+                    w3 = pl.slice(routed_w3, [1, MOE_INTER, D], [local_e, 0, 0])
+                    s3 = pl.slice(routed_w3_scale, [1, MOE_INTER], [local_e, 0])
+                    w2 = pl.slice(routed_w2, [1, D, MOE_INTER], [local_e, 0, 0])
+                    s2 = pl.slice(routed_w2_scale, [1, D], [local_e, 0])
+                    expert_routed_tile(
+                        recv_x, recv_scale_dq, recv_weights,
+                        w1, s1, w3, s3, w2, s2,
+                        recv_y_tile,
+                        local_e, tile_row, valid_rows, True, False,
+                    )
+                else:
+                    expert_routed_tile(
+                        recv_x, recv_scale_dq, recv_weights,
+                        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                        recv_y_tile,
+                        local_e, tile_row, valid_rows, False, True,
+                    )
                 recv_y_flat[flat_tile_row : flat_tile_row + RECV_TILE, :] = recv_y_tile
     return recv_y
 
@@ -416,7 +391,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     result = run(
-        fn=expert_routed_slot_test if args.offload else expert_routed_test,
+        fn=expert_routed_test.specialize(offload=True) if args.offload else expert_routed_test,
         specs=build_tensor_specs(),
         golden_fn=golden_expert_routed,
         config=dict(
