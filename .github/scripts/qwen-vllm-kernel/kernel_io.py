@@ -9,6 +9,12 @@
 """Stable Kernel metadata staging and capture replay observation."""
 
 
+def validate_active_batch(num_reqs, *, batch, async_scheduling, capture):
+    """Reject unsupported partial execution before staging or model submission."""
+    if (async_scheduling or capture) and num_reqs not in (0, batch):
+        raise ValueError("Kernel async or capture cannot continue a partial active batch")
+
+
 def stage_inputs(values, input_ids, metadata):
     """Copy active decode metadata and initialize the uncovered page-table suffix."""
     batch = values["seq_lens"].shape[0]

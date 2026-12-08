@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--prepared", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("eager", "capture"), required=True)
+    parser.add_argument("--async-scheduling", action="store_true")
     args = parser.parse_args()
     # Native prefill keeps the validated vendor stack; only decode is replaced.
     packages = {
@@ -66,13 +67,17 @@ def main():
         max_num_batched_tokens=4096,
         enable_prefix_caching=False,
         enable_chunked_prefill=False,
-        async_scheduling=False,
+        async_scheduling=args.async_scheduling,
         block_size=128,
         num_gpu_blocks_override=SMOKE_CACHE_PAGES,
         worker_cls="qwen_kernel_worker.CaptureWorker" if capture else "qwen_kernel_worker.KernelWorker",
         compilation_config=compilation,
         additional_config={
-            "kernel": {"runtime": args.runtime, "cache": str(args.prepared.resolve() / "jit-cache")},
+            "kernel": {
+                "runtime": args.runtime,
+                "cache": str(args.prepared.resolve() / "jit-cache"),
+                f"experimental_async_{args.mode}": args.async_scheduling,
+            },
             "ascend_compilation_config": {"enable_npugraph_ex": False},
         },
     )
@@ -81,32 +86,36 @@ def main():
     cleanup = None
     try:
         sampling = SamplingParams(temperature=0, max_tokens=len(EXPECTED), ignore_eos=True)
-        llm.sleep(level=0, mode="keep")
-        llm.enqueue([{"prompt_token_ids": PROMPT} for _ in range(BATCH)], sampling, use_tqdm=False)
-        llm.wake_up(tags=["scheduling"])
-        results = llm.wait_for_completion(use_tqdm=False)
-        outputs = [list(result.outputs[0].token_ids) for result in results]
-        (stats,) = llm.collective_rpc("kernel_stats")
-        if stats["device_id"] != int(os.environ["TASK_DEVICE"]):
-            raise RuntimeError(f"worker did not use the allocated physical device: {stats}")
-        if outputs != [EXPECTED] * BATCH:
-            raise RuntimeError(f"Qwen token mismatch: expected {EXPECTED}, got {outputs}")
-        if stats["native_prefills"] != BATCH:
-            raise RuntimeError(f"expected {BATCH} native prefilled requests, got {stats}")
-        steps = len(EXPECTED) - 1
-        if stats["failed"] or stats["steps"] != steps or stats["audited_steps"] != steps:
-            raise RuntimeError(f"expected {steps} successful audited decode steps, got {stats}")
-        # Each short request uses one KV page per layer for both K and V.
-        if stats["audited_address_ranges"] != steps * BATCH * LAYERS * 2:
-            raise RuntimeError(f"incomplete per-layer device address audit: {stats}")
-        if capture and (stats["captures"], stats["replays"], stats["record_only_verified"]) != (
-            1,
-            steps,
-            True,
-        ):
-            raise RuntimeError(
-                f"expected one recording after eager warmup and {steps} actual replays, got {stats}"
-            )
+        cohorts = 2 if args.async_scheduling else 1
+        cohort_outputs = []
+        for cohort in range(cohorts):
+            llm.sleep(level=0, mode="keep")
+            llm.enqueue([{"prompt_token_ids": PROMPT} for _ in range(BATCH)], sampling, use_tqdm=False)
+            llm.wake_up(tags=["scheduling"])
+            results = llm.wait_for_completion(use_tqdm=False)
+            outputs = [list(result.outputs[0].token_ids) for result in results]
+            (stats,) = llm.collective_rpc("kernel_stats")
+            if stats["device_id"] != int(os.environ["TASK_DEVICE"]):
+                raise RuntimeError(f"worker did not use the allocated physical device: {stats}")
+            if outputs != [EXPECTED] * BATCH:
+                raise RuntimeError(f"Qwen token mismatch: expected {EXPECTED}, got {outputs}")
+            if stats["native_prefills"] != BATCH * (cohort + 1):
+                raise RuntimeError(f"expected {BATCH * (cohort + 1)} native prefilled requests, got {stats}")
+            steps = (len(EXPECTED) - 1) * (cohort + 1)
+            if stats["failed"] or stats["steps"] != steps or stats["audited_steps"] != steps:
+                raise RuntimeError(f"expected {steps} successful audited decode steps, got {stats}")
+            # Each short request uses one KV page per layer for both K and V.
+            if stats["audited_address_ranges"] != steps * BATCH * LAYERS * 2:
+                raise RuntimeError(f"incomplete per-layer device address audit: {stats}")
+            if capture and (stats["captures"], stats["replays"], stats["record_only_verified"]) != (
+                1,
+                steps,
+                True,
+            ):
+                raise RuntimeError(
+                    f"expected one recording after eager warmup and {steps} actual replays, got {stats}"
+                )
+            cohort_outputs.append(outputs)
     finally:
         try:
             if not engine.resources.engine_dead:
@@ -119,10 +128,13 @@ def main():
         raise RuntimeError(f"missing capture teardown receipt: {cleanup}")
     result = {
         "mode": args.mode,
+        "async_scheduling": args.async_scheduling,
         "runtime": args.runtime,
         "dispatch": "pypto.torch",
         "artifact_metadata_sha256": metadata_sha256,
-        "requests": BATCH,
+        "requests": BATCH * cohorts,
+        "cohorts": cohorts,
+        "cohort_tokens": cohort_outputs,
         "input_tokens_per_request": len(PROMPT),
         "output_tokens_per_request": len(EXPECTED),
         "tokens": outputs,

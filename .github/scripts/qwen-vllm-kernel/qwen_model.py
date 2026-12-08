@@ -56,9 +56,18 @@ def validate_config(config, *, capture):
     if config.cache_config.enable_prefix_caching or config.kv_transfer_config is not None:
         raise ValueError("Kernel smoke requires private local KV pages")
     scheduler = config.scheduler_config
-    if scheduler.enable_chunked_prefill or scheduler.async_scheduling or scheduler.max_num_seqs != BATCH:
-        raise ValueError("Kernel smoke requires synchronous, unchunked B16 requests")
     kernel = (config.additional_config or {}).get("kernel", {})
+    mode = "capture" if capture else "eager"
+    for candidate in ("eager", "capture"):
+        opt_in = kernel.get(f"experimental_async_{candidate}", False)
+        if type(opt_in) is not bool:
+            raise ValueError("Kernel async opt-in must be a boolean")
+        if opt_in and (candidate != mode or not scheduler.async_scheduling):
+            raise ValueError(f"Experimental {candidate} async requires {candidate} and async scheduling")
+    if scheduler.async_scheduling and not kernel.get(f"experimental_async_{mode}", False):
+        raise ValueError(f"Kernel {mode} async requires explicit experimental opt-in")
+    if scheduler.enable_chunked_prefill or scheduler.max_num_seqs != BATCH:
+        raise ValueError("Kernel smoke requires unchunked B16 requests")
     if kernel.get("runtime") not in ("tmr", "hbg") or not kernel.get("cache"):
         raise ValueError("Kernel smoke requires its runtime and prepared PyPTO cache")
 
