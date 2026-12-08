@@ -454,6 +454,54 @@ def validate_rotation(
     return output
 
 
+WAVE_ROWS = 16
+
+
+@pl.jit
+def _validate_restore_wave(
+    table: pl.Tensor[[WAVE_ROWS * DICT_ROWS_PER_TOKEN, HEAD_DIM], pl.BF16],
+    inverse: pl.Tensor[[1 + ENGRAM_LAYERS * WAVE_ROWS * N_HASH_COLS], pl.INT32],
+    lookup: pl.InOut[pl.Tensor[[ENGRAM_LAYERS, WAVE_ROWS, ENGRAM_K], pl.BF16]],
+):
+    return restore_wave(table, inverse, lookup)
+
+
+def validate_restore_wave(config, compile_only):
+    from golden import TensorSpec, run
+
+    def read_rows(layer, ids):
+        return (3 * ids[:, None] + layer + torch.arange(HEAD_DIM)).bfloat16()
+
+    for mode, count in (("compact", 11), ("dense", 11), ("empty", 0)):
+        hashes = torch.arange(ENGRAM_LAYERS * count * N_HASH_COLS).reshape(ENGRAM_LAYERS, count, N_HASH_COLS)
+        if mode == "compact":
+            hashes %= 4
+        wave = prepare_engram_wave(hashes, WAVE_ROWS, read_rows)
+        expected = torch.zeros(ENGRAM_LAYERS, WAVE_ROWS, ENGRAM_K, dtype=torch.bfloat16)
+        for slot, layer in enumerate(M.engram_layer_ids):
+            expected[slot, :count] = read_rows(layer, hashes[slot].flatten()).reshape(count, ENGRAM_K)
+        table = torch.zeros(WAVE_ROWS * DICT_ROWS_PER_TOKEN, HEAD_DIM, dtype=torch.bfloat16)
+        if "engram_unique" in wave:
+            table[:len(wave["engram_unique"])] = wave["engram_unique"]
+        inverse = torch.zeros(1 + ENGRAM_LAYERS * WAVE_ROWS * N_HASH_COLS, dtype=torch.int32)
+        indices = wave["engram_inverse"]
+        inverse[:len(indices)] = indices
+        if indices[0].item() != (0 if mode == "dense" else count + 1):
+            raise ValueError(f"Unexpected {mode} wave marker")
+        lookup = wave.get("engram_lookup", torch.full_like(expected, -43))
+        specs = [TensorSpec(name, list(value.shape), value.dtype, init_value=value)
+                 for name, value in (("table", table), ("inverse", inverse), ("lookup", lookup))]
+
+        def golden_wave(tensors):
+            tensors["lookup"].copy_(expected)
+
+        result = run(_validate_restore_wave, specs, golden_fn=golden_wave, config=config, compile_only=compile_only,
+                     rtol=0, atol=0)
+        if not result.passed:
+            raise RuntimeError(result.error)
+        yield dict(case=mode, passed=True, work_dir=str(result.work_dir))
+
+
 if __name__ == "__main__":
     import argparse
     import json
@@ -468,7 +516,7 @@ if __name__ == "__main__":
     parser.add_argument("--sim", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--compile-only", action="store_true")
-    parser.add_argument("--mode", choices=["rotation", "full", "all"], default="all")
+    parser.add_argument("--mode", choices=["wave", "rotation", "full", "all"], default="all")
     parser.add_argument("--tokens", type=int, choices=[1, 2, 33, 8192], default=33)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -484,7 +532,7 @@ if __name__ == "__main__":
         reference = torch.einsum("thbi,boi->thbo", value, tensors["rotation"].double())
         tensors["output"].copy_(reference.reshape(16, HC_MULT, D))
 
-    records = []
+    records = list(validate_restore_wave(config, args.compile_only)) if args.mode in ("wave", "all") else []
     if args.mode in ("rotation", "all"):
         source = torch.randn(16, HC_MULT, D, generator=generator)
         specs = [

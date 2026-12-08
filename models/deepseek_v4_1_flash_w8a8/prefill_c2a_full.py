@@ -39,7 +39,7 @@ from prefill_indexer import model_prefill_indexer, publish_c2a_index_key
 from qkv_proj_rope import ROPE_ROWS_DYN, kv_proj_rope, materialize_rope_rows, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm_tiled
 from sparse_attention import (
-    PACKED_KEY_TILE, attend_packed_with_directory, prefill_directory_storage, prefill_publish_window,
+    PACKED_KEY_TILE, attend_packed, prefill_directory_storage, prefill_publish_window,
 )
 
 # model config
@@ -178,7 +178,7 @@ def prefill_c2a_full_attention(
 
     attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     cache_published = pl.system.task_dummy(deps=[select_tid, state_tid, window_publish_tid, compressed_publish_tid])
-    attended = attend_packed_with_directory(
+    attended = attend_packed(
         query, window_indices, window_cache, window_cache_scale, topk_indices,
         compressed_cache, compressed_cache_scale, attn_sink, attended, num_tokens, cache_published,
         key_tile=PACKED_KEY_TILE, token_tile=128, shared_prefix=shared_prefix,

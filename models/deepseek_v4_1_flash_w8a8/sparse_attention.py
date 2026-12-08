@@ -2809,7 +2809,7 @@ def reuse_prefill_kv(cache_rows: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INT32])
 
 
 @pl.jit.inline(auto_scope=False)
-def attend_packed_with_directory(
+def attend_packed(
     query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
     window: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM], pl.UINT8],
@@ -2824,8 +2824,8 @@ def attend_packed_with_directory(
     key_tile: pl.constexpr,
     token_tile: pl.constexpr,
     page_storage: pl.Tensor[[PLAN_WORDS], pl.INT32],
-    refresh_pages: pl.Scalar[pl.INT32] = 2,
-    shared_prefix: pl.Scalar[pl.INT32] = -1,
+    refresh_pages: pl.Scalar[pl.INT32],
+    shared_prefix: pl.Scalar[pl.INT32],
 ):
     marker = pl.create_tensor([1, 16], dtype=pl.FP32)
     with pl.spmd(1, name_hint="sparse_query_ready", deps=[source_ready]) as ready:
@@ -2886,30 +2886,6 @@ def attend_packed_with_directory(
 
 
 @pl.jit.inline(auto_scope=False)
-def attend_packed(
-    query: pl.Tensor,
-    window_indices: pl.Tensor,
-    window: pl.Tensor,
-    window_scale: pl.Tensor,
-    compressed_indices: pl.Tensor,
-    compressed: pl.Tensor,
-    compressed_scale: pl.Tensor,
-    sink: pl.Tensor,
-    output: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    source_ready: pl.Scalar[pl.TASK_ID],
-    key_tile: pl.constexpr,
-    token_tile: pl.constexpr,
-    shared_prefix: pl.Scalar[pl.INT32] = -1,
-):
-    storage = prefill_directory_storage(num_tokens, pl.tensor.dim(window, 0), pl.tensor.dim(compressed, 0))
-    return attend_packed_with_directory(
-        query, window_indices, window, window_scale, compressed_indices, compressed, compressed_scale,
-        sink, output, num_tokens, source_ready, key_tile, token_tile, storage, 2, shared_prefix,
-    )
-
-
-@pl.jit.inline(auto_scope=False)
 def attend_bf16(
     query: pl.Tensor[[T_DYN, BF16_HEADS, HEAD_DIM], pl.FP32],
     window: pl.Tensor[[BF16_PAGES_W, 128, HEAD_DIM], pl.FP32],
@@ -2953,9 +2929,10 @@ def l2_sparse_attention(
 ):
     rows = pl.tensor.dim(query, 0)
     source_ready = pl.system.task_dummy(deps=[])
+    storage = prefill_directory_storage(rows, pl.tensor.dim(window, 0), pl.tensor.dim(compressed, 0))
     output = attend_packed(
         query, window_indices, window, window_scale, compressed_indices,
-        compressed, compressed_scale, sink, output, rows, source_ready, KEY_TILE, TOKEN_TILE, -1,
+        compressed, compressed_scale, sink, output, rows, source_ready, KEY_TILE, TOKEN_TILE, storage, 2, -1,
     )
     return output
 
@@ -3600,7 +3577,11 @@ if __name__ == "__main__":
                 parser.error("--rows must match the saved fixture")
             row_cases = [fixture_rows]
         records = []
-        for rows in row_cases:
+        cases = [(rows, False) for rows in row_cases]
+        if fixture is None and args.rows is None and args.mode in ("all", "both", "packed"):
+            shared_rows = (PREFILL_KV_WORKSPACE_ROWS + PREFILL_REUSE_ROWS_PER_QUERY - 1) // PREFILL_REUSE_ROWS_PER_QUERY
+            cases.append((shared_rows, True))
+        for rows, selected_pages in cases:
             if fixture is None:
                 torch.manual_seed(4102026)
                 query = (torch.randn(rows, LOCAL_H, HEAD_DIM) * 0.7).bfloat16()
@@ -3629,6 +3610,8 @@ if __name__ == "__main__":
             modes = ["packed", "bf16"] if args.mode in ("both", "all") else [args.mode]
             if args.mode == "all":
                 modes.append("c2a")
+            if selected_pages:
+                modes = ["packed"]
             for mode in modes:
                 reference_mode = "packed" if mode == "c2a" else mode
                 if fixture is None:
@@ -3649,6 +3632,18 @@ if __name__ == "__main__":
                 if reference_mode == "packed":
                     inputs = dict(query=query.flatten(1), window_indices=window_indices, window=wp.view(torch.uint8), window_scale=ws,
                                   compressed_indices=compressed_indices, compressed=cp, compressed_scale=cs, sink=sink)
+                    if selected_pages:
+                        # Relocate the fourth compressed page into the next bank of a sparse physical arena.
+                        for name in ("compressed", "compressed_scale"):
+                            pages = inputs[name]
+                            arena = pages.new_zeros((DIRECTORY_WIDTH + 1, *pages.shape[1:]))
+                            arena[:3] = pages[:3]
+                            arena[-1] = pages[3]
+                            inputs[name] = arena
+                        inputs["compressed_indices"] = torch.where(
+                            compressed_indices >= 3 * PAGE_ROWS,
+                            compressed_indices + (DIRECTORY_WIDTH - 3) * PAGE_ROWS, compressed_indices,
+                        )
                     reference = expected.flatten(1)
                     result_dtype = torch.bfloat16
                     entry = l2_c2a_attention if mode == "c2a" else l2_sparse_attention

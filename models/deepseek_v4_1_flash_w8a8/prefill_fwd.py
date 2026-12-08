@@ -94,6 +94,24 @@ def _hidden_slot(
     return slot * capacity
 
 
+@pl.jit.inline
+def _capture_layer_tap(hidden: pl.Tensor, rows: pl.Tensor, target: pl.Tensor, layer: pl.Scalar[pl.INDEX]):
+    if layer >= 37 and layer <= 39:
+        capture_tap(hidden, rows, target, layer - 37)
+    return target
+
+
+@pl.jit
+def _validate_layer_taps(
+    hidden: pl.Tensor[[3, 4, HC_MULT, D], pl.FP32],
+    rows: pl.Tensor[[2], pl.INT32],
+    target: pl.InOut[pl.Tensor[[2, TAP_WIDTH], pl.BF16]],
+):
+    for slot in pl.range(3):
+        _capture_layer_tap(hidden[slot], rows, target, slot + 37)
+    return target
+
+
 @pl.jit
 def _validate_decoder_replay(
     slots: pl.InOut[pl.Tensor[[48, 32], pl.FP32]],
@@ -245,14 +263,9 @@ def prefill_attention(
         prefill_tp_output_all_reduce(
             attention_partial, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, owner_rows=False,
         )
-    elif mode == 3:
+    elif mode == 3 or mode == 4:
         prefill_c1a_reindex_attention(
-            x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, index_cache, index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, use_candidates=False, scatter_output=False, shared_prefix=shared_prefix,
-            page_storage=page_storage, refresh_pages=refresh_pages,
-        )
-    elif mode == 4:
-        prefill_c1a_reindex_attention(
-            x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, index_cache, index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, scatter_output=False, use_candidates=True, shared_prefix=shared_prefix,
+            x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, index_cache, index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, use_candidates=(mode == 4), scatter_output=False, shared_prefix=shared_prefix,
             page_storage=page_storage, refresh_pages=refresh_pages,
         )
     elif mode == 5:
@@ -703,8 +716,7 @@ def l2_prefill_fwd(
         current_slot = _hidden_slot(layer, first_layer, layer, CAPACITY)
         next_slot = _hidden_slot(layer + 1, first_layer, layer, CAPACITY)
         hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [current_slot, 0, 0])
-        if layer >= 37 and layer <= 39:
-            capture_tap(hidden, tap_row_indices, target_hidden, layer - 37)
+        _capture_layer_tap(hidden, tap_row_indices, target_hidden, layer)
         delayed_pre = pl.slice(pre_pair, [CAPACITY, HC_MULT], [current_slot, 0])
         next_hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [next_slot, 0, 0])
         next_pre = pl.slice(pre_pair, [CAPACITY, HC_MULT], [next_slot, 0])
@@ -1034,7 +1046,10 @@ def l3_prefill_fwd(
     reset_persistent_windows=False; signals are retired at forward completion.
     After request completion, release pages and reset the request slot in all C2A sources before
     assigning them to another request; failed calls require cache restoration
-    or reset before retry. Engram consumes host lookup rows; vision and DSpark have no inputs here.
+    or reset before retry. Engram consumes host lookup rows. When tap capture
+    is enabled, the caller owns the BF16 ``target_hidden`` buffer and supplies
+    ``tap_row_indices``. Prefill writes layers 37 through 39 to the selected
+    rows. A negative source index leaves that output row untouched.
     """
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
@@ -1129,3 +1144,21 @@ if __name__ == "__main__":
     args = parser.parse_args()
     validate_decoder_replay(args.device, sim=args.execution_mode)
     validate_window_publish(args)
+
+    import torch
+    from golden import TensorSpec, run
+
+    hidden = torch.randint(-64, 65, (3, 4, HC_MULT, D), generator=torch.Generator().manual_seed(38)).float()
+    rows = torch.tensor([2, -1], dtype=torch.int32)
+    target = torch.full((2, TAP_WIDTH), -71.0, dtype=torch.bfloat16)
+
+    def golden_taps(tensors):
+        tensors["target"][0].copy_(hidden[:, 2].mean(dim=1).flatten().bfloat16())
+
+    result = run(_validate_layer_taps, [
+        TensorSpec(name, list(value.shape), value.dtype, init_value=value)
+        for name, value in (("hidden", hidden), ("rows", rows), ("target", target))
+    ], golden_fn=golden_taps, rtol=0, atol=0,
+        config=dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device))
+    if not result.passed:
+        raise SystemExit(result.error or 1)

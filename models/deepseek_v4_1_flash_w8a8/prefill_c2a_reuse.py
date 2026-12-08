@@ -26,7 +26,7 @@ from prefill_cp_allgather import prefill_sp_input_allgather
 from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm_tiled
 from sparse_attention import (
-    PACKED_KEY_TILE, attend_packed_with_directory, prefill_directory_storage, prefill_publish_window,
+    PACKED_KEY_TILE, attend_packed, prefill_directory_storage, prefill_publish_window,
 )
 
 
@@ -113,7 +113,7 @@ def prefill_c2a_reuse_attention(
     window_publish_tid = prefill_publish_window(window_kv, window_slots, window_cache, window_cache_scale, num_tokens, cache_ready)
 
     attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    attended = attend_packed_with_directory(
+    attended = attend_packed(
         query, window_indices, window_cache, window_cache_scale, compressed_indices,
         compressed_cache, compressed_cache_scale, attn_sink, attended, num_tokens, window_publish_tid,
         key_tile=PACKED_KEY_TILE, token_tile=128, shared_prefix=shared_prefix,

@@ -27,7 +27,7 @@ from prefill_cp_allgather import prefill_sp_input_allgather
 from prefill_indexer import clear_inactive_index_pool, model_prefill_indexer, publish_c1a_index_key
 from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm, rms_norm_tiled
-from sparse_attention import KEY_TILE, TOKEN_TILE, attend_packed, prefill_publish_window
+from sparse_attention import KEY_TILE, TOKEN_TILE, attend_packed, prefill_directory_storage, prefill_publish_window
 
 
 CASE_DEFAULT = 'multi_1k'
@@ -167,12 +167,15 @@ def prefill_c1a_full_attention(
         window_ready = prefill_publish_window(window_kv, window_slots, window_cache, window_cache_scale, num_tokens, source_ready)
 
         attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+        storage = prefill_directory_storage(
+            num_tokens, pl.tensor.dim(window_cache, 0), pl.tensor.dim(compressed_cache, 0),
+        )
         attend_packed(
             query,
             window_indices, window_cache, window_cache_scale,
             topk_indices, compressed_cache, compressed_cache_scale,
             attn_sink, attended,
-            num_tokens, window_ready, KEY_TILE, TOKEN_TILE, shared_prefix=-1,
+            num_tokens, window_ready, KEY_TILE, TOKEN_TILE, storage, 2, -1,
         )
         o_proj(
             attended, wo_a, wo_b, rope_cos, rope_sin, partial, num_tokens,

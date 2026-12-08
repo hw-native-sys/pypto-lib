@@ -39,10 +39,14 @@ Prefill and tap-enabled Decode skip rows with negative tap-row indices.
 For long contexts, use `utils.sliding_page_table(history_table, slots,
 chunk_capacity)` to get the window block table and its per-slot stride.
 Pass the returned table to `utils.window_metadata` and keep each request
-in the same slot across Prefill and Decode. Size the window cache for
-`slots_per_dp * stride + 1` pages. Size the compressed history pool with
+in the same slot across Prefill and Decode. When `sliding_page_table` remaps
+physical pages, size the window cache for `slots_per_dp * stride + 1` pages.
+If the history table has at most 128 columns, returned page IDs remain
+physical IDs. Allocate at least one more page than the largest returned ID,
+including any sentinel ID.
+Size the compressed history pool with
 `utils.history_pool_size(history_pages, slots_per_dp, budget) + 1`.
-Both totals include the sentinel page. Compressed and Indexer tables
+Reserve the sentinel page in both pools. Compressed and Indexer tables
 continue to address the full history.
 
 To prepare Engram lookup rows, use `engram_token_windows` with the
@@ -68,7 +72,10 @@ Markov sampling (`l3_markov`). The caller owns the drafter's KV cache
 and supplies its prepared weight tensors. Use a separate TP4/DP4/EP16
 single-request graph with the checkpoint's BF16 Q-A/KV format for DSpark.
 Use `utils.draft_metadata` to build the drafter inputs and `utils.accept`
-to select the verified prefix and the next token.
+to select the verified prefix and the next token. After acceptance, publish
+target taps for committed rows through `l3_context`, starting at the old
+anchor position, and wait for publication before the next `l3_drafter` call.
+Do not publish taps for draft rows that were not committed.
 
 The executable entries use deterministic synthetic inputs. From the repository
 root, set `PYTHONPATH` and pass one allocated A3 device to each command.
@@ -81,8 +88,11 @@ python "$model/decode_fwd.py" -p a2a3 -d "$TASK_DEVICE"
 python "$model/lm_head.py" -p a2a3 -d "$TASK_DEVICE"
 ```
 
-Prefill checks hidden-row replay and two successive packed cache updates.
-Decode compares cache write slots and visible history across a page boundary.
+Prefill checks hidden-row replay, tap capture and two successive packed cache updates.
+Decode checks cache addressing and TP1 output selection. With sixteen allocated
+devices, pass their comma-separated IDs to `decode_fwd.py -d` and use
+`--drafter` for the synthetic five-row TP4 case, or `--golden-data DIR`
+to replay a four-request TP1 Decode capture in the golden harness format.
 The LM head checks greedy sampling against Torch, including ties across
 vocabulary chunks. To validate the full distributed LM head, pass all 16
 allocated device IDs as a comma-separated list to `lm_head.py -d`.

@@ -498,6 +498,9 @@ VALIDATION_ROWS = 64
 
 
 def make_gate_validation(n_experts=N_EXPERTS, top_k=TOPK):
+    if not 1 <= top_k <= min(n_experts, TOPK_PAD):
+        raise ValueError(f"top_k must be between 1 and {min(n_experts, TOPK_PAD)}, got {top_k}")
+
     @pl.jit
     def l2_gate(
         source: pl.Tensor[[VALIDATION_ROWS, D], pl.BF16],

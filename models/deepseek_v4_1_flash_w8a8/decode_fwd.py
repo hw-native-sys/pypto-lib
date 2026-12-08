@@ -14,13 +14,32 @@ import argparse
 import pypto.language as pl
 import pypto.language.distributed as pld
 
+import config as C
+
+if __name__ == "__main__":
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Validate Decode page rows and the TP1 output dispatch.")
+    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
+    parser.add_argument("-d", "--device", default="0", help="one device, or the sixteen allocated EP ranks")
+    parser.add_argument("--sim", action="store_true")
+    parser.add_argument("--drafter", action="store_true", help="run the five-row TP4 drafter on sixteen devices")
+    parser.add_argument("--golden-data", type=Path, help="replay a four-request TP1 Decode golden capture")
+    args = parser.parse_args()
+    devices = [int(device) for device in args.device.split(",")]
+    if args.drafter and args.golden_data:
+        parser.error("choose a drafter case or a Decode capture")
+    distributed = args.drafter or args.golden_data is not None
+    if len(devices) != (C.EP_SIZE if distributed else 1) or len(set(devices)) != len(devices):
+        parser.error("use one device for local checks or sixteen distinct devices for the composed graph")
+    C.configure(tp=4 if args.drafter else 1, input_dtype="BF16" if args.drafter else "I8", decode_capacity=16)
+
 from config import (
     CAPTURE_DECODE_TAPS, PACKED_ROUTED_WEIGHTS, ROUTED_DOWN_K, ROUTED_DOWN_N, ROUTED_LAYOUT, ROUTED_UP_K,
     ROUTED_UP_N, SWA_LAYER_COUNT, TP_SIZE,
 )
-import config as C
 from dspark_context import TAP_ROWS_DYN, TAP_WIDTH, capture_tap
-from lm_head import prefill_final_output
+from lm_head import _clear_output, local_final_output
 from o_proj import ATTN_PARTIAL_WIDTH
 DECODE_CAPACITY = C.DECODE_CAPACITY
 MOE_TOKENS = min(64, DECODE_CAPACITY)
@@ -108,6 +127,23 @@ def _moe_source_mask(moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32]):
         elif PACKED_ROUTED_WEIGHTS:
             all_two_rows = all_two_rows * pl.cast(prefix == 2 * TP_SIZE, pl.INDEX)
     return mask, (TP_SIZE == 1 and source_count == 4 and max_prefix == 1), all_two_rows
+
+
+@pl.jit.inline(auto_scope=False)
+def _try_single_row_output(
+    hidden: pl.Tensor, pre_mix: pl.Tensor, norm: pl.Tensor, weight: pl.Tensor, rows: pl.Tensor,
+    logits: pl.Tensor, sampled_ids: pl.Tensor, rank: pl.Scalar[pl.INT32], counts: pl.Tensor,
+):
+    source_mask, single_row_b4, _ = _moe_source_mask(counts)
+    if single_row_b4:
+        bits = source_mask
+        for _rank in pl.range(rank):
+            bits = bits // 2
+        if bits % 2 != 0:
+            local_final_output(hidden, pre_mix, norm, weight, rows, logits, sampled_ids)
+        else:
+            _clear_output(logits, sampled_ids)
+    return single_row_b4
 
 
 @pl.jit.inline(auto_scope=False)
@@ -770,16 +806,9 @@ def l2_decode_fwd(
     retire_prefill_signals(result, output_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     retire_prefill_signals(result, ffn_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     if TP_SIZE == 1:
-        source_mask, single_row_b4 = _moe_source_mask(moe_num_tokens)
-        if single_row_b4:
-            # The owner has the entire vocabulary. Clear outputs on idle ranks.
-            prefill_final_output(
-                result, encoder_pre_mix, final_norm_weight, lm_head_weight,
-                logit_row_indices, logits, sampled_ids,
-                hidden_window, hidden_done, logits_window, logits_done,
-                rank, pl.cast(0, pl.INT32), pl.cast(source_mask, pl.INT32),
-            )
-        else:
+        handled = _try_single_row_output(result, encoder_pre_mix, final_norm_weight, lm_head_weight,
+                                         logit_row_indices, logits, sampled_ids, rank, moe_num_tokens)
+        if not handled:
             final_output(
                 result, encoder_pre_mix, final_norm_weight, lm_head_weight,
                 logit_row_indices, logits, sampled_ids,
@@ -1535,15 +1564,111 @@ def _validate_paged_rows(
     return single_paged_rows(positions, full_table, half_table, 2, win_slot, win_indices, full_slot, half_slot)
 
 
+@pl.jit
+def _validate_single_row_output(
+    hidden: pl.Tensor[[DECODE_CAPACITY, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[DECODE_CAPACITY, HC_MULT], pl.FP32],
+    norm: pl.Tensor[[D], pl.BF16], weight: pl.Tensor[[VOCAB, D], pl.BF16],
+    rows: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32], counts: pl.Tensor[[EP_SIZE], pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+    logits: pl.InOut[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.InOut[pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+):
+    _try_single_row_output(hidden, pre_mix, norm, weight, rows, logits, sampled_ids, rank, counts)
+    return logits, sampled_ids
+
+
+def validate_single_row_output(device, sim):
+    import torch
+    from golden import ScalarSpec, TensorSpec, run
+    from rmsnorm import golden_rms_norm_tiled
+
+    hidden = torch.zeros(DECODE_CAPACITY, HC_MULT, D)
+    hidden[0, 2, 17] = 3
+    mix = torch.zeros(DECODE_CAPACITY, HC_MULT)
+    mix[:, 2] = 1
+    norm = torch.ones(D, dtype=torch.bfloat16)
+    weight = torch.zeros(VOCAB, D, dtype=torch.bfloat16)
+    weight[257, 17] = 1
+    rows = torch.full((MAX_LOGIT_ROWS,), -1, dtype=torch.int32)
+    rows[0] = 0
+    counts = torch.zeros(EP_SIZE, dtype=torch.int32)
+    counts[[0, 2, 7, 13]] = 1
+    scores = golden_rms_norm_tiled(hidden[:, 2].bfloat16(), norm)
+    for rank, active in ((7, True), (8, False), (0, None)):
+        if active is None:
+            counts.fill_(2)
+        def golden(tensors):
+            if active is None:
+                # The two-rows-per-rank case must leave this B4-only dispatch untouched.
+                return
+            tensors["logits"].zero_()
+            tensors["sampled_ids"].zero_()
+            if active:
+                tensors["logits"][0, 257] = scores[0, 17]
+                tensors["sampled_ids"][0, 0] = 257
+
+        inputs = dict(hidden=hidden, pre_mix=mix, norm=norm, weight=weight, rows=rows, counts=counts)
+        specs = [TensorSpec(name, value.shape, value.dtype, init_value=value) for name, value in inputs.items()]
+        specs += [ScalarSpec("rank", torch.int32, rank),
+                  TensorSpec("logits", [MAX_LOGIT_ROWS, VOCAB], torch.float32, init_value=-13),
+                  TensorSpec("sampled_ids", [MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], torch.int32, init_value=-7)]
+        result = run(_validate_single_row_output, specs, golden_fn=golden, atol=0, rtol=0,
+                     config=dict(backend_type="a2a3", execution_mode=sim, device_id=device))
+        if not result.passed:
+            raise RuntimeError(result.error)
+
+
+def validate_decode_capture(directory, devices, *, sim=False):
+    """Replay all 40 layers on a saved B4/TP1 input and compare the resulting state, logits and IDs."""
+    import inspect
+    import torch
+    from golden import TensorSpec, run
+    from pypto.ir import DistributedConfig
+
+    def read(subdir, name, **kwargs):
+        return torch.load(directory / subdir / f"{name}.pt", weights_only=True, mmap=True, **kwargs)
+
+    counts = read("in", "moe_num_tokens")
+    if (counts.shape != (EP_SIZE,) or not torch.equal(counts, read("in", "attention_num_tokens"))
+            or counts.count_nonzero().item() != 4 or not torch.all((counts == 0) | (counts == 1))):
+        raise ValueError("Expected four TP1 ranks with one Decode row apiece")
+    for name in ("logits", "sampled_ids"):
+        if not (directory / "out" / f"{name}.pt").is_file():
+            raise ValueError(f"The capture must include reference {name}")
+
+    specs = []
+    for name in inspect.signature(l3_decode_fwd._func).parameters:
+        if name == "execute_layers":
+            continue
+        side = "in" if (directory / "in" / f"{name}.pt").is_file() else "out"
+        tensor = read(side, name, map_location="meta")
+        specs.append(TensorSpec(name, list(tensor.shape), tensor.dtype))
+    def exact_ids(actual, expected, **kwargs):
+        return torch.equal(actual, expected), "sampled token IDs"
+
+    from pypto.runtime import RunConfig
+
+    program = l3_decode_fwd.lower(execute_layers=1, config=RunConfig(platform="a2a3"))
+    result = run(program, specs, golden_data=str(directory), rtol=0.01, atol=0.003,
+                 compare_fn={"sampled_ids": exact_ids},
+                 config=dict(backend_type="a2a3", execution_mode=sim,
+                             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0)))
+    if not result.passed:
+        raise RuntimeError(result.error)
+
+
 if __name__ == "__main__":
     import torch
     from golden import TensorSpec, run
 
-    parser = argparse.ArgumentParser(description="Validate Decode cache rows across a page boundary.")
-    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
-    parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--sim", action="store_true")
-    args = parser.parse_args()
+    if args.drafter:
+        from dspark_drafter import validate_drafter
+        validate_drafter(devices, sim=args.sim)
+        raise SystemExit(0)
+    if args.golden_data:
+        validate_decode_capture(args.golden_data, devices, sim=args.sim)
+        raise SystemExit(0)
     positions = torch.full((DECODE_CAPACITY,), -1, dtype=torch.int32)
     positions[:6] = torch.tensor([0, 1, 126, 127, 128, 129])
     full = torch.tensor([[3, 1]], dtype=torch.int32)
@@ -1570,6 +1695,8 @@ if __name__ == "__main__":
                   TensorSpec("full_slot", [DECODE_CAPACITY], torch.int64),
                   TensorSpec("half_slot", [DECODE_CAPACITY], torch.int64)])
     result = run(_validate_paged_rows, specs, golden_fn=golden_rows, rtol=0, atol=0,
-                 config=dict(backend_type=args.platform, execution_mode=args.sim, device_id=args.device))
+                 config=dict(backend_type=args.platform, execution_mode=args.sim, device_id=devices[0]))
     if not result.passed:
         raise SystemExit(result.error or 1)
+
+    validate_single_row_output(devices[0], args.sim)

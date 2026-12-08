@@ -15,7 +15,7 @@ import pypto.language.distributed as pld
 import torch
 
 from config import PACKED_ROUTED_WEIGHTS, PREFILL_MAX_TOKENS, SP_T_DYN, T_DYN, TP_SIZE, FLASH as M
-from gemm import gemm_bf16_native, prefill_bf16_native
+from gemm import PREFILL_BF16_K_SUBTILE, make_gemm_bf16_native
 from hc import hc_post_collapse, hc_post_collapse_tile, hc_post_token_tile
 from qkv_proj_rope import _rotate_rope, golden_rope_interleave as rope_interleave, make_pipelined_rope
 
@@ -64,14 +64,16 @@ def _combine_reference_panels(
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     columns: pl.constexpr,
-    workers: pl.constexpr,
+    worker_cap: pl.constexpr,
 ):
     """Reproduce the four BF16 attention partials and their TP4 FP32 addition order."""
     tokens = pl.tensor.dim(output, 0)
     rows = pl.reshape(partials, [REFERENCE_TP * tokens, D])
+    panel_count = num_tokens * (D // columns)
+    workers = pl.max(1, pl.min(pl.min(panel_count, worker_cap), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="combine_reference_partials"):
         worker = pl.tile.get_block_idx()
-        for panel in pl.range(worker, num_tokens * (D // columns), workers):
+        for panel in pl.range(worker, panel_count, workers):
             row = panel // (D // columns)
             col = panel % (D // columns) * columns
             total = pl.tile.full([1, columns], dtype=pl.FP32, value=0.0)
@@ -318,6 +320,11 @@ def project_two_row_reference_reduce(
 
 
 def make_native_project_output(*, prefill, b1_rotated):
+    project_a = make_gemm_bf16_native(k_subtile=0, weight_k=O_GROUP_IN, weight_n=O_LORA)
+    project_b = make_gemm_bf16_native(k_subtile=0, weight_k=LOCAL_O_WIDTH, weight_n=D)
+    prefill_a = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=O_GROUP_IN, weight_n=O_LORA)
+    prefill_b = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=LOCAL_O_WIDTH, weight_n=D)
+
     @pl.jit.inline(auto_scope=False)
     def reference_part(
         projected: pl.Tensor,
@@ -328,19 +335,19 @@ def make_native_project_output(*, prefill, b1_rotated):
         dest: pl.constexpr,
     ):
         if not prefill and num_tokens == 1:
-            gemm_bf16_native(projected, wo_b, out, num_tokens,
+            project_b(projected, wo_b, out, num_tokens,
                              REFERENCE_O_WIDTH, D, DECODE_B1_O_B_N_TILE, K_TILE, 24, "ref_o_b_b1",
                              offset, dest, 16, stages=2, weight_offset=offset)
         elif prefill and num_tokens >= PREFILL_O_M_TILE:
-            prefill_bf16_native(projected, wo_b, out, num_tokens,
+            prefill_b(projected, wo_b, out, num_tokens,
                                 REFERENCE_O_WIDTH, D, PREFILL_O_N_TILE, K_TILE, 24, "ref_o_b",
                                 offset, dest, PREFILL_O_M_TILE, stages=2, weight_offset=offset)
         elif num_tokens >= 64:
-            gemm_bf16_native(projected, wo_b, out, num_tokens,
+            project_b(projected, wo_b, out, num_tokens,
                              REFERENCE_O_WIDTH, D, 256, K_TILE, 24, "ref_o_b",
                              offset, dest, 64, stages=1, weight_offset=offset)
         else:
-            gemm_bf16_native(projected, wo_b, out, num_tokens,
+            project_b(projected, wo_b, out, num_tokens,
                              REFERENCE_O_WIDTH, D, O_B_N_TILE, K_TILE, 24, "ref_o_b",
                              offset, dest, 16, stages=1, weight_offset=offset)
         return out
@@ -388,25 +395,25 @@ def make_native_project_output(*, prefill, b1_rotated):
                 source_col = pl.cast(group * O_GROUP_IN, pl.INT32)
                 output_col = pl.cast(group * O_LORA, pl.INT32)
                 if prefill and num_tokens >= PREFILL_O_M_TILE:
-                    prefill_bf16_native(
+                    prefill_a(
                         rotated, wo_a[group], projected, num_tokens,
                         O_GROUP_IN, O_LORA, PREFILL_O_N_TILE, K_TILE, 24, "proj_o_a",
                         source_col, output_col, PREFILL_O_M_TILE, stages=2, weight_offset=0,
                     )
                 elif not prefill and num_tokens == 1:
-                    gemm_bf16_native(
+                    project_a(
                         rotated, wo_a[group], projected, num_tokens,
                         O_GROUP_IN, O_LORA, O_A_N_TILE, DECODE_B1_O_A_K_TILE, 24, "proj_o_a",
                         source_col, output_col, 16, stages=2, weight_offset=0,
                     )
                 elif num_tokens >= 64:
-                    gemm_bf16_native(
+                    project_a(
                         rotated, wo_a[group], projected, num_tokens,
                         O_GROUP_IN, O_LORA, 256, K_TILE, 24, "proj_o_a",
                         source_col, output_col, 64, stages=1, weight_offset=0,
                     )
                 else:
-                    gemm_bf16_native(
+                    project_a(
                         rotated, wo_a[group], projected, num_tokens,
                         O_GROUP_IN, O_LORA, O_A_N_TILE, K_TILE, 24, "proj_o_a",
                         source_col, output_col, 16, stages=1, weight_offset=0,
@@ -428,23 +435,23 @@ def make_native_project_output(*, prefill, b1_rotated):
             reference_part(projected, wo_b, output, num_tokens, 0, 0)
             reference_part(projected, wo_b, output, num_tokens, 2048, D)
         elif not prefill and num_tokens == 1:
-            gemm_bf16_native(
+            project_b(
                 projected, wo_b, output, num_tokens,
                 LOCAL_O_WIDTH, D, DECODE_B1_O_B_N_TILE, K_TILE, 24, "proj_o_b_b1",
                 0, 0, 16, stages=2, weight_offset=0,
             )
         elif prefill and num_tokens >= PREFILL_O_M_TILE:
-            prefill_bf16_native(
+            prefill_b(
                 projected, wo_b, output, num_tokens,
                 LOCAL_O_WIDTH, D, PREFILL_O_N_TILE, K_TILE, 24, "proj_o_b", 0, 0, PREFILL_O_M_TILE, stages=2, weight_offset=0,
             )
         elif num_tokens >= 64:
-            gemm_bf16_native(
+            project_b(
                 projected, wo_b, output, num_tokens,
                 LOCAL_O_WIDTH, D, 256, K_TILE, 24, "proj_o_b", 0, 0, 64, stages=1, weight_offset=0,
             )
         else:
-            gemm_bf16_native(
+            project_b(
                 projected, wo_b, output, num_tokens,
                 LOCAL_O_WIDTH, D, O_B_N_TILE, K_TILE, 24, "proj_o_b",
                 0, 0, 16, stages=1, weight_offset=0,

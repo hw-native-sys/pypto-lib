@@ -430,3 +430,90 @@ def l3_drafter(
                 device=rank,
             )
     return logits, sampled_ids, draft_hidden
+
+
+def validate_drafter(devices, *, sim=False):
+    """Dispatch all EP peers with five rows on the first TP group."""
+    import inspect
+
+    import torch
+    from golden import ScalarSpec, TensorSpec, run
+    from pypto.ir import DistributedConfig
+    from hc import golden_hc_collapse, golden_hc_post, golden_mhc_mixes
+    from rmsnorm import golden_rms_norm_tiled
+
+    rows = S.query_rows
+    counts = torch.zeros(EP_SIZE, dtype=torch.int32)
+    counts[:TP_SIZE] = rows
+    row_ids = torch.full((EP_SIZE, MAX_LOGIT_ROWS), -1, dtype=torch.int32)
+    row_ids[0, :rows] = torch.arange(rows)
+    source = torch.zeros(EP_SIZE, CAPACITY, HC_MULT, D)
+    # Each query has a distinct channel and stream. The rotary, attention and
+    # expert weights are zero so the final output is the six residual mixes.
+    for row in range(rows):
+        source[:TP_SIZE, row, row % HC_MULT, row] = row + 1
+    base = torch.zeros(N_LAYERS, MIX_HC)
+    base[:, :HC_MULT] = torch.linspace(-3, 3, HC_MULT)
+    base[:, 2 * HC_MULT:] = 8 * torch.eye(HC_MULT).roll(1, dims=0).flatten()
+    base = base.flatten().expand(EP_SIZE, -1).contiguous()
+    values = dict(x_hc=source, attention_num_tokens=counts, moe_num_tokens=counts, logit_row_indices=row_ids,
+                  hc_attn_base=base, hc_ffn_base=base, final_norm_weight=1, window_slots=-1, window_indices=-1)
+
+    def head():
+        shards = torch.zeros(EP_SIZE, VOCAB_PER_TP, D, dtype=torch.bfloat16)
+        for row in range(rows):
+            shards[row % TP_SIZE::TP_SIZE, row + 1, row] = 1
+        return shards
+
+    values["lm_head_weight"] = head
+    dtypes = {pl.INT32: torch.int32, pl.INT8: torch.int8, pl.INT64: torch.int64,
+              pl.FP32: torch.float32, pl.BF16: torch.bfloat16}
+    specs = []
+    for name, param in inspect.signature(l3_drafter._func).parameters.items():
+        if name == "execute_layers":
+            specs.append(ScalarSpec(name, torch.int32, 1, compile_runtime=True))
+            continue
+        annotation = param.annotation
+        shape = list(annotation.shape)
+        if name in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shared_w13", "shared_w2"):
+            ranks, matrices, k, n = shape
+            block = 16 if annotation.dtype == pl.BF16 else 32
+            shape = [ranks * matrices, n // block, k // 16, 16, block]
+        specs.append(TensorSpec(name, shape, dtypes[annotation.dtype], init_value=values.get(name, 0)))
+
+    def golden(tensors):
+        hidden = source[0, :rows].clone()
+        zero = torch.zeros(rows, D)
+        for layer in range(N_LAYERS):
+            for phase in ("attn", "ffn"):
+                weights = tensors[f"hc_{phase}_fn"][0].reshape(N_LAYERS, MIX_HC, HC_DIM)[layer]
+                scale = tensors[f"hc_{phase}_scale"][0].reshape(N_LAYERS, 3)[layer]
+                bias = tensors[f"hc_{phase}_base"][0].reshape(N_LAYERS, MIX_HC)[layer]
+                pre, post, mix = golden_mhc_mixes(hidden, weights, scale, bias)
+                hidden = golden_hc_post(zero, hidden, post, mix)
+        collapsed = golden_hc_collapse(hidden, pre).bfloat16()
+        tensors["x_hc"][:TP_SIZE, :rows] = hidden
+        tensors["pre_mix"][:TP_SIZE, :rows] = pre
+        tensors["draft_hidden"][:TP_SIZE, :rows] = collapsed
+        normalized = golden_rms_norm_tiled(collapsed, tensors["final_norm_weight"][0])
+        tensors["logits"].zero_()
+        for row in range(rows):
+            token = (row % TP_SIZE) * VOCAB_PER_TP + row + 1
+            tensors["logits"][0, :rows, token] = normalized[:, row].float()
+        tensors["sampled_ids"].zero_()
+        tensors["sampled_ids"][:, :, 0] = tensors["logits"].argmax(-1).int()
+
+    def active_rows(actual, expected, **kwargs):
+        actual, expected = actual[:TP_SIZE, :rows], expected[:TP_SIZE, :rows]
+        return torch.allclose(actual.float(), expected.float(), atol=1e-4, rtol=0.01), "active drafter rows"
+
+    def exact_ids(actual, expected, **kwargs):
+        return torch.equal(actual, expected), "sampled token IDs"
+
+    comparisons = {name: active_rows for name in ("x_hc", "pre_mix", "draft_hidden")}
+    comparisons["sampled_ids"] = exact_ids
+    result = run(l3_drafter, specs, golden_fn=golden, rtol=0.01, atol=1e-4, compare_fn=comparisons,
+                 config=dict(backend_type="a2a3", execution_mode=sim,
+                             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0)))
+    if not result.passed:
+        raise RuntimeError(result.error)

@@ -34,7 +34,9 @@ from quant import (
     quantize_mxfp8_cache, quantize_projection_activation,
 )
 from rmsnorm import EPS, rms_norm
-from sparse_attention import KEY_TILE, LOCAL_H, TOKEN_TILE, attend_packed, golden_paged_sparse_attention
+from sparse_attention import (
+    KEY_TILE, LOCAL_H, TOKEN_TILE, attend_packed, golden_paged_sparse_attention, prefill_directory_storage,
+)
 
 INDEX_POOL_SCORE_DYN = pl.dynamic("A3_INDEX_POOL_SCORE_DYN")
 
@@ -4486,7 +4488,7 @@ def l2_prefill_indexer_validation(
     valid_keys = pl.create_tensor([pool_tokens, compact_pages * 128], dtype=pl.FP32)
     compact_ready = _compact_pool_cache(
         cache, cache_scale, table, request_ids, lengths, pool_ids, pool_counts,
-        compact, valid_keys, compact_table, compact_requests, compact_lengths, num_tokens, pool_ready,
+        compact, valid_keys, compact_table, compact_requests, compact_lengths, num_tokens, pool_ready, skewed=False,
     )
     rescored = _prefill_index_scores(
         query, raw_weights, compact, compact_table,
@@ -4816,9 +4818,10 @@ def check_indexer(
         if active > 0:
             live = pl.cast(pl.min(active, pl.tensor.dim(x, 0)), pl.INT32)
             indices_ready = selected[0]
+            storage = prefill_directory_storage(live, pl.tensor.dim(window, 0), pl.tensor.dim(compressed, 0))
             attend_packed(
                 attn_q, wi, window, ws, indices, compressed, cs, sink, attended,
-                live, indices_ready, KEY_TILE, TOKEN_TILE, 0,
+                live, indices_ready, KEY_TILE, TOKEN_TILE, storage, 2, 0,
             )
     return ids, counts, indices, attended
 

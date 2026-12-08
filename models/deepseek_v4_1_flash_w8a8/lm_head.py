@@ -39,7 +39,7 @@ from pypto.ir import DistributedConfig
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from config import EP_SIZE, SUPPORTED_TP_SIZES, DP_SIZE as CONFIG_DP_SIZE, FLASH as M, TP_SIZE as CONFIG_TP_SIZE
+from config import EP_SIZE, SUPPORTED_TP_SIZES, FLASH as M, TP_SIZE as CONFIG_TP_SIZE
 import config as C
 from hc import golden_hc_collapse, hc_head, hc_head_at_rows
 from rmsnorm import golden_rms_norm_tiled, rms_norm_tiled
@@ -69,9 +69,13 @@ def _parse_int_argv(name, default=None):
     return default
 
 
-TP_SIZE: int = _parse_int_argv("--tp") or _TP_DEFAULT
+TP_SIZE: int = _parse_int_argv("--tp", _TP_DEFAULT)
+if TP_SIZE not in _TP_CHOICES:
+    raise ValueError(f"Unsupported TP size {TP_SIZE}")
 # DP groups built by the l3_lm_head fixture; the kernel carries no DP extent.
-DP_SIZE: int = _parse_int_argv("--dp") or CONFIG_DP_SIZE
+DP_SIZE: int = _parse_int_argv("--dp", EP_SIZE // TP_SIZE)
+if DP_SIZE != EP_SIZE // TP_SIZE:
+    raise ValueError(f"DP_SIZE must equal EP_SIZE // TP_SIZE ({EP_SIZE // TP_SIZE}), got {DP_SIZE}")
 WORLD_SIZE = TP_SIZE * DP_SIZE
 VOCAB_PER_TP = VOCAB // TP_SIZE
 
@@ -602,6 +606,36 @@ def _prepare_output_rows(
 
 
 @pl.jit.inline(auto_scope=False)
+def local_final_output(
+    x_hc: pl.Tensor, pre_mix: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
+    logit_rows: pl.Tensor, logits: pl.Tensor, sampled_ids: pl.Tensor,
+):
+    # The only vocabulary shard is local. Project directly into the caller's logits.
+    normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
+    _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
+    _project_vocab(normalized, lm_head_weight, logits)
+    greedy_sample(logits, sampled_ids)
+    return logits, sampled_ids
+
+
+@pl.jit.inline(auto_scope=False)
+def _clear_output(logits: pl.Tensor, sampled_ids: pl.Tensor):
+    # Disabled rows have zero logits and greedy ID 0, including after a live dispatch.
+    tiles = MAX_LOGIT_ROWS * VOCAB // LOGITS_COMM_TILE
+    flat = pl.reshape(logits, [tiles, LOGITS_COMM_TILE])
+    workers = pl.min(tiles, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_empty_logits"):
+        worker = pl.tile.get_block_idx()
+        zeros = pl.tile.full([1, LOGITS_COMM_TILE], dtype=pl.FP32, value=0.0)
+        for tile in pl.range(worker, tiles, workers):
+            pl.store(zeros, [tile, 0], flat)
+        if worker == 0:
+            pl.store(pl.tile.full([MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0),
+                     [0, 0], sampled_ids)
+    return logits, sampled_ids
+
+
+@pl.jit.inline(auto_scope=False)
 def prefill_final_output(
     x_hc: pl.Tensor, pre_mix: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
     logit_rows: pl.Tensor, logits: pl.Tensor, sampled_ids: pl.Tensor,
@@ -615,11 +649,7 @@ def prefill_final_output(
         group_bits = group_bits // 2
     if group_bits % 2 != 0:
         if TP_SIZE == 1:
-            # The only vocabulary shard is local. Project directly into the caller's logits.
-            normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
-            _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
-            _project_vocab(normalized, lm_head_weight, logits)
-            greedy_sample(logits, sampled_ids)
+            local_final_output(x_hc, pre_mix, final_norm_weight, lm_head_weight, logit_rows, logits, sampled_ids)
         elif pl.tensor.dim(x_hc, 0) > MAX_LOGIT_ROWS:
             normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
             _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
@@ -640,18 +670,7 @@ def prefill_final_output(
                 hidden_window, hidden_done, logits_window, logits_done, group_base, tp_rank, 1, 1,
             )
     else:
-        # Disabled rows have zero logits and greedy ID 0, including after a live dispatch.
-        tiles = MAX_LOGIT_ROWS * VOCAB // LOGITS_COMM_TILE
-        flat = pl.reshape(logits, [tiles, LOGITS_COMM_TILE])
-        workers = pl.min(tiles, pl.system.available_aiv_count())
-        with pl.spmd(workers, name_hint="prefill_empty_logits"):
-            worker = pl.tile.get_block_idx()
-            zeros = pl.tile.full([1, LOGITS_COMM_TILE], dtype=pl.FP32, value=0.0)
-            for tile in pl.range(worker, tiles, workers):
-                pl.store(zeros, [tile, 0], flat)
-            if worker == 0:
-                pl.store(pl.tile.full([MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0),
-                         [0, 0], sampled_ids)
+        _clear_output(logits, sampled_ids)
     return logits, sampled_ids
 
 

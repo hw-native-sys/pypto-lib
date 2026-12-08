@@ -28,7 +28,7 @@ from prefill_indexer import model_prefill_indexer
 from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm_tiled
 from sparse_attention import (
-    KEY_TILE, TOKEN_TILE, attend_packed_with_directory, prefill_directory_storage, prefill_publish_window,
+    KEY_TILE, TOKEN_TILE, attend_packed, prefill_directory_storage, prefill_publish_window,
 )
 
 
@@ -108,7 +108,7 @@ def prefill_c1a_reindex_attention(
     attention_epoch: pl.Scalar[pl.INT32],
     page_storage: pl.Tensor,
     scatter_output: pl.constexpr = False,
-    use_candidates: pl.constexpr = True,
+    use_candidates: pl.Scalar[pl.BOOL] = True,
     shared_prefix: pl.Scalar[pl.INT32] = -1,
     refresh_pages: pl.Scalar[pl.INT32] = 2,
 ):
@@ -141,16 +141,24 @@ def prefill_c1a_reindex_attention(
             window_kv, window_slots, window_cache, window_cache_scale, num_tokens, cache_ready,
         )
 
-        indexer_completion = model_prefill_indexer(
-            x, qb_payload, qb_scales, request_ids, compressed_lens,
-            index_cache, index_cache_scale, index_block_table,
-            rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
-            pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready, pool=use_candidates, c2a=False,
-        )
+        if use_candidates:
+            indexer_completion = model_prefill_indexer(
+                x, qb_payload, qb_scales, request_ids, compressed_lens,
+                index_cache, index_cache_scale, index_block_table,
+                rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
+                pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready, pool=True, c2a=False,
+            )
+        else:
+            indexer_completion = model_prefill_indexer(
+                x, qb_payload, qb_scales, request_ids, compressed_lens,
+                index_cache, index_cache_scale, index_block_table,
+                rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
+                pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready, pool=False, c2a=False,
+            )
         attention_ready = pl.system.task_dummy(deps=[window_ready, indexer_completion])
 
         attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        attend_packed_with_directory(
+        attend_packed(
             query,
             window_indices, window_cache, window_cache_scale,
             topk_indices, compressed_cache, compressed_cache_scale,
