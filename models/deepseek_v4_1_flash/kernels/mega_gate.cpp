@@ -522,12 +522,79 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE3> kResultFull{0};
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kTailReady{0};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kBatchDone{0};
 
+struct TilingConfig {
+    uint32_t block_m;
+    uint32_t block_n;
+    uint32_t num_k_splits;
+};
+
+__aicore__ inline TilingConfig select_tiling(
+    uint32_t active, uint32_t shape_n, uint32_t full_k,
+    uint32_t num_cores, uint64_t scratch_elems
+) {
+    const uint32_t m_eff = active > 0 ? active : 1u;
+    const uint32_t m_pad = aligned(m_eff, FRAC_MN);
+    const uint32_t n_pad = aligned(shape_n, FRAC_MN);
+    const uint32_t cores = num_cores > 0 ? num_cores : 1u;
+    uint64_t best_cost = ~uint64_t{0};
+    TilingConfig best{FRAC_MN, FRAC_MN, 1u};
+    constexpr uint32_t kSplitCandidates[]{1u, 2u, 4u, 8u};
+    for (uint32_t ks : kSplitCandidates) {
+        if (full_k % (ks * 64u) != 0)
+            continue;
+        if (active > 0 && uint64_t(active) * n_pad * ks > scratch_elems)
+            continue;
+        const uint32_t shape_k = full_k / ks;
+        const uint32_t slots = cores / ks > 0 ? (cores / ks) : 1u;
+        const uint32_t min_nb = ceil_div(n_pad, 192u);
+        const uint32_t max_nb = min_val(n_pad / FRAC_MN, slots);
+        const uint32_t upper_nb = max_nb >= min_nb ? max_nb : min_nb;
+        for (uint32_t nb_cand = min_nb; nb_cand <= upper_nb; ++nb_cand) {
+            uint32_t bn = aligned(ceil_div(n_pad, nb_cand), FRAC_MN);
+            if (bn < FRAC_MN) bn = FRAC_MN;
+            if (bn > 192u) bn = 192u;
+            const uint32_t nb = ceil_div(shape_n, bn);
+            const uint32_t min_mb = ceil_div(m_pad, 128u);
+            const uint32_t slot_mb = slots / (nb > 0 ? nb : 1u);
+            uint32_t mb_target = min_val(m_pad / FRAC_MN, slot_mb > 0 ? slot_mb : 1u);
+            if (mb_target < min_mb) mb_target = min_mb;
+            for (uint32_t step = 0; step < 2u; ++step) {
+                const uint32_t mb_cand = (step == 0 || mb_target <= 1u) ? mb_target : (mb_target - 1u);
+                uint32_t bm = aligned(ceil_div(m_pad, mb_cand), FRAC_MN);
+                if (bm < FRAC_MN) bm = FRAC_MN;
+                if (bm > 128u) bm = 128u;
+                const uint32_t mb = ceil_div(m_eff, bm);
+                const uint32_t waves = ceil_div(mb * nb * ks, cores);
+                const uint32_t eff_m = min_val(bm, m_pad);
+                const uint32_t eff_n = min_val(bn, n_pad);
+                const uint64_t mac = uint64_t(eff_m / FRAC_MN) * (eff_n / FRAC_MN) * (shape_k / FRAC_MN);
+                const uint64_t dma = (uint64_t(eff_m) * shape_k * 2u) / 256u +
+                                     (uint64_t(eff_n) * shape_k * 2u) / 128u +
+                                     uint64_t(ceil_div(shape_k, 256u)) * 16u;
+                const uint64_t fix = (uint64_t(eff_m) * eff_n * 4u) / 64u + 30u;
+                const uint64_t aic = uint64_t(waves) * ((mac > dma ? mac : dma) + fix);
+                const uint64_t scratch = (2ull * m_eff * n_pad * ks * 4u) / (uint64_t(cores) * 128u);
+                const uint64_t rows_aiv = ceil_div(m_eff, 2u * cores);
+                const uint64_t vchunks = ceil_div(shape_n, 64u);
+                const uint64_t aiv = rows_aiv * (uint64_t(ks) * vchunks * 6u + 45u * vchunks);
+                const uint64_t cost = aic + scratch + aiv;
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best = {bm, bn, ks};
+                }
+            }
+        }
+    }
+    return best;
+}
+
 __aicore__ inline void run_mega_gate(
     __gm__ bfloat16_t* x_ptr,
     __gm__ bfloat16_t* w_ptr,
     __gm__ float* bias_ptr,
     uint32_t bias_rows,
     __gm__ float* scratch_ptr,
+    uint64_t scratch_elems,
     __gm__ int32_t* out_indices,
     __gm__ float* out_weights,
     uint32_t capacity,
@@ -535,9 +602,6 @@ __aicore__ inline void run_mega_gate(
     uint32_t shape_n,
     uint32_t full_k,
     uint32_t num_topk,
-    uint32_t block_m,
-    uint32_t block_n,
-    uint32_t num_k_splits,
     bool clear_tail,
     uint32_t block_idx,
     uint32_t num_cores
@@ -553,6 +617,10 @@ __aicore__ inline void run_mega_gate(
     static_assert(kNumL0Stages * uint64_t(kMaxBlockN) * MAD_K * sizeof(bfloat16_t) <= L0BSizeBytes);
     static_assert(uint64_t(kMaxBlockM) * kMaxBlockN * sizeof(float) <= L0CSizeBytes);
 
+    const auto tiling = select_tiling(active, shape_n, full_k, num_cores, scratch_elems);
+    const uint32_t block_m = tiling.block_m;
+    const uint32_t block_n = tiling.block_n;
+    const uint32_t num_k_splits = tiling.num_k_splits;
     const uint32_t shape_k = full_k / num_k_splits;
     const uint32_t stride = aligned(shape_n, FRAC_MN);
     const auto l2_ctrl_a = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
@@ -773,14 +841,11 @@ __aicore__ inline int64_t gate_dim(__gm__ int64_t* slots, uint32_t index, uint32
 // 0: x [x_rows, hidden] BF16
 // 1: gate_w [n_experts, hidden] BF16
 // 2: bias [bias_rows, n_experts] FP32
-// 3: scratch [capacity * k_splits * stride] FP32
+// 3: scratch [scratch_elems] FP32
 // 4: indices [capacity, topk] INT32
 // 5: weights [capacity, topk] FP32
 // 6: num_tokens (INT32 scalar)
-// 7: block_m (INT32 scalar)
-// 8: block_n (INT32 scalar)
-// 9: k_splits (INT32 scalar)
-// 10: clear_tail (INT32 scalar)
+// 7: clear_tail (INT32 scalar)
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     #pragma unroll
     for (uint32_t i = 0; i < 6; ++i) {
@@ -792,24 +857,23 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t shape_n = static_cast<uint32_t>(gate_dim(slots, 1, 0));
     const uint32_t full_k = static_cast<uint32_t>(gate_dim(slots, 1, 1));
     const int64_t bias_rows_raw = gate_dim(slots, 2, 0);
+    const int64_t scratch_raw = gate_dim(slots, 3, 0);
     const uint32_t capacity = static_cast<uint32_t>(gate_dim(slots, 4, 0));
     const uint32_t num_topk = static_cast<uint32_t>(gate_dim(slots, 4, 1));
     const int32_t requested = static_cast<int32_t>(slots[6]);
-    const uint32_t block_m = static_cast<uint32_t>(slots[7]);
-    const uint32_t block_n = static_cast<uint32_t>(slots[8]);
-    const uint32_t num_k_splits = static_cast<uint32_t>(slots[9]);
-    const bool clear_tail = static_cast<int32_t>(slots[10]) != 0;
-
-    if (shape_n == 0 || shape_n > 384 || num_topk == 0 || num_topk > 16 || num_topk > shape_n ||
-        block_m == 0 || block_m > 128 || block_n == 0 || block_n > 192 ||
-        num_k_splits == 0 || num_k_splits > 8 || full_k % (num_k_splits * 64) != 0)
-        trap();
+    const bool clear_tail = static_cast<int32_t>(slots[7]) != 0;
 
     uint32_t limit = capacity;
     if (x_rows >= 0 && static_cast<uint32_t>(x_rows) < limit)
         limit = static_cast<uint32_t>(x_rows);
     const uint32_t active = requested <= 0 ? 0u : (static_cast<uint32_t>(requested) > limit ? limit : static_cast<uint32_t>(requested));
     const uint32_t bias_rows = bias_rows_raw <= 0 ? 0u : static_cast<uint32_t>(bias_rows_raw);
+    const uint64_t scratch_elems = scratch_raw <= 0 ? 0ull : static_cast<uint64_t>(scratch_raw);
+    const uint32_t stride = deep_gemm::mega_gate_pypto::aligned(shape_n, deep_gemm::mega_gate_pypto::FRAC_MN);
+
+    if (shape_n == 0 || shape_n > 384 || num_topk == 0 || num_topk > 16 || num_topk > shape_n ||
+        full_k == 0 || full_k % 64 != 0 || (active > 0 && scratch_elems < uint64_t(active) * stride))
+        trap();
 
     const uint64_t saved_ctrl = get_ctrl();
     asc_init();
@@ -819,6 +883,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         gate_data<float>(slots, 2),
         bias_rows,
         gate_data<float>(slots, 3),
+        scratch_elems,
         gate_data<int32_t>(slots, 4),
         gate_data<float>(slots, 5),
         capacity,
@@ -826,9 +891,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         shape_n,
         full_k,
         num_topk,
-        block_m,
-        block_n,
-        num_k_splits,
         clear_tail,
         get_block_idx(slots),
         get_block_num(slots));
