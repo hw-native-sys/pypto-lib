@@ -981,7 +981,7 @@ def o_proj_reduce_scatter(
         tp_o_rs_reduce(reduce_specialize, reduce_window, local_t)
     local_out, reduce_tid = pl.spmd_submit(
         self.tp_o_rs_reduce,  # noqa: F821 - materialized by @pl.jit
-        local_out, pl.no_dep(reduce_window), local_t,
+        local_out, reduce_window, local_t,
         core_num=O_RS_REDUCE_WORKERS, deps=[wait_tid],
     )
 
