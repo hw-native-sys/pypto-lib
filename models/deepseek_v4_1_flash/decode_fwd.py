@@ -57,7 +57,7 @@ from decode_swa import decode_swa
 from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, zero_qkv_proj_weights
 from hc import hc_capture, hc_head_norm, mega_mhc, hc_post, hc_pre, mega_mhc_moe
 from input_pack import prepare_compressed_lens
-from lm_head import MAX_LOGIT_ROWS, VOCAB, clear_lm_head_signals, lm_head
+from lm_head import VOCAB, clear_lm_head_signals, lm_head
 from sample import sample
 from rope_tables import ROPE_ROWS_DYN, materialize_packed_rope_rows
 from engram import (
@@ -74,6 +74,7 @@ from decode_moe import (
 
 
 # model config
+GENERATION_LOGIT_ROWS = (C.DECODE_BATCH + 15) // 16 * 16
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
@@ -1145,29 +1146,31 @@ def l2_generation_head(
     pre_mix: pl.Tensor[[DECODE_INPUT_MAX_TOKENS, HC_MULT], pl.FP32],
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16, pl.NZ],
-    logit_rows: pl.Tensor[[16], pl.INT32],
-    sampling_temperatures: pl.Tensor[[16], pl.FP32],
-    sampling_top_ks: pl.Tensor[[16], pl.INT32],
-    sampling_top_ps: pl.Tensor[[16], pl.FP32],
-    sampling_seeds: pl.Tensor[[16], pl.INT32],
-    sampling_positions: pl.Tensor[[16], pl.INT32],
-    head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * 16, D], pl.BF16],
+    logit_rows: pl.Tensor[[GENERATION_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[B_DYN], pl.FP32],
+    sampling_top_ks: pl.Tensor[[B_DYN], pl.INT32],
+    sampling_top_ps: pl.Tensor[[B_DYN], pl.FP32],
+    sampling_seeds: pl.Tensor[[B_DYN], pl.INT64],
+    sampling_positions: pl.Tensor[[B_DYN], pl.INT32],
+    head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * GENERATION_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
-    head_logits: pld.DistributedTensor[[16, VOCAB], pl.BF16],
+    head_logits: pld.DistributedTensor[[GENERATION_LOGIT_ROWS, VOCAB], pl.BF16],
     head_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
-    logits: pl.Out[pl.Tensor[[16, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[16, 8], pl.INT32]],
+    logits: pl.Out[pl.Tensor[[GENERATION_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[B_DYN, 8], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ) -> None:
+    sampling_temperatures.bind_dynamic(0, B_DYN)
     normalized = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, D], dtype=pl.BF16)
     hc_head_norm(x_hc, pre_mix, final_norm_weight, normalized, worker_limit=64)
     lm_head(
         normalized, lm_head_weight, logit_rows, logits,
-        head_hidden, head_hidden_done, head_logits, head_logits_done, rank, MAX_LOGIT_ROWS,
+        head_hidden, head_hidden_done, head_logits, head_logits_done, rank, GENERATION_LOGIT_ROWS,
     )
     clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
+    sample_rows = pl.tensor.dim(sampling_temperatures, 0)
     sample(
-        logits, sampling_temperatures, sampling_top_ks, sampling_top_ps,
+        logits[:sample_rows, :], sampling_temperatures, sampling_top_ks, sampling_top_ps,
         sampling_seeds, sampling_positions, sampled_ids,
     )
 
@@ -1178,23 +1181,24 @@ def l3_generation_head(
     pre_mix: pl.Tensor[[EP_SIZE, DECODE_INPUT_MAX_TOKENS, HC_MULT], pl.FP32],
     final_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
     lm_head_weight: pl.Tensor[[EP_SIZE, D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16],
-    logit_rows: pl.Tensor[[EP_SIZE, 16], pl.INT32],
-    sampling_temperatures: pl.Tensor[[EP_SIZE, 16], pl.FP32],
-    sampling_top_ks: pl.Tensor[[EP_SIZE, 16], pl.INT32],
-    sampling_top_ps: pl.Tensor[[EP_SIZE, 16], pl.FP32],
-    sampling_seeds: pl.Tensor[[EP_SIZE, 16], pl.INT32],
-    sampling_positions: pl.Tensor[[EP_SIZE, 16], pl.INT32],
-    logits: pl.Out[pl.Tensor[[EP_SIZE, 16, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[EP_SIZE, 16, 8], pl.INT32]],
+    logit_rows: pl.Tensor[[EP_SIZE, GENERATION_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[EP_SIZE, B_DYN], pl.FP32],
+    sampling_top_ks: pl.Tensor[[EP_SIZE, B_DYN], pl.INT32],
+    sampling_top_ps: pl.Tensor[[EP_SIZE, B_DYN], pl.FP32],
+    sampling_seeds: pl.Tensor[[EP_SIZE, B_DYN], pl.INT64],
+    sampling_positions: pl.Tensor[[EP_SIZE, B_DYN], pl.INT32],
+    logits: pl.Out[pl.Tensor[[EP_SIZE, GENERATION_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[EP_SIZE, B_DYN, 8], pl.INT32]],
 ):
-    hidden_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE * 16, D], dtype=pl.BF16)
+    sampling_temperatures.bind_dynamic(1, B_DYN)
+    hidden_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE * GENERATION_LOGIT_ROWS, D], dtype=pl.BF16)
     hidden_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-    logits_buffer = pld.alloc_window_buffer([16, VOCAB], dtype=pl.BF16)
+    logits_buffer = pld.alloc_window_buffer([GENERATION_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
     logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        head_hidden = pld.window(hidden_buffer, [LM_HEAD_TP_SIZE * 16, D], dtype=pl.BF16)
+        head_hidden = pld.window(hidden_buffer, [LM_HEAD_TP_SIZE * GENERATION_LOGIT_ROWS, D], dtype=pl.BF16)
         head_hidden_done = pld.window(hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        head_logits = pld.window(logits_buffer, [16, VOCAB], dtype=pl.BF16)
+        head_logits = pld.window(logits_buffer, [GENERATION_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
         head_logits_done = pld.window(logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_generation_head(
             x_hc[rank], pre_mix[rank], final_norm_weight[rank], lm_head_weight[rank], logit_rows[rank],
