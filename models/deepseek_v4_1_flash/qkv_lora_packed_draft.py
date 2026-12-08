@@ -400,35 +400,38 @@ def _publish_query_panel(
     words: pl.Tile[[MX_M_TILE * Q_LORA // 4], pl.UINT32, pl.Mem.Vec],
     row_codes: pl.Tile[[MX_M_TILE * 32], pl.UINT32, pl.Mem.Vec],
     payload: pl.Tensor, scales: pl.Tensor,
-    row: pl.Scalar[pl.INDEX], begin: pl.constexpr, extent: pl.constexpr,
+    row: pl.Scalar[pl.INDEX], begin: pl.constexpr, extent: pl.constexpr, rows: pl.constexpr,
 ):
     _q_norm_quant_rows(normalized, words, row_codes, MX_M_TILE, True, begin, extent)
     q_bytes = pl.reinterpret_view(words, pl.INT8, shape=[MX_M_TILE, Q_LORA])
     q = pl.reinterpret_view(q_bytes, pl.FP8E4M3FN)
     value = pl.tile.slice(q, [MX_M_TILE, extent], [0, begin])
     _payload = pl.store(value, [row, begin], payload)
+    pairs_per_row = extent // 64
+    pair_shift = 2 + extent // 512
     row_pairs = pl.reinterpret_view(row_codes, pl.UINT16, shape=[MX_M_TILE * 64])
-    pairs = pl.create_tile([MX_M_TILE * 16], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    pairs = pl.create_tile([MX_M_TILE * (Q_LORA - FIRST_K) // 64], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
         full = pl.reg.full_mask(lanes=128)
         lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
-        tile_row = pl.reg.bitwise_and(lane, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16))
-        source_offset = pl.reg.shift_lefts(tile_row, 6, full)
-        pair = pl.reg.shift_rights(lane, 4, full)
+        local_row = pl.reg.shift_rights(lane, pl.cast(pair_shift, pl.INT16), full)
+        pair_mask = pl.reg.broadcast(pl.cast(pairs_per_row - 1, pl.UINT16), lanes=128, dtype=pl.UINT16)
+        pair = pl.reg.bitwise_and(lane, pair_mask)
+        row_offset = pl.reg.shift_lefts(local_row, 6, full)
         pair_offset = pl.reg.shift_lefts(pair, 1, full)
-        index = pl.reg.add(source_offset, pair_offset, full)
+        index = pl.reg.add(row_offset, pair_offset, full)
         if extent == FIRST_K:
-            mask = pl.reg.active_mask(64, lanes=128)
+            mask = pl.reg.active_mask(MX_M_TILE * pairs_per_row, lanes=128)
             values = pl.reg.gather(row_pairs, index, mask)
             _first = pl.reg.store(pairs, 0, values, mask)
         else:
-            for group in pl.hardware_loop(2):
-                values = pl.reg.gather(row_pairs, index, full, base_offset=group * 16)
-                _rest = pl.reg.store(pairs, group * 128, values)
-    codes = pl.reinterpret_view(pairs, pl.UINT8, shape=[1, MX_M_TILE * 32])
-    codes_fp8 = pl.reinterpret_view(codes, pl.FP8E8M0)
-    valid = pl.set_validshape(codes_fp8, 1, MX_M_TILE * (extent // 32))
-    _scales = pl.store(valid, [0, row * (Q_LORA // 32) + MX_M_TILE * (begin // 32)], scales)
+            for band in pl.hardware_loop(MX_M_TILE * pairs_per_row // 128):
+                values = pl.reg.gather(row_pairs, index, full, base_offset=band * (128 // pairs_per_row) * 64)
+                _rest = pl.reg.store(pairs, band * 128, values)
+    scale_bytes = pl.reinterpret_view(pairs, pl.UINT8, shape=[1, MX_M_TILE * (Q_LORA - FIRST_K) // 32])
+    codes = pl.reinterpret_view(scale_bytes, pl.FP8E8M0)
+    # Keep the first and tail windows contiguous, with exponent pairs grouped by row.
+    _scales = pl.store(pl.tile.slice(codes, [1, MX_M_TILE * extent // 32], [0, 0]), [0, begin * rows // 32 + row * extent // 32], scales)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -450,10 +453,10 @@ def _normalize_query(
         row_codes = pl.create_tile([MX_M_TILE * 32], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
         _q_prepare_norm(source, expanded, inverse, MX_M_TILE, True)
         _q_apply_norm(gamma, norm, expanded, inverse, MX_M_TILE, 0, FIRST_K)
-        _publish_query_panel(norm, words, row_codes, payload, scales, row, 0, FIRST_K)
+        _publish_query_panel(norm, words, row_codes, payload, scales, row, 0, FIRST_K, rows)
         pl.system.set_intra_block(QUERY_FIRST_READY, pipe=pl.PipeType.MTE3)
         _q_apply_norm(gamma, norm, expanded, inverse, MX_M_TILE, FIRST_K, Q_LORA - FIRST_K)
-        _publish_query_panel(norm, words, row_codes, payload, scales, row, FIRST_K, Q_LORA - FIRST_K)
+        _publish_query_panel(norm, words, row_codes, payload, scales, row, FIRST_K, Q_LORA - FIRST_K, rows)
     else:
         pl.system.set_intra_block(QUERY_FIRST_READY, pipe=pl.PipeType.MTE3)
 
@@ -518,7 +521,7 @@ def _qkv_cube(
     """Run both GEMMs and order the intermediate GM buffers with events."""
     cube = pl.tile.get_block_idx()
     cores = pl.tile.get_block_num()
-    workspace: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, rows * (Q_LORA - FIRST_K + (Q_LORA - FIRST_K) // 32), pinned=True)
+    workspace: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, rows * (Q_LORA - FIRST_K), pinned=True)
     if True:
         weight_offset = 0
         scale_offset = DOWN_SCALE_OFFSET
@@ -751,12 +754,19 @@ def _qkv_cube(
     resident_tail: pl.Tile[
         [256, 1280 - FIRST_K], pl.FP8E4M3FN, pl.MemRef(workspace, 0, 256 * (1280 - FIRST_K)), pl.Mem.Mat,
     ] = pl.tile.create([256, 1280 - FIRST_K], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-    up_a_scales = pl.tensor.view(qb_scale, [256, 1280 // 32], layout=pl.MX_A_ZZ)
-    first_scales = pl.load(up_a_scales, [0, 0], [256, FIRST_K // 32], target_memory=pl.Mem.Mat)
-    tail_scales: pl.Tile[
-        [256, (1280 - FIRST_K) // 32], pl.FP8E8M0, pl.MemRef(workspace, 256 * (1280 - FIRST_K), 256 * (1280 - FIRST_K) // 32), pl.Mem.Mat,
-        pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32),
-    ] = pl.tile.create([256, (1280 - FIRST_K) // 32], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
+    scale_bytes = pl.tensor.view(qb_scale, [rows * (Q_LORA // 32)])
+    first_scale_bytes = pl.tensor.view(scale_bytes, [256 * FIRST_K // 32], offsets=[0])
+    tail_scale_bytes = pl.tensor.view(
+        scale_bytes, [256 * (Q_LORA - FIRST_K) // 32], offsets=[rows * FIRST_K // 32],
+    )
+    first_scale_gm = pl.tensor.view(first_scale_bytes, [FIRST_K // 32, 256], layout=pl.MX_B_DN)
+    tail_scale_gm = pl.tensor.view(tail_scale_bytes, [(Q_LORA - FIRST_K) // 32, 256], layout=pl.MX_B_DN)
+    first_scale_nn = pl.load(first_scale_gm, [0, 0], [FIRST_K // 32, 256], target_memory=pl.Mem.Mat)
+    first_scales = pl.tile.transpose_view(first_scale_nn)
+    tail_scale_nn: pl.Tile[
+        [(Q_LORA - FIRST_K) // 32, 256], pl.FP8E8M0, pl.Mem.Mat,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
+    ] = pl.tile.create([(Q_LORA - FIRST_K) // 32, 256], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
     up_columns = up_width // UP_N_TILE
     up_tasks = ((256 + 256 - 1) // 256) * up_columns
     for up_task in pl.range(cube, up_tasks, cores):
@@ -891,9 +901,9 @@ def _qkv_cube(
                             [256, 1280 - FIRST_K], pl.FP8E4M3FN,
                             pl.MemRef(workspace, 0, 256 * (1280 - FIRST_K)), pl.Mem.Mat,
                         ] = pl.load(qb_payload, [0, FIRST_K], [256, 1280 - FIRST_K], target_memory=pl.Mem.Mat)
-                        tail_scales: pl.Tile[
-                            [256, (1280 - FIRST_K) // 32], pl.FP8E8M0, pl.MemRef(workspace, 256 * (1280 - FIRST_K), 256 * (1280 - FIRST_K) // 32), pl.Mem.Mat,
-                        ] = pl.load(up_a_scales, [0, FIRST_K // 32], [256, (1280 - FIRST_K) // 32], target_memory=pl.Mem.Mat)
+                        tail_scale_nn = pl.load(
+                            tail_scale_gm, [0, 0], [(Q_LORA - FIRST_K) // 32, 256], target_memory=pl.Mem.Mat,
+                        )
                         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
                         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
                 up_bank = up_step % 2
@@ -931,6 +941,7 @@ def _qkv_cube(
                     if up_step * (2 * UP_K_TILE) < FIRST_K:
                         up_left_scale = pl.tile.extract(first_scales, 0, up_k_group, [256, UP_K_TILE // 32], target_memory=pl.Mem.LeftScale)
                     else:
+                        tail_scales = pl.tile.transpose_view(tail_scale_nn)
                         up_left_scale = pl.tile.extract(tail_scales, 0, up_k_group - FIRST_K // 32, [256, UP_K_TILE // 32], target_memory=pl.Mem.LeftScale)
                     up_right_scale = pl.tile.extract(up_full_sb, up_k_group, 0, [UP_K_TILE // 32, UP_N_TILE], target_memory=pl.Mem.RightScale)
                     if up_half == 1 and up_step + 2 < 1280 // (2 * UP_K_TILE):
