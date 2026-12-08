@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,6 +22,7 @@ from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
 )
+from qkv_lora_packed import PACKED_QKV_ROWS, qkv_lora_incore
 from rmsnorm import EPS, golden_rms_norm
 
 
@@ -42,17 +42,8 @@ INDEX_QUERY_WIDTH = M.index_n_heads * M.index_head_dim
 QKV_WIDTH = Q_LORA + HEAD_DIM
 
 NATIVE_QKV_ROW_TILE = 16
-NATIVE_CORES = 32
 NATIVE_WEIGHT_BYTES = QKV_WIDTH * (D + D // 32) + QUERY_WIDTH * (Q_LORA + Q_LORA // 32) + 2 * Q_LORA
 NATIVE_INDEXED_WEIGHT_BYTES = NATIVE_WEIGHT_BYTES + INDEX_QUERY_WIDTH * (Q_LORA + Q_LORA // 32)
-
-KERNELS = Path(__file__).parent / "kernels"
-CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
-QKV_PROJ_SOURCE = KERNELS / "qkv.cpp"
-
-INCLUDE_CANDIDATES = (KERNELS, CANN / "asc", CANN / "asc/include", CANN / "asc/include/basic_api", CANN / "include")
-INCLUDES = tuple(path for path in INCLUDE_CANDIDATES if path.is_dir())
-
 
 # tiling
 Q_B_N_TILE = 256
@@ -437,19 +428,24 @@ def q_norm_quant(
 
 
 @pl.jit.inline(auto_scope=False)
-def qkv_quant(
+def _quantize_qkv(
     x: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    row_tile: pl.constexpr = 80,
+    row_tile: pl.constexpr,
+    packed_qkv: pl.constexpr,
 ):
     """Quantize shared Q/KV inputs with padded rows and M16-packed scales."""
     capacity = pl.tensor.dim(x, 0)
     projection_rows = ((capacity + row_tile - 1) // row_tile) * row_tile
-    # Shared input covers both native projection row tiles.
-    index_rows = ((capacity + PROJ_M_TILE - 1) // PROJ_M_TILE) * PROJ_M_TILE
-    padded_rows = pl.max(projection_rows, index_rows)
+    if packed_qkv:
+        padded_rows = projection_rows
+        scales = pl.create_tensor([D // 64, padded_rows], dtype=pl.INT16)
+    else:
+        # Shared input covers both native projection row tiles.
+        index_rows = ((capacity + PROJ_M_TILE - 1) // PROJ_M_TILE) * PROJ_M_TILE
+        padded_rows = pl.max(projection_rows, index_rows)
+        scales = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
     payload = pl.create_tensor([padded_rows, D], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([1, padded_rows * (D // 32)], dtype=pl.FP8E8M0)
     quant_blocks = (padded_rows // MX_M_TILE) * (D // MX_K_TILE)
     quant_workers = pl.min(quant_blocks, 2 * pl.system.available_cluster_count())
     if num_tokens == 72 and padded_rows == 80:
@@ -558,10 +554,14 @@ def qkv_quant(
                 quantized = pl.reinterpret_view(output_tile, pl.FP8E4M3FN)
                 scale_bytes = pl.reinterpret_view(codes, pl.UINT8, shape=[2, 2 * QKV_SCALE_TILE])
                 scale_tile = pl.tile.slice(scale_bytes, [1, QKV_SCALE_TILE], [slot, 0])
-                scale_codes = pl.reinterpret_view(scale_tile, pl.FP8E8M0)
-                scale_offset = t0 * (D // 32) + k0 // MX_K_TILE * QKV_SCALE_TILE
                 pl.store(quantized, [t0, k0], payload)
-                pl.store(scale_codes, [0, scale_offset], scales)
+                if packed_qkv:
+                    scale_pairs = pl.reinterpret_view(scale_tile, pl.INT16, shape=[MX_K_TILE // 64, MX_M_TILE])
+                    pl.store(scale_pairs, [k0 // 64, t0], scales)
+                else:
+                    scale_codes = pl.reinterpret_view(scale_tile, pl.FP8E8M0)
+                    scale_offset = t0 * (D // 32) + k0 // MX_K_TILE * QKV_SCALE_TILE
+                    pl.store(scale_codes, [0, scale_offset], scales)
                 pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, slot)
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
             if rounds > 1:
@@ -570,6 +570,11 @@ def qkv_quant(
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
             pl.system.barrier(pipe=pl.PipeType.ALL)
     return payload, scales, padded_rows
+
+
+@pl.jit.inline(auto_scope=False)
+def qkv_quant(x: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], row_tile: pl.constexpr = 80):
+    return _quantize_qkv(x, num_tokens, row_tile, False)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1927,57 +1932,23 @@ def qkv_test(
     return query_latent, query, kv_projection
 
 
-@pl.jit.extern(core_type="aiv", source=QKV_PROJ_SOURCE, include_dirs=INCLUDES)
-def _qkv_proj_prepare(
-    scales: pl.Tensor, native_scales: pl.Out[pl.Tensor],
-    cos: pl.Tensor, sin: pl.Tensor, angles: pl.Out[pl.Tensor], rows: pl.Out[pl.Tensor],
-    slots: pl.Tensor, native_slots: pl.Out[pl.Tensor], active: pl.Scalar[pl.INDEX],
-) -> pl.Tensor:
-    ...
-
-
-@pl.jit.extern(core_type="mixed", aic_source=QKV_PROJ_SOURCE,
-               aiv_source=QKV_PROJ_SOURCE, dual_aiv_dispatch=True, include_dirs=INCLUDES)
-def _qkv_proj(
-    x: pl.Tensor, scales: pl.Tensor, weights: pl.Tensor, kv_norm: pl.Tensor,
-    angles: pl.Tensor, rows: pl.Tensor, native_slots: pl.Tensor,
-    window_cache: pl.InOut[pl.Tensor],
-    qkv: pl.Out[pl.Tensor], qa: pl.Out[pl.Tensor], qa_scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
-) -> pl.Tensor:
-    ...
-
-
 @pl.jit.inline(auto_scope=False)
 def qkv_proj(
     normalized: pl.Tensor, kv_norm: pl.Tensor,
     wqkv: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
     window_cache: pl.InOut[pl.Tensor], num_tokens: pl.Scalar[pl.INT32],
-    padded: pl.Scalar[pl.INDEX], query: pl.Out[pl.Tensor],
+    query: pl.InOut[pl.Tensor], query_width: pl.constexpr,
 ):
     """Project unrotated Q for FlashMLA and publish active window-cache rows."""
-    tokens = pl.tensor.dim(normalized, 0)
-    active = pl.max(0, pl.min(tokens, pl.cast(num_tokens, pl.INDEX)))
-    payload, scales, _ = qkv_quant(normalized, num_tokens, row_tile=NATIVE_QKV_ROW_TILE)
-    native_scales = pl.create_tensor([D // 64, padded], dtype=pl.INT16)
-    angles = pl.create_tensor([padded, ROPE_DIM], dtype=pl.FP32)
-    rows = pl.create_tensor([padded], dtype=pl.INT32)
-    native_slots = pl.create_tensor([padded], dtype=pl.INT32)
-    available_aivs = pl.system.available_aiv_count()
-    prepare_workers = pl.min(padded // NATIVE_QKV_ROW_TILE, available_aivs)
-    with pl.spmd(prepare_workers, name_hint="qkv_proj_prepare"):
-        _qkv_proj_prepare(scales, native_scales, cos, sin, angles, rows, slots, native_slots, active)
-
-    qkv = pl.create_tensor([padded, QKV_WIDTH], dtype=pl.BF16)
-    qa = pl.create_tensor([padded, Q_LORA], dtype=pl.FP8E4M3FN)
-    qa_scales = pl.create_tensor([padded, Q_LORA // 64], dtype=pl.INT16)
-
-    clusters = pl.system.available_cluster_count()
-    workers = pl.min(NATIVE_CORES, pl.min(clusters, available_aivs // 2))
-    with pl.spmd(workers, sync_start=True, name_hint="qkv_proj"):
-        _qkv_proj(
-            payload, native_scales, wqkv, kv_norm, angles, rows, native_slots,
-            window_cache, qkv, qa, qa_scales, query,
-        )
+    capacity = pl.tensor.dim(normalized, 0)
+    active = pl.max(0, pl.min(capacity, pl.cast(num_tokens, pl.INDEX)))
+    if active > 0:
+        payload, scales, _ = _quantize_qkv(normalized, pl.cast(active, pl.INT32), PACKED_QKV_ROWS, True)
+        for row_base in pl.range(0, active, PACKED_QKV_ROWS):
+            qkv_lora_incore(
+                payload, scales, wqkv, kv_norm, cos, sin, slots, query, window_cache,
+                row_base, active, PACKED_QKV_ROWS, query_width,
+            )
     return query
 
 

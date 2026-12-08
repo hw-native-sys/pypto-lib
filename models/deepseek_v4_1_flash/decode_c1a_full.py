@@ -111,7 +111,7 @@ def decode_c1a_full(
     projected_query = pl.create_tensor([qkv_rows, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
     qkv_proj(
         x_norm, kv_norm_weight, wqkv, rope_cos, rope_sin, window_slots,
-        window_cache, num_tokens, qkv_rows, projected_query,
+        window_cache, num_tokens, projected_query, query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
     )
     c1a_index_projected(
         x_norm, projected_query, index_weights_proj, rope_cos, rope_sin, num_tokens,

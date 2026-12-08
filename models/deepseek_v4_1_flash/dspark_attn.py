@@ -151,7 +151,7 @@ def dspark_attn(
     q = pl.create_tensor([qkv_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
         normalized_attention, kv_norm_weight, wqkv, rope_cos, rope_sin, window_slots,
-        window_cache, num_tokens, qkv_rows, q,
+        window_cache, num_tokens, q, query_width=LOCAL_H * HEAD_DIM,
     )
     attn_payload, attn_scales = allocate_attention_output(num_tokens)
     attend_mxfp8(

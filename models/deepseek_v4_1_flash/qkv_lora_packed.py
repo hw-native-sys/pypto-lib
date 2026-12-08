@@ -8,15 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
 
-"""Standalone PyPTO MIX implementation of packed V4.1 decode QKV.
-
-The timed configuration uses 256 token rows on a full A5 device. Set
-QKV_QWIDTH to 32768 or 36864 before importing this module.
-"""
+"""Packed decode QKV projections and window-cache publication in one MIX task."""
 
 from __future__ import annotations
-
-import os
 
 import pypto.language as pl
 
@@ -32,8 +26,6 @@ Q_LORA = M.q_lora_rank
 
 Q_NORM_FOLD = 1024
 
-Q_NORM_SCALE_GROUP_TILE = ((Q_LORA // 64 + 7) // 8) * 8
-
 WINDOW_HEAD_DIM = 512
 
 WINDOW_ROW_TILE = 8
@@ -41,19 +33,16 @@ WINDOW_ROW_TILE = 8
 DOWN_WIDTH = Q_LORA + HEAD_DIM
 CACHE_BYTES = 528
 PAGE_ROWS = 128
-QUERY_WIDTH = int(os.environ.get("QKV_QWIDTH", "32768"))
+PACKED_QKV_ROWS = 256
 DOWN_SCALE_OFFSET = DOWN_WIDTH * D
 UP_OFFSET = DOWN_SCALE_OFFSET + DOWN_WIDTH * (D // 32)
-UP_SCALE_OFFSET = UP_OFFSET + QUERY_WIDTH * Q_LORA
-GAMMA_OFFSET = UP_SCALE_OFFSET + QUERY_WIDTH * (Q_LORA // 32)
-WEIGHT_BYTES = GAMMA_OFFSET + 2 * Q_LORA
 DOWN_DONE = 9
 QUERY_READY = 10
 QUERY_FIRST_READY = 13
 FIRST_K = 256
-UP_N_TILE = int(os.environ.get("QKV_UP_N", "256"))
-UP_K_TILE = int(os.environ.get("QKV_UP_K", "64"))
-UP_BANKS = int(os.environ.get("QKV_UP_BANKS", "2"))
+UP_N_TILE = 256
+UP_K_TILE = 64
+UP_BANKS = 2
 
 
 @pl.jit.inline(auto_scope=False)
@@ -437,11 +426,12 @@ def _publish_query_panel(
 @pl.jit.inline(auto_scope=False)
 def _normalize_query(
     projected: pl.Tensor, weights: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor,
-    block: pl.Scalar[pl.INDEX], rows: pl.constexpr,
+    block: pl.Scalar[pl.INDEX], rows: pl.constexpr, query_width: pl.constexpr,
 ):
     """Publish the first 256 latent columns before normalizing the remainder."""
+    gamma_offset = UP_OFFSET + query_width * (Q_LORA + Q_LORA // 32)
     if block < rows // MX_M_TILE:
-        gamma_bytes = pl.tensor.view(weights, [2 * Q_LORA], offsets=[GAMMA_OFFSET])
+        gamma_bytes = pl.tensor.view(weights, [2 * Q_LORA], offsets=[gamma_offset])
         gamma_raw = pl.load(gamma_bytes, [0], [2 * Q_LORA], target_memory=pl.Mem.Vec)
         gamma = pl.tile.reinterpret_view(gamma_raw, pl.BF16)
         row = block * MX_M_TILE
@@ -463,26 +453,25 @@ def _normalize_query(
 
 @pl.jit.inline(auto_scope=False)
 def _native_cache(
-    projected: pl.Tensor, weight: pl.Tensor, angles: pl.Tensor, row_ids: pl.Tensor, slots: pl.Tensor,
+    projected: pl.Tensor, weight: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor, slots: pl.Tensor,
     cache: pl.Tensor,
-    lane: pl.Scalar[pl.INDEX], vector_count: pl.Scalar[pl.INDEX], rows: pl.constexpr,
+    lane: pl.Scalar[pl.INDEX], vector_count: pl.Scalar[pl.INDEX],
+    row_base: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX], rows: pl.constexpr,
 ):
     """Normalize and rotate KV, then emit the native 528-byte rows."""
     gain = pl.load(weight, [0], [HEAD_DIM], target_memory=pl.Mem.Vec)
     slot_count = pl.tensor.dim(cache, 0) * PAGE_ROWS
     cache_flat = pl.tensor.view(cache, [slot_count, CACHE_BYTES])
-    for chunk in pl.range(lane, rows // WINDOW_ROW_TILE, vector_count):
+    count = pl.min(rows, active - row_base)
+    chunks = (count + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE
+    for chunk in pl.range(lane, chunks, vector_count):
         row = chunk * WINDOW_ROW_TILE
+        live = pl.min(WINDOW_ROW_TILE, count - row)
         kv = pl.load(projected, [row, Q_LORA], [WINDOW_ROW_TILE, HEAD_DIM], target_memory=pl.Mem.Vec)
-        c = pl.tile.create([WINDOW_ROW_TILE, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        s = pl.tile.create([WINDOW_ROW_TILE, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        for index in pl.range(WINDOW_ROW_TILE):
-            slot = pl.cast(pl.read(slots, [row + index]), pl.INDEX)
-            angle_row = 0
-            if slot >= 0 and slot < slot_count:
-                angle_row = pl.cast(pl.read(row_ids, [row + index]), pl.INDEX)
-            c = pl.tile.gather_row(c, angles, [index, 0], [angle_row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[1, 32])
-            s = pl.tile.gather_row(s, angles, [index, 0], [angle_row, 32], [WINDOW_ROW_TILE, 32], valid_shape=[1, 32])
+        c = pl.load(cosine, [row_base + row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[live, 32], target_memory=pl.Mem.Vec)
+        s = pl.load(sine, [row_base + row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[live, 32], target_memory=pl.Mem.Vec)
+        c = pl.set_validshape(c, WINDOW_ROW_TILE, 32)
+        s = pl.set_validshape(s, WINDOW_ROW_TILE, 32)
         raw = pl.reshape(kv, [WINDOW_ROW_TILE * HEAD_DIM])
         cos_flat = pl.reshape(c, [WINDOW_ROW_TILE * 32])
         sin_flat = pl.reshape(s, [WINDOW_ROW_TILE * 32])
@@ -504,51 +493,44 @@ def _native_cache(
                 bytes8 = pl.reg.convert(exponents, dtype=pl.UINT8, saturate=False)
                 _codes = pl.reg.store(output, dst + HEAD_DIM, bytes8, word_mask)
         output_rows = pl.reshape(output, [WINDOW_ROW_TILE, 544])
-        for index in pl.range(WINDOW_ROW_TILE):
-            slot = pl.cast(pl.read(slots, [row + index]), pl.INDEX)
+        for index in pl.range(live):
+            token = row_base + row + index
+            slot = pl.read(slots, [token])
             if slot >= 0 and slot < slot_count:
-                entry = pl.tile.slice(output_rows, [1, 544], [index, 0], valid_shape=[1, CACHE_BYTES])
-                _stored = pl.store(entry, [slot, 0], cache_flat)
+                # The last active token owns each physical cache slot.
+                owner = True
+                later = token + 1
+                while later < active and owner:
+                    owner = pl.read(slots, [later]) != slot
+                    later = later + 1
+                if owner:
+                    entry = pl.tile.slice(output_rows, [1, 544], [index, 0], valid_shape=[1, CACHE_BYTES])
+                    _stored = pl.store(entry, [pl.cast(slot, pl.INDEX), 0], cache_flat)
     return cache
 
 
 @pl.jit.incore(level=pl.Level.AIC)
 def _qkv_cube(
     payload: pl.Tensor, scales: pl.Tensor, weights: pl.Tensor, qb_payload: pl.Tensor, qb_scale: pl.Tensor,
-    down: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
-    rows: pl.constexpr, down_m_tile: pl.constexpr, up_m_tile: pl.constexpr,
+    query: pl.InOut[pl.Tensor], down: pl.Out[pl.Tensor],
+    row_base: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
+    rows: pl.constexpr, query_width: pl.constexpr,
 ):
     """Run both GEMMs and order the intermediate GM buffers with events."""
     cube = pl.tile.get_block_idx()
     cores = pl.tile.get_block_num()
     workspace: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, rows * (Q_LORA - FIRST_K), pinned=True)
-    if True:
-        weight_offset = 0
-        scale_offset = DOWN_SCALE_OFFSET
-    else:
-        weight_offset = UP_OFFSET
-        scale_offset = UP_SCALE_OFFSET
-    weight_bytes = pl.tensor.view(weights, [1792 * 5120], offsets=[weight_offset])
-    wkv = pl.tensor.view(weight_bytes, [1792, 5120])
-    scale_bytes = pl.tensor.view(weights, [1792 * (5120 // 32)], offsets=[scale_offset])
-    wkv_scale = pl.tensor.view(scale_bytes, [5120 // 64, 2 * 1792])
+    weight_bytes = pl.tensor.view(weights, [DOWN_WIDTH * D], offsets=[0])
+    wkv = pl.tensor.view(weight_bytes, [DOWN_WIDTH, D])
+    scale_bytes = pl.tensor.view(weights, [DOWN_WIDTH * (D // 32)], offsets=[DOWN_SCALE_OFFSET])
+    wkv_scale = pl.tensor.view(scale_bytes, [D // 64, 2 * DOWN_WIDTH])
     panel_k = 2 * 128
     groups = 128 // 32
-    scale_width = 5120 // 32
-    width = 1792
-    if not True:
-        # The Down phase has drained. Reuse its L1 payload region for all Q-A rows.
-        resident_a: pl.Tile[
-            [128, 5120], pl.FP8E4M3FN, pl.MemRef(workspace, 0, 128 * 5120), pl.Mem.Mat,
-        ] = pl.load(payload, [0, 0], [128, 5120], target_memory=pl.Mem.Mat)
-        a_scales = pl.tensor.view(scales, [128, 5120 // 32], layout=pl.MX_A_ZZ)
-        resident_sa = pl.load(a_scales, [0, 0], [128, 5120 // 32], target_memory=pl.Mem.Mat)
-    columns = width // 112
-    tasks = ((256 + 128 - 1) // 128) * columns
+    columns = DOWN_WIDTH // 112
+    tasks = (rows // 128) * columns
     for task in pl.range(cube, tasks, cores):
         row = task // columns * 128
         col = task % columns * 112
-        valid_rows = pl.min(128, 256 - row)
         # ND-to-NZ packs K-major INT16 exponent pairs into 16-lane L1 boxes.
         packed_b: pl.Tile[
             [(5120 + 1023) // 1024 * 16, 2 * 128], pl.UINT8, pl.MemRef("packed_b_scale"), pl.Mem.Mat,
@@ -561,163 +543,103 @@ def _qkv_cube(
             pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
         ] = pl.tile.create([(5120 + 1023) // 1024 * 32, 128], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
         valid_sb = pl.set_validshape(full_sb, 5120 // 32, 112)
-        if True:
-            packed_a: pl.Tile[[5120 // 64, 128], pl.INT16, pl.MemRef("packed_a_scale"), pl.Mem.Mat] = pl.load(
-                scales, [0, row], [5120 // 64, 128], target_memory=pl.Mem.Mat,
-            )
-            full_sa: pl.Tile[
-                [128, 5120 // 32], pl.FP8E8M0, pl.MemRef("packed_a_scale"), pl.Mem.Mat,
-                pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32),
-            ] = pl.tile.create([128, 5120 // 32], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
-            acc_seed = pl.tile.create([128, 128], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            acc = pl.set_validshape(acc_seed, 128, 112)
-            for slot in pl.unroll(2):
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            for cycle in pl.range(5120 // (4 * 256)):
-                # Keep four payload panels per operand in contiguous L1 slots.
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * 256)
-                a0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 0 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(payload, [row, k], [128, 256], target_memory=pl.Mem.Mat)
-                b0_nk_bytes: pl.Tile[[128, 256], pl.UINT8, pl.MemRef(workspace, 4 * 256 * 128 + 0 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(
-                    wkv, [col, k], [128, 256], valid_shape=[112, 256], target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                b0_nk: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * 128 + 0 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.tile.create(
-                    [128, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                )
-                b0 = pl.tile.transpose_view(pl.set_validshape(b0_nk, 112, 256))
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * 256) + 256
-                a1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 1 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(payload, [row, k], [128, 256], target_memory=pl.Mem.Mat)
-                b1_nk_bytes: pl.Tile[[128, 256], pl.UINT8, pl.MemRef(workspace, 4 * 256 * 128 + 1 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(
-                    wkv, [col, k], [128, 256], valid_shape=[112, 256], target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                b1_nk: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * 128 + 1 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.tile.create(
-                    [128, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                )
-                b1 = pl.tile.transpose_view(pl.set_validshape(b1_nk, 112, 256))
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * 256) + 2 * 256
-                a2: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 2 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(payload, [row, k], [128, 256], target_memory=pl.Mem.Mat)
-                b2_nk_bytes: pl.Tile[[128, 256], pl.UINT8, pl.MemRef(workspace, 4 * 256 * 128 + 2 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(
-                    wkv, [col, k], [128, 256], valid_shape=[112, 256], target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                b2_nk: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * 128 + 2 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.tile.create(
-                    [128, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                )
-                b2 = pl.tile.transpose_view(pl.set_validshape(b2_nk, 112, 256))
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * 256) + 3 * 256
-                a3: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 3 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(payload, [row, k], [128, 256], target_memory=pl.Mem.Mat)
-                b3_nk_bytes: pl.Tile[[128, 256], pl.UINT8, pl.MemRef(workspace, 4 * 256 * 128 + 3 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(
-                    wkv, [col, k], [128, 256], valid_shape=[112, 256], target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                b3_nk: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * 128 + 3 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.tile.create(
-                    [128, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                )
-                b3 = pl.tile.transpose_view(pl.set_validshape(b3_nk, 112, 256))
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3, core_type=pl.KernelType.AIC)
-                for bank in pl.unroll(4):
-                    a, b = a0, b0
-                    if bank == 1:
-                        a, b = a1, b1
-                    elif bank == 2:
-                        a, b = a2, b2
-                    elif bank == 3:
-                        a, b = a3, b3
-                    slot = bank % 2
-                    k_group = (cycle * 4 + bank) * (256 // 32)
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-                    left: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[slot], pl.Mem.Left] = pl.tile.extract(a, 0, 0, [128, 256], target_memory=pl.Mem.Left)
-                    # A5 derives the MX scale address from the payload address divided by 16.
-                    left_scale: pl.Tile[[128, 256 // 32], pl.FP8E8M0, pl.MemRef("kv_decode_left_scale", slots=3)[2 * slot], pl.Mem.LeftScale] = pl.tile.extract(full_sa, 0, k_group, [128, 256 // 32], target_memory=pl.Mem.LeftScale)
-                    right: pl.Tile[[256, 128], pl.FP8E4M3FN, pl.MemRef("right_l0_ring", slots=2)[slot], pl.Mem.Right] = pl.tile.extract(b, 0, 0, [256, 128], target_memory=pl.Mem.Right)
-                    right_scale: pl.Tile[[256 // 32, 128], pl.FP8E8M0, pl.MemRef("kv_decode_right_scale", slots=3)[2 * slot], pl.Mem.RightScale] = pl.tile.extract(valid_sb, k_group, 0, [256 // 32, 128], target_memory=pl.Mem.RightScale)
-                    if cycle + 1 < 5120 // (4 * 256):
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
-                    if bank == 0 and cycle == 0:
-                        acc = pl.matmul_mx(left, left_scale, right, right_scale)
-                    else:
-                        acc = pl.matmul_mx_acc(acc, left, left_scale, right, right_scale)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            for slot in pl.unroll(2):
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-        else:
-            acc = pl.tile.create([128, 128], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            b_nk_bytes: pl.Tile[[128, 2 * 128], pl.UINT8, pl.MemRef("kv_panel_b", slots=2)[0], pl.Mem.Mat] = pl.load(
-                wkv, [col, 0], [128, 2 * 128], target_memory=pl.Mem.Mat,
+        packed_a: pl.Tile[[5120 // 64, 128], pl.INT16, pl.MemRef("packed_a_scale"), pl.Mem.Mat] = pl.load(
+            scales, [0, row_base + row], [5120 // 64, 128], target_memory=pl.Mem.Mat,
+        )
+        full_sa: pl.Tile[
+            [128, 5120 // 32], pl.FP8E8M0, pl.MemRef("packed_a_scale"), pl.Mem.Mat,
+            pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32),
+        ] = pl.tile.create([128, 5120 // 32], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
+        acc_seed = pl.tile.create([128, 128], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+        acc = pl.set_validshape(acc_seed, 128, 112)
+        for slot in pl.unroll(2):
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
+        for cycle in pl.range(5120 // (4 * 256)):
+            # Keep four payload panels per operand in contiguous L1 slots.
+            if cycle > 0:
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+            k = cycle * (4 * 256)
+            a0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 0 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(payload, [row_base + row, k], [128, 256], target_memory=pl.Mem.Mat)
+            b0_nk_bytes: pl.Tile[[128, 256], pl.UINT8, pl.MemRef(workspace, 4 * 256 * 128 + 0 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(
+                wkv, [col, k], [128, 256], valid_shape=[112, 256], target_memory=pl.Mem.Mat,
                 cache=pl.CachePolicy.NOT_ALLOC_KEEP,
             )
-            b_nk: pl.Tile[[128, 2 * 128], pl.FP8E4M3FN, pl.MemRef("kv_panel_b", slots=2)[0], pl.Mem.Mat] = pl.tile.create(
-                [128, 2 * 128], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
+            b0_nk: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * 128 + 0 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.tile.create(
+                [128, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
             )
-            b = pl.tile.transpose_view(b_nk)
+            b0 = pl.tile.transpose_view(pl.set_validshape(b0_nk, 112, 256))
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-            for slot in pl.unroll(UP_BANKS):
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            # Load the next panel while the cube consumes the current bank.
-            for step in pl.unroll(5120 // (2 * 128)):
-                bank = step % 2
-                next_bank = (step + 1) % 2
-                next_b = b
-                if step + 1 < 5120 // (2 * 128):
-                    if step > 0:
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, next_bank, core_type=pl.KernelType.AIC)
-                    next_k = (step + 1) * panel_k
-                    next_b_nk_bytes: pl.Tile[[128, 2 * 128], pl.UINT8, pl.MemRef("kv_panel_b", slots=2)[next_bank], pl.Mem.Mat] = pl.load(
-                        wkv, [col, next_k], [128, 2 * 128], target_memory=pl.Mem.Mat,
-                        cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                    )
-                    next_b_nk: pl.Tile[[128, 2 * 128], pl.FP8E4M3FN, pl.MemRef("kv_panel_b", slots=2)[next_bank], pl.Mem.Mat] = pl.tile.create(
-                        [128, 2 * 128], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                    )
-                    next_b = pl.tile.transpose_view(next_b_nk)
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, next_bank, core_type=pl.KernelType.AIC)
+            if cycle > 0:
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+            k = cycle * (4 * 256) + 256
+            a1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 1 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(payload, [row_base + row, k], [128, 256], target_memory=pl.Mem.Mat)
+            b1_nk_bytes: pl.Tile[[128, 256], pl.UINT8, pl.MemRef(workspace, 4 * 256 * 128 + 1 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(
+                wkv, [col, k], [128, 256], valid_shape=[112, 256], target_memory=pl.Mem.Mat,
+                cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+            )
+            b1_nk: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * 128 + 1 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.tile.create(
+                [128, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
+            )
+            b1 = pl.tile.transpose_view(pl.set_validshape(b1_nk, 112, 256))
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            if cycle > 0:
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+            k = cycle * (4 * 256) + 2 * 256
+            a2: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 2 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(payload, [row_base + row, k], [128, 256], target_memory=pl.Mem.Mat)
+            b2_nk_bytes: pl.Tile[[128, 256], pl.UINT8, pl.MemRef(workspace, 4 * 256 * 128 + 2 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(
+                wkv, [col, k], [128, 256], valid_shape=[112, 256], target_memory=pl.Mem.Mat,
+                cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+            )
+            b2_nk: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * 128 + 2 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.tile.create(
+                [128, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
+            )
+            b2 = pl.tile.transpose_view(pl.set_validshape(b2_nk, 112, 256))
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
+            if cycle > 0:
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
+            k = cycle * (4 * 256) + 3 * 256
+            a3: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 3 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(payload, [row_base + row, k], [128, 256], target_memory=pl.Mem.Mat)
+            b3_nk_bytes: pl.Tile[[128, 256], pl.UINT8, pl.MemRef(workspace, 4 * 256 * 128 + 3 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.load(
+                wkv, [col, k], [128, 256], valid_shape=[112, 256], target_memory=pl.Mem.Mat,
+                cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+            )
+            b3_nk: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * 128 + 3 * 128 * 256, 128 * 256), pl.Mem.Mat] = pl.tile.create(
+                [128, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
+            )
+            b3 = pl.tile.transpose_view(pl.set_validshape(b3_nk, 112, 256))
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3, core_type=pl.KernelType.AIC)
+            for bank in pl.unroll(4):
+                a, b = a0, b0
+                if bank == 1:
+                    a, b = a1, b1
+                elif bank == 2:
+                    a, b = a2, b2
+                elif bank == 3:
+                    a, b = a3, b3
+                slot = bank % 2
+                k_group = (cycle * 4 + bank) * (256 // 32)
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                for half in pl.unroll(2):
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, half % UP_BANKS, core_type=pl.KernelType.AIC)
-                    if half == 0:
-                        left: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[0], pl.Mem.Left] = pl.tile.extract(resident_a, 0, step * panel_k, [128, 128], target_memory=pl.Mem.Left)
-                        right: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("right_l0_ring", slots=2)[0], pl.Mem.Right] = pl.tile.extract(b, 0, 0, [128, 128], target_memory=pl.Mem.Right)
-                    else:
-                        left: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[1], pl.Mem.Left] = pl.tile.extract(resident_a, 0, step * panel_k + 128, [128, 128], target_memory=pl.Mem.Left)
-                        right: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("right_l0_ring", slots=2)[1], pl.Mem.Right] = pl.tile.extract(b, 128, 0, [128, 128], target_memory=pl.Mem.Right)
-                    k_group = (step * 2 + half) * groups
-                    left_scale = pl.tile.extract(resident_sa, 0, k_group, [128, 128 // 32], target_memory=pl.Mem.LeftScale)
-                    right_scale = pl.tile.extract(full_sb, k_group, 0, [128 // 32, 128], target_memory=pl.Mem.RightScale)
-                    if half == 1 and step + 2 < 5120 // (2 * 128):
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, half % UP_BANKS, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, half % UP_BANKS, core_type=pl.KernelType.AIC)
-                    if step == 0 and half == 0:
-                        acc = pl.tile.matmul_mx(left, left_scale, right, right_scale, acc_phase=pl.AccPhase.Partial)
-                    elif step + 1 == 5120 // (2 * 128) and half == 1:
-                        acc = pl.tile.matmul_mx_acc(acc, left, left_scale, right, right_scale, acc_phase=pl.AccPhase.Final)
-                        down = pl.store(acc, [row, col], down, st_phase=pl.STPhase.Final)
-                    else:
-                        acc = pl.tile.matmul_mx_acc(acc, left, left_scale, right, right_scale, acc_phase=pl.AccPhase.Partial)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, half % UP_BANKS, core_type=pl.KernelType.AIC)
-                b = next_b
-            for slot in pl.unroll(UP_BANKS):
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-        if True:
-            valid = pl.set_validshape(acc, valid_rows, 112)
-            down = pl.store(valid, [row, col], down)
+                left: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[slot], pl.Mem.Left] = pl.tile.extract(a, 0, 0, [128, 256], target_memory=pl.Mem.Left)
+                # A5 derives the MX scale address from the payload address divided by 16.
+                left_scale: pl.Tile[[128, 256 // 32], pl.FP8E8M0, pl.MemRef("kv_decode_left_scale", slots=3)[2 * slot], pl.Mem.LeftScale] = pl.tile.extract(full_sa, 0, k_group, [128, 256 // 32], target_memory=pl.Mem.LeftScale)
+                right: pl.Tile[[256, 128], pl.FP8E4M3FN, pl.MemRef("right_l0_ring", slots=2)[slot], pl.Mem.Right] = pl.tile.extract(b, 0, 0, [256, 128], target_memory=pl.Mem.Right)
+                right_scale: pl.Tile[[256 // 32, 128], pl.FP8E8M0, pl.MemRef("kv_decode_right_scale", slots=3)[2 * slot], pl.Mem.RightScale] = pl.tile.extract(valid_sb, k_group, 0, [256 // 32, 128], target_memory=pl.Mem.RightScale)
+                if cycle + 1 < 5120 // (4 * 256):
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank, core_type=pl.KernelType.AIC)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
+                if bank == 0 and cycle == 0:
+                    acc = pl.matmul_mx(left, left_scale, right, right_scale)
+                else:
+                    acc = pl.matmul_mx_acc(acc, left, left_scale, right, right_scale)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
+        for slot in pl.unroll(2):
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+        valid = pl.set_validshape(acc, 128, 112)
+        down = pl.store(valid, [row, col], down)
         # Finish this tile before loading the next tile into the same L1 banks.
         if task + cores < tasks:
             pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
@@ -734,20 +656,13 @@ def _qkv_cube(
     pl.system.wait_intra_block(QUERY_READY, pipe=pl.PipeType.FIX)
     pl.system.sync_set(2, pipe=pl.PipeType.FIX, ffts_mode=0)
     pl.system.sync_wait(1, pipe=pl.PipeType.MTE2)
-    if False:
-        up_weight_offset = 0
-        up_scale_offset = DOWN_SCALE_OFFSET
-    else:
-        up_weight_offset = UP_OFFSET
-        up_scale_offset = UP_SCALE_OFFSET
-    up_weight_bytes = pl.tensor.view(weights, [QUERY_WIDTH * 1280], offsets=[up_weight_offset])
-    up_wkv = pl.tensor.view(up_weight_bytes, [QUERY_WIDTH, 1280])
-    up_scale_bytes = pl.tensor.view(weights, [QUERY_WIDTH * (1280 // 32)], offsets=[up_scale_offset])
-    up_wkv_scale = pl.tensor.view(up_scale_bytes, [1280 // 64, 2 * QUERY_WIDTH])
+    up_scale_offset = UP_OFFSET + query_width * Q_LORA
+    up_weight_bytes = pl.tensor.view(weights, [query_width * 1280], offsets=[UP_OFFSET])
+    up_wkv = pl.tensor.view(up_weight_bytes, [query_width, 1280])
+    up_scale_bytes = pl.tensor.view(weights, [query_width * (1280 // 32)], offsets=[up_scale_offset])
+    up_wkv_scale = pl.tensor.view(up_scale_bytes, [1280 // 64, 2 * query_width])
     up_panel_k = 2 * UP_K_TILE
     up_groups = UP_K_TILE // 32
-    up_scale_width = 1280 // 32
-    up_width = QUERY_WIDTH
     first_query: pl.Tile[
         [256, FIRST_K], pl.FP8E4M3FN, pl.Mem.Mat,
     ] = pl.load(qb_payload, [0, 0], [256, FIRST_K], target_memory=pl.Mem.Mat)
@@ -767,12 +682,9 @@ def _qkv_cube(
         [(Q_LORA - FIRST_K) // 32, 256], pl.FP8E8M0, pl.Mem.Mat,
         pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
     ] = pl.tile.create([(Q_LORA - FIRST_K) // 32, 256], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
-    up_columns = up_width // UP_N_TILE
-    up_tasks = ((256 + 256 - 1) // 256) * up_columns
+    up_tasks = query_width // UP_N_TILE
     for up_task in pl.range(cube, up_tasks, cores):
-        up_row = up_task // up_columns * 256
-        up_col = up_task % up_columns * UP_N_TILE
-        up_valid_rows = pl.min(256, 256 - up_row)
+        up_col = up_task * UP_N_TILE
         # ND-to-NZ packs K-major INT16 exponent pairs into 16-lane L1 boxes.
         up_packed_b: pl.Tile[
             [(1280 + 1023) // 1024 * 16, 2 * UP_N_TILE], pl.UINT8, pl.MemRef("packed_b_scale"), pl.Mem.Mat,
@@ -784,184 +696,87 @@ def _qkv_cube(
             [(1280 + 1023) // 1024 * 32, UP_N_TILE], pl.FP8E8M0, pl.MemRef("packed_b_scale"), pl.Mem.Mat,
             pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
         ] = pl.tile.create([(1280 + 1023) // 1024 * 32, UP_N_TILE], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
-        if False:
-            up_packed_a: pl.Tile[[1280 // 64, 256], pl.INT16, pl.MemRef("packed_a_scale"), pl.Mem.Mat] = pl.load(
-                qb_scale, [0, up_row], [1280 // 64, 256], target_memory=pl.Mem.Mat,
-            )
-            up_full_sa: pl.Tile[
-                [256, 1280 // 32], pl.FP8E8M0, pl.MemRef("packed_a_scale"), pl.Mem.Mat,
-                pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32),
-            ] = pl.tile.create([256, 1280 // 32], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
-            up_acc = pl.tile.create([256, UP_N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            for up_slot in pl.unroll(2):
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, up_slot, core_type=pl.KernelType.AIC)
-            for up_cycle in pl.range(1280 // (4 * UP_K_TILE)):
-                # Keep four qb_payload panels per operand in contiguous L1 slots.
-                if up_cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                up_k = up_cycle * (4 * UP_K_TILE)
-                up_a0: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(workspace, 0 * 256 * UP_K_TILE, 256 * UP_K_TILE), pl.Mem.Mat] = pl.load(qb_payload, [up_row, up_k], [256, UP_K_TILE], target_memory=pl.Mem.Mat)
-                up_b0_nk_bytes: pl.Tile[[UP_N_TILE, UP_K_TILE], pl.UINT8, pl.MemRef(workspace, 4 * 256 * UP_K_TILE + 0 * UP_N_TILE * UP_K_TILE, UP_N_TILE * UP_K_TILE), pl.Mem.Mat] = pl.load(
-                    up_wkv, [up_col, up_k], [UP_N_TILE, UP_K_TILE], target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                up_b0_nk: pl.Tile[[UP_N_TILE, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * UP_K_TILE + 0 * UP_N_TILE * UP_K_TILE, UP_N_TILE * UP_K_TILE), pl.Mem.Mat] = pl.tile.create(
-                    [UP_N_TILE, UP_K_TILE], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                )
-                up_b0 = pl.tile.transpose_view(up_b0_nk)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                if up_cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                up_k = up_cycle * (4 * UP_K_TILE) + UP_K_TILE
-                up_a1: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(workspace, 1 * 256 * UP_K_TILE, 256 * UP_K_TILE), pl.Mem.Mat] = pl.load(qb_payload, [up_row, up_k], [256, UP_K_TILE], target_memory=pl.Mem.Mat)
-                up_b1_nk_bytes: pl.Tile[[UP_N_TILE, UP_K_TILE], pl.UINT8, pl.MemRef(workspace, 4 * 256 * UP_K_TILE + 1 * UP_N_TILE * UP_K_TILE, UP_N_TILE * UP_K_TILE), pl.Mem.Mat] = pl.load(
-                    up_wkv, [up_col, up_k], [UP_N_TILE, UP_K_TILE], target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                up_b1_nk: pl.Tile[[UP_N_TILE, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * UP_K_TILE + 1 * UP_N_TILE * UP_K_TILE, UP_N_TILE * UP_K_TILE), pl.Mem.Mat] = pl.tile.create(
-                    [UP_N_TILE, UP_K_TILE], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                )
-                up_b1 = pl.tile.transpose_view(up_b1_nk)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                if up_cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                up_k = up_cycle * (4 * UP_K_TILE) + 2 * UP_K_TILE
-                up_a2: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(workspace, 2 * 256 * UP_K_TILE, 256 * UP_K_TILE), pl.Mem.Mat] = pl.load(qb_payload, [up_row, up_k], [256, UP_K_TILE], target_memory=pl.Mem.Mat)
-                up_b2_nk_bytes: pl.Tile[[UP_N_TILE, UP_K_TILE], pl.UINT8, pl.MemRef(workspace, 4 * 256 * UP_K_TILE + 2 * UP_N_TILE * UP_K_TILE, UP_N_TILE * UP_K_TILE), pl.Mem.Mat] = pl.load(
-                    up_wkv, [up_col, up_k], [UP_N_TILE, UP_K_TILE], target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                up_b2_nk: pl.Tile[[UP_N_TILE, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * UP_K_TILE + 2 * UP_N_TILE * UP_K_TILE, UP_N_TILE * UP_K_TILE), pl.Mem.Mat] = pl.tile.create(
-                    [UP_N_TILE, UP_K_TILE], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                )
-                up_b2 = pl.tile.transpose_view(up_b2_nk)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                if up_cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-                up_k = up_cycle * (4 * UP_K_TILE) + 3 * UP_K_TILE
-                up_a3: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(workspace, 3 * 256 * UP_K_TILE, 256 * UP_K_TILE), pl.Mem.Mat] = pl.load(qb_payload, [up_row, up_k], [256, UP_K_TILE], target_memory=pl.Mem.Mat)
-                up_b3_nk_bytes: pl.Tile[[UP_N_TILE, UP_K_TILE], pl.UINT8, pl.MemRef(workspace, 4 * 256 * UP_K_TILE + 3 * UP_N_TILE * UP_K_TILE, UP_N_TILE * UP_K_TILE), pl.Mem.Mat] = pl.load(
-                    up_wkv, [up_col, up_k], [UP_N_TILE, UP_K_TILE], target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                up_b3_nk: pl.Tile[[UP_N_TILE, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(workspace, 4 * 256 * UP_K_TILE + 3 * UP_N_TILE * UP_K_TILE, UP_N_TILE * UP_K_TILE), pl.Mem.Mat] = pl.tile.create(
-                    [UP_N_TILE, UP_K_TILE], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                )
-                up_b3 = pl.tile.transpose_view(up_b3_nk)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3, core_type=pl.KernelType.AIC)
-                for up_bank in pl.unroll(4):
-                    up_a, up_b = up_a0, up_b0
-                    if up_bank == 1:
-                        up_a, up_b = up_a1, up_b1
-                    elif up_bank == 2:
-                        up_a, up_b = up_a2, up_b2
-                    elif up_bank == 3:
-                        up_a, up_b = up_a3, up_b3
-                    up_slot = up_bank % 2
-                    up_k_group = (up_cycle * 4 + up_bank) * up_groups
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, up_bank, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, up_slot, core_type=pl.KernelType.AIC)
-                    up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("kv_decode_left", slots=2)[up_slot], pl.Mem.Left] = pl.tile.extract(up_a, 0, 0, [256, UP_K_TILE], target_memory=pl.Mem.Left)
-                    # A5 derives the MX scale address from the qb_payload address divided by 16.
-                    up_left_scale: pl.Tile[[256, UP_K_TILE // 32], pl.FP8E8M0, pl.MemRef("kv_decode_left_scale", slots=3)[2 * up_slot], pl.Mem.LeftScale] = pl.tile.extract(up_full_sa, 0, up_k_group, [256, UP_K_TILE // 32], target_memory=pl.Mem.LeftScale)
-                    up_right: pl.Tile[[UP_K_TILE, UP_N_TILE], pl.FP8E4M3FN, pl.MemRef("kv_decode_right", slots=2)[up_slot], pl.Mem.Right] = pl.tile.extract(up_b, 0, 0, [UP_K_TILE, UP_N_TILE], target_memory=pl.Mem.Right)
-                    up_right_scale: pl.Tile[[UP_K_TILE // 32, UP_N_TILE], pl.FP8E8M0, pl.MemRef("kv_decode_right_scale", slots=3)[2 * up_slot], pl.Mem.RightScale] = pl.tile.extract(up_full_sb, up_k_group, 0, [UP_K_TILE // 32, UP_N_TILE], target_memory=pl.Mem.RightScale)
-                    if up_cycle + 1 < 1280 // (4 * UP_K_TILE):
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, up_bank, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, up_slot, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, up_slot, core_type=pl.KernelType.AIC)
-                    if up_bank == 0 and up_cycle == 0:
-                        up_acc = pl.matmul_mx(up_left, up_left_scale, up_right, up_right_scale)
-                    else:
-                        up_acc = pl.matmul_mx_acc(up_acc, up_left, up_left_scale, up_right, up_right_scale)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, up_slot, core_type=pl.KernelType.AIC)
-            for up_slot in pl.unroll(2):
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, up_slot, core_type=pl.KernelType.AIC)
-            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-        else:
-            up_acc = pl.tile.create([256, UP_N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            up_b_nk_bytes: pl.Tile[[UP_N_TILE, 2 * UP_K_TILE], pl.UINT8, pl.MemRef("kv_panel_b", slots=2)[0], pl.Mem.Mat] = pl.load(
-                up_wkv, [up_col, 0], [UP_N_TILE, 2 * UP_K_TILE], target_memory=pl.Mem.Mat,
-                cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-            )
-            up_b_nk: pl.Tile[[UP_N_TILE, 2 * UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("kv_panel_b", slots=2)[0], pl.Mem.Mat] = pl.tile.create(
-                [UP_N_TILE, 2 * UP_K_TILE], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-            )
-            up_b = pl.tile.transpose_view(up_b_nk)
-            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-            for up_slot in pl.unroll(UP_BANKS):
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, up_slot, core_type=pl.KernelType.AIC)
-            # Load the next panel while the cube consumes the current up_bank.
-            for up_step in pl.unroll(1280 // (2 * UP_K_TILE)):
-                if up_step * (2 * UP_K_TILE) == FIRST_K:
-                    if up_task == cube:
-                        pl.system.sync_wait(2, pipe=pl.PipeType.MTE2)
-                        resident_tail: pl.Tile[
-                            [256, 1280 - FIRST_K], pl.FP8E4M3FN,
-                            pl.MemRef(workspace, 0, 256 * (1280 - FIRST_K)), pl.Mem.Mat,
-                        ] = pl.load(qb_payload, [0, FIRST_K], [256, 1280 - FIRST_K], target_memory=pl.Mem.Mat)
-                        tail_scale_nn = pl.load(
-                            tail_scale_gm, [0, 0], [(Q_LORA - FIRST_K) // 32, 256], target_memory=pl.Mem.Mat,
-                        )
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                up_bank = up_step % 2
-                up_next_bank = (up_step + 1) % 2
-                up_next_b = up_b
-                if up_step + 1 < 1280 // (2 * UP_K_TILE):
-                    if up_step > 0:
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, up_next_bank, core_type=pl.KernelType.AIC)
-                    up_next_k = (up_step + 1) * up_panel_k
-                    up_next_b_nk_bytes: pl.Tile[[UP_N_TILE, 2 * UP_K_TILE], pl.UINT8, pl.MemRef("kv_panel_b", slots=2)[up_next_bank], pl.Mem.Mat] = pl.load(
-                        up_wkv, [up_col, up_next_k], [UP_N_TILE, 2 * UP_K_TILE], target_memory=pl.Mem.Mat,
-                        cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+        up_acc = pl.tile.create([256, UP_N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+        up_b_nk_bytes: pl.Tile[[UP_N_TILE, 2 * UP_K_TILE], pl.UINT8, pl.MemRef("kv_panel_b", slots=2)[0], pl.Mem.Mat] = pl.load(
+            up_wkv, [up_col, 0], [UP_N_TILE, 2 * UP_K_TILE], target_memory=pl.Mem.Mat,
+            cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+        )
+        up_b_nk: pl.Tile[[UP_N_TILE, 2 * UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("kv_panel_b", slots=2)[0], pl.Mem.Mat] = pl.tile.create(
+            [UP_N_TILE, 2 * UP_K_TILE], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
+        )
+        up_b = pl.tile.transpose_view(up_b_nk)
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+        for up_slot in pl.unroll(UP_BANKS):
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, up_slot, core_type=pl.KernelType.AIC)
+        # Load the next panel while the cube consumes the current up_bank.
+        for up_step in pl.unroll(1280 // (2 * UP_K_TILE)):
+            if up_step * (2 * UP_K_TILE) == FIRST_K:
+                if up_task == cube:
+                    pl.system.sync_wait(2, pipe=pl.PipeType.MTE2)
+                    resident_tail: pl.Tile[
+                        [256, 1280 - FIRST_K], pl.FP8E4M3FN,
+                        pl.MemRef(workspace, 0, 256 * (1280 - FIRST_K)), pl.Mem.Mat,
+                    ] = pl.load(qb_payload, [0, FIRST_K], [256, 1280 - FIRST_K], target_memory=pl.Mem.Mat)
+                    tail_scale_nn = pl.load(
+                        tail_scale_gm, [0, 0], [(Q_LORA - FIRST_K) // 32, 256], target_memory=pl.Mem.Mat,
                     )
-                    up_next_b_nk: pl.Tile[[UP_N_TILE, 2 * UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("kv_panel_b", slots=2)[up_next_bank], pl.Mem.Mat] = pl.tile.create(
-                        [UP_N_TILE, 2 * UP_K_TILE], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                    )
-                    up_next_b = pl.tile.transpose_view(up_next_b_nk)
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, up_next_bank, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, up_bank, core_type=pl.KernelType.AIC)
-                for up_half in pl.unroll(2):
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, up_half % UP_BANKS, core_type=pl.KernelType.AIC)
-                    if up_half == 0:
-                        if up_step * (2 * UP_K_TILE) < FIRST_K:
-                            up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[0], pl.Mem.Left] = pl.tile.extract(first_query, 0, up_step * up_panel_k, [256, UP_K_TILE], target_memory=pl.Mem.Left)
-                        else:
-                            up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[0], pl.Mem.Left] = pl.tile.extract(resident_tail, 0, up_step * up_panel_k - FIRST_K, [256, UP_K_TILE], target_memory=pl.Mem.Left)
-                        up_right: pl.Tile[[UP_K_TILE, UP_N_TILE], pl.FP8E4M3FN, pl.MemRef("right_l0_ring", slots=2)[0], pl.Mem.Right] = pl.tile.extract(up_b, 0, 0, [UP_K_TILE, UP_N_TILE], target_memory=pl.Mem.Right)
-                    else:
-                        if up_step * (2 * UP_K_TILE) < FIRST_K:
-                            up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[1], pl.Mem.Left] = pl.tile.extract(first_query, 0, up_step * up_panel_k + UP_K_TILE, [256, UP_K_TILE], target_memory=pl.Mem.Left)
-                        else:
-                            up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[1], pl.Mem.Left] = pl.tile.extract(resident_tail, 0, up_step * up_panel_k + UP_K_TILE - FIRST_K, [256, UP_K_TILE], target_memory=pl.Mem.Left)
-                        up_right: pl.Tile[[UP_K_TILE, UP_N_TILE], pl.FP8E4M3FN, pl.MemRef("right_l0_ring", slots=2)[1], pl.Mem.Right] = pl.tile.extract(up_b, UP_K_TILE, 0, [UP_K_TILE, UP_N_TILE], target_memory=pl.Mem.Right)
-                    up_k_group = (up_step * 2 + up_half) * up_groups
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            up_bank = up_step % 2
+            up_next_bank = (up_step + 1) % 2
+            up_next_b = up_b
+            if up_step + 1 < 1280 // (2 * UP_K_TILE):
+                if up_step > 0:
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, up_next_bank, core_type=pl.KernelType.AIC)
+                up_next_k = (up_step + 1) * up_panel_k
+                up_next_b_nk_bytes: pl.Tile[[UP_N_TILE, 2 * UP_K_TILE], pl.UINT8, pl.MemRef("kv_panel_b", slots=2)[up_next_bank], pl.Mem.Mat] = pl.load(
+                    up_wkv, [up_col, up_next_k], [UP_N_TILE, 2 * UP_K_TILE], target_memory=pl.Mem.Mat,
+                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+                )
+                up_next_b_nk: pl.Tile[[UP_N_TILE, 2 * UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("kv_panel_b", slots=2)[up_next_bank], pl.Mem.Mat] = pl.tile.create(
+                    [UP_N_TILE, 2 * UP_K_TILE], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
+                )
+                up_next_b = pl.tile.transpose_view(up_next_b_nk)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, up_next_bank, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, up_bank, core_type=pl.KernelType.AIC)
+            for up_half in pl.unroll(2):
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, up_half % UP_BANKS, core_type=pl.KernelType.AIC)
+                if up_half == 0:
                     if up_step * (2 * UP_K_TILE) < FIRST_K:
-                        up_left_scale = pl.tile.extract(first_scales, 0, up_k_group, [256, UP_K_TILE // 32], target_memory=pl.Mem.LeftScale)
+                        up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[0], pl.Mem.Left] = pl.tile.extract(first_query, 0, up_step * up_panel_k, [256, UP_K_TILE], target_memory=pl.Mem.Left)
                     else:
-                        tail_scales = pl.tile.transpose_view(tail_scale_nn)
-                        up_left_scale = pl.tile.extract(tail_scales, 0, up_k_group - FIRST_K // 32, [256, UP_K_TILE // 32], target_memory=pl.Mem.LeftScale)
-                    up_right_scale = pl.tile.extract(up_full_sb, up_k_group, 0, [UP_K_TILE // 32, UP_N_TILE], target_memory=pl.Mem.RightScale)
-                    if up_half == 1 and up_step + 2 < 1280 // (2 * UP_K_TILE):
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, up_bank, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, up_half % UP_BANKS, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, up_half % UP_BANKS, core_type=pl.KernelType.AIC)
-                    if up_step == 0 and up_half == 0:
-                        up_acc = pl.tile.matmul_mx(up_left, up_left_scale, up_right, up_right_scale, acc_phase=pl.AccPhase.Partial)
-                    elif up_step + 1 == 1280 // (2 * UP_K_TILE) and up_half == 1:
-                        up_acc = pl.tile.matmul_mx_acc(up_acc, up_left, up_left_scale, up_right, up_right_scale, acc_phase=pl.AccPhase.Final)
-                        query = pl.store(up_acc, [up_row, up_col], query, st_phase=pl.STPhase.Final)
+                        up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[0], pl.Mem.Left] = pl.tile.extract(resident_tail, 0, up_step * up_panel_k - FIRST_K, [256, UP_K_TILE], target_memory=pl.Mem.Left)
+                    up_right: pl.Tile[[UP_K_TILE, UP_N_TILE], pl.FP8E4M3FN, pl.MemRef("right_l0_ring", slots=2)[0], pl.Mem.Right] = pl.tile.extract(up_b, 0, 0, [UP_K_TILE, UP_N_TILE], target_memory=pl.Mem.Right)
+                else:
+                    if up_step * (2 * UP_K_TILE) < FIRST_K:
+                        up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[1], pl.Mem.Left] = pl.tile.extract(first_query, 0, up_step * up_panel_k + UP_K_TILE, [256, UP_K_TILE], target_memory=pl.Mem.Left)
                     else:
-                        up_acc = pl.tile.matmul_mx_acc(up_acc, up_left, up_left_scale, up_right, up_right_scale, acc_phase=pl.AccPhase.Partial)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, up_half % UP_BANKS, core_type=pl.KernelType.AIC)
-                up_b = up_next_b
-            for up_slot in pl.unroll(UP_BANKS):
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, up_slot, core_type=pl.KernelType.AIC)
-        if False:
-            up_valid = pl.set_validshape(up_acc, up_valid_rows, UP_N_TILE)
-            query = pl.store(up_valid, [up_row, up_col], query)
+                        up_left: pl.Tile[[256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef("left_l0_ring", slots=2)[1], pl.Mem.Left] = pl.tile.extract(resident_tail, 0, up_step * up_panel_k + UP_K_TILE - FIRST_K, [256, UP_K_TILE], target_memory=pl.Mem.Left)
+                    up_right: pl.Tile[[UP_K_TILE, UP_N_TILE], pl.FP8E4M3FN, pl.MemRef("right_l0_ring", slots=2)[1], pl.Mem.Right] = pl.tile.extract(up_b, UP_K_TILE, 0, [UP_K_TILE, UP_N_TILE], target_memory=pl.Mem.Right)
+                up_k_group = (up_step * 2 + up_half) * up_groups
+                if up_step * (2 * UP_K_TILE) < FIRST_K:
+                    up_left_scale = pl.tile.extract(first_scales, 0, up_k_group, [256, UP_K_TILE // 32], target_memory=pl.Mem.LeftScale)
+                else:
+                    tail_scales = pl.tile.transpose_view(tail_scale_nn)
+                    up_left_scale = pl.tile.extract(tail_scales, 0, up_k_group - FIRST_K // 32, [256, UP_K_TILE // 32], target_memory=pl.Mem.LeftScale)
+                up_right_scale = pl.tile.extract(up_full_sb, up_k_group, 0, [UP_K_TILE // 32, UP_N_TILE], target_memory=pl.Mem.RightScale)
+                if up_half == 1 and up_step + 2 < 1280 // (2 * UP_K_TILE):
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, up_bank, core_type=pl.KernelType.AIC)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, up_half % UP_BANKS, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, up_half % UP_BANKS, core_type=pl.KernelType.AIC)
+                if up_step == 0 and up_half == 0:
+                    up_acc = pl.tile.matmul_mx(up_left, up_left_scale, up_right, up_right_scale)
+                else:
+                    up_acc = pl.tile.matmul_mx_acc(up_acc, up_left, up_left_scale, up_right, up_right_scale)
+                if up_step + 1 == Q_LORA // up_panel_k and up_half == 1:
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                    up_valid = pl.set_validshape(up_acc, pl.min(rows, active - row_base), UP_N_TILE)
+                    query = pl.store(up_valid, [row_base, up_col], query)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, up_half % UP_BANKS, core_type=pl.KernelType.AIC)
+            up_b = up_next_b
+        for up_slot in pl.unroll(UP_BANKS):
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, up_slot, core_type=pl.KernelType.AIC)
         # Finish this tile before loading the next tile into the same L1 banks.
         if up_task + cores < up_tasks:
             pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
@@ -969,15 +784,16 @@ def _qkv_cube(
     # Wait for the final output store before this cube returns.
     pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
     pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-    return down, query
+    return query, down
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def _qkv_vector(
     down: pl.Tensor, weights: pl.Tensor, kv_norm: pl.Tensor,
-    angles: pl.Tensor, row_ids: pl.Tensor, slots: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, slots: pl.Tensor,
     cache: pl.InOut[pl.Tensor], qb_payload: pl.Out[pl.Tensor], qb_scale: pl.Out[pl.Tensor],
-    rows: pl.constexpr,
+    row_base: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
+    rows: pl.constexpr, query_width: pl.constexpr,
 ):
     """Publish Q-B's operands before parallel KV normalization and packing."""
     pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
@@ -987,28 +803,30 @@ def _qkv_vector(
     down_event = pl.cast(DOWN_DONE + 16 * subblock, pl.INT32)
     pl.system.wait_intra_block(down_event, pipe=pl.PipeType.MTE2)
     if subblock == 0:
-        _normalize_query(down, weights, qb_payload, qb_scale, block, rows)
+        _normalize_query(down, weights, qb_payload, qb_scale, block, rows, query_width)
         pl.system.set_intra_block(QUERY_READY, pipe=pl.PipeType.MTE3)
     else:
-        cache = _native_cache(down, kv_norm, angles, row_ids, slots, cache, block, workers, rows)
+        cache = _native_cache(down, kv_norm, cosine, sine, slots, cache, block, workers, row_base, active, rows)
     return cache, qb_payload, qb_scale
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def _qkv_group(
     payload: pl.Tensor, scales: pl.Tensor, weights: pl.Tensor, kv_norm: pl.Tensor,
-    angles: pl.Tensor, row_ids: pl.Tensor, slots: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, slots: pl.Tensor,
     down: pl.InOut[pl.Tensor], qb_payload: pl.InOut[pl.Tensor], qb_scale: pl.InOut[pl.Tensor],
-    cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
-    rows: pl.constexpr, down_m_tile: pl.constexpr, up_m_tile: pl.constexpr,
+    cache: pl.InOut[pl.Tensor], query: pl.InOut[pl.Tensor],
+    row_base: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
+    rows: pl.constexpr, query_width: pl.constexpr,
 ):
     """Bind the explicitly synchronized Cube and Vector kernels to one task."""
-    down, query = _qkv_cube(
-        payload, scales, weights, qb_payload, qb_scale, down, query,
-        rows, down_m_tile, up_m_tile,
+    query, down = _qkv_cube(
+        payload, scales, weights, qb_payload, qb_scale, query, down,
+        row_base, active, rows, query_width,
     )
     cache, qb_payload, qb_scale = _qkv_vector(
-        down, weights, kv_norm, angles, row_ids, slots, cache, qb_payload, qb_scale, rows,
+        down, weights, kv_norm, cosine, sine, slots, cache, qb_payload, qb_scale,
+        row_base, active, rows, query_width,
     )
     return down, qb_payload, qb_scale, cache, query
 
@@ -1016,16 +834,19 @@ def _qkv_group(
 @pl.jit.inline(auto_scope=False)
 def qkv_lora_incore(
     payload: pl.Tensor, scales: pl.Tensor, weights: pl.Tensor, kv_norm: pl.Tensor,
-    angles: pl.Tensor, row_ids: pl.Tensor, slots: pl.Tensor, query: pl.Out[pl.Tensor], cache: pl.InOut[pl.Tensor],
-    rows: pl.constexpr, down_m_tile: pl.constexpr, up_m_tile: pl.constexpr,
+    cosine: pl.Tensor, sine: pl.Tensor, slots: pl.Tensor, query: pl.InOut[pl.Tensor], cache: pl.InOut[pl.Tensor],
+    row_base: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
+    rows: pl.constexpr, query_width: pl.constexpr,
 ):
     """Launch the two Cube projections and both Vector epilogues as one MIX task."""
     down = pl.create_tensor([rows, DOWN_WIDTH], dtype=pl.BF16)
     qb_payload = pl.create_tensor([rows, Q_LORA], dtype=pl.FP8E4M3FN)
     qb_scale = pl.create_tensor([1, rows * (Q_LORA // 32)], dtype=pl.FP8E8M0)
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="qkv_lora_frontend_mix", sync_start=True):
+    clusters = pl.system.available_cluster_count()
+    workers = pl.min(32, pl.min(clusters, pl.system.available_aiv_count() // 2))
+    with pl.spmd(workers, name_hint="qkv_lora_frontend_mix", sync_start=True):
         down, qb_payload, qb_scale, cache, query = _qkv_group(
-            payload, scales, weights, kv_norm, angles, row_ids, slots,
-            down, qb_payload, qb_scale, cache, query, rows, down_m_tile, up_m_tile,
+            payload, scales, weights, kv_norm, cosine, sine, slots,
+            down, qb_payload, qb_scale, cache, query, row_base, active, rows, query_width,
         )
     return query, cache
