@@ -294,8 +294,7 @@ def l2_decode_layer(
         ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
     )
     moe_indices, moe_weights = route_decode_megamoe(
-        ffn_input, gate_weight, correction_bias, local_moe_tokens, force_topk,
-        N_LOCAL_EXPERTS, TOPK,
+        ffn_input, gate_weight, correction_bias, local_moe_tokens, force_topk, TOPK,
     )
     decode_megamoe(
         moe_indices, ffn_input, moe_weights, output,

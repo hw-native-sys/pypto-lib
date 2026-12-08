@@ -33,7 +33,7 @@ from expert_routed import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
 )
 from input_pack import pack_x_hc
-from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe
+from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, make_route_decode_megamoe
 
 from hc import hc_post, mega_mhc, hc_pre, mega_mhc_moe
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
@@ -124,6 +124,7 @@ W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
 draft_megamoe = specialize_megamoe(
     N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, prepared_input=True,
 )
+route_decode_megamoe = make_route_decode_megamoe(N_LOCAL_EXPERTS)
 
 
 @pl.jit.inline
@@ -808,8 +809,7 @@ def dspark_query(
         layer_shared_w3 = shared_w3[weight_layer]
         with pl.graph("draft_megamoe"):
             moe_indices, moe_weights = route_decode_megamoe(
-                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
-                N_LOCAL_EXPERTS, TOPK,
+                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk, TOPK,
             )
             draft_megamoe(
                 moe_indices, ffn_input, moe_weights, moe_output,

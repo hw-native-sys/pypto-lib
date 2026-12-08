@@ -69,7 +69,8 @@ from engram import (
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, use_packed_decode_weights, workspace_layout, specialize_megamoe
 from decode_moe import (
-    BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
+    BALANCED_ROUTING, initialize_balanced_routes, make_route_decode_megamoe, EP_SIZE,
+    FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
 )
 
 
@@ -110,6 +111,7 @@ W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
 megamoe = specialize_megamoe(
     N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, prepared_input=True,
 )
+route_decode_megamoe = make_route_decode_megamoe(N_LOCAL_EXPERTS)
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
 N_LAYERS = M.num_hidden_layers
 C2A_SOURCE_COUNT = 3
@@ -421,8 +423,7 @@ def decode_encoder(
             # Idle ranks still participate in the expert exchange.
             with pl.graph("decode_encoder_moe"):
                 moe_indices, moe_weights = route_decode_megamoe(
-                    ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
-                    N_LOCAL_EXPERTS, TOPK,
+                    ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk, TOPK,
                 )
                 megamoe(
                     moe_indices, ffn_input, moe_weights, moe_output,
@@ -689,8 +690,7 @@ def decode_decoder(
             # Idle ranks still participate in the expert exchange.
             with pl.graph("decode_decoder_moe"):
                 moe_indices, moe_weights = route_decode_megamoe(
-                    ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
-                    N_LOCAL_EXPERTS, TOPK,
+                    ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk, TOPK,
                 )
                 megamoe(
                     moe_indices, ffn_input, moe_weights, moe_output,

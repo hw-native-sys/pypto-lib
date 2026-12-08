@@ -47,7 +47,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts
 
 
 from config import FLASH as M, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
-from gate import gate, route_tokens
+from gate import gate, make_fused_router
 from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
 from mega_moe import (
     FP4_PANEL_ROWS, forward_routed_weight_spec,
@@ -332,24 +332,36 @@ decode_megamoe = specialize_megamoe(
 )
 
 
-@pl.jit.inline(auto_scope=False)
-def route_decode_megamoe(
-    x_norm: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32], force_topk: pl.Tensor,
-    local_experts: pl.constexpr, topk: pl.constexpr,
-):
-    """Select the routes and weights for the native MegaMoE launch."""
-    indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
-    weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
-    route_tokens(
-        x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
-        n_experts=EP_SIZE * local_experts, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
-    )
-    if BALANCED_ROUTING:
-        dispatch_indices = force_topk
-    else:
-        dispatch_indices = indices
-    return dispatch_indices, weights
+def make_route_decode_megamoe(local_experts):
+    """Bind expert width for the Decode MegaMoE router."""
+    experts = EP_SIZE * local_experts
+    route = make_fused_router(experts, decode=True)
+
+    @pl.jit.inline(auto_scope=False)
+    def route_decode_megamoe(
+        x_norm: pl.Tensor,
+        gate_weight: pl.Tensor,
+        correction_bias: pl.Tensor,
+        num_tokens: pl.Scalar[pl.INT32],
+        force_topk: pl.Tensor,
+        topk: pl.constexpr,
+    ):
+        indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
+        weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
+        route(
+            x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
+            n_experts=experts, topk=topk, capacity=MOE_TOKENS,
+        )
+        if BALANCED_ROUTING:
+            dispatch_indices = force_topk
+        else:
+            dispatch_indices = indices
+        return dispatch_indices, weights
+
+    return route_decode_megamoe
+
+
+route_decode_megamoe = make_route_decode_megamoe(N_LOCAL_EXPERTS)
 
 
 @pl.jit
@@ -399,8 +411,7 @@ def l2_megamoe(
         x_norm, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
     )
     moe_indices, moe_weights = route_decode_megamoe(
-        x_norm, gate_weight, correction_bias, local_num_tokens, force_topk,
-        N_LOCAL_EXPERTS, TOPK,
+        x_norm, gate_weight, correction_bias, local_num_tokens, force_topk, TOPK,
     )
     decode_megamoe(
         moe_indices, x_norm, moe_weights, output,
