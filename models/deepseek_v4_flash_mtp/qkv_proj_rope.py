@@ -1265,7 +1265,7 @@ def qkv_proj_rope_test(
     kv: pl.Out[pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16]],
     qr: pl.Out[pl.Tensor[[T_DYN, Q_LORA], pl.INT8]],
     qr_scale: pl.Out[pl.Tensor[[T_DYN, 1], pl.FP32]],
-):
+) -> None:
     x.bind_dynamic(0, T_DYN)
     rope_cos.bind_dynamic(0, T_DYN)
     rope_sin.bind_dynamic(0, T_DYN)
@@ -1292,7 +1292,6 @@ def qkv_proj_rope_test(
         qr_scale,
         late_dep,
     )
-    return q
 
 
 def golden_qkv_proj_rope(tensors):
