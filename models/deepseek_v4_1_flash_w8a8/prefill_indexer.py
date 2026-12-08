@@ -9,6 +9,7 @@
 """Prefill C1A and C2A index-key preparation, paged scoring, and selection."""
 
 import argparse
+import json
 from pathlib import Path
 import runpy
 import sys
@@ -5165,7 +5166,6 @@ if __name__ == "__main__" and any(arg == "--case" or arg.startswith("--case=") f
     validate_packed_indexer()
 elif __name__ == "__main__":
     import argparse
-    import json
     from pathlib import Path
 
     from lightning_indexer import compare_index_scores, compare_pool_scores, make_index_case
