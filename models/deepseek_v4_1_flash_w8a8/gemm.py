@@ -10,11 +10,10 @@
 
 from pathlib import Path
 
-
-import torch
 import pypto.language as pl
-from quant import quantize_activation, quantize_projection_activation
-from quant import decode_fp8, decode_scale
+import torch
+
+from quant import decode_fp8, decode_scale, quantize_activation, quantize_projection_activation
 
 
 MM_M_DYN = pl.dynamic("A3_MM_M_DYN")
@@ -541,12 +540,26 @@ def expert_swiglu_tiled(
 
 @pl.jit.inline(auto_scope=False)
 def expert_swiglu(
-    x: pl.Tensor, factor: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor,
-    w3: pl.Tensor, s3: pl.Tensor, route: pl.Tensor, hidden: pl.Tensor,
-    count: pl.Scalar[pl.INT32], width: pl.constexpr, intermediate: pl.constexpr,
-    n_tile: pl.constexpr, k_tile: pl.constexpr, limit: pl.constexpr,
-    weighted: pl.constexpr, hint: pl.constexpr, output_major: pl.constexpr, prefill: pl.constexpr,
-    large_row_tile: pl.constexpr, large_n_tile: pl.constexpr,
+    x: pl.Tensor,
+    factor: pl.Tensor,
+    w1: pl.Tensor,
+    s1: pl.Tensor,
+    w3: pl.Tensor,
+    s3: pl.Tensor,
+    route: pl.Tensor,
+    hidden: pl.Tensor,
+    count: pl.Scalar[pl.INT32],
+    width: pl.constexpr,
+    intermediate: pl.constexpr,
+    n_tile: pl.constexpr,
+    k_tile: pl.constexpr,
+    limit: pl.constexpr,
+    weighted: pl.constexpr,
+    hint: pl.constexpr,
+    output_major: pl.constexpr,
+    prefill: pl.constexpr,
+    large_row_tile: pl.constexpr,
+    large_n_tile: pl.constexpr,
 ):
     """Select a row tile for the number of tokens assigned to this expert."""
     if prefill:

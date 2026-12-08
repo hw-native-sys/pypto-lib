@@ -8,8 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4.1-Flash model, deployment, parallel, and shared shape configuration."""
 
-import math
 from dataclasses import dataclass, replace
+import math
 from typing import Literal, Optional, Tuple
 
 
@@ -26,8 +26,7 @@ _bound = False
 def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, request_slots=1,
               decode_capacity=None, capture_decode_taps=False):
     """Select the graph topology, attention format and Decode tap mode before importing operators."""
-    global _attention, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY
-    global CAPTURE_DECODE_TAPS
+    global _attention, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY, CAPTURE_DECODE_TAPS
     if not isinstance(capture_decode_taps, bool):
         raise ValueError("capture_decode_taps must be a boolean")
     if tp not in SUPPORTED_TP_SIZES or ep != EP_SIZE or dp not in (None, EP_SIZE // tp):
@@ -275,8 +274,6 @@ _DEFAULT_FLASH = DeepSeekV41Config(
     expert_dtype="int8",
     scale_fmt="float32",
 )
-
-
 BLOCK_SIZE = 128
 STATE_CAPACITY = 8
 MAX_PACKED_REQUESTS_PER_DP = 32
@@ -310,11 +307,7 @@ TP_SIZE = 4
 DP_SIZE = 4
 EP_SIZE = DP_SIZE * TP_SIZE
 N_LOCAL_EXPERTS = _DEFAULT_FLASH.n_routed_experts // EP_SIZE
-
-
 DECODE_INPUT_MAX_TOKENS = (DECODE_MAX_TOKENS + 15) // 16 * 16
-
-
 DECODE_CAPACITIES = (16, MAX_PACKED_REQUESTS_PER_DP, DECODE_INPUT_MAX_TOKENS)
 DECODE_CAPACITY = DECODE_INPUT_MAX_TOKENS
 

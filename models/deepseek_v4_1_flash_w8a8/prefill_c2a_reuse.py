@@ -9,27 +9,25 @@
 """Packed-prefill C2A Reuse wired through mHC."""
 
 
-from o_proj import ATTN_PARTIAL_WIDTH
-from sparse_attention import attend_packed_with_directory
-from sparse_attention import prefill_directory_storage
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from hc import hc_pre
-from config import FLASH as M, TP_SIZE, COMPRESSED_CACHE_GROUP, PREFILL_MAX_TOKENS, WINDOW_CACHE_GROUP
-from config import QA_KV_DTYPE, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, SP_T_DYN
-from prefill_cp_allgather import prefill_sp_input_allgather
+from config import (
+    CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, ORI_BLOCKS_DYN, PREFILL_MAX_TOKENS, QA_KV_DTYPE, SP_T_DYN, T_DYN,
+    TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M,
+)
+from hc import hc_post, hc_pre, prefill_sp_post
 from o_proj import (
-    retire_prefill_signals,
-    prefill_sp_output_reduce_scatter, prefill_o_proj_nz as o_proj, prefill_tp_output_all_reduce,
+    ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj, prefill_sp_output_reduce_scatter,
+    prefill_tp_output_all_reduce, retire_prefill_signals,
 )
-from hc import prefill_sp_post, hc_post
-from prefill_c2a_full import (
-    CMP_PACKED, CMP_SCALES,
-)
-from qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
-from sparse_attention import PACKED_KEY_TILE, prefill_publish_window
+from prefill_c2a_full import CMP_PACKED, CMP_SCALES
+from prefill_cp_allgather import prefill_sp_input_allgather
+from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm_tiled
+from sparse_attention import (
+    PACKED_KEY_TILE, attend_packed_with_directory, prefill_directory_storage, prefill_publish_window,
+)
 
 
 # model config

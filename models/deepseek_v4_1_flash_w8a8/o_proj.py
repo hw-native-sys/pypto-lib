@@ -8,26 +8,16 @@
 # -----------------------------------------------------------------------------------------------------------
 """A3 inverse RoPE, grouped BF16 output projections and TP reductions."""
 
-from config import PACKED_ROUTED_WEIGHTS
 from pathlib import Path
-
-
-from gemm import gemm_bf16_native, prefill_bf16_native
-from hc import hc_post_collapse, hc_post_collapse_tile, hc_post_token_tile
-from qkv_proj_rope import make_pipelined_rope
-from qkv_proj_rope import _rotate_rope
-
-import torch
-
-
-from qkv_proj_rope import golden_rope_interleave as rope_interleave
-
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+import torch
 
-from config import PREFILL_MAX_TOKENS, FLASH as M, TP_SIZE
-from config import SP_T_DYN, T_DYN
+from config import PACKED_ROUTED_WEIGHTS, PREFILL_MAX_TOKENS, SP_T_DYN, T_DYN, TP_SIZE, FLASH as M
+from gemm import gemm_bf16_native, prefill_bf16_native
+from hc import hc_post_collapse, hc_post_collapse_tile, hc_post_token_tile
+from qkv_proj_rope import _rotate_rope, golden_rope_interleave as rope_interleave, make_pipelined_rope
 
 
 # model config
@@ -35,14 +25,8 @@ LOCAL_H = M.num_attention_heads // TP_SIZE
 LOCAL_O_GROUPS = M.o_groups // TP_SIZE
 LOCAL_O_WIDTH = M.o_groups // TP_SIZE * M.o_lora_rank
 D = M.hidden_size
-
-
 ATTN_SHARDS_PER_RANK = 2 if TP_SIZE == 2 else 1
-
-
 ATTN_PARTIAL_WIDTH = D * ATTN_SHARDS_PER_RANK
-
-
 HEAD_DIM = M.head_dim
 ROPE_DIM = M.qk_rope_head_dim
 O_LORA = M.o_lora_rank
@@ -70,18 +54,17 @@ rotate_output = make_pipelined_rope(
 rotate_decode_b1 = make_pipelined_rope(
     T_DYN, LOCAL_H, HEAD_DIM, inverse=True, name_hint="inverse_rope_o_b1", allow_early_resolve=False,
 )
-
-
 REFERENCE_TP = 4
-
-
 REFERENCE_O_WIDTH = M.o_groups * O_LORA // REFERENCE_TP
 
 
 @pl.jit.inline(auto_scope=False)
 def _combine_reference_panels(
-    partials: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-    columns: pl.constexpr, workers: pl.constexpr,
+    partials: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    columns: pl.constexpr,
+    workers: pl.constexpr,
 ):
     """Reproduce the four BF16 attention partials and their TP4 FP32 addition order."""
     tokens = pl.tensor.dim(output, 0)
@@ -100,12 +83,20 @@ def _combine_reference_panels(
 
 
 @pl.jit.inline(auto_scope=False)
-def combine_reference_partials(partials: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+def combine_reference_partials(
+    partials: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
     return _combine_reference_panels(partials, output, num_tokens, 256, 24)
 
 
 @pl.jit.inline(auto_scope=False)
-def combine_prefill_reference_partials(partials: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+def combine_prefill_reference_partials(
+    partials: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
     # Full rows amortize the four loads on A3. A short tail needs column
     # panels to distribute even a single row across vector workers.
     if num_tokens >= 16:
@@ -328,9 +319,14 @@ def project_two_row_reference_reduce(
 
 def make_native_project_output(*, prefill, b1_rotated):
     @pl.jit.inline(auto_scope=False)
-    def reference_part(projected: pl.Tensor, wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
-                       out: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-                       offset: pl.constexpr, dest: pl.constexpr):
+    def reference_part(
+        projected: pl.Tensor,
+        wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
+        out: pl.Tensor,
+        num_tokens: pl.Scalar[pl.INT32],
+        offset: pl.constexpr,
+        dest: pl.constexpr,
+    ):
         if not prefill and num_tokens == 1:
             gemm_bf16_native(projected, wo_b, out, num_tokens,
                              REFERENCE_O_WIDTH, D, DECODE_B1_O_B_N_TILE, K_TILE, 24, "ref_o_b_b1",

@@ -8,32 +8,23 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4.1 MoE with compact TP owner rows and mHC."""
 
-from config import PACKED_ROUTED_WEIGHTS
-from config import TP1_COMPACT_RECV_MIN_ROWS
-from dispatch_decode_pair import dispatch_decode_pair
-from expert_decode_grouped import grouped_decode_experts
-from o_proj import decode_local_output_post_token
-from o_proj import decode_local_tp_post
-from o_proj import decode_tp_owned_rows_post
-from o_proj import prefill_tp_gather_ffn_rows
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-
-from config import FLASH as M
-from config import EP_SIZE, TP_SIZE
-from config import N_LOCAL_EXPERTS
-from config import ROUTE_T_DYN, SLAB_T_DYN, T_DYN
-from gate import gate_from_fp32
-from gate import gate_normalized as npu_gate
-from expert_shared import expert_shared_nz
-from expert_routed import (
-    expert_routed_scatter,
+from config import (
+    EP_SIZE, N_LOCAL_EXPERTS, PACKED_ROUTED_WEIGHTS, ROUTE_T_DYN, SLAB_T_DYN, T_DYN, TP1_COMPACT_RECV_MIN_ROWS,
+    TP_SIZE, FLASH as M,
 )
-from hc import hc_ffn_decode_mixes, hc_pre, hc_post
+from expert_routed import expert_routed_scatter, grouped_decode_experts
+from expert_shared import expert_shared_nz
+from gate import gate_from_fp32, gate_normalized as npu_gate
+from hc import hc_ffn_decode_mixes, hc_post, hc_pre
+from o_proj import (
+    decode_local_output_post_token, decode_local_tp_post, decode_tp_output_post_token, decode_tp_owned_rows_post,
+    prefill_tp_gather_ffn_rows, prefill_tp_output_all_reduce,
+)
 from quant import _quantize_projection_activation_into
 from rmsnorm import decode_ffn_norm_gate_input, decode_rms_norm_owner_row, prefill_ffn_norm_quant, rms_norm_tiled
-from o_proj import decode_tp_output_post_token, prefill_tp_output_all_reduce
 
 
 if EP_SIZE % TP_SIZE:
@@ -41,11 +32,7 @@ if EP_SIZE % TP_SIZE:
 
 
 # model config
-
-
 DECODE_MOE_LAYERS = M.num_hidden_layers
-
-
 D = M.hidden_size
 HC_MULT = M.hc_mult
 HC_DIM = M.hc_dim
@@ -65,6 +52,7 @@ SIGNAL_PAD = 128  # 512-byte padded monotonic counter lane
 
 # tiling
 RECV_TILE = 16
+PEER_MASK_WIDTH = 16
 DISPATCH_COUNT_TILE = 128
 WIDE_PEER_TILE = (N_LOCAL + 15) // 16 * 16
 WIDE_TOTAL_TILE = 16
@@ -500,8 +488,12 @@ def dispatch(
 
 
 @pl.jit.inline
-def _defer_route(combine_arrived: pld.DistributedTensor, expert_id: pl.Scalar[pl.INT32],
-                 my_rank: pl.Scalar[pl.INT32], moe_epoch: pl.Scalar[pl.INT32]):
+def _defer_route(
+    combine_arrived: pld.DistributedTensor,
+    expert_id: pl.Scalar[pl.INT32],
+    my_rank: pl.Scalar[pl.INT32],
+    moe_epoch: pl.Scalar[pl.INT32],
+):
     src = expert_id // N_LOCAL
     if src != my_rank:
         pld.system.defer_wait(
@@ -722,15 +714,160 @@ def _scatter_local_tokens(
 
 
 @pl.jit.inline(auto_scope=False)
+def dispatch_decode_pair(
+    indices: pl.Tensor,
+    x: pl.Tensor,
+    scales: pl.Tensor,
+    weights: pl.Tensor,
+    scale_out: pl.Tensor,
+    weight_out: pl.Tensor,
+    routes_out: pl.Tensor,
+    counts_out: pl.Tensor,
+    recv_meta: pld.DistributedTensor,
+    recv_x: pld.DistributedTensor,
+    recv_aux: pld.DistributedTensor,
+    arrived: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    reuse_deps: pl.Array[1, pl.TASK_ID],
+    peers: pl.constexpr,
+    experts: pl.constexpr,
+    slab_rows: pl.constexpr,
+):
+    rows_per_rank = slab_rows * TOPK
+    ids = pl.create_tensor([1, experts], dtype=pl.INT32)
+    aux = pl.create_tensor([2, AUX_WIDTH], dtype=pl.FP32)
+    masks = pl.create_tensor([1, PEER_MASK_WIDTH], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_pair_stage",
+               deps=[reuse_deps], allow_early_resolve=False) as staged:
+        masks_tile = pl.tile.full([1, PEER_MASK_WIDTH], dtype=pl.INT32, value=0)
+        ids_tile = pl.tile.full([1, experts], dtype=pl.INT32, value=-1)
+        for token in pl.range(2):
+            aux_tile = pl.tile.full([1, AUX_WIDTH], dtype=pl.FP32, value=0.0)
+            for choice in pl.range(TOPK):
+                eid = pl.read(indices, [token, choice])
+                dst = eid // experts
+                mask = pl.tile.read(masks_tile, [0, dst])
+                if token == 0:
+                    pl.tile.write(masks_tile, [0, dst], pl.const(1, pl.INT32))
+                elif mask < 2:
+                    pl.tile.write(masks_tile, [0, dst], pl.cast(mask + 2, pl.INT32))
+                pl.tile.write(ids_tile, [0, token * TOPK + choice], eid)
+                pl.tile.write(aux_tile, [0, choice], pl.read(weights, [token, choice]))
+            pl.tile.write(aux_tile, [0, TOPK], pl.read(scales, [0, token]))
+            pl.store(aux_tile, [token, 0], aux)
+        pl.store(masks_tile, [0, 0], masks)
+        pl.store(ids_tile, [0, 0], ids)
+
+    workers = pl.min(peers, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="dispatch_pair_push", deps=[staged], allow_early_resolve=False) as pushed:
+        worker = pl.tile.get_block_idx()
+        for dst in pl.range(worker, peers, workers):
+            mask = pl.read(masks, [0, dst])
+            if mask != 0:
+                first = pl.cast(mask == 2, pl.INDEX)
+                transfer_rows = 1 + pl.cast(mask == 3, pl.INDEX)
+                offset = rank * rows_per_rank + first
+                pld.tensor.put(dst=recv_x, peer=dst, src=x, dst_offsets=[offset, 0],
+                               src_offsets=[first, 0], shape=[transfer_rows, D], chunk_rows=2)
+                pld.tensor.put(dst=recv_aux, peer=dst, src=aux, dst_offsets=[offset, 0],
+                               src_offsets=[first, 0], shape=[transfer_rows, AUX_WIDTH], chunk_rows=2)
+            pld.tensor.put(dst=recv_meta, peer=dst, src=ids, dst_offsets=[rank, 0],
+                           src_offsets=[0, 0], shape=[1, experts], chunk_rows=1)
+            if dst != rank:
+                pld.system.notify(target=arrived, peer=dst, offsets=[rank, 0, 0],
+                                  value=epoch, op=pld.NotifyOp.Set)
+
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_pair_wait", deps=[pushed]) as ready:
+        for src in pl.range(peers):
+            if src != rank:
+                pld.system.defer_wait(signal=arrived, offsets=[src, 0, 0], expected=epoch, cmp=pld.WaitCmp.Ge)
+
+    route_stride = 2 * peers
+    plan = pl.create_tensor([experts, route_stride], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_pair_plan", deps=[ready],
+               allow_early_resolve=False) as planned:
+        count = pl.array.create(experts, pl.INT32)
+        for expert in pl.range(experts):
+            count[expert] = 0
+        # Gate produces unique expert IDs within each token. An expert can
+        # therefore receive at most one route per token across all sources.
+        for src in pl.range(peers):
+            for slot in pl.range(2 * TOPK):
+                eid = pl.read(recv_meta, [src, slot])
+                if eid // experts == rank:
+                    expert = eid % experts
+                    cursor = count[expert]
+                    pl.write(plan, [expert, cursor], pl.cast(src * rows_per_rank + slot, pl.INT32))
+                    count[expert] = pl.cast(cursor + 1, pl.INT32)
+        prefix = pl.cast(0, pl.INT32)
+        for expert in pl.range(experts):
+            expert_count = count[expert]
+            pl.write(counts_out, [expert, 0], expert_count)
+            pl.write(counts_out, [expert, 1], prefix)
+            prefix = prefix + pl.cast((expert_count + RECV_TILE - 1) // RECV_TILE * RECV_TILE, pl.INT32)
+
+    last = experts - 1
+    last_start = pl.cast(pl.read(counts_out, [last, 1]), pl.INDEX)
+    last_count = pl.cast(pl.read(counts_out, [last, 0]), pl.INDEX)
+    recv_rows = pl.max(RECV_TILE, last_start + (last_count + RECV_TILE - 1) // RECV_TILE * RECV_TILE)
+    x_out = pl.create_tensor([recv_rows, D], dtype=pl.INT8)
+    tiles = experts * ((route_stride + RECV_TILE - 1) // RECV_TILE)
+    gather_workers = pl.min(tiles, pl.system.available_aiv_count())
+    with pl.spmd(gather_workers, name_hint="dispatch_pair_gather", deps=[planned],
+                 allow_early_resolve=False) as gathered:
+        worker = pl.tile.get_block_idx()
+        for block in pl.range(worker, tiles, gather_workers):
+            expert = block % experts
+            first = block // experts * RECV_TILE
+            rows = pl.cast(pl.read(counts_out, [expert, 0]), pl.INDEX)
+            if first < rows:
+                start = pl.cast(pl.read(counts_out, [expert, 1]), pl.INDEX)
+                scale_tile = pl.tile.full([1, RECV_TILE], dtype=pl.FP32, value=0.0)
+                weight_tile = pl.tile.full([1, RECV_TILE], dtype=pl.FP32, value=0.0)
+                route_tile = pl.tile.full([1, RECV_TILE], dtype=pl.INT32, value=0)
+                for row in pl.range(first, pl.min(first + RECV_TILE, rows)):
+                    addr = pl.read(plan, [expert, row])
+                    src = addr // rows_per_rank
+                    slot = addr % rows_per_rank
+                    offset = src * rows_per_rank + slot // TOPK
+                    hidden = pl.load(recv_x, [offset, 0], [1, D])
+                    x_out = pl.store(hidden, [start + row, 0], x_out)
+                    pl.tile.write(scale_tile, [0, row - first], pl.read(recv_aux, [offset, TOPK]))
+                    pl.tile.write(weight_tile, [0, row - first], pl.read(recv_aux, [offset, slot % TOPK]))
+                    pl.tile.write(route_tile, [0, row - first], addr)
+                pl.store(scale_tile, [0, start + first], scale_out)
+                pl.store(weight_tile, [0, start + first], weight_out)
+                pl.store(route_tile, [0, start + first], routes_out)
+    return gathered, x_out
+
+
+@pl.jit.inline(auto_scope=False)
 def _return_paired_experts(
-    indices: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, weights: pl.Tensor,
-    recv_scale: pl.Tensor, recv_scale_column: pl.Tensor, recv_weight: pl.Tensor,
-    recv_route: pl.Tensor, recv_count: pl.Tensor,
-    recv_meta: pld.DistributedTensor, recv_x: pld.DistributedTensor, recv_weights: pld.DistributedTensor,
-    data_arrived: pld.DistributedTensor, ep_rank: pl.Scalar[pl.INT32], moe_epoch: pl.Scalar[pl.INT32],
-    reuse_deps: pl.Array[1, pl.TASK_ID], slab_rows: pl.constexpr,
-    routed_w1: pl.Tensor, routed_s1: pl.Tensor, routed_w3: pl.Tensor, routed_s3: pl.Tensor,
-    routed_w2: pl.Tensor, routed_s2: pl.Tensor, routed_output: pld.DistributedTensor,
+    indices: pl.Tensor,
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    weights: pl.Tensor,
+    recv_scale: pl.Tensor,
+    recv_scale_column: pl.Tensor,
+    recv_weight: pl.Tensor,
+    recv_route: pl.Tensor,
+    recv_count: pl.Tensor,
+    recv_meta: pld.DistributedTensor,
+    recv_x: pld.DistributedTensor,
+    recv_weights: pld.DistributedTensor,
+    data_arrived: pld.DistributedTensor,
+    ep_rank: pl.Scalar[pl.INT32],
+    moe_epoch: pl.Scalar[pl.INT32],
+    reuse_deps: pl.Array[1, pl.TASK_ID],
+    slab_rows: pl.constexpr,
+    routed_w1: pl.Tensor,
+    routed_s1: pl.Tensor,
+    routed_w3: pl.Tensor,
+    routed_s3: pl.Tensor,
+    routed_w2: pl.Tensor,
+    routed_s2: pl.Tensor,
+    routed_output: pld.DistributedTensor,
 ):
     ready, compact = dispatch_decode_pair(
         indices, payload, scales, weights, recv_scale, recv_weight, recv_route, recv_count,
@@ -746,14 +883,30 @@ def _return_paired_experts(
 
 @pl.jit.inline(auto_scope=False)
 def _no_paired_experts(
-    indices: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, weights: pl.Tensor,
-    recv_scale: pl.Tensor, recv_scale_column: pl.Tensor, recv_weight: pl.Tensor,
-    recv_route: pl.Tensor, recv_count: pl.Tensor,
-    recv_meta: pld.DistributedTensor, recv_x: pld.DistributedTensor, recv_weights: pld.DistributedTensor,
-    data_arrived: pld.DistributedTensor, ep_rank: pl.Scalar[pl.INT32], moe_epoch: pl.Scalar[pl.INT32],
-    reuse_deps: pl.Array[1, pl.TASK_ID], slab_rows: pl.constexpr,
-    routed_w1: pl.Tensor, routed_s1: pl.Tensor, routed_w3: pl.Tensor, routed_s3: pl.Tensor,
-    routed_w2: pl.Tensor, routed_s2: pl.Tensor, routed_output: pld.DistributedTensor,
+    indices: pl.Tensor,
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    weights: pl.Tensor,
+    recv_scale: pl.Tensor,
+    recv_scale_column: pl.Tensor,
+    recv_weight: pl.Tensor,
+    recv_route: pl.Tensor,
+    recv_count: pl.Tensor,
+    recv_meta: pld.DistributedTensor,
+    recv_x: pld.DistributedTensor,
+    recv_weights: pld.DistributedTensor,
+    data_arrived: pld.DistributedTensor,
+    ep_rank: pl.Scalar[pl.INT32],
+    moe_epoch: pl.Scalar[pl.INT32],
+    reuse_deps: pl.Array[1, pl.TASK_ID],
+    slab_rows: pl.constexpr,
+    routed_w1: pl.Tensor,
+    routed_s1: pl.Tensor,
+    routed_w3: pl.Tensor,
+    routed_s3: pl.Tensor,
+    routed_w2: pl.Tensor,
+    routed_s2: pl.Tensor,
+    routed_output: pld.DistributedTensor,
 ):
     return reuse_deps[0]
 
@@ -867,7 +1020,7 @@ def moe_sublayer(
             )
         else:
             workers = pl.min(pl.system.available_aiv_count(), slab_rows // 4)
-            with pl.spmd(workers, name_hint="moe_empty_owner", deps=[reuse_deps]) as empty_owner:
+            with pl.spmd(workers, name_hint="moe_empty_owner", deps=[reuse_deps]):
                 worker = pl.tile.get_block_idx()
                 for group in pl.range(worker, slab_rows // 4, workers):
                     first = group * 4

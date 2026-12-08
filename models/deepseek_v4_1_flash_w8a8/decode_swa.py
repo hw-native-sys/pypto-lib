@@ -9,16 +9,14 @@
 """SWA decode attention with mHC."""
 
 
-from o_proj import ATTN_PARTIAL_WIDTH
 import pypto.language as pl
 import pypto.language.distributed as pld
-from config import TP_SIZE
-from config import FLASH as M, WINDOW_CACHE_GROUP
-from config import QA_KV_DTYPE, T_DYN, LOCAL_T_DYN, ORI_BLOCKS_DYN
-from sparse_attention import publish_window_row, swa_attention_partial
-from qkv_proj_rope import decode_qkv_proj_rope
-from o_proj import decode_swa_o_proj_ordered, decode_tp_output_post
+
+from config import LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
+from o_proj import ATTN_PARTIAL_WIDTH, decode_swa_o_proj_ordered, decode_tp_output_post
+from qkv_proj_rope import decode_qkv_proj_rope
+from sparse_attention import publish_window_row, swa_attention_partial
 
 
 # model config
@@ -37,8 +35,6 @@ MIX_HC = M.mix_hc
 MX_GROUP = M.weight_block_size[0]
 
 # tiling
-
-
 @pl.jit.inline(auto_scope=False)
 def decode_swa(
     x_hc: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],

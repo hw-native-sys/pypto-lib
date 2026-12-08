@@ -8,82 +8,121 @@
 # -----------------------------------------------------------------------------------------------------------
 """PyPTO sparse MLA with packed-cache dequantization and sink-aware Cube attention."""
 
-from sparse_cache_plan import PLAN_WORDS
-from sparse_cache_plan import directory_words
-from sparse_cache_plan import selected_page_directory
-import math
 from collections.abc import Callable
+import math
 from pathlib import Path
 
 import pypto.language as pl
 import torch
+
 from compressor import golden_c1a_compressor, golden_c2a_compressor
-from config import CMP_BLOCKS_DYN, MAX_BATCH_PER_DP, ORI_BLOCKS_DYN, T_DYN, TP_SIZE
-from config import FLASH as M
+from config import CMP_BLOCKS_DYN, MAX_BATCH_PER_DP, ORI_BLOCKS_DYN, T_DYN, TP_SIZE, FLASH as M
 from gemm import bf16_dot_sequential, bf16_ordered_accumulate, golden_dynamic_int8
+from golden import TensorSpec
 from o_proj import golden_grouped_output, golden_o_proj
-from qkv_proj_rope import golden_qkv_proj_rope as qkv_proj_rope
-from qkv_proj_rope import golden_rope_interleave as rope_interleave
-from qkv_proj_rope import golden_rope_tail
+from qkv_proj_rope import (
+    golden_qkv_proj_rope as qkv_proj_rope, golden_rope_interleave as rope_interleave, golden_rope_tail,
+)
 from quant import (
-    decode_fp4,
-    decode_fp8,
-    decode_fp8_cache_values,
-    dequantize_mxfp4_cache,
-    dequantize_mxfp8_cache,
-    encode_fp8,
-    fp4_bf16_bits,
-    make_fp8_cache_table,
-    pack_mx_b_scale,
-    quantize_grouped_mxfp8_weight,
-    quantize_mxfp4_cache,
-    quantize_mxfp8_cache,
-    quantize_mxfp8_upward_reference,
+    decode_fp4, decode_fp8, decode_fp8_cache_values, dequantize_mxfp4_cache, dequantize_mxfp8_cache, encode_fp8,
+    fp4_bf16_bits, make_fp8_cache_table, pack_mx_b_scale, quantize_grouped_mxfp8_weight, quantize_mxfp4_cache,
+    quantize_mxfp8_cache, quantize_mxfp8_upward_reference,
 )
 from rmsnorm import golden_rms_norm
 from utils import _publish_quantized_cache, packed_query_lengths, window_metadata
-
-from golden import TensorSpec
 
 PAGE_ROWS = 128
 DIRECTORY_WIDTH = 2048
 DIRECTORY_SHIFT = 11
 MAP_WORKERS = 24
+DIRECTORY_ALIGN = 16  # INT32 words in one scalar-write cache line on A3.
+PLAN_WORDS = pl.dynamic("V41_PLAN_WORDS")
 
 
 @pl.jit.inline(auto_scope=False)
-def plan_selected_pages(
-    ids: pl.Tensor, active: pl.Scalar[pl.INT32], physical_pages: pl.Scalar[pl.INDEX],
-    ready: pl.Scalar[pl.TASK_ID], columns: pl.constexpr,
+def _mark_page_groups(
+    ids: pl.Tensor,
+    partial: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    banks: pl.Scalar[pl.INDEX],
+    lanes: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    columns: pl.constexpr,
+    group_banks: pl.constexpr,
+    tile_rows: pl.constexpr,
+):
+    groups = (banks + group_banks - 1) // group_banks
+    tiles = (active + tile_rows - 1) // tile_rows
+    workers = pl.max(1, pl.min(groups * lanes, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="prefill_sparse_mark_pages", deps=[ready]) as marked:
+        worker = pl.tile.get_block_idx()
+        ones = pl.tile.full([1, tile_rows * columns], dtype=pl.INT32, value=1)
+        for task in pl.range(worker, groups * lanes, workers):
+            group = task // lanes
+            lane = task % lanes
+            initial = pl.tile.full([1, group_banks * DIRECTORY_WIDTH + 8], dtype=pl.INT32, value=0)
+            # Invalid indices use a private guard that is never published.
+            pl.tile.write(initial, [0, group_banks * DIRECTORY_WIDTH], pl.cast(1, pl.INT32))
+            for tile, (flags,) in pl.range(lane, tiles, lanes, init_values=(initial,)):
+                # The final tile may overlap its predecessor. OR-ing presence
+                # flags is idempotent and this never reads past the active rows.
+                row = pl.max(0, pl.min(tile * tile_rows, active - tile_rows))
+                valid_rows = pl.min(active, tile_rows)
+                batch = pl.tile.load(ids, [row, 0], [tile_rows, columns], valid_shape=[valid_rows, columns])
+                batch = pl.set_validshape(pl.fillpad(batch, pad_value=pl.PadValue.min), tile_rows, columns)
+                keys = pl.reshape(batch, [1, tile_rows * columns])
+                relative = pl.sub(pl.shrs(keys, 7), pl.cast(group * (group_banks * DIRECTORY_WIDTH), pl.INT32))
+                limit = pl.cast(group_banks * DIRECTORY_WIDTH, pl.INT32)
+                negative_guard = pl.mul(pl.shrs(relative, 31), -limit)
+                positions = pl.add(pl.maximum(pl.minimum(relative, limit), 0), negative_guard)
+                if columns == PAGE_ROWS:
+                    # Most windows touch only the pages containing their endpoints.
+                    # The gather below still verifies *every* selected index.
+                    first = pl.tile.read(positions, [0, 0])
+                    last = pl.tile.read(positions, [0, tile_rows * columns - 1])
+                    pl.tile.write(flags, [0, first], pl.cast(1, pl.INT32))
+                    pl.tile.write(flags, [0, last], pl.cast(1, pl.INT32))
+                scratch = pl.create_tile([1, tile_rows * columns], dtype=pl.INT32)
+                seen = pl.tile.gather(flags, positions, scratch)
+                samples = pl.reshape(pl.cast(seen, pl.FP32), [8, tile_rows * columns // 8])
+                reduce_tmp = pl.create_tile([8, tile_rows * columns // 8], dtype=pl.FP32)
+                minimum = pl.row_min(samples, tmp_tile=reduce_tmp)
+                all_seen = pl.tile.read(minimum, [0, 0])
+                for stripe in pl.unroll(1, 8):
+                    all_seen = pl.min(all_seen, pl.tile.read(minimum, [stripe, 0]))
+                updated = flags
+                if all_seen < 1.0:
+                    # A3 scatter walks keys on the scalar pipe. Only pay for a
+                    # tile that actually adds at least one page to this lane.
+                    present = pl.tile.full([1, group_banks * DIRECTORY_WIDTH + 8], dtype=pl.INT32, value=0)
+                    present = pl.tile.scatter(present, ones, positions)
+                    updated = pl.maximum(flags, present)
+                accumulated = pl.yield_(updated)
+            for sub in pl.unroll(group_banks):
+                bank = group * group_banks + sub
+                if bank < banks:
+                    segment = pl.tile.slice(accumulated, [1, DIRECTORY_WIDTH], [0, sub * DIRECTORY_WIDTH])
+                    pl.tile.store(segment, [bank * lanes + lane, 0], partial)
+    return marked
+
+
+@pl.jit.inline(auto_scope=False)
+def _build_page_directory(
+    ids: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    physical_pages: pl.Scalar[pl.INDEX],
+    forward: pl.Tensor,
+    reverse: pl.Tensor,
+    count: pl.Tensor,
+    ready: pl.Scalar[pl.TASK_ID],
+    columns: pl.constexpr,
 ):
     """Each worker first marks its own directory, so duplicate IDs need no atomics."""
     banks = (physical_pages + DIRECTORY_WIDTH - 1) // DIRECTORY_WIDTH
     lanes = pl.min(active, MAP_WORKERS)
     partial = pl.create_tensor([banks * lanes, DIRECTORY_WIDTH], dtype=pl.INT32)
     live = pl.create_tensor([banks, DIRECTORY_WIDTH], dtype=pl.INT32)
-    forward = pl.create_tensor([1, physical_pages], dtype=pl.INT32)
-    reverse = pl.create_tensor([banks, DIRECTORY_WIDTH], dtype=pl.INT32)
-    count = pl.create_tensor([1], dtype=pl.INT32)
-    workers = pl.max(1, pl.min(banks * lanes, pl.system.available_aiv_count()))
-    with pl.spmd(workers, name_hint="prefill_sparse_mark_pages", deps=[ready]) as marked:
-        worker = pl.tile.get_block_idx()
-        ones = pl.tile.full([1, columns], dtype=pl.INT32, value=1)
-        guard = pl.tile.full([1, columns], dtype=pl.INT32, value=DIRECTORY_WIDTH)
-        for task in pl.range(worker, banks * lanes, workers):
-            bank = task // lanes
-            lane = task % lanes
-            initial = pl.tile.full([1, DIRECTORY_WIDTH + 8], dtype=pl.INT32, value=0)
-            for row, (flags,) in pl.range(lane, active, lanes, init_values=(initial,)):
-                keys = pl.tile.load(ids, [row, 0], [1, columns])
-                rel = pl.sub(pl.shrs(keys, 7), pl.cast(bank * DIRECTORY_WIDTH, pl.INT32))
-                # All invalid / other-bank lanes target a guard outside the saved directory.
-                before = pl.tile.cmps(pl.cast(rel, pl.FP32), 0.0, cmp_type=2)
-                positions = pl.tile.select(before, guard, pl.minimum(rel, DIRECTORY_WIDTH))
-                row_flags = pl.tile.full([1, DIRECTORY_WIDTH + 8], dtype=pl.INT32, value=0)
-                row_flags = pl.tile.scatter(row_flags, ones, positions)
-                merged_flags = pl.maximum(flags, row_flags)
-                accumulated = pl.yield_(merged_flags)
-            pl.tile.store(pl.tile.slice(accumulated, [1, DIRECTORY_WIDTH], [0, 0]), [task, 0], partial)
+    marked = _mark_page_groups(ids, partial, active, banks, lanes, ready, columns, 8, 1024 // columns)
     workers_bank = pl.max(1, pl.min(banks, pl.system.available_aiv_count()))
     with pl.spmd(workers_bank, name_hint="prefill_sparse_merge_pages", deps=[marked]) as merged:
         worker = pl.tile.get_block_idx()
@@ -110,13 +149,53 @@ def plan_selected_pages(
         if ordinal == 0:
             pl.write(forward, [0, 0], pl.cast(0, pl.INT32))
         pl.write(count, [0], pl.cast(pl.max(ordinal, 1), pl.INT32))
+    return planned
+
+
+@pl.jit.inline(auto_scope=False)
+def directory_words(pages: pl.Scalar[pl.INDEX]):
+    banks = (pages + DIRECTORY_WIDTH - 1) // DIRECTORY_WIDTH
+    # Window and compressed planners can publish in parallel. Keep counts and
+    # both arrays on separate 64-byte lines, including across directories.
+    aligned_pages = (pages + DIRECTORY_ALIGN - 1) // DIRECTORY_ALIGN * DIRECTORY_ALIGN
+    return DIRECTORY_ALIGN + aligned_pages + banks * DIRECTORY_WIDTH
+
+
+@pl.jit.inline(auto_scope=False)
+def selected_page_directory(
+    ids: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    pages: pl.Scalar[pl.INDEX],
+    ready: pl.Scalar[pl.TASK_ID],
+    columns: pl.constexpr,
+    storage: pl.Tensor,
+    offset: pl.Scalar[pl.INDEX],
+    rebuild: pl.Scalar[pl.INT32],
+):
+    """Return the published maps; ready orders readers of the preceding epoch before overwrite."""
+    banks = (pages + DIRECTORY_WIDTH - 1) // DIRECTORY_WIDTH
+    count: pl.Tensor[[1], pl.INT32] = pl.slice(storage, [1], [offset])
+    fspan = pl.slice(storage, [pages], [offset + DIRECTORY_ALIGN])
+    forward = pl.reshape(fspan, [1, pl.tensor.dim(fspan, 0)])
+    start = offset + DIRECTORY_ALIGN + (pages + DIRECTORY_ALIGN - 1) // DIRECTORY_ALIGN * DIRECTORY_ALIGN
+    rspan = pl.slice(storage, [banks * DIRECTORY_WIDTH], [start])
+    reverse = pl.reshape(rspan, [pl.tensor.dim(rspan, 0) // DIRECTORY_WIDTH, DIRECTORY_WIDTH])
+    planned = ready
+    if rebuild != 0:
+        planned = _build_page_directory(ids, active, pages, forward, reverse, count, ready, columns)
     return forward, reverse, count, planned
+
+
 
 
 @pl.jit.inline(auto_scope=False)
 def rebase_selected_pages(
-    ids: pl.Tensor, reverse: pl.Tensor, result: pl.Tensor, active: pl.Scalar[pl.INT32],
-    ready: pl.Scalar[pl.TASK_ID], columns: pl.constexpr,
+    ids: pl.Tensor,
+    reverse: pl.Tensor,
+    result: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    columns: pl.constexpr,
 ):
     """Preserve lane order, duplicates and -1 while translating physical page IDs."""
     banks = pl.tensor.dim(reverse, 0)
@@ -302,14 +381,8 @@ STREAM_HEAD_TILE = LOCAL_H // 2
 STREAM_FEATURE_TILE = HEAD_DIM // 2
 STREAM_PV_DELAY = 2
 STREAM_SLOTS = STREAM_PV_DELAY + 1
-
-
 STREAM_DIRECT_WINDOW = 8
-
-
 STREAM_DIRECT_WINDOW_F32 = float(STREAM_DIRECT_WINDOW)
-
-
 STREAM_KEY_READY = 0
 STREAM_SCORE_READY = 1
 STREAM_PROB_READY = 2
@@ -2277,8 +2350,12 @@ def _stream_decoded_core(
     phase: pl.Scalar[pl.INDEX],
     phases: pl.Scalar[pl.INDEX],
     striped: pl.constexpr,
-    parts: pl.Tensor, key_ring: pl.Tensor, scores: pl.Tensor, weights: pl.Tensor,
-    projections: pl.Tensor, ffts: pl.Tensor,
+    parts: pl.Tensor,
+    key_ring: pl.Tensor,
+    scores: pl.Tensor,
+    weights: pl.Tensor,
+    projections: pl.Tensor,
+    ffts: pl.Tensor,
 ):
     """Stream selected BF16 KV tiles through a per-worker ring."""
     capacity = pl.tensor.dim(query, 0)
@@ -2553,11 +2630,24 @@ def _attend_page_stripes(
 
 @pl.jit.inline(auto_scope=False)
 def _attend_remap_tiles(
-    query: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ws: pl.Tensor, ci: pl.Tensor,
-    compressed: pl.Tensor, cs: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
-    wforward: pl.Tensor, wreverse: pl.Tensor, cforward: pl.Tensor, creverse: pl.Tensor,
-    wrows: pl.Scalar[pl.INDEX], crows: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32],
-    capacity: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
+    query: pl.Tensor,
+    wi: pl.Tensor,
+    window: pl.Tensor,
+    ws: pl.Tensor,
+    ci: pl.Tensor,
+    compressed: pl.Tensor,
+    cs: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    wforward: pl.Tensor,
+    wreverse: pl.Tensor,
+    cforward: pl.Tensor,
+    creverse: pl.Tensor,
+    wrows: pl.Scalar[pl.INDEX],
+    crows: pl.Scalar[pl.INDEX],
+    active: pl.Scalar[pl.INT32],
+    capacity: pl.Scalar[pl.INDEX],
+    ready: pl.Scalar[pl.TASK_ID],
 ):
     # Keep all selected KV resident. Only the translated query indices need
     # a rolling buffer. Each query still reduces its keys in their input order.
@@ -2588,11 +2678,21 @@ def _attend_remap_tiles(
 
 @pl.jit.inline(auto_scope=False)
 def _attend_selected_pages(
-    query: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ws: pl.Tensor, ci: pl.Tensor,
-    compressed: pl.Tensor, cs: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
-    active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID],
-    workspace_rows: pl.Scalar[pl.INDEX], stripe_workspace_rows: pl.Scalar[pl.INDEX],
-    page_storage: pl.Tensor[[PLAN_WORDS], pl.INT32], refresh_pages: pl.Scalar[pl.INT32],
+    query: pl.Tensor,
+    wi: pl.Tensor,
+    window: pl.Tensor,
+    ws: pl.Tensor,
+    ci: pl.Tensor,
+    compressed: pl.Tensor,
+    cs: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    workspace_rows: pl.Scalar[pl.INDEX],
+    stripe_workspace_rows: pl.Scalar[pl.INDEX],
+    page_storage: pl.Tensor[[PLAN_WORDS], pl.INT32],
+    refresh_pages: pl.Scalar[pl.INT32],
 ):
     wp = pl.tensor.dim(window, 0)
     cp = pl.tensor.dim(compressed, 0)
@@ -2668,7 +2768,11 @@ def _available_kv_rows(remaining: pl.Scalar[pl.INDEX]):
 
 
 @pl.jit.inline(auto_scope=False)
-def _prefill_shared_budgets(active: pl.Scalar[pl.INT32], wpages: pl.Scalar[pl.INDEX], cpages: pl.Scalar[pl.INDEX]):
+def _prefill_shared_budgets(
+    active: pl.Scalar[pl.INT32],
+    wpages: pl.Scalar[pl.INDEX],
+    cpages: pl.Scalar[pl.INDEX],
+):
     rows = pl.cast(active, pl.INDEX)
     stages = pl.min(rows, STREAM_WORKER_TILE) * STREAM_SLOTS
     free = PREFILL_KV_WORKSPACE_BYTES - STREAM_CONTROL_BYTES - stages * STREAM_STAGE_BYTES - rows * 4
@@ -2682,7 +2786,11 @@ def _prefill_shared_budgets(active: pl.Scalar[pl.INT32], wpages: pl.Scalar[pl.IN
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_directory_storage(active: pl.Scalar[pl.INT32], wp: pl.Scalar[pl.INDEX], cp: pl.Scalar[pl.INDEX]):
+def prefill_directory_storage(
+    active: pl.Scalar[pl.INT32],
+    wp: pl.Scalar[pl.INDEX],
+    cp: pl.Scalar[pl.INDEX],
+):
     dense, _, _ = _prefill_shared_budgets(active, wp, cp)
     words = pl.cast(1, pl.INDEX)
     if (wp + cp) * PAGE_ROWS > dense:
@@ -2715,7 +2823,8 @@ def attend_packed_with_directory(
     source_ready: pl.Scalar[pl.TASK_ID],
     key_tile: pl.constexpr,
     token_tile: pl.constexpr,
-    page_storage: pl.Tensor[[PLAN_WORDS], pl.INT32], refresh_pages: pl.Scalar[pl.INT32] = 2,
+    page_storage: pl.Tensor[[PLAN_WORDS], pl.INT32],
+    refresh_pages: pl.Scalar[pl.INT32] = 2,
     shared_prefix: pl.Scalar[pl.INT32] = -1,
 ):
     marker = pl.create_tensor([1, 16], dtype=pl.FP32)
@@ -2778,10 +2887,19 @@ def attend_packed_with_directory(
 
 @pl.jit.inline(auto_scope=False)
 def attend_packed(
-    query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor, window_scale: pl.Tensor,
-    compressed_indices: pl.Tensor, compressed: pl.Tensor, compressed_scale: pl.Tensor,
-    sink: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-    source_ready: pl.Scalar[pl.TASK_ID], key_tile: pl.constexpr, token_tile: pl.constexpr,
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window: pl.Tensor,
+    window_scale: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed: pl.Tensor,
+    compressed_scale: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    source_ready: pl.Scalar[pl.TASK_ID],
+    key_tile: pl.constexpr,
+    token_tile: pl.constexpr,
     shared_prefix: pl.Scalar[pl.INT32] = -1,
 ):
     storage = prefill_directory_storage(num_tokens, pl.tensor.dim(window, 0), pl.tensor.dim(compressed, 0))

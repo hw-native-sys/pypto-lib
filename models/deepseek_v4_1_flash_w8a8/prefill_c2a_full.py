@@ -20,38 +20,29 @@ One attention sublayer of the text backbone, in the order the official ``Block.f
 with it.
 """
 
-from o_proj import ATTN_PARTIAL_WIDTH
-from sparse_attention import attend_packed_with_directory
-from sparse_attention import prefill_directory_storage
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from hc import hc_pre
+from compressor import STATE_WIDTH, c2a_compressor_pool_state, c2a_compressor_project, c2a_compressor_publish
 from config import (
-    FLASH as M, TP_SIZE, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, PREFILL_MAX_TOKENS, STATE_CAPACITY,
-    WINDOW_CACHE_GROUP,
+    B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, ORI_BLOCKS_DYN,
+    PREFILL_MAX_TOKENS, Q_START_DYN, QA_KV_DTYPE, SP_T_DYN, STATE_BLOCKS_DYN, STATE_CAPACITY, T_DYN, TABLE_DYN,
+    TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M,
 )
-from config import (
-    QA_KV_DTYPE, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, TABLE_DYN, Q_START_DYN,
-    STATE_BLOCKS_DYN, SP_T_DYN,
-)
-from compressor import STATE_WIDTH, c2a_compressor_project, c2a_compressor_pool_state, c2a_compressor_publish
-from prefill_cp_allgather import prefill_sp_input_allgather
+from hc import hc_pre, prefill_sp_post
 from o_proj import (
-    retire_prefill_signals,
-    prefill_sp_output_reduce_scatter, prefill_o_proj_nz as o_proj,
+    ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj, prefill_sp_output_reduce_scatter, retire_prefill_signals,
 )
-from hc import prefill_sp_post
-from rmsnorm import rms_norm_tiled
-from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
-from qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
-from sparse_attention import PACKED_KEY_TILE, prefill_publish_window
+from prefill_cp_allgather import prefill_sp_input_allgather
 from prefill_indexer import model_prefill_indexer, publish_c2a_index_key
+from qkv_proj_rope import ROPE_ROWS_DYN, kv_proj_rope, materialize_rope_rows, prepare_qkv_input, q_proj_rope
+from rmsnorm import rms_norm_tiled
+from sparse_attention import (
+    PACKED_KEY_TILE, attend_packed_with_directory, prefill_directory_storage, prefill_publish_window,
+)
 
 # model config
-
-
 LOCAL_H = M.num_attention_heads // TP_SIZE
 LOCAL_O_GROUPS = M.o_groups // TP_SIZE
 LOCAL_O_WIDTH = M.o_groups // TP_SIZE * M.o_lora_rank
@@ -338,8 +329,6 @@ TOPK = M.index_topk
 CMP_GROUP = COMPRESSED_CACHE_GROUP
 
 IDX_GROUP = INDEX_CACHE_GROUP
-
-
 INPUT_NAMES = (
     "x", "wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale", "wkv", "wkv_scale",
     "kv_norm_weight", "attn_sink", "wo_a",  "wo_b",  "rope_cos", "rope_sin",
@@ -370,8 +359,6 @@ _PREFIXES = {
     ("long", "decode"): (1024, 1027, 1290, 63, 1535, 128, 2048, 255),
     ("long", "prefill"): (1024, 1027, 1291, 62, 1534, 129, 2049, 254),
 }
-
-
 MUTABLE_NAMES = (
     "window_cache",
     "window_cache_scale",
@@ -394,16 +381,12 @@ REUSE_INPUT_NAMES = (
 REUSE_MUTABLE_NAMES = ("window_cache", "window_cache_scale")
 
 REUSE_SHARDED_NAMES = ("wq_b", "wq_b_scale", "attn_sink", "wo_a",  "wo_b", "wo_b_scale")
-
-
 MODES = {
     "full": (INPUT_NAMES, MUTABLE_NAMES, SHARDED_NAMES),
     "reuse": (REUSE_INPUT_NAMES, REUSE_MUTABLE_NAMES, REUSE_SHARDED_NAMES),
 }
 # Per-rank attention results besides the TP-reduced output.
 ATTENTION_STATE = {"full": MUTABLE_NAMES + ("topk_indices",), "reuse": REUSE_MUTABLE_NAMES}
-
-
 RANKS_DYN = pl.dynamic("RANKS_DYN")
 
 

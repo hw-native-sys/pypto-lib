@@ -8,23 +8,21 @@
 # -----------------------------------------------------------------------------------------------------------
 """C1A reindex decode attention with mHC."""
 
-from o_proj import ATTN_PARTIAL_WIDTH
 import pypto.language as pl
 import pypto.language.distributed as pld
-from config import TP_SIZE
-from config import COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, WINDOW_CACHE_GROUP, FLASH as M
+
 from config import (
-    QA_KV_DTYPE, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN, TABLE_DYN, T_DYN,
-    LOCAL_T_DYN,
+    B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
+    LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TABLE_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M,
 )
-from hc import hc_decode_mixes, hc_head_norm_qkv_decode
 from decode_indexer import c1a_index, score_reindex, select_pool_index_topk
+from hc import hc_decode_mixes, hc_head_norm_qkv_decode
+from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
 from qkv_proj_rope import decode_qkv_proj_rope
 from sparse_attention import (
-    gather_packed, attend_decode_selected, publish_window_row, GATHER_WORKERS as GATHER_WORKER_TILE,
+    attend_decode_selected, gather_packed, GATHER_WORKERS as GATHER_WORKER_TILE, publish_window_row,
     WORKERS as ATTEND_WORKER_TILE,
 )
-from o_proj import decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
 
 
 # model config

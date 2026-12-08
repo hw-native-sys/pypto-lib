@@ -9,55 +9,39 @@
 # ci: no-sim
 """Compose the forty-layer W8A8 A3 prefill with TP4 heads and EP16 experts."""
 
-from config import ROUTED_DOWN_K
-from config import ROUTED_DOWN_N
-from config import ROUTED_LAYOUT
-from config import ROUTED_UP_K
-from config import ROUTED_UP_N
-from dspark_taps import TAP_ROWS_DYN
-from dspark_taps import TAP_WIDTH
-from dspark_taps import capture_tap
-from o_proj import ATTN_PARTIAL_WIDTH
-from sparse_attention import prefill_directory_storage
 import argparse
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from sparse_attention import reuse_prefill_kv
+from compressor import STATE_WIDTH
+from config import (
+    B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
+    ORI_BLOCKS_DYN, PREFILL_MAX_TOKENS, Q_START_DYN, QA_KV_DTYPE, ROUTE_T_DYN, ROUTED_DOWN_K, ROUTED_DOWN_N,
+    ROUTED_LAYOUT, ROUTED_UP_K, ROUTED_UP_N, STATE_BLOCKS_DYN, STATE_CAPACITY, T_DYN, TP_SIZE, WINDOW_CACHE_GROUP,
+    FLASH as M,
+)
 import config as C
-
-from config import (
-    FLASH as M, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, WINDOW_CACHE_GROUP, TP_SIZE, PREFILL_MAX_TOKENS,
-    STATE_CAPACITY,
-)
-from config import (
-    QA_KV_DTYPE, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, B_DYN, INDEX_POOL_BLOCKS_DYN, Q_START_DYN,
-    STATE_BLOCKS_DYN, ROUTE_T_DYN,
-)
-
-from hc import hc_post
-from hc import hc_head, hc_pre_prefill, zero_bf16_padding
-from input_pack import HIDDEN_TILE, gather_rows, pack_x_hc, prepare_compressed_lens
-from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
+from dspark_context import TAP_ROWS_DYN, TAP_WIDTH, capture_tap
 from engram import (
-    DICT_ROWS_PER_TOKEN, ENGRAM_K, HEAD_DIM as ENGRAM_WIDTH, KV_OUT, N_HASH_COLS as ENGRAM_HEADS,
+    DICT_ROWS_PER_TOKEN, ENGRAM_K, KV_OUT, HEAD_DIM as ENGRAM_WIDTH, N_HASH_COLS as ENGRAM_HEADS,
     prefill_engram_from_rows, restore_wave,
 )
+from hc import hc_head, hc_post, hc_pre_prefill, zero_bf16_padding
+from input_pack import HIDDEN_TILE, gather_rows, pack_x_hc, prepare_compressed_lens
 from lm_head import GROUP_LOGIT_ROWS, prefill_final_output
-from moe import moe_sublayer, prefill_ffn_restore
-from moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals
-from moe import prepare_prefill_routes
-from compressor import STATE_WIDTH
+from moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore, prepare_prefill_routes
+from o_proj import ATTN_PARTIAL_WIDTH, prefill_tp_output_all_reduce, retire_prefill_signals
 from prefill_c1a_full import prefill_publish_decoder
-from prefill_swa import prefill_swa_attention
-from o_proj import retire_prefill_signals, prefill_tp_output_all_reduce
+from prefill_c1a_reindex import prefill_c1a_reindex_attention
+from prefill_c1a_reuse import prefill_c1a_reuse_attention
 from prefill_c2a_full import prefill_c2a_full_attention
 from prefill_c2a_reuse import prefill_c2a_reuse_attention
-from prefill_c1a_reindex import prefill_c1a_reindex_attention
 from prefill_indexer import published_pool_covers_history
-from prefill_c1a_reuse import prefill_c1a_reuse_attention
+from prefill_swa import prefill_swa_attention
+from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
 from rmsnorm import prefill_rms_norm
+from sparse_attention import prefill_directory_storage, reuse_prefill_kv
 
 CAPACITY = C.PREFILL_MAX_TOKENS
 MOE_TOKENS = 2048
@@ -67,11 +51,7 @@ HC_MULT = M.hc_mult
 VOCAB = M.vocab_size
 VOCAB_PER_TP = VOCAB // C.TP_SIZE
 PAGES = pl.dynamic("V41_PREFILL_HISTORY_PAGES")
-
-
 WINDOW_PAGES = pl.dynamic("V41_PREFILL_WINDOW_PAGES")
-
-
 C2A_TABLE_DYN = pl.dynamic("V41_PREFILL_C2A_TABLE")
 C1A_TABLE_DYN = pl.dynamic("V41_PREFILL_C1A_TABLE")
 LOCAL_EXPERTS = C.N_LOCAL_EXPERTS
@@ -198,16 +178,12 @@ def prefill_attention(
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM], pl.UINT8],
     window_cache_scale: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM // WINDOW_CACHE_GROUP], pl.BF16],
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, HEAD_DIM // 2], pl.UINT8],
-    compressed_cache_scale: pl.Tensor[
-        [CMP_BLOCKS_DYN, 128, 1, HEAD_DIM // COMPRESSED_CACHE_GROUP], pl.BF16
-    ],
+    compressed_cache_scale: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, HEAD_DIM // COMPRESSED_CACHE_GROUP], pl.BF16],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     c2a_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     c1a_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // 2], pl.UINT8],
-    index_cache_scale: pl.Tensor[
-        [INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.UINT8
-    ],
+    index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.UINT8],
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
     c1a_index_block_table: pl.Tensor[[B_DYN, C1A_TABLE_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
@@ -237,7 +213,8 @@ def prefill_attention(
     attention_epoch: pl.Scalar[pl.INT32],
     mode: pl.Scalar[pl.INT32],
     shared_prefix: pl.Scalar[pl.INT32],
-    page_storage: pl.Tensor, refresh_pages: pl.Scalar[pl.INT32],
+    page_storage: pl.Tensor,
+    refresh_pages: pl.Scalar[pl.INT32],
 ):
     if mode == 0:
         tokens = pl.tensor.dim(x, 0)
@@ -287,16 +264,29 @@ def prefill_attention(
 
 
 @pl.jit.inline(auto_scope=False)
-def _mhc_rows(active: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX]):
+def _mhc_rows(
+    active: pl.Scalar[pl.INT32],
+    capacity: pl.Scalar[pl.INDEX],
+):
     # Include a padding row for the empty MoE round's coefficient template.
     # Keep tile stores aligned even when a packed request ends mid-tile.
     return pl.min(capacity, ((active + 16) // 16) * 16)
 
 
 @pl.jit.inline(auto_scope=False)
-def _packed_hc_pre(hidden: pl.Tensor, incoming: pl.Tensor, fn: pl.Tensor, scale: pl.Tensor,
-                   base: pl.Tensor, collapsed: pl.Tensor, next_mix: pl.Tensor, post: pl.Tensor,
-                   residual: pl.Tensor, rows: pl.Scalar[pl.INDEX], deps: pl.Array[1, pl.TASK_ID]):
+def _packed_hc_pre(
+    hidden: pl.Tensor,
+    incoming: pl.Tensor,
+    fn: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    collapsed: pl.Tensor,
+    next_mix: pl.Tensor,
+    post: pl.Tensor,
+    residual: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX],
+    deps: pl.Array[1, pl.TASK_ID],
+):
     return hc_pre_prefill(
         pl.slice(hidden, [rows, HC_MULT, D], [0, 0, 0]),
         pl.slice(incoming, [rows, HC_MULT], [0, 0]), fn, scale, base,
@@ -308,7 +298,11 @@ def _packed_hc_pre(hidden: pl.Tensor, incoming: pl.Tensor, fn: pl.Tensor, scale:
 
 
 @pl.jit.inline(auto_scope=False)
-def _fill_packed_mix_tail(mix: pl.Tensor, rows: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID]):
+def _fill_packed_mix_tail(
+    mix: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX],
+    ready: pl.Scalar[pl.TASK_ID],
+):
     capacity = pl.tensor.dim(mix, 0)
     if rows < capacity:
         blocks = (capacity - rows) // 16

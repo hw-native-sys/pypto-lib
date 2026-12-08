@@ -15,11 +15,8 @@ import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from quant import (
-    DECODE_QUANT_REDUCE_TILE, _checkpoint_codes, _quantize_projection_activation_into,
-)
-from config import BF16_QA_KV, FLASH as M
-from config import SP_T_DYN, T_DYN
+from config import BF16_QA_KV, SP_T_DYN, T_DYN, FLASH as M
+from quant import DECODE_QUANT_REDUCE_TILE, _checkpoint_codes, _quantize_projection_activation_into
 
 
 # model config

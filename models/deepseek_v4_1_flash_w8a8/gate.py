@@ -10,16 +10,12 @@
 
 from pathlib import Path
 
-
 import pypto.language as pl
-from gemm import quantize_activation
 import torch
 import torch.nn.functional as F
 
-from config import FLASH as M
-
-from config import EP_SIZE, N_LOCAL_EXPERTS
-from config import SLAB_T_DYN
+from config import EP_SIZE, N_LOCAL_EXPERTS, SLAB_T_DYN, FLASH as M
+from gemm import quantize_activation
 
 
 FP32_NEG_INF = -3.4028234663852886e38

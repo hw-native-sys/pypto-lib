@@ -11,15 +11,12 @@
 
 import pypto.language as pl
 
-from config import FLASH as M
-from config import T_DYN
+from config import T_DYN, FLASH as M
 
 
 # model config
 D = M.hidden_size
 HC_MULT = M.hc_mult
-
-
 TOKEN_DYN = T_DYN
 VOCAB_DYN = pl.dynamic("PACK_X_HC_VOCAB_DYN")
 SOURCE_ROWS = pl.dynamic("PACK_SOURCE_ROWS")

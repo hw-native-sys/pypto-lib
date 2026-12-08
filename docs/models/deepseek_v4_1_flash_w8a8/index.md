@@ -67,6 +67,8 @@ publication (`l3_context`), the three draft layers (`l3_drafter`) and
 Markov sampling (`l3_markov`). The caller owns the drafter's KV cache
 and supplies its prepared weight tensors. Use a separate TP4/DP4/EP16
 single-request graph with the checkpoint's BF16 Q-A/KV format for DSpark.
+Use `utils.draft_metadata` to build the drafter inputs and `utils.accept`
+to select the verified prefix and the next token.
 
 The executable entries use deterministic synthetic inputs. From the repository
 root, set `PYTHONPATH` and pass one allocated A3 device to each command.

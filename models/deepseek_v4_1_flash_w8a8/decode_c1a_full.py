@@ -9,27 +9,25 @@
 """C1A full decode attention with mHC."""
 
 
-from o_proj import ATTN_PARTIAL_WIDTH
 import pypto.language as pl
 import pypto.language.distributed as pld
-from config import TP_SIZE
-from qkv_proj_rope import decode_qkv_proj_rope
-from o_proj import decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
-from decode_indexer import (
-    select_candidate_block_pool, c1a_index, score_select_c1a_groups,
-    publish_index_rows, c1a_project_index_key, c1a_norm_rotate_index_key,
+
+from compressor import c1a_compressor_project, c1a_compressor_publish, decode_compressor_norm_rope
+from config import (
+    B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
+    LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TABLE_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M,
 )
-from sparse_attention import (
-    attend_decode_selected, gather_packed, publish_window_row, GATHER_WORKERS as GATHER_WORKER_TILE,
-    WORKERS as ATTEND_WORKER_TILE,
+from decode_indexer import (
+    c1a_index, c1a_norm_rotate_index_key, c1a_project_index_key, publish_index_rows, score_select_c1a_groups,
+    select_candidate_block_pool,
 )
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
-from config import COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, WINDOW_CACHE_GROUP, FLASH as M
-from config import (
-    QA_KV_DTYPE, LOCAL_T_DYN, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN, TABLE_DYN,
-    T_DYN,
+from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
+from qkv_proj_rope import decode_qkv_proj_rope
+from sparse_attention import (
+    attend_decode_selected, gather_packed, GATHER_WORKERS as GATHER_WORKER_TILE, publish_window_row,
+    WORKERS as ATTEND_WORKER_TILE,
 )
-from compressor import c1a_compressor_project, decode_compressor_norm_rope, c1a_compressor_publish
 
 # model config
 LOCAL_H = M.num_attention_heads // TP_SIZE

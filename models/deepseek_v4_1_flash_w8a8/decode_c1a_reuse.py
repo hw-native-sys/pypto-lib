@@ -8,34 +8,19 @@
 # -----------------------------------------------------------------------------------------------------------
 """C1A reuse decode attention with mHC."""
 
-from o_proj import ATTN_PARTIAL_WIDTH
 import pypto.language as pl
 import pypto.language.distributed as pld
+
 from config import (
-    CMP_BLOCKS_DYN,
-    COMPRESSED_CACHE_GROUP,
-    LOCAL_T_DYN,
-    ORI_BLOCKS_DYN,
-    QA_KV_DTYPE,
-    T_DYN,
-    TP_SIZE,
-    WINDOW_CACHE_GROUP,
+    CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE,
+    WINDOW_CACHE_GROUP, FLASH as M,
 )
-from config import FLASH as M
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
-from o_proj import decode_o_proj_nz_from_attention as o_proj
-from o_proj import decode_tp_output_post
+from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
 from qkv_proj_rope import decode_qkv_proj_rope
 from sparse_attention import (
-    GATHER_WORKERS as GATHER_WORKER_TILE,
-)
-from sparse_attention import (
+    attend_decode_selected, gather_packed, GATHER_WORKERS as GATHER_WORKER_TILE, publish_window_row,
     WORKERS as ATTEND_WORKER_TILE,
-)
-from sparse_attention import (
-    attend_decode_selected,
-    gather_packed,
-    publish_window_row,
 )
 
 # model config
@@ -143,6 +128,4 @@ def make_decode_reuse(gather_name, *, return_pre):
 
 
 decode_c1a_reuse = make_decode_reuse("c1a_gather", return_pre=False)
-
-
 decode_c2a_reuse = make_decode_reuse("c2a_gather", return_pre=True)

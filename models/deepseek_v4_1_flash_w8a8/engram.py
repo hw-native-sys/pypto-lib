@@ -8,16 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """V4.1 Engram projection, and residual gating."""
 
-from pathlib import Path
-
-
 import math
+from pathlib import Path
 
 import pypto.language as pl
 import torch
 
-from config import FLASH as M
-from config import T_DYN
+from config import T_DYN, FLASH as M
 from gemm import PREFILL_BF16_K_SUBTILE
 from quant import unpack_bf16_nz
 
@@ -51,7 +48,11 @@ ROT_WORKER_TILE = 24
 
 
 @pl.jit.inline(auto_scope=False)
-def restore_wave(table: pl.Tensor, inverse: pl.Tensor, lookup: pl.Tensor):
+def restore_wave(
+    table: pl.Tensor,
+    inverse: pl.Tensor,
+    lookup: pl.Tensor,
+):
     """Restore both Engram layers into the resident projection input, including zero padding."""
     encoded = pl.read(inverse, [0])
     if encoded > 0:

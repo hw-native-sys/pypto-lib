@@ -9,26 +9,23 @@
 """C2A full decode attention with mHC."""
 
 
-from o_proj import ATTN_PARTIAL_WIDTH
 import pypto.language as pl
 import pypto.language.distributed as pld
-from config import TP_SIZE
-from config import FLASH as M, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, STATE_CAPACITY, WINDOW_CACHE_GROUP
+
+from compressor import STATE_WIDTH, c2a_compressor_pool_state, c2a_compressor_project, c2a_compressor_publish
 from config import (
-    QA_KV_DTYPE, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, B_DYN, TABLE_DYN, Q_START_DYN,
-    STATE_BLOCKS_DYN,
-)
-from compressor import (
-    c2a_compressor_publish, STATE_WIDTH, c2a_compressor_project, c2a_compressor_pool_state,
-)
-from hc import hc_decode_mixes, hc_head_norm_qkv_decode
-from qkv_proj_rope import decode_qkv_proj_rope
-from sparse_attention import (
-    gather_packed, attend_decode_selected, publish_window_row, GATHER_WORKERS as GATHER_WORKER_TILE,
-    WORKERS as ATTEND_WORKER_TILE,
+    B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, LOCAL_T_DYN,
+    ORI_BLOCKS_DYN, Q_START_DYN, QA_KV_DTYPE, STATE_BLOCKS_DYN, STATE_CAPACITY, T_DYN, TABLE_DYN, TP_SIZE,
+    WINDOW_CACHE_GROUP, FLASH as M,
 )
 from decode_indexer import decode_c2a_indexer
-from o_proj import decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
+from hc import hc_decode_mixes, hc_head_norm_qkv_decode
+from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
+from qkv_proj_rope import decode_qkv_proj_rope
+from sparse_attention import (
+    attend_decode_selected, gather_packed, GATHER_WORKERS as GATHER_WORKER_TILE, publish_window_row,
+    WORKERS as ATTEND_WORKER_TILE,
+)
 
 # model config
 LOCAL_H = M.num_attention_heads // TP_SIZE

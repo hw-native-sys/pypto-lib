@@ -32,27 +32,22 @@ its inputs or launching another host dispatch with the same resident buffers.
 The A3 head uses TP4 within each of four DP groups.
 """
 
-from config import EP_SIZE
-from config import SUPPORTED_TP_SIZES
-import config as C
-import sys
 from pathlib import Path
+import sys
 
-
+from pypto.ir import DistributedConfig
 import pypto.language as pl
 import pypto.language.distributed as pld
-from pypto.ir import DistributedConfig
 
-from config import FLASH as M, TP_SIZE as CONFIG_TP_SIZE, DP_SIZE as CONFIG_DP_SIZE
-from hc import hc_head, hc_head_at_rows, golden_hc_collapse
-from rmsnorm import rms_norm_tiled, golden_rms_norm_tiled
+from config import EP_SIZE, SUPPORTED_TP_SIZES, DP_SIZE as CONFIG_DP_SIZE, FLASH as M, TP_SIZE as CONFIG_TP_SIZE
+import config as C
+from hc import golden_hc_collapse, hc_head, hc_head_at_rows
+from rmsnorm import golden_rms_norm_tiled, rms_norm_tiled
 
 
 # model config
 D = M.hidden_size
 VOCAB = M.vocab_size
-
-
 T_DYN = pl.dynamic("LM_HEAD_T_DYN")
 HC_MULT = M.hc_mult
 

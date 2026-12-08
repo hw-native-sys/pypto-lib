@@ -10,7 +10,7 @@
 
 import pypto.language as pl
 
-from config import FLASH as M, DSPARK as S
+from config import DSPARK as S, FLASH as M
 from gemm import make_gemm_bf16_native
 from lm_head import greedy_sample
 

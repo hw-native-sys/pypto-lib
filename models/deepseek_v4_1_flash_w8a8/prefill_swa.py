@@ -9,14 +9,13 @@
 """Token-sharded packed-prefill SWA with local mHC and head-TP attention."""
 
 
-from o_proj import ATTN_PARTIAL_WIDTH
 import pypto.language as pl
 import pypto.language.distributed as pld
+
+from config import ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M
+from o_proj import ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj
+from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from sparse_attention import attend_shared_cache_direct, decode_shared_cache_after_publish, prefill_publish_window
-from config import WINDOW_CACHE_GROUP, FLASH as M, TP_SIZE
-from config import QA_KV_DTYPE, ORI_BLOCKS_DYN, T_DYN
-from qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
-from o_proj import prefill_o_proj_nz as o_proj
 
 
 # model config

@@ -8,25 +8,21 @@
 # -----------------------------------------------------------------------------------------------------------
 """Decode indexer query preparation, key publication, scoring, and TopK."""
 
-from config import TP_SIZE
 from pathlib import Path
 
-
-from gemm import gemm_bf16_to_bf16, gemm_dynamic_int8, gemm_int8
 import pypto.language as pl
 
+from config import (
+    B_DYN, CMP_POSITIONS_DYN, FLASH, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
+    INDEX_POOL_POSITIONS_DYN, T_DYN, TABLE_DYN, TP_SIZE,
+)
+from gemm import gemm_bf16_to_bf16, gemm_dynamic_int8, gemm_int8
 from lightning_indexer import (
-    rank_candidate_blocks,
-    CANDIDATE_BLOCK_SIZE, CANDIDATE_LEAF_TILE, CANDIDATE_PAIR_WIDTH, CANDIDATE_TOPK_BLOCKS, golden_index_query_fp4, golden_select_candidate_block_pool,
-    index_pool_block_capacity,
+    CANDIDATE_BLOCK_SIZE, CANDIDATE_LEAF_TILE, CANDIDATE_PAIR_WIDTH, CANDIDATE_TOPK_BLOCKS, golden_index_query_fp4,
+    golden_select_candidate_block_pool, index_pool_block_capacity, rank_candidate_blocks,
 )
 from quant import CODE_ROWS_DYN, decode_fp4, decode_scale, fp4_bf16_bits
 from rmsnorm import make_norm_with_deps
-from config import FLASH, INDEX_CACHE_GROUP
-from config import (
-    B_DYN, CMP_POSITIONS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, INDEX_POOL_POSITIONS_DYN, TABLE_DYN,
-    T_DYN,
-)
 
 
 # model config
@@ -45,13 +41,9 @@ EPS = FLASH.rms_norm_eps
 _SCALE_COUNT = INDEX_DIM // INDEX_CACHE_GROUP
 
 # tiling
-
-
 INDEX_PROJ_N_TILE = 128
 INDEX_QUERY_N_TILE = 256
 INDEX_PROJ_K_TILE = 256
-
-
 INDEX_PUBLISH_T_TILE = 8
 INDEX_PUBLISH_WIDTH_TILE = INDEX_PUBLISH_T_TILE * INDEX_DIM
 CANDIDATE_WORKER_TILE = 12
@@ -917,11 +909,21 @@ def _score_single_paged_query(
 
 @pl.jit.inline(auto_scope=False)
 def _score_expanded_request_pages(
-    query: pl.Tensor, query_scale: pl.Tensor, weights: pl.Tensor,
-    cache: pl.Tensor, cache_scale: pl.Tensor, block_table: pl.Tensor,
-    request_ids: pl.Tensor, lengths: pl.Tensor, output: pl.Tensor,
-    cache_ready: pl.Scalar[pl.TASK_ID], query_ready: pl.Scalar[pl.TASK_ID],
-    weights_ready: pl.Scalar[pl.TASK_ID], active: pl.Scalar[pl.INT32], skip_threshold: pl.constexpr, unpack_rows: pl.constexpr,
+    query: pl.Tensor,
+    query_scale: pl.Tensor,
+    weights: pl.Tensor,
+    cache: pl.Tensor,
+    cache_scale: pl.Tensor,
+    block_table: pl.Tensor,
+    request_ids: pl.Tensor,
+    lengths: pl.Tensor,
+    output: pl.Tensor,
+    cache_ready: pl.Scalar[pl.TASK_ID],
+    query_ready: pl.Scalar[pl.TASK_ID],
+    weights_ready: pl.Scalar[pl.TASK_ID],
+    active: pl.Scalar[pl.INT32],
+    skip_threshold: pl.constexpr,
+    unpack_rows: pl.constexpr,
 ):
     chunks_per_page = 128 // unpack_rows
     width = pl.tensor.dim(output, 1)
@@ -1471,8 +1473,14 @@ _sort_long_index_leaf, _ = _make_index_topk_pairs(shard_ties=True)
 
 
 @pl.jit.inline(auto_scope=False)
-def _select_long_index_topk(scores: pl.Tensor, table: pl.Tensor, requests: pl.Tensor,
-                           output: pl.Tensor, active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID]):
+def _select_long_index_topk(
+    scores: pl.Tensor,
+    table: pl.Tensor,
+    requests: pl.Tensor,
+    output: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+):
     """Rank BF16 scores exactly in 16K shards, then merge their winners."""
     width = pl.tensor.dim(scores, 1)
     leaves = (width + _TOPK_LEAF_TILE - 1) // _TOPK_LEAF_TILE
@@ -1631,8 +1639,14 @@ _select_c1a_request_group_topk = _make_select_index_topk(leaf_workers=16, row_wo
 
 
 @pl.jit.inline(auto_scope=False)
-def _select_scored_c1a_topk(scores: pl.Tensor, table: pl.Tensor, requests: pl.Tensor,
-                            output: pl.Tensor, active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID]):
+def _select_scored_c1a_topk(
+    scores: pl.Tensor,
+    table: pl.Tensor,
+    requests: pl.Tensor,
+    output: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+):
     width = pl.tensor.dim(scores, 1)
     if width > 16384 and width <= 524288:
         long_tid = _select_long_index_topk(scores, table, requests, output, active, ready)
@@ -2288,8 +2302,15 @@ select_c2a_stable_bf16_topk = _make_select_c2a_index_topk(stable_bf16=True)
 
 
 @pl.jit.inline(auto_scope=False)
-def _select_scored_c2a_topk(scores: pl.Tensor, table: pl.Tensor, requests: pl.Tensor, lengths: pl.Tensor,
-                            output: pl.Tensor, active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID]):
+def _select_scored_c2a_topk(
+    scores: pl.Tensor,
+    table: pl.Tensor,
+    requests: pl.Tensor,
+    lengths: pl.Tensor,
+    output: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+):
     width = pl.tensor.dim(scores, 1)
     if width > 16384 and width <= 524288:
         ranked = _select_long_index_topk(scores, table, requests, output, active, ready)
@@ -2418,9 +2439,10 @@ def decode_c2a_indexer(
 
 
 import torch
+
+from gemm import golden_dynamic_int8
 from qkv_proj_rope import golden_rope_tail
 from quant import dequantize_mxfp4_cache
-from gemm import golden_dynamic_int8
 
 
 def golden_c1a_index_scores(a, qr, index_payload, index_scale):

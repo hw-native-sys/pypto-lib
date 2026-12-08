@@ -6,24 +6,54 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Project accepted target taps and publish three independent BF16 drafter KV histories."""
+"""Capture target taps and publish accepted rows to the three BF16 drafter KV histories."""
 
 import pypto.language as pl
 
-from config import FLASH as M, DSPARK as S
+from config import LOCAL_T_DYN, DSPARK as S, FLASH as M
 from gemm import make_gemm_bf16_native
 from qkv_proj_rope import normalize_rotate_kv
 from rmsnorm import rms_norm_tiled
 
+TAP_ROWS_DYN = pl.dynamic("DSPARK_TAP_ROWS_DYN")
 ROWS = pl.dynamic("DSPARK_CONTEXT_ROWS")
+
+HC_MULT = M.hc_mult
 D = M.hidden_size
 K = M.head_dim
 ROPE = M.qk_rope_head_dim // 2
-TAPS = S.tap_width
+TAP_WIDTH = S.tap_width
 LAYERS = S.layers
 CACHE_ROWS = S.context_pages * 128
+
+TAP_TILE = 256
+TAP_WORKERS = 48
+
 kv_projection_gemm = make_gemm_bf16_native(k_subtile=0, weight_k=D, weight_n=K)
-main_projection = make_gemm_bf16_native(k_subtile=0, weight_k=TAPS, weight_n=D)
+main_projection = make_gemm_bf16_native(k_subtile=0, weight_k=TAP_WIDTH, weight_n=D)
+
+
+@pl.jit.inline
+def capture_tap(
+    hidden: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
+    rows: pl.Tensor[[TAP_ROWS_DYN], pl.INT32],
+    output: pl.Tensor[[TAP_ROWS_DYN, TAP_WIDTH], pl.BF16],
+    slot: pl.Scalar[pl.INDEX],
+):
+    count = pl.tensor.dim(rows, 0)
+    work = count * (D // TAP_TILE)
+    workers = pl.min(pl.min(TAP_WORKERS, work), pl.system.available_aiv_count())
+    for worker in pl.spmd(workers, name_hint="dspark_target_tap"):
+        for tile in pl.range(worker, work, workers):
+            row = tile // (D // TAP_TILE)
+            column = tile % (D // TAP_TILE) * TAP_TILE
+            source = pl.read(rows, [row])
+            if source >= 0:
+                value = pl.slice(hidden, [1, HC_MULT, TAP_TILE], [source, 0, column])
+                streams = pl.reshape(value, [HC_MULT, TAP_TILE])
+                mean = pl.mul(pl.col_sum(streams), 1.0 / HC_MULT)
+                output[row:row + 1, slot * D + column:slot * D + column + TAP_TILE] = pl.cast(mean, pl.BF16, mode="rint")
+    return output
 
 
 @pl.jit.inline
@@ -44,8 +74,8 @@ def publish_context(
 
 @pl.jit(auto_scope=False)
 def context_stage(
-    taps: pl.Tensor[[ROWS, TAPS], pl.BF16],
-    main_proj: pl.Tensor[[TAPS, D], pl.BF16, pl.NZ],
+    taps: pl.Tensor[[ROWS, TAP_WIDTH], pl.BF16],
+    main_proj: pl.Tensor[[TAP_WIDTH, D], pl.BF16, pl.NZ],
     main_norm: pl.Tensor[[D], pl.BF16],
     wkv: pl.Tensor[[LAYERS, D, K], pl.BF16, pl.NZ],
     kv_norm_weight: pl.Tensor[[LAYERS * K], pl.BF16],
@@ -59,7 +89,7 @@ def context_stage(
     rows = pl.tensor.dim(taps, 0)
     active = pl.read(count, [0])
     projected = pl.create_tensor([rows, D], dtype=pl.FP32)
-    main_projection(taps, main_proj, projected, active, TAPS, D, 128, 256, 24,
+    main_projection(taps, main_proj, projected, active, TAP_WIDTH, D, 128, 256, 24,
                      "dspark_context_projection", 0, 0, 16, 2, 0)
     rounded = pl.create_tensor([rows, D], dtype=pl.BF16)
     workers = pl.max(1, pl.min((active + 3) // 4, pl.system.available_aiv_count()))
@@ -85,8 +115,8 @@ def context_stage(
 
 @pl.jit.host
 def l3_context(
-    taps: pl.Tensor[[16, ROWS, TAPS], pl.BF16],
-    main_proj: pl.Tensor[[16, 1, TAPS, D], pl.BF16, pl.NZ],
+    taps: pl.Tensor[[16, ROWS, TAP_WIDTH], pl.BF16],
+    main_proj: pl.Tensor[[16, 1, TAP_WIDTH, D], pl.BF16, pl.NZ],
     main_norm: pl.Tensor[[16, D], pl.BF16],
     wkv: pl.Tensor[[16, LAYERS, D, K], pl.BF16, pl.NZ],
     kv_norm_weight: pl.Tensor[[16, LAYERS * K], pl.BF16],
@@ -104,6 +134,11 @@ def l3_context(
     return cache
 
 
+def golden_capture(hidden, rows, output, slot):
+    valid = rows >= 0
+    output[valid, slot * D:(slot + 1) * D] = hidden[rows[valid].long()].float().mean(1).bfloat16()
+
+
 def golden_context(taps, main_proj, main_norm, wkv, kv_norm, rope_cos, rope_sin):
     import torch
     from qkv_proj_rope import golden_rope_tail
@@ -119,18 +154,52 @@ def golden_context(taps, main_proj, main_norm, wkv, kv_norm, rope_cos, rope_sin)
     return torch.stack(outputs)
 
 
+def validate_taps(*, sim=False, compile_only=False, device=0):
+    import torch
+    from golden import TensorSpec, run
+
+    generator = torch.Generator().manual_seed(1017)
+    hidden = torch.randn((16, HC_MULT, D), generator=generator)
+    hidden[:, 1] += 3
+    rows = torch.tensor([5, -1, 0, 15, 2, 7, -1, 3], dtype=torch.int32)
+    initial = torch.randn((8, TAP_WIDTH), generator=generator).bfloat16()
+
+    @pl.jit
+    def entry(
+        hidden: pl.Tensor[[16, HC_MULT, D], pl.FP32],
+        rows: pl.Tensor[[8], pl.INT32],
+        output: pl.InOut[pl.Tensor[[8, TAP_WIDTH], pl.BF16]],
+    ):
+        capture_tap(hidden, rows, output, 0)
+        capture_tap(hidden, rows, output, 1)
+        capture_tap(hidden, rows, output, 2)
+        return output
+
+    def golden(values):
+        for slot in range(3):
+            golden_capture(values["hidden"], values["rows"], values["output"], slot)
+
+    specs = [TensorSpec("hidden", hidden.shape, hidden.dtype, init_value=hidden),
+             TensorSpec("rows", rows.shape, rows.dtype, init_value=rows),
+             TensorSpec("output", initial.shape, initial.dtype, init_value=initial)]
+    result = run(entry, specs, golden_fn=golden, compile_only=compile_only,
+                 config=dict(backend_type="a2a3", execution_mode=sim, device_id=device), rtol=0, atol=0)
+    if not result.passed:
+        raise RuntimeError(result.error)
+
+
 def validate(*, sim=False, compile_only=False, device=0):
     import torch
     from golden import TensorSpec, run
     from golden.validation import ratio_allclose
     from quant import pack_bf16_nz
     from utils import prepare_forward_rope_tables
-    from dspark_state import context_slots
+    from utils import context_slots
 
     torch.set_num_threads(8)
     generator = torch.Generator().manual_seed(1017)
-    taps = torch.randn((16, TAPS), generator=generator).bfloat16()
-    projection = torch.randn((D, TAPS), generator=generator, dtype=torch.bfloat16) * TAPS**-0.5
+    taps = torch.randn((16, TAP_WIDTH), generator=generator).bfloat16()
+    projection = torch.randn((D, TAP_WIDTH), generator=generator, dtype=torch.bfloat16) * TAP_WIDTH**-0.5
     norm = torch.ones(D, dtype=torch.bfloat16)
     wkv = torch.randn((LAYERS, K, D), generator=generator, dtype=torch.bfloat16) * D**-0.5
     gamma = torch.ones((LAYERS, K), dtype=torch.bfloat16)
@@ -179,4 +248,5 @@ if __name__ == "__main__":
     parser.add_argument("--sim", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
     args = parser.parse_args()
+    validate_taps(sim=args.sim, compile_only=args.compile_only, device=args.device)
     validate(sim=args.sim, compile_only=args.compile_only, device=args.device)

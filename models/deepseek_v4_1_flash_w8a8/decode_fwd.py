@@ -9,46 +9,40 @@
 # ci: no-sim
 """DeepSeek-V4.1-Flash 40-layer decode with final HC, RMSNorm, logits and greedy sampling."""
 
-from config import CAPTURE_DECODE_TAPS, PACKED_ROUTED_WEIGHTS
-from config import ROUTED_DOWN_K
-from config import ROUTED_DOWN_N
-from config import ROUTED_LAYOUT
-from config import ROUTED_UP_K
-from config import ROUTED_UP_N
-from dspark_taps import TAP_ROWS_DYN
-from dspark_taps import TAP_WIDTH
-from dspark_taps import capture_tap
+import argparse
+
+import pypto.language as pl
+import pypto.language.distributed as pld
+
+from config import (
+    CAPTURE_DECODE_TAPS, PACKED_ROUTED_WEIGHTS, ROUTED_DOWN_K, ROUTED_DOWN_N, ROUTED_LAYOUT, ROUTED_UP_K,
+    ROUTED_UP_N, SWA_LAYER_COUNT, TP_SIZE,
+)
+import config as C
+from dspark_context import TAP_ROWS_DYN, TAP_WIDTH, capture_tap
 from lm_head import prefill_final_output
 from o_proj import ATTN_PARTIAL_WIDTH
-import argparse
-import pypto.language as pl
-from config import SWA_LAYER_COUNT, TP_SIZE
-import pypto.language.distributed as pld
-import config as C
 DECODE_CAPACITY = C.DECODE_CAPACITY
 MOE_TOKENS = min(64, DECODE_CAPACITY)
 
-from config import (
-    FLASH as M, BLOCK_SIZE, COMPRESSED_CACHE_GROUP, DECODE_MAX_TOKENS, INDEX_CACHE_GROUP, STATE_CAPACITY,
-    WINDOW_CACHE_GROUP,
-)
-from config import QA_KV_DTYPE, B_DYN, LOCAL_T_DYN, Q_START_DYN, ROUTE_T_DYN, T_DYN
 from compressor import STATE_WIDTH
-from moe import moe_sublayer, prefill_ffn_restore
-from o_proj import retire_prefill_signals
+from config import (
+    B_DYN, BLOCK_SIZE, COMPRESSED_CACHE_GROUP, DECODE_MAX_TOKENS, INDEX_CACHE_GROUP, LOCAL_T_DYN, Q_START_DYN,
+    QA_KV_DTYPE, ROUTE_T_DYN, STATE_CAPACITY, T_DYN, WINDOW_CACHE_GROUP, FLASH as M,
+)
 from decode_c1a_full import decode_c1a_full
 from decode_c1a_reindex import decode_c1a_reindex
-from decode_c1a_reuse import decode_c1a_reuse
+from decode_c1a_reuse import decode_c1a_reuse, decode_c2a_reuse
 from decode_c2a_full import decode_c2a_full
-from decode_c1a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
+from engram import ENGRAM_K, KV_OUT, engram_from_rows
 from input_pack import prepare_compressed_lens
 from lm_head import GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD, VOCAB, VOCAB_PER_TP, final_output
-from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
-from engram import ENGRAM_K, KV_OUT, engram_from_rows
 from moe import (
-    SIGNAL_PAD, clear_moe_signals, AUX_WIDTH, EP_SIZE, N_LOCAL_EXPERTS,
+    AUX_WIDTH, EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore,
 )
+from o_proj import retire_prefill_signals
+from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
 
 
 # model config
@@ -74,8 +68,6 @@ TOPK = M.num_experts_per_tok
 ROUTED_RECV_ROWS = EP_SIZE * MOE_TOKENS * TOPK
 MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
-
-
 N_LAYERS = M.num_hidden_layers
 C2A_SOURCE_COUNT = 3
 KV_SOURCE_COUNT = 4
@@ -88,16 +80,12 @@ STATE_CAPACITY = STATE_CAPACITY
 FIXTURE_BATCH = 12
 FIXTURE_SEQUENCE = 6
 FIXTURE_TOKENS = FIXTURE_BATCH * FIXTURE_SEQUENCE
-
-
 FWD_ORI_BLOCKS_DYN = pl.dynamic("V41_FWD_ORI_BLOCKS_DYN")
 FWD_CMP_BLOCKS_DYN = pl.dynamic("V41_FWD_CMP_BLOCKS_DYN")
 FWD_INDEX_BLOCKS_DYN = pl.dynamic("V41_FWD_INDEX_BLOCKS_DYN")
 FWD_STATE_BLOCKS_DYN = pl.dynamic("V41_FWD_STATE_BLOCKS_DYN")
 FWD_C2A_TABLE_DYN = pl.dynamic("V41_FWD_C2A_TABLE_DYN")
 FWD_C1A_TABLE_DYN = pl.dynamic("V41_FWD_C1A_TABLE_DYN")
-
-
 TWO_ROWS_INITIAL = int(TP_SIZE == 1 or PACKED_ROUTED_WEIGHTS)
 
 
@@ -131,7 +119,10 @@ def _idle_round_entry(x_hc: pl.Tensor):
 
 
 @pl.jit.inline(auto_scope=False)
-def _idle_round_complete(x_hc: pl.Tensor, counts: pl.Tensor):
+def _idle_round_complete(
+    x_hc: pl.Tensor,
+    counts: pl.Tensor,
+):
     # The round counters are written after all ranks have released the window.
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="idle_round_complete", allow_early_resolve=False) as ready:
         if pl.read(counts, [0]) == 0:

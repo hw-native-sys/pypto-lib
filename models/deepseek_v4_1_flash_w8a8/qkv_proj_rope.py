@@ -8,31 +8,28 @@
 # -----------------------------------------------------------------------------------------------------------
 """Shared V4.1 Q/KV projection, normalization, and RoPE stages."""
 
-from decode_wide_qb import project_qb_two_rows
 import pypto.language as pl
 import torch
-from config import BF16_QA_KV, T_DYN, TP_SIZE
-from config import FLASH as M
+
+from config import BF16_QA_KV, T_DYN, TP_SIZE, FLASH as M
 from gemm import (
-    gemm_int8_pair_columns,
-    gemm_int8_tiled_nz,
-    golden_dynamic_int8,
-    make_gemm_bf16_native,
+    gemm_int8_pair_columns, gemm_int8_tiled_nz, golden_dynamic_int8, make_gemm_bf16_native,
     prefill_gemm_int8_reuse_weight,
 )
 from quant import (
-    _quantize_prefill_rows,
-    _tile_rsqrt_for_norm,
-    normalize_quantize_prefill_projection,
-    normalize_quantize_projection_activation,
-    quantize_projection_activation,
+    _quantize_prefill_rows, _tile_rsqrt_for_norm, normalize_quantize_prefill_projection,
+    normalize_quantize_projection_activation, quantize_projection_activation,
 )
 from rmsnorm import golden_rms_norm, rms_norm
 
 # model config
 ROPE_DIM = M.qk_rope_head_dim
+NOPE_DIM = M.head_dim - ROPE_DIM
 
 # tiling
+QB_PAIR_ROW_TILE = 16
+QB_PAIR_N_TILE = 512
+QB_PAIR_K_TILE = 128
 ROPE_WORKER_LIMIT = 48
 TOKEN_ROPE_ROWS_TILE = 16
 
@@ -255,7 +252,6 @@ def make_pipelined_rope(capacity, heads, head_dim, *, inverse, name_hint, allow_
 LOCAL_H = M.num_attention_heads // TP_SIZE
 D = M.hidden_size
 HEAD_DIM = M.head_dim
-ROPE_DIM = M.qk_rope_head_dim
 Q_LORA = M.q_lora_rank
 EPS = M.rms_norm_eps
 
@@ -633,8 +629,12 @@ def q_proj_rope(
 
 @pl.jit.inline(auto_scope=False)
 def normalize_rotate_kv(
-    kv_projection: pl.Tensor, kv_norm_weight: pl.Tensor, rope_cos: pl.Tensor, rope_sin: pl.Tensor,
-    window_kv: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    kv_projection: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    window_kv: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
 ):
     if num_tokens >= 64:
         window_kv = normalize_rotate_prefill_kv(
@@ -752,6 +752,91 @@ def _int8_decode_inputs(
 
 
 _decode_input_projections = _bf16_decode_inputs if BF16_QA_KV else _int8_decode_inputs
+
+
+@pl.jit.inline(auto_scope=False)
+def project_qb_two_rows(
+    payload: pl.Tensor,
+    activation_scale: pl.Tensor,
+    weight: pl.Tensor,
+    weight_scale: pl.Tensor,
+    output: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    width: pl.constexpr,
+    heads: pl.constexpr,
+):
+    row = 0
+    valid_rows = 2
+    workers = pl.min(heads, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="proj_q_b_decode_wide_two"):
+        worker = pl.tile.get_block_idx()
+        for head in pl.range(worker, heads, pl.tile.get_block_num()):
+            col = head * QB_PAIR_N_TILE
+            seed = pl.tile.create([QB_PAIR_ROW_TILE, QB_PAIR_N_TILE], dtype=pl.INT32,
+                                  target_memory=pl.MemorySpace.Acc, compact=True)
+            acc = pl.set_validshape(seed, valid_rows, QB_PAIR_N_TILE)
+            for k0 in pl.pipeline(0, width, QB_PAIR_K_TILE, stage=2):
+                x = pl.load(payload, [0, k0], [QB_PAIR_ROW_TILE, QB_PAIR_K_TILE], valid_shape=[valid_rows, QB_PAIR_K_TILE])
+                w = pl.load(weight, [k0, col], [QB_PAIR_K_TILE, QB_PAIR_N_TILE], target_memory=pl.MemorySpace.Mat)
+                acc = pl.matmul_acc(acc, x, w, init_cond=(k0 == 0))
+            a_scale = pl.load(activation_scale, [0, 0], [QB_PAIR_ROW_TILE, 1], valid_shape=[valid_rows, 1])
+            w_scale = pl.load(weight_scale, [0, col], [1, QB_PAIR_N_TILE])
+            value = pl.row_expand_mul(pl.cast(acc, pl.FP32), a_scale)
+            value = pl.col_expand_mul(value, w_scale)
+            bf16 = pl.cast(value, pl.BF16, mode="rint")
+            rope_value = pl.set_validshape(bf16, 2, QB_PAIR_N_TILE)
+            tail_bf16 = pl.tile.slice(
+                rope_value, [2, ROPE_DIM], [0, NOPE_DIM],
+            )
+            tail = pl.cast(tail_bf16, pl.FP32)
+            even = pl.tile.gather_mask(tail, mask_pattern=pl.tile.MaskPattern.P0101)
+            odd = pl.tile.gather_mask(tail, mask_pattern=pl.tile.MaskPattern.P1010)
+            cosine = pl.load(
+                rope_cos, [row, 0], [2, ROPE_DIM // 2],
+                valid_shape=[valid_rows, ROPE_DIM // 2],
+            )
+            sine = pl.load(
+                rope_sin, [row, 0], [2, ROPE_DIM // 2],
+                valid_shape=[valid_rows, ROPE_DIM // 2],
+            )
+            cosine = pl.set_validshape(
+                pl.fillpad(cosine, pad_value=pl.PadValue.zero),
+                2, ROPE_DIM // 2,
+            )
+            sine = pl.set_validshape(
+                pl.fillpad(sine, pad_value=pl.PadValue.zero),
+                2, ROPE_DIM // 2,
+            )
+            real = pl.sub(pl.mul(even, cosine), pl.mul(odd, sine))
+            imag = pl.add(pl.mul(even, sine), pl.mul(odd, cosine))
+            real_lanes = pl.tile.full([2, ROPE_DIM], dtype=pl.FP32, value=0.0)
+            real_lanes = pl.tile.scatter_mask(
+                real_lanes, real, mask_pattern=pl.tile.MaskPattern.P0101,
+            )
+            imag_lanes = pl.tile.full([2, ROPE_DIM], dtype=pl.FP32, value=0.0)
+            imag_lanes = pl.tile.scatter_mask(
+                imag_lanes, imag, mask_pattern=pl.tile.MaskPattern.P1010,
+            )
+            real_bits = pl.reinterpret_view(real_lanes, pl.INT16)
+            imag_bits = pl.reinterpret_view(imag_lanes, pl.INT16)
+            rotated = pl.reinterpret_view(pl.or_(real_bits, imag_bits), pl.FP32)
+            rotated = pl.cast(rotated, pl.BF16, mode="rint")
+            prefix = pl.tile.slice(
+                rope_value, [2, NOPE_DIM], [0, 0],
+                valid_shape=[valid_rows, NOPE_DIM],
+            )
+            rotated = pl.tile.slice(
+                rotated, [2, ROPE_DIM], [0, 0],
+                valid_shape=[valid_rows, ROPE_DIM],
+            )
+            output = pl.store(
+                prefix, [row, col], output,
+            )
+            output = pl.store(
+                rotated, [row, col + NOPE_DIM], output,
+            )
+    return output
 
 
 @pl.jit.inline(auto_scope=False)

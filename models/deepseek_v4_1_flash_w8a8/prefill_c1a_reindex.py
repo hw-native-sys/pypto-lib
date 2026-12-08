@@ -9,36 +9,30 @@
 """Packed-prefill C1A reindex attention wired through delayed mHC mixing."""
 
 
-from o_proj import ATTN_PARTIAL_WIDTH
-from sparse_attention import attend_packed_with_directory
-from sparse_attention import prefill_directory_storage
 import pypto.language as pl
 import pypto.language.distributed as pld
+
 from config import (
-    FLASH as M, TP_SIZE, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, PREFILL_MAX_TOKENS, WINDOW_CACHE_GROUP,
+    B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
+    ORI_BLOCKS_DYN, PREFILL_MAX_TOKENS, QA_KV_DTYPE, SP_T_DYN, T_DYN, TABLE_DYN, TP_SIZE, WINDOW_CACHE_GROUP,
+    FLASH as M,
 )
-from config import (
-    QA_KV_DTYPE, T_DYN, ORI_BLOCKS_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, B_DYN, TABLE_DYN, INDEX_POOL_BLOCKS_DYN,
-    SP_T_DYN,
+from hc import hc_post, hc_pre, prefill_sp_post
+from o_proj import (
+    ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj, prefill_sp_output_reduce_scatter,
+    prefill_tp_output_all_reduce, retire_prefill_signals,
 )
-from hc import hc_post, prefill_sp_post
-from hc import hc_pre
+from prefill_c1a_full import COMMON_INPUT_NAMES
+from prefill_cp_allgather import prefill_sp_input_allgather
+from prefill_indexer import model_prefill_indexer
+from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm_tiled
 from sparse_attention import (
-    KEY_TILE, TOKEN_TILE, prefill_publish_window,
+    KEY_TILE, TOKEN_TILE, attend_packed_with_directory, prefill_directory_storage, prefill_publish_window,
 )
-from prefill_c1a_full import (
-    COMMON_INPUT_NAMES,
-)
-from prefill_cp_allgather import prefill_sp_input_allgather
-from o_proj import retire_prefill_signals, prefill_sp_output_reduce_scatter, prefill_o_proj_nz as o_proj, prefill_tp_output_all_reduce
-from qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
-from prefill_indexer import model_prefill_indexer
 
 
 # model config
-
-
 LOCAL_H = M.num_attention_heads // TP_SIZE
 LOCAL_O_GROUPS = M.o_groups // TP_SIZE
 LOCAL_O_WIDTH = M.o_groups // TP_SIZE * M.o_lora_rank
@@ -54,11 +48,7 @@ MIX_HC = M.mix_hc
 INDEX_H = M.index_n_heads
 INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
-
-
 PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
-
-
 REINDEX_INPUT_NAMES = COMMON_INPUT_NAMES + (
     "request_ids",
     "compressed_lens",

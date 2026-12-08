@@ -10,7 +10,7 @@
 
 import pypto.language as pl
 
-from config import FLASH as M, DSPARK as S, TP_SIZE
+from config import TP_SIZE, DSPARK as S, FLASH as M
 from dspark_context import publish_context
 from sparse_attention import attention_tile
 
@@ -93,11 +93,51 @@ def golden_attention(query, cache, indices, sink):
     return result.reshape(rows, H * D)
 
 
+def validate_draft_state():
+    import torch
+    from config import STATE_CAPACITY
+    from utils import accept, draft_metadata
+
+    cases = 0
+    drafts = (10, 11, 12, 13, 14)
+    for position in (0, 1, 6, 7, 8, 100, 101, 127, 128, 129, 255, 256, 257, 16384, 16385):
+        for matched in range(6):
+            target = list(drafts) + [99]
+            if matched < 5:
+                target[matched] = 99
+            result = accept(position, drafts, target, remaining=10)
+            if result.emitted_ids != drafts[:matched] + (99,) or result.committed_rows != matched + 1:
+                raise RuntimeError("incorrect accepted token prefix")
+            if result.anchor_position != position + matched + 1 or result.anchor_id != 99:
+                raise RuntimeError("incorrect pending anchor")
+            # Simulate candidate writes, then the odd-start predecessor read in the next invocation.
+            ring = {p % STATE_CAPACITY: p for p in range(max(0, position - 8), position + 6)}
+            if result.anchor_position % 2 and ring[(result.anchor_position - 1) % STATE_CAPACITY] != result.anchor_position - 1:
+                raise RuntimeError("verification overwrote the accepted C2A predecessor")
+            for budget in range(1, 7):
+                tail = accept(position, drafts, target, remaining=budget)
+                if tail.emitted_ids != result.emitted_ids[:budget] or tail.committed_rows != len(tail.emitted_ids):
+                    raise RuntimeError("incorrect length-limited commit")
+            for token in result.emitted_ids:
+                stopped = accept(position, drafts, target, remaining=10, eos_ids=(token,))
+                if not stopped.finished or stopped.emitted_ids[-1] != token:
+                    raise RuntimeError("EOS did not terminate at its first occurrence")
+            cases += 1
+        _, slots, indices = draft_metadata(position)
+        expected = min(position, 128) + 5
+        valid = indices[0][indices[0] >= 0]
+        if valid.unique().numel() != expected or not torch.equal(valid[-5:].long(), slots):
+            raise RuntimeError("drafter page aliases or missing query keys")
+        if not bool((indices == indices[0]).all()):
+            raise RuntimeError("drafter query rows must share the noncausal key set")
+    print(f"DSPARK_STATE_PASS acceptance_cases={cases}")
+
+
 def validate(*, sim=False, compile_only=False, device=0):
     import torch
     from golden import TensorSpec, run
     from golden.validation import ratio_allclose
-    from dspark_state import draft_metadata
+    from utils import draft_metadata
 
     generator = torch.Generator().manual_seed(1017)
     for position in (0, 127, 256, 384):
@@ -135,4 +175,5 @@ if __name__ == "__main__":
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
     args = parser.parse_args()
+    validate_draft_state()
     validate(sim=args.sim, compile_only=args.compile_only, device=args.device)
