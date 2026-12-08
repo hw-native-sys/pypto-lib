@@ -70,7 +70,7 @@ def publish_bootstrap_rank(
     signal: pl.InOut[pld.DistributedTensor[[TP, 1], pl.INT32]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
-):
+) -> None:
     descriptors.bind_dynamic(0, REQUESTS_DYN)
     drafts.bind_dynamic(0, REQUESTS_DYN)
     tokens.bind_dynamic(0, LEASES_DYN)
@@ -175,7 +175,6 @@ def publish_bootstrap_rank(
                     pl.write(meta, [slot, 3], prompt)
                     pl.write(meta, [slot, 4], pl.cast(pl.read(received, [request, 3]), pl.INT32))
                     pl.write(meta, [slot, 0], pl.cast(1, pl.INT32))
-    return tokens, meta, signal
 
 
 @pl.jit.host
