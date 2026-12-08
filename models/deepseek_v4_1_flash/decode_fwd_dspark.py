@@ -25,6 +25,7 @@ if __name__ == "__main__":
 
 from config import (
     BLOCK_SIZE,
+    C2A_STORAGE_ROWS,
     COMPRESSED_POOL_UNIT_ROWS,
     DECODE_SEQ,
     DSPARK_DRAFT_LAYERS,
@@ -1008,6 +1009,50 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     return [arguments[name] for name in entry.param_names if name in arguments]
 
 
+def _validate_published_metadata(tensors, active_requests):
+    """Compare published decode metadata with fixture positions and page tables."""
+    import torch
+
+    live_rows = active_requests * ROWS
+    query_starts = torch.arange(DECODE_BATCH + 1, dtype=torch.int32) * ROWS
+    torch.testing.assert_close(tensors["query_starts"], query_starts.expand(EP_SIZE, -1), rtol=0, atol=0)
+
+    slot_ids = tensors["slot_ids"][:, :active_requests].long()
+    anchors = tensors["state_meta"][..., state_ops.STATE_ANCHOR].gather(1, slot_ids).long() - ROWS
+    positions = (anchors[..., None] + torch.arange(ROWS)).reshape(EP_SIZE, live_rows)
+    requests = torch.arange(active_requests).repeat_interleave(ROWS).expand(EP_SIZE, -1)
+    ranks = torch.arange(EP_SIZE)[:, None]
+    pages = positions // BLOCK_SIZE
+    window_table = tensors["target_window_table"]
+    window_blocks = window_table[ranks, requests, pages % window_table.shape[-1]]
+    window_slots = window_blocks.long() * BLOCK_SIZE + positions % BLOCK_SIZE
+    c1a_blocks = tensors["target_c1a_table"][ranks, requests, pages]
+    c1a_slots = c1a_blocks.long() * BLOCK_SIZE + positions % BLOCK_SIZE
+    compressed = positions // 2
+    c2a_blocks = tensors["target_c2a_table"][ranks, requests, compressed // C2A_STORAGE_ROWS]
+    c2a_slots = c2a_blocks.long() * C2A_STORAGE_ROWS + compressed % C2A_STORAGE_ROWS
+    c2a_slots = torch.where(positions % 2 == 1, c2a_slots, -1)
+    for name, values in (
+        ("position_ids", positions), ("request_ids", requests), ("window_slots", window_slots),
+        ("c1a_slots", c1a_slots), ("c2a_slots", c2a_slots),
+    ):
+        actual = tensors[name]
+        expected = torch.full_like(actual, -1)
+        expected[:, :live_rows] = values
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"Published {name} differs from fixture")
+
+    visible = (positions + 1).clamp(max=WINDOW)
+    columns = torch.arange(WINDOW)
+    history = (positions - visible + 1)[..., None] + columns
+    history_pages = history // BLOCK_SIZE % window_table.shape[-1]
+    history_blocks = window_table[ranks[..., None], requests[..., None], history_pages]
+    indices = history_blocks.long() * BLOCK_SIZE + history % BLOCK_SIZE
+    indices = torch.where(columns < visible[..., None], indices, -1)
+    expected_indices = torch.full_like(tensors["window_indices"], -1)
+    expected_indices[:, :live_rows] = indices
+    torch.testing.assert_close(tensors["window_indices"], expected_indices, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     import argparse
     import torch
@@ -1106,6 +1151,7 @@ if __name__ == "__main__":
         anchor_tokens = result.tensors["state_tokens"][..., 0].gather(1, slots)
         if not (anchor_tokens == bonus_ids).all():
             raise AssertionError("Returned anchor tokens do not match the final target tokens")
+        _validate_published_metadata(result.tensors, args.active_requests)
         print(
             f"[DSPARK] Validated drafter HC output, {args.active_requests * ROWS} verification rows, "
             "and accepted tokens per rank.",
