@@ -476,11 +476,9 @@ def decode_o_proj_tp1_hc(
 
 A2A_PUBLISH_ROW_TILE = COMM_ROW_TILE
 A2A_GATHER_ROW_TILE = 8
-# Cap the gather launch at the 48-AIV allocation: two groups per wave, two
-# waves cover the LOCAL_O_GROUPS(4) bands at TP2 with 24 workers per group.
-A2A_GATHER_GROUPS_PER_WAVE = 2 if LOCAL_O_GROUPS >= 2 else 1
-A2A_GATHER_GROUP_WAVES = LOCAL_O_GROUPS // A2A_GATHER_GROUPS_PER_WAVE
-A2A_GATHER_GROUP_WORKERS = ATTENTION_PUBLISH_WORKERS // A2A_GATHER_GROUPS_PER_WAVE
+# Cap the total gather launch at the 48-AIV allocation: LOCAL_O_GROUPS bands
+# times ATTENTION_PUBLISH_WORKERS // LOCAL_O_GROUPS workers stays at 48.
+A2A_GATHER_GROUP_WORKERS = ATTENTION_PUBLISH_WORKERS // LOCAL_O_GROUPS
 A2A_GATHER_COLUMN_TILE = O_GROUP_IN
 
 
@@ -493,60 +491,58 @@ def o_group_a2a_gather(
     """Copy exchanged attention groups into the local projection buffer."""
     worker = pl.tile.get_block_idx()
     if TP_SIZE == 2:
-        group_lane = worker // A2A_GATHER_GROUP_WORKERS
-        group_worker = worker - group_lane * A2A_GATHER_GROUP_WORKERS
+        local_group = worker // A2A_GATHER_GROUP_WORKERS
+        group_worker = worker - local_group * A2A_GATHER_GROUP_WORKERS
         column_blocks = O_GROUP_IN // A2A_GATHER_COLUMN_TILE
         row_workers = A2A_GATHER_GROUP_WORKERS // column_blocks
         column_block = group_worker // row_workers
         row_worker = group_worker - column_block * row_workers
         column_begin = column_block * A2A_GATHER_COLUMN_TILE
+        group_base_row = local_group * GROUP_T_PAD
         gather_row_blocks = (group_t + A2A_GATHER_ROW_TILE - 1) // A2A_GATHER_ROW_TILE
         gather_begin = gather_row_blocks * row_worker // row_workers
         gather_end = gather_row_blocks * (row_worker + 1) // row_workers
         complete_blocks = group_t // A2A_GATHER_ROW_TILE
-        for wave in pl.range(A2A_GATHER_GROUP_WAVES):
-            local_group = wave * A2A_GATHER_GROUPS_PER_WAVE + group_lane
-            group_base_row = local_group * GROUP_T_PAD
-            full_stop = pl.min(gather_end, complete_blocks)
-            pair_count = pl.max(0, full_stop - gather_begin) // 2
-            pair_stop = gather_begin + 2 * pair_count
-            for row_block in pl.range(gather_begin, pair_stop, 2):
-                copy_row = group_base_row + row_block * A2A_GATHER_ROW_TILE
-                pair_payload = pl.slice(
-                    exchange_window,
-                    [2 * A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
-                    [copy_row, column_begin],
-                )
-                local_groups_out[
-                    copy_row : copy_row + 2 * A2A_GATHER_ROW_TILE,
-                    column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
-                ] = pair_payload
-            for row_block in pl.range(pair_stop, full_stop):
-                group_row = row_block * A2A_GATHER_ROW_TILE
-                copy_row = group_base_row + group_row
-                full_payload = pl.slice(
-                    exchange_window,
-                    [A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
-                    [copy_row, column_begin],
-                )
-                local_groups_out[
-                    copy_row : copy_row + A2A_GATHER_ROW_TILE,
-                    column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
-                ] = full_payload
-            if gather_begin <= complete_blocks and complete_blocks < gather_end:
-                group_row = complete_blocks * A2A_GATHER_ROW_TILE
-                copy_rows = pl.min(A2A_GATHER_ROW_TILE, group_t - group_row)
-                copy_row = group_base_row + group_row
-                copy_payload = pl.slice(
-                    exchange_window,
-                    [A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
-                    [copy_row, column_begin],
-                    valid_shape=[copy_rows, A2A_GATHER_COLUMN_TILE],
-                )
-                local_groups_out[
-                    copy_row : copy_row + A2A_GATHER_ROW_TILE,
-                    column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
-                ] = copy_payload
+        full_stop = pl.min(gather_end, complete_blocks)
+        pair_count = pl.max(0, full_stop - gather_begin) // 2
+        pair_stop = gather_begin + 2 * pair_count
+        for row_block in pl.range(gather_begin, pair_stop, 2):
+            copy_row = group_base_row + row_block * A2A_GATHER_ROW_TILE
+            pair_payload = pl.slice(
+                exchange_window,
+                [2 * A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
+                [copy_row, column_begin],
+            )
+            local_groups_out[
+                copy_row : copy_row + 2 * A2A_GATHER_ROW_TILE,
+                column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
+            ] = pair_payload
+        for row_block in pl.range(pair_stop, full_stop):
+            group_row = row_block * A2A_GATHER_ROW_TILE
+            copy_row = group_base_row + group_row
+            full_payload = pl.slice(
+                exchange_window,
+                [A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
+                [copy_row, column_begin],
+            )
+            local_groups_out[
+                copy_row : copy_row + A2A_GATHER_ROW_TILE,
+                column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
+            ] = full_payload
+        if gather_begin <= complete_blocks and complete_blocks < gather_end:
+            group_row = complete_blocks * A2A_GATHER_ROW_TILE
+            copy_rows = pl.min(A2A_GATHER_ROW_TILE, group_t - group_row)
+            copy_row = group_base_row + group_row
+            copy_payload = pl.slice(
+                exchange_window,
+                [A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
+                [copy_row, column_begin],
+                valid_shape=[copy_rows, A2A_GATHER_COLUMN_TILE],
+            )
+            local_groups_out[
+                copy_row : copy_row + A2A_GATHER_ROW_TILE,
+                column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
+            ] = copy_payload
     else:
         for local_group in pl.range(LOCAL_O_GROUPS):
             group_base_row = local_group * GROUP_T_PAD
@@ -597,7 +593,7 @@ def o_group_a2a(
         local_groups_out, gather_tid = pl.spmd_submit(
             self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
             local_groups_out, pl.no_dep(exchange_window), group_t,
-            core_num=A2A_GATHER_GROUPS_PER_WAVE * A2A_GATHER_GROUP_WORKERS, deps=[wait_tid, publish_dep],
+            core_num=LOCAL_O_GROUPS * A2A_GATHER_GROUP_WORKERS, deps=[wait_tid, publish_dep],
         )
     else:
         local_groups_out, gather_tid = pl.spmd_submit(
