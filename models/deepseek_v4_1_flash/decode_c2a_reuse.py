@@ -87,7 +87,7 @@ def decode_c2a_reuse(
     query = pl.create_tensor([qkv_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
         normalized, kv_norm_weight, wqkv, rope_cos, rope_sin,
-        window_slots, window_cache, num_tokens, query, query_width=LOCAL_H * HEAD_DIM,
+        window_slots, window_cache, num_tokens, qkv_rows, query,
     )
 
     output_rows = pl.tensor.dim(output, 0)
