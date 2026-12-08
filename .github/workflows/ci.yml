@@ -393,6 +393,7 @@ jobs:
           (
             source "$output/venv/bin/activate"
             source "$scripts/python_env.sh"
+            python "$scripts/validate_adapter.py"
             python "$scripts/compile_decode.py" \
               --model "$PYPTO_QWEN3_MODEL_DIR" --output "$output"
           ) |& tee "$output/compile.log"
