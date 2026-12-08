@@ -2573,7 +2573,8 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloa
 template <const auto& kWorkspace, bool kLowLatency, bool kFullTopology>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx,
-                                         CoreTopology<kFullTopology> topology) {
+                                         CoreTopology<kFullTopology> topology,
+                                         const layout::Workspace::FP8Buffer& input_acts) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
@@ -2654,10 +2655,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         const uint64_t input_offset = input_m_idx * num_k;
         const uint64_t input_sf_offset = input_m_idx * num_sf_pairs;
         const auto input = is_linear1 ?
-            (is_shared ? kWorkspace.input.acts.data.get_ptr(buffer, input_offset) : kWorkspace.routed.l1_acts.data.get_ptr(buffer, input_offset)) :
+            (is_shared ? input_acts.data.get_ptr(buffer, input_offset) : kWorkspace.routed.l1_acts.data.get_ptr(buffer, input_offset)) :
             (is_shared ? kWorkspace.shared_l2_acts.data.get_ptr(buffer, input_offset) : kWorkspace.routed.l2_acts.data.get_ptr(buffer, input_offset));
         const auto input_sf = is_linear1 ?
-            (is_shared ? kWorkspace.input.acts.sf.get_ptr(buffer, input_sf_offset) : kWorkspace.routed.l1_acts.sf.get_ptr(buffer, input_sf_offset)) :
+            (is_shared ? input_acts.sf.get_ptr(buffer, input_sf_offset) : kWorkspace.routed.l1_acts.sf.get_ptr(buffer, input_sf_offset)) :
             (is_shared ? kWorkspace.shared_l2_acts.sf.get_ptr(buffer, input_sf_offset) : kWorkspace.routed.l2_acts.sf.get_ptr(buffer, input_sf_offset));
 
         const auto compute = [&]<uint32_t MAD_M>() __aicore__ {
@@ -2851,7 +2852,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
                                           float activation_clamp, uint32_t core_idx,
                                           const layout::SymBuffer<>& sym_buffer,
                                           CoreTopology<kFullTopology> topology,
-                                          const hc_epilogue::HcPostArgs& hc_args) {
+                                          const hc_epilogue::HcPostArgs& hc_args,
+                                          const layout::Workspace::FP8Buffer& input_acts) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     const uint32_t num_first_wave_blocks = ceil_div(topology.cores(), kConfig.get_num_linear1_n_blocks());
@@ -2995,11 +2997,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
 
             copy_gm_to_ub(ub_pull_token[stage_idx],
-                          kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
+                          input_acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
                           kConfig.hidden,
                           kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
-                          kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+                          input_acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
                           1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
                           kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
@@ -3298,7 +3300,8 @@ __aicore__ inline void mega_moe_device(__gm__ bfloat16_t* output, __gm__ int32_t
                                        CoreTopology<kFullTopology> topology,
                                        __gm__ const uint32_t* local_route_ids,
                                        __gm__ const uint32_t* local_route_weights,
-                                       const hc_epilogue::HcPostArgs& hc_args) {
+                                       const hc_epilogue::HcPostArgs& hc_args,
+                                       const layout::Workspace::FP8Buffer& input_acts) {
     constexpr auto& kWorkspace = layout::kWorkspace<kNumRanks, kNumExperts, kNumSharedExperts,
                                                     kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden>;
     constexpr auto& kConfig = kWorkspace.config;
@@ -3320,7 +3323,8 @@ __aicore__ inline void mega_moe_device(__gm__ bfloat16_t* output, __gm__ int32_t
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx, topology);
+        aic_gemm_pipeline<kWorkspace, kLowLatency>(
+            buffer, num_tokens, rank_idx, weights, core_idx, topology, input_acts);
         return;
     }
 
@@ -3369,7 +3373,8 @@ __aicore__ inline void mega_moe_device(__gm__ bfloat16_t* output, __gm__ int32_t
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         aiv1_epilogue_comm<kWorkspace, kLowLatency>(
-            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, topology, hc_args);
+            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, topology,
+            hc_args, input_acts);
     }
 
     // Release AIC workspace cleanup once local workspace reads have retired.
@@ -3521,7 +3526,7 @@ __aicore__ inline void zero_output_tail(__gm__ bfloat16_t* output, uint32_t acti
 }
 
 // Quantize only active row panels with contiguous 1D DMAs and double-buffered UB stages.
-template <const auto& workspace, bool kZeroOutputTail>
+template <const auto& workspace>
 __aicore__ inline void publish(__gm__ uint8_t* buffer, __gm__ bfloat16_t* x,
                                __gm__ bfloat16_t* output,
                                uint32_t active, uint32_t aiv_idx, uint32_t workers)
@@ -3583,8 +3588,7 @@ __aicore__ inline void publish(__gm__ uint8_t* buffer, __gm__ bfloat16_t* x,
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
 
-    if constexpr (kZeroOutputTail)
-        zero_output_tail<workspace>(output, active, aiv_idx, workers);
+    zero_output_tail<workspace>(output, active, aiv_idx, workers);
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
 #else
@@ -3636,7 +3640,7 @@ __aicore__ inline void publication_fence(__gm__ uint8_t* buffer, uint32_t rank_i
 
 namespace v41_official_entry {
 
-#if defined(MOE_HC_POST) && !defined(MOE_PUBLISH_ONLY)
+#if defined(MOE_HC_POST)
 // Decode HC-fused signature:
 // 0: indices, 1: weights, 2..13: expert/shared weights (12), 14: residual,
 // 15: post_mix, 16: residual_mix, 17: workspace, 18: next_hidden, 19: active_tokens, 20: peer_table
@@ -3648,7 +3652,7 @@ constexpr uint32_t kResidualMixArg = 16;
 constexpr uint32_t kWorkspaceArg = 17;
 constexpr uint32_t kNextHiddenArg = 18;
 constexpr uint32_t kActiveTokensArg = 19;
-#elif !defined(MOE_PUBLISH_ONLY)
+#else
 // Standard MegaMoE signature:
 // 0: indices, 1: x, 2: weights, 3..14: expert/shared weights (12), 15: workspace, 16: output,
 // 17: active_tokens, 18: peer_table
@@ -3658,7 +3662,10 @@ constexpr uint32_t kWorkspaceArg = 15;
 constexpr uint32_t kOutputArg = 16;
 constexpr uint32_t kActiveTokensArg = 17;
 #endif
-#if !defined(MOE_PUBLISH_ONLY)
+#if defined(MOE_PREFILL_INPUT_ROWS)
+constexpr uint32_t kSourceRowArg = kActiveTokensArg + 1;
+constexpr uint32_t kPeerTableArg = kSourceRowArg + 1;
+#else
 constexpr uint32_t kPeerTableArg = kActiveTokensArg + 1;
 #endif
 
@@ -3675,7 +3682,6 @@ __aicore__ inline int64_t dimension(__gm__ int64_t* args, uint32_t index, uint32
     return tensor->shapes[axis];
 }
 
-#if !defined(MOE_PUBLISH_ONLY)
 __aicore__ inline void acquire_metadata(__gm__ int64_t* args)
 {
     static_assert(alignof(Tensor) >= 64 && sizeof(Tensor) == 128);
@@ -3714,7 +3720,6 @@ __aicore__ inline void validate_shapes(__gm__ int64_t* args)
         dimension(args, kOutputArg, 0) != MOE_TOKENS || dimension(args, kOutputArg, 1) != MOE_HIDDEN) trap();
 #endif
 }
-#endif
 
 __aicore__ inline uint32_t active_tokens(int32_t requested, uint32_t limit = MOE_TOKENS)
 {
@@ -3722,18 +3727,34 @@ __aicore__ inline uint32_t active_tokens(int32_t requested, uint32_t limit = MOE
     return requested < 0 ? 0 : (static_cast<uint32_t>(requested) > cap ? cap : static_cast<uint32_t>(requested));
 }
 
-#if !defined(MOE_PUBLISH_ONLY)
+#if defined(MOE_PREFILL_INPUT_ROWS) && MOE_PREFILL_INPUT_ROWS > MOE_TOKENS
+struct ChunkInputLayout {
+    uint64_t end;
+    deep_gemm::mega_moe::layout::Workspace::FP8Buffer acts{end, MOE_PREFILL_INPUT_ROWS, MOE_HIDDEN};
+
+    constexpr __aicore__ explicit ChunkInputLayout(uint64_t start) : end(start) {}
+};
+#endif
+
 template <bool kFullTopology>
 __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTopology> topology)
 {
     constexpr auto& workspace = deep_gemm::mega_moe::layout::kWorkspace<
         MOE_EP, MOE_EP * MOE_EXPERTS, 1, MOE_TOKENS,
         MOE_TOPK, MOE_HIDDEN, MOE_INTER>;
+#if defined(MOE_PREFILL_INPUT_ROWS) && MOE_PREFILL_INPUT_ROWS > MOE_TOKENS
+    // The full-chunk input follows the fixed-capacity expert scratch.
+    constexpr ChunkInputLayout chunk_input(workspace.next_offset);
+    static_assert(chunk_input.acts.data.offset == MOE_INPUT_PAYLOAD_OFFSET);
+    static_assert(chunk_input.acts.sf.offset == MOE_INPUT_SCALE_OFFSET);
+    constexpr uint64_t workspace_bytes = deep_gemm::aligned(chunk_input.end, 2 * 1024 * 1024);
+#else
 #if defined(MOE_INPUT_PREPARED)
     static_assert(workspace.input.acts.data.offset == MOE_INPUT_PAYLOAD_OFFSET);
     static_assert(workspace.input.acts.sf.offset == MOE_INPUT_SCALE_OFFSET);
 #endif
     constexpr uint64_t workspace_bytes = workspace.get_num_bytes();
+#endif
     acquire_metadata(args);
     const auto sym = bind_pypto_sym_buffer<MOE_EP, workspace_bytes>(args, kWorkspaceArg, kPeerTableArg);
     validate_shapes<workspace_bytes>(args);
@@ -3759,11 +3780,23 @@ __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTo
     auto* output = data<bfloat16_t>(args, kOutputArg);
     deep_gemm::mega_moe::hc_epilogue::HcPostArgs hc_args{};
 #endif
+#if defined(MOE_PREFILL_INPUT_ROWS) && MOE_PREFILL_INPUT_ROWS > MOE_TOKENS
+    const int64_t source_row = args[kSourceRowArg];
+    if (source_row < 0 || source_row > MOE_PREFILL_INPUT_ROWS ||
+        active > MOE_PREFILL_INPUT_ROWS - source_row) trap();
+
+    // Routing metadata stays slab-local. Use the same starting row on every peer.
+    auto input_acts = chunk_input.acts;
+    input_acts.data.offset += static_cast<uint64_t>(source_row) * MOE_HIDDEN;
+    input_acts.sf.offset += static_cast<uint64_t>(source_row) * workspace.config.num_input_sf_pairs * sizeof(int16_t);
+#else
+    constexpr auto& input_acts = workspace.input.acts;
+#endif
     const uint64_t saved_ctrl = get_ctrl();
     asc_init();
 #if !defined(MOE_INPUT_PREPARED)
     auto* buffer_ptr = sym.template get_base_ptr<__gm__ uint8_t*>();
-    v41_official_input::publish<workspace, true>(
+    v41_official_input::publish<workspace>(
         buffer_ptr, data<bfloat16_t>(args, 1), output, active, 2 * core + lane, topology.vectors());
     v41_official_input::publication_fence<workspace>(buffer_ptr, sym.rank_idx, core, lane, topology);
 #else
@@ -3785,7 +3818,7 @@ __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTo
     deep_gemm::mega_moe::mega_moe_device<MOE_EP, MOE_EP * MOE_EXPERTS, 1,
         MOE_TOKENS, MOE_TOPK, MOE_HIDDEN, MOE_INTER>(
         output, nullptr, weights, active, 10.0f, sym, core, lane, topology,
-        data<uint32_t>(args, 0), data<uint32_t>(args, kRouteWeightsArg), hc_args);
+        data<uint32_t>(args, 0), data<uint32_t>(args, kRouteWeightsArg), hc_args, input_acts);
 #ifdef __DAV_VEC__
     constexpr uint64_t unit_loop = (uint64_t{1} << 21) | 1;
     set_loop_size_ubtoout(unit_loop);
@@ -3793,76 +3826,15 @@ __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTo
 #endif
     set_ctrl(saved_ctrl);
 }
-#endif
 
 } // namespace v41_official_entry
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
-#if defined(MOE_PUBLISH_ONLY)
-    constexpr auto& workspace = deep_gemm::mega_moe::layout::kWorkspace<
-        MOE_EP, MOE_EP * MOE_EXPERTS, 1, MOE_TOKENS, MOE_TOPK, MOE_HIDDEN, MOE_INTER>;
-    const uint32_t workers = get_block_num(args);
-    if (workers == 0 || workers > 2 * deep_gemm::kNumAICores) trap();
-    using namespace v41_official_entry;
-#if defined(MOE_HC_POST)
-    // Decode input publication: 0: normalized, 1: workspace, 2: active_tokens, 3: peer_table
-    for (uint32_t i = 0; i < 2; ++i) {
-        auto* desc = reinterpret_cast<__gm__ uint8_t*>(args[i]);
-        dcci(desc, SINGLE_CACHE_LINE);
-        dcci(desc + 64, SINGLE_CACHE_LINE);
-    }
-    if (dimension(args, 0, 0) != MOE_TOKENS || dimension(args, 0, 1) != MOE_HIDDEN ||
-        dimension(args, 1, 0) < static_cast<int64_t>(workspace.get_num_bytes())) trap();
-    const auto sym = bind_pypto_sym_buffer<MOE_EP, workspace.get_num_bytes()>(args, 1, 3);
-    const uint32_t active = active_tokens(static_cast<int32_t>(args[2]));
-    const uint64_t ctrl = get_ctrl();
-    asc_init();
-    v41_official_input::publish<workspace, false>(
-        sym.template get_base_ptr<__gm__ uint8_t*>(),
-        data<bfloat16_t>(args, 0), nullptr,
-        active, get_block_idx(args), workers);
-#ifdef __DAV_VEC__
-    {
-        constexpr uint64_t unit_loop = (uint64_t{1} << 21) | 1;
-        set_loop_size_ubtoout(unit_loop);
-        set_loop_size_outtoub(unit_loop);
-    }
-#endif
-    set_ctrl(ctrl);
-#else
-    // Standard input publication: 0: normalized, 1: workspace, 2: output, 3: active_tokens, 4: peer_table
-    for (uint32_t i = 0; i < 3; ++i) {
-        auto* desc = reinterpret_cast<__gm__ uint8_t*>(args[i]);
-        dcci(desc, SINGLE_CACHE_LINE);
-        dcci(desc + 64, SINGLE_CACHE_LINE);
-    }
-    if (dimension(args, 0, 0) != MOE_TOKENS || dimension(args, 0, 1) != MOE_HIDDEN ||
-        dimension(args, 1, 0) < static_cast<int64_t>(workspace.get_num_bytes()) ||
-        dimension(args, 2, 0) != MOE_TOKENS || dimension(args, 2, 1) != MOE_HIDDEN) trap();
-    const auto sym = bind_pypto_sym_buffer<MOE_EP, workspace.get_num_bytes()>(args, 1, 4);
-    const uint32_t active = active_tokens(static_cast<int32_t>(args[3]));
-    const uint64_t ctrl = get_ctrl();
-    asc_init();
-    v41_official_input::publish<workspace, true>(
-        sym.template get_base_ptr<__gm__ uint8_t*>(),
-        data<bfloat16_t>(args, 0), data<bfloat16_t>(args, 2),
-        active, get_block_idx(args), workers);
-#ifdef __DAV_VEC__
-    {
-        constexpr uint64_t unit_loop = (uint64_t{1} << 21) | 1;
-        set_loop_size_ubtoout(unit_loop);
-        set_loop_size_outtoub(unit_loop);
-    }
-#endif
-    set_ctrl(ctrl);
-#endif
-#else
     const uint32_t cores = get_block_num(args);
     if (cores == 0 || cores > deep_gemm::kNumAICores) trap();
     if (cores == deep_gemm::kNumAICores)
         v41_official_entry::run(args, deep_gemm::CoreTopology<true>{cores});
     else
         v41_official_entry::run(args, deep_gemm::CoreTopology<false>{cores});
-#endif
 }

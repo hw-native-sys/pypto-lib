@@ -77,8 +77,8 @@ from utils import paged_slots, window_metadata
 from lm_head import clear_lm_head_signals, lm_head
 from gate import gather_routing_bias
 from sample import SAMPLING_EPS, sample
-from mega_moe import workspace_bytes
-from prefill_moe import FORWARD_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
+from mega_moe import workspace_layout
+from prefill_moe import FORWARD_LOCAL_EXPERTS as LOCAL_EXPERTS, make_prefill_megamoe
 from compressor import STATE_WIDTH
 from prefill_c1a_full import (
     prefill_publish_decoder,
@@ -162,7 +162,10 @@ if WEIGHT_BANK_SIZE is None:
 REPLAY_STREAMS = HC_MULT + 1
 REPLAY_MIX_WIDTH = HC_MULT * HC_MULT + 2 * HC_MULT
 HC_WINDOW_WIDTH = REPLAY_STREAMS * D + (REPLAY_MIX_WIDTH + 15) // 16 * 16
-MOE_WORKSPACE_BYTES = workspace_bytes(RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
+MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
+    RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
+)
+_, prefill_megamoe_slabs = make_prefill_megamoe(LOCAL_CAPACITY, LOCAL_EXPERTS)
 
 SMOKE_RING_HEAP_BYTES = 4 * 1024**3
 DRAFT_CACHE_SENTINEL = 71
@@ -1067,24 +1070,17 @@ def prefill_fwd(
                     local_active, rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, active, layer + 1, mode,
                     c1a_phase=False,
                 )
-        ffn_rows = pl.tensor.dim(attn_output, 0)
-        ffn_input = pl.create_tensor([ffn_rows, D], dtype=pl.BF16)
-        ffn_payload = pl.create_tensor([ffn_rows, D], dtype=pl.FP8E4M3FN)
-        ffn_scale_pitch = (ffn_rows + 3) // 4 * 4
-        ffn_scales = pl.create_tensor([D // 64, ffn_scale_pitch], dtype=pl.INT16)
-        mega_mhc(
+        moe_ready = prefill_megamoe_slabs(
             attn_output, attn_residual, attn_pre, attn_post, attn_mix,
             layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
             moe_residual, moe_pre, moe_post, moe_mix,
-            ffn_input, ffn_payload, ffn_scales,
-        )
-        moe_ready = prefill_megamoe_slabs(
-            ffn_input, layer_gate_weight, layer_gate_bias,
+            layer_gate_weight, layer_gate_bias,
             layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale,
             layer_routed_w3, layer_routed_w3_scale,
             layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
             layer_shared_w3, layer_shared_w3_scale,
-            moe_output, moe_workspace, local_active, moe_ready, capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS,
+            moe_output, moe_workspace, local_active, moe_ready,
+            payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
         )
 
     if decoder_count < CAPACITY:

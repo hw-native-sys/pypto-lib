@@ -177,7 +177,7 @@ def _moe_routed_m_tile(ep, tokens, topk, local_experts):
     return 256
 
 
-def workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate):
+def workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate, *, input_rows=0):
     """Return workspace bytes and the offsets of its input payload and scales."""
     if ep not in (2, 4, 8) or local_experts <= 0 or tokens <= 0 or tokens % 16:
         raise ValueError("Invalid EP, expert count or physical token capacity")
@@ -240,6 +240,11 @@ def workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate):
     allocate((topk + 1) * tokens * hidden, 2, 512)  # combine_input
     fp8(align(tokens, block_m), intermediate)  # shared_l2_acts
     allocate(tokens * topk, 4, 512)  # token_dst_metadata
+    if input_rows > tokens:
+        # Extend the symmetric input region without growing per-slab expert scratch.
+        input_payload = align(offset, 512)
+        input_scales = align(input_payload + input_rows * hidden, 512)
+        fp8(input_rows, hidden)
     return align(offset, 2 * 1024 * 1024), input_payload, input_scales
 
 
@@ -247,18 +252,22 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
     return workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate)[0]
 
 
-def _megamoe_external_kernel(local_experts, topk, packed_routed_weights=False, *, entry="megamoe"):
+def _megamoe_external_kernel(
+    local_experts, topk, packed_routed_weights=False, *, entry="megamoe", input_rows=0,
+):
     """Prepare a content-addressed, shape-specialized native entry."""
     if packed_routed_weights and MOE_TOKENS > 80 and not 128 <= MOE_TOKENS <= 384:
         raise ValueError("unsupported token capacity for packed routed weights")
     kernels = Path(__file__).parent / "kernels"
     values = dict(MOE_EP=EP_WORLD_SIZE, MOE_EXPERTS=local_experts, MOE_TOKENS=MOE_TOKENS,
                   MOE_TOPK=topk, MOE_HIDDEN=D, MOE_INTER=MOE_INTER, MOE_PACKED_ROUTED_WEIGHTS=int(packed_routed_weights))
-    if entry == "publish":
-        values["MOE_PUBLISH_ONLY"] = 1
-    elif entry == "prepared":
+    if entry in ("prepared", "prefill"):
         values["MOE_INPUT_PREPARED"] = 1
-        _, payload_offset, scale_offset = workspace_layout(EP_WORLD_SIZE, local_experts, MOE_TOKENS, topk, D, MOE_INTER)
+        if entry == "prefill":
+            values["MOE_PREFILL_INPUT_ROWS"] = input_rows
+        _, payload_offset, scale_offset = workspace_layout(
+            EP_WORLD_SIZE, local_experts, MOE_TOKENS, topk, D, MOE_INTER, input_rows=input_rows,
+        )
         values["MOE_INPUT_PAYLOAD_OFFSET"] = payload_offset
         values["MOE_INPUT_SCALE_OFFSET"] = scale_offset
     text = "".join(f"#define {name} {value}\n" for name, value in values.items())
@@ -284,10 +293,28 @@ def _megamoe_external_kernel(local_experts, topk, packed_routed_weights=False, *
             path = (base / relative).resolve()
             if path.is_dir() and path not in include_dirs:
                 include_dirs.append(path)
-    if entry == "publish":
-        return pl.jit.extern(core_type="aiv", source=wrapper, include_dirs=tuple(include_dirs))
     return pl.jit.extern(core_type="mixed", aic_source=wrapper, aiv_source=wrapper,
                          dual_aiv_dispatch=True, include_dirs=tuple(include_dirs))
+
+
+@lru_cache(maxsize=None)
+def specialize_prefill_megamoe(local_experts, topk, input_rows):
+    """Bind the native Prefill kernel that reads a slab of the chunk's input."""
+    @_megamoe_external_kernel(local_experts, topk, entry="prefill", input_rows=input_rows)
+    def _prefill_megamoe(
+        indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
+        w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
+        w2: pl.Tensor, w2_scale: pl.Tensor,
+        shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
+        shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
+        shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
+        workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
+        active_tokens: pl.Scalar[pl.INT32],
+        source_row: pl.Scalar[pl.INDEX],
+    ) -> None:
+        ...
+
+    return _prefill_megamoe
 
 
 @lru_cache(maxsize=None)
