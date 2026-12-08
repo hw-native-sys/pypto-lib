@@ -24,9 +24,12 @@ _bound = False
 
 
 def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, request_slots=1,
-              decode_capacity=None):
-    """Select the prepared Q-A/KV tensor format before importing any operator."""
+              decode_capacity=None, capture_decode_taps=False):
+    """Select the graph topology, attention format and Decode tap mode before importing operators."""
     global _attention, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY
+    global CAPTURE_DECODE_TAPS
+    if not isinstance(capture_decode_taps, bool):
+        raise ValueError("capture_decode_taps must be a boolean")
     if tp not in SUPPORTED_TP_SIZES or ep != EP_SIZE or dp not in (None, EP_SIZE // tp):
         raise ValueError("A3 requires TP1/2/4 and DP * TP = EP = 16")
     if not 1 <= request_slots <= MAX_PACKED_REQUESTS_PER_DP:
@@ -35,7 +38,10 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     if capacity not in DECODE_CAPACITIES or request_slots > capacity:
         raise ValueError("decode_capacity must cover the request slots and be one of " + str(DECODE_CAPACITIES))
     packed = (tp, request_slots) in ((2, 4), (4, 8))
-    if _bound and (tp, packed, capacity) != (TP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY):
+    if _bound and (
+        (tp, packed, capacity) != (TP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY)
+        or capture_decode_taps != CAPTURE_DECODE_TAPS
+    ):
         raise ValueError("Configure the graph before importing the model operators")
     if input_dtype not in ("I8", "BF16"):
         raise ValueError("input_dtype must be I8 or BF16")
@@ -44,6 +50,7 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     requested = AttentionFormat(input_dtype, rms_norm_eps)
     if _bound and requested != _attention:
         raise ValueError("Configure attention precision before importing the model operators")
+    CAPTURE_DECODE_TAPS = capture_decode_taps
     _attention = requested
     TP_SIZE, DP_SIZE = tp, EP_SIZE // tp
     PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY = packed, capacity
@@ -298,6 +305,7 @@ SHARED_NZ_PANEL = 64
 # Parallel configuration.
 SUPPORTED_TP_SIZES = (1, 2, 4)
 PACKED_ROUTED_WEIGHTS = False
+CAPTURE_DECODE_TAPS = False
 TP_SIZE = 4
 DP_SIZE = 4
 EP_SIZE = DP_SIZE * TP_SIZE

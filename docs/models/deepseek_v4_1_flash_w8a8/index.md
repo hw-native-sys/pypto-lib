@@ -31,7 +31,10 @@ in the same configuration call. The supported capacities are 16, 32 and
 routed weights. The default TP4 graph uses ND routed weights. Allocate
 eight state slots per state block. The target forward entries accept a
 tap-row map and a BF16 output buffer for taps from layers 37, 38 and 39.
-Use negative tap-row indices for rows the caller does not need.
+Ordinary Decode omits the tap tasks. To compile a DSpark target Decode graph,
+pass `capture_decode_taps=True` to `config.configure` before importing the
+forward operators. Build and store the two Decode artifacts separately.
+Prefill and tap-enabled Decode skip rows with negative tap-row indices.
 
 For dense Prefill Engram inputs, fill `engram_lookup` and set the first
 element of `engram_inverse` to zero on each rank. For compact inputs,

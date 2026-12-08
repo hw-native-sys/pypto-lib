@@ -9,7 +9,7 @@
 # ci: no-sim
 """DeepSeek-V4.1-Flash 40-layer decode with final HC, RMSNorm, logits and greedy sampling."""
 
-from config import PACKED_ROUTED_WEIGHTS
+from config import CAPTURE_DECODE_TAPS, PACKED_ROUTED_WEIGHTS
 from config import ROUTED_DOWN_K
 from config import ROUTED_DOWN_N
 from config import ROUTED_LAYOUT
@@ -551,8 +551,9 @@ def decode_decoder(
     selected_indices = pl.create_tensor([tokens, 128 + INDEX_TOPK], dtype=pl.INT32)
     for layer in pl.range(20, 40):
         with pl.scope():
-            if layer >= 37 and layer <= 39:
-                capture_tap(x_hc, tap_row_indices, target_hidden, layer - 37)
+            if CAPTURE_DECODE_TAPS:
+                if layer >= 37 and layer <= 39:
+                    capture_tap(x_hc, tap_row_indices, target_hidden, layer - 37)
             if not idle_rank:
                 layer_window_cache = pl.slice(window_cache_pool, [window_blocks_per_layer, BLOCK_SIZE, 1, HEAD_DIM], [layer * window_blocks_per_layer, 0, 0, 0])
                 layer_window_cache_scale = pl.slice(window_cache_scale_pool, [window_blocks_per_layer, BLOCK_SIZE, 1, HEAD_DIM // WINDOW_CACHE_GROUP], [layer * window_blocks_per_layer, 0, 0, 0])
