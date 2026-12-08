@@ -59,7 +59,7 @@ from hc import hc_capture, hc_head_norm, mega_mhc, hc_post, hc_pre, mega_mhc_moe
 from input_pack import prepare_compressed_lens
 from lm_head import MAX_LOGIT_ROWS, VOCAB, clear_lm_head_signals, lm_head
 from sample import sample
-from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
+from rope_tables import ROPE_ROWS_DYN, materialize_packed_rope_rows
 from engram import (
     ENGRAM_STORAGE,
     add_engram_arguments, engram_projection_codegen, validate_engram_group,
@@ -124,7 +124,7 @@ DECODE_MAX_TOKENS = DECODE_MAX_TOKENS
 STATE_CAPACITY = STATE_CAPACITY
 
 # Standalone decode HC projection tiling.
-HC_PRE_ROW_TILE = 32 if MOE_TOKENS <= 32 else 64 if MOE_TOKENS <= 128 else 128
+HC_PRE_ROW_TILE = 64 if MOE_TOKENS <= 128 else 128
 
 FIXTURE_BATCH = C.DECODE_BATCH
 FIXTURE_SEQUENCE = C.DECODE_SEQ
@@ -232,30 +232,25 @@ def decode_encoder(
     moe_mix = pl.slice(moe_mix_storage, [tokens, HC_MULT, HC_MULT], [0, 0, 0])
     position_ids.bind_dynamic(0, T_DYN)
     qkv_rope_tables.bind_dynamic(1, ROPE_ROWS_DYN)
-    rope_rows = pl.tensor.dim(qkv_rope_tables, 1)
     base_angles = qkv_rope_tables[0]
     compressed_angles = qkv_rope_tables[1]
-    base_cos_table = pl.slice(base_angles, [rope_rows, ROPE_DIM // 2], [0, 0])
-    base_sin_table = pl.slice(base_angles, [rope_rows, ROPE_DIM // 2], [0, ROPE_DIM // 2])
-    compressed_cos_table = pl.slice(compressed_angles, [rope_rows, ROPE_DIM // 2], [0, 0])
-    compressed_sin_table = pl.slice(compressed_angles, [rope_rows, ROPE_DIM // 2], [0, ROPE_DIM // 2])
     compressed_token_rope_cos = pl.slice(token_rope_cos, [tokens, ROPE_DIM // 2], [0, 0])
     compressed_token_rope_sin = pl.slice(token_rope_sin, [tokens, ROPE_DIM // 2], [0, 0])
     base_rope_cos = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
     base_rope_sin = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
     c2a_rope_cos = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
     c2a_rope_sin = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
-    materialize_rope_rows(
-        base_cos_table, base_sin_table, position_ids, attention_count, base_rope_cos, base_rope_sin, False,
+    materialize_packed_rope_rows(
+        base_angles, position_ids, attention_count, base_rope_cos, base_rope_sin, False,
         worker_limit=32,
     )
-    materialize_rope_rows(
-        compressed_cos_table, compressed_sin_table, position_ids, attention_count,
+    materialize_packed_rope_rows(
+        compressed_angles, position_ids, attention_count,
         compressed_token_rope_cos, compressed_token_rope_sin, False,
         worker_limit=32,
     )
-    materialize_rope_rows(
-        compressed_cos_table, compressed_sin_table, position_ids, attention_count, c2a_rope_cos, c2a_rope_sin, True,
+    materialize_packed_rope_rows(
+        compressed_angles, position_ids, attention_count, c2a_rope_cos, c2a_rope_sin, True,
         worker_limit=32,
     )
     c2a_compressed_lens = pl.create_tensor([tokens], dtype=pl.INT32)

@@ -9,6 +9,9 @@
 # ci: no-sim
 """DeepSeek-V4.1 A5 MoE router: BF16 input, MX quantization, projection, and top-k weights."""
 
+import os
+from pathlib import Path
+
 import pypto.language as pl
 import torch
 import torch.nn.functional as F
@@ -47,6 +50,34 @@ MX_SCALE_GROUPS = D // MX_GROUP
 QUANT_WORKER_TILE = 24 if T > 80 else 64
 TOPK_PAD = 8
 SORT_PAD = TOPK_PAD * 2
+
+MEGA_GATE_MAX_SPLITS = 8
+MEGA_GATE_SOURCE = Path(__file__).parent / "kernels" / "mega_gate.cpp"
+_CANN_GATE = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+MEGA_GATE_INCLUDES = tuple(dict.fromkeys(
+    path.resolve()
+    for base in (_CANN_GATE / "compiler", _CANN_GATE, _CANN_GATE / (os.uname().machine + "-linux"))
+    for relative in ("asc", "asc/include", "asc/include/basic_api", "include")
+    for path in (MEGA_GATE_SOURCE.parent, base / relative)
+    if path.is_dir()
+))
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=MEGA_GATE_SOURCE, aiv_source=MEGA_GATE_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MEGA_GATE_INCLUDES,
+)
+def _mega_gate(
+    x: pl.Tensor,
+    gate_w: pl.Tensor,
+    gate_bias: pl.Tensor,
+    scratch: pl.Out[pl.Tensor],
+    indices: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    clear_tail: pl.Scalar[pl.INT32],
+) -> None:
+    ...
 
 
 @pl.jit.inline
@@ -615,7 +646,12 @@ def _route_tokens(
         bulk_min_rows = GATE_BULK_MIN_ROWS
     else:
         bulk_min_rows = GATE_SMALL_BULK_MIN_ROWS
-    if fused_prefill and n_experts > 256 and padded_rows >= bulk_min_rows and active_tokens >= bulk_min_rows:
+    if not fused_prefill and capacity <= 512 and n_experts <= 384 and topk <= 16:
+        mega_stride = ((n_experts + 15) // 16) * 16
+        mega_scratch = pl.create_tensor([capacity * MEGA_GATE_MAX_SPLITS * mega_stride], dtype=pl.FP32)
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mega_gate"):
+            _mega_gate(xg_buf, gate_w, bias, mega_scratch, indices, weights, num_tokens, 1)
+    elif fused_prefill and n_experts > 256 and padded_rows >= bulk_min_rows and active_tokens >= bulk_min_rows:
         bulk_logits = _gate_project(
             xg_buf, gate_w, active_tokens, n_experts,
             384 if capacity >= GATE_BULK_MIN_ROWS else 192,

@@ -37,6 +37,7 @@ _KERNEL_DIR = Path(__file__).resolve().parent
 
 prefill_fwd: Any | None = None
 decode_fwd: Any | None = None
+decode_logits: Any | None = None
 greedy_sample_fwd: Any | None = None
 decode_feedback_fwd: Any | None = None
 
@@ -113,14 +114,16 @@ def bind_qwen3_kernel_functions(
     decode_fwd: Any,
     greedy_sample_fwd: Any,
     decode_feedback_fwd: Any | None = None,
+    decode_logits: Any | None = None,
 ) -> None:
-    """Bind ordinary kernels and optionally the composed feedback stage.
+    """Bind ordinary kernels and optional logits-only and feedback stages.
 
-    Omitting feedback clears any previous loader binding; stage argument
-    builders reject selecting feedback until its entry has been supplied.
+    Omitting an optional entry clears its previous loader binding. Runtime
+    builders reject an optional stage until its entry has been supplied.
     """
     globals()["prefill_fwd"] = prefill_fwd
     globals()["decode_fwd"] = decode_fwd
+    globals()["decode_logits"] = decode_logits
     globals()["greedy_sample_fwd"] = greedy_sample_fwd
     globals()["decode_feedback_fwd"] = decode_feedback_fwd
 
@@ -238,6 +241,47 @@ def qwen3_decode_host(
         next_hidden,
     )
 
+
+@pl.jit.host
+def qwen3_decode_logits_host(
+    input_rms_weight: pl.Tensor,
+    wq: pl.Tensor,
+    wk: pl.Tensor,
+    wv: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    k_norm_weight: pl.Tensor,
+    seq_lens: pl.Tensor,
+    block_table: pl.Tensor,
+    slot_mapping: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    wo: pl.Tensor,
+    w_gate: pl.Tensor,
+    w_up: pl.Tensor,
+    w_down: pl.Tensor,
+    post_rms_weight: pl.Tensor,
+    final_norm_weight: pl.Tensor,
+    lm_head_weight: pl.Tensor,
+    embed_weight: pl.Tensor,
+    sampled_ids_in: pl.Tensor,
+    k_cache: pl.InOut[pl.Tensor],
+    v_cache: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+    next_hidden: pl.Out[pl.Tensor],
+) -> None:
+    decode_logits(
+        input_rms_weight, wq, wk, wv,
+        q_norm_weight, k_norm_weight,
+        seq_lens, block_table, slot_mapping,
+        rope_cos, rope_sin,
+        wo, w_gate, w_up, w_down,
+        post_rms_weight, final_norm_weight, lm_head_weight,
+        embed_weight, sampled_ids_in,
+        k_cache, v_cache,
+        out, next_hidden,
+    )
+
+
 @pl.jit.host
 def qwen3_decode_feedback_host(
     input_rms_weight: pl.Tensor,
@@ -341,7 +385,7 @@ def build_prefill_compile_args(model_config: Any, runtime_config: Any) -> tuple[
     )
 
 
-def build_decode_compile_args(model_config: Any, runtime_config: Any) -> tuple[torch.Tensor, ...]:
+def _build_decode_compile_args(model_config: Any, runtime_config: Any, *, logits_only: bool) -> tuple[torch.Tensor, ...]:
     """Build dummy compile arguments for the Qwen3 decode HOST wrapper."""
     import torch
 
@@ -373,9 +417,17 @@ def build_decode_compile_args(model_config: Any, runtime_config: Any) -> tuple[t
         torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
         torch.empty((cache_rows, dims["head_dim"]), dtype=torch.bfloat16),
         torch.empty((dims["batch"], dims["vocab"]), dtype=torch.float32),
-        torch.empty((dims["batch"], dims["sampled_ids"]), dtype=torch.int32),
+        *(() if logits_only else (torch.empty((dims["batch"], dims["sampled_ids"]), dtype=torch.int32),)),
         torch.empty((dims["batch"], dims["hidden"]), dtype=torch.bfloat16),
     )
+
+
+def build_decode_compile_args(model_config: Any, runtime_config: Any) -> tuple[torch.Tensor, ...]:
+    return _build_decode_compile_args(model_config, runtime_config, logits_only=False)
+
+
+def build_decode_logits_compile_args(model_config: Any, runtime_config: Any) -> tuple[torch.Tensor, ...]:
+    return _build_decode_compile_args(model_config, runtime_config, logits_only=True)
 
 
 def build_decode_feedback_compile_args(model_config: Any, runtime_config: Any) -> tuple[torch.Tensor, ...]:
@@ -478,6 +530,24 @@ def build_decode_runtime_args(
     )
 
 
+def build_decode_logits_runtime_args(
+    inputs: Any,
+    static: Any,
+    *,
+    k_cache: Any,
+    v_cache: Any,
+    next_hidden_buffer: Any,
+) -> tuple[Any, ...]:
+    """Build arguments in qwen3_decode_logits_host signature order."""
+    if decode_logits is None:
+        raise ValueError("Qwen logits-only decode requires a decode_logits binding")
+    args = build_decode_runtime_args(
+        inputs, static, k_cache=k_cache, v_cache=v_cache,
+        sampled_ids_buffer=None, next_hidden_buffer=next_hidden_buffer,
+    )
+    return (*args[:-2], args[-1])
+
+
 def build_decode_feedback_runtime_args(
     inputs: Any, static: Any, *, k_cache: Any, v_cache: Any,
     sampled_ids_buffer: Any, next_hidden_buffer: Any, host_ids_buffer: Any,
@@ -515,6 +585,7 @@ def load_qwen3_kernel_modules() -> LoadedKernelModules:
         functions={
             "prefill_fwd": modules["prefill"].prefill_fwd,
             "decode_fwd": decode.decode_fwd,
+            "decode_logits": decode.decode_logits,
             "decode_feedback_fwd": decode.decode_feedback_fwd,
             "greedy_sample_fwd": greedy_sample.greedy_sample_fwd,
         },
@@ -614,6 +685,7 @@ def get_qwen3_14b_contract() -> ModelContract:
         kernels={
             "prefill": _PREFILL_STAGE,
             "decode": _DECODE_STAGE,
+            "decode_logits": _DECODE_LOGITS_STAGE,
             "decode_feedback": _DECODE_FEEDBACK_STAGE,
             "greedy_sample": _GREEDY_SAMPLE_STAGE,
         },
@@ -769,6 +841,15 @@ _DECODE_STAGE = KernelSpec(
     host_jit_fn=qwen3_decode_host,
     compile_args_builder=build_decode_compile_args,
     runtime_args_builder=build_decode_runtime_args,
+)
+
+_DECODE_LOGITS_STAGE = KernelSpec(
+    name="decode_logits",
+    public_name="qwen3_14b.decode_logits",
+    args=tuple(arg for arg in _DECODE_ARGS if arg.name != "sampled_ids"),
+    host_jit_fn=qwen3_decode_logits_host,
+    compile_args_builder=build_decode_logits_compile_args,
+    runtime_args_builder=build_decode_logits_runtime_args,
 )
 
 _DECODE_FEEDBACK_STAGE = KernelSpec(

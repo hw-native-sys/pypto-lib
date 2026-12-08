@@ -49,6 +49,7 @@ QUERY_ROWS = DECODE_BATCH * DSPARK_QUERY_WIDTH
 PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
 PREPARE_STARTS = DECODE_BATCH + 1
 REQUEST_TILE = (DECODE_BATCH + 7) // 8 * 8
+PUBLISH_META_TILE = 8
 
 
 @pl.jit.inline(auto_scope=False)
@@ -269,8 +270,7 @@ def decode_accept(
     first_query_positions: pl.Tensor[[DECODE_BATCH], pl.INT32],
     target_hidden_padded: pl.Tensor[[PADDED_ROWS, MAIN_IN], pl.BF16],
     block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, TABLE_DYN], pl.INT32],
-    rope_cos_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
-    rope_sin_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
+    rope_table: pl.Tensor[[ROPE_ROWS_DYN, 2 * ROPE_HALF], pl.FP32],
     context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, TARGET_ROWS], pl.INT64],
     context_rope_cos: pl.Tensor[[TARGET_ROWS, ROPE_HALF], pl.FP32],
     context_rope_sin: pl.Tensor[[TARGET_ROWS, ROPE_HALF], pl.FP32],
@@ -279,13 +279,12 @@ def decode_accept(
 ):
     """Accept proposals by slot owner and publish each request's context and query rows."""
     block_tables.bind_dynamic(2, TABLE_DYN)
-    rope_cos_table.bind_dynamic(0, ROPE_ROWS_DYN)
-    rope_sin_table.bind_dynamic(0, ROPE_ROWS_DYN)
+    rope_table.bind_dynamic(0, ROPE_ROWS_DYN)
     flat_slot_ids = pl.reshape(slot_ids, [1, DECODE_BATCH])
     flat_generations = pl.reshape(generations, [1, DECODE_BATCH])
     flat_widths = pl.reshape(active_widths, [1, DECODE_BATCH])
     table_blocks = pl.tensor.dim(block_tables, 2)
-    rope_rows = pl.tensor.dim(rope_cos_table, 0)
+    rope_rows = pl.tensor.dim(rope_table, 0)
     flat_accepted_counts = pl.reshape(accepted_counts, [1, DECODE_BATCH])
     flat_num_sampled = pl.reshape(num_sampled, [1, DECODE_BATCH])
     flat_last_sampled = pl.reshape(last_sampled, [1, DECODE_BATCH])
@@ -392,8 +391,8 @@ def decode_accept(
                     pl.store(zero_context, [context_base, 0], context_rope_cos)
                     pl.store(zero_context, [context_base, 0], context_rope_sin)
                 if context_count > 0:
-                    cos_context = pl.load(rope_cos_table, [context_start, 0], [ROWS, ROPE_HALF], [context_count, ROPE_HALF])
-                    sin_context = pl.load(rope_sin_table, [context_start, 0], [ROWS, ROPE_HALF], [context_count, ROPE_HALF])
+                    cos_context = pl.load(rope_table, [context_start, 0], [ROWS, ROPE_HALF], [context_count, ROPE_HALF])
+                    sin_context = pl.load(rope_table, [context_start, ROPE_HALF], [ROWS, ROPE_HALF], [context_count, ROPE_HALF])
                     pl.store(cos_context, [context_base + context_skip, 0], context_rope_cos)
                     pl.store(sin_context, [context_base + context_skip, 0], context_rope_sin)
                 query_count = pl.max(0, pl.min(DSPARK_QUERY_WIDTH, rope_rows - first))
@@ -402,8 +401,8 @@ def decode_accept(
                     pl.store(zero_query, [query_base, 0], query_rope_cos)
                     pl.store(zero_query, [query_base, 0], query_rope_sin)
                 if first > 0 and query_count > 0:
-                    cos_query = pl.load(rope_cos_table, [first, 0], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
-                    sin_query = pl.load(rope_sin_table, [first, 0], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
+                    cos_query = pl.load(rope_table, [first, 0], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
+                    sin_query = pl.load(rope_table, [first, ROPE_HALF], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
                     pl.store(cos_query, [query_base, 0], query_rope_cos)
                     pl.store(sin_query, [query_base, 0], query_rope_sin)
                 ids = pl.tile.full([1, 8], dtype=pl.INT32, value=-1)
@@ -461,24 +460,51 @@ def decode_publish(
     """Publish target backbone hidden states and decode metadata."""
     published_x = pl.reshape(x_hc, [PADDED_ROWS, HC_MULT * D])
     source_x = pl.reshape(local_x_hc, [PADDED_ROWS, HC_MULT * D])
-    for block in pl.spmd(pl.min(PADDED_ROWS, 64), name_hint="decode_publish"):
-        for row in pl.range(block, PADDED_ROWS, 64):
+    source_mix = pl.reshape(local_pre_mix, [1, PADDED_ROWS * HC_MULT])
+    published_mix = pl.reshape(pre_mix, [1, PADDED_ROWS * HC_MULT])
+    source_positions = pl.reshape(local_position_ids, [1, PADDED_ROWS])
+    published_positions = pl.reshape(position_ids, [1, PADDED_ROWS])
+    source_requests = pl.reshape(local_request_ids, [1, PADDED_ROWS])
+    published_requests = pl.reshape(request_ids, [1, PADDED_ROWS])
+    source_window_slots = pl.reshape(local_window_slots, [1, PADDED_ROWS])
+    published_window_slots = pl.reshape(window_slots, [1, PADDED_ROWS])
+    source_c2a_slots = pl.reshape(local_c2a_slots, [1, PADDED_ROWS])
+    published_c2a_slots = pl.reshape(c2a_slots, [1, PADDED_ROWS])
+    source_c1a_slots = pl.reshape(local_c1a_slots, [1, PADDED_ROWS])
+    published_c1a_slots = pl.reshape(c1a_slots, [1, PADDED_ROWS])
+    source_starts = pl.reshape(local_query_starts, [1, PREPARE_STARTS])
+    published_starts = pl.reshape(query_starts, [1, PREPARE_STARTS])
+    workers = pl.min(PADDED_ROWS, pl.system.available_aiv_count())
+    for block in pl.spmd(workers, name_hint="decode_publish"):
+        for row in pl.range(block, PADDED_ROWS, pl.tile.get_block_num()):
             hidden_tile = pl.load(source_x, [row, 0], [1, HC_MULT * D])
             pl.store(hidden_tile, [row, 0], published_x)
             target_tile = pl.load(local_target_hidden, [row, 0], [1, MAIN_IN])
             pl.store(target_tile, [row, 0], target_hidden)
             indices_tile = pl.load(local_window_indices, [row, 0], [1, WINDOW])
             pl.store(indices_tile, [row, 0], window_indices)
-        if block == 0:
-            for metadata_row in pl.range(PADDED_ROWS):
-                for stream in pl.range(HC_MULT):
-                    value = pl.read(local_pre_mix, [metadata_row, stream])
-                    pl.write(pre_mix, [metadata_row, stream], value)
-                pl.write(position_ids, [metadata_row], pl.read(local_position_ids, [metadata_row]))
-                pl.write(request_ids, [metadata_row], pl.read(local_request_ids, [metadata_row]))
-                window_slot = pl.cast(pl.read(local_window_slots, [metadata_row]), pl.INT64)
-                pl.write(window_slots, [metadata_row], window_slot)
-                pl.write(c2a_slots, [metadata_row], pl.read(local_c2a_slots, [metadata_row]))
-                pl.write(c1a_slots, [metadata_row], pl.read(local_c1a_slots, [metadata_row]))
-            for request in pl.range(DECODE_BATCH + 1):
-                pl.write(query_starts, [request], pl.read(local_query_starts, [request]))
+
+        metadata_stride = pl.tile.get_block_num() * PUBLISH_META_TILE
+        for row in pl.range(block * PUBLISH_META_TILE, PADDED_ROWS, metadata_stride):
+            mix_offset = row * HC_MULT
+            mix = pl.load(source_mix, [0, mix_offset], [1, PUBLISH_META_TILE * HC_MULT])
+            pl.store(mix, [0, mix_offset], published_mix)
+            positions = pl.load(source_positions, [0, row], [1, PUBLISH_META_TILE])
+            pl.store(positions, [0, row], published_positions)
+            requests = pl.load(source_requests, [0, row], [1, PUBLISH_META_TILE])
+            pl.store(requests, [0, row], published_requests)
+            c2a = pl.load(source_c2a_slots, [0, row], [1, PUBLISH_META_TILE])
+            pl.store(c2a, [0, row], published_c2a_slots)
+            c1a = pl.load(source_c1a_slots, [0, row], [1, PUBLISH_META_TILE])
+            pl.store(c1a, [0, row], published_c1a_slots)
+            int_slots = pl.load(source_window_slots, [0, row], [1, PUBLISH_META_TILE])
+            long_slots = pl.tile.create([1, PUBLISH_META_TILE], pl.INT64)
+            for lane in pl.range(PUBLISH_META_TILE):
+                slot = pl.cast(pl.tile.read(int_slots, [0, lane]), pl.INT64)
+                pl.tile.write(long_slots, [0, lane], slot)
+            pl.store(long_slots, [0, row], published_window_slots)
+
+        for request in pl.range(block * PUBLISH_META_TILE, PREPARE_STARTS, metadata_stride):
+            active = pl.min(PUBLISH_META_TILE, PREPARE_STARTS - request)
+            starts = pl.load(source_starts, [0, request], [1, PUBLISH_META_TILE], valid_shape=[1, active])
+            pl.store(starts, [0, request], published_starts)

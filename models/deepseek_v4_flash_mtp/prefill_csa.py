@@ -711,6 +711,13 @@ def build_csa_leaf_metadata(cp_size, metadata, raw, raw_ctx):
     }
 
 
+
+def order_specs(entry, specs):
+    """Order fixture specs to match the entry parameter order."""
+    positions = {name: index for index, name in enumerate(entry.param_names)}
+    return sorted(specs, key=lambda spec: positions[spec.name])
+
+
 def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = None, prefix: int = 0):
     """Build the canonical CP-CSA fixture."""
     from golden import TensorSpec
@@ -881,10 +888,8 @@ def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = No
         specs.append(TensorSpec(name, list(value.shape), value.dtype, init_value=value))
     specs.append(TensorSpec("x_out", list(x_hc.shape), torch.float32))
     golden_prefill_cp_csa._ctx = { "cp_size": cp_size, **raw_ctx, }
-    owner_spec = TensorSpec("cache_owner_rank_t", [cp_size, 1], torch.int32, init_value=0)
-    head_position = next(i for i, spec in enumerate(specs) if spec.name == "attn_sink")
-    specs.insert(head_position, owner_spec)
-    return specs
+    specs.append(TensorSpec("cache_owner_rank_t", [cp_size, 1], torch.int32, init_value=0))
+    return order_specs(prefill_cp_csa_test, specs)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1939,8 +1944,7 @@ def prefill_attention_csa(
         part0_num_tokens,
         main_state_workspace0,
         inner_state_workspace0,
-        compress_state_block_table,
-        inner_compress_state_block_table,
+        compress_state_block_table, inner_compress_state_block_table,
         idx_block_table, main_scratch_blocks, idx_scratch_blocks,
         cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
         inner_wkv, inner_wgate, inner_ape, inner_norm_w,
@@ -1985,8 +1989,7 @@ def prefill_attention_csa(
         part1_num_tokens,
         main_state_workspace1,
         inner_state_workspace1,
-        compress_state_block_table,
-        inner_compress_state_block_table,
+        compress_state_block_table, inner_compress_state_block_table,
         idx_block_table, main_scratch_blocks, idx_scratch_blocks,
         cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
         inner_wkv, inner_wgate, inner_ape, inner_norm_w,
@@ -2589,15 +2592,9 @@ def prefill_cp_csa_rank(
     inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
     inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
     inner_norm_w: pl.Tensor[[IDX_HEAD_DIM], pl.BF16],
-    compress_state: pl.InOut[pl.Tensor[[MAIN_STATE_BLOCKS_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32]],
     compress_state_block_table: pl.Tensor[[MAIN_STATE_MAX_BLOCKS], pl.INT32],
-    inner_compress_state: pl.InOut[pl.Tensor[[INNER_STATE_BLOCKS_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32]],
     inner_compress_state_block_table: pl.Tensor[[INNER_STATE_MAX_BLOCKS], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[PREFILL_CMP_MAX_BLOCKS], pl.INT32],
-    idx_kv_cache: pl.InOut[pl.Tensor[[IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
-    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
     idx_block_table: pl.Tensor[[IDX_CACHE_MAX_BLOCKS], pl.INT32],
     segment_starts_t: pl.Tensor[[NUM_SEGMENTS], pl.INT32],
     segment_lengths_t: pl.Tensor[[NUM_SEGMENTS], pl.INT32],
@@ -2638,10 +2635,16 @@ def prefill_cp_csa_rank(
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
-    x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, T, HC_MULT, D], pl.FP32]],
     cache_owner_rank_t: pl.Tensor[[1], pl.INT32],
+    compress_state: pl.InOut[pl.Tensor[[MAIN_STATE_BLOCKS_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32]],
+    inner_compress_state: pl.InOut[pl.Tensor[[INNER_STATE_BLOCKS_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32]],
+    kv_cache: pl.InOut[pl.Tensor[[RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    cmp_kv: pl.InOut[pl.Tensor[[CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    idx_kv_cache: pl.InOut[pl.Tensor[[IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
+    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
+    x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, T, HC_MULT, D], pl.FP32]],
     my_rank: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Run standalone CP-CSA attention for one rank."""
     # Compression scratch belongs to the rank-local production scope; it is
     # not a fixture-visible input/output ABI.
@@ -2660,7 +2663,7 @@ def prefill_cp_csa_rank(
     # Keeping it child-local avoids changing the standalone test's host
     # interface / build_tensor_specs (the token is not a host-visible output).
     completion_token = pl.create_tensor([NUM_MOE_WAVES, 1, 8], dtype=pl.FP32)
-    return prefill_attention_csa(
+    prefill_attention_csa(
         x_hc, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w, wq_a, wq_b, wq_b_scale,
         wkv, gamma_cq, gamma_ckv, freqs_cos, freqs_sin, cmp_wkv, cmp_wgate, cmp_ape,
         cmp_norm_w, hadamard_idx, idx_wq_b, idx_wq_b_scale, idx_weights_proj, inner_wkv, inner_wgate, inner_ape,
@@ -2707,15 +2710,9 @@ def prefill_cp_csa_test(
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
-    compress_state: pl.InOut[pl.Tensor[[CP_SIZE, MAIN_STATE_BLOCKS_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32]],
     compress_state_block_table: pl.Tensor[[CP_SIZE, MAIN_STATE_MAX_BLOCKS], pl.INT32],
-    inner_compress_state: pl.InOut[pl.Tensor[[CP_SIZE, INNER_STATE_BLOCKS_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32]],
     inner_compress_state_block_table: pl.Tensor[[CP_SIZE, INNER_STATE_MAX_BLOCKS], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[CP_SIZE, CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[CP_SIZE, PREFILL_CMP_MAX_BLOCKS], pl.INT32],
-    idx_kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
-    idx_kv_scale: pl.InOut[pl.Tensor[[CP_SIZE, IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
     idx_block_table: pl.Tensor[[CP_SIZE, IDX_CACHE_MAX_BLOCKS], pl.INT32],
     segment_starts_t: pl.Tensor[[NUM_SEGMENTS], pl.INT32],
     segment_lengths_t: pl.Tensor[[NUM_SEGMENTS], pl.INT32],
@@ -2741,6 +2738,12 @@ def prefill_cp_csa_test(
     leaf_main_state_slots_input: pl.Tensor[[CP_SIZE, LOCAL_PARTS, MAX_COMPRESS_LEAVES, T], pl.INT64],
     leaf_inner_state_slots_input: pl.Tensor[[CP_SIZE, LOCAL_PARTS, MAX_COMPRESS_LEAVES, T], pl.INT64],
     leaf_num_tokens_input: pl.Tensor[[CP_SIZE, LOCAL_PARTS, MAX_COMPRESS_LEAVES], pl.INT32],
+    compress_state: pl.InOut[pl.Tensor[[CP_SIZE, MAIN_STATE_BLOCKS_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32]],
+    inner_compress_state: pl.InOut[pl.Tensor[[CP_SIZE, INNER_STATE_BLOCKS_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32]],
+    kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    cmp_kv: pl.InOut[pl.Tensor[[CP_SIZE, CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    idx_kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
+    idx_kv_scale: pl.InOut[pl.Tensor[[CP_SIZE, IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
     x_out: pl.Out[pl.Tensor[[CP_SIZE, LOCAL_PARTS, MAX_SEGMENT_TILES, T, HC_MULT, D], pl.FP32]],
 ):
     hidden_tail_buf = pld.alloc_window_buffer([CP_TAIL_WINDOW_ROWS, D], dtype=pl.BF16)
@@ -2791,12 +2794,8 @@ def prefill_cp_csa_test(
             hadamard_idx,
             idx_wq_b, idx_wq_b_scale, idx_weights_proj,
             inner_wkv, inner_wgate, inner_ape, inner_norm_w,
-            compress_state[rank],
-            compress_state_block_table[rank],
-            inner_compress_state[rank], inner_compress_state_block_table[rank],
-            kv_cache[rank],
-            cmp_kv[rank], cmp_block_table[rank],
-            idx_kv_cache[rank], idx_kv_scale[rank], idx_block_table[rank],
+            compress_state_block_table[rank], inner_compress_state_block_table[rank],
+            cmp_block_table[rank], idx_block_table[rank],
             segment_starts_t, segment_lengths_t, segment_active_lengths[rank],
             owner_segments_t[rank],
             predecessor_segments[rank],
@@ -2826,8 +2825,11 @@ def prefill_cp_csa_test(
             compact_ready, compact_consumed,
             attn_sink,
             wo_a, wo_b, wo_b_scale,
-            x_out[rank],
             cache_owner_rank_t[rank],
+            compress_state[rank], inner_compress_state[rank],
+            kv_cache[rank], cmp_kv[rank],
+            idx_kv_cache[rank], idx_kv_scale[rank],
+            x_out[rank],
             rank,
             device=rank,
         )

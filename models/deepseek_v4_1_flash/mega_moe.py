@@ -90,14 +90,19 @@ def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, 
         return value.view(upload_shape)
     k, n = (MOE_INTER, D) if projection.startswith(("routed_w2", "shared_w2")) else (D, MOE_INTER)
     if projection.startswith("shared_"):
-        return pack_fp8_nz(value.reshape(-1, k, n)).reshape(upload_shape)
+        panel_cols = 256 if projection.startswith("shared_w2") else 128
+        nz = pack_fp8_nz(value.reshape(-1, k, n))
+        nz = nz.reshape(-1, n // panel_cols, panel_cols // 32, k // 256, 16, 16, 32)
+        return nz.permute(0, 1, 3, 2, 4, 5, 6).contiguous().reshape(upload_shape)
     if projection.endswith("_scale"):
         logical = unpack_mx_b_scale(value.reshape(-1, local_experts * (k // MX_GROUP), n))
         dn = logical.reshape(-1, k // MX_GROUP, n).transpose(-1, -2)
         return prepare_routed_scale(dn).reshape(upload_shape)
 
     # The split fixture stores each pair of output columns in a byte. Recover
-    # checkpoint nibble pairs along K, one expert at a time to bound host memory.
+    # checkpoint nibble pairs along K, one expert at a time to bound host memory,
+    # then pack each (n_block, k_block) panel contiguously for 1D GM->UB bursts.
+    panel_cols = 256 if projection.startswith("routed_w2") else 128
     tiles = value.reshape(-1, n // 256, k // 256, 128, 2, 128)
     result = torch.empty_like(value, memory_format=torch.contiguous_format).reshape(-1, k // 32, n, 16)
     for i, tile in enumerate(tiles):
@@ -107,7 +112,8 @@ def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, 
         raw = torch.stack((even, odd), dim=-1).reshape(n // 256, k // 256, 128, 256)
         raw = raw.permute(0, 3, 1, 2).reshape(n, k // 2)
         result[i].copy_(pack_checkpoint_zn(raw))
-    return result.reshape(upload_shape)
+    result = result.reshape(-1, k // 256, 8, n // panel_cols, panel_cols, 16)
+    return result.permute(0, 3, 1, 2, 4, 5).contiguous().reshape(upload_shape)
 
 
 def use_packed_decode_weights(capacity, local_experts, topk):
@@ -115,8 +121,8 @@ def use_packed_decode_weights(capacity, local_experts, topk):
     if capacity <= 80:
         return True
     # Use routed assignments per local expert to distinguish the measured
-    # weight-bound decode cases from the denser 384-row groups.
-    return capacity in (192, 384) and capacity * topk <= 96 * local_experts
+    # weight-bound decode cases from the denser large-batch groups.
+    return 128 <= capacity <= 384 and capacity * topk <= 96 * local_experts
 
 
 def forward_routed_weight_spec(
@@ -166,7 +172,9 @@ def golden_weight_views(tensors):
 
 def _moe_routed_m_tile(ep, tokens, topk, local_experts):
     """Choose the logical routed M-block split within 256-row physical blocks."""
-    return 128 if (ep, tokens, topk) == (8, 384, 3) and local_experts in (2, 4) else 256
+    if ep == 8 and 256 <= tokens <= 384 and topk == 3 and local_experts in (2, 4):
+        return 128 if tokens * topk > local_experts * 256 else 256
+    return 256
 
 
 def workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate):
@@ -241,7 +249,7 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
 
 def _megamoe_external_kernel(local_experts, topk, packed_routed_weights=False, *, entry="megamoe"):
     """Prepare a content-addressed, shape-specialized native entry."""
-    if packed_routed_weights and MOE_TOKENS > 80 and MOE_TOKENS not in (192, 384):
+    if packed_routed_weights and MOE_TOKENS > 80 and not 128 <= MOE_TOKENS <= 384:
         raise ValueError("unsupported token capacity for packed routed weights")
     kernels = Path(__file__).parent / "kernels"
     values = dict(MOE_EP=EP_WORLD_SIZE, MOE_EXPERTS=local_experts, MOE_TOKENS=MOE_TOKENS,
@@ -522,8 +530,16 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
             rows.append(x)
         return torch.stack(rows)
 
+    def shared_normalized():
+        x = torch.zeros(EP_WORLD_SIZE, N_LOCAL_EXPERTS, RECV_MAX, D, dtype=torch.bfloat16)
+        blocks = torch.arange(D // 256, dtype=torch.float32)
+        panel_values = (0.5 + 0.125 * (blocks % 5)).to(torch.bfloat16).repeat_interleave(256)
+        for rank in range(EP_WORLD_SIZE):
+            x[rank, 0, 0] = torch.roll(panel_values, shifts=rank * 256)
+        return x
+
     specs = [TensorSpec("normalized", [EP_WORLD_SIZE, N_LOCAL_EXPERTS, RECV_MAX, D], torch.bfloat16,
-                        init_value=1 if shared_only else normalized)]
+                        init_value=shared_normalized if shared_only else normalized)]
     for index, local in enumerate(local_specs[0][:-1]):
         if local.name in ("recv_x", "recv_mx_scale"):
             continue
@@ -548,20 +564,24 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
                                                     local_experts=N_LOCAL_EXPERTS))
         else:
             specs.append(TensorSpec(local.name, shape, local.dtype, init_value=init, resident=resident))
-    for layer, rows, columns in (("w1", D, MOE_INTER), ("w3", D, MOE_INTER), ("w2", MOE_INTER, D)):
+    for layer_idx, (layer, rows, columns) in enumerate((("w1", D, MOE_INTER), ("w3", D, MOE_INTER), ("w2", MOE_INTER, D))):
         shape = [EP_WORLD_SIZE, rows, columns]
         scale_shape = [EP_WORLD_SIZE, rows // MX_GROUP, columns]
 
-        def unit_scale(shape=scale_shape):
+        def unit_scale(shape=scale_shape, layer_idx=layer_idx):
             codes = torch.full(shape, 127, dtype=torch.uint8)
             if shared_only:
-                codes[:, 2, :] = 128
+                for kb in range(shape[1] // 8):
+                    codes[:, kb * 8 + 2, :] = 126 + (kb + layer_idx) % 3
             return pack_mx_b_scale(codes).view(torch.float8_e8m0fnu)
 
-        def shared_weight(shape=shape):
-            weight = torch.zeros(shape, dtype=torch.float8_e4m3fn)
-            weight[:, 2 * MX_GROUP, :] = 1
-            return weight
+        def shared_weight(shape=shape, layer_idx=layer_idx):
+            weight = torch.zeros(shape, dtype=torch.float32)
+            for kb in range(shape[1] // 256):
+                for sb in range(shape[2] // 32):
+                    val = 0.125 * (((kb + (layer_idx + 2) * sb + layer_idx) % 7) + 1)
+                    weight[:, kb * 256 + 2 * MX_GROUP, sb * 32 : (sb + 1) * 32] = val
+            return weight.to(torch.float8_e4m3fn)
 
         specs.append(forward_routed_weight_spec("shared_" + layer, shape, torch.float8_e4m3fn, shared_weight if shared_only else 0, False,
                                                 local_experts=N_LOCAL_EXPERTS))
@@ -573,7 +593,7 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
 if __name__ == "__main__":
     from golden import run
 
-    cases = ("bounds", "tails", "zero") if args.case == "all" else (args.case,)
+    cases = ("bounds", "tails", "zero", "shared") if args.case == "all" else (args.case,)
     for case in cases:
         tail_rounds = (6 + N_LOCAL_EXPERTS - 1) // N_LOCAL_EXPERTS if case == "tails" else 1
         for tail_round in range(tail_rounds):

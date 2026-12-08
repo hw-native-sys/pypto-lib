@@ -25,6 +25,7 @@ if __name__ == "__main__":
 
 from config import (
     BLOCK_SIZE,
+    C2A_STORAGE_ROWS,
     COMPRESSED_POOL_UNIT_ROWS,
     DECODE_SEQ,
     DSPARK_DRAFT_LAYERS,
@@ -65,6 +66,8 @@ from decode_metadata import (
 ROWS = DECODE_SEQ
 TARGET_ROWS = DECODE_BATCH * ROWS
 PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
+DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K = draft.dspark_proj_tiling(TARGET_ROWS)
+DRAFT_PROJ_SINGLE_M = TARGET_ROWS <= DRAFT_PROJ_M_TILE
 DRAFT_CONTEXT_KV_M_TILE = draft.CONTEXT_DECODE_M_TILE if TARGET_ROWS <= 256 else (
     KV_BALANCED_M_TILE if 4 * PROJ_M_TILE < TARGET_ROWS <= 4 * KV_BALANCED_M_TILE else PROJ_M_TILE
 )
@@ -237,7 +240,7 @@ def l2_decode_fwd_dspark(
     sampling_seeds: pl.Tensor[[TARGET_ROWS], pl.INT32],
     draft_table: pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, STATE_OPS_TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[STATE_OPS_ROPE_ROWS_DYN, 2 * STATE_OPS_ROPE_HALF], pl.FP32],
-    draft_main_proj_weight: pl.Tensor[[DRAFT_MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
+    draft_main_proj_weight: pl.Tensor[[D, DRAFT_MAIN_IN], pl.FP8E4M3FN],
     draft_main_proj_scale: pl.Tensor[[DRAFT_MAIN_IN // DRAFT_MX_GROUP, D], pl.FP8E8M0],
     draft_main_norm_weight: pl.Tensor[[D], pl.BF16],
     draft_embedding_weight: pl.Tensor[[DRAFT_VOCAB, D], pl.BF16],
@@ -433,9 +436,6 @@ def l2_decode_fwd_dspark(
     state_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_STATE_BLOCKS_DYN)
     draft_table.bind_dynamic(2, STATE_OPS_TABLE_DYN)
     draft_rope_table.bind_dynamic(0, STATE_OPS_ROPE_ROWS_DYN)
-    draft_rope_rows = pl.tensor.dim(draft_rope_table, 0)
-    draft_cos = pl.slice(draft_rope_table, [draft_rope_rows, STATE_OPS_ROPE_HALF], [0, 0])
-    draft_sin = pl.slice(draft_rope_table, [draft_rope_rows, STATE_OPS_ROPE_HALF], [0, STATE_OPS_ROPE_HALF])
     decode_fwd(
         engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         wqkv, wqkv_indexed,
@@ -483,7 +483,7 @@ def l2_decode_fwd_dspark(
         slot_ids, generations, active_widths, target_sampled_ids,
         state_tokens, state_meta, accepted_ids, accepted_counts,
         num_sampled, last_sampled, anchor_ids, first_query_positions,
-        local_target_hidden_padded, draft_table, draft_cos, draft_sin,
+        local_target_hidden_padded, draft_table, draft_rope_table,
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
     )
 
@@ -492,7 +492,9 @@ def l2_decode_fwd_dspark(
         target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
         attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
         draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-        DRAFT_WEIGHT_BANK_SIZE, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
+        DRAFT_WEIGHT_BANK_SIZE, DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K,
+        DRAFT_PROJ_SINGLE_M, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
+        proj_dynamic=False,
     )
     if LM_HEAD_TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
@@ -575,7 +577,7 @@ def l3_decode_fwd_dspark(
     sampling_seeds: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.INT32],
     draft_table: pl.Tensor[[EP_SIZE, DSPARK_DRAFT_LAYERS, DECODE_BATCH, STATE_OPS_TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[EP_SIZE, STATE_OPS_ROPE_ROWS_DYN, 2 * STATE_OPS_ROPE_HALF], pl.FP32],
-    draft_main_proj_weight: pl.Tensor[[DRAFT_EP_SIZE, DRAFT_MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
+    draft_main_proj_weight: pl.Tensor[[DRAFT_EP_SIZE, D, DRAFT_MAIN_IN], pl.FP8E4M3FN],
     draft_main_proj_scale: pl.Tensor[[DRAFT_EP_SIZE, DRAFT_MAIN_IN // DRAFT_MX_GROUP, D], pl.FP8E8M0],
     draft_main_norm_weight: pl.Tensor[[DRAFT_EP_SIZE, D], pl.BF16],
     draft_embedding_weight: pl.Tensor[[DRAFT_EP_SIZE, DRAFT_VOCAB, D], pl.BF16],
@@ -1007,6 +1009,50 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     return [arguments[name] for name in entry.param_names if name in arguments]
 
 
+def _validate_published_metadata(tensors, active_requests):
+    """Compare published decode metadata with fixture positions and page tables."""
+    import torch
+
+    live_rows = active_requests * ROWS
+    query_starts = torch.arange(DECODE_BATCH + 1, dtype=torch.int32) * ROWS
+    torch.testing.assert_close(tensors["query_starts"], query_starts.expand(EP_SIZE, -1), rtol=0, atol=0)
+
+    slot_ids = tensors["slot_ids"][:, :active_requests].long()
+    anchors = tensors["state_meta"][..., state_ops.STATE_ANCHOR].gather(1, slot_ids).long() - ROWS
+    positions = (anchors[..., None] + torch.arange(ROWS)).reshape(EP_SIZE, live_rows)
+    requests = torch.arange(active_requests).repeat_interleave(ROWS).expand(EP_SIZE, -1)
+    ranks = torch.arange(EP_SIZE)[:, None]
+    pages = positions // BLOCK_SIZE
+    window_table = tensors["target_window_table"]
+    window_blocks = window_table[ranks, requests, pages % window_table.shape[-1]]
+    window_slots = window_blocks.long() * BLOCK_SIZE + positions % BLOCK_SIZE
+    c1a_blocks = tensors["target_c1a_table"][ranks, requests, pages]
+    c1a_slots = c1a_blocks.long() * BLOCK_SIZE + positions % BLOCK_SIZE
+    compressed = positions // 2
+    c2a_blocks = tensors["target_c2a_table"][ranks, requests, compressed // C2A_STORAGE_ROWS]
+    c2a_slots = c2a_blocks.long() * C2A_STORAGE_ROWS + compressed % C2A_STORAGE_ROWS
+    c2a_slots = torch.where(positions % 2 == 1, c2a_slots, -1)
+    for name, values in (
+        ("position_ids", positions), ("request_ids", requests), ("window_slots", window_slots),
+        ("c1a_slots", c1a_slots), ("c2a_slots", c2a_slots),
+    ):
+        actual = tensors[name]
+        expected = torch.full_like(actual, -1)
+        expected[:, :live_rows] = values
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"Published {name} differs from fixture")
+
+    visible = (positions + 1).clamp(max=WINDOW)
+    columns = torch.arange(WINDOW)
+    history = (positions - visible + 1)[..., None] + columns
+    history_pages = history // BLOCK_SIZE % window_table.shape[-1]
+    history_blocks = window_table[ranks[..., None], requests[..., None], history_pages]
+    indices = history_blocks.long() * BLOCK_SIZE + history % BLOCK_SIZE
+    indices = torch.where(columns < visible[..., None], indices, -1)
+    expected_indices = torch.full_like(tensors["window_indices"], -1)
+    expected_indices[:, :live_rows] = indices
+    torch.testing.assert_close(tensors["window_indices"], expected_indices, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     import argparse
     import torch
@@ -1105,6 +1151,7 @@ if __name__ == "__main__":
         anchor_tokens = result.tensors["state_tokens"][..., 0].gather(1, slots)
         if not (anchor_tokens == bonus_ids).all():
             raise AssertionError("Returned anchor tokens do not match the final target tokens")
+        _validate_published_metadata(result.tensors, args.active_requests)
         print(
             f"[DSPARK] Validated drafter HC output, {args.active_requests * ROWS} verification rows, "
             "and accepted tokens per rank.",

@@ -21,13 +21,20 @@ export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_ENABLE_V1_MULTIPROCESSING=1 VLLM_WORKER_M
 source "$here/python_env.sh"
 for runtime in ${QWEN_SMOKE_RUNTIMES:-tmr hbg}; do
     for mode in ${QWEN_SMOKE_MODES:-eager capture}; do
-        python "$here/smoke.py" --model "$PYPTO_QWEN3_MODEL_DIR" --runtime "$runtime" --prepared "$output" \
-            --mode "$mode" --output "$output/$runtime-$mode-result.json" \
-            |& tee "$output/$runtime-$mode.log"
-        if grep -Eq 'PyPTO kernel (shutdown did not complete safely|cleanup completed after an earlier submission error)' \
-            "$output/$runtime-$mode.log"; then
-            echo "PyPTO reported a shutdown error for $runtime/$mode" >&2
-            exit 1
-        fi
+        for scheduling in sync async; do
+            options=()
+            if [[ "$scheduling" == async ]]; then
+                options+=(--async-scheduling)
+            fi
+            case_name="$runtime-$mode-$scheduling"
+            python "$here/smoke.py" --model "$PYPTO_QWEN3_MODEL_DIR" --runtime "$runtime" --prepared "$output" \
+                --mode "$mode" "${options[@]}" --output "$output/$case_name-result.json" \
+                2>&1 | tee "$output/$case_name.log"
+            if grep -Eq 'PyPTO kernel (shutdown did not complete safely|cleanup completed after an earlier submission error)' \
+                "$output/$case_name.log"; then
+                echo "PyPTO reported a shutdown error for $case_name" >&2
+                exit 1
+            fi
+        done
     done
 done

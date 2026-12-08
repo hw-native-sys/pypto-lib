@@ -79,6 +79,42 @@ def in_place_pool(name: str, written_rows, threshold: float = 2e-2):
     return compare
 
 
+def floor_ratios(dev, fq, truth):
+    """A device result's distance from the truth, in units of what quantisation costs.
+
+    `floor` is how far the fake-quant chain alone sits from the float64 truth; `over` and
+    `near` are the device's distance to the truth and to that chain, each divided by it. A
+    gate then reads "x floors" rather than an absolute number that moves with the shape.
+
+    The same three come back at row granularity, every row divided by the largest row norm
+    rather than its own, so a near-zero row cannot dominate the worst-row ratio. Rows are
+    the leading axis; anything past it is flattened.
+
+    A zero floor makes the ratios meaningless rather than large, so they come back as
+    infinity: a gate on them fails instead of the division raising.
+
+    Returns `(floor, over, near, row_floor, row_over, row_near)`.
+    """
+    import torch
+
+    den = torch.linalg.vector_norm(truth)
+    peak = torch.linalg.vector_norm(truth.reshape(truth.shape[0], -1), dim=1).max()
+
+    def whole(a, b):
+        return float(torch.linalg.vector_norm(a - b) / den)
+
+    def rows(a, b):
+        flat = (a - b).reshape(truth.shape[0], -1)
+        return float(torch.linalg.vector_norm(flat, dim=1).max() / peak)
+
+    def scale(value, by):
+        return value / by if by else float("inf")
+
+    floor, row_floor = whole(fq, truth), rows(fq, truth)
+    return (floor, scale(whole(dev, truth), floor), scale(whole(dev, fq), floor),
+            row_floor, scale(rows(dev, truth), row_floor), scale(rows(dev, fq), row_floor))
+
+
 def int8_step_and_exact(min_exact: float, label: str = "act_q"):
     """Two gates on an INT8 output: every element within one step, and most exact.
 
@@ -106,4 +142,4 @@ def int8_step_and_exact(min_exact: float, label: str = "act_q"):
     return compare
 
 
-__all__ = ["in_place_pool", "int8_step_and_exact", "rel_frobenius"]
+__all__ = ["floor_ratios", "in_place_pool", "int8_step_and_exact", "rel_frobenius"]

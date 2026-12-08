@@ -777,11 +777,12 @@ struct Config {
     constexpr __aicore__ uint32_t get_num_linear2_n_blocks() const { return hidden / BLOCK_N; }
     constexpr __aicore__ uint32_t get_num_shared_linear1_n_blocks() const { return shared_intermediate_hidden / (BLOCK_N / 2); }
 
-    // Split two- and four-expert B64 drafters into 128-row logical M-blocks so all 32 AICs stay active.
+    // Split B64 drafters into 128-row logical M-blocks when balanced per-expert rows exceed one 256-row pass.
     constexpr __aicore__ uint32_t routed_m_tile() const {
         const uint32_t local_experts = num_experts / num_ranks;
-        return (num_ranks == 8 and num_max_tokens_per_rank == 384 and num_topk == 3 and
-                (local_experts == 2 or local_experts == 4)) ? 128u : BLOCK_M;
+        return (num_ranks == 8 and 256 <= num_max_tokens_per_rank and num_max_tokens_per_rank <= 384 and
+                num_topk == 3 and (local_experts == 2 or local_experts == 4) and
+                num_max_tokens_per_rank * num_topk > local_experts * BLOCK_M) ? 128u : BLOCK_M;
     }
 
     constexpr __aicore__ uint64_t get_num_max_m_blocks() const {
@@ -1655,13 +1656,19 @@ AICORE inline void load_zn_tile(uint32_t destination, __gm__ const uint8_t* weig
                                 uint32_t expert, uint32_t input_k, uint32_t output_n,
                                 uint32_t destination_column, uint32_t column, uint32_t k_begin,
                                 asc_load_l2_cache_mode cache_hint) {
-    const uint64_t expert_offset = static_cast<uint64_t>(expert) * input_k * output_n / 2;
-    const uint64_t source_offset = expert_offset +
-        (static_cast<uint64_t>(k_begin) / 32 * output_n + column) * 16;
+    static_assert(BlockK == 256 && (Columns == 128 || Columns == 256));
+    const uint64_t tile_idx = (static_cast<uint64_t>(expert) * (output_n / Columns) + (column / Columns)) *
+                              (input_k / BlockK) + (k_begin / BlockK);
+    const uint64_t source_offset = tile_idx * (static_cast<uint64_t>(BlockK / 32) * Columns * 16);
     auto* source = const_cast<__gm__ uint8_t*>(weights) + source_offset;
     auto* target = reinterpret_cast<__ubuf__ uint8_t*>(destination + destination_column * 16);
-    asc_copy_gm2ub_align(target, source, BlockK / 32, Columns * 16, 0, 0, false,
-                         cache_hint, output_n * 16, 256 * 16);
+    if constexpr (Columns == 256) {
+        asc_copy_gm2ub_align(target, source, 1, (BlockK / 32) * 256 * 16, 0, 0, false,
+                             cache_hint, 0, 0);
+    } else {
+        asc_copy_gm2ub_align(target, source, BlockK / 32, Columns * 16, 0, 0, false,
+                             cache_hint, Columns * 16, 256 * 16);
+    }
 }
 
 #if defined(__DAV_VEC__) || defined(__CPU_SIM)
@@ -1799,21 +1806,20 @@ template <uint32_t BlockK, uint32_t Columns>
 AICORE inline void load_shared_columns(uint32_t destination, __gm__ const uint8_t* weights,
                                        uint32_t input_k, uint32_t output_n, uint32_t column,
                                        uint32_t k_begin, uint32_t valid_k, bool reuse_weights) {
-    using Matrix = pto::Tile<pto::TileType::Mat, float8_e4m3_t, BlockK, Columns,
-                             pto::BLayout::ColMajor, pto::DYNAMIC, Columns,
-                             pto::SLayout::RowMajor, 512>;
-    using Shape = pto::TileShape2D<float8_e4m3_t, BlockK, Columns, pto::Layout::NZ>;
-    using Base = pto::BaseShape2D<float8_e4m3_t, pto::DYNAMIC, pto::DYNAMIC, pto::Layout::NZ>;
-    using Global = pto::GlobalTensor<float8_e4m3_t, Shape, Base, pto::Layout::NZ>;
-    Matrix target(valid_k);
-    pto::TASSIGN(target, destination);
-    Global source(reinterpret_cast<__gm__ float8_e4m3_t*>(const_cast<__gm__ uint8_t*>(weights)) +
-                      static_cast<uint64_t>(column) * input_k + k_begin * 32,
-                  Shape(), Base(input_k, output_n));
-    if (reuse_weights)
-        pto::TLOAD<pto::TLoadL2Hint::NormalFirstVictim>(target, source);
-    else
-        pto::TLOAD<pto::TLoadL2Hint::NotAllocKeep>(target, source);
+    static_assert(BlockK == 256 && (Columns == 128 || Columns == 256));
+    (void)output_n;
+    const uint64_t tile_idx = static_cast<uint64_t>(column / Columns) * (input_k / BlockK) + (k_begin / BlockK);
+    const uint64_t tile_offset = tile_idx * (static_cast<uint64_t>(BlockK) * Columns);
+    const auto cache_hint = reuse_weights
+        ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
+        : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+    asc_set_gm2l1_loop_size(1, 1);
+    asc_set_gm2l1_loop1_stride(0, 0);
+    asc_set_gm2l1_loop2_stride(0, 0);
+    asc_copy_gm2l1_align(reinterpret_cast<__cbuf__ uint8_t*>(destination),
+                         const_cast<__gm__ uint8_t*>(weights) + tile_offset,
+                         1, Columns * valid_k, 0, 0, false, cache_hint,
+                         Columns * BlockK, Columns * BlockK);
 }
 
 template <uint32_t BlockK>
@@ -3761,11 +3767,13 @@ __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTo
         buffer_ptr, data<bfloat16_t>(args, 1), output, active, 2 * core + lane, topology.vectors());
     v41_official_input::publication_fence<workspace>(buffer_ptr, sym.rank_idx, core, lane, topology);
 #else
-    v41_official_input::zero_output_tail<workspace>(output, active, 2 * core + lane, topology.vectors());
+    if (active < workspace.config.num_max_tokens_per_rank) {
+        v41_official_input::zero_output_tail<workspace>(output, active, 2 * core + lane, topology.vectors());
 #ifdef __DAV_VEC__
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+        pipe_barrier(PIPE_ALL);
+        dsb(DSB_DDR);
 #endif
+    }
 #endif
     const auto weights = deep_gemm::mega_moe::layout::make_original_weights(
         data<uint8_t>(args, kFirstWeightArg), data<uint8_t>(args, kFirstWeightArg + 1),

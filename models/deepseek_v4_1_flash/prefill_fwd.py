@@ -36,7 +36,7 @@ _MAX_CHUNK_TOKENS = 4096
 CAPACITY = _shape_options.capacity
 CP_SIZE = C.CP_SIZE
 LOCAL_CAPACITY = 2 * ((CAPACITY + 2 * CP_SIZE - 1) // (2 * CP_SIZE))
-HC_PRE_ROW_TILE = 32 if LOCAL_CAPACITY <= 32 else 64 if LOCAL_CAPACITY <= 128 else 128
+HC_PRE_ROW_TILE = 64 if LOCAL_CAPACITY <= 128 else 128
 C.DP_SIZE = C.EP_SIZE // CP_SIZE
 DP_SIZE = C.DP_SIZE
 if C.EP_SIZE % CP_SIZE or _shape_options.dp not in (None, DP_SIZE):
@@ -57,7 +57,7 @@ from config import (
     LM_HEAD_TP_SIZE, MOE_TOKENS, PREFILL_MAX_TOKENS,
     DSPARK_DRAFT_LAYERS, DSPARK_LAST_TARGET_LAYER, DSPARK_TARGET_LAYER_IDS,
 )
-from dspark_drafter import KV_M_TILE, WINDOW_CONTEXT_ROW_TILE, dspark_kv
+from dspark_drafter import KV_M_TILE, WINDOW_CONTEXT_ROW_TILE, dspark_kv, dspark_proj_tiling
 from prefill_cp_allgather import prefill_cp_gather_hc
 from hc import hc_capture, hc_head_norm, mega_mhc, hc_post, hc_pre
 from input_pack import gather_rows, pack_x_hc
@@ -111,6 +111,8 @@ C1A_TABLE_DYN = pl.dynamic("PREFILL_C1A_TABLE")
 RANKS = C.EP_SIZE
 D = M.hidden_size
 DSPARK_MAIN_IN = DSPARK_DRAFT_LAYERS * D
+DSPARK_PROJ_M_TILE, DSPARK_PROJ_MAD_N, DSPARK_PROJ_N_PAD, DSPARK_PROJ_SCALE_K = dspark_proj_tiling(CAPACITY)
+DSPARK_PROJ_SINGLE_M = CAPACITY <= DSPARK_PROJ_M_TILE
 HC_MULT = M.hc_mult
 VOCAB = M.vocab_size
 N_LAYERS = M.num_hidden_layers
@@ -1547,7 +1549,7 @@ def l2_prefill_fwd_dspark(
     head_hidden_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
     head_logits: pld.DistributedTensor[[16, VOCAB], pl.BF16],
     head_logits_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
-    draft_main_proj_weight: pl.Tensor[[DSPARK_MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
+    draft_main_proj_weight: pl.Tensor[[D, DSPARK_MAIN_IN], pl.FP8E4M3FN],
     draft_main_proj_scale: pl.Tensor[[DSPARK_MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     draft_main_norm_weight: pl.Tensor[[D], pl.BF16],
     draft_num_tokens: pl.Tensor[[1], pl.INT32],
@@ -1613,7 +1615,9 @@ def l2_prefill_fwd_dspark(
         dspark_target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
         draft_num_tokens, draft_context_slots, draft_context_rope_cos, draft_context_rope_sin,
         draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-        DSPARK_DRAFT_LAYERS, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
+        DSPARK_DRAFT_LAYERS, DSPARK_PROJ_M_TILE, DSPARK_PROJ_MAD_N, DSPARK_PROJ_N_PAD, DSPARK_PROJ_SCALE_K,
+        DSPARK_PROJ_SINGLE_M, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
+        proj_dynamic=False,
     )
 
 
@@ -1698,7 +1702,7 @@ def l3_prefill_fwd_dspark(
     sampling_top_ps: pl.Tensor[[RANKS, 16], pl.FP32],
     sampling_seeds: pl.Tensor[[RANKS, 16], pl.INT32],
     sampling_positions: pl.Tensor[[RANKS, 16], pl.INT32],
-    draft_main_proj_weight: pl.Tensor[[RANKS, DSPARK_MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
+    draft_main_proj_weight: pl.Tensor[[RANKS, D, DSPARK_MAIN_IN], pl.FP8E4M3FN],
     draft_main_proj_scale: pl.Tensor[[RANKS, DSPARK_MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     draft_main_norm_weight: pl.Tensor[[RANKS, D], pl.BF16],
     draft_num_tokens: pl.Tensor[[RANKS, 1], pl.INT32],
@@ -2071,15 +2075,13 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
     for prepared workers, and sizes both the RoPE tables and the page range owned by each request.
     """
     from golden.runner import _bench_enabled
-    from pypto.ir.param_info import block_nz_shape
     from mega_moe import forward_routed_weight_spec
     from prefill_moe import _route_bias
 
     weight_layouts = forward_weight_layouts(LOCAL_EXPERTS, layers=WEIGHT_BANK_SIZE)
     if dspark:
-        draft_proj_shape = block_nz_shape((RANKS, DSPARK_MAIN_IN, D), torch.float8_e4m3fn)
         weight_layouts.update({
-            "draft_main_proj_weight": (draft_proj_shape[1:], torch.float8_e4m3fn),
+            "draft_main_proj_weight": ((D, DSPARK_MAIN_IN), torch.float8_e4m3fn),
             "draft_main_proj_scale": ((DSPARK_MAIN_IN // MX_GROUP, D), torch.float8_e8m0fnu),
             "draft_main_norm_weight": ((D,), torch.bfloat16),
             "draft_wkv": ((DSPARK_DRAFT_LAYERS, D, HEAD_DIM), torch.float8_e4m3fn),

@@ -342,7 +342,7 @@ jobs:
           ref: 367b8e62da799870a7476ce34f5f7658589a8aad
           path: qwen-vllm-ascend
           persist-credentials: false
-      - name: Build Lib decode artifacts and guard native prefill in four Kernel cases
+      - name: Build Lib decode artifacts and guard native prefill in eight Kernel cases
         working-directory: checkout-vllm
         shell: bash
         run: |
@@ -393,6 +393,7 @@ jobs:
           (
             source "$output/venv/bin/activate"
             source "$scripts/python_env.sh"
+            python "$scripts/validate_adapter.py"
             python "$scripts/compile_decode.py" \
               --model "$PYPTO_QWEN3_MODEL_DIR" --output "$output"
           ) |& tee "$output/compile.log"
