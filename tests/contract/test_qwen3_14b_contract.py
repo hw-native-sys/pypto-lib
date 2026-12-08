@@ -41,6 +41,7 @@ _QWEN3_DIR = _REPO_ROOT / "models" / "qwen3_14b"
 _STAGE_KERNELS = {
     "prefill": ("prefill_fwd", "prefill_fwd"),
     "decode": ("decode_fwd", "decode_fwd"),
+    "decode_logits": ("decode_fwd", "decode_logits"),
     "decode_feedback": ("decode_fwd", "decode_feedback_fwd"),
     "greedy_sample": ("greedy_sample", "greedy_sample_fwd"),
 }
@@ -119,7 +120,7 @@ def test_registry_resolves_explicit_qwen3_14b_contract() -> None:
 
     assert contract.model.family == "qwen3"
     assert contract.model.variant == "14b"
-    assert sorted(contract.kernels) == ["decode", "decode_feedback", "greedy_sample", "prefill"]
+    assert sorted(contract.kernels) == ["decode", "decode_feedback", "decode_logits", "greedy_sample", "prefill"]
     assert contract.execution == {"prefill": ("prefill",), "decode": ("decode",)}
     assert contract.abi_fingerprint()
 
@@ -172,8 +173,8 @@ def test_loaded_kernel_modules_match_current_qwen3_files() -> None:
     loaded = contract.load_kernels()
     model = _qwen3_14b_model()
 
-    assert sorted(loaded.functions) == ["decode_feedback_fwd", "decode_fwd", "greedy_sample_fwd", "prefill_fwd"]
-    assert sorted(contract.kernels) == ["decode", "decode_feedback", "greedy_sample", "prefill"]
+    assert sorted(loaded.functions) == ["decode_feedback_fwd", "decode_fwd", "decode_logits", "greedy_sample_fwd", "prefill_fwd"]
+    assert sorted(contract.kernels) == ["decode", "decode_feedback", "decode_logits", "greedy_sample", "prefill"]
     contract.validate_kernels(contract, loaded, model)
 
 
@@ -616,7 +617,7 @@ def test_feedback_host_cache_directions_and_composed_entry_binding() -> None:
     binder = contract.kernel_binder
     contract_module = sys.modules[binder.__module__]
     previous = {name: getattr(contract_module, name)
-                for name in ("prefill_fwd", "decode_fwd", "greedy_sample_fwd", "decode_feedback_fwd")}
+                for name in ("prefill_fwd", "decode_fwd", "greedy_sample_fwd", "decode_feedback_fwd", "decode_logits")}
     try:
         feedback_entry = object()
         binder(prefill_fwd=object(), decode_fwd=object(), greedy_sample_fwd=object(),
@@ -754,3 +755,64 @@ def test_default_feedback_validation_uploads_device_sentinels():
     function = _function_def(_QWEN3_DIR / "decode_fwd.py", "_feedback_validation_host")
     annotations = {arg.arg: ast.unparse(arg.annotation) for arg in function.args.args}
     assert annotations["sampled_ids_out"] == annotations["host_ids"] == "pl.InOut[pl.Tensor]"
+
+
+@pytest.mark.parametrize("batch", [1, 16, 17])
+def test_logits_only_compile_contract(batch):
+    contract = get_contract("qwen3", "14b")
+    stage = contract.kernels["decode_logits"]
+    runtime = _runtime_config()
+    runtime.max_batch_size = batch
+    with torch.device("meta"):
+        values = stage.compile_args_builder(_tiny_model_config(), runtime)
+    assert len(values) == len(stage.args) == 24
+    assert "sampled_ids" not in [arg.name for arg in stage.args]
+    assert values[-2].shape[0] == values[-1].shape[0] == batch
+    assert [arg.name for arg in stage.args if arg.direction == "inout"] == ["k_cache", "v_cache"]
+    assert [(arg.name, arg.direction) for arg in stage.args[-2:]] == [("out", "out"), ("next_hidden", "out")]
+    assert len(contract.kernels["decode"].args) == 25
+    assert len(contract.kernels["decode_feedback"].args) == 26
+
+
+def test_logits_only_runtime_arguments_use_the_public_order(monkeypatch):
+    contract = get_contract("qwen3", "14b")
+    stage = contract.kernels["decode_logits"]
+    monkeypatch.setattr(sys.modules[contract.kernel_binder.__module__], "decode_logits", object())
+    weights = {name: object() for name in (
+        "decode_input_rms_weight", "decode_wq", "decode_wk", "decode_wv",
+        "decode_q_norm_weight", "decode_k_norm_weight", "decode_wo",
+        "decode_w_gate", "decode_w_up", "decode_w_down", "decode_post_rms_weight",
+    )}
+    inputs = SimpleNamespace(**{name: object() for name in ("seq_lens", "block_table", "slot_mapping", "token_ids", "logits")})
+    static = SimpleNamespace(
+        decode_weights=weights, rope_cos=object(), rope_sin=object(),
+        final_norm_weight=object(), padded_lm_head_weight=object(), padded_embed_weight=object(),
+    )
+    k_cache, v_cache, next_hidden = object(), object(), object()
+    args = stage.runtime_args_builder(inputs, static, k_cache=k_cache, v_cache=v_cache, next_hidden_buffer=next_hidden)
+    expected = {
+        **{name.removeprefix("decode_"): value for name, value in weights.items()},
+        "seq_lens": inputs.seq_lens, "block_table": inputs.block_table, "slot_mapping": inputs.slot_mapping,
+        "rope_cos": static.rope_cos, "rope_sin": static.rope_sin,
+        "final_norm_weight": static.final_norm_weight, "lm_head_weight": static.padded_lm_head_weight,
+        "embed_weight": static.padded_embed_weight, "sampled_ids_in": inputs.token_ids,
+        "k_cache": k_cache, "v_cache": v_cache, "out": inputs.logits, "next_hidden": next_hidden,
+    }
+    assert args == tuple(expected[arg.name] for arg in stage.args)
+
+
+def test_logits_binding_is_cleared_when_rebinding_ordinary_entries(monkeypatch):
+    contract = get_contract("qwen3", "14b")
+    module = sys.modules[contract.kernel_binder.__module__]
+    for name in ("prefill_fwd", "decode_fwd", "decode_logits", "greedy_sample_fwd", "decode_feedback_fwd"):
+        monkeypatch.setattr(module, name, getattr(module, name))
+    entry = object()
+    ordinary = dict(prefill_fwd=object(), decode_fwd=object(), greedy_sample_fwd=object())
+    contract.kernel_binder(**ordinary, decode_logits=entry)
+    assert module.decode_logits is entry
+    contract.kernel_binder(**ordinary)
+    assert module.decode_logits is None
+    with pytest.raises(ValueError, match="requires a decode_logits binding"):
+        contract.kernels["decode_logits"].runtime_args_builder(
+            None, None, k_cache=None, v_cache=None, next_hidden_buffer=None,
+        )
