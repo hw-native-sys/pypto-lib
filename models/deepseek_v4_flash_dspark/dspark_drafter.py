@@ -521,6 +521,7 @@ def draft_layer(
             tp_rank,
             active_tokens,
             attention_publish_tid,
+            attention_publish_tid,
             ATTENTION_PUBLISH_WORKERS,
         )
         attention_local_groups = pl.reshape(attention_local_flat, [LOCAL_O_GROUPS, GROUP_T_PAD, O_GROUP_IN])

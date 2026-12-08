@@ -474,6 +474,16 @@ def decode_o_proj_tp1_hc(
     return x_out
 
 
+A2A_PUBLISH_ROW_TILE = COMM_ROW_TILE
+A2A_GATHER_ROW_TILE = 8
+# Cap the gather launch at the 48-AIV allocation: two groups per wave, two
+# waves cover the LOCAL_O_GROUPS(4) bands at TP2 with 24 workers per group.
+A2A_GATHER_GROUPS_PER_WAVE = 2 if LOCAL_O_GROUPS >= 2 else 1
+A2A_GATHER_GROUP_WAVES = LOCAL_O_GROUPS // A2A_GATHER_GROUPS_PER_WAVE
+A2A_GATHER_GROUP_WORKERS = ATTENTION_PUBLISH_WORKERS // A2A_GATHER_GROUPS_PER_WAVE
+A2A_GATHER_COLUMN_TILE = O_GROUP_IN
+
+
 @pl.jit.incore
 def o_group_a2a_gather(
     local_groups_out: pl.Out[pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16]],
@@ -482,17 +492,73 @@ def o_group_a2a_gather(
 ):
     """Copy exchanged attention groups into the local projection buffer."""
     worker = pl.tile.get_block_idx()
-    for local_group in pl.range(LOCAL_O_GROUPS):
-        group_base_row = local_group * GROUP_T_PAD
-        for group_row in pl.range(worker, group_t, ATTENTION_PUBLISH_WORKERS):
-            copy_row = group_base_row + group_row
-            local_groups_out[
-                copy_row : copy_row + 1,
-                0:O_GROUP_IN,
-            ] = exchange_window[
-                copy_row : copy_row + 1,
-                0:O_GROUP_IN,
-            ]
+    if TP_SIZE == 2:
+        group_lane = worker // A2A_GATHER_GROUP_WORKERS
+        group_worker = worker - group_lane * A2A_GATHER_GROUP_WORKERS
+        column_blocks = O_GROUP_IN // A2A_GATHER_COLUMN_TILE
+        row_workers = A2A_GATHER_GROUP_WORKERS // column_blocks
+        column_block = group_worker // row_workers
+        row_worker = group_worker - column_block * row_workers
+        column_begin = column_block * A2A_GATHER_COLUMN_TILE
+        gather_row_blocks = (group_t + A2A_GATHER_ROW_TILE - 1) // A2A_GATHER_ROW_TILE
+        gather_begin = gather_row_blocks * row_worker // row_workers
+        gather_end = gather_row_blocks * (row_worker + 1) // row_workers
+        complete_blocks = group_t // A2A_GATHER_ROW_TILE
+        for wave in pl.range(A2A_GATHER_GROUP_WAVES):
+            local_group = wave * A2A_GATHER_GROUPS_PER_WAVE + group_lane
+            group_base_row = local_group * GROUP_T_PAD
+            full_stop = pl.min(gather_end, complete_blocks)
+            pair_count = pl.max(0, full_stop - gather_begin) // 2
+            pair_stop = gather_begin + 2 * pair_count
+            for row_block in pl.range(gather_begin, pair_stop, 2):
+                copy_row = group_base_row + row_block * A2A_GATHER_ROW_TILE
+                pair_payload = pl.slice(
+                    exchange_window,
+                    [2 * A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
+                    [copy_row, column_begin],
+                )
+                local_groups_out[
+                    copy_row : copy_row + 2 * A2A_GATHER_ROW_TILE,
+                    column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
+                ] = pair_payload
+            for row_block in pl.range(pair_stop, full_stop):
+                group_row = row_block * A2A_GATHER_ROW_TILE
+                copy_row = group_base_row + group_row
+                full_payload = pl.slice(
+                    exchange_window,
+                    [A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
+                    [copy_row, column_begin],
+                )
+                local_groups_out[
+                    copy_row : copy_row + A2A_GATHER_ROW_TILE,
+                    column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
+                ] = full_payload
+            if gather_begin <= complete_blocks and complete_blocks < gather_end:
+                group_row = complete_blocks * A2A_GATHER_ROW_TILE
+                copy_rows = pl.min(A2A_GATHER_ROW_TILE, group_t - group_row)
+                copy_row = group_base_row + group_row
+                copy_payload = pl.slice(
+                    exchange_window,
+                    [A2A_GATHER_ROW_TILE, A2A_GATHER_COLUMN_TILE],
+                    [copy_row, column_begin],
+                    valid_shape=[copy_rows, A2A_GATHER_COLUMN_TILE],
+                )
+                local_groups_out[
+                    copy_row : copy_row + A2A_GATHER_ROW_TILE,
+                    column_begin : column_begin + A2A_GATHER_COLUMN_TILE,
+                ] = copy_payload
+    else:
+        for local_group in pl.range(LOCAL_O_GROUPS):
+            group_base_row = local_group * GROUP_T_PAD
+            for group_row in pl.range(worker, group_t, ATTENTION_PUBLISH_WORKERS):
+                copy_row = group_base_row + group_row
+                local_groups_out[
+                    copy_row : copy_row + 1,
+                    0:O_GROUP_IN,
+                ] = exchange_window[
+                    copy_row : copy_row + 1,
+                    0:O_GROUP_IN,
+                ]
     return local_groups_out
 
 
@@ -504,26 +570,41 @@ def o_group_a2a(
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     local_t: pl.Scalar[pl.INT32],
+    payload_dep: pl.Scalar[pl.TASK_ID],
     publish_dep: pl.Scalar[pl.TASK_ID],
     publish_count: pl.Scalar[pl.INT32],
 ):
-    """Finish a non-overlapping producer-fused exchange and release its window."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_wait", deps=[publish_dep]) as wait_tid:
-        expected = pl.cast(publish_count, pl.INT32)
-        for source_tp in pl.range(TP_SIZE):
-            if source_tp != tp_rank:
-                pld.system.wait(signal=exchange_signal, offsets=[source_tp, 0], expected=expected, cmp=pld.WaitCmp.Ge)
+    """Finish a non-overlapping exchange and release its window."""
+    if TP_SIZE == 2:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_wait", deps=[payload_dep], no_dep_args=[exchange_signal]) as wait_tid:
+            expected = pl.cast(publish_count, pl.INT32)
+            for source_tp in pl.range(TP_SIZE):
+                if source_tp != tp_rank:
+                    pld.system.wait(signal=exchange_signal, offsets=[source_tp, 0], expected=expected, cmp=pld.WaitCmp.Ge)
+    else:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_wait", deps=[publish_dep]) as wait_tid:
+            expected = pl.cast(publish_count, pl.INT32)
+            for source_tp in pl.range(TP_SIZE):
+                if source_tp != tp_rank:
+                    pld.system.wait(signal=exchange_signal, offsets=[source_tp, 0], expected=expected, cmp=pld.WaitCmp.Ge)
 
     group_t = TP_SIZE * local_t
     # Specialize the explicit SPMD callee on a scratch output.
     if False:
         gather_specialize = pl.create_tensor([ATTENTION_WINDOW_ROWS, O_GROUP_IN], dtype=pl.BF16)
         o_group_a2a_gather(gather_specialize, exchange_window, group_t)
-    local_groups_out, gather_tid = pl.spmd_submit(
-        self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
-        local_groups_out, pl.no_dep(exchange_window), group_t,
-        core_num=ATTENTION_PUBLISH_WORKERS, deps=[wait_tid],
-    )
+    if TP_SIZE == 2:
+        local_groups_out, gather_tid = pl.spmd_submit(
+            self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
+            local_groups_out, pl.no_dep(exchange_window), group_t,
+            core_num=A2A_GATHER_GROUPS_PER_WAVE * A2A_GATHER_GROUP_WORKERS, deps=[wait_tid, publish_dep],
+        )
+    else:
+        local_groups_out, gather_tid = pl.spmd_submit(
+            self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
+            local_groups_out, pl.no_dep(exchange_window), group_t,
+            core_num=ATTENTION_PUBLISH_WORKERS, deps=[wait_tid],
+        )
 
     if TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_complete", deps=[gather_tid], no_dep_args=[exchange_signal]):
@@ -574,25 +655,37 @@ def l2_o_group_a2a(
     local_t: pl.Scalar[pl.INT32],
 ):
     """Publish one grouped token tile per O-group, then exchange it on one TP rank."""
-    with pl.spmd(ATTENTION_PUBLISH_WORKERS, name_hint="o_group_a2a_fixture_publish") as publish_tid:
-        worker = pl.tile.get_block_idx()
-        for global_group in pl.range(worker, O_GROUPS, ATTENTION_PUBLISH_WORKERS):
+    if TP_SIZE == 2:
+        with pl.spmd(ATTENTION_PUBLISH_WORKERS, name_hint="o_group_a2a_fixture_publish", allow_early_resolve=False) as publish_tid:
+            worker = pl.tile.get_block_idx()
+            workers_per_group = ATTENTION_PUBLISH_WORKERS // O_GROUPS
+            global_group = worker // workers_per_group
+            group_worker = worker - global_group * workers_per_group
+            # Each worker owns one contiguous strip in one destination group.
+            packet_count = (local_t + A2A_PUBLISH_ROW_TILE - 1) // A2A_PUBLISH_ROW_TILE
+            strip_begin = packet_count * group_worker // workers_per_group
+            strip_end = packet_count * (group_worker + 1) // workers_per_group
             destination_rank = global_group // LOCAL_O_GROUPS
             local_group = global_group - destination_rank * LOCAL_O_GROUPS
-            source_row = global_group * LOCAL_T_PAD
-            target_row = local_group * GROUP_T_PAD + tp_rank * local_t
-            pld.tensor.put(
-                dst=attention_window,
-                peer=group_base + destination_rank,
-                src=attention_grouped,
-                dst_offsets=[target_row, 0],
-                src_offsets=[source_row, 0],
-                shape=[local_t, O_GROUP_IN],
-                chunk_rows=COMM_ROW_TILE,
-                chunk_cols=O_GROUP_IN,
-            )
+            peer = group_base + destination_rank
+            source_group_row = global_group * LOCAL_T_PAD
+            target_band_row = local_group * GROUP_T_PAD + tp_rank * local_t
+            for packet in pl.range(strip_begin, strip_end):
+                row_start = packet * A2A_PUBLISH_ROW_TILE
+                publish_rows = pl.min(A2A_PUBLISH_ROW_TILE, local_t - row_start)
+                pld.tensor.put(
+                    dst=attention_window,
+                    peer=peer,
+                    src=attention_grouped,
+                    dst_offsets=[target_band_row + row_start, 0],
+                    src_offsets=[source_group_row + row_start, 0],
+                    shape=[publish_rows, O_GROUP_IN],
+                    chunk_rows=COMM_ROW_TILE,
+                    chunk_cols=O_GROUP_IN,
+                )
 
-        for destination_rank in pl.range(TP_SIZE):
+        with pl.spmd(TP_SIZE, name_hint="o_group_a2a_peer_notify", deps=[publish_tid], allow_early_resolve=False) as notify_tid:
+            destination_rank = pl.tile.get_block_idx()
             if destination_rank != tp_rank:
                 pld.system.notify(
                     target=attention_signal,
@@ -602,16 +695,57 @@ def l2_o_group_a2a(
                     op=pld.NotifyOp.AtomicAdd,
                 )
 
-    attention_local_groups, attention_signal = o_group_a2a(
-        attention_local_groups,
-        attention_window,
-        attention_signal,
-        group_base,
-        tp_rank,
-        local_t,
-        publish_tid,
-        ATTENTION_PUBLISH_WORKERS,
-    )
+        attention_local_groups, attention_signal = o_group_a2a(
+            attention_local_groups,
+            attention_window,
+            attention_signal,
+            group_base,
+            tp_rank,
+            local_t,
+            publish_tid,
+            notify_tid,
+            1,
+        )
+    else:
+        with pl.spmd(ATTENTION_PUBLISH_WORKERS, name_hint="o_group_a2a_fixture_publish") as publish_tid:
+            worker = pl.tile.get_block_idx()
+            for global_group in pl.range(worker, O_GROUPS, ATTENTION_PUBLISH_WORKERS):
+                destination_rank = global_group // LOCAL_O_GROUPS
+                local_group = global_group - destination_rank * LOCAL_O_GROUPS
+                source_row = global_group * LOCAL_T_PAD
+                target_row = local_group * GROUP_T_PAD + tp_rank * local_t
+                pld.tensor.put(
+                    dst=attention_window,
+                    peer=group_base + destination_rank,
+                    src=attention_grouped,
+                    dst_offsets=[target_row, 0],
+                    src_offsets=[source_row, 0],
+                    shape=[local_t, O_GROUP_IN],
+                    chunk_rows=COMM_ROW_TILE,
+                    chunk_cols=O_GROUP_IN,
+                )
+
+            for destination_rank in pl.range(TP_SIZE):
+                if destination_rank != tp_rank:
+                    pld.system.notify(
+                        target=attention_signal,
+                        peer=group_base + destination_rank,
+                        offsets=[tp_rank, 0],
+                        value=1,
+                        op=pld.NotifyOp.AtomicAdd,
+                    )
+
+        attention_local_groups, attention_signal = o_group_a2a(
+            attention_local_groups,
+            attention_window,
+            attention_signal,
+            group_base,
+            tp_rank,
+            local_t,
+            publish_tid,
+            publish_tid,
+            ATTENTION_PUBLISH_WORKERS,
+        )
     return attention_local_groups, attention_signal
 
 
