@@ -143,29 +143,31 @@ RESIDENT_TOTAL_CAP = N_RANKS * RESIDENT_ROUTES_PER_SRC
 RESIDENT_GROUPED_CAP = RESIDENT_TOTAL_CAP + N_LOCAL_EXPERTS * (ROW_TILE - 1)
 
 
-FORWARD_ABI_VERSION = 11
+FORWARD_ABI_VERSION = 12
 FORWARD_PROGRAMS = ("prefill", "decode", "verify", "mtp")
-_COMMON_PARAMETERS = (
-    'embedding_rows', 'query_start_loc', 'kda_state_rows', 'active_tokens', 'execution_mode', 'target_feedback', 'target_feedback_last', 'mtp_feedback_last', 'mtp_feedback_indices', 'mtp_feedback_mode', 'mtp_skip_topk', 'mtp_enorm', 'mtp_hnorm', 'mtp_eh_proj', 'mtp_head_norm', 'mtp_lm_head_weight', 'mtp_selected_pools', 'mtp_selected_valid', 'kda_tri_incl',
-    'kda_tri_strict', 'kda_head_onehot', 'kda_eye_wide', 'kda_w_q', 'kda_w_k', 'kda_w_v', 'kda_conv_q',
-    'kda_conv_k', 'kda_conv_v', 'kda_w_f_a', 'kda_w_f_b', 'kda_w_g_a', 'kda_w_g_b', 'kda_w_b',
-    'kda_dt_bias', 'kda_a_log', 'kda_o_norm', 'kda_w_o', 'mhc_attn_fn', 'mhc_attn_scale',
-    'mhc_attn_base', 'mhc_ffn_fn', 'mhc_ffn_scale', 'mhc_ffn_base', 'norm_input_norm', 'norm_post_norm',
-    'dense_w_gate_up', 'dense_w_gate_up_scale', 'dense_w_down', 'dense_w_down_scale', 'kda_conv_state',
-    'kda_recurrent_state', 'ws_attn_pre', 'ws_attn_post', 'ws_attn_res', 'ws_collapsed', 'ws_normed',
-    'ws_attn_partial', 'ws_sublayer_out', 'ws_x_hc_mid', 'ws_ffn_pre', 'ws_ffn_post', 'ws_ffn_res',
-    'ws_ffn_input', 'ws_ffn_partial', 'ws_ffn_out', 'kda_out', 'mixed_qkv', 'decay', 'beta', 'kda_q',
-    'kda_k', 'kda_v', 'dense_x_int8', 'request_ids', 'mla_slots', 'index_slots', 'index_tail_slots', 'seg_start',
+_PREFILL_PARAMETERS = (
+    'embedding_rows', 'query_start_loc', 'kda_state_rows', 'active_tokens', 'execution_mode',
+    'mtp_feedback_indices', 'mtp_feedback_mode', 'mtp_skip_topk', 'mtp_enorm', 'mtp_hnorm', 'mtp_eh_proj',
+    'mtp_head_norm', 'mtp_lm_head_weight', 'kda_tri_incl', 'kda_tri_strict', 'kda_head_onehot',
+    'kda_eye_wide', 'kda_w_q', 'kda_w_k', 'kda_w_v', 'kda_conv_q', 'kda_conv_k', 'kda_conv_v', 'kda_w_f_a',
+    'kda_w_f_b', 'kda_w_g_a', 'kda_w_g_b', 'kda_w_b', 'kda_dt_bias', 'kda_a_log', 'kda_o_norm', 'kda_w_o',
+    'mhc_attn_fn', 'mhc_attn_scale', 'mhc_attn_base', 'mhc_ffn_fn', 'mhc_ffn_scale', 'mhc_ffn_base',
+    'norm_input_norm', 'norm_post_norm', 'dense_w_gate_up', 'dense_w_gate_up_scale', 'dense_w_down',
+    'dense_w_down_scale', 'request_ids', 'mla_slots', 'index_slots', 'index_tail_slots', 'seg_start',
     'pool_count_tok', 'tail_start', 'tail_count', 'kv_len_tok', 'pool_token_slots', 'pool_slots',
     'pool_blocks', 'block_table', 'mla_w_q_a', 'mla_w_q_a_scale', 'mla_q_a_norm', 'mla_w_q_b',
-    'mla_w_q_b_scale', 'mla_w_kv_a', 'mla_w_kv_a_scale', 'mla_kv_a_norm', 'mla_w_k', 'mla_w_v',
-    'mla_w_o', 'mla_w_o_scale', 'idx_w_q_b', 'idx_w_k', 'idx_k_norm_w', 'idx_k_norm_b', 'idx_w_weights',
-    'idx_w_compress_gate', 'idx_compress_ape', 'mla_latent_cache', 'index_raw_cache',
-    'index_pool_cache', 'dsa_query', 'attn_out', 'index_q', 'index_k',
-    'selected_pools', 'selected_valid', 'router_gate_w', 'router_gate_bias',
-    'moe_w_gate_up', 'moe_w_gate_up_scale', 'moe_w_down', 'moe_w_down_scale', 'moe_shared_w_gate_up',
+    'mla_w_q_b_scale', 'mla_w_kv_a', 'mla_w_kv_a_scale', 'mla_kv_a_norm', 'mla_w_k', 'mla_w_v', 'mla_w_o',
+    'mla_w_o_scale', 'idx_w_q_b', 'idx_w_k', 'idx_k_norm_w', 'idx_k_norm_b', 'idx_w_weights',
+    'idx_w_compress_gate', 'idx_compress_ape', 'router_gate_w', 'router_gate_bias', 'moe_w_gate_up',
+    'moe_w_gate_up_scale', 'moe_w_down', 'moe_w_down_scale', 'moe_shared_w_gate_up',
     'moe_shared_w_gate_up_scale', 'moe_shared_w_down', 'moe_shared_w_down_scale', 'logit_row_indices',
-    'head_hidden', 'ws_x_hc_pair',
+    'final_norm', 'lm_head_weight', 'target_feedback', 'target_feedback_last', 'mtp_feedback_last',
+    'mtp_selected_pools', 'mtp_selected_valid', 'kda_conv_state', 'kda_recurrent_state', 'ws_attn_pre',
+    'ws_attn_post', 'ws_attn_res', 'ws_collapsed', 'ws_normed', 'ws_attn_partial', 'ws_sublayer_out',
+    'ws_x_hc_mid', 'ws_ffn_pre', 'ws_ffn_post', 'ws_ffn_res', 'ws_ffn_input', 'ws_ffn_partial',
+    'ws_ffn_out', 'kda_out', 'mixed_qkv', 'decay', 'beta', 'kda_q', 'kda_k', 'kda_v', 'dense_x_int8',
+    'mla_latent_cache', 'index_raw_cache', 'index_pool_cache', 'dsa_query', 'attn_out', 'index_q',
+    'index_k', 'selected_pools', 'selected_valid', 'ws_x_hc_pair', 'head_hidden', 'logits',
 )
 _QUERY_PARAMETERS = (
     'embedding_rows', 'token_ids', 'mtp_feedback_indices', 'ws_attn_pre', 'ws_attn_post', 'ws_attn_res', 'ws_collapsed', 'ws_normed',
@@ -174,9 +176,6 @@ _QUERY_PARAMETERS = (
     'kda_k', 'kda_v', 'dense_x_int8', 'request_ids', 'mla_slots', 'index_slots', 'index_tail_slots', 'seg_start',
     'pool_count_tok', 'tail_start', 'tail_count', 'kv_len_tok', 'dsa_query', 'attn_out', 'index_q',
     'index_k', 'selected_pools', 'selected_valid',
-)
-_HEAD_PARAMETERS = (
-    'final_norm', 'lm_head_weight', 'logits',
 )
 _TENSOR_LAYOUTS = {
     'target_feedback': ((CAPACITY, D), torch.bfloat16),
@@ -323,10 +322,9 @@ def _check_phase(kind: str) -> None:
 def forward_parameter_names(kind: str) -> tuple[str, ...]:
     """Return tensor parameter names in the complete NPU entry's positional order."""
     _check_phase(kind)
-    parameters = _COMMON_PARAMETERS
     if kind == "decode":
-        parameters = ("token_ids", "embedding_weight", *_COMMON_PARAMETERS[1:])
-    return parameters + _HEAD_PARAMETERS
+        return ("token_ids", "embedding_weight", *_PREFILL_PARAMETERS[1:])
+    return _PREFILL_PARAMETERS
 
 
 def forward_query_tensor_names() -> tuple[str, ...]:
@@ -406,7 +404,6 @@ def l2_prefill_layer(
     shared_w_gate_up_scale: pl.Tensor[[2 * SHARED_INTER], pl.FP32],
     shared_w_down: pl.Tensor[[D, SHARED_INTER], pl.INT8, pl.NZ],
     shared_w_down_scale: pl.Tensor[[D], pl.FP32],
-    y: pl.Out[pl.Tensor[[T, D], pl.FP32]],
     lane_x: pld.DistributedTensor[[TOTAL_CAP, D], pl.INT8],
     lane_aux: pld.DistributedTensor[[TOTAL_CAP, AUX_PAD], pl.FP32],
     lane_count: pld.DistributedTensor[[N_RANKS, COUNT_PAD], pl.INT32],
@@ -416,6 +413,7 @@ def l2_prefill_layer(
     return_ready: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     shared_exchange: pld.DistributedTensor[[T, D], pl.FP32],
     shared_ready: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[T, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
@@ -516,9 +514,10 @@ def l3_prefill_layer(
                 w_gate_up_scale[r],
                 w_down[r], w_down_scale[r],
                 shared_w_gate_up[r], shared_w_gate_up_scale[r], shared_w_down[r], shared_w_down_scale[r],
-                y[r], lane_x, lane_aux, lane_count, count_ready, x_ready, slot_out, return_ready,
-                shared_exchange, shared_ready, num_tokens,
-                r, pl.cast(call + 1, pl.INT32), device=r,
+                lane_x, lane_aux, lane_count, count_ready, x_ready, slot_out, return_ready,
+                shared_exchange, shared_ready,
+                y[r],
+                num_tokens, r, pl.cast(call + 1, pl.INT32), device=r,
             )
 
 
@@ -942,23 +941,17 @@ def prefill_kda_attention(
     mhc_attn_scale: pl.Tensor[[NUM_LAYERS, 3], pl.FP32],
     mhc_attn_base: pl.Tensor[[NUM_LAYERS, MIX_HC], pl.FP32],
     norm_input_norm: pl.Tensor[[NORM_STACK_LAYERS, D], pl.BF16],
+    # -- window (fresh per diff launch; the attention reduce is epoch 1) --------------
+    tp_partial: pld.DistributedTensor[[CAPACITY, D], pl.FP32],
+    tp_arrived: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
     # -- cache pools ------------------------------------------------------------------
     kda_conv_state: pl.InOut[pl.Tensor[[KDA_NUM_LAYERS, KDA_ROWS, STATE_LEN, CONV_DIM], pl.BF16]],
     kda_recurrent_state: pl.InOut[
         pl.Tensor[[KDA_NUM_LAYERS, KDA_ROWS, LOCAL_KDA_H, KDA_DIM, KDA_DIM], pl.FP32]
     ],
-    # -- window (fresh per diff launch; the attention reduce is epoch 1) --------------
-    tp_partial: pld.DistributedTensor[[CAPACITY, D], pl.FP32],
-    tp_arrived: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
-    # -- boundary outputs: the attention half's sublayer boundaries -------------------
-    out_attn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
-    out_attn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
-    out_attn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
     out_collapsed: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
     out_normed: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
-    out_attn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
     out_sublayer_out: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
-    out_x_hc_mid: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     # The recurrence output stays a boundary buffer so the diff harness observes
     # the exact tensor kda_output consumes.
     kda_out: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
@@ -968,13 +961,19 @@ def prefill_kda_attention(
     kda_q: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     kda_k: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     kda_v: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
+    # -- boundary outputs: the attention half's sublayer boundaries -------------------
+    out_attn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    out_attn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    out_attn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
+    out_attn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
+    out_x_hc_mid: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     # -- scalars last: the ordinals are dispatch-time runtime scalars computed by
     #    the HOST (never layer arithmetic inside the graph) ---------------------------
     bb_ord: pl.Scalar[pl.INT32],
     kda_ord: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     attn_epoch: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Run resident KDA attention with runtime layer ordinals."""
     num_tokens: pl.Scalar[pl.INT32] = pl.read(active_tokens, [0])
     t_tokens = pl.tensor.dim(x_hc, 0)
@@ -1022,17 +1021,6 @@ def prefill_kda_attention(
         zero_bf16_padding_rows(out_sublayer_out, num_tokens)
         mhc_post(out_sublayer_out, x_hc, out_attn_post, out_attn_res, out_x_hc_mid)
 
-    return (
-        out_attn_pre,
-        out_attn_post,
-        out_attn_res,
-        out_collapsed,
-        out_normed,
-        out_attn_partial,
-        out_sublayer_out,
-        out_x_hc_mid,
-    )
-
 
 @pl.jit(auto_scope=False)
 def moe_layer(
@@ -1067,13 +1055,13 @@ def moe_layer(
     return_ready: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     tp_partial: pld.DistributedTensor[[CAPACITY, D], pl.FP32],
     tp_arrived: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
+    out_ffn_out: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
     # -- boundary outputs: the FFN half's sublayer boundaries -------------------------
     out_ffn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     out_ffn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     out_ffn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
     out_ffn_input: pl.Out[pl.Tensor[[CAPACITY, D], pl.BF16]],
     out_ffn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
-    out_ffn_out: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
     out_x_hc_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     # -- scalars last: the ordinals are dispatch-time runtime scalars computed by
     #    the HOST (never layer arithmetic inside the graph) ---------------------------
@@ -1083,7 +1071,7 @@ def moe_layer(
     moe_epoch: pl.Scalar[pl.INT32],
     ffn_epoch: pl.Scalar[pl.INT32],
     is_decode: pl.constexpr,
-):
+) -> None:
     """Run the resident MoE feed-forward sublayer with runtime layer ordinals."""
     num_tokens: pl.Scalar[pl.INT32] = pl.read(active_tokens, [0])
 
@@ -1145,8 +1133,6 @@ def moe_layer(
         else:
             mhc_post(out_ffn_out, x_hc_mid, out_ffn_post, out_ffn_res, out_x_hc_out)
 
-    return (out_ffn_pre, out_ffn_post, out_ffn_res, out_ffn_input, out_ffn_partial, out_ffn_out, out_x_hc_out)
-
 
 @pl.jit(auto_scope=False)
 def prefill_dense_layer(
@@ -1190,30 +1176,19 @@ def prefill_dense_layer(
     dense_w_gate_up_scale: pl.Tensor[[DENSE_NUM_LAYERS, 2 * LOCAL_DENSE_INTER], pl.FP32],
     dense_w_down: pl.Tensor[[DENSE_NUM_LAYERS, D, LOCAL_DENSE_INTER], pl.INT8],
     dense_w_down_scale: pl.Tensor[[DENSE_NUM_LAYERS, D], pl.FP32],
+    # -- window (fresh per launch; the dense layer's shared tp pair runs at 1 and 2) -
+    tp_partial: pld.DistributedTensor[[CAPACITY, D], pl.FP32],
+    tp_arrived: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
     # -- cache pools ------------------------------------------------------------------
     kda_conv_state: pl.InOut[pl.Tensor[[KDA_NUM_LAYERS, KDA_ROWS, STATE_LEN, CONV_DIM], pl.BF16]],
     kda_recurrent_state: pl.InOut[
         pl.Tensor[[KDA_NUM_LAYERS, KDA_ROWS, LOCAL_KDA_H, KDA_DIM, KDA_DIM], pl.FP32]
     ],
-    # -- window (fresh per launch; the dense layer's shared tp pair runs at 1 and 2) -
-    tp_partial: pld.DistributedTensor[[CAPACITY, D], pl.FP32],
-    tp_arrived: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
-    # -- boundary outputs (identical names and mutability to the whole-layer entry) --
-    out_attn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
-    out_attn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
-    out_attn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
     out_collapsed: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
     out_normed: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
-    out_attn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
     out_sublayer_out: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
     out_x_hc_mid: pl.InOut[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
-    out_ffn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
-    out_ffn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
-    out_ffn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
-    out_ffn_input: pl.Out[pl.Tensor[[CAPACITY, D], pl.BF16]],
-    out_ffn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
     out_ffn_out: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
-    out_x_hc_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     kda_out: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     mixed_qkv: pl.InOut[pl.Tensor[[CAPACITY, 3 * LOCAL_KDA_QKV_DIM], pl.BF16]],
     decay: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_KDA_H, KDA_DIM], pl.FP32]],
@@ -1222,6 +1197,17 @@ def prefill_dense_layer(
     kda_k: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     kda_v: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_KDA_H, KDA_DIM], pl.BF16]],
     dense_x_int8: pl.InOut[pl.Tensor[[CAPACITY, D], pl.INT8]],
+    # -- boundary outputs (identical names and mutability to the whole-layer entry) --
+    out_attn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    out_attn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    out_attn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
+    out_attn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
+    out_ffn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    out_ffn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    out_ffn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
+    out_ffn_input: pl.Out[pl.Tensor[[CAPACITY, D], pl.BF16]],
+    out_ffn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
+    out_x_hc_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     # -- scalars last: the ordinals are dispatch-time runtime scalars computed by
     #    the HOST (never layer arithmetic inside the graph) ---------------------------
     bb_ord: pl.Scalar[pl.INT32],
@@ -1230,7 +1216,7 @@ def prefill_dense_layer(
     my_rank: pl.Scalar[pl.INT32],
     attn_epoch: pl.Scalar[pl.INT32],
     ffn_epoch: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Run a resident KDA layer with a dense feed-forward sublayer."""
     num_tokens: pl.Scalar[pl.INT32] = pl.read(active_tokens, [0])
     t_tokens = pl.tensor.dim(x_hc, 0)
@@ -1300,24 +1286,6 @@ def prefill_dense_layer(
         zero_bf16_padding_rows(out_ffn_out, num_tokens)
         mhc_post(out_ffn_out, out_x_hc_mid, out_ffn_post, out_ffn_res, out_x_hc_out)
 
-    return (
-        out_attn_pre,
-        out_attn_post,
-        out_attn_res,
-        out_collapsed,
-        out_normed,
-        out_attn_partial,
-        out_sublayer_out,
-        out_x_hc_mid,
-        out_ffn_pre,
-        out_ffn_post,
-        out_ffn_res,
-        out_ffn_input,
-        out_ffn_partial,
-        out_ffn_out,
-        out_x_hc_out,
-    )
-
 
 @pl.jit(auto_scope=False)
 def prefill_sparse_attention(
@@ -1363,26 +1331,26 @@ def prefill_sparse_attention(
     mhc_attn_scale: pl.Tensor[[NUM_LAYERS, 3], pl.FP32],
     mhc_attn_base: pl.Tensor[[NUM_LAYERS, MIX_HC], pl.FP32],
     norm_input_norm: pl.Tensor[[NORM_STACK_LAYERS, D], pl.BF16],
+    tp_partial: pld.DistributedTensor[[CAPACITY, D], pl.FP32],
+    tp_arrived: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
     mla_latent_cache: pl.InOut[pl.Tensor[[DSA_NUM_LAYERS, LATENT_ROWS, MLA_CACHE_WIDTH], pl.INT8]],
     index_raw_cache: pl.InOut[pl.Tensor[[DSA_NUM_LAYERS, INDEX_RAW_ROWS, INDEX_STATE_WIDTH], pl.FP32]],
     index_pool_cache: pl.InOut[pl.Tensor[[DSA_NUM_LAYERS, POOL_TABLE_ROWS, INDEX_DIM], pl.BF16]],
-    tp_partial: pld.DistributedTensor[[CAPACITY, D], pl.FP32],
-    tp_arrived: pld.DistributedTensor[[EP_SIZE, 1], pl.INT32],
-    # -- boundary outputs: the attention half's sublayer boundaries -------------------
-    out_attn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
-    out_attn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
-    out_attn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
     out_collapsed: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
     out_normed: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
-    out_attn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
     out_sublayer_out: pl.InOut[pl.Tensor[[CAPACITY, D], pl.BF16]],
-    out_x_hc_mid: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     dsa_query: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_H, QK_DIM], pl.BF16]],
     attn_out: pl.InOut[pl.Tensor[[CAPACITY, LOCAL_H, V_DIM], pl.BF16]],
     index_q: pl.InOut[pl.Tensor[[CAPACITY, INDEX_H, INDEX_DIM], pl.BF16]],
     index_k: pl.InOut[pl.Tensor[[CAPACITY, INDEX_DIM], pl.FP32]],
     selected_pools: pl.InOut[pl.Tensor[[CAPACITY, KPOOL_SELECT_K], pl.INT32]],
     selected_valid: pl.InOut[pl.Tensor[[CAPACITY, KPOOL_SELECT_K], pl.INT32]],
+    # -- boundary outputs: the attention half's sublayer boundaries -------------------
+    out_attn_pre: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    out_attn_post: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    out_attn_res: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, HC_MULT], pl.FP32]],
+    out_attn_partial: pl.Out[pl.Tensor[[CAPACITY, D], pl.FP32]],
+    out_x_hc_mid: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     # -- scalars last: the ordinals are dispatch-time runtime scalars computed by
     #    the HOST (never layer arithmetic inside the graph) ---------------------------
     bb_ord: pl.Scalar[pl.INT32],
@@ -1390,7 +1358,7 @@ def prefill_sparse_attention(
     my_rank: pl.Scalar[pl.INT32],
     attn_epoch: pl.Scalar[pl.INT32],
     skip_topk: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Run resident sparse attention with runtime layer ordinals."""
     num_tokens: pl.Scalar[pl.INT32] = pl.read(active_tokens, [0])
     t_tokens = pl.tensor.dim(x_hc, 0)
@@ -1455,17 +1423,6 @@ def prefill_sparse_attention(
             plain_residual_post(out_sublayer_out, x_hc, out_x_hc_mid)
         else:
             mhc_post(out_sublayer_out, x_hc, out_attn_post, out_attn_res, out_x_hc_mid)
-
-    return (
-        out_attn_pre,
-        out_attn_post,
-        out_attn_res,
-        out_collapsed,
-        out_normed,
-        out_attn_partial,
-        out_sublayer_out,
-        out_x_hc_mid,
-    )
 
 
 @pl.jit

@@ -24,12 +24,16 @@ entries, must follow the project [coding style](../skills/fmt-coding-style/SKILL
   interface, or supported configurations. Request removal of additions about
   internal refactors, tile choices, fixtures, or individual benchmark results
   before approval. Record per-change tuning details and measurements in the PR.
-- Apply optimizations to the existing shared implementation and adapt all
-  affected callers. Do not add configuration branches, specialized entry
-  points, or parallel implementations, or retain an old path, solely to
-  preserve performance for configurations whose optimization is deferred.
-  Reconsider performance-driven branches or file splits when those
-  configurations become active targets and measurements justify the split.
+- Apply optimizations to the shared implementation and adapt all affected
+  callers. Callers can select tile sizes and worker caps for the same kernel
+  across supported configurations. Do not add or retain a separate compute
+  path solely to preserve performance for a configuration whose optimization
+  is explicitly deferred. When priorities are unspecified, weigh the measured
+  benefit for the PR's stated goal against the cost of maintaining both paths.
+- Scope performance claims to the configuration and computation actually
+  timed, whether an operator, a layer or the full model. Label extrapolations
+  as estimates. Follow the [benchmarking rules](benchmarking.md) for timing
+  and reporting.
 - Deferred performance work does not waive correctness or interface contracts
   for supported paths. Check new branches and implementation variants against
   the model's priorities during review.
@@ -49,7 +53,9 @@ entries, must follow the project [coding style](../skills/fmt-coding-style/SKILL
   entry points, in that order. Small operators may contain only kernels,
   without separate goldens or validation entries.
 - Decode and prefill normally have separate files for large operators. Share
-  small operators when both paths can use the same implementation.
+  small operators when both paths can use the same implementation. Prefer
+  sharing a larger operator as well when the only differences are tile sizes
+  or worker limits.
 - `config.py` owns model configuration, including capacities that define
   caller-visible tensor shapes, such as the maximum decode batch per rank.
   The caller supplies the active workload for each invocation. The owning
@@ -94,10 +100,18 @@ entries, must follow the project [coding style](../skills/fmt-coding-style/SKILL
   (including compile-time flags), check what varies and why the caller needs
   to select it. If it switches between distinct algorithms, such as separate
   decode and prefill implementations, give each algorithm its own kernel.
-  If one algorithm can express both, derive its tiling from the input shape
-  and hardware constraints where possible. For example, choose between tile
-  sizes by comparing padded work or tile counts. Expose a tiling parameter
-  when the caller has information or a scheduling choice the kernel lacks.
+- When callers share an algorithm, derive its tiling from the input shape
+  and hardware constraints where possible. Expose tile dimensions or a worker
+  cap as `pl.constexpr` arguments only when a caller has information the
+  kernel lacks or needs to choose the schedule.
+  Prefer to select them in the tiling section at the top of the owning
+  operator or caller file, using the per-rank work implied by the configured
+  batch size, sequence length and relevant EP, TP or CP partitioning. Compare
+  padded work or tile counts across the intended range. For example, 321
+  through 384 rows fit in four M96 tiles and require five M80 tiles.
+  Keep live token counts dynamic and size the actual launch to the work and
+  available cores. A branch can stay in the kernel when it depends on runtime
+  data or implements a tile-specific instruction sequence.
 - For parameters that vary widely across workloads, introduce a performance
   branch only when the optimization benefits a meaningful range of values.
   For example, a speedup at `token == 128` alone does not justify a fast
@@ -144,19 +158,28 @@ entries, must follow the project [coding style](../skills/fmt-coding-style/SKILL
   `tests/` additions or edits before approval. Operator correctness
   and boundary cases belong in the model's executable validation entry.
 - Extend the existing model entry when it can exercise the changed behavior.
+  For a shared `golden/` change, identify the model path that needs it to
+  compile, run, replay, benchmark or validate. Explain why the model entry
+  cannot meet that need with the existing harness.
+- When a model PR changes its Torch golden, explain which expected behavior
+  changed or why the existing reference or check needs revision.
 - Update CI configuration when the change affects platform selection, case
-  discovery, or execution.
+  discovery, or execution. Identify the affected case or platform and explain
+  why the model change warrants the CI edit.
 - Preserve operator contracts: dtypes, scale encoding, layouts, quantization
   boundaries, sharding, and state ownership. Do not silently change interfaces,
   relax acceptance criteria, or claim support beyond the implemented and
   validated configurations.
 - Executable operator files use the existing
-  [golden harness](../../docs/run-and-validate/golden-harness.md). Their default
-  invocation provides bounded correctness coverage of relevant shapes,
-  branches, and boundaries. Choose inputs that drive the model caller's path
-  through the changed computation or state transition. Check the affected
-  output or state so that skipping the computation or writing the wrong value
-  would fail the case. Any failing subcase must make the entry fail.
+  [golden harness](../../docs/run-and-validate/golden-harness.md). The default
+  invocation runs a representative caller path with bounded inputs. For a
+  change that affects a key output or state, exercise the changed computation
+  and check its effect so that skipping it or writing the wrong value would
+  fail the case. A composed check can cover several operators, including small
+  helpers. Choose additional coverage by the effect of the change on supported
+  callers. For example, if the next decode step reads a cache row written by
+  the changed path, check that row or a later result that depends on it.
+  Any failing subcase must make the entry fail.
 - Performance configurations require explicit options; large benchmark shapes
   and timing sweeps must not replace default correctness coverage. Case
   selection and validation defaults belong to the executable entry, not model

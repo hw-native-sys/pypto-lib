@@ -101,11 +101,11 @@ def _lm_head(
     hidden_states: pl.Tensor[[T_DYN, D], pl.BF16],
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16, pl.NZ],
     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
-    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
     hidden_window: pl.InOut[pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16]],
     hidden_done: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
     logits_window: pl.InOut[pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
     logits_done: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
+    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]:
@@ -323,12 +323,12 @@ def _lm_head_with_sampling(
     sampling_top_ks: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     sampling_seeds: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     sampling_positions: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
-    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
     hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
     logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
 ):
@@ -337,11 +337,11 @@ def _lm_head_with_sampling(
         hidden_states,
         lm_head_weight,
         logit_row_indices,
-        logits,
         hidden_window,
         hidden_done,
         logits_window,
         logits_done,
+        logits,
         group_base,
         tp_rank,
     )
@@ -368,11 +368,11 @@ def l3_lm_head(
     sampling_top_ks: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     sampling_seeds: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     sampling_positions: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
+    logit_row_indices: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     logits: pl.Out[pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[
         pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]
     ],
-    logit_row_indices: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
 ):
     # Windows are group-local: hidden_window holds one row slot per group member,
     # and every card receives only its own full-vocabulary logits.
@@ -390,8 +390,8 @@ def l3_lm_head(
             hidden_states[r], lm_head_weight[r], logit_row_indices[r],
             sampling_temperatures[r], sampling_top_ks[r],
             sampling_seeds[r], sampling_positions[r],
-            logits[r], sampled_ids[r],
             hidden_window, hidden_done, logits_window, logits_done,
+            logits[r], sampled_ids[r],
             r // TP_SIZE * TP_SIZE, r % TP_SIZE, device=r,
         )
 
@@ -400,8 +400,8 @@ def l3_lm_head(
 def l3_lm_head_projection(
     hidden_states: pl.Tensor[[WORLD_SIZE, TEST_TOKENS, D], pl.BF16],
     lm_head_weight: pl.Tensor[[WORLD_SIZE, VOCAB_PER_TP, D], pl.BF16],
-    logits: pl.Out[pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
     logit_row_indices: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
+    logits: pl.Out[pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
 ):
     """Project and assemble logits without invoking the sampling kernel."""
     hidden_window_buf = pld.alloc_window_buffer(GROUP_LOGIT_ROWS * D * 2)
@@ -415,8 +415,9 @@ def l3_lm_head_projection(
         logits_window = pld.window(logits_window_buf, [MAX_LOGIT_ROWS, VOCAB], dtype=pl.FP32)
         logits_done = pld.window(logits_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
         l2_lm_head(
-            hidden_states[r], lm_head_weight[r], logit_row_indices[r], logits[r],
+            hidden_states[r], lm_head_weight[r], logit_row_indices[r],
             hidden_window, hidden_done, logits_window, logits_done,
+            logits[r],
             r // TP_SIZE * TP_SIZE, r % TP_SIZE, device=r,
         )
 
@@ -519,6 +520,12 @@ def build_tensor_specs(num_tokens=TEST_TOKENS):
             init_value=lambda: torch.zeros(WORLD_SIZE, MAX_LOGIT_ROWS, dtype=torch.int32),
         ),
         TensorSpec(
+            "logit_row_indices",
+            [WORLD_SIZE, MAX_LOGIT_ROWS],
+            torch.int32,
+            init_value=init_logit_row_indices,
+        ),
+        TensorSpec(
             "logits",
             [WORLD_SIZE, MAX_LOGIT_ROWS, VOCAB],
             torch.float32,
@@ -527,12 +534,6 @@ def build_tensor_specs(num_tokens=TEST_TOKENS):
             "sampled_ids",
             [WORLD_SIZE, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD],
             torch.int32,
-        ),
-        TensorSpec(
-            "logit_row_indices",
-            [WORLD_SIZE, MAX_LOGIT_ROWS],
-            torch.int32,
-            init_value=init_logit_row_indices,
         ),
     ]
 

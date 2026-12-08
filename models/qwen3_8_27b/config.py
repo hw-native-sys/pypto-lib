@@ -21,6 +21,14 @@ FULL_ATTENTION = "full_attention"
 # signature to notice.
 KV_PAGE_SIZE = 128
 
+# Serving capacities: the extents a caller sizes its tensors and its schedule against,
+# not tiling the owning operator picks for itself. `serving_contract.py` republishes them.
+PREFILL_TILE_TOKENS = 2048      # packed token extent one fused prefill launch takes
+PREFILL_REQUEST_ALIGN = 256     # token alignment of each request within that extent
+MAX_PREFILL_TOKENS = 32768      # longest single prefill request
+DECODE_BATCH_TILE = 16          # decode batch granularity the projections pad up to
+MAX_DECODE_BATCH = 128          # most decode rows per rank
+
 
 @dataclass(frozen=True)
 class Qwen38Config:
@@ -160,7 +168,7 @@ class GdnQuant:
     # it in BF16 (`contract.py`) and both mixers match it. `in_proj_a` and `in_proj_b` stay
     # BF16 for a different reason: at 0.5 MB and
     # 0.1% of the FLOPs int8 there moves the block output by 3e-5, so BF16 costs nothing
-    # (`test_block_reference.py --quant`). The convolution's 80 KB of taps likewise.
+    # (`gdn_block.py --quant`). The convolution's 80 KB of taps likewise.
     weights: tuple[str, ...]
 
 

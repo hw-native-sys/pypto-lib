@@ -19,8 +19,9 @@ import torch
 import pypto
 import pypto.torch
 from pypto.jit._persistent import JITArtifactStore
-from decode_fwd import decode_fwd
+from decode_fwd import configure_layer_graph, decode_logits
 from compile_decode import RUNTIMES, decode_samples
+from kernel_io import ReplayCounter, stage_inputs, validate_active_batch
 from models.qwen3_14b.contract import get_qwen3_14b_contract
 from qwen_model import (
     BATCH,
@@ -52,6 +53,7 @@ HBG_HEAP_BYTES = 384 * 1024 * 1024
 class KernelDecode:
     def __init__(self, runtime, weights, caches, device, model_config):
         self.device = device
+        configure_layer_graph(runtime == "hbg")
         self.page_count = caches[0].shape[1]
         self.closed = False
         self.audited_steps = 0
@@ -62,7 +64,7 @@ class KernelDecode:
             "k_cache": caches[0].view(-1, HEAD_DIM),
             "v_cache": caches[1].view(-1, HEAD_DIM),
         }
-        specs = get_qwen3_14b_contract().kernels["decode"].args
+        specs = get_qwen3_14b_contract().kernels["decode_logits"].args
         samples = decode_samples(model_config, self.page_count)
         for spec, sample in zip(specs, samples, strict=True):
             name = spec.name
@@ -101,25 +103,17 @@ class KernelDecode:
         torch.npu.synchronize(self.device)
 
     def stage(self, input_ids, metadata):
-        if input_ids.shape != (BATCH,) or metadata.block_tables.shape[0] != BATCH:
-            raise ValueError("expected a complete 16-request decode batch")
-        self.values["sampled_ids_in"][:, 0].copy_(input_ids)
-        self.values["seq_lens"].copy_(metadata.seq_lens[:BATCH])
-        self.values["slot_mapping"].copy_(metadata.slot_mapping[:BATCH])
-        table = self.values["block_table"].view(BATCH, -1)
-        table.fill_(-1)
-        table[:, : metadata.block_tables.shape[1]].copy_(metadata.block_tables)
-        return table
+        return stage_inputs(self.values, input_ids, metadata)
 
     def submit(self):
         build_error = RuntimeError("Stock-PyPTO validation requires the off-device cache entry")
         # Preserve stock execution and fail immediately if the test would compile on-card.
         with (
-            patch.object(decode_fwd, "_compile", side_effect=build_error),
+            patch.object(decode_logits, "_compile", side_effect=build_error),
             patch.object(JITArtifactStore, "get_or_build", side_effect=build_error),
         ):
-            logits, _, _ = decode_fwd(*self.args)
-        return logits
+            decode_logits(*self.args)
+        return self.values["out"]
 
     def check_kv(self, table):
         pages_in_use = set()
@@ -221,6 +215,9 @@ class KernelRunner(NPUModelRunner):
         self.model.initialize_packed_weights(self.device)
 
     def _model_forward(self, *args, **kwargs):
+        validate_active_batch(
+            self.input_batch.num_reqs, batch=BATCH, async_scheduling=self.use_async_scheduling, capture=False,
+        )
         if self.input_batch.num_reqs and not self.input_batch.sampling_metadata.all_greedy:
             raise ValueError("Kernel smoke requires greedy sampling")
         result = super()._model_forward(*args, **kwargs)
@@ -347,6 +344,8 @@ class CaptureRunner(KernelRunner):
 
     def capture_model(self):
         wrapper = self.model
+        if self.record_only_verified:
+            raise RuntimeError("close the existing capture before recording again")
         if not isinstance(wrapper, ACLGraphWrapper):
             raise RuntimeError("expected vLLM-Ascend's ACLGraphWrapper")
         model = wrapper.unwrap()
@@ -362,6 +361,8 @@ class CaptureRunner(KernelRunner):
             raise RuntimeError("expected exactly one recorded B16 decode graph")
         if not torch.all(model.kernel.values["out"] == -999).item():
             raise RuntimeError("recording executed decode")
+        for entry in wrapper.concrete_aclgraph_entries.values():
+            entry._replay_counter = ReplayCounter(entry.aclgraph)
         self.record_only_verified = True
         return consumed
 
@@ -370,6 +371,9 @@ class CaptureRunner(KernelRunner):
         if context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
             return super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
         model = self.model.unwrap()
+        validate_active_batch(
+            self.input_batch.num_reqs, batch=BATCH, async_scheduling=self.use_async_scheduling, capture=True,
+        )
         metadata = next(iter(context.attn_metadata.values()))
         table = model.kernel.stage(input_ids, metadata)
         if not self.input_batch.num_reqs:
@@ -378,10 +382,12 @@ class CaptureRunner(KernelRunner):
             raise RuntimeError("expected a recorded graph for a full B16 decode step")
         model.kernel.check_kv(table)
         entry = self.model.concrete_aclgraph_entries[context.batch_descriptor]
-        with patch.object(entry.aclgraph, "replay", wraps=entry.aclgraph.replay) as replay:
-            result = super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
-        if replay.call_count != 1:
-            raise RuntimeError("vLLM did not replay the recorded decode graph")
+        counter = entry._replay_counter
+        counter.check(entry.aclgraph)
+        before = counter.calls
+        failures = counter.failures
+        result = super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
+        counter.check_submission(entry.aclgraph, before, failures)
         self.replays += 1
         model.kernel_steps += 1
         return result
@@ -418,9 +424,14 @@ class CaptureWorker(KernelWorker):
             return None
         torch.npu.synchronize(self.device)
         for entry in wrapper.concrete_aclgraph_entries.values():
+            counter = getattr(entry, "_replay_counter", None)
+            if counter is not None:
+                counter.close()
+                del entry._replay_counter
             if entry.aclgraph is not None:
                 entry.aclgraph.reset()
         wrapper.concrete_aclgraph_entries.clear()
+        self.model_runner.record_only_verified = False
         # An ordinary call retires the destroyed model before enqueueing.
         reentered = backend.audited_steps > 0 and not self.kernel_failed
         if reentered:

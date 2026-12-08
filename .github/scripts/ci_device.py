@@ -107,7 +107,7 @@ def prepare_dispatch(count):
 
 def submit_dispatch(
     count, release_golden, distributed, compiled, specs, tensors, scalars, cfg, *,
-    readback_outputs, window_sources, persistent, reset_persistent_windows,
+    readback_outputs, window_sources, window_memory_source="host", persistent, reset_persistent_windows,
 ):
     work_dir = Path(compiled.output_dir).resolve()
     packed = _packed_resident_inputs(compiled, specs, tensors)
@@ -137,6 +137,7 @@ def submit_dispatch(
             "count": count,
             "readback_outputs": readback_outputs,
             "windows": _stage_windows(window_sources, directory),
+            "window_memory_source": window_memory_source,
             "persistent": persistent,
             "reset_persistent_windows": reset_persistent_windows,
         }
@@ -208,7 +209,8 @@ def execute(directory, devices):
                     ]
             _run_l3_resident(
                 compiled, specs, tensors, scalars, cfg, None, 0, 0, {}, benchmark_enabled=False,
-                window_sources=windows, persistent=request["persistent"],
+                window_sources=windows, window_memory_source=request.get("window_memory_source", "host"),
+                persistent=request["persistent"],
                 reset_persistent_windows=request["reset_persistent_windows"],
                 readback_outputs=request["readback_outputs"],
             )

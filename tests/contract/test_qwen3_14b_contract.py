@@ -41,12 +41,17 @@ _QWEN3_DIR = _REPO_ROOT / "models" / "qwen3_14b"
 _STAGE_KERNELS = {
     "prefill": ("prefill_fwd", "prefill_fwd"),
     "decode": ("decode_fwd", "decode_fwd"),
+    "decode_logits": ("decode_fwd", "decode_logits"),
+    "decode_feedback": ("decode_fwd", "decode_feedback_fwd"),
     "greedy_sample": ("greedy_sample", "greedy_sample_fwd"),
 }
 
 # Per-stage host-parameter renames. decode_fwd distinguishes its two sampled-id
 # buffers by direction; the serving ABI calls the output half "sampled_ids".
-_HOST_TO_KERNEL_NAME = {"decode": {"sampled_ids": "sampled_ids_out"}}
+_HOST_TO_KERNEL_NAME = {
+    "decode": {"sampled_ids": "sampled_ids_out"},
+    "decode_feedback": {"sampled_ids": "sampled_ids_out"},
+}
 
 
 def _function_def(source_path: Path, name: str) -> ast.FunctionDef:
@@ -115,7 +120,7 @@ def test_registry_resolves_explicit_qwen3_14b_contract() -> None:
 
     assert contract.model.family == "qwen3"
     assert contract.model.variant == "14b"
-    assert sorted(contract.kernels) == ["decode", "greedy_sample", "prefill"]
+    assert sorted(contract.kernels) == ["decode", "decode_feedback", "decode_logits", "greedy_sample", "prefill"]
     assert contract.execution == {"prefill": ("prefill",), "decode": ("decode",)}
     assert contract.abi_fingerprint()
 
@@ -168,21 +173,13 @@ def test_loaded_kernel_modules_match_current_qwen3_files() -> None:
     loaded = contract.load_kernels()
     model = _qwen3_14b_model()
 
-    assert sorted(loaded.functions) == ["decode_fwd", "greedy_sample_fwd", "prefill_fwd"]
-    assert sorted(contract.kernels) == ["decode", "greedy_sample", "prefill"]
-    assert set(contract.kernels) <= {name.removesuffix("_fwd") for name in loaded.functions}
+    assert sorted(loaded.functions) == ["decode_feedback_fwd", "decode_fwd", "decode_logits", "greedy_sample_fwd", "prefill_fwd"]
+    assert sorted(contract.kernels) == ["decode", "decode_feedback", "decode_logits", "greedy_sample", "prefill"]
     contract.validate_kernels(contract, loaded, model)
 
 
 def test_contract_host_and_kernel_signatures_agree() -> None:
-    """Pin contract args -> host wrapper -> kernel, without loading pypto.
-
-    Three edges, because each has drifted on its own: the declared args are the
-    serving ABI, the wrapper is what serving compiles, and the kernel is what
-    actually runs. The wrapper reorders between the last two — it exists partly
-    to — so that edge is pinned through the forwarding call rather than the
-    wrapper's own signature.
-    """
+    """Check the positional serving ABI from its stage spec through the forwarded kernel call."""
     contract = get_contract("qwen3", "14b")
 
     for stage_name, stage in contract.kernels.items():
@@ -190,10 +187,15 @@ def test_contract_host_and_kernel_signatures_agree() -> None:
         host_params = _host_params(contract, stage_name)
         assert declared == host_params, f"{stage_name}: declared args vs host wrapper"
 
+        wrapper = _function_def(_QWEN3_DIR / "contract.py", f"qwen3_{stage_name}_host")
+        annotations = {"in": "pl.Tensor", "inout": "pl.InOut[pl.Tensor]", "out": "pl.Out[pl.Tensor]"}
+        assert [ast.unparse(arg.annotation) for arg in wrapper.args.args] == [
+            annotations[spec.direction] for spec in stage.args
+        ]
+        if stage_name != "greedy_sample":
+            assert ast.unparse(wrapper.returns) == "None"
         forwarded = _host_call_args(stage_name)
-        assert Counter(forwarded) == Counter(host_params), (
-            f"{stage_name}: host wrapper must forward each parameter exactly once"
-        )
+        assert forwarded == host_params
 
         # Positional, so forwarded[i] binds kernel_params[i]: comparing the
         # names as tuples catches a swapped pair, which a multiset would not.
@@ -204,26 +206,20 @@ def test_contract_host_and_kernel_signatures_agree() -> None:
         )
 
 
-def test_fused_attention_declares_real_output_first() -> None:
-    source = _REPO_ROOT / "models" / "qwen3_14b" / "paged_attention_cce.py"
-    tree = ast.parse(source.read_text())
-    func = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "paged_attention_rope_cce"
+def test_fused_attention_extern_abi() -> None:
+    func = _function_def(_QWEN3_DIR / "paged_attention_cce.py", "paged_attention_rope_cce")
+    assert tuple(arg.arg for arg in func.args.args) == (
+        "block_table", "q_proj", "k_proj", "v_proj", "q_norm_w", "k_norm_w",
+        "rope_cos", "rope_sin", "inv_rms_states", "slot_mapping", "seq_lens",
+        "query", "key_cache", "value_cache", "workspace", "metadata", "out",
+        "cache_row_offset", "batch_offset",
     )
-    output_like = [
-        arg.arg
-        for arg in func.args.args
-        if isinstance(arg.annotation, ast.Subscript)
-        and isinstance(arg.annotation.value, ast.Attribute)
-        and arg.annotation.value.attr in {"Out", "InOut"}
-    ]
-
-    assert output_like[0] == "out", (
-        "single-result extern binds its return to the first Out/InOut parameter"
+    annotations = [ast.unparse(arg.annotation) for arg in func.args.args]
+    assert annotations == (
+        ["pl.Tensor"] * 11 + ["pl.InOut[pl.Tensor]"] * 5
+        + ["pl.Out[pl.Tensor]"] + ["pl.Scalar[pl.INDEX]"] * 2
     )
+    assert ast.unparse(func.returns) == "None"
 
 
 def test_fused_attention_uses_standalone_rope_worker_count() -> None:
@@ -292,7 +288,7 @@ def test_compile_arg_builders_follow_loaded_stage_specs() -> None:
     assert len(decode_args) == len(contract.kernels["decode"].args)
     assert len(decode_args) == len(_kernel_params("decode"))
     assert decode_args[0].shape == (2, 8)
-    assert decode_args[-3].shape == (16, 8)
+    assert decode_args[-3].shape == (16, 512)
     assert decode_args[-2].shape == (16, 8)
     assert decode_args[-1].shape == (16, 8)
 
@@ -512,9 +508,9 @@ def test_runtime_arg_builders_follow_host_order() -> None:
     )
 
     assert prefill_args[:6] == ("token_ids", "seq_lens", "chunk_lens", "chunk_offsets", "input_rms_weight", "wq")
-    assert prefill_args[-5:] == ("post_rms_weight", "final_norm_weight", "lm_head", "embed", "logits")
+    assert prefill_args[-6:] == ("final_norm_weight", "lm_head", "embed", "k_cache", "v_cache", "logits")
     assert decode_args[:4] == ("input_rms_weight", "wq", "wk", "wv")
-    assert decode_args[-5:] == ("logits", "embed", "token_ids", "sampled_ids", "next_hidden")
+    assert decode_args[-7:] == ("embed", "token_ids", "k_cache", "v_cache", "logits", "sampled_ids", "next_hidden")
 
 
 def test_prepare_weights_rejects_oversized_lm_head_vocab() -> None:
@@ -594,3 +590,229 @@ def _qwen3_14b_model() -> SimpleNamespace:
             total_kv_pages=16,
         ),
     )
+
+
+def test_feedback_stage_adds_an_independent_host_mirror(monkeypatch) -> None:
+    contract = get_contract("qwen3", "14b")
+    assert "device_token_feedback" in contract.capabilities
+    decode = contract.kernels["decode"]
+    feedback = contract.kernels["decode_feedback"]
+    monkeypatch.setattr(sys.modules[contract.kernel_binder.__module__], "decode_feedback_fwd", object())
+    assert feedback.args[:-1] == decode.args
+    assert feedback.args[-1].name == "host_ids"
+    assert feedback.args[-1].direction == "out"
+    args = feedback.compile_args_builder(_tiny_model_config(), _runtime_config())
+    assert len(args) == len(feedback.args) == 26
+    assert args[-1].dtype == args[-3].dtype == torch.int32
+    assert args[-1].shape == args[-3].shape
+    assert args[-1] is not args[-3]
+    assert tuple(inspect.signature(getattr(feedback.host_jit_fn, "_func", feedback.host_jit_fn)).parameters)[-1] == "host_ids"
+
+
+def test_feedback_host_cache_directions_and_composed_entry_binding() -> None:
+    contract = get_contract("qwen3", "14b")
+    wrapper = _function_def(_QWEN3_DIR / "contract.py", "qwen3_decode_feedback_host")
+    annotations = {arg.arg: ast.unparse(arg.annotation) for arg in wrapper.args.args}
+    assert annotations["k_cache"] == annotations["v_cache"] == "pl.InOut[pl.Tensor]"
+    binder = contract.kernel_binder
+    contract_module = sys.modules[binder.__module__]
+    previous = {name: getattr(contract_module, name)
+                for name in ("prefill_fwd", "decode_fwd", "greedy_sample_fwd", "decode_feedback_fwd", "decode_logits")}
+    try:
+        feedback_entry = object()
+        binder(prefill_fwd=object(), decode_fwd=object(), greedy_sample_fwd=object(),
+               decode_feedback_fwd=feedback_entry)
+        assert contract_module.decode_feedback_fwd is feedback_entry
+        ordinary_entry = object()
+        binder(prefill_fwd=object(), decode_fwd=ordinary_entry, greedy_sample_fwd=object())
+        assert contract_module.decode_fwd is ordinary_entry
+        assert contract_module.decode_feedback_fwd is None
+        assert len(contract.kernels["decode"].compile_args_builder(_tiny_model_config(), _runtime_config())) == 25
+        with pytest.raises(ValueError, match="single-L2 decode feedback binding"):
+            contract.kernels["decode_feedback"].compile_args_builder(_tiny_model_config(), _runtime_config())
+        # Rebinding the three-function ABI must not retain another loader's feedback entry.
+        binder(prefill_fwd=object(), decode_fwd=object(), greedy_sample_fwd=object(), decode_feedback_fwd=None)
+        with pytest.raises(ValueError, match="single-L2 decode feedback binding"):
+            contract.kernels["decode_feedback"].runtime_args_builder(
+                None, None, k_cache=None, v_cache=None, sampled_ids_buffer=None,
+                next_hidden_buffer=None, host_ids_buffer=None,
+            )
+    finally:
+        for name, value in previous.items():
+            setattr(contract_module, name, value)
+
+
+@pytest.mark.skipif(not HAS_PYPTO, reason="feedback codegen requires a real PyPTO installation")
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize("entry", ["typed", "contract"])
+def test_feedback_compiles_to_one_chip_submission(monkeypatch, tmp_path, runtime, entry) -> None:
+    import json
+
+    from golden.runner import _strip_ssa_suffix
+    from pypto import CacheConfig
+    from pypto.ir.distributed_compiled_program import DistributedConfig
+    from pypto.runtime import RunConfig
+    from pypto.pypto_core import passes
+
+    contract = get_contract("qwen3", "14b")
+    loaded = contract.load_kernels()
+    module = sys.modules[loaded.functions["decode_feedback_fwd"]._func.__module__]
+    previous_graph = module.USE_LAYER_GRAPH
+    binder_module = sys.modules[contract.kernel_binder.__module__]
+    previous_bindings = {name: getattr(binder_module, name) for name in loaded.functions}
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("pypto.jit.decorator.find_ptoas_binary", lambda: Path("cpu-ptoas-leaf"))
+    monkeypatch.setattr("pypto.backend.pto_backend._compile_pto_module",
+                        lambda *_args, **_kwargs: '__global__ AICORE void cpu_external_tool_leaf() {}')
+    config = RunConfig(codegen_only=True, cache_config=CacheConfig(enabled=False),
+                       distributed_config=DistributedConfig(runtime=runtime, device_ids=[0]))
+    try:
+        module.configure_layer_graph(runtime == "host_build_graph")
+        with passes.PassContext([], runtime=passes.runtime_kind_from_name(runtime)):
+            if entry == "typed":
+                compiled = module.qwen3_decode_feedback_host.compile(config=config)
+            else:
+                contract.kernel_binder(**loaded.functions)
+                model = _qwen3_14b_model()
+                with torch.device("meta"):
+                    args = contract.kernels["decode_feedback"].compile_args_builder(model.config, model.runtime)
+                compiled = contract.kernels["decode_feedback"].host_jit_fn.compile(*args, config=config)
+        root = Path(compiled.output_dir)
+        meta = json.loads((root / "distributed_meta.json").read_text())
+        assert len(meta["params"]) == 26
+        directions = {_strip_ssa_suffix(p["name"]): p["direction"] for p in meta["params"]}
+        assert directions["k_cache"] == directions["v_cache"] == "InOut"
+        assert directions["host_ids"] == "Out"
+        host_ids = next(p for p in meta["params"] if _strip_ssa_suffix(p["name"]) == "host_ids")
+        assert host_ids["shape"] == [-1, module.SAMPLED_IDS_PAD]
+        assert [p.name for p in (root / "next_levels").iterdir() if p.is_dir()] == ["decode_feedback_fwd"]
+        host = ast.parse((root / "orchestration" / "host_orch.py").read_text())
+        submits = [n for n in ast.walk(host) if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Name) and n.func.id == "_submit_chip"]
+        assert len(submits) == 1
+        has_graph = any("rt_submit_graph(" in p.read_text()
+                        for p in (root / "next_levels").rglob("orchestration/*.cpp"))
+        assert has_graph == (runtime == "host_build_graph")
+        has_root_prestage = any(".set_prestage_roots(true);" in p.read_text()
+                               for p in (root / "next_levels").rglob("orchestration/*.cpp"))
+        assert has_root_prestage == (runtime == "host_build_graph")
+    finally:
+        module.configure_layer_graph(previous_graph)
+        for name, value in previous_bindings.items():
+            setattr(binder_module, name, value)
+
+
+@pytest.mark.parametrize("mirror", ["correct", "omitted", "before_sampling", "ordinary"])
+def test_decode_replays_validate_composed_sampling_order(mirror) -> None:
+    # A standalone copy test cannot detect a copy before sampling or a dropped copy.
+    source = _QWEN3_DIR / "decode_fwd.py"
+    namespace = {"torch": torch}
+    for name in ("_validate_decode_observation", "_run_decode_replays"):
+        function = _function_def(source, name)
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+    logits = torch.empty((1, 2), dtype=torch.float32)
+    sampled = torch.empty((1, 16), dtype=torch.int32)
+    host = torch.empty_like(sampled)
+    args = [torch.zeros(1), torch.zeros(1), logits, sampled, torch.zeros(1)]
+    if mirror != "ordinary":
+        args.append(host)
+
+    def dispatch(*args, config):
+        if mirror == "before_sampling":
+            host.copy_(sampled)
+        logits.copy_(torch.tensor([[0.0, 1.0]]))
+        sampled.fill_(1)
+        if mirror == "correct":
+            host.copy_(sampled)
+
+    replay = namespace["_run_decode_replays"]
+    if mirror in ("omitted", "before_sampling"):
+        with pytest.raises(AssertionError, match="Host token mirror differs"):
+            replay(dispatch, args, None, 2, False, True)
+    elif mirror == "ordinary":
+        assert len(replay(dispatch, args, None, 2, False)) == 2
+    else:
+        assert len(replay(dispatch, args, None, 2, False, True)) == 2
+
+
+@pytest.mark.parametrize("mirror", ["correct", "omitted", "before_sampling"])
+def test_default_feedback_comparison_rejects_missing_or_early_mirror(mirror):
+    source = _QWEN3_DIR / "decode_fwd.py"
+    namespace = {"torch": torch}
+    for name in ("_validate_decode_observation", "_compare_feedback_ids"):
+        function = _function_def(source, name)
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+    sampled = torch.full((1, 16), 1, dtype=torch.int32)
+    host = sampled.clone() if mirror == "correct" else torch.full_like(sampled, -2 if mirror == "omitted" else -1)
+    outputs = {"out": torch.tensor([[0.0, 1.0]]), "sampled_ids_out": sampled, "host_ids": host}
+    passed, _ = namespace["_compare_feedback_ids"](
+        host, sampled, actual_outputs=outputs, expected_outputs=outputs,
+    )
+    assert passed == (mirror == "correct")
+
+
+def test_default_feedback_validation_uploads_device_sentinels():
+    function = _function_def(_QWEN3_DIR / "decode_fwd.py", "_feedback_validation_host")
+    annotations = {arg.arg: ast.unparse(arg.annotation) for arg in function.args.args}
+    assert annotations["sampled_ids_out"] == annotations["host_ids"] == "pl.InOut[pl.Tensor]"
+
+
+@pytest.mark.parametrize("batch", [1, 16, 17])
+def test_logits_only_compile_contract(batch):
+    contract = get_contract("qwen3", "14b")
+    stage = contract.kernels["decode_logits"]
+    runtime = _runtime_config()
+    runtime.max_batch_size = batch
+    with torch.device("meta"):
+        values = stage.compile_args_builder(_tiny_model_config(), runtime)
+    assert len(values) == len(stage.args) == 24
+    assert "sampled_ids" not in [arg.name for arg in stage.args]
+    assert values[-2].shape[0] == values[-1].shape[0] == batch
+    assert [arg.name for arg in stage.args if arg.direction == "inout"] == ["k_cache", "v_cache"]
+    assert [(arg.name, arg.direction) for arg in stage.args[-2:]] == [("out", "out"), ("next_hidden", "out")]
+    assert len(contract.kernels["decode"].args) == 25
+    assert len(contract.kernels["decode_feedback"].args) == 26
+
+
+def test_logits_only_runtime_arguments_use_the_public_order(monkeypatch):
+    contract = get_contract("qwen3", "14b")
+    stage = contract.kernels["decode_logits"]
+    monkeypatch.setattr(sys.modules[contract.kernel_binder.__module__], "decode_logits", object())
+    weights = {name: object() for name in (
+        "decode_input_rms_weight", "decode_wq", "decode_wk", "decode_wv",
+        "decode_q_norm_weight", "decode_k_norm_weight", "decode_wo",
+        "decode_w_gate", "decode_w_up", "decode_w_down", "decode_post_rms_weight",
+    )}
+    inputs = SimpleNamespace(**{name: object() for name in ("seq_lens", "block_table", "slot_mapping", "token_ids", "logits")})
+    static = SimpleNamespace(
+        decode_weights=weights, rope_cos=object(), rope_sin=object(),
+        final_norm_weight=object(), padded_lm_head_weight=object(), padded_embed_weight=object(),
+    )
+    k_cache, v_cache, next_hidden = object(), object(), object()
+    args = stage.runtime_args_builder(inputs, static, k_cache=k_cache, v_cache=v_cache, next_hidden_buffer=next_hidden)
+    expected = {
+        **{name.removeprefix("decode_"): value for name, value in weights.items()},
+        "seq_lens": inputs.seq_lens, "block_table": inputs.block_table, "slot_mapping": inputs.slot_mapping,
+        "rope_cos": static.rope_cos, "rope_sin": static.rope_sin,
+        "final_norm_weight": static.final_norm_weight, "lm_head_weight": static.padded_lm_head_weight,
+        "embed_weight": static.padded_embed_weight, "sampled_ids_in": inputs.token_ids,
+        "k_cache": k_cache, "v_cache": v_cache, "out": inputs.logits, "next_hidden": next_hidden,
+    }
+    assert args == tuple(expected[arg.name] for arg in stage.args)
+
+
+def test_logits_binding_is_cleared_when_rebinding_ordinary_entries(monkeypatch):
+    contract = get_contract("qwen3", "14b")
+    module = sys.modules[contract.kernel_binder.__module__]
+    for name in ("prefill_fwd", "decode_fwd", "decode_logits", "greedy_sample_fwd", "decode_feedback_fwd"):
+        monkeypatch.setattr(module, name, getattr(module, name))
+    entry = object()
+    ordinary = dict(prefill_fwd=object(), decode_fwd=object(), greedy_sample_fwd=object())
+    contract.kernel_binder(**ordinary, decode_logits=entry)
+    assert module.decode_logits is entry
+    contract.kernel_binder(**ordinary)
+    assert module.decode_logits is None
+    with pytest.raises(ValueError, match="requires a decode_logits binding"):
+        contract.kernels["decode_logits"].runtime_args_builder(
+            None, None, k_cache=None, v_cache=None, next_hidden_buffer=None,
+        )

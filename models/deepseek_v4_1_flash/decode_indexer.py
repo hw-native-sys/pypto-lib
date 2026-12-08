@@ -53,8 +53,9 @@ SCORE_MERGE_CACHE = 16384
 
 
 from lightning_indexer import (
+    pack_projected_index_query,
     ATTENTION, POOL, LI_SOURCE, LI_INCLUDES, METADATA, _score_prepare,
-    idx_q_pypto, prepare_score_metadata, score_paged,
+    prepare_score_metadata, score_paged,
 )
 
 
@@ -72,9 +73,10 @@ def publish_index_rows(
     """Publish normalized and rotated MXFP4 index keys with one writer per page."""
     slot_capacity = pl.tensor.dim(slots, 0)
     slots_matrix = pl.reshape(slots, [1, slot_capacity])
-    row_groups = (num_tokens + 95) // 96
-    workers = pl.max(1, pl.min(pl.min(num_tokens, row_groups * 4), pl.system.available_cluster_count()))
-    cache_rows = pl.tensor.dim(cache, 0) * pl.tensor.dim(cache, 1)
+    row_groups = (num_tokens + INDEX_KEY_ROW_TILE - 1) // INDEX_KEY_ROW_TILE
+    workers = pl.max(1, pl.min(row_groups, pl.system.available_aiv_count()))
+    page_rows = pl.tensor.dim(cache, 1)
+    cache_rows = pl.tensor.dim(cache, 0) * page_rows
     cache_flat = pl.reshape(cache, [cache_rows, INDEX_DIM // 2])
     scale_flat = pl.reshape(scales, [cache_rows, _SCALE_COUNT])
     with pl.spmd(workers, name_hint="idx_k_norm_rope_publish"):
@@ -114,7 +116,7 @@ def publish_index_rows(
                 slot_i64 = pl.tile.read(slots_buffer, [0, slot_lane])
                 if slot_i64 >= 0:
                     slot = pl.cast(slot_i64, pl.INDEX)
-                    if (slot // 128) % workers == worker:
+                    if (slot // page_rows) % workers == worker:
                         targets[pending] = slot_i64
                         loaded_source = pl.tile.gather_row(
                             source_batch, source,
@@ -375,7 +377,7 @@ def copy_index_metadata(matrix: pl.Tensor):
 
 @pl.jit.inline(auto_scope=False)
 def score_metadata_range(metadata: pl.Tensor):
-    """Combine adjacent partitions when a device has fewer than 32 MIX clusters."""
+    """Map each block to its interval of the 32 score partitions."""
     worker = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
     first = worker * 32 // workers
@@ -1115,10 +1117,6 @@ def _score_short_cube(
     query_rows = pl.tensor.dim(query, 0) * INDEX_H
     packed_query = pl.tensor.view(query, [query_rows, INDEX_DIM // 2])
     query_scales = pl.tensor.view(query_scale, [query_rows, _SCALE_COUNT], layout=pl.MX_A_ND)
-    worker = pl.tile.get_block_idx()
-    if worker >= 32:
-        active = pl.cast(0, pl.INT32)
-        worker = pl.cast(31, pl.INDEX)
     run_begin, first_split, end_run, end_split = score_metadata_range(metadata)
     max_visible = pl.tensor.dim(table, 1) * page_rows
     request_count = pl.tensor.dim(table, 0)
@@ -1310,13 +1308,16 @@ def _score_short_cube(
             pl.cast(done + _REINDEX_AIV_LANE_EVENT_STRIDE, pl.INT32),
             pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC,
         )
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def _score_short_vector(
     weights: pl.Tensor, key_scale: pl.Tensor, table: pl.Tensor, request_ids: pl.Tensor,
-    lengths: pl.Tensor, metadata: pl.Tensor, scores: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr,
+    lengths: pl.Tensor, metadata: pl.Tensor, active: pl.Scalar[pl.INT32],
+    route: pl.Tensor,
+    scores: pl.Out[pl.Tensor],
+    route_mode: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     if route_mode != 0:
@@ -1424,6 +1425,7 @@ def _score_short_vector(
         first_split = pl.cast(0, pl.INDEX)
 
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return scores
 
 
@@ -1431,11 +1433,13 @@ def _score_short_vector(
 def _score_short_group(
     query: pl.Tensor, query_scale: pl.Tensor, weights: pl.Tensor, key: pl.Tensor, key_scale: pl.Tensor,
     table: pl.Tensor, request_ids: pl.Tensor, lengths: pl.Tensor, metadata: pl.Tensor,
-    scores: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr,
+    active: pl.Scalar[pl.INT32],
+    route: pl.Tensor,
+    scores: pl.Out[pl.Tensor],
+    route_mode: pl.constexpr,
 ):
     _score_short_cube(query, query_scale, key, key_scale, table, request_ids, lengths, metadata, active, route, route_mode, 3)
-    return _score_short_vector(weights, key_scale, table, request_ids, lengths, metadata, scores, active, route, route_mode)
+    return _score_short_vector(weights, key_scale, table, request_ids, lengths, metadata, active, route, scores, route_mode)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1500,14 +1504,17 @@ def _select_dense_in_mix(scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return output
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def _score_dense_vector(
     weights: pl.Tensor, key_scale: pl.Tensor, table: pl.Tensor, request_ids: pl.Tensor,
-    lengths: pl.Tensor, metadata: pl.Tensor, scores: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr, output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
+    lengths: pl.Tensor, metadata: pl.Tensor, active: pl.Scalar[pl.INT32],
+    route: pl.Tensor, route_mode: pl.constexpr,
+    scores: pl.Out[pl.Tensor],
+    output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     if route_mode != 0:
@@ -1521,14 +1528,10 @@ def _score_dense_vector(
     pl.system.set_intra_block(3, pipe=pl.PipeType.V)
     pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
     selector = pl.tile.get_block_idx() * 2 + lane
-    worker = pl.min(pl.tile.get_block_idx(), 31)
-    score_active = active
-    if pl.tile.get_block_idx() >= 32:
-        score_active = pl.cast(0, pl.INT32)
     run_begin, first_split, end_run, end_split = score_metadata_range(metadata)
     max_visible = pl.tensor.dim(table, 1) * page_rows
     request_count = pl.tensor.dim(table, 0)
-    while run_begin < score_active and run_begin <= end_run:
+    while run_begin < active and run_begin <= end_run:
         request = pl.read(request_ids, [run_begin])
         run_end = run_begin
         visible = pl.cast(0, pl.INDEX)
@@ -1623,19 +1626,20 @@ def _score_dense_vector(
     pl.system.cacheinvalid()
     pl.system.syncall(core_type=pl.KernelType.AIV)
     pl.system.cacheinvalid()
-    return _select_dense_in_mix(scores, lengths, table, request_ids, output, active, route, route_mode,
-                                selector)
+    _select_dense_in_mix(scores, lengths, table, request_ids, output, active, route, route_mode, selector)
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def _score_dense_group(
     query: pl.Tensor, query_scale: pl.Tensor, weights: pl.Tensor, key: pl.Tensor, key_scale: pl.Tensor,
     table: pl.Tensor, request_ids: pl.Tensor, lengths: pl.Tensor, metadata: pl.Tensor,
-    scores: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr, output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
+    active: pl.Scalar[pl.INT32],
+    route: pl.Tensor, route_mode: pl.constexpr,
+    scores: pl.Out[pl.Tensor],
+    output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
 ):
     _score_short_cube(query, query_scale, key, key_scale, table, request_ids, lengths, metadata, active, route, route_mode, 2)
-    return _score_dense_vector(weights, key_scale, table, request_ids, lengths, metadata, scores, active, route, route_mode, output)
+    _score_dense_vector(weights, key_scale, table, request_ids, lengths, metadata, active, route, route_mode, scores, output)
 
 
 _REINDEX_SHORT_TABLE_PAGES = 128
@@ -1876,9 +1880,11 @@ def plan_short_history(
 def _select_short_history(
     scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor, ids: pl.Tensor,
     pool_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32], pool_counts: pl.Tensor,
-    output: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]], active: pl.Scalar[pl.INT32],
+    active: pl.Scalar[pl.INT32],
     cache_pages: pl.Scalar[pl.INT32], kinds: pl.Tensor[[_KIND_ROWS, 16], pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr,
+    route: pl.Tensor,
+    output: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
+    route_mode: pl.constexpr,
 ):
     if route_mode != 0:
         if pl.read(route, [0, 0]) != route_mode:
@@ -1916,6 +1922,7 @@ def _select_short_history(
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return output
 
 
@@ -2291,6 +2298,7 @@ def _score_prefix_cube_body(
             pl.cast(done + _REINDEX_AIV_LANE_EVENT_STRIDE, pl.INT32),
             pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC,
         )
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -2527,14 +2535,17 @@ def _score_prefix_vector_body(
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
     for stage in pl.range(2):
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2 + stage, core_type=pl.KernelType.AIV)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return scores
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def _score_prefix_vector(
     weights: pl.Tensor, key_scale: pl.Tensor, table: pl.Tensor, request_ids: pl.Tensor,
-    lengths: pl.Tensor, metadata: pl.Tensor, scores: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr, page_rows: pl.Scalar[pl.INDEX],
+    lengths: pl.Tensor, metadata: pl.Tensor, active: pl.Scalar[pl.INT32],
+    route: pl.Tensor,
+    scores: pl.Out[pl.Tensor],
+    route_mode: pl.constexpr, page_rows: pl.Scalar[pl.INDEX],
     emit_score_bits: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
@@ -2548,13 +2559,15 @@ def _score_prefix_vector(
 def _score_prefix_group(
     query: pl.Tensor, query_scale: pl.Tensor, weights: pl.Tensor, key: pl.Tensor, key_scale: pl.Tensor,
     table: pl.Tensor, request_ids: pl.Tensor, lengths: pl.Tensor, metadata: pl.Tensor,
-    scores: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr, page_rows: pl.Scalar[pl.INDEX],
+    active: pl.Scalar[pl.INT32],
+    route: pl.Tensor,
+    scores: pl.Out[pl.Tensor],
+    route_mode: pl.constexpr, page_rows: pl.Scalar[pl.INDEX],
     emit_score_bits: pl.constexpr,
 ):
     _score_prefix_cube(query, query_scale, key, table, request_ids, lengths, metadata, active, route, route_mode,
                 page_rows)
-    return _score_prefix_vector(weights, key_scale, table, request_ids, lengths, metadata, scores, active, route, route_mode,
+    return _score_prefix_vector(weights, key_scale, table, request_ids, lengths, metadata, active, route, scores, route_mode,
                          page_rows, emit_score_bits)
 
 
@@ -2567,10 +2580,11 @@ _VIRTUAL_TABLE_COLS=144
 @pl.jit.incore(level=pl.Level.AIV)
 def _prepare_virtual(
     table: pl.Tensor, lengths: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    route: pl.Tensor,
     new_table: pl.Out[pl.Tensor[[T_DYN, _VIRTUAL_TABLE_COLS], pl.INT32]],
     new_lengths: pl.Out[pl.Tensor[[T_DYN], pl.INT32]],
-    active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr,
+    route_mode: pl.constexpr,
 ):
     worker=pl.tile.get_block_idx()
     requests=pl.tensor.dim(table,0)
@@ -2617,6 +2631,7 @@ def _prepare_virtual(
         out=pl.store(pl.tile.slice(pl.reshape(translated,[1,16]),[1,16],[0,0],valid_shape=[1,count]),[0,row],out)
         pl.system.set_flag(pl.PipeType.MTE3,pl.PipeType.MTE2,1)
         pl.system.wait_flag(pl.PipeType.MTE3,pl.PipeType.MTE2,1)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return new_table,new_lengths
 
 
@@ -2701,13 +2716,16 @@ def _select_compact_prefix_body(scores: pl.Tensor, lengths: pl.Tensor, table: pl
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return output
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def _select_compact_prefix(scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor, ids: pl.Tensor,
-                  output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]], active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr,
+                  active: pl.Scalar[pl.INT32],
+    route: pl.Tensor,
+                  output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
+                  route_mode: pl.constexpr,
 ):
     return _select_compact_prefix_body(scores, lengths, table, ids, output, active, route, route_mode)
 
@@ -2810,8 +2828,10 @@ def _gather_half(
 
 @pl.jit.incore(level=pl.Level.AIV)
 def _plan_panels(counts: pl.Tensor, pools: pl.Tensor, ids: pl.Tensor, table: pl.Tensor,
-                 ranges: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr,
+                 active: pl.Scalar[pl.INT32],
+    route: pl.Tensor,
+                 ranges: pl.Out[pl.Tensor],
+                 route_mode: pl.constexpr,
 ):
     if route_mode != 0:
         if pl.read(route, [0, 0]) != route_mode:
@@ -2855,10 +2875,10 @@ def _plan_panels(counts: pl.Tensor, pools: pl.Tensor, ids: pl.Tensor, table: pl.
 
 @pl.jit.incore(level=pl.Level.AIC)
 def _matrix(
-    query: pl.Tensor, query_scale: pl.Tensor, pool_counts: pl.Tensor,
-    ids: pl.Tensor, table: pl.Tensor, pool_ids: pl.Tensor,
-    ring_keys: pl.Tensor, ring_scales: pl.Tensor, ranges: pl.Tensor, active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr,
+    query: pl.Tensor, query_scale: pl.Tensor, table: pl.Tensor, ids: pl.Tensor,
+    pool_ids: pl.Tensor, pool_counts: pl.Tensor,
+    ranges: pl.Tensor, active: pl.Scalar[pl.INT32], route: pl.Tensor, route_mode: pl.constexpr,
+    ring_keys: pl.Tensor, ring_scales: pl.Tensor,
 ):
     if route_mode != 0:
         if pl.read(route, [0, 0]) != route_mode:
@@ -2958,6 +2978,7 @@ def _matrix(
             for cube_slot in pl.range(2):
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 2 + cube_slot)
                 pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 2 + cube_slot)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
 
 
 _PLAN_WIDTH = 2 * CANDIDATE_TOPK_BLOCKS
@@ -2966,8 +2987,10 @@ _PLAN_WIDTH = 2 * CANDIDATE_TOPK_BLOCKS
 @pl.jit.incore(level=pl.Level.AIV)
 def _plan_gather_addresses(
     keys: pl.Tensor, table: pl.Tensor, ids: pl.Tensor, lengths: pl.Tensor, pools: pl.Tensor,
-    counts: pl.Tensor, placement: pl.Out[pl.Tensor],
-    active: pl.Scalar[pl.INT32], route: pl.Tensor, route_mode: pl.constexpr,
+    counts: pl.Tensor,
+    active: pl.Scalar[pl.INT32], route: pl.Tensor,
+    placement: pl.Out[pl.Tensor],
+    route_mode: pl.constexpr,
 ):
     if route_mode != 0:
         if pl.read(route, [0, 0]) != route_mode:
@@ -3007,6 +3030,7 @@ def _plan_gather_addresses(
             placement = pl.store(lengths_row, [token, CANDIDATE_TOPK_BLOCKS], placement)
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return placement
 
 
@@ -3171,10 +3195,11 @@ def _select_packed_in_mix(
 def _preplanned_vector(
     weights: pl.Tensor, key: pl.Tensor, key_scale: pl.Tensor, table: pl.Tensor,
     ids: pl.Tensor, lengths: pl.Tensor, pool_ids: pl.Tensor, pool_counts: pl.Tensor,
-    rank_keys: pl.Out[pl.Tensor],
     placement: pl.Tensor,
-    ring_keys: pl.Tensor, ring_scales: pl.Tensor, ranges: pl.Tensor, active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr, output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
+    ranges: pl.Tensor, active: pl.Scalar[pl.INT32], route: pl.Tensor, route_mode: pl.constexpr,
+    ring_keys: pl.Tensor, ring_scales: pl.Tensor,
+    rank_keys: pl.Out[pl.Tensor],
+    output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
     generic_layout: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
@@ -3278,23 +3303,28 @@ def _preplanned_vector(
     pl.system.cacheinvalid()
     pl.system.syncall(core_type=pl.KernelType.AIV)
     pl.system.cacheinvalid()
-    return _select_packed_in_mix(rank_keys, placement, pool_counts, pool_ids, table, ids, output,
-                                  active, route, route_mode, selector)
+    output = _select_packed_in_mix(
+        rank_keys, placement, pool_counts, pool_ids, table, ids, output, active, route, route_mode, selector,
+    )
+    return rank_keys, output
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def _preplanned_score_group(
     query: pl.Tensor, query_scale: pl.Tensor, weights: pl.Tensor, key: pl.Tensor, key_scale: pl.Tensor,
     table: pl.Tensor, ids: pl.Tensor, lengths: pl.Tensor, pool_ids: pl.Tensor, pool_counts: pl.Tensor,
-    rank_keys: pl.Out[pl.Tensor],
     placement: pl.Tensor,
-    ring_keys: pl.Tensor, ring_scales: pl.Tensor, ranges: pl.Tensor, active: pl.Scalar[pl.INT32],
-    route: pl.Tensor, route_mode: pl.constexpr, output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
+    ranges: pl.Tensor, active: pl.Scalar[pl.INT32], route: pl.Tensor, route_mode: pl.constexpr,
+    ring_keys: pl.Tensor, ring_scales: pl.Tensor,
+    rank_keys: pl.Out[pl.Tensor],
+    output: pl.Out[pl.Tensor[[T_DYN, 512], pl.INT32]],
     generic_layout: pl.constexpr,
 ):
-    _matrix(query, query_scale, pool_counts, ids, table, pool_ids, ring_keys, ring_scales, ranges, active, route, route_mode)
-    return _preplanned_vector(weights, key, key_scale, table, ids, lengths, pool_ids, pool_counts,
-                   rank_keys, placement, ring_keys, ring_scales, ranges, active, route, route_mode, output, generic_layout)
+    _matrix(query, query_scale, table, ids, pool_ids, pool_counts, ranges, active, route, route_mode, ring_keys, ring_scales)
+    return _preplanned_vector(
+        weights, key, key_scale, table, ids, lengths, pool_ids, pool_counts,
+        placement, ranges, active, route, route_mode, ring_keys, ring_scales, rank_keys, output, generic_layout,
+    )
 
 
 # Reindex dispatch
@@ -3355,17 +3385,19 @@ def _score_short_routes(
     workers = pl.min(32, pl.system.available_cluster_count())
     if active > 1:
         dense_scores = pl.create_tensor([tokens, width], dtype=pl.UINT16)
-        with pl.spmd(workers, name_hint="dense_score_and_topk", sync_start=True,
+        with pl.spmd(pl.system.available_cluster_count(), name_hint="dense_score_and_topk", sync_start=True,
                      deps=[route_ready]):
-            dense_output = _score_dense_group(query, query_scale, weights, keys, scales, table, ids, lengths, metadata,
-                                              dense_scores, active, route, 1, dense_target)
+            _score_dense_group(
+                query, query_scale, weights, keys, scales, table, ids, lengths, metadata,
+                active, route, 1, dense_scores, dense_target,
+            )
     short_scores = pl.create_tensor([tokens, width], dtype=pl.UINT16)
     with pl.spmd(workers, name_hint="short_score", sync_start=True, deps=[route_ready]) as scored:
         ranks = _score_short_group(query, query_scale, weights, keys, scales, table, ids, lengths, metadata,
-                                   short_scores, active, route, 2)
+                                   active, route, short_scores, 2)
     cache_pages = pl.cast(pl.tensor.dim(keys, 0), pl.INT32)
     with pl.spmd(64, name_hint="short_topk", deps=[route_ready, scored]):
-        selected = _select_short_history(ranks, lengths, table, ids, pool_ids, counts, short_target, active, cache_pages, kinds, route, 2)
+        selected = _select_short_history(ranks, lengths, table, ids, pool_ids, counts, active, cache_pages, kinds, route, short_target, 2)
     return selected
 
 
@@ -3382,7 +3414,7 @@ def _score_long_routes(
     virtual_table = pl.create_tensor([tokens, _VIRTUAL_TABLE_COLS], dtype=pl.INT32)
     virtual_lengths = pl.create_tensor([tokens], dtype=pl.INT32)
     with pl.spmd(64, name_hint="map_prefix_and_latest", deps=[route_ready]) as virtual_ready:
-        prepared_table, prepared_lengths = _prepare_virtual(table, lengths, virtual_table, virtual_lengths, active, route, 3)
+        prepared_table, prepared_lengths = _prepare_virtual(table, lengths, active, route, virtual_table, virtual_lengths, 3)
     metadata = pl.create_tensor([33, 2], dtype=pl.INT32)
     active_rows = pl.cast(active, pl.INT64)
     with pl.spmd(1, name_hint="prefix_score_metadata", deps=[route_ready, virtual_ready]) as prefix_meta_ready:
@@ -3394,24 +3426,26 @@ def _score_long_routes(
     workers = pl.min(32, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="prefix_score", sync_start=True, deps=[route_ready, prefix_meta_ready]) as prefix_scored:
         prefix_ranks = _score_prefix_group(query, query_scale, weights, key_rows, scale_rows, prepared_table, ids,
-                                          prepared_lengths, prefix_meta, prefix_scores, active, route, 3, 128, False)
+                                          prepared_lengths, prefix_meta, active, route, prefix_scores, 3, 128, False)
     with pl.spmd(64, name_hint="prefix_topk", deps=[route_ready, prefix_scored]):
-        prefix_output = _select_compact_prefix(prefix_ranks, prepared_lengths, prepared_table, ids, prefix_target, active, route, 3)
+        prefix_output = _select_compact_prefix(prefix_ranks, prepared_lengths, prepared_table, ids, active, route, prefix_target, 3)
 
     placement = pl.create_tensor([tokens, _PLAN_WIDTH], dtype=pl.INT32)
     with pl.spmd(64, name_hint="plan_gather_addresses", deps=[route_ready]) as gather_ready:
-        mapping = _plan_gather_addresses(keys, table, ids, lengths, pool_ids, counts, placement, active, route, 4)
+        mapping = _plan_gather_addresses(keys, table, ids, lengths, pool_ids, counts, active, route, placement, 4)
     ranges = pl.create_tensor([32, 32], dtype=pl.INT32)
     with pl.spmd(workers, name_hint="plan_sparse_panels", deps=[route_ready]) as ranges_ready:
-        panels = _plan_panels(counts, pool_ids, ids, table, ranges, active, route, 4)
+        panels = _plan_panels(counts, pool_ids, ids, table, active, route, ranges, 4)
     ring_keys = pl.create_tensor([32 * 2 * _REINDEX_PANEL_BLOCKS, 512], dtype=pl.UINT8)
     ring_scales = pl.create_tensor([32 * 2 * _REINDEX_PANEL_BLOCKS, 32], dtype=pl.FP8E8M0)
     ranks = pl.create_tensor([tokens, _REINDEX_POOL_ROWS], dtype=pl.UINT16)
-    with pl.spmd(workers, name_hint="sparse_gather_score_topk", sync_start=True,
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="sparse_gather_score_topk", sync_start=True,
                  deps=[route_ready, gather_ready, ranges_ready]):
-        selected = _preplanned_score_group(query, query_scale, weights, keys, scales, table, ids, lengths,
-                                           pool_ids, counts, ranks, mapping, ring_keys, ring_scales, panels,
-                                           active, route, 4, packed_target, False)
+        _ranks, selected = _preplanned_score_group(
+            query, query_scale, weights, keys, scales, table, ids, lengths,
+            pool_ids, counts, mapping, panels, active, route, 4,
+            ring_keys, ring_scales, ranks, packed_target, False,
+        )
     return selected
 
 
@@ -3436,15 +3470,17 @@ def _score_generic_layout(
     route = pl.create_tensor([1, 16], dtype=pl.INT32)
     workers = pl.min(32, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="plan_reindex_layout_panels") as ranges_ready:
-        panels = _plan_panels(counts, pool_ids, ids, table, ranges, active, route, 0)
+        panels = _plan_panels(counts, pool_ids, ids, table, active, route, ranges, 0)
     ring_keys = pl.create_tensor([32 * 2 * _REINDEX_PANEL_BLOCKS, 512], dtype=pl.UINT8)
     ring_scales = pl.create_tensor([32 * 2 * _REINDEX_PANEL_BLOCKS, 32], dtype=pl.FP8E8M0)
     ranks = pl.create_tensor([tokens, _REINDEX_POOL_ROWS], dtype=pl.UINT16)
-    with pl.spmd(workers, name_hint="reindex_layout_score_topk", sync_start=True,
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="reindex_layout_score_topk", sync_start=True,
                  deps=[gather_ready, ranges_ready]):
-        _preplanned_score_group(query, query_scale, weights, packed_keys, packed_scales, table, ids, lengths,
-                                pool_ids, counts, ranks, mapping, ring_keys, ring_scales, panels,
-                                active, route, 0, target, True)
+        _preplanned_score_group(
+            query, query_scale, weights, packed_keys, packed_scales, table, ids, lengths,
+            pool_ids, counts, mapping, panels, active, route, 0,
+            ring_keys, ring_scales, ranks, target, True,
+        )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -4773,7 +4809,7 @@ def _score_wide_reindex(
     workers = pl.min(32, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="score_wide_reindex", sync_start=True) as scored:
         logical = _score_prefix_group(query, query_scale, weights, packed_keys, packed_scales, safe_pages, ids, visible_rows,
-                                       metadata, ranks, active, route, 0, page_rows, True)
+                                       metadata, active, route, ranks, 0, page_rows, True)
     # Scalar stores from adjacent tokens must own different cache lines.
     width = (capacity + 31) // 32 * 32 * CANDIDATE_BLOCK_SIZE
     scores = pl.create_tensor([tokens, width], dtype=pl.UINT16)
@@ -4885,33 +4921,12 @@ def project_index_weights(
 
 
 @pl.jit.inline(auto_scope=False)
-def c1a_index(
-    x: pl.Tensor[[T_DYN, D], pl.BF16],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[
-        [Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN
-    ],
-    index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
-    cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    num_tokens: pl.Scalar[pl.INT32],
-    projection_payload: pl.Tensor,
-    projection_scale_backing: pl.Tensor,
-) -> tuple[
-    pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
-    pl.Tensor[[T_DYN, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], pl.FP8E8M0],
-    pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
-]:
-    tokens = pl.tensor.dim(x, 0)
-    query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
-    query_scale = pl.create_tensor([tokens, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], dtype=pl.FP8E8M0)
-    idx_q_pypto(
-        projection_payload, index_wq_b, projection_scale_backing, index_wq_b_scale,
-        cos, sin, query, query_scale,
-        num_tokens, pl.system.task_invalid(),
-        worker_limit=INDEX_H // 2, route=projection_payload, guarded=False,
-    )
-    weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
+def c1a_index_projected(
+    x: pl.Tensor, projected: pl.Tensor, index_weights_proj: pl.Tensor,
+    cos: pl.Tensor, sin: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    query: pl.Out[pl.Tensor], query_scale: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+):
+    pack_projected_index_query(projected, cos, sin, query, query_scale, num_tokens)
     project_index_weights(x, index_weights_proj, weights, num_tokens)
     return query, query_scale, weights
 
@@ -4935,9 +4950,9 @@ def project_index_key(
 def _deepseek_select(
     scores: pl.Tensor,
     lengths: pl.Tensor,
-    indices: pl.Out[pl.Tensor],
     table: pl.Tensor,
     request_ids: pl.Tensor,
+    indices: pl.Out[pl.Tensor],
     mode: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT64],
     sorted_index: pl.Scalar[pl.INT64],
@@ -4972,7 +4987,7 @@ def deepseek_select_attention(
     native_sorted = pl.cast(sorted_index, pl.INT64)
     with pl.spmd(64, name_hint="qli_deepseek_attention_select"):
         _deepseek_select(
-            scores, lengths, physical, table, request_ids,
+            scores, lengths, table, request_ids, physical,
             ATTENTION, active, native_sorted, page_rows,
         )
 
@@ -5119,17 +5134,12 @@ def select_qli(
 
 @pl.jit.inline(auto_scope=False)
 def decode_c2a_indexer(
-    x: pl.Tensor[[T_DYN, D], pl.BF16],
-    projection_payload: pl.Tensor,
-    projection_scales: pl.Tensor,
+    query: pl.Tensor,
+    query_scale: pl.Tensor,
+    raw_weights: pl.Tensor,
     latent: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
@@ -5149,13 +5159,6 @@ def decode_c2a_indexer(
     publish_index_rows(
         projected_key, index_norm_weight, compressed_rope_cos, compressed_rope_sin, compressed_slots,
         index_cache, index_cache_scale, num_tokens,
-    )
-    query, query_scale, raw_weights = c1a_index(
-        x,
-        index_wq_b, index_wq_b_scale, index_weights_proj,
-        rope_cos, rope_sin,
-        num_tokens,
-        projection_payload, projection_scales,
     )
     _select_qli_attention(
         query, query_scale, raw_weights, index_cache, index_cache_scale,
@@ -5181,7 +5184,7 @@ def qli_validation(
     num_tokens: pl.Scalar[pl.INT32],
     candidates: pl.constexpr,
     sorted_index: pl.constexpr,
-):
+) -> None:
     query.bind_dynamic(0, T_DYN)
     key.bind_dynamic(0, INDEX_BLOCKS_DYN)
     key.bind_dynamic(1, CACHE_ROWS_DYN)
@@ -5193,7 +5196,6 @@ def qli_validation(
         query, query_scale, raw_weights, key, key_scale, table, request_ids, lengths, metadata,
         physical, pool_ids, pool_counts, num_tokens, candidates, sorted_index,
     )
-    return physical
 
 
 import numpy as np
@@ -5361,7 +5363,14 @@ def mapped_fp4_cache_compare(
                 changes = low_changed | high_changed
             count = int(torch.count_nonzero(changes))
             if count:
-                return False, f"{pool_name}: E2M1 sign changed in {count} byte(s)"
+                positions = sign_changed.nonzero()[changes != 0][:4]
+                examples = []
+                for position in positions.tolist():
+                    coordinate = tuple(position)
+                    actual_byte = int(a[coordinate])
+                    expected_byte = int(e[coordinate])
+                    examples.append(f"{coordinate} actual=0x{actual_byte:02x} golden=0x{expected_byte:02x}")
+                return False, f"{pool_name}: E2M1 sign changed in {count} byte(s): " + "; ".join(examples)
         low_distance = ((a & 7) - (e & 7)).abs()
         high_distance = (((a >> 4) & 7) - ((e >> 4) & 7)).abs()
         invalid = (low_distance > 1) | (high_distance > 1)
@@ -5429,7 +5438,7 @@ def _golden_paged_index_scores(query, weights, keys, table, request_ids, lengths
     return scores, physical
 
 
-def golden_c1a_index_scores(a, qr, index_payload, index_scale):
+def golden_c1a_index_scores(a, qr, index_payload, index_scale, *, qa_scale_alg=0):
     """Rebuild the per-token index scores and the physical row behind every logical column."""
     from qkv_proj_rope import golden_rope_interleave as rope_interleave
     from quant import dequantize_mxfp4_cache, unpack_bf16_nz, unpack_fp8_nz
@@ -5438,8 +5447,10 @@ def golden_c1a_index_scores(a, qr, index_payload, index_scale):
     lengths = a["compressed_lens"]
     heads = a["index_weights_proj"].shape[-1]
     iq = golden_mxfp8_linear_grouped_sum(
-        qr, unpack_fp8_nz(a["index_wq_b"]), a["index_wq_b_scale"], output_dtype=torch.float32,
+        qr, unpack_fp8_nz(a["index_wq_b"]), a["index_wq_b_scale"],
+        output_dtype=torch.bfloat16 if qa_scale_alg else torch.float32, scale_alg=qa_scale_alg,
     )
+    iq = iq.float()
     if iq.shape[-1] % heads:
         raise RuntimeError(f"index query width {iq.shape[-1]} is not divisible by {heads} heads")
     dim = iq.shape[-1] // heads
@@ -5490,7 +5501,7 @@ def golden_c1a_index_topk(scores, physical, lengths, pool_block_counts=None):
     return topk
 
 
-def golden_c2a_index(t, qr, index_cache, index_cache_scale):
+def golden_c2a_index(t, qr, index_cache, index_cache_scale, *, qa_scale_alg=0):
     """Score and select C2A paged history with BF16 head reduction."""
     from quant import unpack_bf16_nz, unpack_fp8_nz
 
@@ -5500,8 +5511,10 @@ def golden_c2a_index(t, qr, index_cache, index_cache_scale):
     index_values = dequantize_mxfp4_cache(index_cache, index_cache_scale, INDEX_CACHE_GROUP, "e8m0").flatten(0, -2)
     # Keep the index-query projection and RoPE in FP32.
     index_q = golden_mxfp8_linear_grouped_sum(
-        qr, unpack_fp8_nz(t["index_wq_b"]), t["index_wq_b_scale"], output_dtype=torch.float32,
+        qr, unpack_fp8_nz(t["index_wq_b"]), t["index_wq_b_scale"],
+        output_dtype=torch.bfloat16 if qa_scale_alg else torch.float32, scale_alg=qa_scale_alg,
     )
+    index_q = index_q.float()
     index_q = index_q.unflatten(-1, (index_heads, index_dim))
     index_q = golden_rope_tail(index_q, t["rope_cos"], t["rope_sin"])
     index_q = golden_index_query_fp4(index_q)
@@ -5519,7 +5532,6 @@ def golden_c2a_index(t, qr, index_cache, index_cache_scale):
 
 
 __all__ = [
-    "c1a_index",
     "decode_c2a_indexer",
     "prepare_score_metadata",
     "select_qli",

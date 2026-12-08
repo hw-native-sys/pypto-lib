@@ -261,7 +261,7 @@ jobs:
           build-namespace: ${{ matrix.platform }}-ci
           pip-cache-name: pip-${{ matrix.platform }}
           toolchain: bundle
-          torch-version: 'torch==2.10.0'
+          torch-version: ${{ matrix.platform == 'a5' && 'torch==2.14.1+cpu' || 'torch==2.10.0' }}
 
       - name: Run device tests
         uses: ./.github/actions/run-device-tests
@@ -342,7 +342,7 @@ jobs:
           ref: 367b8e62da799870a7476ce34f5f7658589a8aad
           path: qwen-vllm-ascend
           persist-credentials: false
-      - name: Build Lib decode artifacts and guard native prefill in four Kernel cases
+      - name: Build Lib decode artifacts and guard native prefill in eight Kernel cases
         working-directory: checkout-vllm
         shell: bash
         run: |
@@ -393,6 +393,7 @@ jobs:
           (
             source "$output/venv/bin/activate"
             source "$scripts/python_env.sh"
+            python "$scripts/validate_adapter.py"
             python "$scripts/compile_decode.py" \
               --model "$PYPTO_QWEN3_MODEL_DIR" --output "$output"
           ) |& tee "$output/compile.log"

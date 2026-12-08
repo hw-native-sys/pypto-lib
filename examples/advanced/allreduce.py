@@ -26,9 +26,9 @@ N_RANKS = 2  # this example runs P=2 only; the window shapes need it statically
 @pl.jit.incore
 def reduce_step(
     inp: pl.Tensor[[1, SIZE], pl.FP32],
-    out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     my_rank: pl.Scalar[pl.INT32],
 ):
     """Mesh all-reduce on window-bound ``data`` / ``signal``."""
@@ -70,13 +70,13 @@ def reduce_step(
 @pl.jit
 def allreduce(
     inp: pl.Tensor[[1, SIZE], pl.FP32],
-    out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     my_rank: pl.Scalar[pl.INT32],
 ):
     """Per-device orchestration wrapper around ``reduce_step``."""
-    return reduce_step(inp, out, data, signal, my_rank)
+    return reduce_step(inp, data, signal, out, my_rank)
 
 
 @pl.jit.host
@@ -91,7 +91,7 @@ def l3_allreduce(
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        allreduce(inputs[r], outputs[r], data, signal, r, device=r)
+        allreduce(inputs[r], data, signal, outputs[r], r, device=r)
 
 
 def build_tensor_specs():

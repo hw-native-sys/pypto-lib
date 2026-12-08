@@ -1,212 +1,75 @@
 # DeepSeek V4.1 Flash
 
-This directory documents the Ascend A5 implementation in
-[`models/deepseek_v4_1_flash/`](../../../models/deepseek_v4_1_flash/config.py).
-It includes the text backbone, prefill and decode forwards, DSpark speculative
-decoding, and a separately callable vision encoder. Operator entries provide
-Torch references and standalone validation; forward entries compose those same
-operators.
+DeepSeek V4.1 Flash on Ascend A5 combines a mixture-of-experts text backbone,
+sparse attention, and multi-stream hyper-connections. This implementation also
+includes Engram embeddings, DSpark speculative decoding, and a standalone
+vision encoder.
 
-## Development priorities
+## Text backbone
 
-| Field | Current priority |
+| Component | Configuration |
 | --- | --- |
-| Performance target | 72-token decode and 1,024-token standalone prefill attention (DP1/CP1), using full attention weights. Apply optimizations to the shared implementation across all attention layers and adapt all affected callers. |
-| Deferred performance work | Performance tuning for other token counts and prefill parallel configurations remains secondary to these targets; correctness and the shared fused output projection / HC-post implementation remain required. |
-| Compatibility requirements | Preserve correctness and interface contracts for already supported paths, including other token counts and DP/CP configurations. Update affected callers to use revised shared implementations. The optimized C++ routed FFN requires A5 device execution; simulation requests fail explicitly rather than selecting a different numerical implementation. |
-
-## Model configuration
-
-[`config.py`](../../../models/deepseek_v4_1_flash/config.py) owns the model
-preset, layer schedule, and parallel configuration. The tensor specs in each
-operator define its executable storage and layout contracts.
-
-| Property | Configuration |
-| --- | --- |
-| Text backbone | 40 layers, hidden width 5,120, vocabulary 129,280 |
+| Transformer | 40 layers, hidden width 5,120, vocabulary 129,280 |
 | Attention | 64 heads, head width 512, rotary width 64, sliding window 128 |
-| Projections | Query LoRA rank 1,280; output LoRA rank 1,024 in 8 groups |
-| MoE | 384 routed experts, top-6 routing, one shared expert; intermediate width 2,304 |
-| Hyper-connections | 4 streams; persistent hidden state is FP32 |
-| Context ceiling | 1,048,576 positions, with 128-token cache pages |
-| Engram | At layers 1 and 14, prefill and decode use hash IDs to fetch FP8 embedding rows and their E8M0 scales from the owning rank's host-memory shards, then dequantize the rows on device. |
-| DSpark | 5 speculative tokens plus one verification row per request. The per-rank decode capacity is 12 requests, or 72 local verification rows. |
+| Projections | Query LoRA rank 1,280, output LoRA rank 1,024 in 8 groups |
+| MoE | 384 routed experts, top-6 routing, and one shared expert |
+| Hyper-connections | Four residual streams, with BF16 lazy residuals and FP32 mixes |
+| Context ceiling | 1,048,576 positions |
 
-Quantized projection paths use MXFP8 weights and activations; routed expert
-weights use packed MXFP4. Scale tensors use the owning operator's MX layout.
-Norms, residual mixing, cache payloads, and unquantized weights retain their
-specified BF16 or FP32 types. Checkpoint metadata alone does not describe every
-runtime tensor's dtype.
+Each layer runs attention followed by MoE. Hyper-connections mix the residual
+streams around both sublayers. The forward starts with HC pre and ends with
+HC post. MegaMHC fuses adjacent HC post and HC pre operations where they can
+run together. Engram adds embeddings
+from hashed token IDs at layers 1 and 14. The model preset and layer schedule
+are defined in [`config.py`](../../../models/deepseek_v4_1_flash/config.py).
 
 ## Attention schedule and cache ownership
 
-Layer numbers below are zero-based. All attention stages include the sliding
-window; C1A and C2A also attend to selected compressed-cache entries.
+Every layer reads the sliding window. C2A and C1A also attend to selected entries
+from shared compressed KV caches. Layer numbers are zero-based.
 
-| Layers | Family | Cache and selection behavior |
+| Layers | Attention | Compressed cache behavior |
 | --- | --- | --- |
-| 0–1 | SWA | Sliding-window attention |
-| 2–19 | C2A, ratio 2 | Full paths at 2, 8, and 14; intervening layers reuse their source's cache and selection |
-| 20–39 | C1A, ratio 1 | Full path at 20; reindex at 24, 28, 32, and 36; other layers reuse |
+| 0–1 | SWA | Sliding window only |
+| 2–19 | C2A | Layers 2, 8, and 14 publish compressed KV and select entries. Other layers reuse both. |
+| 20–39 | C1A | Layer 20 publishes compressed KV and selects entries. Layers 24, 28, 32, and 36 recompute the selection. Other layers reuse it. |
 
-A **full** path projects and publishes KV, updates compression and index state,
-and selects entries for attention. **Reindex** reuses the source KV cache and
-computes a new selection. **Reuse** consumes existing KV and selection state.
-The source-layer tables in `config.py` determine ownership; these are different
-roles in one forward, rather than interchangeable execution options. C2A reuse
-uses the shared C1A reuse kernels with ratio-2 metadata.
+Projection weights use MXFP8 and routed expert weights use MXFP4. Sliding-window
+KV uses FP8 and compressed KV uses FP4.
 
-## Execution structure
+The shared [output projection](../../../models/deepseek_v4_1_flash/o_proj.py)
+consumes the attention payload and paired scales directly and writes the plain
+BF16 `attention_output` that MegaMHC consumes. Store O-A and O-B weights as
+contiguous E4M3 `[8, 1024, 4096]` and `[5120, 8192]` tensors, respectively.
+Their scales are contiguous INT16 pairs in `[8, 64, 1024]` and `[128, 5120]`
+order, with the lower K group in the low byte.
 
-Prefill composes embedding and metadata preparation, the configured attention/MoE
-layer schedule, HC collapse, RMSNorm, and vocabulary projection, and samples the
-last query row per request. The reusable `decode_fwd` and its L3 entry
-run only the backbone, retaining final HC state and DSpark target taps. DSpark
-composes the output head and sampling after that backbone. `lm_head` writes
-FP32 logits in place; the prefill rows (both the forward tail and the resident
-generation head) sample through `sample` (`sample.py`). DSpark uses
-device-side rejection sampling for target verification. Engram contributes at its configured
-layers. A layer follows this structure:
+## Prefill and decode
 
-```text
-HC state → HC pre-mix / attention norm → Q/KV projection and RoPE
-         → cache publication / compression / selection as required
-         → sparse attention → output projection + HC post
-         → HC pre-mix / router → shared and routed experts → combine / HC post
-```
+[Prefill](../../../models/deepseek_v4_1_flash/prefill_fwd.py) builds the KV caches
+from prompt tokens. [Decode](../../../models/deepseek_v4_1_flash/decode_fwd.py)
+advances the backbone using each request's existing cache. Prefill can split
+attention work across context-parallel ranks. MoE distributes experts across
+ranks in both phases, and the vocabulary projection can be sharded independently.
 
-HC-post retains its completed residual state in FP32 for the next HC-pre.
-HC collapse rounds its FP32 sum to BF16 before RMSNorm and quantized
-projections. HC coefficients and residual mixing remain FP32.
+[DSpark](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) uses a draft
+model to propose three tokens. The target model verifies the draft and applies
+rejection sampling.
 
-The output projection uses the fused O-B + HC-post implementation in
-[`o_proj.py`](../../../models/deepseek_v4_1_flash/o_proj.py).
-Attention entries own chunk scheduling and dependencies around that shared
-implementation. MoE dispatches local token rows to EP expert owners and combines
-the results back into the local HC state.
+### Engram storage
 
-DSpark K=5 uses rejection sampling. Callers retain the INT32
-`state_meta` tensor with `REJECTION_STATE_META_WIDTH` columns per request
-slot across bootstrap and decode. The state includes five full-vocabulary
-FP32 proposal distributions. The first draft block uses the same proposal
-sampler as subsequent decode iterations.
+`--engram-lookup host|device` selects Host or NPU memory for Engram tables.
+Host is the default. `--engram-storage` is an alias. The projection uses
+the table's original MXFP8 values and scales. Pack weights with
+`engram.pack_engram_projection` before upload.
 
-## Parallel configuration
-
-| Component | Contract |
-| --- | --- |
-| Attention weights | Full weights on every rank; no attention TP |
-| Prefill CP | `--cp 1/2/4/8`; CP1 uses local attention, CP>1 uses head-tail query placement and KV publication across peers |
-| MoE EP | `--ep 2/4/8`; EP1 is unsupported |
-| Prefill DP | `DP_SIZE = EP_SIZE // CP_SIZE`; CP must divide EP |
-| Decode attention | CP1. Each rank owns its requests, KV caches, and compressor state |
-| Decode MoE | Dispatch across the EP group and return results to the originating rank |
-| LM-head TP | `--lm-head-tp 1/2/4/8` partitions the vocabulary projection independently of attention. The forward requires `EP_SIZE % LM_HEAD_TP_SIZE == 0` |
-
-For prefill, at CP1, each DP group may pack multiple independent requests. At CP>1, each DP
-group supports one request. Different DP groups own independent requests and
-cache state. The standalone attention entries can run CP1 on a single device;
-layer and forward entries also compose EP MoE and require multiple devices.
-
-For a sequence divided into `2 * CP` contiguous segments, CP rank `r` owns
-segments `r` and `2 * CP - 1 - r`. Thus CP2 assigns segments `(0, 3)` to rank 0
-and `(1, 2)` to rank 1. Metadata restores chronological KV order and the caller's
-row order. CP1 avoids the CP communication path.
-
-Prefill supports a nonzero preceding sequence length for chunked continuation.
-This requires the caller to preserve matching cache and compressor state;
-a prefix length does not populate that state or provide a prefix-cache manager.
-The checkpoint `generate` entry currently requires CP1.
-
-Contiguous LM-head TP groups exchange selected hidden rows, compute vocabulary
-shards, and return results to the row owners.
-
-## Entry points and validation
-
-| Purpose | Entry files |
-| --- | --- |
-| Prefill attention | `prefill_swa.py`, `prefill_c1a_full.py`, `prefill_c1a_reindex.py`, `prefill_c1a_reuse.py`, `prefill_c2a_full.py`, `prefill_c2a_reuse.py` |
-| Decode attention | Corresponding `decode_swa.py`, `decode_c1a_*` and `decode_c2a_*` files |
-| Layer composition | [`prefill_layer.py`](../../../models/deepseek_v4_1_flash/prefill_layer.py), [`decode_layer.py`](../../../models/deepseek_v4_1_flash/decode_layer.py) |
-| Text forward | [`prefill_fwd.py`](../../../models/deepseek_v4_1_flash/prefill_fwd.py), [`decode_fwd.py`](../../../models/deepseek_v4_1_flash/decode_fwd.py) |
-| DSpark forward | [`l3_prefill_fwd_dspark`](../../../models/deepseek_v4_1_flash/prefill_fwd.py) and [`l3_decode_fwd_dspark`](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) |
-| Shared operators | `hc.py`, `qkv_proj_rope.py`, `compressor.py`, `sparse_attention.py`, `o_proj.py`, `engram.py`, `lm_head.py`, and `sample.py` |
-
-MegaMoE uploads routed FP4 weights in ZN order with per-expert DN scales.
-The upload adds six to finite supported weight exponents to compensate the
-FP4-to-FP8 expansion; 255 is preserved and codes 249–254 are rejected.
-Shared FP8 weights use NZ with MX_B_NN scales. The split expert kernels keep
-their existing input layout. Native checkpoint loading converts directly from
-the checkpoint bytes before execution.
-
-The DSpark `--packed-routed-weights` switch selects the compiled parameter
-shape. Both parameter shapes use the same resident MegaMoE weight bytes.
-Recompile old MegaMoE artifacts before replaying them with this upload path.
-
-`prefill_fwd.py` defaults to `l3_prefill_fwd_dspark`, which writes the prompt's
-draft KV. Use `l3_prefill_fwd` for target-only prefill. Before the first
-`l3_decode_fwd_dspark` call, initialize each live request's slot on its rank.
-
-- Set `slot_ids[request]` to the slot and match `generations[request]` to
-  `state_meta[slot, STATE_GENERATION]`. Set the slot ID to `-1` for inactive
-  requests.
-- Store the token sampled by prefill in `state_tokens[slot, 0]`. Set
-  `STATE_ANCHOR` and `STATE_COMMITTED` to the committed prompt length, which
-  is also the sampled token's zero-based position.
-- Set `STATE_LIMIT` to the exclusive position limit and `STATE_DRAFT_COUNT`
-  to `0`, then set `STATE_VALID` to `1`.
-
-The DSpark decode fixture defaults to one request per rank. Use
-`--active-requests 12 --start-pos 8192` for 72 verification rows per rank with
-an 8K prefix.
-
-The six standalone decode attention entries accept explicit request starts and
-query lengths through `--start-pos` and `--query-lens`. Both lists have one
-comma-separated value per request. Their lengths and sum determine the request
-and token counts; the default batch of 12 and 72-token workload are not limits
-for these standalone entries. For example, batch 64 with four query tokens per
-request uses 64 starting positions and 64 query lengths of `4` (256 tokens).
-Query blocks must remain within the model position range.
-
-For prefill attention, `--tokens` is capacity per DP group, before CP partitioning.
-`--query-lens '65,31;96'` describes two requests in DP0 and one in DP1;
-`--start-pos '127,0;256'` supplies their respective preceding lengths.
-Commas separate requests and semicolons separate DP groups. `--requests` provides
-a balanced split when explicit query lengths are omitted. The forward entry
-uses `--capacity` for its DP capacity.
-
-For example, these commands generate SWA artifacts without executing devices:
-
-```bash
-python models/deepseek_v4_1_flash/prefill_swa.py -p a5 --cp 1 --tokens 512 --compile-only
-python models/deepseek_v4_1_flash/prefill_swa.py -p a5 --cp 2 --tokens 1024 --compile-only
-```
-
-Use allocated devices for execution and consult each entry's `--help` for its
-options. See the [compile/runtime workflow](../../run-and-validate/compile-runtime-workflow.md)
-and [golden harness](../../run-and-validate/golden-harness.md) for artifact and
-comparison behavior. Standalone operators compare against Torch references.
-The prefill, decode, and DSpark decode smoke entries use `golden.run`
-without a full numerical golden.
-Forward smoke fixtures exercise composition and execution; they do not establish
-checkpoint-level generation accuracy or a complete numerical forward golden.
-The configured context ceiling and supported parallel-size choices are not a
-claim that every size/sequence-length combination has been device validated.
+Recompile when changing lookup backing, `--engram-parallel-size`, or
+`--engram-table-rows`.
+Lookup IDs are relative to each contiguous Engram group when grouping is enabled.
 
 ## Vision
 
-[`vision.py`](../../../models/deepseek_v4_1_flash/vision.py) provides a BF16 ViT
-and visual aligner on A5. The released profile has 32 blocks, width 1,024,
-16 attention heads, and 14×14 RGB patches. The aligner packs 3×3 neighborhoods
-and projects them to 5,120-channel language embeddings.
-
-`VisionEncoder` accepts preprocessed CPU BF16 patches and a patch-grid shape;
-`load_vision_weights` loads the vision and aligner checkpoint tensors. One call
-processes one image. The caller owns resizing, normalization, image delimiters,
-and insertion of aligned rows into the language input. Vision has separate 2D
-RoPE tables. This callable component does not itself provide an end-to-end
-multimodal serving pipeline.
-
-The standalone entry defaults to a reduced two-layer Torch comparison;
-`--checkpoint` selects the released profile and weights, while `--patches` and
-`--grid` supply preprocessed input.
+The [vision encoder](../../../models/deepseek_v4_1_flash/vision.py) is a BF16 ViT
+with 32 blocks, width 1,024, 16 attention heads, and 14×14 RGB patches. Its
+aligner groups 3×3 patch neighborhoods and projects them into the text
+backbone's 5,120-channel embedding space.

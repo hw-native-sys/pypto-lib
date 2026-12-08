@@ -90,6 +90,18 @@ decomposition to the mixed AIC/AIV software pipeline.
 `decode_fwd_layers` in the same file is the same fused body over a contiguous
 layer *chunk* with no LM head, for callers that compose the stack externally.
 
+#### Logits-only decode
+
+`decode_logits` shares embedding, the decode layer stack and the LM head with
+`decode_fwd`. Its 24-argument ABI produces FP32 logits and the embedding output;
+K/V remain `InOut`. The `decode_logits` contract stage supplies matching compile
+and runtime argument builders. Both vLLM Kernel modes consume this entry and
+retain vLLM as the final sampler. Program full/feedback entries continue to
+produce their sampled IDs and optional Host mirror.
+
+Use `--validate-logits --batch N` for an isolated case, optionally with
+`--layer-graph` for HBG. Compile-only smoke also traces the 24-argument entry.
+
 #### HBG layer Graphs
 
 The decode entry supports a layer-Graph form selected before compilation by
@@ -108,22 +120,68 @@ weight offsets, KV boundaries, residual outputs and completion dependencies.
 Batch windows serialize access to the shared paged-attention scratch buffers.
 K/V parameters are `InOut` throughout the decode call chain.
 
-`--layer-graph` selects production forward validation. A single-step forward
-(`--validate-fwd` or `--layer-graph`) restores the same initial KV before each
-replay and fails on any FP32 logits byte difference or greedy token ID mismatch.
-The default is three invocations; `--repeat-runs` controls that count. The
-independent layer-stack reference then starts from the same initial KV.
+The decode Q/K/V, output, Gate/Up and Down projections accumulate FP32
+split-K contributions atomically into explicitly seeded destinations. Atomic arrival order can change floating-point rounding,
+including the greedy token for a near-tied logit pair. FP32 residual carry,
+KV layout, Graph parameter directions and the prefill implementation retain
+their existing contracts.
+
+`--layer-graph` selects production forward validation. Ordinary decode remains
+the default for forward validation, timing and dependency capture. Add
+`--feedback` to exercise the composed sampling-to-Host mirror entry; each
+replay seeds the device IDs and Host mirror with distinct sentinels and
+requires their complete INT32 tensors to match exactly. A single-step forward
+(`--validate-fwd` or `--layer-graph`) restores initial KV before each replay,
+requires finite FP32 logits and validates every replay against the first
+with the existing forward tolerance (`rtol=atol=0.05`, no outliers). Sampled
+IDs must match each replay's logits argmax; a different greedy ID is accepted
+only when its reference logit is within that tolerance of the reference maximum.
+It reports logits-byte and greedy-ID changes relative to the first replay. The default is three invocations;
+`--repeat-runs` controls that count. `--strict-repeatability` additionally fails
+on any such change; it is a diagnostic requirement that atomic split-K does
+not guarantee. The independent layer-stack reference starts from the same
+initial KV and checks every saved replay against its logits with the same
+numeric and bounded greedy criteria. Existing golden tolerances, KV updated-slot and untouched-byte
+checks, and fixed serving token references are unchanged. Replay observation
+alone does not establish numerical accuracy or task quality.
+
 `--decode-steps` runs a separate context-growth timing mode when greater than
-one and does not perform the same-state repeatability check.
+one and does not perform same-state replay observation.
 
 Graph compilation requires a PyPTO version containing the boundary alias and
 run-invariant resource-query fixes in [PyPTO #3560](https://github.com/hw-native-sys/pypto/pull/3560).
+Layer Graphs require [PyPTO #3671](https://github.com/hw-native-sys/pypto/pull/3671)
+(commit `67328872` or later) and its pinned runtime.
 The attention launch retains its full-cohort hard-syncall requirement.
+
+Use `--layer-graph --layer-golden` to validate the shared one/two-layer stack
+against the independent Torch output and KV goldens with Graph scheduling.
 
 The default single-layer golden also checks KV writeback. Appended tokens use
 BF16 relative precision (`rtol=1/128`, no outliers); cache bytes outside the
 supplied slots must remain identical. Same-state forward replays retain the
 exact FP32 logits and token-ID checks described above.
+
+### Device token feedback
+
+`decode_fwd.qwen3_decode_feedback_host` extends the ordinary decode ABI with
+an independent INT32 `host_ids` output. The `decode_feedback` contract stage
+exposes the same interface to contract-based callers. Both entries submit one
+`decode_feedback_fwd` L2 execution containing the shared decode computation
+and an inline copy of sampled token rows into the Host mirror; K/V remain `InOut`. The default model validation checks token mirrors
+exactly at B1/B16/B17 and runs a one-layer B1 composed feedback check twice
+through the golden harness, alongside the layer goldens. `--validate-fwd --feedback` runs
+the composed feedback entry and checks the Host mirror against sampled IDs
+on every replay, alongside the existing logits and independent reference checks.
+`--validate-feedback --batch N` checks the one-layer composed path at the
+requested batch; omitting `--batch` retains the B1 default.
+
+A caller may retain `sampled_ids` as a device output and bind that buffer as
+the successor's `sampled_ids_in`, while delivering `host_ids` to the client.
+The caller must preserve device dependency ordering and keep every input,
+output and mirror alive until all corresponding consumers finish. The Lib
+entry does not schedule requests or decide when buffers can be recycled.
+Ordinary decode remains available for Host-token execution.
 
 ### Quantized and compressed variants
 
@@ -153,9 +211,11 @@ produces the next token without a host round trip.
 
 [weights.py](../../../models/qwen3_14b/weights.py) prepares the kernel-ready
 weight layout and [contract.py](../../../models/qwen3_14b/contract.py) — colocated
-with the entry points it names — registers the prefill, decode, and
-greedy-sample stages, their compile-time argument builders, and the ABI
-constants an external runtime needs.
+with the entry points it names — registers prefill, decode, decode feedback,
+and greedy sampling. The prefill and decode forward entries return `None`.
+Supply the read-only inputs first, then the K/V caches (`InOut`), then the
+output buffers. Read logits and sampled IDs from the buffers named by the
+stage's argument spec.
 
 ### vLLM Kernel smoke
 
@@ -176,8 +236,8 @@ shared packed weights and KV views.
 | TMR | Native vLLM prefill, then Lib TMR decode | Native vLLM prefill, then graph-replayed Lib TMR decode |
 | HBG | Native vLLM prefill, then Lib HBG decode | Native vLLM prefill, then graph-replayed Lib HBG decode |
 
-`compile_decode.py` builds TMR and HBG Kernel artifacts from the Lib checkout
-under test. `run_smoke.sh` runs eager and capture against each artifact, producing
+`compile_decode.py` builds TMR and HBG logits-only Kernel artifacts from the
+Lib checkout under test. `run_smoke.sh` runs eager and capture against each artifact, producing
 four logs and result JSON files. Each case runs 16 requests with five input
 tokens and eight expected output tokens. Native prefill produces the first
 token and seven Lib decode steps produce the rest. Every decode step checks
@@ -213,10 +273,8 @@ from the BF16 native model weights.
 
 This is a pinned single-device BF16, synchronous B16 smoke. It excludes prefix
 caching, chunked prefill, quantization, speculative decoding and distributed
-execution. The current execution path calls Simpler directly; migration to
-PyPTO's public eager and capture entries follows their respective mainline
-availability. This smoke does not establish long-request or Clean performance
-qualification.
+execution. Both modes use public PyPTO Torch Kernel dispatch. This smoke does
+not establish long-request or Clean performance qualification.
 
 ## How it was optimized
 

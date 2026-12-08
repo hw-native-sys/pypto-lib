@@ -356,7 +356,6 @@ def l2_prefill_moe(
     w_gate_up_scale: pl.Tensor[[N_LOCAL_EXPERTS, 2 * MOE_INTER], pl.FP32],
     w_down: pl.Tensor[[N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
     w_down_scale: pl.Tensor[[N_LOCAL_EXPERTS, D], pl.FP32],
-    routed: pl.Out[pl.Tensor[[T, D], pl.FP32]],
     lane_x: pld.DistributedTensor[[TOTAL_CAP, D], pl.INT8],
     lane_aux: pld.DistributedTensor[[TOTAL_CAP, AUX_PAD], pl.FP32],
     lane_count: pld.DistributedTensor[[N_RANKS, COUNT_PAD], pl.INT32],
@@ -364,6 +363,7 @@ def l2_prefill_moe(
     x_ready: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     slot_out: pld.DistributedTensor[[ROUTES_PER_SRC, D], pl.FP32],
     return_ready: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    routed: pl.Out[pl.Tensor[[T, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
@@ -432,8 +432,11 @@ def l3_prefill_moe(
             return_ready = pld.window(return_ready_buf, [N_RANKS, 1], dtype=pl.INT32)
             l2_prefill_moe(
                 route_indices[r], route_weights[r], x_int8[r], x_scale[r], w_gate_up[r], w_gate_up_scale[r],
-                w_down[r], w_down_scale[r], routed[r], lane_x, lane_aux, lane_count, count_ready, x_ready,
-                slot_out, return_ready, num_tokens, r, pl.cast(call + 1, pl.INT32), device=r,
+                w_down[r],
+                w_down_scale[r],
+                lane_x, lane_aux, lane_count, count_ready, x_ready, slot_out, return_ready,
+                routed[r],
+                num_tokens, r, pl.cast(call + 1, pl.INT32), device=r,
             )
 
 

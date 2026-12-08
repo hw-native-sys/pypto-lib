@@ -17,8 +17,8 @@ The eps sits inside the sqrt, not outside it. fp16 out for q and k, fp32 for
 beta and g.
 
 The tile is a `build_kernel` argument because the task count is a quotient of it, and
-at a decode batch the prefill value makes that quotient zero. `decode_vector.py`
-carries the decode value.
+at a decode batch the prefill value makes that quotient zero. The decode path uses
+`decode_gate` instead.
 """
 import pypto.language as pl
 
@@ -117,7 +117,7 @@ def build_kernel(row_tile: int = ROW_TILE, group: int = GROUP, tok_tile: int = T
             soft = pl.log(pl.add(pl.exp(pl.minimum(shifted, SOFTPLUS_LINEAR)), 1.0))
             soft = pl.maximum(soft, shifted)
             g[t0 : t0 + tok_tile, :] = pl.col_expand_mul(soft, decay_row)
-        return q_out
+        return q_out, k_out, beta, g
 
     return _gdn_qk_norm_gate
 

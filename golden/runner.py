@@ -1261,6 +1261,7 @@ def _run_l3_resident(
     compare_fn: dict[str, Callable],
     benchmark_enabled: bool | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    window_memory_source: str = "host",
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     readback_outputs: bool = False,
@@ -1272,8 +1273,8 @@ def _run_l3_resident(
     or bind named Host-window sources. Each resident input / ``InOut`` spec is
     uploaded once via ``rt.alloc_tensor(init=...)`` and reused across the
     validation dispatch and every benchmark round; a pure ``Out`` resident is
-    allocated uninitialized. Resident outputs are read back once before golden
-    validation via :func:`_readback_resident_outputs`.
+    allocated uninitialized. Resident outputs are read back for first-dispatch
+    golden validation and for requested final host tensors.
 
     When *benchmark_enabled* is true (default: :func:`_bench_enabled`), the
     resident weights are reused for :func:`_bench_loop_sizes` timed rounds.
@@ -1359,7 +1360,7 @@ def _run_l3_resident(
             external_tensors: dict[str, Any] = {}
             try:
                 if external_windows:
-                    if window_sources is None:
+                    if window_memory_source == "host" and window_sources is None:
                         raise ValueError("external Host windows require window_sources")
                     from pypto.runtime import DomainBufferSpec  # noqa: PLC0415
 
@@ -1371,7 +1372,7 @@ def _run_l3_resident(
                     external_domain = rt.create_comm_domain(
                         members=tuple(range(world_size)),
                         buffers=buffers,
-                        memory_source="host",
+                        memory_source=window_memory_source,
                         workspace_engines=(),
                         window_sources=window_sources,
                     )
@@ -1448,15 +1449,7 @@ def _run_l3_resident(
                     except Exception as e:  # noqa: BLE001 — best-effort cleanup
                         print(f"[RUN] warning: failed to free resident tensor {name}: {e}", flush=True)
 
-    def _validate_once(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
-        if golden_outputs is None and not readback_outputs:
-            return
-        # A resident spec that is also an output is a read-write state buffer
-        # (e.g. a KV cache): updated in place on-device and skipping the
-        # per-dispatch D2H, so its host tensor is stale. Read the final device
-        # state back once into that host tensor — while the prepare() context and
-        # its handles are still live — so _validate compares what the kernel
-        # actually produced (one end-of-run D2H, not a per-dispatch one).
+    def _readback_and_validate(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
         _readback_resident_outputs(rt, resident_specs, resident_handles, tensors)
         if golden_outputs is not None:
             _validate(
@@ -1467,7 +1460,8 @@ def _run_l3_resident(
     if not bench:
         def _plain_dispatch(rt: Any, ordered_args: Callable, resident_handles: list) -> None:
             rt(*ordered_args(None), config=run_config)
-            _validate_once(rt, resident_handles)
+            if golden_outputs is not None or readback_outputs:
+                _readback_and_validate(rt, resident_handles)
 
         _dispatch_resident(_plain_dispatch)
         return None
@@ -1502,11 +1496,14 @@ def _run_l3_resident(
             dispatch_index += 1
 
         _run_one()
-        _validate_once(rt, resident_handles)
+        if golden_outputs is not None:
+            _readback_and_validate(rt, resident_handles)
         for _ in range(warmup - 1):
             _run_one()
         for _ in range(rounds):
             _run_one()
+        if readback_outputs:
+            _readback_resident_outputs(rt, resident_specs, resident_handles, tensors)
 
     prior_level = current_level()
     configure_log(_STRACE_LOG_LEVEL)
@@ -1701,6 +1698,7 @@ def _run_pipeline(
     save_data: bool,
     a5_default_runtime: str | None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    window_memory_source: str = "host",
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
@@ -1848,10 +1846,11 @@ def _run_pipeline(
                     compiled, specs, tensors, scalar_specs_eff,
                     cfg, golden_outputs, rtol, atol, compare_fn,
                     benchmark_enabled=benchmark_enabled,
-                    readback_outputs=return_tensors,
                     window_sources=window_sources,
+                    window_memory_source=window_memory_source,
                     persistent=persistent,
                     reset_persistent_windows=reset_persistent_windows,
+                    readback_outputs=return_tensors,
                 )
             except (AssertionError, ValueError) as e:
                 return _fail(str(e))
@@ -1862,6 +1861,7 @@ def _run_pipeline(
             device_dispatch(
                 compiled, specs, tensors, scalar_specs_eff, cfg,
                 readback_outputs=golden_outputs is not None or return_tensors, window_sources=window_sources,
+                window_memory_source=window_memory_source,
                 persistent=persistent, reset_persistent_windows=reset_persistent_windows,
             )
         else:
@@ -2002,6 +2002,7 @@ def run(
     save_data: bool = False,
     a5_default_runtime: str | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    window_memory_source: str = "host",
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
@@ -2103,6 +2104,7 @@ def run(
             save_data=save_data,
             a5_default_runtime=a5_default_runtime,
             window_sources=window_sources,
+            window_memory_source=window_memory_source,
             persistent=persistent,
             reset_persistent_windows=reset_persistent_windows,
             return_tensors=return_tensors,

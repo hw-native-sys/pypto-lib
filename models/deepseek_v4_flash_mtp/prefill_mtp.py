@@ -141,7 +141,6 @@ def mtp_prefill_fwd(
     gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[2, MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[2, MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     ori_block_table: pl.Tensor[[BLOCK_TABLE_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[T], pl.INT64],
     position_ids: pl.Tensor[[T], pl.INT32],
@@ -173,8 +172,6 @@ def mtp_prefill_fwd(
     mtp_hc_head_scale: pl.Tensor[[1], pl.FP32],
     mtp_hc_head_base: pl.Tensor[[HC_MULT], pl.FP32],
     mtp_norm_w: pl.Tensor[[D], pl.BF16],
-    hidden_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],
-    pre_hc_hidden_out: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     count_target: pld.DistributedTensor[[N_RANKS, N_LOCAL], pl.INT32],
     count_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     x_target: pld.DistributedTensor[[PREFILL_MOE_TOTAL_CAP, D], pl.INT8],
@@ -182,8 +179,11 @@ def mtp_prefill_fwd(
     scale_target: pld.DistributedTensor[[PREFILL_MOE_TOTAL_CAP, PREFILL_MOE_SCALE_PAD], pl.FP32],
     reverse_target: pld.DistributedTensor[[PREFILL_MOE_TOTAL_CAP, D], pl.BF16],
     reverse_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    hidden_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],
+    pre_hc_hidden_out: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[T, D], pl.BF16]:
+) -> None:
     nt: pl.Scalar[pl.INT32] = num_tokens
     swa_cos_profile: pl.Tensor[[1, MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16] = pl.slice(
         freqs_cos, [1, MAX_SEQ_LEN, ROPE_HEAD_DIM], [0, 0, 0]
@@ -216,9 +216,10 @@ def mtp_prefill_fwd(
             wq_a, wq_b, wq_b_scale,
             wkv, gamma_cq, gamma_ckv,
             swa_freqs_cos, swa_freqs_sin,
-            kv_cache, ori_block_table, ori_slot_mapping,
+            ori_block_table, ori_slot_mapping,
             position_ids,
             attn_sink, wo_a, wo_b, wo_b_scale,
+            kv_cache,
             x_attn, nt,
         )
 
@@ -256,7 +257,6 @@ def mtp_prefill_fwd(
     with pl.scope():
         hc_head(pre_hc_hidden_out, mtp_hc_head_fn, mtp_hc_head_scale, mtp_hc_head_base, x_head)
         rms_norm(x_head, mtp_norm_w, hidden_out)
-    return hidden_out
 
 
 @pl.jit.host
@@ -283,7 +283,6 @@ def l3_mtp_prefill_fwd(
     gamma_ckv: pl.Tensor[[N_RANKS, HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[N_RANKS, 2, MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[N_RANKS, 2, MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     ori_block_table: pl.Tensor[[N_RANKS, BLOCK_TABLE_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[N_RANKS, T], pl.INT64],
     position_ids: pl.Tensor[[N_RANKS, T], pl.INT32],
@@ -316,10 +315,11 @@ def l3_mtp_prefill_fwd(
     mtp_hc_head_base: pl.Tensor[[N_RANKS, HC_MULT], pl.FP32],
     mtp_norm_w: pl.Tensor[[N_RANKS, D], pl.BF16],
     lm_head_weight: pl.Tensor[[N_RANKS, VOCAB_PER_TP, D], pl.BF16],
+    logit_row_indices: pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     hidden_out: pl.Out[pl.Tensor[[N_RANKS, T, D], pl.BF16]],
     pre_hc_hidden_out: pl.Out[pl.Tensor[[N_RANKS, T, HC_MULT, D], pl.FP32]],
     logits: pl.Out[pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32]],
-    logit_row_indices: pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS], pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
 ):
     count_target_buf = pld.alloc_window_buffer([N_RANKS, N_LOCAL], dtype=pl.INT32)
@@ -348,7 +348,7 @@ def l3_mtp_prefill_fwd(
             wq_a[r], wq_b[r], wq_b_scale[r],
             wkv[r], gamma_cq[r], gamma_ckv[r],
             freqs_cos[r], freqs_sin[r],
-            kv_cache[r], ori_block_table[r], ori_slot_mapping[r],
+            ori_block_table[r], ori_slot_mapping[r],
             position_ids[r],
             attn_sink[r], wo_a[r], wo_b[r], wo_b_scale[r],
             hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r],
@@ -359,9 +359,10 @@ def l3_mtp_prefill_fwd(
             shared_w1[r], shared_w1_scale[r], shared_w3[r], shared_w3_scale[r],
             shared_w2[r], shared_w2_scale[r],
             mtp_hc_head_fn[r], mtp_hc_head_scale[r], mtp_hc_head_base[r], mtp_norm_w[r],
-            hidden_out[r], pre_hc_hidden_out[r],
             count_target, count_signal, x_target, x_signal, scale_target,
             reverse_target, reverse_signal,
+            kv_cache[r],
+            hidden_out[r], pre_hc_hidden_out[r],
             num_tokens,
             device=r,
         )
@@ -376,8 +377,9 @@ def l3_mtp_prefill_fwd(
         logits_window = pld.window(lm_head_logits_window_buf, [MAX_LOGIT_ROWS, LM_HEAD_VOCAB], dtype=pl.FP32)
         logits_done = pld.window(lm_head_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_lm_head(
-            hidden_out[r], lm_head_weight[r], logit_row_indices[r], logits[r],
+            hidden_out[r], lm_head_weight[r], logit_row_indices[r],
             hidden_window, hidden_done, logits_window, logits_done,
+            logits[r],
             r // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE, r % LM_HEAD_TP_SIZE,
             device=r,
         )
@@ -470,6 +472,13 @@ def _mtp_head_specs():
         TensorSpec("mtp_hc_head_base", [N_RANKS, HC_MULT], torch.float32, init_value=init_hc_head_base),
         TensorSpec("mtp_norm_w", [N_RANKS, D], torch.bfloat16, init_value=init_norm_w),
     ]
+
+
+
+def order_specs(entry, specs):
+    """Order fixture specs to match the entry parameter order."""
+    positions = {name: index for index, name in enumerate(entry.param_names)}
+    return sorted(specs, key=lambda spec: positions[spec.name])
 
 
 def build_tensor_specs(
@@ -629,7 +638,7 @@ def build_tensor_specs(
     )
     specs.append(row_indices_spec)
     specs.append(ScalarSpec("num_tokens", torch.int32, num_tokens))
-    return specs
+    return order_specs(l3_mtp_prefill_fwd, specs)
 
 
 def _golden_hc_head_prefill(x_hc, hc_head_fn, hc_head_scale, hc_head_base):

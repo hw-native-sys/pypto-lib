@@ -238,9 +238,9 @@ FLASH = DeepSeekV41Config(
 )
 
 
-DECODE_BATCH = 12
-DSPARK_SPEC_TOKENS = 5
-DECODE_SEQ = DSPARK_SPEC_TOKENS + 1
+DECODE_BATCH = 16
+DECODE_SEQ = 4
+DSPARK_SPEC_TOKENS = DECODE_SEQ - 1
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64
 C1A_STORAGE_ROWS = 128
@@ -261,8 +261,9 @@ PREFILL_MAX_TOKENS = 8192
 WINDOW_CACHE_GROUP = 32
 COMPRESSED_CACHE_GROUP = 16
 INDEX_CACHE_GROUP = 32
-WINDOW_CACHE_BYTES = FLASH.head_dim + 2 * (FLASH.head_dim // WINDOW_CACHE_GROUP)
-COMPRESSED_CACHE_BYTES = FLASH.head_dim // 2 + 2 * (FLASH.head_dim // COMPRESSED_CACHE_GROUP)
+# Shared prefill/decode cache: E4M3 + UE8M0 and E2M1 + E4M3 respectively.
+WINDOW_CACHE_BYTES = FLASH.head_dim + FLASH.head_dim // WINDOW_CACHE_GROUP
+COMPRESSED_CACHE_BYTES = FLASH.head_dim // 2 + FLASH.head_dim // COMPRESSED_CACHE_GROUP
 
 
 # Shared symbolic dimensions
@@ -274,6 +275,9 @@ B_DYN = pl.dynamic("B_DYN")
 STATE_BLOCKS_DYN = pl.dynamic("STATE_BLOCKS_DYN")
 Q_START_DYN = pl.dynamic("Q_START_DYN")
 TABLE_DYN = pl.dynamic("TABLE_DYN")
+HIST_DYN = pl.dynamic("prefill_history_capacity")
+MAIN_DYN = pl.dynamic("prefill_main_capacity")
+MAP_DYN = pl.dynamic("prefill_physical_row_capacity")
 ORI_BLOCKS_DYN = pl.dynamic("ORI_BLOCKS_DYN")
 CMP_BLOCKS_DYN = pl.dynamic("CMP_BLOCKS_DYN")
 INDEX_BLOCKS_DYN = pl.dynamic("INDEX_BLOCKS_DYN")

@@ -17,8 +17,8 @@ import pypto.language as pl
 
 
 import pypto.language.distributed as pld
-from config import CACHE_ROWS_DYN
 from config import (
+    CACHE_ROWS_DYN,
     FLASH as M, MOE_TOKENS, B_DYN, T_DYN, Q_START_DYN, TABLE_DYN, ORI_BLOCKS_DYN,
     CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, STATE_BLOCKS_DYN, INDEX_CACHE_GROUP,
     STATE_CAPACITY, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
@@ -30,9 +30,15 @@ from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
+from hc import build_decode_attention_hc_specs, golden_decode_attention_hc, mega_mhc, mega_mhc_moe
+from qkv_proj_rope import (
+    NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, QKV_UNPACKED_INPUTS,
+    pack_qkv_proj_weights, unpack_qkv_proj_weights,
+)
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 from decode_moe import (
-    moe, EP_SIZE, N_EXPERTS, N_LOCAL_EXPERTS, MOE_WORKSPACE_BYTES,
+    BALANCED_ROUTING, EP_SIZE, N_EXPERTS, N_LOCAL_EXPERTS, MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+    decode_megamoe, initialize_balanced_routes, route_decode_megamoe,
 )
 
 
@@ -57,39 +63,37 @@ MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
 
 
+WQKV_BYTES = pl.dynamic("decode_wqkv_bytes")
+
+
 @pl.jit
 def l2_decode_layer(
-    x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    incoming_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    previous: pl.Tensor[[T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16],
+    prev_post_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    pre_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
     hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wqkv: pl.Tensor[[WQKV_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[T_DYN], pl.INT64],
+    qkv_rope_table: pl.Tensor[[T_DYN, ROPE_DIM], pl.FP32],
+    qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
+    window_slots: pl.Tensor[[T_DYN], pl.INT32],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     request_ids: pl.Tensor[[T_DYN], pl.INT32],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
-    index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -98,20 +102,12 @@ def l2_decode_layer(
     c1a_compressor_wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
-    state_cache: pl.InOut[pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
-    index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
-    topk_indices: pl.InOut[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
-    pool_block_ids: pl.InOut[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
-    pool_block_counts: pl.InOut[pl.Tensor[[T_DYN], pl.INT32]],
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    attention_hidden: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
-    attention_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     hc_ffn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
     hc_ffn_scale: pl.Tensor[[3], pl.FP32],
     hc_ffn_base: pl.Tensor[[MIX_HC], pl.FP32],
@@ -130,18 +126,32 @@ def l2_decode_layer(
     shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
-    x_mixed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
-    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     moe_workspace: pld.DistributedTensor,
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
+    index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
+    index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
+    state_cache: pl.InOut[pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
+    topk_indices: pl.InOut[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
+    pool_block_ids: pl.InOut[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
+    pool_block_counts: pl.InOut[pl.Tensor[[T_DYN], pl.INT32]],
+    attention_output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    attention_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    attention_pre: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    attention_post: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    attention_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    output: pl.Out[pl.Tensor[[MOE_TOKENS, D], pl.BF16]],
+    next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
     attention_num_tokens: pl.Scalar[pl.INT32],
 ):
     """Run one scheduled Attention sublayer followed by the EP MoE sublayer."""
-    x_hc.bind_dynamic(0, T_DYN)
-    incoming_pre_mix.bind_dynamic(0, T_DYN)
+    previous.bind_dynamic(0, T_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     compressed_cache.bind_dynamic(0, CMP_BLOCKS_DYN)
     compressed_cache.bind_dynamic(1, CACHE_ROWS_DYN)
@@ -151,38 +161,40 @@ def l2_decode_layer(
     index_block_table.bind_dynamic(0, B_DYN)
     index_block_table.bind_dynamic(1, TABLE_DYN)
     pool_block_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
-    next_pre_mix.bind_dynamic(0, T_DYN)
-    x_mixed.bind_dynamic(0, T_DYN)
-    x_next.bind_dynamic(0, T_DYN)
 
+    wqkv.bind_dynamic(0, WQKV_BYTES)
+
+    tokens = pl.tensor.dim(previous, 0)
+    normalized = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    payload = pl.create_tensor([tokens, D], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([D // 64, (tokens + 3) // 4 * 4], dtype=pl.INT16)
+    mega_mhc(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+        attention_residual, attention_pre, attention_post, attention_mix, normalized, payload, scales,
+    )
     if layer_id < 2:
         decode_swa(
-            x_hc, incoming_pre_mix,
-            hc_attn_fn, hc_attn_scale, hc_attn_base,
-            attn_norm_weight,
-            wq_a, wq_a_scale, q_norm_weight,
-            wq_b, wq_b_scale,
-            wkv, wkv_scale, kv_norm_weight,
+            payload, scales,
+            wqkv[:NATIVE_WEIGHT_BYTES],
+            kv_norm_weight,
             attn_sink,
             wo_a, wo_a_scale, wo_b, wo_b_scale,
-            rope_cos, rope_sin,
+            rope_cos, rope_sin, qkv_rope_table, qkv_positions,
             window_slots, window_indices,
             window_cache,
-            attention_hidden, attention_pre_mix,
+            attention_output,
             attention_num_tokens,
         )
     elif layer_id < 20:
         if (layer_id - 2) % 6 == 0:
             decode_c2a_full(
-                x_hc, incoming_pre_mix,
-                hc_attn_fn, hc_attn_scale, hc_attn_base,
-                attn_norm_weight,
-                wq_a, wq_a_scale, q_norm_weight,
-                wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight,
+                normalized, payload, scales,
+                wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
+                kv_norm_weight,
                 attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
-                rope_cos, rope_sin,
+                rope_cos, rope_sin, qkv_rope_table, qkv_positions,
                 window_slots, window_indices,
                 window_cache, compressed_cache,
                 token_to_req_indices, compressed_lens,
@@ -195,39 +207,33 @@ def l2_decode_layer(
                 compressor_norm_weight,
                 compressed_slots,
                 index_wk, index_norm_weight,
-                index_wq_b, index_wq_b_scale, index_weights_proj,
+                index_weights_proj,
                 topk_indices,
-                attention_hidden, attention_pre_mix,
+                attention_output,
                 attention_num_tokens,
             )
         else:
             decode_c2a_reuse(
-                x_hc, incoming_pre_mix,
-                hc_attn_fn, hc_attn_scale, hc_attn_base,
-                attn_norm_weight,
-                wq_a, wq_a_scale, q_norm_weight,
-                wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight,
+                payload, scales,
+                wqkv[:NATIVE_WEIGHT_BYTES],
+                kv_norm_weight,
                 attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
-                rope_cos, rope_sin,
+                rope_cos, rope_sin, qkv_rope_table, qkv_positions,
                 window_slots, window_indices,
                 window_cache, compressed_cache,
                 topk_indices,
-                attention_hidden, attention_pre_mix,
+                attention_output,
                 attention_num_tokens,
             )
     elif layer_id == 20:
         decode_c1a_full(
-            x_hc, incoming_pre_mix,
-            hc_attn_fn, hc_attn_scale, hc_attn_base,
-            attn_norm_weight,
-            wq_a, wq_a_scale, q_norm_weight,
-            wq_b, wq_b_scale,
-            wkv, wkv_scale, kv_norm_weight,
+            normalized, payload, scales,
+            wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
+            kv_norm_weight,
             attn_sink,
             wo_a, wo_a_scale, wo_b, wo_b_scale,
-            rope_cos, rope_sin,
+            rope_cos, rope_sin, qkv_rope_table, qkv_positions,
             window_slots, window_indices,
             window_cache, compressed_cache,
             request_ids, compressed_lens,
@@ -237,102 +243,96 @@ def l2_decode_layer(
             compressor_norm_weight,
             compressed_slots,
             index_wk, index_norm_weight,
-            index_wq_b, index_wq_b_scale, index_weights_proj,
+            index_weights_proj,
             topk_indices, pool_block_ids, pool_block_counts,
-            attention_hidden, attention_pre_mix,
+            attention_output,
             attention_num_tokens,
         )
     elif layer_id % 4 == 0:
         decode_c1a_reindex(
-            x_hc, incoming_pre_mix,
-            hc_attn_fn, hc_attn_scale, hc_attn_base,
-            attn_norm_weight,
-            wq_a, wq_a_scale, q_norm_weight,
-            wq_b, wq_b_scale,
-            wkv, wkv_scale, kv_norm_weight,
+            normalized, payload, scales,
+            wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
+            kv_norm_weight,
             attn_sink,
             wo_a, wo_a_scale, wo_b, wo_b_scale,
-            rope_cos, rope_sin,
+            rope_cos, rope_sin, qkv_rope_table, qkv_positions,
             window_slots, window_indices,
             window_cache, compressed_cache,
             request_ids, compressed_lens,
             index_cache, index_cache_scale, index_block_table,
             pool_block_ids, pool_block_counts,
-            index_wq_b, index_wq_b_scale, index_weights_proj,
+            index_weights_proj,
             topk_indices,
-            attention_hidden, attention_pre_mix,
+            attention_output,
             attention_num_tokens,
         )
     else:
         decode_c1a_reuse(
-            x_hc, incoming_pre_mix,
-            hc_attn_fn, hc_attn_scale, hc_attn_base,
-            attn_norm_weight,
-            wq_a, wq_a_scale, q_norm_weight,
-            wq_b, wq_b_scale,
-            wkv, wkv_scale, kv_norm_weight,
+            payload, scales,
+            wqkv[:NATIVE_WEIGHT_BYTES],
+            kv_norm_weight,
             attn_sink,
             wo_a, wo_a_scale, wo_b, wo_b_scale,
-            rope_cos, rope_sin,
+            rope_cos, rope_sin, qkv_rope_table, qkv_positions,
             window_slots, window_indices,
             window_cache, compressed_cache,
             compressed_indices,
-            attention_hidden, attention_pre_mix,
+            attention_output,
             attention_num_tokens,
         )
 
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    moe(
-        attention_hidden, attention_pre_mix,
-        hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
-        ffn_norm_weight,
-        gate_weight,
-        correction_bias,
-        routed_w1, routed_w1_scale,
-        routed_w2, routed_w2_scale,
-        routed_w3, routed_w3_scale,
-        shared_w1, shared_w1_scale,
-        shared_w2, shared_w2_scale,
-        shared_w3, shared_w3_scale,
-        next_pre_mix, x_mixed, x_next,
-        moe_workspace, local_moe_tokens, force_topk,
+    if BALANCED_ROUTING:
+        initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
+    mhc_rows = pl.tensor.dim(attention_output, 0)
+    ffn_input = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
+    mega_mhc_moe(
+        attention_output, attention_residual, attention_pre, attention_post, attention_mix,
+        hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+        ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+    )
+    moe_indices, moe_weights = route_decode_megamoe(
+        ffn_input, gate_weight, correction_bias, local_moe_tokens, force_topk,
+        N_LOCAL_EXPERTS, TOPK,
+    )
+    decode_megamoe(
+        moe_indices, ffn_input, moe_weights, output,
+        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+        shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+        moe_workspace, local_moe_tokens,
     )
 
 
 @pl.jit.host
 def l3_decode_layer(
-    x_hc: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, D], pl.FP32],
-    incoming_pre_mix: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT], pl.FP32],
+    previous: pl.Tensor[[EP_SIZE, T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, D], pl.BF16],
+    prev_post_mix: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    pre_mix: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, 1], pl.FP32],
     hc_attn_fn: pl.Tensor[[EP_SIZE, MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[EP_SIZE, 3], pl.FP32],
     hc_attn_base: pl.Tensor[[EP_SIZE, MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
-    wq_a: pl.Tensor[[EP_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, Q_LORA], pl.FP8E8M0],
-    q_norm_weight: pl.Tensor[[EP_SIZE, Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[EP_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[EP_SIZE, Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[EP_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, HEAD_DIM], pl.FP8E8M0],
+    wqkv: pl.Tensor[[EP_SIZE, WQKV_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[EP_SIZE, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[EP_SIZE, LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[EP_SIZE, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[EP_SIZE, LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[EP_SIZE, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[EP_SIZE, LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
-    window_slots: pl.Tensor[[EP_SIZE, T_DYN], pl.INT64],
+    qkv_rope_table: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM], pl.FP32],
+    qkv_positions: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
+    window_slots: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
     window_indices: pl.Tensor[[EP_SIZE, T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[EP_SIZE, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[EP_SIZE, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     request_ids: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
     token_to_req_indices: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
     position_ids: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
-    index_cache: pl.InOut[pl.Tensor[[EP_SIZE, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
-    index_cache_scale: pl.InOut[pl.Tensor[[EP_SIZE, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
     index_block_table: pl.Tensor[[EP_SIZE, B_DYN, TABLE_DYN], pl.INT32],
     compressed_rope_cos: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -341,20 +341,12 @@ def l3_decode_layer(
     c1a_compressor_wkv: pl.Tensor[[EP_SIZE, D, HEAD_DIM], pl.BF16],
     query_start_loc: pl.Tensor[[EP_SIZE, Q_START_DYN], pl.INT32],
     state_block_table: pl.Tensor[[EP_SIZE, B_DYN, 1], pl.INT32],
-    state_cache: pl.InOut[pl.Tensor[[EP_SIZE, STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     compressor_norm_weight: pl.Tensor[[EP_SIZE, HEAD_DIM], pl.BF16],
     compressed_slots: pl.Tensor[[EP_SIZE, T_DYN], pl.INT64],
     index_wk: pl.Tensor[[EP_SIZE, HEAD_DIM, INDEX_DIM], pl.BF16],
     index_norm_weight: pl.Tensor[[EP_SIZE, INDEX_DIM], pl.BF16],
-    index_wq_b: pl.Tensor[[EP_SIZE, Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[EP_SIZE, Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], pl.FP8E8M0],
     index_weights_proj: pl.Tensor[[EP_SIZE, D, INDEX_H], pl.BF16],
-    topk_indices: pl.InOut[pl.Tensor[[EP_SIZE, T_DYN, INDEX_TOPK], pl.INT32]],
-    pool_block_ids: pl.InOut[pl.Tensor[[EP_SIZE, T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
-    pool_block_counts: pl.InOut[pl.Tensor[[EP_SIZE, T_DYN], pl.INT32]],
     compressed_indices: pl.Tensor[[EP_SIZE, T_DYN, INDEX_TOPK], pl.INT32],
-    attention_hidden: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, D], pl.FP32]],
-    attention_pre_mix: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT], pl.FP32]],
     hc_ffn_fn: pl.Tensor[[EP_SIZE, MIX_HC, HC_DIM], pl.FP32],
     hc_ffn_scale: pl.Tensor[[EP_SIZE, 3], pl.FP32],
     hc_ffn_base: pl.Tensor[[EP_SIZE, MIX_HC], pl.FP32],
@@ -373,15 +365,31 @@ def l3_decode_layer(
     shared_w2_scale: pl.Tensor[[EP_SIZE, MOE_INTER // MX_GROUP, D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
-    next_pre_mix: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT], pl.FP32]],
-    x_mixed: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, D], pl.BF16]],
-    x_next: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, D], pl.FP32]],
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    window_cache: pl.InOut[pl.Tensor[[EP_SIZE, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[EP_SIZE, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
+    index_cache: pl.InOut[pl.Tensor[[EP_SIZE, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
+    index_cache_scale: pl.InOut[pl.Tensor[[EP_SIZE, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
+    state_cache: pl.InOut[pl.Tensor[[EP_SIZE, STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
+    topk_indices: pl.InOut[pl.Tensor[[EP_SIZE, T_DYN, INDEX_TOPK], pl.INT32]],
+    pool_block_ids: pl.InOut[pl.Tensor[[EP_SIZE, T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
+    pool_block_counts: pl.InOut[pl.Tensor[[EP_SIZE, T_DYN], pl.INT32]],
+    attention_output: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, D], pl.BF16]],
+    attention_residual: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, D], pl.BF16]],
+    attention_pre: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, 1], pl.FP32]],
+    attention_post: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, 1], pl.FP32]],
+    attention_mix: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    output: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, D], pl.BF16]],
+    next_residual: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, HC_MULT], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
     attention_num_tokens: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
 ):
     """Launch one complete decode Block on the EP world."""
+    wqkv.bind_dynamic(1, WQKV_BYTES)
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
     compressed_cache.bind_dynamic(1, CMP_BLOCKS_DYN)
     compressed_cache.bind_dynamic(2, CACHE_ROWS_DYN)
@@ -395,11 +403,6 @@ def l3_decode_layer(
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        wq_a_scale_rank: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
-        wq_b_scale_rank: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
-        wkv_scale_rank: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        wo_b_scale_rank: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
-        index_wq_b_scale_rank: pl.Tensor[[Q_LORA // MX_GROUP, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN] = index_wq_b_scale[rank]
         routed_w1_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w1_scale[rank]
         routed_w2_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN] = routed_w2_scale[rank]
         routed_w3_scale_rank: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w3_scale[rank]
@@ -407,46 +410,42 @@ def l3_decode_layer(
         shared_w2_scale_rank: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[rank]
         shared_w3_scale_rank: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[rank]
         l2_decode_layer(
-            x_hc[rank], incoming_pre_mix[rank],
+            previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
             attn_norm_weight[rank],
-            wq_a[rank],
-            wq_a_scale_rank,
-            q_norm_weight[rank],
-            wq_b[rank], wq_b_scale_rank,
-            wkv[rank],
-            wkv_scale_rank,
+            wqkv[rank],
             kv_norm_weight[rank],
             attn_sink[rank],
-            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale_rank,
-            rope_cos[rank], rope_sin[rank],
+            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
+            rope_cos[rank], rope_sin[rank], qkv_rope_table[rank], qkv_positions[rank],
             window_slots[rank], window_indices[rank],
-            window_cache[rank], compressed_cache[rank],
-            request_ids[rank], token_to_req_indices[rank], position_ids[rank], compressed_lens[rank],
-            index_cache[rank], index_cache_scale[rank], index_block_table[rank],
-            compressed_rope_cos[rank], compressed_rope_sin[rank],
-            compressor_wkv[rank],
-            compressor_wgate[rank],
-            c1a_compressor_wkv[rank],
-            query_start_loc[rank], state_block_table[rank], state_cache[rank],
+            request_ids[rank], token_to_req_indices[rank],
+            position_ids[rank], compressed_lens[rank], index_block_table[rank], compressed_rope_cos[rank],
+            compressed_rope_sin[rank], compressor_wkv[rank], compressor_wgate[rank],
+            c1a_compressor_wkv[rank], query_start_loc[rank],
+            state_block_table[rank],
             compressor_norm_weight[rank],
             compressed_slots[rank],
-            index_wk[rank], index_norm_weight[rank],
-            index_wq_b[rank], index_wq_b_scale_rank, index_weights_proj[rank],
-            topk_indices[rank], pool_block_ids[rank], pool_block_counts[rank], compressed_indices[rank],
-            attention_hidden[rank], attention_pre_mix[rank],
-            hc_ffn_fn[rank], hc_ffn_scale[rank], hc_ffn_base[rank],
+            index_wk[rank], index_norm_weight[rank], index_weights_proj[rank],
+            compressed_indices[rank],
+            hc_ffn_fn[rank],
+            hc_ffn_scale[rank], hc_ffn_base[rank],
             ffn_norm_weight[rank],
-            gate_weight[rank],
-            correction_bias[rank],
-            routed_w1[rank], routed_w1_scale_rank,
-            routed_w2[rank], routed_w2_scale_rank,
-            routed_w3[rank], routed_w3_scale_rank,
-            shared_w1[rank], shared_w1_scale_rank,
-            shared_w2[rank], shared_w2_scale_rank,
-            shared_w3[rank], shared_w3_scale_rank,
-            next_pre_mix[rank], x_mixed[rank], x_next[rank],
-            moe_workspace, moe_num_tokens, layer_id, rank, attention_num_tokens,
+            gate_weight[rank], correction_bias[rank], routed_w1[rank], routed_w1_scale_rank,
+            routed_w2[rank], routed_w2_scale_rank, routed_w3[rank],
+            routed_w3_scale_rank, shared_w1[rank],
+            shared_w1_scale_rank, shared_w2[rank], shared_w2_scale_rank,
+            shared_w3[rank],
+            shared_w3_scale_rank,
+            moe_workspace,
+            moe_num_tokens, window_cache[rank],
+            compressed_cache[rank], index_cache[rank],
+            index_cache_scale[rank], state_cache[rank],
+            topk_indices[rank], pool_block_ids[rank],
+            pool_block_counts[rank], attention_output[rank],
+            attention_residual[rank], attention_pre[rank],
+            attention_post[rank], attention_mix[rank], output[rank], next_residual[rank], next_pre_mix[rank],
+            next_post_mix[rank], next_residual_mix[rank], layer_id, rank, attention_num_tokens,
             device=rank,
         )
 
@@ -460,10 +459,10 @@ from typing import Any, Mapping
 from quant import (
     decode_e8m0, pack_mx_b_scale, unpack_mx_b_scale,
     quantize_mxfp4_cache, quantize_mxfp8_cache, dequantize_mxfp4_cache,
-    quantize_mxfp4_weight, quantize_grouped_mxfp8_weight,
+    quantize_mxfp4_weight, quantize_o_projection_weight,
     pack_quantized_cache, unpack_quantized_cache,
 )
-from config import DECODE_MAX_TOKENS
+from config import DECODE_BATCH, DECODE_MAX_TOKENS
 from decode_c1a_full import golden_c1a
 from decode_c2a_full import golden_c2a
 from decode_swa import golden_swa
@@ -652,7 +651,7 @@ def golden_decode_layer(
             attention_tensors[name] = None
     else:
         golden = golden_c1a if layer.compression_ratio == 1 else golden_c2a
-        golden(attention_tensors, mode=layer.mode)
+        golden(attention_tensors, mode=layer.mode, qa_scale_alg=1)
     head_dim = attention_inputs["kv_norm_weight"].numel()
     attention_tensors["window_cache"], attention_tensors["window_cache_scale"] = unpack_quantized_cache(
         attention_tensors["window_cache"], False, head_dim=head_dim,
@@ -719,7 +718,7 @@ def _fixture_extent(dim):
     return 1
 
 
-def build_tensor_specs(layer_id=0, seed=0):
+def build_tensor_specs(layer_id=0, seed=0, *, initialize=True):
     """Build an L3 SWA decode block fixture with HC and EP MoE."""
     if decode_layer_kind(layer_id) != DecodeLayerKind.SWA:
         raise ValueError("the complete-layer fixture currently supports SWA layers 0 and 1")
@@ -734,20 +733,39 @@ def build_tensor_specs(layer_id=0, seed=0):
     global_tokens = DECODE_MAX_TOKENS
     args = SimpleNamespace(
         tokens=global_tokens, active_tokens=global_tokens, capacity=MOE_TOKENS,
-        requests=min(global_tokens, 8), dp=1,
+        requests=DECODE_BATCH, dp=1,
         seed=seed, epochs=1, bench=False, pages=1, case="mixed",
     )
     rank_specs = [
         {spec.name: spec for spec in decode_swa.build_swa_specs(SimpleNamespace(**dict(vars(args), seed=seed + rank)))}
         for rank in range(EP_SIZE)
     ]
-    by_name = {}
-    attention_outputs = { "attention_hidden", "attention_pre_mix", "num_tokens"}
-    boundary_inputs = {"x_hc", "incoming_pre_mix", "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_weight"}
-    for name, spec in rank_specs[0].items():
-        if not isinstance(spec, TensorSpec) or name in attention_outputs:
+    def wqkv_init():
+        return torch.stack([
+            pack_qkv_proj_weights(**{name: rank[name].create_tensor() for name in QKV_UNPACKED_INPUTS})
+            for rank in rank_specs
+        ])
+
+    by_name = {
+        "wqkv": TensorSpec(
+            "wqkv", [EP_SIZE, NATIVE_WEIGHT_BYTES], torch.uint8, init_value=wqkv_init, resident="stacked",
+        ),
+    }
+    lazy_inputs = (
+        "previous", "residual", "prev_post_mix", "prev_residual_mix", "pre_mix",
+        "qkv_rope_table", "qkv_positions", "window_slots",
+    )
+    lazy_specs = [
+        {spec.name: spec for spec in build_decode_attention_hc_specs(list(rank.values()), lazy_inputs, seed + i)}
+        for i, rank in enumerate(rank_specs)
+    ]
+    attention_sources = [
+        {**rank, **lazy} for rank, lazy in zip(rank_specs, lazy_specs)
+    ]
+    for name, spec in attention_sources[0].items():
+        if not isinstance(spec, TensorSpec) or name not in l3_decode_layer.param_names or name == "wqkv":
             continue
-        sources = [spec] * EP_SIZE if name in boundary_inputs else [rank[name] for rank in rank_specs]
+        sources = [rank[name] for rank in attention_sources]
 
         def grouped_init(sources=sources):
             values = [source.create_tensor().clone() for source in sources]
@@ -759,11 +777,11 @@ def build_tensor_specs(layer_id=0, seed=0):
         "norm_weight": "ffn_norm_weight",
         "num_tokens": "moe_num_tokens",
     }
-    for spec in build_moe_specs(_fixture_moe_counts()):
-        if not isinstance(spec, TensorSpec) or spec.name in {"x_hc", "pre_mix"}:
+    for spec in build_moe_specs(_fixture_moe_counts(), initialize=initialize):
+        if not isinstance(spec, TensorSpec) or spec.name in {"x_hc", "pre_mix", "next_pre_mix"}:
             continue
         name = moe_aliases.get(spec.name, spec.name)
-        if name in l3_decode_layer.param_names:
+        if name in l3_decode_layer.param_names and name not in by_name:
             by_name[name] = spec if name == spec.name else replace(spec, name=name)
 
     hc_generator = torch.Generator().manual_seed(seed + 73)
@@ -788,8 +806,8 @@ def build_tensor_specs(layer_id=0, seed=0):
 
     signature = inspect.signature(l3_decode_layer._func)
     outputs = {
-        "attention_hidden", "attention_pre_mix",
-        "next_pre_mix", "x_mixed", "x_next",
+        "attention_output", "attention_residual", "attention_pre", "attention_post", "attention_mix",
+        "output", "next_residual", "next_pre_mix", "next_post_mix", "next_residual_mix",
     }
     scalar_values = {
         "layer_id": layer_id,
@@ -827,32 +845,47 @@ def _fixture_moe_counts():
     )
 
 
+def _moe_golden_inputs(tensors, attention):
+    inputs = dict(
+        tensors,
+        previous=attention["attention_output"],
+        residual=attention["attention_residual"],
+        pre_mix=attention["attention_pre"],
+        prev_post_mix=attention["attention_post"],
+        prev_residual_mix=attention["attention_mix"],
+        norm_weight=tensors["ffn_norm_weight"],
+        num_tokens=tensors["moe_num_tokens"],
+    )
+    if BALANCED_ROUTING:
+        from decode_moe import reference_balanced_routes
+
+        inputs["force_topk"] = reference_balanced_routes(inputs["num_tokens"])
+    return inputs
+
+
 def golden_l3_decode_layer(tensors):
     """Run the local Attention golden, then the distributed MoE golden."""
-    import decode_swa
+    from functools import partial
     from decode_moe import golden_moe
 
-    global_tokens = int(tensors["attention_num_tokens"])
-    attention_hidden = tensors["attention_hidden"]
-    attention_pre_mix = tensors["attention_pre_mix"]
-    for group_base in range(EP_SIZE):
-        group = {}
-        for name, value in tensors.items():
-            if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == EP_SIZE:
-                group[name] = value[group_base]
-            else:
-                group[name] = value
-        group["attention_hidden"] = attention_hidden[group_base]
-        group["attention_pre_mix"] = attention_pre_mix[group_base]
-        group["num_tokens"] = global_tokens
-        decode_swa.golden_swa(group)
+    reference = partial(golden_swa, input_scale_alg=1)
+    for rank in range(EP_SIZE):
+        local = {
+            name: value[rank] if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == EP_SIZE else value
+            for name, value in tensors.items()
+        }
+        local.update(unpack_qkv_proj_weights(local["wqkv"]))
+        local.update(
+            output=local["attention_output"],
+            next_residual=local["attention_residual"],
+            next_pre_mix=local["attention_pre"],
+            next_post_mix=local["attention_post"],
+            next_residual_mix=local["attention_mix"],
+            num_tokens=int(tensors["attention_num_tokens"]),
+        )
+        golden_decode_attention_hc(local, reference, swa_outputs=True)
 
-    moe_tensors = dict(tensors)
-    moe_tensors["x_hc"] = attention_hidden
-    moe_tensors["pre_mix"] = attention_pre_mix
-    moe_tensors["norm_weight"] = tensors["ffn_norm_weight"]
-    moe_tensors["num_tokens"] = tensors["moe_num_tokens"]
-    golden_moe(moe_tensors)
+    golden_moe(_moe_golden_inputs(tensors, tensors))
 
 
 def _compare_active_rows_per_rank(compare, counts):
@@ -869,59 +902,27 @@ def _compare_active_rows_per_rank(compare, counts):
     return compare_active
 
 
-def _compare_moe_from_actual_attention(counts):
-    """Validate MoE against the actual, already-validated Attention boundary."""
-    from decode_moe import _local_hc_compare, golden_moe
+def _conditioned_moe_comparators(comparators):
+    """Share the MoE reference of each case across its output comparisons."""
+    from decode_moe import golden_moe
 
-    compare_moe = _local_hc_compare(counts)
+    cached_outputs = cached_inputs = references = None
 
-    def compare(actual, expected, *, actual_outputs, inputs, **kwargs):
-        actual_f = actual.float()
-        expected_f = expected.float()
-        diff = actual_f - expected_f
-        rel_l2 = diff.norm() / expected_f.norm().clamp_min(1e-12)
-        print(f"[PRECISION] composed x_next rel_l2={rel_l2.item():.8g} " f"max_abs={diff.abs().max().item():.8g}" )
+    def wrap(name, compare):
+        def compare_conditioned(actual, expected, *, actual_outputs, inputs, **kwargs):
+            nonlocal cached_outputs, cached_inputs, references
+            if actual_outputs is not cached_outputs or inputs is not cached_inputs:
+                conditioned = _moe_golden_inputs(inputs, actual_outputs)
+                for output in comparators:
+                    conditioned[output] = torch.empty_like(actual_outputs[output])
+                golden_moe(conditioned)
+                references = {output: conditioned[output] for output in comparators}
+                cached_outputs, cached_inputs = actual_outputs, inputs
+            return compare(actual, references[name], actual_outputs=actual_outputs, inputs=inputs, **kwargs)
 
-        conditioned = dict(inputs)
-        conditioned["x_hc"] = actual_outputs["attention_hidden"]
-        conditioned["pre_mix"] = actual_outputs["attention_pre_mix"]
-        conditioned["norm_weight"] = inputs["ffn_norm_weight"]
-        conditioned["num_tokens"] = inputs["moe_num_tokens"]
-        conditioned["next_pre_mix"] = torch.empty_like(actual_outputs["next_pre_mix"])
-        conditioned["x_mixed"] = torch.empty_like(actual_outputs["x_mixed"])
-        conditioned["x_next"] = torch.empty_like(actual)
-        golden_moe(conditioned)
-        return compare_moe(
-            actual,
-            conditioned["x_next"],
-            actual_outputs=actual_outputs,
-            inputs={"num_tokens": inputs["moe_num_tokens"]},
-            **kwargs,
-        )
+        return compare_conditioned
 
-    return compare
-
-
-def _compare_next_pre_mix_from_actual_attention(counts):
-    """Check HC coefficients independently of accepted Attention error."""
-    from golden import ratio_allclose
-    from hc import golden_hc_mixes
-
-    compare_mixes = _compare_active_rows_per_rank(ratio_allclose(atol=2.5e-5, rtol=5e-3, max_error_ratio=0.03), counts)
-
-    def compare(actual, expected, *, actual_outputs, inputs, **kwargs):
-        conditioned = torch.zeros_like(expected)
-        for rank, active in enumerate(counts.tolist()):
-            if active:
-                pre, _, _ = golden_hc_mixes(
-                    actual_outputs["attention_hidden"][rank, :active],
-                    inputs["hc_ffn_fn"][rank], inputs["hc_ffn_scale"][rank],
-                    inputs["hc_ffn_base"][rank],
-                )
-                conditioned[rank, :active] = pre
-        return compare_mixes(actual, conditioned, actual_outputs=actual_outputs, inputs=inputs, **kwargs)
-
-    return compare
+    return {name: wrap(name, compare) for name, compare in comparators.items()}
 
 
 def _mxfp8_weight(input_dim: int, output_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -941,16 +942,16 @@ def _attention_values() -> dict[str, torch.Tensor | None]:
     wq_a, wq_a_scale = _mxfp8_weight(64, 64)
     wq_b, wq_b_scale = _mxfp8_weight(64, 128)
     wkv, wkv_scale = _mxfp8_weight(64, 64)
-    wo_b, wo_b_scale = _mxfp8_weight(64, 64)
+    wo_b = torch.randn(64, 64).clamp(-448, 448).to(torch.float8_e4m3fn)
+    wo_b_scale = torch.full((1, 64), 0x7F7F, dtype=torch.int16)
     wq_a = pack_fp8_nz(wq_a)
     wq_b = pack_fp8_nz(wq_b)
     wkv = pack_fp8_nz(wkv)
-    wo_b = pack_fp8_nz(wo_b)
     index_wq_b, index_wq_b_scale = _mxfp8_weight(64, 16 * 32)
     index_wq_b = pack_fp8_nz(index_wq_b)
     window_cache, window_cache_scale = quantize_mxfp8_cache(torch.zeros(1, 128, 1, 64))
     compressed_cache, compressed_cache_scale = quantize_mxfp4_cache(
-        torch.randn(1, 128, 1, 64), group_size=16, scale_format="bf16"
+        torch.randn(1, 128, 1, 64), group_size=16, scale_format="e4m3"
     )
     index_cache, index_cache_scale = quantize_mxfp4_cache(
         torch.randn(1, 128, 1, 32), group_size=32, scale_format="e8m0"
@@ -1002,7 +1003,7 @@ def _attention_values() -> dict[str, torch.Tensor | None]:
         "index_wq_b_scale": index_wq_b_scale,
         "index_weights_proj": pack_bf16_nz(torch.randn(64, 16, dtype=torch.bfloat16)),
     }
-    values["wo_a"], values["wo_a_scale"] = quantize_grouped_mxfp8_weight(values["wo_a"])
+    values["wo_a"], values["wo_a_scale"] = quantize_o_projection_weight(values["wo_a"])
     return values
 
 
@@ -1062,6 +1063,7 @@ def make_decode_layer_golden_inputs(layer_id: int) -> dict:
 if __name__ == "__main__":
     import argparse
     from config import SUPPORTED_EP_SIZES
+    from decode_moe import _local_hc_compare
 
     from golden import mapped_pool_ratio_allclose, ratio_allclose, ratio_reldiff, run
     from pypto.ir import DistributedConfig
@@ -1072,6 +1074,7 @@ if __name__ == "__main__":
     parser.add_argument("--ep", type=int, default=EP_SIZE, choices=list(SUPPORTED_EP_SIZES))
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(EP_SIZE)))
     parser.add_argument("--layer-id", type=int, default=0)
+    parser.add_argument("--balanced-routing", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", default=None)
@@ -1116,9 +1119,15 @@ if __name__ == "__main__":
     devices = [int(device) for device in args.device.split(",") if device]
     if len(devices) != EP_SIZE:
         parser.error(f"need exactly {EP_SIZE} devices, got {devices}")
-    specs = build_tensor_specs(args.layer_id, args.seed)
+    specs = build_tensor_specs(args.layer_id, args.seed, initialize=not (args.compile_only or args.golden_data))
     counts = _fixture_moe_counts()
     exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
+    mixes = _compare_active_rows_per_rank(
+        ratio_allclose(atol=2.5e-5, rtol=5e-3, max_error_ratio=0.03), counts,
+    )
+    residual_compare = _compare_active_rows_per_rank(
+        ratio_reldiff(diff_thd=0.01, pct_thd=0.05), counts,
+    )
     result = run(
         a5_default_runtime="host_build_graph",
         fn=l3_decode_layer,
@@ -1159,17 +1168,20 @@ if __name__ == "__main__":
             "topk_indices": exact,
             "pool_block_ids": exact,
             "pool_block_counts": exact,
-            "attention_hidden": _compare_active_rows_per_rank(
-                ratio_allclose(atol=1e-2, rtol=1.0 / 128, max_error_ratio=0.02),
-                counts,
+            "attention_output": _compare_active_rows_per_rank(
+                ratio_allclose(atol=1e-2, rtol=1.0 / 128, max_error_ratio=0.02), counts,
             ),
-            "attention_pre_mix": ratio_allclose(atol=1e-4, rtol=1e-4),
-            "next_pre_mix": _compare_next_pre_mix_from_actual_attention(counts),
-            "x_mixed": _compare_active_rows_per_rank(
-                ratio_reldiff(diff_thd=0.01, pct_thd=0.05),
-                counts,
-            ),
-            "x_next": _compare_moe_from_actual_attention(counts),
+            "attention_residual": residual_compare,
+            "attention_pre": mixes,
+            "attention_post": mixes,
+            "attention_mix": mixes,
+            **_conditioned_moe_comparators({
+                "output": _local_hc_compare(counts),
+                "next_residual": residual_compare,
+                "next_pre_mix": mixes,
+                "next_post_mix": mixes,
+                "next_residual_mix": mixes,
+            }),
         },
     )
     if result is not None and not result.passed:

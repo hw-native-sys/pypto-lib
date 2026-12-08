@@ -1038,7 +1038,7 @@ def _prefill_cp_request_test(
     tail_out: pl.InOut[pl.Tensor[[TAIL_ROWS, CP_REQUEST_HC_DIM], pl.FP32]],
     audit: pl.InOut[pl.Tensor[[CP_SIZE, 9, CP_REQUEST_TABLE_COLS], pl.INT32]],
     my_rank: pl.Scalar[pl.INT32],
-):
+) -> None:
     # Reuse scratch after the preceding owner completion read.
     header = pl.create_tensor([1, 16], dtype=pl.INT32)
     control = pl.create_tensor([1, 16], dtype=pl.INT32)
@@ -1143,7 +1143,6 @@ def _prefill_cp_request_test(
             my_rank,
         )
         _owner_complete = pl.read(request_barrier_epochs, [my_rank, 0])
-    return hidden_out, tail_out
 
 
 @pl.jit.host

@@ -90,14 +90,19 @@ def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, 
         return value.view(upload_shape)
     k, n = (MOE_INTER, D) if projection.startswith(("routed_w2", "shared_w2")) else (D, MOE_INTER)
     if projection.startswith("shared_"):
-        return pack_fp8_nz(value.reshape(-1, k, n)).reshape(upload_shape)
+        panel_cols = 256 if projection.startswith("shared_w2") else 128
+        nz = pack_fp8_nz(value.reshape(-1, k, n))
+        nz = nz.reshape(-1, n // panel_cols, panel_cols // 32, k // 256, 16, 16, 32)
+        return nz.permute(0, 1, 3, 2, 4, 5, 6).contiguous().reshape(upload_shape)
     if projection.endswith("_scale"):
         logical = unpack_mx_b_scale(value.reshape(-1, local_experts * (k // MX_GROUP), n))
         dn = logical.reshape(-1, k // MX_GROUP, n).transpose(-1, -2)
         return prepare_routed_scale(dn).reshape(upload_shape)
 
     # The split fixture stores each pair of output columns in a byte. Recover
-    # checkpoint nibble pairs along K, one expert at a time to bound host memory.
+    # checkpoint nibble pairs along K, one expert at a time to bound host memory,
+    # then pack each (n_block, k_block) panel contiguously for 1D GM->UB bursts.
+    panel_cols = 256 if projection.startswith("routed_w2") else 128
     tiles = value.reshape(-1, n // 256, k // 256, 128, 2, 128)
     result = torch.empty_like(value, memory_format=torch.contiguous_format).reshape(-1, k // 32, n, 16)
     for i, tile in enumerate(tiles):
@@ -107,7 +112,8 @@ def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, 
         raw = torch.stack((even, odd), dim=-1).reshape(n // 256, k // 256, 128, 256)
         raw = raw.permute(0, 3, 1, 2).reshape(n, k // 2)
         result[i].copy_(pack_checkpoint_zn(raw))
-    return result.reshape(upload_shape)
+    result = result.reshape(-1, k // 256, 8, n // panel_cols, panel_cols, 16)
+    return result.permute(0, 3, 1, 2, 4, 5).contiguous().reshape(upload_shape)
 
 
 def use_packed_decode_weights(capacity, local_experts, topk):
@@ -115,8 +121,8 @@ def use_packed_decode_weights(capacity, local_experts, topk):
     if capacity <= 80:
         return True
     # Use routed assignments per local expert to distinguish the measured
-    # weight-bound decode cases from the denser 384-row groups.
-    return capacity in (192, 384) and capacity * topk <= 96 * local_experts
+    # weight-bound decode cases from the denser large-batch groups.
+    return 128 <= capacity <= 384 and capacity * topk <= 96 * local_experts
 
 
 def forward_routed_weight_spec(
@@ -164,14 +170,15 @@ def golden_weight_views(tensors):
             for name, value in tensors.items()}
 
 
-def _moe_block_m(ep, tokens, topk, local_experts):
-    """Choose the expert M tile shared by the native kernel and symmetric workspace."""
-    # Smaller blocks give four local draft experts more work to distribute across the cube cores.
-    return 128 if (ep, tokens, topk, local_experts) == (8, 384, 3, 4) else 256
+def _moe_routed_m_tile(ep, tokens, topk, local_experts):
+    """Choose the logical routed M-block split within 256-row physical blocks."""
+    if ep == 8 and 256 <= tokens <= 384 and topk == 3 and local_experts in (2, 4):
+        return 128 if tokens * topk > local_experts * 256 else 256
+    return 256
 
 
-def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
-    """Size the symmetric workspace for the routed experts and one shared expert."""
+def workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate):
+    """Return workspace bytes and the offsets of its input payload and scales."""
     if ep not in (2, 4, 8) or local_experts <= 0 or tokens <= 0 or tokens % 16:
         raise ValueError("Invalid EP, expert count or physical token capacity")
     if hidden % 256 or intermediate % 256 or topk <= 0:
@@ -180,6 +187,9 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
     if not topk <= experts <= 384:
         raise ValueError("TopK/expert count is outside the model contract")
     offset = 0
+
+    def ceil_div(value, divisor):
+        return (value + divisor - 1) // divisor
 
     def align(value, multiple):
         return (value + multiple - 1) // multiple * multiple
@@ -191,31 +201,37 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
 
     def fp8(rows, columns):
         allocate(rows * columns, 1, 512)
-        allocate(rows * ((columns + 63) // 64), 2, 512)
+        allocate(rows * ceil_div(columns, 64), 2, 512)
 
-    block_m = _moe_block_m(ep, tokens, topk, local_experts)
-    max_blocks = (ep * tokens * topk + block_m - 1) // block_m + local_experts
-    ring_blocks = min(max_blocks, 128 if hidden // 256 <= 16 else 32)
-    shared_blocks = (tokens + block_m - 1) // block_m
-    counters = shared_blocks + max_blocks
-    full_rows, ring_rows = max_blocks * block_m, ring_blocks * block_m
-    src_indices = experts * tokens * topk
-    allocate(3, 4, 512)  # sync.grid_sync_count
-    allocate(2, 16, 512)  # sync.rank_barriers
-    allocate(32 * experts, 4, 512)  # metadata.worker_expert_count
-    allocate(experts, 4)  # metadata.total_expert_count
-    allocate(ep, 128)  # metadata.combine_ready_prefix
-    allocate(experts, 4)  # metadata.expert_recv_count
-    allocate(local_experts, 512)  # metadata.expert_recv_count_sum
-    allocate(1, 4, 128)  # metadata.num_m_blocks_certificate
-    allocate(src_indices, 8, 512)  # metadata.src_token_metadata
-    allocate(src_indices, 4, 512)  # metadata.staged_token_topk_idx
-    fp8(tokens, hidden)  # input.acts
-    allocate(tokens * topk, 8, 512)  # input.topk_idx
-    allocate(tokens * topk, 4, 512)  # input.topk_weights
-    allocate(4 * counters, 128)  # progress.blocks
+    block_m = 256
+    routed_m_tile = _moe_routed_m_tile(ep, tokens, topk, local_experts)
+    max_m_blocks = ceil_div(ep * tokens * topk, routed_m_tile) + local_experts
+    shared_m_blocks = ceil_div(tokens, block_m)
+    max_progress_blocks = shared_m_blocks + max_m_blocks
+    compute_blocks = 1 + ceil_div(32, hidden // 256) + ceil_div(96, intermediate // 128)
+    ring_blocks = min(max_m_blocks, align(compute_blocks + 32, 16))
+    full_rows, ring_rows = max_m_blocks * block_m, ring_blocks * block_m
+    src_slots_per_expert = align(tokens * topk, 16)
+    src_indices = experts * src_slots_per_expert
+    src_m_end_gm_stride = align(align(ep, 8), 32)
+    recv_count_rank_stride = align(local_experts, 32)
+
+    allocate(1, 128)  # dispatch_epoch
+    allocate(1, 128)  # retired
+    allocate(4, 128)  # partial_barriers
+    allocate(ep, 128)  # combine_ready_prefix
+    allocate(ep * recv_count_rank_stride, 4, 128)  # expert_recv_count
+    allocate(1, 4, 128)  # routed_m_block_count
+    allocate(16 * max_progress_blocks, 128)  # progress.blocks
     allocate(32, 128)  # progress.num_issued_gemms
     allocate(32, 128)  # progress.metadata_ready
+    allocate(local_experts * src_m_end_gm_stride, 4, 512)  # expert_src_m_end
+    allocate(local_experts, 128)  # expert_src_m_stride
+    allocate(src_indices, 8, 512)  # src_token_metadata
+    allocate(src_indices, 4, 512)  # expert_token_topk_idx
+    input_payload = align(offset, 512)
+    input_scales = align(input_payload + tokens * hidden, 512)
+    fp8(tokens, hidden)  # input.acts
     fp8(ring_rows, hidden)  # routed.l1_acts
     allocate(full_rows, 4, 512)  # routed.topk_weights
     allocate(full_rows, 4, 512)  # routed.src_metadata
@@ -223,31 +239,35 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
     allocate(ring_rows * hidden, 2, 512)  # routed.output
     allocate((topk + 1) * tokens * hidden, 2, 512)  # combine_input
     fp8(align(tokens, block_m), intermediate)  # shared_l2_acts
-    allocate(tokens * topk, 4, 512)  # route_m_blocks
-    return align(offset, 2 * 1024 * 1024)
+    allocate(tokens * topk, 4, 512)  # token_dst_metadata
+    return align(offset, 2 * 1024 * 1024), input_payload, input_scales
 
 
-def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, entry="fused"):
+def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
+    return workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate)[0]
+
+
+def _megamoe_external_kernel(local_experts, topk, packed_routed_weights=False, *, entry="megamoe"):
     """Prepare a content-addressed, shape-specialized native entry."""
-    if packed_routed_weights and MOE_TOKENS > 80 and MOE_TOKENS not in (192, 384):
+    if packed_routed_weights and MOE_TOKENS > 80 and not 128 <= MOE_TOKENS <= 384:
         raise ValueError("unsupported token capacity for packed routed weights")
     kernels = Path(__file__).parent / "kernels"
     values = dict(MOE_EP=EP_WORLD_SIZE, MOE_EXPERTS=local_experts, MOE_TOKENS=MOE_TOKENS,
-                  MOE_BLOCK_M=_moe_block_m(EP_WORLD_SIZE, MOE_TOKENS, topk, local_experts),
                   MOE_TOPK=topk, MOE_HIDDEN=D, MOE_INTER=MOE_INTER, MOE_PACKED_ROUTED_WEIGHTS=int(packed_routed_weights))
     if entry == "publish":
         values["MOE_PUBLISH_ONLY"] = 1
-    elif entry in ("prepared", "decode"):
+    elif entry == "prepared":
         values["MOE_INPUT_PREPARED"] = 1
-        if entry == "decode":
-            values["MOE_HC_POST"] = 1
+        _, payload_offset, scale_offset = workspace_layout(EP_WORLD_SIZE, local_experts, MOE_TOKENS, topk, D, MOE_INTER)
+        values["MOE_INPUT_PAYLOAD_OFFSET"] = payload_offset
+        values["MOE_INPUT_SCALE_OFFSET"] = scale_offset
     text = "".join(f"#define {name} {value}\n" for name, value in values.items())
-    text += '#include "moe_fused.cpp"\n'
+    text += '#include "megamoe.cpp"\n'
     digest = hashlib.sha256(text.encode())
-    for name in ("moe_fused.cpp", "mx_quant.hpp"):
+    for name in ("megamoe.cpp", "mx_quant.hpp"):
         digest.update((kernels / name).read_bytes())
     cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-    directory = cache / "pypto-lib" / "moe-fused" / digest.hexdigest()
+    directory = cache / "pypto-lib" / "megamoe" / digest.hexdigest()
     wrapper = directory / "entry.cpp"
     if not wrapper.exists():
         directory.mkdir(parents=True, exist_ok=True)
@@ -255,7 +275,7 @@ def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, 
         temporary.write_text(text)
         temporary.replace(wrapper)
     elif wrapper.read_text() != text:
-        raise RuntimeError("Fused MoE source cache mismatch")
+        raise RuntimeError("MegaMoE source cache mismatch")
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest"))
     from pypto.runtime import pto_isa_include_dir
     include_dirs = [kernels, pto_isa_include_dir()]
@@ -271,60 +291,25 @@ def _fused_external_kernel(local_experts, topk, packed_routed_weights=False, *, 
 
 
 @lru_cache(maxsize=None)
-def _specialize_moe_input(local_experts, topk, packed_routed_weights):
-    @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry="publish")
-    def _publish_moe_input(
-        normalized: pl.Tensor, output: pl.Out[pl.Tensor], workspace: pl.InOut[pld.DistributedTensor],
-        active_tokens: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor:
-        return output
-
-    return _publish_moe_input
-
-
-@lru_cache(maxsize=None)
-def specialize_decode_mega_moe(local_experts, topk, packed_routed_weights=False):
-    """Bind decode input publication and the expert kernel that writes the next HC state."""
-    @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry="decode")
-    def _fused_experts_hc_post(
-        indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
-        w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
-        w2: pl.Tensor, w2_scale: pl.Tensor,
-        shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
-        shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
-        shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-        output: pl.Out[pl.Tensor], workspace: pl.InOut[pld.DistributedTensor],
-        active_tokens: pl.Scalar[pl.INT32],
-        residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
-        next_hidden: pl.Out[pl.Tensor],
-    ) -> tuple[pl.Tensor, pld.DistributedTensor, pl.Tensor]:
-        return output, workspace, next_hidden
-
-    publish_input = _specialize_moe_input(local_experts, topk, packed_routed_weights)
-    return publish_input, _fused_experts_hc_post
-
-
-@lru_cache(maxsize=None)
-def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, separate_input=False):
+def specialize_megamoe(local_experts, topk, packed_routed_weights=False, *, prepared_input=False):
     """Bind the model entry's local expert count and route width to its mixed-core kernel."""
-    _publish_moe_input = _specialize_moe_input(local_experts, topk, packed_routed_weights) if separate_input else None
-    entry = "prepared" if separate_input else "fused"
+    entry = "prepared" if prepared_input else "megamoe"
 
-    @_fused_external_kernel(local_experts, topk, packed_routed_weights, entry=entry)
-    def _fused_experts(
+    @_megamoe_external_kernel(local_experts, topk, packed_routed_weights, entry=entry)
+    def _megamoe(
         indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
         w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
         w2: pl.Tensor, w2_scale: pl.Tensor,
         shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
         shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
         shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-        output: pl.Out[pl.Tensor], workspace: pl.InOut[pld.DistributedTensor],
+        workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
         active_tokens: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor:
-        return output
+    ) -> None:
+        ...
 
     @pl.jit.inline(auto_scope=False)
-    def mega_moe(
+    def megamoe(
         indices: pl.Tensor,
         normalized: pl.Tensor,
         weights: pl.Tensor,
@@ -336,32 +321,48 @@ def specialize_mega_moe(local_experts, topk, packed_routed_weights=False, *, sep
         w2: pl.Tensor,
         w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         shared_w1: pl.Tensor,
-        shared_w1_scale: pl.Tensor,
+        shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         shared_w3: pl.Tensor,
-        shared_w3_scale: pl.Tensor,
+        shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         shared_w2: pl.Tensor,
-        shared_w2_scale: pl.Tensor,
+        shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         workspace: pld.DistributedTensor,
         num_tokens: pl.Scalar[pl.INT32],
     ):
-        if separate_input:
-            with pl.spmd(pl.system.available_aiv_count(), name_hint="moe_publish_input"):
-                _publish_moe_input(normalized, output, workspace, num_tokens)
-        # The workspace InOut dependency orders the mixed kernel after local publication.
-        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="moe_fused") as ready:
-            output = _fused_experts(
+        # The workspace InOut dependency orders the mixed kernel after MegaMHC.
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="megamoe") as ready:
+            _megamoe(
                 indices, normalized, weights,
                 w1, w1_scale, w3, w3_scale, w2, w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                output, workspace, num_tokens,
+                workspace, output, num_tokens,
             )
         return ready
 
-    return mega_moe
+    return megamoe
+
+
+def compare_active_moe_rows(counts, compare, *, zero_tail=False):
+    """Apply the error budget per rank and optionally require zero output padding."""
+    active_rows = [int(count) for count in counts]
+
+    def compare_ranks(actual, expected, **kwargs):
+        if actual.shape != expected.shape:
+            return False, "MoE output shape mismatch"
+        for rank, active in enumerate(active_rows):
+            if active:
+                ok, detail = compare(actual[rank, :active], expected[rank, :active], **kwargs)
+                if not ok:
+                    return False, f"rank {rank} active rows [:{active}] failed\n{detail}"
+            if zero_tail and bool(actual[rank, active:].count_nonzero()):
+                return False, f"rank {rank} has nonzero inactive output"
+        return True, ""
+
+    return compare_ranks
 
 
 # Kernel used by the independent, guarded expert-row validation below.
-_validation_moe = specialize_mega_moe(N_LOCAL_EXPERTS, TOPK)
+_validation_moe = specialize_megamoe(N_LOCAL_EXPERTS, TOPK)
 
 
 @pl.jit(auto_scope=False)
@@ -381,8 +382,8 @@ def local_compute_test(
     shared_w3_scale: pl.Tensor[[K_SCALE, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     shared_w2: pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN],
     shared_w2_scale: pl.Tensor[[H_SCALE, D], pl.FP8E8M0, pl.MX_B_NN],
-    routed_y: pl.InOut[pl.Tensor[[N_LOCAL_EXPERTS * RECV_MAX, D], pl.BF16]],
     workspace: pld.DistributedTensor,
+    routed_y: pl.InOut[pl.Tensor[[N_LOCAL_EXPERTS * RECV_MAX, D], pl.BF16]],
     rank: pl.Scalar[pl.INT32],
 ):
     """Validate expert rows through the production EP pipeline."""
@@ -465,7 +466,7 @@ def distributed_compute_test(
             normalized[rank], recv_weights[rank], recv_expert_count[rank],
             routed_w1_packed[rank], w1_scale, routed_w3_packed[rank], w3_scale, routed_w2_packed[rank], w2_scale,
             shared_w1[rank], sw1_scale, shared_w3[rank], sw3_scale, shared_w2[rank], sw2_scale,
-            routed_y[rank], workspace, rank, device=rank,
+            workspace, routed_y[rank], rank, device=rank,
         )
 
 
@@ -529,8 +530,16 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
             rows.append(x)
         return torch.stack(rows)
 
+    def shared_normalized():
+        x = torch.zeros(EP_WORLD_SIZE, N_LOCAL_EXPERTS, RECV_MAX, D, dtype=torch.bfloat16)
+        blocks = torch.arange(D // 256, dtype=torch.float32)
+        panel_values = (0.5 + 0.125 * (blocks % 5)).to(torch.bfloat16).repeat_interleave(256)
+        for rank in range(EP_WORLD_SIZE):
+            x[rank, 0, 0] = torch.roll(panel_values, shifts=rank * 256)
+        return x
+
     specs = [TensorSpec("normalized", [EP_WORLD_SIZE, N_LOCAL_EXPERTS, RECV_MAX, D], torch.bfloat16,
-                        init_value=1 if shared_only else normalized)]
+                        init_value=shared_normalized if shared_only else normalized)]
     for index, local in enumerate(local_specs[0][:-1]):
         if local.name in ("recv_x", "recv_mx_scale"):
             continue
@@ -555,20 +564,24 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
                                                     local_experts=N_LOCAL_EXPERTS))
         else:
             specs.append(TensorSpec(local.name, shape, local.dtype, init_value=init, resident=resident))
-    for layer, rows, columns in (("w1", D, MOE_INTER), ("w3", D, MOE_INTER), ("w2", MOE_INTER, D)):
+    for layer_idx, (layer, rows, columns) in enumerate((("w1", D, MOE_INTER), ("w3", D, MOE_INTER), ("w2", MOE_INTER, D))):
         shape = [EP_WORLD_SIZE, rows, columns]
         scale_shape = [EP_WORLD_SIZE, rows // MX_GROUP, columns]
 
-        def unit_scale(shape=scale_shape):
+        def unit_scale(shape=scale_shape, layer_idx=layer_idx):
             codes = torch.full(shape, 127, dtype=torch.uint8)
             if shared_only:
-                codes[:, 2, :] = 128
+                for kb in range(shape[1] // 8):
+                    codes[:, kb * 8 + 2, :] = 126 + (kb + layer_idx) % 3
             return pack_mx_b_scale(codes).view(torch.float8_e8m0fnu)
 
-        def shared_weight(shape=shape):
-            weight = torch.zeros(shape, dtype=torch.float8_e4m3fn)
-            weight[:, 2 * MX_GROUP, :] = 1
-            return weight
+        def shared_weight(shape=shape, layer_idx=layer_idx):
+            weight = torch.zeros(shape, dtype=torch.float32)
+            for kb in range(shape[1] // 256):
+                for sb in range(shape[2] // 32):
+                    val = 0.125 * (((kb + (layer_idx + 2) * sb + layer_idx) % 7) + 1)
+                    weight[:, kb * 256 + 2 * MX_GROUP, sb * 32 : (sb + 1) * 32] = val
+            return weight.to(torch.float8_e4m3fn)
 
         specs.append(forward_routed_weight_spec("shared_" + layer, shape, torch.float8_e4m3fn, shared_weight if shared_only else 0, False,
                                                 local_experts=N_LOCAL_EXPERTS))
@@ -580,7 +593,7 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
 if __name__ == "__main__":
     from golden import run
 
-    cases = ("bounds", "tails", "zero") if args.case == "all" else (args.case,)
+    cases = ("bounds", "tails", "zero", "shared") if args.case == "all" else (args.case,)
     for case in cases:
         tail_rounds = (6 + N_LOCAL_EXPERTS - 1) // N_LOCAL_EXPERTS if case == "tails" else 1
         for tail_round in range(tail_rounds):

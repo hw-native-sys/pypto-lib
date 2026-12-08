@@ -51,6 +51,14 @@ ROPE_CORES = 32
 ROPE_ITEMS_PER_CORE = (NUM_KV_HEADS * BATCH + ROPE_CORES - 1) // ROPE_CORES
 K_RED_ROWS = 8
 
+# Segmented tail layout: five whole heads per cluster, then three segments per tail head.
+SEGMENT_CLUSTER_COUNT = 24
+SEGMENT_COUNT = 3
+SEGMENT_HEAD_COUNT = NUM_KV_HEADS
+WHOLE_HEAD_COUNT = NUM_TASKS - SEGMENT_HEAD_COUNT
+SEGMENT_WORK_COUNT = SEGMENT_HEAD_COUNT * SEGMENT_COUNT
+SEGMENT_EXTRA_WORK = SEGMENT_WORK_COUNT - SEGMENT_HEAD_COUNT
+
 assert NUM_HEADS % NUM_KV_HEADS == 0
 assert BLOCK_SIZE == HEAD_DIM
 assert STACK_TOKENS == 512
@@ -64,6 +72,59 @@ assert (BATCH, NUM_HEADS, NUM_KV_HEADS, HEAD_DIM) == (
 assert GROUP == M.q_per_kv == M.q_head_batch
 assert Q_HEAD_PAD == 16 and K_RED_ROWS == 8
 assert ROPE_ITEMS_PER_CORE == 4
+
+
+@pl.jit.inline
+def _merge_attention_partials(
+    segment_o: pl.Tensor, segment_m: pl.Tensor, segment_l: pl.Tensor,
+    head_index: pl.Scalar[pl.INDEX], aiv_lane: pl.Scalar[pl.INDEX],
+):
+    """Merge one head's three online-softmax partials into BF16 context rows."""
+    merge_lane_row = aiv_lane * AIV_LANE0_ROWS
+    merge_lane_rows = AIV_LANE0_ROWS + aiv_lane
+    row0 = (head_index * SEGMENT_COUNT) * ROW_TILE + merge_lane_row
+    row1 = (head_index * SEGMENT_COUNT + 1) * ROW_TILE + merge_lane_row
+    row2 = (head_index * SEGMENT_COUNT + 2) * ROW_TILE + merge_lane_row
+    m0 = pl.load(segment_m, [row0, 0], [AIV_ROW_TILE, 1],
+                 valid_shape=[merge_lane_rows, 1], target_memory=pl.MemorySpace.Vec)
+    m1 = pl.load(segment_m, [row1, 0], [AIV_ROW_TILE, 1],
+                 valid_shape=[merge_lane_rows, 1], target_memory=pl.MemorySpace.Vec)
+    m2 = pl.load(segment_m, [row2, 0], [AIV_ROW_TILE, 1],
+                 valid_shape=[merge_lane_rows, 1], target_memory=pl.MemorySpace.Vec)
+    merged_m01 = pl.maximum(m0, m1)
+    merged_m = pl.maximum(merged_m01, m2)
+    delta_m0 = pl.sub(m0, merged_m)
+    a0 = pl.exp(delta_m0)
+    delta_m1 = pl.sub(m1, merged_m)
+    a1 = pl.exp(delta_m1)
+    delta_m2 = pl.sub(m2, merged_m)
+    a2 = pl.exp(delta_m2)
+    l0 = pl.load(segment_l, [row0, 0], [AIV_ROW_TILE, 1],
+                 valid_shape=[merge_lane_rows, 1], target_memory=pl.MemorySpace.Vec)
+    l1 = pl.load(segment_l, [row1, 0], [AIV_ROW_TILE, 1],
+                 valid_shape=[merge_lane_rows, 1], target_memory=pl.MemorySpace.Vec)
+    l2 = pl.load(segment_l, [row2, 0], [AIV_ROW_TILE, 1],
+                 valid_shape=[merge_lane_rows, 1], target_memory=pl.MemorySpace.Vec)
+    weighted_l0 = pl.mul(a0, l0)
+    weighted_l1 = pl.mul(a1, l1)
+    weighted_l2 = pl.mul(a2, l2)
+    merged_l01 = pl.add(weighted_l0, weighted_l1)
+    merged_l = pl.add(merged_l01, weighted_l2)
+    o0 = pl.load(segment_o, [row0, 0], [AIV_ROW_TILE, HEAD_DIM],
+                 valid_shape=[merge_lane_rows, HEAD_DIM], target_memory=pl.MemorySpace.Vec)
+    o1 = pl.load(segment_o, [row1, 0], [AIV_ROW_TILE, HEAD_DIM],
+                 valid_shape=[merge_lane_rows, HEAD_DIM], target_memory=pl.MemorySpace.Vec)
+    o2 = pl.load(segment_o, [row2, 0], [AIV_ROW_TILE, HEAD_DIM],
+                 valid_shape=[merge_lane_rows, HEAD_DIM], target_memory=pl.MemorySpace.Vec)
+    weighted_o0 = pl.row_expand_mul(o0, a0)
+    weighted_o1 = pl.row_expand_mul(o1, a1)
+    weighted_o2 = pl.row_expand_mul(o2, a2)
+    merged_o01 = pl.add(weighted_o0, weighted_o1)
+    merged_o = pl.add(merged_o01, weighted_o2)
+    merged_inv_l = pl.recip(merged_l)
+    merged_normalized = pl.row_expand_mul(merged_o, merged_inv_l)
+    merged_ctx = pl.cast(merged_normalized, target_type=pl.BF16, mode="rint")
+    return merged_ctx
 
 
 @pl.jit.inline(auto_scope=False)
@@ -92,7 +153,6 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
     k_proj_tid: pl.Scalar[pl.TASK_ID],
     v_proj_tid: pl.Scalar[pl.TASK_ID],
     rms_tid: pl.Scalar[pl.TASK_ID],
-    attn_out_seed_tid: pl.Scalar[pl.TASK_ID],
     mlp_out_seed_tid: pl.Scalar[pl.TASK_ID],
     scratch_ready_tid: pl.Scalar[pl.TASK_ID],
 ) -> pl.Scalar[pl.TASK_ID]:
@@ -112,6 +172,13 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
     q2d = pl.reshape(q_tnd_flat, [query_rows, HEAD_DIM])
     cache_base = layer_cache_base_token_rows
     out2d = pl.reshape(out, [query_rows, HEAD_DIM])
+    # At B16: 120 whole heads (five per block) plus 24 segments of the
+    # final eight heads. Padded rows keep the scalar-reduction columns aligned.
+    # Reusable Graph Definitions require fixed segment-partial capacity.
+    segment_rows = SEGMENT_WORK_COUNT * ROW_TILE
+    segment_o = pl.create_tensor([segment_rows, HEAD_DIM], dtype=pl.FP32)
+    segment_m = pl.create_tensor([segment_rows, 1], dtype=pl.FP32)
+    segment_l = pl.create_tensor([segment_rows, 1], dtype=pl.FP32)
     with pl.spmd(
         attn_blocks,
         name_hint="attn_swpipe_spmd",
@@ -122,13 +189,19 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
             k_proj_tid,
             v_proj_tid,
             rms_tid,
-            attn_out_seed_tid,
             mlp_out_seed_tid,
             scratch_ready_tid,
         ],
     ) as attn_tid:
         core = pl.tile.get_block_idx()
         pl.system.set_ffts(ffts_workspace)
+        tail_stacks = pl.cast(0, pl.INDEX)
+        if active_batch == BATCH:
+            tail_length = pl.read(seq_lens, [BATCH - 1])
+            tail_stacks = (tail_length + STACK_TOKENS - 1) // STACK_TOKENS
+        segment_mode = pl.cast(attn_blocks == SEGMENT_CLUSTER_COUNT, pl.INDEX) * pl.cast(active_batch == BATCH, pl.INDEX)
+        segment_mode = segment_mode * pl.cast(tail_stacks >= SEGMENT_COUNT, pl.INDEX)
+        work_count = num_tasks + segment_mode * SEGMENT_EXTRA_WORK
 
         # Run Phase 0 on the first 32 physical AIV lanes, then publish Q/K/V.
         for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.NONE):
@@ -264,12 +337,23 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
         pl.system.syncall(core_type=pl.KernelType.MIX)
         pl.system.cacheinvalid()
 
-        for task in pl.range(core, num_tasks, attn_blocks):
-            batch = task // NUM_KV_HEADS
-            kv_head = task % NUM_KV_HEADS
+        for task in pl.range(core, work_count, attn_blocks):
+            head_task = task
+            segment_index = pl.cast(0, pl.INDEX)
+            segment_count = pl.cast(1, pl.INDEX)
+            is_segment = pl.cast(task >= WHOLE_HEAD_COUNT, pl.INDEX) * segment_mode
+            if is_segment != 0:
+                head_task = WHOLE_HEAD_COUNT + (task - WHOLE_HEAD_COUNT) // SEGMENT_COUNT
+                segment_index = (task - WHOLE_HEAD_COUNT) % SEGMENT_COUNT
+                segment_count = pl.cast(SEGMENT_COUNT, pl.INDEX)
+            batch = head_task // NUM_KV_HEADS
+            kv_head = head_task % NUM_KV_HEADS
             seq_len = pl.read(seq_lens, [batch])
             page_count = (seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-            stack_count = (seq_len + STACK_TOKENS - 1) // STACK_TOKENS
+            total_stacks = (seq_len + STACK_TOKENS - 1) // STACK_TOKENS
+            first_stack = (total_stacks * segment_index + segment_count - 1) // segment_count
+            last_stack = (total_stacks * (segment_index + 1) + segment_count - 1) // segment_count
+            stack_count = last_stack - first_stack
             col = kv_head * HEAD_DIM
             transfer_base = core * TRANSFER_SLOTS * ROW_TILE
             qp_row = batch * NUM_HEADS + kv_head * GROUP
@@ -284,7 +368,7 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
             # Keep 128-token cache pages inside each 512-token softmax/update stack.
             for tick in pl.range(stack_count + PRE_LAUNCH):
                 if tick < stack_count:
-                    produce_stack = tick
+                    produce_stack = first_stack + tick
                     produce_page = produce_stack * STACK_PAGES
                     produce_row = transfer_base + (produce_stack % TRANSFER_SLOTS) * ROW_TILE
                     if produce_page + STACK_PAGES <= page_count:
@@ -368,7 +452,7 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
                     )
 
                 if tick >= PRE_LAUNCH:
-                    consume_stack = tick - PRE_LAUNCH
+                    consume_stack = first_stack + tick - PRE_LAUNCH
                     consume_page = consume_stack * STACK_PAGES
                     consume_row = transfer_base + (consume_stack % TRANSFER_SLOTS) * ROW_TILE
                     # Prefetch the complete valid V stack, then ping-pong P into one Acc tile.
@@ -766,7 +850,7 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
                     init_values=(m, l_sum, o, rescale_pending0, rescale_pending1),
                 ):
                     if tick < stack_count:
-                        produce_stack = tick
+                        produce_stack = first_stack + tick
                         produce_row = transfer_base + (produce_stack % TRANSFER_SLOTS) * ROW_TILE
                         pl.system.sync_wait(
                             QK_READY_EVENT,
@@ -831,7 +915,7 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
                         m_after, l_after, rescale_after = pl.yield_(m_iter, l_iter, pending1_iter)
 
                     if tick >= PRE_LAUNCH:
-                        consume_stack = tick - PRE_LAUNCH
+                        consume_stack = first_stack + tick - PRE_LAUNCH
                         consume_row = transfer_base + (consume_stack % TRANSFER_SLOTS) * ROW_TILE
                         pl.system.sync_wait(
                             PV_READY_EVENT,
@@ -867,14 +951,37 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
                         pending1_after,
                     )
 
-                ctx = pl.cast(
-                    pl.row_expand_mul(o, pl.recip(l_sum)),
-                    target_type=pl.BF16,
-                    mode="rint",
-                )
-                pl.store(
-                    ctx,
-                    [batch * NUM_HEADS + kv_head * GROUP + lane_row, 0],
-                    out2d,
-                )
+                if is_segment == 0:
+                    ctx = pl.cast(
+                        pl.row_expand_mul(o, pl.recip(l_sum)),
+                        target_type=pl.BF16,
+                        mode="rint",
+                    )
+                    pl.store(
+                        ctx,
+                        [batch * NUM_HEADS + kv_head * GROUP + lane_row, 0],
+                        out2d,
+                    )
+                else:
+                    partial_row = (task - WHOLE_HEAD_COUNT) * ROW_TILE + lane_row
+                    pl.store(o, [partial_row, 0], segment_o)
+                    pl.store(m, [partial_row, 0], segment_m)
+                    pl.store(l_sum, [partial_row, 0], segment_l)
+
+        if segment_mode != 0:
+            # Publish partials before all AIV lanes synchronize for the split-head merge.
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+        for merge_aiv in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+            if segment_mode != 0:
+                if core < SEGMENT_HEAD_COUNT:
+                    merged_ctx = _merge_attention_partials(segment_o, segment_m, segment_l, core, merge_aiv)
+                    merge_lane_row = merge_aiv * AIV_LANE0_ROWS
+                    merge_head = WHOLE_HEAD_COUNT + core
+                    merge_batch = merge_head // NUM_KV_HEADS
+                    merge_kv_head = merge_head % NUM_KV_HEADS
+                    merge_row = merge_batch * NUM_HEADS + merge_kv_head * GROUP + merge_lane_row
+                    pl.store(merged_ctx, [merge_row, 0], out2d)
     return attn_tid

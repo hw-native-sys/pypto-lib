@@ -16,30 +16,35 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from config import CACHE_ROWS_DYN
+from utils import make_prefill_plan, prefill_store_tail
 from config import (
+    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, MAP_DYN,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, B_DYN, TABLE_DYN, INDEX_BLOCKS_DYN,
     INDEX_CACHE_GROUP, STATE_BLOCKS_DYN, STATE_CAPACITY, Q_START_DYN, CP_SIZE, PREFILL_MAX_TOKENS,
     WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
 from compressor import c2a_compressor_project, c2a_compressor_publish, STATE_WIDTH
+from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
-    make_hc_inputs, golden_hc_head_norm, golden_hc_mixes, golden_hc_post,
-    hc_head_norm, hc_project, hc_sinkhorn, zero_bf16_padding,
+    make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
 )
-from o_proj import o_proj_hc_post, retire_prefill_signals
+from o_proj import retire_prefill_signals
 from prefill_cp_allgather import prefill_cp_input_allgather
 from prefill_indexer import (
     golden_prefill_indexer, golden_index_key, compare_compressed_topk, prefill_indexer,
     publish_c2a_index_key,
 )
-from qkv_proj_rope import qkv_quant, q_proj_rope, kv_proj, window_publish
+from qkv_proj_rope import (
+    prepare_prefill_swa, prepare_prefill_main,
+    PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
+    PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, qkv_quant,
+)
 from quant import (
     pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache, unpack_quantized_cache,
     quantize_mxfp4_cache, dequantize_mxfp4_cache,
 )
 from rope_tables import precompute_rope_tables
-from sparse_attention import gather_sparse_attention
+from flashmla import merge_prefill_indices, prefill_attention_projection
 from utils import prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages, paged_slots
 from utils import prefill_head_tail_rows
 
@@ -71,13 +76,6 @@ WORKER_TILE = 64
 
 @pl.jit.inline(auto_scope=False)
 def prefill_c2a_full(
-    # HC input and weights.
-    hc_input: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    hc_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[3], pl.FP32],
-    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    w_attn_norm: pl.Tensor[[D], pl.BF16],
     # Q projection weights.
     wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
     wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
@@ -90,10 +88,10 @@ def prefill_c2a_full(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     w_compressor_gate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
@@ -105,6 +103,12 @@ def prefill_c2a_full(
     w_index_q: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN, pl.NZ],
     w_index_q_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     w_index_score: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
+    history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
+    main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
+    main_map: pl.Tensor[[MAP_DYN], pl.INT32],
+    kv_work: pl.Tensor,
+    merged_work: pl.Tensor,
+    load_main: pl.constexpr,
     q_window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
     q_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     q_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
@@ -130,16 +134,10 @@ def prefill_c2a_full(
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # Outputs.
     kv_hidden: pl.Tensor[[T_DYN, D], pl.BF16],
-    hc_output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    hc_next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    output: pl.Tensor[[T_DYN, D], pl.BF16],
     q_topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
 ):
-    q_capacity = pl.tensor.dim(hc_input, 0)
-    post_mix = pl.create_tensor([q_capacity, HC_MULT], dtype=pl.FP32)
-    residual_mix = pl.create_tensor([q_capacity, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_head_norm(hc_input, hc_pre_mix, w_attn_norm, kv_hidden, worker_limit=64)
-    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, hc_next_pre_mix, post_mix, residual_mix)
+    q_capacity = pl.tensor.dim(kv_hidden, 0)
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         kv_capacity = pl.tensor.dim(kv_hidden, 0)
@@ -148,15 +146,13 @@ def prefill_c2a_full(
             kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
-            kv_input_payload, kv_input_scales,
-            wkv, wkv_scale,
-            kv_projection, kv_token_count, worker_limit=8, row_tile=256,
+            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(
-            kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin,
-            kv_write_slots, window_cache,
-            kv_token_count,
-        )
+        history_rows = pl.tensor.dim(history_slots, 0)
+        _prepare_prefill_swa = prepare_prefill_swa(window_cache, history_slots, history_rows, kv_projection, wkv_norm,
+                            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work)
+        main_offset = history_rows + kv_token_count
         compressor_kv = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.FP32)
         compressor_score = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.FP32)
         c2a_compressor_project(
@@ -175,6 +171,8 @@ def prefill_c2a_full(
             compressed_latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
             compressed_write_slots, index_cache, index_cache_scale, kv_token_count, compressed_published, no_dependency,
         )
+        if load_main:
+            _prepare_prefill_main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
         for start in pl.range(0, kv_token_count, Q_TILE):
             active = pl.min(Q_TILE, kv_token_count - start)
             chunk_hidden = pl.slice(kv_hidden, [active, D], [start, 0])
@@ -191,17 +189,13 @@ def prefill_c2a_full(
             q_input_payload = pl.slice(kv_input_payload, [q_input_payload_padded_rows, D], [start, 0])
             scale_columns = q_input_payload_padded_rows * (D // 32)
             q_input_scales = pl.slice(kv_input_scales, [1, scale_columns], [0, start * (D // 32)])
-            qb_payload, qb_scales = q_proj_rope(
+            qb_payload, qb_scales = q_proj(
                 q_input_payload, q_input_scales,
                 wq_a, wq_a_scale, wq_norm,
                 wq_b, wq_b_scale,
-                chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, qa_worker_limit=24, qb_worker_limit=32,
-                padded_rows=q_input_payload_padded_rows,
-                qa_row_tile=256, qb_row_tile=128,
+                active, 256, 256, 64, 24, 128, 256, 128, 32,
             )
-            attn_out = pl.create_tensor([q_input_payload_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             _index_ready = prefill_indexer(
                 qb_payload, qb_scales,
                 chunk_hidden, q_latent, chunk_request_ids, chunk_compressed_lens,
@@ -210,34 +204,33 @@ def prefill_c2a_full(
                 chunk_topk_indices, chunk_compressed_lens, chunk_topk_indices, active, no_dependency,
                 pool=False, c2a=True,
             )
-            gather_sparse_attention(
-                q, chunk_window_indices, window_cache, chunk_topk_indices, compressed_cache,
-                attn_sink, attn_out, active, compressed_keys=INDEX_TOPK,
-            )
-            _chunk_output, _projection_done = o_proj_hc_post(
-                attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
-                hc_input[start:start + active, :, :], post_mix[start:start + active, :],
-                residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                oa_row_tile=128, ob_row_tile=128,
+            indices = pl.slice(merged_work, [active, 640], [start, 0])
+            _merged = merge_prefill_indices(indices, chunk_window_indices, chunk_topk_indices, main_map, main_offset, active)
+            output_view = output[start:start + active, :]
+            _chunk_output, _projection_done = prefill_attention_projection(
+                    q, indices, kv_work, attn_sink, chunk_rope_cos, chunk_rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                output_view, active,
             )
 
     if kv_token_count < q_capacity:
         with pl.spmd(32, name_hint="prefill_c2a_full_zero_padding"):
             worker = pl.tile.get_block_idx()
             for row in pl.range(kv_token_count + worker, q_capacity, 32):
-                zero_output = pl.full([1, HC_MULT * D], dtype=pl.FP32, value=0.0)
-                hc_output[row:row + 1, :, :] = pl.reshape(zero_output, [1, HC_MULT, D])
-                zero_mix = pl.full([1, 8], dtype=pl.FP32, value=0.0)
-                hc_next_pre_mix[row:row + 1, :] = pl.set_validshape(zero_mix, 1, HC_MULT)
+                zero_output = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                output[row:row + 1, :] = zero_output
                 q_topk_indices[row:row + 1, :] = pl.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
-    return hc_output, hc_next_pre_mix
+    return output
+
 
 
 @pl.jit
 def l2_prefill_c2a_full(
     # HC input and weights.
-    hc_input: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    hc_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    previous: pl.Tensor[[T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16],
+    prev_post_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    pre_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
     hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
@@ -254,10 +247,10 @@ def l2_prefill_c2a_full(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     w_compressor_gate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
@@ -269,6 +262,9 @@ def l2_prefill_c2a_full(
     w_index_q: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN, pl.NZ],
     w_index_q_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     w_index_score: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
+    history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
+    main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
+    main_map: pl.Tensor[[MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
     q_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     q_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
@@ -277,7 +273,6 @@ def l2_prefill_c2a_full(
     kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -286,19 +281,23 @@ def l2_prefill_c2a_full(
     kv_position_ids: pl.Tensor[[T_DYN], pl.INT32],
     kv_query_start: pl.Tensor[[Q_START_DYN], pl.INT32],
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
+    index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     state_cache: pl.InOut[pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     # Compressed and index caches.
     compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
     index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
-    index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # Outputs.
     kv_hidden: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
-    hc_output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
-    hc_next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
+    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     q_topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
 ):
-    hc_input.bind_dynamic(0, T_DYN)
+    previous.bind_dynamic(0, T_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     kv_query_start.bind_dynamic(0, Q_START_DYN)
     state_block_table.bind_dynamic(0, B_DYN)
@@ -310,16 +309,26 @@ def l2_prefill_c2a_full(
     index_cache_scale.bind_dynamic(1, CACHE_ROWS_DYN)
     index_block_table.bind_dynamic(1, TABLE_DYN)
     kv_tokenactive = pl.read(kv_token_count, [0])
-    prefill_c2a_full(
-        hc_input, hc_pre_mix,
+    kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_hidden, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
+    merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
+    mhc_rows = pl.tensor.dim(previous, 0)
+    mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
+    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
+    mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
+    mega_mhc(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
+        mhc_payload, mhc_scales,
+    )
+    prefill_c2a_full(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         w_compressor_kv, w_compressor_gate, w_compressor_norm,
         w_index_k, w_index_norm,
         w_index_q, w_index_q_scale, w_index_score,
-        q_window_indices,
+        history_slots, main_slots, main_map, kv_work, merged_work, True, q_window_indices,
         q_request_ids, q_compressed_lens,
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive,
         window_cache,
@@ -330,17 +339,20 @@ def l2_prefill_c2a_full(
         index_cache, index_cache_scale,
         index_block_table,
         kv_hidden,
-        hc_output, hc_next_pre_mix,
+        output,
         q_topk_indices,
     )
-    return window_cache, state_cache, compressed_cache, index_cache, index_cache_scale, kv_hidden, hc_output, hc_next_pre_mix, q_topk_indices
+
 
 
 @pl.jit.host
 def l3_prefill_c2a_full(
     # HC input and weights.
-    hc_input: pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, D], pl.FP32],
-    hc_pre_mix: pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT], pl.FP32],
+    previous: pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, D], pl.BF16],
+    prev_post_mix: pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    pre_mix: pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, 1], pl.FP32],
     hc_attn_fn: pl.Tensor[[RANKS_DYN, MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[RANKS_DYN, 3], pl.FP32],
     hc_attn_base: pl.Tensor[[RANKS_DYN, MIX_HC], pl.FP32],
@@ -357,10 +369,10 @@ def l3_prefill_c2a_full(
     wkv_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 32, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[RANKS_DYN, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.BF16],
     w_compressor_gate: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.BF16],
@@ -372,6 +384,9 @@ def l3_prefill_c2a_full(
     w_index_q: pl.Tensor[[RANKS_DYN, Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
     w_index_q_scale: pl.Tensor[[RANKS_DYN, Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0],
     w_index_score: pl.Tensor[[RANKS_DYN, D, INDEX_H], pl.BF16],
+    history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
+    main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
+    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, T_DYN, 128], pl.INT32],
     q_request_ids: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
     q_compressed_lens: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
@@ -380,7 +395,6 @@ def l3_prefill_c2a_full(
     kv_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -389,20 +403,24 @@ def l3_prefill_c2a_full(
     kv_position_ids: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
     kv_query_start: pl.Tensor[[RANKS_DYN, Q_START_DYN], pl.INT32],
     state_block_table: pl.Tensor[[RANKS_DYN, B_DYN, 1], pl.INT32],
+    index_block_table: pl.Tensor[[RANKS_DYN, B_DYN, TABLE_DYN], pl.INT32],
+    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     state_cache: pl.InOut[pl.Tensor[[RANKS_DYN, STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     # Compressed and index caches.
     compressed_cache: pl.InOut[pl.Tensor[[RANKS_DYN, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache: pl.InOut[pl.Tensor[[RANKS_DYN, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
     index_cache_scale: pl.InOut[pl.Tensor[[RANKS_DYN, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
-    index_block_table: pl.Tensor[[RANKS_DYN, B_DYN, TABLE_DYN], pl.INT32],
     # Outputs.
     kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
-    hc_output: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, D], pl.FP32]],
-    hc_next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT], pl.FP32]],
+    output: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
+    next_residual: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, D], pl.BF16]],
+    next_post_mix: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, HC_MULT, 1], pl.FP32]],
     q_topk_indices: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, INDEX_TOPK], pl.INT32]],
 ):
-    hc_input.bind_dynamic(0, RANKS_DYN)
-    hc_input.bind_dynamic(1, T_DYN)
+    previous.bind_dynamic(0, RANKS_DYN)
+    previous.bind_dynamic(1, T_DYN)
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
     kv_query_start.bind_dynamic(1, Q_START_DYN)
     state_block_table.bind_dynamic(1, B_DYN)
@@ -417,7 +435,6 @@ def l3_prefill_c2a_full(
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        rank_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
         rank_w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ] = w_compressor_kv[rank]
         rank_w_compressor_gate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ] = w_compressor_gate[rank]
         rank_w_index_k: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ] = w_index_k[rank]
@@ -425,39 +442,35 @@ def l3_prefill_c2a_full(
         rank_w_index_q_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN] = w_index_q_scale[rank]
         rank_w_index_score: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = w_index_score[rank]
         l2_prefill_c2a_full(
-            hc_input[rank], hc_pre_mix[rank],
+            previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], w_attn_norm[rank],
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
-            wo_a[rank], wo_a_scale[rank], wo_b[rank], rank_wo_b_scale,
+            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             rank_w_compressor_kv, rank_w_compressor_gate, w_compressor_norm[rank],
             rank_w_index_k, w_index_norm[rank],
             rank_w_index_q, rank_w_index_q_scale, rank_w_index_score,
-            q_window_indices[rank],
+            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
             q_request_ids[rank], q_compressed_lens[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
-            window_cache[rank],
             compressed_rope_cos[rank], compressed_rope_sin[rank], compressed_write_slots[rank],
             kv_request_ids[rank], kv_position_ids[rank], kv_query_start[rank],
-            state_block_table[rank], state_cache[rank],
+            state_block_table[rank],
+            index_block_table[rank],
+            window_cache[rank],
+            state_cache[rank],
             compressed_cache[rank],
             index_cache[rank], index_cache_scale[rank],
-            index_block_table[rank],
             kv_hidden[rank],
-            hc_output[rank], hc_next_pre_mix[rank],
+            output[rank], next_residual[rank], next_post_mix[rank], next_residual_mix[rank], next_pre_mix[rank],
             q_topk_indices[rank],
             device=rank,
         )
 
+
 @pl.jit.inline(auto_scope=False)
 def prefill_c2a_full_cp(
-    # HC input and weights.
-    hc_input: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
-    hc_pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
-    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[3], pl.FP32],
-    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    w_attn_norm: pl.Tensor[[D], pl.BF16],
+    q_hidden: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
     # Q projection weights.
     wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
     wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
@@ -470,10 +483,10 @@ def prefill_c2a_full_cp(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     w_compressor_gate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
@@ -488,6 +501,12 @@ def prefill_c2a_full_cp(
     # Local Q metadata.
     q_rope_cos: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
+    history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
+    main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
+    main_map: pl.Tensor[[MAP_DYN], pl.INT32],
+    kv_work: pl.Tensor,
+    merged_work: pl.Tensor,
+    load_main: pl.constexpr,
     q_window_indices: pl.Tensor[[LOCAL_T_DYN, 128], pl.INT32],
     q_request_ids: pl.Tensor[[LOCAL_T_DYN], pl.INT32],
     q_compressed_lens: pl.Tensor[[LOCAL_T_DYN], pl.INT32],
@@ -521,17 +540,10 @@ def prefill_c2a_full_cp(
     attention_epoch: pl.Scalar[pl.INT32],
     # Outputs.
     kv_hidden: pl.Tensor[[T_DYN, D], pl.BF16],
-    hc_output: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
-    hc_next_pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
+    output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
     q_topk_indices: pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
 ):
-    q_capacity = pl.tensor.dim(hc_input, 0)
-    q_hidden = pl.create_tensor([q_capacity, D], dtype=pl.BF16)
-    post_mix = pl.create_tensor([q_capacity, HC_MULT], dtype=pl.FP32)
-    residual_mix = pl.create_tensor([q_capacity, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_head_norm(hc_input, hc_pre_mix, w_attn_norm, q_hidden, worker_limit=64)
-    inv_rms, partials = hc_project(hc_input, hc_attn_fn, rms_worker_limit=64)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, hc_next_pre_mix, post_mix, residual_mix)
+    q_capacity = pl.tensor.dim(q_hidden, 0)
     zero_bf16_padding(q_hidden, q_token_count)
     kv_hidden, gathered = prefill_cp_input_allgather(
         q_hidden, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, kv_hidden,
@@ -551,15 +563,13 @@ def prefill_c2a_full_cp(
             kv_hidden, kv_token_count, row_tile=256,
         )
         kv_proj(
-            kv_input_payload, kv_input_scales,
-            wkv, wkv_scale,
-            kv_projection, kv_token_count, worker_limit=8, row_tile=256,
+            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
-        window_publish(
-            kv_projection, wkv_norm, kv_rope_cos, kv_rope_sin,
-            kv_write_slots, window_cache,
-            kv_token_count,
-        )
+        history_rows = pl.tensor.dim(history_slots, 0)
+        _prepare_prefill_swa = prepare_prefill_swa(window_cache, history_slots, history_rows, kv_projection, wkv_norm,
+                            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work)
+        main_offset = history_rows + kv_token_count
         compressor_kv = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.FP32)
         compressor_score = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.FP32)
         c2a_compressor_project(
@@ -590,6 +600,8 @@ def prefill_c2a_full_cp(
         q = pl.create_tensor([chunk_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
 
         chunk_done = gathered
+        if load_main:
+            _prepare_prefill_main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
         for start in pl.range(0, q_token_count, Q_TILE):
             active = pl.min(Q_TILE, q_token_count - start)
             # The prior chunk must finish reading every reusable scratch buffer.
@@ -610,17 +622,13 @@ def prefill_c2a_full_cp(
             q_input_payload, q_input_scales, q_input_payload_padded_rows = qkv_quant(
                 chunk_hidden, active, row_tile=256,
             )
-            qb_payload, qb_scales = q_proj_rope(
+            qb_payload, qb_scales = q_proj(
                 q_input_payload, q_input_scales,
                 wq_a, wq_a_scale, wq_norm,
                 wq_b, wq_b_scale,
-                chunk_rope_cos, chunk_rope_sin,
                 q_latent, q,
-                active, qa_worker_limit=24, qb_worker_limit=32,
-                padded_rows=q_input_payload_padded_rows,
-                qa_row_tile=256, qb_row_tile=128,
+                active, 256, 256, 64, 24, 128, 256, 128, 32,
             )
-            attn_out = pl.create_tensor([chunk_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             index_inputs_ready = pl.system.task_dummy(deps=[stage_tid, compressed_ready])
             _index_ready = prefill_indexer(
                 qb_payload, qb_scales,
@@ -630,15 +638,12 @@ def prefill_c2a_full_cp(
                 chunk_topk_indices, chunk_compressed_lens, chunk_topk_indices, active, index_inputs_ready,
                 pool=False, c2a=True,
             )
-            gather_sparse_attention(
-                q, chunk_window_indices, window_cache, chunk_topk_indices, compressed_cache,
-                attn_sink, attn_out, active, compressed_keys=INDEX_TOPK,
-            )
-            _chunk_output, projection_done = o_proj_hc_post(
-                attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, chunk_rope_cos, chunk_rope_sin,
-                hc_input[start:start + active, :, :], post_mix[start:start + active, :],
-                residual_mix[start:start + active, :, :], hc_output[start:start + active, :, :], active,
-                oa_row_tile=128, ob_row_tile=128,
+            indices = pl.slice(merged_work, [active, 640], [start, 0])
+            _merged = merge_prefill_indices(indices, chunk_window_indices, chunk_topk_indices, main_map, main_offset, active)
+            output_view = output[start:start + active, :]
+            _chunk_output, projection_done = prefill_attention_projection(
+                    q, indices, kv_work, attn_sink, chunk_rope_cos, chunk_rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                output_view, active,
             )
 
             with pl.spmd(WORKER_TILE, name_hint="prefill_c2a_full_cp_collect", deps=[projection_done]) as collect_tid:
@@ -650,19 +655,21 @@ def prefill_c2a_full_cp(
         with pl.spmd(32, name_hint="prefill_c2a_full_cp_zero_padding", deps=[gathered, compressed_publication[0]]):
             worker = pl.tile.get_block_idx()
             for row in pl.range(q_token_count + worker, q_capacity, 32):
-                zero_output = pl.full([1, HC_MULT * D], dtype=pl.FP32, value=0.0)
-                hc_output[row:row + 1, :, :] = pl.reshape(zero_output, [1, HC_MULT, D])
-                zero_mix = pl.full([1, 8], dtype=pl.FP32, value=0.0)
-                hc_next_pre_mix[row:row + 1, :] = pl.set_validshape(zero_mix, 1, HC_MULT)
+                zero_output = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                output[row:row + 1, :] = zero_output
                 q_topk_indices[row:row + 1, :] = pl.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
-    return hc_output, hc_next_pre_mix
+    return output
+
 
 
 @pl.jit
 def l2_prefill_c2a_full_cp(
     # HC input and weights.
-    hc_input: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
-    hc_pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
+    previous: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.BF16],
+    prev_post_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT, 1], pl.FP32],
     hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
@@ -679,10 +686,10 @@ def l2_prefill_c2a_full_cp(
     wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     w_compressor_gate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
@@ -697,6 +704,9 @@ def l2_prefill_c2a_full_cp(
     # Local Q metadata.
     q_rope_cos: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
+    history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
+    main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
+    main_map: pl.Tensor[[MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[LOCAL_T_DYN, 128], pl.INT32],
     q_request_ids: pl.Tensor[[LOCAL_T_DYN], pl.INT32],
     q_compressed_lens: pl.Tensor[[LOCAL_T_DYN], pl.INT32],
@@ -706,7 +716,6 @@ def l2_prefill_c2a_full_cp(
     kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -715,11 +724,6 @@ def l2_prefill_c2a_full_cp(
     kv_position_ids: pl.Tensor[[T_DYN], pl.INT32],
     kv_query_start: pl.Tensor[[Q_START_DYN], pl.INT32],
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
-    state_cache: pl.InOut[pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
-    # Compressed and index caches.
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
-    index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
-    index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
@@ -727,13 +731,22 @@ def l2_prefill_c2a_full_cp(
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     global_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    state_cache: pl.InOut[pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
+    # Compressed and index caches.
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
+    index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
+    index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
     # Outputs.
     kv_hidden: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
-    hc_output: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
-    hc_next_pre_mix: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32]],
+    output: pl.Out[pl.Tensor[[LOCAL_T_DYN, D], pl.BF16]],
+    next_residual: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.BF16]],
+    next_post_mix: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    next_pre_mix: pl.Out[pl.Tensor[[LOCAL_T_DYN, HC_MULT, 1], pl.FP32]],
     q_topk_indices: pl.Out[pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32]],
 ):
-    hc_input.bind_dynamic(0, LOCAL_T_DYN)
+    previous.bind_dynamic(0, LOCAL_T_DYN)
     kv_rope_cos.bind_dynamic(0, T_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     kv_query_start.bind_dynamic(0, Q_START_DYN)
@@ -747,9 +760,21 @@ def l2_prefill_c2a_full_cp(
     index_block_table.bind_dynamic(1, TABLE_DYN)
     q_tokenactive = pl.read(q_token_count, [0])
     kv_tokenactive = pl.read(kv_token_count, [0])
-    prefill_c2a_full_cp(
-        hc_input, hc_pre_mix,
+    kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_hidden, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
+    merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
+    q_hidden = pl.create_tensor([pl.tensor.dim(previous, 0), D], dtype=pl.BF16)
+    mhc_rows = pl.tensor.dim(previous, 0)
+    mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
+    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
+    mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
+    mega_mhc(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, q_hidden,
+        mhc_payload, mhc_scales,
+    )
+    prefill_c2a_full_cp(
+        q_hidden,
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -757,7 +782,7 @@ def l2_prefill_c2a_full_cp(
         w_index_k, w_index_norm,
         w_index_q, w_index_q_scale, w_index_score,
         q_rope_cos, q_rope_sin,
-        q_window_indices,
+        history_slots, main_slots, main_map, kv_work, merged_work, True, q_window_indices,
         q_request_ids, q_compressed_lens, q_tokenactive,
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive,
         window_cache,
@@ -769,18 +794,21 @@ def l2_prefill_c2a_full_cp(
         index_block_table,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_rank // CP_SIZE * CP_SIZE, global_rank % CP_SIZE, attention_epoch,
         kv_hidden,
-        hc_output, hc_next_pre_mix,
+        output,
         q_topk_indices,
     )
-    retire_prefill_signals(hc_output, cp_hidden_arrived, global_rank // CP_SIZE * CP_SIZE, global_rank % CP_SIZE, group_size=CP_SIZE)
-    return window_cache, state_cache, compressed_cache, index_cache, index_cache_scale, kv_hidden, hc_output, hc_next_pre_mix, q_topk_indices
+    retire_prefill_signals(output, cp_hidden_arrived, global_rank // CP_SIZE * CP_SIZE, global_rank % CP_SIZE, group_size=CP_SIZE, projected=True)
+
 
 
 @pl.jit.host
 def l3_prefill_c2a_full_cp(
     # HC input and weights.
-    hc_input: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.FP32],
-    hc_pre_mix: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT], pl.FP32],
+    previous: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.BF16],
+    prev_post_mix: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    pre_mix: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, 1], pl.FP32],
     hc_attn_fn: pl.Tensor[[RANKS_DYN, MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[RANKS_DYN, 3], pl.FP32],
     hc_attn_base: pl.Tensor[[RANKS_DYN, MIX_HC], pl.FP32],
@@ -797,10 +825,10 @@ def l3_prefill_c2a_full_cp(
     wkv_norm: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],
     # Output projection weights.
-    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 32, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[RANKS_DYN, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Compressor weights.
     w_compressor_kv: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.BF16],
     w_compressor_gate: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.BF16],
@@ -815,6 +843,9 @@ def l3_prefill_c2a_full_cp(
     # Local Q metadata.
     q_rope_cos: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     q_rope_sin: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
+    history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
+    main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
+    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, 128], pl.INT32],
     q_request_ids: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN], pl.INT32],
     q_compressed_lens: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN], pl.INT32],
@@ -824,7 +855,6 @@ def l3_prefill_c2a_full_cp(
     kv_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -833,22 +863,26 @@ def l3_prefill_c2a_full_cp(
     kv_position_ids: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
     kv_query_start: pl.Tensor[[RANKS_DYN, Q_START_DYN], pl.INT32],
     state_block_table: pl.Tensor[[RANKS_DYN, B_DYN, 1], pl.INT32],
+    index_block_table: pl.Tensor[[RANKS_DYN, B_DYN, TABLE_DYN], pl.INT32],
+    kv_restore_indices: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
+    attention_epoch: pl.Scalar[pl.INT32],
+    window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     state_cache: pl.InOut[pl.Tensor[[RANKS_DYN, STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     # Compressed and index caches.
     compressed_cache: pl.InOut[pl.Tensor[[RANKS_DYN, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache: pl.InOut[pl.Tensor[[RANKS_DYN, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
     index_cache_scale: pl.InOut[pl.Tensor[[RANKS_DYN, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
-    index_block_table: pl.Tensor[[RANKS_DYN, B_DYN, TABLE_DYN], pl.INT32],
-    kv_restore_indices: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
-    attention_epoch: pl.Scalar[pl.INT32],
     # Outputs.
     kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
-    hc_output: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
-    hc_next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT], pl.FP32]],
+    output: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, D], pl.BF16]],
+    next_residual: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.BF16]],
+    next_post_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    next_pre_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, 1], pl.FP32]],
     q_topk_indices: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, INDEX_TOPK], pl.INT32]],
 ):
-    hc_input.bind_dynamic(0, RANKS_DYN)
-    hc_input.bind_dynamic(1, LOCAL_T_DYN)
+    previous.bind_dynamic(0, RANKS_DYN)
+    previous.bind_dynamic(1, LOCAL_T_DYN)
     kv_rope_cos.bind_dynamic(1, T_DYN)
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
     kv_query_start.bind_dynamic(1, Q_START_DYN)
@@ -868,7 +902,6 @@ def l3_prefill_c2a_full_cp(
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
-        rank_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale[rank]
         rank_w_compressor_kv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ] = w_compressor_kv[rank]
         rank_w_compressor_gate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ] = w_compressor_gate[rank]
         rank_w_index_k: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ] = w_index_k[rank]
@@ -876,39 +909,41 @@ def l3_prefill_c2a_full_cp(
         rank_w_index_q_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN] = w_index_q_scale[rank]
         rank_w_index_score: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = w_index_score[rank]
         l2_prefill_c2a_full_cp(
-            hc_input[rank], hc_pre_mix[rank],
+            previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], w_attn_norm[rank],
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
-            wo_a[rank], wo_a_scale[rank], wo_b[rank], rank_wo_b_scale,
+            wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             rank_w_compressor_kv, rank_w_compressor_gate, w_compressor_norm[rank],
             rank_w_index_k, w_index_norm[rank],
             rank_w_index_q, rank_w_index_q_scale, rank_w_index_score,
             q_rope_cos[rank], q_rope_sin[rank],
-            q_window_indices[rank],
+            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
             q_request_ids[rank], q_compressed_lens[rank], q_token_count[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
-            window_cache[rank],
             compressed_rope_cos[rank], compressed_rope_sin[rank], compressed_write_slots[rank],
             kv_request_ids[rank], kv_position_ids[rank], kv_query_start[rank],
-            state_block_table[rank], state_cache[rank],
-            compressed_cache[rank],
-            index_cache[rank], index_cache_scale[rank],
+            state_block_table[rank],
             index_block_table[rank],
             cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
+            window_cache[rank],
+            state_cache[rank],
+            compressed_cache[rank],
+            index_cache[rank], index_cache_scale[rank],
             kv_hidden[rank],
-            hc_output[rank], hc_next_pre_mix[rank],
+            output[rank], next_residual[rank], next_post_mix[rank], next_residual_mix[rank], next_pre_mix[rank],
             q_topk_indices[rank],
             device=rank,
         )
+
 
 def golden_c2a_prefill(tensors, *, mode="full"):
     """Evaluate complete requests and scatter reference outputs to CP ranks."""
     from compressor import golden_c2a_compressor
     from o_proj import golden_o_proj
-    from qkv_proj_rope import golden_qkv_proj_rope, golden_rope_interleave
+    from qkv_proj_rope import golden_window_workspace, golden_qkv_proj_rope, golden_rope_interleave
     from quant import quantize_mxfp8_cache
-    from sparse_attention import golden_gather_sparse_attention
+    from flashmla import golden_gather_sparse_attention
     from quant import _publish_quantized_cache
 
     if mode not in ('full', 'reuse'):
@@ -929,9 +964,6 @@ def golden_c2a_prefill(tensors, *, mode="full"):
             hc_pre_mix[indices.long()] = tensors["hc_pre_mix"][rank, :count]
             for name, value in local_fields.items():
                 value[indices.long()] = tensors[name][rank, :count]
-        pre_mix, post_mix, residual_mix = golden_hc_mixes(
-            hc_input, tensors["hc_attn_fn"][base], tensors["hc_attn_scale"][base], tensors["hc_attn_base"][base],
-        )
         hidden = golden_hc_head_norm(hc_input, hc_pre_mix, tensors["w_attn_norm"][base])
         output = torch.zeros(tokens, M.hidden_size, dtype=torch.bfloat16)
         result = {}
@@ -967,7 +999,7 @@ def golden_c2a_prefill(tensors, *, mode="full"):
                 rotated = torch.cat((latent[..., :-rope_width], tail), dim=-1)
                 compressed, compressed_scale = _publish_quantized_cache(
                     compressed, compressed_scale, rotated, slots,
-                    lambda value: quantize_mxfp4_cache(value, 16, "bf16", round_to_even=False),
+                    lambda value: quantize_mxfp4_cache(value, 16, "e4m3", round_to_even=False),
                 )
                 keys = golden_index_key(latent, a["w_index_k"], a["w_index_norm"], compressed_cos, compressed_sin)
                 index, index_scale = _publish_quantized_cache(
@@ -982,7 +1014,7 @@ def golden_c2a_prefill(tensors, *, mode="full"):
                     cos, sin, c2a=True, topk=INDEX_TOPK,
                 )
             attn_out = golden_gather_sparse_attention(
-                query, local_fields["q_window_indices"][:active], pack_quantized_cache(window, window_scale),
+                query, local_fields["q_window_indices"][:active], golden_window_workspace(a["window_cache"], a["history_slots"], window_kv),
                 topk, pack_quantized_cache(compressed, compressed_scale), a["attn_sink"], compressed_keys=INDEX_TOPK,
             )
             projected = golden_o_proj(
@@ -995,13 +1027,12 @@ def golden_c2a_prefill(tensors, *, mode="full"):
                 compressed_cache=compressed, compressed_cache_scale=compressed_scale,
                 index_cache=index, index_cache_scale=index_scale, topk_indices=topk,
             )
-        hc_output = golden_hc_post(output, hc_input, post_mix, residual_mix)
+        projection = output
         for cp_rank, indices in enumerate(rows):
             rank = base + cp_rank
             tensors["kv_hidden"][rank].copy_(hidden)
-            for name, reference in (("hc_output", hc_output), ("hc_next_pre_mix", pre_mix)):
-                tensors[name][rank].zero_()
-                tensors[name][rank, :indices.numel()] = reference[indices.long()]
+            tensors["attention_projection"][rank].zero_()
+            tensors["attention_projection"][rank, :indices.numel()] = projection[indices.long()]
             for name in ("window_cache", "compressed_cache", "index_cache", "index_cache_scale", "state_cache"):
                 if name not in tensors or name not in result or result[name] is None:
                     continue
@@ -1020,7 +1051,7 @@ def build_c2a_specs(args, entry, *, mode="full"):
     import math
 
     from golden import ScalarSpec, TensorSpec
-    from quant import quantize_grouped_mxfp8_weight, quantize_mxfp8_cache, quantize_mxfp8_upward_reference
+    from quant import quantize_o_projection_weight, quantize_mxfp8_cache, quantize_mxfp8_upward_reference
     from utils import packed_query_lengths, window_metadata
 
     if mode not in ("full", "reuse"):
@@ -1041,6 +1072,8 @@ def build_c2a_specs(args, entry, *, mode="full"):
     batch = requests
     compressed_pages = requests * table_pages + 1
 
+    history_capacity = max(1, max(sum(min(prefix, 127) for n, prefix in zip(group, ps) if n) for group, ps in zip(query_lengths, starts)))
+    main_capacity = max(1, max(sum((n + prefix) // 2 for n, prefix in zip(group, ps) if n) for group, ps in zip(query_lengths, starts)))
     values = {}
 
     def initialize(name):
@@ -1067,11 +1100,10 @@ def build_c2a_specs(args, entry, *, mode="full"):
                 qa, qas = weight(D, Q_LORA)
                 qb, qbs = weight(Q_LORA, LOCAL_H * HEAD_DIM)
                 kv, kvs = weight(D, HEAD_DIM)
-                ob, obs = weight(LOCAL_O_WIDTH, D)
+                ob, obs = quantize_o_projection_weight(rand(D, LOCAL_O_WIDTH) / math.sqrt(LOCAL_O_WIDTH))
                 qa = pack_fp8_nz(qa)
                 qb = pack_fp8_nz(qb)
                 kv = pack_fp8_nz(kv)
-                ob = pack_fp8_nz(ob)
                 inputs = dict(
                     wq_a=qa, wq_a_scale=qas, q_norm_weight=(rand(Q_LORA) * 0.1 + 1).to(torch.bfloat16),
                     wq_b=qb, wq_b_scale=qbs,
@@ -1079,7 +1111,7 @@ def build_c2a_specs(args, entry, *, mode="full"):
                     attn_sink=rand(LOCAL_H) * 2,
                 )
                 wo_a = (rand(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN) / math.sqrt(O_GROUP_IN)).to(torch.bfloat16)
-                inputs["wo_a"], inputs["wo_a_scale"] = quantize_grouped_mxfp8_weight(wo_a)
+                inputs["wo_a"], inputs["wo_a_scale"] = quantize_o_projection_weight(wo_a)
                 inputs.update(wo_b=ob, wo_b_scale=obs)
                 gen = torch.Generator().manual_seed(seed + 1000)
                 input_lengths = torch.tensor(packed_query_lengths(tokens, input_requests, query_lens), dtype=torch.int64)
@@ -1134,7 +1166,7 @@ def build_c2a_specs(args, entry, *, mode="full"):
                 inputs["kv_query_start"] = torch.tensor([0, *torch.tensor(query_lens).cumsum(0).tolist()], dtype=torch.int32)
                 inputs["index_block_table"] = table
                 compressed = torch.randn(pages, 64, 1, M.head_dim, generator=generator).bfloat16()
-                payload, scales = quantize_mxfp4_cache(compressed, 16, "bf16")
+                payload, scales = quantize_mxfp4_cache(compressed, 16, "e4m3")
                 inputs["compressed_cache"] = pack_quantized_cache(payload, scales)
                 index = torch.randn(pages, 64, 1, M.index_head_dim, generator=generator).bfloat16()
                 inputs["index_cache"], scales = quantize_mxfp4_cache(index, 32, "e8m0")
@@ -1192,8 +1224,12 @@ def build_c2a_specs(args, entry, *, mode="full"):
                 inputs["kv_query_start"] = torch.full((batch + 1,), active, dtype=torch.int32)
                 inputs["kv_query_start"][0] = 0
                 inputs["kv_query_start"][1:len(lengths) + 1] = ends
+                plan = make_prefill_plan(inputs["q_window_indices"], query_lengths[dp_rank], starts[dp_rank],
+                                         history_capacity, inputs["index_block_table"], 2,
+                                         main_capacity, compressed_pages * 64)
+                inputs["q_window_indices"], inputs["history_slots"], inputs["main_slots"], inputs["main_map"] = plan
                 inputs["kv_token_count"] = torch.tensor([active], dtype=torch.int32)
-                inputs["kv_write_slots"][active:] = -1
+                inputs["kv_write_slots"] = prefill_store_tail(inputs["kv_write_slots"], query_lengths[dp_rank])
                 inputs["compressed_write_slots"][active:] = -1
                 rows = prefill_head_tail_rows([active], CP_SIZE)
                 restore = torch.full((tokens,), -1, dtype=torch.int32)
@@ -1214,7 +1250,7 @@ def build_c2a_specs(args, entry, *, mode="full"):
                         out[:indices.numel()] = value[indices.long()]
                         shard[key] = out
                     shards.append(shard)
-            for key in entry.param_names:
+            for key in dict.fromkeys((*entry.param_names, "hc_input", "hc_pre_mix")):
                 if key not in shards[0]:
                     continue
                 dtype = shards[0][key].dtype
@@ -1241,10 +1277,10 @@ def build_c2a_specs(args, entry, *, mode="full"):
         TensorSpec("wkv_scale", [ranks, D // 32, HEAD_DIM], mx),
         TensorSpec("wkv_norm", [ranks, HEAD_DIM], bf),
         TensorSpec("attn_sink", [ranks, LOCAL_H], torch.float32),
-        TensorSpec("wo_a", [ranks, LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], fp),
-        TensorSpec("wo_a_scale", [ranks, LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], mx),
-        TensorSpec("wo_b", [ranks, LOCAL_O_WIDTH, D], fp),
-        TensorSpec("wo_b_scale", [ranks, LOCAL_O_WIDTH // 32, D], mx),
+        TensorSpec("wo_a", [ranks, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], fp),
+        TensorSpec("wo_a_scale", [ranks, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], torch.int16),
+        TensorSpec("wo_b", [ranks, D, LOCAL_O_WIDTH], fp),
+        TensorSpec("wo_b_scale", [ranks, LOCAL_O_WIDTH // 64, D], torch.int16),
         TensorSpec("w_compressor_kv", [ranks, D, HEAD_DIM], bf),
         TensorSpec("w_compressor_gate", [ranks, D, HEAD_DIM], bf),
         TensorSpec("w_compressor_norm", [ranks, HEAD_DIM], bf),
@@ -1255,6 +1291,9 @@ def build_c2a_specs(args, entry, *, mode="full"):
         TensorSpec("w_index_score", [ranks, D, INDEX_H], bf),
         TensorSpec("q_rope_cos", [ranks, local_tokens, ROPE_DIM // 2], torch.float32),
         TensorSpec("q_rope_sin", [ranks, local_tokens, ROPE_DIM // 2], torch.float32),
+        TensorSpec("history_slots", [ranks, history_capacity], torch.int32),
+        TensorSpec("main_slots", [ranks, main_capacity], torch.int32),
+        TensorSpec("main_map", [ranks, compressed_pages * 64], torch.int32),
         TensorSpec("q_window_indices", [ranks, local_tokens, 128], torch.int32),
         TensorSpec("q_request_ids", [ranks, local_tokens], torch.int32),
         TensorSpec("q_compressed_lens", [ranks, local_tokens], torch.int32),
@@ -1292,6 +1331,8 @@ def build_c2a_specs(args, entry, *, mode="full"):
             spec.init_value = lambda name=spec.name: initialize(name)
     specs.append(ScalarSpec("attention_epoch", torch.int32, 1, compile_runtime=True, benchmark_step=None))
     by_name = {spec.name: spec for spec in specs}
+    if "previous" in entry.param_names:
+        return build_stacked_hc_specs(specs, entry.param_names, args.seed)
     return [by_name[name] for name in entry.param_names]
 
 
@@ -1337,7 +1378,7 @@ if __name__ == "__main__":
     run_kwargs = dict(
         a5_default_runtime="host_build_graph",
         fn=entry,
-        golden_fn=functools.partial(golden_c2a_prefill, mode="full"),
+        golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, functools.partial(golden_c2a_prefill, mode="full")),
         compile_only=args.compile_only,
         save_data=args.save_data,
         golden_data=args.golden_data,
@@ -1354,8 +1395,11 @@ if __name__ == "__main__":
     def compare_outputs(mapping_shape):
         return {
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
-            "hc_next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
-            "hc_output": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
+            "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_residual_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
+            "next_residual": ratio_allclose(atol=5e-4, rtol=8e-3),
+            "output": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
             "window_cache": packed_cache_compare(
                 mapped_pool_ratio_allclose(
                     "kv_write_slots", pool_name="window_cache",

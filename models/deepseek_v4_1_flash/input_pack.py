@@ -54,10 +54,11 @@ def prepare_compressed_lens(
 def gather_rows(
     source: pl.Tensor[[SOURCE_ROWS, ROW_WIDTH], pl.FP32],
     row_ids: pl.Tensor[[TOKEN_DYN], pl.INT32],
-    output: pl.Tensor[[TOKEN_DYN, ROW_WIDTH], pl.FP32],
+    output: pl.Tensor,
     source_ready: pl.Scalar[pl.TASK_ID],
     column_tile: pl.constexpr = HIDDEN_TILE,
     refresh_row_ids: pl.constexpr = False,
+    dtype: pl.constexpr = pl.FP32,
 ):
     """Gather rows after source_ready; negative IDs produce zero padding."""
     rows = pl.tensor.dim(output, 0)
@@ -74,7 +75,7 @@ def gather_rows(
                     value = pl.load(source, [source_row, col], [1, column_tile], valid_shape=[1, active])
                     pl.store(value, [row, col], output)
                 else:
-                    empty = pl.tile.full([1, column_tile], dtype=pl.FP32, value=0.0)
+                    empty = pl.tile.full([1, column_tile], dtype=dtype, value=0.0)
                     pl.store(pl.set_validshape(empty, 1, active), [row, col], output)
     return output
 
@@ -83,32 +84,25 @@ def gather_rows(
 def pack_x_hc(
     input_ids: pl.Tensor[[TOKEN_DYN], pl.INT64],
     embed_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
-    x_hc: pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32],
+    x_hc: pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.BF16],
     hidden_tile: pl.constexpr = HIDDEN_TILE,
-) -> pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32]:
+) -> pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.BF16]:
     """Look up token embeddings and replicate them across the HC lanes."""
     token_count = pl.tensor.dim(input_ids, 0)
     vocab_rows = pl.tensor.dim(embed_weight, 0)
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
     work_items = token_count * (D // hidden_tile)
-    for block in pl.spmd(SPMD_BLOCKS, name_hint="pack_x_hc"):
-        for work_idx in pl.range(block, work_items, SPMD_BLOCKS):
+    workers = pl.max(1, pl.min(work_items, pl.system.available_aiv_count()))
+    for block in pl.spmd(workers, name_hint="pack_x_hc"):
+        for work_idx in pl.range(block, work_items, pl.tile.get_block_num()):
             token_idx = work_idx // (D // hidden_tile)
             hidden_offset = (work_idx % (D // hidden_tile)) * hidden_tile
             token_id = pl.tensor.read(input_ids, [token_idx])
             safe_token_id = pl.max(pl.min(token_id, vocab_rows - 1), 0)
             token_row = pl.cast(safe_token_id, target_type=pl.INDEX)
-            hidden_chunk = pl.cast(
-                embed_weight[
-                    token_row : token_row + 1,
-                    hidden_offset : hidden_offset + hidden_tile,
-                ],
-                target_type=pl.FP32,
-            )
-            for hc_idx in pl.range(HC_MULT):
-                x_hc_row = token_idx * HC_MULT + hc_idx
-                x_hc_flat[
-                    x_hc_row : x_hc_row + 1,
-                    hidden_offset : hidden_offset + hidden_tile,
-                ] = hidden_chunk
+            hidden_chunk = pl.load(embed_weight, [token_row, hidden_offset], [1, hidden_tile])
+            storage = pl.create_tile([HC_MULT, hidden_tile], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+            expanded = pl.tile.col_expand(storage, hidden_chunk)
+            x_hc_row = token_idx * HC_MULT
+            pl.store(expanded, [x_hc_row, hidden_offset], x_hc_flat)
     return x_hc
