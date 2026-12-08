@@ -98,6 +98,8 @@ def markov_gather(
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, event)
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+        # Complete the embedding store before the W2 task reads it.
+        pl.system.barrier(pipe=pl.PipeType.ALL)
     return output
 
 
@@ -672,6 +674,9 @@ def markov_publish_dma(
     host_tokens: pl.Out[pl.Tensor[[DECODE_BATCH, DSPARK_QUERY_WIDTH], pl.INT32]],
     host_confidence: pl.Out[pl.Tensor[[DECODE_BATCH, DSPARK_QUERY_WIDTH], pl.FP32]],
 ):
+    # Acquire the producer's GM data before the scalar and DMA reads.
+    pl.system.cacheinvalid()
+    pl.system.fence()
     row = pl.tile.get_block_idx()
     if row < (DECODE_BATCH * DSPARK_QUERY_WIDTH + COMPACT_HOST_TILE - 1) // COMPACT_HOST_TILE:
         start = row * COMPACT_HOST_TILE
