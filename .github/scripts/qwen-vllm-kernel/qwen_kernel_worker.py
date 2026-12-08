@@ -21,7 +21,7 @@ import pypto.torch
 from pypto.jit._persistent import JITArtifactStore
 from decode_fwd import configure_layer_graph, decode_logits
 from compile_decode import RUNTIMES, decode_samples
-from kernel_io import ReplayCounter, stage_inputs
+from kernel_io import ReplayCounter, stage_inputs, validate_active_batch
 from models.qwen3_14b.contract import get_qwen3_14b_contract
 from qwen_model import (
     BATCH,
@@ -215,6 +215,9 @@ class KernelRunner(NPUModelRunner):
         self.model.initialize_packed_weights(self.device)
 
     def _model_forward(self, *args, **kwargs):
+        validate_active_batch(
+            self.input_batch.num_reqs, batch=BATCH, async_scheduling=self.use_async_scheduling, capture=False,
+        )
         if self.input_batch.num_reqs and not self.input_batch.sampling_metadata.all_greedy:
             raise ValueError("Kernel smoke requires greedy sampling")
         result = super()._model_forward(*args, **kwargs)
@@ -368,6 +371,9 @@ class CaptureRunner(KernelRunner):
         if context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
             return super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
         model = self.model.unwrap()
+        validate_active_batch(
+            self.input_batch.num_reqs, batch=BATCH, async_scheduling=self.use_async_scheduling, capture=True,
+        )
         metadata = next(iter(context.attn_metadata.values()))
         table = model.kernel.stage(input_ids, metadata)
         if not self.input_batch.num_reqs:

@@ -10,16 +10,92 @@
 
 import gc
 import weakref
+from itertools import product
 from types import SimpleNamespace
 from unittest import TestCase, main
+from unittest.mock import patch
 
 import torch
-from kernel_io import ReplayCounter, stage_inputs
+from kernel_io import ReplayCounter, stage_inputs, validate_active_batch
+from qwen_model import HEADS, HIDDEN, LAYERS, MAX_SEQ_LEN, validate_config
 
 BATCH = 16
 
 
 class AdapterValidation(TestCase):
+    def _config(self, *, capture, async_scheduling, kernel):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    model_type="qwen3", num_hidden_layers=LAYERS, hidden_size=HIDDEN, num_key_value_heads=HEADS,
+                ),
+                dtype=torch.bfloat16, quantization=None, enable_sleep_mode=False,
+                enforce_eager=not capture, max_model_len=MAX_SEQ_LEN,
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1),
+            speculative_config=None, lora_config=None, kv_transfer_config=None,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            scheduler_config=SimpleNamespace(
+                enable_chunked_prefill=False, async_scheduling=async_scheduling, max_num_seqs=BATCH,
+            ),
+            additional_config={"kernel": kernel},
+        )
+
+    def test_async_requires_the_matching_mode_opt_in(self):
+        versions = {"vllm": "0.20.2", "vllm-ascend": "0.20.2rc1"}
+        with patch("qwen_model.importlib.metadata.version", side_effect=versions.__getitem__):
+            cases = product(("tmr", "hbg"), (False, True), (False, True), (False, True), (False, True))
+            for runtime, capture, scheduling, eager, graph in cases:
+                with self.subTest(runtime=runtime, capture=capture, scheduling=scheduling, eager=eager, graph=graph):
+                    kernel = {
+                        "runtime": runtime, "cache": "prepared-cache",
+                        "experimental_async_eager": eager, "experimental_async_capture": graph,
+                    }
+                    config = self._config(capture=capture, async_scheduling=scheduling, kernel=kernel)
+                    expected = (eager, graph) == (scheduling and not capture, scheduling and capture)
+                    if expected:
+                        validate_config(config, capture=capture)
+                    else:
+                        with self.assertRaises(ValueError):
+                            validate_config(config, capture=capture)
+
+    def test_sync_defaults_and_invalid_async_options(self):
+        versions = {"vllm": "0.20.2", "vllm-ascend": "0.20.2rc1"}
+        with patch("qwen_model.importlib.metadata.version", side_effect=versions.__getitem__):
+            for capture in (False, True):
+                kernel = {"runtime": "tmr", "cache": "prepared-cache"}
+                config = self._config(capture=capture, async_scheduling=False, kernel=kernel)
+                validate_config(config, capture=capture)
+                config.scheduler_config.async_scheduling = True
+                with self.assertRaises(ValueError):
+                    validate_config(config, capture=capture)
+                flag = "experimental_async_capture" if capture else "experimental_async_eager"
+                for invalid in ("true", "false", 1, None):
+                    with self.subTest(capture=capture, invalid=invalid):
+                        kernel[flag] = invalid
+                        with self.assertRaises(ValueError):
+                            validate_config(config, capture=capture)
+                kernel[flag] = True
+                for field, value in (("enable_chunked_prefill", True), ("max_num_seqs", BATCH - 1)):
+                    with self.subTest(field=field):
+                        original = getattr(config.scheduler_config, field)
+                        setattr(config.scheduler_config, field, value)
+                        with self.assertRaises(ValueError):
+                            validate_config(config, capture=capture)
+                        setattr(config.scheduler_config, field, original)
+
+    def test_active_batch_admission(self):
+        for capture in (False, True):
+            for scheduling in (False, True):
+                for rows in (0, 1, BATCH - 1, BATCH, BATCH + 1):
+                    with self.subTest(capture=capture, scheduling=scheduling, rows=rows):
+                        options = dict(batch=BATCH, capture=capture, async_scheduling=scheduling)
+                        if (capture or scheduling) and rows not in (0, BATCH):
+                            with self.assertRaises(ValueError):
+                                validate_active_batch(rows, **options)
+                        else:
+                            validate_active_batch(rows, **options)
+
     def _backend(self):
         return SimpleNamespace(values={
             "sampled_ids_in": torch.zeros((BATCH, 16), dtype=torch.int32),
