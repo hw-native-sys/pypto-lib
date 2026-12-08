@@ -1483,7 +1483,15 @@ def prefill_attention_csa_cp_local(
 
     hc_output_flat_local = pl.reshape(x_out_local, [hc_local_elements])
     hc_output_local = pl.reshape(hc_output_flat_local, [q_dim, HC_MULT, D])
-    hc_post(attn_out_local, hc_residual_local, post_local, comb_local, hc_output_local, pl.const(-1, pl.INT32), T_TILE=16)
+    # Each band follows its projection pair and feeds the corresponding FFN rows.
+    for first in pl.range(0, q_dim, PROJECTION_PAIR_TILE):
+        rows = pl.min(PROJECTION_PAIR_TILE, q_dim - first)
+        attn_band = pl.slice(attn_out_local, [rows, D], [first, 0])
+        residual_band = pl.slice(hc_residual_local, [rows, HC_MULT, D], [first, 0, 0])
+        post_band = pl.slice(post_local, [rows, HC_MULT], [first, 0])
+        comb_band = pl.slice(comb_local, [rows, HC_MULT * HC_MULT], [first, 0])
+        output_band = pl.slice(hc_output_local, [rows, HC_MULT, D], [first, 0, 0])
+        hc_post(attn_band, residual_band, post_band, comb_band, output_band, pl.const(-1, pl.INT32), T_TILE=16)
     return x_out_local, gather_signal
 
 
