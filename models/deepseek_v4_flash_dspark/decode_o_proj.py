@@ -576,7 +576,7 @@ def o_group_a2a(
         o_group_a2a_gather(gather_specialize, exchange_window, group_t)
     local_groups_out, gather_tid = pl.spmd_submit(
         self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
-        local_groups_out, pl.no_dep(exchange_window), group_t,
+        local_groups_out, exchange_window, group_t,
         core_num=A2A_GATHER_GROUPS_PER_WAVE * A2A_GATHER_GROUP_WORKERS, deps=[wait_tid, publish_dep],
     )
 

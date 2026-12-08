@@ -532,7 +532,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         # Each route has a unique output row. Combine waits for every scatter grid.
         _, scatter_tid = pl.spmd_submit(
             self.expert_tile_scatter,  # noqa: F821 - materialized by @pl.jit
-            recv_y, recv_meta_local, recv_routes, pl.no_dep(routed_y_buf), local_e, tile_row, valid_rows,
+            recv_y, recv_meta_local, recv_routes, routed_y_buf, local_e, tile_row, valid_rows,
             core_num=row_blocks, deps=[ready],
         )
         return scatter_tid
