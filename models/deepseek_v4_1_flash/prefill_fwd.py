@@ -29,7 +29,7 @@ _shape_parser.add_argument("--weight-bank-size", type=int, choices=(1, C.FLASH.n
 _shape_parser.add_argument("--ep", type=int, default=2, choices=[2, 4, 8])
 _shape_parser.add_argument("--capacity", type=int, default=128)
 _shape_parser.add_argument("--max-requests", type=int, default=16)
-_shape_parser.add_argument("--moe-tokens", type=int, default=1024)
+_shape_parser.add_argument("--moe-tokens", type=int)
 _shape_parser.add_argument("--dp", type=int)
 _shape_options = _shape_parser.parse_known_args()[0]
 C.EP_SIZE = _shape_options.ep
@@ -50,7 +50,9 @@ if C.EP_SIZE % C.LM_HEAD_TP_SIZE:
     _shape_parser.error("EP must be divisible by LM head TP")
 if not 16 <= CAPACITY <= _MAX_CHUNK_TOKENS or CAPACITY % 16:
     _shape_parser.error(f"--capacity must be between 16 and {_MAX_CHUNK_TOKENS} and a multiple of 16")
-C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _shape_options.moe_tokens))
+default_moe_tokens = 2048 if (C.EP_SIZE, LOCAL_CAPACITY) == (8, 4096) else 1024
+moe_tokens = default_moe_tokens if _shape_options.moe_tokens is None else _shape_options.moe_tokens
+C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, moe_tokens))
 
 from utils import make_prefill_plan, prefill_store_tail
 from config import (
