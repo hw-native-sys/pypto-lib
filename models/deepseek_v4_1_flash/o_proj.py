@@ -35,8 +35,29 @@ O_LORA = M.o_lora_rank
 O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 O_PAD_ROWS = pl.dynamic("O_PAD_ROWS")
 O_SCALE_ROWS = pl.dynamic("O_SCALE_ROWS")
+
+# tiling
 WORKERS = 32
 PAD_ROWS = 256
+
+# Decode launch tiles, `[rows, ob_rows, stages, full]`: the row tile a decode launch runs
+# with and the knobs its schedule reads. `m128`, `small` and `fused256` compute exactly
+# their row tile, so `_task` names one tile per exact row count; `tail` keeps the live row
+# prefix, so `_DEC_UPTO_*` cover the counts in between by rounding up to their tile.
+_DEC_32 = [32, 32, 0, False]            # m128 at 32 rows
+_DEC_64 = [64, 64, 0, False]            # m128 at 64 rows
+_DEC_96 = [96, 96, 4, False]            # small at 96 rows
+_DEC_128 = [128, 128, 0, False]         # m128 at 128 rows
+_DEC_192 = [192, 192, 3, False]         # small at 192 rows
+_DEC_256 = [256, 256, 0, False]         # fused256 at 256 rows
+_DEC_UPTO_64 = [64, 64, 0, False]       # tail below 64 rows
+_DEC_UPTO_96 = [96, 96, 0, False]       # tail below 96 rows
+_DEC_UPTO_128 = [128, 128, 0, False]    # tail below 128 rows
+_DEC_UPTO_192 = [192, 192, 0, False]    # tail below 192 rows
+_DEC_UPTO_256 = [128, 256, 0, False]    # tail below 256 rows
+_DEC_256_FULL = [256, 256, 0, True]     # tail over whole 256-row tiles
+_DEC_BIG_192 = [192, 192, 0, False]     # tail above 256 rows, 192-row tiles
+_DEC_BIG_256 = [256, 256, 0, False]     # tail above 256 rows, 256-row tiles
 
 
 @pl.jit.inline(auto_scope=False)
@@ -623,12 +644,11 @@ def _m128_pipeline(
     wo: pl.Tensor,
     wos: pl.Tensor,
     y: pl.Tensor,
-    deps: pl.Array[1, pl.TASK_ID],
-    dep_count: pl.constexpr,
-    ROWS: pl.constexpr,
+    TILE: pl.constexpr,
 ):
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection", deps=[deps[i] for i in range(dep_count)]) as ready:
-        mid, ms, y = _m128_group(x, xs, wv, wvs, mid, ms, wo, wos, y, ROWS)
+    """M128 schedule over one exact row count."""
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection") as ready:
+        mid, ms, y = _m128_group(x, xs, wv, wvs, mid, ms, wo, wos, y, TILE[0])
     return ready
 
 
@@ -1158,35 +1178,18 @@ def _small_pipeline(
     wo: pl.Tensor,
     wos: pl.Tensor,
     y: pl.Tensor,
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
-    deps: pl.Array[1, pl.TASK_ID],
-    dep_count: pl.constexpr,
-    ROWS: pl.constexpr,
-    OB_ROWS: pl.constexpr,
-    STAGES: pl.constexpr,
+    TILE: pl.constexpr,
 ):
-    """Requantize grouped Wv panels and optionally consume them in the same mixed launch."""
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
-                 deps=[deps[i] for i in range(dep_count)]) as ready:
-        if run_wv:
-            mid, ms, y = _small_group(
-                x, xs,
-                wv, wvs, wo, wos,
-                mid, ms,
-                active,
-                y,
-                fused, run_wv, ROWS, OB_ROWS, STAGES,
-            )
-        else:
-            mid, ms, y = _small_cube(
-                x, xs,
-                wv, wvs, wo, wos,
-                mid, ms,
-                active,
-                y,
-                fused, run_wv, ROWS, OB_ROWS, STAGES,
-            )
+    """Small-M schedule over one exact row count."""
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection") as ready:
+        mid, ms, y = _small_group(
+            x, xs,
+            wv, wvs, wo, wos,
+            mid, ms,
+            active,
+            y,
+            True, True, TILE[0], TILE[1], TILE[2],
+        )
     return ready
 
 
@@ -2023,25 +2026,20 @@ def _fused256_pipeline(
     wo: pl.Tensor,
     wos: pl.Tensor,
     y: pl.Tensor,
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
-    deps: pl.Array[1, pl.TASK_ID],
-    dep_count: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
     """Fused M=256 decode: Wv, MXFP8 requant and O-B in one 32-cluster launch (rolled O-B loop)."""
     payload = pl.create_tensor([OB_ROWS, LOCAL_O_WIDTH], dtype=pl.FP8E8M0)
     codes = pl.create_tensor([OB_ROWS // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=False, name_hint="mx_o_projection",
-                 deps=[deps[i] for i in range(dep_count)]) as ready:
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=False, name_hint="mx_o_projection") as ready:
         payload, codes, y = _fused256_group(
             x, xs,
             wv, wvs, wo, wos,
             payload, codes,
             active,
             y,
-            fused, run_wv, ROWS, OB_ROWS,
+            True, True, ROWS, OB_ROWS,
         )
     return ready
 
@@ -2653,35 +2651,18 @@ def _tail_pipeline(
     wo: pl.Tensor,
     wos: pl.Tensor,
     y: pl.Tensor,
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
-    deps: pl.Array[1, pl.TASK_ID],
-    dep_count: pl.constexpr,
-    ROWS: pl.constexpr,
-    OB_ROWS: pl.constexpr,
-    FULL: pl.constexpr,
+    TILE: pl.constexpr,
 ):
-    """Requantize grouped Wv panels and optionally consume them in the same mixed launch."""
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
-                 deps=[deps[i] for i in range(dep_count)]) as ready:
-        if run_wv:
-            mid, ms, y = _tail_group(
-                x, xs,
-                wv, wvs, wo, wos,
-                mid, ms,
-                active,
-                y,
-                fused, run_wv, ROWS, OB_ROWS, FULL,
-            )
-        else:
-            mid, ms, y = _tail_cube(
-                x, xs,
-                wv, wvs, wo, wos,
-                mid, ms,
-                active,
-                y,
-                fused, run_wv, ROWS, OB_ROWS, FULL,
-            )
+    """Tail schedule: every row count, live prefix inside the row tile."""
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection") as ready:
+        mid, ms, y = _tail_group(
+            x, xs,
+            wv, wvs, wo, wos,
+            mid, ms,
+            active,
+            y,
+            True, True, TILE[0], TILE[1], TILE[3],
+        )
     return ready
 
 
@@ -3911,53 +3892,59 @@ def _task(
     deps: pl.Array[1, pl.TASK_ID],
     dep_count: pl.constexpr,
 ):
-    # The first AIV rendezvous publishes one O-B row block. Before prefetching
-    # the second block the cube waits for all remaining rows to be published.
-    # M=192 splits each 128-column panel across both vector lanes.
-    # M=256 overlaps quantization of 144 rows with Wv for the final 112.
-    # Larger batches overlap O-B with quantization of later Wv panels.
-    # Returns the task that completes the launch(es) it issued.
+    """Dispatch one projection schedule for the active row count.
+
+    Decode pairs each scheduled row count with the range underneath it, so the ladder
+    reads in ascending order: an exact count takes its own schedule, and the counts
+    between two of them run the tail schedule on the smaller tile that covers them.
+    Above 256 rows the tail schedule takes the tile that pads the launch least.
+    Returns the task that completes the launch(es) it issued.
+    """
     if fused:
-        if active == 64:
-            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 64)
-        elif active == 96:
-            ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 96, 96, 4)
-        elif active == 128:
-            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 128)
-        elif active == 192:
-            ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, 3)
-        elif active == 256:
-            ready = _fused256_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256)
-        elif active > 256:
-            if active % 256 == 0:
-                ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256, True)
-            elif active <= 384 or (active > 512 and active <= 576):
-                ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, False)
-            else:
-                ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256, False)
-        elif active == 32:
-            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 32)
+        # m128 at the 32/64/128-row counts it is scheduled for.
+        if active == 32:
+            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, _DEC_32)
+        elif active == 64:
+            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, _DEC_64)
         elif active <= 64:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 64, 64, False)
+            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_UPTO_64)
+        # small at 96 and 192 rows.
+        elif active == 96:
+            ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_96)
         elif active <= 96:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 96, 96, False)
+            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_UPTO_96)
+        elif active == 128:
+            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, _DEC_128)
         elif active <= 128:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 128, 128, False)
-        elif (active + 191) // 192 * 192 <= (active + 127) // 128 * 128:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, False)
+            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_UPTO_128)
+        elif active == 192:
+            ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_192)
+        elif active <= 192:
+            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_UPTO_192)
+        # fused256 at 256 rows, the tail schedule between 192 and 256.
+        elif active == 256:
+            ready = _fused256_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_256[0], _DEC_256[1])
+        elif active <= 256:
+            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_UPTO_256)
+        # Above 256 rows: whole 256-row tiles need no live prefix, while 192-row tiles
+        # pad less up to 384 rows and again over the 512-row multiple.
+        elif active % 256 == 0:
+            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_256_FULL)
+        elif active <= 384 or (active > 512 and active <= 576):
+            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_BIG_192)
         else:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 128, 256, False)
+            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, _DEC_BIG_256)
     else:
+        # Prefill tiles 256 rows once a launch covers more than its split point; the Wv
+        # pass also requantizes, so it splits earlier than the O-B pass.
         if run_wv:
-            if active <= 512:
-                ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 128, 256)
-            else:
-                ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 256, 256)
+            cap = 512
         else:
-            if active <= 1024:
-                ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 128, 256)
-            else:
-                ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 256, 256)
+            cap = 1024
+        if active <= cap:
+            ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 128, 256)
+        else:
+            ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 256, 256)
     return ready
 
 
