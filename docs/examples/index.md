@@ -6,11 +6,12 @@ a Torch golden result, runs through the Golden Harness, and exits nonzero when
 validation fails. They demonstrate kernel construction and validation; none of
 them loads a model checkpoint.
 
-They all share one shape: declare a `@pl.jit` kernel, split the problem into
+Most share one shape: declare a `@pl.jit` kernel, split the problem into
 `pl.parallel` tiles, do the work inside a `pl.at` core-group scope, describe
 inputs and outputs with Golden Harness specs, and compare the result against a
-Torch reference. Read them in listed order — each one adds a single idea to the
-one above it.
+Torch reference (the advanced `MACaQ W4A4` example uses `pl.spmd` with an
+explicit `pl.Level.CORE_GROUP`). Read them in listed order — each one adds a
+single idea to the one above it.
 
 ## The catalog
 
