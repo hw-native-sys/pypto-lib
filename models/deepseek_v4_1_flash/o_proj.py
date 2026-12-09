@@ -131,11 +131,11 @@ def _small_cube(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
     run_wv: pl.constexpr,
@@ -537,7 +537,7 @@ def _small_cube(
         # The two vector lanes retire only after their cube has published O-B.
         pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
         pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
-    return y
+    return mid, ms, y
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -615,11 +615,11 @@ def _small_group(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
     run_wv: pl.constexpr,
@@ -627,7 +627,14 @@ def _small_group(
     OB_ROWS: pl.constexpr,
     STAGES: pl.constexpr,
 ):
-    y = _small_cube(x, xs, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS, STAGES)
+    mid, ms, y = _small_cube(
+        x, xs,
+        wv, wvs, wo, wos,
+        mid, ms,
+        active,
+        y,
+        fused, run_wv, ROWS, OB_ROWS, STAGES,
+    )
     mid, ms = _small_vector(mid, ms, active, fused, ROWS)
     return mid, ms, y
 
@@ -656,9 +663,23 @@ def _small_pipeline(
     with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
         if run_wv:
-            mid, ms, y = _small_group(x, xs, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS, STAGES)
+            mid, ms, y = _small_group(
+                x, xs,
+                wv, wvs, wo, wos,
+                mid, ms,
+                active,
+                y,
+                fused, run_wv, ROWS, OB_ROWS, STAGES,
+            )
         else:
-            y = _small_cube(x, xs, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS, STAGES)
+            mid, ms, y = _small_cube(
+                x, xs,
+                wv, wvs, wo, wos,
+                mid, ms,
+                active,
+                y,
+                fused, run_wv, ROWS, OB_ROWS, STAGES,
+            )
     return ready
 
 
@@ -668,11 +689,11 @@ def _fused256_cube(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
     run_wv: pl.constexpr,
@@ -1141,7 +1162,7 @@ def _fused256_cube(
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-    return y
+    return mid, ms, y
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -1467,18 +1488,18 @@ def _fused256_group(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
     run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
-    y = _fused256_cube(x, xs, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS)
+    mid, ms, y = _fused256_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS)
     mid, ms = _fused256_vector(wv, wo, mid, ms, active, fused, ROWS)
     return mid, ms, y
 
@@ -1507,7 +1528,14 @@ def _fused256_pipeline(
     codes = pl.create_tensor([OB_ROWS // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
     with pl.spmd(pl.system.available_cluster_count(), sync_start=False, name_hint="mx_o_projection",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
-        payload, codes, y = _fused256_group(x, xs, wv, wvs, payload, codes, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS)
+        payload, codes, y = _fused256_group(
+            x, xs,
+            wv, wvs, wo, wos,
+            payload, codes,
+            active,
+            y,
+            fused, run_wv, ROWS, OB_ROWS,
+        )
     return ready
 
 
@@ -1517,11 +1545,11 @@ def _tail_cube(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
     run_wv: pl.constexpr,
@@ -2027,7 +2055,7 @@ def _tail_cube(
         # Publish the last GM store to both vector lanes of this worker.
         pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
         pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
-    return y
+    return mid, ms, y
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -2089,11 +2117,11 @@ def _tail_group(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
     run_wv: pl.constexpr,
@@ -2101,7 +2129,7 @@ def _tail_group(
     OB_ROWS: pl.constexpr,
     FULL: pl.constexpr,
 ):
-    y = _tail_cube(x, xs, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS, FULL)
+    mid, ms, y = _tail_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS, FULL)
     mid, ms = _tail_vector(mid, ms, active, fused, ROWS, OB_ROWS, FULL)
     return mid, ms, y
 
@@ -2130,9 +2158,23 @@ def _tail_pipeline(
     with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
         if run_wv:
-            mid, ms, y = _tail_group(x, xs, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS, FULL)
+            mid, ms, y = _tail_group(
+                x, xs,
+                wv, wvs, wo, wos,
+                mid, ms,
+                active,
+                y,
+                fused, run_wv, ROWS, OB_ROWS, FULL,
+            )
         else:
-            y = _tail_cube(x, xs, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS, FULL)
+            mid, ms, y = _tail_cube(
+                x, xs,
+                wv, wvs, wo, wos,
+                mid, ms,
+                active,
+                y,
+                fused, run_wv, ROWS, OB_ROWS, FULL,
+            )
     return ready
 
 
@@ -2142,11 +2184,11 @@ def _pre_cube(
     scale_storage: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
     run_wv: pl.constexpr,
@@ -3235,7 +3277,7 @@ def _pre_cube(
         # FIX-to-M protects accumulator reuse, but only FIX-to-S delays task completion.
         pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
         pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-    return y
+    return mid, ms, y
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -3284,18 +3326,18 @@ def _pre_group(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
     run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
-    y = _pre_cube(x, xs, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS)
+    mid, ms, y = _pre_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS)
     mid, ms = _pre_vector(mid, ms, active, fused, ROWS)
     return mid, ms, y
 
@@ -3325,9 +3367,23 @@ def _pre_pipeline(
     with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
         if run_wv:
-            mid, ms, y = _pre_group(x, scale_storage, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS)
+            mid, ms, y = _pre_group(
+                x, scale_storage,
+                wv, wvs, wo, wos,
+                mid, ms,
+                active,
+                y,
+                fused, run_wv, ROWS, OB_ROWS,
+            )
         else:
-            y = _pre_cube(x, scale_storage, wv, wvs, mid, ms, active, wo, wos, y, fused, run_wv, ROWS, OB_ROWS)
+            mid, ms, y = _pre_cube(
+                x, scale_storage,
+                wv, wvs, wo, wos,
+                mid, ms,
+                active,
+                y,
+                fused, run_wv, ROWS, OB_ROWS,
+            )
     return ready
 
 
