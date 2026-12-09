@@ -820,6 +820,9 @@ def pad_proposal_hidden(
     """Copy live rows when needed and initialize the padded proposal rows."""
     with pl.spmd(pl.min(DECODE_BATCH * DSPARK_QUERY_WIDTH, 64), name_hint="compact_pad_hidden"):
         worker = pl.tile.get_block_idx()
+        if not copy_live and worker == 0 and live_rows > 0:
+            anchor = pl.load(hidden, [0, 0], [1, 32], target_memory=pl.Mem.Vec)
+            hidden = pl.store(anchor, [0, 0], hidden)
         for row in pl.range(worker, DECODE_BATCH * DSPARK_QUERY_WIDTH, pl.min(DECODE_BATCH * DSPARK_QUERY_WIDTH, 64)):
             if row < live_rows:
                 if copy_live:
