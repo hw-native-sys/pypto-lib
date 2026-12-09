@@ -64,6 +64,29 @@ ranks in both phases, and the vocabulary projection can be sharded independently
 model to propose three tokens. The target model verifies the draft and applies
 rejection sampling.
 
+### PTO Pro RMSNorm for DSpark decode
+
+To use the A5 PTO Pro RMSNorm after the draft context projection, export
+[the kernel](../../../models/deepseek_v4_1_flash/dspark_rmsnorm_pro.py) once
+in the CANN PyPTO Pro Python environment.
+
+```bash
+python models/deepseek_v4_1_flash/dspark_rmsnorm_pro.py --emit /tmp/dspark-rmsnorm-pro
+```
+
+In the PTO3 environment, source CANN and set the export directory before
+compiling [DSpark decode](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py).
+
+```bash
+export PYPTO_DSPARK_RMSNORM_PRO_DIR=/tmp/dspark-rmsnorm-pro
+```
+
+[Decode context KV](../../../models/deepseek_v4_1_flash/dspark_attn.py)
+passes the BF16 output directly to the QKV quantizer. Keep the export
+directory available for replay. Re-export and recompile after changing
+the kernel. Unset the variable and recompile to use the default RMSNorm.
+Prefill retains its fused normalization and quantization.
+
 ### Static EPLB placement for decode
 
 Call [`plan_eplb_layer`](../../../models/deepseek_v4_1_flash/utils.py)
