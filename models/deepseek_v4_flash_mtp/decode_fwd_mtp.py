@@ -587,6 +587,9 @@ def l2_decode_fwd_mtp(
         sampling_temperatures, sampling_top_ks,
         sampling_seeds, sampling_positions,
     )
+    num_tokens = pl.cast(0, pl.INT32)
+    for owner in pl.range(N_RANKS):
+        num_tokens = pl.max(num_tokens, pl.read(num_tokens_per_owner, [owner]))
     decode_fwd(
         embed_weight,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -612,12 +615,11 @@ def l2_decode_fwd_mtp(
         recv_meta, recv_x, recv_aux,
         arrived, data_arrived, routed_y_buf, combine_arrived,
         lm_head_hidden_window, lm_head_hidden_done, lm_head_logits_window, lm_head_logits_done,
-        num_tokens_per_owner,
         kv_cache,
         hca_compress_state, csa_compress_state, csa_inner_compress_state,
         hca_cmp_kv, csa_cmp_kv, idx_kv_cache, idx_kv_scale,
         pre_hc_hidden_out, hidden_out, logits, sampled_ids,
-        rank,
+        num_tokens, rank,
     )
     verify_and_pack_mtp_tokens(
         input_ids, position_ids, sampled_ids,

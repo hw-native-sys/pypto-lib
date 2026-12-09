@@ -78,6 +78,9 @@ from prefill_sparse_attn import (
 from qkv_proj_rope import build_tensor_specs as build_qkv_tensor_specs, rope_prepare_prefill
 from utils import build_rope_tables
 
+from prefill_cp_zigzag import PREFILL_HOST_PLAN
+from prefill_cp_zigzag import cp_part_tokens, cp_segment_tokens, cp_tile_tokens
+
 import pypto.language as pl
 
 from config import (
@@ -226,6 +229,8 @@ NUM_LOCAL_TILES = LOCAL_PARTS * MAX_SEGMENT_TILES
 NUM_MOE_WAVES = NUM_LOCAL_TILES
 LOCAL_ROWS = NUM_LOCAL_TILES * T
 SEGMENT_ROWS = MAX_SEGMENT_TILES * T
+Q_WORKSPACE_ROWS = LOCAL_ROWS if PREFILL_HOST_PLAN else 1
+HIDDEN_WORKSPACE_ROWS = EPOCHS * CP_TAIL_WINDOW_ROWS if PREFILL_HOST_PLAN else 1
 MAX_COMPRESS_LEAVES = 1 + MAX_SEGMENT_TILES
 MAIN_LEAF_CACHE_BLOCKS = CP_PREFILL_CMP_BLOCK_NUM
 IDX_LEAF_CACHE_BLOCKS = PREFILL_IDX_BLOCK_NUM
@@ -720,7 +725,7 @@ def order_specs(entry, specs):
 
 def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = None, prefix: int = 0):
     """Build the canonical CP-CSA fixture."""
-    from golden import TensorSpec
+    from golden import ScalarSpec, TensorSpec
 
     if cp_size != CP_SIZE:
         raise ValueError(f"runtime cp_size={cp_size} does not match static CP_SIZE={CP_SIZE}")
@@ -888,7 +893,9 @@ def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = No
         specs.append(TensorSpec(name, list(value.shape), value.dtype, init_value=value))
     specs.append(TensorSpec("x_out", list(x_hc.shape), torch.float32))
     golden_prefill_cp_csa._ctx = { "cp_size": cp_size, **raw_ctx, }
-    specs.append(TensorSpec("cache_owner_rank_t", [cp_size, 1], torch.int32, init_value=0))
+    specs.append(ScalarSpec("cache_owner_rank", torch.int32, 0))
+    specs.append(ScalarSpec("request_length", torch.int32, sum(raw_ctx["lengths"])))
+    specs.append(ScalarSpec("request_start", torch.int32, prefix))
     return order_specs(prefill_cp_csa_test, specs)
 
 
@@ -1026,7 +1033,16 @@ def _cp_csa_compress_pack_part(
         idx_map_leaf = pl.slice(leaf_idx_slots, [T], [row0])
         main_state_map_leaf = pl.slice(leaf_main_state_slots, [T], [row0])
         inner_state_map_leaf = pl.slice(leaf_inner_state_slots, [T], [row0])
-        active = pl.read(leaf_num_tokens, [leaf])
+        if PREFILL_HOST_PLAN:
+            if leaf == 0:
+                active = pl.cast(0, pl.INT32)
+                if segment > 0 and segment_active_length > 0:
+                    active = pl.cast(segment_start % COMPRESS_RATIO + COMPRESS_RATIO, pl.INT32)
+            else:
+                active = pl.cast(pl.max(0, pl.min(T, segment_active_length - (leaf - 1) * T)), pl.INT32)
+        else:
+            active = pl.read(leaf_num_tokens, [leaf])
+
         main_publications[leaf] = part_meta_seed_tid
         indexer_publications[leaf] = part_meta_seed_tid
         main_completion = pl.array.create(1, pl.TASK_ID)
@@ -1572,10 +1588,14 @@ def prefill_attention_csa(
     # Placed before the scalars (Scalars-last rule: no tensor arg after a
     # scalar arg in runtime TaskArgs).
     completion_token: pl.Out[pl.Tensor[[NUM_MOE_WAVES, 1, 8], pl.FP32]],
+    q_workspace: pl.Tensor[[Q_WORKSPACE_ROWS, H, HEAD_DIM], pl.BF16],
+    hidden_workspace: pl.Tensor[[HIDDEN_WORKSPACE_ROWS, D], pl.BF16],
     cache_owner_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     tail_comm_epoch: pl.Scalar[pl.INT32],
     compact_comm_epoch_base: pl.Scalar[pl.INT32],
+    request_length: pl.Scalar[pl.INT32] = 0,
+    request_start: pl.Scalar[pl.INT32] = 0,
 ):
     """Run inline CP-CSA attention for one rank.
 
@@ -1586,6 +1606,25 @@ def prefill_attention_csa(
     phase). Standalone/single-layer callers pass 0 for both.
     """
     main_scratch_blocks = pl.tensor.dim(cmp_kv, 0)
+    if PREFILL_HOST_PLAN:
+        first_tokens = cp_segment_tokens(request_length, my_rank, CP_SIZE, T)
+        second_tokens = cp_segment_tokens(request_length, NUM_SEGMENTS - 1 - my_rank, CP_SIZE, T)
+        request_span = pl.max(T, (request_length + NUM_SEGMENTS - 1) // NUM_SEGMENTS)
+        final_segment = (request_length - 1) // request_span
+        part0_segment = my_rank
+        part1_segment = pl.cast(NUM_SEGMENTS - 1 - my_rank, pl.INT32)
+        part0_segment_start = pl.cast(request_start + part0_segment * request_span, pl.INT32)
+        part1_segment_start = pl.cast(request_start + part1_segment * request_span, pl.INT32)
+    else:
+        request_start = pl.read(segment_starts_t, [0])
+        first_tokens = pl.read(segment_active_lengths, [0])
+        second_tokens = pl.read(segment_active_lengths, [1])
+        final_segment = pl.read(final_segment_t, [0])
+        part0_segment = pl.read(owner_segments_t, [0])
+        part1_segment = pl.read(owner_segments_t, [1])
+        part0_segment_start = pl.read(segment_starts_t, [pl.cast(part0_segment, pl.INDEX)])
+        part1_segment_start = pl.read(segment_starts_t, [pl.cast(part1_segment, pl.INDEX)])
+
     idx_scratch_blocks = pl.tensor.dim(idx_kv_cache, 0)
     main_state_blocks = pl.tensor.dim(compress_state, 0)
     inner_state_blocks = pl.tensor.dim(inner_compress_state, 0)
@@ -1596,7 +1635,7 @@ def prefill_attention_csa(
     # Keep the serving/decode pools above as the stable public ABI; receiver
     # commit first lands in these roots, then copies through them to the
     # existing pools so the temporary ABI is part of the real dataflow.
-    history_base = pl.read(segment_starts_t, [0])
+    history_base = request_start
     cp_tmp_candidate_rows = pl.min(history_base // COMPRESS_RATIO + CP_TMP_COMPRESSED_ROWS, CP_CANDIDATE_CAPACITY)
     cp_tmp_cache_pages = 1 + (cp_tmp_candidate_rows + BLOCK_SIZE - 1) // BLOCK_SIZE
     cp_tmp_cache_rows = cp_tmp_cache_pages * BLOCK_SIZE
@@ -1639,7 +1678,10 @@ def prefill_attention_csa(
             history_seed_tid,
         )
     compact_epoch_base = pl.cast(2 * (compact_comm_epoch_base * (history_phases + EPOCHS) + history_phases), pl.INT32)
-    q = pl.create_tensor([LOCAL_ROWS, H, HEAD_DIM], dtype=pl.BF16)
+    if PREFILL_HOST_PLAN:
+        q = pl.reshape(q_workspace, [LOCAL_ROWS, H, HEAD_DIM])
+    else:
+        q = pl.create_tensor([LOCAL_ROWS, H, HEAD_DIM], dtype=pl.BF16)
     post = pl.create_tensor([LOCAL_ROWS, HC_MULT], dtype=pl.FP32)
     comb = pl.create_tensor([LOCAL_ROWS, HC_MULT * HC_MULT], dtype=pl.FP32)
     rope_cos_flat = pl.create_tensor([LOCAL_ROWS, ROPE_HEAD_DIM], dtype=pl.BF16)
@@ -1669,7 +1711,10 @@ def prefill_attention_csa(
         segment_kv_tile = pl.slice(local_kv, [SEGMENT_ROWS, HEAD_DIM], [row0, 0])
         segment_qr_tile = pl.slice(qr, [SEGMENT_ROWS, Q_LORA], [row0, 0])
         segment_qr_scale_tile = pl.slice(qr_scale, [SEGMENT_ROWS, 1], [row0, 0])
-        active = pl.read(segment_active_lengths, [part])
+        if PREFILL_HOST_PLAN:
+            active = cp_part_tokens(first_tokens, second_tokens, part)
+        else:
+            active = pl.read(segment_active_lengths, [part])
         materialize_rope_rows(
             freqs_cos, freqs_sin, segment_position_tile, active,
             segment_cos_tile, segment_sin_tile,
@@ -1711,7 +1756,10 @@ def prefill_attention_csa(
                     )
                     pl.tile.store(tail_copy, [tail_destination_start, 0], local_hidden_tail)
 
-    logical_hidden = pl.create_tensor([EPOCHS * CP_TAIL_WINDOW_ROWS, D], dtype=pl.BF16)
+    if PREFILL_HOST_PLAN:
+        logical_hidden = pl.reshape(hidden_workspace, [EPOCHS * CP_TAIL_WINDOW_ROWS, D])
+    else:
+        logical_hidden = pl.create_tensor([EPOCHS * CP_TAIL_WINDOW_ROWS, D], dtype=pl.BF16)
     tail_exchange_tid = _prefill_cp_hidden_tail_exchange_wave(
         local_hidden_tail,
         reverse_index,
@@ -1905,7 +1953,6 @@ def prefill_attention_csa(
 
     part_leaf_rows = MAX_COMPRESS_LEAVES * T
     leaf_num_tokens_flat = pl.reshape(leaf_num_tokens, [LOCAL_LEAVES])
-    final_segment = pl.read(final_segment_t, [0])
 
     history_pool_worker_cap = pl.cast(16, pl.INT32)
     history_pool_context_rows = pl.tensor.dim(cp_tmp_cmp_kv, 0) * BLOCK_SIZE
@@ -1919,8 +1966,6 @@ def prefill_attention_csa(
     part0_main_state_slots = pl.slice(leaf_main_state_slots, [part_leaf_rows], [0])
     part0_inner_state_slots = pl.slice(leaf_inner_state_slots, [part_leaf_rows], [0])
     part0_num_tokens = pl.slice(leaf_num_tokens_flat, [MAX_COMPRESS_LEAVES], [0])
-    part0_segment = pl.read(owner_segments_t, [0])
-    part0_segment_start = pl.read(segment_starts_local, [pl.cast(part0_segment, pl.INDEX)])
     part0_main_publications = pl.array.create(MAX_COMPRESS_LEAVES, pl.TASK_ID)
     part0_indexer_publications = pl.array.create(MAX_COMPRESS_LEAVES, pl.TASK_ID)
     part1_main_publications = pl.array.create(MAX_COMPRESS_LEAVES, pl.TASK_ID)
@@ -1952,7 +1997,7 @@ def prefill_attention_csa(
         hadamard_idx,
         part0_segment,
         part0_segment_start,
-        pl.read(segment_active_lengths, [0]),
+        first_tokens,
         final_segment,
         packed_main_state_payload, packed_inner_state_payload,
         packed_main_state_meta, packed_inner_state_meta,
@@ -1968,8 +2013,6 @@ def prefill_attention_csa(
     part1_main_state_slots = pl.slice(leaf_main_state_slots, [part_leaf_rows], [part1_row0])
     part1_inner_state_slots = pl.slice(leaf_inner_state_slots, [part_leaf_rows], [part1_row0])
     part1_num_tokens = pl.slice(leaf_num_tokens_flat, [MAX_COMPRESS_LEAVES], [MAX_COMPRESS_LEAVES])
-    part1_segment = pl.read(owner_segments_t, [1])
-    part1_segment_start = pl.read(segment_starts_local, [pl.cast(part1_segment, pl.INDEX)])
     (
         part1_main_payload,
         part1_idx_payload,
@@ -1997,7 +2040,7 @@ def prefill_attention_csa(
         hadamard_idx,
         part1_segment,
         part1_segment_start,
-        pl.read(segment_active_lengths, [1]),
+        second_tokens,
         final_segment,
         packed_main_state_payload, packed_inner_state_payload,
         packed_main_state_meta, packed_inner_state_meta,
@@ -2281,7 +2324,6 @@ def prefill_attention_csa(
     valid_mask = pl.create_tensor([LOCAL_ROWS, VALID_BLOCK_MASK_COLS], dtype=pl.INT32)
     compressed_prefix_lengths = pl.create_tensor([LOCAL_ROWS, 8], dtype=pl.INT32)
     history_cache_rows = pl.tensor.dim(kv_cache, 0) * BLOCK_SIZE
-    request_start = pl.read(segment_starts_local, [0])
 
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_csa_raw_root_seed") as raw_seed_tid:
         cp_tmp_raw_kv[
@@ -2446,7 +2488,10 @@ def prefill_attention_csa(
     topk_tids = pl.array.create(NUM_LOCAL_TILES, pl.TASK_ID)
     for tile in pl.range(NUM_LOCAL_TILES):
         topk_tids[tile] = indexer_input_ready_tid
-        active = pl.read(overlay_active_flat, [tile, 1])
+        if PREFILL_HOST_PLAN:
+            active = cp_tile_tokens(first_tokens, second_tokens, tile // MAX_SEGMENT_TILES, tile % MAX_SEGMENT_TILES, T)
+        else:
+            active = pl.read(overlay_active_flat, [tile, 1])
         if active > 0:
             row0 = tile * T
             index_x_tile = pl.slice(normed, [T, D], [row0, 0])
@@ -2488,8 +2533,8 @@ def prefill_attention_csa(
 
     # Each segment owns its attention scratch and disjoint output rows.
     # Both read the completed cache; join their completions before releasing it.
-    part0_active = pl.read(segment_active_lengths, [0])
-    part1_active = pl.read(segment_active_lengths, [1])
+    part0_active = first_tokens
+    part1_active = second_tokens
     x_out_flat = pl.reshape(x_out, [LOCAL_ROWS, HC_MULT, D])
     q_part0 = pl.slice(q, [SEGMENT_ROWS, H, HEAD_DIM], [0, 0, 0])
     raw_indices_part0 = pl.slice(raw_physical_indices, [SEGMENT_ROWS, WIN], [0, 0])
@@ -2635,7 +2680,6 @@ def prefill_cp_csa_rank(
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
-    cache_owner_rank_t: pl.Tensor[[1], pl.INT32],
     compress_state: pl.InOut[pl.Tensor[[MAIN_STATE_BLOCKS_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32]],
     inner_compress_state: pl.InOut[pl.Tensor[[INNER_STATE_BLOCKS_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32]],
     kv_cache: pl.InOut[pl.Tensor[[RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
@@ -2643,7 +2687,10 @@ def prefill_cp_csa_rank(
     idx_kv_cache: pl.InOut[pl.Tensor[[IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
     idx_kv_scale: pl.InOut[pl.Tensor[[IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
     x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, T, HC_MULT, D], pl.FP32]],
+    cache_owner_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
+    request_length: pl.Scalar[pl.INT32],
+    request_start: pl.Scalar[pl.INT32],
 ) -> None:
     """Run standalone CP-CSA attention for one rank."""
     # Compression scratch belongs to the rank-local production scope; it is
@@ -2663,6 +2710,8 @@ def prefill_cp_csa_rank(
     # Keeping it child-local avoids changing the standalone test's host
     # interface / build_tensor_specs (the token is not a host-visible output).
     completion_token = pl.create_tensor([NUM_MOE_WAVES, 1, 8], dtype=pl.FP32)
+    q_workspace = pl.create_tensor([Q_WORKSPACE_ROWS, H, HEAD_DIM], dtype=pl.BF16)
+    hidden_workspace = pl.create_tensor([HIDDEN_WORKSPACE_ROWS, D], dtype=pl.BF16)
     prefill_attention_csa(
         x_hc, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w, wq_a, wq_b, wq_b_scale,
         wkv, gamma_cq, gamma_ckv, freqs_cos, freqs_sin, cmp_wkv, cmp_wgate, cmp_ape,
@@ -2674,8 +2723,9 @@ def prefill_cp_csa_rank(
         leaf_positions_input, leaf_main_slots_input, leaf_idx_slots_input, leaf_main_state_slots_input, leaf_inner_state_slots_input, leaf_num_tokens_input, effective_x_workspace, hidden_tail_window,
         tail_ready, tail_consumed, main_window, idx_window, scale_window, record_window, main_state_window,
         main_state_meta_window, inner_state_window, inner_state_meta_window, compact_ready, compact_consumed, attn_sink, wo_a, wo_b,
-        wo_b_scale, x_out, completion_token, pl.read(cache_owner_rank_t, [0]), my_rank,
+        wo_b_scale, x_out, completion_token, q_workspace, hidden_workspace, cache_owner_rank, my_rank,
         pl.cast(0, pl.INT32), pl.cast(0, pl.INT32),
+        request_length, request_start,
     )
 
 @pl.jit.host
@@ -2705,7 +2755,6 @@ def prefill_cp_csa_test(
     inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
     inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
     inner_norm_w: pl.Tensor[[IDX_HEAD_DIM], pl.BF16],
-    cache_owner_rank_t: pl.Tensor[[CP_SIZE, 1], pl.INT32],
     attn_sink: pl.Tensor[[H], pl.FP32],
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8],
@@ -2745,6 +2794,9 @@ def prefill_cp_csa_test(
     idx_kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
     idx_kv_scale: pl.InOut[pl.Tensor[[CP_SIZE, IDX_BLOCKS_DYN, CMP_STORAGE_BLOCK_SIZE, 1, 1], pl.FP32]],
     x_out: pl.Out[pl.Tensor[[CP_SIZE, LOCAL_PARTS, MAX_SEGMENT_TILES, T, HC_MULT, D], pl.FP32]],
+    cache_owner_rank: pl.Scalar[pl.INT32],
+    request_length: pl.Scalar[pl.INT32],
+    request_start: pl.Scalar[pl.INT32],
 ):
     hidden_tail_buf = pld.alloc_window_buffer([CP_TAIL_WINDOW_ROWS, D], dtype=pl.BF16)
     tail_ready_buf = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
@@ -2825,12 +2877,12 @@ def prefill_cp_csa_test(
             compact_ready, compact_consumed,
             attn_sink,
             wo_a, wo_b, wo_b_scale,
-            cache_owner_rank_t[rank],
             compress_state[rank], inner_compress_state[rank],
             kv_cache[rank], cmp_kv[rank],
             idx_kv_cache[rank], idx_kv_scale[rank],
             x_out[rank],
-            rank,
+            cache_owner_rank,
+            rank, request_length, request_start,
             device=rank,
         )
 
@@ -2847,7 +2899,7 @@ def golden_prefill_cp_csa(tensors):
     lengths = [int(value) for value in ctx["lengths"]]
     owners = ctx["owners"]
     reverse = tensors["reverse_index"].tolist()
-    cache_owner = int(tensors["cache_owner_rank_t"][0, 0])
+    cache_owner = int(tensors["cache_owner_rank"])
 
     local_norm = torch.zeros(cp_size, LOCAL_PARTS, MAX_SEGMENT_TILES, T, D, dtype=torch.bfloat16)
     local_q = torch.zeros(cp_size, LOCAL_PARTS, MAX_SEGMENT_TILES, T, H, HEAD_DIM, dtype=torch.bfloat16)
@@ -3252,7 +3304,7 @@ def golden_prefill_cp_csa(tensors):
                 kv_out[rank].view(-1, HEAD_DIM)[destination] = value
 
     for rank in range(cp_size):
-        if rank == int(tensors["cache_owner_rank_t"][rank, 0]):
+        if rank == cache_owner:
             tensors["compress_state"][rank] = main_state_out[rank]
             tensors["inner_compress_state"][rank] = inner_state_out[rank]
             tensors["cmp_kv"][rank] = cmp_out[rank]
