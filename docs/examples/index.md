@@ -27,8 +27,9 @@ one above it.
 | Advanced | [Multi-projection](../../examples/advanced/multi_proj.py) | One `@pl.jit.inline` body reused for Q, K and V without a dispatch per call |
 | Advanced | [Top-k](../../examples/advanced/topk.py) | Specialized instructions — `sort32` and chained `mrgsort`, mask gather, tie-aware validation |
 | Advanced | [All-reduce](../../examples/advanced/allreduce.py) | L3 distributed execution: window buffers, remote tile loads, notify/wait |
+| Advanced | [MACaQ W4A4](../../examples/advanced/macaq_w4a4.py) | [MACaQ](https://github.com/huawei-csl/MACaQ) fused `CORE_GROUP` (56-AIV `pl.reg_scope` `H_32` + native `FP4E2M1X2` `pl.quant_mx` overlapped with 28-AIC dual-accumulator `pl.matmul_mx` and FIXPIPE BF16 store) |
 
-All 11 declare `a2a3` and `a5` in their `--platform`
+All 12 declare `a2a3` and `a5` in their `--platform`
 choices; add `--sim` for simulator execution. An accepted `-p a5` is not by itself evidence that the example has been
 validated on an A5 device.
 
