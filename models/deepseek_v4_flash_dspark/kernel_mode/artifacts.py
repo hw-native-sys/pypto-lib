@@ -48,6 +48,8 @@ def load_dspark_kernel(directory: Path, scratch: Path) -> CompiledArtifact:
     hit = store.lookup(key, spec)
     if hit.handle is None:
         raise RuntimeError(f"Invalid DSpark artifact in {directory}: {hit.reason}")
+    if manifest != (hit.handle.directory / "artifact_manifest.json").resolve():
+        raise ValueError("DSpark pointer must name the canonical artifact manifest")
     scratch.mkdir(parents=True, exist_ok=True)
     artifact = restore_artifact(store, hit.handle, scratch, consumer=ArtifactExecutionMode.KERNEL)
     artifact.load()

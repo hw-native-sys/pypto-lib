@@ -9,11 +9,15 @@
 
 """Validate the DSpark handoff on host and against a native engine on eight NPUs."""
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from types import ModuleType, SimpleNamespace
+
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -26,6 +30,107 @@ from models.deepseek_v4_flash_dspark.kernel_mode.weights import (
 )
 
 from models.deepseek_v4_flash_dspark.utils import pack_nz, unpack_nz
+
+
+@pytest.mark.parametrize("use_copy", [False, True], ids=["canonical", "copy"])
+def test_restore_uses_the_manifest_pinned_by_the_bundle(tmp_path, monkeypatch, use_copy):
+    from models.deepseek_v4_flash_dspark.kernel_mode import artifacts  # noqa: PLC0415
+
+    digest = "a" * 64
+    environment = dict.fromkeys(("pypto", "runtime", "pto_isa", "ptoas", "device_toolchain"), digest)
+    record = {
+        "components": {"environment": environment, "source": digest, "specialization": digest},
+        "required_files": ["kernel.bin"],
+        "supported_execution_modes": ["kernel"],
+    }
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    canonical = slot / "artifact_manifest.json"
+    canonical.write_text(json.dumps(record))
+    selected = tmp_path / "copy.json" if use_copy else canonical
+    data = canonical.read_bytes()
+    selected.write_bytes(data)
+    (tmp_path / "kernel.json").write_text(
+        json.dumps([str(selected.relative_to(tmp_path)), hashlib.sha256(data).hexdigest()])
+    )
+    lookup = SimpleNamespace(handle=SimpleNamespace(directory=slot))
+    monkeypatch.setattr(artifacts.ArtifactStore, "lookup", lambda *args: lookup)
+    restore = Mock()
+    monkeypatch.setattr(artifacts, "restore_artifact", restore)
+    if use_copy:
+        with pytest.raises(ValueError, match="canonical artifact manifest"):
+            artifacts.load_dspark_kernel(tmp_path, tmp_path / "scratch")
+        restore.assert_not_called()
+    else:
+        assert artifacts.load_dspark_kernel(tmp_path, tmp_path / "scratch") is restore.return_value
+        restore.return_value.load.assert_called_once_with()
+
+
+def _exercise_handoff_failure(rank, rendezvous, phase):
+    import torch.distributed as dist  # noqa: PLC0415
+
+    from models.deepseek_v4_flash_dspark.kernel_mode import kernel  # noqa: PLC0415
+
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        if phase == "weights":
+            from models.deepseek_v4_flash_dspark.kernel_mode.decode import DSparkDecode  # noqa: PLC0415
+
+            from models.deepseek_v4_flash_dspark.kernel_mode.inputs import ROUTED_BANKS  # noqa: PLC0415
+
+            adapter = object.__new__(DSparkDecode)
+            adapter.group, adapter.rank, adapter.device = dist.group.WORLD, rank, torch.device("cpu")
+
+            experts = dict.fromkeys(ROUTED_BANKS, torch.zeros(1))
+            adapter.target_shapes = dict.fromkeys(ROUTED_BANKS, [1])
+            adapter.bootstrap, adapter.decode = Mock(), SimpleNamespace(inputs=set())
+            adapter.boot_values = dict.fromkeys(
+                ("embedding_weight", "lm_head_weight", "state_tokens"), torch.zeros(1)
+            )
+            adapter._load_file = lambda _, values, name: values.update(
+                swa_rope_cos_table=None, swa_rope_sin_table=None
+            )
+            adapter._allocate_state = lambda _, kernel, values: values.update(
+                state_meta=torch.zeros(1), state_tokens=torch.zeros(1)
+            )
+            adapter.banks = Mock()
+            adapter.banks.load.return_value = {}
+            if rank == 1:
+                adapter.banks.load.side_effect = OSError("missing shard")
+            with patch.object(torch, "npu", SimpleNamespace(synchronize=lambda: None), create=True):
+                with pytest.raises(
+                    RuntimeError,
+                    match="load DSpark decode weights and state failed on rank 1: OSError: missing shard",
+                ):
+                    adapter.start(torch.zeros(1), 0, {}, experts)
+            adapter.bootstrap.submit.assert_called_once()
+            assert not hasattr(adapter, "values")
+            return
+        state = Mock()
+        if rank == 1:
+            state.ensure_callable.side_effect = ValueError("bad kernel")
+        with (
+            patch.object(kernel, "_communication_templates", return_value={}),
+            patch.object(kernel, "get_process_kernel_state", return_value=state),
+            patch.object(
+                kernel, "acquire_gloo_shmem_window", side_effect=AssertionError("entered SHMEM")
+            ) as window,
+            torch.inference_mode(),
+        ):
+            with pytest.raises(
+                RuntimeError, match="register DSpark kernel failed on rank 1: ValueError: bad kernel"
+            ):
+                kernel.DSparkRankKernel(Mock(), dist.group.WORLD, rank)
+            window.assert_not_called()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("phase", ["register", "weights"])
+def test_peer_failure_stops_both_ranks_before_the_next_collective(tmp_path, phase):
+    torch.multiprocessing.spawn(_exercise_handoff_failure, ((tmp_path / "gloo").as_uri(), phase), nprocs=2)
 
 
 class _Layer(torch.nn.Module):

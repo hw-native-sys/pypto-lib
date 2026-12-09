@@ -98,7 +98,10 @@ def _save_metadata(dest: Path) -> None:
         DSPARK_DECODE_CMP_C4_TABLE_BLOCKS,
         DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS,
         DSPARK_DECODE_ORI_TABLE_BLOCKS,
+        DSPARK_DRAFT_LAYERS,
         DSPARK_DRAFTER_FILLER_BLOCK_BASE,
+        DSPARK_DRAFTER_RING_BLOCKS,
+        DSPARK_DRAFTER_TABLE_BLOCKS,
     )
     from pypto_serving.model.deepseek_dspark.task_args import (  # noqa: PLC0415
         bootstrap_metadata_specs,
@@ -122,6 +125,16 @@ def _save_metadata(dest: Path) -> None:
         "csa_state": ("csa_compress_state", 8),
         "csa_inner_state": ("csa_inner_compress_state", 8),
     }
+    # The serving drafter rotates successive layers by seven logical blocks over a six-block ring.
+    # Each group has four slots. Rank zero's first slot is the only live request in this example.
+    rotation = 7
+    ring = block_table(
+        batch=1,
+        table_blocks=DSPARK_DRAFTER_TABLE_BLOCKS + rotation * (DSPARK_DRAFT_LAYERS - 1),
+        physical_blocks=DSPARK_DRAFTER_RING_BLOCKS,
+    )[0]
+    live_tables = ring.unfold(0, DSPARK_DRAFTER_TABLE_BLOCKS, rotation)
+    filler_tables = (live_tables + DSPARK_DRAFTER_FILLER_BLOCK_BASE)[:, None, :].expand(-1, 4, -1)
     for group in range(2):
         data = {}
         for key, (pool_name, width) in tabs.items():
@@ -147,12 +160,9 @@ def _save_metadata(dest: Path) -> None:
                 ("state_generations", "group_state_generations"),
             ]:
                 extra[local_key] = data[group_key][rr * 16 : rr * 16 + 16].clone()
-            tables = torch.empty((3, 4, 32768), dtype=torch.int32)
-            for i in range(3):
-                logical = torch.arange(32768, dtype=torch.int32) + 7 * i
-                tables[i] = (DSPARK_DRAFTER_FILLER_BLOCK_BASE + logical % 6).expand(4, 32768)
-                if rank == 0:
-                    tables[i, 0] = logical % 6
+            tables = filler_tables.clone()
+            if rank == 0:
+                tables[:, 0] = live_tables
             extra["draft_block_tables"] = tables
             save_file(extra, str(dest / f"rank-{rank}.safetensors"))
     save_file(base, str(dest / "input.safetensors"))

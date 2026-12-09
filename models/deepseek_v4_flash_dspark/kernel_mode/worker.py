@@ -30,6 +30,7 @@ from .cache import native_cache_rows
 from .decode import DSparkDecode
 from .experts import consume_native_expert_weights
 from .inputs import checkpoint_fingerprint
+from .kernel import rank_local_stage
 from .prefill import capture_prompt_tail, validate_request_shape
 
 
@@ -102,6 +103,7 @@ class DSparkWorker(NPUWorker):
             self._dspark = DSparkDecode(bundle, Path(self._scratch.name), self._group, self.local_rank)
         self._active_request = None
         self._decoding = False
+        self._handoff_failed = False
         self._pending = deque()
         return result
 
@@ -129,6 +131,8 @@ class DSparkWorker(NPUWorker):
         return output
 
     def execute_model(self, scheduler_output):
+        if self._handoff_failed:
+            raise RuntimeError("DSpark handoff failed; start a new engine")
         scheduled = scheduler_output.num_scheduled_tokens
         if not scheduled:
             return EMPTY_MODEL_RUNNER_OUTPUT
@@ -174,7 +178,11 @@ class DSparkWorker(NPUWorker):
         ):
             raise ValueError("DSpark requires a single decode token for the same native request")
         if not self._decoding:
-            self._handoff()
+            try:
+                self._handoff()
+            except Exception:
+                self._handoff_failed = True
+                raise
             self._decoding = True
         if not self._pending:
             self._pending.extend(self._dspark.step())
@@ -213,13 +221,15 @@ class DSparkWorker(NPUWorker):
             dist.broadcast(token, src=0, group=self._group)
         if token.item() < 0 or [pos for pos, _ in parts] != list(range(0, 128, 16)):
             raise ValueError("Expected the native sample and eight ordered FlashComm1 prompt shards")
-        cache = self._dspark.pack_cache(self._rows)
-        self._rows.clear()
-        torch.npu.synchronize()
-        dist.barrier(group=self._group)
-        experts = self._consume_experts()
-        torch.npu.empty_cache()
-        self._dspark.start(torch.cat([v for _, v in parts]).unsqueeze(0), int(token.item()), cache, experts)
+        with rank_local_stage(self._group, "pack native cache"):
+            cache = self._dspark.pack_cache(self._rows)
+            self._rows.clear()
+            torch.npu.synchronize()
+        with rank_local_stage(self._group, "convert native experts"):
+            experts = self._consume_experts()
+            torch.npu.empty_cache()
+            tail = torch.cat([v for _, v in parts]).unsqueeze(0)
+        self._dspark.start(tail, int(token.item()), cache, experts)
 
     def shutdown(self):
         if getattr(self, "_dspark", None) is not None:
