@@ -60,7 +60,7 @@ def _gate(
     x_norm_scale: pl.Out[pl.Tensor[[T, 1], pl.FP32]],
     indices: pl.Out[pl.Tensor[[T, TOPK], pl.INT32]],
     weights: pl.Out[pl.Tensor[[T, TOPK], pl.FP32]],
-):
+) -> None:
     # Deferred RMSNorm (qwen3-style): store xg = x*gamma (NOT *inv_rms), because
     # the per-token positive scalar inv_rms factors out of everything downstream:
     #   - gate logits: inv_rms * (xg @ gate_w.T)  -> applied as a [16,1] row-scale
@@ -291,7 +291,6 @@ def _gate(
     # The @pl.inline parser requires inline call expressions to have a return
     # value. weights is convenient because it's already pl.Out and reads as
     # the same SSA name on the caller side.
-    return weights
 
 
 gate = pl.jit.inline(_gate)
