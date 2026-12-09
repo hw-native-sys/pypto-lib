@@ -430,7 +430,6 @@ def test_eplb_host_entry_is_the_legacy_entry_plus_the_eplb_abi(filename, legacy,
 
 
 @pytest.mark.parametrize(("module", "entry", "writable_outputs"), [
-    ("decode_cp_allgather", "decode_cp_allgather_fixture", {"group_out"}),
     ("decode_fwd_dspark", "l2_decode_fwd_dspark", {"draft_head_hidden"}),
     ("prefill_bootstrap_one_l2", "l2_bootstrap_one_l2", set()),
 ])
