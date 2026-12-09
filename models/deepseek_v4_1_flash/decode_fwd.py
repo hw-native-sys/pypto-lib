@@ -310,7 +310,7 @@ def decode_encoder(
                             engram_kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
                             _, engram_proj1_done = engram_dual_project(
                                 engram_ids, engram_payload, engram_scales, ENGRAM_SHARD_ROWS,
-                                engram_wkv, engram_wkv_scale, engram_kv0, engram_kv1, tokens,
+                                engram_wkv, engram_wkv_scale, engram_kv0, engram_kv1, tokens, 2,
                             )
                             engram_gate_apply(
                                 engram_kv0, engram_weight[0], attn_residual, attn_residual, tokens,

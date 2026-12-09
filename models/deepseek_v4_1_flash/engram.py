@@ -1238,7 +1238,7 @@ def engram_dual_project(
     kv0: pl.Tensor,
     kv1: pl.Tensor,
     tokens: pl.Scalar[pl.INDEX],
-    weight_slots: pl.constexpr = 2,
+    weight_slots: pl.constexpr,
 ):
     """Project both Engram layers together using fused dual-layer MIX or row-tile pipelining."""
     p0_done = pl.system.task_dummy(deps=[])
@@ -1659,10 +1659,33 @@ def l2_engram(
     kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     engram_dual_project(
-        ids, table, scales, TEST_SHARD_ROWS, wkv, wkv_scale, kv0, kv1, tokens, weight_slots=1,
+        ids, table, scales, TEST_SHARD_ROWS, wkv, wkv_scale, kv0, kv1, tokens, 1,
     )
     engram_gate_apply(kv0, weight, x[0], out[0], tokens)
     engram_gate_apply(kv1, weight, x[1], out[1], tokens)
+    return out
+
+
+@pl.jit
+def l2_engram_two_bank(
+    ids: pl.Tensor[[TEST_LOOKUPS_DYN, 1], pl.INT32],
+    table: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
+    scales: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM // 32], pl.UINT8],
+    wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
+    weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
+    x: pl.Tensor[[2, T_DYN, HC_MULT, D], pl.BF16],
+    out: pl.Out[pl.Tensor[[2, T_DYN, HC_MULT, D], pl.BF16]],
+):
+    """Run both Engram layers with distinct two-bank weights and scales."""
+    tokens = pl.tensor.dim(x, 1)
+    kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
+    kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
+    engram_dual_project(
+        ids, table, scales, TEST_SHARD_ROWS, wkv, wkv_scale, kv0, kv1, tokens, 2,
+    )
+    engram_gate_apply(kv0, weight[0], x[0], out[0], tokens)
+    engram_gate_apply(kv1, weight[1], x[1], out[1], tokens)
     return out
 
 
@@ -1686,6 +1709,28 @@ def l3_engram(
         table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
         scales = pld.window(scale_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8)
         l2_engram(ids[rank], table, scales, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
+
+
+@pl.jit.host
+def l3_engram_two_bank(
+    ids: pl.Tensor[[RANKS_DYN, TEST_LOOKUPS_DYN, 1], pl.INT32],
+    wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
+    weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
+    x: pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.BF16],
+    out: pl.Out[pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.BF16]],
+):
+    """Dispatch the distinct two-bank Engram validation on each participating rank."""
+    table_buffer = pld.alloc_window_buffer(
+        [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="table",
+    )
+    scale_buffer = pld.alloc_window_buffer(
+        [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8, memory_source="host", init="scales",
+    )
+    for rank in pl.range(pld.world_size()):
+        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
+        scales = pld.window(scale_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8)
+        l2_engram_two_bank(ids[rank], table, scales, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
 
 
 
@@ -1739,7 +1784,7 @@ def l3_engram_device(
         l2_engram(ids[rank], table, table_scales, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
 
 
-def build_tensor_specs(ranks, tokens):
+def build_tensor_specs(ranks, tokens, *, weight_slots=1):
     """Build the validation tensors and their sharded window payload."""
     from golden import TensorSpec
     from quant import pack_mx_b_scale
@@ -1754,14 +1799,34 @@ def build_tensor_specs(ranks, tokens):
     scale_shape = (ranks, 2 * TEST_SHARD_ROWS, HEAD_DIM // 32)
     scales = torch.randint(124, 131, scale_shape, generator=generator, dtype=torch.uint8)
     channels = torch.arange(0, ENGRAM_K, TEST_CHANNEL_STEP)
-    # Include one nonzero weight channel in each K128 slice.
-    active_weights = torch.randint(1, 9, (channels.numel(), KV_OUT), generator=generator).float() / 64
-    weight_codes = torch.randint(124, 131, (ENGRAM_K // 32, KV_OUT), generator=generator, dtype=torch.uint8)
-    packed_scales = pack_mx_b_scale(weight_codes).view(torch.float8_e8m0fnu)
+    if weight_slots == 1:
+        # Include one nonzero weight channel in each K128 slice.
+        active_weights = torch.randint(1, 9, (channels.numel(), KV_OUT), generator=generator).float() / 64
+        weight_codes = torch.randint(124, 131, (ENGRAM_K // 32, KV_OUT), generator=generator, dtype=torch.uint8)
+        packed_scales = pack_mx_b_scale(weight_codes).view(torch.float8_e8m0fnu)
 
-    weights = torch.zeros(ENGRAM_K, KV_OUT, dtype=torch.uint8)
-    weights[channels] = active_weights.to(torch.float8_e4m3fn).view(torch.uint8)
-    weights, packed_scales = pack_engram_projection(weights.view(torch.float8_e4m3fn), packed_scales)
+        weights = torch.zeros(ENGRAM_K, KV_OUT, dtype=torch.uint8)
+        weights[channels] = active_weights.to(torch.float8_e4m3fn).view(torch.uint8)
+        weights, packed_scales = pack_engram_projection(weights.view(torch.float8_e4m3fn), packed_scales)
+        gate_spec = TensorSpec("weight", [HC_MULT, D], torch.float32, init_value=1.0)
+    else:
+        weights = torch.zeros(weight_slots, ENGRAM_K, KV_OUT, dtype=torch.uint8)
+        weight_codes = torch.randint(
+            124, 131, (weight_slots, ENGRAM_K // 32, KV_OUT), generator=generator, dtype=torch.uint8,
+        )
+        for slot in range(weight_slots):
+            active_weights = torch.randint(1, 9, (channels.numel(), KV_OUT), generator=generator).float() / 64
+            if slot == 1:
+                active_weights = -active_weights
+            weights[slot, channels] = active_weights.to(torch.float8_e4m3fn).view(torch.uint8)
+        packed_scales = pack_mx_b_scale(weight_codes).reshape(weight_slots * (ENGRAM_K // 32), KV_OUT)
+        weights, packed_scales = pack_engram_projection(
+            weights.view(torch.float8_e4m3fn), packed_scales.view(torch.float8_e8m0fnu),
+        )
+        gate_weight = torch.empty((weight_slots, HC_MULT, D), dtype=torch.float32)
+        gate_weight[0].fill_(1.0)
+        gate_weight[1].fill_(0.75)
+        gate_spec = TensorSpec("weight", list(gate_weight.shape), gate_weight.dtype, init_value=gate_weight)
 
     def init_x():
         return torch.randn(ranks, 2, tokens, HC_MULT, D, generator=torch.Generator().manual_seed(9), dtype=torch.bfloat16)
@@ -1770,7 +1835,7 @@ def build_tensor_specs(ranks, tokens):
         TensorSpec("ids", list(ids.shape), ids.dtype, init_value=ids),
         TensorSpec("wkv", list(weights.shape), weights.dtype, init_value=weights),
         TensorSpec("wkv_scale", list(packed_scales.shape), packed_scales.dtype, init_value=packed_scales),
-        TensorSpec("weight", [HC_MULT, D], torch.float32, init_value=1.0),
+        gate_spec,
         TensorSpec("x", [ranks, 2, tokens, HC_MULT, D], torch.bfloat16, init_value=init_x),
         TensorSpec("out", [ranks, 2, tokens, HC_MULT, D], torch.bfloat16),
     ]
@@ -1801,6 +1866,29 @@ def golden_engram(tensors, *, payload, scales):
 
     channels = torch.arange(0, ENGRAM_K, TEST_CHANNEL_STEP)
     groups = channels // MX_GROUP
+    if tensors["wkv"].ndim == 3:
+        raw_weight_banks = tensors["wkv"].view(torch.uint8).view(2, ENGRAM_WEIGHT_N, ENGRAM_K)
+        raw_scale_banks = tensors["wkv_scale"].view(torch.uint8).view(2, ENGRAM_K // 32, ENGRAM_WEIGHT_N)
+        out_all = torch.empty_like(hidden)
+        for slot in range(2):
+            raw_weight = raw_weight_banks[slot].transpose(0, 1)[:, :KV_OUT]
+            weights = raw_weight[channels].view(torch.float8_e4m3fn).float()
+            scales_b = unpack_mx_b_scale(raw_scale_banks[slot])[:, :KV_OUT]
+            right = torch.ldexp(weights, scales_b[groups].int() - 127)
+            kv = (left[:, slot] @ right).bfloat16().float()
+            keys = kv[..., :HC_MULT * D].unflatten(-1, (HC_MULT, D))
+            value = kv[..., HC_MULT * D:]
+            slot_hidden = hidden[:, slot]
+            inverse = (
+                torch.rsqrt(slot_hidden.square().mean(-1) + NORM_EPS)
+                * torch.rsqrt(keys.square().mean(-1) + NORM_EPS)
+            )
+            dot = (slot_hidden * tensors["weight"][slot] * keys).sum(-1) * inverse * DOT_SCALE
+            gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(CLAMP).sqrt(), dot))
+            out_all[:, slot] = (slot_hidden + gate.unsqueeze(-1) * value.unsqueeze(-2)).bfloat16().float()
+        tensors["out"].copy_(out_all)
+        return
+
     raw_weight = tensors["wkv"].view(torch.uint8)
     raw_weight = raw_weight.view(ENGRAM_WEIGHT_N, ENGRAM_K).transpose(0, 1)[:, :KV_OUT]
     weights = raw_weight[channels].view(torch.float8_e4m3fn).float()
@@ -1845,6 +1933,7 @@ if __name__ == "__main__":
     parser.add_argument("--golden-data", help="reuse frozen input/reference tensors")
     parser.add_argument("--save-data", action="store_true")
     parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--two-bank", action="store_true", help="validate distinct two-bank weights and scales")
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
     add_engram_arguments(parser, table_rows=False)
     args = parser.parse_args()
@@ -1857,17 +1946,22 @@ if __name__ == "__main__":
     validate_engram_group(parser, len(device_ids))
     if args.tokens is not None and args.tokens <= 0:
         parser.error("--tokens must be positive")
+    if args.two_bank and ENGRAM_STORAGE == "device":
+        parser.error("--two-bank requires host lookup storage")
 
+    weight_slots = 2 if args.two_bank else 1
     if args.tokens is not None:
         token_counts = (args.tokens,)
     elif args.runtime_dir or args.golden_data:
         token_counts = (8,)
+    elif args.two_bank:
+        token_counts = (64, 257)
     else:
         token_counts = (8, 32, 64, 81, 129, 257)
     for tokens in token_counts:
-        print(f"[ENGRAM] Validating {tokens} token rows per layer and rank", flush=True)
-        specs, payload, scales = build_tensor_specs(len(device_ids), tokens)
-        entry = l3_engram
+        print(f"[ENGRAM] Validating {tokens} token rows per layer and rank (weight_slots={weight_slots})", flush=True)
+        specs, payload, scales = build_tensor_specs(len(device_ids), tokens, weight_slots=weight_slots)
+        entry = l3_engram_two_bank if args.two_bank else l3_engram
         sources = None
         if ENGRAM_STORAGE == "device":
             entry = l3_engram_device
@@ -1907,16 +2001,21 @@ if __name__ == "__main__":
         and args.runtime_dir is None
         and args.golden_data is None
         and not args.save_data
+        and not args.two_bank
         and not args.enable_chip_swimlane
         and not _bench_enabled()
         and ENGRAM_STORAGE == "host"
     ):
-        # Bind Device lookup storage in a fresh process.
-        command = [
-            sys.executable, __file__, "-p", args.platform, "-d", args.device,
-            "--tokens", "257", "--engram-lookup", "device",
-            "--engram-parallel-size", str(args.engram_parallel_size),
-        ]
-        if args.compile_only:
-            command.append("--compile-only")
-        subprocess.run(command, check=True)
+        # Validate distinct two-bank weights and Device lookup storage in fresh processes.
+        for extra_args in (
+            ("--two-bank",),
+            ("--tokens", "257", "--engram-lookup", "device"),
+        ):
+            command = [
+                sys.executable, __file__, "-p", args.platform, "-d", args.device,
+                *extra_args,
+                "--engram-parallel-size", str(args.engram_parallel_size),
+            ]
+            if args.compile_only:
+                command.append("--compile-only")
+            subprocess.run(command, check=True)
