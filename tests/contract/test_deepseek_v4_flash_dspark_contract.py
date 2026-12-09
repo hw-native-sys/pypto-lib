@@ -427,3 +427,21 @@ def test_eplb_host_entry_is_the_legacy_entry_plus_the_eplb_abi(filename, legacy,
     assert [name for name in eplb_names if name not in extra] == legacy_names
     assert _normalized_host_body(legacy_host, eplb_entry=False) == _normalized_host_body(
         eplb_host, eplb_entry=True)
+
+
+@pytest.mark.parametrize(("module", "entry", "writable_outputs"), [
+    ("decode_cp_allgather", "decode_cp_allgather_fixture", {"group_out"}),
+    ("decode_fwd_dspark", "l2_decode_fwd_dspark", {"draft_head_hidden"}),
+    ("prefill_bootstrap_one_l2", "l2_bootstrap_one_l2", set()),
+])
+def test_kernel_caller_owns_distributed_windows_and_outputs(module, entry, writable_outputs):
+    program = ast.parse((MODEL_DIR / f"{module}.py").read_text())
+    function = next(node for node in program.body if isinstance(node, ast.FunctionDef) and node.name == entry)
+    params = {param.arg: param.annotation for param in function.args.args}
+    windows = {name for name, annotation in params.items()
+               if any(isinstance(node, ast.Attribute) and node.attr == "DistributedTensor"
+                      for node in ast.walk(annotation))}
+    assert windows
+    for name in sorted(windows | writable_outputs):
+        annotation = params[name]
+        assert isinstance(annotation, ast.Subscript) and ast.unparse(annotation.value) == "pl.InOut", name
