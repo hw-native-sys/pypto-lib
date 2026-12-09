@@ -377,6 +377,7 @@ PYPTO_DSPARK_MODEL="$MODEL" PYPTO_DSPARK_BUNDLE="$BUNDLE" python -m pytest -q \
     models/deepseek_v4_flash_dspark/kernel_mode/validation.py -k matches_native_generate
 ```
 
-The host handoff cases can run without devices. In a one-NPU allocation, set
+The CPU unit job runs the request-shape cases in `tests/contract/test_deepseek_v4_flash_dspark_contract.py`.
+The model-specific handoff checks in `kernel_mode/validation.py` can also run without devices. In a one-NPU allocation, set
 `PYPTO_DSPARK_NZ_TEST=1` and select `-k native_expert_weights_and_nz_staging`
 to check the actual device weight layout and reusable upload buffers.

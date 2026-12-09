@@ -23,7 +23,7 @@ import pytest
 import torch
 
 from models.deepseek_v4_flash_dspark.kernel_mode.cache import native_cache_rows
-from models.deepseek_v4_flash_dspark.kernel_mode.prefill import capture_prompt_tail, validate_request_shape
+from models.deepseek_v4_flash_dspark.kernel_mode.prefill import capture_prompt_tail
 from models.deepseek_v4_flash_dspark.kernel_mode.weights import (
     ResidentWeightBanks,
     pack_transposed_expert_weight,
@@ -251,29 +251,6 @@ def test_pack_transposed_experts_matches_physical_nz_tiles(split_gate_up):
 def test_pack_transposed_experts_rejects_invalid_shapes(shape):
     with pytest.raises(ValueError):
         pack_transposed_expert_weight(torch.empty(shape, dtype=torch.int8))
-
-
-@pytest.mark.parametrize("max_tokens", [1, 2, 64])
-def test_complete_prompt_supports_native_sample_and_decode(max_tokens):
-    validate_request_shape(range(128), 128, max_tokens)
-
-
-@pytest.mark.parametrize(
-    ("prompt_length", "scheduled", "max_tokens"),
-    [
-        (127, 127, 1),
-        (129, 129, 64),
-        (128, 64, 64),
-        (None, 128, 1),
-        (128, 128, 0),
-        (128, 128, 65),
-        (128, 128, None),
-    ],
-)
-def test_invalid_dspark_request_is_rejected_before_prefill(prompt_length, scheduled, max_tokens):
-    prompt = None if prompt_length is None else range(prompt_length)
-    with pytest.raises(ValueError, match="DSpark"):
-        validate_request_shape(prompt, scheduled, max_tokens)
 
 
 @pytest.mark.skipif(not os.getenv("PYPTO_DSPARK_NZ_TEST"), reason="requires an allocated A3 NPU")
