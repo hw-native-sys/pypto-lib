@@ -123,6 +123,7 @@ def _macaq_quant_vector(
                 scale_offset = kt * scale_span
                 scale_flat = pl.reshape(scale_tile, [1, scale_span])
                 a_scale_backing = pl.store(scale_flat, [mt, scale_offset], a_scale_backing)
+        pl.system.fence()
         pl.system.syncall(core_type=pl.KernelType.AIV)
         pl.system.set_intra_block(pl.cast(slab % 8, pl.INT32), pipe=pl.PipeType.MTE3)
     return a_payload, a_scale_backing
@@ -363,7 +364,7 @@ if __name__ == "__main__":
     from golden import run
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a5")
+    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
