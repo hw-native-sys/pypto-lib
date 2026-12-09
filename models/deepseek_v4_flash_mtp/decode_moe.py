@@ -116,8 +116,7 @@ def dispatch(
     my_rank: pl.Scalar[pl.INT32],
     # 1-based MoE call id; `arrived`/`data_arrived` are monotonic so waits use `>= moe_epoch`.
     moe_epoch: pl.Scalar[pl.INT32],
-    offload: pl.constexpr = False,
-    wait_early: pl.constexpr = True,
+    resident: pl.constexpr = True,
 ):
     # Flat 2-D view kept outside the scope so it stays a tensor view, not a tile.
     recv_x_out_flat = pl.reshape(recv_x_out, [N_LOCAL * RECV_MAX, D])
@@ -167,10 +166,10 @@ def dispatch(
                 acc = acc + count
             pl.write(recv_count_out, [e, 0], acc)
 
-    if offload:
-        counts_ready = pl.system.task_dummy(deps=[_meta_tid])
-    else:
+    if resident:
         counts_ready = _meta_tid
+    else:
+        counts_ready = pl.system.task_dummy(deps=[_meta_tid])
 
     # Push x / aux to each destination lane, one logical block per (destination rank,
     # local-expert group), capping physical workers at available AIVs.
@@ -229,7 +228,7 @@ def dispatch(
 
     with pl.at(
         level=pl.Level.CORE_GROUP, name_hint="dispatch_wait",
-        deps=[_push_tid], allow_early_resolve=wait_early,
+        deps=[_push_tid], allow_early_resolve=resident,
     ) as _wait_tid:
         # Anchor the blocking wait to the local routing producer.
         _idx_anchor = pl.read(indices, [0, 0])
@@ -286,8 +285,7 @@ def _expert_routed_one(
     routed_w2_scale: pl.Tensor,
     routed_y_buf: pld.DistributedTensor[[T * TOPK, D], pl.BF16],
     local_e: pl.Scalar[pl.INDEX],
-    offload: pl.constexpr,
-    early_w2: pl.constexpr,
+    resident: pl.constexpr,
 ) -> pl.Scalar[pl.TASK_ID]:
     tile_completion_tids = pl.array.create(RECV_MAX // RECV_TILE, pl.TASK_ID)
     expert_rows = pl.cast(pl.read(recv_count_out, [local_e, 0]), pl.INDEX)
@@ -300,7 +298,7 @@ def _expert_routed_one(
             recv_x_out, recv_scale_out, recv_w_out,
             routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
             recv_y_tile,
-            local_e, tile_row, valid_rows, offload, early_w2,
+            local_e, tile_row, valid_rows, resident,
         )
         # routed_y_buf rows are unique per route within an epoch; combine_wait orders the
         # reduction after every scatter through scatter_done.
@@ -351,7 +349,7 @@ def expert_routed_scatter(
         expert_tiles_done = _expert_routed_one(
             recv_x_out, recv_scale_out, recv_w_out, recv_count_out, recv_r_route_out, recv_meta_local,
             routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-            routed_y_buf, local_e, False, True,
+            routed_y_buf, local_e, True,
         )
         expert_completion_tids[local_e] = expert_tiles_done
     scatter_done = pl.system.task_dummy(deps=[expert_completion_tids[local_e] for local_e in range(N_LOCAL)])
@@ -436,14 +434,8 @@ def expert_routed_offload_scatter(
     active_experts = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
     active_slots = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
     plan_counts = pl.create_tensor([2], dtype=pl.INT32)
-    slot_capacity = pl.min(pl.cast(slot_w1.shape[0], pl.INDEX), pl.cast(slot_w1_scale.shape[0], pl.INDEX))
-    slot_capacity = pl.min(slot_capacity, pl.cast(slot_w3.shape[0], pl.INDEX))
-    slot_capacity = pl.min(slot_capacity, pl.cast(slot_w3_scale.shape[0], pl.INDEX))
-    slot_capacity = pl.min(slot_capacity, pl.cast(slot_w2.shape[0], pl.INDEX))
-    slot_capacity = pl.min(slot_capacity, pl.cast(slot_w2_scale.shape[0], pl.INDEX))
     planned = plan_experts(
-        recv_count_out, layer_id, counts_ready, slot_state, active_experts, active_slots, plan_counts,
-        slot_capacity, True,
+        recv_count_out, layer_id, counts_ready, slot_state, active_experts, active_slots, plan_counts, True,
     )
     hit_count = pl.cast(pl.read(plan_counts, [0]), pl.INDEX)
     active_count = pl.cast(pl.read(plan_counts, [1]), pl.INDEX)
@@ -465,7 +457,7 @@ def expert_routed_offload_scatter(
             )
         expert_tiles_done = _expert_routed_one(
             recv_x_out, recv_scale_out, recv_w_out, recv_count_out, recv_r_route_out, recv_meta_local,
-            w1, s1, w3, s3, w2, s2, routed_y_buf, local_e, True, False,
+            w1, s1, w3, s3, w2, s2, routed_y_buf, local_e, False,
         )
         completed[route] = expert_tiles_done
     scatter_done = pl.system.task_dummy(deps=[planned, completed])
@@ -475,7 +467,7 @@ def expert_routed_offload_scatter(
 
 
 @pl.jit.inline(auto_scope=False)
-def _moe_impl(
+def moe_offload(
     # model inputs
     x_hc: pl.Tensor[[T, HC_MULT, D], pl.FP32],
     hc_ffn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
@@ -508,7 +500,7 @@ def _moe_impl(
     data_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
-    # optional persistent slot pool and LRU state (unused when offload=False)
+    # Persistent rank-local expert slots and LRU state for offloaded weights.
     slot_w1: pl.Tensor[None, pl.INT8, pl.NZ],
     slot_w1_scale: pl.Tensor,
     slot_w3: pl.Tensor[None, pl.INT8, pl.NZ],
@@ -522,8 +514,7 @@ def _moe_impl(
     my_rank: pl.Scalar[pl.INT32],
     # 1-based MoE call id for the shared flag windows (distinct from layer_id).
     moe_epoch: pl.Scalar[pl.INT32],
-    offload: pl.constexpr = False,
-    wait_early: pl.constexpr = True,
+    resident: pl.constexpr = False,
 ) -> pl.Tensor[[T, HC_MULT, D], pl.FP32]:
     # Non-output intermediates allocate locally, in their producer's scope.
     x_mixed = pl.create_tensor([T, D], dtype=pl.BF16)
@@ -573,11 +564,19 @@ def _moe_impl(
         indices, x_norm_i8, x_norm_scale, weights,
         recv_x_out, recv_scale_out, recv_w_out, recv_r_route_out, recv_count_out, recv_meta_local,
         recv_meta, recv_x, recv_aux, arrived, data_arrived,
-        num_tokens, my_rank, moe_epoch, offload, wait_early,
+        num_tokens, my_rank, moe_epoch, resident,
     )
 
     with pl.scope():
-        if offload:
+        if resident:
+            combine_dep = expert_routed_scatter(
+                recv_x_out, recv_scale_out, recv_w_out, recv_count_out,
+                recv_r_route_out, recv_meta_local,
+                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                routed_w2, routed_w2_scale,
+                routed_y_buf,
+            )
+        else:
             combine_dep = expert_routed_offload_scatter(
                 recv_x_out, recv_scale_out, recv_w_out, recv_count_out,
                 recv_r_route_out, recv_meta_local,
@@ -585,14 +584,6 @@ def _moe_impl(
                 routed_y_buf,
                 slot_w1, slot_w1_scale, slot_w3, slot_w3_scale, slot_w2, slot_w2_scale,
                 slot_state, layer_id, counts_ready, dispatch_gather_tid,
-            )
-        else:
-            combine_dep = expert_routed_scatter(
-                recv_x_out, recv_scale_out, recv_w_out, recv_count_out,
-                recv_r_route_out, recv_meta_local,
-                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
-                routed_w2, routed_w2_scale,
-                routed_y_buf,
             )
 
         ffn_out = pl.create_tensor([T, D], dtype=pl.BF16)
@@ -649,7 +640,7 @@ def moe(
     # 1-based MoE call id for the shared flag windows (distinct from layer_id).
     moe_epoch: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[T, HC_MULT, D], pl.FP32]:
-    return _moe_impl(
+    return moe_offload(
         x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
         norm_w, gate_w, gate_bias, tid2eid, input_ids,
         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
@@ -659,75 +650,10 @@ def moe(
         x_next,
         recv_meta, recv_x, recv_aux, arrived, data_arrived,
         routed_y_buf, combine_arrived,
-        # With offload=False, slot_w1 through slot_state are unused placeholders.
+        # Resident weights and tid2eid fill the unused cache arguments.
         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
         routed_w2, routed_w2_scale, tid2eid,
-        layer_id, num_tokens, my_rank, moe_epoch, False, True,
-    )
-
-
-@pl.jit.inline(auto_scope=False)
-def moe_offload(
-    # model inputs
-    x_hc: pl.Tensor[[T, HC_MULT, D], pl.FP32],
-    hc_ffn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
-    hc_ffn_scale: pl.Tensor[[3], pl.FP32],
-    hc_ffn_base: pl.Tensor[[MIX_HC], pl.FP32],
-    norm_w: pl.Tensor[[D], pl.BF16],
-    gate_w: pl.Tensor[[N_EXPERTS_GLOBAL, D], pl.FP32],
-    gate_bias: pl.Tensor[[N_EXPERTS_GLOBAL], pl.FP32],
-    tid2eid: pl.Tensor[[VOCAB, TOPK], pl.INT32],
-    input_ids: pl.Tensor[[T], pl.INT64],
-    routed_w1: pl.Tensor[[N_LOCAL, MOE_INTER, D], pl.INT8, pl.NZ],
-    routed_w1_scale: pl.Tensor[[N_LOCAL, MOE_INTER], pl.FP32],
-    routed_w3: pl.Tensor[[N_LOCAL, MOE_INTER, D], pl.INT8, pl.NZ],
-    routed_w3_scale: pl.Tensor[[N_LOCAL, MOE_INTER], pl.FP32],
-    routed_w2: pl.Tensor[[N_LOCAL, D, MOE_INTER], pl.INT8, pl.NZ],
-    routed_w2_scale: pl.Tensor[[N_LOCAL, D], pl.FP32],
-    shared_w1: pl.Tensor[[MOE_INTER, D], pl.INT8, pl.NZ],
-    shared_w1_scale: pl.Tensor[[MOE_INTER], pl.FP32],
-    shared_w3: pl.Tensor[[MOE_INTER, D], pl.INT8, pl.NZ],
-    shared_w3_scale: pl.Tensor[[MOE_INTER], pl.FP32],
-    shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
-    shared_w2_scale: pl.Tensor[[D], pl.FP32],
-    # final output
-    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
-    # windows
-    recv_meta: pld.DistributedTensor[[N_RANKS, N_LOCAL], pl.INT32],
-    recv_x: pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8],
-    recv_aux: pld.DistributedTensor[[N_LOCAL * RECV_MAX, AUX_PAD], pl.FP32],
-    arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
-    data_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
-    routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
-    combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
-    # persistent rank-local expert slot pool and LRU state
-    slot_w1: pl.Tensor[None, pl.INT8, pl.NZ],
-    slot_w1_scale: pl.Tensor,
-    slot_w3: pl.Tensor[None, pl.INT8, pl.NZ],
-    slot_w3_scale: pl.Tensor,
-    slot_w2: pl.Tensor[None, pl.INT8, pl.NZ],
-    slot_w2_scale: pl.Tensor,
-    slot_state: pl.Tensor,
-    # scalars last: runtime TaskArgs forbids a tensor arg after a scalar arg.
-    layer_id: pl.Scalar[pl.INT32],
-    num_tokens: pl.Scalar[pl.INT32],
-    my_rank: pl.Scalar[pl.INT32],
-    # 1-based MoE call id for the shared flag windows (distinct from layer_id).
-    moe_epoch: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[T, HC_MULT, D], pl.FP32]:
-    return _moe_impl(
-        x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
-        norm_w, gate_w, gate_bias, tid2eid, input_ids,
-        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
-        routed_w2, routed_w2_scale,
-        shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
-        shared_w2, shared_w2_scale,
-        x_next,
-        recv_meta, recv_x, recv_aux, arrived, data_arrived,
-        routed_y_buf, combine_arrived,
-        slot_w1, slot_w1_scale, slot_w3, slot_w3_scale,
-        slot_w2, slot_w2_scale, slot_state,
-        layer_id, num_tokens, my_rank, moe_epoch, True, False,
+        layer_id, num_tokens, my_rank, moe_epoch, True,
     )
 
 
@@ -925,7 +851,7 @@ def l2_moe_offload(
         recv_meta, recv_x, recv_aux, arrived, data_arrived,
         routed_y_buf, combine_arrived,
         slot_w1, slot_w1_scale, slot_w3, slot_w3_scale, slot_w2, slot_w2_scale, slot_state,
-        layer_id, num_tokens, my_rank, pl.const(1, pl.INT32),
+        layer_id, num_tokens, my_rank, pl.const(1, pl.INT32), False,
     )
     x_hc_hit = pl.create_tensor([T, HC_MULT, D], dtype=pl.FP32)
     x_hc_rows = pl.reshape(x_hc, [T * HC_MULT, D])
@@ -946,7 +872,7 @@ def l2_moe_offload(
         recv_meta, recv_x, recv_aux, arrived, data_arrived,
         routed_y_buf, combine_arrived,
         slot_w1, slot_w1_scale, slot_w3, slot_w3_scale, slot_w2, slot_w2_scale, slot_state,
-        layer_id, num_tokens, my_rank, pl.const(2, pl.INT32),
+        layer_id, num_tokens, my_rank, pl.const(2, pl.INT32), False,
     )
     clear_moe_signals(x_next_hit, arrived, data_arrived, combine_arrived)
 
@@ -1371,7 +1297,11 @@ def build_tensor_specs(layer_id=0, num_tokens=None, balanced_routing=False, expe
         raise ValueError("expert_slots must be non-negative")
     if expert_slots > 0:
         specs.append(TensorSpec("x_next_hit", [N_RANKS, T, HC_MULT, D], torch.float32))
-        specs.extend(build_expert_cache_specs(N_RANKS, expert_slots, EXPERT_CACHE_LAYERS, N_LOCAL, D, MOE_INTER))
+        specs.extend(
+            build_expert_cache_specs(
+                N_RANKS, expert_slots, EXPERT_CACHE_LAYERS, N_LOCAL, D, MOE_INTER, layer_id=layer_id,
+            )
+        )
 
     specs.extend([ScalarSpec("layer_id", torch.int32, layer_id), ScalarSpec("num_tokens", torch.int32, num_tokens)])
     return specs
@@ -1422,13 +1352,18 @@ if __name__ == "__main__":
     device_ids = [int(d) for d in args.device.split(",")]
     assert len(device_ids) == N_RANKS, f"need exactly {N_RANKS} devices, got {device_ids}"
 
-    golden_data = args.golden_data
     compare_fn = {"x_next": ratio_reldiff(diff_thd=3e-3, pct_thd=0.05)}
-    if args.expert_slots < 0:
-        parser.error("--expert-slots must be non-negative")
+    try:
+        specs = build_tensor_specs(
+            layer_id=args.layer_id,
+            num_tokens=args.num_tokens,
+            balanced_routing=args.balanced_routing,
+            expert_slots=args.expert_slots,
+        )
+    except ValueError as e:
+        parser.error(str(e))
+
     if args.expert_slots > 0:
-        if not 0 <= args.layer_id < EXPERT_CACHE_LAYERS:
-            parser.error(f"--layer-id must be in [0, {EXPERT_CACHE_LAYERS}) for decode offload")
         entry = l3_moe_offload
         compare_fn["x_next_hit"] = compare_fn["x_next"]
         compare_fn.update(build_expert_cache_compare_fns())
@@ -1437,14 +1372,9 @@ if __name__ == "__main__":
 
     result = run(
         fn=entry,
-        specs=build_tensor_specs(
-            layer_id=args.layer_id,
-            num_tokens=args.num_tokens,
-            balanced_routing=args.balanced_routing,
-            expert_slots=args.expert_slots,
-        ),
+        specs=specs,
         golden_fn=golden_moe,
-        golden_data=golden_data,
+        golden_data=args.golden_data,
         save_data=args.save_data,
         compile_only=args.compile_only,
         runtime_dir=args.runtime_dir,

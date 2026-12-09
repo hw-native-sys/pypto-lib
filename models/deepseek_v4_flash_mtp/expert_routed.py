@@ -57,12 +57,12 @@ def expert_routed_tile(
     local_e: pl.Scalar[pl.INDEX],
     tile_row: pl.Scalar[pl.INDEX],
     valid_rows: pl.Scalar[pl.INDEX],
-    offload: pl.constexpr = False,
-    early_w2: pl.constexpr = True,
+    resident: pl.constexpr = True,
 ) -> pl.Scalar[pl.TASK_ID]:
     """One RECV_TILE of one local expert: gate/up, SwiGLU, requant, W2, output scaling."""
-    weight_e = local_e
-    if offload:
+    if resident:
+        weight_e = local_e
+    else:
         weight_e = pl.cast(0, pl.INDEX)
     recv_x_flat = pl.reshape(recv_x, [N_LOCAL_EXPERTS * RECV_MAX, D])
     flat_tile_row = local_e * RECV_MAX + tile_row
@@ -142,7 +142,7 @@ def expert_routed_tile(
                 h_tile_i8[:, k1 : k1 + QUANT_TILE] = pl.cast(eh_q_half, target_type=pl.INT8, mode="trunc")
 
     y_i32 = pl.create_tensor([RECV_TILE, D], dtype=pl.INT32)
-    with pl.spmd(D // (W2_INNER * D_OUT_TILE), name_hint="exp_w2_mm", allow_early_resolve=early_w2):
+    with pl.spmd(D // (W2_INNER * D_OUT_TILE), name_hint="exp_w2_mm", allow_early_resolve=resident):
         pl.set_cache_policy(routed_w2, pl.CachePolicy.BYPASS)
         wb_idx = pl.tile.get_block_idx()
         d_base = wb_idx * (W2_INNER * D_OUT_TILE)
@@ -155,7 +155,7 @@ def expert_routed_tile(
                 y_acc = pl.matmul_acc(y_acc, h_k, w2_k, b_trans=True, init_cond=(k0 == 0))
             y_i32[:, d0 : d0 + D_OUT_TILE] = pl.reshape(y_acc, [RECV_TILE, D_OUT_TILE])
 
-    with pl.spmd(D // (W2_ACT_INNER * D_OUT_ACT_TILE), name_hint="exp_w2_act", allow_early_resolve=early_w2) as w2_act_tid:
+    with pl.spmd(D // (W2_ACT_INNER * D_OUT_ACT_TILE), name_hint="exp_w2_act", allow_early_resolve=resident) as w2_act_tid:
         db_idx = pl.tile.get_block_idx()
         act_d_base = db_idx * (W2_ACT_INNER * D_OUT_ACT_TILE)
         w_row_blk = recv_weights[local_e : local_e + 1, tile_row : tile_row + RECV_TILE]
@@ -207,14 +207,14 @@ def expert_routed_test(
                         recv_x, recv_scale_dq, recv_weights,
                         w1, s1, w3, s3, w2, s2,
                         recv_y_tile,
-                        local_e, tile_row, valid_rows, True, False,
+                        local_e, tile_row, valid_rows, False,
                     )
                 else:
                     expert_routed_tile(
                         recv_x, recv_scale_dq, recv_weights,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                         recv_y_tile,
-                        local_e, tile_row, valid_rows, False, True,
+                        local_e, tile_row, valid_rows, True,
                     )
                 recv_y_flat[flat_tile_row : flat_tile_row + RECV_TILE, :] = recv_y_tile
     return recv_y
