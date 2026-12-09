@@ -62,9 +62,10 @@ from sample import sample
 from rope_tables import ROPE_ROWS_DYN, materialize_packed_rope_rows
 from engram import (
     ENGRAM_STORAGE,
-    add_engram_arguments, engram_projection_codegen, validate_engram_group,
+    KV_OUT,
+    add_engram_arguments, engram_dual_project, engram_gate_apply, engram_projection_codegen, validate_engram_group,
     ENGRAM_K, ENGRAM_LOOKUPS_DYN, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
-    build_random_engram_ids, engram, zero_engram_window_sources,
+    build_random_engram_ids, zero_engram_window_sources,
 )
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, use_packed_decode_weights, workspace_layout, specialize_megamoe
@@ -265,6 +266,7 @@ def decode_encoder(
     payload = pl.create_tensor([tokens, D], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([D // 64, (tokens + 3) // 4 * 4], dtype=pl.INT16)
     attn_residual = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.BF16)
+    engram_kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     attn_pre = pl.create_tensor([tokens, HC_MULT, 1], dtype=pl.FP32)
     attn_post = pl.create_tensor([tokens, HC_MULT, 1], dtype=pl.FP32)
     attn_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
@@ -294,6 +296,7 @@ def decode_encoder(
                 layer_wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16] = pl.slice(wo_a_scale, [LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], [weight_layer * LOCAL_O_GROUPS, 0, 0])
                 layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
                 layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // 64, D], [weight_layer * (LOCAL_O_WIDTH // 64), 0])
+                engram_proj1_done = pl.system.task_dummy(deps=[])
                 if layer == 0 or layer == 1 or layer == 14:
                     if layer == 0:
                         boundary_pre = pl.reshape(pre_mix, [tokens, HC_MULT])
@@ -303,13 +306,19 @@ def decode_encoder(
                         else:
                             hc_post(previous, moe_residual, moe_post, moe_mix, attn_residual, D // 2, None, 0)
                         boundary_pre = pl.reshape(moe_pre, [tokens, HC_MULT])
-                        engram_slot = layer // 14
-                        layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, ENGRAM_WEIGHT_N], [engram_slot * (ENGRAM_K // 32), 0])
-                        engram(
-                            engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
-                            engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                            attn_residual, attn_residual, mask_zero_rows=False,
-                        )
+                        if layer == 1:
+                            engram_kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
+                            _, engram_proj1_done = engram_dual_project(
+                                engram_ids, engram_payload, engram_scales, ENGRAM_SHARD_ROWS,
+                                engram_wkv, engram_wkv_scale, engram_kv0, engram_kv1, tokens,
+                            )
+                            engram_gate_apply(
+                                engram_kv0, engram_weight[0], attn_residual, attn_residual, tokens,
+                            )
+                        else:
+                            engram_gate_apply(
+                                engram_kv1, engram_weight[1], attn_residual, attn_residual, tokens,
+                            )
                     hc_pre(
                         layer_residual, boundary_pre, layer_hc_fn, layer_hc_scale, layer_hc_base,
                         layer_norm_weight, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
@@ -323,7 +332,7 @@ def decode_encoder(
                     )
                 if layer < 2:
                     layer_wqkv = wqkv[layer % QKV_WEIGHT_BANK_SIZE]
-                    with pl.graph("swa_attention"):
+                    with pl.graph("swa_attention", deps=[engram_proj1_done]):
                         decode_swa(
                             payload, scales,
                             layer_wqkv,
