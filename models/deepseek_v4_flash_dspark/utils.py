@@ -17,19 +17,36 @@ import math
 from typing import Any, Callable
 
 import torch
-from prefill_metadata import CHECKPOINTS_PER_TILE, METADATA_TOKEN_TILE
 
-from config import (
-    BLOCK_SIZE,
-    C4A_COMPRESSOR_BLOCK_SIZE,
-    C128_COMPRESSOR_BLOCK_SIZE,
-    DECODE_BATCH,
-    DECODE_SEQ,
-    DECODE_START_POS,
-    FLASH as M,
-    INT8_AMAX_EPS,
-    INT8_SCALE_MAX,
-)
+# The standalone kernels also import utils with the model directory on sys.path.
+if __package__:
+    from .prefill_metadata import CHECKPOINTS_PER_TILE, METADATA_TOKEN_TILE
+
+    from .config import (
+        BLOCK_SIZE,
+        C4A_COMPRESSOR_BLOCK_SIZE,
+        C128_COMPRESSOR_BLOCK_SIZE,
+        DECODE_BATCH,
+        DECODE_SEQ,
+        DECODE_START_POS,
+        FLASH as M,
+        INT8_AMAX_EPS,
+        INT8_SCALE_MAX,
+    )
+else:
+    from prefill_metadata import CHECKPOINTS_PER_TILE, METADATA_TOKEN_TILE
+
+    from config import (
+        BLOCK_SIZE,
+        C4A_COMPRESSOR_BLOCK_SIZE,
+        C128_COMPRESSOR_BLOCK_SIZE,
+        DECODE_BATCH,
+        DECODE_SEQ,
+        DECODE_START_POS,
+        FLASH as M,
+        INT8_AMAX_EPS,
+        INT8_SCALE_MAX,
+    )
 
 
 # --- Paged-KV metadata lowering. ---

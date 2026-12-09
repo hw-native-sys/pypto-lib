@@ -324,3 +324,59 @@ with is rejected rather than silently ignored.
 
 `config.py`, `utils.py`, `rope_interleave.py`, and `prefill_o_proj.py` have no
 `__main__` block: they are imported rather than run.
+
+## Native prefill and DSpark decode on eight A3 NPUs
+
+
+The adapter compiles the existing rank-local [drafter bootstrap](../../../models/deepseek_v4_flash_dspark/prefill_bootstrap_one_l2.py)
+and [fused decode](../../../models/deepseek_v4_flash_dspark/decode_fwd_dspark.py).
+The [all-gather fixture](../../../models/deepseek_v4_flash_dspark/decode_cp_allgather.py) covers the four communication payloads independently.
+
+The DSpark example uses vLLM Ascend's DeepSeek V4 Flash W8A8 backbone for prefill
+and its first greedy sample. On the next scheduler step, the worker maps the live
+KV rows and the last hidden states into the DSpark bootstrap, converts the resident
+routed experts on the NPU, then submits fused decode through the Simpler KERNEL
+runtime. Gloo coordinates the handoff and opens the SHMEM windows. The DSpark
+kernels use those windows for inter-rank model data. Native prefill uses Ascend's
+usual device communication.
+
+The example accepts one complete 128-token prompt and 1–64 greedy output tokens
+per engine. It requires TP8/EP8 for native prefill and two TP4 groups for DSpark
+decode. Once the worker releases the native model, another prompt needs a new
+engine. This fixed-shape workload has been exercised with vLLM 0.20.2 and
+vLLM Ascend revision `367b8e62`.
+
+From the pypto-lib root, set `MODEL` to the DSpark W8A8 checkpoint and `BUNDLE` to a new directory. Put pypto-serving
+revision `9e16e450` on the Python path for offline weight preparation. Prepare all
+three phases on the CPU host with the A3 build toolchain. The weight packer needs
+several hundred GiB of host memory. Keep the same checkpoint and shard timestamps
+for the device run.
+
+```bash
+for phase in bootstrap decode weights; do
+    python -m models.deepseek_v4_flash_dspark.kernel_mode.prepare "$phase" \
+        --model "$MODEL" --output "$BUNDLE" || exit 1
+done
+```
+
+In the eight-device allocation, enable the native V4 attention patch, FlashComm1
+and hybrid KV cache groups. Generate with a JSON array of 128 vocabulary IDs.
+
+```bash
+export VLLM_ASCEND_APPLY_DSV4_PATCH=1 VLLM_ASCEND_ENABLE_FLASHCOMM1=1 VLLM_ASCEND_ENABLE_FUSED_MC2=0
+export USE_MULTI_BLOCK_POOL=1 USE_MULTI_GROUPS_KV_CACHE=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export NPU_SHMEM_SYMMETRIC_SIZE=2147483648 HCCL_BUFFSIZE=1024
+python -m models.deepseek_v4_flash_dspark.kernel_mode.generate --model "$MODEL" --bundle "$BUNDLE" \
+    --prompt prompt.json --output dspark.json
+```
+
+To run the native and DSpark paths in separate engines and compare every generated token:
+
+```bash
+PYPTO_DSPARK_MODEL="$MODEL" PYPTO_DSPARK_BUNDLE="$BUNDLE" python -m pytest -q \
+    models/deepseek_v4_flash_dspark/kernel_mode/validation.py -k matches_native_generate
+```
+
+The host handoff cases can run without devices. In a one-NPU allocation, set
+`PYPTO_DSPARK_NZ_TEST=1` and select `-k native_expert_weights_and_nz_staging`
+to check the actual device weight layout and reusable upload buffers.
