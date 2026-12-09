@@ -43,6 +43,13 @@ runs:
           # Preserve the full denominator if the job is cancelled mid-sweep.
           printf '%s\tmissing\n' "$file" >> "$result_dir/results.tsv"
         done
+        # Resolve the runtime dependency before starting any case deadline.
+        # On a cold checkout Simpler can retry GitHub and its configured mirror.
+        if ((${#files[@]} > 0)); then
+          echo "::group::Resolve pinned PTO-ISA"
+          timeout --kill-after=10s 1800s python -u -c 'from pypto.runtime import ensure_pto_isa_root; print(ensure_pto_isa_root())'
+          echo "::endgroup::"
+        fi
         failed=0
         for file in "${files[@]}"; do
           echo "::group::$file"
