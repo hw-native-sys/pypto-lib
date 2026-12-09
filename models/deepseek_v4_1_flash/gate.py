@@ -94,20 +94,23 @@ def gather_routing_bias(
     output_rows = pl.tensor.dim(output, 0) // n_experts
     source_matrix = pl.reshape(source, [source_rows, n_experts])
     output_matrix = pl.reshape(output, [output_rows, n_experts])
-    for row in pl.spmd(output_rows, name_hint="gate_bias_gather", deps=[ready]):
-        source_row = pl.cast(0, pl.INT32)
-        if source_rows > 1:
-            if refresh_row_ids:
+    workers = pl.min(output_rows, pl.system.available_aiv_count())
+    for worker in pl.spmd(workers, name_hint="gate_bias_gather", deps=[ready]):
+        if refresh_row_ids:
+            if source_rows > 1:
                 pl.system.cacheinvalid()
-            source_row = pl.read(row_ids, [row])
-        for column in pl.range(0, n_experts, 32):
-            valid_columns = pl.min(32, n_experts - column)
-            if source_row >= 0 and source_row < source_rows:
-                value = pl.load(source_matrix, [source_row, column], [1, 32], valid_shape=[1, valid_columns])
-                pl.store(value, [row, column], output_matrix)
-            else:
-                zero = pl.tile.full([1, 32], dtype=pl.FP32, value=0.0)
-                pl.store(pl.set_validshape(zero, 1, valid_columns), [row, column], output_matrix)
+        for row in pl.range(worker, output_rows, workers):
+            source_row = pl.cast(0, pl.INT32)
+            if source_rows > 1:
+                source_row = pl.read(row_ids, [row])
+            for column in pl.range(0, n_experts, 32):
+                valid_columns = pl.min(32, n_experts - column)
+                if source_row >= 0 and source_row < source_rows:
+                    value = pl.load(source_matrix, [source_row, column], [1, 32], valid_shape=[1, valid_columns])
+                    pl.store(value, [row, column], output_matrix)
+                else:
+                    zero = pl.tile.full([1, 32], dtype=pl.FP32, value=0.0)
+                    pl.store(pl.set_validshape(zero, 1, valid_columns), [row, column], output_matrix)
     return output
 
 
