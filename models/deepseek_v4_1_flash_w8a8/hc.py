@@ -9,18 +9,14 @@
 """V4.1 HC coefficient generation, stream collapse, residual expansion, and final collapse."""
 
 
-
 import math
 
 import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from quant import (
-    DECODE_QUANT_REDUCE_TILE, _checkpoint_codes, _quantize_projection_activation_into,
-)
-from config import BF16_QA_KV, FLASH as M
-from config import SP_T_DYN, T_DYN
+from config import BF16_QA_KV, SP_T_DYN, T_DYN, FLASH as M
+from quant import DECODE_QUANT_REDUCE_TILE, _checkpoint_codes, _quantize_projection_activation_into
 
 
 # model config
@@ -108,45 +104,31 @@ def hc_sinkhorn(
     workers = pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
         worker = pl.tile.get_block_idx()
+        # An 8x8 tile contains the two independent 4x4 matrices on its diagonal.
         lanes = pl.tile.arange(0, [1, HC_PAD * HC_PAD], dtype=pl.INT32)
-        lane_values = pl.cast(lanes, pl.FP32)
-        token = pl.cast(pl.shrs(lanes, 5), pl.FP32)
-        wide_row = pl.cast(pl.shrs(lanes, 3), pl.FP32)
-        row = pl.sub(wide_row, pl.mul(token, 4.0))
-        groups = pl.cast(pl.shrs(lanes, 2), pl.FP32)
-        column = pl.sub(lane_values, pl.mul(groups, 4.0))
-        token_offset = pl.mul(token, 32.0)
-        row_offset = pl.mul(row, 4.0)
-        indices = pl.add(token_offset, row_offset)
-        indices = pl.add(indices, column)
-        indices = pl.add(indices, 8.0)
-        gather_indices = pl.cast(indices, pl.INT32, mode="rint")
+        row_token = pl.shrs(lanes, 5)
+        wide_row = pl.shrs(lanes, 3)
+        groups = pl.shrs(lanes, 2)
+        column = pl.sub(lanes, pl.shls(groups, 2))
+        gather_indices = pl.add(pl.add(pl.shls(wide_row, 2), pl.shls(row_token, 4)),
+                                pl.add(column, 8))
         gather_tmp = pl.create_tile([1, HC_PAD * HC_PAD], dtype=pl.INT32)
-        column_token = pl.sub(groups, pl.mul(wide_row, 2.0))
-        different_token = pl.abs(pl.sub(token, column_token))
-        diagonal = pl.add(pl.mul(different_token, -1.0), 1.0)
-        diagonal = pl.reshape(diagonal, [HC_PAD, HC_PAD])
+        column_token = pl.sub(groups, pl.shls(wide_row, 1))
+        different_token = pl.abs(pl.cast(pl.sub(row_token, column_token), pl.FP32))
+        diagonal = pl.reshape(pl.sub(pl.tile.full([1, HC_PAD * HC_PAD], dtype=pl.FP32, value=1.0),
+                                     different_token), [HC_PAD, HC_PAD])
+
         output_lanes = pl.tile.arange(0, [1, 2 * HC_MULT * HC_MULT], dtype=pl.INT32)
-        output_lane_values = pl.cast(output_lanes, pl.FP32)
-        output_token = pl.cast(pl.shrs(output_lanes, 4), pl.FP32)
-        output_groups = pl.cast(pl.shrs(output_lanes, 2), pl.FP32)
-        output_row = pl.sub(output_groups, pl.mul(output_token, 4.0))
-        output_column = pl.sub(output_lane_values, pl.mul(output_groups, 4.0))
-        output_token_offset = pl.mul(output_token, 36.0)
-        output_row_offset = pl.mul(output_row, 8.0)
-        output_indices = pl.add(output_token_offset, output_row_offset)
-        output_indices = pl.add(output_indices, output_column)
-        output_gather_indices = pl.cast(output_indices, pl.INT32, mode="rint")
+        output_token = pl.shrs(output_lanes, 4)
+        output_groups = pl.shrs(output_lanes, 2)
+        output_gather_indices = pl.add(output_lanes, pl.shls(pl.add(output_groups, output_token), 2))
         output_tmp = pl.create_tile([1, 2 * HC_MULT * HC_MULT], dtype=pl.INT32)
+
         coefficient_lanes = pl.tile.arange(0, [1, SINKHORN_T_TILE * HC_MULT], dtype=pl.INT32)
         coefficient_token = pl.shrs(coefficient_lanes, 2)
-        coefficient_token = pl.cast(coefficient_token, pl.FP32)
-        coefficient_values = pl.cast(coefficient_lanes, pl.FP32)
-        coefficient_offsets = pl.mul(coefficient_token, 1.0 * (MIX_PAD - HC_MULT))
-        pre_indices = pl.add(coefficient_values, coefficient_offsets)
-        post_indices = pl.add(pre_indices, 1.0 * HC_MULT)
-        pre_indices = pl.cast(pre_indices, pl.INT32, mode="rint")
-        post_indices = pl.cast(post_indices, pl.INT32, mode="rint")
+        coefficient_offset = pl.sub(pl.shls(coefficient_token, 5), pl.shls(coefficient_token, 2))
+        pre_indices = pl.add(coefficient_lanes, coefficient_offset)
+        post_indices = pl.add(pre_indices, HC_MULT)
         coefficient_tmp = pl.create_tile([1, SINKHORN_T_TILE * HC_MULT], dtype=pl.INT32)
         for block in pl.range(worker, blocks, workers):
             t0 = block * SINKHORN_T_TILE
@@ -258,45 +240,31 @@ def hc_sinkhorn_decode(
     workers = pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
         worker = pl.tile.get_block_idx()
+        # An 8x8 tile contains the two independent 4x4 matrices on its diagonal.
         lanes = pl.tile.arange(0, [1, HC_PAD * HC_PAD], dtype=pl.INT32)
-        lane_values = pl.cast(lanes, pl.FP32)
-        token = pl.cast(pl.shrs(lanes, 5), pl.FP32)
-        wide_row = pl.cast(pl.shrs(lanes, 3), pl.FP32)
-        row = pl.sub(wide_row, pl.mul(token, 4.0))
-        groups = pl.cast(pl.shrs(lanes, 2), pl.FP32)
-        column = pl.sub(lane_values, pl.mul(groups, 4.0))
-        token_offset = pl.mul(token, 32.0)
-        row_offset = pl.mul(row, 4.0)
-        indices = pl.add(token_offset, row_offset)
-        indices = pl.add(indices, column)
-        indices = pl.add(indices, 8.0)
-        gather_indices = pl.cast(indices, pl.INT32, mode="rint")
+        row_token = pl.shrs(lanes, 5)
+        wide_row = pl.shrs(lanes, 3)
+        groups = pl.shrs(lanes, 2)
+        column = pl.sub(lanes, pl.shls(groups, 2))
+        gather_indices = pl.add(pl.add(pl.shls(wide_row, 2), pl.shls(row_token, 4)),
+                                pl.add(column, 8))
         gather_tmp = pl.create_tile([1, HC_PAD * HC_PAD], dtype=pl.INT32)
-        column_token = pl.sub(groups, pl.mul(wide_row, 2.0))
-        different_token = pl.abs(pl.sub(token, column_token))
-        diagonal = pl.add(pl.mul(different_token, -1.0), 1.0)
-        diagonal = pl.reshape(diagonal, [HC_PAD, HC_PAD])
+        column_token = pl.sub(groups, pl.shls(wide_row, 1))
+        different_token = pl.abs(pl.cast(pl.sub(row_token, column_token), pl.FP32))
+        diagonal = pl.reshape(pl.sub(pl.tile.full([1, HC_PAD * HC_PAD], dtype=pl.FP32, value=1.0),
+                                     different_token), [HC_PAD, HC_PAD])
+
         output_lanes = pl.tile.arange(0, [1, 2 * HC_MULT * HC_MULT], dtype=pl.INT32)
-        output_lane_values = pl.cast(output_lanes, pl.FP32)
-        output_token = pl.cast(pl.shrs(output_lanes, 4), pl.FP32)
-        output_groups = pl.cast(pl.shrs(output_lanes, 2), pl.FP32)
-        output_row = pl.sub(output_groups, pl.mul(output_token, 4.0))
-        output_column = pl.sub(output_lane_values, pl.mul(output_groups, 4.0))
-        output_token_offset = pl.mul(output_token, 36.0)
-        output_row_offset = pl.mul(output_row, 8.0)
-        output_indices = pl.add(output_token_offset, output_row_offset)
-        output_indices = pl.add(output_indices, output_column)
-        output_gather_indices = pl.cast(output_indices, pl.INT32, mode="rint")
+        output_token = pl.shrs(output_lanes, 4)
+        output_groups = pl.shrs(output_lanes, 2)
+        output_gather_indices = pl.add(output_lanes, pl.shls(pl.add(output_groups, output_token), 2))
         output_tmp = pl.create_tile([1, 2 * HC_MULT * HC_MULT], dtype=pl.INT32)
+
         coefficient_lanes = pl.tile.arange(0, [1, SINKHORN_T_TILE * HC_MULT], dtype=pl.INT32)
         coefficient_token = pl.shrs(coefficient_lanes, 2)
-        coefficient_token = pl.cast(coefficient_token, pl.FP32)
-        coefficient_values = pl.cast(coefficient_lanes, pl.FP32)
-        coefficient_offsets = pl.mul(coefficient_token, 1.0 * (MIX_PAD - HC_MULT))
-        pre_indices = pl.add(coefficient_values, coefficient_offsets)
-        post_indices = pl.add(pre_indices, 1.0 * HC_MULT)
-        pre_indices = pl.cast(pre_indices, pl.INT32, mode="rint")
-        post_indices = pl.cast(post_indices, pl.INT32, mode="rint")
+        coefficient_offset = pl.sub(pl.shls(coefficient_token, 5), pl.shls(coefficient_token, 2))
+        pre_indices = pl.add(coefficient_lanes, coefficient_offset)
+        post_indices = pl.add(pre_indices, HC_MULT)
         coefficient_tmp = pl.create_tile([1, SINKHORN_T_TILE * HC_MULT], dtype=pl.INT32)
         for block in pl.range(worker, blocks, workers):
             t0 = block * SINKHORN_T_TILE
@@ -743,7 +711,6 @@ def hc_project_decode(
                 acc = pl.matmul_acc(acc, linear_x_tile, w_tile, b_trans=True, init_cond=(kb == 0))
             partial = split * t_linear + t0
             mixes_partials[partial : partial + LINEAR_T_TILE, 0:MIX_PAD] = acc
-
 
 
 @pl.jit.inline
@@ -1389,25 +1356,26 @@ def hc_post_token_tile(
     post_mix: pl.Tensor,
     mixes_flat: pl.Tensor,
     output_flat: pl.Tensor,
+    row: pl.Scalar[pl.INDEX],
     col: pl.Scalar[pl.INDEX],
     columns: pl.constexpr,
 ):
     """Mix one FFN Decode token from a BF16-rounded TP tile."""
     update_tile = pl.reshape(x_tile, [1, columns])
-    r0 = pl.load(residual_flat, [0, col], [1, columns])
-    r1 = pl.load(residual_flat, [0, 1 * D + col], [1, columns])
-    r2 = pl.load(residual_flat, [0, 2 * D + col], [1, columns])
-    r3 = pl.load(residual_flat, [0, 3 * D + col], [1, columns])
+    r0 = pl.load(residual_flat, [row, col], [1, columns])
+    r1 = pl.load(residual_flat, [row, 1 * D + col], [1, columns])
+    r2 = pl.load(residual_flat, [row, 2 * D + col], [1, columns])
+    r3 = pl.load(residual_flat, [row, 3 * D + col], [1, columns])
     for stream in pl.unroll(HC_MULT):
-        update = pl.mul(update_tile, pl.read(post_mix, [0, stream]))
+        update = pl.mul(update_tile, pl.read(post_mix, [row, stream]))
         value = pl.add(
-            pl.mul(r0, pl.read(mixes_flat, [0, stream])),
-            pl.mul(r1, pl.read(mixes_flat, [0, 1 * HC_MULT + stream])),
+            pl.mul(r0, pl.read(mixes_flat, [row, stream])),
+            pl.mul(r1, pl.read(mixes_flat, [row, 1 * HC_MULT + stream])),
         )
-        value = pl.add(value, pl.mul(r2, pl.read(mixes_flat, [0, 2 * HC_MULT + stream])))
-        value = pl.add(value, pl.mul(r3, pl.read(mixes_flat, [0, 3 * HC_MULT + stream])))
+        value = pl.add(value, pl.mul(r2, pl.read(mixes_flat, [row, 2 * HC_MULT + stream])))
+        value = pl.add(value, pl.mul(r3, pl.read(mixes_flat, [row, 3 * HC_MULT + stream])))
         result = pl.add(value, update)
-        pl.store(result, [0, stream * D + col], output_flat)
+        pl.store(result, [row, stream * D + col], output_flat)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1618,6 +1586,72 @@ def hc_post_block(
 
 
 @pl.jit.inline
+def hc_post_prefill_run(
+    sublayer: pl.Tensor,
+    residual: pl.Tensor,
+    post_mix: pl.Tensor,
+    residual_mix: pl.Tensor,
+    output: pl.Tensor,
+    deps: pl.Array[2, pl.TASK_ID],
+    bypass_input_cache: pl.constexpr = False,
+):
+    """Run Prefill mHC-post with a cache policy suited to the row count."""
+    t_dim = pl.tensor.dim(sublayer, 0)
+    residual_flat = pl.reshape(residual, [t_dim, HC_DIM])
+    residual_mix_flat = pl.reshape(residual_mix, [t_dim, HC_MULT * HC_MULT])
+    output_flat = pl.reshape(output, [t_dim, HC_DIM])
+    tiles = t_dim * (D // PREFILL_POST_D_TILE)
+    workers = pl.min(pl.min(tiles, PREFILL_POST_WORKERS), pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="hc_post_prefill", deps=[deps]):
+        worker = pl.tile.get_block_idx()
+        begin = worker * tiles // workers
+        end = (worker + 1) * tiles // workers
+        for block in pl.pipeline(begin, end, stage=2):
+            token = block // (D // PREFILL_POST_D_TILE)
+            d0 = (block % (D // PREFILL_POST_D_TILE)) * PREFILL_POST_D_TILE
+            if bypass_input_cache:
+                hidden = pl.load(
+                    sublayer, [token, d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+                residual0 = pl.load(
+                    residual_flat, [token, d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+                residual1 = pl.load(
+                    residual_flat, [token, D + d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+                residual2 = pl.load(
+                    residual_flat, [token, 2 * D + d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+                residual3 = pl.load(
+                    residual_flat, [token, 3 * D + d0], [1, PREFILL_POST_D_TILE],
+                    cache=pl.CachePolicy.BYPASS,
+                )
+            else:
+                hidden = pl.load(sublayer, [token, d0], [1, PREFILL_POST_D_TILE])
+                residual0 = pl.load(residual_flat, [token, d0], [1, PREFILL_POST_D_TILE])
+                residual1 = pl.load(residual_flat, [token, D + d0], [1, PREFILL_POST_D_TILE])
+                residual2 = pl.load(residual_flat, [token, 2 * D + d0], [1, PREFILL_POST_D_TILE])
+                residual3 = pl.load(residual_flat, [token, 3 * D + d0], [1, PREFILL_POST_D_TILE])
+            update = pl.cast(hidden, pl.FP32)
+            for out_h in pl.unroll(HC_MULT):
+                post_weight = pl.read(post_mix, [token, out_h])
+                weight0 = pl.read(residual_mix_flat, [token, out_h])
+                weight1 = pl.read(residual_mix_flat, [token, HC_MULT + out_h])
+                weight2 = pl.read(residual_mix_flat, [token, 2 * HC_MULT + out_h])
+                weight3 = pl.read(residual_mix_flat, [token, 3 * HC_MULT + out_h])
+                value = pl.mul(update, post_weight)
+                value = pl.add(value, pl.mul(residual0, weight0))
+                value = pl.add(value, pl.mul(residual1, weight1))
+                value = pl.add(value, pl.mul(residual2, weight2))
+                value = pl.add(value, pl.mul(residual3, weight3))
+                pl.store(value, [token, out_h * D + d0], output_flat)
+
+
+@pl.jit.inline
 def hc_post(
     sublayer: pl.Tensor,
     residual: pl.Tensor,
@@ -1629,38 +1663,17 @@ def hc_post(
 ):
     """Mix all four residual streams after the supplied producer dependencies."""
     t_dim = pl.tensor.dim(sublayer, 0)
-    residual_flat = pl.reshape(residual, [t_dim, HC_DIM])
-    residual_mix_flat = pl.reshape(residual_mix, [t_dim, HC_MULT * HC_MULT])
-    output_flat = pl.reshape(output, [t_dim, HC_DIM])
     if prefill:
-        # Each hidden tile supplies all four output streams.
-        tiles = t_dim * (D // PREFILL_POST_D_TILE)
-        workers = pl.min(pl.min(tiles, PREFILL_POST_WORKERS), pl.system.available_aiv_count())
-        with pl.spmd(workers, name_hint="hc_post_prefill", deps=[deps]):
-            worker = pl.tile.get_block_idx()
-            begin = worker * tiles // workers
-            end = (worker + 1) * tiles // workers
-            for block in pl.pipeline(begin, end, stage=2):
-                token = block // (D // PREFILL_POST_D_TILE)
-                d0 = (block % (D // PREFILL_POST_D_TILE)) * PREFILL_POST_D_TILE
-                hidden = pl.load(sublayer, [token, d0], [1, PREFILL_POST_D_TILE])
-                update = pl.cast(hidden, pl.FP32)
-                residual0 = pl.load(residual_flat, [token, d0], [1, PREFILL_POST_D_TILE])
-                residual1 = pl.load(residual_flat, [token, D + d0], [1, PREFILL_POST_D_TILE])
-                residual2 = pl.load(residual_flat, [token, 2 * D + d0], [1, PREFILL_POST_D_TILE])
-                residual3 = pl.load(residual_flat, [token, 3 * D + d0], [1, PREFILL_POST_D_TILE])
-                for out_h in pl.unroll(HC_MULT):
-                    post_weight = pl.read(post_mix, [token, out_h])
-                    weight0 = pl.read(residual_mix_flat, [token, out_h])
-                    weight1 = pl.read(residual_mix_flat, [token, HC_MULT + out_h])
-                    weight2 = pl.read(residual_mix_flat, [token, 2 * HC_MULT + out_h])
-                    weight3 = pl.read(residual_mix_flat, [token, 3 * HC_MULT + out_h])
-                    value = pl.mul(update, post_weight)
-                    value = pl.add(value, pl.mul(residual0, weight0))
-                    value = pl.add(value, pl.mul(residual1, weight1))
-                    value = pl.add(value, pl.mul(residual2, weight2))
-                    value = pl.add(value, pl.mul(residual3, weight3))
-                    pl.store(value, [token, out_h * D + d0], output_flat)
+        if t_dim >= 2048:
+            hc_post_prefill_run(
+                sublayer, residual, post_mix, residual_mix, output, deps,
+                bypass_input_cache=True,
+            )
+        else:
+            hc_post_prefill_run(
+                sublayer, residual, post_mix, residual_mix, output, deps,
+                bypass_input_cache=False,
+            )
     else:
         hc_post_decode(
             sublayer, residual, post_mix, residual_mix, output, deps=deps,
@@ -1896,7 +1909,6 @@ def l2_hc_post(
     hc_post_deps = pl.array.create(2, pl.TASK_ID)
     hc_post(sublayer, residual, post_mix, residual_mix, output, deps=hc_post_deps, prefill=True)
     return output
-
 
 
 @pl.jit

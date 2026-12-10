@@ -11,26 +11,25 @@
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+
 from config import (
-    FLASH as M, TP_SIZE, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, PREFILL_MAX_TOKENS, WINDOW_CACHE_GROUP,
+    B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
+    ORI_BLOCKS_DYN, PREFILL_MAX_TOKENS, QA_KV_DTYPE, SP_T_DYN, T_DYN, TABLE_DYN, TP_SIZE, WINDOW_CACHE_GROUP,
+    FLASH as M,
 )
-from config import (
-    QA_KV_DTYPE, T_DYN, ORI_BLOCKS_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, B_DYN, TABLE_DYN, INDEX_POOL_BLOCKS_DYN,
-    SP_T_DYN,
+from hc import hc_post, hc_pre, prefill_sp_post
+from o_proj import (
+    ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj, prefill_sp_output_reduce_scatter,
+    prefill_tp_output_all_reduce, retire_prefill_signals,
 )
-from hc import hc_post, prefill_sp_post
-from hc import hc_pre
+from prefill_c1a_full import COMMON_INPUT_NAMES
+from prefill_cp_allgather import prefill_sp_input_allgather
+from prefill_indexer import model_prefill_indexer
+from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm_tiled
 from sparse_attention import (
-    KEY_TILE, TOKEN_TILE, attend_packed, prefill_publish_window,
+    KEY_TILE, TOKEN_TILE, attend_packed, prefill_directory_storage, prefill_publish_window,
 )
-from prefill_c1a_full import (
-    COMMON_INPUT_NAMES,
-)
-from prefill_cp_allgather import prefill_sp_input_allgather
-from o_proj import retire_prefill_signals, prefill_sp_output_reduce_scatter, prefill_o_proj_nz as o_proj, prefill_tp_output_all_reduce
-from qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
-from prefill_indexer import model_prefill_indexer
 
 
 # model config
@@ -49,11 +48,7 @@ MIX_HC = M.mix_hc
 INDEX_H = M.index_n_heads
 INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
-
-
 PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
-
-
 REINDEX_INPUT_NAMES = COMMON_INPUT_NAMES + (
     "request_ids",
     "compressed_lens",
@@ -104,20 +99,22 @@ def prefill_c1a_reindex_attention(
     index_wq_b_scale: pl.Tensor[[1, INDEX_H * INDEX_DIM], pl.FP32, pl.ND],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     output: pl.Tensor,
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    page_storage: pl.Tensor,
     scatter_output: pl.constexpr = False,
-    use_candidates: pl.constexpr = True,
+    use_candidates: pl.Scalar[pl.BOOL] = True,
     shared_prefix: pl.Scalar[pl.INT32] = -1,
+    refresh_pages: pl.Scalar[pl.INT32] = 2,
 ):
     """Refresh ratio-1 Top-K rows inside a supplied candidate set."""
     tokens = pl.tensor.dim(x, 0)
-    partial = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    partial = pl.create_tensor([tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     if num_tokens > 0:
         query_latent = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
         query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
@@ -131,12 +128,6 @@ def prefill_c1a_reindex_attention(
             num_tokens,
         )
         cache_ready = pl.system.task_dummy(deps=[])
-        indexer_completion = model_prefill_indexer(
-            x, qb_payload, qb_scales, request_ids, compressed_lens,
-            index_cache, index_cache_scale, index_block_table,
-            rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
-            pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready, pool=use_candidates, c2a=False,
-        )
         window_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
         kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
         kv_proj_rope(
@@ -147,8 +138,24 @@ def prefill_c1a_reindex_attention(
             num_tokens,
         )
         window_ready = prefill_publish_window(
-            window_kv, window_slots, window_cache, window_cache_scale, num_tokens, indexer_completion,
+            window_kv, window_slots, window_cache, window_cache_scale, num_tokens, cache_ready,
         )
+
+        if use_candidates:
+            indexer_completion = model_prefill_indexer(
+                x, qb_payload, qb_scales, request_ids, compressed_lens,
+                index_cache, index_cache_scale, index_block_table,
+                rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
+                pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready, pool=True, c2a=False,
+            )
+        else:
+            indexer_completion = model_prefill_indexer(
+                x, qb_payload, qb_scales, request_ids, compressed_lens,
+                index_cache, index_cache_scale, index_block_table,
+                rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
+                pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready, pool=False, c2a=False,
+            )
+        attention_ready = pl.system.task_dummy(deps=[window_ready, indexer_completion])
 
         attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
         attend_packed(
@@ -156,7 +163,8 @@ def prefill_c1a_reindex_attention(
             window_indices, window_cache, window_cache_scale,
             topk_indices, compressed_cache, compressed_cache_scale,
             attn_sink, attended,
-            num_tokens, window_ready, KEY_TILE, TOKEN_TILE, shared_prefix=shared_prefix,
+            num_tokens, attention_ready, KEY_TILE, TOKEN_TILE, shared_prefix=shared_prefix,
+            page_storage=page_storage, refresh_pages=refresh_pages,
         )
         o_proj(
             attended, wo_a, wo_b, rope_cos, rope_sin, partial, num_tokens,
@@ -229,7 +237,7 @@ def l2_prefill_c1a_reindex_sharded(
     x_hc_out: pl.Out[pl.Tensor[[SP_T_DYN, HC_MULT, D], pl.FP32]],
     input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     input_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     num_tokens: pl.Tensor[[1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
@@ -293,6 +301,7 @@ def l2_prefill_c1a_reindex_sharded(
                 topk_indices[row:row + 1, :] = pl.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
     prefill_c1a_reindex_attention(
         attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, attn_output, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, active, attention_epoch, scatter_output=True, use_candidates=True,
+        page_storage=prefill_directory_storage(active, pl.tensor.dim(window_cache, 0), pl.tensor.dim(compressed_cache, 0)),
     )
     prefill_sp_post(attn_output, x_hc, post_mix, residual_mix, x_hc_out, next_pre_mix, rank % TP_SIZE, active)
     retire_prefill_signals(x_hc_out, input_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
@@ -384,13 +393,13 @@ def l3_prefill_c1a_reindex_sharded(
     x_hc_out.bind_dynamic(1, SP_T_DYN)
     input_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
     input_signal_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
-    output_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    output_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     output_signal_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     # These signal windows are fresh on every standalone launch.
     for rank in pl.range(pld.world_size()):
         input_window = pld.window(input_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
         input_arrived = pld.window(input_signal_buffer, [TP_SIZE, 1], dtype=pl.INT32)
-        output_window = pld.window(output_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        output_window = pld.window(output_buffer, [PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         output_arrived = pld.window(output_signal_buffer, [TP_SIZE, 1], dtype=pl.INT32)
         wq_a_scale_r: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND] = wq_a_scale[rank]
         wq_b_scale_r: pl.Tensor[[1, LOCAL_H * HEAD_DIM], pl.FP32, pl.ND] = wq_b_scale[rank]
@@ -447,7 +456,7 @@ def prefill_c1a_reindex(
     ],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     hidden: pl.Tensor[[T_DYN, D], pl.BF16],
     attn_input: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -476,6 +485,7 @@ def prefill_c1a_reindex(
             rms_norm_tiled(hidden, attn_norm_weight, attn_input, norm_block, norm_tokens, output_fp32=False, compensated=False)
     prefill_c1a_reindex_attention(
         attn_input, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, attn_out, group_base, tp_rank, num_tokens, attention_epoch, scatter_output=False, use_candidates=True,
+        page_storage=prefill_directory_storage(num_tokens, pl.tensor.dim(window_cache, 0), pl.tensor.dim(compressed_cache, 0)),
     )
     hc_post_deps = pl.array.create(2, pl.TASK_ID)
     hc_post(
@@ -531,7 +541,7 @@ def l2_prefill_c1a_reindex(
     ],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
     topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     hidden: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
@@ -610,10 +620,10 @@ def l3_prefill_c1a_reindex(
     output: pl.Out[pl.Tensor[[TP_SIZE, T_DYN, HC_MULT, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    output_window_buf = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    output_window_buf = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     output_arrived_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        output_window = pld.window(output_window_buf, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        output_window = pld.window(output_window_buf, [PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         output_arrived = pld.window(output_arrived_buf, [TP_SIZE, 1], dtype=pl.INT32)
         wq_a_scale_r: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND] = wq_a_scale[rank]
         wq_b_scale_r: pl.Tensor[

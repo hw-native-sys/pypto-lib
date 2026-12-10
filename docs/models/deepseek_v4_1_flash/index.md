@@ -5,6 +5,14 @@ sparse attention, and multi-stream hyper-connections. This implementation also
 includes Engram embeddings, DSpark speculative decoding, and a standalone
 vision encoder.
 
+## Development priorities
+
+| Field | Current priority |
+| --- | --- |
+| Performance target | Decode with 4 query tokens per request, batch sizes 8, 16, 32, and 64, 128K context, and an EP64-equivalent MoE workload. Native prefill with TP1/CP1 attention using full attention weights and an EP8-equivalent MoE workload. Each request has a total sequence length of 128K (131,072 tokens), including new tokens. Target per-rank workloads are 2K (one request with a 126K cached prefix), 4K (one request with a 124K cached prefix), and 8K (two requests, each with 4K new tokens and a 124K cached prefix). Apply optimizations to the shared implementation across all attention layers and adapt all affected callers. |
+| Deferred performance work | Performance tuning for other token counts and prefill parallel configurations remains secondary to these targets; correctness and the shared fused output projection / HC-post implementation remain required. |
+| Compatibility requirements | Preserve correctness and interface contracts for already supported paths, including other token counts and DP/CP configurations. Update affected callers to use revised shared implementations. The optimized C++ routed FFN requires A5 device execution; simulation requests fail explicitly rather than selecting a different numerical implementation. |
+
 ## Text backbone
 
 | Component | Configuration |
