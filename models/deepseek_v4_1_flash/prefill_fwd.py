@@ -827,13 +827,17 @@ def prefill_fwd(
 
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 1) + CAPACITY + pl.tensor.dim(main_slots, 2), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([LOCAL_CAPACITY, 640], dtype=pl.INT32)
+    cp_rank = rank % CP_SIZE
+    enc_cp_chunk = (encoder_count + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
+    enc_cp_head = pl.max(0, pl.min(enc_cp_chunk, encoder_count - cp_rank * enc_cp_chunk))
+    enc_cp_tail = pl.max(0, pl.min(enc_cp_chunk, encoder_count - (2 * CP_SIZE - 1 - cp_rank) * enc_cp_chunk))
+    local_encoder_active = pl.cast(enc_cp_head + enc_cp_tail, pl.INT32)
     for layer in pl.range(N_LAYERS):
         stage = layer // 20
         active = encoder_count
         if stage == 1:
             active = decoder_count
         cp_chunk = (active + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
-        cp_rank = rank % CP_SIZE
         cp_head = pl.max(0, pl.min(cp_chunk, active - cp_rank * cp_chunk))
         cp_tail = pl.max(0, pl.min(cp_chunk, active - (2 * CP_SIZE - 1 - cp_rank) * cp_chunk))
         local_active = pl.cast(cp_head + cp_tail, pl.INT32)
@@ -970,12 +974,18 @@ def prefill_fwd(
             attn_payload = pl.create_tensor([attn_rows, D], dtype=pl.FP8E4M3FN)
             attn_scale_pitch = (attn_rows + 3) // 4 * 4
             attn_scales = pl.create_tensor([D // 64, attn_scale_pitch], dtype=pl.INT16)
-            mega_mhc(
-                moe_output, moe_residual, moe_pre, moe_post, moe_mix,
-                layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
-                attn_payload, attn_scales,
-            )
+            # Layer 20 refreshes all encoder rows before prefill_replay_hc and
+            # prefill_publish_decoder pack and publish the encoder extent.
+            mhc_active = local_active
+            if layer == 20:
+                mhc_active = local_encoder_active
+            if mhc_active > 0:
+                mega_mhc(
+                    moe_output[:mhc_active, :], moe_residual, moe_pre, moe_post, moe_mix,
+                    layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                    attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
+                    attn_payload, attn_scales,
+                )
 
         if DSPARK_TARGET_LAYER_IDS[0] <= layer and layer <= DSPARK_LAST_TARGET_LAYER:
             target_column = pl.cast((layer - DSPARK_TARGET_LAYER_IDS[0]) * D, pl.INT32)
@@ -1080,7 +1090,7 @@ def prefill_fwd(
             layer_shared_w3, layer_shared_w3_scale,
             moe_output, moe_workspace, local_active, moe_ready,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS,
+            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_mhc_only=True,
         )
 
     if decoder_count < CAPACITY:
