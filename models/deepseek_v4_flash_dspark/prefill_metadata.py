@@ -22,6 +22,25 @@ METADATA_TOKEN_TILE = 512
 CHECKPOINTS_PER_TILE = 6
 
 
+@pl.jit.inline(auto_scope=False)
+def checkpoint_extra_rows(
+    ends: pl.Tensor,
+    tile_position: pl.Scalar[pl.INT32],
+    tail_base: pl.Scalar[pl.INDEX],
+    STATE_ROWS: pl.constexpr,
+):
+    count = pl.cast(0, pl.INDEX)
+    previous = pl.cast(0, pl.INT32)
+    if pl.read(ends, [0]) > 0:
+        for i in pl.range(pl.tensor.dim(ends, 0)):
+            end = pl.read(ends, [i])
+            begin = pl.max(tile_position, pl.max(end - STATE_ROWS, previous))
+            stop = pl.min(tile_position + tail_base, end)
+            count = count + pl.max(0, stop - begin)
+            previous = pl.max(previous, end)
+    return count
+
+
 @pl.jit.inline
 def lower_local_request_ids(
     query_start_loc: pl.Tensor[[QUERY_START_LOC_DYN], pl.INT32],

@@ -12,6 +12,7 @@
 import pypto.language as pl
 
 from config import (
+    HBG_PROGRAM_CONTEXT_LIMIT,
     BLOCK_SIZE,
     HCA_CMP_STORAGE_BLOCK_SIZE,
     FLASH as M,
@@ -1548,25 +1549,26 @@ def hca_streaming_attn_physical(
     """Run ratio-128 attention over streamed history."""
     # One maximum per dense tile, including requests with reordered query positions.
     tile_count = (active_rows + T_PAD - 1) // T_PAD
-    panel_counts = pl.create_tensor([tile_count, HCA_WORK_VALID_STRIDE], dtype=pl.INT32)
-    positions = pl.reshape(position_ids, [1, pl.tensor.dim(position_ids, 0)])
-    with pl.spmd(tile_count, name_hint="prefill_hca_stream_panel_counts"):
-        tile = pl.tile.get_block_idx()
-        first = tile * T_PAD
-        rows = pl.min(T_PAD, active_rows - first)
-        ids = pl.load(positions, [0, request_offset + first], [1, T_PAD], valid_shape=[1, rows])
-        ids = pl.fillpad(ids, pad_value=pl.PadValue.zero)
-        ids = pl.set_validshape(ids, 1, T_PAD)
-        capped = pl.minimum(pl.maximum(ids, 0), MAX_SEQ_LEN - 1)
-        groups = pl.reshape(pl.cast(capped, pl.FP32), [HCA_OVERLAP_ROW_TILE, T_PAD // HCA_OVERLAP_ROW_TILE])
-        tmp = pl.create_tile([HCA_OVERLAP_ROW_TILE, T_PAD // HCA_OVERLAP_ROW_TILE], dtype=pl.FP32)
-        maxima = pl.row_max(groups, tmp)
-        maximum = pl.const(0, pl.INT32)
-        for lane, (previous,) in pl.range(HCA_OVERLAP_ROW_TILE, init_values=(maximum,)):
-            maximum = pl.yield_(pl.max(previous, pl.cast(pl.tile.read(maxima, [lane, 0]), pl.INT32)))
-        visible = (maximum + 1) // HCA_COMPRESS_RATIO
-        panels = (visible + HCA_ATTN_TILE - 1) // HCA_ATTN_TILE
-        pl.write(panel_counts, [tile, 0], pl.cast(panels, pl.INT32))
+    if HBG_PROGRAM_CONTEXT_LIMIT == 0:
+        panel_counts = pl.create_tensor([tile_count, HCA_WORK_VALID_STRIDE], dtype=pl.INT32)
+        positions = pl.reshape(position_ids, [1, pl.tensor.dim(position_ids, 0)])
+        with pl.spmd(tile_count, name_hint="prefill_hca_stream_panel_counts"):
+            tile = pl.tile.get_block_idx()
+            first = tile * T_PAD
+            rows = pl.min(T_PAD, active_rows - first)
+            ids = pl.load(positions, [0, request_offset + first], [1, T_PAD], valid_shape=[1, rows])
+            ids = pl.fillpad(ids, pad_value=pl.PadValue.zero)
+            ids = pl.set_validshape(ids, 1, T_PAD)
+            capped = pl.minimum(pl.maximum(ids, 0), MAX_SEQ_LEN - 1)
+            groups = pl.reshape(pl.cast(capped, pl.FP32), [HCA_OVERLAP_ROW_TILE, T_PAD // HCA_OVERLAP_ROW_TILE])
+            tmp = pl.create_tile([HCA_OVERLAP_ROW_TILE, T_PAD // HCA_OVERLAP_ROW_TILE], dtype=pl.FP32)
+            maxima = pl.row_max(groups, tmp)
+            maximum = pl.const(0, pl.INT32)
+            for lane, (previous,) in pl.range(HCA_OVERLAP_ROW_TILE, init_values=(maximum,)):
+                maximum = pl.yield_(pl.max(previous, pl.cast(pl.tile.read(maxima, [lane, 0]), pl.INT32)))
+            visible = (maximum + 1) // HCA_COMPRESS_RATIO
+            panels = (visible + HCA_ATTN_TILE - 1) // HCA_ATTN_TILE
+            pl.write(panel_counts, [tile, 0], pl.cast(panels, pl.INT32))
     tile_completion = pl.array.create(2, pl.TASK_ID)
     for slot in pl.unroll(2):
         tile_completion[slot] = cache_ready_dep
@@ -1589,7 +1591,11 @@ def hca_streaming_attn_physical(
                     o_packed_heads[packed_row : packed_row + PREFILL_QUERY_TILE, 0:HEAD_DIM] = packed_zero
                 packed_deps[0] = padding_tid
             packed_init_tid = packed_deps[0]
-            panel_count = pl.read(panel_counts, [tile_base // T_PAD, 0])
+            # Device attention already masks each row by its own visible history.
+            max_history = HBG_PROGRAM_CONTEXT_LIMIT // HCA_COMPRESS_RATIO
+            panel_count = (max_history + HCA_ATTN_TILE - 1) // HCA_ATTN_TILE
+            if HBG_PROGRAM_CONTEXT_LIMIT == 0:
+                panel_count = pl.read(panel_counts, [tile_base // T_PAD, 0])
             projected = pl.array.create(1, pl.TASK_ID)
             _hca_streaming_attn_tile(
                 q, ori_kv, swa_indices,

@@ -13,7 +13,7 @@
 import sys
 
 import config
-from config import DECODE_SEQ, NATIVE_DECODE, NATIVE_SINGLE_REQUEST_HBG
+from config import DECODE_SEQ, HBG_PROGRAM_CONTEXT_LIMIT, NATIVE_DECODE, NATIVE_SINGLE_REQUEST_HBG
 
 
 _TP_CHOICES = (1, 2, 4)
@@ -548,6 +548,14 @@ def _decode_fwd(
             if group_owner_tokens > 0:
                 group_tokens = group_tokens + group_owner_tokens
 
+    global_token_bound = pl.cast(N_RANKS * MOE_TOKENS, pl.INT32)
+    if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+        # All EP senders can route to this rank, including owners in other TP groups.
+        global_token_bound = pl.cast(0, pl.INT32)
+        for source_rank in pl.range(N_RANKS):
+            source_tokens = pl.read(num_tokens_per_owner, [source_rank])
+            global_token_bound = global_token_bound + pl.cast(pl.min(local_t, pl.max(0, source_tokens)), pl.INT32)
+
     moe_input_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
     with pl.scope():
         decode_embedding_preamble(
@@ -679,7 +687,7 @@ def _decode_fwd(
                 routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                 pl.const(0, pl.INT32), owner_tokens, my_rank, pl.const(1, pl.INT32), owner_tokens,
-                moe_retired,
+                moe_retired, global_token_bound,
             )
 
     with pl.scope():
@@ -772,7 +780,7 @@ def _decode_fwd(
                 routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                 pl.const(1, pl.INT32), owner_tokens, my_rank, pl.const(2, pl.INT32), owner_tokens,
-                moe_retired,
+                moe_retired, global_token_bound,
             )
 
     if TP_SIZE == 1:
@@ -931,7 +939,7 @@ def _decode_fwd(
                     routed_y_buf, combine_arrived,
                     eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                     csa_model_layer, owner_tokens, my_rank, csa_model_layer + 1, owner_tokens,
-                    moe_retired,
+                    moe_retired, global_token_bound,
                 )
 
         with pl.scope():
@@ -1047,7 +1055,7 @@ def _decode_fwd(
                     routed_y_buf, combine_arrived,
                     eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                     hca_model_layer, owner_tokens, my_rank, hca_model_layer + 1, owner_tokens,
-                    moe_retired,
+                    moe_retired, global_token_bound,
                 )
 
     with pl.scope():
@@ -1200,7 +1208,7 @@ def _decode_fwd(
                 routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                 model_layer_last, owner_tokens, my_rank, pl.const(43, pl.INT32), owner_tokens,
-                moe_retired,
+                moe_retired, global_token_bound,
             )
 
     clear_moe_signals(pre_hc_hidden_out, arrived, data_arrived, combine_arrived)

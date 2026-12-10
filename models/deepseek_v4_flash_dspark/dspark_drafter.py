@@ -49,6 +49,7 @@ from pypto.ir import DistributedConfig
 
 from config import (
     NATIVE_DECODE,
+    HBG_PROGRAM_CONTEXT_LIMIT,
     NATIVE_SINGLE_REQUEST_HBG,
     BLOCK_SIZE,
     DECODE_SEQ,
@@ -563,7 +564,7 @@ def draft_layer(
         layer_gate_w, query_token_ids, query_token_ids, layer_gate_w, query_token_ids,
         layer_id, moe_tokens, my_rank, moe_epoch,
         pl.const(-1, pl.INT32),
-        comm_epoch,
+        comm_epoch, pl.const(N_RANKS * MOE_TOKENS, pl.INT32),
     )
     return output_hc, hidden_gather_signal
 
@@ -682,24 +683,27 @@ def _dspark_drafter(
     if BOOTSTRAP_QUERIES:
         bootstrap_slot_rows = pl.tensor.dim(query_group_slot_mapping, 1)
         bootstrap_owner_rows = bootstrap_slot_rows // DSPARK_CP_SIZE
-        active_tokens = pl.cast(DSPARK_QUERY_WIDTH, pl.INT32)
-        if NATIVE_SINGLE_REQUEST_HBG:
-            moe_tokens = pl.cast(0, pl.INT32)
-            if my_rank == NATIVE_OWNER_RANK:
-                moe_tokens = active_tokens
-        else:
-            for attention_request in pl.range(batch):
-                uniform_query = attention_request * DSPARK_QUERY_WIDTH
-                if uniform_query < bootstrap_owner_rows:
-                    if pl.read(query_group_slot_mapping, [0, uniform_query]) >= 0:
-                        active_tokens = pl.cast((attention_request + 1) * DSPARK_QUERY_WIDTH, pl.INT32)
-            moe_tokens = pl.cast(0, pl.INT32)
-            for request in pl.range(batch):
-                local_query = request * DSPARK_QUERY_WIDTH
-                group_query = dsa_cp_rank * bootstrap_owner_rows + local_query
-                if local_query < bootstrap_owner_rows:
-                    if pl.read(query_group_slot_mapping, [0, group_query]) >= 0:
-                        moe_tokens = pl.cast((request + 1) * DSPARK_QUERY_WIDTH, pl.INT32)
+        # HBG schedules every rank at the batch capacity. Device-resident slot
+        # metadata masks the local routing prefix below, including empty ranks.
+        if HBG_PROGRAM_CONTEXT_LIMIT == 0:
+            active_tokens = pl.cast(DSPARK_QUERY_WIDTH, pl.INT32)
+            if NATIVE_SINGLE_REQUEST_HBG:
+                moe_tokens = pl.cast(0, pl.INT32)
+                if my_rank == NATIVE_OWNER_RANK:
+                    moe_tokens = active_tokens
+            else:
+                for attention_request in pl.range(batch):
+                    uniform_query = attention_request * DSPARK_QUERY_WIDTH
+                    if uniform_query < bootstrap_owner_rows:
+                        if pl.read(query_group_slot_mapping, [0, uniform_query]) >= 0:
+                            active_tokens = pl.cast((attention_request + 1) * DSPARK_QUERY_WIDTH, pl.INT32)
+                moe_tokens = pl.cast(0, pl.INT32)
+                for request in pl.range(batch):
+                    local_query = request * DSPARK_QUERY_WIDTH
+                    group_query = dsa_cp_rank * bootstrap_owner_rows + local_query
+                    if local_query < bootstrap_owner_rows:
+                        if pl.read(query_group_slot_mapping, [0, group_query]) >= 0:
+                            moe_tokens = pl.cast((request + 1) * DSPARK_QUERY_WIDTH, pl.INT32)
 
         if DSPARK_CP_SIZE > 1:
             local_eligibility = pl.create_tensor([1, D], dtype=pl.BF16)
@@ -733,7 +737,7 @@ def _dspark_drafter(
                     if first_eligible != peer_eligible:
                         width = full_width
                 pl.write(agreed_width, [0], width)
-            if not NATIVE_SINGLE_REQUEST_HBG:
+            if not NATIVE_SINGLE_REQUEST_HBG and HBG_PROGRAM_CONTEXT_LIMIT == 0:
                 active_tokens = pl.read(agreed_width, [0])
 
     kv_cache_0 = kv_caches[0]
@@ -746,6 +750,9 @@ def _dspark_drafter(
     gamma_ckv_1 = pl.slice(gamma_ckv, [HEAD_DIM], [HEAD_DIM])
     gamma_ckv_2 = pl.slice(gamma_ckv, [HEAD_DIM], [2 * HEAD_DIM])
     query_token_ids = pl.create_tensor([T], dtype=pl.INT64)
+    expert_token_ids = query_token_ids
+    if BOOTSTRAP_QUERIES and HBG_PROGRAM_CONTEXT_LIMIT > 0:
+        expert_token_ids = pl.create_tensor([T], dtype=pl.INT64)
     hidden_0_flat = pl.reshape(initial_hidden, [T, HC_MULT * D])
     target_tokens_padded = (target_tokens + MAIN_PROJ_T_TILE - 1) // MAIN_PROJ_T_TILE * MAIN_PROJ_T_TILE
     projected = pl.create_tensor([target_tokens, D], dtype=pl.BF16)
@@ -766,6 +773,16 @@ def _dspark_drafter(
         projected[token_begin:token_begin + MAIN_PROJ_T_TILE, hidden_begin:hidden_begin + MAIN_PROJ_N_TILE] = projection_valid
     rms_norm(projected, main_norm_weight, main_x)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint='dspark_query_ids'):
+        local_route_width = active_tokens
+        if BOOTSTRAP_QUERIES and HBG_PROGRAM_CONTEXT_LIMIT > 0:
+            local_route_width = pl.cast(0, pl.INT32)
+            owner_rows = pl.tensor.dim(query_group_slot_mapping, 1) // DSPARK_CP_SIZE
+            for request_row in pl.range(batch):
+                local_query = request_row * DSPARK_QUERY_WIDTH
+                if local_query < owner_rows:
+                    group_query = dsa_cp_rank * owner_rows + local_query
+                    if pl.read(query_group_slot_mapping, [0, group_query]) >= 0:
+                        local_route_width = pl.cast(local_query + DSPARK_QUERY_WIDTH, pl.INT32)
         for token in pl.range(DSPARK_MOE_TOKENS):
             token_id = pl.cast(0, pl.INT64)
             if token < active_tokens:
@@ -777,6 +794,11 @@ def _dspark_drafter(
                     if pl.read(num_sampled, [request]) > 0:
                         token_id = pl.read(last_sampled, [request])
             pl.write(query_token_ids, [token], token_id)
+            if BOOTSTRAP_QUERIES and HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                route_id = token_id
+                if token >= local_route_width:
+                    route_id = pl.cast(-1, pl.INT64)
+                pl.write(expert_token_ids, [token], route_id)
     lookup_hidden = pl.create_tensor([DSPARK_MOE_TOKENS, D], dtype=pl.BF16)
     query_hc = pl.reshape(hidden_0_flat, [DSPARK_MOE_TOKENS, HC_MULT, D])
     lookup_embedding(query_token_ids, embedding_weight, lookup_hidden, query_hc)
@@ -850,7 +872,7 @@ def _dspark_drafter(
         kv_cache_0, query_group_slot_mapping[0], swa_indices_0, swa_lens_0,
         attn_sink, wo_a, wo_b, wo_b_scale,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_w,
-        gate_w, gate_bias, tid2eid, query_token_ids,
+        gate_w, gate_bias, tid2eid, expert_token_ids,
         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
         routed_w2, routed_w2_scale,
         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
@@ -872,7 +894,7 @@ def _dspark_drafter(
         kv_cache_1, query_group_slot_mapping[1], swa_indices_1, swa_lens_1,
         attn_sink, wo_a, wo_b, wo_b_scale,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_w,
-        gate_w, gate_bias, tid2eid, query_token_ids,
+        gate_w, gate_bias, tid2eid, expert_token_ids,
         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
         routed_w2, routed_w2_scale,
         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
@@ -894,7 +916,7 @@ def _dspark_drafter(
         kv_cache_2, query_group_slot_mapping[2], swa_indices_2, swa_lens_2,
         attn_sink, wo_a, wo_b, wo_b_scale,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_w,
-        gate_w, gate_bias, tid2eid, query_token_ids,
+        gate_w, gate_bias, tid2eid, expert_token_ids,
         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
         routed_w2, routed_w2_scale,
         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,

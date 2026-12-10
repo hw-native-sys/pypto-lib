@@ -266,6 +266,8 @@ class NativeDecodeConfig:
 NATIVE_DECODE = NativeDecodeConfig()
 # The standalone model CLI also supports compiling the single-request HBG specialization.
 NATIVE_SINGLE_REQUEST_HBG = "--native-single-request-hbg" in sys.argv
+# Serving sets its enforced maximum sequence length when it compiles native HBG programs.
+HBG_PROGRAM_CONTEXT_LIMIT = 0
 
 DECODE_TOKENS = DECODE_BATCH * DECODE_SEQ
 DECODE_START_POS = 8192

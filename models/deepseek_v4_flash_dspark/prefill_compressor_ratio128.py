@@ -12,6 +12,7 @@ import pypto.language as pl
 from utils import checkpoint_ends_tensor
 
 from config import (
+    HBG_PROGRAM_CONTEXT_LIMIT,
     HCA_CMP_STORAGE_BLOCK_SIZE as CMP_STORAGE_BLOCK_SIZE,
     C128_COMPRESSOR_BLOCK_SIZE,
     DECODE_BATCH,
@@ -21,6 +22,7 @@ from config import (
     PREFILL_SEQ,
 )
 from prefill_metadata import (
+    checkpoint_extra_rows,
     CHECKPOINT_TILES_DYN, CHECKPOINTS_PER_TILE,
     QUERY_START_LOC_DYN, REQUESTS_DYN,
 )
@@ -322,55 +324,55 @@ def _prefill_compressor_ratio128_apply_tile(
 
     tail_rows = pl.min(tile_rows, STATE_STORAGE_LEN)
     tail_base = tile_rows - tail_rows
-    tile_position = pl.read(position_ids, [tile_base])
-    checkpoint_rows = pl.cast(0, pl.INDEX)
-    previous_end = pl.cast(0, pl.INT32)
-    if pl.read(checkpoint_ends, [0]) > 0:
-        for checkpoint_i in pl.range(CHECKPOINTS_PER_TILE):
-            checkpoint_end = pl.read(checkpoint_ends, [checkpoint_i])
-            checkpoint_begin = pl.max(tile_position, pl.max(checkpoint_end - STATE_LEN, previous_end))
-            checkpoint_stop = pl.min(tile_position + tail_base, checkpoint_end)
-            checkpoint_rows = checkpoint_rows + pl.max(0, checkpoint_stop - checkpoint_begin)
-            previous_end = pl.max(previous_end, checkpoint_end)
+    workers = pl.min(tile_rows, pl.system.available_aiv_count())
+    tile_position = pl.cast(0, pl.INT32)
+    publish_count = tail_rows
+    if HBG_PROGRAM_CONTEXT_LIMIT == 0:
+        tile_position = pl.read(position_ids, [tile_base])
+        publish_count = tail_rows + checkpoint_extra_rows(checkpoint_ends, tile_position, tail_base, STATE_LEN)
+        workers = publish_count
     with pl.spmd(
-        tail_rows + checkpoint_rows,
+        workers,
         name_hint="prefill_hca_c128_state_tail_update",
         deps=[pool_tid],
     ) as state_update_tid:
-        tail_i = pl.tile.get_block_idx()
-        update_local = tail_base + tail_i
-        if tail_i >= tail_rows:
-            checkpoint_offset = tail_i - tail_rows
-            selected_previous = pl.cast(0, pl.INT32)
-            for selected_i in pl.range(CHECKPOINTS_PER_TILE):
-                selected_end = pl.read(checkpoint_ends, [selected_i])
-                selected_begin = pl.max(tile_position, pl.max(selected_end - STATE_LEN, selected_previous))
-                selected_stop = pl.min(tile_position + tail_base, selected_end)
-                selected_rows = pl.max(0, selected_stop - selected_begin)
-                if checkpoint_offset >= 0 and checkpoint_offset < selected_rows:
-                    update_local = selected_begin - tile_position + checkpoint_offset
-                checkpoint_offset = checkpoint_offset - selected_rows
-                selected_previous = pl.max(selected_previous, selected_end)
-        update_global = tile_base + update_local
-        state_row_raw = pl.read(state_slot_mapping, [update_global])
-        if state_row_raw >= 0:
-            state_row = pl.cast(state_row_raw, pl.INDEX)
-            update_pos = pl.read(position_ids, [update_global])
-            ape_slot = pl.cast(update_pos % COMPRESS_RATIO, pl.INDEX)
-            compress_state_flat[state_row : state_row + 1, 0:OUT_DIM] = kv_proj_scratch[
-                update_local : update_local + 1,
-                0:OUT_DIM,
-            ]
-            compress_state_flat[
-                state_row : state_row + 1,
-                OUT_DIM:COMPRESS_STATE_DIM,
-            ] = pl.add(
-                score_proj_scratch[
+        if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+            tile_position = pl.read(position_ids, [tile_base])
+            publish_count = tail_rows + checkpoint_extra_rows(checkpoint_ends, tile_position, tail_base, STATE_LEN)
+        for tail_i in pl.range(pl.tile.get_block_idx(), publish_count, pl.tile.get_block_num()):
+            update_local = tail_base + tail_i
+            if tail_i >= tail_rows:
+                checkpoint_offset = tail_i - tail_rows
+                selected_previous = pl.cast(0, pl.INT32)
+                for selected_i in pl.range(CHECKPOINTS_PER_TILE):
+                    selected_end = pl.read(checkpoint_ends, [selected_i])
+                    selected_begin = pl.max(tile_position, pl.max(selected_end - STATE_LEN, selected_previous))
+                    selected_stop = pl.min(tile_position + tail_base, selected_end)
+                    selected_rows = pl.max(0, selected_stop - selected_begin)
+                    if checkpoint_offset >= 0 and checkpoint_offset < selected_rows:
+                        update_local = selected_begin - tile_position + checkpoint_offset
+                    checkpoint_offset = checkpoint_offset - selected_rows
+                    selected_previous = pl.max(selected_previous, selected_end)
+            update_global = tile_base + update_local
+            state_row_raw = pl.read(state_slot_mapping, [update_global])
+            if state_row_raw >= 0:
+                state_row = pl.cast(state_row_raw, pl.INDEX)
+                update_pos = pl.read(position_ids, [update_global])
+                ape_slot = pl.cast(update_pos % COMPRESS_RATIO, pl.INDEX)
+                compress_state_flat[state_row : state_row + 1, 0:OUT_DIM] = kv_proj_scratch[
                     update_local : update_local + 1,
                     0:OUT_DIM,
-                ],
-                ape[ape_slot : ape_slot + 1, 0:OUT_DIM],
-            )
+                ]
+                compress_state_flat[
+                    state_row : state_row + 1,
+                    OUT_DIM:COMPRESS_STATE_DIM,
+                ] = pl.add(
+                    score_proj_scratch[
+                        update_local : update_local + 1,
+                        0:OUT_DIM,
+                    ],
+                    ape[ape_slot : ape_slot + 1, 0:OUT_DIM],
+                )
 
     with pl.at(
         level=pl.Level.CORE_GROUP,

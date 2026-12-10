@@ -46,6 +46,7 @@ from prefill_moe import (
     clear_prefill_moe_signals,
     prefill_moe_local,
 )
+from config import HBG_PROGRAM_CONTEXT_LIMIT
 from config import FLASH as MODEL_CONFIG
 from qkv_proj_rope import prepare_prefill_query_rope
 from prefill_sparse_attn import prepare_sparse_attn_rope
@@ -287,6 +288,7 @@ def _copy_target_hc_row(
 @pl.jit(auto_scope=False)
 def prefill_fwd(
     query_start_loc: pl.Tensor[[QUERY_START_LOC_DYN], pl.INT32],
+    query_start_loc_device: pl.Tensor[[QUERY_START_LOC_DYN], pl.INT32],
     state_checkpoint_ends: pl.Tensor[[REQUESTS_DYN, CHECKPOINT_TILES_DYN, CHECKPOINTS_PER_TILE], pl.INT32],
     hc_attn_fn: pl.Tensor[[FWD_NUM_LAYERS * MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[FWD_NUM_LAYERS * 3], pl.FP32],
@@ -420,6 +422,7 @@ def prefill_fwd(
     """
     x_hc.bind_dynamic(0, FWD_GROUP_TOKENS_DYN)
     query_start_loc.bind_dynamic(0, QUERY_START_LOC_DYN)
+    query_start_loc_device.bind_dynamic(0, QUERY_START_LOC_DYN)
     state_checkpoint_ends.bind_dynamic(0, REQUESTS_DYN)
     state_checkpoint_ends.bind_dynamic(1, CHECKPOINT_TILES_DYN)
     hca_compress_state_block_table.bind_dynamic(0, REQUESTS_DYN)
@@ -465,9 +468,10 @@ def prefill_fwd(
     # CP-local row offset, used to keep padded rows out of EPLB routing.
     group_local_base = pl.cast(local_start, pl.INT32)
     local_request_ids = pl.create_tensor([local_tokens], dtype=pl.INT32)
-    lower_local_request_ids(query_start_loc, local_request_ids, tp_rank * local_tokens)
+    lower_local_request_ids(query_start_loc_device, local_request_ids, tp_rank * local_tokens)
     hca_request_ranges = pl.create_tensor([request_count, HCA_REQUEST_RANGE_WORDS], dtype=pl.INT32)
-    hca_request_ranges = prepare_hca_query_ranges(local_request_ids, hca_request_ranges)
+    if HBG_PROGRAM_CONTEXT_LIMIT == 0:
+        hca_request_ranges = prepare_hca_query_ranges(local_request_ids, hca_request_ranges)
     ori_block_num = pl.tensor.dim(kv_cache, 0) // FWD_NUM_LAYERS
     hca_cmp_block_num = pl.tensor.dim(hca_cmp_kv, 0) // HCA_NUM_LAYERS
     csa_cmp_block_num = pl.tensor.dim(csa_cmp_kv, 0) // CSA_NUM_LAYERS
@@ -482,20 +486,23 @@ def prefill_fwd(
         pl.write(stage_token, [0], pl.cast(0, pl.INT32))
         pl.write(layer_completion, [0], pl.cast(0, pl.INT32))
 
-    # Layer-shared cache publication plans.
-    csa_plan = pl.create_tensor([1], dtype=pl.INT32)
-    with pl.scope():
-        prepare_csa_compact_plan(
-            local_tokens, query_start_loc, state_checkpoint_ends, position_ids_full, ori_slot_mapping_full,
-            csa_cmp_slot_mapping_full, csa_idx_slot_mapping_full, csa_state_slot_mapping_full,
-            csa_inner_state_slot_mapping_full, csa_plan,
-        )
-    hca_plan = pl.create_tensor([1], dtype=pl.INT32)
-    with pl.scope():
-        prepare_hca_owner_plan(
-            local_tokens, query_start_loc, state_checkpoint_ends, position_ids_full,
-            ori_slot_mapping_full, hca_cmp_slot_mapping_full, hca_state_slot_mapping_full, hca_plan,
-        )
+    # HBG uses the full cache update path for every legal prompt layout.
+    if HBG_PROGRAM_CONTEXT_LIMIT == 0:
+        # Layer-shared cache publication plans.
+        csa_plan = pl.create_tensor([1], dtype=pl.INT32)
+        with pl.scope():
+            prepare_csa_compact_plan(
+                local_tokens, query_start_loc, state_checkpoint_ends, position_ids_full, ori_slot_mapping_full,
+                csa_cmp_slot_mapping_full, csa_idx_slot_mapping_full, csa_state_slot_mapping_full,
+                csa_inner_state_slot_mapping_full, csa_plan,
+            )
+        hca_plan = pl.create_tensor([1], dtype=pl.INT32)
+        with pl.scope():
+            prepare_hca_owner_plan(
+                local_tokens, query_start_loc, state_checkpoint_ends, position_ids_full,
+                ori_slot_mapping_full, hca_cmp_slot_mapping_full, hca_state_slot_mapping_full, hca_plan,
+            )
+
 
     csa_swa_indices, csa_valid_block_mask = prepare_csa_sparse_indices(
         position_ids_local, local_request_ids, ori_block_table, local_tokens, group_tokens,
@@ -730,8 +737,11 @@ def prefill_fwd(
     target_hc_rows = 2 * local_tokens
     target_hc_stack = pl.create_tensor([target_hc_rows, HC_MULT, D], dtype=pl.FP32)
 
-    csa_compact = pl.read(csa_plan, [0])
-    hca_owner = pl.read(hca_plan, [0])
+    csa_compact = 0
+    hca_owner = 0
+    if HBG_PROGRAM_CONTEXT_LIMIT == 0:
+        csa_compact = pl.read(csa_plan, [0])
+        hca_owner = pl.read(hca_plan, [0])
 
     # Layers 2-41: CSA/HCA pairs.
     for pair_order in pl.range(HCA_NUM_LAYERS):
@@ -1480,7 +1490,7 @@ def l3_prefill_fwd(
         lm_head_logits_window = pld.window(lm_head_logits_window_buf, [MAX_LOGIT_ROWS, LM_HEAD_VOCAB], dtype=pl.FP32)
         lm_head_logits_done = pld.window(lm_head_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         prefill_fwd(
-            query_start_loc[r], state_checkpoint_ends[r],
+            query_start_loc[r], query_start_loc[r], state_checkpoint_ends[r],
             hc_attn_fn[r], hc_attn_scale[r], hc_attn_base[r],
             attn_norm_w[r], wq_a[r], wq_b[r], wq_b_scale[r],
             wkv[r], gamma_cq[r], gamma_ckv[r],
@@ -1746,7 +1756,7 @@ def l3_prefill_fwd_eplb(
         lm_head_logits_window = pld.window(lm_head_logits_window_buf, [MAX_LOGIT_ROWS, LM_HEAD_VOCAB], dtype=pl.FP32)
         lm_head_logits_done = pld.window(lm_head_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         prefill_fwd(
-            query_start_loc[r], state_checkpoint_ends[r],
+            query_start_loc[r], query_start_loc[r], state_checkpoint_ends[r],
             hc_attn_fn[r], hc_attn_scale[r], hc_attn_base[r],
             attn_norm_w[r], wq_a[r], wq_b[r], wq_b_scale[r],
             wkv[r], gamma_cq[r], gamma_ckv[r],

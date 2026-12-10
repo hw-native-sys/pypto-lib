@@ -17,7 +17,7 @@ from moe_common import (
     D, EPLB_BANK_ROWS, EPLB_ENABLED, EPLB_LAYERS, HC_DIM, HC_MULT, META_SLOTS, MIX_HC,
     MOE_INTER, N_EXPERTS_GLOBAL, N_LOCAL, N_RANKS, SWIGLU_LIMIT, T, TOPK, VOCAB,
 )
-from config import INT8_AMAX_EPS, INT8_SCALE_MAX
+from config import HBG_PROGRAM_CONTEXT_LIMIT, INT8_AMAX_EPS, INT8_SCALE_MAX
 from eplb import make_moe_eplb
 from expert_shared import expert_shared
 from gate import gate
@@ -112,6 +112,7 @@ def _make_expert_gate_up_quant_tile(grouped_capacity: int, row_tile: int):
         expert_x: pl.Tensor[[grouped_capacity, D], pl.INT8],
         expert_scale: pl.Tensor[[grouped_capacity, PREFILL_MOE_EXPERT_SCALE_PAD], pl.FP32],
         h_route_scale: pl.Tensor[[grouped_capacity, 1], pl.FP32],
+        tile_plan: pl.Tensor,
         tile_row_start: pl.Scalar[pl.INDEX],
         local_expert_id: pl.Scalar[pl.INDEX],
         valid_rows: pl.Scalar[pl.INDEX],
@@ -125,14 +126,18 @@ def _make_expert_gate_up_quant_tile(grouped_capacity: int, row_tile: int):
         h_tile_i8 = pl.create_tensor([ROW_TILE, MOE_INTER], dtype=pl.INT8, layout=pl.NZ)
         h_tile_raw = pl.reshape(h_tile_i8, [ROW_TILE * MOE_INTER])
         h_tile_packed = pl.reshape(h_tile_raw, [MOE_INTER // C0, ROW_TILE * C0])
-        weight_e = local_expert_id
         w13_tile_i32 = pl.create_tensor([ROW_TILE, 2 * MOE_INTER], dtype=pl.INT32)
 
         w13_tiles = (2 * MOE_INTER) // MM_COL_TILE
         w13_workers = pl.min(w13_tiles, pl.system.available_cluster_count())
         with pl.spmd(w13_workers, name_hint="prefill_exp_w13_mm", deps=[layout_tid]) as w13_tid:
             worker = pl.tile.get_block_idx()
-            for block in pl.range(worker, w13_tiles, pl.tile.get_block_num()):
+            weight_e = local_expert_id
+            active_blocks = w13_tiles
+            if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                weight_e = pl.cast(pl.read(tile_plan, [tile_row_start // ROW_TILE, 0]), pl.INDEX)
+                active_blocks = w13_tiles * pl.cast(pl.read(tile_plan, [tile_row_start // ROW_TILE, 1]) > 0, pl.INDEX)
+            for block in pl.range(worker, active_blocks, pl.tile.get_block_num()):
                 n0 = block * MM_COL_TILE
                 if n0 < MOE_INTER:
                     w13_acc = pl.create_tensor([1, ROW_TILE, MM_COL_TILE], dtype=pl.INT32)
@@ -153,67 +158,75 @@ def _make_expert_gate_up_quant_tile(grouped_capacity: int, row_tile: int):
         h_tile_fp32 = pl.create_tensor([ROW_TILE, MOE_INTER], dtype=pl.FP32)
         h_tile_route_scale = h_route_scale[tile_row_start : tile_row_start + ROW_TILE]
         with pl.spmd((ROW_TILE // VEC_ROW_TILE), name_hint="prefill_exp_gate_up_quant", deps=[w13_tid]) as quant_tid:
-            vector_row = pl.tile.get_block_idx() * VEC_ROW_TILE
-            vector_flat_row = tile_row_start + vector_row
-            vector_valid_rows = pl.min(VEC_ROW_TILE, pl.max(valid_rows - vector_row, 0))
-            x_scale_padded = expert_scale[vector_flat_row : vector_flat_row + VEC_ROW_TILE, 0:PREFILL_MOE_EXPERT_SCALE_PAD]
-            x_scale_transposed = pl.transpose(x_scale_padded, axis1=0, axis2=1)
-            x_scale_tile = pl.reshape(x_scale_transposed[0:1, :], [VEC_ROW_TILE, 1])
-            row_amax = pl.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_AMAX_EPS)
-            for inter0 in pl.pipeline(0, MOE_INTER, ACT_TILE, stage=2):
-                gate_i32 = w13_tile_i32[vector_row : vector_row + VEC_ROW_TILE, inter0 : inter0 + ACT_TILE]
-                up_i32 = w13_tile_i32[vector_row : vector_row + VEC_ROW_TILE, MOE_INTER + inter0 : MOE_INTER + inter0 + ACT_TILE]
-                gate_fp32 = pl.cast(gate_i32, pl.FP32, mode="none")
-                gate_scaled = pl.row_expand_mul(gate_fp32, x_scale_tile)
-                gate_weight_scale = routed_w1_scale[local_expert_id : local_expert_id + 1, inter0 : inter0 + ACT_TILE]
-                gate_fp32 = pl.col_expand_mul(gate_scaled, gate_weight_scale)
-                up_fp32 = pl.cast(up_i32, pl.FP32, mode="none")
-                up_scaled = pl.row_expand_mul(up_fp32, x_scale_tile)
-                up_weight_scale = routed_w3_scale[local_expert_id : local_expert_id + 1, inter0 : inter0 + ACT_TILE]
-                up_fp32 = pl.col_expand_mul(up_scaled, up_weight_scale)
-                if SWIGLU_LIMIT > 0.0:
-                    gate_fp32 = pl.minimum(gate_fp32, SWIGLU_LIMIT)
-                    up_fp32 = pl.maximum(pl.minimum(up_fp32, SWIGLU_LIMIT), -SWIGLU_LIMIT)
-                sigmoid = pl.recip(pl.add(pl.exp(pl.neg(gate_fp32)), 1.0))
-                activated_chunk = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
-                h_valid = pl.set_validshape(activated_chunk, vector_valid_rows, ACT_TILE)
-                h_padded = pl.fillpad(h_valid, pad_value=pl.PadValue.zero)
-                h_tile_fp32[vector_row : vector_row + VEC_ROW_TILE, inter0 : inter0 + ACT_TILE] = h_padded
-                h_abs = pl.maximum(h_padded, pl.neg(h_padded))
-                row_amax = pl.maximum(row_amax, pl.reshape(pl.row_max(h_abs), [1, VEC_ROW_TILE]))
-            quant_scale = pl.div(pl.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX), row_amax)
-            dequant_scale = pl.reshape(pl.recip(quant_scale), [VEC_ROW_TILE, 1])
-            route_weight = pl.reshape(x_scale_transposed[1:2, :], [VEC_ROW_TILE, 1])
-            h_tile_route_scale[vector_row : vector_row + VEC_ROW_TILE, :] = pl.mul(dequant_scale, route_weight)
-            quant_scale_col = pl.reshape(quant_scale, [VEC_ROW_TILE, 1])
-            # Gather whole words from ND [row, c0, word] into NZ [c0, row, word].
-            word_lanes = pl.arange(0, [1, C0_WORDS], dtype=pl.INT32)
-            row_ids = pl.arange(0, [1, VEC_ROW_TILE], dtype=pl.INT32)
-            row_offsets = pl.mul(row_ids, ND_ROW_WORDS)
-            row_zeros = pl.full([VEC_ROW_TILE, C0_WORDS], dtype=pl.INT32, value=0)
-            lane_grid = pl.col_expand_add(row_zeros, word_lanes)
-            row_offset_col = pl.reshape(row_offsets, [VEC_ROW_TILE, 1])
-            row_grid = pl.row_expand_add(lane_grid, row_offset_col)
-            one_stripe = pl.reshape(row_grid, [1, NZ_STRIPE_WORDS])
-            stripe_ids = pl.arange(0, [1, C0_BLOCKS], dtype=pl.INT32)
-            stripe_offsets = pl.mul(stripe_ids, C0_WORDS)
-            stripe_zeros = pl.full([C0_BLOCKS, NZ_STRIPE_WORDS], dtype=pl.INT32, value=0)
-            repeated_rows = pl.col_expand_add(stripe_zeros, one_stripe)
-            stripe_offset_col = pl.reshape(stripe_offsets, [C0_BLOCKS, 1])
-            nd_index_grid = pl.row_expand_add(repeated_rows, stripe_offset_col)
-            nd_indices = pl.reshape(nd_index_grid, [1, PACK_WORDS])
-            nz_col = vector_row * C0
-            for k0 in pl.pipeline(0, MOE_INTER, H_QUANT_TILE, stage=2):
-                h_quant_chunk = h_tile_fp32[vector_row : vector_row + VEC_ROW_TILE, k0 : k0 + H_QUANT_TILE]
-                h_scaled = pl.row_expand_mul(h_quant_chunk, quant_scale_col)
-                h_i32 = pl.cast(h_scaled, target_type=pl.INT32, mode="rint")
-                h_fp16 = pl.cast(h_i32, target_type=pl.FP16, mode="round")
-                h_quantized = pl.cast(h_fp16, target_type=pl.INT8, mode="trunc")
-                nd_words = pl.reinterpret_view(h_quantized, pl.INT32, shape=[1, PACK_WORDS])
-                packed_words = pl.gather(nd_words, dim=-1, index=nd_indices)
-                packed = pl.reinterpret_view(packed_words, pl.INT8, shape=[H_QUANT_TILE // C0, VEC_ROW_TILE * C0])
-                nz_row = k0 // C0
-                pl.assemble(h_tile_packed, packed, [nz_row, nz_col])
+            weight_e = local_expert_id
+            tile_rows = valid_rows
+            vector_blocks = ROW_TILE // VEC_ROW_TILE
+            if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                weight_e = pl.cast(pl.read(tile_plan, [tile_row_start // ROW_TILE, 0]), pl.INDEX)
+                tile_rows = pl.cast(pl.read(tile_plan, [tile_row_start // ROW_TILE, 1]), pl.INDEX)
+                vector_blocks = vector_blocks * pl.cast(tile_rows > 0, pl.INDEX)
+            for vector_block in pl.range(pl.tile.get_block_idx(), vector_blocks, pl.tile.get_block_num()):
+                vector_row = vector_block * VEC_ROW_TILE
+                vector_flat_row = tile_row_start + vector_row
+                vector_valid_rows = pl.min(VEC_ROW_TILE, pl.max(tile_rows - vector_row, 0))
+                x_scale_padded = expert_scale[vector_flat_row : vector_flat_row + VEC_ROW_TILE, 0:PREFILL_MOE_EXPERT_SCALE_PAD]
+                x_scale_transposed = pl.transpose(x_scale_padded, axis1=0, axis2=1)
+                x_scale_tile = pl.reshape(x_scale_transposed[0:1, :], [VEC_ROW_TILE, 1])
+                row_amax = pl.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_AMAX_EPS)
+                for inter0 in pl.pipeline(0, MOE_INTER, ACT_TILE, stage=2):
+                    gate_i32 = w13_tile_i32[vector_row : vector_row + VEC_ROW_TILE, inter0 : inter0 + ACT_TILE]
+                    up_i32 = w13_tile_i32[vector_row : vector_row + VEC_ROW_TILE, MOE_INTER + inter0 : MOE_INTER + inter0 + ACT_TILE]
+                    gate_fp32 = pl.cast(gate_i32, pl.FP32, mode="none")
+                    gate_scaled = pl.row_expand_mul(gate_fp32, x_scale_tile)
+                    gate_weight_scale = routed_w1_scale[weight_e : weight_e + 1, inter0 : inter0 + ACT_TILE]
+                    gate_fp32 = pl.col_expand_mul(gate_scaled, gate_weight_scale)
+                    up_fp32 = pl.cast(up_i32, pl.FP32, mode="none")
+                    up_scaled = pl.row_expand_mul(up_fp32, x_scale_tile)
+                    up_weight_scale = routed_w3_scale[weight_e : weight_e + 1, inter0 : inter0 + ACT_TILE]
+                    up_fp32 = pl.col_expand_mul(up_scaled, up_weight_scale)
+                    if SWIGLU_LIMIT > 0.0:
+                        gate_fp32 = pl.minimum(gate_fp32, SWIGLU_LIMIT)
+                        up_fp32 = pl.maximum(pl.minimum(up_fp32, SWIGLU_LIMIT), -SWIGLU_LIMIT)
+                    sigmoid = pl.recip(pl.add(pl.exp(pl.neg(gate_fp32)), 1.0))
+                    activated_chunk = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
+                    h_valid = pl.set_validshape(activated_chunk, vector_valid_rows, ACT_TILE)
+                    h_padded = pl.fillpad(h_valid, pad_value=pl.PadValue.zero)
+                    h_tile_fp32[vector_row : vector_row + VEC_ROW_TILE, inter0 : inter0 + ACT_TILE] = h_padded
+                    h_abs = pl.maximum(h_padded, pl.neg(h_padded))
+                    row_amax = pl.maximum(row_amax, pl.reshape(pl.row_max(h_abs), [1, VEC_ROW_TILE]))
+                quant_scale = pl.div(pl.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX), row_amax)
+                dequant_scale = pl.reshape(pl.recip(quant_scale), [VEC_ROW_TILE, 1])
+                route_weight = pl.reshape(x_scale_transposed[1:2, :], [VEC_ROW_TILE, 1])
+                h_tile_route_scale[vector_row : vector_row + VEC_ROW_TILE, :] = pl.mul(dequant_scale, route_weight)
+                quant_scale_col = pl.reshape(quant_scale, [VEC_ROW_TILE, 1])
+                # Gather whole words from ND [row, c0, word] into NZ [c0, row, word].
+                word_lanes = pl.arange(0, [1, C0_WORDS], dtype=pl.INT32)
+                row_ids = pl.arange(0, [1, VEC_ROW_TILE], dtype=pl.INT32)
+                row_offsets = pl.mul(row_ids, ND_ROW_WORDS)
+                row_zeros = pl.full([VEC_ROW_TILE, C0_WORDS], dtype=pl.INT32, value=0)
+                lane_grid = pl.col_expand_add(row_zeros, word_lanes)
+                row_offset_col = pl.reshape(row_offsets, [VEC_ROW_TILE, 1])
+                row_grid = pl.row_expand_add(lane_grid, row_offset_col)
+                one_stripe = pl.reshape(row_grid, [1, NZ_STRIPE_WORDS])
+                stripe_ids = pl.arange(0, [1, C0_BLOCKS], dtype=pl.INT32)
+                stripe_offsets = pl.mul(stripe_ids, C0_WORDS)
+                stripe_zeros = pl.full([C0_BLOCKS, NZ_STRIPE_WORDS], dtype=pl.INT32, value=0)
+                repeated_rows = pl.col_expand_add(stripe_zeros, one_stripe)
+                stripe_offset_col = pl.reshape(stripe_offsets, [C0_BLOCKS, 1])
+                nd_index_grid = pl.row_expand_add(repeated_rows, stripe_offset_col)
+                nd_indices = pl.reshape(nd_index_grid, [1, PACK_WORDS])
+                nz_col = vector_row * C0
+                for k0 in pl.pipeline(0, MOE_INTER, H_QUANT_TILE, stage=2):
+                    h_quant_chunk = h_tile_fp32[vector_row : vector_row + VEC_ROW_TILE, k0 : k0 + H_QUANT_TILE]
+                    h_scaled = pl.row_expand_mul(h_quant_chunk, quant_scale_col)
+                    h_i32 = pl.cast(h_scaled, target_type=pl.INT32, mode="rint")
+                    h_fp16 = pl.cast(h_i32, target_type=pl.FP16, mode="round")
+                    h_quantized = pl.cast(h_fp16, target_type=pl.INT8, mode="trunc")
+                    nd_words = pl.reinterpret_view(h_quantized, pl.INT32, shape=[1, PACK_WORDS])
+                    packed_words = pl.gather(nd_words, dim=-1, index=nd_indices)
+                    packed = pl.reinterpret_view(packed_words, pl.INT8, shape=[H_QUANT_TILE // C0, VEC_ROW_TILE * C0])
+                    nz_row = k0 // C0
+                    pl.assemble(h_tile_packed, packed, [nz_row, nz_col])
         return h_tile_i8, quant_tid
 
     return expert_gate_up_quant_tile
@@ -231,6 +244,7 @@ def _make_expert_down_proj_tile(grouped_capacity: int, row_tile: int):
     def expert_down_proj_tile(
         h_tile_i8: pl.Tensor[[ROW_TILE, MOE_INTER], pl.INT8, pl.NZ],
         h_route_scale: pl.Tensor[[grouped_capacity, 1], pl.FP32],
+        tile_plan: pl.Tensor,
         tile_row_start: pl.Scalar[pl.INDEX],
         quant_tid: pl.Scalar[pl.TASK_ID],
         local_expert_id: pl.Scalar[pl.INDEX],
@@ -249,19 +263,24 @@ def _make_expert_down_proj_tile(grouped_capacity: int, row_tile: int):
             deps=[quant_tid], optimizations=[pl.cross_core_slot(slot_num=1)],
         ) as w2_tid:
             worker = pl.tile.get_block_idx()
-            for output_tile in pl.range(worker, w2_tiles, pl.tile.get_block_num()):
+            weight_e = local_expert_id
+            active_blocks = w2_tiles
+            if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                weight_e = pl.cast(pl.read(tile_plan, [tile_row_start // ROW_TILE, 0]), pl.INDEX)
+                active_blocks = w2_tiles * pl.cast(pl.read(tile_plan, [tile_row_start // ROW_TILE, 1]) > 0, pl.INDEX)
+            for output_tile in pl.range(worker, active_blocks, pl.tile.get_block_num()):
                 d0 = output_tile * OUTPUT_MM_TILE
                 y_acc = pl.create_tensor([1, ROW_TILE, OUTPUT_MM_TILE], dtype=pl.INT32)
                 for k0 in pl.pipeline(0, MOE_INTER, PREFILL_INTER_K_TILE, stage=2):
                     activation = h_tile_i8[:, k0 : k0 + PREFILL_INTER_K_TILE]
-                    weight = routed_w2[local_expert_id : local_expert_id + 1, d0 : d0 + OUTPUT_MM_TILE, k0 : k0 + PREFILL_INTER_K_TILE]
+                    weight = routed_w2[weight_e : weight_e + 1, d0 : d0 + OUTPUT_MM_TILE, k0 : k0 + PREFILL_INTER_K_TILE]
                     y_acc = pl.matmul_acc(y_acc, activation, weight, b_trans=True, init_cond=k0 == 0)
 
                 y_matrix = pl.reshape(y_acc, [ROW_TILE, OUTPUT_MM_TILE])
                 for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
                     y_shard = pl.aiv_shard(y_matrix)
                     lane_row = lane * LANE_ROW_TILE
-                    weight_scale = routed_w2_scale[local_expert_id : local_expert_id + 1, d0 : d0 + OUTPUT_MM_TILE]
+                    weight_scale = routed_w2_scale[weight_e : weight_e + 1, d0 : d0 + OUTPUT_MM_TILE]
                     for subrow in pl.range(0, LANE_ROW_TILE, VEC_ROW_TILE):
                         row = lane_row + subrow
                         row_scale = h_tile_route_scale[row : row + VEC_ROW_TILE, :]
@@ -282,6 +301,7 @@ def make_prefill_expert_grouped(grouped_capacity: int):
     if grouped_capacity <= 0 or grouped_capacity % PREFILL_RECV_TILE:
         raise ValueError("grouped expert capacity must be a positive multiple of RECV_TILE")
     grouped_tile_capacity = grouped_capacity // 128 + 3
+    slab_tiles = grouped_capacity // PREFILL_MOE_GROUPED_EXPERT_TILE
     gate_up_quant_m32 = _make_expert_gate_up_quant_tile(grouped_capacity, 32)
     gate_up_quant_m64 = _make_expert_gate_up_quant_tile(grouped_capacity, 64)
     gate_up_quant_m96 = _make_expert_gate_up_quant_tile(grouped_capacity, 96)
@@ -300,10 +320,11 @@ def make_prefill_expert_grouped(grouped_capacity: int):
     down_proj_m256 = _make_expert_down_proj_tile(grouped_capacity, 256)
 
     @pl.jit.inline(auto_scope=False)
-    def prefill_expert_grouped(
+    def prefill_expert_grouped_hbg(
         expert_x: pl.Tensor[[grouped_capacity, D], pl.INT8],
         expert_scale: pl.Tensor[[grouped_capacity, PREFILL_MOE_EXPERT_SCALE_PAD], pl.FP32],
         expert_counts: pl.Tensor[[N_LOCAL, 1], pl.INT32],
+        physical_rows: pl.Scalar[pl.INDEX],
         routed_w1: pl.Tensor[[N_LOCAL, MOE_INTER, D], pl.INT8, pl.NZ],
         routed_w1_scale: pl.Tensor[[N_LOCAL, MOE_INTER], pl.FP32],
         routed_w3: pl.Tensor[[N_LOCAL, MOE_INTER, D], pl.INT8, pl.NZ],
@@ -314,6 +335,64 @@ def make_prefill_expert_grouped(grouped_capacity: int):
         expert_completion_tids: pl.Array[N_LOCAL, pl.TASK_ID],
     ):
         """Compute aligned expert slabs with count-driven row tiles and weighted BF16 outputs."""
+        # Dispatch packs each expert into a disjoint multiple of 32 rows.
+        # The graph knows the slab capacity. Only the device knows its owners.
+        max_routes = N_RANKS * TOPK * physical_rows
+        scheduled_tiles = pl.min(slab_tiles, (max_routes + N_LOCAL * (PREFILL_MOE_GROUPED_EXPERT_TILE - 1)) // PREFILL_MOE_GROUPED_EXPERT_TILE)
+        tile_plan = pl.create_tensor([slab_tiles, 2], dtype=pl.INT32)
+        h_route_scale = pl.create_tensor([grouped_capacity, 1], dtype=pl.FP32, manual_dep=True)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_exp_tile_plan") as layout_tid:
+            tile_base = pl.cast(0, pl.INDEX)
+            for expert in pl.range(N_LOCAL):
+                rows = pl.cast(pl.read(expert_counts, [expert, 0]), pl.INDEX)
+                tiles = (rows + PREFILL_MOE_GROUPED_EXPERT_TILE - 1) // PREFILL_MOE_GROUPED_EXPERT_TILE
+                for offset in pl.range(tiles):
+                    row_count = pl.min(PREFILL_MOE_GROUPED_EXPERT_TILE, rows - offset * PREFILL_MOE_GROUPED_EXPERT_TILE)
+                    pl.write(tile_plan, [tile_base + offset, 0], pl.cast(expert, pl.INT32))
+                    pl.write(tile_plan, [tile_base + offset, 1], pl.cast(row_count, pl.INT32))
+                tile_base = tile_base + tiles
+            for empty in pl.range(tile_base, scheduled_tiles):
+                pl.write(tile_plan, [empty, 0], pl.const(0, pl.INT32))
+                pl.write(tile_plan, [empty, 1], pl.const(0, pl.INT32))
+        with pl.scope():
+            tile_tids = pl.array.create(slab_tiles, pl.TASK_ID)
+            for unused_tile in pl.range(scheduled_tiles, slab_tiles):
+                tile_tids[unused_tile] = layout_tid
+            for tile in pl.parallel(scheduled_tiles):
+                base = tile * PREFILL_MOE_GROUPED_EXPERT_TILE
+                unused = pl.cast(0, pl.INDEX)
+                h_i8, quant_tid = gate_up_quant_m32(
+                    expert_x, expert_scale, h_route_scale, tile_plan, base, unused, unused, layout_tid,
+                    routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                )
+                down_tid = down_proj_m32(
+                    h_i8, h_route_scale, tile_plan, base, quant_tid, unused, routed_w2, routed_w2_scale, expert_y,
+                )
+                tile_tids[tile] = down_tid
+            all_tiles_done = pl.system.task_dummy(deps=[tile_tids])
+            for expert in pl.range(N_LOCAL):
+                expert_completion_tids[expert] = all_tiles_done
+
+    if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+        return prefill_expert_grouped_hbg
+
+    @pl.jit.inline(auto_scope=False)
+    def prefill_expert_grouped(
+        expert_x: pl.Tensor[[grouped_capacity, D], pl.INT8],
+        expert_scale: pl.Tensor[[grouped_capacity, PREFILL_MOE_EXPERT_SCALE_PAD], pl.FP32],
+        expert_counts: pl.Tensor[[N_LOCAL, 1], pl.INT32],
+        physical_rows: pl.Scalar[pl.INDEX],
+        routed_w1: pl.Tensor[[N_LOCAL, MOE_INTER, D], pl.INT8, pl.NZ],
+        routed_w1_scale: pl.Tensor[[N_LOCAL, MOE_INTER], pl.FP32],
+        routed_w3: pl.Tensor[[N_LOCAL, MOE_INTER, D], pl.INT8, pl.NZ],
+        routed_w3_scale: pl.Tensor[[N_LOCAL, MOE_INTER], pl.FP32],
+        routed_w2: pl.Tensor[[N_LOCAL, D, MOE_INTER], pl.INT8, pl.NZ],
+        routed_w2_scale: pl.Tensor[[N_LOCAL, D], pl.FP32],
+        expert_y: pl.Tensor[[grouped_capacity, D], pl.BF16],
+        expert_completion_tids: pl.Array[N_LOCAL, pl.TASK_ID],
+    ):
+        """Compute aligned expert slabs with count-driven row tiles and weighted BF16 outputs."""
+        tile_plan = pl.create_tensor([1, 2], dtype=pl.INT32)
         expert_bases = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
         h_route_scale = pl.create_tensor([grouped_capacity, 1], dtype=pl.FP32, manual_dep=True)
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_exp_group_layout", allow_early_resolve=True) as layout_tid:
@@ -337,12 +416,12 @@ def make_prefill_expert_grouped(grouped_capacity: int):
                     tile_row_start = flat_base + tile_row
                     valid_rows = pl.cast(pl.min(256, n_rows - tile_row), pl.INDEX)
                     h_i8_m256, quant_tid_m256 = gate_up_quant_m256(
-                        expert_x, expert_scale, h_route_scale,
+                        expert_x, expert_scale, h_route_scale, tile_plan,
                         tile_row_start, local_expert_id, valid_rows, layout_tid,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                     )
                     w2_act_tid = down_proj_m256(
-                        h_i8_m256, h_route_scale, tile_row_start, quant_tid_m256, local_expert_id,
+                        h_i8_m256, h_route_scale, tile_plan, tile_row_start, quant_tid_m256, local_expert_id,
                         routed_w2, routed_w2_scale, expert_y,
                     )
                     w2_act_tids[tile] = w2_act_tid
@@ -351,12 +430,12 @@ def make_prefill_expert_grouped(grouped_capacity: int):
                     tile_row_start = flat_base + tile_row
                     valid_rows = pl.cast(pl.min(32, n_rows - tile_row), pl.INDEX)
                     h_i8_m32, quant_tid_m32 = gate_up_quant_m32(
-                        expert_x, expert_scale, h_route_scale,
+                        expert_x, expert_scale, h_route_scale, tile_plan,
                         tile_row_start, local_expert_id, valid_rows, layout_tid,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                     )
                     w2_act_tid = down_proj_m32(
-                        h_i8_m32, h_route_scale, tile_row_start, quant_tid_m32, local_expert_id,
+                        h_i8_m32, h_route_scale, tile_plan, tile_row_start, quant_tid_m32, local_expert_id,
                         routed_w2, routed_w2_scale, expert_y,
                     )
                     w2_act_tids[full_tiles] = w2_act_tid
@@ -365,12 +444,12 @@ def make_prefill_expert_grouped(grouped_capacity: int):
                     tile_row_start = flat_base + tile_row
                     valid_rows = pl.cast(pl.min(64, n_rows - tile_row), pl.INDEX)
                     h_i8_m64, quant_tid_m64 = gate_up_quant_m64(
-                        expert_x, expert_scale, h_route_scale,
+                        expert_x, expert_scale, h_route_scale, tile_plan,
                         tile_row_start, local_expert_id, valid_rows, layout_tid,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                     )
                     w2_act_tid = down_proj_m64(
-                        h_i8_m64, h_route_scale, tile_row_start, quant_tid_m64, local_expert_id,
+                        h_i8_m64, h_route_scale, tile_plan, tile_row_start, quant_tid_m64, local_expert_id,
                         routed_w2, routed_w2_scale, expert_y,
                     )
                     w2_act_tids[full_tiles] = w2_act_tid
@@ -379,12 +458,12 @@ def make_prefill_expert_grouped(grouped_capacity: int):
                     tile_row_start = flat_base + tile_row
                     valid_rows = pl.cast(pl.min(96, n_rows - tile_row), pl.INDEX)
                     h_i8_m96, quant_tid_m96 = gate_up_quant_m96(
-                        expert_x, expert_scale, h_route_scale,
+                        expert_x, expert_scale, h_route_scale, tile_plan,
                         tile_row_start, local_expert_id, valid_rows, layout_tid,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                     )
                     w2_act_tid = down_proj_m96(
-                        h_i8_m96, h_route_scale, tile_row_start, quant_tid_m96, local_expert_id,
+                        h_i8_m96, h_route_scale, tile_plan, tile_row_start, quant_tid_m96, local_expert_id,
                         routed_w2, routed_w2_scale, expert_y,
                     )
                     w2_act_tids[full_tiles] = w2_act_tid
@@ -393,12 +472,12 @@ def make_prefill_expert_grouped(grouped_capacity: int):
                     tile_row_start = flat_base + tile_row
                     valid_rows = pl.cast(pl.min(128, n_rows - tile_row), pl.INDEX)
                     h_i8_m128, quant_tid_m128 = gate_up_quant_m128(
-                        expert_x, expert_scale, h_route_scale,
+                        expert_x, expert_scale, h_route_scale, tile_plan,
                         tile_row_start, local_expert_id, valid_rows, layout_tid,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                     )
                     w2_act_tid = down_proj_m128(
-                        h_i8_m128, h_route_scale, tile_row_start, quant_tid_m128, local_expert_id,
+                        h_i8_m128, h_route_scale, tile_plan, tile_row_start, quant_tid_m128, local_expert_id,
                         routed_w2, routed_w2_scale, expert_y,
                     )
                     w2_act_tids[full_tiles] = w2_act_tid
@@ -407,12 +486,12 @@ def make_prefill_expert_grouped(grouped_capacity: int):
                     tile_row_start = flat_base + tile_row
                     valid_rows = pl.cast(pl.min(160, n_rows - tile_row), pl.INDEX)
                     h_i8_m160, quant_tid_m160 = gate_up_quant_m160(
-                        expert_x, expert_scale, h_route_scale,
+                        expert_x, expert_scale, h_route_scale, tile_plan,
                         tile_row_start, local_expert_id, valid_rows, layout_tid,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                     )
                     w2_act_tid = down_proj_m160(
-                        h_i8_m160, h_route_scale, tile_row_start, quant_tid_m160, local_expert_id,
+                        h_i8_m160, h_route_scale, tile_plan, tile_row_start, quant_tid_m160, local_expert_id,
                         routed_w2, routed_w2_scale, expert_y,
                     )
                     w2_act_tids[full_tiles] = w2_act_tid
@@ -421,12 +500,12 @@ def make_prefill_expert_grouped(grouped_capacity: int):
                     tile_row_start = flat_base + tile_row
                     valid_rows = pl.cast(pl.min(192, n_rows - tile_row), pl.INDEX)
                     h_i8_m192, quant_tid_m192 = gate_up_quant_m192(
-                        expert_x, expert_scale, h_route_scale,
+                        expert_x, expert_scale, h_route_scale, tile_plan,
                         tile_row_start, local_expert_id, valid_rows, layout_tid,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                     )
                     w2_act_tid = down_proj_m192(
-                        h_i8_m192, h_route_scale, tile_row_start, quant_tid_m192, local_expert_id,
+                        h_i8_m192, h_route_scale, tile_plan, tile_row_start, quant_tid_m192, local_expert_id,
                         routed_w2, routed_w2_scale, expert_y,
                     )
                     w2_act_tids[full_tiles] = w2_act_tid
@@ -435,17 +514,18 @@ def make_prefill_expert_grouped(grouped_capacity: int):
                     tile_row_start = flat_base + tile_row
                     valid_rows = pl.cast(pl.min(224, n_rows - tile_row), pl.INDEX)
                     h_i8_m224, quant_tid_m224 = gate_up_quant_m224(
-                        expert_x, expert_scale, h_route_scale,
+                        expert_x, expert_scale, h_route_scale, tile_plan,
                         tile_row_start, local_expert_id, valid_rows, layout_tid,
                         routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                     )
                     w2_act_tid = down_proj_m224(
-                        h_i8_m224, h_route_scale, tile_row_start, quant_tid_m224, local_expert_id,
+                        h_i8_m224, h_route_scale, tile_plan, tile_row_start, quant_tid_m224, local_expert_id,
                         routed_w2, routed_w2_scale, expert_y,
                     )
                     w2_act_tids[full_tiles] = w2_act_tid
                 expert_completion_tid = pl.system.task_dummy(deps=[w2_act_tids])
                 expert_completion_tids[local_expert_id] = expert_completion_tid
+
 
     return prefill_expert_grouped
 
@@ -940,6 +1020,7 @@ def prefill_moe_tile(
     stage_token: pl.Tensor[[1], pl.INT32],
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
+    physical_rows: pl.Scalar[pl.INDEX],
     my_rank: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
     eplb_wave: pl.Scalar[pl.INT32],
@@ -1000,7 +1081,7 @@ def prefill_moe_tile(
             num_tokens, my_rank, forward_slot_tid, forward_slot, forward_epoch,
         )
         prefill_expert_grouped(
-            grouped_x, grouped_scale, expert_counts,
+            grouped_x, grouped_scale, expert_counts, physical_rows,
             routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
             grouped_y, expert_tids,
         )
@@ -1092,7 +1173,8 @@ def prefill_moe_local(
             ffn_out_step = ffn_out_local
             local_wave_base = wave_i32 * PREFILL_MOE_T_TILE
             # Physical rows in the fixed-capacity wave.
-            wave_rows = pl.min(PREFILL_MOE_T_TILE, local_rows - local_wave_base)
+            physical_rows = pl.min(PREFILL_MOE_T_TILE, local_rows - local_wave_base)
+            wave_rows = physical_rows
             if EPLB_ENABLED:
                 # CP padding rows carry no real token; route only this rank's
                 # slice of the group's real tokens so they never enter the
@@ -1152,7 +1234,7 @@ def prefill_moe_local(
                 arrived, data_arrived, routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, eplb_load, eplb_control,
                 forward_slot_ready_tid, forward_slot, forward_epoch,
-                stage_token, layer_id, wave_rows_i32, my_rank, moe_epoch,
+                stage_token, layer_id, wave_rows_i32, physical_rows, my_rank, moe_epoch,
                 wave_i32,
             )
             output_tids = pl.array.create(1, pl.TASK_ID)

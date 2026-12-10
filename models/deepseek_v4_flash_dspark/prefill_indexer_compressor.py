@@ -12,6 +12,7 @@ import pypto.language as pl
 from utils import checkpoint_ends_tensor
 
 from config import (
+    HBG_PROGRAM_CONTEXT_LIMIT,
     BLOCK_SIZE,
     C4A_COMPRESSOR_BLOCK_SIZE,
     CSA_INNER_STATE_BLOCKS_PER_REQUEST,
@@ -23,6 +24,7 @@ from config import (
     PREFILL_SEQ,
 )
 from prefill_metadata import (
+    checkpoint_extra_rows,
     CHECKPOINT_TILES_DYN, CHECKPOINTS_PER_TILE,
     QUERY_START_LOC_DYN, REQUESTS_DYN,
 )
@@ -104,8 +106,6 @@ def _prefill_indexer_compressor_tile(
     checkpoint_ends: pl.Tensor[[CHECKPOINTS_PER_TILE], pl.INT32],
 ):
     state_block_num = pl.tensor.dim(compress_state, 0)
-    request_position = pl.read(position_ids, [request_start])
-    tile_first_position = pl.read(position_ids, [tile_base])
     idx_block_num = pl.tensor.dim(idx_kv_cache, 0)
     kv_proj_scratch = pl.create_tensor([PREFILL_STATE_TILE, OUT_DIM], dtype=pl.FP32)
     score_proj_scratch = pl.create_tensor([PREFILL_STATE_TILE, OUT_DIM], dtype=pl.FP32)
@@ -207,6 +207,7 @@ def _prefill_indexer_compressor_tile(
     write_src_map = pl.create_tensor([1, MAX_CMP_WRITES], dtype=pl.INT32)
     tile_pool_flags = pl.create_tensor([2], dtype=pl.INT32)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_idx_c4_write_map"):
+        tile_first_position = pl.read(position_ids, [tile_base])
         write_pos_tile = pl.full([1, MAX_CMP_WRITES], dtype=pl.INT32, value=0)
         write_dst_tile = pl.full([1, MAX_CMP_WRITES], dtype=pl.INT32, value=-1)
         write_src_tile = pl.full([1, MAX_CMP_WRITES], dtype=pl.INT32, value=-1)
@@ -235,6 +236,8 @@ def _prefill_indexer_compressor_tile(
         write_src_map[0:1, 0:MAX_CMP_WRITES] = write_src_tile
 
     with pl.spmd(MAX_CMP_WRITES * (HEAD_DIM // HEAD_D_TILE), name_hint="prefill_idx_c4_softmax_pool") as pool_tid:
+        request_position = pl.read(position_ids, [request_start])
+        tile_first_position = pl.read(position_ids, [tile_base])
         pool_idx = pl.tile.get_block_idx()
         state_order_anchor = pl.read(state_order_fence, [0])
         write_i = pool_idx // (HEAD_DIM // HEAD_D_TILE)
@@ -440,20 +443,18 @@ def _prefill_indexer_compressor_tile(
 
     publish_rows = pl.min(tile_rows, STATE_LEN)
     publish_base = tile_rows - publish_rows
-    tile_position = pl.read(position_ids, [tile_base])
-    checkpoint_rows = pl.cast(0, pl.INDEX)
-    previous_end = pl.cast(0, pl.INT32)
-    if pl.read(checkpoint_ends, [0]) > 0:
-        for checkpoint_i in pl.range(CHECKPOINTS_PER_TILE):
-            checkpoint_end = pl.read(checkpoint_ends, [checkpoint_i])
-            checkpoint_begin = pl.max(tile_position, pl.max(checkpoint_end - STATE_LEN, previous_end))
-            checkpoint_stop = pl.min(tile_position + publish_base, checkpoint_end)
-            checkpoint_rows = checkpoint_rows + pl.max(0, checkpoint_stop - checkpoint_begin)
-            previous_end = pl.max(previous_end, checkpoint_end)
-    publish_count = publish_rows + checkpoint_rows
-    with pl.spmd(publish_count, name_hint="prefill_idx_c4_state_tail_publish", deps=[pool_tid]) as state_publish_tid:
-        publish_i = pl.tile.get_block_idx()
-        if publish_i < publish_count:
+    workers = pl.min(tile_rows, pl.system.available_aiv_count())
+    tile_position = pl.cast(0, pl.INT32)
+    publish_count = publish_rows
+    if HBG_PROGRAM_CONTEXT_LIMIT == 0:
+        tile_position = pl.read(position_ids, [tile_base])
+        publish_count = publish_rows + checkpoint_extra_rows(checkpoint_ends, tile_position, publish_base, STATE_LEN)
+        workers = publish_count
+    with pl.spmd(workers, name_hint="prefill_idx_c4_state_tail_publish", deps=[pool_tid]) as state_publish_tid:
+        if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+            tile_position = pl.read(position_ids, [tile_base])
+            publish_count = publish_rows + checkpoint_extra_rows(checkpoint_ends, tile_position, publish_base, STATE_LEN)
+        for publish_i in pl.range(pl.tile.get_block_idx(), publish_count, pl.tile.get_block_num()):
             publish_local = publish_base + publish_i
             if publish_i >= publish_rows:
                 checkpoint_offset = publish_i - publish_rows

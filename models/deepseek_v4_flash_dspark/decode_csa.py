@@ -38,7 +38,7 @@ config.TP = TP_SIZE
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from config import NATIVE_SINGLE_REQUEST_HBG
+from config import HBG_PROGRAM_CONTEXT_LIMIT, NATIVE_SINGLE_REQUEST_HBG
 from config import (
     FLASH as M,
     DECODE_BATCH,
@@ -155,6 +155,9 @@ O_GROUP_IN = H * HEAD_DIM // O_GROUPS
 
 # kernel constants
 COMPRESS_RATIO = 4
+HBG_ALL_VISIBLE = NATIVE_SINGLE_REQUEST_HBG or (
+    HBG_PROGRAM_CONTEXT_LIMIT > 0 and HBG_PROGRAM_CONTEXT_LIMIT // COMPRESS_RATIO <= IDX_TOPK
+)
 OVERLAP = COMPRESS_RATIO == 4
 COFF = 1 + int(OVERLAP)
 MAIN_OUT_DIM = COFF * HEAD_DIM
@@ -367,7 +370,7 @@ def _decode_csa(
         max_indexer_cache_len = 0
         # The single-request recipe supplies a 256-row RoPE table. All
         # compressed positions fit Top-K; device code computes the visible set.
-        if not NATIVE_SINGLE_REQUEST_HBG:
+        if not HBG_ALL_VISIBLE:
             for short_batch in pl.range(local_b_dim):
                 short_cache_len = pl.read(kv_seq_lens, [short_batch]) // COMPRESS_RATIO
                 max_indexer_cache_len = pl.max(max_indexer_cache_len, short_cache_len)

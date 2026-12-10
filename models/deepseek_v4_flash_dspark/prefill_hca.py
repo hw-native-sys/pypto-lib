@@ -18,6 +18,7 @@ from config import (
     DECODE_BATCH,
     FLASH as M,
     HCA_STATE_PHYSICAL_BLOCKS,
+    HBG_PROGRAM_CONTEXT_LIMIT,
     INT8_AMAX_EPS,
     INT8_SCALE_MAX,
     KV_ORI_BLOCK_NUM,
@@ -861,6 +862,8 @@ def prepare_hca_query_ranges(
 @pl.jit.inline
 def prefill_attention_hca_cp_core(
     q: pl.Tensor[[CP_Q_T_DYN, H, HEAD_DIM], pl.BF16],
+    query_start_loc: pl.Tensor[[QUERY_START_LOC_DYN], pl.INT32],
+    local_base: pl.Scalar[pl.INDEX],
     request_ranges: pl.Tensor[[REQUESTS_DYN, HCA_REQUEST_RANGE_WORDS], pl.INT32],
     local_request_ids: pl.Tensor[[CP_Q_T_DYN], pl.INT32],
     compress_state: pl.Tensor[[STATE_BLOCK_NUM_DYN, HCA_STATE_BLOCK_SIZE, MAIN_COMPRESS_STATE_DIM], pl.FP32],
@@ -963,10 +966,17 @@ def prefill_attention_hca_cp_core(
     request_out = pl.slice(attn_out_local, [q_dim, D], [0, 0])
     request_deps = pl.array.create(1, pl.TASK_ID)
     request_deps[0] = pl.system.task_dummy(deps=[cache_ready_dep, pad_output_tid])
-    request_count = pl.tensor.dim(request_ranges, 0)
+    request_count = pl.tensor.dim(query_start_loc, 0) - 1
     for request in pl.range(request_count):
-        local_start = pl.cast(pl.read(request_ranges, [request, 0]), pl.INDEX)
-        request_rows = pl.cast(pl.read(request_ranges, [request, 1]), pl.INDEX)
+        if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+            # The interval for this rank is the intersection of two packed ranges.
+            start = pl.cast(pl.read(query_start_loc, [request]), pl.INDEX) - local_base
+            end = pl.cast(pl.read(query_start_loc, [request + 1]), pl.INDEX) - local_base
+            local_start = pl.min(q_dim, pl.max(0, start))
+            request_rows = pl.min(q_dim, pl.max(0, end)) - local_start
+        else:
+            local_start = pl.cast(pl.read(request_ranges, [request, 0]), pl.INDEX)
+            request_rows = pl.cast(pl.read(request_ranges, [request, 1]), pl.INDEX)
         if request_rows > 0:
             request_tid = hca_streaming_attn_physical(
                 q,
@@ -1152,7 +1162,7 @@ def prefill_attention_hca_cp_local(
     attn_out_local = pl.create_tensor([q_dim, D], dtype=pl.BF16)
     cache_update_tid = update[0]
     attn_out_local = prefill_attention_hca_cp_core(
-        q, request_ranges, local_request_ids,
+        q, query_start_loc, pl.cast(tp_rank, pl.INDEX) * q_dim, request_ranges, local_request_ids,
         compress_state, kv_cache, ori_block_table, cmp_kv, cmp_block_table,
         position_ids_local, position_ids_full, cmp_slot_mapping_full, state_slot_mapping_full,
         attn_sink, wo_a_nz, wo_b_full, wo_b_scale, attn_out_local, cache_update_tid, o_proj_weight_dep,
