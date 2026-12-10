@@ -40,12 +40,12 @@ O_SCALE_ROWS = pl.dynamic("O_SCALE_ROWS")
 WORKERS = 32
 PAD_ROWS = 256
 
-# Decode row buckets. Every decode schedule keeps only the live row prefix (`active` rows) of
-# its row tile, so one compiled tile serves a whole range of row counts: M128 covers up to 128
-# rows on the smallest of its three tiles, and above that a 256-row tile is run either with the
-# compact-prefix tail schedule or, once the prefix nearly fills it, with the full-tile fused
-# schedule. The two cross near 220 rows; larger counts keep the tail schedule, which is the
-# only one that runs several 256-row passes.
+# Decode row tiles, one compiled kernel per tile: the row count a launch covers is its bucket.
+# Every schedule keeps only the live row prefix (`active` rows) inside its tile, so a bucket is a
+# schedule choice, not a correctness limit. `DEC_M128` runs the M128 pipeline up to 128 rows; a
+# 256-row tile above that runs either the compact-prefix tail schedule or, once the prefix nearly
+# fills it, the full-tile fused schedule (the two cross near 220 rows). Larger counts keep the
+# tail schedule, which is the only one that runs several 256-row passes.
 DEC_M128 = (32, 64, 128)
 DEC_PARTIAL = 224
 DEC_TILE = 256
@@ -3099,8 +3099,8 @@ def _decode_m128(
 ):
     """M128 schedule over a live row prefix of at most 128 rows.
 
-    The three tiles trade a different number of rows per tick and nothing else, so the prefix
-    runs on the smallest tile that still covers it.
+    One compiled tile per bucket, smallest first; the prefix runs on the first tile that covers
+    it, so the ladder reads as the tile grid.
     """
     if active <= DEC_M128[0]:
         ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0])
@@ -3126,12 +3126,10 @@ def _decode(
 ):
     """Run one decode schedule over the active row prefix.
 
-    Bucketed by how much of a 256-row tile the prefix uses: M128 up to 128 rows, then the
-    compact-prefix tail schedule until the prefix nearly fills a tile (the two cross near 220
-    rows), then the full-tile fused schedule for the rest of that tile. Above one tile the tail
-    schedule takes over again, since it is the only one that runs several 256-row passes.
-    Every schedule keeps the live prefix inside its row tile, so the edges are schedule choices,
-    not correctness limits.
+    Buckets, in order: M128's own tiles up to 128 rows, a 256-row tile with the compact-prefix
+    tail schedule up to 224 rows, the full-tile fused schedule up to one tile, then the tail
+    schedule's multi-pass form. Every schedule keeps the live prefix inside its tile, so the
+    edges are schedule choices, not correctness limits.
     Returns the task that completes the launch.
     """
     if active <= DEC_M128[2]:
