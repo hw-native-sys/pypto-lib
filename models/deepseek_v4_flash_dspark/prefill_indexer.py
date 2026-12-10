@@ -100,6 +100,9 @@ TOPK_ARENA_ROWS = PREFILL_DENSE_TILE * TOPK_GROUPS_PER_QUERY
 TOPK_SCORE_WORKERS = 24
 SCORE_CANDIDATE_TILE = 64
 SCORE_QUERY_TILE = 4
+SCORE_QUERY_HEAD_TILE = SCORE_QUERY_TILE * IDX_N_HEADS
+SCORE_LANE_HEAD_TILE = SCORE_QUERY_HEAD_TILE // 2
+SCORE_LANE_FLAT_TILE = SCORE_CANDIDATE_TILE * SCORE_LANE_HEAD_TILE
 SCORE_QUERY_GROUPS = 8
 
 # Four pairwise merge levels cover at most 16 roots.
@@ -369,17 +372,26 @@ def _prefill_indexer_score_topk(
                         block_count = (visible_count + SCORE_CANDIDATE_TILE - 1) // SCORE_CANDIDATE_TILE
                         if first_block < block_count:
                             query_begin = query * IDX_N_HEADS
-                            query_heads = SCORE_QUERY_TILE * IDX_N_HEADS
-                            query_vector = pl.load(qr_hadamard_i8, [query_begin, 0], [query_heads, IDX_HEAD_DIM])
+                            query_vector = pl.load(
+                                qr_hadamard_i8, [query_begin, 0], [SCORE_QUERY_HEAD_TILE, IDX_HEAD_DIM],
+                            )
                             query_transposed = pl.tile.transpose_view(query_vector)
                             for prep_lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
-                                query_scale_heads = pl.load(qr_hadamard_scale_dq, [query_begin, 0], [query_heads, 1])
-                                query_scale = pl.reshape(query_scale_heads, [1, query_heads])
+                                query_scale_heads = pl.load(
+                                    qr_hadamard_scale_dq, [query_begin, 0], [SCORE_QUERY_HEAD_TILE, 1],
+                                )
+                                query_scale = pl.reshape(query_scale_heads, [1, SCORE_QUERY_HEAD_TILE])
                                 query_weight_rows = pl.load(weights, [query, 0], [SCORE_QUERY_TILE, IDX_N_HEADS])
-                                query_weight = pl.reshape(query_weight_rows, [1, query_heads])
+                                query_weight = pl.reshape(query_weight_rows, [1, SCORE_QUERY_HEAD_TILE])
                                 query_factor = pl.mul(query_scale, query_weight)
+                                # Expand the query factors once for the candidate tiles.
+                                lane_factor_col = prep_lane * SCORE_LANE_HEAD_TILE
+                                lane_factor = pl.tile.slice(query_factor, [1, SCORE_LANE_HEAD_TILE], [0, lane_factor_col])
+                                factor_shape = pl.tile.create([SCORE_CANDIDATE_TILE, SCORE_LANE_HEAD_TILE], pl.FP32)
+                                factor_tile = pl.col_expand(factor_shape, lane_factor)
+                                flat_factor = pl.reshape(factor_tile, [1, SCORE_LANE_FLAT_TILE])
                             worker_blocks = (block_count - first_block + candidate_workers - 1) // candidate_workers
-                            for step in pl.pipeline(0, worker_blocks, 1, stage=2):
+                            for step in pl.range(worker_blocks):
                                 block = first_block + step * candidate_workers
                                 logical_row = block * SCORE_CANDIDATE_TILE
                                 kv_i8 = pl.tile.create([SCORE_CANDIDATE_TILE, IDX_HEAD_DIM], pl.INT8, pl.MemorySpace.Mat)
@@ -426,6 +438,14 @@ def _prefill_indexer_score_topk(
                                         invalid_page_mask = pl.tile.cmps(page_flags, 0, cmp_type=1)
                                         page_mask = pl.tile.assemble(page_mask, invalid_page_mask, [0, 0])
                                     page_mask = pl.set_validshape(page_mask, 1, SCORE_CANDIDATE_TILE // 8)
+                                    full_score_lane = pl.set_validshape(
+                                        score_lane, SCORE_CANDIDATE_TILE, SCORE_LANE_HEAD_TILE,
+                                    )
+                                    flat_score_i32 = pl.reshape(full_score_lane, [1, SCORE_LANE_FLAT_TILE])
+                                    flat_score_fp32 = pl.cast(flat_score_i32, target_type=pl.FP32, mode="none")
+                                    flat_positive = pl.maximum(flat_score_fp32, 0.0)
+                                    flat_weighted = pl.mul(flat_positive, flat_factor)
+                                    lane_weighted = pl.reshape(flat_weighted, [SCORE_CANDIDATE_TILE, SCORE_LANE_HEAD_TILE])
                                     lane_begin = aiv_lane * (SCORE_QUERY_TILE // 2)
                                     for member in pl.range(lane_begin, lane_begin + SCORE_QUERY_TILE // 2):
                                         if query + member < tile_rows:
@@ -433,12 +453,9 @@ def _prefill_indexer_score_topk(
                                             if member_request == request_id:
                                                 member_count = query_counts[member]
                                                 head_begin = (member - lane_begin) * IDX_N_HEADS
-                                                factor_begin = member * IDX_N_HEADS
-                                                member_i32 = pl.tile.slice(score_lane, [SCORE_CANDIDATE_TILE, IDX_N_HEADS], [0, head_begin])
-                                                member_factor = pl.tile.slice(query_factor, [1, IDX_N_HEADS], [0, factor_begin])
-                                                score_fp32 = pl.cast(member_i32, target_type=pl.FP32, mode="none")
-                                                score_fp32 = pl.maximum(score_fp32, 0.0)
-                                                score_fp32 = pl.col_expand_mul(score_fp32, member_factor)
+                                                score_fp32 = pl.tile.slice(
+                                                    lane_weighted, [SCORE_CANDIDATE_TILE, IDX_N_HEADS], [0, head_begin],
+                                                )
                                                 score_reduce_tmp = pl.tile.create([SCORE_CANDIDATE_TILE, IDX_N_HEADS], pl.FP32)
                                                 score_sum = pl.row_sum(score_fp32, tmp_tile=score_reduce_tmp)
                                                 score_row = pl.reshape(score_sum, [1, SCORE_CANDIDATE_TILE])
