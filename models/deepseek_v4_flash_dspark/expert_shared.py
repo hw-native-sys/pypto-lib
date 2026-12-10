@@ -122,10 +122,14 @@ def expert_shared_tile(
                 [ts0 + row0, 0],
                 valid_shape=[SH_ROWS_PER_BLOCK, 1],
             )
-            row_amax = pl.full(
-                [1, SH_ROW_PAD],
-                dtype=pl.FP32,
-                value=INT8_AMAX_EPS,
+            row_amax = pl.set_validshape(
+                pl.full(
+                    [1, SH_ROW_PAD],
+                    dtype=pl.FP32,
+                    value=INT8_AMAX_EPS,
+                ),
+                1,
+                SH_ROWS_PER_BLOCK,
             )
             for part in pl.pipeline(0, MOE_INTER // ACT_INTER_TILE, stage=1):
                 n0 = part * ACT_INTER_TILE
@@ -168,8 +172,10 @@ def expert_shared_tile(
                     )
                 sigmoid = pl.recip(pl.add(pl.exp(pl.neg(gate_fp32)), 1.0))
                 gated = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
-                chunk_amax = pl.reshape(
-                    pl.row_max(pl.abs(gated)), [1, SH_ROW_PAD]
+                chunk_amax = pl.set_validshape(
+                    pl.reshape(pl.row_max(pl.abs(gated)), [1, SH_ROW_PAD]),
+                    1,
+                    SH_ROWS_PER_BLOCK,
                 )
                 row_amax = pl.maximum(row_amax, chunk_amax)
                 h_tile_fp32[
@@ -177,21 +183,33 @@ def expert_shared_tile(
                     n0 : n0 + ACT_INTER_TILE,
                 ] = gated[0:SH_ROWS_PER_BLOCK, :]
 
-            row_scale_q = pl.div(
+            scale_num = pl.set_validshape(
                 pl.full(
                     [1, SH_ROW_PAD],
                     dtype=pl.FP32,
                     value=INT8_SCALE_MAX,
                 ),
-                row_amax,
+                1,
+                SH_ROWS_PER_BLOCK,
             )
-            row_scale_q_col = pl.reshape(row_scale_q, [SH_ROW_PAD, 1])
-            row_scale_dq_col = pl.reshape(
-                pl.recip(row_scale_q), [SH_ROW_PAD, 1]
+            row_scale_q = pl.div(scale_num, row_amax)
+            row_scale_q_col = pl.set_validshape(
+                pl.reshape(row_scale_q, [SH_ROW_PAD, 1]),
+                SH_ROWS_PER_BLOCK,
+                1,
+            )
+            row_scale_dq_col = pl.set_validshape(
+                pl.reshape(pl.recip(row_scale_q), [SH_ROW_PAD, 1]),
+                SH_ROWS_PER_BLOCK,
+                1,
             )
             row_scale_dq = pl.row_expand(
-                pl.full(
-                    [SH_ROW_PAD, SH_ROW_PAD], dtype=pl.FP32, value=0.0
+                pl.set_validshape(
+                    pl.full(
+                        [SH_ROW_PAD, SH_ROW_PAD], dtype=pl.FP32, value=0.0
+                    ),
+                    SH_ROWS_PER_BLOCK,
+                    SH_ROW_PAD,
                 ),
                 row_scale_dq_col,
             )

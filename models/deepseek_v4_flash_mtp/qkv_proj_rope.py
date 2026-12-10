@@ -442,11 +442,18 @@ def q_proj_rope(
                         dense_acc = pl.matmul_acc(dense_acc, dense_x, dense_w, init_cond=(dense_k == 0))
                     qr_fp32 = pl.assemble(qr_fp32, dense_acc, [dense_t0, q_a_col0], atomic=pl.AtomicType.Add)
                 for t0 in pl.range(qr_full_rows, qr_t_matmul, QR_M_TILE):
-                    q_acc = pl.create_tensor([QR_M_TILE, QR_N_TILE], dtype=pl.FP32)
-                    for db in pl.pipeline(QR_K_SLICE // QR_K_TILE, stage=2):
+                    qr_rows = pl.min(QR_M_TILE, tile_rows - t0)
+                    x_t0 = tile_base + t0
+                    q_x_first = pl.slice(
+                        x_view,
+                        [QR_M_TILE, QR_K_TILE],
+                        [x_t0, qr_k_base],
+                        valid_shape=[qr_rows, QR_K_TILE],
+                    )
+                    w_first = wq_a[qr_k_base : qr_k_base + QR_K_TILE, q_a_col0 : q_a_col0 + QR_N_TILE]
+                    q_acc = pl.matmul(q_x_first, w_first, out_dtype=pl.FP32)
+                    for db in pl.pipeline(1, QR_K_SLICE // QR_K_TILE, stage=2):
                         qr_d0 = qr_k_base + db * QR_K_TILE
-                        qr_rows = pl.min(QR_M_TILE, tile_rows - t0)
-                        x_t0 = tile_base + t0
                         q_x_chunk_bf16 = pl.slice(
                             x_view,
                             [QR_M_TILE, QR_K_TILE],
@@ -454,7 +461,7 @@ def q_proj_rope(
                             valid_shape=[qr_rows, QR_K_TILE],
                         )
                         w_chunk = wq_a[qr_d0 : qr_d0 + QR_K_TILE, q_a_col0 : q_a_col0 + QR_N_TILE]
-                        q_acc = pl.matmul_acc(q_acc, q_x_chunk_bf16, w_chunk, init_cond=(db == 0))
+                        q_acc = pl.matmul_acc(q_acc, q_x_chunk_bf16, w_chunk)
                     qr_fp32 = pl.assemble(qr_fp32, q_acc, [t0, q_a_col0], atomic=pl.AtomicType.Add)
 
             qr_view = pl.reshape(qr, [t_dim, Q_LORA])
@@ -547,8 +554,18 @@ def q_proj_rope(
                 tail_w_col0 = w_col0
                 for tail_t0 in pl.range(qproj_full_rows, qproj_t_matmul, QPROJ_TAIL_M_TILE):
                     qproj_tail_rows = pl.min(QPROJ_TAIL_M_TILE, tile_rows - tail_t0)
-                    tail_acc = pl.create_tensor([QPROJ_TAIL_M_TILE, QPROJ_MM_N_TILE], dtype=pl.INT32)
-                    for tail_qr_col0 in pl.pipeline(0, Q_LORA, Q_PROJ_TILE, stage=2):
+                    qr_i8_tail_first = pl.slice(
+                        qr_i8_matmul,
+                        [QPROJ_TAIL_M_TILE, Q_PROJ_TILE],
+                        [tail_t0, 0],
+                        valid_shape=[qproj_tail_rows, Q_PROJ_TILE],
+                    )
+                    wq_tail_first = wq_b[
+                        0:Q_PROJ_TILE,
+                        tail_w_col0 : tail_w_col0 + QPROJ_MM_N_TILE,
+                    ]
+                    tail_acc = pl.matmul(qr_i8_tail_first, wq_tail_first, out_dtype=pl.INT32)
+                    for tail_qr_col0 in pl.pipeline(Q_PROJ_TILE, Q_LORA, Q_PROJ_TILE, stage=2):
                         qr_i8_tail = pl.slice(
                             qr_i8_matmul,
                             [QPROJ_TAIL_M_TILE, Q_PROJ_TILE],
@@ -559,7 +576,7 @@ def q_proj_rope(
                             tail_qr_col0 : tail_qr_col0 + Q_PROJ_TILE,
                             tail_w_col0 : tail_w_col0 + QPROJ_MM_N_TILE,
                         ]
-                        tail_acc = pl.matmul_acc(tail_acc, qr_i8_tail, wq_tail, init_cond=(tail_qr_col0 == 0))
+                        tail_acc = pl.matmul_acc(tail_acc, qr_i8_tail, wq_tail)
                     q_proj_i32[
                         tail_t0 : tail_t0 + QPROJ_TAIL_M_TILE,
                         tail_w_col0 : tail_w_col0 + QPROJ_MM_N_TILE,
@@ -781,11 +798,18 @@ def kv_proj_rope(
                         dense_acc = pl.matmul_acc(dense_acc, dense_x, dense_w, init_cond=(dense_k == 0))
                     kv_fp32 = pl.assemble(kv_fp32, dense_acc, [dense_t0, kv_col0], atomic=pl.AtomicType.Add)
                 for t0 in pl.range(kv_full_rows + kv_m_group * KV_M_TILE, t_matmul, kv_m_groups * KV_M_TILE):
-                    kv_acc = pl.create_tensor([KV_M_TILE, KV_N_TILE], dtype=pl.FP32)
-                    for db in pl.pipeline(DENSE_KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
+                    kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
+                    x_t0 = tile_base + t0
+                    kv_x_first = pl.slice(
+                        x_view,
+                        [KV_M_TILE, KV_K_TILE],
+                        [x_t0, kv_k_base],
+                        valid_shape=[kv_rows, KV_K_TILE],
+                    )
+                    wkv_first = wkv[kv_k_base : kv_k_base + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
+                    kv_acc = pl.matmul(kv_x_first, wkv_first, out_dtype=pl.FP32)
+                    for db in pl.pipeline(1, DENSE_KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
                         d0 = kv_k_base + db * KV_K_TILE
-                        kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
-                        x_t0 = tile_base + t0
                         kv_x_chunk_bf16 = pl.slice(
                             x_view,
                             [KV_M_TILE, KV_K_TILE],
@@ -793,7 +817,7 @@ def kv_proj_rope(
                             valid_shape=[kv_rows, KV_K_TILE],
                         )
                         wkv_chunk = wkv[d0 : d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                        kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk, init_cond=(db == 0))
+                        kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk)
                     kv_fp32 = pl.assemble(kv_fp32, kv_acc, [t0, kv_col0], atomic=pl.AtomicType.Add)
 
             kv_view = pl.reshape(kv, [t_dim, HEAD_DIM])
@@ -1015,13 +1039,15 @@ def qkv_proj_rope(
         qr_k_base = (qbg_idx % QR_OK) * QR_K_SLICE
         for tc in pl.range(t_matmul // QR_M_TILE):
             t0 = tc * QR_M_TILE
-            q_acc = pl.create_tensor([QR_M_TILE, QR_N_TILE], dtype=pl.FP32)
-            for db in pl.pipeline(QR_K_SLICE // QR_K_TILE, stage=2):
+            qr_rows = pl.min(QR_M_TILE, t_dim - t0)
+            q_x_first = pl.slice(x_view, [QR_M_TILE, QR_K_TILE], [t0, qr_k_base], valid_shape=[qr_rows, QR_K_TILE])
+            w_first = wq_a[qr_k_base : qr_k_base + QR_K_TILE, q_a_col0 : q_a_col0 + QR_N_TILE]
+            q_acc = pl.matmul(q_x_first, w_first, out_dtype=pl.FP32)
+            for db in pl.pipeline(1, QR_K_SLICE // QR_K_TILE, stage=2):
                 qr_d0 = qr_k_base + db * QR_K_TILE
-                qr_rows = pl.min(QR_M_TILE, t_dim - t0)
                 q_x_chunk_bf16 = pl.slice(x_view, [QR_M_TILE, QR_K_TILE], [t0, qr_d0], valid_shape=[qr_rows, QR_K_TILE])
                 w_chunk = wq_a[qr_d0 : qr_d0 + QR_K_TILE, q_a_col0 : q_a_col0 + QR_N_TILE]
-                q_acc = pl.matmul_acc(q_acc, q_x_chunk_bf16, w_chunk, init_cond=(db == 0))
+                q_acc = pl.matmul_acc(q_acc, q_x_chunk_bf16, w_chunk)
             qr_fp32 = pl.assemble(qr_fp32, q_acc, [t0, q_a_col0], atomic=pl.AtomicType.Add)
 
     # Two passes per block: pass 1 computes amax; pass 2 recomputes norm and quantizes.
@@ -1154,13 +1180,15 @@ def qkv_proj_rope(
         kv_k_base = (kbg % KV_OK) * KV_K_SLICE
         for tc in pl.range(t_matmul // KV_M_TILE):
             t0 = tc * KV_M_TILE
-            kv_acc = pl.create_tensor([KV_M_TILE, KV_N_TILE], dtype=pl.FP32)
-            for db in pl.pipeline(KV_K_SLICE // KV_K_TILE, stage=2):
+            kv_rows = pl.min(KV_M_TILE, t_dim - t0)
+            kv_x_first = pl.slice(x_view, [KV_M_TILE, KV_K_TILE], [t0, kv_k_base], valid_shape=[kv_rows, KV_K_TILE])
+            wkv_first = wkv[kv_k_base : kv_k_base + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
+            kv_acc = pl.matmul(kv_x_first, wkv_first, out_dtype=pl.FP32)
+            for db in pl.pipeline(1, KV_K_SLICE // KV_K_TILE, stage=2):
                 d0 = kv_k_base + db * KV_K_TILE
-                kv_rows = pl.min(KV_M_TILE, t_dim - t0)
                 kv_x_chunk_bf16 = pl.slice(x_view, [KV_M_TILE, KV_K_TILE], [t0, d0], valid_shape=[kv_rows, KV_K_TILE])
                 wkv_chunk = wkv[d0 : d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk, init_cond=(db == 0))
+                kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk)
             kv_fp32 = pl.assemble(kv_fp32, kv_acc, [t0, kv_col0], atomic=pl.AtomicType.Add)
 
     # Fused KV RMSNorm + interleaved (CANN A3) RoPE. One spmd task per [KV_RMS_T_TILE, HEAD_DIM]

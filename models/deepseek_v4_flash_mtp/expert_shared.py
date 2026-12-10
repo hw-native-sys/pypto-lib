@@ -82,40 +82,26 @@ def _make_expert_shared(row_tile: int):
                 # Weight reads bypass L2.
                 pl.set_cache_policy(shared_w1, pl.CachePolicy.BYPASS)
                 n0 = nb_idx * MM_INTER_TILE
-                if SH_M_TILE == 16:
-                    gate_acc = pl.create_tensor([SH_M_TILE, MM_INTER_TILE], dtype=pl.INT32)
-                    for k0 in pl.pipeline(0, D, K_TILE, stage=2):
-                        xs_k = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
-                        sw1_k = shared_w1[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
-                        gate_acc = pl.matmul_acc(gate_acc, xs_k, sw1_k, b_trans=True, init_cond=(k0 == 0))
-                else:
-                    xs_first = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, 0], valid_shape=[valid_rows, K_TILE])
-                    weight_first = shared_w1[n0 : n0 + MM_INTER_TILE, 0:K_TILE]
-                    gate_acc = pl.matmul(xs_first, weight_first, b_trans=True, out_dtype=pl.INT32)
-                    for k0 in pl.pipeline(K_TILE, D, K_TILE, stage=2):
-                        xs_k = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
-                        sw1_k = shared_w1[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
-                        gate_acc = pl.matmul_acc(gate_acc, xs_k, sw1_k, b_trans=True)
+                xs_first = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, 0], valid_shape=[valid_rows, K_TILE])
+                weight_first = shared_w1[n0 : n0 + MM_INTER_TILE, 0:K_TILE]
+                gate_acc = pl.matmul(xs_first, weight_first, b_trans=True, out_dtype=pl.INT32)
+                for k0 in pl.pipeline(K_TILE, D, K_TILE, stage=2):
+                    xs_k = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
+                    sw1_k = shared_w1[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
+                    gate_acc = pl.matmul_acc(gate_acc, xs_k, sw1_k, b_trans=True)
                 gate_i32[:, n0 : n0 + MM_INTER_TILE] = gate_acc
 
             # up (w3) cube matmul -> INT32 GM accumulator.
             for nb_idx in pl.spmd(MOE_INTER // MM_INTER_TILE, name_hint="sh_up_mm", allow_early_resolve=True):
                 pl.set_cache_policy(shared_w3, pl.CachePolicy.BYPASS)
                 n0 = nb_idx * MM_INTER_TILE
-                if SH_M_TILE == 16:
-                    up_acc = pl.create_tensor([SH_M_TILE, MM_INTER_TILE], dtype=pl.INT32)
-                    for k0 in pl.pipeline(0, D, K_TILE, stage=2):
-                        xs_k = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
-                        sw3_k = shared_w3[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
-                        up_acc = pl.matmul_acc(up_acc, xs_k, sw3_k, b_trans=True, init_cond=(k0 == 0))
-                else:
-                    xs_first = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, 0], valid_shape=[valid_rows, K_TILE])
-                    weight_first = shared_w3[n0 : n0 + MM_INTER_TILE, 0:K_TILE]
-                    up_acc = pl.matmul(xs_first, weight_first, b_trans=True, out_dtype=pl.INT32)
-                    for k0 in pl.pipeline(K_TILE, D, K_TILE, stage=2):
-                        xs_k = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
-                        sw3_k = shared_w3[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
-                        up_acc = pl.matmul_acc(up_acc, xs_k, sw3_k, b_trans=True)
+                xs_first = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, 0], valid_shape=[valid_rows, K_TILE])
+                weight_first = shared_w3[n0 : n0 + MM_INTER_TILE, 0:K_TILE]
+                up_acc = pl.matmul(xs_first, weight_first, b_trans=True, out_dtype=pl.INT32)
+                for k0 in pl.pipeline(K_TILE, D, K_TILE, stage=2):
+                    xs_k = pl.slice(x_local_i8, [SH_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
+                    sw3_k = shared_w3[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
+                    up_acc = pl.matmul_acc(up_acc, xs_k, sw3_k, b_trans=True)
                 up_i32[:, n0 : n0 + MM_INTER_TILE] = up_acc
 
             # Each AIV block owns two rows across the full intermediate axis (four
@@ -134,7 +120,11 @@ def _make_expert_shared(row_tile: int):
             for row_block in pl.spmd(valid_rows // SH_ROWS_PER_BLOCK, name_hint="sh_gate_up_act_q"):
                 row0 = row_block * SH_ROWS_PER_BLOCK
                 x_scale = pl.slice(x_local_scale_dq, [SH_ROW_PAD, 1], [ts0 + row0, 0], valid_shape=[SH_ROWS_PER_BLOCK, 1])
-                row_amax = pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=INT8_AMAX_EPS)
+                row_amax = pl.set_validshape(
+                    pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=INT8_AMAX_EPS),
+                    1,
+                    SH_ROWS_PER_BLOCK,
+                )
                 for part in pl.pipeline(0, MOE_INTER // ACT_INTER_TILE, stage=1):
                     n0 = part * ACT_INTER_TILE
                     gate_rows_i32 = pl.slice(
@@ -160,14 +150,34 @@ def _make_expert_shared(row_tile: int):
                         up_fp32 = pl.maximum(pl.minimum(up_fp32, SWIGLU_LIMIT), -SWIGLU_LIMIT)
                     sigmoid = pl.recip(pl.add(pl.exp(pl.neg(gate_fp32)), 1.0))
                     gated = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
-                    chunk_amax = pl.reshape(pl.row_max(pl.abs(gated)), [1, SH_ROW_PAD])
+                    chunk_amax = pl.set_validshape(
+                        pl.reshape(pl.row_max(pl.abs(gated)), [1, SH_ROW_PAD]),
+                        1,
+                        SH_ROWS_PER_BLOCK,
+                    )
                     row_amax = pl.maximum(row_amax, chunk_amax)
                     h_tile_fp32[row0 : row0 + SH_ROWS_PER_BLOCK, n0 : n0 + ACT_INTER_TILE] = gated[0:SH_ROWS_PER_BLOCK, :]
 
-                row_scale_q = pl.div(pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=INT8_SCALE_MAX), row_amax)
-                row_scale_q_col = pl.reshape(row_scale_q, [SH_ROW_PAD, 1])
-                row_scale_dq_col = pl.reshape(pl.recip(row_scale_q), [SH_ROW_PAD, 1])
-                row_scale_dq = pl.row_expand(pl.full([SH_ROW_PAD, SH_ROW_PAD], dtype=pl.FP32, value=0.0), row_scale_dq_col)
+                scale_num = pl.set_validshape(
+                    pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=INT8_SCALE_MAX),
+                    1,
+                    SH_ROWS_PER_BLOCK,
+                )
+                row_scale_q = pl.div(scale_num, row_amax)
+                row_scale_q_col = pl.set_validshape(pl.reshape(row_scale_q, [SH_ROW_PAD, 1]), SH_ROWS_PER_BLOCK, 1)
+                row_scale_dq_col = pl.set_validshape(
+                    pl.reshape(pl.recip(row_scale_q), [SH_ROW_PAD, 1]),
+                    SH_ROWS_PER_BLOCK,
+                    1,
+                )
+                row_scale_dq = pl.row_expand(
+                    pl.set_validshape(
+                        pl.full([SH_ROW_PAD, SH_ROW_PAD], dtype=pl.FP32, value=0.0),
+                        SH_ROWS_PER_BLOCK,
+                        SH_ROW_PAD,
+                    ),
+                    row_scale_dq_col,
+                )
                 h_tile_scale_dq[row0 : row0 + SH_ROWS_PER_BLOCK, :] = row_scale_dq[0:SH_ROWS_PER_BLOCK, :]
                 for q_idx in pl.pipeline(0, MOE_INTER // QUANT_TILE, stage=1):
                     k0 = q_idx * QUANT_TILE
