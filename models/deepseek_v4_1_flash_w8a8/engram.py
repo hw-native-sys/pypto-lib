@@ -8,16 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """V4.1 Engram projection, and residual gating."""
 
-from pathlib import Path
-
-
 import math
+from pathlib import Path
 
 import pypto.language as pl
 import torch
 
-from config import FLASH as M
-from config import T_DYN
+from config import T_DYN, FLASH as M
 from gemm import PREFILL_BF16_K_SUBTILE
 from quant import unpack_bf16_nz
 
@@ -27,6 +24,8 @@ D = M.hidden_size
 HC_MULT = M.hc_mult
 N_HASH_COLS = (M.engram_max_ngram_size - 1) * M.engram_n_heads  # 24
 HEAD_DIM = M.engram_head_dim  # 256
+DICT_ROWS_PER_TOKEN = 2
+ENGRAM_LAYERS = len(M.engram_layer_ids)
 ENGRAM_K = N_HASH_COLS * HEAD_DIM  # 6144 flattened lookup width
 KV_OUT = (HC_MULT + 1) * D  # 5 * 5120 = 25600
 CLAMP = 1e-6
@@ -46,6 +45,35 @@ D_TILE = 512
 ROT_TILE = 32
 ROT_M_TILE = 64
 ROT_WORKER_TILE = 24
+
+
+@pl.jit.inline(auto_scope=False)
+def restore_wave(
+    table: pl.Tensor,
+    inverse: pl.Tensor,
+    lookup: pl.Tensor,
+):
+    """Restore both Engram layers into the resident projection input, including zero padding."""
+    encoded = pl.read(inverse, [0])
+    if encoded > 0:
+        count = encoded - 1
+        capacity = pl.tensor.dim(lookup, 1)
+        flat = pl.reshape(lookup, [ENGRAM_LAYERS * capacity * N_HASH_COLS, HEAD_DIM])
+        workers = pl.min(ENGRAM_LAYERS * capacity, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prefill_engram_restore"):
+            worker = pl.tile.get_block_idx()
+            for block in pl.range(worker, ENGRAM_LAYERS * capacity, workers):
+                token = block % capacity
+                if token < count:
+                    start = ((block // capacity) * count + token) * N_HASH_COLS + 1
+                    for head in pl.range(N_HASH_COLS):
+                        row = pl.read(inverse, [start + head])
+                        value = pl.load(table, [row, 0], [1, HEAD_DIM])
+                        pl.store(value, [block * N_HASH_COLS + head, 0], flat)
+                else:
+                    zeros = pl.tile.full([N_HASH_COLS, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                    pl.store(zeros, [block * N_HASH_COLS, 0], flat)
+    return lookup
 
 
 @pl.jit.inline
@@ -324,6 +352,78 @@ def l2_prefill_engram(
     return output
 
 
+def engram_token_windows(tokens: torch.Tensor, preceding: torch.Tensor, pad_id: int) -> torch.Tensor:
+    """Build current-token-first n-grams for one chunk from compressed token IDs."""
+    if tokens.ndim != 1 or preceding.ndim != 1:
+        raise ValueError("Engram inputs must be one-dimensional compressed token IDs")
+    if tokens.dtype != torch.int64 or preceding.dtype != torch.int64:
+        raise ValueError("Compressed token IDs must be int64")
+    depth = M.engram_max_ngram_size
+    if not tokens.numel():
+        return tokens.new_empty((0, depth))
+    tail = preceding[-(depth - 1):]
+    padding = tokens.new_full((depth - 1 - tail.numel(),), pad_id)
+    sequence = torch.cat((padding, tail, tokens))
+    return sequence.unfold(0, depth, 1).flip((-1,))
+
+
+def engram_hash_rows(recent: torch.Tensor, multipliers: torch.Tensor, primes: torch.Tensor) -> torch.Tensor:
+    """Map current-first compressed n-grams to per-layer embedding row IDs."""
+    depth, layers = M.engram_max_ngram_size, ENGRAM_LAYERS
+    if recent.ndim != 2 or recent.shape[1] != depth:
+        raise ValueError("Provide one complete n-gram window per token")
+    if multipliers.shape != (layers, depth) or primes.shape != (layers, N_HASH_COLS):
+        raise ValueError("Invalid per-layer Engram multiplier or prime dimensions")
+    if any(t.dtype != torch.int64 for t in (recent, multipliers, primes)):
+        raise ValueError("Engram hash arithmetic requires int64 inputs")
+    products = recent[None, :, :] * multipliers[:, None, :]
+    rolling = products[..., 0]
+    parts = []
+    for shift in range(1, depth):
+        rolling = torch.bitwise_xor(rolling, products[..., shift])
+        start = (shift - 1) * M.engram_n_heads
+        parts.append(rolling[..., None] % primes[:, None, start:start + M.engram_n_heads])
+    return torch.cat(parts, dim=-1) + (primes.cumsum(-1) - primes)[:, None, :]
+
+
+def dequantize_engram_rows(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Decode selected INT8 table rows with one FP32 scale per group of 32."""
+    if codes.ndim != 2 or codes.shape[1] != HEAD_DIM or codes.dtype != torch.int8:
+        raise ValueError("Expected INT8 Engram rows with the configured head width")
+    if scales.shape != (codes.shape[0], HEAD_DIM // 32) or scales.dtype != torch.float32:
+        raise ValueError("Expected FP32 scales for every group of 32 Engram elements")
+    return (codes.unflatten(-1, (-1, 32)) * scales.unsqueeze(-1)).bfloat16().flatten(1)
+
+
+def prepare_engram_wave(hashes, capacity, read_rows):
+    """Pack layer/token/head hashes. read_rows(layer_id, row_ids) supplies BF16 embeddings."""
+    if capacity <= 0 or hashes.ndim != 3 or hashes.shape[0] != ENGRAM_LAYERS or hashes.shape[2] != N_HASH_COLS:
+        raise ValueError("Expect Engram hashes with shape [layers, active tokens, hash heads]")
+    count = hashes.shape[1]
+    if count > capacity:
+        raise ValueError("Active Engram rows exceed the Prefill capacity")
+    if not count:
+        return {"engram_inverse": torch.ones(1, dtype=torch.int32)}
+    limit = capacity * DICT_ROWS_PER_TOKEN
+    if hashes.numel() <= limit or torch.unique(hashes[0, :, 0]).numel() * 2 <= count:
+        unique, inverse, size = [], [], 0
+        for layer_ids in hashes:
+            rows, indices = torch.unique(layer_ids.flatten(), sorted=True, return_inverse=True)
+            if size + rows.numel() > limit:
+                break
+            unique.append(rows)
+            inverse.append(indices.int() + size)
+            size += rows.numel()
+        else:
+            table = torch.cat([read_rows(layer, rows) for layer, rows in zip(M.engram_layer_ids, unique, strict=True)])
+            header = torch.tensor([count + 1], dtype=torch.int32)
+            return {"engram_unique": table, "engram_inverse": torch.cat([header, *inverse])}
+    lookup = torch.zeros((ENGRAM_LAYERS, capacity, ENGRAM_K), dtype=torch.bfloat16)
+    for slot, layer in enumerate(M.engram_layer_ids):
+        lookup[slot, :count] = read_rows(layer, hashes[slot].flatten()).reshape(count, ENGRAM_K)
+    return {"engram_lookup": lookup, "engram_inverse": torch.zeros(1, dtype=torch.int32)}
+
+
 def golden_engram(tensors, *, packed_weight=False):
     """Project real host rows, unrotate queries and gate the rotated value residual."""
     source = tensors["source"].float()
@@ -354,6 +454,54 @@ def validate_rotation(
     return output
 
 
+WAVE_ROWS = 16
+
+
+@pl.jit
+def _validate_restore_wave(
+    table: pl.Tensor[[WAVE_ROWS * DICT_ROWS_PER_TOKEN, HEAD_DIM], pl.BF16],
+    inverse: pl.Tensor[[1 + ENGRAM_LAYERS * WAVE_ROWS * N_HASH_COLS], pl.INT32],
+    lookup: pl.InOut[pl.Tensor[[ENGRAM_LAYERS, WAVE_ROWS, ENGRAM_K], pl.BF16]],
+):
+    return restore_wave(table, inverse, lookup)
+
+
+def validate_restore_wave(config, compile_only):
+    from golden import TensorSpec, run
+
+    def read_rows(layer, ids):
+        return (3 * ids[:, None] + layer + torch.arange(HEAD_DIM)).bfloat16()
+
+    for mode, count in (("compact", 11), ("dense", 11), ("empty", 0)):
+        hashes = torch.arange(ENGRAM_LAYERS * count * N_HASH_COLS).reshape(ENGRAM_LAYERS, count, N_HASH_COLS)
+        if mode == "compact":
+            hashes %= 4
+        wave = prepare_engram_wave(hashes, WAVE_ROWS, read_rows)
+        expected = torch.zeros(ENGRAM_LAYERS, WAVE_ROWS, ENGRAM_K, dtype=torch.bfloat16)
+        for slot, layer in enumerate(M.engram_layer_ids):
+            expected[slot, :count] = read_rows(layer, hashes[slot].flatten()).reshape(count, ENGRAM_K)
+        table = torch.zeros(WAVE_ROWS * DICT_ROWS_PER_TOKEN, HEAD_DIM, dtype=torch.bfloat16)
+        if "engram_unique" in wave:
+            table[:len(wave["engram_unique"])] = wave["engram_unique"]
+        inverse = torch.zeros(1 + ENGRAM_LAYERS * WAVE_ROWS * N_HASH_COLS, dtype=torch.int32)
+        indices = wave["engram_inverse"]
+        inverse[:len(indices)] = indices
+        if indices[0].item() != (0 if mode == "dense" else count + 1):
+            raise ValueError(f"Unexpected {mode} wave marker")
+        lookup = wave.get("engram_lookup", torch.full_like(expected, -43))
+        specs = [TensorSpec(name, list(value.shape), value.dtype, init_value=value)
+                 for name, value in (("table", table), ("inverse", inverse), ("lookup", lookup))]
+
+        def golden_wave(tensors):
+            tensors["lookup"].copy_(expected)
+
+        result = run(_validate_restore_wave, specs, golden_fn=golden_wave, config=config, compile_only=compile_only,
+                     rtol=0, atol=0)
+        if not result.passed:
+            raise RuntimeError(result.error)
+        yield dict(case=mode, passed=True, work_dir=str(result.work_dir))
+
+
 if __name__ == "__main__":
     import argparse
     import json
@@ -368,7 +516,7 @@ if __name__ == "__main__":
     parser.add_argument("--sim", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--compile-only", action="store_true")
-    parser.add_argument("--mode", choices=["rotation", "full", "all"], default="all")
+    parser.add_argument("--mode", choices=["wave", "rotation", "full", "all"], default="all")
     parser.add_argument("--tokens", type=int, choices=[1, 2, 33, 8192], default=33)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -384,7 +532,7 @@ if __name__ == "__main__":
         reference = torch.einsum("thbi,boi->thbo", value, tensors["rotation"].double())
         tensors["output"].copy_(reference.reshape(16, HC_MULT, D))
 
-    records = []
+    records = list(validate_restore_wave(config, args.compile_only)) if args.mode in ("wave", "all") else []
     if args.mode in ("rotation", "all"):
         source = torch.randn(16, HC_MULT, D, generator=generator)
         specs = [

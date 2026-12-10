@@ -702,11 +702,26 @@ def _prefill_index_scores(
     with pl.spmd(8, name_hint="prefill_index_cache_decode", deps=[ready]) as decoded_tid:
         decode_worker = pl.tile.get_block_idx()
         decode_lut = fp4_e4m3_lut()
-        active_cache_rows = cache_rows
+        request_count = pl.tensor.dim(block_table, 0)
         if required_mode != 0:
             if pl.read(route, [0]) != required_mode:
-                active_cache_rows = pl.cast(0, pl.INDEX)
-        for decode_row in pl.range(decode_worker * 64, active_cache_rows, 8 * 64):
+                request_count = pl.cast(0, pl.INDEX)
+        first_page = cache_pages
+        end_page = pl.cast(0, pl.INDEX)
+        for decode_request in pl.range(request_count):
+            decode_visible = pl.cast(0, pl.INDEX)
+            for decode_token in pl.range(num_tokens):
+                if pl.read(request_ids, [decode_token]) == decode_request:
+                    decode_visible = pl.max(decode_visible, pl.cast(pl.read(lengths, [decode_token]), pl.INDEX))
+            columns = pl.min(pl.tensor.dim(block_table, 1), (decode_visible + page_rows - 1) // page_rows)
+            for column in pl.range(columns):
+                decode_page = pl.read(block_table, [decode_request, column])
+                if decode_page >= 0 and decode_page < cache_pages:
+                    first_page = pl.min(first_page, pl.cast(decode_page, pl.INDEX))
+                    end_page = pl.max(end_page, pl.cast(decode_page, pl.INDEX) + 1)
+        # Keep physical addressing, including shared and fragmented pages.
+        first_row = first_page * page_rows // 64 * 64
+        for decode_row in pl.range(first_row + decode_worker * 64, end_page * page_rows, 8 * 64):
             decode_packed = pl.load(packed_flat, [decode_row, 0], [64, INDEX_DIM // 2])
             decode_signed = pl.reinterpret_view(decode_packed, pl.INT8)
             decode_bytes = pl.ands(pl.cast(decode_signed, pl.INT16), 255)

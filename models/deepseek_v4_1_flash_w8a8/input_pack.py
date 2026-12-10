@@ -9,18 +9,14 @@
 """Token-embedding lookup, HC input packing and cache lengths for DeepSeek-V4.1 Flash."""
 
 
-
 import pypto.language as pl
 
-from config import FLASH as M
-from config import T_DYN
+from config import T_DYN, FLASH as M
 
 
 # model config
 D = M.hidden_size
 HC_MULT = M.hc_mult
-
-
 TOKEN_DYN = T_DYN
 VOCAB_DYN = pl.dynamic("PACK_X_HC_VOCAB_DYN")
 SOURCE_ROWS = pl.dynamic("PACK_SOURCE_ROWS")
@@ -43,13 +39,17 @@ def prepare_compressed_lens(
     rows = pl.tensor.dim(position_ids, 0)
     positions_row = pl.reshape(position_ids, [1, rows])
     lengths_row = pl.reshape(lengths, [1, rows])
-    for row in pl.parallel(0, rows, LENGTH_TILE):
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="prepare_compressed_lens"):
-            active = pl.min(LENGTH_TILE, rows - row)
-            positions = pl.load(positions_row, [0, row], [1, LENGTH_TILE], valid_shape=[1, active])
-            visible = pl.add(positions, 1)
-            compressed = pl.shrs(visible, compression_shift)
-            pl.store(compressed, [0, row], lengths_row)
+    tiles = (rows + LENGTH_TILE - 1) // LENGTH_TILE
+    if tiles > 0:
+        # Publish a single producer for the length tensor consumed by the Indexer.
+        workers = pl.min(tiles, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prepare_compressed_lens"):
+            for tile in pl.range(pl.tile.get_block_idx(), tiles, workers):
+                row = tile * LENGTH_TILE
+                active = pl.min(LENGTH_TILE, rows - row)
+                positions = pl.load(positions_row, [0, row], [1, LENGTH_TILE], valid_shape=[1, active])
+                compressed = pl.shrs(pl.add(positions, 1), compression_shift)
+                pl.store(compressed, [0, row], lengths_row)
     return lengths
 
 

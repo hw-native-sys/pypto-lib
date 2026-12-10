@@ -14,37 +14,34 @@ import argparse
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from sparse_attention import reuse_prefill_kv
-import config as C
-
-from config import (
-    FLASH as M, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, WINDOW_CACHE_GROUP, TP_SIZE, PREFILL_MAX_TOKENS,
-    STATE_CAPACITY,
-)
-from config import (
-    QA_KV_DTYPE, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, B_DYN, INDEX_POOL_BLOCKS_DYN, Q_START_DYN,
-    STATE_BLOCKS_DYN, ROUTE_T_DYN,
-)
-
-from hc import hc_post
-from hc import hc_head, hc_pre, hc_pre_prefill, zero_bf16_padding
-from input_pack import HIDDEN_TILE, gather_rows, pack_x_hc, prepare_compressed_lens
-from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
-from engram import ENGRAM_K, KV_OUT, prefill_engram_from_rows
-from lm_head import GROUP_LOGIT_ROWS, prefill_final_output
-from moe import moe_sublayer, prefill_ffn_restore
-from moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals
-from moe import prepare_prefill_routes
 from compressor import STATE_WIDTH
+from config import (
+    B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
+    ORI_BLOCKS_DYN, PREFILL_MAX_TOKENS, Q_START_DYN, QA_KV_DTYPE, ROUTE_T_DYN, ROUTED_DOWN_K, ROUTED_DOWN_N,
+    ROUTED_LAYOUT, ROUTED_UP_K, ROUTED_UP_N, STATE_BLOCKS_DYN, STATE_CAPACITY, T_DYN, TP_SIZE, WINDOW_CACHE_GROUP,
+    FLASH as M,
+)
+import config as C
+from dspark_context import TAP_ROWS_DYN, TAP_WIDTH, capture_tap
+from engram import (
+    DICT_ROWS_PER_TOKEN, ENGRAM_K, KV_OUT, HEAD_DIM as ENGRAM_WIDTH, N_HASH_COLS as ENGRAM_HEADS,
+    prefill_engram_from_rows, restore_wave,
+)
+from hc import hc_head, hc_post, hc_pre_prefill, zero_bf16_padding
+from input_pack import HIDDEN_TILE, gather_rows, pack_x_hc, prepare_compressed_lens
+from lm_head import GROUP_LOGIT_ROWS, prefill_final_output
+from moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore, prepare_prefill_routes
+from o_proj import ATTN_PARTIAL_WIDTH, prefill_tp_output_all_reduce, retire_prefill_signals
 from prefill_c1a_full import prefill_publish_decoder
-from prefill_swa import prefill_swa_attention
-from o_proj import retire_prefill_signals, prefill_tp_output_all_reduce
+from prefill_c1a_reindex import prefill_c1a_reindex_attention
+from prefill_c1a_reuse import prefill_c1a_reuse_attention
 from prefill_c2a_full import prefill_c2a_full_attention
 from prefill_c2a_reuse import prefill_c2a_reuse_attention
-from prefill_c1a_reindex import prefill_c1a_reindex_attention
 from prefill_indexer import published_pool_covers_history
-from prefill_c1a_reuse import prefill_c1a_reuse_attention
+from prefill_swa import prefill_swa_attention
+from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
 from rmsnorm import prefill_rms_norm
+from sparse_attention import prefill_directory_storage, reuse_prefill_kv
 
 CAPACITY = C.PREFILL_MAX_TOKENS
 MOE_TOKENS = 2048
@@ -54,6 +51,7 @@ HC_MULT = M.hc_mult
 VOCAB = M.vocab_size
 VOCAB_PER_TP = VOCAB // C.TP_SIZE
 PAGES = pl.dynamic("V41_PREFILL_HISTORY_PAGES")
+WINDOW_PAGES = pl.dynamic("V41_PREFILL_WINDOW_PAGES")
 C2A_TABLE_DYN = pl.dynamic("V41_PREFILL_C2A_TABLE")
 C1A_TABLE_DYN = pl.dynamic("V41_PREFILL_C1A_TABLE")
 LOCAL_EXPERTS = C.N_LOCAL_EXPERTS
@@ -94,6 +92,24 @@ def _hidden_slot(
     if stage_layer >= 20 and first_layer <= 20:
         slot = 2 - boundary % 2
     return slot * capacity
+
+
+@pl.jit.inline
+def _capture_layer_tap(hidden: pl.Tensor, rows: pl.Tensor, target: pl.Tensor, layer: pl.Scalar[pl.INDEX]):
+    if layer >= 37 and layer <= 39:
+        capture_tap(hidden, rows, target, layer - 37)
+    return target
+
+
+@pl.jit
+def _validate_layer_taps(
+    hidden: pl.Tensor[[3, 4, HC_MULT, D], pl.FP32],
+    rows: pl.Tensor[[2], pl.INT32],
+    target: pl.InOut[pl.Tensor[[2, TAP_WIDTH], pl.BF16]],
+):
+    for slot in pl.range(3):
+        _capture_layer_tap(hidden[slot], rows, target, slot + 37)
+    return target
 
 
 @pl.jit
@@ -156,6 +172,9 @@ def _shared_prefill_prefix(starts: pl.Tensor[[Q_START_DYN], pl.INT32], logical_r
     return prefix
 
 
+PACKED_ATTN_ROWS = pl.dynamic("V41_PACKED_ATTN_ROWS")
+
+
 @pl.jit.inline(auto_scope=False)
 def prefill_attention(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -177,16 +196,12 @@ def prefill_attention(
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM], pl.UINT8],
     window_cache_scale: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM // WINDOW_CACHE_GROUP], pl.BF16],
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, HEAD_DIM // 2], pl.UINT8],
-    compressed_cache_scale: pl.Tensor[
-        [CMP_BLOCKS_DYN, 128, 1, HEAD_DIM // COMPRESSED_CACHE_GROUP], pl.BF16
-    ],
+    compressed_cache_scale: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, HEAD_DIM // COMPRESSED_CACHE_GROUP], pl.BF16],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     c2a_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     c1a_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // 2], pl.UINT8],
-    index_cache_scale: pl.Tensor[
-        [INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.UINT8
-    ],
+    index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.UINT8],
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
     c1a_index_block_table: pl.Tensor[[B_DYN, C1A_TABLE_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
@@ -207,19 +222,21 @@ def prefill_attention(
     pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    output: pl.Tensor[[T_DYN, D], pl.BF16],
+    output: pl.Tensor[[PACKED_ATTN_ROWS, D], pl.BF16],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
     mode: pl.Scalar[pl.INT32],
     shared_prefix: pl.Scalar[pl.INT32],
+    page_storage: pl.Tensor,
+    refresh_pages: pl.Scalar[pl.INT32],
 ):
     if mode == 0:
         tokens = pl.tensor.dim(x, 0)
-        partial = pl.create_tensor([tokens, D], dtype=pl.BF16)
+        partial = pl.create_tensor([tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         prefill_swa_attention(
             x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, output_arrived, partial, num_tokens, attention_epoch,
         )
@@ -228,35 +245,87 @@ def prefill_attention(
         )
     elif mode == 1:
         attention_tokens = pl.tensor.dim(x, 0)
-        attention_partial = pl.create_tensor([attention_tokens, D], dtype=pl.BF16)
+        attention_partial = pl.create_tensor([attention_tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         prefill_c2a_full_attention(
             x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, token_to_req_indices, c2a_compressed_lens, index_cache, index_cache_scale, c2a_index_block_table, position_ids, compressed_rope_cos, compressed_rope_sin, compressor_wkv, compressor_wgate, query_start_loc, state_block_table, state_cache, compressor_norm_weight, c2a_compressed_slots, index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_arrived, attention_partial, num_tokens, attention_epoch, shared_prefix=shared_prefix,
+            page_storage=page_storage, refresh_pages=refresh_pages,
         )
         prefill_tp_output_all_reduce(
             attention_partial, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, owner_rows=False,
         )
     elif mode == 2:
         attention_tokens = pl.tensor.dim(x, 0)
-        attention_partial = pl.create_tensor([attention_tokens, D], dtype=pl.BF16)
+        attention_partial = pl.create_tensor([attention_tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         prefill_c2a_reuse_attention(
             x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, topk_indices, output_arrived, attention_partial, num_tokens, attention_epoch, shared_prefix=shared_prefix,
+            page_storage=page_storage, refresh_pages=refresh_pages,
         )
         prefill_tp_output_all_reduce(
             attention_partial, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, owner_rows=False,
         )
-    elif mode == 3:
+    elif mode == 3 or mode == 4:
         prefill_c1a_reindex_attention(
-            x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, index_cache, index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, use_candidates=False, scatter_output=False, shared_prefix=shared_prefix,
-        )
-    elif mode == 4:
-        prefill_c1a_reindex_attention(
-            x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, index_cache, index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, scatter_output=False, use_candidates=True, shared_prefix=shared_prefix,
+            x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, index_cache, index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts, index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, use_candidates=(mode == 4), scatter_output=False, shared_prefix=shared_prefix,
+            page_storage=page_storage, refresh_pages=refresh_pages,
         )
     elif mode == 5:
         prefill_c1a_reuse_attention(
             x, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink, wo_a, wo_b, rope_cos, rope_sin, window_slots, window_indices, window_cache, window_cache_scale, compressed_cache, compressed_cache_scale, topk_indices, output_window, output_arrived, output, group_base, tp_rank, num_tokens, attention_epoch, scatter_output=False, shared_prefix=shared_prefix,
+            page_storage=page_storage, refresh_pages=refresh_pages,
         )
     return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _mhc_rows(
+    active: pl.Scalar[pl.INT32],
+    capacity: pl.Scalar[pl.INDEX],
+):
+    # Include a padding row for the empty MoE round's coefficient template.
+    # Keep tile stores aligned even when a packed request ends mid-tile.
+    return pl.min(capacity, ((active + 16) // 16) * 16)
+
+
+@pl.jit.inline(auto_scope=False)
+def _packed_hc_pre(
+    hidden: pl.Tensor,
+    incoming: pl.Tensor,
+    fn: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    collapsed: pl.Tensor,
+    next_mix: pl.Tensor,
+    post: pl.Tensor,
+    residual: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX],
+    deps: pl.Array[1, pl.TASK_ID],
+):
+    return hc_pre_prefill(
+        pl.slice(hidden, [rows, HC_MULT, D], [0, 0, 0]),
+        pl.slice(incoming, [rows, HC_MULT], [0, 0]), fn, scale, base,
+        pl.slice(collapsed, [rows, D], [0, 0]),
+        pl.slice(next_mix, [rows, HC_MULT], [0, 0]),
+        pl.slice(post, [rows, HC_MULT], [0, 0]),
+        pl.slice(residual, [rows, HC_MULT, HC_MULT], [0, 0, 0]), deps,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def _fill_packed_mix_tail(
+    mix: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX],
+    ready: pl.Scalar[pl.TASK_ID],
+):
+    capacity = pl.tensor.dim(mix, 0)
+    if rows < capacity:
+        blocks = (capacity - rows) // 16
+        workers = pl.min(blocks, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prefill_mix_padding", deps=[ready]):
+            worker = pl.tile.get_block_idx()
+            seed = pl.load(mix, [rows - 1, 0], [1, 8], valid_shape=[1, HC_MULT])
+            tile = pl.col_expand(pl.tile.create([16, 8], dtype=pl.FP32), pl.set_validshape(seed, 1, 8))
+            for block in pl.range(worker, blocks, workers):
+                pl.store(pl.set_validshape(tile, 16, HC_MULT), [rows + block * 16, 0], mix)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -296,19 +365,19 @@ def _prefill_moe(
     norm_weight: pl.Tensor[[D], pl.BF16],
     gate_weight: pl.Tensor[[N_EXPERTS, D], pl.FP32],
     correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w1: pl.Tensor[[LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w1_scale: pl.Tensor[
         [LOCAL_EXPERTS * (1), MOE_INTER],
         pl.FP32,
         pl.ND,
     ],
-    routed_w2: pl.Tensor[[LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
+    routed_w2: pl.Tensor[[LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT],
     routed_w2_scale: pl.Tensor[
         [LOCAL_EXPERTS * (1), D],
         pl.FP32,
         pl.ND,
     ],
-    routed_w3: pl.Tensor[[LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w3: pl.Tensor[[LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w3_scale: pl.Tensor[
         [LOCAL_EXPERTS * (1), MOE_INTER],
         pl.FP32,
@@ -353,6 +422,7 @@ def _prefill_moe(
     gate_weights: pl.Tensor[[LOCAL_MOE_ROWS, TOPK], pl.FP32],
     reuse_ready: pl.Scalar[pl.TASK_ID],
     num_tokens: pl.Scalar[pl.INT32],
+    padding_limit: pl.Scalar[pl.INDEX],
     ep_rank: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
     ffn_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
@@ -364,17 +434,19 @@ def _prefill_moe(
     # The previous layer's final MoE round fences reuse of the shared mHC rows.
     completion = pl.array.create(1, pl.TASK_ID)
     completion[0] = reuse_ready
-    hc_pre_prefill(
+    work_rows = _mhc_rows(num_tokens, capacity)
+    mix_ready = _packed_hc_pre(
         x_hc, pre_mix, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
-        ffn_input_rows, next_pre_mix, ffn_post_rows, ffn_residual_rows, completion,
+        ffn_input_rows, next_pre_mix, ffn_post_rows, ffn_residual_rows, work_rows, completion,
     )
+    _fill_packed_mix_tail(next_pre_mix, work_rows, mix_ready)
     round_tokens = MOE_TOKENS * TP_SIZE
     rounds = (CAPACITY + round_tokens - 1) // round_tokens
     with pl.scope():
         prepare_prefill_routes(
             ffn_input_rows, norm_weight, gate_weight, correction_bias,
             gate_inputs, owner_payload, owner_scales, gate_indices, gate_weights,
-            num_tokens, ep_rank % TP_SIZE, LOCAL_MOE_ROWS,
+            num_tokens, ep_rank % TP_SIZE, LOCAL_MOE_ROWS, local_experts=LOCAL_EXPERTS, top_k=TOPK,
         )
     for round_id in pl.range(rounds):
         with pl.scope():
@@ -384,14 +456,17 @@ def _prefill_moe(
             # EP handles remote routes even for an empty source. The TP completion
             # anchor needs one addressable row; all other local rows follow active.
             rows = pl.max(1, active)
-            round_hidden = pl.slice(x_hc, [rows, HC_MULT, D], [begin, 0, 0])
-            round_pre = pl.slice(pre_mix, [rows, HC_MULT], [begin, 0])
+            # Empty EP sources still rendezvous. Supply the initialized padding
+            # row to their one-row post, keeping destinations and epochs intact.
+            source_begin = pl.min(begin, work_rows - 1)
+            round_hidden = pl.slice(x_hc, [rows, HC_MULT, D], [source_begin, 0, 0])
+            round_pre = pl.slice(pre_mix, [rows, HC_MULT], [source_begin, 0])
             round_output = pl.slice(x_next, [rows, HC_MULT, D], [begin, 0, 0])
             round_next = pl.slice(next_pre_mix, [rows, HC_MULT], [begin, 0])
             round_mixed = pl.slice(slab_mixed, [rows, D], [0, 0])
-            post = pl.slice(ffn_post_rows, [rows, HC_MULT], [begin, 0])
-            residual = pl.slice(ffn_residual_rows, [rows, HC_MULT, HC_MULT], [begin, 0, 0])
-            ffn_input = pl.slice(ffn_input_rows, [rows, D], [begin, 0])
+            post = pl.slice(ffn_post_rows, [rows, HC_MULT], [source_begin, 0])
+            residual = pl.slice(ffn_residual_rows, [rows, HC_MULT, HC_MULT], [source_begin, 0, 0])
+            ffn_input = pl.slice(ffn_input_rows, [rows, D], [source_begin, 0])
             owned = pl.create_tensor([rows, D], dtype=pl.BF16)
             epoch = (moe_epoch - 1) * rounds + round_id + 1
             route_offset = round_id * MOE_TOKENS
@@ -409,27 +484,42 @@ def _prefill_moe(
                 recv_meta, recv_x, recv_weights, arrived, data_arrived,
                 routed_output, combine_arrived, ffn_input, owned, round_next, post, residual,
                 local_gate_inputs, local_gate_indices, local_gate_weights,
-                active, ep_rank, ep_rank % TP_SIZE, epoch, completion, True, True, MOE_TOKENS,
-                local_payload, local_scales, pl.const(0, pl.INDEX),
+                active, ep_rank, ep_rank % TP_SIZE, epoch, completion, completion, True, True, MOE_TOKENS,
+                local_payload, local_scales, pl.const(0, pl.INDEX), False, False, pl.const(0, pl.INDEX),
+                local_experts=LOCAL_EXPERTS, top_k=TOPK,
             )
-            with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_counts"):
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_counts") as counts_ready:
                 for counter in pl.range(3):
                     value = pl.read(round_counts, [counter])
                     pl.write(statistics, [round_id, counter], value)
-            prefill_ffn_restore(
-                round_hidden, owned, post, residual, ffn_window, ffn_arrived,
-                round_mixed, round_output, ep_rank // TP_SIZE * TP_SIZE, ep_rank % TP_SIZE, active, epoch,
-                prefill=True,
-            )
+            if TP_SIZE == 1:
+                # All rows already belong to this rank. Fence EP release before
+                # consuming combine output or advancing an empty slab.
+                if active > 0:
+                    post_deps = pl.array.create(2, pl.TASK_ID)
+                    post_deps[0] = counts_ready
+                    hc_post(owned_result, round_hidden, post, residual, round_output, post_deps, True)
+                else:
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_empty_post", deps=[counts_ready]):
+                        pl.write(round_output, [0, 0, 0], 0.0)
+            else:
+                prefill_ffn_restore(
+                    round_hidden, owned, post, residual, ffn_window, ffn_arrived,
+                    round_mixed, round_output, ep_rank // TP_SIZE * TP_SIZE, ep_rank % TP_SIZE, active, epoch,
+                    prefill=True, local_b4=False,
+                )
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_round_complete") as completed:
                 hidden_anchor = pl.read(round_output, [0, 0, 0])
                 pl.write(round_output, [0, 0, 0], hidden_anchor)
                 pre_anchor = pl.read(round_next, [0, 0])
                 pl.write(round_next, [0, 0], pre_anchor)
             completion[0] = completed
-            if active < physical_rows:
+            # Other ranks may send work even when this slab owns no tokens.
+            # Limit only local scratch initialization, after the TP/EP fence.
+            visible_rows = pl.min(physical_rows, padding_limit - begin)
+            if active < visible_rows:
                 completion[0] = _pad_moe_round_output(
-                    output_flat, next_pre_mix, begin, physical_rows, active, completed,
+                    output_flat, next_pre_mix, begin, visible_rows, active, completed,
                 )
     return completion[0]
 
@@ -437,7 +527,9 @@ def _prefill_moe(
 @pl.jit(auto_scope=False)
 def l2_prefill_fwd(
     embedding: pl.Tensor[[CAPACITY, D], pl.BF16],
-    engram_lookup: pl.Tensor[[2, CAPACITY, ENGRAM_K], pl.BF16],
+    engram_lookup: pl.InOut[pl.Tensor[[2, CAPACITY, ENGRAM_K], pl.BF16]],
+    engram_unique: pl.Tensor[[CAPACITY * DICT_ROWS_PER_TOKEN, ENGRAM_WIDTH], pl.BF16],
+    engram_inverse: pl.Tensor[[1 + 2 * CAPACITY * ENGRAM_HEADS], pl.INT32],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT], pl.BF16, pl.NZ],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
     engram_rotation: pl.Tensor[[D // 32, 32, 32], pl.FP32],
@@ -474,11 +566,11 @@ def l2_prefill_fwd(
     ffn_norm_weight: pl.Tensor[[N_LAYERS * D], pl.BF16],
     gate_weight: pl.Tensor[[N_LAYERS * N_EXPERTS, D], pl.FP32],
     correction_bias: pl.Tensor[[N_LAYERS * N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w1: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w1_scale: pl.Tensor[[N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
-    routed_w2: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
+    routed_w2: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT],
     routed_w2_scale: pl.Tensor[[N_LAYERS * (LOCAL_EXPERTS * (1)), D], pl.FP32],
-    routed_w3: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w3: pl.Tensor[[N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w3_scale: pl.Tensor[[N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
     shared_w13: pl.Tensor[[N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
     shared_w1_scale: pl.Tensor[[N_LAYERS * (1), MOE_INTER], pl.FP32],
@@ -508,8 +600,8 @@ def l2_prefill_fwd(
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
     c1a_index_block_table: pl.Tensor[[B_DYN, C1A_TABLE_DYN], pl.INT32],
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[40, PAGES, 128, 1, 512], pl.UINT8]],
-    window_scales: pl.InOut[pl.Tensor[[40, PAGES, 128, 1, 16], pl.BF16]],
+    window_cache: pl.InOut[pl.Tensor[[40, WINDOW_PAGES, 128, 1, 512], pl.UINT8]],
+    window_scales: pl.InOut[pl.Tensor[[40, WINDOW_PAGES, 128, 1, 16], pl.BF16]],
     compressed_cache: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 256], pl.UINT8]],
     compressed_scales: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 32], pl.BF16]],
     index_cache: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 64], pl.UINT8]],
@@ -530,7 +622,7 @@ def l2_prefill_fwd(
     data_arrived: pld.DistributedTensor[[RANKS, LOCAL_EXPERTS, 128], pl.INT32],
     routed_output: pld.DistributedTensor[[MOE_TOKENS * TOPK, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[RANKS, LOCAL_EXPERTS, 128], pl.INT32],
-    attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
+    attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], pl.BF16],
     attention_arrived: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
     head_hidden: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
@@ -540,8 +632,11 @@ def l2_prefill_fwd(
     ffn_arrived: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
     sample_dp_mask: pl.Scalar[pl.INT32],
+    tap_row_indices: pl.Tensor[[TAP_ROWS_DYN], pl.INT32],
+    target_hidden: pl.InOut[pl.Tensor[[TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
 ):
     """Run both CED stages and retire communication signals after the decoder."""
+    window_cache.bind_dynamic(1, WINDOW_PAGES)
     compressed_cache.bind_dynamic(1, PAGES)
     pool_block_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
     state_cache.bind_dynamic(1, STATE_BLOCKS_DYN)
@@ -558,10 +653,14 @@ def l2_prefill_fwd(
     compressed_cos = pl.create_tensor([CAPACITY, 32], dtype=pl.FP32)
     compressed_sin = pl.create_tensor([CAPACITY, 32], dtype=pl.FP32)
     encoder_count = pl.read(counts, [0])
+    restore_wave(engram_unique, engram_inverse, engram_lookup)
     decoder_count = pl.read(counts, [1])
     logical_cache_rows = (pl.tensor.dim(c1a_index_block_table, 1) + 1) * 2 * 128
     encoder_shared = _shared_prefill_prefix(query_start_loc[0], logical_cache_rows)
     decoder_shared = _shared_prefill_prefix(query_start_loc[1], logical_cache_rows)
+    # The directory belongs to this dispatch. The two stages use it in sequence.
+    page_storage = prefill_directory_storage(pl.max(encoder_count, decoder_count),
+                                             pl.tensor.dim(window_cache, 1), pl.tensor.dim(compressed_cache, 1))
     materialize_rope_rows(
         freqs_cos[0], freqs_sin[0], position_ids[0], encoder_count, rope_cos[0], rope_sin[0], False,
     )
@@ -610,12 +709,14 @@ def l2_prefill_fwd(
     for layer in pl.range(first_layer, last_layer):
         stage = layer // 20
         active = pl.read(counts, [stage])
+        work_rows = _mhc_rows(active, CAPACITY)
         shared_prefix = encoder_shared
         if stage == 1:
             shared_prefix = decoder_shared
         current_slot = _hidden_slot(layer, first_layer, layer, CAPACITY)
         next_slot = _hidden_slot(layer + 1, first_layer, layer, CAPACITY)
         hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [current_slot, 0, 0])
+        _capture_layer_tap(hidden, tap_row_indices, target_hidden, layer)
         delayed_pre = pl.slice(pre_pair, [CAPACITY, HC_MULT], [current_slot, 0])
         next_hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [next_slot, 0, 0])
         next_pre = pl.slice(pre_pair, [CAPACITY, HC_MULT], [next_slot, 0])
@@ -660,11 +761,11 @@ def l2_prefill_fwd(
         layer_index_weights: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND] = index_weights_proj[index_source]
         layer_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.FP32] = pl.slice(gate_weight, [N_EXPERTS, D], [layer * N_EXPERTS, 0])
         layer_gate_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [layer * N_EXPERTS])
-        layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, MOE_INTER, D], pl.INT8] = pl.slice(routed_w1, [LOCAL_EXPERTS, MOE_INTER, D], [layer * LOCAL_EXPERTS, 0, 0])
+        layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT] = pl.slice(routed_w1, [LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], [layer * LOCAL_EXPERTS, 0, 0])
         layer_routed_w1_scale: pl.Tensor[[LOCAL_EXPERTS * (1), MOE_INTER], pl.FP32, pl.ND] = pl.slice(routed_w1_scale, [LOCAL_EXPERTS * (1), MOE_INTER], [layer * (LOCAL_EXPERTS * (1)), 0])
-        layer_routed_w2: pl.Tensor[[LOCAL_EXPERTS, D, MOE_INTER], pl.INT8] = pl.slice(routed_w2, [LOCAL_EXPERTS, D, MOE_INTER], [layer * LOCAL_EXPERTS, 0, 0])
+        layer_routed_w2: pl.Tensor[[LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT] = pl.slice(routed_w2, [LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], [layer * LOCAL_EXPERTS, 0, 0])
         layer_routed_w2_scale: pl.Tensor[[LOCAL_EXPERTS * (1), D], pl.FP32, pl.ND] = pl.slice(routed_w2_scale, [LOCAL_EXPERTS * (1), D], [layer * (LOCAL_EXPERTS * (1)), 0])
-        layer_routed_w3: pl.Tensor[[LOCAL_EXPERTS, MOE_INTER, D], pl.INT8] = pl.slice(routed_w3, [LOCAL_EXPERTS, MOE_INTER, D], [layer * LOCAL_EXPERTS, 0, 0])
+        layer_routed_w3: pl.Tensor[[LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT] = pl.slice(routed_w3, [LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], [layer * LOCAL_EXPERTS, 0, 0])
         layer_routed_w3_scale: pl.Tensor[[LOCAL_EXPERTS * (1), MOE_INTER], pl.FP32, pl.ND] = pl.slice(routed_w3_scale, [LOCAL_EXPERTS * (1), MOE_INTER], [layer * (LOCAL_EXPERTS * (1)), 0])
         if layer == 20:
             with pl.scope():
@@ -674,14 +775,18 @@ def l2_prefill_fwd(
                 encoder_pre = pl.slice(pre_pair, [CAPACITY, HC_MULT], [encoder_slot, 0])
                 encoder_collapsed = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
                 encoder_normalized = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
-                hc_head(encoder_hidden, encoder_pre, encoder_collapsed)
-                norm_tokens = pl.tensor.dim(encoder_collapsed, 0)
-                prefill_rms_norm(encoder_collapsed, layer_attn_norm, encoder_normalized, norm_tokens)
+                if encoder_count > 0:
+                    encoder_rows = pl.cast(encoder_count, pl.INDEX)
+                    hc_head(pl.slice(encoder_hidden, [encoder_rows, HC_MULT, D], [0, 0, 0]),
+                            pl.slice(encoder_pre, [encoder_rows, HC_MULT], [0, 0]),
+                            pl.slice(encoder_collapsed, [encoder_rows, D], [0, 0]))
+                    prefill_rms_norm(encoder_collapsed, layer_attn_norm, encoder_normalized, encoder_count)
+                zero_bf16_padding(encoder_normalized, encoder_count)
                 publisher_ready = prefill_publish_decoder(
                     encoder_normalized, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
                     rope_cos[1], rope_sin[1], c1a_compressed_slots,
                     compressed_cache[3], compressed_scales[3], index_cache[3], index_scales[3],
-                    pl.read(counts, [0]),
+                    encoder_count,
                 )
                 gathered_hidden = pl.reshape(hidden, [CAPACITY, HC_DIM])
                 source_hidden = pl.reshape(encoder_hidden, [CAPACITY, HC_DIM])
@@ -698,14 +803,14 @@ def l2_prefill_fwd(
             attn_residual = pl.create_tensor([CAPACITY, HC_MULT, HC_MULT], dtype=pl.FP32)
             collapsed = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
             normalized = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
-            attn_output = pl.create_tensor([CAPACITY, D], dtype=pl.BF16)
-            hc_pre(
+            # TP reduce writes the entire destination. Its only consumer is the
+            # packed mHC post, including the aligned padding row for empty slabs.
+            attn_output = pl.create_tensor([work_rows, D], dtype=pl.BF16)
+            pre_deps = pl.array.create(1, pl.TASK_ID)
+            _packed_hc_pre(
                 hidden, delayed_pre, layer_attn_fn, layer_attn_scale, layer_attn_base,
-                collapsed, attn_pre, attn_post, attn_residual,
-                prefill=True,
+                collapsed, attn_pre, attn_post, attn_residual, work_rows, pre_deps,
             )
-            norm_tokens = pl.tensor.dim(collapsed, 0)
-            prefill_rms_norm(collapsed, layer_attn_norm, normalized, norm_tokens)
             mode = 0
             cache_slot = 0
             rope_slot = 0
@@ -726,18 +831,48 @@ def l2_prefill_fwd(
                 if (layer - 2) % 6 == 0:
                     mode = 1
             state_slot = pl.min(cache_slot, 2)
+            # A layer-range replay can start at a reuse layer with an external Top-K.
+            # Rebuild both maps at that entry and whenever the packed window changes.
+            refresh_pages = pl.cast(0, pl.INT32)
+            if layer == first_layer or layer == 2 or layer == 20:
+                refresh_pages = pl.cast(2, pl.INT32)
+            elif mode == 1 or mode == 3 or mode == 4:
+                refresh_pages = pl.cast(1, pl.INT32)
             if active > 0:
+                prefill_rms_norm(collapsed, layer_attn_norm, normalized, active)
+                zero_bf16_padding(normalized, active)
                 prefill_attention(
                     normalized, layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale, layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink, layer_wo_a, layer_wo_b, rope_cos[rope_slot], rope_sin[rope_slot], window_slots[stage], window_indices[stage], window_cache[layer], window_scales[layer], compressed_cache[cache_slot], compressed_scales[cache_slot], token_to_req_indices[stage], c2a_compressed_lens, c1a_compressed_lens, index_cache[cache_slot], index_scales[cache_slot], c2a_index_block_table, c1a_index_block_table, position_ids[stage], compressed_cos, compressed_sin, layer_compressor_wkv, layer_compressor_wgate, query_start_loc[stage], state_block_table, state_cache[state_slot], layer_compressor_norm, c2a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale, layer_index_weights, pool_block_ids, pool_block_counts, topk_indices, attention_window, attention_arrived, attn_output, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, active, layer - first_layer + 1, mode, shared_prefix,
+                    page_storage, refresh_pages,
                 )
             else:
                 zero_bf16_padding(attn_output, pl.cast(0, pl.INT32))
             hc_post_deps = pl.array.create(2, pl.TASK_ID)
             hc_post_deps[0] = moe_ready
             hc_post(
-                attn_output, hidden, attn_post, attn_residual, attn_hidden,
+                attn_output,
+                pl.slice(hidden, [work_rows, HC_MULT, D], [0, 0, 0]),
+                pl.slice(attn_post, [work_rows, HC_MULT], [0, 0]),
+                pl.slice(attn_residual, [work_rows, HC_MULT, HC_MULT], [0, 0, 0]),
+                pl.slice(attn_hidden, [work_rows, HC_MULT, D], [0, 0, 0]),
                 deps=hc_post_deps, prefill=True,
             )
+            # Only the final layer exposes this diagnostic buffer to the caller.
+            if layer == last_layer - 1 and work_rows < CAPACITY:
+                flat = pl.reshape(attn_hidden, [CAPACITY, HC_DIM])
+                blocks = (CAPACITY - work_rows) // 4
+                workers = pl.min(blocks, pl.system.available_aiv_count())
+                with pl.spmd(workers, name_hint="attn_hc_padding", deps=[moe_ready]):
+                    worker = pl.tile.get_block_idx()
+                    zeros = pl.tile.full([4, 1024], dtype=pl.FP32, value=0.0)
+                    for block in pl.range(worker, blocks, workers):
+                        for col in pl.range(0, HC_DIM, 1024):
+                            pl.store(zeros, [work_rows + block * 4, col], flat)
+        # Engram (layers 1/14), encoder replay (20), and the final caller can
+        # read the full slot. Other layers consume only the aligned mHC prefix.
+        padding_limit = work_rows
+        if layer == 0 or layer == 13 or layer == 19 or layer == last_layer - 1:
+            padding_limit = CAPACITY
         moe_ready = _prefill_moe(
             attn_hidden, attn_pre, layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm, layer_gate_weight, layer_gate_bias,
             layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale, layer_routed_w3, layer_routed_w3_scale,
@@ -747,7 +882,7 @@ def l2_prefill_fwd(
             routed_output, combine_arrived, slab_mixed,
             ffn_input_rows, ffn_post_rows, ffn_residual_rows, moe_statistics[layer],
             moe_gate_inputs, owner_payload, owner_scales, moe_route_indices[layer], moe_route_weights[layer],
-            moe_ready, active, rank, layer - first_layer + 1, ffn_window, ffn_arrived,
+            moe_ready, active, padding_limit, rank, layer - first_layer + 1, ffn_window, ffn_arrived,
         )
     final_slot = _hidden_slot(last_layer, first_layer, last_layer - 1, CAPACITY)
     final_hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [final_slot, 0, 0])
@@ -757,7 +892,7 @@ def l2_prefill_fwd(
     gather_rows(source_hidden, identity_rows, output_hidden, gather_ready, D)
     gather_rows(final_pre, identity_rows, pre_mix_out, gather_ready, HIDDEN_TILE)
     retire_prefill_signals(x_hc_out, ffn_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
-    clear_moe_signals(x_hc_out, arrived, data_arrived, combine_arrived, anchor_indices=(0, 0, 0))
+    clear_moe_signals(x_hc_out, arrived, data_arrived, combine_arrived, (0, 0, 0), False)
     retire_prefill_signals(x_hc_out, attention_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     final_logits, final_sampled_ids = prefill_final_output(
         final_hidden, final_pre, final_norm_weight, lm_head_weight,
@@ -771,7 +906,9 @@ def l2_prefill_fwd(
 @pl.jit.host
 def l3_prefill_fwd(
     embedding: pl.Tensor[[RANKS, CAPACITY, D], pl.BF16],
-    engram_lookup: pl.Tensor[[RANKS, 2, CAPACITY, ENGRAM_K], pl.BF16],
+    engram_lookup: pl.InOut[pl.Tensor[[RANKS, 2, CAPACITY, ENGRAM_K], pl.BF16]],
+    engram_unique: pl.Tensor[[RANKS, CAPACITY * DICT_ROWS_PER_TOKEN, ENGRAM_WIDTH], pl.BF16],
+    engram_inverse: pl.Tensor[[RANKS, 1 + 2 * CAPACITY * ENGRAM_HEADS], pl.INT32],
     engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, KV_OUT], pl.BF16, pl.NZ],
     engram_weight: pl.Tensor[[RANKS, 2, HC_MULT, D], pl.FP32],
     engram_rotation: pl.Tensor[[RANKS, D // 32, 32, 32], pl.FP32],
@@ -808,11 +945,11 @@ def l3_prefill_fwd(
     ffn_norm_weight: pl.Tensor[[RANKS, N_LAYERS * D], pl.BF16],
     gate_weight: pl.Tensor[[RANKS, N_LAYERS * N_EXPERTS, D], pl.FP32],
     correction_bias: pl.Tensor[[RANKS, N_LAYERS * N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w1: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w1_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
-    routed_w2: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
+    routed_w2: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT],
     routed_w2_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), D], pl.FP32],
-    routed_w3: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
+    routed_w3: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
     routed_w3_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
     shared_w13: pl.Tensor[[RANKS, N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
     shared_w1_scale: pl.Tensor[[RANKS, N_LAYERS * (1), MOE_INTER], pl.FP32],
@@ -842,8 +979,8 @@ def l3_prefill_fwd(
     c2a_index_block_table: pl.Tensor[[RANKS, B_DYN, C2A_TABLE_DYN], pl.INT32],
     c1a_index_block_table: pl.Tensor[[RANKS, B_DYN, C1A_TABLE_DYN], pl.INT32],
     state_block_table: pl.Tensor[[RANKS, B_DYN, 1], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[RANKS, 40, PAGES, 128, 1, 512], pl.UINT8]],
-    window_scales: pl.InOut[pl.Tensor[[RANKS, 40, PAGES, 128, 1, 16], pl.BF16]],
+    window_cache: pl.InOut[pl.Tensor[[RANKS, 40, WINDOW_PAGES, 128, 1, 512], pl.UINT8]],
+    window_scales: pl.InOut[pl.Tensor[[RANKS, 40, WINDOW_PAGES, 128, 1, 16], pl.BF16]],
     compressed_cache: pl.InOut[pl.Tensor[[RANKS, 4, PAGES, 128, 1, 256], pl.UINT8]],
     compressed_scales: pl.InOut[pl.Tensor[[RANKS, 4, PAGES, 128, 1, 32], pl.BF16]],
     index_cache: pl.InOut[pl.Tensor[[RANKS, 4, PAGES, 128, 1, 64], pl.UINT8]],
@@ -857,6 +994,8 @@ def l3_prefill_fwd(
     pre_mix_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32]],
     logits: pl.Out[pl.Tensor[[RANKS, 16, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[RANKS, 16, 8], pl.INT32]],
+    tap_row_indices: pl.Tensor[[RANKS, TAP_ROWS_DYN], pl.INT32],
+    target_hidden: pl.InOut[pl.Tensor[[RANKS, TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
     execute_layers: pl.constexpr = 1,
     sample_dp_mask: pl.constexpr = (1 << C.DP_SIZE) - 1,
 ):
@@ -907,10 +1046,14 @@ def l3_prefill_fwd(
     reset_persistent_windows=False; signals are retired at forward completion.
     After request completion, release pages and reset the request slot in all C2A sources before
     assigning them to another request; failed calls require cache restoration
-    or reset before retry. Engram consumes host lookup rows; vision and DSpark have no inputs here.
+    or reset before retry. Engram consumes host lookup rows. When tap capture
+    is enabled, the caller owns the BF16 ``target_hidden`` buffer and supplies
+    ``tap_row_indices``. Prefill writes layers 37 through 39 to the selected
+    rows. A negative source index leaves that output row untouched.
     """
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
+    window_cache.bind_dynamic(2, WINDOW_PAGES)
     compressed_cache.bind_dynamic(2, PAGES)
     pool_block_ids.bind_dynamic(2, INDEX_POOL_BLOCKS_DYN)
     state_cache.bind_dynamic(2, STATE_BLOCKS_DYN)
@@ -927,7 +1070,7 @@ def l3_prefill_fwd(
     data_arrived_buffer = pld.alloc_window_buffer([RANKS, LOCAL_EXPERTS, 128], dtype=pl.INT32)
     routed_output_buffer = pld.alloc_window_buffer([MOE_TOKENS * TOPK, D], dtype=pl.BF16)
     combine_arrived_buffer = pld.alloc_window_buffer([RANKS, LOCAL_EXPERTS, 128], dtype=pl.INT32)
-    attention_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    attention_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     attention_arrived_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     ffn_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
     ffn_arrived_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
@@ -943,7 +1086,7 @@ def l3_prefill_fwd(
         data_arrived = pld.window(data_arrived_buffer, [RANKS, LOCAL_EXPERTS, 128], dtype=pl.INT32)
         routed_output = pld.window(routed_output_buffer, [MOE_TOKENS * TOPK, D], dtype=pl.BF16)
         combine_arrived = pld.window(combine_arrived_buffer, [RANKS, LOCAL_EXPERTS, 128], dtype=pl.INT32)
-        attention_window = pld.window(attention_window_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        attention_window = pld.window(attention_window_buffer, [PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         attention_arrived = pld.window(attention_arrived_buffer, [TP_SIZE, 1], dtype=pl.INT32)
         ffn_window = pld.window(ffn_window_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
         ffn_arrived = pld.window(ffn_arrived_buffer, [TP_SIZE, 1], dtype=pl.INT32)
@@ -953,7 +1096,8 @@ def l3_prefill_fwd(
         head_logits_done = pld.window(head_logits_done_buffer, [TP_SIZE, 1], dtype=pl.INT32)
         if execute_layers != 0:
             l2_prefill_fwd(
-                embedding[rank], engram_lookup[rank], engram_wkv[rank], engram_weight[rank], engram_rotation[rank],
+                embedding[rank], engram_lookup[rank], engram_unique[rank], engram_inverse[rank],
+                engram_wkv[rank], engram_weight[rank], engram_rotation[rank],
                 embedding_ids[rank], initial_pre[rank], identity_rows[rank],
                 hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], attn_norm_weight[rank],
                 wq_a[rank], wq_a_scale[rank], q_norm_weight[rank], wq_b[rank],
@@ -986,7 +1130,7 @@ def l3_prefill_fwd(
                 attention_window, attention_arrived,
                 head_hidden, head_hidden_done, head_logits, head_logits_done,
                 ffn_window, ffn_arrived,
-                rank, sample_dp_mask, device=rank,
+                rank, sample_dp_mask, tap_row_indices[rank], target_hidden[rank], device=rank,
             )
 
 
@@ -1000,3 +1144,21 @@ if __name__ == "__main__":
     args = parser.parse_args()
     validate_decoder_replay(args.device, sim=args.execution_mode)
     validate_window_publish(args)
+
+    import torch
+    from golden import TensorSpec, run
+
+    hidden = torch.randint(-64, 65, (3, 4, HC_MULT, D), generator=torch.Generator().manual_seed(38)).float()
+    rows = torch.tensor([2, -1], dtype=torch.int32)
+    target = torch.full((2, TAP_WIDTH), -71.0, dtype=torch.bfloat16)
+
+    def golden_taps(tensors):
+        tensors["target"][0].copy_(hidden[:, 2].mean(dim=1).flatten().bfloat16())
+
+    result = run(_validate_layer_taps, [
+        TensorSpec(name, list(value.shape), value.dtype, init_value=value)
+        for name, value in (("hidden", hidden), ("rows", rows), ("target", target))
+    ], golden_fn=golden_taps, rtol=0, atol=0,
+        config=dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device))
+    if not result.passed:
+        raise SystemExit(result.error or 1)

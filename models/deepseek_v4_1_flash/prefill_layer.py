@@ -43,7 +43,7 @@ from prefill_c1a_reuse import (
 from prefill_c2a_full import build_c2a_specs
 from prefill_c2a_full import golden_c2a_prefill
 from prefill_moe import (
-    N_LOCAL_EXPERTS, make_prefill_megamoe, build_tensor_specs as build_moe_specs, golden_lazy_prefill_moe,
+    N_LOCAL_EXPERTS, prefill_megamoe_slabs, build_tensor_specs as build_moe_specs, golden_lazy_prefill_moe,
 )
 from mega_moe import workspace_layout
 from hc import golden_prefill_attention_hc
@@ -71,7 +71,6 @@ MX_GROUP = M.weight_block_size[0]
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
     EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
 )
-_, prefill_megamoe_slabs = make_prefill_megamoe(LOCAL_CAPACITY, N_LOCAL_EXPERTS)
 
 
 @pl.jit(auto_scope=False)
@@ -119,6 +118,7 @@ def l2_prefill_layer_ffn(
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
         output, moe_workspace, active, started,
         payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+        capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS,
     )
 
 

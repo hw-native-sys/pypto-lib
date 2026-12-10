@@ -51,7 +51,7 @@ from gate import gate, route_tokens
 from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
 from mega_moe import (
     FP4_PANEL_ROWS, forward_routed_weight_spec,
-    specialize_megamoe, use_packed_decode_weights, workspace_layout,
+    megamoe, use_packed_decode_weights, workspace_layout,
 )
 from expert_routed import (
     ROUTED_CUBE_WORKER_TILE, ROUTED_VECTOR_WORKER_TILE, dispatch,
@@ -327,9 +327,34 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
-decode_megamoe = specialize_megamoe(
-    N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, prepared_input=True,
-)
+@pl.jit.inline(auto_scope=False)
+def decode_megamoe(
+    indices: pl.Tensor,
+    normalized: pl.Tensor,
+    weights: pl.Tensor,
+    output: pl.Tensor,
+    w1: pl.Tensor,
+    w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    w3: pl.Tensor,
+    w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    w2: pl.Tensor,
+    w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w1: pl.Tensor,
+    shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w3: pl.Tensor,
+    shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w2: pl.Tensor,
+    shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    workspace: pld.DistributedTensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    """Run MegaMoE on the MXFP8 activations prepared by MegaMHC."""
+    return megamoe(
+        indices, normalized, weights, output,
+        w1, w1_scale, w3, w3_scale, w2, w2_scale,
+        shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+        workspace, num_tokens, prepared_input=True,
+    )
 
 
 @pl.jit.inline(auto_scope=False)

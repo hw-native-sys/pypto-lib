@@ -141,10 +141,10 @@ def _m128_cube(
     x: pl.Tensor,
     xs: pl.Tensor,
     wvs: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
 ):
@@ -444,7 +444,7 @@ def _m128_cube(
         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, stage, core_type=pl.KernelType.AIC)
     pl.system.wait_intra_block(15, pipe=pl.PipeType.MTE1)
     pl.system.wait_intra_block(31, pipe=pl.PipeType.MTE1)
-    return y
+    return mid, ms, y
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -625,15 +625,15 @@ def _m128_group(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
 ):
-    y = _m128_cube(x, xs, wvs, mid, ms, active, wos, y, ROWS)
+    mid, ms, y = _m128_cube(x, xs, wvs, wos, mid, ms, active, y, ROWS)
     mid, ms = _m128_vector(wv, wo, mid, ms, ROWS)
     return mid, ms, y
 
@@ -644,17 +644,17 @@ def _m128_pipeline(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.Tensor,
     ms: pl.Tensor,
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Tensor,
     ROWS: pl.constexpr,
 ):
     """M128 schedule over a live row prefix of at most ROWS rows."""
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection") as ready:
-        mid, ms, y = _m128_group(x, xs, wv, wvs, mid, ms, active, wo, wos, y, ROWS)
+        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS)
     return ready
 
 
@@ -3101,11 +3101,11 @@ def _decode_m128(
     runs on the smallest tile that still covers it.
     """
     if active <= DEC_M128[0]:
-        ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_M128[0])
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0])
     elif active <= DEC_M128[1]:
-        ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_M128[1])
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1])
     else:
-        ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_M128[2])
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2])
     return ready
 
 
