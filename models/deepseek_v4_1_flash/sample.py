@@ -149,8 +149,6 @@ def sample_remap(
 
 @pl.jit.aiv
 def fused_sampling_aiv(
-    p_out: pl.InOut[pl.Tensor],
-    q_out: pl.InOut[pl.Tensor],
     logits: pl.Tensor,
     temperatures: pl.Tensor,
     top_ps: pl.Tensor,
@@ -162,6 +160,8 @@ def fused_sampling_aiv(
     seeds: pl.Tensor,
     positions: pl.Tensor,
     is_verify: pl.Tensor,
+    p_out: pl.InOut[pl.Tensor],
+    q_out: pl.InOut[pl.Tensor],
     logprobs: pl.InOut[pl.Tensor],
     selected: pl.InOut[pl.Tensor],
     accepted: pl.InOut[pl.Tensor],
@@ -738,8 +738,8 @@ def sample(
     selected_draft_lp = pl.create_tensor([1], dtype=pl.FP32)
     with pl.spmd(pl.min(rows, COMPACT_WORKERS), name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
-            p_cdf, q_cdf, values, temperatures, top_ps, top_ks, values, positions, positions, positions,
-            seeds, positions, no_verify, logprobs, selected, accepted, selected_draft_lp, False, 1,
+            values, temperatures, top_ps, top_ks, values, positions, positions, positions,
+            seeds, positions, no_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, False, 1,
         )
     with pl.spmd((rows + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS, name_hint="sample_lookup"):
         sampled_ids = lookup_aiv(indices, selected, sampled_ids, True)
@@ -785,8 +785,8 @@ def dspark_rejection_sample(
     q_cdf = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.INT32)
     with pl.spmd(COMPACT_ROW_WORKERS, name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
-            p_cdf, q_cdf, topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
-            seeds, positions, is_verify, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
+            topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
+            seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
         )
     with pl.spmd(COMPACT_WORKERS, name_hint="sample_lookup"):
         candidate = lookup_aiv(target_ids, selected, candidate, False)
