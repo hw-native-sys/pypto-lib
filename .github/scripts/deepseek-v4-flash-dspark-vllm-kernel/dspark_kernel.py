@@ -7,19 +7,79 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Bind rank-local DSpark KERNEL arguments to a vLLM worker's SHMEM window."""
+"""Restore precompiled DSpark kernels and bind their worker-owned SHMEM windows."""
 
+import hashlib
+import json
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from config import NATIVE_DECODE
+from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
+from pypto._identity import ToolchainIdentity
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.param_info import _to_torch_dtype
+from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
+from pypto.jit.artifact_cache import ArtifactStore
+from pypto.runtime._artifact_runtime import restore_artifact
 from pypto.runtime.kernel.context import get_process_kernel_state
 from pypto.runtime.shmem_gloo import acquire_gloo_shmem_window
 from pypto.torch import launch
 from pypto.torch.interop import describe_kernel_call
+
+
+def dspark_ring_heap(runtime: str) -> int | tuple[int, ...]:
+    """The B1 HBG decode peaks at 5,972,926,464 bytes after MoE window retirement."""
+    if runtime == "host_build_graph":
+        return 6 << 30
+    if runtime == "tensormap_and_ringbuffer":
+        return tuple(size << 20 for size in (512, 1024, 1536, 1024))
+    raise ValueError(f"Unsupported DSpark runtime: {runtime}")
+
+
+def load_dspark_kernel(directory: Path, scratch: Path, phase: str) -> CompiledArtifact:
+    """Validate the selected binary-ready artifact before binding the worker."""
+    pointer = json.loads((directory / "kernel.json").read_text())
+    if not isinstance(pointer, dict) or pointer.get("request") != asdict(NATIVE_DECODE):
+        raise ValueError(f"Incompatible DSpark request layout in {directory}; rerun prepare.py")
+    if pointer.get("phase") != phase:
+        raise ValueError(f"Expected the DSpark {phase} artifact in {directory}")
+    manifest = (directory / pointer["manifest"]).resolve()
+    if not manifest.is_relative_to(directory.resolve()):
+        raise ValueError("DSpark manifest lies outside its kernel directory")
+    data = manifest.read_bytes()
+    if hashlib.sha256(data).hexdigest() != pointer["sha256"]:
+        raise ValueError(f"DSpark artifact manifest changed in {directory}")
+    record = json.loads(data)
+    components = record["components"]
+    key = ArtifactKey(
+        ToolchainIdentity(**components["environment"]),
+        components["source"],
+        components["specialization"],
+        ArtifactExecutionMode.KERNEL,
+    )
+    spec = ArtifactSpec(
+        ArtifactState.BINARY_READY,
+        BuildKind.SINGLE_CHIP,
+        tuple(record["required_files"]),
+        ExecutionCapabilities.from_record(record["supported_execution_modes"]),
+    )
+    store = ArtifactStore(directory, readonly=True)
+    hit = store.lookup(key, spec)
+    if hit.handle is None:
+        raise RuntimeError(f"Invalid DSpark artifact in {directory}: {hit.reason}")
+    if manifest != (hit.handle.directory / "artifact_manifest.json").resolve():
+        raise ValueError("DSpark pointer must name the canonical artifact manifest")
+    scratch.mkdir(parents=True, exist_ok=True)
+    artifact = restore_artifact(store, hit.handle, scratch, consumer=ArtifactExecutionMode.KERNEL)
+    artifact.load()
+    if artifact.runtime_name != pointer.get("runtime"):
+        raise ValueError(f"DSpark runtime disagrees with the artifact in {directory}")
+    return artifact
 
 
 @contextmanager

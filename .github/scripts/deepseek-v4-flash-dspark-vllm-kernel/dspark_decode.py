@@ -9,65 +9,73 @@
 
 """Bind request state and immutable parameters to the two DSpark decode kernels."""
 
-import json
 from pathlib import Path
 
 import pypto.torch
 import torch
 import torch.distributed as dist
+from config import DECODE_BATCH, DECODE_SEQ, NATIVE_DECODE
+from dspark_inputs import CACHE_LAYOUT, ROUTED_BANKS, decode_inputs, load_checkpoint_weights, scratch_shapes
+from dspark_kernel import DSparkRankKernel, dspark_ring_heap, load_dspark_kernel, rank_local_stage
+from dspark_weights import PackedNZStager, ResidentWeightBanks, upload_packed_nz
 from pypto.ir.param_info import _to_torch_dtype
 from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime.kernel.context import get_process_kernel_state
-from safetensors import safe_open
-
-from .artifacts import load_dspark_kernel
-from .inputs import CACHE_LAYOUT, ROUTED_BANKS
-from .kernel import DSparkRankKernel, rank_local_stage
-from .weights import PackedNZStager, ResidentWeightBanks, upload_packed_nz
 
 
 class DSparkDecode:
     """Own both kernels, weights and SHMEM windows for one native-to-decode transition."""
 
-    def __init__(self, bundle: Path, scratch: Path, group: dist.ProcessGroup, local_rank: int) -> None:
-        self.folder = bundle / "weights"
+    def __init__(
+        self, model: Path, kernels: Path, scratch: Path, group: dist.ProcessGroup, local_rank: int,
+        *, capture_decode: bool = False,
+    ) -> None:
         self.group = group
         self.rank = dist.get_rank(group)
         self.device = torch.device("npu", local_rank)
         with rank_local_stage(group, "restore DSpark kernels"):
             torch.npu.empty_cache()
+            artifacts = [load_dspark_kernel(kernels / phase, scratch / phase, phase) for phase in ("bootstrap", "decode")]
+            runtime = artifacts[0].runtime_name
+            if runtime != artifacts[1].runtime_name or runtime not in {"host_build_graph", "tensormap_and_ringbuffer"}:
+                raise ValueError(f"Incompatible DSpark kernel runtimes: {[a.runtime_name for a in artifacts]}")
+            self.capture_decode = capture_decode
+            self.graph = None
+            self.replays = 0
             pypto.torch.init(
                 device=local_rank,
                 platform="a2a3",
-                runtime="tensormap_and_ringbuffer",
+                runtime=runtime,
                 ring_task_window=131072,
                 ring_dep_pool=131072,
-                ring_heap=tuple(x << 20 for x in (512, 1024, 1536, 1024)),
+                ring_heap=dspark_ring_heap(runtime),
             )
             self.state = get_process_kernel_state()
-            artifacts = [load_dspark_kernel(bundle / phase, scratch / phase) for phase in ("bootstrap", "decode")]
         self.bootstrap, self.decode = (DSparkRankKernel(artifact, group, local_rank) for artifact in artifacts)
-        with rank_local_stage(group, "load DSpark metadata"):
+        with rank_local_stage(group, "load DSpark checkpoint"):
+            from pypto_serving.model.deepseek_dspark.npu_runner import DSparkCacheLayout  # noqa: PLC0415
+
             try:
                 self.stager = PackedNZStager(self.device, 64 << 20)
             except torch.OutOfMemoryError:
                 self.stager = None
-            self.shapes = json.loads((self.folder / "scratch.json").read_text())
+            layout = DSparkCacheLayout.for_ranks(
+                dist.get_world_size(group), tp_size=NATIVE_DECODE.tp_size, lm_head_tp_size=NATIVE_DECODE.lm_head_tp_size,
+                num_speculative_tokens=NATIVE_DECODE.draft_tokens,
+            )
+            self.shapes = scratch_shapes(layout)
+            boot, target = load_checkpoint_weights(model, self.rank, layout)
             self.boot_values = {"rank": self.rank}
-            for name in (f"draft-{self.rank}", f"head-{self.rank % 4}", "embed"):
-                self._load_file(self.bootstrap, self.boot_values, name)
-            self.target_shapes = json.loads((self.folder / "target-shapes.json").read_text())
-            files = {
-                k: self.folder / f"{k}-{self.rank}.safetensors"
-                for k in self.target_shapes
-                if k in self.decode.inputs and k not in ROUTED_BANKS
-            }
+            self._bind_inputs(self.bootstrap, self.boot_values, boot)
+            del boot
+            banks = {key: tensor for key, tensor in target.items() if key in self.decode.inputs}
             self.banks = ResidentWeightBanks(
-                files,
-                frozenset(k for k in files if self.decode.info[k].layout == "NZ"),
+                banks,
+                frozenset(key for key in banks if self.decode.info[key].layout == "NZ"),
                 self.device,
                 self._upload_nz,
             )
+            del banks, target
             available = torch.tensor([torch.npu.mem_get_info()[0]], dtype=torch.int64)
         dist.all_reduce(available, op=dist.ReduceOp.MIN, group=group)
         with rank_local_stage(group, "preload DSpark weights"):
@@ -76,13 +84,11 @@ class DSparkDecode:
     def _upload_nz(self, tensor: torch.Tensor) -> torch.Tensor:
         return self.stager.upload(tensor) if self.stager else upload_packed_nz(tensor, self.device)
 
-    def _load_file(self, kernel, values, name):
-        with safe_open(self.folder / f"{name}.safetensors", framework="pt", device="cpu") as file:
-            for key in file.keys():
-                if key in values or key not in kernel.inputs:
-                    raise ValueError(f"Unexpected or duplicate DSpark parameter {key} in {name}")
-                t = file.get_tensor(key)
-                values[key] = self._upload_nz(t) if kernel.info[key].layout == "NZ" else t.to(self.device)
+    def _bind_inputs(self, kernel, values, tensors):
+        for key, tensor in tensors.items():
+            if key in values or key not in kernel.inputs:
+                raise ValueError(f"Unexpected or duplicate DSpark parameter {key}")
+            values[key] = self._upload_nz(tensor) if kernel.info[key].layout == "NZ" else tensor.to(self.device)
 
     def _allocate_state(self, phase, kernel, values):
         for key in sorted(kernel.inputs - values.keys()):
@@ -96,19 +102,20 @@ class DSparkDecode:
 
     def pack_cache(self, rows):
         cache = {}
+        group_base = self.rank - self.rank % NATIVE_DECODE.tp_size
         for key, (layers, blocks) in CACHE_LAYOUT.items():
-            if self.rank < 4 and len(rows[key]) != layers:
+            if group_base == NATIVE_DECODE.owner_group_base and len(rows[key]) != layers:
                 raise ValueError(f"Expected {layers} native layers for {key}, got {len(rows[key])}")
             param = self.decode.info[key]
             pool = torch.zeros(
-                (layers * (blocks + 64), *param.shape[1:]),
+                (layers * (blocks + DECODE_BATCH), *param.shape[1:]),
                 device=self.device,
                 dtype=_to_torch_dtype(param.dtype),
             )
             width = pool.shape[1]
             for ordinal, row in enumerate(rows[key]):
                 pos = row.positions.to(self.device)
-                pool[ordinal * (blocks + 64) + (pos // width) % blocks, pos % width] = row.values.reshape(
+                pool[ordinal * (blocks + DECODE_BATCH) + (pos // width) % blocks, pos % width] = row.values.reshape(
                     len(pos), *pool.shape[2:]
                 ).to(pool.dtype)
             cache[key] = pool
@@ -117,30 +124,32 @@ class DSparkDecode:
     def start(self, tail: torch.Tensor, token: int, cache: dict, experts: dict) -> None:
         with rank_local_stage(self.group, "prepare DSpark bootstrap"):
             if set(experts) != ROUTED_BANKS or any(
-                list(t.shape) != self.target_shapes[k] for k, t in experts.items()
+                tuple(t.shape) != tuple(self.decode.info[k].shape) for k, t in experts.items()
             ):
                 raise ValueError("Native expert banks do not match the DSpark decode layout")
-            group_id = self.rank // 4
+            tp_rank = self.rank % NATIVE_DECODE.tp_size
+            group_base = self.rank - tp_rank
             target = {
-                "group_base": 4 * group_id,
-                "tp_rank": self.rank % 4,
+                "group_base": group_base,
+                "tp_rank": tp_rank,
                 "my_rank": self.rank,
                 **cache,
                 **experts,
             }
-            self._load_file(self.decode, target, "input")
+            self._bind_inputs(self.decode, target, decode_inputs(self.rank))
             boot = self.boot_values
-            descriptors = torch.full((4, 11), -1, dtype=torch.int32)
-            if group_id == 0:
-                descriptors[0] = torch.tensor([0, 1, 0, 0, 128, 128, 0, 128, 0, 0, 3], dtype=torch.int32)
-            sampled = torch.zeros(128, 8, dtype=torch.int32)
+            prompt = NATIVE_DECODE.prompt_tokens
+            descriptors = torch.full((self.shapes["bootstrap"]["num_sampled"][0], 11), -1, dtype=torch.int32)
+            if group_base == NATIVE_DECODE.owner_group_base:
+                descriptors[0] = torch.tensor([0, 1, 0, 0, prompt, prompt, 0, prompt, 0, 0, 3], dtype=torch.int32)
+            sampled = torch.zeros(self.bootstrap.info["sampled_ids"].shape, dtype=torch.int32)
             sampled[0, 0] = token
             boot.update(
                 full_cos=target["swa_rope_cos_table"],
                 full_sin=target["swa_rope_sin_table"],
-                state_meta=torch.tensor([[0, 1, 0, 0, 0, 256]], device=self.device, dtype=torch.int32),
+                state_meta=torch.tensor([[0, 1, 0, 0, 0, NATIVE_DECODE.max_model_len]], device=self.device, dtype=torch.int32),
                 tail=tail.to(self.device),
-                positions=torch.arange(128, device=self.device, dtype=torch.int32).view(1, 128),
+                positions=torch.arange(prompt, device=self.device, dtype=torch.int32).unsqueeze(0),
                 sampled_ids=sampled.to(self.device),
                 descriptors=descriptors.to(self.device),
             )
@@ -150,7 +159,6 @@ class DSparkDecode:
         with rank_local_stage(self.group, "load DSpark decode weights and state"):
             for key, value in boot.items():
                 if "draft_" + key in self.decode.inputs and key not in {
-                    "block_tables",
                     "draft_token_ids",
                     "confidence_probs",
                     "head_hidden",
@@ -158,25 +166,49 @@ class DSparkDecode:
                     target["draft_" + key] = value
             target.update(embed_weight=boot["embedding_weight"], lm_head_weight=boot["lm_head_weight"])
             target.update(self.banks.load())
-            for filename in ("global", f"group-{group_id}", f"rank-{self.rank}"):
-                self._load_file(self.decode, target, filename)
             self._allocate_state("decode", self.decode, target)
             for key in ("state_meta", "state_tokens"):
                 target[key][0].copy_(boot[key][0])
             torch.npu.synchronize()
         self.values = target
 
+    def _submit_decode(self):
+        if not self.capture_decode:
+            self.decode.submit(self.values)
+            return
+        if self.graph is None:
+            with rank_local_stage(self.group, "record DSpark decode"):
+                self.state.drain()
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    self.decode.submit(self.values)
+                torch.npu.synchronize()
+                self.graph = graph
+        self.graph.replay()
+        self.replays += 1
+
+    def close(self):
+        torch.npu.synchronize()
+        if self.graph is not None:
+            self.graph.reset()
+            self.graph = None
+        self.state.close()
+
     def step(self) -> list[int]:
-        self.decode.submit(self.values)
+        self._submit_decode()
         torch.npu.synchronize()
         with torch.inference_mode(False):
-            ids = None
-            if self.rank == 0:
-                count = int(self.values["accepted_counts"][0].item())
-                if 1 <= count <= 8:
-                    ids = self.values["accepted_token_ids"][0, :count].cpu().tolist()
-            payload = [ids]
-            dist.broadcast_object_list(payload, src=0, group=self.group)
-        if not payload[0]:
-            raise RuntimeError("DSpark returned an invalid acceptance count")
+            payload = [None]
+            if self.rank == NATIVE_DECODE.owner_rank:
+                try:
+                    count = int(self.values["accepted_counts"][0].item())
+                    if not 1 <= count <= DECODE_SEQ:
+                        raise ValueError(f"invalid acceptance count {count}")
+                    payload[0] = self.values["accepted_token_ids"][0, :count].cpu().tolist()
+                except Exception as exc:
+                    # Peers are waiting for this same broadcast even if the device read failed.
+                    payload[0] = f"DSpark result read failed on rank {self.rank}: {type(exc).__name__}: {exc}"
+            dist.broadcast_object_list(payload, src=NATIVE_DECODE.owner_rank, group=self.group)
+        if isinstance(payload[0], str):
+            raise RuntimeError(payload[0])
         return payload[0]

@@ -11,6 +11,7 @@
 
 from types import SimpleNamespace
 
+from config import NATIVE_SINGLE_REQUEST_HBG
 import pypto.language as pl
 
 from config import (FLASH as M, DECODE_BATCH, DECODE_SEQ, INT8_SCALE_MAX, INT8_AMAX_EPS,
@@ -279,7 +280,9 @@ def make_expert_routed_tile(local_experts: int):
             gate_tile_i32 = pl.create_tensor([GROUP_TILE * ROW_TILE, MOE_INTER], dtype=pl.INT32)
             up_tile_i32 = pl.create_tensor([GROUP_TILE * ROW_TILE, MOE_INTER], dtype=pl.INT32)
 
-            expert_rows = pl.cast(pl.read(recv_expert_count, [local_e, 0]), pl.INDEX)
+            expert_rows = pl.cast(RECV_MAX, pl.INDEX)
+            if not NATIVE_SINGLE_REQUEST_HBG:
+                expert_rows = pl.cast(pl.read(recv_expert_count, [local_e, 0]), pl.INDEX)
             if ROW_TILE <= 64 and expert_rows <= RECV_TILE:
                 with pl.spmd(GROUP_TILE * MOE_INTER // (MM_GATE_INNER * MM_INTER_TILE), name_hint="exp_gate_up_mm", deps=[inputs_ready]):
                     gate_tile_i32, up_tile_i32 = _gate_up_python(
@@ -305,7 +308,7 @@ def make_expert_routed_tile(local_experts: int):
                 quant_row = (quant_block % (ROW_TILE // QUANT_ROW_TILE)) * QUANT_ROW_TILE
                 out_quant_row = group * ROW_TILE + quant_row
                 scale_row = group * RECV_MAX + quant_row
-                if GROUP_TILE > 1:
+                if GROUP_TILE > 1 or NATIVE_SINGLE_REQUEST_HBG:
                     count = pl.cast(pl.read(recv_expert_count, [group_expert, 0]), pl.INDEX)
                     valid_rows = pl.min(ROW_TILE, pl.max(0, count - tile_row))
                 valid_quant_rows = pl.min(QUANT_ROW_TILE, pl.max(0, valid_rows - quant_row))

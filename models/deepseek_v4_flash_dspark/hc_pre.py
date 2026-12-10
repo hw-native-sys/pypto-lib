@@ -124,10 +124,11 @@ def _hc_pre_gate_values(
     hc_base: pl.Tensor[[MIX_HC], pl.FP32],
     t0: pl.Scalar[pl.INDEX],
     t_linear: pl.Scalar[pl.INDEX],
-    scale0: pl.Scalar[pl.FP32],
-    scale1: pl.Scalar[pl.FP32],
+    hc_scale: pl.Tensor[[3], pl.FP32],
 ):
     """Reduce split-K partials and compute one eight-row HC gate tile."""
+    scale0 = pl.read(hc_scale, [0])
+    scale1 = pl.read(hc_scale, [1])
     mix_cols_i32 = pl.tile.arange(HC_MULT, [1, HC_PAD], dtype=pl.INT32)
     mix_cols_f32 = pl.cast(mix_cols_i32, target_type=pl.FP32)
     mix_ones = pl.tile.full([T_TILE, HC_PAD], dtype=pl.FP32, value=1.0)
@@ -178,9 +179,6 @@ def _hc_pre_gates(
     token_tiles = (t_dim + T_TILE - 1) // T_TILE
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     inv_rms, mixes_partials = _hc_pre_statistics(x, hc_fn, LINEAR_T_TILE=LINEAR_T_TILE)
-    scale0 = pl.read(hc_scale, [0])
-    scale1 = pl.read(hc_scale, [1])
-    scale2 = pl.read(hc_scale, [2])
 
     mixes_raw = pl.create_tensor([t_linear, MIX_PAD], dtype=pl.FP32)
 
@@ -195,7 +193,7 @@ def _hc_pre_gates(
             t0 = ob * T_TILE
             valid_rows = pl.min(T_TILE, t_dim - t0)
             pre_val, post_pad, mixes_total = _hc_pre_gate_values(
-                mixes_partials, inv_rms, hc_base, t0, t_linear, scale0, scale1,
+                mixes_partials, inv_rms, hc_base, t0, t_linear, hc_scale,
             )
             pl.store(mixes_total, [t0, 0], mixes_raw)
             pl.store(pre_val, [t0, 0], pre_val_store)
@@ -221,7 +219,7 @@ def _hc_pre_gates(
                         pl.store(post_tile, [t0, 0], post)
 
     _hc_pre_combinations(
-        mixes_raw, inv_rms, hc_base, comb, t_dim, scale2, row_recip,
+        mixes_raw, inv_rms, hc_base, comb, t_dim, hc_scale, row_recip,
         COMB_T_TILE=COMB_T_TILE, REDUCE_PARTIALS=False,
     )
     return pre_val_store
@@ -234,7 +232,7 @@ def _hc_pre_combinations(
     hc_base: pl.Tensor[[MIX_HC], pl.FP32],
     comb: pl.Tensor[[T_DYN, HC_MULT * HC_MULT], pl.FP32],
     t_dim: pl.Scalar[pl.INDEX],
-    scale2: pl.Scalar[pl.FP32],
+    hc_scale: pl.Tensor[[3], pl.FP32],
     row_recip: pl.Scalar[pl.BOOL],
     COMB_T_TILE: pl.constexpr,
     REDUCE_PARTIALS: pl.constexpr,
@@ -247,6 +245,7 @@ def _hc_pre_combinations(
     # column-first 20-iteration Sinkhorn -> comb.
     comb_tail_store = pl.create_tensor([token_tiles * COMB_T_TILE, HC_PAD * HC_MULT], dtype=pl.FP32)
     for ob in pl.spmd(token_tiles, name_hint="comb_sinkhorn", allow_early_resolve=True):
+        scale2 = pl.read(hc_scale, [2])
         t0 = ob * COMB_T_TILE
         valid_rows = pl.min(COMB_T_TILE, t_dim - t0)
         inv_col_t = pl.load(inv_rms, [t0, 0], [COMB_T_TILE, 1], valid_shape=[valid_rows, 1], target_memory=pl.MemorySpace.Vec)
@@ -483,9 +482,6 @@ def _hc_pre_impl(
     inv_rms, mixes_partials = _hc_pre_statistics(x, hc_fn, LINEAR_T_TILE=LINEAR_T_TILE)
     mixes_raw = pl.create_tensor([t_linear, MIX_PAD], dtype=pl.FP32)
     post_tail_store = pl.create_tensor([token_tiles * T_TILE, HC_PAD], dtype=pl.FP32)
-    scale0 = pl.read(hc_scale, [0])
-    scale1 = pl.read(hc_scale, [1])
-    scale2 = pl.read(hc_scale, [2])
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
 
     # Each worker owns the gates and all mixed channels of one token tile.
@@ -493,7 +489,7 @@ def _hc_pre_impl(
         t0 = blk * T_TILE
         valid_rows = pl.min(T_TILE, t_dim - t0)
         pre_val, post_pad, mixes_total = _hc_pre_gate_values(
-            mixes_partials, inv_rms, hc_base, t0, t_linear, scale0, scale1,
+            mixes_partials, inv_rms, hc_base, t0, t_linear, hc_scale,
         )
         pl.store(mixes_total, [t0, 0], mixes_raw)
         if pl.tensor.dim(post, 0) < T_TILE:
@@ -539,7 +535,7 @@ def _hc_pre_impl(
             y_valid = pl.set_validshape(y_bf16, valid_rows, D_TILE)
             pl.store(y_valid, [t0, d0], x_mixed)
     _hc_pre_combinations(
-        mixes_raw, inv_rms, hc_base, comb, t_dim, scale2, False,
+        mixes_raw, inv_rms, hc_base, comb, t_dim, hc_scale, False,
         COMB_T_TILE=COMB_T_TILE, REDUCE_PARTIALS=False,
     )
     return x_mixed
@@ -602,12 +598,9 @@ def _hc_pre_prefill_band(
     token_tiles = (t_dim + T_TILE - 1) // T_TILE
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     inv_rms, mixes_partials = _hc_pre_statistics(x, hc_fn, LINEAR_T_TILE=LINEAR_T_TILE)
-    scale0 = pl.read(hc_scale, [0])
-    scale1 = pl.read(hc_scale, [1])
-    scale2 = pl.read(hc_scale, [2])
     post_tail_store = pl.create_tensor([token_tiles * T_TILE, HC_PAD], dtype=pl.FP32)
     _hc_pre_combinations(
-        mixes_partials, inv_rms, hc_base, comb, t_dim, scale2,
+        mixes_partials, inv_rms, hc_base, comb, t_dim, hc_scale,
         row_recip=False, COMB_T_TILE=PREFILL_COMB_T_TILE, REDUCE_PARTIALS=True,
     )
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
@@ -616,7 +609,7 @@ def _hc_pre_prefill_band(
         d_base = (blk % (D // D_SPMD)) * D_SPMD
         valid_rows = pl.min(T_TILE, t_dim - t0)
         pre_val, post_pad, _mixes_total = _hc_pre_gate_values(
-            mixes_partials, inv_rms, hc_base, t0, t_linear, scale0, scale1,
+            mixes_partials, inv_rms, hc_base, t0, t_linear, hc_scale,
         )
         if d_base == 0:
             if valid_rows == T_TILE:
@@ -697,9 +690,6 @@ def hc_pre_norm(
     pre_val_store = pl.create_tensor([t_linear, HC_PAD], dtype=pl.FP32)
     inv_rms, mixes_partials = _hc_pre_statistics(x, hc_fn, LINEAR_T_TILE=LINEAR_T_TILE)
     mixes_raw = pl.create_tensor([t_linear, MIX_PAD], dtype=pl.FP32)
-    scale0 = pl.read(hc_scale, [0])
-    scale1 = pl.read(hc_scale, [1])
-    scale2 = pl.read(hc_scale, [2])
     x_flat = pl.reshape(x, [t_dim, HC_DIM])
     mixed_rows = (t_dim + T_TILE - 1) // T_TILE * T_TILE
     x_mixed = pl.create_tensor([mixed_rows, D], dtype=pl.BF16)
@@ -711,7 +701,7 @@ def hc_pre_norm(
             t0 = tile * T_TILE
             valid_rows = pl.min(T_TILE, t_dim - t0)
             pre_val, post_pad, mixes_total = _hc_pre_gate_values(
-                mixes_partials, inv_rms, hc_base, t0, t_linear, scale0, scale1,
+                mixes_partials, inv_rms, hc_base, t0, t_linear, hc_scale,
             )
             pl.store(mixes_total, [t0, 0], mixes_raw)
             pl.store(pre_val, [t0, 0], pre_val_store)
@@ -762,7 +752,7 @@ def hc_pre_norm(
                 normed_valid = pl.set_validshape(normed_bf16, valid_rows, D_TILE)
                 x_normed[t0:t0 + T_TILE, d0:d0 + D_TILE] = normed_valid
     _hc_pre_combinations(
-        mixes_raw, inv_rms, hc_base, comb, t_dim, scale2, row_recip,
+        mixes_raw, inv_rms, hc_base, comb, t_dim, hc_scale, row_recip,
         COMB_T_TILE=COMB_T_TILE, REDUCE_PARTIALS=False,
     )
     return mixed_tid

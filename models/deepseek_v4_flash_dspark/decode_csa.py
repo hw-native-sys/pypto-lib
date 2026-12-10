@@ -38,6 +38,7 @@ config.TP = TP_SIZE
 import pypto.language as pl
 import pypto.language.distributed as pld
 
+from config import NATIVE_SINGLE_REQUEST_HBG
 from config import (
     FLASH as M,
     DECODE_BATCH,
@@ -364,9 +365,12 @@ def _decode_csa(
         # Keep compressor/cache updates, but omit query scoring and sorting in CSA.
         local_b_dim = pl.tensor.dim(kv_seq_lens, 0)
         max_indexer_cache_len = 0
-        for short_batch in pl.range(local_b_dim):
-            short_cache_len = pl.read(kv_seq_lens, [short_batch]) // COMPRESS_RATIO
-            max_indexer_cache_len = pl.max(max_indexer_cache_len, short_cache_len)
+        # The single-request recipe supplies a 256-row RoPE table. All
+        # compressed positions fit Top-K; device code computes the visible set.
+        if not NATIVE_SINGLE_REQUEST_HBG:
+            for short_batch in pl.range(local_b_dim):
+                short_cache_len = pl.read(kv_seq_lens, [short_batch]) // COMPRESS_RATIO
+                max_indexer_cache_len = pl.max(max_indexer_cache_len, short_cache_len)
         # Task-ID array slots retain dependencies across conditional scopes.
         indexer_phase_deps = pl.array.create(IDX_DEP_COUNT, pl.TASK_ID)
         if max_indexer_cache_len <= IDX_TOPK:

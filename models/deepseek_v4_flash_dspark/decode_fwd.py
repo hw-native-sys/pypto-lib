@@ -13,12 +13,15 @@
 import sys
 
 import config
+from config import DECODE_SEQ, NATIVE_DECODE, NATIVE_SINGLE_REQUEST_HBG
 
 
 _TP_CHOICES = (1, 2, 4)
 _EP_CHOICES = (2, 4, 8, 16)
 _TP_DEFAULT = 2
 _EP_DEFAULT = 2
+NATIVE_OWNER_RANK = NATIVE_DECODE.owner_rank
+NATIVE_OWNER_GROUP_BASE = NATIVE_DECODE.owner_group_base
 
 
 def _parse_parallel_arg(name, default):
@@ -526,16 +529,24 @@ def _decode_fwd(
     x_out.bind_dynamic(0, T_DYN)
 
     local_t = pl.cast(pl.tensor.dim(input_ids, 0), pl.INT32)
-    owner_tokens = pl.read(num_tokens_per_owner, [my_rank])
-    if owner_tokens < 0:
+    if NATIVE_SINGLE_REQUEST_HBG:
         owner_tokens = pl.cast(0, pl.INT32)
-    if owner_tokens > local_t:
-        owner_tokens = local_t
-    group_tokens = pl.cast(0, pl.INT32)
-    for owner_offset in pl.range(TP_SIZE):
-        group_owner_tokens = pl.read(num_tokens_per_owner, [group_base + owner_offset])
-        if group_owner_tokens > 0:
-            group_tokens = group_tokens + group_owner_tokens
+        group_tokens = pl.cast(0, pl.INT32)
+        if my_rank == NATIVE_OWNER_RANK:
+            owner_tokens = pl.cast(DECODE_SEQ, pl.INT32)
+        if group_base == NATIVE_OWNER_GROUP_BASE:
+            group_tokens = pl.cast(DECODE_SEQ, pl.INT32)
+    else:
+        owner_tokens = pl.read(num_tokens_per_owner, [my_rank])
+        if owner_tokens < 0:
+            owner_tokens = pl.cast(0, pl.INT32)
+        if owner_tokens > local_t:
+            owner_tokens = local_t
+        group_tokens = pl.cast(0, pl.INT32)
+        for owner_offset in pl.range(TP_SIZE):
+            group_owner_tokens = pl.read(num_tokens_per_owner, [group_base + owner_offset])
+            if group_owner_tokens > 0:
+                group_tokens = group_tokens + group_owner_tokens
 
     moe_input_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
     with pl.scope():
@@ -567,6 +578,9 @@ def _decode_fwd(
             pl.tile.store(valid_rows_tile, [0, 0], moe_valid_rows)
     moe_valid_rows_flat = pl.reshape(moe_valid_rows, [MOE_TOKENS])
 
+    # All target layers reuse the same MoE windows. A rank with no local tokens
+    # still needs the previous combine to retire before it can publish again.
+    moe_retired = pl.array.create(1, pl.TASK_ID)
     raw_blocks_per_layer = pl.tensor.dim(raw_kv_pool, 0) // MAIN_LAYER_COUNT
     csa_state_blocks_per_layer = pl.tensor.dim(csa_compress_state, 0) // CSA_LAYER_COUNT
     csa_cmp_blocks_per_layer = pl.tensor.dim(csa_cmp_kv, 0) // CSA_LAYER_COUNT
@@ -665,6 +679,7 @@ def _decode_fwd(
                 routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                 pl.const(0, pl.INT32), owner_tokens, my_rank, pl.const(1, pl.INT32), owner_tokens,
+                moe_retired,
             )
 
     with pl.scope():
@@ -757,6 +772,7 @@ def _decode_fwd(
                 routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                 pl.const(1, pl.INT32), owner_tokens, my_rank, pl.const(2, pl.INT32), owner_tokens,
+                moe_retired,
             )
 
     if TP_SIZE == 1:
@@ -915,6 +931,7 @@ def _decode_fwd(
                     routed_y_buf, combine_arrived,
                     eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                     csa_model_layer, owner_tokens, my_rank, csa_model_layer + 1, owner_tokens,
+                    moe_retired,
                 )
 
         with pl.scope():
@@ -1030,6 +1047,7 @@ def _decode_fwd(
                     routed_y_buf, combine_arrived,
                     eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                     hca_model_layer, owner_tokens, my_rank, hca_model_layer + 1, owner_tokens,
+                    moe_retired,
                 )
 
     with pl.scope():
@@ -1182,6 +1200,7 @@ def _decode_fwd(
                 routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, moe_valid_rows_flat, eplb_load, eplb_control,
                 model_layer_last, owner_tokens, my_rank, pl.const(43, pl.INT32), owner_tokens,
+                moe_retired,
             )
 
     clear_moe_signals(pre_hc_hidden_out, arrived, data_arrived, combine_arrived)

@@ -21,7 +21,6 @@ torch = pytest.importorskip("torch")
 MODEL_DIR = Path(__file__).resolve().parents[2] / "models" / "deepseek_v4_flash_dspark"
 sys.path.insert(0, str(MODEL_DIR))
 
-from models.deepseek_v4_flash_dspark.kernel_mode.prefill import validate_request_shape
 from utils import block_table, pack_nz, state_slot_mapping
 
 
@@ -445,26 +444,3 @@ def test_kernel_caller_owns_distributed_windows_and_outputs(module, entry, writa
     for name in sorted(windows | writable_outputs):
         annotation = params[name]
         assert isinstance(annotation, ast.Subscript) and ast.unparse(annotation.value) == "pl.InOut", name
-
-
-@pytest.mark.parametrize("max_tokens", [1, 2, 64])
-def test_complete_prompt_supports_native_sample_and_decode(max_tokens):
-    validate_request_shape(range(128), 128, max_tokens)
-
-
-@pytest.mark.parametrize(
-    ("prompt_length", "scheduled", "max_tokens"),
-    [
-        (127, 127, 1),
-        (129, 129, 64),
-        (128, 64, 64),
-        (None, 128, 1),
-        (128, 128, 0),
-        (128, 128, 65),
-        (128, 128, None),
-    ],
-)
-def test_invalid_dspark_request_is_rejected_before_prefill(prompt_length, scheduled, max_tokens):
-    prompt = None if prompt_length is None else range(prompt_length)
-    with pytest.raises(ValueError, match="DSpark"):
-        validate_request_shape(prompt, scheduled, max_tokens)

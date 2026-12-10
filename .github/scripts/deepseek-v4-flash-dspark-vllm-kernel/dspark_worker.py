@@ -10,28 +10,24 @@
 """One-request vLLM Ascend prefill followed by rank-local DSpark KERNEL decode."""
 
 import gc
-import os
 from collections import defaultdict, deque
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import dspark_loader  # noqa: F401 -- register the loader in each spawned worker
 import torch
 import torch.distributed as dist
+from config import NATIVE_DECODE
+from dspark_decode import DSparkDecode
+from dspark_handoff import capture_prompt_tail, native_cache_rows, validate_request_shape
+from dspark_kernel import rank_local_stage
+from dspark_weights import consume_native_expert_weights
 from vllm import SamplingParams
 from vllm.distributed import get_tp_group, get_world_group
 from vllm.forward_context import get_forward_context
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm_ascend.worker.worker import NPUWorker
-
-
-from . import native_weights  # noqa: F401 -- register the loader in each spawned worker
-from .cache import native_cache_rows
-from .decode import DSparkDecode
-from .experts import consume_native_expert_weights
-from .inputs import checkpoint_fingerprint
-from .kernel import rank_local_stage
-from .prefill import capture_prompt_tail, validate_request_shape
 
 
 def validate_sampling(params: SamplingParams | None) -> None:
@@ -66,44 +62,39 @@ class DSparkWorker(NPUWorker):
         config = self.vllm_config
         scheduler = config.scheduler_config
         if (
-            config.parallel_config.tensor_parallel_size != 8
-            or config.parallel_config.world_size != 8
+            config.parallel_config.tensor_parallel_size != NATIVE_DECODE.ranks
+            or config.parallel_config.world_size != NATIVE_DECODE.ranks
             or not config.parallel_config.enable_expert_parallel
             or not config.model_config.enforce_eager
-            or config.model_config.max_model_len != 256
+            or config.model_config.max_model_len != NATIVE_DECODE.max_model_len
             or config.model_config.enable_sleep_mode
             or config.cache_config.enable_prefix_caching
-            or scheduler.max_num_seqs != 1
             or scheduler.enable_chunked_prefill
             or scheduler.async_scheduling
             or config.speculative_config is not None
         ):
             raise ValueError("DSpark requires eager TP8/EP8, length 256 and one unsplit request")
-        if not self.vllm_config.additional_config.get("dspark_bundle"):
-            raise ValueError("Set additional_config['dspark_bundle'] to the CPU-prepared DSpark directory")
-        bundle = Path(self.vllm_config.additional_config["dspark_bundle"])
-        folder = bundle / "weights"
-        if (folder / "checkpoint.sha256").read_text() != checkpoint_fingerprint(
-            Path(config.model_config.model)
-        ):
-            raise ValueError("DSpark weights were prepared for a different native checkpoint")
-        for path in folder.glob(f"*-{self.rank}.safetensors"):
-            # The source is immutable. Readahead is optional on filesystems without advisory I/O.
-            try:
-                with path.open("rb") as stream:
-                    os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_WILLNEED)
-            except OSError:
-                continue
+        kernels = config.additional_config.get("dspark_bundle")
+        if not kernels:
+            raise ValueError("Set additional_config['dspark_bundle'] to the compiled DSpark kernels directory")
         result = super().compile_or_warm_up_model()
         self._group = get_world_group().cpu_group
-        if dist.get_backend(self._group) != "gloo" or dist.get_world_size(self._group) != 8:
+        if dist.get_backend(self._group) != "gloo" or dist.get_world_size(self._group) != NATIVE_DECODE.ranks:
             raise ValueError("DSpark requires a Gloo group containing all eight ranks")
         self._scratch = TemporaryDirectory(prefix="pypto-dspark-")
         with torch.inference_mode(False):
-            self._dspark = DSparkDecode(bundle, Path(self._scratch.name), self._group, self.local_rank)
+            self._dspark = DSparkDecode(
+                Path(config.model_config.model),
+                Path(kernels),
+                Path(self._scratch.name),
+                self._group,
+                self.local_rank,
+                capture_decode=config.additional_config.get("dspark_decode_capture", False),
+            )
         self._active_request = None
         self._decoding = False
         self._handoff_failed = False
+        self._decode_steps = 0
         self._pending = deque()
         return result
 
@@ -114,10 +105,16 @@ class DSparkWorker(NPUWorker):
         ctx = get_forward_context()
         metadata = filter_metadata(ctx.attn_metadata, layer.prefix)
         tables = [item.prefill.block_table[0] for item in metadata]
-        for row in native_cache_rows(
-            layer.compress_ratio, _build_kv_cache(layer, ctx), tables, prompt_length=128
-        ):
-            self._rows[row.pool].append(row)
+        # Native execution owns these pools until the first decode on this single-request worker.
+        self._cache_layers.append((layer.compress_ratio, _build_kv_cache(layer, ctx), tables))
+
+    def _pack_native_cache(self):
+        rows = defaultdict(list)
+        indices = {}
+        for ratio, caches, tables in self._cache_layers:
+            for row in native_cache_rows(ratio, caches, tables, prompt_length=NATIVE_DECODE.prompt_tokens, indices=indices):
+                rows[row.pool].append(row)
+        return self._dspark.pack_cache(rows)
 
     def _record_first(self, output):
         if self.rank == 0:
@@ -148,10 +145,10 @@ class DSparkWorker(NPUWorker):
             validate_sampling(req.sampling_params)
             validate_request_shape(req.prompt_token_ids, count, req.sampling_params.max_tokens)
             self._active_request = rid
-            self._rows = defaultdict(list)
+            self._cache_layers = []
             model = self.model_runner.get_model().model
             with ExitStack() as hooks:
-                if self.rank < 4:
+                if self.rank - self.rank % NATIVE_DECODE.tp_size == NATIVE_DECODE.owner_group_base:
                     for layer in model.layers:
                         hooks.callback(
                             layer.self_attn.dsa_attn.register_forward_hook(self._observe_cache).remove
@@ -186,12 +183,20 @@ class DSparkWorker(NPUWorker):
             self._decoding = True
         if not self._pending:
             self._pending.extend(self._dspark.step())
+            self._decode_steps += 1
         return ModelRunnerOutput(
             req_ids=[rid],
             req_id_to_index={rid: 0},
             sampled_token_ids=[[self._pending.popleft()]],
             pooler_output=[],
         )
+
+    def dspark_decode_steps(self) -> int:
+        """Return this rank's completed fused decode submissions for the smoke check."""
+        return self._decode_steps
+
+    def dspark_runtime_stats(self):
+        return self._dspark.state.require_config().runtime, self._dspark.replays
 
     def _consume_experts(self):
         down, gate_up = [], []
@@ -215,15 +220,16 @@ class DSparkWorker(NPUWorker):
 
     def _handoff(self):
         with torch.inference_mode(False):
-            parts = [None] * 8
+            parts = [None] * NATIVE_DECODE.ranks
             dist.all_gather_object(parts, self._tail, group=self._group)
             token = torch.tensor([getattr(self, "_first_token", -1)], dtype=torch.long)
             dist.broadcast(token, src=0, group=self._group)
-        if token.item() < 0 or [pos for pos, _ in parts] != list(range(0, 128, 16)):
+        prompt = NATIVE_DECODE.prompt_tokens
+        if token.item() < 0 or [pos for pos, _ in parts] != list(range(0, prompt, prompt // NATIVE_DECODE.ranks)):
             raise ValueError("Expected the native sample and eight ordered FlashComm1 prompt shards")
         with rank_local_stage(self._group, "pack native cache"):
-            cache = self._dspark.pack_cache(self._rows)
-            self._rows.clear()
+            cache = self._pack_native_cache()
+            self._cache_layers.clear()
             torch.npu.synchronize()
         with rank_local_stage(self._group, "convert native experts"):
             experts = self._consume_experts()
@@ -233,8 +239,7 @@ class DSparkWorker(NPUWorker):
 
     def shutdown(self):
         if getattr(self, "_dspark", None) is not None:
-            torch.npu.synchronize()
-            self._dspark.state.close()
+            self._dspark.close()
             self._dspark = None
             self._scratch.cleanup()
         super().shutdown()

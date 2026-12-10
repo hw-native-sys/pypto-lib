@@ -7,14 +7,12 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Prepare rank-local DSpark weight banks and transfer physical NZ matrices."""
+"""Stage DSpark weights and convert the live native expert banks."""
 
 from collections.abc import Callable, Mapping
-from pathlib import Path
 
 import torch
-
-from ..utils import pack_nz
+from utils import pack_nz
 
 
 def pack_transposed_expert_weight(native_nd: torch.Tensor) -> torch.Tensor:
@@ -34,10 +32,12 @@ def pack_transposed_expert_weight(native_nd: torch.Tensor) -> torch.Tensor:
 
 def physical_byte_view(tensor: torch.Tensor, offset: int, length: int) -> torch.Tensor:
     """Borrow a bounded ND view; the caller must keep the owning tensor alive."""
+    storage = tensor.untyped_storage()
+    available = storage.nbytes() - (tensor.data_ptr() - storage.data_ptr())
+    if offset < 0 or length <= 0 or offset + length > available:
+        raise ValueError("Physical byte view exceeds the owning allocation")
     import torch_npu  # noqa: PLC0415
 
-    if offset < 0 or length <= 0 or offset + length > tensor.untyped_storage().nbytes():
-        raise ValueError("Physical byte view exceeds the owning allocation")
     pointer = tensor.data_ptr() + offset
     storage = torch_npu._C._construct_storage_from_data_pointer(pointer, tensor.device, length)
     metadata = {
@@ -52,7 +52,8 @@ def physical_byte_view(tensor: torch.Tensor, offset: int, length: int) -> torch.
     return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(metadata, storage)
 
 
-def _allocate_packed_nz(source: torch.Tensor, device: torch.device) -> torch.Tensor:
+def allocate_packed_nz(source: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Allocate native NZ storage matching a contiguous physical checkpoint payload."""
     if source.device.type != "cpu" or not source.is_contiguous():
         raise ValueError("Packed NZ upload requires a contiguous CPU tensor")
     target = torch.ops.npu.empty_with_format(
@@ -66,12 +67,11 @@ def _allocate_packed_nz(source: torch.Tensor, device: torch.device) -> torch.Ten
 def upload_packed_nz(source: torch.Tensor, device: torch.device) -> torch.Tensor:
     """Upload physical bytes into native NZ storage without a second NZ packing.
 
-    The caller must validate the sidecar format and checkpoint fingerprint.
     Bounded ND aliases transfer bytes without interpreting the NZ layout.
     This also avoids copy_memory_'s signed 32-bit element count for large
     expert stacks. Each synchronous copy retains the native NZ allocation.
     """
-    target = _allocate_packed_nz(source, device)
+    target = allocate_packed_nz(source, device)
     raw = source.view(torch.uint8).reshape(-1)
     chunk_bytes = 256 << 20
     for offset in range(0, source.nbytes, chunk_bytes):
@@ -98,7 +98,7 @@ class PackedNZStager:
     def upload(self, source: torch.Tensor) -> torch.Tensor:
         if source.nbytes <= self.chunk_bytes:
             return upload_packed_nz(source, self.device)
-        target = _allocate_packed_nz(source, self.device)
+        target = allocate_packed_nz(source, self.device)
         raw = source.view(torch.uint8).reshape(-1)
         stream = torch.npu.current_stream(self.device)
         try:
@@ -119,21 +119,20 @@ class PackedNZStager:
 class ResidentWeightBanks:
     """Retain this rank's immutable DSpark weights across the native prefill handoff.
 
-    Each file holds one validated, rank-local tensor named by its bank key.
     The caller supplies the NZ keys from compiler metadata and budgets only
     unused device memory after reserving native prefill workspace.
     """
 
     def __init__(
         self,
-        files: Mapping[str, Path],
+        tensors: Mapping[str, torch.Tensor],
         nz_keys: frozenset[str],
         device: torch.device,
         upload_nz: Callable[[torch.Tensor], torch.Tensor],
     ) -> None:
-        if not nz_keys <= files.keys():
+        if not nz_keys <= tensors.keys():
             raise ValueError("Unknown NZ weight bank")
-        self.files = dict(files)
+        self.pending = dict(tensors)
         self.nz_keys = nz_keys
         self.device = device
         self.upload_nz = upload_nz
@@ -141,17 +140,93 @@ class ResidentWeightBanks:
 
     def load(self, budget_bytes: int | None = None) -> dict[str, torch.Tensor]:
         """Load missing weights up to the additional budget, or all if omitted."""
-        from safetensors import safe_open  # noqa: PLC0415
-
         if budget_bytes is not None and budget_bytes < 0:
             raise ValueError("Weight upload budget must be nonnegative")
-        pending = [(key, path.stat().st_size) for key, path in self.files.items() if key not in self.resident]
-        for key, size in sorted(pending, key=lambda entry: entry[1], reverse=True):
+        for key in sorted(self.pending, key=lambda key: self.pending[key].nbytes, reverse=True):
+            tensor = self.pending[key]
+            size = tensor.nbytes
             if budget_bytes is not None and size > budget_bytes:
                 continue
-            with safe_open(str(self.files[key]), framework="pt", device="cpu") as file:
-                tensor = file.get_tensor(key)
-                self.resident[key] = self.upload_nz(tensor) if key in self.nz_keys else tensor.to(self.device)
+            self.resident[key] = self.upload_nz(tensor) if key in self.nz_keys else tensor.to(self.device)
+            del self.pending[key]
             if budget_bytes is not None:
                 budget_bytes -= size
         return dict(self.resident)
+
+
+def _write_layer(bank: torch.Tensor, index: int, raw: torch.Tensor) -> None:
+    physical_byte_view(bank, index * raw.numel(), raw.numel()).copy_(raw)
+
+
+def consume_native_expert_weights(
+    down_weights: list[torch.Tensor], gate_up_weights: list[torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """Consume owned, layer-ordered Ascend W8A8 shards after the last native prefill.
+
+    Each source list must contain exactly the local experts for this EP rank in
+    the decoder's order. Releasing these allocations progressively bounds peak
+    HBM. The caller must synchronize native work, discard its model references,
+    and retire the worker on failure. Native inference cannot resume afterwards.
+    """
+    import torch_npu  # noqa: PLC0415
+
+    layers = len(down_weights)
+    if not layers or len(gate_up_weights) != layers or down_weights[0].ndim != 3:
+        raise ValueError("Expected one down and one fused gate/up weight for every layer")
+    device = down_weights[0].device
+    experts, intermediate, hidden = down_weights[0].shape
+    if device.type != "npu" or min(experts, intermediate, hidden) <= 0 or hidden % 32 or intermediate % 32:
+        raise ValueError("Expected tile-aligned INT8 expert projections on an NPU")
+    for bank, shape in (
+        (down_weights, (experts, intermediate, hidden)),
+        (gate_up_weights, (experts, hidden, 2 * intermediate)),
+    ):
+        if any(
+            t.device != device
+            or t.dtype != torch.int8
+            or t.shape != shape
+            or int(torch_npu.get_npu_format(t)) != 29
+            for t in bank
+        ):
+            raise ValueError("Native expert shapes, devices, or layouts differ")
+
+    def allocate(rows: int, columns: int) -> torch.Tensor:
+        result = torch.ops.npu.empty_with_format(
+            [layers * experts, rows, columns], dtype=torch.int8, device=device, acl_format=29
+        )
+        if result.untyped_storage().nbytes() != result.numel():
+            raise ValueError("Unexpected padding in native NZ allocation")
+        return result
+
+    stream = torch.npu.current_stream(device)
+    down = allocate(hidden, intermediate)
+    for layer in reversed(range(layers)):
+        source = down_weights.pop()
+        dense = torch_npu.npu_format_cast(source, 2)
+        raw = pack_transposed_expert_weight(dense)
+        _write_layer(down, layer, raw)
+        stream.synchronize()
+        del source, dense, raw
+    torch.npu.empty_cache()
+
+    gate = allocate(intermediate, hidden)
+    up_parts = []
+    for layer in reversed(range(layers)):
+        source = gate_up_weights.pop()
+        dense = torch_npu.npu_format_cast(source, 2)
+        gate_view, up_view = dense.chunk(2, dim=-1)
+        raw = pack_transposed_expert_weight(gate_view)
+        _write_layer(gate, layer, raw)
+        up_parts.append(pack_transposed_expert_weight(up_view))
+        stream.synchronize()
+        del source, dense, gate_view, up_view, raw
+    torch.npu.empty_cache()
+
+    # Defer this allocation until the fused gate/up source storage is free.
+    up = allocate(intermediate, hidden)
+    for layer in range(layers):
+        raw = up_parts.pop()
+        _write_layer(up, layer, raw)
+        stream.synchronize()
+        del raw
+    return {"routed_w1": gate, "routed_w2": down, "routed_w3": up}
