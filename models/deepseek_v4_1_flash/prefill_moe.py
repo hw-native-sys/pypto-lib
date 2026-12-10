@@ -509,15 +509,26 @@ def prefill_megamoe_slabs(
     reuse_ready: pl.Scalar[pl.TASK_ID],
     payload_offset: pl.constexpr, scale_offset: pl.constexpr,
     capacity: pl.constexpr, local_experts: pl.constexpr,
+    active_mhc_only: pl.constexpr = False,
 ):
     """Normalize, publish, and compute fixed-capacity expert slabs."""
     ffn_rows = pl.tensor.dim(previous, 0)
     normalized = pl.create_tensor([ffn_rows, D], dtype=pl.BF16)
-    mega_mhc_moe(
-        previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-        normalized, moe_workspace, payload_offset, scale_offset,
-    )
+    if active_mhc_only:
+        active_mhc_rows = pl.min(num_tokens, ffn_rows)
+        if active_mhc_rows > 0:
+            mega_mhc_moe(
+                previous[:active_mhc_rows, :], residual, pre_mix, post_mix, residual_mix,
+                function, scale, base, norm_weight,
+                next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+                normalized, moe_workspace, payload_offset, scale_offset,
+            )
+    else:
+        mega_mhc_moe(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            normalized, moe_workspace, payload_offset, scale_offset,
+        )
 
     round_completion = pl.array.create(1, pl.TASK_ID)
     round_completion[0] = reuse_ready

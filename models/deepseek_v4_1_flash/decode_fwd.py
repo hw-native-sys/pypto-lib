@@ -270,6 +270,7 @@ def decode_encoder(
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
+    active_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
     if not has_local_work:
         # Order the first collective MoE exchange after upstream tasks that
         # populate x_hc (e.g. draft query / LM head / decode_prepare) via an
@@ -303,9 +304,23 @@ def decode_encoder(
                         boundary_pre = pl.reshape(pre_mix, [tokens, HC_MULT])
                     else:
                         if tokens <= 32:
-                            hc_post(previous, moe_residual, moe_post, moe_mix, attn_residual, D, None, 0)
+                            hc_post(
+                                pl.slice(previous, [active_rows, D], [0, 0]),
+                                pl.slice(moe_residual, [active_rows, HC_MULT, D], [0, 0, 0]),
+                                pl.slice(moe_post, [active_rows, HC_MULT, 1], [0, 0, 0]),
+                                pl.slice(moe_mix, [active_rows, HC_MULT, HC_MULT], [0, 0, 0]),
+                                pl.slice(attn_residual, [active_rows, HC_MULT, D], [0, 0, 0]),
+                                D, None, 0,
+                            )
                         else:
-                            hc_post(previous, moe_residual, moe_post, moe_mix, attn_residual, D // 2, None, 0)
+                            hc_post(
+                                pl.slice(previous, [active_rows, D], [0, 0]),
+                                pl.slice(moe_residual, [active_rows, HC_MULT, D], [0, 0, 0]),
+                                pl.slice(moe_post, [active_rows, HC_MULT, 1], [0, 0, 0]),
+                                pl.slice(moe_mix, [active_rows, HC_MULT, HC_MULT], [0, 0, 0]),
+                                pl.slice(attn_residual, [active_rows, HC_MULT, D], [0, 0, 0]),
+                                D // 2, None, 0,
+                            )
                         boundary_pre = pl.reshape(moe_pre, [tokens, HC_MULT])
                         engram_slot = layer // 14
                         layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, ENGRAM_WEIGHT_N], [engram_slot * (ENGRAM_K // 32), 0])
@@ -321,7 +336,7 @@ def decode_encoder(
                     )
                 else:
                     mega_mhc(
-                        previous, moe_residual, moe_pre, moe_post, moe_mix,
+                        previous[:active_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
                         layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
                         attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                     )
@@ -418,7 +433,7 @@ def decode_encoder(
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
             if has_local_work:
                 mega_mhc_moe(
-                    attention_output, layer_residual, attn_pre, attn_post, attn_mix,
+                    attention_output[:active_rows, :], layer_residual, attn_pre, attn_post, attn_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
                     moe_residual, moe_pre, moe_post, moe_mix,
                     ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
@@ -550,6 +565,7 @@ def decode_decoder(
     pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
+    active_mhc_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
@@ -572,7 +588,7 @@ def decode_decoder(
                 layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
                 layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // 64, D], [weight_layer * (LOCAL_O_WIDTH // 64), 0])
                 mega_mhc(
-                    previous, moe_residual, moe_pre, moe_post, moe_mix,
+                    previous[:active_mhc_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
                     layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
                     attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                 )
@@ -686,7 +702,7 @@ def decode_decoder(
                 if layer == N_LAYERS - 1:
                     next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
                 mega_mhc_moe(
-                    attention_output, attn_residual, attn_pre, attn_post, attn_mix,
+                    attention_output[:active_mhc_rows, :], attn_residual, attn_pre, attn_post, attn_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
                     moe_residual, next_pre, moe_post, moe_mix,
                     ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
@@ -704,7 +720,14 @@ def decode_decoder(
                     moe_workspace, local_moe_tokens, prepared_input=True,
                 )
     if has_local_work:
-        hc_post(previous, moe_residual, moe_post, moe_mix, x_hc, D // 2, None, 0)
+        hc_post(
+            pl.slice(previous, [active_mhc_rows, D], [0, 0]),
+            pl.slice(moe_residual, [active_mhc_rows, HC_MULT, D], [0, 0, 0]),
+            pl.slice(moe_post, [active_mhc_rows, HC_MULT, 1], [0, 0, 0]),
+            pl.slice(moe_mix, [active_mhc_rows, HC_MULT, HC_MULT], [0, 0, 0]),
+            pl.slice(x_hc, [active_mhc_rows, HC_MULT, D], [0, 0, 0]),
+            D // 2, None, 0,
+        )
     else:
         # Order downstream head/LM-head tasks after the final collective MoE
         # exchange when this DP rank skips local attention and HC updates.

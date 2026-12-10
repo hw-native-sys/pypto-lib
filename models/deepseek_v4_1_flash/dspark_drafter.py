@@ -910,7 +910,14 @@ def dspark_query(
                 moe_workspace, query_tokens, prepared_input=True,
             )
     if query_tokens > 0:
-        hc_post(moe_output, moe_residual, moe_post, moe_mix, x_hc, D // 2, None, 0)
+        hc_post(
+            pl.slice(moe_output, [query_tokens, D], [0, 0]),
+            pl.slice(moe_residual, [query_tokens, HC_MULT, D], [0, 0, 0]),
+            pl.slice(moe_post, [query_tokens, HC_MULT, 1], [0, 0, 0]),
+            pl.slice(moe_mix, [query_tokens, HC_MULT, HC_MULT], [0, 0, 0]),
+            pl.slice(x_hc, [query_tokens, HC_MULT, D], [0, 0, 0]),
+            D // 2, None, 0,
+        )
 
 
 @pl.jit.inline(auto_scope=False)

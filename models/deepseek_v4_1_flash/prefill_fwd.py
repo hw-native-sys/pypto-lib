@@ -970,12 +970,13 @@ def prefill_fwd(
             attn_payload = pl.create_tensor([attn_rows, D], dtype=pl.FP8E4M3FN)
             attn_scale_pitch = (attn_rows + 3) // 4 * 4
             attn_scales = pl.create_tensor([D // 64, attn_scale_pitch], dtype=pl.INT16)
-            mega_mhc(
-                moe_output, moe_residual, moe_pre, moe_post, moe_mix,
-                layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
-                attn_payload, attn_scales,
-            )
+            if local_active > 0:
+                mega_mhc(
+                    moe_output[:local_active, :], moe_residual, moe_pre, moe_post, moe_mix,
+                    layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                    attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
+                    attn_payload, attn_scales,
+                )
 
         if DSPARK_TARGET_LAYER_IDS[0] <= layer and layer <= DSPARK_LAST_TARGET_LAYER:
             target_column = pl.cast((layer - DSPARK_TARGET_LAYER_IDS[0]) * D, pl.INT32)
@@ -1080,7 +1081,7 @@ def prefill_fwd(
             layer_shared_w3, layer_shared_w3_scale,
             moe_output, moe_workspace, local_active, moe_ready,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS,
+            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_mhc_only=True,
         )
 
     if decoder_count < CAPACITY:
