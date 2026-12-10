@@ -273,6 +273,7 @@ def prefill_attention(
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 compressed_cache,
                 q_hidden, output,
+                capture_layer=True,
             )
     else:
         if mode == 3:
@@ -312,6 +313,7 @@ def prefill_attention(
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 compressed_cache,
                 q_hidden, output,
+                capture_layer=True,
             )
     return output
 
