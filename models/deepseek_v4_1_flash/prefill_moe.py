@@ -509,7 +509,7 @@ def prefill_megamoe_slabs(
     reuse_ready: pl.Scalar[pl.TASK_ID],
     payload_offset: pl.constexpr, scale_offset: pl.constexpr,
     capacity: pl.constexpr, local_experts: pl.constexpr,
-    active_mhc_only: pl.constexpr = False,
+    active_mhc_only: pl.constexpr,
 ):
     """Normalize, publish, and compute fixed-capacity expert slabs."""
     ffn_rows = pl.tensor.dim(previous, 0)
@@ -634,7 +634,7 @@ def l2_prefill_megamoe(
             shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
             output, moe_workspace, num_active, started,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-            capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS,
+            capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS, active_mhc_only=False,
         )
     else:
         normalized = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
