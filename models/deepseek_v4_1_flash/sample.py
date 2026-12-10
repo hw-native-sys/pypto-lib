@@ -149,8 +149,6 @@ def sample_remap(
 
 @pl.jit.aiv
 def fused_sampling_aiv(
-    p_out: pl.InOut[pl.Tensor],
-    q_out: pl.InOut[pl.Tensor],
     logits: pl.Tensor,
     temperatures: pl.Tensor,
     top_ps: pl.Tensor,
@@ -162,6 +160,8 @@ def fused_sampling_aiv(
     seeds: pl.Tensor,
     positions: pl.Tensor,
     is_verify: pl.Tensor,
+    p_out: pl.InOut[pl.Tensor],
+    q_out: pl.InOut[pl.Tensor],
     logprobs: pl.InOut[pl.Tensor],
     selected: pl.InOut[pl.Tensor],
     accepted: pl.InOut[pl.Tensor],
@@ -738,8 +738,8 @@ def sample(
     selected_draft_lp = pl.create_tensor([1], dtype=pl.FP32)
     with pl.spmd(pl.min(rows, COMPACT_WORKERS), name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
-            p_cdf, q_cdf, values, temperatures, top_ps, top_ks, values, positions, positions, positions,
-            seeds, positions, no_verify, logprobs, selected, accepted, selected_draft_lp, False, 1,
+            values, temperatures, top_ps, top_ks, values, positions, positions, positions,
+            seeds, positions, no_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, False, 1,
         )
     with pl.spmd((rows + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS, name_hint="sample_lookup"):
         sampled_ids = lookup_aiv(indices, selected, sampled_ids, True)
@@ -785,8 +785,8 @@ def dspark_rejection_sample(
     q_cdf = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.INT32)
     with pl.spmd(COMPACT_ROW_WORKERS, name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
-            p_cdf, q_cdf, topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
-            seeds, positions, is_verify, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
+            topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
+            seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
         )
     with pl.spmd(COMPACT_WORKERS, name_hint="sample_lookup"):
         candidate = lookup_aiv(target_ids, selected, candidate, False)
@@ -809,19 +809,30 @@ def dspark_rejection_sample(
 @pl.jit.inline(auto_scope=False)
 def pad_logits(
     logits: pl.Tensor,
-    live_rows: pl.Scalar[pl.INDEX],
-    capacity: pl.constexpr,
+    start_row: pl.Scalar[pl.INDEX],
+    end_row: pl.Scalar[pl.INDEX],
+    *,
+    ordered: pl.constexpr = True,
 ):
-    """Initialize the padded rows of a capacity-sized FP32 logit buffer."""
-    with pl.spmd(pl.min(capacity, 64), name_hint="compact_pad_logits"):
+    """Initialize padded rows [start_row, end_row) of an FP32 logit buffer."""
+    workers = pl.min(64, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="compact_pad_logits"):
         worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, capacity, pl.min(capacity, 64)):
-            if row >= live_rows:
-                zeros = pl.tile.full([1, 4096], pl.FP32, 0.0)
-                for col in pl.range(0, VOCAB, 4096):
-                    count = pl.min(4096, VOCAB - col)
-                    logits = pl.store(pl.set_validshape(zeros, 1, count), [row, col], logits)
-                pl.system.barrier(pipe=pl.PipeType.ALL)
+        # Touch an untouched live tile via MTE2/MTE3 so the graph builder
+        # orders overlapping padding writes after the upstream LM head gather.
+        if ordered and worker == 0 and start_row > 0:
+            anchor = pl.load(logits, [0, 0], [1, 16])
+            logits = pl.store(anchor, [0, 0], logits)
+        row_count = pl.max(0, end_row - start_row)
+        tiles_per_row = (VOCAB + 4095) // 4096
+        total_tiles = row_count * tiles_per_row
+        zeros = pl.tile.full([1, 4096], pl.FP32, 0.0)
+        for work in pl.range(worker, total_tiles, workers):
+            row = start_row + work // tiles_per_row
+            col = (work % tiles_per_row) * 4096
+            count = pl.min(4096, VOCAB - col)
+            logits = pl.store(pl.set_validshape(zeros, 1, count), [row, col], logits)
+        pl.system.barrier(pipe=pl.PipeType.ALL)
     return logits
 
 

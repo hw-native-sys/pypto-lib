@@ -18,7 +18,7 @@ from moe_common import (
     MOE_INTER, N_EXPERTS_GLOBAL, N_LOCAL, N_RANKS, SWIGLU_LIMIT, T, TOPK, VOCAB,
 )
 from config import HBG_PROGRAM_CONTEXT_LIMIT, INT8_AMAX_EPS, INT8_SCALE_MAX
-from eplb import make_moe_eplb
+from eplb import make_load_publisher, make_replica_lookup
 from expert_shared import expert_shared
 from gate import gate
 from hc_post import hc_post
@@ -64,10 +64,9 @@ PREFILL_DISPATCH_ROW_TILE = 16
 PREFILL_REVERSE_ROW_TILE = 4
 PREFILL_REVERSE_EXPERT_TILE = gcd(N_LOCAL, 4)
 
-prefill_route_eplb, prefill_export_eplb = make_moe_eplb(
-    enabled=EPLB_ENABLED, logical_experts=N_EXPERTS_GLOBAL, ranks=N_RANKS,
-    tokens=PREFILL_MOE_T_TILE, top_k=TOPK, local_slots=N_LOCAL, bank_layers=EPLB_LAYERS,
-)
+prefill_lookup = make_replica_lookup(logical_experts=N_EXPERTS_GLOBAL, ranks=N_RANKS,
+                                    bank_layers=EPLB_LAYERS, single_replica=N_LOCAL * N_RANKS == N_EXPERTS_GLOBAL)
+prefill_publish_counts = make_load_publisher(local_slots=N_LOCAL, bank_layers=EPLB_LAYERS)
 
 @pl.jit.inline
 def clear_prefill_moe_signals(
@@ -550,6 +549,12 @@ def prefill_moe_dispatch(
     x_target: pld.DistributedTensor[[PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, D], pl.INT8],
     x_signal: pld.DistributedTensor[[PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], pl.INT32],
     scale_target: pld.DistributedTensor[[PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, PREFILL_MOE_SCALE_PAD], pl.FP32],
+    mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
+    replicas: pl.Tensor[[EPLB_BANK_ROWS], pl.INT32],
+    load: pl.Tensor[[EPLB_LAYERS, META_SLOTS], pl.INT32],
+    control: pl.Tensor[[2], pl.INT32],
+    layer_id: pl.Scalar[pl.INT32],
+    wave: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     forward_slot_tid: pl.Scalar[pl.TASK_ID],
@@ -575,10 +580,18 @@ def prefill_moe_dispatch(
             counts[expert_id] = 0
         if token_rows > 0:
             route_indices = pl.tile.load(indices, [token_begin, 0], [PREFILL_COUNT_TOKEN_TILE, 8], valid_shape=[token_rows, TOPK])
+            if EPLB_ENABLED:
+                epoch = pl.read(control, [0])
             for token in pl.range(token_rows):
                 for topk in pl.range(TOPK):
                     route_expert_id = pl.tile.read(route_indices, [token, topk])
+                    if EPLB_ENABLED:
+                        seed = token_begin + token + my_rank * PREFILL_MOE_T_TILE + topk + epoch
+                        route_expert_id = prefill_lookup(mapping, replicas, layer_id, route_expert_id, seed)
+                        pl.tile.write(route_indices, [token, topk], route_expert_id)
                     counts[route_expert_id] = counts[route_expert_id] + 1
+            if EPLB_ENABLED:
+                pl.tile.store(route_indices, [token_begin, 0], indices)
         partial_count_row = pl.tile.full([1, N_RANKS * N_LOCAL], dtype=pl.INT32, value=0)
         for expert_id in pl.range(N_RANKS * N_LOCAL):
             pl.tile.write(partial_count_row, [0, expert_id], counts[expert_id])
@@ -687,6 +700,8 @@ def prefill_moe_dispatch(
                 pl.write(recv_expert_counts_out, [src, local_e], count)
                 expert_total = expert_total + count
             pl.write(expert_counts_out, [local_e, 0], expert_total)
+        if EPLB_ENABLED:
+            prefill_publish_counts(expert_counts_out, load, control, layer_id, wave)
 
     payload_work = N_RANKS * 4
     payload_workers = pl.min(payload_work, pl.system.available_aiv_count())
@@ -1060,24 +1075,14 @@ def prefill_moe_tile(
     grouped_y = pl.create_tensor([PREFILL_MOE_GROUPED_TOTAL_CAP, D], dtype=pl.BF16, manual_dep=True)
     dispatch_tids = pl.array.create(1, pl.TASK_ID)
     expert_tids = pl.array.create(N_LOCAL, pl.TASK_ID)
-    # Routing takes an INT32 row marker, never the INT64 token IDs. The wave's
-    # num_tokens already excludes CP padding, so every in-range row is valid.
-    route_rows = pl.create_tensor([1, PREFILL_MOE_T_TILE], dtype=pl.INT32)
-    if EPLB_ENABLED:
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_route_rows"):
-            route_ones = pl.tile.full([1, PREFILL_MOE_T_TILE], dtype=pl.INT32, value=1)
-            pl.tile.store(route_ones, [0, 0], route_rows)
-    physical_indices = prefill_route_eplb(
-        indices, eplb_mapping, eplb_replicas, pl.reshape(route_rows, [PREFILL_MOE_T_TILE]), eplb_control,
-        layer_id, num_tokens, my_rank,
-    )
     with pl.scope():
         grouped_x = pl.create_tensor([PREFILL_MOE_GROUPED_TOTAL_CAP, D], dtype=pl.INT8)
         grouped_scale = pl.create_tensor([PREFILL_MOE_GROUPED_TOTAL_CAP, PREFILL_MOE_EXPERT_SCALE_PAD], dtype=pl.FP32)
         dispatch_tids[0] = prefill_moe_dispatch(
-            physical_indices, x_norm_i8, x_norm_scale, weights,
+            indices, x_norm_i8, x_norm_scale, weights,
             grouped_x, grouped_scale, expert_counts, recv_expert_counts, send_counts, route_to_packed,
             recv_meta, arrived, recv_x, data_arrived, recv_aux,
+            eplb_mapping, eplb_replicas, eplb_load, eplb_control, layer_id, eplb_wave,
             num_tokens, my_rank, forward_slot_tid, forward_slot, forward_epoch,
         )
         prefill_expert_grouped(
@@ -1086,7 +1091,6 @@ def prefill_moe_tile(
             grouped_y, expert_tids,
         )
     dispatch_tid = pl.system.task_dummy(deps=[dispatch_tids])
-    prefill_export_eplb(expert_counts, eplb_load, eplb_control, layer_id, eplb_wave, dispatch_tid)
     completion_tid = prefill_moe_combine(
         grouped_y, expert_counts, recv_expert_counts, route_to_packed, shared_out, ffn_out,
         routed_y_buf, combine_arrived, num_tokens, my_rank, dispatch_tid, expert_tids, stage_token, moe_epoch,

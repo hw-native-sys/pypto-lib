@@ -62,12 +62,13 @@ from sample import sample
 from rope_tables import ROPE_ROWS_DYN, materialize_packed_rope_rows
 from engram import (
     ENGRAM_STORAGE,
-    add_engram_arguments, engram_projection_codegen, validate_engram_group,
+    KV_OUT,
+    add_engram_arguments, engram_dual_project, engram_gate_apply, engram_projection_codegen, validate_engram_group,
     ENGRAM_K, ENGRAM_LOOKUPS_DYN, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
-    build_random_engram_ids, engram, zero_engram_window_sources,
+    build_random_engram_ids, zero_engram_window_sources,
 )
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
-from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, use_packed_decode_weights, workspace_layout, specialize_megamoe
+from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout
 from decode_moe import (
     BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
 )
@@ -108,9 +109,6 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
-megamoe = specialize_megamoe(
-    N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, prepared_input=True,
-)
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
 N_LAYERS = M.num_hidden_layers
 C2A_SOURCE_COUNT = 3
@@ -265,6 +263,7 @@ def decode_encoder(
     payload = pl.create_tensor([tokens, D], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([D // 64, (tokens + 3) // 4 * 4], dtype=pl.INT16)
     attn_residual = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.BF16)
+    engram_kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     attn_pre = pl.create_tensor([tokens, HC_MULT, 1], dtype=pl.FP32)
     attn_post = pl.create_tensor([tokens, HC_MULT, 1], dtype=pl.FP32)
     attn_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
@@ -273,6 +272,14 @@ def decode_encoder(
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
+    active_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
+    if not has_local_work:
+        # Order the first collective MoE exchange after upstream tasks that
+        # populate x_hc (e.g. draft query / LM head / decode_prepare) via an
+        # ffn_input RAW edge into layer-0 routing and megamoe.
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="decode_idle_entry_barrier", allow_early_resolve=False):
+            x_anchor = pl.read(x_hc, [0, 0, 0])
+            pl.write(ffn_input, [0, 0], x_anchor)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
@@ -294,22 +301,43 @@ def decode_encoder(
                 layer_wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16] = pl.slice(wo_a_scale, [LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], [weight_layer * LOCAL_O_GROUPS, 0, 0])
                 layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
                 layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // 64, D], [weight_layer * (LOCAL_O_WIDTH // 64), 0])
+                engram_proj1_done = pl.system.task_dummy(deps=[])
                 if layer == 0 or layer == 1 or layer == 14:
                     if layer == 0:
                         boundary_pre = pl.reshape(pre_mix, [tokens, HC_MULT])
                     else:
                         if tokens <= 32:
-                            hc_post(previous, moe_residual, moe_post, moe_mix, attn_residual, D, None, 0)
+                            hc_post(
+                                pl.slice(previous, [active_rows, D], [0, 0]),
+                                pl.slice(moe_residual, [active_rows, HC_MULT, D], [0, 0, 0]),
+                                pl.slice(moe_post, [active_rows, HC_MULT, 1], [0, 0, 0]),
+                                pl.slice(moe_mix, [active_rows, HC_MULT, HC_MULT], [0, 0, 0]),
+                                pl.slice(attn_residual, [active_rows, HC_MULT, D], [0, 0, 0]),
+                                D, None, 0,
+                            )
                         else:
-                            hc_post(previous, moe_residual, moe_post, moe_mix, attn_residual, D // 2, None, 0)
+                            hc_post(
+                                pl.slice(previous, [active_rows, D], [0, 0]),
+                                pl.slice(moe_residual, [active_rows, HC_MULT, D], [0, 0, 0]),
+                                pl.slice(moe_post, [active_rows, HC_MULT, 1], [0, 0, 0]),
+                                pl.slice(moe_mix, [active_rows, HC_MULT, HC_MULT], [0, 0, 0]),
+                                pl.slice(attn_residual, [active_rows, HC_MULT, D], [0, 0, 0]),
+                                D // 2, None, 0,
+                            )
                         boundary_pre = pl.reshape(moe_pre, [tokens, HC_MULT])
-                        engram_slot = layer // 14
-                        layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, ENGRAM_WEIGHT_N], [engram_slot * (ENGRAM_K // 32), 0])
-                        engram(
-                            engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
-                            engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                            attn_residual, attn_residual, mask_zero_rows=False,
-                        )
+                        if layer == 1:
+                            engram_kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
+                            _, engram_proj1_done = engram_dual_project(
+                                engram_ids, engram_payload, engram_scales, ENGRAM_SHARD_ROWS,
+                                engram_wkv, engram_wkv_scale, engram_kv0, engram_kv1, tokens, 2,
+                            )
+                            engram_gate_apply(
+                                engram_kv0, engram_weight[0], attn_residual, attn_residual, tokens,
+                            )
+                        else:
+                            engram_gate_apply(
+                                engram_kv1, engram_weight[1], attn_residual, attn_residual, tokens,
+                            )
                     hc_pre(
                         layer_residual, boundary_pre, layer_hc_fn, layer_hc_scale, layer_hc_base,
                         layer_norm_weight, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
@@ -317,13 +345,13 @@ def decode_encoder(
                     )
                 else:
                     mega_mhc(
-                        previous, moe_residual, moe_pre, moe_post, moe_mix,
+                        previous[:active_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
                         layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
                         attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                     )
                 if layer < 2:
                     layer_wqkv = wqkv[layer % QKV_WEIGHT_BANK_SIZE]
-                    with pl.graph("swa_attention"):
+                    with pl.graph("swa_attention", deps=[engram_proj1_done]):
                         decode_swa(
                             payload, scales,
                             layer_wqkv,
@@ -414,7 +442,7 @@ def decode_encoder(
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
             if has_local_work:
                 mega_mhc_moe(
-                    attention_output, layer_residual, attn_pre, attn_post, attn_mix,
+                    attention_output[:active_rows, :], layer_residual, attn_pre, attn_post, attn_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
                     moe_residual, moe_pre, moe_post, moe_mix,
                     ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
@@ -429,7 +457,7 @@ def decode_encoder(
                     moe_indices, ffn_input, moe_weights, moe_output,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
                     ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                    moe_workspace, local_moe_tokens,
+                    moe_workspace, local_moe_tokens, prepared_input=True,
                 )
     return token_rope_cos, token_rope_sin
 
@@ -546,6 +574,7 @@ def decode_decoder(
     pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
+    active_mhc_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
@@ -568,7 +597,7 @@ def decode_decoder(
                 layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
                 layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // 64, D], [weight_layer * (LOCAL_O_WIDTH // 64), 0])
                 mega_mhc(
-                    previous, moe_residual, moe_pre, moe_post, moe_mix,
+                    previous[:active_mhc_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
                     layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
                     attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                 )
@@ -682,7 +711,7 @@ def decode_decoder(
                 if layer == N_LAYERS - 1:
                     next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
                 mega_mhc_moe(
-                    attention_output, attn_residual, attn_pre, attn_post, attn_mix,
+                    attention_output[:active_mhc_rows, :], attn_residual, attn_pre, attn_post, attn_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
                     moe_residual, next_pre, moe_post, moe_mix,
                     ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
@@ -697,10 +726,25 @@ def decode_decoder(
                     moe_indices, ffn_input, moe_weights, moe_output,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
                     ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                    moe_workspace, local_moe_tokens,
+                    moe_workspace, local_moe_tokens, prepared_input=True,
                 )
     if has_local_work:
-        hc_post(previous, moe_residual, moe_post, moe_mix, x_hc, D // 2, None, 0)
+        hc_post(
+            pl.slice(previous, [active_mhc_rows, D], [0, 0]),
+            pl.slice(moe_residual, [active_mhc_rows, HC_MULT, D], [0, 0, 0]),
+            pl.slice(moe_post, [active_mhc_rows, HC_MULT, 1], [0, 0, 0]),
+            pl.slice(moe_mix, [active_mhc_rows, HC_MULT, HC_MULT], [0, 0, 0]),
+            pl.slice(x_hc, [active_mhc_rows, HC_MULT, D], [0, 0, 0]),
+            D // 2, None, 0,
+        )
+    else:
+        # Order downstream head/LM-head tasks after the final collective MoE
+        # exchange when this DP rank skips local attention and HC updates.
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="decode_idle_barrier", allow_early_resolve=False):
+            moe_anchor = pl.read(previous, [0, 0])
+            x_anchor = pl.read(x_hc, [0, 0, 0])
+            pl.write(previous, [0, 0], moe_anchor)
+            pl.write(x_hc, [0, 0, 0], x_anchor)
     return x_hc
 
 

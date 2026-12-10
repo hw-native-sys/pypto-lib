@@ -382,15 +382,18 @@ def l2_decode_fwd_dspark(
     group_requests = (pl.min(group_rows, TARGET_ROWS) + ROWS - 1) // ROWS
     markov_panel_rows = (group_requests * MARKOV_DSPARK_QUERY_WIDTH + 15) // 16 * 16
     markov_logits = pl.create_tensor([(DECODE_BATCH * MARKOV_DSPARK_QUERY_WIDTH + 15) // 16 * 16, MARKOV_VOCAB], dtype=pl.FP32)
+    compact_logits = markov_logits[:MARKOV_COMPACT_ROWS, :]
+    if markov_panel_rows < MARKOV_COMPACT_ROWS:
+        compact_logits = pad_logits(compact_logits, markov_panel_rows, MARKOV_COMPACT_ROWS, ordered=False)
     lm_head(
         markov_normalized, markov_lm_head_weight, proposal_row_indices, markov_logits[:markov_panel_rows, :],
         markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
         rank, MARKOV_MAX_LOGIT_ROWS,
     )
-    compact_logits = markov_logits[:MARKOV_COMPACT_ROWS, :]
     live_proposal_rows = submitted_requests * MARKOV_DSPARK_QUERY_WIDTH
-    if submitted_requests < DECODE_BATCH:
-        compact_logits = pad_logits(compact_logits, live_proposal_rows, MARKOV_COMPACT_ROWS)
+    markov_overlap_end = pl.min(markov_panel_rows, MARKOV_COMPACT_ROWS)
+    if live_proposal_rows < markov_overlap_end:
+        compact_logits = pad_logits(compact_logits, live_proposal_rows, markov_overlap_end, ordered=True)
 
     # The Markov recurrence runs over the compiled capacity. Public outputs
     # may have a shorter request extent, so isolate its padded writes.
@@ -506,13 +509,16 @@ def l2_decode_fwd_dspark(
     sample_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
     hc_head_norm(sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, worker_limit=64)
     sample_logits = pl.create_tensor([TARGET_ROWS, VOCAB], dtype=pl.FP32)
+    if head_rows < TARGET_ROWS:
+        sample_logits = pad_logits(sample_logits, head_rows, TARGET_ROWS, ordered=False)
     lm_head(
         sample_normalized, lm_head_weight, sample_row_indices, sample_logits[:head_rows, :],
         sampling_hidden_window, sampling_hidden_done, sampling_logits_window, sampling_logits_done,
         rank, PADDED_ROWS,
     )
-    if submitted_rows < TARGET_ROWS:
-        sample_logits = pad_logits(sample_logits, submitted_rows, TARGET_ROWS)
+    sample_overlap_end = pl.min(head_rows, TARGET_ROWS)
+    if submitted_rows < sample_overlap_end:
+        sample_logits = pad_logits(sample_logits, submitted_rows, sample_overlap_end, ordered=True)
     dspark_rejection_sample(
         sample_logits, proposals, active_widths, sampling_temperatures, sampling_top_ps,
         sampling_seeds, local_sampling_positions, mtp_token_ids_pool,

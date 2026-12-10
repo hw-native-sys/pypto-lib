@@ -80,6 +80,8 @@ from lookup_embedding import lookup_embedding
 from rmsnorm import rms_norm
 from decode_moe import AUX_PAD, IDX_PAD, clear_moe_signals, make_moe
 from moe_common import (
+    EPLB_BANK_ROWS,
+    EPLB_LAYERS,
     MOE_INTER,
     N_EXPERTS_GLOBAL,
     N_RANKS,
@@ -552,6 +554,13 @@ def draft_layer(
         hc_post_prefill(padded_attention, query_hc, post, combine, attention_hc, active_tokens)
 
     comm_epoch = pl.array.create(1, pl.TASK_ID)
+    # The drafter keeps identity routing. The compiler also type-checks the
+    # target's statistics and lookup branches before folding them away.
+    unused_mapping = pl.create_tensor([EPLB_BANK_ROWS, N_RANKS], dtype=pl.INT32)
+    unused_replicas = pl.create_tensor([EPLB_BANK_ROWS], dtype=pl.INT32)
+    unused_rows = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
+    unused_load = pl.create_tensor([EPLB_LAYERS, META_SLOTS], dtype=pl.INT32)
+    unused_control = pl.create_tensor([2], dtype=pl.INT32)
     moe(
         attention_hc,
         layer_hc_ffn_fn, layer_hc_ffn_scale, layer_hc_ffn_base,
@@ -561,7 +570,7 @@ def draft_layer(
         output_hc,
         recv_meta, recv_x, recv_aux, recv_route,
         arrived, data_arrived, routed_y_buf, combine_arrived,
-        layer_gate_w, query_token_ids, query_token_ids, layer_gate_w, query_token_ids,
+        unused_mapping, unused_replicas, unused_rows, unused_load, unused_control,
         layer_id, moe_tokens, my_rank, moe_epoch,
         pl.const(-1, pl.INT32),
         comm_epoch, pl.const(N_RANKS * MOE_TOKENS, pl.INT32),

@@ -737,35 +737,52 @@ def gate(
     )
 
 
-def _gate_validation_entry(experts):
-    """Specialize the standalone validator for a model router width."""
-    @pl.jit
-    def l2_gate(
-        x_normed: pl.Tensor[[T_PAD, D], pl.BF16],
-        gate_w: pl.Tensor[[experts, D], pl.BF16],
-        gate_bias: pl.Tensor[[BIAS_DYN], pl.FP32],
-        num_tokens: pl.Scalar[pl.INT32],
-        x_norm_mx: pl.Out[pl.Tensor[[T_PAD, D], pl.FP8E4M3FN]],
-        x_norm_scale: pl.Out[pl.Tensor[[1, T_PAD * MX_SCALE_GROUPS], pl.FP8E8M0]],
-        indices: pl.Out[pl.Tensor[[T, TOPK], pl.INT32]],
-        weights: pl.Out[pl.Tensor[[T, TOPK], pl.FP32]],
-    ):
-        gate_bias.bind_dynamic(0, BIAS_DYN)
-        gate(
-            x_normed, gate_w, gate_bias,
-            num_tokens,
-            x_norm_mx, x_norm_scale, indices, weights, n_experts=experts, topk=TOPK,
-        )
-        return x_norm_mx, x_norm_scale, indices, weights
-
-    return l2_gate
+_DRAFT_VALIDATION_EXPERTS = 96
 
 
-l2_gate = _gate_validation_entry(N_EXPERTS)
+@pl.jit
+def l2_gate(
+    x_normed: pl.Tensor[[T_PAD, D], pl.BF16],
+    gate_w: pl.Tensor[[N_EXPERTS, D], pl.BF16],
+    gate_bias: pl.Tensor[[BIAS_DYN], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    x_norm_mx: pl.Out[pl.Tensor[[T_PAD, D], pl.FP8E4M3FN]],
+    x_norm_scale: pl.Out[pl.Tensor[[1, T_PAD * MX_SCALE_GROUPS], pl.FP8E8M0]],
+    indices: pl.Out[pl.Tensor[[T, TOPK], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[T, TOPK], pl.FP32]],
+):
+    gate_bias.bind_dynamic(0, BIAS_DYN)
+    gate(
+        x_normed, gate_w, gate_bias,
+        num_tokens,
+        x_norm_mx, x_norm_scale, indices, weights, n_experts=N_EXPERTS, topk=TOPK,
+    )
+    return x_norm_mx, x_norm_scale, indices, weights
+
+
+@pl.jit
+def _draft_gate_validation(
+    x_normed: pl.Tensor[[T_PAD, D], pl.BF16],
+    gate_w: pl.Tensor[[_DRAFT_VALIDATION_EXPERTS, D], pl.BF16],
+    gate_bias: pl.Tensor[[BIAS_DYN], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    x_norm_mx: pl.Out[pl.Tensor[[T_PAD, D], pl.FP8E4M3FN]],
+    x_norm_scale: pl.Out[pl.Tensor[[1, T_PAD * MX_SCALE_GROUPS], pl.FP8E8M0]],
+    indices: pl.Out[pl.Tensor[[T, TOPK], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[T, TOPK], pl.FP32]],
+):
+    gate_bias.bind_dynamic(0, BIAS_DYN)
+    gate(
+        x_normed, gate_w, gate_bias,
+        num_tokens,
+        x_norm_mx, x_norm_scale, indices, weights, n_experts=_DRAFT_VALIDATION_EXPERTS, topk=TOPK,
+    )
+    return x_norm_mx, x_norm_scale, indices, weights
 
 
 _PREFILL_VALIDATION_CAPACITY = 4112
 _PREFILL_VALIDATION_EXPERTS = M.n_routed_experts
+_PIPELINED_MEGA_GATE_CAPACITY = 192
 
 
 @pl.jit
@@ -780,6 +797,22 @@ def _prefill_route_validation(
     route_tokens(
         x_normed, gate_w, gate_bias, num_tokens, indices, weights,
         _PREFILL_VALIDATION_EXPERTS, TOPK, _PREFILL_VALIDATION_CAPACITY, True,
+    )
+    return indices, weights
+
+
+@pl.jit
+def _pipelined_mega_gate_validation(
+    x_normed: pl.Tensor[[_PIPELINED_MEGA_GATE_CAPACITY, D], pl.BF16],
+    gate_w: pl.Tensor[[_PREFILL_VALIDATION_EXPERTS, D], pl.BF16],
+    gate_bias: pl.Tensor[[_PIPELINED_MEGA_GATE_CAPACITY * _PREFILL_VALIDATION_EXPERTS], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    indices: pl.InOut[pl.Tensor[[_PIPELINED_MEGA_GATE_CAPACITY, TOPK], pl.INT32]],
+    weights: pl.InOut[pl.Tensor[[_PIPELINED_MEGA_GATE_CAPACITY, TOPK], pl.FP32]],
+):
+    route_tokens(
+        x_normed, gate_w, gate_bias, num_tokens, indices, weights,
+        _PREFILL_VALIDATION_EXPERTS, TOPK, _PIPELINED_MEGA_GATE_CAPACITY, False,
     )
     return indices, weights
 
@@ -837,10 +870,15 @@ def _golden_prefill_routes(tensors):
     tensors["weights"][:num_tokens] = weights
 
 
-def _prefill_route_specs(num_tokens):
+def _golden_pipelined_mega_gate_routes(tensors):
+    tensors["indices"].zero_()
+    tensors["weights"].zero_()
+    _golden_prefill_routes(tensors)
+
+
+def _prefill_route_specs(num_tokens, capacity=_PREFILL_VALIDATION_CAPACITY):
     from golden import ScalarSpec, TensorSpec
 
-    capacity = _PREFILL_VALIDATION_CAPACITY
     experts = _PREFILL_VALIDATION_EXPERTS
 
     def token_bias():
@@ -1126,7 +1164,7 @@ if __name__ == "__main__":
 
         result = run(
             a5_default_runtime="host_build_graph",
-            fn=l2_gate if experts == N_EXPERTS else _gate_validation_entry(experts),
+            fn=l2_gate if experts == N_EXPERTS else _draft_gate_validation,
             specs=build_tensor_specs(num_tokens=active_count, token_bias=token_bias, experts=experts),
             golden_fn=golden_gate_normalized_core,
             compile_only=args.compile_only,
@@ -1152,6 +1190,32 @@ if __name__ == "__main__":
             raise SystemExit(1)
 
     if args.num_tokens is None:
+        torch.manual_seed(args.seed)
+        pipelined_active = _PIPELINED_MEGA_GATE_CAPACITY - 1
+        print(
+            f"Pipelined MegaGate validation: num_tokens={pipelined_active}, "
+            f"capacity={_PIPELINED_MEGA_GATE_CAPACITY}, experts={_PREFILL_VALIDATION_EXPERTS}",
+            flush=True,
+        )
+        result = run(
+            a5_default_runtime="host_build_graph",
+            fn=_pipelined_mega_gate_validation,
+            specs=_prefill_route_specs(pipelined_active, capacity=_PIPELINED_MEGA_GATE_CAPACITY),
+            golden_fn=_golden_pipelined_mega_gate_routes,
+            compile_only=args.compile_only,
+            config=run_config,
+            rtol=1e-3,
+            atol=1e-3,
+            compare_fn={
+                "indices": gate_indices_compare(pipelined_active),
+                "weights": _prefill_weights_compare,
+            },
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            raise SystemExit(1)
+
         prefill_counts = [280] if args.compile_only else [280, 512, 513, 4095, 4096, 4097]
         prefill_runtime_dir = None
         for active_count in prefill_counts:

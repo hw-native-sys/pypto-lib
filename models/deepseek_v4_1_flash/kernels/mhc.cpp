@@ -1578,7 +1578,8 @@ template <
     uint32_t SHAPE_H, uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t SUB_BLOCK_H,
     uint32_t kNumKSplits, uint32_t kMainUBEndOffset,
     uint32_t kBufOffset, bool kIsSFRowMajor,
-    bool kStoreBF16, bool kStoreFP8, uint32_t kRMSSqrSumBlockM, bool kSplitNormQuant
+    bool kStoreBF16, bool kStoreFP8, uint32_t kRMSSqrSumBlockM, bool kSplitNormQuant,
+    uint32_t kFixedAIVs = 0
 >
 struct NormQuantEpilogue {
     // Computation and task partitioning
@@ -1660,15 +1661,19 @@ struct NormQuantEpilogue {
           gm_y_fp8(args.y_fp8), gm_y_sf(args.y_sf_stride, args.y_sf.addr), gm_rms_sqr_sum(gm_rms_sqr_sum),
           num_aiv_cores(num_aiv_cores), rmsnorm_eps(args.eps), rmsnorm_scale(args.scale) {}
 
+    __aicore__ inline uint32_t aivs() const {
+        return kFixedAIVs != 0 ? kFixedAIVs : num_aiv_cores;
+    }
+
     __aicore__ inline bool has_ready_steps() const {
-        return aiv_idx + norm_quant_step_idx / kNumStepsPerTask * num_aiv_cores < num_ready_tasks;
+        return aiv_idx + norm_quant_step_idx / kNumStepsPerTask * aivs() < num_ready_tasks;
     }
 
     // Admit the chunk's global M range after the caller joins its completion notification
     __aicore__ inline void prepare(uint32_t num_m_blocks) {
         if (num_ready_tasks == 0 and aiv_idx < num_tasks) {
             // A single task or whole H waves keep this AIV on one weight tile.
-            const bool fixed_h = num_tasks <= num_aiv_cores or num_aiv_cores % kNumHBlocks == 0;
+            const bool fixed_h = num_tasks <= aivs() or aivs() % kNumHBlocks == 0;
             const uint32_t num_weight_elems = fixed_h ? BLOCK_H : SHAPE_H;
             const uint32_t h_idx = fixed_h ? aiv_idx % kNumHBlocks * BLOCK_H : 0;
             asc_lock(PIPE_MTE2, kRMSNormWeightBufOffset);
@@ -1700,7 +1705,7 @@ struct NormQuantEpilogue {
     __aicore__ inline void prefetch(uint32_t num_steps = 1) {
         for (uint32_t step_idx = 0; step_idx < num_steps; ++ step_idx) {
             const uint32_t task_idx_in_core = prefetch_step_idx / kNumStepsPerTask;
-            const uint32_t task_idx = aiv_idx + task_idx_in_core * num_aiv_cores;
+            const uint32_t task_idx = aiv_idx + task_idx_in_core * aivs();
             if (task_idx >= num_ready_tasks)
                 return;
             if (prefetch_step_idx >= norm_quant_step_idx + kNumYBF16Stages)
@@ -1735,7 +1740,7 @@ struct NormQuantEpilogue {
     // use_block requires a full M block at its first row, with no pending row prefetches
     __aicore__ inline void step(bool use_block = false) {
         const uint32_t task_idx_in_core = norm_quant_step_idx / kNumStepsPerTask;
-        const uint32_t task_idx = aiv_idx + task_idx_in_core * num_aiv_cores;
+        const uint32_t task_idx = aiv_idx + task_idx_in_core * aivs();
         if (task_idx >= num_ready_tasks)
             return;
 
@@ -1846,7 +1851,7 @@ struct NormQuantEpilogue {
     __aicore__ inline void drain() {
         while (has_ready_steps()) {
             const uint32_t task_idx_in_core = norm_quant_step_idx / kNumStepsPerTask;
-            const uint32_t task_idx = aiv_idx + task_idx_in_core * num_aiv_cores;
+            const uint32_t task_idx = aiv_idx + task_idx_in_core * aivs();
             const uint32_t m_idx = task_idx / kNumHBlocks * BLOCK_M;
             const uint32_t end_step = (task_idx_in_core + 1) * kNumStepsPerTask;
             const bool use_block = norm_quant_step_idx >= prefetch_step_idx and norm_quant_step_idx % BLOCK_M == 0 and shape_m - m_idx >= BLOCK_M;
@@ -1862,7 +1867,7 @@ struct NormQuantEpilogue {
 
 template <
     uint32_t SHAPE_H, uint32_t SHAPE_N, uint32_t BLOCK_M, uint32_t kNumRoutes,
-    uint32_t kNumKSplits, uint32_t kUBOffset = 0
+    uint32_t kNumKSplits, uint32_t kUBOffset = 0, uint32_t kFixedAIVs = 0
 >
 struct MixEpilogue {
     static constexpr uint32_t VL_b32 = sizeof(vector_float) / sizeof(float);
@@ -1916,10 +1921,18 @@ public:
     float hc_post_scale;
     float sinkhorn_eps;
     uint32_t num_sinkhorn_iters;
+    __aicore__ inline uint32_t aivs() const {
+        return kFixedAIVs != 0 ? kFixedAIVs : num_aiv_cores;
+    }
+
+    __aicore__ inline uint32_t stride_m() const {
+        return kFixedAIVs != 0 ? (kFixedAIVs * BLOCK_M) : m_stride;
+    }
+
     const uint32_t num_aiv_cores;
     const uint32_t m_stride = num_aiv_cores * BLOCK_M;
     const uint32_t m_begin_idx = aiv_idx * BLOCK_M;
-    const uint32_t num_m_blocks_in_core = m_begin_idx < shape_m ? ceil_div(shape_m - m_begin_idx, m_stride) : 0;
+    const uint32_t num_m_blocks_in_core = m_begin_idx < shape_m ? ceil_div(shape_m - m_begin_idx, stride_m()) : 0;
 
     // Work admission and per-core cursors
     uint32_t num_ready_steps = 0;
@@ -1950,7 +1963,7 @@ public:
 
     __aicore__ inline void prefetch() {
         if (prefetch_step_idx < num_ready_steps and prefetch_step_idx < step_idx + kNumMixInputStages) {
-            const uint32_t m_idx = m_begin_idx + prefetch_step_idx * m_stride;
+            const uint32_t m_idx = m_begin_idx + prefetch_step_idx * stride_m();
             const uint32_t stage_idx = prefetch_step_idx % kNumMixInputStages;
             load_mix_input_gm2ub(m_idx, stage_idx);
             ++ prefetch_step_idx;
@@ -1976,7 +1989,7 @@ public:
 
     // Admit global M blocks; the caller guarantees whole chunks divisible by the AIV core count
     __aicore__ inline void prepare(uint32_t num_m_blocks) {
-        num_ready_steps = min(num_ready_steps + num_m_blocks / num_aiv_cores, num_m_blocks_in_core);
+        num_ready_steps = min(num_ready_steps + num_m_blocks / aivs(), num_m_blocks_in_core);
     }
 
     __aicore__ inline void step() {
@@ -1984,7 +1997,7 @@ public:
             return;
 
         const uint32_t stage_idx = step_idx % kNumMixInputStages;
-        const uint32_t m_idx = m_begin_idx + step_idx * m_stride;
+        const uint32_t m_idx = m_begin_idx + step_idx * stride_m();
         const uint32_t actual_m = min(shape_m - m_idx, BLOCK_M);
         auto *ub_prenorm_stage = ub_prenorm[stage_idx].ptr();
         auto *ub_hc_sqr_sum_stage = ub_hc_sqr_sum[stage_idx].ptr();
@@ -2446,9 +2459,10 @@ template <
     uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
-    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
+    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
+    uint32_t kFixedWorkers = 0
 >
-__aicore__ inline void mega_mhc_kernel(
+__aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
     const KernelArgs& args, uint32_t worker, uint32_t lane, uint32_t workers
 ) {
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
@@ -2495,8 +2509,9 @@ __aicore__ inline void mega_mhc_kernel(
     static_assert(SUB_BLOCK_M % kPostVFBlockM == 0);
 
     // split-k cross-core storage stages
-    const uint32_t aic_cores_per_split = workers / kNumKSplits;
-    const uint32_t aiv_cores = workers * kNumSubAIVs;
+    const uint32_t eff_workers = kFixedWorkers != 0 ? kFixedWorkers : workers;
+    const uint32_t aic_cores_per_split = eff_workers / kNumKSplits;
+    const uint32_t aiv_cores = eff_workers * kNumSubAIVs;
     const uint32_t tokens_per_chunk = kNumTokensPerAIC * aic_cores_per_split;
     const uint32_t m_blocks_per_chunk = tokens_per_chunk / BLOCK_M;
     constexpr uint32_t kNumPrenormL0CStages = kNumTokensPerAIC / BLOCK_M;
@@ -2918,10 +2933,12 @@ __aicore__ inline void mega_mhc_kernel(
         constexpr uint32_t kNormQuantBudgetPerMainStep = SUB_BLOCK_M * BLOCK_H;
         using NormQuant = NormQuantEpilogue<
             SHAPE_H, kEpilogueBlockM, NORM_BLOCK_H, BLOCK_H, kNumKSplits, kUBEndOffset,
-            kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant>;
+            kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant,
+            kFixedWorkers * kNumSubAIVs>;
         using Mix = MixEpilogue<
             SHAPE_H, kNumHCOutputs, kEpilogueBlockM, kNumRoutes, kNumKSplits,
-            aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float))>;
+            aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float)),
+            kFixedWorkers * kNumSubAIVs>;
         static_assert(kNumTokensPerAIC % (kNumKSplits * kNumSubAIVs * kEpilogueBlockM) == 0);
         const uint32_t epilogue_blocks_per_chunk = tokens_per_chunk / kEpilogueBlockM;
 
@@ -3242,20 +3259,118 @@ namespace {
 
 using namespace deep_gemm::layout::mega_mhc;
 
+__aicore__ inline __gm__ Tensor* mhc_tensor(__gm__ int64_t* slots, int index) {
+    static_assert(alignof(Tensor) >= 64 && sizeof(Tensor) == 128);
+    auto* raw = reinterpret_cast<__gm__ uint8_t*>(slots[index]);
+    __asc_aicore::asc_dcci_single(raw);
+    if constexpr (offsetof(Tensor, shapes) + sizeof(Tensor::shapes) > 64)
+        __asc_aicore::asc_dcci_single(raw + 64);
+    return reinterpret_cast<__gm__ Tensor*>(raw);
+}
+
 template <typename T>
-__aicore__ __gm__ T* mhc_data(__gm__ int64_t* slots, int index) {
-    auto* tensor = reinterpret_cast<__gm__ Tensor*>(slots[index]);
+__aicore__ inline __gm__ T* mhc_data(__gm__ int64_t* slots, int index, bool acquire = true) {
+    static_assert(alignof(Tensor) >= 64 && offsetof(Tensor, start_offset) + sizeof(uint64_t) <= 64);
+    auto* raw = reinterpret_cast<__gm__ uint8_t*>(slots[index]);
+    if (acquire)
+        __asc_aicore::asc_dcci_single(raw);
+    auto* tensor = reinterpret_cast<__gm__ Tensor*>(raw);
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
-template <bool kRowMajor, uint32_t NormH, uint32_t CoeffStages, uint32_t EpilogueM, bool MixOnTail, uint32_t MainM>
-__aicore__ inline void launch(const KernelArgs& args, uint32_t worker, uint32_t lane, uint32_t workers) {
+__aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__gm__ int64_t* slots, uint32_t rows) {
+    constexpr uint32_t hidden = 5120;
+#if defined(__DAV_CUBE__)
+    return KernelArgs{
+        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1, false))},
+        .gm_fn = {4 * hidden, uintptr_t(mhc_data<float>(slots, 5))},
+        .workspace = mhc_data<float>(slots, 15),
+        .norm_args = {
+            .shape_m = rows,
+            .weight = {0, 0},
+            .new_residual = {0, 0},
+            .eps = 0.0f,
+            .scale = 0.0f,
+            .y_bf16 = {0, 0},
+            .y_fp8 = {0, 0},
+            .y_sf = {0, 0},
+            .y_sf_stride = 0,
+        },
+        .gm_layer_input = {0, 0},
+        .gm_shifted_prev_mix = {0, 0},
+        .gm_post_mix = {0, 0},
+        .gm_comb_res_mix = {0, 0},
+        .mix_args = {
+            .scales = {0, 0},
+            .bases = {0, 0},
+            .new_prev_mix = {0, 0},
+            .new_post_mix = {0, 0},
+            .new_comb_res_mix = {0, 0},
+            .hc_norm_eps = 0.0f,
+            .hc_pre_eps = 0.0f,
+            .hc_post_scale = 0.0f,
+            .sinkhorn_eps = 0.0f,
+            .num_sinkhorn_iters = 0,
+        },
+    };
+#else
+    constexpr float eps = 1e-6f;
+    const bool moe_input = slots[18] != 0;
+    const int residual_slot = moe_input ? 10 : 9;
+    const uint32_t scale_pitch = moe_input
+        ? hidden / 64
+        : static_cast<uint32_t>(reinterpret_cast<__gm__ Tensor*>(slots[16])->shapes[1]);
+    const auto* output_base = mhc_data<uint8_t>(slots, moe_input ? 9 : 13);
+    const auto fp8_addr = reinterpret_cast<uintptr_t>(output_base) + (moe_input ? slots[16] : 0);
+    const auto sf_addr = moe_input ? reinterpret_cast<uintptr_t>(output_base) + slots[17]
+                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, 16, false));
+    return KernelArgs{
+        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1, false))},
+        .gm_fn = {4 * hidden, 0},
+        .workspace = mhc_data<float>(slots, 15),
+        .norm_args = {
+            .shape_m = rows,
+            .weight = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 8))},
+            .new_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, residual_slot))},
+            .eps = eps,
+            .scale = 1.0f,
+            .y_bf16 = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 14))},
+            .y_fp8 = {hidden, fp8_addr},
+            .y_sf = {hidden / 64, sf_addr},
+            .y_sf_stride = scale_pitch,
+        },
+        .gm_layer_input = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 0, false))},
+        .gm_shifted_prev_mix = {4, uintptr_t(mhc_data<float>(slots, 2))},
+        .gm_post_mix = {4, uintptr_t(mhc_data<float>(slots, 3))},
+        .gm_comb_res_mix = {4, uintptr_t(mhc_data<float>(slots, 4)), 16},
+        .mix_args = {
+            .scales = {3, uintptr_t(mhc_data<float>(slots, 6))},
+            .bases = {24, uintptr_t(mhc_data<float>(slots, 7))},
+            .new_prev_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 1))},
+            .new_post_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 2))},
+            .new_comb_res_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 3)), 16},
+            .hc_norm_eps = eps,
+            .hc_pre_eps = eps,
+            .hc_post_scale = 2.0f,
+            .sinkhorn_eps = eps,
+            .num_sinkhorn_iters = 20,
+        },
+    };
+#endif
+}
+
+template <bool kRowMajor, uint32_t NormH, uint32_t CoeffStages, uint32_t EpilogueM, bool MixOnTail, uint32_t MainM,
+          uint32_t kFixedWorkers = 0>
+__aicore__ __attribute__((noinline)) void launch(
+    __gm__ int64_t* slots, uint32_t rows, uint32_t worker, uint32_t lane, uint32_t workers
+) {
     using deep_gemm::mega_mhc::mega_mhc_kernel;
-    if (args.norm_args.shape_m % MainM == 0) {
-        mega_mhc_kernel<20480, NormH, CoeffStages, kRowMajor, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, true>(
+    const KernelArgs args = make_kernel_args(slots, rows);
+    if (rows % MainM == 0) {
+        mega_mhc_kernel<20480, NormH, CoeffStages, kRowMajor, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, true, kFixedWorkers>(
             args, worker, lane, workers);
     } else {
-        mega_mhc_kernel<20480, NormH, CoeffStages, kRowMajor, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, false>(
+        mega_mhc_kernel<20480, NormH, CoeffStages, kRowMajor, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, false, kFixedWorkers>(
             args, worker, lane, workers);
     }
     // ACL retires the hardware invocation per launch. The persistent runtime
@@ -3273,10 +3388,12 @@ __aicore__ inline uint32_t busiest_rows(uint32_t rows, uint32_t tile, uint32_t a
     return rows / chunk * tile + min(rows % chunk, tile);
 }
 
-template <bool kRowMajor>
-__aicore__ inline void dispatch(const KernelArgs& args, uint32_t worker, uint32_t lane, uint32_t workers) {
-    const uint32_t rows = args.norm_args.shape_m;
-    const uint32_t aic_cores_per_split = workers / kNumKSplits;
+template <bool kRowMajor, uint32_t kFixedWorkers = 0>
+__aicore__ inline void dispatch(
+    __gm__ int64_t* slots, uint32_t rows, uint32_t worker, uint32_t lane, uint32_t workers
+) {
+    const uint32_t eff_workers = kFixedWorkers != 0 ? kFixedWorkers : workers;
+    const uint32_t aic_cores_per_split = eff_workers / kNumKSplits;
     const uint32_t tokens_per_chunk = kNumTokensPerAIC * aic_cores_per_split;
     // Apply the full-chip tuning thresholds to the same work per K-split core.
     const uint32_t tuning_rows = deep_gemm::ceil_div(rows * (deep_gemm::kNumAICores / kNumKSplits), aic_cores_per_split);
@@ -3284,28 +3401,28 @@ __aicore__ inline void dispatch(const KernelArgs& args, uint32_t worker, uint32_
                          busiest_rows(rows, 16, aic_cores_per_split) >= 16;
     if (tuning_rows <= 80) {
         if (use_m16)
-            launch<kRowMajor, 1024, 1, 8, true, 16>(args, worker, lane, workers);
+            launch<kRowMajor, 1024, 1, 8, true, 16, kFixedWorkers>(slots, rows, worker, lane, workers);
         else
-            launch<kRowMajor, 1024, 1, 8, true, 32>(args, worker, lane, workers);
+            launch<kRowMajor, 1024, 1, 8, true, 32, kFixedWorkers>(slots, rows, worker, lane, workers);
     } else if (tuning_rows <= 96) {
-        launch<kRowMajor, 1280, 1, 8, true, 32>(args, worker, lane, workers);
+        launch<kRowMajor, 1280, 1, 8, true, 32, kFixedWorkers>(slots, rows, worker, lane, workers);
     } else if (tuning_rows <= 128) {
-        launch<kRowMajor, 1024, 1, 16, true, 32>(args, worker, lane, workers);
+        launch<kRowMajor, 1024, 1, 16, true, 32, kFixedWorkers>(slots, rows, worker, lane, workers);
     } else if (tuning_rows < 160) {
-        launch<kRowMajor, 1024, 2, 16, true, 32>(args, worker, lane, workers);
+        launch<kRowMajor, 1024, 2, 16, true, 32, kFixedWorkers>(slots, rows, worker, lane, workers);
     } else if (tuning_rows == 160) {
-        launch<kRowMajor, 1024, 3, 16, true, 16>(args, worker, lane, workers);
+        launch<kRowMajor, 1024, 3, 16, true, 16, kFixedWorkers>(slots, rows, worker, lane, workers);
     } else if (tuning_rows <= 192) {
-        launch<kRowMajor, 1280, 3, 16, true, 16>(args, worker, lane, workers);
+        launch<kRowMajor, 1280, 3, 16, true, 16, kFixedWorkers>(slots, rows, worker, lane, workers);
     } else {
         switch (deep_gemm::ceil_div(min(rows, tokens_per_chunk), aic_cores_per_split * 32)) {
-            case 2: launch<kRowMajor, 1280, 2, 16, false, 32>(args, worker, lane, workers); break;
-            case 3: launch<kRowMajor, 1280, 3, 16, false, 32>(args, worker, lane, workers); break;
-            case 4: launch<kRowMajor, 1280, 4, 16, false, 32>(args, worker, lane, workers); break;
-            case 5: launch<kRowMajor, 1280, 5, 16, false, 32>(args, worker, lane, workers); break;
-            case 6: launch<kRowMajor, 1280, 6, 16, false, 32>(args, worker, lane, workers); break;
-            case 7: launch<kRowMajor, 1280, 7, 16, false, 32>(args, worker, lane, workers); break;
-            default: launch<kRowMajor, 1280, 8, 16, false, 32>(args, worker, lane, workers); break;
+            case 2: launch<kRowMajor, 1280, 2, 16, false, 32, kFixedWorkers>(slots, rows, worker, lane, workers); break;
+            case 3: launch<kRowMajor, 1280, 3, 16, false, 32, kFixedWorkers>(slots, rows, worker, lane, workers); break;
+            case 4: launch<kRowMajor, 1280, 4, 16, false, 32, kFixedWorkers>(slots, rows, worker, lane, workers); break;
+            case 5: launch<kRowMajor, 1280, 5, 16, false, 32, kFixedWorkers>(slots, rows, worker, lane, workers); break;
+            case 6: launch<kRowMajor, 1280, 6, 16, false, 32, kFixedWorkers>(slots, rows, worker, lane, workers); break;
+            case 7: launch<kRowMajor, 1280, 7, 16, false, 32, kFixedWorkers>(slots, rows, worker, lane, workers); break;
+            default: launch<kRowMajor, 1280, 8, 16, false, 32, kFixedWorkers>(slots, rows, worker, lane, workers); break;
         }
     }
 }
@@ -3314,54 +3431,23 @@ __aicore__ inline void dispatch(const KernelArgs& args, uint32_t worker, uint32_
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     constexpr uint32_t hidden = 5120;
-    constexpr float eps = 1e-6f;
-    const uint32_t rows = reinterpret_cast<__gm__ Tensor*>(slots[0])->shapes[0];
+    const auto* prev_tensor = mhc_tensor(slots, 0);
+    const auto* res_tensor = mhc_tensor(slots, 1);
+    const uint32_t prev_rows = static_cast<uint32_t>(prev_tensor->shapes[0]);
+    const uint32_t res_rows = static_cast<uint32_t>(res_tensor->shapes[0]);
+    const uint32_t rows = prev_rows < res_rows ? prev_rows : res_rows;
+    if (rows == 0)
+        return;
     const bool moe_input = slots[18] != 0;
     if (moe_input) {
         // The payload and scale regions belong to a fixed-capacity window.
         const int64_t payload_bytes = slots[17] - slots[16];
         if (payload_bytes < 0 || static_cast<uint64_t>(rows) * hidden > static_cast<uint64_t>(payload_bytes))
             trap();
+    } else if ((rows + 3) / 4 * 4 > static_cast<uint32_t>(mhc_tensor(slots, 16)->shapes[1])) {
+        trap();
     }
-    const int residual_slot = moe_input ? 10 : 9;
-    const uint32_t scale_pitch = moe_input ? hidden / 64 : (rows + 3) / 4 * 4;
-    const auto* output_base = mhc_data<uint8_t>(slots, moe_input ? 9 : 13);
-    const auto fp8_addr = reinterpret_cast<uintptr_t>(output_base) + (moe_input ? slots[16] : 0);
-    const auto sf_addr = moe_input ? reinterpret_cast<uintptr_t>(output_base) + slots[17]
-                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, 16));
     const auto ctrl = get_ctrl();
-    const KernelArgs args{
-        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
-        .gm_fn = {4 * hidden, uintptr_t(mhc_data<float>(slots, 5))},
-        .workspace = mhc_data<float>(slots, 15),
-        .norm_args = {
-            .shape_m = rows,
-            .weight = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 8))},
-            .new_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, residual_slot))},
-            .eps = eps,
-            .scale = 1.0f,
-            .y_bf16 = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 14))},
-            .y_fp8 = {hidden, fp8_addr},
-            .y_sf = {hidden / 64, sf_addr},
-            .y_sf_stride = scale_pitch,
-        },
-        .gm_layer_input = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 0))},
-        .gm_shifted_prev_mix = {4, uintptr_t(mhc_data<float>(slots, 2))},
-        .gm_post_mix = {4, uintptr_t(mhc_data<float>(slots, 3))},
-        .gm_comb_res_mix = {4, uintptr_t(mhc_data<float>(slots, 4)), 16},
-        .mix_args = {
-            .scales = {3, uintptr_t(mhc_data<float>(slots, 6))},
-            .bases = {24, uintptr_t(mhc_data<float>(slots, 7))},
-            .new_prev_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 1))},
-            .new_post_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 2))},
-            .new_comb_res_mix = {4, uintptr_t(mhc_data<float>(slots, residual_slot + 3)), 16},
-            .hc_norm_eps = eps,
-            .hc_pre_eps = eps,
-            .hc_post_scale = 2.0f,
-            .sinkhorn_eps = eps,
-            .num_sinkhorn_iters = 20,
-        },
-    };
     const uint32_t worker = get_block_idx(slots);
     uint32_t lane = 0;
 #if defined(__DAV_VEC__)
@@ -3370,10 +3456,25 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t workers = get_block_num(slots);
     const uint32_t compute_workers = workers - workers % kNumKSplits;
     if (rows != 0 && worker < compute_workers) {
-        if (moe_input)
-            dispatch<true>(args, worker, lane, compute_workers);
+#if defined(__DAV_CUBE__)
+        // Scale layout affects only the AIV quantization store; share one Cube instantiation.
+        if (compute_workers == deep_gemm::kNumAICores)
+            dispatch<false, deep_gemm::kNumAICores>(slots, rows, worker, lane, compute_workers);
         else
-            dispatch<false>(args, worker, lane, compute_workers);
+            launch<false, 1280, 8, 16, false, 32, 0>(slots, rows, worker, lane, compute_workers);
+#else
+        if (compute_workers == deep_gemm::kNumAICores) {
+            if (moe_input)
+                dispatch<true, deep_gemm::kNumAICores>(slots, rows, worker, lane, compute_workers);
+            else
+                dispatch<false, deep_gemm::kNumAICores>(slots, rows, worker, lane, compute_workers);
+        } else {
+            if (moe_input)
+                launch<true, 1280, 8, 16, false, 32, 0>(slots, rows, worker, lane, compute_workers);
+            else
+                launch<false, 1280, 8, 16, false, 32, 0>(slots, rows, worker, lane, compute_workers);
+        }
+#endif
 #if defined(__DAV_VEC__)
     } else if (rows != 0) {
         // FFTS waits cover the whole launch, including lanes without a K partition.

@@ -1662,9 +1662,9 @@ def l3_prefill_fwd_eplb(
     x_out: pl.Out[pl.Tensor[[N_RANKS, FWD_GROUP_TOKENS_DYN, D], pl.BF16]],
     logits: pl.Out[pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
-    eplb_load: pl.Out[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
+    eplb_load: pl.InOut[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
 ) -> None:
-    """EPLB HOST ABI v1. Run layer-major DSA-CP over a caller-padded physical token extent.
+    """EPLB HOST ABI v2. Run layer-major DSA-CP over a caller-padded physical token extent.
 
     Packed request boundaries are provided by a monotonic ``query_start_loc``
     that starts at zero and ends at total logical length ``N``. Its request
