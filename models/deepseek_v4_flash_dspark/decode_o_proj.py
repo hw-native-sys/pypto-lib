@@ -474,6 +474,13 @@ def decode_o_proj_tp1_hc(
     return x_out
 
 
+A2A_STRIP_MAX_ROWS = max(1, (176 * 1024) // (2 * O_GROUP_IN))
+A2A_STRIP_COUNT = (GROUP_T_PAD + A2A_STRIP_MAX_ROWS - 1) // A2A_STRIP_MAX_ROWS
+A2A_STRIP_ROWS = GROUP_T_PAD // A2A_STRIP_COUNT
+A2A_STRIP_EXTRA = GROUP_T_PAD % A2A_STRIP_COUNT
+A2A_STRIP_WORKERS = LOCAL_O_GROUPS * A2A_STRIP_COUNT if TP_SIZE == 2 else ATTENTION_PUBLISH_WORKERS
+
+
 @pl.jit.incore
 def o_group_a2a_gather(
     exchange_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
@@ -482,18 +489,216 @@ def o_group_a2a_gather(
 ):
     """Copy exchanged attention groups into the local projection buffer."""
     worker = pl.tile.get_block_idx()
-    for local_group in pl.range(LOCAL_O_GROUPS):
-        group_base_row = local_group * GROUP_T_PAD
-        for group_row in pl.range(worker, group_t, ATTENTION_PUBLISH_WORKERS):
-            copy_row = group_base_row + group_row
-            local_groups_out[
-                copy_row : copy_row + 1,
-                0:O_GROUP_IN,
-            ] = exchange_window[
-                copy_row : copy_row + 1,
-                0:O_GROUP_IN,
-            ]
+    if TP_SIZE == 2:
+        local_group = worker // A2A_STRIP_COUNT
+        strip = worker % A2A_STRIP_COUNT
+        strip_start = strip * A2A_STRIP_ROWS + pl.min(strip, A2A_STRIP_EXTRA)
+        if strip_start < group_t:
+            copy_row = local_group * GROUP_T_PAD + strip_start
+            active = group_t - strip_start
+            if strip < A2A_STRIP_EXTRA:
+                wide_clip_payload = pl.slice(
+                    exchange_window, [A2A_STRIP_ROWS + 1, O_GROUP_IN], [copy_row, 0],
+                    valid_shape=[pl.min(active, A2A_STRIP_ROWS + 1), O_GROUP_IN],
+                )
+                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS + 1, 0:O_GROUP_IN] = wide_clip_payload
+            else:
+                narrow_clip_payload = pl.slice(
+                    exchange_window, [A2A_STRIP_ROWS, O_GROUP_IN], [copy_row, 0],
+                    valid_shape=[pl.min(active, A2A_STRIP_ROWS), O_GROUP_IN],
+                )
+                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS, 0:O_GROUP_IN] = narrow_clip_payload
+    else:
+        for local_group in pl.range(LOCAL_O_GROUPS):
+            group_base_row = local_group * GROUP_T_PAD
+            for group_row in pl.range(worker, group_t, ATTENTION_PUBLISH_WORKERS):
+                copy_row = group_base_row + group_row
+                local_groups_out[
+                    copy_row : copy_row + 1,
+                    0:O_GROUP_IN,
+                ] = exchange_window[
+                    copy_row : copy_row + 1,
+                    0:O_GROUP_IN,
+                ]
     return local_groups_out
+
+
+@pl.jit.incore
+def o_group_a2a_subrange_gather(
+    local_groups_out: pl.Out[pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16]],
+    exchange_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
+    group_t: pl.Scalar[pl.INT32],
+    first_strip: pl.Scalar[pl.INT32],
+    strip_count: pl.Scalar[pl.INT32],
+):
+    worker = pl.tile.get_block_idx()
+    active_workers = LOCAL_O_GROUPS * strip_count
+    if worker < active_workers:
+        local_group = worker // pl.max(1, strip_count)
+        strip = first_strip + worker % pl.max(1, strip_count)
+        strip_start = strip * A2A_STRIP_ROWS + pl.min(strip, A2A_STRIP_EXTRA)
+        if strip_start < group_t:
+            copy_row = local_group * GROUP_T_PAD + strip_start
+            active = group_t - strip_start
+            if strip < A2A_STRIP_EXTRA:
+                wide_clip_payload = pl.slice(
+                    exchange_window, [A2A_STRIP_ROWS + 1, O_GROUP_IN], [copy_row, 0],
+                    valid_shape=[pl.min(active, A2A_STRIP_ROWS + 1), O_GROUP_IN],
+                )
+                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS + 1, 0:O_GROUP_IN] = wide_clip_payload
+            else:
+                narrow_clip_payload = pl.slice(
+                    exchange_window, [A2A_STRIP_ROWS, O_GROUP_IN], [copy_row, 0],
+                    valid_shape=[pl.min(active, A2A_STRIP_ROWS), O_GROUP_IN],
+                )
+                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS, 0:O_GROUP_IN] = narrow_clip_payload
+    return local_groups_out
+
+
+@pl.jit.inline
+def o_group_a2a_split(
+    local_groups_out: pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
+    exchange_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
+    exchange_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+    local_t: pl.Scalar[pl.INT32],
+    publish_dep: pl.Scalar[pl.TASK_ID],
+    publish_count: pl.Scalar[pl.INT32],
+):
+    """Finish a non-overlapping producer-fused exchange and release its window."""
+    group_t = TP_SIZE * local_t
+    wide_rows = A2A_STRIP_ROWS + 1
+    wide_span = A2A_STRIP_EXTRA * wide_rows
+    seam_wide = pl.min(local_t, wide_span)
+    seam_narrow = pl.max(0, local_t - wide_span)
+    active_wide = pl.min(group_t, wide_span)
+    active_narrow = pl.max(0, group_t - wide_span)
+    seam_floor = seam_wide // wide_rows + seam_narrow // A2A_STRIP_ROWS
+    seam_ceil = (seam_wide + wide_rows - 1) // wide_rows + (seam_narrow + A2A_STRIP_ROWS - 1) // A2A_STRIP_ROWS
+    active_ceil = (active_wide + wide_rows - 1) // wide_rows + (active_narrow + A2A_STRIP_ROWS - 1) // A2A_STRIP_ROWS
+    if tp_rank == 0:
+        self_start = 0
+        self_count = seam_floor
+        peer_start = seam_floor
+        peer_count = active_ceil - seam_floor
+    else:
+        self_start = seam_ceil
+        self_count = active_ceil - seam_ceil
+        peer_start = 0
+        peer_count = seam_ceil
+
+    if False:
+        gather_specialize = pl.create_tensor([ATTENTION_WINDOW_ROWS, O_GROUP_IN], dtype=pl.BF16)
+        o_group_a2a_subrange_gather(gather_specialize, exchange_window, group_t, peer_start, peer_count)
+
+    if self_count > 0:
+        local_groups_out, self_tid = pl.spmd_submit(
+            self.o_group_a2a_subrange_gather,  # noqa: F821 - materialized by @pl.jit
+            local_groups_out, pl.no_dep(exchange_window), group_t, self_start, self_count,
+            core_num=LOCAL_O_GROUPS * self_count, deps=[publish_dep],
+        )
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_wait", deps=[publish_dep]) as wait_tid:
+            expected = pl.cast(publish_count, pl.INT32)
+            for source_tp in pl.range(TP_SIZE):
+                if source_tp != tp_rank:
+                    pld.system.wait(signal=exchange_signal, offsets=[source_tp, 0], expected=expected, cmp=pld.WaitCmp.Ge)
+
+        local_groups_out, gather_tid = pl.spmd_submit(
+            self.o_group_a2a_subrange_gather,  # noqa: F821 - materialized by @pl.jit
+            local_groups_out, pl.no_dep(exchange_window), group_t, peer_start, peer_count,
+            core_num=LOCAL_O_GROUPS * peer_count, deps=[wait_tid],
+            attrs={"arg_directions": [pl.adir.output_existing, pl.adir.no_dep,
+                                      pl.adir.scalar, pl.adir.scalar, pl.adir.scalar]},
+        )
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_complete", deps=[self_tid, gather_tid], no_dep_args=[exchange_signal]):
+            completion_anchor = pl.read(local_groups_out, [0, 0])
+            for peer_tp in pl.range(TP_SIZE):
+                if peer_tp != tp_rank:
+                    pld.system.notify(
+                        target=exchange_signal,
+                        peer=group_base + peer_tp,
+                        offsets=[tp_rank, 0],
+                        value=1,
+                        op=pld.NotifyOp.AtomicAdd,
+                    )
+
+            completion_expected = pl.cast(publish_count + 1, pl.INT32)
+            for source_tp in pl.range(TP_SIZE):
+                if source_tp != tp_rank:
+                    pld.system.wait(
+                        signal=exchange_signal,
+                        offsets=[source_tp, 0],
+                        expected=completion_expected,
+                        cmp=pld.WaitCmp.Ge,
+                    )
+
+            reset_value = pl.cast(-completion_expected, pl.INT32)
+            self_rank = group_base + tp_rank
+            for source_tp in pl.range(TP_SIZE):
+                if source_tp != tp_rank:
+                    pld.system.notify(
+                        target=exchange_signal,
+                        peer=self_rank,
+                        offsets=[source_tp, 0],
+                        value=reset_value,
+                        op=pld.NotifyOp.AtomicAdd,
+                    )
+            pl.write(local_groups_out, [0, 0], completion_anchor)
+    else:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_wait", deps=[publish_dep]) as wait_tid:
+            expected = pl.cast(publish_count, pl.INT32)
+            for source_tp in pl.range(TP_SIZE):
+                if source_tp != tp_rank:
+                    pld.system.wait(signal=exchange_signal, offsets=[source_tp, 0], expected=expected, cmp=pld.WaitCmp.Ge)
+
+        group_t = TP_SIZE * local_t
+        # Specialize the explicit SPMD callee on a scratch output.
+        if False:
+            gather_specialize = pl.create_tensor([ATTENTION_WINDOW_ROWS, O_GROUP_IN], dtype=pl.BF16)
+            o_group_a2a_gather(gather_specialize, exchange_window, group_t)
+        local_groups_out, gather_tid = pl.spmd_submit(
+            self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
+            local_groups_out, pl.no_dep(exchange_window), group_t,
+            core_num=A2A_STRIP_WORKERS, deps=[wait_tid],
+        )
+
+        if TP_SIZE > 1:
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_complete", deps=[gather_tid], no_dep_args=[exchange_signal]):
+                completion_anchor = pl.read(local_groups_out, [0, 0])
+                for peer_tp in pl.range(TP_SIZE):
+                    if peer_tp != tp_rank:
+                        pld.system.notify(
+                            target=exchange_signal,
+                            peer=group_base + peer_tp,
+                            offsets=[tp_rank, 0],
+                            value=1,
+                            op=pld.NotifyOp.AtomicAdd,
+                        )
+
+                completion_expected = pl.cast(publish_count + 1, pl.INT32)
+                for source_tp in pl.range(TP_SIZE):
+                    if source_tp != tp_rank:
+                        pld.system.wait(
+                            signal=exchange_signal,
+                            offsets=[source_tp, 0],
+                            expected=completion_expected,
+                            cmp=pld.WaitCmp.Ge,
+                        )
+
+                reset_value = pl.cast(-completion_expected, pl.INT32)
+                self_rank = group_base + tp_rank
+                for source_tp in pl.range(TP_SIZE):
+                    if source_tp != tp_rank:
+                        pld.system.notify(
+                            target=exchange_signal,
+                            peer=self_rank,
+                            offsets=[source_tp, 0],
+                            value=reset_value,
+                            op=pld.NotifyOp.AtomicAdd,
+                        )
+                pl.write(local_groups_out, [0, 0], completion_anchor)
+    return local_groups_out, exchange_signal
 
 
 @pl.jit.inline
@@ -524,7 +729,7 @@ def o_group_a2a(
         pl.no_dep(exchange_window),
         local_groups_out,
         group_t,
-        core_num=ATTENTION_PUBLISH_WORKERS, deps=[wait_tid],
+        core_num=A2A_STRIP_WORKERS, deps=[wait_tid],
     )
 
     if TP_SIZE > 1:
@@ -563,6 +768,10 @@ def o_group_a2a(
                     )
             pl.write(local_groups_out, [0, 0], completion_anchor)
     return local_groups_out, exchange_signal
+
+
+if TP_SIZE == 2:
+    o_group_a2a = o_group_a2a_split
 
 
 @pl.jit
