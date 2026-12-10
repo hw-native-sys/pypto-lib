@@ -78,7 +78,7 @@ from lm_head import clear_lm_head_signals, lm_head
 from gate import gather_routing_bias
 from sample import SAMPLING_EPS, sample
 from mega_moe import workspace_layout
-from prefill_moe import FORWARD_LOCAL_EXPERTS as LOCAL_EXPERTS, make_prefill_megamoe
+from prefill_moe import FORWARD_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
 from compressor import STATE_WIDTH
 from prefill_c1a_full import (
     prefill_publish_decoder,
@@ -165,7 +165,6 @@ HC_WINDOW_WIDTH = REPLAY_STREAMS * D + (REPLAY_MIX_WIDTH + 15) // 16 * 16
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
     RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
 )
-_, prefill_megamoe_slabs = make_prefill_megamoe(LOCAL_CAPACITY, LOCAL_EXPERTS)
 
 SMOKE_RING_HEAP_BYTES = 4 * 1024**3
 DRAFT_CACHE_SENTINEL = 71
@@ -1081,6 +1080,7 @@ def prefill_fwd(
             layer_shared_w3, layer_shared_w3_scale,
             moe_output, moe_workspace, local_active, moe_ready,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS,
         )
 
     if decoder_count < CAPACITY:

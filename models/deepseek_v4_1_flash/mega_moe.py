@@ -11,10 +11,8 @@
 """DeepSeek-V4.1 fused shared and routed experts with distributed transport."""
 
 import argparse
-import hashlib
 import os
 from pathlib import Path
-from functools import lru_cache
 
 import torch
 import pypto.language as pl
@@ -95,14 +93,21 @@ def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, 
         nz = nz.reshape(-1, n // panel_cols, panel_cols // 32, k // 256, 16, 16, 32)
         return nz.permute(0, 1, 3, 2, 4, 5, 6).contiguous().reshape(upload_shape)
     if projection.endswith("_scale"):
+        panel_cols = 256 if projection.startswith("routed_w2") else 128
         logical = unpack_mx_b_scale(value.reshape(-1, local_experts * (k // MX_GROUP), n))
-        dn = logical.reshape(-1, k // MX_GROUP, n).transpose(-1, -2)
-        return prepare_routed_scale(dn).reshape(upload_shape)
+        scaled = prepare_routed_scale(logical.reshape(-1, k // MX_GROUP, n))
+        blocks = scaled.reshape(-1, k // 64, 2, n // panel_cols, panel_cols // 16, 16).permute(0, 3, 1, 4, 5, 2)
+        chunks = [
+            chunk.permute(0, 1, 3, 2, 4, 5).reshape(blocks.shape[0], n // panel_cols, -1)
+            for chunk in torch.split(blocks, 32, dim=2)
+        ]
+        return torch.cat(chunks, dim=-1).contiguous().reshape(upload_shape)
 
     # The split fixture stores each pair of output columns in a byte. Recover
     # checkpoint nibble pairs along K, one expert at a time to bound host memory,
-    # then pack each (n_block, k_block) panel contiguously for 1D GM->UB bursts.
+    # then pack each 128-column sub-panel contiguously for 1D GM->UB/L1->L0B bursts.
     panel_cols = 256 if projection.startswith("routed_w2") else 128
+    sub_panels = panel_cols // 128
     tiles = value.reshape(-1, n // 256, k // 256, 128, 2, 128)
     result = torch.empty_like(value, memory_format=torch.contiguous_format).reshape(-1, k // 32, n, 16)
     for i, tile in enumerate(tiles):
@@ -112,17 +117,14 @@ def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, 
         raw = torch.stack((even, odd), dim=-1).reshape(n // 256, k // 256, 128, 256)
         raw = raw.permute(0, 3, 1, 2).reshape(n, k // 2)
         result[i].copy_(pack_checkpoint_zn(raw))
-    result = result.reshape(-1, k // 256, 8, n // panel_cols, panel_cols, 16)
-    return result.permute(0, 3, 1, 2, 4, 5).contiguous().reshape(upload_shape)
+    result = result.reshape(-1, k // 256, 8, n // panel_cols, sub_panels, 128, 16)
+    return result.permute(0, 3, 1, 4, 2, 5, 6).contiguous().reshape(upload_shape)
 
 
 def use_packed_decode_weights(capacity, local_experts, topk):
     """Select the decode panel layout from the active shape specialization."""
-    if capacity <= 80:
-        return True
-    # Use routed assignments per local expert to distinguish the measured
-    # weight-bound decode cases from the denser large-batch groups.
-    return 128 <= capacity <= 384 and capacity * topk <= 96 * local_experts
+    del local_experts, topk
+    return capacity <= 80 or 128 <= capacity <= 384
 
 
 def forward_routed_weight_spec(
@@ -252,121 +254,115 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
     return workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate)[0]
 
 
-def _megamoe_external_kernel(
-    local_experts, topk, packed_routed_weights=False, *, entry="megamoe", input_rows=0,
-):
-    """Prepare a content-addressed, shape-specialized native entry."""
-    if packed_routed_weights and MOE_TOKENS > 80 and not 128 <= MOE_TOKENS <= 384:
-        raise ValueError("unsupported token capacity for packed routed weights")
-    kernels = Path(__file__).parent / "kernels"
-    values = dict(MOE_EP=EP_WORLD_SIZE, MOE_EXPERTS=local_experts, MOE_TOKENS=MOE_TOKENS,
-                  MOE_TOPK=topk, MOE_HIDDEN=D, MOE_INTER=MOE_INTER, MOE_PACKED_ROUTED_WEIGHTS=int(packed_routed_weights))
-    if entry in ("prepared", "prefill"):
-        values["MOE_INPUT_PREPARED"] = 1
-        if entry == "prefill":
-            values["MOE_PREFILL_INPUT_ROWS"] = input_rows
-        _, payload_offset, scale_offset = workspace_layout(
-            EP_WORLD_SIZE, local_experts, MOE_TOKENS, topk, D, MOE_INTER, input_rows=input_rows,
-        )
-        values["MOE_INPUT_PAYLOAD_OFFSET"] = payload_offset
-        values["MOE_INPUT_SCALE_OFFSET"] = scale_offset
-    text = "".join(f"#define {name} {value}\n" for name, value in values.items())
-    text += '#include "megamoe.cpp"\n'
-    digest = hashlib.sha256(text.encode())
-    for name in ("megamoe.cpp", "mx_quant.hpp"):
-        digest.update((kernels / name).read_bytes())
-    cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-    directory = cache / "pypto-lib" / "megamoe" / digest.hexdigest()
-    wrapper = directory / "entry.cpp"
-    if not wrapper.exists():
-        directory.mkdir(parents=True, exist_ok=True)
-        temporary = directory / f"entry.{os.getpid()}.tmp"
-        temporary.write_text(text)
-        temporary.replace(wrapper)
-    elif wrapper.read_text() != text:
-        raise RuntimeError("MegaMoE source cache mismatch")
-    cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest"))
+MEGAMOE_SOURCE = Path(__file__).parent / "kernels" / "megamoe.cpp"
+
+
+def _megamoe_includes():
     from pypto.runtime import pto_isa_include_dir
-    include_dirs = [kernels, pto_isa_include_dir()]
+
+    cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest"))
+    include_dirs = [MEGAMOE_SOURCE.parent, pto_isa_include_dir()]
     for base in (cann / "compiler", cann, cann / (os.uname().machine + "-linux")):
-        for relative in ("asc", "asc/include", "include"):
+        for relative in ("asc", "asc/include", "asc/include/basic_api", "include"):
             path = (base / relative).resolve()
             if path.is_dir() and path not in include_dirs:
                 include_dirs.append(path)
-    return pl.jit.extern(core_type="mixed", aic_source=wrapper, aiv_source=wrapper,
-                         dual_aiv_dispatch=True, include_dirs=tuple(include_dirs))
+    return tuple(include_dirs)
 
 
-@lru_cache(maxsize=None)
-def specialize_prefill_megamoe(local_experts, topk, input_rows):
-    """Bind the native Prefill kernel that reads a slab of the chunk's input."""
-    @_megamoe_external_kernel(local_experts, topk, entry="prefill", input_rows=input_rows)
-    def _prefill_megamoe(
-        indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
-        w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
-        w2: pl.Tensor, w2_scale: pl.Tensor,
-        shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
-        shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
-        shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-        workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
-        active_tokens: pl.Scalar[pl.INT32],
-        source_row: pl.Scalar[pl.INDEX],
-    ) -> None:
-        ...
-
-    return _prefill_megamoe
+MEGAMOE_INCLUDES = _megamoe_includes()
 
 
-@lru_cache(maxsize=None)
-def specialize_megamoe(local_experts, topk, packed_routed_weights=False, *, prepared_input=False):
-    """Bind the model entry's local expert count and route width to its mixed-core kernel."""
-    entry = "prepared" if prepared_input else "megamoe"
+@pl.jit.extern(
+    core_type="mixed", aic_source=MEGAMOE_SOURCE, aiv_source=MEGAMOE_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MEGAMOE_INCLUDES,
+)
+def _megamoe(
+    indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
+    w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
+    w2: pl.Tensor, w2_scale: pl.Tensor,
+    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
+    shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
+    shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
+    workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
+    active_tokens: pl.Scalar[pl.INT32],
+    prepared_rows: pl.Scalar[pl.INDEX],
+    source_row: pl.Scalar[pl.INDEX],
+) -> None:
+    ...
 
-    @_megamoe_external_kernel(local_experts, topk, packed_routed_weights, entry=entry)
-    def _megamoe(
-        indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
-        w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
-        w2: pl.Tensor, w2_scale: pl.Tensor,
-        shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
-        shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
-        shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-        workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
-        active_tokens: pl.Scalar[pl.INT32],
-    ) -> None:
-        ...
 
-    @pl.jit.inline(auto_scope=False)
-    def megamoe(
-        indices: pl.Tensor,
-        normalized: pl.Tensor,
-        weights: pl.Tensor,
-        output: pl.Tensor,
-        w1: pl.Tensor,
-        w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-        w3: pl.Tensor,
-        w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-        w2: pl.Tensor,
-        w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-        shared_w1: pl.Tensor,
-        shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-        shared_w3: pl.Tensor,
-        shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-        shared_w2: pl.Tensor,
-        shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-        workspace: pld.DistributedTensor,
-        num_tokens: pl.Scalar[pl.INT32],
-    ):
-        # The workspace InOut dependency orders the mixed kernel after MegaMHC.
-        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="megamoe") as ready:
-            _megamoe(
-                indices, normalized, weights,
-                w1, w1_scale, w3, w3_scale, w2, w2_scale,
-                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                workspace, output, num_tokens,
-            )
-        return ready
+@pl.jit.inline(auto_scope=False)
+def megamoe(
+    indices: pl.Tensor,
+    normalized: pl.Tensor,
+    weights: pl.Tensor,
+    output: pl.Tensor,
+    w1: pl.Tensor,
+    w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    w3: pl.Tensor,
+    w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    w2: pl.Tensor,
+    w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w1: pl.Tensor,
+    shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w3: pl.Tensor,
+    shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w2: pl.Tensor,
+    shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    workspace: pld.DistributedTensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    prepared_input: pl.constexpr,
+):
+    """Launch the mixed-core MegaMoE kernel on a single physical slab."""
+    if prepared_input:
+        prepared_rows = pl.tensor.dim(indices, 0)
+    else:
+        prepared_rows = 0
+    # The workspace InOut dependency orders the mixed kernel after MegaMHC.
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="megamoe") as ready:
+        _megamoe(
+            indices, normalized, weights,
+            w1, w1_scale, w3, w3_scale, w2, w2_scale,
+            shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+            workspace, output, num_tokens, prepared_rows, 0,
+        )
+    return ready
 
-    return megamoe
+
+@pl.jit.inline(auto_scope=False)
+def megamoe_slab(
+    indices: pl.Tensor,
+    normalized: pl.Tensor,
+    weights: pl.Tensor,
+    output: pl.Tensor,
+    w1: pl.Tensor,
+    w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    w3: pl.Tensor,
+    w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    w2: pl.Tensor,
+    w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w1: pl.Tensor,
+    shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w3: pl.Tensor,
+    shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w2: pl.Tensor,
+    shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    workspace: pld.DistributedTensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    source_row: pl.Scalar[pl.INDEX],
+    input_rows: pl.constexpr,
+):
+    """Launch the mixed-core MegaMoE kernel on one slab of a prepared chunk input."""
+    # The workspace InOut dependency orders both expert reads after MegaMHC.
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="megamoe") as ready:
+        _megamoe(
+            indices, normalized, weights,
+            w1, w1_scale, w3, w3_scale, w2, w2_scale,
+            shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+            workspace, output, num_tokens, input_rows, source_row,
+        )
+    return ready
 
 
 def compare_active_moe_rows(counts, compare, *, zero_tail=False):
@@ -386,10 +382,6 @@ def compare_active_moe_rows(counts, compare, *, zero_tail=False):
         return True, ""
 
     return compare_ranks
-
-
-# Kernel used by the independent, guarded expert-row validation below.
-_validation_moe = specialize_megamoe(N_LOCAL_EXPERTS, TOPK)
 
 
 @pl.jit(auto_scope=False)
@@ -438,12 +430,12 @@ def local_compute_test(
                             weight = pl.read(recv_weights, [expert, begin + row])
                         pl.write(indices, [row, slot], index)
                         pl.write(route_weights, [row, slot], weight)
-            down_ready = _validation_moe(
+            down_ready = megamoe(
                 indices, source, route_weights, output,
                 routed_w1_packed, routed_w1_scale, routed_w3_packed, routed_w3_scale,
                 routed_w2_packed, routed_w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                workspace, active,
+                workspace, active, prepared_input=False,
             )
             with pl.spmd(64, name_hint="ffn_copy", deps=[down_ready]) as copied:
                 core = pl.tile.get_block_idx()
