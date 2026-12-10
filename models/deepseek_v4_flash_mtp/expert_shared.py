@@ -120,11 +120,8 @@ def _make_expert_shared(row_tile: int):
             for row_block in pl.spmd(valid_rows // SH_ROWS_PER_BLOCK, name_hint="sh_gate_up_act_q"):
                 row0 = row_block * SH_ROWS_PER_BLOCK
                 x_scale = pl.slice(x_local_scale_dq, [SH_ROW_PAD, 1], [ts0 + row0, 0], valid_shape=[SH_ROWS_PER_BLOCK, 1])
-                row_amax = pl.set_validshape(
-                    pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=INT8_AMAX_EPS),
-                    1,
-                    SH_ROWS_PER_BLOCK,
-                )
+                row_amax_init = pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=INT8_AMAX_EPS)
+                row_amax = pl.set_validshape(row_amax_init, 1, SH_ROWS_PER_BLOCK)
                 for part in pl.pipeline(0, MOE_INTER // ACT_INTER_TILE, stage=1):
                     n0 = part * ACT_INTER_TILE
                     gate_rows_i32 = pl.slice(
@@ -150,34 +147,24 @@ def _make_expert_shared(row_tile: int):
                         up_fp32 = pl.maximum(pl.minimum(up_fp32, SWIGLU_LIMIT), -SWIGLU_LIMIT)
                     sigmoid = pl.recip(pl.add(pl.exp(pl.neg(gate_fp32)), 1.0))
                     gated = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
-                    chunk_amax = pl.set_validshape(
-                        pl.reshape(pl.row_max(pl.abs(gated)), [1, SH_ROW_PAD]),
-                        1,
-                        SH_ROWS_PER_BLOCK,
-                    )
+                    gated_abs = pl.abs(gated)
+                    gated_row_max = pl.row_max(gated_abs)
+                    chunk_amax_raw = pl.reshape(gated_row_max, [1, SH_ROW_PAD])
+                    chunk_amax = pl.set_validshape(chunk_amax_raw, 1, SH_ROWS_PER_BLOCK)
                     row_amax = pl.maximum(row_amax, chunk_amax)
                     h_tile_fp32[row0 : row0 + SH_ROWS_PER_BLOCK, n0 : n0 + ACT_INTER_TILE] = gated[0:SH_ROWS_PER_BLOCK, :]
 
-                scale_num = pl.set_validshape(
-                    pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=INT8_SCALE_MAX),
-                    1,
-                    SH_ROWS_PER_BLOCK,
-                )
+                scale_num_full = pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=INT8_SCALE_MAX)
+                scale_num = pl.set_validshape(scale_num_full, 1, SH_ROWS_PER_BLOCK)
                 row_scale_q = pl.div(scale_num, row_amax)
-                row_scale_q_col = pl.set_validshape(pl.reshape(row_scale_q, [SH_ROW_PAD, 1]), SH_ROWS_PER_BLOCK, 1)
-                row_scale_dq_col = pl.set_validshape(
-                    pl.reshape(pl.recip(row_scale_q), [SH_ROW_PAD, 1]),
-                    SH_ROWS_PER_BLOCK,
-                    1,
-                )
-                row_scale_dq = pl.row_expand(
-                    pl.set_validshape(
-                        pl.full([SH_ROW_PAD, SH_ROW_PAD], dtype=pl.FP32, value=0.0),
-                        SH_ROWS_PER_BLOCK,
-                        SH_ROW_PAD,
-                    ),
-                    row_scale_dq_col,
-                )
+                row_scale_q_col_raw = pl.reshape(row_scale_q, [SH_ROW_PAD, 1])
+                row_scale_q_col = pl.set_validshape(row_scale_q_col_raw, SH_ROWS_PER_BLOCK, 1)
+                row_scale_dq_row = pl.recip(row_scale_q)
+                row_scale_dq_col_raw = pl.reshape(row_scale_dq_row, [SH_ROW_PAD, 1])
+                row_scale_dq_col = pl.set_validshape(row_scale_dq_col_raw, SH_ROWS_PER_BLOCK, 1)
+                row_scale_dq_zeros = pl.full([SH_ROW_PAD, SH_ROW_PAD], dtype=pl.FP32, value=0.0)
+                row_scale_dq_dst = pl.set_validshape(row_scale_dq_zeros, SH_ROWS_PER_BLOCK, SH_ROW_PAD)
+                row_scale_dq = pl.row_expand(row_scale_dq_dst, row_scale_dq_col)
                 h_tile_scale_dq[row0 : row0 + SH_ROWS_PER_BLOCK, :] = row_scale_dq[0:SH_ROWS_PER_BLOCK, :]
                 for q_idx in pl.pipeline(0, MOE_INTER // QUANT_TILE, stage=1):
                     k0 = q_idx * QUANT_TILE

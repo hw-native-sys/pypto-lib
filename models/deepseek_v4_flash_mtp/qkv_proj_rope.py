@@ -444,12 +444,7 @@ def q_proj_rope(
                 for t0 in pl.range(qr_full_rows, qr_t_matmul, QR_M_TILE):
                     qr_rows = pl.min(QR_M_TILE, tile_rows - t0)
                     x_t0 = tile_base + t0
-                    q_x_first = pl.slice(
-                        x_view,
-                        [QR_M_TILE, QR_K_TILE],
-                        [x_t0, qr_k_base],
-                        valid_shape=[qr_rows, QR_K_TILE],
-                    )
+                    q_x_first = pl.slice(x_view, [QR_M_TILE, QR_K_TILE], [x_t0, qr_k_base], valid_shape=[qr_rows, QR_K_TILE])
                     w_first = wq_a[qr_k_base : qr_k_base + QR_K_TILE, q_a_col0 : q_a_col0 + QR_N_TILE]
                     q_acc = pl.matmul(q_x_first, w_first, out_dtype=pl.FP32)
                     for db in pl.pipeline(1, QR_K_SLICE // QR_K_TILE, stage=2):
@@ -554,16 +549,8 @@ def q_proj_rope(
                 tail_w_col0 = w_col0
                 for tail_t0 in pl.range(qproj_full_rows, qproj_t_matmul, QPROJ_TAIL_M_TILE):
                     qproj_tail_rows = pl.min(QPROJ_TAIL_M_TILE, tile_rows - tail_t0)
-                    qr_i8_tail_first = pl.slice(
-                        qr_i8_matmul,
-                        [QPROJ_TAIL_M_TILE, Q_PROJ_TILE],
-                        [tail_t0, 0],
-                        valid_shape=[qproj_tail_rows, Q_PROJ_TILE],
-                    )
-                    wq_tail_first = wq_b[
-                        0:Q_PROJ_TILE,
-                        tail_w_col0 : tail_w_col0 + QPROJ_MM_N_TILE,
-                    ]
+                    qr_i8_tail_first = pl.slice(qr_i8_matmul, [QPROJ_TAIL_M_TILE, Q_PROJ_TILE], [tail_t0, 0], valid_shape=[qproj_tail_rows, Q_PROJ_TILE])
+                    wq_tail_first = wq_b[0:Q_PROJ_TILE, tail_w_col0 : tail_w_col0 + QPROJ_MM_N_TILE]
                     tail_acc = pl.matmul(qr_i8_tail_first, wq_tail_first, out_dtype=pl.INT32)
                     for tail_qr_col0 in pl.pipeline(Q_PROJ_TILE, Q_LORA, Q_PROJ_TILE, stage=2):
                         qr_i8_tail = pl.slice(
@@ -800,12 +787,7 @@ def kv_proj_rope(
                 for t0 in pl.range(kv_full_rows + kv_m_group * KV_M_TILE, t_matmul, kv_m_groups * KV_M_TILE):
                     kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
                     x_t0 = tile_base + t0
-                    kv_x_first = pl.slice(
-                        x_view,
-                        [KV_M_TILE, KV_K_TILE],
-                        [x_t0, kv_k_base],
-                        valid_shape=[kv_rows, KV_K_TILE],
-                    )
+                    kv_x_first = pl.slice(x_view, [KV_M_TILE, KV_K_TILE], [x_t0, kv_k_base], valid_shape=[kv_rows, KV_K_TILE])
                     wkv_first = wkv[kv_k_base : kv_k_base + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
                     kv_acc = pl.matmul(kv_x_first, wkv_first, out_dtype=pl.FP32)
                     for db in pl.pipeline(1, DENSE_KV_SPLIT_K_TILE // KV_K_TILE, stage=2):

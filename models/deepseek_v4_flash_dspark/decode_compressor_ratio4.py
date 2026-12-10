@@ -337,12 +337,10 @@ def compressor_ratio4_cache_write(
         sin_b = pl.full([RMS_PAD_TILE, ROPE_HEAD_DIM], dtype=pl.FP32, value=0.0)
         for local_c_idx in pl.range(rms_blk_rows):
             row_c_idx = b0 + local_c_idx
-            cos_b[local_c_idx : local_c_idx + 1, 0 : ROPE_HEAD_DIM] = cos[
-                row_c_idx : row_c_idx + 1, 0 : ROPE_HEAD_DIM
-            ]
-            sin_b[local_c_idx : local_c_idx + 1, 0 : ROPE_HEAD_DIM] = sin[
-                row_c_idx : row_c_idx + 1, 0 : ROPE_HEAD_DIM
-            ]
+            cos_row = cos[row_c_idx : row_c_idx + 1, 0:ROPE_HEAD_DIM]
+            cos_b[local_c_idx : local_c_idx + 1, 0:ROPE_HEAD_DIM] = cos_row
+            sin_row = sin[row_c_idx : row_c_idx + 1, 0:ROPE_HEAD_DIM]
+            sin_b[local_c_idx : local_c_idx + 1, 0:ROPE_HEAD_DIM] = sin_row
         partial_sq = pl.full([1, RMS_PAD_TILE], dtype=pl.FP32, value=0.0)
         for k0 in pl.range(0, HEAD_DIM, HEAD_TILE):
             kv_rms_chunk = pooled_kv[b0 : b0 + RMS_PAD_TILE, k0 : k0 + HEAD_TILE]
