@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 import pypto.language as pl
 
-from config import CACHE_ROWS_DYN
+from config import CACHE_ROWS_DYN, CP_SIZE
 from config import INDEX_CACHE_GROUP, FLASH as M, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, T_DYN
 from rmsnorm import EPS, rms_norm, golden_rms_norm
 from quant import quantize_bf16_to_mxfp8, dequantize_mxfp4_cache, golden_index_query_fp4, fp4_e4m3_lut
@@ -1890,9 +1890,15 @@ def prefill_indexer(
                             count, quantized, worker_limit=8, route=score_route, guarded=True,
                         )
                     packed_tid = packed_done[0]
-                    _gemm_bf16_to_bf16(chunk_x, weight_projection, raw_weights, count,
-                                      width=D, output_width=INDEX_H, n_tile=INDEX_H, k_tile=INDEX_PROJ_K_TILE,
-                                      workers=4, name_hint="prefill_index_weights", route=score_route, guarded=True)
+                    # CP1 C1A full always scores. Its raw weights only depend on hidden,
+                    # so compute them ahead of the previous chunk's completion fence.
+                    # Scaling and cache reads still follow the route and publication.
+                    _gemm_bf16_to_bf16(
+                        chunk_x, weight_projection, raw_weights, count,
+                        width=D, output_width=INDEX_H, n_tile=INDEX_H, k_tile=INDEX_PROJ_K_TILE,
+                        workers=8 if CP_SIZE == 1 and c2a else 4, name_hint="prefill_index_weights",
+                        route=score_route, guarded=CP_SIZE != 1 or pool or c2a,
+                    )
                     query_tid = _index_query_carrier(packed_query, query, score_route, count, packed_tid, chunk_ready)
                     weights_tid = _scale_index_weights(raw_weights, weights, score_route, count)
                     prepared = pl.system.task_dummy(deps=[query_tid, weights_tid])
@@ -2122,8 +2128,6 @@ def compare_compressed_topk(
     actual, expected, *, inputs, actual_outputs, expected_outputs, ratio, mode, cutoff_atol, cutoff_rtol, **kwargs,
 ):
     """Check causal membership, ordering, padding and the supplied cutoff budget."""
-    from config import CP_SIZE
-    from utils import prefill_head_tail_rows
     from qkv_proj_rope import golden_qkv_proj_rope
 
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
@@ -2163,10 +2167,7 @@ def compare_compressed_topk(
             if not missing:
                 continue
             if scores is None:
-                base = rank // CP_SIZE * CP_SIZE
-                count = int(inputs["kv_token_count"][base, 0])
-                rows = prefill_head_tail_rows([count], CP_SIZE)[rank % CP_SIZE].long()
-                hidden = actual_outputs["kv_hidden"][rank, rows]
+                hidden = actual_outputs["kv_hidden"][rank, :active]
                 cos = inputs["q_rope_cos"][rank, :active] if CP_SIZE > 1 else inputs["kv_rope_cos"][rank, :active]
                 sin = inputs["q_rope_sin"][rank, :active] if CP_SIZE > 1 else inputs["kv_rope_sin"][rank, :active]
                 _, _, latent = golden_qkv_proj_rope(

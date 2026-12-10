@@ -2705,6 +2705,9 @@ def _pre_cube(
     """Issue grouped Wv and O-B. FIX writes BF16 directly to the two vector lanes."""
     worker = pl.tile.get_block_idx()
     if run_wv:
+        # Both AIVs must have entered this kernel before FIX can write their UB.
+        pl.system.wait_intra_block(3, pipe=pl.PipeType.FIX)
+        pl.system.wait_intra_block(19, pipe=pl.PipeType.FIX)
         xs = pl.tensor.view(scale_storage, [512, pl.tensor.dim(scale_storage, 0) // 512])
         weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
         scales = pl.tensor.view(wvs, [512, 1024])
@@ -3798,6 +3801,8 @@ def _pre_vector(
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
+    # Grant the first write once per lane. Later writes use the mailbox release flag 2.
+    pl.system.set_intra_block(3, pipe=pl.PipeType.V)
     # FIX addresses peer UB directly. Keep every vector buffer inside
     # one allocation so the mailbox starts at the same base on both cores.
     pool = pl.tile.create([1, ROWS * 198], pl.BF16, target_memory=pl.Mem.Vec)

@@ -16,9 +16,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import torch
 
-from config import COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
+from prefill_cp_allgather import prefill_cp_input_allgather
+from hc import zero_bf16_padding
+from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
 from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
@@ -36,10 +39,12 @@ D = M.hidden_size
 HEAD_DIM = M.head_dim
 ROPE_DIM = M.qk_rope_head_dim
 Q_LORA = M.q_lora_rank
+Q_NORM_SCALE_PAIRS = Q_LORA // 64
 
 QUERY_WIDTH = LOCAL_H * HEAD_DIM
 INDEX_QUERY_WIDTH = M.index_n_heads * M.index_head_dim
 QKV_WIDTH = Q_LORA + HEAD_DIM
+MX_GROUP = M.weight_block_size[0]
 
 DECODE_ROPE_ROWS_DYN = pl.dynamic("DECODE_ROPE_ROWS_DYN")
 NATIVE_CORES = 32
@@ -87,11 +92,18 @@ WINDOW_HEAD_DIM = 512
 
 # Window tiling.
 WINDOW_ROW_TILE = 8
+WINDOW_FULL_ROW_TILE = 32
 # Thirty-two 528-byte rows span whole 512-byte cache lines. Assign every
 # write to the same slot to one worker, even when the slot list repeats.
 WINDOW_OWNER_ROWS = 32
 WINDOW_PAGE_SIZE = 128
 WINDOW_SLOT_TILE = 128
+WINDOW_LAST_UINT32_PAGE = (1 << 32) - WINDOW_PAGE_SIZE
+# The bulk classifier recognizes a balanced local prefill chunk or falls back
+# to slot ownership. The ring classifier additionally verifies every physical slot.
+WINDOW_REQUEST_ROWS = 512
+WINDOW_SLOT_BUFFER_ROWS = 4096
+WINDOW_HALF_PAGE = WINDOW_PAGE_SIZE // 2
 
 
 @pl.jit.inline(auto_scope=False)
@@ -345,20 +357,234 @@ def q_norm_packed(projected: pl.Tensor, weight: pl.Tensor, payload: pl.Tensor, s
 
 
 @pl.jit.inline(auto_scope=False)
-def q_norm_quant(
+def q_norm_full(
+    projected: pl.Tensor,
+    weight: pl.Tensor,
+    latent: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor],
+    scales: pl.Out[pl.Tensor],
+    write_latent: pl.constexpr,
+):
+    """Normalize full M16 tiles of projected Q rows and publish their M16-packed MXFP8 representation."""
+    scale_matrix = pl.reshape(scales, [pl.tensor.dim(scales, 1) // (MX_M_TILE * 2), MX_M_TILE * 2])
+    tile_count = pl.tensor.dim(payload, 0) // MX_M_TILE
+    workers = pl.min(tile_count, pl.system.available_aiv_count())
+    # Each AIV handles strided 16-row tiles and loads the shared norm weight once.
+    with pl.spmd(workers, name_hint="q_norm_quant_full"):
+        worker = pl.tile.get_block_idx()
+        worker_count = pl.tile.get_block_num()
+        gamma = pl.load(weight, [0], [Q_LORA], target_memory=pl.Mem.Vec)
+        for iteration in pl.pipeline(
+            0, (tile_count - 1 - worker + worker_count) // worker_count, 1, stage=2
+        ):
+            tile = worker + iteration * worker_count
+            first_row = tile * MX_M_TILE
+            input_rows = pl.load(projected, [first_row, 0], [MX_M_TILE, Q_LORA], target_memory=pl.Mem.Vec)
+            input_flat = pl.reshape(input_rows, [MX_M_TILE * Q_LORA])
+            partials = pl.create_tile([16 * 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            inverse_rows = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            rounded = pl.create_tile([MX_M_TILE * Q_LORA], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+            packed_scales = pl.create_tile(
+                [Q_NORM_SCALE_PAIRS * MX_M_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec
+            )
+            with pl.reg_scope():
+                mask64 = pl.reg.full_mask(lanes=64)
+                # Fold columns 1024..1279 onto 0..255 before reducing to 16 partials per row.
+                for row_idx in pl.hardware_loop(MX_M_TILE):
+                    base_offset = row_idx * Q_LORA
+                    for fold_chunk in pl.hardware_loop(4):
+                        low = pl.reg.convert(
+                            pl.reg.load(input_flat, base_offset + fold_chunk * 64, lanes=64), dtype=pl.FP32
+                        )
+                        high = pl.reg.convert(
+                            pl.reg.load(input_flat, base_offset + 1024 + fold_chunk * 64, lanes=64),
+                            dtype=pl.FP32,
+                        )
+                        squares = pl.reg.add(
+                            pl.reg.mul(low, low, mask64), pl.reg.mul(high, high, mask64), mask64
+                        )
+                        partial_sum = pl.reg.reduce_sum(squares, mask64, reassoc=True)
+                        _fold = pl.reg.store(partials, row_idx * 16 + fold_chunk, partial_sum)
+                    for body_chunk in pl.hardware_loop(12):
+                        x = pl.reg.convert(
+                            pl.reg.load(input_flat, base_offset + (body_chunk + 4) * 64, lanes=64),
+                            dtype=pl.FP32,
+                        )
+                        square_sum = pl.reg.reduce_sum(pl.reg.mul(x, x, mask64), mask64, reassoc=True)
+                        _sum64 = pl.reg.store(partials, row_idx * 16 + body_chunk + 4, square_sum)
+                pl.reg.mem_bar("VST_VLD")
+                mask16 = pl.reg.full_mask(lanes=16)
+                for row in pl.hardware_loop(MX_M_TILE):
+                    row_partial = pl.reg.load(partials, row * 16, lanes=16)
+                    total = pl.reg.reduce_sum(row_partial, mask16, reassoc=True)
+                    _sum = pl.reg.store(inverse_rows, row, total)
+                pl.reg.mem_bar("VST_VLD")
+                inverse_store_mask = pl.reg.full_mask(lanes=64)
+                row_sums = pl.reg.load(inverse_rows, 0, lanes=64)
+                # Correct the reciprocal square root for all active rows together.
+                active_mask = pl.reg.active_mask(16, lanes=64)
+                one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                half = pl.reg.broadcast(0.5, lanes=64, dtype=pl.FP32)
+                three_halves = pl.reg.broadcast(1.5, lanes=64, dtype=pl.FP32)
+                variances_scaled = pl.reg.muls(row_sums, 1.0 / Q_LORA, active_mask)
+                adjusted = pl.reg.adds(variances_scaled, EPS, active_mask)
+                reciprocal = pl.reg.div(one, adjusted, active_mask)
+                root = pl.reg.sqrt(reciprocal, active_mask)
+                negative_half = pl.reg.muls(adjusted, -0.5, active_mask)
+                product = pl.reg.mul(negative_half, root, active_mask)
+                factor = pl.reg.mula(three_halves, product, root, active_mask)
+                inverses = pl.reg.mul(root, factor, active_mask)
+                negative_variance = pl.reg.muls(adjusted, -1.0, active_mask)
+                correction = pl.reg.mula(one, negative_variance, reciprocal, active_mask)
+                negative_inverse = pl.reg.muls(inverses, -1.0, active_mask)
+                error = pl.reg.mula(reciprocal, negative_inverse, inverses, active_mask)
+                correction = pl.reg.mula(correction, adjusted, error, active_mask)
+                correction = pl.reg.mul(correction, inverses, active_mask)
+                inverses = pl.reg.mula(inverses, correction, half, active_mask)
+                variance_bits = pl.reg.interpret_cast(adjusted, dtype=pl.UINT32)
+                is_infinite = pl.reg.compares(variance_bits, 0x7F800000, active_mask, predicate="eq")
+                is_zero = pl.reg.compares(variance_bits, 0, active_mask, predicate="eq")
+                zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+                infinity_bits = pl.reg.broadcast(0x7F800000, lanes=64, dtype=pl.UINT32)
+                infinity = pl.reg.interpret_cast(infinity_bits, dtype=pl.FP32)
+                inverses = pl.reg.select(is_infinite, zero, inverses)
+                inverses = pl.reg.select(is_zero, infinity, inverses)
+
+                _inverses_written = pl.reg.store(inverse_rows, 0, inverses, inverse_store_mask)
+
+                pl.reg.mem_bar("VST_VLD")
+                channel_mask = pl.reg.full_mask(lanes=64)
+                # Round once to BF16 so both output paths quantize the same values.
+                for channel_chunk in pl.hardware_loop(20):
+                    weight_part = pl.reg.convert(
+                        pl.reg.load(gamma, channel_chunk * 64, lanes=64), dtype=pl.FP32
+                    )
+                    for row in pl.hardware_loop(MX_M_TILE):
+                        offset = row * Q_LORA + channel_chunk * 64
+                        row_inverse = pl.reg.load(inverse_rows, row, lanes=1)
+                        inverse = pl.reg.broadcast(row_inverse, lanes=64, dtype=pl.FP32)
+                        normalize_input = pl.reg.convert(
+                            pl.reg.load(input_flat, offset, lanes=64), dtype=pl.FP32
+                        )
+                        result = pl.reg.mul(
+                            pl.reg.mul(normalize_input, inverse, channel_mask), weight_part, channel_mask
+                        )
+                        normalized_bf16 = pl.reg.convert(result, dtype=pl.BF16, rounding="R", saturate=False)
+                        _rounded = pl.reg.store(rounded, offset, normalized_bf16)
+            if write_latent:
+                pl.store(pl.reshape(rounded, [MX_M_TILE, Q_LORA]), [first_row, 0], latent)
+
+            code_bytes = pl.create_tile([640], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+            group_maxima = pl.create_tile([1280], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+            reciprocal_bits = pl.create_tile([640], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+            payload_words = pl.create_tile([5120], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+            scale_pairs = pl.reinterpret_view(code_bytes, pl.UINT16, shape=[320])
+            with pl.reg_scope():
+                max_mask = pl.reg.full_mask(lanes=256)
+                # Absolute BF16 bit patterns preserve exponent ordering, including non-finite inputs.
+                signless = pl.reg.broadcast(0x7FFF, lanes=256, dtype=pl.UINT16)
+                for window in pl.hardware_loop(80):
+                    abs_source = pl.reg.interpret_cast(
+                        pl.reg.load(rounded, window * 256, lanes=256), dtype=pl.UINT16
+                    )
+                    maxima = pl.reg.reduce_max(
+                        pl.reg.bitwise_and(abs_source, signless), max_mask, group_size=32
+                    )
+                    _mx = pl.reg.store(group_maxima, window * 16, maxima)
+                pl.reg.mem_bar("VST_VLD")
+                m128 = pl.reg.full_mask(lanes=128)
+                # For exponent E > 8, encode E - 8 and scale by the BF16 power with exponent 262 - E.
+                bias = pl.reg.broadcast(262, lanes=128, dtype=pl.UINT16)
+                lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+                # Eight group maxima occupy the low eight lanes of each 16-lane result.
+                select_index = pl.reg.add(
+                    lane, pl.reg.bitwise_and(lane, pl.reg.broadcast(0xFFF8, lanes=128, dtype=pl.UINT16)), m128
+                )
+                for segment_idx in pl.hardware_loop(5):
+                    group_exp = pl.reg.shift_rights(
+                        pl.reg.gather(group_maxima, select_index, m128, base_offset=segment_idx * 256),
+                        7,
+                        m128,
+                    )
+                    needs_scale = pl.reg.compares(group_exp, 8, m128, predicate="gt")
+                    inverse_bits = pl.reg.shift_lefts(pl.reg.sub(bias, group_exp, needs_scale), 7, m128)
+                    code = pl.reg.adds(group_exp, 0xFFF8, needs_scale)
+                    _code = pl.reg.store(
+                        code_bytes, segment_idx * 128, pl.reg.convert(code, dtype=pl.UINT8, saturate=False)
+                    )
+                    _reci = pl.reg.store(reciprocal_bits, segment_idx * 128, inverse_bits)
+                pl.reg.mem_bar("VST_VLD")
+                mask256 = pl.reg.full_mask(lanes=256)
+                for window_idx in pl.hardware_loop(80):
+                    scale_bits = pl.reg.load(reciprocal_bits, window_idx * 8, lanes=8)
+                    gain = pl.reg.interpret_cast(pl.reg.group_broadcast(scale_bits, lanes=256), dtype=pl.BF16)
+                    values = pl.reg.load(rounded, window_idx * 256, lanes=256)
+                    scaled_values = pl.reg.mul(values, gain, mask256)
+                    scaled_fp32 = pl.reg.convert(scaled_values, dtype=pl.FP32)
+                    encoded = pl.reg.convert(scaled_fp32, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+                    _enc = pl.reg.store(
+                        payload_words, window_idx * 64, pl.reg.interpret_cast(encoded, dtype=pl.UINT32)
+                    )
+            with pl.reg_scope():
+                # Store adjacent scale bytes as pairs, with the 16 rows as the inner axis.
+                pair_mask = pl.reg.full_mask(lanes=128)
+                out_lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+                out_row = pl.reg.bitwise_and(out_lane, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16))
+                pair_indices = pl.reg.add(
+                    pl.reg.muls(out_row, 20, pair_mask),
+                    pl.reg.shift_rights(out_lane, 4, pair_mask),
+                    pair_mask,
+                )
+                for segment in pl.hardware_loop(3):
+                    active = pl.reg.active_mask(pl.min(128, 320 - segment * 128), lanes=128)
+                    packed = pl.reg.gather(scale_pairs, pair_indices, active, base_offset=segment * 8)
+                    _pack = pl.reg.store(packed_scales, segment * 128, packed, active)
+            payload_tile = pl.reinterpret_view(
+                pl.reinterpret_view(payload_words, pl.INT8, shape=[MX_M_TILE, Q_LORA]), pl.FP8E4M3FN
+            )
+            pl.store(payload_tile, [first_row, 0], payload)
+            scale_bytes = pl.reinterpret_view(
+                pl.reinterpret_view(packed_scales, pl.UINT8, shape=[Q_NORM_SCALE_PAIRS, MX_M_TILE * 2]), pl.FP8E8M0
+            )
+            pl.store(scale_bytes, [tile * Q_NORM_SCALE_PAIRS, 0], scale_matrix)
+    return latent, payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
+def _q_norm_with_outputs(projected: pl.Tensor, weight: pl.Tensor, latent: pl.Out[pl.Tensor],
+                         payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+                         rows: pl.Scalar[pl.INT32], write_latent: pl.constexpr):
+    capacity = pl.tensor.dim(payload, 0)
+    if Q_LORA == 1280 and EPS == 1e-6 and rows == capacity and rows > 0 and rows % MX_M_TILE == 0:
+        q_norm_full(projected, weight, latent, payload, scales, write_latent)
+    else:
+        _q_norm_quant_rows_dispatch(projected, weight, latent, payload, scales, rows, write_latent)
+    return latent, payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
+def q_norm_quant(projected: pl.Tensor, weight: pl.Tensor, latent: pl.Out[pl.Tensor],
+                 payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], rows: pl.Scalar[pl.INT32]):
+    """Publish the normalized BF16 Q latent and its M16-packed MXFP8 representation."""
+    return _q_norm_with_outputs(projected, weight, latent, payload, scales, rows, True)
+
+
+@pl.jit.inline(auto_scope=False)
+def _q_norm_quant_rows_dispatch(
     projected: pl.Tensor,
     weight: pl.Tensor,
     latent: pl.Out[pl.Tensor],
     payload: pl.Out[pl.Tensor],
     scales: pl.Out[pl.Tensor],
     rows: pl.Scalar[pl.INT32],
+    write_latent: pl.constexpr,
 ):
     """Normalize latent rows and write M16-packed MXFP8 outputs."""
     capacity = pl.tensor.dim(payload, 0)
     scale_rows = capacity // MX_M_TILE * (Q_LORA // 64)
     scale_blocks = pl.reshape(scales, [scale_rows, MX_M_TILE * 2])
     # Use half-tiles when all packed groups fit across the available Vector cores.
-    available_vectors = 2 * pl.system.available_cluster_count()
+    available_vectors = pl.system.available_aiv_count()
     row_tile = MX_M_TILE
     if capacity <= (MX_M_TILE // 2) * available_vectors:
         row_tile = MX_M_TILE // 2
@@ -391,9 +617,10 @@ def q_norm_quant(
                         _q_norm_quant_rows(padded, gamma, normalized, quant_words, row_scales, MX_M_TILE // 2)
                     else:
                         _q_norm_quant_rows(padded, gamma, normalized, quant_words, row_scales, MX_M_TILE)
-                latent_tile = pl.reshape(normalized, [MX_M_TILE, Q_LORA])
-                valid_latent = pl.tile.slice(latent_tile, [MX_M_TILE, Q_LORA], [0, 0], valid_shape=[active, Q_LORA])
-                pl.store(valid_latent, [first, 0], latent)
+                if write_latent:
+                    latent_tile = pl.reshape(normalized, [MX_M_TILE, Q_LORA])
+                    valid_latent = pl.tile.slice(latent_tile, [MX_M_TILE, Q_LORA], [0, 0], valid_shape=[active, Q_LORA])
+                    pl.store(valid_latent, [first, 0], latent)
 
             with pl.reg_scope():
                 empty_scale_row = pl.reg.broadcast(0, lanes=32, dtype=pl.UINT32)
@@ -928,6 +1155,136 @@ def q_proj(
     return qb_payload, qb_scales
 
 
+@pl.jit.extern(core_type="aic", source=KERNELS / "prefill_qa_window.cpp")
+def _fused_qa_window_kv_proj(
+    payload: pl.Tensor, scales: pl.Tensor,
+    qa: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN], qa_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    kv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN], kv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    projected: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
+) -> None:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_qkv_proj(
+    hidden: pl.Tensor,
+    qa: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN], qa_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    kv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN], kv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    projected: pl.Tensor, active: pl.Scalar[pl.INT32], worker_limit: pl.Scalar[pl.INDEX],
+):
+    """Quantize hidden once and project both resident weight banks into adjacent BF16 columns."""
+    if active > 0:
+        payload, scales, _rows = qkv_quant(hidden, active, row_tile=256)
+        tiles = ((active + 255) // 256) * (QKV_WIDTH // 224)
+        workers = pl.min(tiles, pl.min(worker_limit, pl.system.available_cluster_count()))
+        with pl.spmd(workers, name_hint="fused_qa_window_kv_proj"):
+            _fused_qa_window_kv_proj(payload, scales, qa, qa_scale, kv, kv_scale, projected, active)
+    return projected
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_cp_local_qa(
+    hidden: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor, projected: pl.Tensor, active: pl.Scalar[pl.INT32],
+):
+    """Write only the Q-A columns when the full-hidden gather supplies window KV."""
+    if active > 0:
+        payload, scales, _rows = qkv_quant(hidden, active, row_tile=256)
+        _qa = qa_proj(payload, wq_a, scales, wq_a_scale, projected, active, 24, 256, 256, 64)
+    return projected
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_q_norm(projected: pl.Tensor, weight: pl.Tensor, start: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32],
+                   write_latent: pl.constexpr):
+    """Normalize a Q-B chunk and pack its MX scales contiguously. Index-Q can also read its BF16 latent."""
+    rows = (active + 255) // 256 * 256
+    source = pl.slice(projected, [rows, QKV_WIDTH], [start, 0])
+    latent = pl.create_tensor([rows, Q_LORA], dtype=pl.BF16)
+    payload = pl.create_tensor([rows, Q_LORA], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([1, rows * (Q_LORA // MX_GROUP)], dtype=pl.FP8E8M0)
+    _q_norm_with_outputs(source, weight, latent, payload, scales, active, write_latent)
+    return latent, payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_cp_qkv_window(
+    hidden: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor, wkv: pl.Tensor, wkv_scale: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    wkv_norm: pl.Tensor, local_rope_cos: pl.Tensor, local_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
+    kv_active: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
+    cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor, restore: pl.Tensor,
+    group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
+    projected: pl.Tensor,
+):
+    """Keep Q on its owner. Restore normalized and rotated window KV in global token order on every CP rank."""
+    capacity = pl.tensor.dim(hidden, 0)
+    zero_bf16_padding(hidden, active)
+    _projection = prefill_qkv_proj(hidden, wq_a, wq_a_scale, wkv, wkv_scale, projected, active, NATIVE_CORES)
+    history_rows = pl.tensor.dim(history_slots, 0)
+    local_kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+    _current = _stage_current_swa(
+        projected, wkv_norm, local_rope_cos, local_rope_sin,
+        local_kv, 0, active, Q_LORA, pl.system.available_aiv_count(),
+    )
+    if active < capacity:
+        workers = pl.max(1, pl.min(capacity - active, pl.system.available_aiv_count()))
+        with pl.spmd(workers, name_hint="prefill_cp_window_padding"):
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(active + worker, capacity, workers):
+                local_kv[row:row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+    current = pl.slice(kv_work, [pl.cast(kv_active, pl.INDEX), HEAD_DIM], [history_rows, 0])
+    restored_kv, gathered = prefill_cp_input_allgather(
+        local_kv, cp_window, cp_arrived, restore, current, group_base, cp_rank, epoch, CP_SIZE, HEAD_DIM,
+    )
+    if kv_active > 0:
+        history_loaded = _load_prefill_pages(window_cache, history_slots, kv_work, 0, history_rows, False)
+        cache_rows = pl.tensor.dim(window_cache, 0) * pl.tensor.dim(window_cache, 1)
+        flat = pl.reshape(window_cache, [cache_rows, WINDOW_CACHE_BYTES])
+        cache_bytes = pl.reshape(window_cache, [1, cache_rows * WINDOW_CACHE_BYTES])
+        workers = pl.max(1, pl.min((kv_active + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE, pl.system.available_aiv_count()))
+        with pl.spmd(workers, name_hint="prefill_cp_publish_window", deps=[history_loaded, gathered]):
+            _published, _bytes = norm_rope_publish(restored_kv, wkv_norm, local_rope_cos, local_rope_sin, kv_write_slots,
+                                                   flat, cache_bytes, kv_active, transformed=True, source_column=0)
+    return gathered
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_cp_full_hidden_window(
+    q_hidden: pl.Tensor, q_token_count: pl.Scalar[pl.INT32], wkv: pl.Tensor, wkv_scale: pl.Tensor,
+    wkv_norm: pl.Tensor, kv_rope_cos: pl.Tensor, kv_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
+    kv_token_count: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
+    cp_hidden_window: pld.DistributedTensor, cp_hidden_arrived: pld.DistributedTensor, kv_restore_indices: pl.Tensor,
+    cp_group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], attention_epoch: pl.Scalar[pl.INT32],
+):
+    """Gather hidden rows across empty shards and project the global window KV."""
+    zero_bf16_padding(q_hidden, q_token_count)
+    kv_capacity = pl.tensor.dim(kv_write_slots, 0)
+    global_hidden = pl.create_tensor([kv_capacity, D], dtype=pl.BF16)
+    restored, full_ready = prefill_cp_input_allgather(
+        q_hidden, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_hidden,
+        cp_group_base, cp_rank, attention_epoch, CP_SIZE, D,
+    )
+    if kv_token_count > 0:
+        kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
+        workers = pl.min(64, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prefill_cp_window_begin", deps=[full_ready]):
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(worker, kv_token_count, workers):
+                kv_projection[row:row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+        kv_payload, kv_scales, _kv_rows = qkv_quant(restored, kv_token_count, row_tile=256)
+        kv_proj(
+            kv_payload, kv_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE,
+            PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
+        )
+        history_rows = pl.tensor.dim(history_slots, 0)
+        _window = prepare_prefill_swa(
+            window_cache, history_slots, history_rows, kv_projection, wkv_norm,
+            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, 0, pl.system.available_aiv_count(),
+        )
+    return restored, full_ready
+
+
 @pl.jit.inline(auto_scope=False)
 def decode_qkv_proj(
     x_norm: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor, q_norm_weight: pl.Tensor,
@@ -950,15 +1307,16 @@ def decode_qkv_proj(
 
 @pl.jit.inline(auto_scope=False)
 def _window_transform(
-    raw: pl.Tile[[WINDOW_ROW_TILE * WINDOW_HEAD_DIM], pl.BF16, pl.Mem.Vec],
+    raw: pl.Tile[[tile_rows * WINDOW_HEAD_DIM], pl.BF16, pl.Mem.Vec],  # noqa: F821 - inline constexpr
     weight: pl.Tile[[WINDOW_HEAD_DIM], pl.BF16, pl.Mem.Vec],
-    cosine: pl.Tile[[WINDOW_ROW_TILE * 32], pl.FP32, pl.Mem.Vec],
-    sine: pl.Tile[[WINDOW_ROW_TILE * 32], pl.FP32, pl.Mem.Vec],
+    cosine: pl.Tile[[tile_rows * 32], pl.FP32, pl.Mem.Vec],  # noqa: F821 - inline constexpr
+    sine: pl.Tile[[tile_rows * 32], pl.FP32, pl.Mem.Vec],  # noqa: F821 - inline constexpr
     rows: pl.Scalar[pl.INDEX],
+    tile_rows: pl.constexpr,
 ):
-    rounded_rows = pl.tile.create([WINDOW_ROW_TILE * WINDOW_HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-    inverse_tiles = pl.tile.create([WINDOW_ROW_TILE * 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-    expanded = pl.tile.create([WINDOW_ROW_TILE * WINDOW_HEAD_DIM], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    rounded_rows = pl.tile.create([tile_rows * WINDOW_HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    inverse_tiles = pl.tile.create([tile_rows * 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    expanded = pl.tile.create([tile_rows * WINDOW_HEAD_DIM], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
         for prepare_row in pl.hardware_loop(rows):
             for prepare_chunk in pl.hardware_loop(WINDOW_HEAD_DIM // 128):
@@ -1054,7 +1412,7 @@ def _window_postprocess(
     sine: pl.Tile[[WINDOW_ROW_TILE * 32], pl.FP32, pl.Mem.Vec],
     rows: pl.Scalar[pl.INDEX],
 ):
-    rounded_rows = _window_transform(raw, weight, cosine, sine, rows)
+    rounded_rows = _window_transform(raw, weight, cosine, sine, rows, WINDOW_ROW_TILE)
     return _encode_window(rounded_rows, rows)
 
 
@@ -1177,6 +1535,125 @@ def _window_slot_owner(slot: pl.Scalar[pl.INT64], workers: pl.Scalar[pl.UINT64])
     return (page + stripe * workers // stripes_per_page) % workers
 
 
+@pl.jit.inline(auto_scope=False)
+def _contiguous_window_page(
+    slot_tile: pl.Tile[[WINDOW_SLOT_TILE], pl.INT64, pl.Mem.Vec],
+    first: pl.Scalar[pl.INT64],
+):
+    # Check both halves of every int64 slot. The caller has already verified
+    # that first is page aligned and all expected slots fit in uint32.
+    words = pl.reinterpret_view(slot_tile, pl.UINT32, shape=[WINDOW_SLOT_TILE * 2])
+    result = pl.tile.create([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        odd = pl.reg.bitwise_and(lanes, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), full)
+        low_word = pl.reg.compares(odd, 0, full, predicate="eq")
+        offsets = pl.reg.shift_rights(lanes, 1, full)
+        zero = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+        diff = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+        for chunk in pl.hardware_loop(WINDOW_SLOT_TILE // 32):
+            origin = pl.reg.broadcast(pl.cast(first + chunk * 32, pl.UINT32), lanes=64, dtype=pl.UINT32)
+            expected = pl.reg.select(low_word, pl.reg.add(origin, offsets, full), zero)
+            observed = pl.reg.load(words, chunk * 64, lanes=64)
+            diff = pl.reg.bitwise_or(diff, pl.reg.bitwise_xor(observed, expected, full), full)
+        unequal = pl.reg.compares(diff, 0, full, predicate="ne")
+        errors = pl.reg.select(unequal, pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32),
+                               pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32))
+        maximum = pl.reg.broadcast(pl.reg.reduce_max(errors, full), lanes=64, dtype=pl.FP32)
+        _check = pl.reg.store(result, 0, maximum, full)
+    return pl.tile.read(result, [0]) == 0.0
+
+
+@pl.jit.inline(auto_scope=False)
+def _aligned_window_chunk(slot_tile: pl.Tile[[WINDOW_SLOT_BUFFER_ROWS], pl.INT64, pl.Mem.Vec], pages: pl.Scalar[pl.INDEX],
+                          tail_only: pl.constexpr):
+    # Every active page must be aligned and contiguous. In the SWA-tail case
+    # also check every skipped slot, including its high 32 bits.
+    words = pl.reinterpret_view(slot_tile, pl.UINT32, shape=[WINDOW_SLOT_BUFFER_ROWS * 2])
+    result = pl.tile.create([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        zero = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+        one = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
+        page_mask = pl.reg.broadcast(WINDOW_LAST_UINT32_PAGE, lanes=64, dtype=pl.UINT32)
+        lo = pl.reg.compares(pl.reg.bitwise_and(lanes, one, full), 0, full, predicate="eq")
+        offsets = pl.reg.shift_rights(lanes, 1, full)
+        diff = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+        for page in pl.hardware_loop(pages):
+            first_words = pl.reg.load(words, page * WINDOW_PAGE_SIZE * 2, lanes=64)
+            first = pl.reg.bitwise_and(pl.reg.gather_lanes(first_words, zero), page_mask, full)
+            starts = pl.reg.add(first, offsets, full)
+            for chunk in pl.hardware_loop(WINDOW_PAGE_SIZE // 32):
+                expected = pl.reg.select(lo, pl.reg.adds(starts, pl.cast(chunk * 32, pl.UINT32), full), zero)
+                if tail_only:
+                    page_in_request = pl.reg.broadcast(pl.cast(page % (WINDOW_REQUEST_ROWS // WINDOW_PAGE_SIZE), pl.UINT32), lanes=64, dtype=pl.UINT32)
+                    skipped = pl.reg.compares(page_in_request, WINDOW_REQUEST_ROWS // WINDOW_PAGE_SIZE - 1, full, predicate="ne")
+                    expected = pl.reg.select(skipped, pl.reg.broadcast(0xffffffff, lanes=64, dtype=pl.UINT32), expected)
+                observed = pl.reg.load(words, page * WINDOW_PAGE_SIZE * 2 + chunk * 64, lanes=64)
+                diff = pl.reg.bitwise_or(diff, pl.reg.bitwise_xor(observed, expected, full), full)
+        unequal = pl.reg.compares(diff, 0, full, predicate="ne")
+        errors = pl.reg.select(unequal, pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32),
+                               pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32))
+        maximum = pl.reg.broadcast(pl.reg.reduce_max(errors, full), lanes=64, dtype=pl.FP32)
+        _check = pl.reg.store(result, 0, maximum, full)
+    return pl.tile.read(result, [0]) == 0.0
+
+
+@pl.jit.inline(auto_scope=False)
+def _publish_window_run(
+    source: pl.Tensor, gamma: pl.Tile[[WINDOW_HEAD_DIM], pl.BF16, pl.Mem.Vec],
+    cosine: pl.Tensor, sine: pl.Tensor, cache: pl.InOut[pl.Tensor],
+    token: pl.Scalar[pl.INDEX], slot: pl.Scalar[pl.INT64], source_column: pl.constexpr,
+    tile_rows: pl.constexpr,
+):
+    raw = pl.load(source, [token, source_column], [tile_rows, WINDOW_HEAD_DIM], target_memory=pl.Mem.Vec)
+    values = pl.reshape(raw, [tile_rows * WINDOW_HEAD_DIM])
+    cos = pl.load(cosine, [token, 0], [tile_rows, 32], target_memory=pl.Mem.Vec)
+    sin = pl.load(sine, [token, 0], [tile_rows, 32], target_memory=pl.Mem.Vec)
+    values = _window_transform(values, gamma, pl.reshape(cos, [tile_rows * 32]),
+                               pl.reshape(sin, [tile_rows * 32]), tile_rows, tile_rows)
+
+    # A 528-byte record begins on a 16-byte boundary. Word scatters pack
+    # adjacent records without padding before their single contiguous DMA.
+    words = pl.tile.create([tile_rows * (WINDOW_CACHE_BYTES // 4)], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        wide = pl.reg.full_mask(lanes=256)
+        groups = pl.reg.full_mask(lanes=8)
+        full = pl.reg.full_mask(lanes=64)
+        two = pl.reg.active_mask(2, lanes=64)
+        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        pair = pl.reg.bitwise_and(lane, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), full)
+        group0 = pl.reg.shift_lefts(pair, 5, full)
+        for row in pl.hardware_loop(tile_rows):
+            for half in pl.hardware_loop(2):
+                value = pl.reg.convert(pl.reg.load(values, row * WINDOW_HEAD_DIM + half * 256, lanes=256), dtype=pl.FP32)
+                maximum = pl.reg.reduce_max(pl.reg.abs(value, wide), wide, group_size=32)
+                scaled = pl.reg.muls(pl.reg.maximums(maximum, 1.0e-4, groups), 1.0 / 448.0, groups)
+                bits = pl.reg.interpret_cast(scaled, dtype=pl.INT32)
+                exponent = pl.reg.shift_rights(pl.reg.adds(bits, 8388607, groups), 23, groups)
+                scale = pl.reg.interpret_cast(pl.reg.shift_lefts(exponent, 23, groups), dtype=pl.FP32)
+                quantized = pl.reg.div(value, pl.reg.group_broadcast(scale, lanes=256), wide)
+                payload = pl.reg.convert(quantized, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+                word_offsets = pl.reg.adds(lane, pl.cast(row * (WINDOW_CACHE_BYTES // 4) + half * 64, pl.UINT32), full)
+                _payload = pl.reg.scatter(words, word_offsets, pl.reg.interpret_cast(payload, dtype=pl.UINT32), full)
+                codes = pl.reg.group_broadcast(pl.reg.interpret_cast(exponent, dtype=pl.UINT32), lanes=64)
+                codes = pl.reg.bitwise_and(codes, pl.reg.broadcast(255, lanes=64, dtype=pl.UINT32), full)
+                packed = pl.reg.gather_lanes(codes, group0)
+                code1 = pl.reg.gather_lanes(codes, pl.reg.adds(group0, 8, full))
+                packed = pl.reg.bitwise_or(packed, pl.reg.shift_lefts(code1, 8, full), full)
+                code2 = pl.reg.gather_lanes(codes, pl.reg.adds(group0, 16, full))
+                packed = pl.reg.bitwise_or(packed, pl.reg.shift_lefts(code2, 16, full), full)
+                code3 = pl.reg.gather_lanes(codes, pl.reg.adds(group0, 24, full))
+                packed = pl.reg.bitwise_or(packed, pl.reg.shift_lefts(code3, 24, full), full)
+                scale_offsets = pl.reg.adds(lane, pl.cast(row * (WINDOW_CACHE_BYTES // 4) + WINDOW_HEAD_DIM // 4 + half * 2, pl.UINT32), full)
+                _scales = pl.reg.scatter(words, scale_offsets, packed, two)
+    data = pl.reinterpret_view(words, pl.UINT8, shape=[1, tile_rows * WINDOW_CACHE_BYTES])
+    pl.store(data, [0, slot * WINDOW_CACHE_BYTES], cache)
+    return cache
+
+
 @pl.jit.incore
 def norm_rope_publish(
     source: pl.Tensor,
@@ -1185,9 +1662,11 @@ def norm_rope_publish(
     sine: pl.Tensor,
     slots: pl.Tensor,
     cache: pl.InOut[pl.Tensor],
+    cache_bytes: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
     transformed: pl.constexpr,
-) -> pl.Tensor:
+    source_column: pl.constexpr,
+) -> tuple[pl.Tensor, pl.Tensor]:
     """Normalize, rotate, quantize, and publish rows owned by this worker."""
     worker = pl.cast(pl.tile.get_block_idx(), pl.UINT64)
     workers = pl.cast(pl.tile.get_block_num(), pl.UINT64)
@@ -1197,42 +1676,111 @@ def norm_rope_publish(
     sinv = pl.tile.create([WINDOW_ROW_TILE, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     targets = pl.tile.create([WINDOW_ROW_TILE], dtype=pl.INT64, target_memory=pl.Mem.Vec)
     pending = 0
-    for base in pl.range(0, num_tokens, WINDOW_SLOT_TILE):
+    regular = False
+    if not transformed and num_tokens > 0 and num_tokens <= WINDOW_SLOT_BUFFER_ROWS and num_tokens % WINDOW_PAGE_SIZE == 0:
+        pages = num_tokens // WINDOW_PAGE_SIZE
+        requests = num_tokens // WINDOW_REQUEST_ROWS
+        table = pl.load(slots, [0], [WINDOW_SLOT_BUFFER_ROWS], valid_shape=[num_tokens], target_memory=pl.Mem.Vec)
+        first_slot = pl.tile.read(table, [0])
+        if first_slot < 0 and num_tokens % WINDOW_REQUEST_ROWS == 0:
+            regular = _aligned_window_chunk(table, pages, True)
+            if regular:
+                for tile in pl.range(worker, requests * WINDOW_PAGE_SIZE // WINDOW_FULL_ROW_TILE, workers):
+                    request = tile // (WINDOW_PAGE_SIZE // WINDOW_FULL_ROW_TILE)
+                    page_token = request * WINDOW_REQUEST_ROWS + WINDOW_REQUEST_ROWS - WINDOW_PAGE_SIZE
+                    page_slot = pl.tile.read(table, [page_token])
+                    last_page = True
+                    for later in pl.range(request + 1, requests):
+                        later_token = (later + 1) * WINDOW_REQUEST_ROWS - WINDOW_PAGE_SIZE
+                        if page_slot == pl.tile.read(table, [later_token]):
+                            last_page = False
+                    if last_page:
+                        offset = tile % (WINDOW_PAGE_SIZE // WINDOW_FULL_ROW_TILE) * WINDOW_FULL_ROW_TILE
+                        _written = _publish_window_run(source, gamma, cosine, sine, cache_bytes, page_token + offset,
+                                                    page_slot + offset, source_column, WINDOW_FULL_ROW_TILE)
+        else:
+            regular = _aligned_window_chunk(table, pages, False)
+        if first_slot >= 0 and regular:
+            fast_worker = pl.tile.get_block_idx()
+            fast_workers = pl.tile.get_block_num()
+            for fast_token in pl.range(fast_worker * WINDOW_HALF_PAGE, num_tokens, fast_workers * WINDOW_HALF_PAGE):
+                fast_page = fast_token // WINDOW_PAGE_SIZE
+                fast_first = pl.tile.read(table, [fast_page * WINDOW_PAGE_SIZE])
+                # Equal aligned page IDs overwrite all 128 rows; the final occurrence wins.
+                last = True
+                for later in pl.range(fast_page + 1, pages):
+                    other = pl.tile.read(table, [later * WINDOW_PAGE_SIZE])
+                    if fast_first == other:
+                        last = False
+                if last:
+                    fast_slot = fast_first + fast_token % WINDOW_PAGE_SIZE
+                    for fast_tile in pl.range(WINDOW_HALF_PAGE // WINDOW_FULL_ROW_TILE):
+                        fast_offset = fast_tile * WINDOW_FULL_ROW_TILE
+                        _written = _publish_window_run(source, gamma, cosine, sine, cache_bytes, fast_token + fast_offset,
+                                                    fast_slot + fast_offset, source_column, WINDOW_FULL_ROW_TILE)
+    slow_rows = num_tokens
+    if regular:
+        slow_rows = pl.cast(0, pl.INT32)
+    for base in pl.range(0, slow_rows, WINDOW_SLOT_TILE):
         count = pl.min(WINDOW_SLOT_TILE, num_tokens - base)
         slot_tile = pl.load(slots, [base], [WINDOW_SLOT_TILE], valid_shape=[count], target_memory=pl.Mem.Vec)
-        lane = 0
-        while lane < count:
-            slot = pl.tile.read(slot_tile, [lane])
-            accepted = False
-            if slot >= 0:
-                accepted = _window_slot_owner(slot, workers) == worker
-            if accepted:
-                run = 0
-                scanning = True
-                while lane + run < count and pending + run < WINDOW_ROW_TILE and scanning:
-                    target = pl.tile.read(slot_tile, [lane + run])
-                    owned = False
-                    if target >= 0:
-                        owned = _window_slot_owner(target, workers) == worker
-                    if owned:
-                        _target = pl.tile.write(targets, [pending + run], target)
-                        run = run + 1
-                    else:
-                        scanning = False
-                token = base + lane
-                inputs = pl.tile.gather_row(inputs, source, [pending, 0], [token, 0], [WINDOW_ROW_TILE, WINDOW_HEAD_DIM], valid_shape=[run, WINDOW_HEAD_DIM])
-                cosv = pl.tile.gather_row(cosv, cosine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[run, 32])
-                sinv = pl.tile.gather_row(sinv, sine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[run, 32])
-                lane = lane + run
-                pending = pending + run
-                if pending == WINDOW_ROW_TILE:
-                    cache = _flush_window(inputs, gamma, cosv, sinv, targets, WINDOW_ROW_TILE, cache, transformed)
-                    pending = 0
-            else:
-                lane = lane + 1
+        regular_page = False
+        first = pl.tile.read(slot_tile, [0])
+        if not transformed and count == WINDOW_SLOT_TILE and pending == 0 and workers >= WINDOW_PAGE_SIZE // WINDOW_OWNER_ROWS:
+            if first >= 0 and first <= WINDOW_LAST_UINT32_PAGE and first % WINDOW_PAGE_SIZE == 0:
+                regular_page = _contiguous_window_page(slot_tile, first)
+        if regular_page:
+            # Invert the owner function for a full, aligned, verified physical page.
+            # Use the same ownership even when this page is repeated later.
+            page = pl.cast(first, pl.UINT64) // WINDOW_PAGE_SIZE
+            stripes = WINDOW_PAGE_SIZE // WINDOW_OWNER_ROWS
+            target_owner = (worker + workers - page % workers) % workers
+            stripe = (target_owner * stripes + workers - 1) // workers
+            if stripe < stripes and stripe * workers // stripes == target_owner:
+                for tile in pl.range(WINDOW_OWNER_ROWS // WINDOW_ROW_TILE):
+                    offset = pl.cast(stripe, pl.INDEX) * WINDOW_OWNER_ROWS + tile * WINDOW_ROW_TILE
+                    _written = _publish_window_run(source, gamma, cosine, sine, cache_bytes, base + offset, first + offset, source_column, WINDOW_ROW_TILE)
+        else:
+            lane = 0
+            while lane < count:
+                slot = pl.tile.read(slot_tile, [lane])
+                accepted = False
+                if slot >= 0:
+                    accepted = _window_slot_owner(slot, workers) == worker
+                if accepted:
+                    run = 0
+                    scanning = True
+                    while lane + run < count and pending + run < WINDOW_ROW_TILE and scanning:
+                        target = pl.tile.read(slot_tile, [lane + run])
+                        owned = False
+                        if target >= 0:
+                            owned = _window_slot_owner(target, workers) == worker
+                        if owned:
+                            _target = pl.tile.write(targets, [pending + run], target)
+                            run = run + 1
+                        else:
+                            scanning = False
+                    token = base + lane
+                    inputs = pl.tile.gather_row(
+                        inputs, source, [pending, 0], [token, source_column], [WINDOW_ROW_TILE, WINDOW_HEAD_DIM], valid_shape=[run, WINDOW_HEAD_DIM]
+                    )
+                    if not transformed:
+                        cosv = pl.tile.gather_row(
+                            cosv, cosine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[run, 32]
+                        )
+                        sinv = pl.tile.gather_row(
+                            sinv, sine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[run, 32]
+                        )
+                    lane = lane + run
+                    pending = pending + run
+                    if pending == WINDOW_ROW_TILE:
+                        cache = _flush_window(inputs, gamma, cosv, sinv, targets, WINDOW_ROW_TILE, cache, transformed)
+                        pending = 0
+                else:
+                    lane = lane + 1
     if pending > 0:
         cache = _flush_window(inputs, gamma, cosv, sinv, targets, pending, cache, transformed)
-    return cache
+    return cache, cache_bytes
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1249,8 +1797,10 @@ def window_publish(
     workers = pl.max(1, pl.min(num_tokens, WINDOW_PUBLISH_WORKER_TILE))
     cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
     flat_cache = pl.reshape(cache, [cache_rows, pl.tensor.dim(cache, 3)])
+    cache_bytes = pl.reshape(cache, [1, cache_rows * WINDOW_CACHE_BYTES])
     with pl.spmd(workers, name_hint="norm_rope_pub_win"):
-        _published = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache, num_tokens, transformed=False)
+        _published, _bytes = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache,
+                                               cache_bytes, num_tokens, transformed=False, source_column=0)
     return cache
 
 
@@ -1315,18 +1865,22 @@ def _load_prefill_pages(pool: pl.Tensor, slots: pl.Tensor, kv: pl.Tensor, offset
 
 
 @pl.jit.inline(auto_scope=False)
-def _stage_current_swa(projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-                      kv: pl.Tensor, offset: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX]):
-    """Write transformed current SWA before lossy cache quantization, including non-retained rows."""
+def _stage_current_swa(
+    projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    kv: pl.Tensor, offset: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+    source_column: pl.constexpr, worker_limit: pl.Scalar[pl.INDEX],
+):
+    """Stage the transformed current rows before window cache quantization."""
     tiles = (count + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE
-    workers = pl.max(1, pl.min(tiles, 2 * pl.system.available_cluster_count()))
+    workers = pl.max(1, pl.min(tiles, pl.min(worker_limit, pl.system.available_aiv_count())))
     with pl.spmd(workers, name_hint="prefill_current_swa") as current_ready:
         worker = pl.tile.get_block_idx()
         gamma = pl.load(weight, [0], [HEAD_DIM], target_memory=pl.Mem.Vec)
         for block in pl.range(worker, tiles, workers):
             row = block * WINDOW_ROW_TILE
             n = pl.min(WINDOW_ROW_TILE, count - row)
-            a = pl.load(projection, [row, 0], [WINDOW_ROW_TILE, HEAD_DIM], valid_shape=[n, HEAD_DIM], target_memory=pl.Mem.Vec)
+            a = pl.load(projection, [row, source_column], [WINDOW_ROW_TILE, HEAD_DIM],
+                        valid_shape=[n, HEAD_DIM], target_memory=pl.Mem.Vec)
             c = pl.load(cos, [row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[n, 32], target_memory=pl.Mem.Vec)
             s = pl.load(sin, [row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[n, 32], target_memory=pl.Mem.Vec)
             a = pl.set_validshape(a, WINDOW_ROW_TILE, HEAD_DIM)
@@ -1334,24 +1888,38 @@ def _stage_current_swa(projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor,
             s = pl.set_validshape(s, WINDOW_ROW_TILE, 32)
             values = _window_transform(pl.tile.reshape(a, [WINDOW_ROW_TILE * HEAD_DIM]), gamma,
                                        pl.tile.reshape(c, [WINDOW_ROW_TILE * 32]),
-                                       pl.tile.reshape(s, [WINDOW_ROW_TILE * 32]), n)
+                                       pl.tile.reshape(s, [WINDOW_ROW_TILE * 32]), n, WINDOW_ROW_TILE)
             valid = pl.set_validshape(pl.tile.reshape(values, [WINDOW_ROW_TILE, HEAD_DIM]), n, HEAD_DIM)
             pl.store(valid, [offset + row, 0], kv)
     return current_ready
 
 
 @pl.jit.inline(auto_scope=False)
-def prepare_prefill_swa(window: pl.Tensor, history_slots: pl.Tensor, history_count: pl.Scalar[pl.INDEX],
-                        projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-                        store_slots: pl.Tensor, current_count: pl.Scalar[pl.INDEX], kv: pl.Tensor):
-    """Refresh SWA slices per layer; snapshot history before replacing overlapping ring slots."""
+def prepare_prefill_swa(
+    window: pl.Tensor, history_slots: pl.Tensor, history_count: pl.Scalar[pl.INDEX],
+    projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    store_slots: pl.Tensor, current_count: pl.Scalar[pl.INDEX], kv: pl.Tensor,
+    source_column: pl.constexpr, worker_limit: pl.Scalar[pl.INDEX],
+):
+    """Snapshot history and stage current rows before overwriting overlapping ring slots."""
     history_loaded = _load_prefill_pages(window, history_slots, kv, 0, history_count, False)
-    current_ready = _stage_current_swa(projection, weight, cos, sin, kv, history_count, current_count)
+    current_ready = _stage_current_swa(
+        projection, weight, cos, sin, kv, history_count, current_count, source_column, worker_limit,
+    )
     flat = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
-    workers = pl.max(1, pl.min(current_count, WINDOW_PUBLISH_WORKER_TILE))
-    current = pl.slice(kv, [current_count, HEAD_DIM], [history_count, 0])
-    with pl.spmd(workers, name_hint="prefill_publish_window", deps=[history_loaded, current_ready]):
-        _norm_rope_publish = norm_rope_publish(current, weight, cos, sin, store_slots, flat, current_count, transformed=True)
+    cache_bytes = pl.reshape(window, [1, pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1) * WINDOW_CACHE_BYTES])
+    if current_count >= WINDOW_PAGE_SIZE:
+        workers = pl.min((current_count + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE, pl.system.available_aiv_count())
+        # Publish retained rows directly from the projection while keeping the full BF16 working set for attention.
+        with pl.spmd(workers, name_hint="prefill_publish_window", deps=[history_loaded, current_ready]):
+            _published, _bytes = norm_rope_publish(projection, weight, cos, sin, store_slots, flat, cache_bytes,
+                                                   current_count, transformed=False, source_column=source_column)
+    else:
+        workers = pl.max(1, pl.min(current_count, pl.min(WINDOW_PUBLISH_WORKER_TILE, pl.system.available_aiv_count())))
+        current = pl.slice(kv, [current_count, HEAD_DIM], [history_count, 0])
+        with pl.spmd(workers, name_hint="prefill_publish_window_staged", deps=[history_loaded, current_ready]):
+            _published_tail, _tail_bytes = norm_rope_publish(current, weight, cos, sin, store_slots, flat, cache_bytes,
+                                                             current_count, transformed=True, source_column=0)
     return kv
 
 
@@ -2158,6 +2726,68 @@ def prepare_decode_qkv_specs(specs, args, param_names, golden_fn, *, indexed=Fal
     return specs, replay, replay_dir, reference
 
 
+@pl.jit
+def packed_q_window_test(projected: pl.Tensor, q_weight: pl.Tensor, kv_weight: pl.Tensor,
+                         cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
+                         latent: pl.InOut[pl.Tensor], cache: pl.InOut[pl.Tensor],
+                         payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32]):
+    _q_norm_with_outputs(projected, q_weight, latent, payload, scales, active, False)
+    workspace = pl.create_tensor([pl.tensor.dim(projected, 0), HEAD_DIM], dtype=pl.BF16)
+    _staged = prepare_prefill_swa(
+        cache, slots, 0, projected, kv_weight, cos, sin, slots, active, workspace, Q_LORA, pl.system.available_aiv_count(),
+    )
+    return latent, cache, payload, scales
+
+
+def packed_q_window_specs(rows, active):
+    """Use different group magnitudes per row and leave one physical cache page untouched."""
+    from golden import ScalarSpec, TensorSpec
+
+    row = torch.arange(rows)[:, None]
+    column = torch.arange(QKV_WIDTH)[None, :]
+    values = torch.exp2(((row + column // 32) % 5 - 2).float())
+    sign = torch.randint(2, values.shape, generator=torch.Generator().manual_seed(31)) * 2 - 1
+    slots = torch.arange(rows)
+    slots = torch.where(slots % 512 >= 384, slots // 512 * 128 + slots % 128, -1)
+    return [
+        TensorSpec("projected", [rows, QKV_WIDTH], torch.bfloat16, init_value=(sign * values).bfloat16()),
+        TensorSpec("q_weight", [Q_LORA], torch.bfloat16, init_value=1.0),
+        TensorSpec("kv_weight", [HEAD_DIM], torch.bfloat16, init_value=1.0),
+        TensorSpec("cos", [rows, 32], torch.float32, init_value=0.0),
+        TensorSpec("sin", [rows, 32], torch.float32, init_value=1.0),
+        TensorSpec("slots", [rows], torch.int64, init_value=slots),
+        TensorSpec("latent", [rows, Q_LORA], torch.bfloat16, init_value=13.0),
+        TensorSpec("cache", [(rows + 511) // 512 + 1, 128, 1, WINDOW_CACHE_BYTES], torch.uint8, init_value=91),
+        TensorSpec("payload", [rows, Q_LORA], torch.float8_e4m3fn),
+        TensorSpec("scales", [1, rows * (Q_LORA // 32)], torch.float8_e8m0fnu),
+        ScalarSpec("active", torch.int32, active),
+    ]
+
+
+def golden_packed_q_window(values):
+    from quant import _quantize_mxfp8_activation, encode_e8m0, pack_mx_a_scale
+    from quant import pack_quantized_cache, quantize_mxfp8_cache
+
+    active = int(values["active"])
+    q, kv = values["projected"][:active].split((Q_LORA, HEAD_DIM), dim=-1)
+    normalized = golden_rms_norm(q, values["q_weight"])
+    payload, scales = _quantize_mxfp8_activation(normalized, scale_alg=0)
+    values["payload"].zero_()
+    values["payload"][:active].copy_(payload.reshape_as(q))
+    codes = torch.zeros(values["payload"].shape[0], Q_LORA // 32, dtype=torch.uint8)
+    codes[:active] = encode_e8m0(scales)
+    values["scales"].view(torch.uint8).copy_(pack_mx_a_scale(codes).reshape(1, -1))
+    rotated = golden_rope_tail(golden_rms_norm(kv, values["kv_weight"]), values["cos"][:active], values["sin"][:active])
+    valid = values["slots"][:active] >= 0
+    encoded = pack_quantized_cache(*quantize_mxfp8_cache(rotated[valid]))
+    values["cache"].reshape(-1, WINDOW_CACHE_BYTES)[values["slots"][:active][valid]] = encoded
+
+
+def compare_packed_bytes(actual, expected, **kwargs):
+    differences = (actual.contiguous().view(torch.uint8) != expected.contiguous().view(torch.uint8)).sum().item()
+    return differences == 0, f"{differences} differing bytes"
+
+
 if __name__ == "__main__":
     import argparse
     from golden import run
@@ -2178,6 +2808,15 @@ if __name__ == "__main__":
             compare_fn={name: compare_qkv_output for name in outputs},
             config=config,
             compile_only=args.compile_only,
+        )
+        if not result.passed:
+            raise SystemExit(result.error or 1)
+    for active, capacity in ((1023, 1024), (1024, 1024), (4096, 4096)):
+        result = run(
+            a5_default_runtime="host_build_graph", fn=packed_q_window_test,
+            specs=packed_q_window_specs(capacity, active), golden_fn=golden_packed_q_window,
+            compare_fn={name: compare_packed_bytes for name in ("latent", "payload", "scales", "cache")},
+            config=config, compile_only=args.compile_only,
         )
         if not result.passed:
             raise SystemExit(result.error or 1)
