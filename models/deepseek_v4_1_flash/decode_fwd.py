@@ -273,6 +273,13 @@ def decode_encoder(
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
+    if not has_local_work:
+        # Order the first collective MoE exchange after upstream tasks that
+        # populate x_hc (e.g. draft query / LM head / decode_prepare) via an
+        # ffn_input RAW edge into layer-0 routing and megamoe.
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="decode_idle_entry_barrier", allow_early_resolve=False):
+            x_anchor = pl.read(x_hc, [0, 0, 0])
+            pl.write(ffn_input, [0, 0], x_anchor)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
@@ -701,6 +708,14 @@ def decode_decoder(
                 )
     if has_local_work:
         hc_post(previous, moe_residual, moe_post, moe_mix, x_hc, D // 2, None, 0)
+    else:
+        # Order downstream head/LM-head tasks after the final collective MoE
+        # exchange when this DP rank skips local attention and HC updates.
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="decode_idle_barrier", allow_early_resolve=False):
+            moe_anchor = pl.read(previous, [0, 0])
+            x_anchor = pl.read(x_hc, [0, 0, 0])
+            pl.write(previous, [0, 0], moe_anchor)
+            pl.write(x_hc, [0, 0, 0], x_anchor)
     return x_hc
 
 
