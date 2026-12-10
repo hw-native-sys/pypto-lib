@@ -118,7 +118,7 @@ def l2_prefill_layer_ffn(
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
         output, moe_workspace, active, started,
         payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-        capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS,
+        capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS, active_mhc_only=False,
     )
 
 
