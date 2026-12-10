@@ -474,9 +474,9 @@ def decode_o_proj_tp1_hc(
     return x_out
 
 
-A2A_STRIP_MAX_ROWS = max(1, (176 * 1024) // (2 * O_GROUP_IN))
-A2A_STRIP_COUNT = (GROUP_T_PAD + A2A_STRIP_MAX_ROWS - 1) // A2A_STRIP_MAX_ROWS
-A2A_STRIP_ROWS = GROUP_T_PAD // A2A_STRIP_COUNT
+A2A_STRIP_MAX_TILE = max(1, (176 * 1024) // (2 * O_GROUP_IN))
+A2A_STRIP_COUNT = (GROUP_T_PAD + A2A_STRIP_MAX_TILE - 1) // A2A_STRIP_MAX_TILE
+A2A_STRIP_ROWS_TILE = GROUP_T_PAD // A2A_STRIP_COUNT
 A2A_STRIP_EXTRA = GROUP_T_PAD % A2A_STRIP_COUNT
 A2A_STRIP_WORKERS = LOCAL_O_GROUPS * A2A_STRIP_COUNT if TP_SIZE == 2 else ATTENTION_PUBLISH_WORKERS
 
@@ -492,22 +492,22 @@ def o_group_a2a_gather(
     if TP_SIZE == 2:
         local_group = worker // A2A_STRIP_COUNT
         strip = worker % A2A_STRIP_COUNT
-        strip_start = strip * A2A_STRIP_ROWS + pl.min(strip, A2A_STRIP_EXTRA)
+        strip_start = strip * A2A_STRIP_ROWS_TILE + pl.min(strip, A2A_STRIP_EXTRA)
         if strip_start < group_t:
             copy_row = local_group * GROUP_T_PAD + strip_start
             active = group_t - strip_start
             if strip < A2A_STRIP_EXTRA:
                 wide_clip_payload = pl.slice(
-                    exchange_window, [A2A_STRIP_ROWS + 1, O_GROUP_IN], [copy_row, 0],
-                    valid_shape=[pl.min(active, A2A_STRIP_ROWS + 1), O_GROUP_IN],
+                    exchange_window, [A2A_STRIP_ROWS_TILE + 1, O_GROUP_IN], [copy_row, 0],
+                    valid_shape=[pl.min(active, A2A_STRIP_ROWS_TILE + 1), O_GROUP_IN],
                 )
-                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS + 1, 0:O_GROUP_IN] = wide_clip_payload
+                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS_TILE + 1, 0:O_GROUP_IN] = wide_clip_payload
             else:
                 narrow_clip_payload = pl.slice(
-                    exchange_window, [A2A_STRIP_ROWS, O_GROUP_IN], [copy_row, 0],
-                    valid_shape=[pl.min(active, A2A_STRIP_ROWS), O_GROUP_IN],
+                    exchange_window, [A2A_STRIP_ROWS_TILE, O_GROUP_IN], [copy_row, 0],
+                    valid_shape=[pl.min(active, A2A_STRIP_ROWS_TILE), O_GROUP_IN],
                 )
-                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS, 0:O_GROUP_IN] = narrow_clip_payload
+                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS_TILE, 0:O_GROUP_IN] = narrow_clip_payload
     else:
         for local_group in pl.range(LOCAL_O_GROUPS):
             group_base_row = local_group * GROUP_T_PAD
@@ -536,22 +536,22 @@ def o_group_a2a_subrange_gather(
     if worker < active_workers:
         local_group = worker // pl.max(1, strip_count)
         strip = first_strip + worker % pl.max(1, strip_count)
-        strip_start = strip * A2A_STRIP_ROWS + pl.min(strip, A2A_STRIP_EXTRA)
+        strip_start = strip * A2A_STRIP_ROWS_TILE + pl.min(strip, A2A_STRIP_EXTRA)
         if strip_start < group_t:
             copy_row = local_group * GROUP_T_PAD + strip_start
             active = group_t - strip_start
             if strip < A2A_STRIP_EXTRA:
                 wide_clip_payload = pl.slice(
-                    exchange_window, [A2A_STRIP_ROWS + 1, O_GROUP_IN], [copy_row, 0],
-                    valid_shape=[pl.min(active, A2A_STRIP_ROWS + 1), O_GROUP_IN],
+                    exchange_window, [A2A_STRIP_ROWS_TILE + 1, O_GROUP_IN], [copy_row, 0],
+                    valid_shape=[pl.min(active, A2A_STRIP_ROWS_TILE + 1), O_GROUP_IN],
                 )
-                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS + 1, 0:O_GROUP_IN] = wide_clip_payload
+                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS_TILE + 1, 0:O_GROUP_IN] = wide_clip_payload
             else:
                 narrow_clip_payload = pl.slice(
-                    exchange_window, [A2A_STRIP_ROWS, O_GROUP_IN], [copy_row, 0],
-                    valid_shape=[pl.min(active, A2A_STRIP_ROWS), O_GROUP_IN],
+                    exchange_window, [A2A_STRIP_ROWS_TILE, O_GROUP_IN], [copy_row, 0],
+                    valid_shape=[pl.min(active, A2A_STRIP_ROWS_TILE), O_GROUP_IN],
                 )
-                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS, 0:O_GROUP_IN] = narrow_clip_payload
+                local_groups_out[copy_row : copy_row + A2A_STRIP_ROWS_TILE, 0:O_GROUP_IN] = narrow_clip_payload
     return local_groups_out
 
 
@@ -568,15 +568,15 @@ def o_group_a2a_split(
 ):
     """Finish a non-overlapping producer-fused exchange and release its window."""
     group_t = TP_SIZE * local_t
-    wide_rows = A2A_STRIP_ROWS + 1
+    wide_rows = A2A_STRIP_ROWS_TILE + 1
     wide_span = A2A_STRIP_EXTRA * wide_rows
     seam_wide = pl.min(local_t, wide_span)
     seam_narrow = pl.max(0, local_t - wide_span)
     active_wide = pl.min(group_t, wide_span)
     active_narrow = pl.max(0, group_t - wide_span)
-    seam_floor = seam_wide // wide_rows + seam_narrow // A2A_STRIP_ROWS
-    seam_ceil = (seam_wide + wide_rows - 1) // wide_rows + (seam_narrow + A2A_STRIP_ROWS - 1) // A2A_STRIP_ROWS
-    active_ceil = (active_wide + wide_rows - 1) // wide_rows + (active_narrow + A2A_STRIP_ROWS - 1) // A2A_STRIP_ROWS
+    seam_floor = seam_wide // wide_rows + seam_narrow // A2A_STRIP_ROWS_TILE
+    seam_ceil = (seam_wide + wide_rows - 1) // wide_rows + (seam_narrow + A2A_STRIP_ROWS_TILE - 1) // A2A_STRIP_ROWS_TILE
+    active_ceil = (active_wide + wide_rows - 1) // wide_rows + (active_narrow + A2A_STRIP_ROWS_TILE - 1) // A2A_STRIP_ROWS_TILE
     if tp_rank == 0:
         self_start = 0
         self_count = seam_floor
