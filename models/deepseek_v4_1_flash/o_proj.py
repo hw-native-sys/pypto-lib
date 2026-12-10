@@ -149,12 +149,15 @@ def _m128_cube(
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
+    FULL: pl.constexpr,
 ):
     """M-row AIC schedule: two N128 Wv MADs and staged O-B.
 
     Runs the live row prefix `min(ROWS, active)` inside the row tile, so one launch covers a
     whole bucket of row counts instead of exactly ROWS. The schedule itself is row-count
     independent: it unrolls over K, and the row tile only sizes each load and each MAD.
+    `FULL` marks a bucket the prefix fills exactly, which can store the whole tile and keep the
+    accumulator's final unit flag instead of replaying the row count through the store.
     """
     worker = pl.tile.get_block_idx()
     live = pl.min(ROWS, active)
@@ -180,16 +183,27 @@ def _m128_cube(
             slot = tick_in_chunk
             k = tick * 256
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot, core_type=pl.KernelType.AIC)
-            a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(x, [0, group * 4096 + k], [ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
-            pl.tile.set_validshape(a_in, ROWS, 256)
+            if FULL:
+                a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(x, [0, group * 4096 + k], [ROWS, 256], target_memory=pl.Mem.Mat)
+            else:
+                a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(x, [0, group * 4096 + k], [ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
+                pl.tile.set_validshape(a_in, ROWS, 256)
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
             if tick_in_chunk == 0:
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 4 + sf_stage, core_type=pl.KernelType.AIC)
+                if FULL:
+                    if sf_stage == 0:
+                        a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], target_memory=pl.Mem.Mat)
+                    else:
+                        a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], target_memory=pl.Mem.Mat)
+                else:
+                    if sf_stage == 0:
+                        a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], valid_shape=[16, live], target_memory=pl.Mem.Mat)
+                    else:
+                        a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], valid_shape=[16, live], target_memory=pl.Mem.Mat)
                 if sf_stage == 0:
-                    a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], valid_shape=[16, live], target_memory=pl.Mem.Mat)
                     b_sf: pl.Tile[[16, 256], pl.INT16, pl.MemRef("m128_sfb0"), pl.Mem.Mat] = pl.load(scales, [group * 64 + k // 64, worker % 4 * 256], [16, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 else:
-                    a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], valid_shape=[16, live], target_memory=pl.Mem.Mat)
                     b_sf: pl.Tile[[16, 256], pl.INT16, pl.MemRef("m128_sfb1"), pl.Mem.Mat] = pl.load(scales, [group * 64 + k // 64, worker % 4 * 256], [16, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 pl.tile.set_validshape(a_sf, 16, ROWS)
                 pl.tile.set_validshape(b_sf, 16, 256)
@@ -428,14 +442,18 @@ def _m128_cube(
     ob_ls1: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("m128_ls", slots=2)[1], pl.Mem.LeftScale] = pl.tile.extract(next_sf2, 0, 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
     pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-    # The last O-B MAD runs the plain phase: only the live row prefix is stored, so there is no
-    # full-width final store to clear the accumulating unit flag. Drain the accumulator into the
-    # store explicitly on M -> FIX, the way the other two schedules do.
-    ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
-    pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-    # Only the live row prefix leaves the kernel; the padded rows of the tile stay in the accumulator.
-    y = pl.store(pl.set_validshape(ob_acc, live, 160), [0, worker * 160], y)
+    if FULL:
+        # The prefix is the whole tile, so the store can be one full-width final write.
+        ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1, acc_phase=pl.AccPhase.Final)
+        y = pl.store(ob_acc, [0, worker * 160], y, st_phase=pl.STPhase.Final)
+    else:
+        # Partial prefix: the last MAD runs the plain phase (there is no full-width final store to
+        # clear the unit flag), so drain the accumulator into the store on M -> FIX the way the
+        # other two schedules do, and let the store replay the live row count.
+        ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+        y = pl.store(pl.set_validshape(ob_acc, live, 160), [0, worker * 160], y)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
     pl.system.set_intra_block(pl.cast(4 + slot, pl.INT32), pipe=pl.PipeType.MTE1)
     pl.system.set_intra_block(pl.cast(20 + slot, pl.INT32), pipe=pl.PipeType.MTE1)
@@ -634,8 +652,9 @@ def _m128_group(
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
+    FULL: pl.constexpr,
 ):
-    mid, ms, y = _m128_cube(x, xs, wvs, wos, mid, ms, active, y, ROWS)
+    mid, ms, y = _m128_cube(x, xs, wvs, wos, mid, ms, active, y, ROWS, FULL)
     mid, ms = _m128_vector(wv, wo, mid, ms, ROWS)
     return mid, ms, y
 
@@ -653,10 +672,11 @@ def _m128_pipeline(
     active: pl.Scalar[pl.INDEX],
     y: pl.Tensor,
     ROWS: pl.constexpr,
+    FULL: pl.constexpr,
 ):
     """M128 schedule over a live row prefix of at most ROWS rows."""
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection") as ready:
-        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS)
+        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS, FULL)
     return ready
 
 
@@ -3100,14 +3120,21 @@ def _decode_m128(
     """M128 schedule over a live row prefix of at most 128 rows.
 
     One compiled tile per bucket, smallest first; the prefix runs on the first tile that covers
-    it, so the ladder reads as the tile grid.
+    it, so the ladder reads as the tile grid. A bucket the prefix fills exactly keeps the static
+    store; the pairs below are `(tile, FULL)`, read top to bottom.
     """
-    if active <= DEC_M128[0]:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0])
-    elif active <= DEC_M128[1]:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1])
+    if active == DEC_M128[0]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0], True)
+    elif active < DEC_M128[0]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0], False)
+    elif active == DEC_M128[1]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1], True)
+    elif active < DEC_M128[1]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1], False)
+    elif active == DEC_M128[2]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2], True)
     else:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2])
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2], False)
     return ready
 
 
