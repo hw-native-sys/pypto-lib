@@ -525,11 +525,11 @@ def o_group_a2a_gather(
 
 @pl.jit.incore
 def o_group_a2a_subrange_gather(
-    local_groups_out: pl.Out[pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16]],
     exchange_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
     group_t: pl.Scalar[pl.INT32],
     first_strip: pl.Scalar[pl.INT32],
     strip_count: pl.Scalar[pl.INT32],
+    local_groups_out: pl.Out[pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16]],
 ):
     worker = pl.tile.get_block_idx()
     active_workers = LOCAL_O_GROUPS * strip_count
@@ -590,12 +590,12 @@ def o_group_a2a_split(
 
     if False:
         gather_specialize = pl.create_tensor([ATTENTION_WINDOW_ROWS, O_GROUP_IN], dtype=pl.BF16)
-        o_group_a2a_subrange_gather(gather_specialize, exchange_window, group_t, peer_start, peer_count)
+        o_group_a2a_subrange_gather(exchange_window, group_t, peer_start, peer_count, gather_specialize)
 
     if self_count > 0:
         local_groups_out, self_tid = pl.spmd_submit(
             self.o_group_a2a_subrange_gather,  # noqa: F821 - materialized by @pl.jit
-            local_groups_out, pl.no_dep(exchange_window), group_t, self_start, self_count,
+            exchange_window, group_t, self_start, self_count, local_groups_out,
             core_num=LOCAL_O_GROUPS * self_count, deps=[publish_dep],
         )
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_wait", deps=[publish_dep]) as wait_tid:
@@ -606,10 +606,8 @@ def o_group_a2a_split(
 
         local_groups_out, gather_tid = pl.spmd_submit(
             self.o_group_a2a_subrange_gather,  # noqa: F821 - materialized by @pl.jit
-            local_groups_out, pl.no_dep(exchange_window), group_t, peer_start, peer_count,
+            exchange_window, group_t, peer_start, peer_count, local_groups_out,
             core_num=LOCAL_O_GROUPS * peer_count, deps=[wait_tid],
-            attrs={"arg_directions": [pl.adir.output_existing, pl.adir.no_dep,
-                                      pl.adir.scalar, pl.adir.scalar, pl.adir.scalar]},
         )
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_group_a2a_complete", deps=[self_tid, gather_tid], no_dep_args=[exchange_signal]):
             completion_anchor = pl.read(local_groups_out, [0, 0])
@@ -659,7 +657,7 @@ def o_group_a2a_split(
             o_group_a2a_gather(gather_specialize, exchange_window, group_t)
         local_groups_out, gather_tid = pl.spmd_submit(
             self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
-            local_groups_out, pl.no_dep(exchange_window), group_t,
+            exchange_window, local_groups_out, group_t,
             core_num=A2A_STRIP_WORKERS, deps=[wait_tid],
         )
 
@@ -726,7 +724,7 @@ def o_group_a2a(
         o_group_a2a_gather(exchange_window, gather_specialize, group_t)
     local_groups_out, gather_tid = pl.spmd_submit(
         self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
-        pl.no_dep(exchange_window),
+        exchange_window,
         local_groups_out,
         group_t,
         core_num=A2A_STRIP_WORKERS, deps=[wait_tid],
@@ -1126,7 +1124,7 @@ def o_proj_reduce_scatter(
         tp_o_rs_reduce(reduce_window, reduce_specialize, local_t)
     local_out, reduce_tid = pl.spmd_submit(
         self.tp_o_rs_reduce,  # noqa: F821 - materialized by @pl.jit
-        pl.no_dep(reduce_window),
+        reduce_window,
         local_out,
         local_t,
         core_num=O_RS_REDUCE_WORKERS, deps=[wait_tid],
