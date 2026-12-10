@@ -1,7 +1,7 @@
 # DeepSeek V4.1 Flash W8A8 Prefill and Decode on A3
 
 The Prefill and Decode forward operators each compose 40 layers on 16 A3
-devices (DP4/TP4/EP16). Callers supply prepared rank-local weight tensors,
+devices (EP16, with TP1/DP16, TP2/DP8 or TP4/DP4). Callers supply prepared rank-local weight tensors,
 quantization scales, packed request metadata and paged cache buffers. Prefill
 supports six attention modes. Decode has separate encoder and decoder schedules.
 
@@ -25,6 +25,58 @@ projection weights use INT8. For prepared BF16 projections, call
 `config.configure(input_dtype="BF16", rms_norm_eps=...)` with the source
 model's epsilon before importing either forward module.
 
+For a packed Decode graph, set `tp`, `request_slots` and `decode_capacity`
+in the same configuration call. The supported capacities are 16, 32 and
+80 rows. TP2 with four slots and TP4 with eight slots use transposed NZ
+routed weights. The default TP4 graph uses ND routed weights. Allocate
+eight state slots per state block. The target forward entries accept a
+tap-row map and a BF16 output buffer for taps from layers 37, 38 and 39.
+Ordinary Decode omits the tap tasks. To compile a DSpark target Decode graph,
+pass `capture_decode_taps=True` to `config.configure` before importing the
+forward operators. Build and store the two Decode artifacts separately.
+Prefill and tap-enabled Decode skip rows with negative tap-row indices.
+
+For long contexts, use `utils.sliding_page_table(history_table, slots,
+chunk_capacity)` to get the window block table and its per-slot stride.
+Pass the returned table to `utils.window_metadata` and keep each request
+in the same slot across Prefill and Decode. When `sliding_page_table` remaps
+physical pages, size the window cache for `slots_per_dp * stride + 1` pages.
+If the history table has at most 128 columns, returned page IDs remain
+physical IDs. Allocate at least one more page than the largest returned ID,
+including any sentinel ID.
+Size the compressed history pool with
+`utils.history_pool_size(history_pages, slots_per_dp, budget) + 1`.
+Reserve the sentinel page in both pools. Compressed and Indexer tables
+continue to address the full history.
+
+To prepare Engram lookup rows, use `engram_token_windows` with the
+compressed tokens for each request, its preceding tokens and the compressed
+padding ID. Concatenate requests in graph row order and call
+`engram_hash_rows(recent, multipliers, primes)` with the model's INT64 hash
+parameters. The result has shape [layer, token, hash column]. Pass it to
+`prepare_engram_wave` for Prefill. For Decode, gather the selected rows
+for each layer and flatten the hash-column and head dimensions into
+`engram_lookup`. Use `dequantize_engram_rows` for INT8 table rows with
+group-32 FP32 scales.
+
+For dense Prefill Engram inputs, fill `engram_lookup` and set the first
+element of `engram_inverse` to zero on each rank. For compact inputs,
+supply unique BF16 rows in `engram_unique`, set the first inverse element
+to the active token count plus one, and append the dictionary row indices
+in layer, token and hash-head order. Prefill restores the active lookup
+and zeroes its padding before the first layer.
+
+The optional K=5 DSpark path exposes separate entries for context
+publication (`l3_context`), the three draft layers (`l3_drafter`) and
+Markov sampling (`l3_markov`). The caller owns the drafter's KV cache
+and supplies its prepared weight tensors. Use a separate TP4/DP4/EP16
+single-request graph with the checkpoint's BF16 Q-A/KV format for DSpark.
+Use `utils.draft_metadata` to build the drafter inputs and `utils.accept`
+to select the verified prefix and the next token. After acceptance, publish
+target taps for committed rows through `l3_context`, starting at the old
+anchor position, and wait for publication before the next `l3_drafter` call.
+Do not publish taps for draft rows that were not committed.
+
 The executable entries use deterministic synthetic inputs. From the repository
 root, set `PYTHONPATH` and pass one allocated A3 device to each command.
 
@@ -36,8 +88,11 @@ python "$model/decode_fwd.py" -p a2a3 -d "$TASK_DEVICE"
 python "$model/lm_head.py" -p a2a3 -d "$TASK_DEVICE"
 ```
 
-Prefill checks hidden-row replay and two successive packed cache updates.
-Decode compares cache write slots and visible history across a page boundary.
+Prefill checks hidden-row replay, tap capture and two successive packed cache updates.
+Decode checks cache addressing and TP1 output selection. With sixteen allocated
+devices, pass their comma-separated IDs to `decode_fwd.py -d` and use
+`--drafter` for the synthetic five-row TP4 case, or `--golden-data DIR`
+to replay a four-request TP1 Decode capture in the golden harness format.
 The LM head checks greedy sampling against Torch, including ties across
 vocabulary chunks. To validate the full distributed LM head, pass all 16
 allocated device IDs as a comma-separated list to `lm_head.py -d`.

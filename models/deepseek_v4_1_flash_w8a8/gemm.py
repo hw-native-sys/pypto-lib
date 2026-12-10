@@ -10,11 +10,10 @@
 
 from pathlib import Path
 
-
-import torch
 import pypto.language as pl
-from quant import quantize_activation, quantize_projection_activation
-from quant import decode_fp8, decode_scale
+import torch
+
+from quant import decode_fp8, decode_scale, quantize_activation, quantize_projection_activation
 
 
 MM_M_DYN = pl.dynamic("A3_MM_M_DYN")
@@ -231,6 +230,7 @@ def make_gemm_int8_tiled_nz(*, k_stages, pipe_slots):
 
 
 gemm_int8_tiled_nz = make_gemm_int8_tiled_nz(k_stages=2, pipe_slots=1)
+decode_gemm_int8_tiled_nz = make_gemm_int8_tiled_nz(k_stages=1, pipe_slots=2)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -470,6 +470,66 @@ def gemm_int8(
 
 
 @pl.jit.inline(auto_scope=False)
+def _expert_swiglu_panel(
+    x: pl.Tensor, factor: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor,
+    w3: pl.Tensor, s3: pl.Tensor, route: pl.Tensor, hidden: pl.Tensor,
+    count: pl.Scalar[pl.INT32], row: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
+    width: pl.constexpr, n_tile: pl.constexpr, k_tile: pl.constexpr, limit: pl.constexpr,
+    weighted: pl.constexpr, output_major: pl.constexpr, row_tile: pl.constexpr, k_stages: pl.constexpr,
+):
+    rows = pl.min(row_tile, count - row)
+    gate_seed = pl.tile.create([row_tile, n_tile], dtype=pl.INT32, target_memory=pl.MemorySpace.Acc, compact=True)
+    gate_acc = pl.set_validshape(gate_seed, rows, n_tile)
+    up_seed = pl.tile.create([row_tile, n_tile], dtype=pl.INT32, target_memory=pl.MemorySpace.Acc, compact=True)
+    up_acc = pl.set_validshape(up_seed, rows, n_tile)
+    if k_stages > 1:
+        for k in pl.pipeline(0, width, k_tile, stage=k_stages):
+            source = pl.load(x, [row, k], [row_tile, k_tile], valid_shape=[rows, k_tile])
+            if output_major:
+                gate_nk = pl.load(w1, [col, k], [n_tile, k_tile], target_memory=pl.MemorySpace.Mat)
+                gate_t = pl.tile.transpose_view(gate_nk)
+                up_nk = pl.load(w3, [col, k], [n_tile, k_tile], target_memory=pl.MemorySpace.Mat)
+                up_t = pl.tile.transpose_view(up_nk)
+                gate_acc = pl.matmul_acc(gate_acc, source, gate_t, init_cond=(k == 0))
+                up_acc = pl.matmul_acc(up_acc, source, up_t, init_cond=(k == 0))
+            else:
+                gate_weights = pl.load(w1, [k, pl.max(0, col)], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+                up_weights = pl.load(w3, [k, pl.max(0, col)], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+                gate_acc = pl.matmul_acc(gate_acc, source, gate_weights, init_cond=(k == 0))
+                up_acc = pl.matmul_acc(up_acc, source, up_weights, init_cond=(k == 0))
+    else:
+        for k in pl.range(0, width, k_tile):
+            source = pl.load(x, [row, k], [row_tile, k_tile], valid_shape=[rows, k_tile])
+            if output_major:
+                gate_nk = pl.load(w1, [col, k], [n_tile, k_tile], target_memory=pl.MemorySpace.Mat)
+                gate_t = pl.tile.transpose_view(gate_nk)
+                up_nk = pl.load(w3, [col, k], [n_tile, k_tile], target_memory=pl.MemorySpace.Mat)
+                up_t = pl.tile.transpose_view(up_nk)
+                gate_acc = pl.matmul_acc(gate_acc, source, gate_t, init_cond=(k == 0))
+                up_acc = pl.matmul_acc(up_acc, source, up_t, init_cond=(k == 0))
+            else:
+                gate_weights = pl.load(w1, [k, pl.max(0, col)], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+                up_weights = pl.load(w3, [k, pl.max(0, col)], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+                gate_acc = pl.matmul_acc(gate_acc, source, gate_weights, init_cond=(k == 0))
+                up_acc = pl.matmul_acc(up_acc, source, up_weights, init_cond=(k == 0))
+    scale = pl.load(factor, [row, 0], [row_tile, 1], valid_shape=[rows, 1])
+    gate_scale = pl.load(s1, [0, col], [1, n_tile])
+    up_scale = pl.load(s3, [0, col], [1, n_tile])
+    gate_fp = pl.col_expand_mul(pl.row_expand_mul(pl.cast(gate_acc, pl.FP32), scale), gate_scale)
+    up_fp = pl.col_expand_mul(pl.row_expand_mul(pl.cast(up_acc, pl.FP32), scale), up_scale)
+    gate = pl.minimum(pl.cast(pl.cast(gate_fp, pl.BF16, mode="rint"), pl.FP32), limit)
+    up = pl.cast(pl.cast(up_fp, pl.BF16, mode="rint"), pl.FP32)
+    up = pl.minimum(pl.maximum(up, -limit), limit)
+    sigma = pl.recip(pl.add(pl.exp(pl.neg(gate)), 1.0))
+    value = pl.mul(pl.mul(gate, sigma), up)
+    if weighted:
+        coefficients = pl.load(route, [0, row], [1, row_tile], valid_shape=[1, rows])
+        value = pl.row_expand_mul(value, pl.reshape(coefficients, [row_tile, 1]))
+    result = pl.cast(value, pl.BF16, mode="rint")
+    pl.store(pl.set_validshape(result, rows, n_tile), [row, col], hidden)
+
+
+@pl.jit.inline(auto_scope=False)
 def expert_swiglu_tiled(
     x: pl.Tensor, factor: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor,
     w3: pl.Tensor, s3: pl.Tensor, route: pl.Tensor, hidden: pl.Tensor,
@@ -478,79 +538,66 @@ def expert_swiglu_tiled(
     weighted: pl.constexpr, hint: pl.constexpr, output_major: pl.constexpr, row_tile: pl.constexpr,
     k_stages: pl.constexpr,
 ):
-    """Share the activation panel between the two INT8 expert projections."""
+    """Reuse the activation panel for gate and up, with traversal chosen by weight layout."""
     panels = intermediate // n_tile
     blocks = (count + row_tile - 1) // row_tile * panels
     workers = pl.max(1, pl.min(blocks, pl.system.available_cluster_count()))
     for worker in pl.spmd(workers, name_hint=hint, optimizations=[pl.cross_core_slot(slot_num=1)]):
-        for tile in pl.range(worker, blocks, workers):
-            row = tile // panels * row_tile
-            col = tile % panels * n_tile
-            rows = pl.min(row_tile, count - row)
-            gate_seed = pl.tile.create([row_tile, n_tile], dtype=pl.INT32, target_memory=pl.MemorySpace.Acc, compact=True)
-            gate_acc = pl.set_validshape(gate_seed, rows, n_tile)
-            up_seed = pl.tile.create([row_tile, n_tile], dtype=pl.INT32, target_memory=pl.MemorySpace.Acc, compact=True)
-            up_acc = pl.set_validshape(up_seed, rows, n_tile)
-            if k_stages > 1:
-                for k in pl.pipeline(0, width, k_tile, stage=k_stages):
-                    source = pl.load(x, [row, k], [row_tile, k_tile], valid_shape=[rows, k_tile])
-                    if output_major:
-                        gate_nk = pl.load(w1, [col, k], [n_tile, k_tile], target_memory=pl.MemorySpace.Mat)
-                        gate_t = pl.tile.transpose_view(gate_nk)
-                        up_nk = pl.load(w3, [col, k], [n_tile, k_tile], target_memory=pl.MemorySpace.Mat)
-                        up_t = pl.tile.transpose_view(up_nk)
-                        gate_acc = pl.matmul_acc(gate_acc, source, gate_t, init_cond=(k == 0))
-                        up_acc = pl.matmul_acc(up_acc, source, up_t, init_cond=(k == 0))
-                    else:
-                        gate_weights = pl.load(w1, [k, col], [k_tile, n_tile])
-                        up_weights = pl.load(w3, [k, col], [k_tile, n_tile])
-                        gate_acc = pl.matmul_acc(gate_acc, source, gate_weights, init_cond=(k == 0))
-                        up_acc = pl.matmul_acc(up_acc, source, up_weights, init_cond=(k == 0))
-            else:
-                for k in pl.range(0, width, k_tile):
-                    source = pl.load(x, [row, k], [row_tile, k_tile], valid_shape=[rows, k_tile])
-                    if output_major:
-                        gate_nk = pl.load(w1, [col, k], [n_tile, k_tile], target_memory=pl.MemorySpace.Mat)
-                        gate_t = pl.tile.transpose_view(gate_nk)
-                        up_nk = pl.load(w3, [col, k], [n_tile, k_tile], target_memory=pl.MemorySpace.Mat)
-                        up_t = pl.tile.transpose_view(up_nk)
-                        gate_acc = pl.matmul_acc(gate_acc, source, gate_t, init_cond=(k == 0))
-                        up_acc = pl.matmul_acc(up_acc, source, up_t, init_cond=(k == 0))
-                    else:
-                        gate_weights = pl.load(w1, [k, col], [k_tile, n_tile])
-                        up_weights = pl.load(w3, [k, col], [k_tile, n_tile])
-                        gate_acc = pl.matmul_acc(gate_acc, source, gate_weights, init_cond=(k == 0))
-                        up_acc = pl.matmul_acc(up_acc, source, up_weights, init_cond=(k == 0))
-            scale = pl.load(factor, [row, 0], [row_tile, 1], valid_shape=[rows, 1])
-            gate_scale = pl.load(s1, [0, col], [1, n_tile])
-            up_scale = pl.load(s3, [0, col], [1, n_tile])
-            gate_fp = pl.col_expand_mul(pl.row_expand_mul(pl.cast(gate_acc, pl.FP32), scale), gate_scale)
-            up_fp = pl.col_expand_mul(pl.row_expand_mul(pl.cast(up_acc, pl.FP32), scale), up_scale)
-            gate = pl.minimum(pl.cast(pl.cast(gate_fp, pl.BF16, mode="rint"), pl.FP32), limit)
-            up = pl.cast(pl.cast(up_fp, pl.BF16, mode="rint"), pl.FP32)
-            up = pl.minimum(pl.maximum(up, -limit), limit)
-            sigma = pl.recip(pl.add(pl.exp(pl.neg(gate)), 1.0))
-            value = pl.mul(pl.mul(gate, sigma), up)
-            if weighted:
-                coefficients = pl.load(route, [0, row], [1, row_tile], valid_shape=[1, rows])
-                value = pl.row_expand_mul(value, pl.reshape(coefficients, [row_tile, 1]))
-            result = pl.cast(value, pl.BF16, mode="rint")
-            pl.store(pl.set_validshape(result, rows, n_tile), [row, col], hidden)
+        if output_major:
+            for tile in pl.range(worker, blocks, workers):
+                row = tile // panels * row_tile
+                col = tile % panels * n_tile
+                _expert_swiglu_panel(
+                    x, factor, w1, s1, w3, s3, route, hidden, count, row, col,
+                    width, n_tile, k_tile, limit, weighted, output_major, row_tile, k_stages,
+                )
+        else:
+            # Keep the loads on each packed NZ weight panel together.
+            row_blocks = (count + row_tile - 1) // row_tile
+            for panel in pl.range(0, panels):
+                col = panel * n_tile
+                first_row = (worker + workers - (panel * row_blocks) % workers) % workers
+                for tile in pl.range(first_row, row_blocks, workers):
+                    _expert_swiglu_panel(
+                        x, factor, w1, s1, w3, s3, route, hidden, count, tile * row_tile, col,
+                        width, n_tile, k_tile, limit, weighted, output_major, row_tile, k_stages,
+                    )
     return hidden
 
 
 @pl.jit.inline(auto_scope=False)
 def expert_swiglu(
-    x: pl.Tensor, factor: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor,
-    w3: pl.Tensor, s3: pl.Tensor, route: pl.Tensor, hidden: pl.Tensor,
-    count: pl.Scalar[pl.INT32], width: pl.constexpr, intermediate: pl.constexpr,
-    n_tile: pl.constexpr, k_tile: pl.constexpr, limit: pl.constexpr,
-    weighted: pl.constexpr, hint: pl.constexpr, output_major: pl.constexpr, prefill: pl.constexpr,
-    large_row_tile: pl.constexpr, large_n_tile: pl.constexpr,
+    x: pl.Tensor,
+    factor: pl.Tensor,
+    w1: pl.Tensor,
+    s1: pl.Tensor,
+    w3: pl.Tensor,
+    s3: pl.Tensor,
+    route: pl.Tensor,
+    hidden: pl.Tensor,
+    count: pl.Scalar[pl.INT32],
+    width: pl.constexpr,
+    intermediate: pl.constexpr,
+    n_tile: pl.constexpr,
+    k_tile: pl.constexpr,
+    limit: pl.constexpr,
+    weighted: pl.constexpr,
+    hint: pl.constexpr,
+    output_major: pl.constexpr,
+    prefill: pl.constexpr,
+    large_row_tile: pl.constexpr,
+    large_n_tile: pl.constexpr,
 ):
     """Select a row tile for the number of tokens assigned to this expert."""
     if prefill:
-        if count > PREFILL_EXPERT_LARGE_M_TILE:
+        if weighted and output_major and count >= 2048:
+            # A3 routed 5120 -> 2304 gate/up, when enough rows amortize the
+            # smaller K panels. Small and shared experts keep their own tiles.
+            expert_swiglu_tiled(
+                x, factor, w1, s1, w3, s3, route, hidden, count, width, intermediate,
+                large_n_tile, 256, limit, weighted, hint, output_major, large_row_tile, 2,
+            )
+        elif count > PREFILL_EXPERT_LARGE_M_TILE:
             expert_swiglu_tiled(
                 x, factor, w1, s1, w3, s3, route, hidden, count, width, intermediate,
                 large_n_tile, k_tile, limit, weighted, hint, output_major, large_row_tile, 2,
@@ -579,6 +626,33 @@ def expert_swiglu(
 
 
 @pl.jit.inline(auto_scope=False)
+def _expert_down_panel(
+    payload: pl.Tensor,
+    scale: pl.Tensor,
+    weight: pl.Tensor,
+    weight_scale: pl.Tensor,
+    output: pl.Tensor,
+    count: pl.Scalar[pl.INT32],
+    width: pl.constexpr,
+    output_width: pl.constexpr,
+    hint: pl.constexpr,
+    n_tile: pl.constexpr,
+    output_major: pl.constexpr,
+    row_tile: pl.constexpr,
+):
+    if output_major:
+        prefill_gemm_int8_tiled(
+            payload, scale, weight, weight_scale, output, count, width, output_width,
+            hint, n_tile, 256, True, row_tile,
+        )
+    else:
+        gemm_int8_tiled_nz(
+            payload, scale, weight, weight_scale, output, count, width, output_width,
+            hint, n_tile, 256, row_tile,
+        )
+
+
+@pl.jit.inline(auto_scope=False)
 def expert_down(
     hidden: pl.Tensor,
     weight: pl.Tensor,
@@ -596,27 +670,30 @@ def expert_down(
     payload, scale = quantize_projection_activation(hidden, count, width, True, prefill)
     if prefill:
         if count > PREFILL_EXPERT_LARGE_M_TILE:
-            prefill_gemm_int8_tiled(
+            _expert_down_panel(
                 payload, scale, weight, weight_scale, output, count, width, output_width,
-                hint, 128, 256, output_major, large_row_tile,
+                hint, 128, output_major, large_row_tile,
             )
         elif count > 16:
-            prefill_gemm_int8_tiled(
+            _expert_down_panel(
                 payload, scale, weight, weight_scale, output, count, width, output_width,
-                hint, PREFILL_EXPERT_DOWN_N_TILE, 256, output_major, 32,
-            )
-        else:
-            prefill_gemm_int8_tiled(
-                payload, scale, weight, weight_scale, output, count, width, output_width,
-                hint, PREFILL_EXPERT_DOWN_N_TILE, 256, output_major, 16,
+                hint, PREFILL_EXPERT_DOWN_N_TILE, output_major, 32,
             )
     elif width == 2304 and output_width == 5120 and count == 1:
-        prefill_gemm_int8_tiled(
+        _expert_down_panel(
             payload, scale, weight, weight_scale, output, count, width, output_width,
-            hint, 256, 256, output_major, 16,
+            hint, 256, output_major, 16,
+        )
+    elif output_major:
+        gemm_int8(payload, scale, weight, weight_scale, output, count, width, output_width, hint, 128, 256, True)
+    elif count >= 32:
+        decode_gemm_int8_tiled_nz(
+            payload, scale, weight, weight_scale, output, count, width, output_width, hint, 128, 256, 32,
         )
     else:
-        gemm_int8(payload, scale, weight, weight_scale, output, count, width, output_width, hint, 128, 256, output_major)
+        decode_gemm_int8_tiled_nz(
+            payload, scale, weight, weight_scale, output, count, width, output_width, hint, 128, 256, 16,
+        )
     return output
 
 
@@ -654,11 +731,7 @@ def golden_dynamic_int8(source, weight, scale):
     return (product.float() * activation_scale * scale.float().reshape(1, -1)).bfloat16()
 
 
-NZ_WEIGHT_K = pl.dynamic("NZ_WEIGHT_K")
-NZ_WEIGHT_N = pl.dynamic("NZ_WEIGHT_N")
-
-
-def make_gemm_bf16_native(*, k_subtile, weight_k=NZ_WEIGHT_K, weight_n=NZ_WEIGHT_N):
+def make_gemm_bf16_native(*, k_subtile, weight_k, weight_n):
     @pl.jit.inline(auto_scope=False)
     def gemm_bf16_native(
         source: pl.Tensor,
@@ -721,10 +794,6 @@ def make_gemm_bf16_native(*, k_subtile, weight_k=NZ_WEIGHT_K, weight_n=NZ_WEIGHT
         return output
 
     return gemm_bf16_native
-
-
-gemm_bf16_native = make_gemm_bf16_native(k_subtile=0)
-prefill_bf16_native = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE)
 
 
 def make_gemm_bf16_to_bf16(*, columns_first, k_subtile=0):

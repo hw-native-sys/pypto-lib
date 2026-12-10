@@ -10,11 +10,65 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
+from dataclasses import dataclass
+import math
+
 import torch
-from config import BLOCK_SIZE, DeepSeekV41Config
-from config import FLASH as M
+
+from config import BLOCK_SIZE, DSPARK, PREFILL_MAX_TOKENS, DeepSeekV41Config, FLASH as M
+
+
+@dataclass(frozen=True)
+class Acceptance:
+    matched_drafts: int
+    committed_rows: int
+    emitted_ids: tuple[int, ...]
+    anchor_position: int
+    anchor_id: int
+    finished: bool
+
+
+def accept(anchor_position, drafts, target_ids, *, remaining, eos_ids=()):
+    """Commit the old anchor and matched drafts; emit the matching prefix and bonus."""
+    if anchor_position < 0 or remaining <= 0:
+        raise ValueError("acceptance requires a valid anchor and positive output budget")
+    if len(drafts) not in (0, DSPARK.query_rows) or len(target_ids) != len(drafts) + 1:
+        raise ValueError("verification requires one anchor row plus zero or five draft rows")
+    matched = 0
+    while matched < len(drafts) and drafts[matched] == target_ids[matched]:
+        matched += 1
+    proposed = tuple(int(token) for token in drafts[:matched]) + (int(target_ids[matched]),)
+    emitted = proposed[:remaining]
+    for index, token in enumerate(emitted):
+        if token in eos_ids:
+            emitted = emitted[:index + 1]
+            break
+    finished = len(emitted) == remaining or emitted[-1] in eos_ids
+    # The final emitted token remains pending, including EOS and length-limited exits.
+    committed = len(emitted)
+    return Acceptance(matched, committed, emitted, anchor_position + committed, emitted[-1], finished)
+
+
+def use_drafter(anchor_position, *, remaining, context_capacity):
+    return remaining >= DSPARK.verify_rows and anchor_position + DSPARK.verify_rows <= context_capacity
+
+
+def draft_metadata(anchor_position):
+    """Map the last 128 context rows and five noncausal query rows to three cyclic pages."""
+    if anchor_position < 0:
+        raise ValueError("anchor position must be non-negative")
+    first = max(0, anchor_position - DSPARK.context_rows)
+    positions = torch.arange(first, anchor_position + DSPARK.query_rows, dtype=torch.int64)
+    physical = context_slots(positions)
+    indices = torch.full((DSPARK.query_rows, DSPARK.attention_indices), -1, dtype=torch.int32)
+    indices[:, :positions.numel()] = physical.to(torch.int32)
+    query_positions = torch.arange(anchor_position, anchor_position + DSPARK.query_rows, dtype=torch.int32)
+    return query_positions, physical[-DSPARK.query_rows:], indices
+
+
+def context_slots(positions):
+    return (positions // BLOCK_SIZE % DSPARK.context_pages) * BLOCK_SIZE + positions % BLOCK_SIZE
 
 
 def packed_query_lengths(tokens, requests, query_lens=None):
@@ -62,6 +116,34 @@ def paged_slots(
         slots[publish] = mapped
         return slots
     return mapped
+
+
+def history_pool_size(history_pages: int, slots: int, budget: int | None = None) -> int:
+    """Return data pages per DP and compressed source, excluding the sentinel page."""
+    if history_pages < 1 or slots < 1:
+        raise ValueError("history_pages and slots must be positive")
+    maximum = history_pages * slots
+    if budget is None:
+        return maximum
+    if type(budget) is not int or not history_pages <= budget <= maximum:
+        raise ValueError(f"History pool needs {history_pages}..{maximum} data pages per DP")
+    return budget
+
+
+def sliding_page_table(history_table: torch.Tensor, slots: torch.Tensor,
+                       chunk_capacity: int = PREFILL_MAX_TOKENS) -> tuple[torch.Tensor, int]:
+    """Return the SWA page map and data pages per request slot for a Prefill/Decode pair."""
+    if history_table.ndim != 2 or slots.shape != (history_table.shape[0],):
+        raise ValueError("Provide one stable request slot per block-table row")
+    if type(chunk_capacity) is not int or not 1 <= chunk_capacity <= PREFILL_MAX_TOKENS:
+        raise ValueError(f"Sliding-window chunk capacity must be in 1..{PREFILL_MAX_TOKENS}")
+    width = history_table.shape[1]
+    if width <= 16384 // BLOCK_SIZE:
+        return history_table, width
+    pages = (chunk_capacity + M.sliding_window - 1 + BLOCK_SIZE - 1) // BLOCK_SIZE
+    logical = torch.arange(width, dtype=torch.int32, device=history_table.device)
+    mapped = slots[:, None] * pages + logical.remainder(pages)
+    return mapped.masked_fill(history_table < 0, -1), pages
 
 
 def window_metadata(
