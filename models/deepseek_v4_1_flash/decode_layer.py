@@ -30,6 +30,7 @@ from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from decode_swa import decode_swa
+from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_plan
 from hc import build_decode_attention_hc_specs, golden_decode_attention_hc, mega_mhc, mega_mhc_moe
 from qkv_proj_rope import (
     NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, QKV_UNPACKED_INPUTS,
@@ -249,6 +250,19 @@ def l2_decode_layer(
             attention_num_tokens,
         )
     elif layer_id % 4 == 0:
+        (
+            clean_pool_ids,
+            clean_pool_counts,
+            phys_starts,
+            mapping,
+            kv_splits,
+            compact,
+        ) = alloc_sparse_reindex_plan(pl.tensor.dim(pool_block_ids, 0), pl.tensor.dim(pool_block_ids, 1))
+        prepare_sparse_reindex_plan(
+            pool_block_ids, pool_block_counts, compressed_lens, request_ids,
+            index_block_table, index_cache,
+            clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, attention_num_tokens,
+        )
         decode_c1a_reindex(
             normalized, payload, scales,
             wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
@@ -260,11 +274,13 @@ def l2_decode_layer(
             window_cache, compressed_cache,
             request_ids, compressed_lens,
             index_cache, index_cache_scale, index_block_table,
-            pool_block_ids, pool_block_counts,
+            clean_pool_ids, clean_pool_counts,
             index_weights_proj,
             topk_indices,
             attention_output,
+            phys_starts, mapping, kv_splits, compact,
             attention_num_tokens,
+            True,
         )
     else:
         decode_c1a_reuse(
