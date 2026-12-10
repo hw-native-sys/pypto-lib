@@ -36,24 +36,22 @@ _requested_experts = _parse_int_option("--experts-per-rank", None)
 _model_local_experts = config.FLASH.n_routed_experts // config.EP_SIZE
 _default_experts = 12 if __name__ == "__main__" else _model_local_experts
 N_LOCAL_EXPERTS = _default_experts if _requested_experts is None else _requested_experts
-FORWARD_LOCAL_EXPERTS = 64 if config.EP_SIZE == 2 and _requested_experts is None else N_LOCAL_EXPERTS
 if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= config.EP_SIZE * N_LOCAL_EXPERTS <= 384:
     raise ValueError("--experts-per-rank must give between TopK and 384 total routed experts")
 
 
 from config import FLASH as M
 from config import EP_SIZE, SUPPORTED_EP_SIZES
-from config import MOE_TOKENS, MOE_RECV_MAX, LOCAL_T_DYN, ROUTE_T_DYN
-from mega_moe import forward_routed_weight_spec, megamoe_slab, workspace_layout
-from gate import gate, route_tokens, gather_routing_bias, prepare_routing_bias
-from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
+from config import MOE_TOKENS, MOE_RECV_MAX
+from mega_moe import (
+    MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    forward_routed_weight_spec, megamoe_slab, workspace_layout,
+)
+from gate import gather_routing_bias, prepare_routing_bias, mega_gate
+from hc import build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe
+
 
 BIAS_DYN = pl.dynamic("PREFILL_MOE_BIAS_DYN")
-from expert_routed import (
-    MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
-    ROUTED_CUBE_WORKER_TILE, ROUTED_VECTOR_WORKER_TILE, expert_routed_scatter,
-)
-from hc import build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe
 
 
 # model config
@@ -77,390 +75,12 @@ SLAB_CAPACITY = _entry_options.slab_capacity
 VALIDATION_TOKENS = SLAB_CAPACITY if VALIDATE_SLABS else MOE_TOKENS
 
 
-# EP transport layout
 RECV_MAX = MOE_RECV_MAX
-AUX_WIDTH = 8
-ROUTE_WIDTH = 8
-T = MOE_TOKENS
-TOKENS = MOE_TOKENS
-N_RANKS = EP_SIZE
-N_LOCAL = N_LOCAL_EXPERTS
-K_SCALE = D // MX_GROUP
-MAX_PER_SRC = T
-AUX_W = 0
-AUX_PAD = AUX_WIDTH
-IDX_PAD = ROUTE_WIDTH
-SIGNAL_PAD = 128  # 512-byte padded monotonic counter lane
-
-# tiling
-SCALE_PACK_TMP_TILE = 2 * ((K_SCALE + 63) // 32) * 32
-RECV_GATHER_TILE = 32
 
 
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
     EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=VALIDATION_TOKENS,
 )
-
-
-@pl.jit.inline(auto_scope=False)
-def clear_moe_signals(
-    completion_anchor: pl.Tensor,
-    arrived: pld.DistributedTensor[[EP_SIZE, SIGNAL_PAD], pl.INT32],
-    data_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
-    combine_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
-    anchor_indices: pl.constexpr,
-):
-    """Clear a completed entry's MoE arrival and round-release signals."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_signal_clear", allow_early_resolve=False):
-        anchor = pl.read(completion_anchor, anchor_indices)
-        zero = pl.cast(0, pl.INT32)
-        for peer in pl.range(EP_SIZE):
-            pl.write(arrived, [peer, 0], zero)
-            pl.write(data_arrived, [peer, 0, 0], zero)
-            pl.write(combine_arrived, [peer, 0, 0], zero)
-            pl.write(combine_arrived, [peer, 1, 0], zero)
-        pl.write(completion_anchor, anchor_indices, anchor)
-    return completion_anchor
-
-
-@pl.jit.inline
-def dispatch(
-    indices: pl.Tensor[[T, TOPK], pl.INT32],
-    x_norm_mx: pl.Tensor[[T, D], pl.FP8E4M3FN],
-    x_norm_scale: pl.Tensor[[1, T * K_SCALE], pl.FP8E8M0],
-    weights: pl.Tensor[[T, TOPK], pl.FP32],
-    recv_x_out: pl.Tensor[[N_LOCAL, RECV_MAX, D], pl.FP8E4M3FN],
-    recv_scale_out: pl.Tensor[[1, N_LOCAL * RECV_MAX * K_SCALE], pl.FP8E8M0],
-    recv_weight_out: pl.Tensor[[N_LOCAL, RECV_MAX], pl.FP32],
-    recv_route_out: pl.Tensor[[N_LOCAL, RECV_MAX], pl.INT32],
-    recv_count_out: pl.Tensor[[N_LOCAL, 1], pl.INT32],
-    recv_meta_local: pl.Tensor[[N_RANKS, N_LOCAL], pl.INT32],
-    recv_meta: pld.DistributedTensor[[N_RANKS, N_LOCAL], pl.INT32],
-    recv_x: pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8],
-    recv_scale: pld.DistributedTensor[[N_LOCAL * RECV_MAX, K_SCALE], pl.UINT8],
-    recv_weights: pld.DistributedTensor[[N_LOCAL * RECV_MAX, AUX_PAD], pl.FP32],
-    recv_routes: pld.DistributedTensor[[N_LOCAL * RECV_MAX, IDX_PAD], pl.INT32],
-    arrived: pld.DistributedTensor[[N_RANKS, SIGNAL_PAD], pl.INT32],
-    data_arrived: pld.DistributedTensor[[N_RANKS, N_LOCAL, SIGNAL_PAD], pl.INT32],
-    num_tokens: pl.Scalar[pl.INT32],
-    my_rank: pl.Scalar[pl.INT32],
-    moe_epoch: pl.Scalar[pl.INT32],
-):
-    scale_src = pl.create_tensor([T, K_SCALE], dtype=pl.UINT8, manual_dep=True)
-    with pl.spmd(32, name_hint="dispatch_scale_unpack") as _stage_tid:
-        worker = pl.tile.get_block_idx()
-        for first in pl.range(worker * 16, num_tokens, 32 * 16):
-            packed = pl.load(x_norm_scale, [0, first * K_SCALE], [1, 16 * K_SCALE])
-            scale_bytes = pl.reinterpret_view(packed, pl.UINT8)
-            pairs = pl.reinterpret_view(scale_bytes, pl.UINT16, shape=[K_SCALE // 2, 16])
-            pairs_nd = pl.transpose(pairs, 0, 1)
-            bytes_nd = pl.reinterpret_view(pairs_nd, pl.UINT8, shape=[16, K_SCALE])
-            pl.store(bytes_nd, [first, 0], scale_src)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_reuse_wait") as _reuse_tid:
-        _indices_anchor = pl.read(indices, [0, 0])
-
-    route_positions = pl.create_tensor([N_RANKS * N_LOCAL, MAX_PER_SRC], dtype=pl.INT32, manual_dep=True)
-    send_counts = pl.create_tensor([N_RANKS * N_LOCAL], dtype=pl.INT32, manual_dep=True)
-    # Publish per-source route counts.
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_meta_publish", deps=[_reuse_tid], allow_early_resolve=True) as _meta_push_tid:
-        active_tokens = pl.cast(num_tokens, pl.INDEX)
-        if active_tokens < 0:
-            active_tokens = pl.cast(0, pl.INDEX)
-        if active_tokens > T:
-            active_tokens = pl.cast(T, pl.INDEX)
-
-        # Count how many routes land in each (dst, loc_e) lane (no payload move).
-        cursor = pl.array.create(N_RANKS * N_LOCAL, pl.INT32)
-        for d in pl.range(N_RANKS):
-            for e in pl.range(N_LOCAL):
-                cursor[d * N_LOCAL + e] = 0
-        indices_tile = pl.tile.load(indices, [0, 0], [T, IDX_PAD], valid_shape=[T, TOPK])
-        for t in pl.range(active_tokens):
-            for k in pl.range(TOPK):
-                eid = pl.tile.read(indices_tile, [t, k])
-                dst = eid // N_LOCAL
-                loc_e = eid - dst * N_LOCAL
-                lane = dst * N_LOCAL + loc_e
-                slot = cursor[lane]
-                pl.write(route_positions, [lane, slot], pl.cast(t * TOPK + k, pl.INT32))
-                cursor[lane] = slot + 1
-
-        meta_tile = pl.tile.full([1, (N_LOCAL + 7) // 8 * 8], dtype=pl.INT32, value=0)
-        for dst in pl.range(N_RANKS):
-            for e in pl.range(N_LOCAL):
-                pl.tile.write(meta_tile, [0, e], cursor[dst * N_LOCAL + e])
-                pl.write(send_counts, [dst * N_LOCAL + e], cursor[dst * N_LOCAL + e])
-            meta_valid = pl.tile.set_validshape(meta_tile, 1, N_LOCAL)
-            pld.tile.remote_store(meta_valid, target=recv_meta, peer=dst, offsets=[my_rank, 0])
-            if dst != my_rank:
-                pld.system.notify(
-                    target=arrived, peer=dst, offsets=[my_rank, 0],
-                    value=moe_epoch, op=pld.NotifyOp.Set,
-                )
-
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_meta_wait") as _meta_wait_tid:
-        for src in pl.range(N_RANKS):
-            if src != my_rank:
-                pld.system.defer_wait(
-                    signal=arrived, offsets=[src, 0],
-                    expected=moe_epoch, cmp=pld.WaitCmp.Ge,
-                )
-
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_meta_finalize", deps=[_meta_push_tid, _meta_wait_tid], allow_early_resolve=True) as _meta_tid:
-        for e in pl.range(N_LOCAL):
-            acc = pl.const(0, pl.INT32)
-            for src in pl.range(N_RANKS):
-                count = pl.read(recv_meta, [src, e])
-                pl.write(recv_meta_local, [src, e], count)
-                acc = acc + count
-            pl.write(recv_count_out, [e, 0], acc)
-
-    # Publish one payload lane per destination and local expert.
-    push_workers = pl.min(N_RANKS * N_LOCAL, 56)
-    with pl.spmd(push_workers, name_hint="dispatch_push", deps=[_reuse_tid, _stage_tid, _meta_push_tid], allow_early_resolve=False) as _push_tid:
-        worker = pl.tile.get_block_idx()
-        for push_block in pl.range(worker, N_RANKS * N_LOCAL, push_workers):
-            dst = push_block // N_LOCAL
-            loc_e = push_block - dst * N_LOCAL
-            active_tokens = pl.cast(num_tokens, pl.INDEX)
-            if active_tokens < 0:
-                active_tokens = pl.cast(0, pl.INDEX)
-            if active_tokens > T:
-                active_tokens = pl.cast(T, pl.INDEX)
-
-            e_lane_base = loc_e * RECV_MAX + my_rank * MAX_PER_SRC
-            route_count = pl.cast(pl.read(send_counts, [push_block]), pl.INDEX)
-            if route_count > 0:
-                positions = pl.load(route_positions, [push_block, 0], [1, MAX_PER_SRC])
-                weights_tile = pl.tile.load(weights, [0, 0], [T, AUX_PAD], valid_shape=[T, TOPK])
-                aux_lane = pl.tile.full([MAX_PER_SRC, AUX_PAD], dtype=pl.FP32, value=0.0)
-                route_lane = pl.tile.full([MAX_PER_SRC, IDX_PAD], dtype=pl.INT32, value=0)
-                for slot in pl.range(route_count):
-                    route_index = pl.tile.read(positions, [0, slot])
-                    t = pl.cast(route_index // TOPK, pl.INDEX)
-                    k = pl.cast(route_index % TOPK, pl.INDEX)
-                    row = e_lane_base + slot
-                    payload = pl.load(x_norm_mx, [t, 0], [1, D])
-                    payload_bytes = pl.reinterpret_view(payload, pl.INT8)
-                    pld.tile.remote_store(payload_bytes, recv_x, peer=dst, offsets=[row, 0])
-                    pld.tensor.put(
-                        dst=recv_scale, peer=dst, src=scale_src,
-                        dst_offsets=[row, 0], src_offsets=[t, 0], shape=[1, K_SCALE],
-                    )
-                    route_weight = pl.tile.read(weights_tile, [t, k])
-                    pl.tile.write(aux_lane, [slot, AUX_W], route_weight)
-                    pl.tile.write(route_lane, [slot, 0], route_index)
-                pld.tile.remote_store(aux_lane, target=recv_weights, peer=dst, offsets=[e_lane_base, 0])
-                pld.tile.remote_store(route_lane, target=recv_routes, peer=dst, offsets=[e_lane_base, 0])
-    # Publish one epoch only after every local payload store completes.
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_publish_epoch", deps=[_push_tid], allow_early_resolve=False) as _publish_tid:
-        for dst in pl.range(N_RANKS):
-            if dst != my_rank:
-                pld.system.notify(
-                    target=data_arrived, peer=dst, offsets=[my_rank, 0, 0],
-                    value=moe_epoch, op=pld.NotifyOp.Set,
-                )
-
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_wait", deps=[_publish_tid]) as _wait_tid:
-        for src in pl.range(N_RANKS):
-            if src != my_rank:
-                pld.system.defer_wait(
-                    signal=data_arrived, offsets=[src, 0, 0],
-                    expected=moe_epoch, cmp=pld.WaitCmp.Ge,
-                )
-
-    # Gather compact expert rows and pack their MX scales.
-    recv_x_out_flat = pl.reshape(recv_x_out, [N_LOCAL * RECV_MAX, D])
-    with pl.spmd(32, name_hint="dispatch_gather_pack", deps=[_wait_tid, _push_tid, _meta_tid]):
-        worker = pl.tile.get_block_idx()
-        for e in pl.range(worker, N_LOCAL, 32):
-            expert_rows = pl.cast(pl.read(recv_count_out, [e, 0]), pl.INDEX)
-            for tile_row in pl.range(0, expert_rows, RECV_GATHER_TILE):
-                tile_end = pl.min(tile_row + RECV_GATHER_TILE, expert_rows)
-                e_base_row = e * RECV_MAX
-                gather_scale_tile = pl.tile.full([RECV_GATHER_TILE, K_SCALE], dtype=pl.UINT8, value=127)
-                source_begin = pl.cast(0, pl.INDEX)
-                for src in pl.range(N_RANKS):
-                    source_count = pl.read(recv_meta_local, [src, e])
-                    source_rows = pl.cast(source_count, pl.INDEX)
-                    source_end = source_begin + source_rows
-                    src_base_row = e_base_row + src * MAX_PER_SRC
-                    gather_begin = pl.max(tile_row, source_begin)
-                    gather_end = pl.min(tile_end, source_end)
-                    if gather_begin < gather_end:
-                        in_row = src_base_row + gather_begin - source_begin
-                        out_row = e_base_row + gather_begin
-                        gather_rows = gather_end - gather_begin
-                        recv_x_raw = pl.load(recv_x, [in_row, 0], [RECV_GATHER_TILE, D], valid_shape=[gather_rows, D])
-                        recv_x_mx = pl.reinterpret_view(recv_x_raw, pl.FP8E4M3FN)
-                        recv_x_out_flat = pl.store(recv_x_mx, [out_row, 0], recv_x_out_flat)
-                        recv_scale_raw = pl.load(recv_scale, [in_row, 0], [RECV_GATHER_TILE, K_SCALE], valid_shape=[gather_rows, K_SCALE])
-                        gather_scale_tile = pl.tile.assemble(gather_scale_tile, recv_scale_raw, [gather_begin - tile_row, 0])
-                    for out_col in pl.range(gather_begin, gather_end):
-                        in_row = src_base_row + out_col - source_begin
-                        recv_weight = pl.read(recv_weights, [in_row, AUX_W])
-                        pl.write(recv_weight_out, [e, out_col], recv_weight)
-                        recv_route = pl.read(recv_routes, [in_row, 0])
-                        pl.write(recv_route_out, [e, out_col], recv_route)
-                    source_begin = source_end
-                gather_scale_tmp = pl.create_tile([1, SCALE_PACK_TMP_TILE], dtype=pl.UINT8)
-                gather_packed = pl.tmov_x2zz(gather_scale_tile, gather_scale_tmp, group_axis=1, dst_rows=RECV_GATHER_TILE, dst_cols=K_SCALE)
-                gather_packed_mx = pl.reinterpret_view(gather_packed, pl.FP8E8M0)
-                gather_packed_flat = pl.reshape(gather_packed_mx, [1, RECV_GATHER_TILE * K_SCALE])
-                packed_offset = (e_base_row + tile_row) * K_SCALE
-                recv_scale_out = pl.store(gather_packed_flat, [0, packed_offset], recv_scale_out)
-    return recv_x_out
-
-
-@pl.jit.inline
-def combine_scattered(
-    shared_output: pl.Tensor[[T, D], pl.BF16],
-    ffn_out: pl.Tensor[[T, D], pl.BF16],
-    routed_output: pld.DistributedTensor[[T * TOPK, D], pl.BF16],
-    combine_arrived: pld.DistributedTensor[[N_RANKS, N_LOCAL, SIGNAL_PAD], pl.INT32],
-    output_ready: pl.Scalar[pl.TASK_ID],
-    scatter_done: pl.Scalar[pl.TASK_ID],
-    num_tokens: pl.Scalar[pl.INT32],
-    my_rank: pl.Scalar[pl.INT32],
-    moe_epoch: pl.Scalar[pl.INT32],
-):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="combine_notify", deps=[scatter_done], allow_early_resolve=False) as notify_tid:
-        for peer in pl.range(N_RANKS):
-            if peer != my_rank:
-                pld.system.notify(
-                    target=combine_arrived, peer=peer, offsets=[my_rank, 0, 0],
-                    value=moe_epoch, op=pld.NotifyOp.Set,
-                )
-
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="combine_wait", deps=[notify_tid]) as _cwait_tid:
-        for src in pl.range(N_RANKS):
-            if src != my_rank:
-                pld.system.defer_wait(
-                    signal=combine_arrived, offsets=[src, 0, 0],
-                    expected=moe_epoch, cmp=pld.WaitCmp.Ge,
-                )
-
-    # Wait for local and peer routed-output stores.
-    with pl.spmd(32, name_hint="combine_reduce", deps=[_cwait_tid, output_ready]) as _reduce_tid:
-        worker = pl.tile.get_block_idx()
-        for t in pl.range(worker, num_tokens, 32):
-            shared_row = pl.load(shared_output, [t, 0], [1, D])
-            acc = pl.cast(shared_row, target_type=pl.FP32)
-            for k in pl.range(TOPK):
-                routed_row = pl.load(routed_output, [t * TOPK + k, 0], [1, D])
-                routed_fp32 = pl.cast(routed_row, target_type=pl.FP32)
-                acc = pl.add(acc, routed_fp32)
-            ffn_row = pl.cast(acc, target_type=pl.BF16, mode="rint")
-            ffn_out = pl.store(ffn_row, [t, 0], ffn_out)
-    return _reduce_tid
-
-
-@pl.jit.inline(auto_scope=False)
-def prefill_moe(
-    ffn_input: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
-    gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor,
-    routed_w1: pl.Tensor[[N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
-    routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    routed_w2: pl.Tensor[[N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
-    routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN],
-    routed_w3: pl.Tensor[[N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
-    routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    shared_w2: pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN],
-    shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
-    shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    output: pl.Out[pl.Tensor[[LOCAL_T_DYN, D], pl.BF16]],
-    recv_meta: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS], pl.INT32],
-    recv_x: pld.DistributedTensor[[N_LOCAL_EXPERTS * RECV_MAX, D], pl.INT8],
-    recv_scale: pld.DistributedTensor[[N_LOCAL_EXPERTS * RECV_MAX, D // MX_GROUP], pl.UINT8],
-    recv_weights: pld.DistributedTensor[[N_LOCAL_EXPERTS * RECV_MAX, AUX_WIDTH], pl.FP32],
-    recv_routes: pld.DistributedTensor[[N_LOCAL_EXPERTS * RECV_MAX, ROUTE_WIDTH], pl.INT32],
-    arrived: pld.DistributedTensor[[EP_SIZE, SIGNAL_PAD], pl.INT32],
-    data_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
-    routed_output: pld.DistributedTensor[[ROUTE_T_DYN, D], pl.BF16],
-    combine_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
-    num_tokens: pl.Scalar[pl.INT32],
-    ep_rank: pl.Scalar[pl.INT32],
-    moe_epoch: pl.Scalar[pl.INT32],
-) -> pl.Scalar[pl.TASK_ID]:
-    """Route normalized BF16 tokens and release the split communication windows."""
-    t = MOE_TOKENS
-    # MoE transport and routed-result scope.
-    with pl.scope():
-        with pl.spmd(8, name_hint="moe_output_zero") as _output_zero_tid:
-            worker = pl.tile.get_block_idx()
-            zero_row = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
-            for zero_t in pl.range(worker, t, 8):
-                output = pl.store(zero_row, [zero_t, 0], output)
-
-        x_norm_mx = pl.create_tensor([t, D], dtype=pl.FP8E4M3FN)
-        x_norm_scale = pl.create_tensor([1, t * (D // MX_GROUP)], dtype=pl.FP8E8M0)
-        indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-        weights = pl.create_tensor([t, TOPK], dtype=pl.FP32)
-        gate(
-            ffn_input, gate_weight, correction_bias, num_tokens,
-            x_norm_mx, x_norm_scale, indices, weights, n_experts=N_EXPERTS, topk=TOPK,
-        )
-        dispatch_indices = indices
-
-        shared_output = pl.create_tensor([t, D], dtype=pl.BF16)
-        shared_result = expert_shared(
-            x_norm_mx, x_norm_scale,
-            shared_w1, shared_w1_scale,
-            shared_w3, shared_w3_scale,
-            shared_w2, shared_w2_scale,
-            shared_output, W13_WORKER_TILE, W2_WORKER_TILE, SWIGLU_WORKER_TILE,
-        )
-
-        recv_x_local = pl.create_tensor([N_LOCAL_EXPERTS, RECV_MAX, D], dtype=pl.FP8E4M3FN)
-        # Contiguous ND backing for the routed-expert MX_A_ZZ view.
-        recv_scale_local_backing = pl.create_tensor([1, N_LOCAL_EXPERTS * RECV_MAX * (D // MX_GROUP)], dtype=pl.FP8E8M0)
-        recv_weight_local = pl.create_tensor([N_LOCAL_EXPERTS, RECV_MAX], dtype=pl.FP32)
-        recv_route_local = pl.create_tensor([N_LOCAL_EXPERTS, RECV_MAX], dtype=pl.INT32)
-        recv_count_local = pl.create_tensor([N_LOCAL_EXPERTS, 1], dtype=pl.INT32)
-        recv_meta_local = pl.create_tensor([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
-        dispatch(
-            dispatch_indices, x_norm_mx, x_norm_scale, weights,
-            recv_x_local, recv_scale_local_backing,
-            recv_weight_local, recv_route_local, recv_count_local, recv_meta_local,
-            recv_meta, recv_x, recv_scale, recv_weights, recv_routes,
-            arrived, data_arrived, num_tokens, ep_rank, moe_epoch,
-        )
-
-        scatter_done = expert_routed_scatter(
-            recv_x_local, recv_scale_local_backing,
-            recv_weight_local, recv_count_local,
-            routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
-            routed_w2, routed_w2_scale,
-            recv_route_local, recv_meta_local,
-            routed_output, N_LOCAL_EXPERTS, TOPK,
-            ROUTED_CUBE_WORKER_TILE, ROUTED_CUBE_WORKER_TILE, ROUTED_VECTOR_WORKER_TILE,
-        )
-        output_ready = combine_scattered(
-            shared_result, output,
-            routed_output, combine_arrived,
-            _output_zero_tid, scatter_done,
-            num_tokens, ep_rank, moe_epoch,
-        )
-        # Complete all peer readers before reusing the windows.
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_round_release", deps=[output_ready]) as released:
-            for peer in pl.range(EP_SIZE):
-                if peer != ep_rank:
-                    pld.system.notify(
-                        target=combine_arrived, peer=peer, offsets=[ep_rank, 1, 0],
-                        value=moe_epoch, op=pld.NotifyOp.Set,
-                    )
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_round_released", deps=[released]) as round_ready:
-            for peer in pl.range(EP_SIZE):
-                if peer != ep_rank:
-                    pld.system.defer_wait(
-                        signal=combine_arrived, offsets=[peer, 1, 0],
-                        expected=moe_epoch, cmp=pld.WaitCmp.Ge,
-                    )
-    return round_ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -479,7 +99,7 @@ def prefill_megamoe(
 ):
     indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
-    route_tokens(
+    mega_gate(
         normalized, gate_weight, correction_bias, num_tokens, indices, weights,
         n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
     )
@@ -512,6 +132,7 @@ def prefill_megamoe_slabs(
     active_mhc_only: pl.constexpr,
 ):
     """Normalize, publish, and compute fixed-capacity expert slabs."""
+    experts = EP_SIZE * local_experts
     ffn_rows = pl.tensor.dim(previous, 0)
     normalized = pl.create_tensor([ffn_rows, D], dtype=pl.BF16)
     if active_mhc_only:
@@ -540,21 +161,28 @@ def prefill_megamoe_slabs(
         active = pl.max(0, pl.min(rows, num_tokens - offset))
         full_slab = rows == MOE_TOKENS
         with pl.scope():
-            with pl.spmd(1, name_hint="prefill_moe_rows", deps=[round_completion[0]]) as rows_ready:
-                writer = pl.tile.get_block_idx()
-                for row in pl.range(writer, MOE_TOKENS):
-                    source_row = pl.cast(-1, pl.INT32)
-                    if row < active:
-                        source_row = pl.cast(offset + row, pl.INT32)
-                    pl.write(row_ids, [row], source_row)
-            bias_rows = pl.min(pl.tensor.dim(correction_bias, 0) // (EP_SIZE * local_experts), MOE_TOKENS)
+            bias_rows = pl.min(pl.tensor.dim(correction_bias, 0) // experts, MOE_TOKENS)
             bias_tile_rows = bias_rows
             if bias_rows > 1:
-                bias_tile_rows = (bias_rows + 15) // 16 * 16
-            round_bias = pl.create_tensor([bias_tile_rows * EP_SIZE * local_experts], dtype=pl.FP32)
-            gather_routing_bias(
-                correction_bias, row_ids, round_bias, rows_ready, n_experts=EP_SIZE * local_experts, refresh_row_ids=True,
-            )
+                active_bias_rows = pl.min(bias_rows, pl.max(2, active))
+                bias_tile_rows = (active_bias_rows + 15) // 16 * 16
+            round_bias = pl.create_tensor([bias_tile_rows * experts], dtype=pl.FP32)
+            slab_ready = round_completion[0]
+            if bias_rows == 1:
+                gather_routing_bias(
+                    correction_bias, row_ids, round_bias, slab_ready, n_experts=EP_SIZE * local_experts, refresh_row_ids=True,
+                )
+            else:
+                with pl.spmd(1, name_hint="prefill_moe_rows", deps=[slab_ready]) as rows_ready:
+                    writer = pl.tile.get_block_idx()
+                    for row in pl.range(writer, bias_tile_rows):
+                        source_row = pl.cast(-1, pl.INT32)
+                        if row < active:
+                            source_row = pl.cast(offset + row, pl.INT32)
+                        pl.write(row_ids, [row], source_row)
+                gather_routing_bias(
+                    correction_bias, row_ids, round_bias, rows_ready, n_experts=EP_SIZE * local_experts, refresh_row_ids=True,
+                )
             if full_slab:
                 round_source = pl.slice(normalized, [MOE_TOKENS, D], [offset, 0])
                 round_output = pl.slice(output, [MOE_TOKENS, D], [offset, 0])
@@ -720,9 +348,7 @@ def l3_prefill_megamoe(
 
 def _gen_routed_mx_weights_fixture(n_experts, dequant_std, seed_base=0):
     """Generate the packed FP4 device ABI used by the routed kernel."""
-    from expert_routed import (
-        gen_routed_mxfp4_weights,
-    )
+    from mega_moe import gen_routed_mxfp4_weights
     return gen_routed_mxfp4_weights(n_experts, dequant_std, seed_base)
 
 
@@ -767,9 +393,7 @@ def _build_moe_tensor_specs(num_tokens: int = MOE_TOKENS):
     import torch
 
     from golden.spec import ScalarSpec, TensorSpec
-    from expert_routed import (
-        ROUTED_DEQUANT_STD,
-    )
+    from mega_moe import ROUTED_DEQUANT_STD
     from quant import generate_mxfp8_weight_kn
 
     counts = _normalise_num_tokens(num_tokens)
@@ -949,11 +573,9 @@ def build_slab_specs(counts, *, token_bias=False, balanced_routing=False):
 def _golden_moe_core(tensors):
     import torch
 
-    from mega_moe import golden_weight_views
+    from mega_moe import golden_expert_routed, golden_expert_shared, golden_weight_views
     tensors = golden_weight_views(tensors)
     from gate import golden_gate_normalized_core
-    from expert_shared import golden_expert_shared
-    from expert_routed import golden_expert_routed
     from quant import pack_mx_a_scale, unpack_mx_a_scale
 
     counts = _normalise_num_tokens(tensors.get("num_tokens", MOE_TOKENS))
