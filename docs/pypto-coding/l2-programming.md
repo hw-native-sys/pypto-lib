@@ -125,12 +125,36 @@ off the compiled artifact, so a `TensorSpec` never restates it:
 | `pl.Out[pl.Tensor[...]]` | pure output (write-only); validated | no `init_value` needed — the host buffer is not uploaded |
 | `pl.InOut[pl.Tensor[...]]` | inout — read-modify-write (e.g. a paged KV cache the kernel reads history from and appends to; recurrent state); validated | `init_value` is the uploaded initial state |
 
-Annotate the **entry only**. `@pl.jit.inline` sub-kernels keep bare `pl.Tensor`:
+For the golden harness, annotate the **entry**. Separately compiled or
+dispatched kernels also declare their own parameter directions.
+`@pl.jit.inline` sub-kernels keep bare `pl.Tensor`:
 they are spliced at the call site before SSA conversion, so a parameter is
 already an in-place alias of the caller's variable and the direction tag carries
 no information — a `pl.Out` / `pl.InOut` wrapper on an inline param is stripped
 and raises a `DeprecationWarning`. Entry `pl.InOut` paired with a bare-`pl.Tensor`
 inline is the correct combination.
+
+### Function signature contract
+
+PyPTO validates the following rules before lowering. Violations are
+compilation errors, not suppressible warnings.
+
+- **Parameter order (1005):** declare ordinary and distributed tensors in
+  `In -> InOut -> Out` order. Bare tensors are `In`; scalars and other
+  non-tensor parameters do not participate in this ordering.
+- **Return contract (1006):** return `None` or every writable tensor in
+  declaration order (`InOut` first, then `Out`). Each return slot must
+  match the corresponding parameter's tensor kind, dtype, rank, and
+  dimension sizes.
+- **Submit arguments (1007):** pass every callee parameter explicitly to
+  `pl.submit` and `pl.spmd_submit`, allocating temporary output buffers
+  before submission when necessary.
+
+The parameter and return checks exempt Inline, SIMT, and VF signatures.
+They apply to other functions, including InCore, host, chip, and external
+kernels. See the upstream
+[function signature contract](https://github.com/hw-native-sys/pypto/blob/main/docs/en/user/language/01-functions.md#tensor-parameters-and-return-values)
+and [task submission guide](https://github.com/hw-native-sys/pypto/blob/main/docs/en/user/tasks/02-submit.md).
 
 ```python
 @pl.jit
@@ -140,7 +164,7 @@ def attention_csa_test(
     x_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],          # pure output
 ):
     attention_csa(x_hc, ..., kv_cache, x_out)           # inline params stay bare pl.Tensor
-    return x_out
+    return kv_cache, x_out
 ```
 
 ### A `pl.Out` region the kernel does not write is undefined
