@@ -42,11 +42,13 @@ PAD_ROWS = 256
 
 # Decode row buckets. Every decode schedule keeps only the live row prefix (`active` rows) of
 # its row tile, so one compiled tile serves a whole range of row counts: M128 covers up to 128
-# rows on the smallest of its three tiles, fused256 covers up to 256 rows, and the tail
-# schedule takes the rest, keeping the live prefix inside each 256-row pass.
+# rows on the smallest of its three tiles, and above that a 256-row tile is run either with the
+# compact-prefix tail schedule or, once the prefix nearly fills it, with the full-tile fused
+# schedule. The two cross near 220 rows; larger counts keep the tail schedule, which is the
+# only one that runs several 256-row passes.
 DEC_M128 = (32, 64, 128)
-DEC_FUSED = 256
-DEC_TAIL = 256
+DEC_PARTIAL = 224
+DEC_TILE = 256
 
 
 
@@ -3124,17 +3126,22 @@ def _decode(
 ):
     """Run one decode schedule over the active row prefix.
 
-    Three buckets: M128 up to 128 rows, fused256 up to 256 rows, and the tail schedule above
-    that. All three keep the live prefix inside their row tile, so the bucket edges are
-    schedule choices, not correctness limits.
+    Bucketed by how much of a 256-row tile the prefix uses: M128 up to 128 rows, then the
+    compact-prefix tail schedule until the prefix nearly fills a tile (the two cross near 220
+    rows), then the full-tile fused schedule for the rest of that tile. Above one tile the tail
+    schedule takes over again, since it is the only one that runs several 256-row passes.
+    Every schedule keeps the live prefix inside its row tile, so the edges are schedule choices,
+    not correctness limits.
     Returns the task that completes the launch.
     """
     if active <= DEC_M128[2]:
         ready = _decode_m128(x, xs, wv, wvs, mid, ms, active, wo, wos, y)
-    elif active <= DEC_FUSED:
-        ready = _fused256_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_FUSED, DEC_FUSED)
+    elif active <= DEC_PARTIAL:
+        ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_TILE)
+    elif active <= DEC_TILE:
+        ready = _fused256_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_TILE, DEC_TILE)
     else:
-        ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_TAIL)
+        ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_TILE)
     return ready
 
 
