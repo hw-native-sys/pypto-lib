@@ -3124,17 +3124,17 @@ def _decode_m128(
     store; the pairs below are `(tile, FULL)`, read top to bottom.
     """
     if active == DEC_M128[0]:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0], True)
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0], FULL=True)
     elif active < DEC_M128[0]:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0], False)
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0], FULL=False)
     elif active == DEC_M128[1]:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1], True)
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1], FULL=True)
     elif active < DEC_M128[1]:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1], False)
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1], FULL=False)
     elif active == DEC_M128[2]:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2], True)
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2], FULL=True)
     else:
-        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2], False)
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2], FULL=False)
     return ready
 
 
