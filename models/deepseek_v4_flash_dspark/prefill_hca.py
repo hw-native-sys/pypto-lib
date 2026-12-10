@@ -1111,7 +1111,7 @@ def prefill_attention_hca_cp_local(
             kv_local, cmp_values_local, cmp_scores_local, state_checkpoint_ends, cmp_ape, cmp_norm_w,
             cmp_freqs_cos, cmp_freqs_sin, position_ids_full, ori_slot_mapping_full, cmp_slot_mapping_full,
             state_slot_mapping_full, compress_state_block_table, kv_cache, cmp_kv, compress_state,
-            gather_window, gather_signal, group_base, tp_rank,
+            gather_window, gather_signal, group_base, tp_rank, use_owner_cache,
         )
         update[0] = owner_done
     else:
