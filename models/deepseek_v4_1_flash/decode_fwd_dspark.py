@@ -20,8 +20,6 @@ if __name__ == "__main__":
     # Fresh smoke runs select bounded weights and packed panels for both child kernels.
     if not any(arg.partition("=")[0] == "--runtime-dir" for arg in sys.argv[1:]):
         sys.argv[1:1] = ["--weight-bank-size", "1", "--draft-weight-bank-size", "1", "--packed-routed-weights"]
-    if not any(arg == "--experts-per-rank" or arg.startswith("--experts-per-rank=") for arg in sys.argv[1:]):
-        sys.argv[1:1] = ["--experts-per-rank", "16"]
 
 from config import (
     BLOCK_SIZE,

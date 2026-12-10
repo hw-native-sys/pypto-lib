@@ -36,11 +36,11 @@ from qkv_proj_rope import (
     NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, QKV_UNPACKED_INPUTS,
     pack_qkv_proj_weights, unpack_qkv_proj_weights,
 )
-from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 from decode_moe import (
     BALANCED_ROUTING, EP_SIZE, N_EXPERTS, N_LOCAL_EXPERTS, MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
     decode_megamoe, initialize_balanced_routes, route_decode_megamoe,
 )
+from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 
 
 # model config
