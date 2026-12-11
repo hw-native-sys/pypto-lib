@@ -1,5 +1,6 @@
 {
   "examples/": ["a2a3", "a5"],
+  "examples/advanced/macaq_w4a4.py": ["a5"],
   "models/deepseek_v4_1_flash/": ["a5"],
   "models/deepseek_v4_1_flash_w8a8/": ["a2a3"],
   "models/deepseek_v4_flash_dspark/": ["a2a3"],
