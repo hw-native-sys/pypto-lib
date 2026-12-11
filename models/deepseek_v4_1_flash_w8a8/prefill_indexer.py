@@ -2536,7 +2536,7 @@ def _stream_ordered_index(
                                            0, band_ready, key_begin, skip_short=c2a, packed=False, paired=False, stagger=False, pool_keys=False)
             else:
                 scored = _score_ordered_index_queries(
-                    query, weights, keys, table, requests, lengths, band, maxima,
+                    query, weights, keys, table, requests, lengths, pl.slice(band, [rows, cols], [0, 0]), maxima,
                     count, band_ready, cache_pages, key_begin, c2a=c2a, collect_blocks=not c2a,
                 )
             next_begin = key_begin + INDEX_BAND_TILE
