@@ -948,12 +948,6 @@ __aicore__ inline int64_t gate_dim(__gm__ int64_t* slots, uint32_t index, uint32
 // 6: num_tokens (INT32 scalar)
 // 7: clear_tail (INT32 scalar)
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
-    #pragma unroll
-    for (uint32_t i = 0; i < 6; ++i) {
-        auto* desc = reinterpret_cast<__gm__ uint8_t*>(slots[i]);
-        dcci(desc, SINGLE_CACHE_LINE);
-        dcci(desc + 64, SINGLE_CACHE_LINE);
-    }
     const int64_t x_rows = gate_dim(slots, 0, 0);
     const uint32_t shape_n = static_cast<uint32_t>(gate_dim(slots, 1, 0));
     const uint32_t full_k = static_cast<uint32_t>(gate_dim(slots, 1, 1));
