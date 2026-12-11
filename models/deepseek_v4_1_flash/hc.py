@@ -87,9 +87,10 @@ WAVE_NORM_ROW_TILE = 16
 WAVE_NORM_HIDDEN_TILE = 1280
 WAVE_NORM_WORKERS = 32
 PREFILL_MIN_ROWS = 2048
-# Two clusters project each 32-token group, so 32 clusters cover sixteen groups per wave.
 PREFILL_PROJECT_SPLITS = 2
 PREFILL_WAVE_TOKENS = DECODE_CLUSTERS // PREFILL_PROJECT_SPLITS * (2 * WAVE_ROW_TILE)
+# A full wave gives each cluster all hidden columns for one group of 32 tokens.
+PREFILL_FULL_WAVE_TOKENS = DECODE_CLUSTERS * (2 * WAVE_ROW_TILE)
 PREFILL_MIX_ROWS = 16
 PREFILL_SPLIT_STRIDE = PREFILL_MIX_ROWS * MIX_PAD
 PREFILL_NORM_WORKERS = 48
@@ -1159,7 +1160,7 @@ def _post_slab(
     residual_rows = pl.tensor.view(next_residual, [total_rows * HC_MULT, D])
     for slab in pl.range(HIDDEN_TILE // QUAD_HIDDEN_TILE):
         offset = depth + slab * QUAD_HIDDEN_TILE
-        prior, values = _post_inputs(previous, residual, first, offset, active, OUTPUT_ROWS, QUAD_HIDDEN_TILE, SPLITS == PREFILL_PROJECT_SPLITS)
+        prior, values = _post_inputs(previous, residual, first, offset, active, OUTPUT_ROWS, QUAD_HIDDEN_TILE, SPLITS <= PREFILL_PROJECT_SPLITS)
         words: pl.Tile[[POST_NZ_PITCH * HC_MULT * QUAD_HIDDEN_TILE], pl.FP32, pl.MemRef("quad_nz"), pl.Mem.Vec] = pl.create_tile([POST_NZ_PITCH * HC_MULT * QUAD_HIDDEN_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         pl.system.get_buf(0, pipe=pl.PipeType.V)
         _post_slab_pair(prior, values, post_tile, comb_tile, routes, words, active, OUTPUT_ROWS, 0)
@@ -1176,7 +1177,7 @@ def _post_slab(
         pl.system.set_intra_block(5, pipe=pl.PipeType.MTE3)
         flight = pl.reshape(routes, [OUTPUT_ROWS * HC_MULT, QUAD_HIDDEN_TILE])
         flight = pl.set_validshape(flight, active * HC_MULT, QUAD_HIDDEN_TILE)
-        if SPLITS == PREFILL_PROJECT_SPLITS:
+        if SPLITS <= PREFILL_PROJECT_SPLITS:
             pl.store(flight, [first * HC_MULT, offset], residual_rows, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
         else:
             pl.store(flight, [first * HC_MULT, offset], residual_rows)
@@ -1185,7 +1186,10 @@ def _post_slab(
         else:
             _preapply_slab(routes, activation, pre_tile, row_sums, active, OUTPUT_ROWS, True)
         produced = pl.set_validshape(pl.reshape(activation, [OUTPUT_ROWS, QUAD_HIDDEN_TILE]), active, QUAD_HIDDEN_TILE)
-        pl.store(produced, [first, offset], normalized)
+        if SPLITS == 1:
+            pl.store(produced, [first, offset], normalized, cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
+        else:
+            pl.store(produced, [first, offset], normalized)
     target = pl.tensor.view(partials, [SPLITS * (MIX_PAD + 3), total_rows])
     outgoing = pl.set_validshape(pl.reshape(row_sums, [2, 32]), 2, active)
     pl.store(outgoing, [split * (MIX_PAD + 3) + MIX_PAD, first], target)
@@ -1261,11 +1265,15 @@ def _mega_mhc_pair_cube(
         tasks = rows // (2 * WAVE_ROW_TILE) * SPLITS
         for task in pl.range(block, tasks, blocks):
             partials = _project_slab(function, partials, task, split_rows, SPLITS, HIDDEN_TILE)
+            if SPLITS == 1:
+                pl.system.set_intra_block(7, pipe=pl.PipeType.FIX)
+                pl.system.set_intra_block(23, pipe=pl.PipeType.FIX)
     else:
         partials = _resident_projection(function, partials, block, (DECODE_CLUSTERS // SPLITS) * 2 * ROW_TILE + 2 * STATS_TOKEN_STRIDE // MIX_PAD, SPLITS, HIDDEN_TILE, K_TILE)
     if MULTI_WAVE:
-        pl.system.set_intra_block(7, pipe=pl.PipeType.FIX)
-        pl.system.set_intra_block(23, pipe=pl.PipeType.FIX)
+        if SPLITS != 1:
+            pl.system.set_intra_block(7, pipe=pl.PipeType.FIX)
+            pl.system.set_intra_block(23, pipe=pl.PipeType.FIX)
     else:
         pl.system.cacheinvalid()
         pl.system.fence()
@@ -1698,6 +1706,24 @@ def _mega_mhc_resident_vector(
     return next_residual, next_pre, next_post, next_comb, payload, normalized, scales
 
 
+@pl.jit.inline(auto_scope=False)
+def _prefill_finish_rows(
+    normalized: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, norm_weight: pl.Tensor, partials: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, next_pre: pl.Tensor, next_post: pl.Tensor, next_comb: pl.Tensor,
+    first: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX], split_rows: pl.Scalar[pl.INDEX],
+    rms_offset: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX], ROW_MAJOR: pl.constexpr,
+):
+    """Normalize, quantize and update the mixing coefficients for one vector lane's sixteen tokens."""
+    for tile in pl.range(WAVE_ROW_TILE // NORM_ROW_TILE):
+        _resident_norm(
+            normalized, payload, scales, norm_weight, partials, first // NORM_ROW_TILE + tile,
+            rows // NORM_ROW_TILE, split_rows, rms_offset, NORM_ROW_TILE, D, 1, ROW_MAJOR,
+        )
+    _prefill_mix_coefficients(
+        partials, scale, base, next_pre, next_post, next_comb, first, rows, split_rows, hc_offset, 1,
+    )
+
+
 @pl.jit.incore(level=pl.Level.AIV)
 def _mega_mhc_prefill_vector(
     previous: pl.Tensor,
@@ -1715,30 +1741,50 @@ def _mega_mhc_prefill_vector(
     next_comb: pl.Out[pl.Tensor],
     payload: pl.Out[pl.Tensor],
     normalized: pl.Out[pl.Tensor],
-    scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr,
+    scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr, SPLITS: pl.constexpr,
 ):
-    """Produce four BF16 residuals and their local statistics, then normalize or compute mixing coefficients."""
+    """Finish complete waves locally and reduce paired projections across the workers for half waves."""
     pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
     rows = pl.tensor.dim(previous, 0)
     block = pl.tile.get_block_idx()
     blocks = pl.tile.get_block_num()
     lane = pl.tile.get_subblock_idx()
-    split = block % PREFILL_PROJECT_SPLITS
-    split_rows = pl.tensor.dim(partials, 0) // PREFILL_PROJECT_SPLITS
-    rms_offset = rows * (ROW_TILE // WAVE_ROW_TILE) * MIX_PAD
+    split_rows = pl.tensor.dim(partials, 0) // SPLITS
+    rms_offset = rows * MIX_PAD
     hc_offset = rms_offset + rows
-    _post_wave_rows(previous, residual, pre, post, comb, next_residual, normalized, partials,
-                    rows, block, blocks, lane, split, split_rows, rms_offset, hc_offset, PREFILL_PROJECT_SPLITS, D // PREFILL_PROJECT_SPLITS)
-    worker = lane * blocks + block
-    pl.system.sync_set(2, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
-    # Each vector lane publishes when its local Cube has finished the projection stores.
-    pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE3)
-    pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
-    pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
-    _prefill_epilogue(
-        normalized, payload, scales, norm_weight, partials, scale, base, next_pre, next_post, next_comb,
-        worker, blocks, rows, split_rows, rms_offset, hc_offset, PREFILL_PROJECT_SPLITS, ROW_MAJOR,
-    )
+    if SPLITS == 1:
+        tasks = rows // (2 * WAVE_ROW_TILE)
+        for task in pl.range(block, tasks, blocks):
+            first = (2 * task + lane) * WAVE_ROW_TILE
+            _post_slab(
+                previous, residual, pre, post, comb, next_residual, normalized, partials, first, WAVE_ROW_TILE,
+                lane, 0, split_rows, rms_offset, hc_offset, WAVE_ROW_TILE, 1, D,
+            )
+            if task > block:
+                # The preceding group's FIX completed at the end of the previous iteration.
+                _prefill_finish_rows(
+                    normalized, payload, scales, norm_weight, partials, scale, base, next_pre, next_post, next_comb,
+                    first - 2 * blocks * WAVE_ROW_TILE, rows, split_rows, rms_offset, hc_offset, ROW_MAJOR,
+                )
+            pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE2)
+        last_task = tasks - blocks + block
+        _prefill_finish_rows(
+            normalized, payload, scales, norm_weight, partials, scale, base, next_pre, next_post, next_comb,
+            (2 * last_task + lane) * WAVE_ROW_TILE, rows, split_rows, rms_offset, hc_offset, ROW_MAJOR,
+        )
+    else:
+        _post_wave_rows(previous, residual, pre, post, comb, next_residual, normalized, partials,
+                        rows, block, blocks, lane, block % SPLITS, split_rows, rms_offset, hc_offset, SPLITS, D // SPLITS)
+        worker = lane * blocks + block
+        pl.system.sync_set(2, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
+        # Each vector lane publishes when its local Cube has finished the projection stores.
+        pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE3)
+        pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
+        pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+        _prefill_epilogue(
+            normalized, payload, scales, norm_weight, partials, scale, base, next_pre, next_post, next_comb,
+            worker, blocks, rows, split_rows, rms_offset, hc_offset, SPLITS, ROW_MAJOR,
+        )
     return next_residual, next_pre, next_post, next_comb, payload, normalized, scales
 
 
@@ -1797,13 +1843,13 @@ def _mega_mhc_prefill_group(
     next_comb: pl.Out[pl.Tensor],
     payload: pl.Out[pl.Tensor],
     normalized: pl.Out[pl.Tensor],
-    scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr,
+    scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr, SPLITS: pl.constexpr,
 ):
     """Pair the local Cube projection with its two vector producers."""
-    partials = _mega_mhc_pair_cube(rows, function, partials, True, PREFILL_PROJECT_SPLITS, D // PREFILL_PROJECT_SPLITS, PAIR_K_TILE)
+    partials = _mega_mhc_pair_cube(rows, function, partials, True, SPLITS, D // SPLITS, PAIR_K_TILE)
     next_residual, next_pre, next_post, next_comb, payload, normalized, scales = _mega_mhc_prefill_vector(
         previous, residual, pre, post, comb, scale, base, norm_weight, partials,
-        next_residual, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR,
+        next_residual, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR, SPLITS,
     )
     return partials, next_residual, next_pre, next_post, next_comb, payload, normalized, scales
 
@@ -1881,13 +1927,21 @@ def _mega_mhc_impl(
         projection_rows = rows * (ROW_TILE // WAVE_ROW_TILE)
         # Each split holds its projection, two adjacent square-sum rows and padding for the final vector load.
         split_rows = projection_rows + 3 * rows // MIX_PAD
-        if PREFILL_CAPABLE and rows >= PREFILL_MIN_ROWS and rows % PREFILL_WAVE_TOKENS == 0:
-            prefill_partials = pl.create_tensor([PREFILL_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
+        if PREFILL_CAPABLE and rows >= PREFILL_MIN_ROWS and rows % PREFILL_FULL_WAVE_TOKENS == 0:
+            prefill_partials = pl.create_tensor([split_rows, MIX_PAD], dtype=pl.FP32)
             with pl.spmd(clusters, name_hint="mega_mhc_prefill", sync_start=True):
                 _mega_mhc_prefill_group(
                     rows,
                     previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
-                    prefill_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR,
+                    prefill_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR, 1,
+                )
+        elif PREFILL_CAPABLE and rows >= PREFILL_MIN_ROWS and rows % PREFILL_WAVE_TOKENS == 0:
+            pair_partials = pl.create_tensor([PREFILL_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
+            with pl.spmd(clusters, name_hint="mega_mhc_prefill_pair", sync_start=True):
+                _mega_mhc_prefill_group(
+                    rows,
+                    previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
+                    pair_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR, PREFILL_PROJECT_SPLITS,
                 )
         else:
             wave_partials = pl.create_tensor([MHC_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
