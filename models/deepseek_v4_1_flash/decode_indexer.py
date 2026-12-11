@@ -1624,9 +1624,7 @@ def _score_dense_vector(
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
     # Every selector may consume scores written by other MIX workers.
     pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
-    pl.system.cacheinvalid()
     pl.system.syncall(core_type=pl.KernelType.AIV)
-    pl.system.cacheinvalid()
     _select_dense_in_mix(scores, lengths, table, request_ids, output, active, route, route_mode, selector)
 
 
@@ -3301,9 +3299,7 @@ def _preplanned_vector(
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
     # All gather/score workers publish their pieces before the final selection.
     pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
-    pl.system.cacheinvalid()
     pl.system.syncall(core_type=pl.KernelType.AIV)
-    pl.system.cacheinvalid()
     output = _select_packed_in_mix(
         rank_keys, placement, pool_counts, pool_ids, table, ids, output, active, route, route_mode, selector,
     )
@@ -4800,7 +4796,6 @@ def _publish_pool_rows(
     with pl.spmd(workers, name_hint="idx_publish_pool_rows"):
         worker = pl.tile.get_block_idx()
         lanes = pl.tile.arange(0, [1, 256], dtype=pl.INT32)
-        pl.system.cacheinvalid()
         for row in pl.range(worker, rows, workers):
             length = pl.cast(0, pl.INT32)
             if row < active:

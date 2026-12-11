@@ -553,7 +553,7 @@ def prefill_megamoe_slabs(
                 bias_tile_rows = (bias_rows + 15) // 16 * 16
             round_bias = pl.create_tensor([bias_tile_rows * EP_SIZE * local_experts], dtype=pl.FP32)
             gather_routing_bias(
-                correction_bias, row_ids, round_bias, rows_ready, n_experts=EP_SIZE * local_experts, refresh_row_ids=True,
+                correction_bias, row_ids, round_bias, rows_ready, n_experts=EP_SIZE * local_experts,
             )
             if full_slab:
                 round_source = pl.slice(normalized, [MOE_TOKENS, D], [offset, 0])

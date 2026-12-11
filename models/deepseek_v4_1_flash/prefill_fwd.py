@@ -514,7 +514,6 @@ def prefill_replay_hc(
                 value = residual[row:row + 1, stream:stream + 1, :]
                 local_hidden[row:row + 1, stream + 1:stream + 2, :] = pl.cast(value, pl.FP32)
     with pl.spmd(1, name_hint="prefill_replay_pack_mix") as mix_packed:
-        pl.system.cacheinvalid()
         writer = pl.tile.get_block_idx()
         for row in pl.range(writer, LOCAL_CAPACITY):
             for stream in pl.range(HC_MULT):
@@ -559,7 +558,6 @@ def prefill_replay_hc(
                     zero = pl.full([1, D], dtype=pl.BF16, value=0.0)
                     residual[row:row + 1, stream:stream + 1, :] = pl.reshape(zero, [1, 1, D])
     with pl.spmd(1, name_hint="prefill_replay_unpack_mix", deps=[copied]):
-        pl.system.cacheinvalid()
         writer = pl.tile.get_block_idx()
         for row in pl.range(writer, LOCAL_CAPACITY):
             mix_row = pl.read(decoder_rows, [row])
@@ -781,21 +779,21 @@ def prefill_fwd(
         rope_slot = stage_index + 1
         gather_rows(
             rope_cos[rope_slot], q_rows[stage_index], q_rope_cos[rope_slot],
-            rows_ready, column_tile=32, refresh_row_ids=False,
+            rows_ready, column_tile=32,
             dtype=pl.FP32,
         )
         gather_rows(
             rope_sin[rope_slot], q_rows[stage_index], q_rope_sin[rope_slot],
-            rows_ready, column_tile=32, refresh_row_ids=False,
+            rows_ready, column_tile=32,
             dtype=pl.FP32,
         )
         if stage_index == 0:
-            gather_rows(rope_cos[0], q_rows[0], q_rope_cos[0], rows_ready, column_tile=32, refresh_row_ids=False, dtype=pl.FP32)
-            gather_rows(rope_sin[0], q_rows[0], q_rope_sin[0], rows_ready, column_tile=32, refresh_row_ids=False, dtype=pl.FP32)
+            gather_rows(rope_cos[0], q_rows[0], q_rope_cos[0], rows_ready, column_tile=32, dtype=pl.FP32)
+            gather_rows(rope_sin[0], q_rows[0], q_rope_sin[0], rows_ready, column_tile=32, dtype=pl.FP32)
 
     pack_x_hc(embedding_ids, embedding_weight, x_hc_out, hidden_tile=D)
     gather_ready = pl.system.task_dummy(deps=[])
-    gather_rows(initial_pre, identity_rows, pre_mix_out, gather_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
+    gather_rows(initial_pre, identity_rows, pre_mix_out, gather_ready, column_tile=16, dtype=pl.FP32)
 
     topk_indices = pl.create_tensor([LOCAL_CAPACITY, INDEX_TOPK], dtype=pl.INT32)
     history_positions = pl.tensor.dim(compressed_cache, 1) * 128
@@ -907,18 +905,18 @@ def prefill_fwd(
         if stage == 0:
             gather_routing_bias(
                 source_bias, identity_rows, stage_gate_bias,
-                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
+                moe_ready, n_experts=N_EXPERTS,
             )
         else:
             gather_routing_bias(
                 source_bias, replay_rows, stage_gate_bias,
-                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
+                moe_ready, n_experts=N_EXPERTS,
             )
         local_bias_rows = pl.min(bias_rows, LOCAL_CAPACITY)
         layer_gate_bias = pl.create_tensor([local_bias_rows * N_EXPERTS], dtype=pl.FP32)
         gather_routing_bias(
             stage_gate_bias, q_rows[stage], layer_gate_bias,
-            moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
+            moe_ready, n_experts=N_EXPERTS,
         )
         expert_offset = weight_layer * LOCAL_EXPERTS
         layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8] = routed_w1[expert_offset : expert_offset + LOCAL_EXPERTS]
@@ -946,7 +944,7 @@ def prefill_fwd(
                     )
                 else:
                     hc_post(moe_output, moe_residual, moe_post, moe_mix, x_hc_out, D // 2, post_deps, 1)
-                    gather_rows(post_pre, identity_rows, pre_mix_out, moe_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
+                    gather_rows(post_pre, identity_rows, pre_mix_out, moe_ready, column_tile=16, dtype=pl.FP32)
                     boundary_ready = moe_ready
                 engram_slot = layer // 14
                 engram_scale_offset = engram_slot * (ENGRAM_K // 32)
@@ -959,8 +957,8 @@ def prefill_fwd(
             local_pre = pl.create_tensor([LOCAL_CAPACITY, HC_MULT], dtype=pl.FP32)
             boundary_flat = pl.reshape(x_hc_out, [CAPACITY, HC_DIM])
             local_flat = pl.reshape(attn_residual, [LOCAL_CAPACITY, HC_DIM])
-            gather_rows(boundary_flat, q_rows[0], local_flat, boundary_ready, column_tile=D, refresh_row_ids=False, dtype=pl.BF16)
-            gather_rows(pre_mix_out, q_rows[0], local_pre, boundary_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
+            gather_rows(boundary_flat, q_rows[0], local_flat, boundary_ready, column_tile=D, dtype=pl.BF16)
+            gather_rows(pre_mix_out, q_rows[0], local_pre, boundary_ready, column_tile=16, dtype=pl.FP32)
             boundary_payload = pl.create_tensor([LOCAL_CAPACITY, D], dtype=pl.FP8E4M3FN)
             boundary_scale_pitch = (LOCAL_CAPACITY + 3) // 4 * 4
             boundary_scales = pl.create_tensor([D // 64, boundary_scale_pitch], dtype=pl.INT16)
@@ -1115,8 +1113,8 @@ def prefill_fwd(
     else:
         source_hidden = pl.reshape(final_local, [CAPACITY, HC_DIM])
         output_hidden = pl.reshape(x_hc_out, [CAPACITY, HC_DIM])
-        gather_rows(source_hidden, identity_rows, output_hidden, moe_ready, column_tile=D, refresh_row_ids=False, dtype=pl.BF16)
-        gather_rows(final_local_pre, identity_rows, pre_mix_out, moe_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
+        gather_rows(source_hidden, identity_rows, output_hidden, moe_ready, column_tile=D, dtype=pl.BF16)
+        gather_rows(final_local_pre, identity_rows, pre_mix_out, moe_ready, column_tile=16, dtype=pl.FP32)
     if CP_SIZE > 1:
         retire_prefill_signals(
             x_hc_out, attention_arrived,

@@ -87,7 +87,6 @@ def gather_routing_bias(
     output: pl.Tensor,
     ready: pl.Scalar[pl.TASK_ID],
     n_experts: pl.constexpr,
-    refresh_row_ids: pl.constexpr = False,
 ):
     """Gather token routing biases or copy one broadcast expert vector."""
     source_rows = pl.tensor.dim(source, 0) // n_experts
@@ -96,9 +95,6 @@ def gather_routing_bias(
     output_matrix = pl.reshape(output, [output_rows, n_experts])
     workers = pl.min(output_rows, pl.system.available_aiv_count())
     for worker in pl.spmd(workers, name_hint="gate_bias_gather", deps=[ready]):
-        if refresh_row_ids:
-            if source_rows > 1:
-                pl.system.cacheinvalid()
         for row in pl.range(worker, output_rows, workers):
             source_row = pl.cast(0, pl.INT32)
             if source_rows > 1:
