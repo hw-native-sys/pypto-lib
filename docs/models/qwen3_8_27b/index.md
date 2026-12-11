@@ -73,7 +73,7 @@ the block runs them.
 | --- | --- |
 | [chunk_cumsum.py](../../../models/qwen3_8_27b/chunk_cumsum.py) | chunk-local prefix sum of the gate logits |
 | [scaled_dot_kkt.py](../../../models/qwen3_8_27b/scaled_dot_kkt.py) | the gated key-key matrix `A`, strictly lower triangular |
-| [solve_tril.py](../../../models/qwen3_8_27b/solve_tril.py) | `(I + A)^-1` per chunk, with FP32 diagonal inversion and block substitution |
+| [solve_tril.py](../../../models/qwen3_8_27b/solve_tril.py) | `(I + A)^-1` per chunk with FP16 cube operands and FP32 accumulation |
 | [wy_fast.py](../../../models/qwen3_8_27b/wy_fast.py) | the WY representation, `W` and `U` |
 | [chunk_h.py](../../../models/qwen3_8_27b/chunk_h.py) | the inter-chunk state recurrence and `V_new` |
 | [chunk_o_pipe.py](../../../models/qwen3_8_27b/chunk_o_pipe.py) | the chunk output, inter-chunk plus intra-chunk, as an explicit cube/vector pipeline |
@@ -97,8 +97,8 @@ references come from.
 `solve_tril` is the delta-rule triangular inversion of
 [arXiv:2605.21325](https://arxiv.org/abs/2605.21325).
 
-FP32 inversion and block substitution preserve precision for correlated keys,
-including repeated-token prompts. The kernel publishes the inverse in FP16.
+The kernel casts FP32 accumulator tiles to FP16 on L0C-to-L1 transfers
+and publishes the inverse in FP16.
 
 ## The layer
 
@@ -108,9 +108,9 @@ internal. The caller supplies q, k, v, the gate, beta, and each request's
 recurrent state row. The layer returns its output and updates the recurrent
 state in place. The layer output and state are scored against the reference.
 
-The standalone and composed paths use the same operators. Both publish the
-triangular inverse as FP16, which is the dtype consumed by `wy_fast`;
-intermediate inversion arithmetic remains FP32.
+The standalone and composed paths use the same operators. The solver
+accumulates matrix products in FP32 and stores diagonal inverses and merge
+intermediates in FP16. The final inverse is also FP16, the dtype `wy_fast` consumes.
 
 `gdn_layer.py` is the delta rule alone. The surrounding block is
 [gdn_block.py](../../../models/qwen3_8_27b/gdn_block.py), below.

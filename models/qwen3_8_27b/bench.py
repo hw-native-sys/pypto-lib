@@ -75,7 +75,7 @@ def _random_specs(specs):
 
     # Constants, not data: randomising these would have solve_tril contract against a
     # random matrix instead of -I, and leave the strict causal mask non-triangular.
-    leave_alone = {"mask", "mask_strict", "tril", "eye", "m_diag", "m_low", "row_base",
+    leave_alone = {"mask", "mask_strict", "tril", "neg_eye_block", "row_base",
                    "state_rows", "row_ends"}
     out = []
     for spec in specs:
