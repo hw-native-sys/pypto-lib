@@ -86,7 +86,7 @@ WAVE_TOKENS = DECODE_GROUPS * 2 * POST_INPUT_ROW_TILE
 WAVE_NORM_ROW_TILE = 16
 WAVE_NORM_HIDDEN_TILE = 1280
 WAVE_NORM_WORKERS = 32
-PREFILL_MIN_ROWS = 2048
+PREFILL_MIN_WINDOW_ROWS = 2048
 PREFILL_PROJECT_SPLITS = 2
 PREFILL_WAVE_TOKENS = DECODE_CLUSTERS // PREFILL_PROJECT_SPLITS * (2 * WAVE_ROW_TILE)
 # A full wave gives each cluster all hidden columns for one group of 32 tokens.
@@ -1686,7 +1686,7 @@ def _mega_mhc_resident_vector(
         pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE3)
         pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
     pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
-    if PREFILL_CAPABLE and rows >= PREFILL_MIN_ROWS:
+    if PREFILL_CAPABLE and rows >= PREFILL_FULL_WAVE_TOKENS:
         _prefill_epilogue(
             normalized, payload, scales, norm_weight, partials, scale, base, next_pre, next_post, next_comb,
             worker, blocks, rows, split_rows, rms_offset, hc_offset, MHC_PROJECT_SPLITS, ROW_MAJOR,
@@ -1948,7 +1948,12 @@ def _mega_mhc_impl(
         # Each split holds its projection, two adjacent square-sum rows and padding for the final vector load.
         split_rows = projection_rows + 3 * rows // MIX_PAD
         prefill_waves = (rows + PREFILL_WAVE_TOKENS - 1) // PREFILL_WAVE_TOKENS
-        if PREFILL_CAPABLE and rows >= PREFILL_MIN_ROWS and rows % PREFILL_FULL_WAVE_TOKENS == 0:
+        # Keep all hidden columns on one cluster when the final 1,024-token wave is almost full.
+        full_wave_tail = rows % PREFILL_FULL_WAVE_TOKENS
+        if (
+            PREFILL_CAPABLE and rows >= PREFILL_FULL_WAVE_TOKENS
+            and (full_wave_tail == 0 or full_wave_tail >= 7 * PREFILL_FULL_WAVE_TOKENS // 8)
+        ):
             prefill_partials = pl.create_tensor([split_rows, MIX_PAD], dtype=pl.FP32)
             with pl.spmd(clusters, name_hint="mega_mhc_prefill", sync_start=True):
                 _mega_mhc_prefill_group(
@@ -1957,7 +1962,7 @@ def _mega_mhc_impl(
                     prefill_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR, 1,
                 )
         # Use two K splits when at least seven eighths of their scheduled token slots are active.
-        elif PREFILL_CAPABLE and rows >= PREFILL_MIN_ROWS and 8 * rows >= 7 * prefill_waves * PREFILL_WAVE_TOKENS:
+        elif PREFILL_CAPABLE and rows >= PREFILL_FULL_WAVE_TOKENS and 8 * rows >= 7 * prefill_waves * PREFILL_WAVE_TOKENS:
             pair_partials = pl.create_tensor([PREFILL_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
             with pl.spmd(clusters, name_hint="mega_mhc_prefill_pair", sync_start=True):
                 _mega_mhc_prefill_group(
@@ -2024,9 +2029,9 @@ def mega_mhc_moe(
     """Write row-major MXFP8 directly into the symmetric MegaMoE input window."""
     payload_bytes = moe_workspace[payload_offset:]
     scale_bytes = moe_workspace[scale_offset:]
-    if (scale_offset - payload_offset) >= PREFILL_MIN_ROWS * D:
+    if (scale_offset - payload_offset) >= PREFILL_MIN_WINDOW_ROWS * D:
         rows = pl.tensor.dim(previous, 0)
-        if rows >= PREFILL_MIN_ROWS and rows % WAVE_TOKENS != 0 and pl.system.available_cluster_count() == DECODE_CLUSTERS:
+        if rows >= PREFILL_FULL_WAVE_TOKENS and rows % WAVE_TOKENS != 0 and pl.system.available_cluster_count() == DECODE_CLUSTERS:
             step = rows // WAVE_TOKENS * WAVE_TOKENS
         else:
             step = pl.max(1, rows)
