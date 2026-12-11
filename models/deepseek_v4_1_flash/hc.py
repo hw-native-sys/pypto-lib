@@ -2618,9 +2618,8 @@ def _hc_pre_projection_aic(
         pl.store(output, [split * pitch + row, 0], partial_flat)
         pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 7, core_type=pl.KernelType.AIC)
         pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 7, core_type=pl.KernelType.AIC)
-        if work + workers < row_blocks * PROJECTION_SPLITS:
-            # Drain the L0/L1 consumers before the next work item reuses the ring.
-            pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
+        # Drain PIPE_FIX stores to GM before kernel exit and before reusing the L0/L1 ring.
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return partials
 
 
@@ -2728,9 +2727,8 @@ def _hc_pre_projection_aiv(
         pl.store(row_square, [split, real_row], squares)
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
-        if work + workers < row_blocks * PROJECTION_SPLITS:
-            # Drain V reads before MTE2 prefetches the next work item into the raw ring.
-            pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
+        # Drain PIPE_MTE3 stores to GM before kernel exit and before reusing the raw ring.
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return squares
 
 
