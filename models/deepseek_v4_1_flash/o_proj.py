@@ -35,8 +35,21 @@ O_LORA = M.o_lora_rank
 O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 O_PAD_ROWS = pl.dynamic("O_PAD_ROWS")
 O_SCALE_ROWS = pl.dynamic("O_SCALE_ROWS")
+
+# tiling
 WORKERS = 32
 PAD_ROWS = 256
+
+# Decode row tiles, one compiled kernel per tile: the row count a launch covers is its bucket.
+# Every schedule keeps only the live row prefix (`active` rows) inside its tile, so a bucket is a
+# schedule choice, not a correctness limit. `DEC_M128` runs the M128 pipeline up to 128 rows; a
+# 256-row tile above that runs either the compact-prefix tail schedule or, once the prefix nearly
+# fills it, the full-tile fused schedule (the two cross near 220 rows). Larger counts keep the
+# tail schedule, which is the only one that runs several 256-row passes.
+DEC_M128 = (32, 64, 128)
+DEC_PARTIAL = 224
+DEC_TILE = 256
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -133,11 +146,21 @@ def _m128_cube(
     wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
+    active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
+    FULL: pl.constexpr,
 ):
-    """M-row AIC schedule: two N128 Wv MADs and staged O-B."""
+    """M-row AIC schedule: two N128 Wv MADs and staged O-B.
+
+    Runs the live row prefix `min(ROWS, active)` inside the row tile, so one launch covers a
+    whole bucket of row counts instead of exactly ROWS. The schedule itself is row-count
+    independent: it unrolls over K, and the row tile only sizes each load and each MAD.
+    `FULL` marks a bucket the prefix fills exactly, which can store the whole tile and keep the
+    accumulator's final unit flag instead of replaying the row count through the store.
+    """
     worker = pl.tile.get_block_idx()
+    live = pl.min(ROWS, active)
     group = worker // 4
     for slot in pl.unroll(4):
         pl.system.set_intra_block(pl.cast(slot, pl.INT32), pipe=pl.PipeType.MTE1)
@@ -160,15 +183,27 @@ def _m128_cube(
             slot = tick_in_chunk
             k = tick * 256
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot, core_type=pl.KernelType.AIC)
-            a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(x, [0, group * 4096 + k], [ROWS, 256], target_memory=pl.Mem.Mat)
+            if FULL:
+                a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(x, [0, group * 4096 + k], [ROWS, 256], target_memory=pl.Mem.Mat)
+            else:
+                a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(x, [0, group * 4096 + k], [ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
+                pl.tile.set_validshape(a_in, ROWS, 256)
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
             if tick_in_chunk == 0:
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 4 + sf_stage, core_type=pl.KernelType.AIC)
+                if FULL:
+                    if sf_stage == 0:
+                        a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], target_memory=pl.Mem.Mat)
+                    else:
+                        a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], target_memory=pl.Mem.Mat)
+                else:
+                    if sf_stage == 0:
+                        a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], valid_shape=[16, live], target_memory=pl.Mem.Mat)
+                    else:
+                        a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], valid_shape=[16, live], target_memory=pl.Mem.Mat)
                 if sf_stage == 0:
-                    a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], target_memory=pl.Mem.Mat)
                     b_sf: pl.Tile[[16, 256], pl.INT16, pl.MemRef("m128_sfb0"), pl.Mem.Mat] = pl.load(scales, [group * 64 + k // 64, worker % 4 * 256], [16, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 else:
-                    a_sf: pl.Tile[[16, ROWS], pl.INT16, pl.MemRef("m128_sfa1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(xs, [group * 64 + k // 64, 0], [16, ROWS], target_memory=pl.Mem.Mat)
                     b_sf: pl.Tile[[16, 256], pl.INT16, pl.MemRef("m128_sfb1"), pl.Mem.Mat] = pl.load(scales, [group * 64 + k // 64, worker % 4 * 256], [16, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 pl.tile.set_validshape(a_sf, 16, ROWS)
                 pl.tile.set_validshape(b_sf, 16, 256)
@@ -407,8 +442,18 @@ def _m128_cube(
     ob_ls1: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("m128_ls", slots=2)[1], pl.Mem.LeftScale] = pl.tile.extract(next_sf2, 0, 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
     pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-    ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1, acc_phase=pl.AccPhase.Final)
-    y = pl.store(ob_acc, [0, worker * 160], y, st_phase=pl.STPhase.Final)
+    if FULL:
+        # The prefix is the whole tile, so the store can be one full-width final write.
+        ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1, acc_phase=pl.AccPhase.Final)
+        y = pl.store(ob_acc, [0, worker * 160], y, st_phase=pl.STPhase.Final)
+    else:
+        # Partial prefix: the last MAD runs the plain phase (there is no full-width final store to
+        # clear the unit flag), so drain the accumulator into the store on M -> FIX the way the
+        # other two schedules do, and let the store replay the live row count.
+        ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+        y = pl.store(pl.set_validshape(ob_acc, live, 160), [0, worker * 160], y)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
     pl.system.set_intra_block(pl.cast(4 + slot, pl.INT32), pipe=pl.PipeType.MTE1)
     pl.system.set_intra_block(pl.cast(20 + slot, pl.INT32), pipe=pl.PipeType.MTE1)
@@ -604,10 +649,12 @@ def _m128_group(
     wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
+    active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
+    FULL: pl.constexpr,
 ):
-    mid, ms, y = _m128_cube(x, xs, wvs, wos, mid, ms, y, ROWS)
+    mid, ms, y = _m128_cube(x, xs, wvs, wos, mid, ms, active, y, ROWS, FULL)
     mid, ms = _m128_vector(wv, wo, mid, ms, ROWS)
     return mid, ms, y
 
@@ -618,575 +665,18 @@ def _m128_pipeline(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
-    mid: pl.Tensor,
-    ms: pl.Tensor,
     wo: pl.Tensor,
     wos: pl.Tensor,
-    y: pl.Tensor,
-    deps: pl.Array[1, pl.TASK_ID],
-    dep_count: pl.constexpr,
-    ROWS: pl.constexpr,
-):
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection", deps=[deps[i] for i in range(dep_count)]) as ready:
-        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, y, ROWS)
-    return ready
-
-
-@pl.jit.incore(level=pl.Level.AIC)
-def _small_cube(
-    x: pl.Tensor,
-    xs: pl.Tensor,
-    wv: pl.Tensor,
-    wvs: pl.Tensor,
-    wo: pl.Tensor,
-    wos: pl.Tensor,
-    mid: pl.InOut[pl.Tensor],
-    ms: pl.InOut[pl.Tensor],
-    active: pl.Scalar[pl.INDEX],
-    y: pl.Out[pl.Tensor],
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
-    ROWS: pl.constexpr,
-    OB_ROWS: pl.constexpr,
-    STAGES: pl.constexpr,
-):
-    """Issue grouped Wv and O-B. FIX writes BF16 directly to the two vector lanes."""
-    worker = pl.tile.get_block_idx()
-    if run_wv:
-        weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
-        scales = pl.tensor.view(wvs, [512, 1024])
-        mailbox: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create(
-            [ROWS, 128], pl.BF16, target_memory=pl.Mem.Vec
-        )
-        for panelid in pl.unroll(1):
-            panel = worker
-            group = panel // 4
-            col = panel * 256
-            # ND int16 scale pairs land in L1 in the same byte order as MX_B_NN.
-            pairs: pl.Tile[[64, 256], pl.INT16, pl.MemRef("weight_pairs"), pl.Mem.Mat] = pl.load(
-                scales, [group * 64, panel % 4 * 256], [64, 256], target_memory=pl.Mem.Mat
-            )
-            pl.tile.set_validshape(pairs, 64, 256)
-            sb: pl.Tile[[128, 256], pl.FP8E8M0, pl.MemRef("weight_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([128, 256], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-            for rowid in pl.unroll(1):
-                row = 0
-                live = ROWS
-                # DeepInfer packs adjacent K32 exponents into one INT16.
-                # ND-to-NZ of [K/64, M] produces the MX-A scale bytes in L1.
-                xp: pl.Tile[[64, ROWS], pl.INT16, pl.MemRef("x_pairs"), pl.Mem.Mat] = pl.load(
-                    xs, [group * 64, row], [64, ROWS], valid_shape=[64, live], target_memory=pl.Mem.Mat
-                )
-                pl.tile.set_validshape(xp, 64, ROWS)
-                sa_read: pl.Tile[[ROWS, 128], pl.FP8E8M0, pl.MemRef("x_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                acc = pl.create_tile([ROWS, 256], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-                # Prefetch consecutive K=256 L1 tiles. Each feeds two alternating K=128
-                # L0 banks. Only signal reuse when another iteration owns the slot.
-                # Keep the hot Wv loop compact. The final K block always falls in the peeled tail.
-                for wave in pl.range(6):
-                    for idx in pl.unroll(3):
-                        tick = wave * 3 + idx
-                        if tick < 16:
-                            write = tick % STAGES
-                            if tick >= STAGES:
-                                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
-                            k = tick * 256
-                            a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[write], pl.Mem.Mat] = pl.load(x, [row, group * 4096 + k], [ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
-                            pl.tile.set_validshape(a_in, ROWS, 256)
-                            b_in: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[write], pl.Mem.Mat] = pl.load(weight, [col, k], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                            pl.tile.set_validshape(b_in, 256, 256)
-                            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, write, core_type=pl.KernelType.AIC)
-                        if tick >= STAGES:
-                            step = tick - STAGES
-                            read = step % STAGES
-                            ks = step * 8
-                            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                            a_read: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[read], pl.Mem.Mat] = pl.tile.create([ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                            b_read: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[read], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                            bt = pl.tile.transpose_view(b_read)
-                            bank = 0
-                            if step * 2 + 0 >= 2:
-                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            left: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left0"), pl.Mem.Left] = pl.tile.extract(a_read, 0, 0 * 128, [ROWS, 128], target_memory=pl.Mem.Left)
-                            right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(bt, 0 * 128, 0, [128, 256], target_memory=pl.Mem.Right)
-                            ls: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls0"), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, step * 8 + 0 * 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            rs: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 0 * 4, 0, [4, 256], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            if step * 2 + 0 == 0:
-                                if ROWS == 192:
-                                    acc = pl.matmul_mx(left, ls, right, rs)
-                                else:
-                                    acc = pl.matmul_mx(left, ls, right, rs, acc_phase=pl.AccPhase.Partial)
-                            else:
-                                if ROWS == 192:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs)
-                                else:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs, acc_phase=pl.AccPhase.Partial)
-                            if step * 2 + 0 + 2 < 32:
-                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            bank = 1
-                            if step * 2 + 1 >= 2:
-                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            left: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left1"), pl.Mem.Left] = pl.tile.extract(a_read, 0, 1 * 128, [ROWS, 128], target_memory=pl.Mem.Left)
-                            right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(bt, 1 * 128, 0, [128, 256], target_memory=pl.Mem.Right)
-                            ls: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls1"), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, step * 8 + 1 * 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            rs: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 1 * 4, 0, [4, 256], target_memory=pl.Mem.RightScale)
-                            if step + STAGES < 16:
-                                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            if step * 2 + 1 == 0:
-                                if ROWS == 192:
-                                    acc = pl.matmul_mx(left, ls, right, rs)
-                                else:
-                                    acc = pl.matmul_mx(left, ls, right, rs, acc_phase=pl.AccPhase.Partial)
-                            else:
-                                if ROWS == 192:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs)
-                                else:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs, acc_phase=pl.AccPhase.Partial)
-                            if step * 2 + 1 + 2 < 32:
-                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            if step >= 16 - STAGES:
-                                if row + ROWS >= active:
-                                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 6, core_type=pl.KernelType.AIC)
-                                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 6, core_type=pl.KernelType.AIC)
-                                    start = (panel + read) % 32 * 256
-                                    ob_start: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[read], pl.Mem.Mat] = pl.load(wo, [panel * 160, start], [160, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                                    pl.tile.set_validshape(ob_start, 160, 256)
-                for tick in pl.unroll(18, 16 + STAGES):
-                    if tick < 16:
-                        write = tick % STAGES
-                        if tick >= STAGES:
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
-                        k = tick * 256
-                        a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[write], pl.Mem.Mat] = pl.load(x, [row, group * 4096 + k], [ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
-                        pl.tile.set_validshape(a_in, ROWS, 256)
-                        b_in: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[write], pl.Mem.Mat] = pl.load(weight, [col, k], [256, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                        pl.tile.set_validshape(b_in, 256, 256)
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, write, core_type=pl.KernelType.AIC)
-                    if tick >= STAGES:
-                        step = tick - STAGES
-                        read = step % STAGES
-                        ks = step * 8
-                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                        a_read: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[read], pl.Mem.Mat] = pl.tile.create([ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                        b_read: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[read], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                        bt = pl.tile.transpose_view(b_read)
-                        if step == 15:
-                            acc0 = pl.tile.slice(acc, [ROWS, 128], [0, 0])
-                            acc1 = pl.tile.slice(acc, [ROWS, 128], [0, 128])
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            left0: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left0"), pl.Mem.Left] = pl.tile.extract(a_read, 0, 0, [ROWS, 128], target_memory=pl.Mem.Left)
-                            tail_right: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(bt, 0, 0, [128, 128], target_memory=pl.Mem.Right)
-                            ls0: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls0"), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, step * 8 + 0, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            tail_rs: pl.Tile[[4, 128], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 0, 0, [4, 128], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            if ROWS == 192:
-                                acc0 = pl.matmul_mx_acc(acc0, left0, ls0, tail_right, tail_rs)
-                            else:
-                                acc0 = pl.matmul_mx_acc(acc0, left0, ls0, tail_right, tail_rs, acc_phase=pl.AccPhase.Partial)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            left1: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left1"), pl.Mem.Left] = pl.tile.extract(a_read, 0, 128, [ROWS, 128], target_memory=pl.Mem.Left)
-                            tail_right: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(bt, 128, 0, [128, 128], target_memory=pl.Mem.Right)
-                            ls1: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls1"), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, step * 8 + 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            tail_rs: pl.Tile[[4, 128], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 4, 0, [4, 128], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            if ROWS == 192:
-                                acc0 = pl.matmul_mx_acc(acc0, left1, ls1, tail_right, tail_rs)
-                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                                piece00 = pl.tile.slice(acc0, [ROWS // 2, 128], [0 * (ROWS // 2), 0])
-                                dst00 = pl.tile.slice(mailbox, [ROWS // 2, 128], [0 * (ROWS // 2), 0])
-                                pl.tpush_to_aiv(piece00, split=0, dst=dst00, aiv_subblockid=0)
-                                pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                                piece01 = pl.tile.slice(acc0, [ROWS // 2, 128], [1 * (ROWS // 2), 0])
-                                dst01 = pl.tile.slice(mailbox, [ROWS // 2, 128], [0 * (ROWS // 2), 0])
-                                pl.tpush_to_aiv(piece01, split=0, dst=dst01, aiv_subblockid=1)
-                                pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                            else:
-                                acc0 = pl.matmul_mx_acc(acc0, left1, ls1, tail_right, tail_rs, acc_phase=pl.AccPhase.Final)
-                                pl.tpush_to_aiv(acc0, split=0, dst=mailbox, aiv_subblockid=0, st_phase=pl.STPhase.Final)
-                                pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            tail_right: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(bt, 0, 128, [128, 128], target_memory=pl.Mem.Right)
-                            tail_rs: pl.Tile[[4, 128], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 0, 128, [4, 128], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            if ROWS == 192:
-                                acc1 = pl.matmul_mx_acc(acc1, left0, ls0, tail_right, tail_rs)
-                            else:
-                                acc1 = pl.matmul_mx_acc(acc1, left0, ls0, tail_right, tail_rs, acc_phase=pl.AccPhase.Partial)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            tail_right: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(bt, 128, 128, [128, 128], target_memory=pl.Mem.Right)
-                            tail_rs: pl.Tile[[4, 128], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 4, 128, [4, 128], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            if ROWS == 192:
-                                acc1 = pl.matmul_mx_acc(acc1, left1, ls1, tail_right, tail_rs)
-                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 1, core_type=pl.KernelType.AIC)
-                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 1, core_type=pl.KernelType.AIC)
-                                piece10 = pl.tile.slice(acc1, [ROWS // 2, 128], [0 * (ROWS // 2), 0])
-                                dst10 = pl.tile.slice(mailbox, [ROWS // 2, 128], [1 * (ROWS // 2), 0])
-                                pl.tpush_to_aiv(piece10, split=0, dst=dst10, aiv_subblockid=0)
-                                pl.system.set_intra_block(3, pipe=pl.PipeType.FIX)
-                                piece11 = pl.tile.slice(acc1, [ROWS // 2, 128], [1 * (ROWS // 2), 0])
-                                dst11 = pl.tile.slice(mailbox, [ROWS // 2, 128], [1 * (ROWS // 2), 0])
-                                pl.tpush_to_aiv(piece11, split=0, dst=dst11, aiv_subblockid=1)
-                                pl.system.set_intra_block(19, pipe=pl.PipeType.FIX)
-                            else:
-                                acc1 = pl.matmul_mx_acc(acc1, left1, ls1, tail_right, tail_rs, acc_phase=pl.AccPhase.Final)
-                                pl.tpush_to_aiv(acc1, split=0, dst=mailbox, aiv_subblockid=1, st_phase=pl.STPhase.Final)
-                                pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                        else:
-                            bank = 0
-                            if step * 2 + 0 >= 2:
-                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            left: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left0"), pl.Mem.Left] = pl.tile.extract(a_read, 0, 0 * 128, [ROWS, 128], target_memory=pl.Mem.Left)
-                            right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(bt, 0 * 128, 0, [128, 256], target_memory=pl.Mem.Right)
-                            ls: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls0"), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, step * 8 + 0 * 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            rs: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 0 * 4, 0, [4, 256], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            if step * 2 + 0 == 0:
-                                if ROWS == 192:
-                                    acc = pl.matmul_mx(left, ls, right, rs)
-                                else:
-                                    acc = pl.matmul_mx(left, ls, right, rs, acc_phase=pl.AccPhase.Partial)
-                            else:
-                                if ROWS == 192:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs)
-                                else:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs, acc_phase=pl.AccPhase.Partial)
-                            if step * 2 + 0 + 2 < 32:
-                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            bank = 1
-                            if step * 2 + 1 >= 2:
-                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            left: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left1"), pl.Mem.Left] = pl.tile.extract(a_read, 0, 1 * 128, [ROWS, 128], target_memory=pl.Mem.Left)
-                            right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(bt, 1 * 128, 0, [128, 256], target_memory=pl.Mem.Right)
-                            ls: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls1"), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, step * 8 + 1 * 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            rs: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 1 * 4, 0, [4, 256], target_memory=pl.Mem.RightScale)
-                            if step + STAGES < 16:
-                                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            if step * 2 + 1 == 0:
-                                if ROWS == 192:
-                                    acc = pl.matmul_mx(left, ls, right, rs)
-                                else:
-                                    acc = pl.matmul_mx(left, ls, right, rs, acc_phase=pl.AccPhase.Partial)
-                            else:
-                                if ROWS == 192:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs)
-                                else:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs, acc_phase=pl.AccPhase.Partial)
-                            if step * 2 + 1 + 2 < 32:
-                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                        if step >= 16 - STAGES:
-                            if row + ROWS >= active:
-                                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 6, core_type=pl.KernelType.AIC)
-                                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 6, core_type=pl.KernelType.AIC)
-                                start = (panel + read) % 32 * 256
-                                ob_start: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[read], pl.Mem.Mat] = pl.load(wo, [panel * 160, start], [160, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                                pl.tile.set_validshape(ob_start, 160, 256)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
-
-    if fused or not run_wv:
-        for panelid in pl.unroll(1):
-            panel = worker
-            col = panel * 160
-            # Alias the loaded int16 ob_pairs as a logical E8M0 scale tile in the same L1 slot.
-            ob_pairs: pl.Tile[[128, 160], pl.INT16, pl.MemRef("weight_pairs"), pl.Mem.Mat] = pl.load(
-                wos, [0, col], [128, 160], target_memory=pl.Mem.Mat
-            )
-            pl.tile.set_validshape(ob_pairs, 128, 160)
-            if fused:
-                pl.system.wait_intra_block(8, pipe=pl.PipeType.MTE2)
-                pl.system.wait_intra_block(24, pipe=pl.PipeType.MTE2)
-            ob_sb: pl.Tile[[256, 160], pl.FP8E8M0, pl.MemRef("weight_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([256, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-            for rowid in pl.unroll(1):
-                row = 0
-                band = pl.tensor.view(ms, [OB_ROWS // 16, 4096], offsets=[row // 16, 0])
-                obs = pl.tensor.view(band, [OB_ROWS, 256], layout=pl.MX_A_ZZ)
-                live = OB_ROWS
-                # The local quantized panel is ready before the other clusters rendezvous.
-                early_a: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[0], pl.Mem.Mat] = pl.load(mid, [row, panel * 256], [OB_ROWS, 256], target_memory=pl.Mem.Mat)
-                pl.tile.set_validshape(early_a, OB_ROWS, 256)
-                # The local K block can start before other clusters publish their output.
-                local_scale: pl.Tile[[OB_ROWS, 32], pl.FP8E8M0, pl.MemRef("first_scales", slots=STAGES)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, panel * 8], [OB_ROWS, 32], valid_shape=[OB_ROWS, 8], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
-                pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
-                local_b: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[0], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                local_bt = pl.tile.transpose_view(local_b)
-                first_ob_right0: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(local_bt, 0 * 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                first_ob_rs0: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, panel * 8 + 0 * 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                first_ob_left0: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left0"), pl.Mem.Left] = pl.tile.extract(early_a, 0, 0 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                first_ob_ls0: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls0"), pl.Mem.LeftScale] = pl.tile.extract(local_scale, 0, 0 + 0 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx(first_ob_left0, first_ob_ls0, first_ob_right0, first_ob_rs0, acc_phase=pl.AccPhase.Partial)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                first_ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(local_bt, 1 * 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                first_ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, panel * 8 + 1 * 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                first_ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left1"), pl.Mem.Left] = pl.tile.extract(early_a, 0, 1 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                first_ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls1"), pl.Mem.LeftScale] = pl.tile.extract(local_scale, 0, 0 + 1 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, first_ob_left1, first_ob_ls1, first_ob_right1, first_ob_rs1, acc_phase=pl.AccPhase.Partial)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                # Each K panel owns eight scale bytes per row. Reuse its L1 slot only
-                # after both L0 loads have consumed the previous panel.
-                for step in pl.unroll(1, 31):
-                    if step >= STAGES:
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, step % STAGES, core_type=pl.KernelType.AIC)
-                    panel_a: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[step % STAGES], pl.Mem.Mat] = pl.load(mid, [row, (panel + step) % 32 * 256], [OB_ROWS, 256], target_memory=pl.Mem.Mat)
-                    pl.tile.set_validshape(panel_a, OB_ROWS, 256)
-                    panel_sf: pl.Tile[[OB_ROWS, 32], pl.FP8E8M0, pl.MemRef("first_scales", slots=STAGES)[step % STAGES], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, (panel + step) % 32 * 8], [OB_ROWS, 32], valid_shape=[OB_ROWS, 8], target_memory=pl.Mem.Mat)
-                    if step >= STAGES:
-                        prime_b: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[step % STAGES], pl.Mem.Mat] = pl.load(wo, [col, (panel + step) % 32 * 256], [160, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                        pl.tile.set_validshape(prime_b, 160, 256)
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, step % STAGES, core_type=pl.KernelType.AIC)
-                    read = step % STAGES
-                    if fused:
-                        ks = (panel * 8 + step * 8) % 256
-                    else:
-                        ks = step * 8
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                    prime_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    prime_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[read], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    prime_bt = pl.tile.transpose_view(prime_b_read)
-                    bank = 0
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                    prime_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(prime_bt, 0 * 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                    prime_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0 * 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                    prime_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left0"), pl.Mem.Left] = pl.tile.extract(prime_a_read, 0, 0 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                    prime_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls0"), pl.Mem.LeftScale] = pl.tile.extract(panel_sf, 0, 0 + 0 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                    ob_acc = pl.matmul_mx_acc(ob_acc, prime_left, prime_ls, prime_right, prime_rs, acc_phase=pl.AccPhase.Partial)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                    bank = 1
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                    prime_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(prime_bt, 1 * 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                    prime_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 1 * 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                    prime_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left1"), pl.Mem.Left] = pl.tile.extract(prime_a_read, 0, 1 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                    prime_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls1"), pl.Mem.LeftScale] = pl.tile.extract(panel_sf, 0, 0 + 1 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                    if step + STAGES < 32:
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                    ob_acc = pl.matmul_mx_acc(ob_acc, prime_left, prime_ls, prime_right, prime_rs, acc_phase=pl.AccPhase.Partial)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                step = 31
-                read = step % STAGES
-                if fused:
-                    ks = (panel * 8 + step * 8) % 256
-                else:
-                    ks = step * 8
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
-                ob_sa_read: pl.Tile[[OB_ROWS, 32], pl.FP8E8M0, pl.MemRef("first_scales", slots=STAGES)[read], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, (panel + step) % 32 * 8], [OB_ROWS, 32], valid_shape=[OB_ROWS, 8], target_memory=pl.Mem.Mat)
-                last_a: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[read], pl.Mem.Mat] = pl.load(mid, [row, (panel + step) % 32 * 256], [OB_ROWS, 256], target_memory=pl.Mem.Mat)
-                pl.tile.set_validshape(last_a, OB_ROWS, 256)
-                last_b: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[read], pl.Mem.Mat] = pl.load(wo, [col, (panel + step) % 32 * 256], [160, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.tile.set_validshape(last_b, 160, 256)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=STAGES)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=STAGES)[read], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                ob_bt = pl.tile.transpose_view(ob_b_read)
-                frag0 = pl.tile.slice(ob_acc, [OB_ROWS, 96], [0, 0])
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_right0: pl.Tile[[128, 96], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt, 0 * 128, 0, [128, 96], target_memory=pl.Mem.Right)
-                ob_rs0: pl.Tile[[4, 96], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0 * 4, 0, [4, 96], target_memory=pl.Mem.RightScale)
-                ob_left0: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left0"), pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, 0 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_ls0: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls0"), pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, 0 + 0 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                frag0 = pl.matmul_mx_acc(frag0, ob_left0, ob_ls0, ob_right0, ob_rs0, acc_phase=pl.AccPhase.Partial)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                ob_right1: pl.Tile[[128, 96], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt, 1 * 128, 0, [128, 96], target_memory=pl.Mem.Right)
-                ob_rs1: pl.Tile[[4, 96], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 1 * 4, 0, [4, 96], target_memory=pl.Mem.RightScale)
-                ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("wv_left1"), pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, 1 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("wv_ls1"), pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, 0 + 1 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                frag0 = pl.matmul_mx_acc(frag0, ob_left1, ob_ls1, ob_right1, ob_rs1, acc_phase=pl.AccPhase.Final)
-                y = pl.store(frag0, [row, col + 0], y, st_phase=pl.STPhase.Final)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                frag1 = pl.tile.slice(ob_acc, [OB_ROWS, 64], [0, 96])
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_right0: pl.Tile[[128, 64], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt, 0 * 128, 96, [128, 64], target_memory=pl.Mem.Right)
-                ob_rs0: pl.Tile[[4, 64], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0 * 4, 96, [4, 64], target_memory=pl.Mem.RightScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                frag1 = pl.matmul_mx_acc(frag1, ob_left0, ob_ls0, ob_right0, ob_rs0, acc_phase=pl.AccPhase.Partial)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                ob_right1: pl.Tile[[128, 64], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt, 1 * 128, 96, [128, 64], target_memory=pl.Mem.Right)
-                ob_rs1: pl.Tile[[4, 64], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 1 * 4, 96, [4, 64], target_memory=pl.Mem.RightScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                frag1 = pl.matmul_mx_acc(frag1, ob_left1, ob_ls1, ob_right1, ob_rs1, acc_phase=pl.AccPhase.Final)
-                y = pl.store(frag1, [row, col + 96], y, st_phase=pl.STPhase.Final)
-        # The two vector lanes retire only after their cube has published O-B.
-        pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
-        pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
-    return mid, ms, y
-
-
-@pl.jit.incore(level=pl.Level.AIV)
-def _small_vector(
-    mid: pl.InOut[pl.Tensor],
-    ms: pl.InOut[pl.Tensor],
-    active: pl.Scalar[pl.INDEX],
-    fused: pl.constexpr,
-    ROWS: pl.constexpr,
-):
-    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
-    worker = pl.tile.get_block_idx()
-    lane = pl.tile.get_subblock_idx()
-    # FIX addresses peer UB directly. Keep every vector buffer inside
-    # one allocation so the mailbox starts at the same base on both cores.
-    # Split M across both lanes for each N half only in the 192-row kernel.
-    if ROWS == 192:
-        pool_half = pl.tile.create([1, ROWS * 198], pl.BF16, target_memory=pl.Mem.Vec)
-        raw_q_half = pl.tile.slice(pool_half, [1, ROWS * 32], [0, ROWS * 128])
-        raw_s_half = pl.tile.slice(pool_half, [1, ROWS], [0, ROWS * 192])
-        raw_c_half = pl.tile.slice(pool_half, [1, ROWS * 2], [0, ROWS * 194])
-        quant_half = pl.tile.reinterpret_view(raw_q_half, pl.INT8, shape=[ROWS * 64])
-        pairs_half = pl.tile.reinterpret_view(raw_s_half, pl.UINT16, shape=[ROWS])
-        codes_tmp_half = pl.tile.reinterpret_view(raw_c_half, pl.UINT16, shape=[ROWS * 2])
-        for panelid in pl.unroll(1):
-            panel = worker
-            for part in pl.unroll(2):
-                row = lane * (ROWS // 2)
-                live = ROWS // 2
-                mailbox_half = pl.tile.reshape(pl.tile.slice(pool_half, [1, ROWS * 64], [0, part * ROWS * 64]), [ROWS // 2, 128])
-                pl.system.wait_intra_block(pl.cast(1 + part * 2, pl.INT32), pipe=pl.PipeType.V)
-                pl.tile.mark_remote_written(mailbox_half)
-                q_half, codes_half = _quant_panel(ROWS // 2, mailbox_half, live, quant_half, pairs_half, codes_tmp_half, False, True, 4)
-                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-                mid = pl.store(q_half, [row, panel * 256 + part * 128], mid)
-                ms = pl.store(codes_half, [row // 16, panel * 128 + part * 64], ms)
-                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-    else:
-        pool = pl.tile.create([1, ROWS * 198], pl.BF16, target_memory=pl.Mem.Vec)
-        mailbox = pl.tile.reshape(pl.tile.slice(pool, [1, ROWS * 128], [0, 0]), [ROWS, 128])
-        raw_q = pl.tile.slice(pool, [1, ROWS * 64], [0, ROWS * 128])
-        raw_s = pl.tile.slice(pool, [1, ROWS * 2], [0, ROWS * 192])
-        raw_c = pl.tile.slice(pool, [1, ROWS * 4], [0, ROWS * 194])
-        quant = pl.tile.reinterpret_view(raw_q, pl.INT8, shape=[ROWS * 128])
-        pairs = pl.tile.reinterpret_view(raw_s, pl.UINT16, shape=[ROWS * 2])
-        codes_tmp = pl.tile.reinterpret_view(raw_c, pl.UINT16, shape=[ROWS * 4])
-        for panelid in pl.unroll(1):
-            panel = worker
-            for rowid in pl.unroll(1):
-                row = 0
-                live = ROWS
-                pl.system.wait_intra_block(1, pipe=pl.PipeType.V)
-                pl.tile.mark_remote_written(mailbox)
-                q, codes = _quant_panel(ROWS, mailbox, live, quant, pairs, codes_tmp, False, True, 4)
-                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-                mid = pl.store(q, [row, panel * 256 + lane * 128], mid)
-                ms = pl.store(codes, [row // 16, panel * 128 + lane * 64], ms)
-                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-    if fused:
-        pl.system.set_intra_block(8, pipe=pl.PipeType.MTE3)
-        pl.system.syncall(core_type=pl.KernelType.AIV)
-        pl.system.set_intra_block(10, pipe=pl.PipeType.MTE3)
-    if fused:
-        pl.system.wait_intra_block(12, pipe=pl.PipeType.V)
-    return mid, ms
-
-
-@pl.jit.incore(level=pl.Level.CORE_GROUP)
-def _small_group(
-    x: pl.Tensor,
-    xs: pl.Tensor,
-    wv: pl.Tensor,
-    wvs: pl.Tensor,
-    wo: pl.Tensor,
-    wos: pl.Tensor,
-    mid: pl.InOut[pl.Tensor],
-    ms: pl.InOut[pl.Tensor],
-    active: pl.Scalar[pl.INDEX],
-    y: pl.Out[pl.Tensor],
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
-    ROWS: pl.constexpr,
-    OB_ROWS: pl.constexpr,
-    STAGES: pl.constexpr,
-):
-    mid, ms, y = _small_cube(
-        x, xs,
-        wv, wvs, wo, wos,
-        mid, ms,
-        active,
-        y,
-        fused, run_wv, ROWS, OB_ROWS, STAGES,
-    )
-    mid, ms = _small_vector(mid, ms, active, fused, ROWS)
-    return mid, ms, y
-
-
-@pl.jit.inline(auto_scope=False)
-def _small_pipeline(
-    x: pl.Tensor,
-    xs: pl.Tensor,
-    wv: pl.Tensor,
-    wvs: pl.Tensor,
     mid: pl.Tensor,
     ms: pl.Tensor,
     active: pl.Scalar[pl.INDEX],
-    wo: pl.Tensor,
-    wos: pl.Tensor,
     y: pl.Tensor,
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
-    deps: pl.Array[1, pl.TASK_ID],
-    dep_count: pl.constexpr,
     ROWS: pl.constexpr,
-    OB_ROWS: pl.constexpr,
-    STAGES: pl.constexpr,
+    FULL: pl.constexpr,
 ):
-    """Requantize grouped Wv panels and optionally consume them in the same mixed launch."""
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
-                 deps=[deps[i] for i in range(dep_count)]) as ready:
-        if run_wv:
-            mid, ms, y = _small_group(
-                x, xs,
-                wv, wvs, wo, wos,
-                mid, ms,
-                active,
-                y,
-                fused, run_wv, ROWS, OB_ROWS, STAGES,
-            )
-        else:
-            mid, ms, y = _small_cube(
-                x, xs,
-                wv, wvs, wo, wos,
-                mid, ms,
-                active,
-                y,
-                fused, run_wv, ROWS, OB_ROWS, STAGES,
-            )
+    """M128 schedule over a live row prefix of at most ROWS rows."""
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection") as ready:
+        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS, FULL)
     return ready
 
 
@@ -1202,8 +692,6 @@ def _fused256_cube(
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
@@ -1211,464 +699,463 @@ def _fused256_cube(
     worker = pl.tile.get_block_idx()
     pl.system.set_intra_block(0, pipe=pl.PipeType.MTE1)
     pl.system.set_intra_block(16, pipe=pl.PipeType.MTE1)
-    if run_wv:
-        weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
-        scales = pl.tensor.view(wvs, [512, 1024])
-        peer_pool: pl.Tile[[ROWS + 0, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create(
-            [ROWS + 0, 128], pl.BF16, target_memory=pl.Mem.Vec
-        )
-        mailbox = pl.tile.slice(peer_pool, [ROWS, 128], [0, 0])
-        for panelid in pl.unroll(1):
-            panel = worker
-            group = panel // 4
-            col = panel * 256
-            # Every MX scale pair of this panel stays in L1 for the whole K loop: the
-            # ND int16 pairs land in the byte order the scale extracts read (MX-A / MX-B).
-            xp: pl.Tile[[64, 256], pl.INT16, pl.MemRef("x_pairs"), pl.Mem.Mat] = pl.load(xs, [group * 64, 0], [64, 256], target_memory=pl.Mem.Mat)
-            pl.tile.set_validshape(xp, 64, 256)
-            wp: pl.Tile[[64, 256], pl.INT16, pl.MemRef("w_pairs"), pl.Mem.Mat] = pl.load(scales, [group * 64, panel % 4 * 256], [64, 256], target_memory=pl.Mem.Mat)
-            pl.tile.set_validshape(wp, 64, 256)
-            for rowid in pl.unroll(1):
-                row = 0
-                live = ROWS
-                # One device-side loop, software pipelined three ticks deep: the loads of tick
-                # `tick` are issued at its top, tick `tick - 3` is consumed at its bottom.
-                acc = pl.create_tile([ROWS, 256], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-                for tick in pl.range(19):
-                    if tick < 16:
-                        write = tick % 3
-                        if tick >= 3:
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
-                        ra0: pl.Tile[[256,256],pl.FP8E4M3FN,pl.MemRef("l1a", slots=6)[write],pl.Mem.Mat] = pl.load(x,[0,group*4096+tick*256],[256,256],target_memory=pl.Mem.Mat)
-                        if tick > 0:
-                            rb_in: pl.Tile[[256,256],pl.FP8E4M3FN,pl.MemRef("l1a", slots=6)[3 + write],pl.Mem.Mat] = pl.load(weight,[col,tick*256],[256,256],target_memory=pl.Mem.Mat,cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                            pl.tile.set_validshape(rb_in,256,256)
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, write, core_type=pl.KernelType.AIC)
+    weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
+    scales = pl.tensor.view(wvs, [512, 1024])
+    peer_pool: pl.Tile[[ROWS + 0, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create(
+        [ROWS + 0, 128], pl.BF16, target_memory=pl.Mem.Vec
+    )
+    mailbox = pl.tile.slice(peer_pool, [ROWS, 128], [0, 0])
+    for panelid in pl.unroll(1):
+        panel = worker
+        group = panel // 4
+        col = panel * 256
+        # Every MX scale pair of this panel stays in L1 for the whole K loop: the
+        # ND int16 pairs land in the byte order the scale extracts read (MX-A / MX-B).
+        xp: pl.Tile[[64, 256], pl.INT16, pl.MemRef("x_pairs"), pl.Mem.Mat] = pl.load(xs, [group * 64, 0], [64, 256], target_memory=pl.Mem.Mat)
+        pl.tile.set_validshape(xp, 64, 256)
+        wp: pl.Tile[[64, 256], pl.INT16, pl.MemRef("w_pairs"), pl.Mem.Mat] = pl.load(scales, [group * 64, panel % 4 * 256], [64, 256], target_memory=pl.Mem.Mat)
+        pl.tile.set_validshape(wp, 64, 256)
+        for rowid in pl.unroll(1):
+            row = 0
+            live = pl.min(ROWS, active)
+            # One device-side loop, software pipelined three ticks deep: the loads of tick
+            # `tick` are issued at its top, tick `tick - 3` is consumed at its bottom.
+            acc = pl.create_tile([ROWS, 256], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            for tick in pl.range(19):
+                if tick < 16:
+                    write = tick % 3
                     if tick >= 3:
-                        step = tick - 3
-                        read = step % 3
-                        ks = step * 8
-                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                        ra_read: pl.Tile[[256,256],pl.FP8E4M3FN,pl.MemRef("l1a", slots=6)[read],pl.Mem.Mat] = pl.tile.create([256,256],pl.FP8E4M3FN,target_memory=pl.Mem.Mat)
-                        rb: pl.Tile[[256,256],pl.FP8E4M3FN,pl.MemRef("l1a", slots=6)[3 + read],pl.Mem.Mat] = pl.tile.create([256,256],pl.FP8E4M3FN,target_memory=pl.Mem.Mat)
-                        bt0 = pl.tile.transpose_view(rb)
-                        sa_read: pl.Tile[[ROWS, 128], pl.FP8E8M0, pl.MemRef("x_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                        sb: pl.Tile[[128, 256], pl.FP8E8M0, pl.MemRef("w_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([128, 256], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                        if step > 0:
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                        left0: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ra_read, 0, 0, [ROWS, 128], target_memory=pl.Mem.Left)
-                        ls0: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, ks, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                        if step == 0:
-                            # the first weight tile was staged into L1 by the vector lanes
-                            pl.system.wait_intra_block(0, pipe=pl.PipeType.MTE1)
-                            pl.system.wait_intra_block(16, pipe=pl.PipeType.MTE1)
-                        tail_right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(bt0, 0, 0, [128, 256], target_memory=pl.Mem.Right)
-                        tail_rs: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(sb, ks, 0, [4, 256], target_memory=pl.Mem.RightScale)
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                        if step > 0:
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                        left1: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ra_read, 0, 128, [ROWS, 128], target_memory=pl.Mem.Left)
-                        if step == 0:
-                            pl.system.wait_intra_block(1, pipe=pl.PipeType.MTE1)
-                            pl.system.wait_intra_block(17, pipe=pl.PipeType.MTE1)
-                        tail_right1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(bt0, 128, 0, [128, 256], target_memory=pl.Mem.Right)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                        if step == 0:
-                            acc = pl.matmul_mx(left0, ls0, tail_right, tail_rs)
-                        else:
-                            acc = pl.matmul_mx_acc(acc, left0, ls0, tail_right, tail_rs)
-                        if step < 15:
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                        ls1: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, ks + 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                        tail_rs1: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 4, 0, [4, 256], target_memory=pl.Mem.RightScale)
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                        if step < 13:
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                        acc = pl.matmul_mx_acc(acc, left1, ls1, tail_right1, tail_rs1)
-                        if step < 15:
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                        if step == 15:
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                            mail0 = pl.tile.slice(mailbox, [128, 128], [0, 0])
-                            top0 = pl.tile.slice(acc, [128, 128], [0, 0])
-                            pl.tpush_to_aiv(top0, split=0, dst=mail0, aiv_subblockid=0)
-                            pl.system.set_intra_block(6, pipe=pl.PipeType.FIX)
-                            bottom0 = pl.tile.slice(acc, [128, 128], [128, 0])
-                            pl.tpush_to_aiv(bottom0, split=0, dst=mail0, aiv_subblockid=1)
-                            pl.system.set_intra_block(22, pipe=pl.PipeType.FIX)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 1, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 1, core_type=pl.KernelType.AIC)
-                            mail1 = pl.tile.slice(mailbox, [128, 128], [128, 0])
-                            top1 = pl.tile.slice(acc, [128, 128], [0, 128])
-                            pl.tpush_to_aiv(top1, split=0, dst=mail1, aiv_subblockid=0)
-                            pl.system.set_intra_block(7, pipe=pl.PipeType.FIX)
-                            bottom1 = pl.tile.slice(acc, [128, 128], [128, 128])
-                            pl.tpush_to_aiv(bottom1, split=0, dst=mail1, aiv_subblockid=1)
-                            pl.system.set_intra_block(23, pipe=pl.PipeType.FIX)
-                # O-B weight scales for the whole O-B loop; the vector lanes start their O-B
-                # staging on #8 / #24, the O-B head waits for the load.
-                pl.system.set_intra_block(8, pipe=pl.PipeType.MTE2)
-                pl.system.set_intra_block(24, pipe=pl.PipeType.MTE2)
-                ob_pairs: pl.Tile[[128, 160], pl.INT16, pl.MemRef("ob_scales"), pl.Mem.Mat] = pl.load(wos, [0, worker * 160], [128, 160], target_memory=pl.Mem.Mat)
-                pl.tile.set_validshape(ob_pairs, 128, 160)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 6, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
+                    ra0: pl.Tile[[256,256],pl.FP8E4M3FN,pl.MemRef("l1a", slots=6)[write],pl.Mem.Mat] = pl.load(x,[0,group*4096+tick*256],[256,256],valid_shape=[live,256],target_memory=pl.Mem.Mat)
+                    pl.tile.set_validshape(ra0, 256, 256)
+                    if tick > 0:
+                        rb_in: pl.Tile[[256,256],pl.FP8E4M3FN,pl.MemRef("l1a", slots=6)[3 + write],pl.Mem.Mat] = pl.load(weight,[col,tick*256],[256,256],target_memory=pl.Mem.Mat,cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                        pl.tile.set_validshape(rb_in,256,256)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, write, core_type=pl.KernelType.AIC)
+                if tick >= 3:
+                    step = tick - 3
+                    read = step % 3
+                    ks = step * 8
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
+                    ra_read: pl.Tile[[256,256],pl.FP8E4M3FN,pl.MemRef("l1a", slots=6)[read],pl.Mem.Mat] = pl.tile.create([256,256],pl.FP8E4M3FN,target_memory=pl.Mem.Mat)
+                    rb: pl.Tile[[256,256],pl.FP8E4M3FN,pl.MemRef("l1a", slots=6)[3 + read],pl.Mem.Mat] = pl.tile.create([256,256],pl.FP8E4M3FN,target_memory=pl.Mem.Mat)
+                    bt0 = pl.tile.transpose_view(rb)
+                    sa_read: pl.Tile[[ROWS, 128], pl.FP8E8M0, pl.MemRef("x_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                    sb: pl.Tile[[128, 256], pl.FP8E8M0, pl.MemRef("w_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([128, 256], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                    if step > 0:
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+                    left0: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ra_read, 0, 0, [ROWS, 128], target_memory=pl.Mem.Left)
+                    ls0: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, ks, [ROWS, 4], target_memory=pl.Mem.LeftScale)
+                    if step == 0:
+                        # the first weight tile was staged into L1 by the vector lanes
+                        pl.system.wait_intra_block(0, pipe=pl.PipeType.MTE1)
+                        pl.system.wait_intra_block(16, pipe=pl.PipeType.MTE1)
+                    tail_right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(bt0, 0, 0, [128, 256], target_memory=pl.Mem.Right)
+                    tail_rs: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(sb, ks, 0, [4, 256], target_memory=pl.Mem.RightScale)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                    if step > 0:
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+                    left1: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ra_read, 0, 128, [ROWS, 128], target_memory=pl.Mem.Left)
+                    if step == 0:
+                        pl.system.wait_intra_block(1, pipe=pl.PipeType.MTE1)
+                        pl.system.wait_intra_block(17, pipe=pl.PipeType.MTE1)
+                    tail_right1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(bt0, 128, 0, [128, 256], target_memory=pl.Mem.Right)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                    if step == 0:
+                        acc = pl.matmul_mx(left0, ls0, tail_right, tail_rs)
+                    else:
+                        acc = pl.matmul_mx_acc(acc, left0, ls0, tail_right, tail_rs)
+                    if step < 15:
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+                    ls1: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, ks + 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
+                    tail_rs1: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(sb, ks + 4, 0, [4, 256], target_memory=pl.Mem.RightScale)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+                    if step < 13:
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+                    acc = pl.matmul_mx_acc(acc, left1, ls1, tail_right1, tail_rs1)
+                    if step < 15:
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+                    if step == 15:
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                        mail0 = pl.tile.slice(mailbox, [128, 128], [0, 0])
+                        top0 = pl.tile.slice(acc, [128, 128], [0, 0])
+                        pl.tpush_to_aiv(top0, split=0, dst=mail0, aiv_subblockid=0)
+                        pl.system.set_intra_block(6, pipe=pl.PipeType.FIX)
+                        bottom0 = pl.tile.slice(acc, [128, 128], [128, 0])
+                        pl.tpush_to_aiv(bottom0, split=0, dst=mail0, aiv_subblockid=1)
+                        pl.system.set_intra_block(22, pipe=pl.PipeType.FIX)
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 1, core_type=pl.KernelType.AIC)
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 1, core_type=pl.KernelType.AIC)
+                        mail1 = pl.tile.slice(mailbox, [128, 128], [128, 0])
+                        top1 = pl.tile.slice(acc, [128, 128], [0, 128])
+                        pl.tpush_to_aiv(top1, split=0, dst=mail1, aiv_subblockid=0)
+                        pl.system.set_intra_block(7, pipe=pl.PipeType.FIX)
+                        bottom1 = pl.tile.slice(acc, [128, 128], [128, 128])
+                        pl.tpush_to_aiv(bottom1, split=0, dst=mail1, aiv_subblockid=1)
+                        pl.system.set_intra_block(23, pipe=pl.PipeType.FIX)
+            # O-B weight scales for the whole O-B loop; the vector lanes start their O-B
+            # staging on #8 / #24, the O-B head waits for the load.
+            pl.system.set_intra_block(8, pipe=pl.PipeType.MTE2)
+            pl.system.set_intra_block(24, pipe=pl.PipeType.MTE2)
+            ob_pairs: pl.Tile[[128, 160], pl.INT16, pl.MemRef("ob_scales"), pl.Mem.Mat] = pl.load(wos, [0, worker * 160], [128, 160], target_memory=pl.Mem.Mat)
+            pl.tile.set_validshape(ob_pairs, 128, 160)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 6, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
 
     for slot in pl.unroll(3):
         pl.system.set_intra_block(pl.cast(2 + slot, pl.INT32), pipe=pl.PipeType.MTE1)
         pl.system.set_intra_block(pl.cast(18 + slot, pl.INT32), pipe=pl.PipeType.MTE1)
-    if fused or not run_wv:
-        for panelid in pl.unroll(1):
-            panel = worker
-            col = panel * 160
-            # Alias the loaded int16 ob_pairs as a logical E8M0 scale tile in the same L1 slot.
-            ob_sb: pl.Tile[[256, 160], pl.FP8E8M0, pl.MemRef("ob_scales"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([256, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-            for rowid in pl.unroll(1):
-                row = 0
-                band = pl.tensor.view(ms, [OB_ROWS // 16, 4096], offsets=[row // 16, 0])
-                mid_live = pl.tensor.view(mid, [256, 8192], offsets=[0, 0])
-                mid_bits = mid_live
-                mid_nz = pl.tensor.view(mid_bits, [524288, 4], layout=pl.MX_A_ZZ)
-                flat_sf = pl.tensor.view(band, [16384, 4], layout=pl.MX_A_ZZ)
-                live = OB_ROWS
-                ob_acc = pl.create_tile([OB_ROWS, 160], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 6, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(pl.cast(2 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.wait_intra_block(pl.cast(18 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
-                ob_b_read0: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[3], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                ob_bt0 = pl.tile.transpose_view(ob_b_read0)
-                ks = (panel * 8 + 0) % 256
-                ob_src0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale0: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                pl.system.wait_intra_block(13, pipe=pl.PipeType.MTE1)
-                pl.system.wait_intra_block(29, pipe=pl.PipeType.MTE1)
-                ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src0, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale0, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt0, 0, 0, [128, 160], target_memory=pl.Mem.Right)
-                ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx(ob_left, ob_ls, ob_right, ob_rs)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
-                pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
-                pl.system.sync_set(0, pipe=pl.PipeType.MTE2, ffts_mode=0, core_type=pl.KernelType.AIC)
-                pl.system.sync_wait(0, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
-                oa1_0: pl.Tile[[8192, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.load(mid_nz, [((panel + 1) % 32 * 2 + 0) * 8192, 0], [8192, 4], target_memory=pl.Mem.Mat)
-                scale1_0: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat] = pl.load(flat_sf, [((panel + 1) % 32 * 2 + 0) * 256, 0], [256, 4], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(14, pipe=pl.PipeType.MTE1)
-                pl.system.wait_intra_block(30, pipe=pl.PipeType.MTE1)
-                ob_src01: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale01: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src01, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale01, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt0, 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_intra_block(pl.cast(2 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.set_intra_block(pl.cast(18 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(pl.cast(2 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.wait_intra_block(pl.cast(18 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
-                ob_b_read1: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[4], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                ob_bt1 = pl.tile.transpose_view(ob_b_read1)
-                ks = (panel * 8 + 8) % 256
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_src1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale1: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([256, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src1, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale1, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt1, 0, 0, [128, 160], target_memory=pl.Mem.Right)
-                ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(11, pipe=pl.PipeType.MTE2)
-                pl.system.wait_intra_block(27, pipe=pl.PipeType.MTE2)
-                pl.system.sync_set(1, pipe=pl.PipeType.MTE2, ffts_mode=0, core_type=pl.KernelType.AIC)
-                pl.system.sync_wait(1, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                oa1_1: pl.Tile[[8192, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.load(mid_nz, [((panel + 1) % 32 * 2 + 1) * 8192, 0], [8192, 4], target_memory=pl.Mem.Mat)
-                scale1_1: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat] = pl.load(flat_sf, [((panel + 1) % 32 * 2 + 1) * 256, 0], [256, 4], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                oa_2: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 2) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                sf_2: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[3], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 2) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                ob_src11: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale11: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([256, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src11, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale11, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt1, 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_intra_block(pl.cast(2 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.set_intra_block(pl.cast(18 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                oa_3: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 3) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                sf_3: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 3) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                oa_4: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 4) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                sf_4: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 4) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(pl.cast(2 + 2, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.wait_intra_block(pl.cast(18 + 2, pl.INT32), pipe=pl.PipeType.MTE1)
-                ob_b_read2: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[5], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                ob_bt2 = pl.tile.transpose_view(ob_b_read2)
-                ks = (panel * 8 + 16) % 256
+    for panelid in pl.unroll(1):
+        panel = worker
+        col = panel * 160
+        # Alias the loaded int16 ob_pairs as a logical E8M0 scale tile in the same L1 slot.
+        ob_sb: pl.Tile[[256, 160], pl.FP8E8M0, pl.MemRef("ob_scales"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([256, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+        for rowid in pl.unroll(1):
+            row = 0
+            band = pl.tensor.view(ms, [OB_ROWS // 16, 4096], offsets=[row // 16, 0])
+            mid_live = pl.tensor.view(mid, [256, 8192], offsets=[0, 0])
+            mid_bits = mid_live
+            mid_nz = pl.tensor.view(mid_bits, [524288, 4], layout=pl.MX_A_ZZ)
+            flat_sf = pl.tensor.view(band, [16384, 4], layout=pl.MX_A_ZZ)
+            live = pl.min(OB_ROWS, active)
+            ob_acc = pl.create_tile([OB_ROWS, 160], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 6, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(pl.cast(2 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_intra_block(pl.cast(18 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+            ob_b_read0: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[3], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            ob_bt0 = pl.tile.transpose_view(ob_b_read0)
+            ks = (panel * 8 + 0) % 256
+            ob_src0: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale0: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            pl.system.wait_intra_block(13, pipe=pl.PipeType.MTE1)
+            pl.system.wait_intra_block(29, pipe=pl.PipeType.MTE1)
+            ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src0, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale0, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt0, 0, 0, [128, 160], target_memory=pl.Mem.Right)
+            ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx(ob_left, ob_ls, ob_right, ob_rs)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
+            pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
+            pl.system.sync_set(0, pipe=pl.PipeType.MTE2, ffts_mode=0, core_type=pl.KernelType.AIC)
+            pl.system.sync_wait(0, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+            oa1_0: pl.Tile[[8192, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.load(mid_nz, [((panel + 1) % 32 * 2 + 0) * 8192, 0], [8192, 4], target_memory=pl.Mem.Mat)
+            scale1_0: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat] = pl.load(flat_sf, [((panel + 1) % 32 * 2 + 0) * 256, 0], [256, 4], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(14, pipe=pl.PipeType.MTE1)
+            pl.system.wait_intra_block(30, pipe=pl.PipeType.MTE1)
+            ob_src01: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale01: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src01, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale01, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt0, 128, 0, [128, 160], target_memory=pl.Mem.Right)
+            ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_intra_block(pl.cast(2 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.set_intra_block(pl.cast(18 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(pl.cast(2 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_intra_block(pl.cast(18 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+            ob_b_read1: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[4], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            ob_bt1 = pl.tile.transpose_view(ob_b_read1)
+            ks = (panel * 8 + 8) % 256
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            ob_src1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale1: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([256, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src1, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale1, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt1, 0, 0, [128, 160], target_memory=pl.Mem.Right)
+            ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(11, pipe=pl.PipeType.MTE2)
+            pl.system.wait_intra_block(27, pipe=pl.PipeType.MTE2)
+            pl.system.sync_set(1, pipe=pl.PipeType.MTE2, ffts_mode=0, core_type=pl.KernelType.AIC)
+            pl.system.sync_wait(1, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+            oa1_1: pl.Tile[[8192, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.load(mid_nz, [((panel + 1) % 32 * 2 + 1) * 8192, 0], [8192, 4], target_memory=pl.Mem.Mat)
+            scale1_1: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat] = pl.load(flat_sf, [((panel + 1) % 32 * 2 + 1) * 256, 0], [256, 4], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            oa_2: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 2) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+            sf_2: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[3], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 2) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            ob_src11: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale11: pl.Tile[[256, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([256, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src11, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale11, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt1, 128, 0, [128, 160], target_memory=pl.Mem.Right)
+            ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_intra_block(pl.cast(2 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.set_intra_block(pl.cast(18 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+            oa_3: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 3) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+            sf_3: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 3) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+            oa_4: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 4) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+            sf_4: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 4) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(pl.cast(2 + 2, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_intra_block(pl.cast(18 + 2, pl.INT32), pipe=pl.PipeType.MTE1)
+            ob_b_read2: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[5], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            ob_bt2 = pl.tile.transpose_view(ob_b_read2)
+            ks = (panel * 8 + 16) % 256
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            ob_src2: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale2: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[3], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src2, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt2, 0, 0, [128, 160], target_memory=pl.Mem.Right)
+            ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale2, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            ob_src21: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale21: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[3], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src21, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt2, 128, 0, [128, 160], target_memory=pl.Mem.Right)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale21, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_intra_block(pl.cast(2 + 2, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.set_intra_block(pl.cast(18 + 2, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+            oa_5: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 5) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+            sf_5: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 5) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(pl.cast(2 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_intra_block(pl.cast(18 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+            ob_b_read3: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[3], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            ob_bt3 = pl.tile.transpose_view(ob_b_read3)
+            ks = (panel * 8 + 24) % 256
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            ob_src3: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale3: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src3, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt3, 0, 0, [128, 160], target_memory=pl.Mem.Right)
+            ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale3, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            ob_src31: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale31: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src31, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt3, 128, 0, [128, 160], target_memory=pl.Mem.Right)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale31, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_intra_block(pl.cast(2 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.set_intra_block(pl.cast(18 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+            oa_6: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 6) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+            sf_6: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 6) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_intra_block(pl.cast(2 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_intra_block(pl.cast(18 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+            ob_b_read4: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[4], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            ob_bt4 = pl.tile.transpose_view(ob_b_read4)
+            ks = (panel * 8 + 32) % 256
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            ob_src4: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale4: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src4, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt4, 0, 0, [128, 160], target_memory=pl.Mem.Right)
+            ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale4, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            ob_src41: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+            src_scale41: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src41, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+            ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt4, 128, 0, [128, 160], target_memory=pl.Mem.Right)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+            ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+            ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale41, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_intra_block(pl.cast(2 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.set_intra_block(pl.cast(18 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
+            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+            oa_7: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 7) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+            sf_7: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 7) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            for g in pl.range(9):
+                s = 5 + g * 3 + 0
+                pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE1)
+                pl.system.wait_intra_block(20, pipe=pl.PipeType.MTE1)
+                rl_ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[5], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_ob_bt = pl.tile.transpose_view(rl_ob_b_read)
+                rl_ks = (panel * 8 + s * 8) % 256
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_src2: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale2: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[3], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src2, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt2, 0, 0, [128, 160], target_memory=pl.Mem.Right)
-                ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale2, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
+                rl_ob_src: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_src_scale: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                rl_ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(rl_ob_src, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+                rl_ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 0, 0, [128, 160], target_memory=pl.Mem.Right)
+                rl_ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+                rl_ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks, 0, [4, 160], target_memory=pl.Mem.RightScale)
                 pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                ob_src21: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale21: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[3], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src21, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt2, 128, 0, [128, 160], target_memory=pl.Mem.Right)
+                rl_ob_src1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_src_scale1: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                rl_ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(rl_ob_src1, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+                rl_ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 128, 0, [128, 160], target_memory=pl.Mem.Right)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
+                ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left, rl_ob_ls, rl_ob_right, rl_ob_rs)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale21, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+                rl_ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+                rl_ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale1, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
                 pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_intra_block(pl.cast(2 + 2, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.set_intra_block(pl.cast(18 + 2, pl.INT32), pipe=pl.PipeType.MTE1)
+                if g < 8:
+                    pl.system.set_intra_block(4, pipe=pl.PipeType.MTE1)
+                    pl.system.set_intra_block(20, pipe=pl.PipeType.MTE1)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+                ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left1, rl_ob_ls1, rl_ob_right1, rl_ob_rs1)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                oa_5: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 5) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                sf_5: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 5) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(pl.cast(2 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.wait_intra_block(pl.cast(18 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
-                ob_b_read3: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[3], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                ob_bt3 = pl.tile.transpose_view(ob_b_read3)
-                ks = (panel * 8 + 24) % 256
+                if g < 8:
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
+                    rl_oa: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.load(mid_nz, [(panel + s + 3) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+                    rl_sf: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat] = pl.load(flat_sf, [(panel + s + 3) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
+                s = 5 + g * 3 + 1
+                pl.system.wait_intra_block(2, pipe=pl.PipeType.MTE1)
+                pl.system.wait_intra_block(18, pipe=pl.PipeType.MTE1)
+                rl_ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[3], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_ob_bt = pl.tile.transpose_view(rl_ob_b_read)
+                rl_ks = (panel * 8 + s * 8) % 256
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_src3: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale3: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src3, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt3, 0, 0, [128, 160], target_memory=pl.Mem.Right)
-                ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale3, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
+                rl_ob_src: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_src_scale: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                rl_ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(rl_ob_src, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+                rl_ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 0, 0, [128, 160], target_memory=pl.Mem.Right)
+                rl_ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+                rl_ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks, 0, [4, 160], target_memory=pl.Mem.RightScale)
                 pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                ob_src31: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale31: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src31, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt3, 128, 0, [128, 160], target_memory=pl.Mem.Right)
+                rl_ob_src1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_src_scale1: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                rl_ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(rl_ob_src1, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+                rl_ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 128, 0, [128, 160], target_memory=pl.Mem.Right)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
+                ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left, rl_ob_ls, rl_ob_right, rl_ob_rs)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale31, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+                rl_ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+                rl_ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale1, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
                 pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_intra_block(pl.cast(2 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.set_intra_block(pl.cast(18 + 0, pl.INT32), pipe=pl.PipeType.MTE1)
+                if g < 8:
+                    pl.system.set_intra_block(2, pipe=pl.PipeType.MTE1)
+                    pl.system.set_intra_block(18, pipe=pl.PipeType.MTE1)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
+                ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left1, rl_ob_ls1, rl_ob_right1, rl_ob_rs1)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                oa_6: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 6) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                sf_6: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 6) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_intra_block(pl.cast(2 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.wait_intra_block(pl.cast(18 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
-                ob_b_read4: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[4], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                ob_bt4 = pl.tile.transpose_view(ob_b_read4)
-                ks = (panel * 8 + 32) % 256
+                if g < 8:
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
+                    rl_oa: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.load(mid_nz, [(panel + s + 3) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+                    rl_sf: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat] = pl.load(flat_sf, [(panel + s + 3) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+                s = 5 + g * 3 + 2
+                pl.system.wait_intra_block(3, pipe=pl.PipeType.MTE1)
+                pl.system.wait_intra_block(19, pipe=pl.PipeType.MTE1)
+                rl_ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[4], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_ob_bt = pl.tile.transpose_view(rl_ob_b_read)
+                rl_ks = (panel * 8 + s * 8) % 256
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_src4: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale4: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(ob_src4, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt4, 0, 0, [128, 160], target_memory=pl.Mem.Right)
-                ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(src_scale4, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0, 0, [4, 160], target_memory=pl.Mem.RightScale)
+                rl_ob_src: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_src_scale: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                rl_ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(rl_ob_src, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+                rl_ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 0, 0, [128, 160], target_memory=pl.Mem.Right)
+                rl_ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+                rl_ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks, 0, [4, 160], target_memory=pl.Mem.RightScale)
                 pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                ob_src41: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                src_scale41: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(ob_src41, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt4, 128, 0, [128, 160], target_memory=pl.Mem.Right)
+                rl_ob_src1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                rl_src_scale1: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+                rl_ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(rl_ob_src1, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+                rl_ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 128, 0, [128, 160], target_memory=pl.Mem.Right)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(src_scale41, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+                ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left, rl_ob_ls, rl_ob_right, rl_ob_rs)
+                if g < 8:
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
+                rl_ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+                rl_ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale1, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
                 pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_intra_block(pl.cast(2 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
-                pl.system.set_intra_block(pl.cast(18 + 1, pl.INT32), pipe=pl.PipeType.MTE1)
+                if g < 8:
+                    pl.system.set_intra_block(3, pipe=pl.PipeType.MTE1)
+                    pl.system.set_intra_block(19, pipe=pl.PipeType.MTE1)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                ob_acc = pl.matmul_mx_acc(ob_acc, ob_left1, ob_ls1, ob_right1, ob_rs1)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                oa_7: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.load(mid_nz, [(panel + 7) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                sf_7: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat] = pl.load(flat_sf, [(panel + 7) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                for g in pl.range(9):
-                    s = 5 + g * 3 + 0
-                    pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE1)
-                    pl.system.wait_intra_block(20, pipe=pl.PipeType.MTE1)
-                    rl_ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[5], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_ob_bt = pl.tile.transpose_view(rl_ob_b_read)
-                    rl_ks = (panel * 8 + s * 8) % 256
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                    rl_ob_src: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_src_scale: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                    rl_ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(rl_ob_src, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                    rl_ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 0, 0, [128, 160], target_memory=pl.Mem.Right)
-                    rl_ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                    rl_ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                    rl_ob_src1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_src_scale1: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                    rl_ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(rl_ob_src1, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                    rl_ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                    ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left, rl_ob_ls, rl_ob_right, rl_ob_rs)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                    rl_ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                    rl_ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale1, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                    if g < 8:
-                        pl.system.set_intra_block(4, pipe=pl.PipeType.MTE1)
-                        pl.system.set_intra_block(20, pipe=pl.PipeType.MTE1)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                    ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left1, rl_ob_ls1, rl_ob_right1, rl_ob_rs1)
+                ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left1, rl_ob_ls1, rl_ob_right1, rl_ob_rs1)
+                if g < 8:
                     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                    if g < 8:
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                        rl_oa: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[2], pl.Mem.Mat] = pl.load(mid_nz, [(panel + s + 3) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                        rl_sf: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[2], pl.Mem.Mat] = pl.load(flat_sf, [(panel + s + 3) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                    s = 5 + g * 3 + 1
-                    pl.system.wait_intra_block(2, pipe=pl.PipeType.MTE1)
-                    pl.system.wait_intra_block(18, pipe=pl.PipeType.MTE1)
-                    rl_ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[3], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_ob_bt = pl.tile.transpose_view(rl_ob_b_read)
-                    rl_ks = (panel * 8 + s * 8) % 256
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                    rl_ob_src: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_src_scale: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                    rl_ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(rl_ob_src, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                    rl_ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 0, 0, [128, 160], target_memory=pl.Mem.Right)
-                    rl_ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                    rl_ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                    rl_ob_src1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_src_scale1: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                    rl_ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(rl_ob_src1, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                    rl_ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                    ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left, rl_ob_ls, rl_ob_right, rl_ob_rs)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                    rl_ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                    rl_ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale1, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                    if g < 8:
-                        pl.system.set_intra_block(2, pipe=pl.PipeType.MTE1)
-                        pl.system.set_intra_block(18, pipe=pl.PipeType.MTE1)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                    ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left1, rl_ob_ls1, rl_ob_right1, rl_ob_rs1)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                    if g < 8:
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                        rl_oa: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[0], pl.Mem.Mat] = pl.load(mid_nz, [(panel + s + 3) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                        rl_sf: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[0], pl.Mem.Mat] = pl.load(flat_sf, [(panel + s + 3) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                    s = 5 + g * 3 + 2
-                    pl.system.wait_intra_block(3, pipe=pl.PipeType.MTE1)
-                    pl.system.wait_intra_block(19, pipe=pl.PipeType.MTE1)
-                    rl_ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[4], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_ob_bt = pl.tile.transpose_view(rl_ob_b_read)
-                    rl_ks = (panel * 8 + s * 8) % 256
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                    rl_ob_src: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_src_scale: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                    rl_ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left0'), pl.Mem.Left] = pl.tile.extract(rl_ob_src, 0, 0, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                    rl_ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[0], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 0, 0, [128, 160], target_memory=pl.Mem.Right)
-                    rl_ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls0'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale, 0, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                    rl_ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                    rl_ob_src1: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                    rl_src_scale1: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([512, 4], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                    rl_ob_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef('wv_left1'), pl.Mem.Left] = pl.tile.extract(rl_ob_src1, 0, 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                    rl_ob_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef('proj_right', slots=2)[1], pl.Mem.Right] = pl.tile.extract(rl_ob_bt, 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                    ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left, rl_ob_ls, rl_ob_right, rl_ob_rs)
-                    if g < 8:
-                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                    rl_ob_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef('proj_rs', slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, rl_ks + 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                    rl_ob_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef('wv_ls1'), pl.Mem.LeftScale] = pl.tile.extract(rl_src_scale1, 256, 0, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                    if g < 8:
-                        pl.system.set_intra_block(3, pipe=pl.PipeType.MTE1)
-                        pl.system.set_intra_block(19, pipe=pl.PipeType.MTE1)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                    ob_acc = pl.matmul_mx_acc(ob_acc, rl_ob_left1, rl_ob_ls1, rl_ob_right1, rl_ob_rs1)
-                    if g < 8:
-                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                    if g < 8:
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                        rl_oa: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.load(mid_nz, [(panel + s + 3) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
-                        rl_sf: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat] = pl.load(flat_sf, [(panel + s + 3) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                if panel % 2 == 0:
-                    v0 = pl.tile.slice(ob_acc, [OB_ROWS, 128], [0, 0], valid_shape=[live, 128])
-                    y = pl.store(v0, [row, col], y)
-                    v1 = pl.tile.slice(ob_acc, [OB_ROWS, 32], [0, 128], valid_shape=[live, 32])
-                    y = pl.store(v1, [row, col+128], y)
-                else:
-                    w0 = pl.tile.slice(ob_acc, [OB_ROWS, 32], [0, 0], valid_shape=[live, 32])
-                    y = pl.store(w0, [row, col], y)
-                    w1 = pl.tile.slice(ob_acc, [OB_ROWS, 128], [0, 32], valid_shape=[live, 128])
-                    y = pl.store(w1, [row, col+32], y)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+                if g < 8:
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
+                    rl_oa: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("l1a", slots=6)[1], pl.Mem.Mat] = pl.load(mid_nz, [(panel + s + 3) % 32 * 16384, 0], [16384, 4], target_memory=pl.Mem.Mat)
+                    rl_sf: pl.Tile[[512, 4], pl.FP8E8M0, pl.MemRef("l1s", slots=4)[1], pl.Mem.Mat] = pl.load(flat_sf, [(panel + s + 3) % 32 * 512, 0], [512, 4], target_memory=pl.Mem.Mat)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            if panel % 2 == 0:
+                v0 = pl.tile.slice(ob_acc, [OB_ROWS, 128], [0, 0], valid_shape=[live, 128])
+                y = pl.store(v0, [row, col], y)
+                v1 = pl.tile.slice(ob_acc, [OB_ROWS, 32], [0, 128], valid_shape=[live, 32])
+                y = pl.store(v1, [row, col+128], y)
+            else:
+                w0 = pl.tile.slice(ob_acc, [OB_ROWS, 32], [0, 0], valid_shape=[live, 32])
+                y = pl.store(w0, [row, col], y)
+                w1 = pl.tile.slice(ob_acc, [OB_ROWS, 128], [0, 32], valid_shape=[live, 128])
+                y = pl.store(w1, [row, col+32], y)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
     return mid, ms, y
 
 
@@ -1679,7 +1166,6 @@ def _fused256_vector(
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    fused: pl.constexpr,
     ROWS: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
@@ -2001,13 +1487,11 @@ def _fused256_group(
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
-    mid, ms, y = _fused256_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS)
-    mid, ms = _fused256_vector(wv, wo, mid, ms, active, fused, ROWS)
+    mid, ms, y = _fused256_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS, OB_ROWS)
+    mid, ms = _fused256_vector(wv, wo, mid, ms, active, ROWS)
     return mid, ms, y
 
 
@@ -2023,25 +1507,20 @@ def _fused256_pipeline(
     wo: pl.Tensor,
     wos: pl.Tensor,
     y: pl.Tensor,
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
-    deps: pl.Array[1, pl.TASK_ID],
-    dep_count: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
     """Fused M=256 decode: Wv, MXFP8 requant and O-B in one 32-cluster launch (rolled O-B loop)."""
     payload = pl.create_tensor([OB_ROWS, LOCAL_O_WIDTH], dtype=pl.FP8E8M0)
     codes = pl.create_tensor([OB_ROWS // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=False, name_hint="mx_o_projection",
-                 deps=[deps[i] for i in range(dep_count)]) as ready:
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=False, name_hint="mx_o_projection") as ready:
         payload, codes, y = _fused256_group(
             x, xs,
             wv, wvs, wo, wos,
             payload, codes,
             active,
             y,
-            fused, run_wv, ROWS, OB_ROWS,
+            ROWS, OB_ROWS,
         )
     return ready
 
@@ -2058,487 +1537,325 @@ def _tail_cube(
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
-    FULL: pl.constexpr,
 ):
     """Issue grouped Wv and O-B. FIX writes BF16 directly to the two vector lanes."""
     worker = pl.tile.get_block_idx()
-    if run_wv:
-        weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
-        scales = pl.tensor.view(wvs, [512, 1024])
-        mailbox: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create(
-            [ROWS, 128], pl.BF16, target_memory=pl.Mem.Vec
+    weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
+    scales = pl.tensor.view(wvs, [512, 1024])
+    mailbox: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create(
+        [ROWS, 128], pl.BF16, target_memory=pl.Mem.Vec
+    )
+    for panel in pl.range(worker, WORKERS, pl.tile.get_block_num()):
+        group = panel // 4
+        col = panel * 256
+        # ND int16 scale pairs land in L1 in the same byte order as MX_B_NN.
+        pairs: pl.Tile[[64, 256], pl.INT16, pl.MemRef("weight_pairs"), pl.Mem.Mat] = pl.load(
+            scales, [group * 64, panel % 4 * 256], [64, 256], target_memory=pl.Mem.Mat
         )
-        for panel in pl.range(worker, WORKERS, pl.tile.get_block_num()):
-            group = panel // 4
-            col = panel * 256
-            # ND int16 scale pairs land in L1 in the same byte order as MX_B_NN.
-            pairs: pl.Tile[[64, 256], pl.INT16, pl.MemRef("weight_pairs"), pl.Mem.Mat] = pl.load(
-                scales, [group * 64, panel % 4 * 256], [64, 256], target_memory=pl.Mem.Mat
-            )
-            pl.tile.set_validshape(pairs, 64, 256)
-            sb: pl.Tile[[128, 256], pl.FP8E8M0, pl.MemRef("weight_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([128, 256], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-            for row in pl.range(0, active, ROWS):
-                if FULL:
-                    live = ROWS
-                else:
-                    live = pl.min(ROWS, active - row)
-                # DeepInfer packs adjacent K32 exponents into one INT16.
-                # ND-to-NZ of [K/64, M] produces the MX-A scale bytes in L1.
-                xp: pl.Tile[[64, ROWS], pl.INT16, pl.MemRef("x_pairs"), pl.Mem.Mat] = pl.load(
-                    xs, [group * 64, row], [64, ROWS], valid_shape=[64, live], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                pl.tile.set_validshape(xp, 64, ROWS)
-                sa_read: pl.Tile[[ROWS, 128], pl.FP8E8M0, pl.MemRef("x_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-                if FULL:
-                    am = ROWS
-                    acc = pl.create_tile([ROWS, 256], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-                else:
-                    am = (live + 15) // 16 * 16
-                    acc_raw: pl.Tile[[ROWS, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc, pl.TileView(compact=pl.CompactMode.normal)] = pl.create_tile([ROWS, 256], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
-                    acc = pl.set_validshape(acc_raw, pl.min(am, ROWS), 256)
-                # Prefetch three K=256 L1 tiles. Each feeds two alternating K=128
-                # L0 banks. Only signal reuse when another iteration owns the slot.
-                for tick in pl.range(19):
-                    if tick < 16:
-                        write = tick % 3
-                        if tick >= 3:
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
-                        k = tick * 256
-                        b_in: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(weight, [col, k], [256, 256], target_memory=pl.Mem.Mat)
-                        pl.tile.set_validshape(b_in, 256, 256)
-                        a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(x, [row, group * 4096 + k], [ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                        pl.tile.set_validshape(a_in, ROWS, 256)
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, write, core_type=pl.KernelType.AIC)
+        pl.tile.set_validshape(pairs, 64, 256)
+        sb: pl.Tile[[128, 256], pl.FP8E8M0, pl.MemRef("weight_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([128, 256], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+        for row in pl.range(0, active, ROWS):
+            live = pl.min(ROWS, active - row)
+            # DeepInfer packs adjacent K32 exponents into one INT16.
+            # ND-to-NZ of [K/64, M] produces the MX-A scale bytes in L1.
+            xp: pl.Tile[[64, ROWS], pl.INT16, pl.MemRef("x_pairs"), pl.Mem.Mat] = pl.load(
+                xs, [group * 64, row], [64, ROWS], valid_shape=[64, live], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+            pl.tile.set_validshape(xp, 64, ROWS)
+            sa_read: pl.Tile[[ROWS, 128], pl.FP8E8M0, pl.MemRef("x_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+            am = (live + 15) // 16 * 16
+            acc_raw: pl.Tile[[ROWS, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc, pl.TileView(compact=pl.CompactMode.normal)] = pl.create_tile([ROWS, 256], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
+            acc = pl.set_validshape(acc_raw, pl.min(am, ROWS), 256)
+            # Prefetch three K=256 L1 tiles. Each feeds two alternating K=128
+            # L0 banks. Only signal reuse when another iteration owns the slot.
+            for tick in pl.range(19):
+                if tick < 16:
+                    write = tick % 3
                     if tick >= 3:
-                        step = tick - 3
-                        read = step % 3
-                        ks = step * 8
-                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                        a_read: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                        b_read: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                        if not FULL:
-                            a_read = pl.set_validshape(a_read, am, 256)
-                        bt = pl.tile.transpose_view(b_read)
-                        for half in pl.unroll(2):
-                            bank = half
-                            if step * 2 + half >= 2:
-                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            left: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[bank], pl.Mem.Left] = pl.tile.extract(a_read, 0, half * 128, [ROWS, 128], target_memory=pl.Mem.Left)
-                            right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(bt, half * 128, 0, [128, 256], target_memory=pl.Mem.Right)
-                            ls: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[bank], pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, step * 8 + half * 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            rs: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(sb, ks + half * 4, 0, [4, 256], target_memory=pl.Mem.RightScale)
-                            if half == 1 and step + 3 < 16:
-                                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            if step * 2 + half == 0:
-                                if FULL:
-                                    acc = pl.matmul_mx(left, ls, right, rs)
-                                else:
-                                    acc: pl.Tile[[ROWS, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc, pl.TileView(valid_shape=[pl.min(am, ROWS), 256], compact=pl.CompactMode.normal)] = pl.matmul_mx(left, ls, right, rs)
-                            else:
-                                if FULL:
-                                    acc = pl.matmul_mx_acc(acc, left, ls, right, rs)
-                                else:
-                                    acc: pl.Tile[[ROWS, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc, pl.TileView(valid_shape=[pl.min(am, ROWS), 256], compact=pl.CompactMode.normal)] = pl.matmul_mx_acc(acc, left, ls, right, rs)
-                            if step * 2 + half + 2 < 32:
-                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                        if step >= 13:
-                            if row + ROWS >= active:
-                                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-                                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-                                start = (panel + read) % 32 * 256
-                                ob_start: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.load(wo, [panel * 160, start], [160, 256], target_memory=pl.Mem.Mat)
-                                pl.tile.set_validshape(ob_start, 160, 256)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                # The previous panel owns the mailbox until both consumers finish reading.
-                if row > 0 or panel != worker:
-                    pl.system.wait_intra_block(2, pipe=pl.PipeType.FIX)
-                    pl.system.wait_intra_block(18, pipe=pl.PipeType.FIX)
-                if FULL:
-                    frag0 = pl.tile.slice(acc, [ROWS, 128], [0, 0])
-                    pl.tpush_to_aiv(frag0, split=0, dst=mailbox, aiv_subblockid=0)
-                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                    frag1 = pl.tile.slice(acc, [ROWS, 128], [0, 128])
-                    pl.tpush_to_aiv(frag1, split=0, dst=mailbox, aiv_subblockid=1)
-                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                else:
-                    pl.tile.set_validshape(acc, am, 256)
-                    if ROWS >= 16:
-                        if am == 16:
-                            src_16: pl.Tile[[16, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([16, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_16: pl.Tile[[16, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([16, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_16 = pl.tile.slice(src_16, [16, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_16, split=0, dst=dst_16, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_16 = pl.tile.slice(src_16, [16, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_16, split=0, dst=dst_16, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 32:
-                        if am == 32:
-                            src_32: pl.Tile[[32, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([32, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_32: pl.Tile[[32, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([32, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_32 = pl.tile.slice(src_32, [32, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_32, split=0, dst=dst_32, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_32 = pl.tile.slice(src_32, [32, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_32, split=0, dst=dst_32, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 48:
-                        if am == 48:
-                            src_48: pl.Tile[[48, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([48, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_48: pl.Tile[[48, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([48, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_48 = pl.tile.slice(src_48, [48, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_48, split=0, dst=dst_48, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_48 = pl.tile.slice(src_48, [48, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_48, split=0, dst=dst_48, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 64:
-                        if am == 64:
-                            src_64: pl.Tile[[64, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([64, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_64: pl.Tile[[64, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([64, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_64 = pl.tile.slice(src_64, [64, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_64, split=0, dst=dst_64, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_64 = pl.tile.slice(src_64, [64, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_64, split=0, dst=dst_64, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 80:
-                        if am == 80:
-                            src_80: pl.Tile[[80, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([80, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_80: pl.Tile[[80, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_80 = pl.tile.slice(src_80, [80, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_80, split=0, dst=dst_80, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_80 = pl.tile.slice(src_80, [80, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_80, split=0, dst=dst_80, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 96:
-                        if am == 96:
-                            src_96: pl.Tile[[96, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([96, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_96: pl.Tile[[96, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([96, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_96 = pl.tile.slice(src_96, [96, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_96, split=0, dst=dst_96, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_96 = pl.tile.slice(src_96, [96, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_96, split=0, dst=dst_96, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 112:
-                        if am == 112:
-                            src_112: pl.Tile[[112, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([112, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_112: pl.Tile[[112, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([112, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_112 = pl.tile.slice(src_112, [112, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_112, split=0, dst=dst_112, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_112 = pl.tile.slice(src_112, [112, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_112, split=0, dst=dst_112, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 128:
-                        if am == 128:
-                            src_128: pl.Tile[[128, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([128, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_128: pl.Tile[[128, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([128, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_128 = pl.tile.slice(src_128, [128, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_128, split=0, dst=dst_128, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_128 = pl.tile.slice(src_128, [128, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_128, split=0, dst=dst_128, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 144:
-                        if am == 144:
-                            src_144: pl.Tile[[144, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([144, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_144: pl.Tile[[144, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([144, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_144 = pl.tile.slice(src_144, [144, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_144, split=0, dst=dst_144, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_144 = pl.tile.slice(src_144, [144, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_144, split=0, dst=dst_144, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 160:
-                        if am == 160:
-                            src_160: pl.Tile[[160, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([160, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_160: pl.Tile[[160, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([160, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_160 = pl.tile.slice(src_160, [160, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_160, split=0, dst=dst_160, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_160 = pl.tile.slice(src_160, [160, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_160, split=0, dst=dst_160, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 176:
-                        if am == 176:
-                            src_176: pl.Tile[[176, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([176, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_176: pl.Tile[[176, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([176, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_176 = pl.tile.slice(src_176, [176, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_176, split=0, dst=dst_176, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_176 = pl.tile.slice(src_176, [176, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_176, split=0, dst=dst_176, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 192:
-                        if am == 192:
-                            src_192: pl.Tile[[192, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([192, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_192: pl.Tile[[192, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([192, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_192 = pl.tile.slice(src_192, [192, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_192, split=0, dst=dst_192, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_192 = pl.tile.slice(src_192, [192, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_192, split=0, dst=dst_192, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 208:
-                        if am == 208:
-                            src_208: pl.Tile[[208, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([208, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_208: pl.Tile[[208, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([208, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_208 = pl.tile.slice(src_208, [208, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_208, split=0, dst=dst_208, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_208 = pl.tile.slice(src_208, [208, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_208, split=0, dst=dst_208, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 224:
-                        if am == 224:
-                            src_224: pl.Tile[[224, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([224, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_224: pl.Tile[[224, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([224, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_224 = pl.tile.slice(src_224, [224, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_224, split=0, dst=dst_224, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_224 = pl.tile.slice(src_224, [224, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_224, split=0, dst=dst_224, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 240:
-                        if am == 240:
-                            src_240: pl.Tile[[240, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([240, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_240: pl.Tile[[240, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([240, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_240 = pl.tile.slice(src_240, [240, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_240, split=0, dst=dst_240, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_240 = pl.tile.slice(src_240, [240, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_240, split=0, dst=dst_240, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                    if ROWS >= 256:
-                        if am == 256:
-                            src_256: pl.Tile[[256, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([256, 256], pl.FP32, target_memory=pl.Mem.Acc)
-                            dst_256: pl.Tile[[256, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([256, 128], pl.BF16, target_memory=pl.Mem.Vec)
-                            frag_256 = pl.tile.slice(src_256, [256, 128], [0, 0])
-                            pl.tpush_to_aiv(frag_256, split=0, dst=dst_256, aiv_subblockid=0)
-                            pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
-                            frag_256 = pl.tile.slice(src_256, [256, 128], [0, 128])
-                            pl.tpush_to_aiv(frag_256, split=0, dst=dst_256, aiv_subblockid=1)
-                            pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
-
-    if fused or not run_wv:
-        for panel in pl.range(worker, WORKERS, pl.tile.get_block_num()):
-            col = panel * 160
-            # Alias the loaded int16 ob_pairs as a logical E8M0 scale tile in the same L1 slot.
-            ob_pairs: pl.Tile[[128, 160], pl.INT16, pl.MemRef("weight_pairs"), pl.Mem.Mat] = pl.load(
-                wos, [0, col], [128, 160], target_memory=pl.Mem.Mat
-            )
-            pl.tile.set_validshape(ob_pairs, 128, 160)
-            if fused:
-                if active > OB_ROWS:
-                    pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
-                    pl.system.wait_intra_block(25, pipe=pl.PipeType.MTE2)
-                else:
-                    pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
-                    pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
-            ob_sb: pl.Tile[[256, 160], pl.FP8E8M0, pl.MemRef("weight_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([256, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
-            for row in pl.range(0, active, OB_ROWS):
-                band = pl.tensor.view(ms, [OB_ROWS // 16, 4096], offsets=[row // 16, 0])
-                obs = pl.tensor.view(band, [OB_ROWS, 256], layout=pl.MX_A_ZZ)
-                if FULL:
-                    live = OB_ROWS
-                else:
-                    live = pl.min(OB_ROWS, active - row)
-                ob_sa_read: pl.Tile[[OB_ROWS, 256], pl.FP8E8M0, pl.MemRef("x_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, 0], [OB_ROWS, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                if FULL:
-                    ob_acc = pl.create_tile([OB_ROWS, 160], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-                else:
-                    ob_acc_raw: pl.Tile[[OB_ROWS, 160], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc, pl.TileView(compact=pl.CompactMode.normal)] = pl.create_tile([OB_ROWS, 160], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
-                    ob_acc = pl.set_validshape(ob_acc_raw, pl.min((live + 15) // 16 * 16, OB_ROWS), 160)
-                # Keep the longer O-B loop rolled to limit scalar register pressure.
-                if row > 0:
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
-                if FULL:
-                    ticks = 34
-                else:
-                    ticks = 35
-                for tick in pl.range(ticks):
-                    if tick < 32 and (row == 0 or tick >= 3):
-                        write = (row // OB_ROWS * 32 + tick) % 3
-                        if tick >= 3:
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
-                        if fused:
-                            k = (panel * 256 + tick * 256) % 8192
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
+                    k = tick * 256
+                    b_in: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(weight, [col, k], [256, 256], target_memory=pl.Mem.Mat)
+                    pl.tile.set_validshape(b_in, 256, 256)
+                    a_in: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(x, [row, group * 4096 + k], [ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                    pl.tile.set_validshape(a_in, ROWS, 256)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, write, core_type=pl.KernelType.AIC)
+                if tick >= 3:
+                    step = tick - 3
+                    read = step % 3
+                    ks = step * 8
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
+                    a_read: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                    b_read: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                    a_read = pl.set_validshape(a_read, am, 256)
+                    bt = pl.tile.transpose_view(b_read)
+                    for half in pl.unroll(2):
+                        bank = half
+                        if step * 2 + half >= 2:
+                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
+                        left: pl.Tile[[ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[bank], pl.Mem.Left] = pl.tile.extract(a_read, 0, half * 128, [ROWS, 128], target_memory=pl.Mem.Left)
+                        right: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(bt, half * 128, 0, [128, 256], target_memory=pl.Mem.Right)
+                        ls: pl.Tile[[ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[bank], pl.Mem.LeftScale] = pl.tile.extract(sa_read, 0, step * 8 + half * 4, [ROWS, 4], target_memory=pl.Mem.LeftScale)
+                        rs: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(sb, ks + half * 4, 0, [4, 256], target_memory=pl.Mem.RightScale)
+                        if half == 1 and step + 3 < 16:
+                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
+                        if step * 2 + half == 0:
+                            acc: pl.Tile[[ROWS, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc, pl.TileView(valid_shape=[pl.min(am, ROWS), 256], compact=pl.CompactMode.normal)] = pl.matmul_mx(left, ls, right, rs)
                         else:
-                            k = tick * 256
-                        ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                        pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
-                        if row > 0 or tick >= 3:
-                            ob_b_in: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [160, 256], target_memory=pl.Mem.Mat)
-                            pl.tile.set_validshape(ob_b_in, 160, 256)
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, write, core_type=pl.KernelType.AIC)
-                    if tick >= 3:
-                        step = tick - 3
-                        read = (row // OB_ROWS * 32 + step) % 3
-                        if fused:
-                            ks = (panel * 8 + step * 8) % 256
-                        else:
-                            ks = step * 8
-                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                        ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                        ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
-                        if not FULL:
-                            ob_a_read = pl.set_validshape(ob_a_read, (live + 15) // 16 * 16, 256)
-                        ob_bt = pl.tile.transpose_view(ob_b_read)
-                        for half in pl.unroll(2):
-                            bank = half
-                            if step * 2 + half >= 2:
-                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                            ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(ob_bt, half * 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                            ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + half * 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                            ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[bank], pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, half * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                            ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[bank], pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, ks + half * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            if half == 1 and step + 3 < 32:
-                                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
-                            if FULL:
-                                if step * 2 + half == 0:
-                                    ob_acc = pl.matmul_mx(ob_left, ob_ls, ob_right, ob_rs, acc_phase=pl.AccPhase.Partial)
-                                else:
-                                    ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs, acc_phase=pl.AccPhase.Partial)
-                            else:
-                                if step * 2 + half == 0:
-                                    ob_acc = pl.matmul_mx(ob_left, ob_ls, ob_right, ob_rs)
-                                else:
-                                    ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
-                            if step * 2 + half + 2 < 64:
-                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                        if step == 29 and row == 0 and OB_ROWS < active:
-                            pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
-                            pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
-                        if step >= 29 and row + OB_ROWS < active:
+                            acc: pl.Tile[[ROWS, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc, pl.TileView(valid_shape=[pl.min(am, ROWS), 256], compact=pl.CompactMode.normal)] = pl.matmul_mx_acc(acc, left, ls, right, rs)
+                        if step * 2 + half + 2 < 32:
+                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
+                    if step >= 13:
+                        if row + ROWS >= active:
                             pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
                             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-                            next_k2 = (panel + step - 29) % 32 * 256
-                            ob_next_a: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.load(mid, [row + OB_ROWS, next_k2], [OB_ROWS, 256], valid_shape=[pl.min(OB_ROWS, active - row - OB_ROWS), 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                            pl.tile.set_validshape(ob_next_a, OB_ROWS, 256)
-                            ob_next_b: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.load(wo, [col, next_k2], [160, 256], target_memory=pl.Mem.Mat)
-                            pl.tile.set_validshape(ob_next_b, 160, 256)
-                            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                if FULL:
-                    # The last K pair hands each column fragment to FIX independently.
-                    step = 31
+                            start = (panel + read) % 32 * 256
+                            ob_start: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.load(wo, [panel * 160, start], [160, 256], target_memory=pl.Mem.Mat)
+                            pl.tile.set_validshape(ob_start, 160, 256)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            # The previous panel owns the mailbox until both consumers finish reading.
+            if row > 0 or panel != worker:
+                pl.system.wait_intra_block(2, pipe=pl.PipeType.FIX)
+                pl.system.wait_intra_block(18, pipe=pl.PipeType.FIX)
+            pl.tile.set_validshape(acc, am, 256)
+            if ROWS >= 16:
+                if am == 16:
+                    src_16: pl.Tile[[16, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([16, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_16: pl.Tile[[16, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([16, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_16 = pl.tile.slice(src_16, [16, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_16, split=0, dst=dst_16, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_16 = pl.tile.slice(src_16, [16, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_16, split=0, dst=dst_16, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 32:
+                if am == 32:
+                    src_32: pl.Tile[[32, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([32, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_32: pl.Tile[[32, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([32, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_32 = pl.tile.slice(src_32, [32, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_32, split=0, dst=dst_32, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_32 = pl.tile.slice(src_32, [32, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_32, split=0, dst=dst_32, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 48:
+                if am == 48:
+                    src_48: pl.Tile[[48, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([48, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_48: pl.Tile[[48, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([48, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_48 = pl.tile.slice(src_48, [48, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_48, split=0, dst=dst_48, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_48 = pl.tile.slice(src_48, [48, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_48, split=0, dst=dst_48, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 64:
+                if am == 64:
+                    src_64: pl.Tile[[64, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([64, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_64: pl.Tile[[64, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([64, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_64 = pl.tile.slice(src_64, [64, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_64, split=0, dst=dst_64, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_64 = pl.tile.slice(src_64, [64, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_64, split=0, dst=dst_64, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 80:
+                if am == 80:
+                    src_80: pl.Tile[[80, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([80, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_80: pl.Tile[[80, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_80 = pl.tile.slice(src_80, [80, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_80, split=0, dst=dst_80, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_80 = pl.tile.slice(src_80, [80, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_80, split=0, dst=dst_80, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 96:
+                if am == 96:
+                    src_96: pl.Tile[[96, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([96, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_96: pl.Tile[[96, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([96, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_96 = pl.tile.slice(src_96, [96, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_96, split=0, dst=dst_96, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_96 = pl.tile.slice(src_96, [96, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_96, split=0, dst=dst_96, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 112:
+                if am == 112:
+                    src_112: pl.Tile[[112, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([112, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_112: pl.Tile[[112, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([112, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_112 = pl.tile.slice(src_112, [112, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_112, split=0, dst=dst_112, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_112 = pl.tile.slice(src_112, [112, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_112, split=0, dst=dst_112, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 128:
+                if am == 128:
+                    src_128: pl.Tile[[128, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([128, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_128: pl.Tile[[128, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([128, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_128 = pl.tile.slice(src_128, [128, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_128, split=0, dst=dst_128, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_128 = pl.tile.slice(src_128, [128, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_128, split=0, dst=dst_128, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 144:
+                if am == 144:
+                    src_144: pl.Tile[[144, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([144, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_144: pl.Tile[[144, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([144, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_144 = pl.tile.slice(src_144, [144, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_144, split=0, dst=dst_144, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_144 = pl.tile.slice(src_144, [144, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_144, split=0, dst=dst_144, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 160:
+                if am == 160:
+                    src_160: pl.Tile[[160, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([160, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_160: pl.Tile[[160, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([160, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_160 = pl.tile.slice(src_160, [160, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_160, split=0, dst=dst_160, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_160 = pl.tile.slice(src_160, [160, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_160, split=0, dst=dst_160, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 176:
+                if am == 176:
+                    src_176: pl.Tile[[176, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([176, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_176: pl.Tile[[176, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([176, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_176 = pl.tile.slice(src_176, [176, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_176, split=0, dst=dst_176, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_176 = pl.tile.slice(src_176, [176, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_176, split=0, dst=dst_176, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 192:
+                if am == 192:
+                    src_192: pl.Tile[[192, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([192, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_192: pl.Tile[[192, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([192, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_192 = pl.tile.slice(src_192, [192, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_192, split=0, dst=dst_192, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_192 = pl.tile.slice(src_192, [192, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_192, split=0, dst=dst_192, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 208:
+                if am == 208:
+                    src_208: pl.Tile[[208, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([208, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_208: pl.Tile[[208, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([208, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_208 = pl.tile.slice(src_208, [208, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_208, split=0, dst=dst_208, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_208 = pl.tile.slice(src_208, [208, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_208, split=0, dst=dst_208, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 224:
+                if am == 224:
+                    src_224: pl.Tile[[224, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([224, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_224: pl.Tile[[224, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([224, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_224 = pl.tile.slice(src_224, [224, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_224, split=0, dst=dst_224, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_224 = pl.tile.slice(src_224, [224, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_224, split=0, dst=dst_224, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 240:
+                if am == 240:
+                    src_240: pl.Tile[[240, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([240, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_240: pl.Tile[[240, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([240, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_240 = pl.tile.slice(src_240, [240, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_240, split=0, dst=dst_240, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_240 = pl.tile.slice(src_240, [240, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_240, split=0, dst=dst_240, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            if ROWS >= 256:
+                if am == 256:
+                    src_256: pl.Tile[[256, 256], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc] = pl.tile.create([256, 256], pl.FP32, target_memory=pl.Mem.Acc)
+                    dst_256: pl.Tile[[256, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create([256, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                    frag_256 = pl.tile.slice(src_256, [256, 128], [0, 0])
+                    pl.tpush_to_aiv(frag_256, split=0, dst=dst_256, aiv_subblockid=0)
+                    pl.system.set_intra_block(1, pipe=pl.PipeType.FIX)
+                    frag_256 = pl.tile.slice(src_256, [256, 128], [0, 128])
+                    pl.tpush_to_aiv(frag_256, split=0, dst=dst_256, aiv_subblockid=1)
+                    pl.system.set_intra_block(17, pipe=pl.PipeType.FIX)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
+
+    for panel in pl.range(worker, WORKERS, pl.tile.get_block_num()):
+        col = panel * 160
+        # Alias the loaded int16 ob_pairs as a logical E8M0 scale tile in the same L1 slot.
+        ob_pairs: pl.Tile[[128, 160], pl.INT16, pl.MemRef("weight_pairs"), pl.Mem.Mat] = pl.load(
+            wos, [0, col], [128, 160], target_memory=pl.Mem.Mat
+        )
+        pl.tile.set_validshape(ob_pairs, 128, 160)
+        if active > OB_ROWS:
+            pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
+            pl.system.wait_intra_block(25, pipe=pl.PipeType.MTE2)
+        else:
+            pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
+            pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
+        ob_sb: pl.Tile[[256, 160], pl.FP8E8M0, pl.MemRef("weight_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([256, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+        for row in pl.range(0, active, OB_ROWS):
+            band = pl.tensor.view(ms, [OB_ROWS // 16, 4096], offsets=[row // 16, 0])
+            obs = pl.tensor.view(band, [OB_ROWS, 256], layout=pl.MX_A_ZZ)
+            live = pl.min(OB_ROWS, active - row)
+            ob_sa_read: pl.Tile[[OB_ROWS, 256], pl.FP8E8M0, pl.MemRef("x_pairs"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, 0], [OB_ROWS, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+            ob_acc_raw: pl.Tile[[OB_ROWS, 160], pl.FP32, pl.MemRef("wv_acc"), pl.Mem.Acc, pl.TileView(compact=pl.CompactMode.normal)] = pl.create_tile([OB_ROWS, 160], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
+            ob_acc = pl.set_validshape(ob_acc_raw, pl.min((live + 15) // 16 * 16, OB_ROWS), 160)
+            # Keep the longer O-B loop rolled to limit scalar register pressure.
+            if row > 0:
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
+            ticks = 35
+            for tick in pl.range(ticks):
+                if tick < 32 and (row == 0 or tick >= 3):
+                    write = (row // OB_ROWS * 32 + tick) % 3
+                    if tick >= 3:
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
+                    k = (panel * 256 + tick * 256) % 8192
+                    ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                    pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
+                    if row > 0 or tick >= 3:
+                        ob_b_in: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [160, 256], target_memory=pl.Mem.Mat)
+                        pl.tile.set_validshape(ob_b_in, 160, 256)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, write, core_type=pl.KernelType.AIC)
+                if tick >= 3:
+                    step = tick - 3
                     read = (row // OB_ROWS * 32 + step) % 3
-                    if fused:
-                        ks = (panel * 8 + step * 8) % 256
-                    else:
-                        ks = step * 8
+                    ks = (panel * 8 + step * 8) % 256
                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
                     ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                     ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
+                    ob_a_read = pl.set_validshape(ob_a_read, (live + 15) // 16 * 16, 256)
                     ob_bt = pl.tile.transpose_view(ob_b_read)
-                    # Split only the last output panel.
-                    if row + OB_ROWS < active:
-                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                        wide_right0: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt, 0 * 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                        wide_rs0: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0 * 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                        wide_left0: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, 0 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                        wide_ls0: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[0], pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, ks + 0 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                        ob_end = pl.matmul_mx_acc(ob_acc, wide_left0, wide_ls0, wide_right0, wide_rs0, acc_phase=pl.AccPhase.Partial)
-                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                        wide_right1: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt, 1 * 128, 0, [128, 160], target_memory=pl.Mem.Right)
-                        wide_rs1: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 1 * 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
-                        wide_left1: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, 1 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                        wide_ls1: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[1], pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, ks + 1 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                        ob_out = pl.matmul_mx_acc(ob_end, wide_left1, wide_ls1, wide_right1, wide_rs1, acc_phase=pl.AccPhase.Final)
-                        y = pl.store(ob_out, [row, col], y, st_phase=pl.STPhase.Final)
-                    else:
-                        # Adjacent 160-column panels begin 64 bytes apart modulo 128 bytes.
-                        if panel % 2 == 0:
-                            ob_frag0_n64 = pl.tile.slice(ob_acc, [OB_ROWS, 64], [0, 0])
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            ob_right0_n64: pl.Tile[[128, 64], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt, 0 * 128, 0, [128, 64], target_memory=pl.Mem.Right)
-                            ob_rs0_n64: pl.Tile[[4, 64], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0 * 4, 0, [4, 64], target_memory=pl.Mem.RightScale)
-                            ob_left0_n64: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, 0 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                            ob_ls0_n64: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[0], pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, ks + 0 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            ob_frag0_n64 = pl.matmul_mx_acc(ob_frag0_n64, ob_left0_n64, ob_ls0_n64, ob_right0_n64, ob_rs0_n64, acc_phase=pl.AccPhase.Partial)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            ob_right1_n64: pl.Tile[[128, 64], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt, 1 * 128, 0, [128, 64], target_memory=pl.Mem.Right)
-                            ob_rs1_n64: pl.Tile[[4, 64], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 1 * 4, 0, [4, 64], target_memory=pl.Mem.RightScale)
-                            ob_left1_n64: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, 1 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                            ob_ls1_n64: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[1], pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, ks + 1 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            ob_frag0_n64 = pl.matmul_mx_acc(ob_frag0_n64, ob_left1_n64, ob_ls1_n64, ob_right1_n64, ob_rs1_n64, acc_phase=pl.AccPhase.Final)
-                            y = pl.store(ob_frag0_n64, [row, col + 0], y, st_phase=pl.STPhase.Final)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            ob_frag1_n64 = pl.tile.slice(ob_acc, [OB_ROWS, 160 - 64], [0, 64])
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            ob_right0_n64: pl.Tile[[128, 160 - 64], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt, 0 * 128, 64, [128, 160 - 64], target_memory=pl.Mem.Right)
-                            ob_rs0_n64: pl.Tile[[4, 160 - 64], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0 * 4, 64, [4, 160 - 64], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            ob_frag1_n64 = pl.matmul_mx_acc(ob_frag1_n64, ob_left0_n64, ob_ls0_n64, ob_right0_n64, ob_rs0_n64, acc_phase=pl.AccPhase.Partial)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            ob_right1_n64: pl.Tile[[128, 160 - 64], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt, 1 * 128, 64, [128, 160 - 64], target_memory=pl.Mem.Right)
-                            ob_rs1_n64: pl.Tile[[4, 160 - 64], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 1 * 4, 64, [4, 160 - 64], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            ob_frag1_n64 = pl.matmul_mx_acc(ob_frag1_n64, ob_left1_n64, ob_ls1_n64, ob_right1_n64, ob_rs1_n64, acc_phase=pl.AccPhase.Final)
-                            y = pl.store(ob_frag1_n64, [row, col + 64], y, st_phase=pl.STPhase.Final)
+                    for half in pl.unroll(2):
+                        bank = half
+                        if step * 2 + half >= 2:
+                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
+                        ob_right: pl.Tile[[128, 160], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[bank], pl.Mem.Right] = pl.tile.extract(ob_bt, half * 128, 0, [128, 160], target_memory=pl.Mem.Right)
+                        ob_rs: pl.Tile[[4, 160], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[bank], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + half * 4, 0, [4, 160], target_memory=pl.Mem.RightScale)
+                        ob_left: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[bank], pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, half * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
+                        ob_ls: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[bank], pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, ks + half * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
+                        if half == 1 and step + 3 < 32:
+                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, read, core_type=pl.KernelType.AIC)
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, bank, core_type=pl.KernelType.AIC)
+                        if step * 2 + half == 0:
+                            ob_acc = pl.matmul_mx(ob_left, ob_ls, ob_right, ob_rs)
                         else:
-                            ob_frag0_n96 = pl.tile.slice(ob_acc, [OB_ROWS, 96], [0, 0])
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            ob_right0_n96: pl.Tile[[128, 96], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt, 0 * 128, 0, [128, 96], target_memory=pl.Mem.Right)
-                            ob_rs0_n96: pl.Tile[[4, 96], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0 * 4, 0, [4, 96], target_memory=pl.Mem.RightScale)
-                            ob_left0_n96: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[0], pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, 0 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                            ob_ls0_n96: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[0], pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, ks + 0 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            ob_frag0_n96 = pl.matmul_mx_acc(ob_frag0_n96, ob_left0_n96, ob_ls0_n96, ob_right0_n96, ob_rs0_n96, acc_phase=pl.AccPhase.Partial)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            ob_right1_n96: pl.Tile[[128, 96], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt, 1 * 128, 0, [128, 96], target_memory=pl.Mem.Right)
-                            ob_rs1_n96: pl.Tile[[4, 96], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 1 * 4, 0, [4, 96], target_memory=pl.Mem.RightScale)
-                            ob_left1_n96: pl.Tile[[OB_ROWS, 128], pl.FP8E4M3FN, pl.MemRef("proj_left", slots=2)[1], pl.Mem.Left] = pl.tile.extract(ob_a_read, 0, 1 * 128, [OB_ROWS, 128], target_memory=pl.Mem.Left)
-                            ob_ls1_n96: pl.Tile[[OB_ROWS, 4], pl.FP8E8M0, pl.MemRef("proj_ls", slots=2)[1], pl.Mem.LeftScale] = pl.tile.extract(ob_sa_read, 0, ks + 1 * 4, [OB_ROWS, 4], target_memory=pl.Mem.LeftScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            ob_frag0_n96 = pl.matmul_mx_acc(ob_frag0_n96, ob_left1_n96, ob_ls1_n96, ob_right1_n96, ob_rs1_n96, acc_phase=pl.AccPhase.Final)
-                            y = pl.store(ob_frag0_n96, [row, col + 0], y, st_phase=pl.STPhase.Final)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            ob_frag1_n96 = pl.tile.slice(ob_acc, [OB_ROWS, 160 - 96], [0, 96])
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                            ob_right0_n96: pl.Tile[[128, 160 - 96], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[0], pl.Mem.Right] = pl.tile.extract(ob_bt, 0 * 128, 96, [128, 160 - 96], target_memory=pl.Mem.Right)
-                            ob_rs0_n96: pl.Tile[[4, 160 - 96], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 0 * 4, 96, [4, 160 - 96], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
-                            ob_frag1_n96 = pl.matmul_mx_acc(ob_frag1_n96, ob_left0_n96, ob_ls0_n96, ob_right0_n96, ob_rs0_n96, acc_phase=pl.AccPhase.Partial)
-                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                            ob_right1_n96: pl.Tile[[128, 160 - 96], pl.FP8E4M3FN, pl.MemRef("proj_right", slots=2)[1], pl.Mem.Right] = pl.tile.extract(ob_bt, 1 * 128, 96, [128, 160 - 96], target_memory=pl.Mem.Right)
-                            ob_rs1_n96: pl.Tile[[4, 160 - 96], pl.FP8E8M0, pl.MemRef("proj_rs", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(ob_sb, ks + 1 * 4, 96, [4, 160 - 96], target_memory=pl.Mem.RightScale)
-                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-                            ob_frag1_n96 = pl.matmul_mx_acc(ob_frag1_n96, ob_left1_n96, ob_ls1_n96, ob_right1_n96, ob_rs1_n96, acc_phase=pl.AccPhase.Final)
-                            y = pl.store(ob_frag1_n96, [row, col + 96], y, st_phase=pl.STPhase.Final)
+                            ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
+                        if step * 2 + half + 2 < 64:
+                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
+                    if step == 29 and row == 0 and OB_ROWS < active:
+                        pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
+                        pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
                     if step >= 29 and row + OB_ROWS < active:
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
                         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
@@ -2548,20 +1865,19 @@ def _tail_cube(
                         ob_next_b: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.load(wo, [col, next_k2], [160, 256], target_memory=pl.Mem.Mat)
                         pl.tile.set_validshape(ob_next_b, 160, 256)
                         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
-                else:
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-                    valid = pl.set_validshape(ob_acc, live, 160)
-                    y = pl.store(valid, [row, col], y)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
-        # Publish the last GM store to both vector lanes of this worker.
-        pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
-        pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            valid = pl.set_validshape(ob_acc, live, 160)
+            y = pl.store(valid, [row, col], y)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
+    # Publish the last GM store to both vector lanes of this worker.
+    pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
+    pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
     return mid, ms, y
 
 
@@ -2570,10 +1886,9 @@ def _tail_vector(
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
-    fused: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
-    FULL: pl.constexpr,
+    HANDOFF: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     worker = pl.tile.get_block_idx()
@@ -2593,10 +1908,7 @@ def _tail_vector(
             live = pl.min(ROWS, active - row)
             pl.system.wait_intra_block(1, pipe=pl.PipeType.V)
             pl.tile.mark_remote_written(mailbox)
-            if FULL:
-                q, codes = _quant_panel(ROWS, mailbox, live, quant, pairs, codes_tmp, False, True, 4)
-            else:
-                q, codes = _quant_panel(ROWS, mailbox, live, quant, pairs, codes_tmp, True, False, 1)
+            q, codes = _quant_panel(ROWS, mailbox, live, quant, pairs, codes_tmp, True, False, 1)
             if row + ROWS < active or panel + pl.tile.get_block_num() < WORKERS:
                 pl.system.set_intra_block(2, pipe=pl.PipeType.V)
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
@@ -2607,13 +1919,12 @@ def _tail_vector(
             ms = pl.store(s_live, [row // 16, panel * 128 + lane * 64], ms)
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-            if row + ROWS == OB_ROWS and active > OB_ROWS:
+            if HANDOFF and row + ROWS == OB_ROWS and active > OB_ROWS:
                 pl.system.syncall(core_type=pl.KernelType.AIV)
                 pl.system.set_intra_block(9, pipe=pl.PipeType.MTE3)
-    if fused:
+    if HANDOFF:
         pl.system.syncall(core_type=pl.KernelType.AIV)
         pl.system.set_intra_block(10, pipe=pl.PipeType.MTE3)
-    if fused:
         pl.system.wait_intra_block(12, pipe=pl.PipeType.V)
     return mid, ms
 
@@ -2630,14 +1941,11 @@ def _tail_group(
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
-    FULL: pl.constexpr,
 ):
-    mid, ms, y = _tail_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS, FULL)
-    mid, ms = _tail_vector(mid, ms, active, fused, ROWS, OB_ROWS, FULL)
+    mid, ms, y = _tail_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS, OB_ROWS)
+    mid, ms = _tail_vector(mid, ms, active, ROWS, OB_ROWS, True)
     return mid, ms, y
 
 
@@ -2653,35 +1961,18 @@ def _tail_pipeline(
     wo: pl.Tensor,
     wos: pl.Tensor,
     y: pl.Tensor,
-    fused: pl.constexpr,
-    run_wv: pl.constexpr,
-    deps: pl.Array[1, pl.TASK_ID],
-    dep_count: pl.constexpr,
     ROWS: pl.constexpr,
-    OB_ROWS: pl.constexpr,
-    FULL: pl.constexpr,
 ):
-    """Requantize grouped Wv panels and optionally consume them in the same mixed launch."""
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
-                 deps=[deps[i] for i in range(dep_count)]) as ready:
-        if run_wv:
-            mid, ms, y = _tail_group(
-                x, xs,
-                wv, wvs, wo, wos,
-                mid, ms,
-                active,
-                y,
-                fused, run_wv, ROWS, OB_ROWS, FULL,
-            )
-        else:
-            mid, ms, y = _tail_cube(
-                x, xs,
-                wv, wvs, wo, wos,
-                mid, ms,
-                active,
-                y,
-                fused, run_wv, ROWS, OB_ROWS, FULL,
-            )
+    """Tail schedule: any row count, live prefix inside each ROWS-row pass."""
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection") as ready:
+        mid, ms, y = _tail_group(
+            x, xs,
+            wv, wvs, wo, wos,
+            mid, ms,
+            active,
+            y,
+            ROWS, ROWS,
+        )
     return ready
 
 
@@ -2697,7 +1988,6 @@ def _pre_cube(
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
-    fused: pl.constexpr,
     run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
@@ -3245,9 +2535,7 @@ def _pre_cube(
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-    if fused:
-        pl.system.syncall(core_type=pl.KernelType.MIX)
-    if fused or not run_wv:
+    if not run_wv:
         if ROWS == 128:
             for panel in pl.range(worker, WORKERS, pl.tile.get_block_num()):
                 col = panel * 160
@@ -3281,10 +2569,7 @@ def _pre_cube(
                                     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
                                 write = (tick + (row // OB_ROWS * 2)) % 3
                                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
-                                if fused:
-                                    k = (panel * 256 + tick * 256) % 8192
-                                else:
-                                    k = tick * 256
+                                k = tick * 256
                                 ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
                                 pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
                                 ob_b_in: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [160, 256], target_memory=pl.Mem.Mat)
@@ -3296,10 +2581,7 @@ def _pre_cube(
                                 if tick == 3:
                                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
                                 read = (step + (row // OB_ROWS * 2)) % 3
-                                if fused:
-                                    ks = (panel * 8 + step * 8) % 256
-                                else:
-                                    ks = step * 8
+                                ks = step * 8
                                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
                                 ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                                 ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
@@ -3341,10 +2623,7 @@ def _pre_cube(
                                     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
                                 write = (tick + (row // OB_ROWS * 2)) % 3
                                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write, core_type=pl.KernelType.AIC)
-                                if fused:
-                                    k = (panel * 256 + tick * 256) % 8192
-                                else:
-                                    k = tick * 256
+                                k = tick * 256
                                 ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
                                 pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
                                 ob_b_in: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [160, 256], target_memory=pl.Mem.Mat)
@@ -3356,10 +2635,7 @@ def _pre_cube(
                                 if tick == 3:
                                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
                                 read = (step + (row // OB_ROWS * 2)) % 3
-                                if fused:
-                                    ks = (panel * 8 + step * 8) % 256
-                                else:
-                                    ks = step * 8
+                                ks = step * 8
                                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
                                 ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                                 ob_b_read: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([160, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
@@ -3430,10 +2706,7 @@ def _pre_cube(
                                 obs = pl.tensor.view(band, [OB_ROWS, 256], layout=pl.MX_A_ZZ)
                                 osa: pl.Tile[[OB_ROWS, 128], pl.FP8E8M0, pl.MemRef("ob_sf_bank0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, 0 * 128], [OB_ROWS, 128], target_memory=pl.Mem.Mat)
                                 pl.tile.set_validshape(osa, OB_ROWS, 128)
-                            if fused:
-                                k = (panel * 256 + tick * 256) % 8192
-                            else:
-                                k = tick * 256
+                            k = tick * 256
                             ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
                             pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
                             ob_b_in: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [256, 256], target_memory=pl.Mem.Mat)
@@ -3444,10 +2717,7 @@ def _pre_cube(
                             ob_sa_read: pl.Tile[[OB_ROWS, 128], pl.FP8E8M0, pl.MemRef("ob_sf_bank0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([OB_ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
                             step = tick - 3
                             read = (step + (task // pl.tile.get_block_num() * 2)) % 3
-                            if fused:
-                                ks = (panel * 8 + step * 8) % 256
-                            else:
-                                ks = (local - 3) * 8
+                            ks = (local - 3) * 8
                             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
                             ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                             ob_b_read: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
@@ -3513,10 +2783,7 @@ def _pre_cube(
                                 obs = pl.tensor.view(band, [OB_ROWS, 256], layout=pl.MX_A_ZZ)
                                 osa: pl.Tile[[OB_ROWS, 128], pl.FP8E8M0, pl.MemRef("ob_sf_bank1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, 1 * 128], [OB_ROWS, 128], target_memory=pl.Mem.Mat)
                                 pl.tile.set_validshape(osa, OB_ROWS, 128)
-                            if fused:
-                                k = (panel * 256 + tick * 256) % 8192
-                            else:
-                                k = tick * 256
+                            k = tick * 256
                             ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
                             pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
                             ob_b_in: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [256, 256], target_memory=pl.Mem.Mat)
@@ -3527,10 +2794,7 @@ def _pre_cube(
                             ob_sa_read: pl.Tile[[OB_ROWS, 128], pl.FP8E8M0, pl.MemRef("ob_sf_bank1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([OB_ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
                             step = tick - 3
                             read = (step + (task // pl.tile.get_block_num() * 2)) % 3
-                            if fused:
-                                ks = (panel * 8 + step * 8) % 256
-                            else:
-                                ks = (local - 3) * 8
+                            ks = (local - 3) * 8
                             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
                             ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                             ob_b_read: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
@@ -3601,10 +2865,7 @@ def _pre_cube(
                                 obs = pl.tensor.view(band, [OB_ROWS, 256], layout=pl.MX_A_ZZ)
                                 osa: pl.Tile[[OB_ROWS, 128], pl.FP8E8M0, pl.MemRef("ob_sf_bank0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, 0 * 128], [OB_ROWS, 128], target_memory=pl.Mem.Mat)
                                 pl.tile.set_validshape(osa, OB_ROWS, 128)
-                            if fused:
-                                k = (panel * 256 + tick * 256) % 8192
-                            else:
-                                k = tick * 256
+                            k = tick * 256
                             ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
                             pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
                             ob_b_in: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [256, 256], target_memory=pl.Mem.Mat)
@@ -3615,10 +2876,7 @@ def _pre_cube(
                             ob_sa_read: pl.Tile[[OB_ROWS, 128], pl.FP8E8M0, pl.MemRef("ob_sf_bank0"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([OB_ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
                             step = tick - 3
                             read = (step + (task // pl.tile.get_block_num() * 2)) % 3
-                            if fused:
-                                ks = (panel * 8 + step * 8) % 256
-                            else:
-                                ks = (local - 3) * 8
+                            ks = (local - 3) * 8
                             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
                             ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                             ob_b_read: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
@@ -3695,10 +2953,7 @@ def _pre_cube(
                                 obs = pl.tensor.view(band, [OB_ROWS, 256], layout=pl.MX_A_ZZ)
                                 osa: pl.Tile[[OB_ROWS, 128], pl.FP8E8M0, pl.MemRef("ob_sf_bank1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, 1 * 128], [OB_ROWS, 128], target_memory=pl.Mem.Mat)
                                 pl.tile.set_validshape(osa, OB_ROWS, 128)
-                            if fused:
-                                k = (panel * 256 + tick * 256) % 8192
-                            else:
-                                k = tick * 256
+                            k = tick * 256
                             ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat)
                             pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
                             ob_b_in: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [256, 256], target_memory=pl.Mem.Mat)
@@ -3709,10 +2964,7 @@ def _pre_cube(
                             ob_sa_read: pl.Tile[[OB_ROWS, 128], pl.FP8E8M0, pl.MemRef("ob_sf_bank1"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.tile.create([OB_ROWS, 128], pl.FP8E8M0, target_memory=pl.Mem.Mat)
                             step = tick - 3
                             read = (step + (task // pl.tile.get_block_num() * 2)) % 3
-                            if fused:
-                                ks = (panel * 8 + step * 8) % 256
-                            else:
-                                ks = (local - 3) * 8
+                            ks = (local - 3) * 8
                             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
                             ob_a_read: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.tile.create([OB_ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                             ob_b_read: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.tile.create([256, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
@@ -3787,46 +3039,6 @@ def _pre_cube(
     return mid, ms, y
 
 
-@pl.jit.incore(level=pl.Level.AIV)
-def _pre_vector(
-    mid: pl.InOut[pl.Tensor],
-    ms: pl.InOut[pl.Tensor],
-    active: pl.Scalar[pl.INDEX],
-    fused: pl.constexpr,
-    ROWS: pl.constexpr,
-):
-    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
-    worker = pl.tile.get_block_idx()
-    lane = pl.tile.get_subblock_idx()
-    # FIX addresses peer UB directly. Keep every vector buffer inside
-    # one allocation so the mailbox starts at the same base on both cores.
-    pool = pl.tile.create([1, ROWS * 198], pl.BF16, target_memory=pl.Mem.Vec)
-    mailbox = pl.tile.reshape(pl.tile.slice(pool, [1, ROWS * 128], [0, 0]), [ROWS, 128])
-    raw_q = pl.tile.slice(pool, [1, ROWS * 64], [0, ROWS * 128])
-    raw_s = pl.tile.slice(pool, [1, ROWS * 2], [0, ROWS * 192])
-    raw_c = pl.tile.slice(pool, [1, ROWS * 4], [0, ROWS * 194])
-    quant = pl.tile.reinterpret_view(raw_q, pl.INT8, shape=[ROWS * 128])
-    pairs = pl.tile.reinterpret_view(raw_s, pl.UINT16, shape=[ROWS * 2])
-    codes_tmp = pl.tile.reinterpret_view(raw_c, pl.UINT16, shape=[ROWS * 4])
-    for panel in pl.range(worker, WORKERS, pl.tile.get_block_num()):
-        for row in pl.range(0, active, ROWS):
-            live = pl.min(ROWS, active - row)
-            pl.system.wait_intra_block(1, pipe=pl.PipeType.V)
-            pl.tile.mark_remote_written(mailbox)
-            q, codes = _quant_panel(ROWS, mailbox, live, quant, pairs, codes_tmp, False, False, 1)
-            if row + ROWS < active or panel + pl.tile.get_block_num() < WORKERS:
-                pl.system.set_intra_block(2, pipe=pl.PipeType.V)
-            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-            mid = pl.store(q, [row, panel * 256 + lane * 128], mid)
-            ms = pl.store(codes, [row // 16, panel * 128 + lane * 64], ms)
-            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-    if fused:
-        pl.system.syncall(core_type=pl.KernelType.MIX)
-    return mid, ms
-
-
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def _pre_group(
     x: pl.Tensor,
@@ -3839,13 +3051,12 @@ def _pre_group(
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
-    fused: pl.constexpr,
     run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
-    mid, ms, y = _pre_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS)
-    mid, ms = _pre_vector(mid, ms, active, fused, ROWS)
+    mid, ms, y = _pre_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, run_wv, ROWS, OB_ROWS)
+    mid, ms = _tail_vector(mid, ms, active, ROWS, ROWS, False)
     return mid, ms, y
 
 
@@ -3861,17 +3072,16 @@ def _pre_pipeline(
     wo: pl.Tensor,
     wos: pl.Tensor,
     y: pl.Tensor,
-    fused: pl.constexpr,
     run_wv: pl.constexpr,
     deps: pl.Array[1, pl.TASK_ID],
     dep_count: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
-    """Requantize grouped Wv panels and optionally consume them in the same mixed launch."""
+    """Requantize grouped Wv panels or consume them, one prefill launch."""
     # Different prefill chunks can have different scale pitches. Pass a unit-stride view to the shared Cube kernel.
     scale_storage = pl.reshape(xs, [512 * pl.tensor.dim(xs, 1)])
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=False, name_hint="mx_o_projection",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
         if run_wv:
             mid, ms, y = _pre_group(
@@ -3880,7 +3090,7 @@ def _pre_pipeline(
                 mid, ms,
                 active,
                 y,
-                fused, run_wv, ROWS, OB_ROWS,
+                run_wv, ROWS, OB_ROWS,
             )
         else:
             mid, ms, y = _pre_cube(
@@ -3889,13 +3099,13 @@ def _pre_pipeline(
                 mid, ms,
                 active,
                 y,
-                fused, run_wv, ROWS, OB_ROWS,
+                run_wv, ROWS, OB_ROWS,
             )
     return ready
 
 
 @pl.jit.inline(auto_scope=False)
-def _task(
+def _decode_m128(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -3906,58 +3116,89 @@ def _task(
     wo: pl.Tensor,
     wos: pl.Tensor,
     y: pl.Tensor,
-    fused: pl.constexpr,
+):
+    """M128 schedule over a live row prefix of at most 128 rows.
+
+    One compiled tile per bucket, smallest first; the prefix runs on the first tile that covers
+    it, so the ladder reads as the tile grid. A bucket the prefix fills exactly keeps the static
+    store; the pairs below are `(tile, FULL)`, read top to bottom.
+    """
+    if active == DEC_M128[0]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0], FULL=True)
+    elif active < DEC_M128[0]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[0], FULL=False)
+    elif active == DEC_M128[1]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1], FULL=True)
+    elif active < DEC_M128[1]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[1], FULL=False)
+    elif active == DEC_M128[2]:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2], FULL=True)
+    else:
+        ready = _m128_pipeline(x, xs, wv, wvs, wo, wos, mid, ms, active, y, DEC_M128[2], FULL=False)
+    return ready
+
+
+@pl.jit.inline(auto_scope=False)
+def _decode(
+    x: pl.Tensor,
+    xs: pl.Tensor,
+    wv: pl.Tensor,
+    wvs: pl.Tensor,
+    mid: pl.Tensor,
+    ms: pl.Tensor,
+    active: pl.Scalar[pl.INDEX],
+    wo: pl.Tensor,
+    wos: pl.Tensor,
+    y: pl.Tensor,
+):
+    """Run one decode schedule over the active row prefix.
+
+    Buckets, in order: M128's own tiles up to 128 rows, a 256-row tile with the compact-prefix
+    tail schedule up to 224 rows, the full-tile fused schedule up to one tile, then the tail
+    schedule's multi-pass form. Every schedule keeps the live prefix inside its tile, so the
+    edges are schedule choices, not correctness limits.
+    Returns the task that completes the launch.
+    """
+    if active <= DEC_M128[2]:
+        ready = _decode_m128(x, xs, wv, wvs, mid, ms, active, wo, wos, y)
+    elif active <= DEC_PARTIAL:
+        ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_TILE)
+    elif active <= DEC_TILE:
+        ready = _fused256_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_TILE, DEC_TILE)
+    else:
+        ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, DEC_TILE)
+    return ready
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill(
+    x: pl.Tensor,
+    xs: pl.Tensor,
+    wv: pl.Tensor,
+    wvs: pl.Tensor,
+    mid: pl.Tensor,
+    ms: pl.Tensor,
+    active: pl.Scalar[pl.INDEX],
+    wo: pl.Tensor,
+    wos: pl.Tensor,
+    y: pl.Tensor,
     run_wv: pl.constexpr,
     deps: pl.Array[1, pl.TASK_ID],
     dep_count: pl.constexpr,
 ):
-    # The first AIV rendezvous publishes one O-B row block. Before prefetching
-    # the second block the cube waits for all remaining rows to be published.
-    # M=192 splits each 128-column panel across both vector lanes.
-    # M=256 overlaps quantization of 144 rows with Wv for the final 112.
-    # Larger batches overlap O-B with quantization of later Wv panels.
-    # Returns the task that completes the launch(es) it issued.
-    if fused:
-        if active == 64:
-            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 64)
-        elif active == 96:
-            ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 96, 96, 4)
-        elif active == 128:
-            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 128)
-        elif active == 192:
-            ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, 3)
-        elif active == 256:
-            ready = _fused256_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256)
-        elif active > 256:
-            if active % 256 == 0:
-                ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256, True)
-            elif active <= 384 or (active > 512 and active <= 576):
-                ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, False)
-            else:
-                ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256, False)
-        elif active == 32:
-            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 32)
-        elif active <= 64:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 64, 64, False)
-        elif active <= 96:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 96, 96, False)
-        elif active <= 128:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 128, 128, False)
-        elif (active + 191) // 192 * 192 <= (active + 127) // 128 * 128:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, False)
-        else:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 128, 256, False)
+    """Run one prefill launch: Wv with requantization, or O-B over a published mid.
+
+    Either pass tiles 128 rows up to its split point and 256 rows above it. The Wv pass
+    also requantizes, so it splits earlier than the O-B pass.
+    """
+    if run_wv:
+        split = 512
     else:
-        if run_wv:
-            if active <= 512:
-                ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 128, 256)
-            else:
-                ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 256, 256)
-        else:
-            if active <= 1024:
-                ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 128, 256)
-            else:
-                ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, run_wv, deps, dep_count, 256, 256)
+        split = 1024
+    if active <= split:
+        ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, run_wv, deps, dep_count, 128, 256)
+    else:
+        ready = _pre_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, run_wv, deps, dep_count, 256, 256)
     return ready
 
 
@@ -3991,12 +3232,12 @@ def mx_o_projection(
         # fewer rows than the largest tile still compiles every dispatch path.
         target = pl.slice(y, [active, D], [0, 0])
         if not prefill and pl.system.available_cluster_count() == WORKERS:
-            done = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, True, True, None, 0)
+            done = _decode(x, xs, wv, wvs, mid, ms, active, wo, wos, target)
         else:
-            ready = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, False, True, None, 0)
+            ready = _prefill(x, xs, wv, wvs, mid, ms, active, wo, wos, target, True, None, 0)
             dep = pl.array.create(1, pl.TASK_ID)
             dep[0] = ready
-            done = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, False, False, dep, 1)
+            done = _prefill(x, xs, wv, wvs, mid, ms, active, wo, wos, target, False, dep, 1)
     else:
         # The launch count is also the loop stride, so a smaller allocation still clears every row.
         clusters = pl.system.available_cluster_count()
