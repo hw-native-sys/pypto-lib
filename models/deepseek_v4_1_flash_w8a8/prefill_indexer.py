@@ -2524,6 +2524,7 @@ def _stream_ordered_index(
             if dense_scores:
                 cols = (cols + 255) // 256 * 256
             band = pl.slice(scores, [bank_rows, cols], [slot * bank_rows, 0])
+            active_band = band[:rows, :cols]
             maxima = pl.slice(block_scores, [rows, block_cols], [slot * rows, 0])
             key_rows = pl.min(INDEX_BAND_TILE, pl.tensor.dim(decoded_keys, 0) - key_begin)
             keys = pl.slice(decoded_keys, [key_rows, INDEX_DIM], [key_begin, 0])
@@ -2536,7 +2537,7 @@ def _stream_ordered_index(
                                            0, band_ready, key_begin, skip_short=c2a, packed=False, paired=False, stagger=False, pool_keys=False)
             else:
                 scored = _score_ordered_index_queries(
-                    query, weights, keys, table, requests, lengths, pl.slice(band, [rows, cols], [0, 0]), maxima,
+                    query, weights, keys, table, requests, lengths, active_band, maxima,
                     count, band_ready, cache_pages, key_begin, c2a=c2a, collect_blocks=not c2a,
                 )
             next_begin = key_begin + INDEX_BAND_TILE
@@ -2545,7 +2546,7 @@ def _stream_ordered_index(
                 destination = pl.slice(decoded_keys, [next_rows, INDEX_DIM], [next_begin, 0])
                 decode_ready[0] = _decode_index_pages(cache, cache_scale, table, destination, next_begin, cache_ready, 1, request, packed_pages=False, packed_slots=0)
             ranked = _update_stream_topk(
-                pl.slice(band, [rows, cols], [0, 0]), lengths, state, maxima, pool_state, pool_ids, requests, table, output,
+                active_band, lengths, state, maxima, pool_state, pool_ids, requests, table, output,
                 count, key_begin, width, cache_pages, next_begin >= maximum_visible, scored, prior_rank, c2a=c2a,
                 collect=dense_scores and not c2a, bf_scores=dense_scores, variable_band=False, finish_visible=False,
             )
@@ -4443,6 +4444,7 @@ def l2_prefill_indexer_validation(
     pool_counts: pl.InOut[pl.Tensor[[T_DYN], pl.INT32]],
     pool_scores: pl.InOut[pl.Tensor[[T_DYN, INDEX_POOL_SCORE_DYN], pl.FP32]],
     pool_topk: pl.InOut[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
+    stream_c1a: pl.InOut[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
 ):
     entry = pl.system.task_dummy(deps=[])
     raw_weights = pl.create_tensor([pl.tensor.dim(weights, 0), INDEX_H], dtype=pl.BF16)
@@ -4500,7 +4502,20 @@ def l2_prefill_indexer_validation(
         pool_scores, lengths, request_ids, table, pool_ids, pool_counts, pool_topk,
         num_tokens, rescored, pool=True,
     )
-    return query, weights, scores, c1a, c2a, pool_ids, pool_counts, pool_scores, pool_topk
+    stream_width = pl.tensor.dim(table, 1) * 128
+    stream_keys = pl.create_tensor([stream_width, INDEX_DIM], dtype=pl.BF16)
+    stream_decoded = _decode_index_pages(
+        cache, cache_scale, table, stream_keys, 0, prepared, 1, 0, packed_pages=False, packed_slots=0,
+    )
+    stream_pool_ids = pl.create_tensor([pl.tensor.dim(pool_ids, 0), pl.tensor.dim(pool_ids, 1)], dtype=pl.INT32)
+    stream_pool_counts = pl.create_tensor([pl.tensor.dim(pool_counts, 0)], dtype=pl.INT32)
+    _stream_ordered_index(
+        query, raw_weights, cache, cache_scale, stream_keys, table, request_ids, lengths,
+        stream_pool_ids, stream_pool_counts, stream_c1a,
+        num_tokens, stream_width, stream_width, pl.tensor.dim(cache, 0), 0, stream_width,
+        stream_decoded, prepared, prepared, c2a=False, dense_scores=False, score_type=pl.FP32,
+    )
+    return query, weights, scores, c1a, c2a, pool_ids, pool_counts, pool_scores, pool_topk, stream_c1a
 
 
 @pl.jit
@@ -4550,6 +4565,7 @@ def golden_prefill_indexer_validation(tensors):
         compact = torch.arange(positions.numel())[present]
         tensors["pool_scores"][token, compact] = reference["scores"][token, positions[present]]
     tensors["pool_topk"][:active] = reference["c1a"][:active]
+    tensors["stream_c1a"][:active] = reference["c1a"][:active]
 
 
 # Logical table capacity, followed by (request slot, visible compressed keys) for each query.
@@ -5221,12 +5237,13 @@ elif __name__ == "__main__":
                       pool_ids=torch.full((16, capacity), -1, dtype=torch.int32),
                       pool_counts=torch.zeros(16, dtype=torch.int32),
                       pool_scores=torch.full((16, capacity * 8), 23.5),
-                      pool_topk=torch.full((16, INDEX_TOPK), -1, dtype=torch.int32))
+                      pool_topk=torch.full((16, INDEX_TOPK), -1, dtype=torch.int32),
+                      stream_c1a=torch.full((16, INDEX_TOPK), -1, dtype=torch.int32))
         specs = [ScalarSpec(name, torch.int32, value) if name == "num_tokens"
                  else TensorSpec(name, list(value.shape), value.dtype, init_value=value)
                  for name, value in values.items()]
         exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
-        comparisons = {name: exact for name in ("query", "c1a", "c2a", "pool_ids", "pool_counts", "pool_topk")}
+        comparisons = {name: exact for name in ("query", "c1a", "c2a", "pool_ids", "pool_counts", "pool_topk", "stream_c1a")}
         comparisons.update(weights=ratio_allclose(atol=0.003, rtol=1.0 / 128.0, max_error_ratio=0.0),
                            scores=compare_index_scores, pool_scores=compare_pool_scores)
         result = run(

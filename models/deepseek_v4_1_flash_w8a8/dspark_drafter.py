@@ -15,7 +15,7 @@ from config import EP_SIZE, LOCAL_T_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE, DSPARK as 
 from dspark_attention import draft_attention
 from hc import hc_decode_mixes, hc_head, hc_head_norm_qkv_decode
 from lm_head import GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD, _final_norm, lm_head_with_sampling
-from moe import clear_moe_signals, drafter_moe_sublayer, prefill_ffn_restore
+from moe import clear_moe_signals, moe_sublayer, prefill_ffn_restore
 from o_proj import decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
 from qkv_proj_rope import decode_qkv_proj_rope
 
@@ -248,7 +248,7 @@ def l2_drafter(
             ffn_reuse_deps = pl.array.create(1, pl.TASK_ID)
             route_payload = pl.create_tensor([MOE_TOKENS, D], dtype=pl.INT8)
             route_scales = pl.create_tensor([1, MOE_TOKENS], dtype=pl.FP32)
-            drafter_moe_sublayer(
+            moe_sublayer(
                 attention_hidden, attention_pre_mix, ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm, ffn_gate_weight, ffn_correction_bias,
                 ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w2, ffn_routed_w2_scale,
