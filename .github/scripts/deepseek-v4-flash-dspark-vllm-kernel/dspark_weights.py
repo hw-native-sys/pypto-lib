@@ -198,35 +198,48 @@ def consume_native_expert_weights(
             raise ValueError("Unexpected padding in native NZ allocation")
         return result
 
+    def transposed_tiles(source: torch.Tensor) -> torch.Tensor:
+        count, rows, cols = source.shape
+        if source.untyped_storage().nbytes() != source.numel() or source.storage_offset() or not source.is_contiguous():
+            dense = torch_npu.npu_format_cast(source, 2).contiguous().view(torch.uint8)
+            blocked = dense.view(count, rows // 32, 2, 16, cols // 32, 2, 16)
+            return blocked.permute(0, 1, 4, 5, 6, 2, 3)
+        # NZ stores column tiles before row tiles, with 16 rows and 32 INT8 columns.
+        # Split both axes into groups of 16 so the transpose can write the final tile order.
+        physical = physical_byte_view(source, 0, source.numel())
+        blocked = physical.view(count, cols // 32, rows // 32, 2, 16, 2, 16)
+        return blocked.permute(0, 2, 1, 5, 6, 3, 4)
+
+    def write_tiles(bank: torch.Tensor, layer: int, tiles: torch.Tensor) -> None:
+        size = tiles.numel()
+        target = physical_byte_view(bank, layer * size, size)
+        target.view(tiles.shape).copy_(tiles)
+
     stream = torch.npu.current_stream(device)
     down = allocate(hidden, intermediate)
     for layer in reversed(range(layers)):
         source = down_weights.pop()
-        dense = torch_npu.npu_format_cast(source, 2)
-        raw = pack_transposed_expert_weight(dense)
-        _write_layer(down, layer, raw)
+        write_tiles(down, layer, transposed_tiles(source))
+        # The physical byte view borrows the source allocation until copy completion.
         stream.synchronize()
-        del source, dense, raw
+        del source
     torch.npu.empty_cache()
 
     gate = allocate(intermediate, hidden)
     up_parts = []
     for layer in reversed(range(layers)):
         source = gate_up_weights.pop()
-        dense = torch_npu.npu_format_cast(source, 2)
-        gate_view, up_view = dense.chunk(2, dim=-1)
-        raw = pack_transposed_expert_weight(gate_view)
-        _write_layer(gate, layer, raw)
-        up_parts.append(pack_transposed_expert_weight(up_view))
+        gate_tiles, up_tiles = transposed_tiles(source).chunk(2, dim=2)
+        write_tiles(gate, layer, gate_tiles)
+        up_parts.append(up_tiles.contiguous())
         stream.synchronize()
-        del source, dense, gate_view, up_view, raw
+        del source, gate_tiles, up_tiles
     torch.npu.empty_cache()
 
-    # Defer this allocation until the fused gate/up source storage is free.
     up = allocate(intermediate, hidden)
     for layer in range(layers):
         raw = up_parts.pop()
-        _write_layer(up, layer, raw)
+        _write_layer(up, layer, raw.reshape(-1))
         stream.synchronize()
         del raw
     return {"routed_w1": gate, "routed_w2": down, "routed_w3": up}
