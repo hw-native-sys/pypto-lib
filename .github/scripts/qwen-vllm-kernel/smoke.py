@@ -15,13 +15,97 @@ import os
 from importlib.metadata import version
 from pathlib import Path
 
-from torch_npu.npu import graphs
-from vllm import LLM, SamplingParams
-from vllm.config.compilation import CompilationConfig, CompilationMode, CUDAGraphMode
-from qwen_model import BATCH, LAYERS, SMOKE_CACHE_PAGES
-
 PROMPT = [785, 6722, 315, 9625, 374]
 EXPECTED = [12095, 13, 3555, 374, 279, 6722, 315, 279]
+
+
+def collect_cohort(llm, sampling, *, batch, cohort):
+    """Check each DELTA stream independently of Engine output order."""
+    engine = llm.llm_engine
+    rows = {}
+    llm.sleep(level=0, mode="keep")
+    # LLM.enqueue forces FINAL_ONLY; the Engine boundary preserves DELTA.
+    for index in range(batch):
+        request_id = f"qwen-{cohort}-{index}"
+        rows[request_id] = {"request_id": request_id, "tokens": [], "finished": False, "finish_reason": None}
+        engine.add_request(request_id, {"prompt_token_ids": PROMPT}, sampling)
+    llm.wake_up(tags=["scheduling"])
+    while engine.has_unfinished_requests():
+        for result in engine.step():
+            if result.request_id not in rows or result.prompt_token_ids != PROMPT:
+                raise RuntimeError("unexpected request or prompt in Kernel output")
+            row = rows[result.request_id]
+            if row["finished"] or len(result.outputs) != 1 or result.outputs[0].index != 0:
+                raise RuntimeError("duplicate terminal output or unexpected Kernel candidates")
+            output = result.outputs[0]
+            if not result.finished and output.finish_reason is not None:
+                raise RuntimeError(f"nonterminal Kernel output has a finish reason: {result.request_id}")
+            row["tokens"].extend(output.token_ids)
+            if len(row["tokens"]) > len(EXPECTED) or row["tokens"] != EXPECTED[:len(row["tokens"])]:
+                raise RuntimeError(f"incorrect Kernel token stream: {result.request_id}")
+            row["finished"] = result.finished
+            row["finish_reason"] = output.finish_reason
+            if result.finished and (output.finish_reason != "length" or row["tokens"] != EXPECTED):
+                raise RuntimeError(f"incomplete Kernel request: {result.request_id}")
+    if any(not row["finished"] for row in rows.values()):
+        raise RuntimeError("Kernel Engine stopped before every request completed")
+    return list(rows.values())
+
+
+def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts):
+    """Validate requests and worker audits, then retire the Engine on every exit."""
+    engine = llm.llm_engine.engine_core
+    processes = tuple(engine.resources.engine_manager.processes)
+    request_streams = []
+    primary = None
+    cleanup = None
+    try:
+        for cohort in range(cohorts):
+            rows = collect_cohort(llm, sampling, batch=batch, cohort=cohort)
+            request_streams.append(rows)
+            (stats,) = llm.collective_rpc("kernel_stats")
+            if stats["device_id"] != device:
+                raise RuntimeError(f"worker did not use the allocated physical device: {stats}")
+            if stats["native_prefills"] != batch * (cohort + 1):
+                raise RuntimeError(f"expected {batch * (cohort + 1)} native prefilled requests, got {stats}")
+            steps = (len(EXPECTED) - 1) * (cohort + 1)
+            if stats["failed"] or stats["steps"] != steps or stats["audited_steps"] != steps:
+                raise RuntimeError(f"expected {steps} successful audited decode steps, got {stats}")
+            # Each short request uses one KV page per layer for both K and V.
+            if stats["audited_address_ranges"] != steps * batch * layers * 2:
+                raise RuntimeError(f"incomplete per-layer device address audit: {stats}")
+            if capture and (stats["captures"], stats["replays"], stats["record_only_verified"]) != (1, steps, True):
+                raise RuntimeError(f"expected one recording after eager warmup and {steps} actual replays, got {stats}")
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            try:
+                if not engine.resources.engine_dead:
+                    if primary is not None:
+                        # A bad DELTA can leave decode active. Wait for idle before resetting the graph.
+                        llm.sleep(level=0, mode="abort")
+                    (cleanup,) = llm.collective_rpc("close_kernel")
+            finally:
+                engine.shutdown(timeout=60)
+            if len(processes) != 1 or any(process.exitcode != 0 for process in processes):
+                raise RuntimeError(f"unclean vLLM engine exit: {[process.exitcode for process in processes]}")
+            if capture and cleanup != {"graph_reset": True, "pypto_reentered": True, "torch_usable": True}:
+                raise RuntimeError(f"missing capture teardown receipt: {cleanup}")
+        except BaseException as error:
+            if primary is not None:
+                raise primary from error
+            raise
+    cohort_outputs = [[row["tokens"] for row in rows] for rows in request_streams]
+    return {
+        "cohort_tokens": cohort_outputs,
+        "tokens": cohort_outputs[-1],
+        "request_streams": request_streams,
+        **stats,
+        "engine_exit_code": processes[0].exitcode,
+        "cleanup": cleanup,
+    }
 
 
 def main():
@@ -33,6 +117,12 @@ def main():
     parser.add_argument("--mode", choices=("eager", "capture"), required=True)
     parser.add_argument("--async-scheduling", action="store_true")
     args = parser.parse_args()
+    from torch_npu.npu import graphs
+    from vllm import LLM, SamplingParams
+    from vllm.config.compilation import CompilationConfig, CompilationMode, CUDAGraphMode
+    from vllm.sampling_params import RequestOutputKind
+    from qwen_model import BATCH, LAYERS, SMOKE_CACHE_PAGES
+
     # Native prefill keeps the validated vendor stack; only decode is replaced.
     packages = {
         "vllm": "0.20.2",
@@ -81,51 +171,14 @@ def main():
             "ascend_compilation_config": {"enable_npugraph_ex": False},
         },
     )
-    engine = llm.llm_engine.engine_core
-    processes = tuple(engine.resources.engine_manager.processes)
-    cleanup = None
-    try:
-        sampling = SamplingParams(temperature=0, max_tokens=len(EXPECTED), ignore_eos=True)
-        cohorts = 2 if args.async_scheduling else 1
-        cohort_outputs = []
-        for cohort in range(cohorts):
-            llm.sleep(level=0, mode="keep")
-            llm.enqueue([{"prompt_token_ids": PROMPT} for _ in range(BATCH)], sampling, use_tqdm=False)
-            llm.wake_up(tags=["scheduling"])
-            results = llm.wait_for_completion(use_tqdm=False)
-            outputs = [list(result.outputs[0].token_ids) for result in results]
-            (stats,) = llm.collective_rpc("kernel_stats")
-            if stats["device_id"] != int(os.environ["TASK_DEVICE"]):
-                raise RuntimeError(f"worker did not use the allocated physical device: {stats}")
-            if outputs != [EXPECTED] * BATCH:
-                raise RuntimeError(f"Qwen token mismatch: expected {EXPECTED}, got {outputs}")
-            if stats["native_prefills"] != BATCH * (cohort + 1):
-                raise RuntimeError(f"expected {BATCH * (cohort + 1)} native prefilled requests, got {stats}")
-            steps = (len(EXPECTED) - 1) * (cohort + 1)
-            if stats["failed"] or stats["steps"] != steps or stats["audited_steps"] != steps:
-                raise RuntimeError(f"expected {steps} successful audited decode steps, got {stats}")
-            # Each short request uses one KV page per layer for both K and V.
-            if stats["audited_address_ranges"] != steps * BATCH * LAYERS * 2:
-                raise RuntimeError(f"incomplete per-layer device address audit: {stats}")
-            if capture and (stats["captures"], stats["replays"], stats["record_only_verified"]) != (
-                1,
-                steps,
-                True,
-            ):
-                raise RuntimeError(
-                    f"expected one recording after eager warmup and {steps} actual replays, got {stats}"
-                )
-            cohort_outputs.append(outputs)
-    finally:
-        try:
-            if not engine.resources.engine_dead:
-                (cleanup,) = llm.collective_rpc("close_kernel")
-        finally:
-            engine.shutdown(timeout=60)
-    if len(processes) != 1 or any(process.exitcode != 0 for process in processes):
-        raise RuntimeError(f"unclean vLLM engine exit: {[process.exitcode for process in processes]}")
-    if capture and cleanup != {"graph_reset": True, "pypto_reentered": True, "torch_usable": True}:
-        raise RuntimeError(f"missing capture teardown receipt: {cleanup}")
+    sampling = SamplingParams(
+        temperature=0, max_tokens=len(EXPECTED), ignore_eos=True, output_kind=RequestOutputKind.DELTA,
+    )
+    cohorts = 2 if args.async_scheduling else 1
+    acceptance = run_requests(
+        llm, sampling, batch=BATCH, layers=LAYERS, device=int(os.environ["TASK_DEVICE"]),
+        capture=capture, cohorts=cohorts,
+    )
     result = {
         "mode": args.mode,
         "async_scheduling": args.async_scheduling,
@@ -134,13 +187,9 @@ def main():
         "artifact_metadata_sha256": metadata_sha256,
         "requests": BATCH * cohorts,
         "cohorts": cohorts,
-        "cohort_tokens": cohort_outputs,
         "input_tokens_per_request": len(PROMPT),
         "output_tokens_per_request": len(EXPECTED),
-        "tokens": outputs,
-        **stats,
-        "engine_exit_code": processes[0].exitcode,
-        "cleanup": cleanup,
+        **acceptance,
     }
     args.output.write_text(json.dumps(result, indent=2) + "\n")
 

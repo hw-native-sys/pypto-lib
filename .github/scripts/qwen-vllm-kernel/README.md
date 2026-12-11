@@ -6,6 +6,29 @@ and asynchronous scheduling. Each case writes its own log and result JSON. Async
 cohorts in the same Engine and check cumulative decode and replay counts.
 CPU adapter validation runs before compilation and device allocation.
 
+## Request acceptance
+
+The existing smoke drains vLLM Engine outputs in DELTA mode. Each cohort
+submits 16 uniquely identified requests while scheduling is paused, then
+checks each request's prompt, candidate, complete golden token chain and
+length termination. Output order and multi-token chunks may vary; missing
+requests, cumulative output in a DELTA stream and output after termination
+fail the check. Async cases retain their two consecutive cohorts.
+
+Result JSON retains `tokens`, `cohort_tokens`, worker audits and cleanup
+receipts, and adds `request_streams` with the request IDs, token histories
+and terminal states. Device selection, per-layer KV address audits, decode
+counts and capture replay checks remain mandatory. On failure, a live Engine
+aborts pending requests and pauses scheduling before kernel teardown. If the
+pause fails, shutdown still runs without resetting a potentially busy graph.
+Cleanup must succeed before acceptance
+passes, and a cleanup error cannot hide the original execution failure.
+
+These checks run in the existing eight-case Kernel CI matrix. The short
+golden workload checks request correctness and lifecycle, not long-context
+coverage or performance. Program Mode request acceptance belongs to
+PyPTO Serving.
+
 ## Scheduling
 
 Synchronous scheduling is the default in `smoke.py`. Pass
