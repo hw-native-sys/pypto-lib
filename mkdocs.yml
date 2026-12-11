@@ -107,6 +107,7 @@ nav:
       - Qwen3.8-27B (GDN):
           - Model overview: models/qwen3_8_27b/index.md
           - Decode optimization: models/qwen3_8_27b/optimization.md
+      - Qwen3.8-27B (TP2 BF16): models/qwen3_8_27b_bf16/index.md
   - Debug and Tune:
       - Overview: debug-and-tune/index.md
       - Debugging: debug-and-tune/debugging.md
