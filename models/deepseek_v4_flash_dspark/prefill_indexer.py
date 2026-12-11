@@ -99,7 +99,12 @@ TOPK_GROUP_WORKERS = 48
 TOPK_ARENA_ROWS = PREFILL_DENSE_TILE * TOPK_GROUPS_PER_QUERY
 TOPK_SCORE_WORKERS = 24
 SCORE_CANDIDATE_TILE = 64
+SCORE_ROW_STRIDE = INDEXER_MAX_CANDIDATES + SCORE_CANDIDATE_TILE
 SCORE_QUERY_TILE = 4
+SCORE_QUERY_HEAD_TILE = SCORE_QUERY_TILE * IDX_N_HEADS
+SCORE_LANE_HEAD_TILE = SCORE_QUERY_HEAD_TILE // 2
+SCORE_LANE_FLAT_TILE = SCORE_CANDIDATE_TILE * SCORE_LANE_HEAD_TILE
+SCORE_PAIR_ROWS = 2 * SCORE_CANDIDATE_TILE
 SCORE_QUERY_GROUPS = 8
 
 # Four pairwise merge levels cover at most 16 roots.
@@ -369,17 +374,37 @@ def _prefill_indexer_score_topk(
                         block_count = (visible_count + SCORE_CANDIDATE_TILE - 1) // SCORE_CANDIDATE_TILE
                         if first_block < block_count:
                             query_begin = query * IDX_N_HEADS
-                            query_heads = SCORE_QUERY_TILE * IDX_N_HEADS
-                            query_vector = pl.load(qr_hadamard_i8, [query_begin, 0], [query_heads, IDX_HEAD_DIM])
+                            query_vector = pl.load(
+                                qr_hadamard_i8, [query_begin, 0], [SCORE_QUERY_HEAD_TILE, IDX_HEAD_DIM],
+                            )
                             query_transposed = pl.tile.transpose_view(query_vector)
                             for prep_lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
-                                query_scale_heads = pl.load(qr_hadamard_scale_dq, [query_begin, 0], [query_heads, 1])
-                                query_scale = pl.reshape(query_scale_heads, [1, query_heads])
+                                query_scale_heads = pl.load(
+                                    qr_hadamard_scale_dq, [query_begin, 0], [SCORE_QUERY_HEAD_TILE, 1],
+                                )
+                                query_scale = pl.reshape(query_scale_heads, [1, SCORE_QUERY_HEAD_TILE])
                                 query_weight_rows = pl.load(weights, [query, 0], [SCORE_QUERY_TILE, IDX_N_HEADS])
-                                query_weight = pl.reshape(query_weight_rows, [1, query_heads])
+                                query_weight = pl.reshape(query_weight_rows, [1, SCORE_QUERY_HEAD_TILE])
                                 query_factor = pl.mul(query_scale, query_weight)
+                                # Expand the query factors once for the candidate tiles.
+                                lane_factor_col = prep_lane * SCORE_LANE_HEAD_TILE
+                                lane_factor = pl.tile.slice(query_factor, [1, SCORE_LANE_HEAD_TILE], [0, lane_factor_col])
+                                factor_shape = pl.tile.create([SCORE_CANDIDATE_TILE, SCORE_LANE_HEAD_TILE], pl.FP32)
+                                factor_tile = pl.col_expand(factor_shape, lane_factor)
+                                flat_factor = pl.reshape(factor_tile, [1, SCORE_LANE_FLAT_TILE])
+                                lane_query_base = prep_lane * (SCORE_QUERY_TILE // 2)
+                                lane_second_query = lane_query_base + 1
+                                pair_in_bounds = query + lane_second_query < tile_rows
+                                pair_request = query_requests[lane_query_base] == request_id
+                                pair_second_request = query_requests[lane_second_query] == request_id
+                                pair_matches = pair_in_bounds and pair_request and pair_second_request
+                                pair_visible = pl.min(query_counts[lane_query_base], query_counts[lane_second_query])
+                                candidate_ids = pl.tile.arange(0, [1, SCORE_CANDIDATE_TILE], dtype=pl.INT32)
+                                even_ids = pl.add(candidate_ids, candidate_ids)
+                                odd_ids = pl.add(even_ids, 1)
+                                pair_order = pl.concat(even_ids, odd_ids)
                             worker_blocks = (block_count - first_block + candidate_workers - 1) // candidate_workers
-                            for step in pl.pipeline(0, worker_blocks, 1, stage=2):
+                            for step in pl.range(worker_blocks):
                                 block = first_block + step * candidate_workers
                                 logical_row = block * SCORE_CANDIDATE_TILE
                                 kv_i8 = pl.tile.create([SCORE_CANDIDATE_TILE, IDX_HEAD_DIM], pl.INT8, pl.MemorySpace.Mat)
@@ -426,30 +451,41 @@ def _prefill_indexer_score_topk(
                                         invalid_page_mask = pl.tile.cmps(page_flags, 0, cmp_type=1)
                                         page_mask = pl.tile.assemble(page_mask, invalid_page_mask, [0, 0])
                                     page_mask = pl.set_validshape(page_mask, 1, SCORE_CANDIDATE_TILE // 8)
+                                    full_score_lane = pl.set_validshape(
+                                        score_lane, SCORE_CANDIDATE_TILE, SCORE_LANE_HEAD_TILE,
+                                    )
+                                    flat_score_i32 = pl.reshape(full_score_lane, [1, SCORE_LANE_FLAT_TILE])
+                                    flat_score_fp32 = pl.cast(flat_score_i32, target_type=pl.FP32, mode="none")
+                                    flat_positive = pl.maximum(flat_score_fp32, 0.0)
+                                    flat_weighted = pl.mul(flat_positive, flat_factor)
+                                    lane_weighted = pl.reshape(flat_weighted, [SCORE_CANDIDATE_TILE, SCORE_LANE_HEAD_TILE])
                                     lane_begin = aiv_lane * (SCORE_QUERY_TILE // 2)
-                                    for member in pl.range(lane_begin, lane_begin + SCORE_QUERY_TILE // 2):
-                                        if query + member < tile_rows:
-                                            member_request = query_requests[member]
-                                            if member_request == request_id:
-                                                member_count = query_counts[member]
-                                                head_begin = (member - lane_begin) * IDX_N_HEADS
-                                                factor_begin = member * IDX_N_HEADS
-                                                member_i32 = pl.tile.slice(score_lane, [SCORE_CANDIDATE_TILE, IDX_N_HEADS], [0, head_begin])
-                                                member_factor = pl.tile.slice(query_factor, [1, IDX_N_HEADS], [0, factor_begin])
-                                                score_fp32 = pl.cast(member_i32, target_type=pl.FP32, mode="none")
-                                                score_fp32 = pl.maximum(score_fp32, 0.0)
-                                                score_fp32 = pl.col_expand_mul(score_fp32, member_factor)
-                                                score_reduce_tmp = pl.tile.create([SCORE_CANDIDATE_TILE, IDX_N_HEADS], pl.FP32)
-                                                score_sum = pl.row_sum(score_fp32, tmp_tile=score_reduce_tmp)
-                                                score_row = pl.reshape(score_sum, [1, SCORE_CANDIDATE_TILE])
-                                                score_scaled = pl.mul(score_row, kv_scale)
-                                                if logical_row < member_count:
-                                                    # The TopK leaf clips the score row to the visible prefix.
-                                                    if mask_required:
-                                                        score_masked = pl.tile.select(page_mask, score_scaled, FP32_NEG_INF)
-                                                        pl.store(score_masked, [query + member, logical_row], score_arena)
-                                                    else:
-                                                        pl.store(score_scaled, [query + member, logical_row], score_arena)
+                                    pair_weighted = pl.reshape(lane_weighted, [SCORE_PAIR_ROWS, IDX_N_HEADS])
+                                    pair_tmp = pl.tile.create([SCORE_PAIR_ROWS, IDX_N_HEADS], pl.FP32)
+                                    pair_sum = pl.row_sum(pair_weighted, tmp_tile=pair_tmp)
+                                    pair_interleaved = pl.reshape(pair_sum, [1, SCORE_PAIR_ROWS])
+                                    order_tmp = pl.tile.create([1, SCORE_PAIR_ROWS], pl.INT32)
+                                    pair_ordered = pl.tile.gather(pair_interleaved, pair_order, order_tmp)
+                                    pair_scores = pl.reshape(pair_ordered, [2, SCORE_CANDIDATE_TILE])
+                                    pair_scaled = pl.col_expand_mul(pair_scores, kv_scale)
+                                    pair_active = pair_matches and logical_row < pair_visible
+                                    if pair_active and not mask_required:
+                                        pl.store(pair_scaled, [query + lane_begin, logical_row], score_arena)
+                                    else:
+                                        for member in pl.range(lane_begin, lane_begin + SCORE_QUERY_TILE // 2):
+                                            if query + member < tile_rows:
+                                                member_request = query_requests[member]
+                                                if member_request == request_id:
+                                                    member_count = query_counts[member]
+                                                    lane_member = member - lane_begin
+                                                    score_scaled = pl.tile.slice(pair_scaled, [1, SCORE_CANDIDATE_TILE], [lane_member, 0])
+                                                    if logical_row < member_count:
+                                                        # The TopK leaf clips the score row to the visible prefix.
+                                                        if mask_required:
+                                                            score_masked = pl.tile.select(page_mask, score_scaled, FP32_NEG_INF)
+                                                            pl.store(score_masked, [query + member, logical_row], score_arena)
+                                                        else:
+                                                            pl.store(score_scaled, [query + member, logical_row], score_arena)
 
     output_workers = pl.min(tile_rows, TOPK_GROUP_WORKERS)
     with pl.spmd(output_workers, name_hint="prefill_idx_topk_query_rows", deps=[score_tid]) as topk_tid:
@@ -482,7 +518,7 @@ def _prefill_indexer_dense_tile(
     rope_dup_idx_template: pl.Tensor[[QR_PROJ_ROW_TILE, ROPE_HEAD_DIM], pl.INT32],
     rope_swap_idx_template: pl.Tensor[[QR_PROJ_ROW_TILE, ROPE_HEAD_DIM], pl.INT32],
     rope_sign_template: pl.Tensor[[1, ROPE_HEAD_DIM], pl.FP32],
-    score_arena: pl.Tensor[[PREFILL_DENSE_TILE, INDEXER_MAX_CANDIDATES], pl.FP32],
+    score_arena: pl.Tensor[[PREFILL_DENSE_TILE, SCORE_ROW_STRIDE], pl.FP32],
     pair_arena: pl.Tensor[[TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], pl.FP32],
     selection_completion: pl.Array[1, pl.TASK_ID],
     tile_base: pl.Scalar[pl.INDEX],
@@ -790,11 +826,7 @@ def prepare_prefill_indexer_workspace(completion: pl.Array[1, pl.TASK_ID]):
     rope_dup_idx_template = pl.create_tensor([QR_PROJ_ROW_TILE, ROPE_HEAD_DIM], dtype=pl.INT32)
     rope_swap_idx_template = pl.create_tensor([QR_PROJ_ROW_TILE, ROPE_HEAD_DIM], dtype=pl.INT32)
     rope_sign_template = pl.create_tensor([1, ROPE_HEAD_DIM], dtype=pl.FP32)
-    with pl.at(
-        level=pl.Level.CORE_GROUP,
-        name_hint="prefill_idx_rope_index_prepare",
-        deps=[completion[0]],
-    ) as rope_prepare_tid:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_idx_rope_index_prepare") as rope_prepare_tid:
         for rope_c in pl.range(ROPE_HEAD_DIM):
             rope_lane = rope_c % 2
             pl.write(rope_sign_template, [0, rope_c], pl.cast(pl.cast(rope_lane * 2 - 1, pl.INT32), pl.FP32))
@@ -805,9 +837,10 @@ def prepare_prefill_indexer_workspace(completion: pl.Array[1, pl.TASK_ID]):
                 pl.write(rope_swap_idx_template, [rope_r, rope_c], pl.cast(swap_col, pl.INT32))
 
     # Reusable score and pair arenas.
-    score_arena = pl.create_tensor([PREFILL_DENSE_TILE, INDEXER_MAX_CANDIDATES], dtype=pl.FP32, manual_dep=True)
+    score_arena = pl.create_tensor([PREFILL_DENSE_TILE, SCORE_ROW_STRIDE], dtype=pl.FP32, manual_dep=True)
     pair_arena = pl.create_tensor([TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], dtype=pl.FP32, manual_dep=True)
-    return rope_dup_idx_template, rope_swap_idx_template, rope_sign_template, score_arena, pair_arena, rope_prepare_tid
+    score_ready_tid = pl.system.task_dummy(deps=[rope_prepare_tid, completion[0]])
+    return rope_dup_idx_template, rope_swap_idx_template, rope_sign_template, score_arena, pair_arena, score_ready_tid
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1098,23 +1131,23 @@ def prefill_indexer_test(
     cmp_freqs_cos: pl.Tensor[[T_DYN, ROPE_HEAD_DIM], pl.BF16],
     cmp_freqs_sin: pl.Tensor[[T_DYN, ROPE_HEAD_DIM], pl.BF16],
     hadamard: pl.Tensor[[IDX_HEAD_DIM, IDX_HEAD_DIM], pl.BF16],
-    inner_compress_state: pl.InOut[
-        pl.Tensor[[INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_COMPRESS_STATE_DIM], pl.FP32]
-    ],
     inner_compress_state_block_table: pl.Tensor[[REQUESTS_DYN, INNER_STATE_MAX_BLOCKS], pl.INT32],
     inner_wkv: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
     inner_wgate: pl.Tensor[[INNER_OUT_DIM, D], pl.BF16],
     inner_ape: pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
     inner_norm_w: pl.Tensor[[INNER_HEAD_DIM], pl.BF16],
-    idx_kv_cache: pl.InOut[pl.Tensor[[IDX_BLOCK_NUM_DYN, BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
-    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
     idx_block_table: pl.Tensor[[REQUESTS_DYN, IDX_CACHE_MAX_BLOCKS], pl.INT32],
-    topk_idxs: pl.Out[pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32]],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
     local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     idx_slot_mapping: pl.Tensor[[T_DYN], pl.INT64],
     inner_state_slot_mapping: pl.Tensor[[T_DYN], pl.INT64],
-):
+    inner_compress_state: pl.InOut[
+        pl.Tensor[[INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_COMPRESS_STATE_DIM], pl.FP32]
+    ],
+    idx_kv_cache: pl.InOut[pl.Tensor[[IDX_BLOCK_NUM_DYN, BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
+    idx_kv_scale: pl.InOut[pl.Tensor[[IDX_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
+    topk_idxs: pl.Out[pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32]],
+) -> None:
     x.bind_dynamic(0, T_DYN)
     query_start_loc.bind_dynamic(0, QUERY_START_LOC_DYN)
     state_checkpoint_ends.bind_dynamic(0, REQUESTS_DYN)
@@ -1163,7 +1196,6 @@ def prefill_indexer_test(
         idx_slot_mapping,
         inner_state_slot_mapping,
     )
-    return idx_kv_cache, idx_kv_scale, topk_idxs
 
 
 @pl.jit(auto_scope=False)
@@ -1191,7 +1223,7 @@ def prefill_indexer_selection_test(
     completion[0] = ready_tid
     tile_base = pl.cast(0, pl.INDEX)
     tile_rows = pl.tensor.dim(position_ids, 0)
-    score_arena = pl.create_tensor([SCORE_QUERY_TILE, INDEXER_MAX_CANDIDATES], dtype=pl.FP32, manual_dep=True)
+    score_arena = pl.create_tensor([SCORE_QUERY_TILE, SCORE_ROW_STRIDE], dtype=pl.FP32, manual_dep=True)
     pair_arena = pl.create_tensor([TOPK_ARENA_ROWS, TOPK_PAIR_WIDTH], dtype=pl.FP32, manual_dep=True)
     _prefill_indexer_score_topk(
         query_i8, query_scale, weights,
@@ -1476,12 +1508,6 @@ def build_tensor_specs(start_pos: int = START_POS, token_count: int = PREFILL_SE
         TensorSpec("cmp_freqs_sin", [token_count, ROPE_HEAD_DIM], torch.bfloat16, init_value=init_cmp_freqs_sin),
         TensorSpec("hadamard", [IDX_HEAD_DIM, IDX_HEAD_DIM], torch.bfloat16, init_value=init_hadamard),
         TensorSpec(
-            "inner_compress_state",
-            [INNER_STATE_BLOCK_NUM, INNER_STATE_BLOCK_SIZE, INNER_COMPRESS_STATE_DIM],
-            torch.float32,
-            init_value=init_inner_compress_state,
-        ),
-        TensorSpec(
             "inner_compress_state_block_table",
             [1, INNER_STATE_MAX_BLOCKS],
             torch.int32,
@@ -1491,20 +1517,7 @@ def build_tensor_specs(start_pos: int = START_POS, token_count: int = PREFILL_SE
         TensorSpec("inner_wgate", [INNER_OUT_DIM, D], torch.bfloat16, init_value=init_inner_wgate),
         TensorSpec("inner_ape", [COMPRESS_RATIO, INNER_OUT_DIM], torch.float32, init_value=init_inner_ape),
         TensorSpec("inner_norm_w", [INNER_HEAD_DIM], torch.bfloat16, init_value=init_inner_norm_w),
-        TensorSpec(
-            "idx_kv_cache",
-            [IDX_CACHE_BLOCK_NUM, BLOCK_SIZE, 1, IDX_HEAD_DIM],
-            torch.int8,
-            init_value=init_idx_kv_cache,
-        ),
-        TensorSpec(
-            "idx_kv_scale",
-            [IDX_CACHE_BLOCK_NUM, BLOCK_SIZE, 1, 1],
-            torch.float32,
-            init_value=init_idx_kv_scale,
-        ),
         TensorSpec("idx_block_table", [1, IDX_CACHE_MAX_BLOCKS], torch.int32, init_value=init_idx_block_table),
-        TensorSpec("topk_idxs", [token_count, IDX_TOPK], torch.int32),
         TensorSpec("position_ids", [token_count], torch.int32, init_value=init_position_ids),
         TensorSpec("local_request_ids", [token_count], torch.int32, init_value=init_local_request_ids),
         TensorSpec(
@@ -1519,6 +1532,25 @@ def build_tensor_specs(start_pos: int = START_POS, token_count: int = PREFILL_SE
             torch.int64,
             init_value=init_inner_state_slot_mapping,
         ),
+        TensorSpec(
+            "inner_compress_state",
+            [INNER_STATE_BLOCK_NUM, INNER_STATE_BLOCK_SIZE, INNER_COMPRESS_STATE_DIM],
+            torch.float32,
+            init_value=init_inner_compress_state,
+        ),
+        TensorSpec(
+            "idx_kv_cache",
+            [IDX_CACHE_BLOCK_NUM, BLOCK_SIZE, 1, IDX_HEAD_DIM],
+            torch.int8,
+            init_value=init_idx_kv_cache,
+        ),
+        TensorSpec(
+            "idx_kv_scale",
+            [IDX_CACHE_BLOCK_NUM, BLOCK_SIZE, 1, 1],
+            torch.float32,
+            init_value=init_idx_kv_scale,
+        ),
+        TensorSpec("topk_idxs", [token_count, IDX_TOPK], torch.int32),
     ]
 
 

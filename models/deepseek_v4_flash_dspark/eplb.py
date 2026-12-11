@@ -13,12 +13,14 @@ Frozen conventions (serving checks them through ``EPLB_ABI_VERSION``):
 
 - placement: ``logical_to_physical[bank_layers * E, R]`` and
   ``replica_count[bank_layers * E]``; layer ``L`` reads bank ``L % bank_layers``.
-- routing: ``make_moe_eplb`` maps the gate's logical top-k ids to physical
+- routing: ``make_replica_lookup`` maps the gate's logical top-k ids to physical
   slots. Every route of an invalid token row stays ``-1``; dispatch, expert
   scatter, and combine all skip negative routes.
 - load: ``publish_counts`` writes ``[bank_layer, 0:C]`` of a
   ``[bank_layers, C_PAD]`` history when ``control[1]`` is nonzero, optionally
-  accumulating into the slot counts of the same wave.
+  accumulating into the slot counts of the same wave. Every entry that exposes
+  the table passes it as ``pl.InOut``, so an unsampled call keeps the contents
+  the caller supplied instead of returning an unwritten ``pl.Out`` region.
 - migration: ``make_eplb_transfer`` moves the six resident expert tensors
   ``[R, C, ...]`` through receive windows and two completion barriers. Serving
   dispatches every migrated layer on one persistent L3 worker with retained
@@ -32,7 +34,7 @@ from math import gcd
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-EPLB_ABI_VERSION = 1
+EPLB_ABI_VERSION = 2
 
 # An a3 allocation exposes 24 AIC / 48 AIV; a larger SPMD launch would queue
 # blocks on the same cores instead of adding parallelism. Each worker strides
@@ -41,6 +43,28 @@ MAX_ROUTE_WORKERS = 48
 
 
 # === Routing =================================================================
+
+
+def make_replica_lookup(*, logical_experts, ranks, bank_layers, single_replica):
+    """Select one physical slot inside the task that consumes the logical gate IDs."""
+    BANK_ROWS = bank_layers * logical_experts
+
+    @pl.jit.inline
+    def lookup(
+        mapping: pl.Tensor[[BANK_ROWS, ranks], pl.INT32],
+        counts: pl.Tensor[[BANK_ROWS], pl.INT32],
+        layer: pl.Scalar[pl.INT32],
+        expert: pl.Scalar[pl.INT32],
+        seed: pl.Scalar[pl.INDEX],
+    ) -> pl.Scalar[pl.INT32]:
+        row = (layer % bank_layers) * logical_experts + expert
+        if single_replica:
+            replica = 0
+        else:
+            replica = seed % pl.read(counts, [row])
+        return pl.read(mapping, [row, replica])
+
+    return lookup
 
 
 def make_eplb_routing(*, logical_experts: int, ranks: int, tokens: int, top_k: int,
@@ -60,6 +84,9 @@ def make_eplb_routing(*, logical_experts: int, ranks: int, tokens: int, top_k: i
         raise ValueError("EPLB token blocks must own complete 64-byte route spans")
     TOKEN_BLOCKS = T // TOKEN_TILE
     ROUTE_WORKERS = min(TOKEN_BLOCKS, MAX_ROUTE_WORKERS)
+
+    lookup = make_replica_lookup(logical_experts=E, ranks=R, bank_layers=bank_layers,
+                                 single_replica=single_replica)
 
     @pl.jit.inline
     def route_experts(
@@ -90,18 +117,8 @@ def make_eplb_routing(*, logical_experts: int, ranks: int, tokens: int, top_k: i
                     if token < num_tokens and valid:
                         for route in pl.range(K):
                             expert = pl.tile.read(logical_tile, [row, route])
-                            bank_expert = (layer_id % bank_layers) * E + expert
-                            # With no redundant slots, coverage of every logical
-                            # expert guarantees exactly one replica even after a
-                            # rebalance. Avoid a dynamic count read and remainder
-                            # for every route; the placement lookup still applies.
-                            if single_replica:
-                                replica = 0
-                            else:
-                                count = pl.read(replica_count, [bank_expert])
-                                seed = token + my_rank * T + route + route_epoch
-                                replica = seed % count
-                            physical = pl.read(logical_to_physical, [bank_expert, replica])
+                            seed = token + my_rank * T + route + route_epoch
+                            physical = lookup(logical_to_physical, replica_count, layer_id, expert, seed)
                             pl.tile.write(physical_tile, [row, route], physical)
                 physical_valid = pl.set_validshape(physical_tile, TOKEN_TILE, K)
                 pl.tile.store(physical_valid, [token0, 0], physical_ids)
@@ -110,46 +127,10 @@ def make_eplb_routing(*, logical_experts: int, ranks: int, tokens: int, top_k: i
     return route_experts
 
 
-def make_moe_eplb(*, enabled: bool, logical_experts: int, ranks: int, tokens: int,
-                  top_k: int, local_slots: int, bank_layers: int):
-    """Bind route control and padded load publication for one MoE capacity."""
-    E, R, T, K = logical_experts, ranks, tokens, top_k
+def make_load_publisher(*, local_slots, bank_layers):
+    """Publish a sampled row inside dispatch's existing count-finalization task."""
     C = local_slots
     C_PAD = (C + 15) // 16 * 16
-    BANK_ROWS = bank_layers * E
-    route_experts = make_eplb_routing(
-        logical_experts=E, ranks=R, tokens=T, top_k=K,
-        bank_layers=bank_layers, boolean_mask=False, single_replica=C * R == E,
-    ) if enabled else None
-
-    @pl.jit.inline
-    def mapped_routes(
-        indices: pl.Tensor[[T, K], pl.INT32],
-        mapping: pl.Tensor[[BANK_ROWS, R], pl.INT32],
-        counts: pl.Tensor[[BANK_ROWS], pl.INT32],
-        source_rows: pl.Tensor[[T], pl.INT32],
-        control: pl.Tensor[[2], pl.INT32],
-        layer: pl.Scalar[pl.INT32],
-        num_tokens: pl.Scalar[pl.INT32],
-        rank: pl.Scalar[pl.INT32],
-    ):
-        physical = pl.create_tensor([T, K], dtype=pl.INT32)
-        epoch = pl.read(control, [0])
-        route_experts(indices, mapping, counts, source_rows, physical, rank, epoch, layer, num_tokens)
-        return physical
-
-    @pl.jit.inline
-    def identity_routes(
-        indices: pl.Tensor[[T, K], pl.INT32],
-        mapping: pl.Tensor[[BANK_ROWS, R], pl.INT32],
-        counts: pl.Tensor[[BANK_ROWS], pl.INT32],
-        source_rows: pl.Tensor[[T], pl.INT32],
-        control: pl.Tensor[[2], pl.INT32],
-        layer: pl.Scalar[pl.INT32],
-        num_tokens: pl.Scalar[pl.INT32],
-        rank: pl.Scalar[pl.INT32],
-    ):
-        return indices
 
     @pl.jit.inline
     def publish_counts(
@@ -157,33 +138,20 @@ def make_moe_eplb(*, enabled: bool, logical_experts: int, ranks: int, tokens: in
         output: pl.Tensor[[bank_layers, C_PAD], pl.INT32],
         control: pl.Tensor[[2], pl.INT32],
         layer: pl.Scalar[pl.INT32],
-        accumulate: pl.Scalar[pl.INT32],
-        ready: pl.Scalar[pl.TASK_ID],
+        wave: pl.Scalar[pl.INT32],
     ):
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="eplb_export_load", deps=[ready]):
+        if pl.read(control, [1]) != 0:
             bank_layer = layer % bank_layers
             row = pl.tile.full([1, C_PAD], dtype=pl.INT32, value=0)
-            if pl.read(control, [1]) != 0:
-                for expert in pl.range(C):
-                    value = pl.read(counts, [expert, 0])
-                    if accumulate != 0:
-                        value = value + pl.read(output, [bank_layer, expert])
-                    pl.tile.write(row, [0, expert], value)
+            for expert in pl.range(C):
+                value = pl.read(counts, [expert, 0])
+                if wave != 0:
+                    value = value + pl.read(output, [bank_layer, expert])
+                pl.tile.write(row, [0, expert], value)
             pl.tile.store(row, [bank_layer, 0], output)
         return counts
 
-    @pl.jit.inline
-    def discard_counts(
-        counts: pl.Tensor[[C, 1], pl.INT32],
-        output: pl.Tensor[[bank_layers, C_PAD], pl.INT32],
-        control: pl.Tensor[[2], pl.INT32],
-        layer: pl.Scalar[pl.INT32],
-        accumulate: pl.Scalar[pl.INT32],
-        ready: pl.Scalar[pl.TASK_ID],
-    ):
-        return counts
-
-    return (mapped_routes, publish_counts) if enabled else (identity_routes, discard_counts)
+    return publish_counts
 
 
 # === Migration ===============================================================
@@ -200,17 +168,12 @@ def _make_eplb_transfer_layer(*, ranks: int, local_slots: int, hidden_size: int,
     R, C, W, I, D = _eplb_transfer_dims(ranks, local_slots, hidden_size, intermediate_size)
     # tiling
     COPY_COL_TILE = 8192
+    MOVE_WORKERS = min(8, C)
 
     @pl.jit
     def eplb_transfer_layer(
-        w1: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
-        w1_scale: pl.InOut[pl.Tensor[[C, I], pl.FP32]],
-        w3: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
-        w3_scale: pl.InOut[pl.Tensor[[C, I], pl.FP32]],
-        w2: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
-        w2_scale: pl.InOut[pl.Tensor[[C, D], pl.FP32]],
-        sources: pl.Tensor[[R, C, 2], pl.INT32],
-        changed: pl.Tensor[[R, C], pl.INT32],
+        routes: pl.Tensor[[1 + R * C, 3], pl.INT32],
+        installs: pl.Tensor[[1 + C], pl.INT32],
         receive_w1: pld.DistributedTensor[[C, W], pl.INT8],
         receive_w1_scale: pld.DistributedTensor[[C, I], pl.FP32],
         receive_w3: pld.DistributedTensor[[C, W], pl.INT8],
@@ -219,6 +182,12 @@ def _make_eplb_transfer_layer(*, ranks: int, local_slots: int, hidden_size: int,
         receive_w2_scale: pld.DistributedTensor[[C, D], pl.FP32],
         sources_done: pld.DistributedTensor[[R, 1], pl.INT32],
         installed: pld.DistributedTensor[[R, 1], pl.INT32],
+        w1: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
+        w1_scale: pl.InOut[pl.Tensor[[C, I], pl.FP32]],
+        w3: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
+        w3_scale: pl.InOut[pl.Tensor[[C, I], pl.FP32]],
+        w2: pl.InOut[pl.Tensor[[C, W], pl.INT8]],
+        w2_scale: pl.InOut[pl.Tensor[[C, D], pl.FP32]],
         my_rank: pl.Scalar[pl.INT32],
         epoch: pl.Scalar[pl.INT32],
     ):
@@ -228,37 +197,37 @@ def _make_eplb_transfer_layer(*, ranks: int, local_slots: int, hidden_size: int,
         # the benchmark replay does the same. Each peer adds exactly one
         # notification per call, so the caller passes the 1-based call number.
         # All resident reads finish before any resident write, including local moves.
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="eplb_read_sources") as push_tid:
-            for peer in pl.range(R):
-                for slot in pl.range(C):
-                    move = pl.read(changed, [peer, slot])
-                    source_rank = pl.read(sources, [peer, slot, 0])
-                    source_slot = pl.read(sources, [peer, slot, 1])
-                    if move != 0 and source_rank == my_rank:
-                        pld.tensor.put(
-                            receive_w1, peer, w1,
-                            [slot, 0], [source_slot, 0], [1, W], chunk_cols=COPY_COL_TILE,
-                        )
-                        pld.tensor.put(
-                            receive_w1_scale, peer, w1_scale,
-                            [slot, 0], [source_slot, 0], [1, I], chunk_cols=COPY_COL_TILE,
-                        )
-                        pld.tensor.put(
-                            receive_w3, peer, w3,
-                            [slot, 0], [source_slot, 0], [1, W], chunk_cols=COPY_COL_TILE,
-                        )
-                        pld.tensor.put(
-                            receive_w3_scale, peer, w3_scale,
-                            [slot, 0], [source_slot, 0], [1, I], chunk_cols=COPY_COL_TILE,
-                        )
-                        pld.tensor.put(
-                            receive_w2, peer, w2,
-                            [slot, 0], [source_slot, 0], [1, W], chunk_cols=COPY_COL_TILE,
-                        )
-                        pld.tensor.put(
-                            receive_w2_scale, peer, w2_scale,
-                            [slot, 0], [source_slot, 0], [1, D], chunk_cols=COPY_COL_TILE,
-                        )
+        with pl.spmd(MOVE_WORKERS, name_hint="eplb_read_sources") as copies_tid:
+            worker = pl.tile.get_block_idx()
+            for move in pl.range(worker, pl.read(routes, [0, 0]), MOVE_WORKERS):
+                source_slot = pl.read(routes, [move + 1, 0])
+                peer = pl.read(routes, [move + 1, 1])
+                slot = pl.read(routes, [move + 1, 2])
+                pld.tensor.put(
+                    receive_w1, peer, w1,
+                    [slot, 0], [source_slot, 0], [1, W], chunk_cols=COPY_COL_TILE,
+                )
+                pld.tensor.put(
+                    receive_w1_scale, peer, w1_scale,
+                    [slot, 0], [source_slot, 0], [1, I], chunk_cols=COPY_COL_TILE,
+                )
+                pld.tensor.put(
+                    receive_w3, peer, w3,
+                    [slot, 0], [source_slot, 0], [1, W], chunk_cols=COPY_COL_TILE,
+                )
+                pld.tensor.put(
+                    receive_w3_scale, peer, w3_scale,
+                    [slot, 0], [source_slot, 0], [1, I], chunk_cols=COPY_COL_TILE,
+                )
+                pld.tensor.put(
+                    receive_w2, peer, w2,
+                    [slot, 0], [source_slot, 0], [1, W], chunk_cols=COPY_COL_TILE,
+                )
+                pld.tensor.put(
+                    receive_w2_scale, peer, w2_scale,
+                    [slot, 0], [source_slot, 0], [1, D], chunk_cols=COPY_COL_TILE,
+                )
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="eplb_notify_sources", deps=[copies_tid]) as push_tid:
             for peer in pl.range(R):
                 if peer != my_rank:
                     pld.system.notify(sources_done, peer, [my_rank, 0], 1, op=pld.NotifyOp.AtomicAdd)
@@ -272,24 +241,26 @@ def _make_eplb_transfer_layer(*, ranks: int, local_slots: int, hidden_size: int,
                 if peer != my_rank:
                     pld.system.defer_wait(sources_done, [peer, 0], epoch, cmp=pld.WaitCmp.Ge)
 
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="eplb_install", deps=[push_tid, read_wait_tid]) as install_tid:
-            for slot in pl.range(C):
-                if pl.read(changed, [my_rank, slot]) != 0:
-                    pld.tensor.get(w1, my_rank, receive_w1, [slot, 0], [slot, 0], [1, W], chunk_cols=COPY_COL_TILE)
-                    pld.tensor.get(
-                        w1_scale, my_rank, receive_w1_scale,
-                        [slot, 0], [slot, 0], [1, I], chunk_cols=COPY_COL_TILE,
-                    )
-                    pld.tensor.get(w3, my_rank, receive_w3, [slot, 0], [slot, 0], [1, W], chunk_cols=COPY_COL_TILE)
-                    pld.tensor.get(
-                        w3_scale, my_rank, receive_w3_scale,
-                        [slot, 0], [slot, 0], [1, I], chunk_cols=COPY_COL_TILE,
-                    )
-                    pld.tensor.get(w2, my_rank, receive_w2, [slot, 0], [slot, 0], [1, W], chunk_cols=COPY_COL_TILE)
-                    pld.tensor.get(
-                        w2_scale, my_rank, receive_w2_scale,
-                        [slot, 0], [slot, 0], [1, D], chunk_cols=COPY_COL_TILE,
-                    )
+        with pl.spmd(MOVE_WORKERS, name_hint="eplb_install", deps=[push_tid, read_wait_tid]) as writes_tid:
+            worker = pl.tile.get_block_idx()
+            for move in pl.range(worker, pl.read(installs, [0]), MOVE_WORKERS):
+                slot = pl.read(installs, [move + 1])
+                pld.tensor.get(w1, my_rank, receive_w1, [slot, 0], [slot, 0], [1, W], chunk_cols=COPY_COL_TILE)
+                pld.tensor.get(
+                    w1_scale, my_rank, receive_w1_scale,
+                    [slot, 0], [slot, 0], [1, I], chunk_cols=COPY_COL_TILE,
+                )
+                pld.tensor.get(w3, my_rank, receive_w3, [slot, 0], [slot, 0], [1, W], chunk_cols=COPY_COL_TILE)
+                pld.tensor.get(
+                    w3_scale, my_rank, receive_w3_scale,
+                    [slot, 0], [slot, 0], [1, I], chunk_cols=COPY_COL_TILE,
+                )
+                pld.tensor.get(w2, my_rank, receive_w2, [slot, 0], [slot, 0], [1, W], chunk_cols=COPY_COL_TILE)
+                pld.tensor.get(
+                    w2_scale, my_rank, receive_w2_scale,
+                    [slot, 0], [slot, 0], [1, D], chunk_cols=COPY_COL_TILE,
+                )
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="eplb_notify_installed", deps=[writes_tid]) as install_tid:
             for peer in pl.range(R):
                 if peer != my_rank:
                     pld.system.notify(installed, peer, [my_rank, 0], 1, op=pld.NotifyOp.AtomicAdd)
@@ -305,7 +276,7 @@ def _make_eplb_transfer_layer(*, ranks: int, local_slots: int, hidden_size: int,
 
 
 def make_eplb_transfer(*, ranks: int, local_slots: int, hidden_size: int, intermediate_size: int):
-    """EPLB HOST ABI v1: one migration call whose `epoch` is the 1-based call number."""
+    """EPLB HOST ABI v2: one migration call whose `epoch` is the 1-based call number."""
     R, C, W, I, D = _eplb_transfer_dims(ranks, local_slots, hidden_size, intermediate_size)
     eplb_transfer_layer = _make_eplb_transfer_layer(
         ranks=ranks, local_slots=local_slots,
@@ -314,17 +285,17 @@ def make_eplb_transfer(*, ranks: int, local_slots: int, hidden_size: int, interm
 
     @pl.jit.host
     def l3_eplb_transfer_layer(
+        routes: pl.Tensor[[R, 1 + R * C, 3], pl.INT32],
+        installs: pl.Tensor[[R, 1 + C], pl.INT32],
         w1: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w1_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
         w3: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w3_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
         w2: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w2_scale: pl.InOut[pl.Tensor[[R, C, D], pl.FP32]],
-        sources: pl.Tensor[[R, R, C, 2], pl.INT32],
-        changed: pl.Tensor[[R, R, C], pl.INT32],
         epoch: pl.Scalar[pl.INT32],
     ):
-        """EPLB HOST ABI v1: six-tensor migration and completion epochs."""
+        """EPLB HOST ABI v2: six-tensor migration and completion epochs."""
         receive_w1_buf = pld.alloc_window_buffer([C, W], dtype=pl.INT8)
         receive_w1_scale_buf = pld.alloc_window_buffer([C, I], dtype=pl.FP32)
         receive_w3_buf = pld.alloc_window_buffer([C, W], dtype=pl.INT8)
@@ -343,10 +314,10 @@ def make_eplb_transfer(*, ranks: int, local_slots: int, hidden_size: int, interm
             sources_done = pld.window(sources_done_buf, [R, 1], dtype=pl.INT32)
             installed = pld.window(installed_buf, [R, 1], dtype=pl.INT32)
             eplb_transfer_layer(
-                w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
-                sources[rank], changed[rank],
+                routes[rank], installs[rank],
                 receive_w1, receive_w1_scale, receive_w3, receive_w3_scale, receive_w2, receive_w2_scale,
                 sources_done, installed,
+                w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
                 rank, epoch, device=rank,
             )
         return w1, w1_scale, w3, w3_scale, w2, w2_scale
@@ -373,14 +344,14 @@ def make_eplb_transfer_rounds(*, rounds: int, ranks: int, local_slots: int,
 
     @pl.jit.host
     def l3_eplb_transfer_rounds(
+        routes: pl.Tensor[[R, rounds, 1 + R * C, 3], pl.INT32],
+        installs: pl.Tensor[[R, rounds, 1 + C], pl.INT32],
         w1: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w1_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
         w3: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w3_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
         w2: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
         w2_scale: pl.InOut[pl.Tensor[[R, C, D], pl.FP32]],
-        sources: pl.Tensor[[R, rounds, R, C, 2], pl.INT32],
-        changed: pl.Tensor[[R, rounds, R, C], pl.INT32],
         epoch0: pl.Scalar[pl.INT32],
     ):
         receive_w1_buf = pld.alloc_window_buffer([C, W], dtype=pl.INT8)
@@ -403,10 +374,10 @@ def make_eplb_transfer_rounds(*, rounds: int, ranks: int, local_slots: int,
                 sources_done = pld.window(sources_done_buf, [R, 1], dtype=pl.INT32)
                 installed = pld.window(installed_buf, [R, 1], dtype=pl.INT32)
                 eplb_transfer_layer(
-                    w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
-                    sources[rank, round_idx], changed[rank, round_idx],
+                    routes[rank, round_idx], installs[rank, round_idx],
                     receive_w1, receive_w1_scale, receive_w3, receive_w3_scale, receive_w2, receive_w2_scale,
                     sources_done, installed,
+                    w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
                     rank, epoch, device=rank,
                 )
         return w1, w1_scale, w3, w3_scale, w2, w2_scale
@@ -553,7 +524,7 @@ TRANSFER_ROUNDS = 2
 
 def build_transfer_specs(*, ranks: int, local_slots: int, hidden_size: int,
                          intermediate_size: int, rounds: int = TRANSFER_ROUNDS):
-    """Small two-card fixture: two consecutive plans, local and cross-rank moves."""
+    """Exercise local moves, cross-rank copies and idle peers over two plans."""
     import torch
 
     from golden import ScalarSpec, TensorSpec
@@ -578,56 +549,55 @@ def build_transfer_specs(*, ranks: int, local_slots: int, hidden_size: int,
     # Round 0: local swaps and cross-rank moves. Round 1: moves that read slots
     # round 0 already rewrote, so a stale window or an early barrier shows up.
     plans = [
-        [(0, 1, (1, 2)), (0, 2, (0, 3)), (1, 0, (1, 3)), (1, 2, (0, 0))],
-        [(0, 3, (0, 1)), (1, 3, (0, 2)), (1, 1, (1, 0))],
+        [(0, 1, (1, 2)), (0, 2, (0, 3)), (1, 0, (1, 3)), (1, 1, (0, 3)), (1, 2, (0, 0))],
+        [(0, 3, (0, 1)), (1, 3, (0, 2)), (1, 1, (1, 0)), (0, 0, (1, 1))],
     ][:rounds]
-    plan_changed = torch.zeros((rounds, R, C), dtype=torch.int32)
-    plan_sources = torch.zeros((rounds, R, C, 2), dtype=torch.int32)
+    # Wider banks cover strided worker iterations and the final partial group.
+    for slot in range(4, C):
+        plans[0].extend(((0, slot, (1, slot)), (1, slot, (0, slot))))
+    routes = torch.zeros((R, rounds, 1 + R * C, 3), dtype=torch.int32)
+    installs = torch.zeros((R, rounds, 1 + C), dtype=torch.int32)
     for round_idx, moves in enumerate(plans):
         for dest, slot, (source_rank, source_slot) in moves:
-            plan_changed[round_idx, dest, slot] = 1
-            plan_sources[round_idx, dest, slot] = torch.tensor(
-                [source_rank, source_slot], dtype=torch.int32)
-    # Every rank submits the same plan for all destinations.
-    changed = plan_changed.unsqueeze(1).repeat(1, R, 1, 1).permute(1, 0, 2, 3).contiguous()
-    sources = plan_sources.unsqueeze(1).repeat(1, R, 1, 1, 1).permute(1, 0, 2, 3, 4).contiguous()
+            routes[source_rank, round_idx, 0, 0] += 1
+            send = int(routes[source_rank, round_idx, 0, 0])
+            routes[source_rank, round_idx, send] = torch.tensor([source_slot, dest, slot])
+            installs[dest, round_idx, 0] += 1
+            installs[dest, round_idx, int(installs[dest, round_idx, 0])] = slot
 
     return [
+        TensorSpec("routes", list(routes.shape), torch.int32, init_value=lambda: routes),
+        TensorSpec("installs", list(installs.shape), torch.int32, init_value=lambda: installs),
         TensorSpec("w1", [R, C, W], torch.int8, init_value=lambda: w1),
         TensorSpec("w1_scale", [R, C, I], torch.float32, init_value=lambda: w1_scale),
         TensorSpec("w3", [R, C, W], torch.int8, init_value=lambda: w3),
         TensorSpec("w3_scale", [R, C, I], torch.float32, init_value=lambda: w3_scale),
         TensorSpec("w2", [R, C, W], torch.int8, init_value=lambda: w2),
         TensorSpec("w2_scale", [R, C, D], torch.float32, init_value=lambda: w2_scale),
-        TensorSpec("sources", [R, rounds, R, C, 2], torch.int32, init_value=lambda: sources),
-        TensorSpec("changed", [R, rounds, R, C], torch.int32, init_value=lambda: changed),
         ScalarSpec("epoch0", torch.int32, 1),
     ]
 
 
 def golden_transfer(tensors):
     """Reference: apply each round's plan to the state it starts from."""
-    import torch
-
     names = ("w1", "w1_scale", "w3", "w3_scale", "w2", "w2_scale")
-    changed = tensors["changed"]
-    sources = tensors["sources"]
-    ranks, rounds, local_slots = changed.shape[0], changed.shape[1], changed.shape[3]
+    routes, installs = tensors["routes"], tensors["installs"]
+    ranks, rounds = routes.shape[:2]
     for round_idx in range(rounds):
-        # Ranks must agree on the plan; check before trusting one copy of it.
-        for rank in range(ranks):
-            if not torch.equal(changed[rank, round_idx], changed[0, round_idx]):
-                raise AssertionError("transfer plans differ across ranks")
-            if not torch.equal(sources[rank, round_idx], sources[0, round_idx]):
-                raise AssertionError("transfer plans differ across ranks")
         before = {name: tensors[name].clone() for name in names}
+        written = set()
+        for source in range(ranks):
+            entries = routes[source, round_idx]
+            for src, dest, slot in entries[1:1 + int(entries[0, 0])].tolist():
+                assert (dest, slot) not in written
+                written.add((dest, slot))
+                for name in names:
+                    tensors[name][dest, slot] = before[name][source, src]
+        expected = set()
         for dest in range(ranks):
-            for slot in range(local_slots):
-                if int(changed[0, round_idx, dest, slot]) != 0:
-                    source_rank, source_slot = (
-                        int(value) for value in sources[0, round_idx, dest, slot])
-                    for name in names:
-                        tensors[name][dest, slot] = before[name][source_rank, source_slot]
+            slots = installs[dest, round_idx]
+            expected.update((dest, slot) for slot in slots[1:1 + int(slots[0])].tolist())
+        assert written == expected
 
 
 if __name__ == "__main__":

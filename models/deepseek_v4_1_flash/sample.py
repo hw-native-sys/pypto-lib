@@ -9,11 +9,14 @@
 # ci: no-sim
 """Greedy, stochastic, and rejection sampling for DeepSeek-V4.1 logits."""
 
+import os
 import sys
+from pathlib import Path
 
 import pypto.language as pl
+from pypto.runtime import pto_isa_include_dir
 
-from config import DECODE_MAX_TOKENS, DECODE_SEQ
+from config import DECODE_BATCH, DECODE_MAX_TOKENS, DECODE_SEQ, DSPARK_QUERY_WIDTH
 from config import FLASH as M
 
 
@@ -28,7 +31,6 @@ def _parse_int_argv(name, default=None):
 
 # model config
 VOCAB = M.vocab_size
-VERIFY_ROWS_DYN = pl.dynamic("VERIFY_ROWS")
 SAMPLED_IDS_PAD = 8
 
 # Standalone validation shape.
@@ -39,1167 +41,810 @@ if __name__ == "__main__":
 else:
     SAMPLE_ROWS = DECODE_MAX_TOKENS
 
-# tiling
-SAMPLE_WORKERS_TILE = 64
-TEMPERATURE_WIDTH_TILE = 808
-SAMPLE_BLOCK_ROWS_TILE = 8
-ARGMAX_WIDTH_TILE = 808
-ARGMAX_ROWS_TILE = 8
-FILTER_WIDTH_TILE = 1280
-TOPK_ROW_WIDTH_TILE = 640
-PROBE_WIDTH_TILE = SAMPLE_BLOCK_ROWS_TILE * TOPK_ROW_WIDTH_TILE
-FILTER_LANE_TILE = FILTER_WIDTH_TILE // SAMPLE_BLOCK_ROWS_TILE
-CATEGORICAL_WIDTH_TILE = 256
-# One aligned FP32 line stores five consecutive block masses; the rest is padding.
-PROPOSAL_BLOCKS_PER_PANEL = 5
-PROPOSAL_MASS_STRIDE = 8
-PROPOSAL_PANEL_WIDTH = PROPOSAL_BLOCKS_PER_PANEL * CATEGORICAL_WIDTH_TILE
-ARGMAX_BLOCK_TILE = ARGMAX_ROWS_TILE * ARGMAX_WIDTH_TILE
-
-# Boundary searches over FP32 bit patterns.
-TOPK_SEARCH_STEPS = 32
-TOPP_SEARCH_STEPS = 30
-TOPP_ABOVE_ONE_BITS = 0x3F800001
-
-# sampling constants
-FP32_NEG_INF = -3.4028234663852886e38
+# Sampling parameter normalization on the host.
 SAMPLING_EPS = 1e-5
-RANDOM_KEY_MODULUS = 1073741824
-HASH_MULTIPLIER = 0x045D9F3B
-KEY_HASH_MULTIPLIER = 0x27220A95
-TOKEN_HASH_OFFSET = 0x5BD1E995
-KEY_HASH_OFFSET = 0x632BE593
-POSITION_MULTIPLIER = 65537
-UINT23_SCALE = 1.0 / 8388608.0
-GREEDY_INDEX_SENTINEL = 1073741824
+
+# Compact MTP pool; slot 0 is reserved for bonus and padding rows.
+COMPACT_TOPK = 1024
+COMPACT_POOL_SLOTS = 65
+COMPACT_POOL_ROWS = COMPACT_POOL_SLOTS * DSPARK_QUERY_WIDTH
+
+# Compact target sampling geometry.
+COMPACT_REQUEST_TILE = 8
+COMPACT_ROW_TILE = COMPACT_REQUEST_TILE * DECODE_SEQ
+COMPACT_ROWS = DECODE_BATCH * DECODE_SEQ
+COMPACT_WORKERS = 64
+COMPACT_ROW_WORKERS = min(COMPACT_WORKERS, COMPACT_ROWS)
+COMPACT_SLOTS = (COMPACT_ROWS + COMPACT_ROW_WORKERS - 1) // COMPACT_ROW_WORKERS
+COMPACT_LANES_TILE = 64
+COMPACT_SEARCH_ROUNDS = 16
+COMPACT_MIN_PROB = 2.0**-32
+COMPACT_NEG_INF = float("-inf")
+COMPACT_SCALE = 2147483648.0
+COMPACT_LOOKUP_THREADS = 64
+
+SAMPLING_KERNEL_DIR = Path(__file__).parent / "kernels"
+SAMPLING_CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+SAMPLING_ASC = SAMPLING_CANN / "asc/include"
+SAMPLING_CANN_INCLUDES = (
+    SAMPLING_ASC, SAMPLING_ASC.parent, SAMPLING_ASC / "basic_api",
+    SAMPLING_ASC / "interface", SAMPLING_CANN / "include",
+)
+SAMPLING_INCLUDES = (SAMPLING_KERNEL_DIR, pto_isa_include_dir(),
+                     *(path for path in SAMPLING_CANN_INCLUDES if path.is_dir()))
 
 
-@pl.jit.inline
-def _greedy_sample_logits(
-    logits_grid: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
+@pl.jit.inline(auto_scope=False)
+def prepare_read_rows(
+    # decode_prepare produces [token, logical_slot, physical_pool_row, ...].
+    proposals: pl.Tensor,
+    active_widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    read_rows: pl.Out[pl.Tensor[[DECODE_BATCH * DECODE_SEQ], pl.INT32]],
+    is_verify: pl.Out[pl.Tensor[[DECODE_BATCH * DECODE_SEQ], pl.INT8]],
+    row_to_req: pl.Out[pl.Tensor[[DECODE_BATCH * DECODE_SEQ], pl.INT32]],
 ):
-    """Select the first maximum token id from one full-vocabulary logits row."""
-    row_base = row * (VOCAB // ARGMAX_WIDTH_TILE)
-    running_max = logits_grid[row_base : row_base + ARGMAX_ROWS_TILE, 0:ARGMAX_WIDTH_TILE]
-    running_base = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.INT32, value=0)
-    for block in pl.range(1, VOCAB // ARGMAX_WIDTH_TILE // ARGMAX_ROWS_TILE):
-        block_row = row_base + block * ARGMAX_ROWS_TILE
-        scores = logits_grid[block_row : block_row + ARGMAX_ROWS_TILE, 0:ARGMAX_WIDTH_TILE]
-        is_newer = pl.cmp(scores, running_max, cmp_type=4)
-        newer = pl.cast(is_newer, target_type=pl.INT32)
-        running_max = pl.maximum(running_max, scores)
-        block_base = pl.cast(block * ARGMAX_ROWS_TILE * ARGMAX_WIDTH_TILE, pl.INT32)
-        to_new = pl.add(pl.neg(running_base), block_base)
-        running_base = pl.add(running_base, pl.mul(newer, to_new))
-
-    lane_maxima = pl.row_max(running_max)
-    lane_zeros = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    lane_broadcast = pl.row_expand_add(lane_zeros, lane_maxima)
-    best_value = pl.read(pl.col_max(lane_broadcast), [0, 0])
-
-    ramp_zeros = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.INT32, value=0)
-    column_ids = pl.arange(0, [1, ARGMAX_WIDTH_TILE], dtype=pl.INT32)
-    column_ramp = pl.col_expand(ramp_zeros, column_ids)
-    flat_index = pl.add(running_base, column_ramp)
-    is_max = pl.cmp(running_max, best_value, cmp_type=0)
-    hit = pl.cast(is_max, target_type=pl.INT32)
-    index_sentinel = pl.cast(GREEDY_INDEX_SENTINEL, pl.INT32)
-    negative_index_sentinel = pl.cast(-GREEDY_INDEX_SENTINEL, pl.INT32)
-    offset_index = pl.add(flat_index, negative_index_sentinel)
-    candidates = pl.add(pl.mul(hit, offset_index), index_sentinel)
-    lane_indices = pl.row_min(candidates)
-    best_index = pl.read(lane_indices, [0, 0])
-    for lane in pl.range(1, ARGMAX_ROWS_TILE):
-        lane_term = pl.cast(lane * ARGMAX_WIDTH_TILE, pl.INT32)
-        lane_best = pl.read(lane_indices, [lane, 0]) + lane_term
-        best_index = pl.min(best_index, lane_best)
-    return best_index
+    """Map verify rows to physical compact pool rows and bonus rows to padding."""
+    read_view = pl.reshape(read_rows, [1, DECODE_BATCH * DECODE_SEQ])
+    verify_view = pl.reshape(is_verify, [1, DECODE_BATCH * DECODE_SEQ])
+    request_view = pl.reshape(row_to_req, [1, DECODE_BATCH * DECODE_SEQ])
+    with pl.spmd((DECODE_BATCH + COMPACT_REQUEST_TILE - 1) // COMPACT_REQUEST_TILE, name_hint="compact_prepare_read_rows"):
+        worker = pl.tile.get_block_idx()
+        start_request = worker * COMPACT_REQUEST_TILE
+        base = start_request * DECODE_SEQ
+        reads = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT32, 0)
+        verify = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT8, 0)
+        requests = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT32, -1)
+        for i in pl.range(COMPACT_REQUEST_TILE):
+            req = start_request + i
+            if req < DECODE_BATCH:
+                width = pl.read(active_widths, [req])
+                for j in pl.unroll(DECODE_SEQ):
+                    row = req * DECODE_SEQ + j
+                    lane = i * DECODE_SEQ + j
+                    if j < width:
+                        pl.tile.write(requests, [0, lane], pl.cast(req, pl.INT32))
+                        if j < width - 1:
+                            slot = pl.read(proposals, [row, 1])
+                            pool_row = pl.read(proposals, [row, 2])
+                            step = pool_row - (slot + 1) * DSPARK_QUERY_WIDTH
+                            if slot >= 0 and slot < DECODE_BATCH and step >= 0 and step < DSPARK_QUERY_WIDTH:
+                                pl.tile.write(reads, [0, lane], pl.cast((slot + 1) * DSPARK_QUERY_WIDTH + step, pl.INT32))
+                                pl.tile.write(verify, [0, lane], pl.cast(1, pl.INT8))
+        count = pl.min(COMPACT_REQUEST_TILE, DECODE_BATCH - start_request)
+        pl.store(pl.set_validshape(reads, 1, count * DECODE_SEQ), [0, base], read_view)
+        pl.store(pl.set_validshape(verify, 1, count * DECODE_SEQ), [0, base], verify_view)
+        pl.store(pl.set_validshape(requests, 1, count * DECODE_SEQ), [0, base], request_view)
+    return read_rows, is_verify, row_to_req
 
 
-@pl.jit.inline
-def _gumbel_argmax(
+@pl.jit.extern(
+    source=SAMPLING_KERNEL_DIR / 'sample_topk.cpp', core_type='aiv',
+    include_dirs=SAMPLING_INCLUDES,
+)
+def sample_topk(
     logits: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    random_key: pl.Scalar[pl.INT32],
-    row_max: pl.Scalar[pl.FP32],
-    temperature: pl.Scalar[pl.FP32],
+    values: pl.Out[pl.Tensor],
+    ids: pl.Out[pl.Tensor],
 ):
-    """Add counter-based Gumbel noise and reduce the full vocabulary."""
-    best_score = pl.cast(FP32_NEG_INF, pl.FP32)
-    best_index = pl.cast(0, pl.INT32)
-    for block in pl.range(VOCAB // ARGMAX_BLOCK_TILE):
-        start = block * ARGMAX_BLOCK_TILE
-        raw_tile = pl.load(logits, [row, start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec)
-        raw = pl.reshape(raw_tile, [ARGMAX_BLOCK_TILE])
-        noisy = pl.create_tile([ARGMAX_ROWS_TILE * ARGMAX_WIDTH_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        with pl.reg_scope():
-            full = pl.reg.full_mask(lanes=64)
-            mask = pl.reg.broadcast(0x7FFFFFFF, lanes=64, dtype=pl.INT32)
-            key = pl.reg.broadcast(random_key, lanes=64, dtype=pl.INT32)
-            key = pl.reg.adds(key, KEY_HASH_OFFSET, full)
-            shifted = pl.reg.shift_rights(key, 16, full)
-            key = pl.reg.bitwise_xor(key, shifted, full)
-            key = pl.reg.muls(key, KEY_HASH_MULTIPLIER, full)
-            key = pl.reg.bitwise_and(key, mask, full)
-            shifted = pl.reg.shift_rights(key, 16, full)
-            key = pl.reg.bitwise_xor(key, shifted, full)
-            key = pl.reg.muls(key, KEY_HASH_MULTIPLIER, full)
-            key = pl.reg.bitwise_and(key, mask, full)
-            shifted = pl.reg.shift_rights(key, 16, full)
-            key = pl.reg.bitwise_xor(key, shifted, full)
-            maximum = pl.reg.broadcast(row_max, lanes=64, dtype=pl.FP32)
-            divisor = pl.reg.broadcast(temperature, lanes=64, dtype=pl.FP32)
-            for segment in pl.hardware_loop(ARGMAX_BLOCK_TILE // 64):
-                offset = segment * 64
-                token = pl.reg.index_gen(pl.cast(start + offset, pl.INT32), lanes=64, dtype=pl.INT32)
-                token = pl.reg.adds(token, TOKEN_HASH_OFFSET, full)
-                shifted = pl.reg.shift_rights(token, 16, full)
-                token = pl.reg.bitwise_xor(token, shifted, full)
-                token = pl.reg.muls(token, HASH_MULTIPLIER, full)
-                token = pl.reg.bitwise_and(token, mask, full)
-                shifted = pl.reg.shift_rights(token, 16, full)
-                token = pl.reg.bitwise_xor(token, shifted, full)
-                token = pl.reg.muls(token, HASH_MULTIPLIER, full)
-                token = pl.reg.bitwise_and(token, mask, full)
-                shifted = pl.reg.shift_rights(token, 16, full)
-                token = pl.reg.bitwise_xor(token, shifted, full)
-                bits = pl.reg.bitwise_xor(token, key, full)
-                bits = pl.reg.shift_rights(bits, 8, full)
-                uniform = pl.reg.convert(bits, dtype=pl.FP32)
-                uniform = pl.reg.adds(uniform, 0.5, full)
-                uniform = pl.reg.muls(uniform, UINT23_SCALE, full)
-                log_uniform = pl.reg.log(uniform, full)
-                exp_noise = pl.reg.neg(log_uniform, full)
-                log_noise = pl.reg.log(exp_noise, full)
-                raw_score = pl.reg.load(raw, offset, lanes=64)
-                centered = pl.reg.sub(raw_score, maximum, full)
-                scaled = pl.reg.div(centered, divisor, full)
-                score = pl.reg.sub(scaled, log_noise, full)
-                _written = pl.reg.store(noisy, offset, score)
-        scores = pl.reshape(noisy, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE])
-        tmp = pl.create_tile([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        winners = pl.tile.row_argmax(scores, tmp)
-        for lane in pl.range(ARGMAX_ROWS_TILE):
-            index = pl.tile.read(winners, [lane, 0])
-            value = pl.tile.read(scores, [lane, pl.cast(index, pl.INDEX)])
-            if value > best_score:
-                best_score = value
-                best_index = pl.cast(start + lane * ARGMAX_WIDTH_TILE, pl.INT32) + index
-    return best_index
+    return values, ids
 
 
-@pl.jit.inline
-def _sample_worker_row(
-    slot: pl.Scalar[pl.INDEX],
-    sample_rows: pl.Scalar[pl.INDEX],
+@pl.jit.extern(
+    source=SAMPLING_KERNEL_DIR / 'sample_remap.cpp', core_type='aiv',
+    include_dirs=SAMPLING_INCLUDES,
+)
+def sample_remap(
+    draft_ids: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
+    draft_lp: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
+    draft_tokens: pl.Tensor[[COMPACT_POOL_ROWS], pl.INT32],
+    read_rows: pl.Tensor[[COMPACT_ROWS], pl.INT32],
+    target_ids: pl.Tensor[[COMPACT_ROWS, COMPACT_TOPK], pl.INT32],
+    aligned: pl.Out[pl.Tensor[[COMPACT_ROWS, COMPACT_TOPK], pl.FP32]],
+    local_ids: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
+    identity: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
+    outside: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
 ):
-    """Reverse alternate row groups across the sampling workers."""
-    group_start = slot // SAMPLE_WORKERS_TILE * SAMPLE_WORKERS_TILE
-    row = slot
-    if slot // SAMPLE_WORKERS_TILE % 2 == 1:
-        group_end = pl.min(group_start + SAMPLE_WORKERS_TILE, sample_rows)
-        row = group_start + group_end - 1 - slot
-    return row
+    return aligned, local_ids, identity, outside
 
 
-@pl.jit.inline
-def _row_max(
+@pl.jit.aiv
+def fused_sampling_aiv(
     logits: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
+    temperatures: pl.Tensor,
+    top_ps: pl.Tensor,
+    top_ks: pl.Tensor,
+    aligned: pl.Tensor,
+    identity: pl.Tensor,
+    local_ids: pl.Tensor,
+    outside: pl.Tensor,
+    seeds: pl.Tensor,
+    positions: pl.Tensor,
+    is_verify: pl.Tensor,
+    p_out: pl.InOut[pl.Tensor],
+    q_out: pl.InOut[pl.Tensor],
+    logprobs: pl.InOut[pl.Tensor],
+    selected: pl.InOut[pl.Tensor],
+    accepted: pl.InOut[pl.Tensor],
+    selected_draft_lp: pl.InOut[pl.Tensor],
+    verify_enabled: pl.constexpr,
+    control_stride: pl.constexpr,
 ):
-    maxima = pl.full([SAMPLE_BLOCK_ROWS_TILE, TEMPERATURE_WIDTH_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
-    block_width = SAMPLE_BLOCK_ROWS_TILE * TEMPERATURE_WIDTH_TILE
-    for vocab_tile in pl.range(VOCAB // block_width):
-        start = vocab_tile * block_width
-        flat_scores = logits[row : row + 1, start : start + block_width]
-        scores = pl.reshape(flat_scores, [SAMPLE_BLOCK_ROWS_TILE, TEMPERATURE_WIDTH_TILE])
-        maxima = pl.maximum(maxima, scores)
-    lane_maxima = pl.row_max(maxima)
-    row_max = pl.cast(FP32_NEG_INF, pl.FP32)
-    for lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-        row_max = pl.max(row_max, pl.read(lane_maxima, [lane, 0]))
-    return row_max
-
-
-@pl.jit.inline
-def _scale_logits(
-    logits: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    scaled_logits: pl.Tensor,
-    scratch_row: pl.Scalar[pl.INDEX],
-    row_max: pl.Scalar[pl.FP32],
-    temperature: pl.Scalar[pl.FP32],
-):
-    block_width = SAMPLE_BLOCK_ROWS_TILE * TEMPERATURE_WIDTH_TILE
-    for vocab_tile in pl.range(VOCAB // block_width):
-        start = vocab_tile * block_width
-        flat_scores = logits[row : row + 1, start : start + block_width]
-        centered_scores = pl.sub(flat_scores, row_max)
-        scaled_scores = pl.div(centered_scores, temperature)
-        scaled_logits[scratch_row : scratch_row + 1, start : start + block_width] = scaled_scores
-    return scaled_logits
-
-
-@pl.jit.inline
-def _apply_top_k_row(
-    scaled_logits: pl.Tensor,
-    top_k: pl.Scalar[pl.INT32],
-    row: pl.Scalar[pl.INDEX],
-    fast_verify: pl.constexpr = False,
-):
-    # Signed IEEE magnitude keys preserve finite FP32 order, including zero ties.
-    search_lower = pl.cast(-2139095039, pl.INT64)
-    search_upper = pl.cast(2139095039, pl.INT64)
-    tail_rows = VOCAB // TOPK_ROW_WIDTH_TILE % SAMPLE_BLOCK_ROWS_TILE
-    tail_start = VOCAB // PROBE_WIDTH_TILE * PROBE_WIDTH_TILE
-    tail_flat = scaled_logits[row : row + 1, tail_start : VOCAB]
-    tail_scores = pl.reshape(tail_flat, [tail_rows, TOPK_ROW_WIDTH_TILE])
-    tail_padded = pl.full([SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
-    tail_padded[:tail_rows, :] = tail_scores
-    cutoff_found = pl.cast(0, pl.INT32)
-    for search_step in pl.range(TOPK_SEARCH_STEPS):
-        if cutoff_found == 0:
-            midpoint = search_lower + (search_upper - search_lower + pl.cast(1, pl.INT64)) // pl.cast(2, pl.INT64)
-            pivot_bits_scalar = pl.cast(midpoint, pl.INT32)
-            if midpoint < 0:
-                pivot_bits_scalar = pl.cast(-midpoint - pl.cast(2147483648, pl.INT64), pl.INT32)
-            pivot_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
-            pl.write(pivot_bits, [0, 0], pivot_bits_scalar)
-            pivot_values = pl.reinterpret_view(pivot_bits, pl.FP32)
-            pivot = pl.read(pivot_values, [0, 0])
-            tail_mask = pl.cmp(tail_padded, pivot, cmp_type=5)
-            tail_counts = pl.row_sum(tail_mask)
-            counts = pl.mul(tail_counts, 0.0)
-            for count_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
-                count_start = count_block * PROBE_WIDTH_TILE
-                count_flat = scaled_logits[row : row + 1, count_start : count_start + PROBE_WIDTH_TILE]
-                count_scores = pl.reshape(count_flat, [SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE])
-                count_mask = pl.cmp(count_scores, pivot, cmp_type=5)
-                count_rows = pl.row_sum(count_mask)
-                counts = pl.add(counts, count_rows)
-            count = pl.cast(0, pl.INT32)
-            for lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-                count = count + pl.cast(pl.read(counts, [lane, 0]), pl.INT32)
-            for lane in pl.range(tail_rows):
-                count = count + pl.cast(pl.read(tail_counts, [lane, 0]), pl.INT32)
-            if count >= top_k:
-                search_lower = midpoint
-            else:
-                search_upper = midpoint - pl.cast(1, pl.INT64)
-            if fast_verify:
-                if count == top_k:
-                    cutoff_found = pl.cast(1, pl.INT32)
-
-    boundary_bits_scalar = pl.cast(search_lower, pl.INT32)
-    if search_lower < 0:
-        boundary_bits_scalar = pl.cast(-search_lower - pl.cast(2147483648, pl.INT64), pl.INT32)
-    boundary_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
-    pl.write(boundary_bits, [0, 0], boundary_bits_scalar)
-    boundary_values = pl.reinterpret_view(boundary_bits, pl.FP32)
-    boundary = pl.read(boundary_values, [0, 0])
-
-    greater_boundary_count = pl.cast(0, pl.INT32)
-    for greater_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
-        greater_start = greater_block * PROBE_WIDTH_TILE
-        greater_flat = scaled_logits[row : row + 1, greater_start : greater_start + PROBE_WIDTH_TILE]
-        greater_scores = pl.reshape(greater_flat, [SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE])
-        greater_boundary_mask = pl.cmp(greater_scores, boundary, cmp_type=4)
-        greater_boundary_rows = pl.row_sum(greater_boundary_mask)
-        for greater_lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-            greater_lane_fp32 = pl.read(greater_boundary_rows, [greater_lane, 0])
-            greater_lane_count = pl.cast(greater_lane_fp32, pl.INT32)
-            greater_boundary_count = greater_boundary_count + greater_lane_count
-
-    greater_tail_mask = pl.cmp(tail_padded, boundary, cmp_type=4)
-    greater_tail_rows = pl.row_sum(greater_tail_mask)
-    for greater_tail_lane in pl.range(tail_rows):
-        greater_tail_fp32 = pl.read(greater_tail_rows, [greater_tail_lane, 0])
-        greater_tail_count = pl.cast(greater_tail_fp32, pl.INT32)
-        greater_boundary_count = greater_boundary_count + greater_tail_count
-
-    boundary_keep_count = top_k - greater_boundary_count
-    boundary_kept = pl.cast(0, pl.INT32)
-    for mask_tile in pl.range(VOCAB // FILTER_WIDTH_TILE):
-        mask_start = mask_tile * FILTER_WIDTH_TILE
-        mask_scores_flat = scaled_logits[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE]
-        mask_scores = pl.reshape(mask_scores_flat, [SAMPLE_BLOCK_ROWS_TILE, FILTER_LANE_TILE])
-        boundary_mask = pl.cmp(mask_scores, boundary, cmp_type=0)
-        boundary_rows = pl.row_sum(boundary_mask)
-        tile_boundary_count = pl.cast(0, pl.INT32)
-        for boundary_lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-            lane_count_fp32 = pl.read(boundary_rows, [boundary_lane, 0])
-            tile_boundary_count = tile_boundary_count + pl.cast(lane_count_fp32, pl.INT32)
-
-        if boundary_kept + tile_boundary_count <= boundary_keep_count:
-            keep_mask = pl.cmp(mask_scores, boundary, cmp_type=5)
-            reject_mask = pl.cmp(mask_scores, boundary, cmp_type=2)
-            kept_scores = pl.mul(mask_scores, keep_mask)
-            rejected_scores = pl.mul(reject_mask, FP32_NEG_INF)
-            filtered_scores = pl.add(kept_scores, rejected_scores)
-            filtered_flat = pl.reshape(filtered_scores, [1, FILTER_WIDTH_TILE])
-            scaled_logits[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE] = filtered_flat
-            boundary_kept = boundary_kept + tile_boundary_count
-        elif boundary_kept >= boundary_keep_count:
-            keep_mask = pl.cmp(mask_scores, boundary, cmp_type=4)
-            reject_mask = pl.cmp(mask_scores, boundary, cmp_type=3)
-            kept_scores = pl.mul(mask_scores, keep_mask)
-            rejected_scores = pl.mul(reject_mask, FP32_NEG_INF)
-            filtered_scores = pl.add(kept_scores, rejected_scores)
-            filtered_flat = pl.reshape(filtered_scores, [1, FILTER_WIDTH_TILE])
-            scaled_logits[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE] = filtered_flat
-        else:
-            for mask_lane in pl.range(FILTER_WIDTH_TILE):
-                mask_row = mask_lane // FILTER_LANE_TILE
-                mask_column = mask_lane % FILTER_LANE_TILE
-                token_score = pl.read(mask_scores, [mask_row, mask_column])
-                if token_score < boundary:
-                    pl.write(mask_scores, [mask_row, mask_column], FP32_NEG_INF)
-                elif token_score == boundary:
-                    if boundary_kept < boundary_keep_count:
-                        boundary_kept = boundary_kept + pl.cast(1, pl.INT32)
-                    else:
-                        pl.write(mask_scores, [mask_row, mask_column], FP32_NEG_INF)
-            filtered_flat = pl.reshape(mask_scores, [1, FILTER_WIDTH_TILE])
-            scaled_logits[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE] = filtered_flat
-    return scaled_logits
-
-
-@pl.jit.inline
-def _top_p_mass(
-    probabilities: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    pivot: pl.Scalar[pl.FP32],
-):
-    """Sum one row's probabilities greater than or equal to the pivot."""
-    tail_start = VOCAB // PROBE_WIDTH_TILE * PROBE_WIDTH_TILE
-    tail_rows = VOCAB // TOPK_ROW_WIDTH_TILE % SAMPLE_BLOCK_ROWS_TILE
-    tail_flat = probabilities[row : row + 1, tail_start : VOCAB]
-    tail_scores = pl.reshape(tail_flat, [tail_rows, TOPK_ROW_WIDTH_TILE])
-    tail_pad = pl.full([SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    tail_pad[0:tail_rows, :] = tail_scores
-    tail_mass_mask = pl.cmp(tail_pad, pivot, cmp_type=5)
-    masked_tail = pl.mul(tail_pad, tail_mass_mask)
-    masses = pl.row_sum(masked_tail)
-    for mass_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
-        mass_start = mass_block * PROBE_WIDTH_TILE
-        mass_flat = probabilities[row : row + 1, mass_start : mass_start + PROBE_WIDTH_TILE]
-        mass_scores = pl.reshape(mass_flat, [SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE])
-        mass_mask = pl.cmp(mass_scores, pivot, cmp_type=5)
-        masked_scores = pl.mul(mass_scores, mass_mask)
-        mass_rows = pl.row_sum(masked_scores)
-        masses = pl.add(masses, mass_rows)
-    mass = pl.cast(0.0, pl.FP32)
-    for lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-        mass = mass + pl.read(masses, [lane, 0])
-    return mass
-
-
-@pl.jit.inline
-def _next_probability_below(probabilities: pl.Tensor, row: pl.Scalar[pl.INDEX], upper: pl.Scalar[pl.FP32]):
-    maxima = pl.full([SAMPLE_BLOCK_ROWS_TILE, TEMPERATURE_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-        flat = probabilities[row : row + 1, start : start + ARGMAX_BLOCK_TILE]
-        scores = pl.reshape(flat, [SAMPLE_BLOCK_ROWS_TILE, TEMPERATURE_WIDTH_TILE])
-        below = pl.mul(scores, pl.cmp(scores, upper, cmp_type=2))
-        maxima = pl.maximum(maxima, below)
-    peak_lanes = pl.row_max(maxima)
-    peak = pl.cast(0.0, pl.FP32)
-    for lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-        peak = pl.max(peak, pl.read(peak_lanes, [lane, 0]))
-    return peak
-
-
-@pl.jit.inline
-def _apply_top_p_row(
-    scaled_logits: pl.Tensor,
-    top_p: pl.Scalar[pl.FP32],
-    probabilities: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    fast_verify: pl.constexpr = False,
-):
-    row_max = pl.cast(FP32_NEG_INF, pl.FP32)
-    for max_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
-        max_start = max_block * PROBE_WIDTH_TILE
-        max_flat = scaled_logits[row : row + 1, max_start : max_start + PROBE_WIDTH_TILE]
-        max_scores = pl.reshape(max_flat, [SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE])
-        block_maxima = pl.row_max(max_scores)
-        for max_lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-            lane_maximum = pl.read(block_maxima, [max_lane, 0])
-            if lane_maximum > row_max:
-                row_max = lane_maximum
-    tail_start = VOCAB // PROBE_WIDTH_TILE * PROBE_WIDTH_TILE
-    tail_rows = VOCAB // TOPK_ROW_WIDTH_TILE % SAMPLE_BLOCK_ROWS_TILE
-    tail_flat = scaled_logits[row : row + 1, tail_start : VOCAB]
-    tail_scores = pl.reshape(tail_flat, [tail_rows, TOPK_ROW_WIDTH_TILE])
-    tail_max_pad = pl.full([SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
-    tail_max_pad[0:tail_rows, :] = tail_scores
-    tail_maxima = pl.row_max(tail_max_pad)
-    for tail_max_lane in pl.range(tail_rows):
-        tail_maximum = pl.read(tail_maxima, [tail_max_lane, 0])
-        if tail_maximum > row_max:
-            row_max = tail_maximum
-
-    normalizer = pl.cast(0.0, pl.FP32)
-    for exp_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
-        exp_start = exp_block * PROBE_WIDTH_TILE
-        exp_flat = scaled_logits[row : row + 1, exp_start : exp_start + PROBE_WIDTH_TILE]
-        exp_scores = pl.reshape(exp_flat, [SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE])
-        shifted_scores = pl.sub(exp_scores, row_max)
-        exp_scores = pl.exp(shifted_scores)
-        exp_written = pl.reshape(exp_scores, [1, PROBE_WIDTH_TILE])
-        probabilities[row : row + 1, exp_start : exp_start + PROBE_WIDTH_TILE] = exp_written
-        exp_rows = pl.row_sum(exp_scores)
-        for exp_lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-            lane_exponential = pl.read(exp_rows, [exp_lane, 0])
-            normalizer = normalizer + lane_exponential
-    tail_shifted = pl.sub(tail_scores, row_max)
-    tail_exp = pl.exp(tail_shifted)
-    tail_exp_written = pl.reshape(tail_exp, [1, tail_rows * TOPK_ROW_WIDTH_TILE])
-    probabilities[row : row + 1, tail_start : VOCAB] = tail_exp_written
-    tail_exp_pad = pl.full([SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    tail_exp_pad[0:tail_rows, :] = tail_exp
-    tail_exp_rows = pl.row_sum(tail_exp_pad)
-    for tail_exp_lane in pl.range(tail_rows):
-        tail_lane_exponential = pl.read(tail_exp_rows, [tail_exp_lane, 0])
-        normalizer = normalizer + tail_lane_exponential
-
-    for div_block in pl.range(VOCAB // PROBE_WIDTH_TILE):
-        div_start = div_block * PROBE_WIDTH_TILE
-        div_flat = probabilities[row : row + 1, div_start : div_start + PROBE_WIDTH_TILE]
-        div_scores = pl.reshape(div_flat, [SAMPLE_BLOCK_ROWS_TILE, TOPK_ROW_WIDTH_TILE])
-        div_scores = pl.div(div_scores, normalizer)
-        div_written = pl.reshape(div_scores, [1, PROBE_WIDTH_TILE])
-        probabilities[row : row + 1, div_start : div_start + PROBE_WIDTH_TILE] = div_written
-    tail_prob = pl.div(tail_exp, normalizer)
-    tail_prob_written = pl.reshape(tail_prob, [1, tail_rows * TOPK_ROW_WIDTH_TILE])
-    probabilities[row : row + 1, tail_start : VOCAB] = tail_prob_written
-
-    zero_pivot = pl.cast(0.0, pl.FP32)
-    total_mass = _top_p_mass(probabilities, row, zero_pivot)
-    if total_mass >= top_p:
-        # Nucleus boundary: largest probability value whose tail mass still reaches top_p.
-        search_lower = pl.cast(0, pl.INT64)
-        search_upper = pl.cast(TOPP_ABOVE_ONE_BITS, pl.INT64)
-        boundary_found = pl.cast(0, pl.INT32)
-        if fast_verify:
-            # Start with the two greatest distinct FP32 probabilities. If the
-            # crossing occurs there, the exact boundary is already known.
-            peak = _row_max(probabilities, row)
-            peak_mass = _top_p_mass(probabilities, row, peak)
-            if peak_mass < top_p:
-                peak = _next_probability_below(probabilities, row, peak)
-                peak_mass = _top_p_mass(probabilities, row, peak)
-            if peak > 0.0 and peak_mass >= top_p:
-                known = pl.full([8, 8], dtype=pl.FP32, value=0.0)
-                pl.write(known, [0, 0], peak)
-                bits = pl.reinterpret_view(known, pl.INT32)
-                search_lower = pl.cast(pl.read(bits, [0, 0]), pl.INT64)
-                boundary_found = pl.cast(1, pl.INT32)
-        if boundary_found == 0:
-            for search_step in pl.range(TOPP_SEARCH_STEPS):
-                midpoint = search_lower + (search_upper - search_lower + pl.cast(1, pl.INT64)) // pl.cast(2, pl.INT64)
-                pivot_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
-                pl.write(pivot_bits, [0, 0], pl.cast(midpoint, pl.INT32))
-                pivot_values = pl.reinterpret_view(pivot_bits, pl.FP32)
-                pivot = pl.read(pivot_values, [0, 0])
-                probe_mass = _top_p_mass(probabilities, row, pivot)
-                if probe_mass >= top_p:
-                    search_lower = midpoint
-                else:
-                    search_upper = midpoint - pl.cast(1, pl.INT64)
-
-        if search_lower > 0:
-            boundary_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
-            pl.write(boundary_bits, [0, 0], pl.cast(search_lower, pl.INT32))
-            boundary_values = pl.reinterpret_view(boundary_bits, pl.FP32)
-            boundary = pl.read(boundary_values, [0, 0])
-
-            # p > boundary is p >= nextafter(boundary): positive-FP32 bit patterns are value-ordered.
-            above_bits = pl.full([8, 8], dtype=pl.INT32, value=0)
-            pl.write(above_bits, [0, 0], pl.cast(search_lower + pl.cast(1, pl.INT64), pl.INT32))
-            above_values = pl.reinterpret_view(above_bits, pl.FP32)
-            above_pivot = pl.read(above_values, [0, 0])
-            above_mass = _top_p_mass(probabilities, row, above_pivot)
-            cumulative_mass = above_mass
-            for mask_tile in pl.range(VOCAB // FILTER_WIDTH_TILE):
-                mask_start = mask_tile * FILTER_WIDTH_TILE
-                prob_flat = probabilities[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE]
-                prob_scores = pl.reshape(prob_flat, [SAMPLE_BLOCK_ROWS_TILE, FILTER_LANE_TILE])
-                logit_flat = scaled_logits[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE]
-                logit_scores = pl.reshape(logit_flat, [SAMPLE_BLOCK_ROWS_TILE, FILTER_LANE_TILE])
-                tie_mask = pl.cmp(prob_scores, boundary, cmp_type=0)
-                tie_mass_rows = pl.row_sum(pl.mul(prob_scores, tie_mask))
-                tile_tie_mass = pl.cast(0.0, pl.FP32)
-                for tie_lane in pl.range(SAMPLE_BLOCK_ROWS_TILE):
-                    lane_tie_mass = pl.read(tie_mass_rows, [tie_lane, 0])
-                    tile_tie_mass = tile_tie_mass + lane_tie_mass
-
-                if cumulative_mass + tile_tie_mass <= top_p:
-                    keep_mask = pl.cmp(prob_scores, boundary, cmp_type=5)
-                    reject_mask = pl.cmp(prob_scores, boundary, cmp_type=2)
-                    kept_scores = pl.mul(logit_scores, keep_mask)
-                    rejected_scores = pl.mul(reject_mask, FP32_NEG_INF)
-                    filtered_scores = pl.add(kept_scores, rejected_scores)
-                    filtered_flat = pl.reshape(filtered_scores, [1, FILTER_WIDTH_TILE])
-                    scaled_logits[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE] = filtered_flat
-                    cumulative_mass = cumulative_mass + tile_tie_mass
-                elif cumulative_mass >= top_p:
-                    keep_mask = pl.cmp(prob_scores, boundary, cmp_type=4)
-                    reject_mask = pl.cmp(prob_scores, boundary, cmp_type=3)
-                    kept_scores = pl.mul(logit_scores, keep_mask)
-                    rejected_scores = pl.mul(reject_mask, FP32_NEG_INF)
-                    filtered_scores = pl.add(kept_scores, rejected_scores)
-                    filtered_flat = pl.reshape(filtered_scores, [1, FILTER_WIDTH_TILE])
-                    scaled_logits[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE] = filtered_flat
-                else:
-                    for mask_lane in pl.range(FILTER_WIDTH_TILE):
-                        mask_row = mask_lane // FILTER_LANE_TILE
-                        mask_column = mask_lane % FILTER_LANE_TILE
-                        token_prob = pl.read(prob_scores, [mask_row, mask_column])
-                        if token_prob < boundary:
-                            pl.write(logit_scores, [mask_row, mask_column], FP32_NEG_INF)
-                        elif token_prob == boundary:
-                            if cumulative_mass < top_p:
-                                cumulative_mass = cumulative_mass + token_prob
-                            else:
-                                pl.write(logit_scores, [mask_row, mask_column], FP32_NEG_INF)
-                    filtered_flat = pl.reshape(logit_scores, [1, FILTER_WIDTH_TILE])
-                    scaled_logits[row : row + 1, mask_start : mask_start + FILTER_WIDTH_TILE] = filtered_flat
-    return scaled_logits
-
-
-@pl.jit.inline
-def _filter_logits(
-    logits: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    filtered_logits: pl.Tensor,
-    scratch_row: pl.Scalar[pl.INDEX],
-    probabilities: pl.Tensor,
-    row_max: pl.Scalar[pl.FP32],
-    temperature: pl.Scalar[pl.FP32],
-    top_k: pl.Scalar[pl.INT32],
-    top_p: pl.Scalar[pl.FP32],
-    nucleus_first: pl.constexpr,
-    fast_verify: pl.constexpr = False,
-):
-    _scale_logits(logits, row, filtered_logits, scratch_row, row_max, temperature)
-    if nucleus_first:
-        if top_p > 0.0 and top_p < 1.0:
-            _apply_top_p_row(filtered_logits, top_p, probabilities, scratch_row, fast_verify)
-        if top_k > 0 and top_k < VOCAB:
-            _apply_top_k_row(filtered_logits, top_k, scratch_row, fast_verify)
+    block = pl.tile.get_block_idx()
+    if verify_enabled:
+        rows = COMPACT_ROWS
+        slots = COMPACT_SLOTS
+        first_row = block * COMPACT_SLOTS
+        if COMPACT_ROWS % COMPACT_ROW_WORKERS != 0:
+            slots = pl.max(pl.min(COMPACT_SLOTS, COMPACT_ROWS - first_row), 0)
     else:
-        if top_k > 0 and top_k < VOCAB:
-            _apply_top_k_row(filtered_logits, top_k, scratch_row, fast_verify)
-        if top_p > 0.0 and top_p < 1.0:
-            _apply_top_p_row(filtered_logits, top_p, probabilities, scratch_row, fast_verify)
-    return filtered_logits
+        rows = pl.tensor.dim(logits, 0)
+        workers = pl.min(COMPACT_WORKERS, rows)
+        slots = (rows + workers - 1) // workers
+        first_row = block * slots
+        slots = pl.max(pl.min(slots, rows - first_row), 0)
+    lse_state = pl.tile.create([3 * COMPACT_LANES_TILE], pl.FP32, pl.Mem.Vec)
+    search_state = pl.tile.create([3 * COMPACT_LANES_TILE], pl.FP32, pl.Mem.Vec)
+    if not verify_enabled:
+        count_state = pl.tile.create([COMPACT_LANES_TILE], pl.INT32, pl.Mem.Vec)
+    quota_state: pl.Tile[[COMPACT_LANES_TILE], pl.INT32, pl.Mem.Vec] = pl.tile.full([COMPACT_LANES_TILE], pl.INT32, 0)
+    mask_tile = pl.tile.create([COMPACT_TOPK], pl.INT32, pl.Mem.Vec)
+    p_cdf: pl.Tile[[COMPACT_TOPK], pl.UINT32, pl.Mem.Vec] = pl.tile.full([COMPACT_TOPK], pl.UINT32, 0)
+    q_cdf: pl.Tile[[COMPACT_TOPK], pl.UINT32, pl.Mem.Vec] = pl.tile.full([COMPACT_TOPK], pl.UINT32, 0)
+    for wave in pl.range(slots):
+        row = first_row + wave
+        request = row // control_stride
+        temperature = pl.tensor.read(temperatures, [request])
+        top_p = pl.tensor.read(top_ps, [request])
+        row_k = pl.cast(COMPACT_TOPK, pl.INT32)
+        if not verify_enabled:
+            requested_k = pl.tensor.read(top_ks, [request])
+            if requested_k > 0 and requested_k < COMPACT_TOPK:
+                row_k = requested_k
+        inv_temp = pl.cast(1.0, pl.FP32) / temperature
+        raw = pl.tile.load(logits, [row, 0], [1, COMPACT_TOPK], target_memory=pl.Mem.Vec)
+        raw = pl.reshape(raw, [COMPACT_TOPK])
+
+        with pl.reg_scope():
+            lse_mask = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+            lse_one = pl.reg.active_mask(1, lanes=COMPACT_LANES_TILE)
+            lse_max = pl.reg.broadcast(COMPACT_NEG_INF, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+            for a in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
+                lse_values = pl.reg.load(raw, a * COMPACT_LANES_TILE, lanes=COMPACT_LANES_TILE)
+                lse_max = pl.reg.maximum(lse_max, lse_values, lse_mask)
+            lse_peak = pl.reg.reduce_max(lse_max, lse_mask)
+            lse_peak_vec = pl.reg.group_broadcast(lse_peak, lanes=COMPACT_LANES_TILE)
+            lse_sum = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+            for b in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
+                lse_input = pl.reg.load(raw, b * COMPACT_LANES_TILE, lanes=COMPACT_LANES_TILE)
+                lse_shift = pl.reg.sub(lse_input, lse_peak_vec, lse_mask)
+                lse_scaled = pl.reg.muls(lse_shift, inv_temp, lse_mask)
+                lse_weight = pl.reg.exp(lse_scaled, lse_mask)
+                lse_sum = pl.reg.add(lse_sum, lse_weight, lse_mask)
+            lse_total = pl.reg.reduce_sum(lse_sum, lse_mask, reassoc=True)
+            lse_total_vec = pl.reg.group_broadcast(lse_total, lanes=COMPACT_LANES_TILE)
+            lse_log = pl.reg.log(lse_total_vec, lse_one)
+            lse_l0 = pl.reg.neg(lse_log, lse_one)
+            lse_l1 = pl.reg.neg(lse_peak_vec, lse_one)
+            lse_state = pl.reg.store(lse_state, 0, lse_l0, lse_one)
+            lse_state = pl.reg.store(lse_state, COMPACT_LANES_TILE, lse_l1, lse_one)
+        lse0 = pl.tile.read(lse_state, [0])
+        lse1 = pl.tile.read(lse_state, [COMPACT_LANES_TILE])
+
+        filter_active = True
+        if not verify_enabled:
+            filter_active = top_p < 1.0 or row_k < COMPACT_TOPK
+        if filter_active:
+            probs = pl.tile.create([COMPACT_TOPK], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                prob_mask = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+                prob_inv = pl.reg.broadcast(inv_temp, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                prob_lse0 = pl.reg.broadcast(lse0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                prob_zero = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                prob_sum = prob_zero
+                for c in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
+                    prob_off = c * COMPACT_LANES_TILE
+                    prob_input = pl.reg.load(raw, prob_off, lanes=COMPACT_LANES_TILE)
+                    prob_shift = pl.reg.adds(prob_input, lse1, prob_mask)
+                    prob_norm = pl.reg.mula(prob_lse0, prob_shift, prob_inv, prob_mask)
+                    prob_exp = pl.reg.exp(prob_norm, prob_mask)
+                    prob_keep = pl.reg.compares(prob_exp, COMPACT_MIN_PROB, prob_mask, predicate='ge')
+                    prob_weight = pl.reg.select(prob_keep, prob_exp, prob_zero)
+                    probs_write = pl.reg.store(probs, prob_off, prob_weight)
+                    prob_sum = pl.reg.add(prob_sum, prob_weight, prob_mask)
+                prob_mass = pl.reg.reduce_sum(prob_sum, prob_mask, reassoc=True)
+                lse_state = pl.reg.store(lse_state, 2 * COMPACT_LANES_TILE, prob_mass)
+            lo = pl.cast(COMPACT_MIN_PROB, pl.FP32)
+            hi = pl.cast(1.001, pl.FP32)
+            hi_mass = pl.cast(0.0, pl.FP32)
+            hi_count = pl.cast(0, pl.INT32)
+            target_mass = top_p
+            if top_p < COMPACT_MIN_PROB:
+                target_mass = pl.cast(COMPACT_MIN_PROB, pl.FP32)
+            for step in pl.range(COMPACT_SEARCH_ROUNDS):
+                with pl.reg_scope():
+                    search_mask = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+                    search_one = pl.reg.active_mask(1, lanes=COMPACT_LANES_TILE)
+                    search_lo = pl.reg.broadcast(lo, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                    search_hi = pl.reg.broadcast(hi, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                    search_left = pl.reg.interpret_cast(search_lo, dtype=pl.INT32)
+                    search_right = pl.reg.interpret_cast(search_hi, dtype=pl.INT32)
+                    search_width = pl.reg.sub(search_right, search_left, search_mask)
+                    search_q0_delta = pl.reg.shift_rights(search_width, 2, search_mask)
+                    search_q1_delta = pl.reg.shift_rights(search_width, 1, search_mask)
+                    search_width3 = pl.reg.adds(search_width, 3, search_mask)
+                    search_q2_delta = pl.reg.shift_rights(search_width3, 2, search_mask)
+                    search_q0_i = pl.reg.add(search_left, search_q0_delta, search_mask)
+                    search_q1_i = pl.reg.add(search_left, search_q1_delta, search_mask)
+                    search_q2_i = pl.reg.sub(search_right, search_q2_delta, search_mask)
+                    search_q0 = pl.reg.interpret_cast(search_q0_i, dtype=pl.FP32)
+                    search_q1 = pl.reg.interpret_cast(search_q1_i, dtype=pl.FP32)
+                    search_q2 = pl.reg.interpret_cast(search_q2_i, dtype=pl.FP32)
+                    search_zero = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                    search_sum0 = search_zero
+                    search_sum1 = search_zero
+                    search_sum2 = search_zero
+                    if not verify_enabled:
+                        count_zero = pl.reg.broadcast(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                        count_one = pl.reg.broadcast(1, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                        search_count0 = count_zero
+                        search_count1 = count_zero
+                        search_count2 = count_zero
+                    for d in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
+                        search_p = pl.reg.load(probs, d * COMPACT_LANES_TILE, lanes=COMPACT_LANES_TILE)
+                        search_keep0 = pl.reg.compare(search_p, search_q0, search_mask, predicate='ge')
+                        search_keep1 = pl.reg.compare(search_p, search_q1, search_mask, predicate='ge')
+                        search_keep2 = pl.reg.compare(search_p, search_q2, search_mask, predicate='ge')
+                        search_next0 = pl.reg.add(search_sum0, search_p, search_mask)
+                        search_next1 = pl.reg.add(search_sum1, search_p, search_mask)
+                        search_next2 = pl.reg.add(search_sum2, search_p, search_mask)
+                        search_sum0 = pl.reg.select(search_keep0, search_next0, search_sum0)
+                        search_sum1 = pl.reg.select(search_keep1, search_next1, search_sum1)
+                        search_sum2 = pl.reg.select(search_keep2, search_next2, search_sum2)
+                        if not verify_enabled:
+                            search_count0 = pl.reg.add(search_count0, pl.reg.select(search_keep0, count_one, count_zero), search_mask)
+                            search_count1 = pl.reg.add(search_count1, pl.reg.select(search_keep1, count_one, count_zero), search_mask)
+                            search_count2 = pl.reg.add(search_count2, pl.reg.select(search_keep2, count_one, count_zero), search_mask)
+                    search_m0 = pl.reg.reduce_sum(search_sum0, search_mask, reassoc=True)
+                    search_m1 = pl.reg.reduce_sum(search_sum1, search_mask, reassoc=True)
+                    search_m2 = pl.reg.reduce_sum(search_sum2, search_mask, reassoc=True)
+                    search_m0 = pl.reg.group_broadcast(search_m0, lanes=COMPACT_LANES_TILE)
+                    search_m1 = pl.reg.group_broadcast(search_m1, lanes=COMPACT_LANES_TILE)
+                    search_m2 = pl.reg.group_broadcast(search_m2, lanes=COMPACT_LANES_TILE)
+                    search_hit0 = pl.reg.compares(search_m0, target_mass, search_mask, predicate='ge')
+                    search_hit1 = pl.reg.compares(search_m1, target_mass, search_mask, predicate='ge')
+                    search_hit2 = pl.reg.compares(search_m2, target_mass, search_mask, predicate='ge')
+                    if not verify_enabled:
+                        search_c0 = pl.reg.group_broadcast(pl.reg.reduce_sum(search_count0, search_mask, reassoc=True), lanes=COMPACT_LANES_TILE)
+                        search_c1 = pl.reg.group_broadcast(pl.reg.reduce_sum(search_count1, search_mask, reassoc=True), lanes=COMPACT_LANES_TILE)
+                        search_c2 = pl.reg.group_broadcast(pl.reg.reduce_sum(search_count2, search_mask, reassoc=True), lanes=COMPACT_LANES_TILE)
+                        search_top_p = pl.reg.broadcast(top_p, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                        search_p_active = pl.reg.compares(search_top_p, 1.0, search_mask, predicate='lt')
+                        search_k = pl.reg.broadcast(row_k, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                        search_k_active = pl.reg.compares(search_k, COMPACT_TOPK, search_mask, predicate='lt')
+                        search_hit0 = pl.reg.mask_and(search_hit0, search_p_active)
+                        search_hit1 = pl.reg.mask_and(search_hit1, search_p_active)
+                        search_hit2 = pl.reg.mask_and(search_hit2, search_p_active)
+                        search_hit0 = pl.reg.mask_or(search_hit0, pl.reg.mask_and(search_k_active, pl.reg.compare(search_c0, search_k, search_mask, predicate='ge')))
+                        search_hit1 = pl.reg.mask_or(search_hit1, pl.reg.mask_and(search_k_active, pl.reg.compare(search_c1, search_k, search_mask, predicate='ge')))
+                        search_hit2 = pl.reg.mask_or(search_hit2, pl.reg.mask_and(search_k_active, pl.reg.compare(search_c2, search_k, search_mask, predicate='ge')))
+                    search_new_lo = pl.reg.select(search_hit0, search_q0, search_lo)
+                    search_new_lo = pl.reg.select(search_hit1, search_q1, search_new_lo)
+                    search_new_lo = pl.reg.select(search_hit2, search_q2, search_new_lo)
+                    search_new_hi = pl.reg.select(search_hit0, search_q1, search_q0)
+                    search_new_hi = pl.reg.select(search_hit1, search_q2, search_new_hi)
+                    search_new_hi = pl.reg.select(search_hit2, search_hi, search_new_hi)
+                    search_prev_hi_mass = pl.reg.broadcast(hi_mass, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                    search_hi_mass = pl.reg.select(search_hit0, search_m1, search_m0)
+                    search_hi_mass = pl.reg.select(search_hit1, search_m2, search_hi_mass)
+                    search_hi_mass = pl.reg.select(search_hit2, search_prev_hi_mass, search_hi_mass)
+                    search_state = pl.reg.store(search_state, 0, search_new_lo, search_one)
+                    search_state = pl.reg.store(search_state, COMPACT_LANES_TILE, search_new_hi, search_one)
+                    search_state = pl.reg.store(search_state, 2 * COMPACT_LANES_TILE, search_hi_mass, search_one)
+                    if not verify_enabled:
+                        prev_count = pl.reg.broadcast(hi_count, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                        next_count = pl.reg.select(search_hit0, search_c1, search_c0)
+                        next_count = pl.reg.select(search_hit1, search_c2, next_count)
+                        next_count = pl.reg.select(search_hit2, prev_count, next_count)
+                        count_state = pl.reg.store(count_state, 0, next_count, search_one)
+                lo = pl.tile.read(search_state, [0])
+                hi = pl.tile.read(search_state, [COMPACT_LANES_TILE])
+                hi_mass = pl.tile.read(search_state, [2 * COMPACT_LANES_TILE])
+                if not verify_enabled:
+                    hi_count = pl.tile.read(count_state, [0])
+
+            with pl.reg_scope():
+                tie_div_one = pl.reg.active_mask(1, lanes=COMPACT_LANES_TILE)
+                tie_div_target = pl.reg.broadcast(target_mass, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                tie_div_mass = pl.reg.broadcast(hi_mass, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                tie_div_divisor = pl.reg.broadcast(lo, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                tie_div_need = pl.reg.sub(tie_div_target, tie_div_mass, tie_div_one)
+                tie_div_amount = pl.reg.div(tie_div_need, tie_div_divisor, tie_div_one)
+                tie_div_bits = pl.reg.interpret_cast(tie_div_amount, dtype=pl.INT32)
+                tie_div_prev_bits = pl.reg.adds(tie_div_bits, -1, tie_div_one)
+                tie_div_next_bits = pl.reg.adds(tie_div_bits, 1, tie_div_one)
+                tie_div_prev = pl.reg.interpret_cast(tie_div_prev_bits, dtype=pl.FP32)
+                tie_div_next_amount = pl.reg.interpret_cast(tie_div_next_bits, dtype=pl.FP32)
+                tie_div_negative_divisor = pl.reg.neg(tie_div_divisor, tie_div_one)
+                tie_div_error = pl.reg.mula(tie_div_need, tie_div_amount, tie_div_negative_divisor, tie_div_one)
+                tie_div_prev_error = pl.reg.mula(tie_div_need, tie_div_prev, tie_div_negative_divisor, tie_div_one)
+                tie_div_next_error = pl.reg.mula(tie_div_need, tie_div_next_amount, tie_div_negative_divisor, tie_div_one)
+                tie_div_error = pl.reg.abs(tie_div_error, tie_div_one)
+                tie_div_prev_error = pl.reg.abs(tie_div_prev_error, tie_div_one)
+                tie_div_next_error = pl.reg.abs(tie_div_next_error, tie_div_one)
+                tie_div_keep = pl.reg.compare(tie_div_error, tie_div_prev_error, tie_div_one, predicate='lt')
+                tie_div_nearest = pl.reg.select(tie_div_keep, tie_div_amount, tie_div_prev)
+                tie_div_min_error = pl.reg.select(tie_div_keep, tie_div_error, tie_div_prev_error)
+                tie_div_choose_next = pl.reg.compare(tie_div_next_error, tie_div_min_error, tie_div_one, predicate='lt')
+                tie_div_nearest = pl.reg.select(tie_div_choose_next, tie_div_next_amount, tie_div_nearest)
+                tie_div_magnitude = pl.reg.abs(tie_div_amount, tie_div_one)
+                tie_div_zero = pl.reg.compares(tie_div_amount, 0.0, tie_div_one, predicate='eq')
+                tie_div_nonfinite = pl.reg.compares(tie_div_magnitude, 3.4028234663852886e38, tie_div_one, predicate='gt')
+                tie_div_nan = pl.reg.compare(tie_div_amount, tie_div_amount, tie_div_one, predicate='ne')
+                tie_div_special = pl.reg.mask_or(tie_div_zero, tie_div_nonfinite)
+                tie_div_special = pl.reg.mask_or(tie_div_special, tie_div_nan)
+                tie_div_nearest = pl.reg.select(tie_div_special, tie_div_amount, tie_div_nearest)
+                tie_div_quota = pl.reg.minimums(tie_div_nearest, 1024.0, tie_div_one)
+                tie_div_quota = pl.reg.maximums(tie_div_quota, 0.0, tie_div_one)
+                tie_div_quota = pl.reg.convert(tie_div_quota, dtype=pl.INT32, rounding='C', saturate=False)
+                quota_state = pl.reg.store(quota_state, 0, tie_div_quota, tie_div_one)
+            quota_count = pl.tile.read(quota_state, [0])
+            if not verify_enabled:
+                if top_p >= 1.0:
+                    quota_count = pl.cast(COMPACT_TOPK, pl.INT32)
+                if row_k < COMPACT_TOPK:
+                    quota_count = pl.cast(pl.min(quota_count, pl.max(row_k - hi_count, 0)), pl.INT32)
+            with pl.reg_scope():
+                filter_mask = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+                filter_ones = pl.reg.broadcast(1, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                filter_zeros = pl.reg.broadcast(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                filter_lane = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                filter_last = pl.reg.broadcast(COMPACT_LANES_TILE - 1, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                filter_carry = filter_zeros
+                filter_sum = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                for e in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
+                    filter_off = e * COMPACT_LANES_TILE
+                    filter_prob = pl.reg.load(probs, filter_off, lanes=COMPACT_LANES_TILE)
+                    filter_equal = pl.reg.compares(filter_prob, lo, filter_mask, predicate='eq')
+                    filter_prefix = pl.reg.select(filter_equal, filter_ones, filter_zeros)
+                    for shift in pl.unroll(6):
+                        distance = pl.cast(1 << shift, pl.INT32)
+                        filter_indices = pl.reg.adds(filter_lane, -distance, filter_mask)
+                        filter_indices = pl.reg.bitwise_and(filter_indices, filter_last, filter_mask)
+                        filter_shuffled = pl.reg.gather_lanes(filter_prefix, filter_indices)
+                        filter_valid = pl.reg.compares(filter_lane, distance, filter_mask, predicate='ge')
+                        filter_delta = pl.reg.select(filter_valid, filter_shuffled, filter_zeros)
+                        filter_prefix = pl.reg.add(filter_prefix, filter_delta, filter_mask)
+                    filter_prefix = pl.reg.add(filter_prefix, filter_carry, filter_mask)
+                    filter_carry = pl.reg.gather_lanes(filter_prefix, filter_last)
+                    filter_high = pl.reg.compares(filter_prob, lo, filter_mask, predicate='gt')
+                    filter_quota = pl.reg.compares(filter_prefix, quota_count, filter_mask, predicate='le')
+                    filter_tie = pl.reg.mask_and(filter_equal, filter_quota)
+                    filter_keep = pl.reg.mask_or(filter_tie, filter_high)
+                    filter_bits = pl.reg.select(filter_keep, filter_ones, filter_zeros)
+                    filter_mask_write = pl.reg.store(mask_tile, filter_off, filter_bits)
+                    filter_next = pl.reg.add(filter_sum, filter_prob, filter_mask)
+                    filter_sum = pl.reg.select(filter_keep, filter_next, filter_sum)
+                filter_total = pl.reg.reduce_sum(filter_sum, filter_mask, reassoc=True)
+                filter_total_vec = pl.reg.group_broadcast(filter_total, lanes=COMPACT_LANES_TILE)
+                filter_log = pl.reg.log(filter_total_vec, filter_mask)
+                filter_one = pl.reg.active_mask(1, lanes=COMPACT_LANES_TILE)
+                lse_state = pl.reg.store(lse_state, 2 * COMPACT_LANES_TILE, filter_log, filter_one)
+            log_mass = pl.tile.read(lse_state, [2 * COMPACT_LANES_TILE])
+        else:
+            mask_tile = pl.tile.full([COMPACT_TOPK], pl.INT32, 1)
+            log_mass = pl.cast(0.0, pl.FP32)
+        final = raw
+        with pl.reg_scope():
+            final_mask = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+            final_inv = pl.reg.broadcast(inv_temp, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+            final_lse0 = pl.reg.broadcast(lse0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+            final_mass = pl.reg.broadcast(log_mass, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+            final_inf = pl.reg.broadcast(COMPACT_NEG_INF, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+            for g in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
+                final_off = g * COMPACT_LANES_TILE
+                final_input = pl.reg.load(final, final_off, lanes=COMPACT_LANES_TILE)
+                final_shift = pl.reg.adds(final_input, lse1, final_mask)
+                final_norm = pl.reg.mula(final_lse0, final_shift, final_inv, final_mask)
+                final_lp = pl.reg.sub(final_norm, final_mass, final_mask)
+                final_saved = pl.reg.load(mask_tile, final_off, lanes=COMPACT_LANES_TILE)
+                final_keep = pl.reg.compares(final_saved, 0, final_mask, predicate='gt')
+                final_lp = pl.reg.select(final_keep, final_lp, final_inf)
+                final_write = pl.reg.store(final, final_off, final_lp)
+        final = pl.reshape(final, [1, COMPACT_TOPK])
+        logprobs = pl.tile.store(final, [row, 0], logprobs, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+        verify = False
+        draft_row = pl.cast(0, pl.INDEX)
+        if verify_enabled:
+            verify = pl.tensor.read(is_verify, [row]) != 0
+            draft_row = pl.cast(pl.tensor.read(identity, [row]), pl.INDEX)
+        target = pl.reshape(final, [COMPACT_TOPK])
+        with pl.reg_scope():
+            p_mask = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+            p_lane = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+            p_last = pl.reg.broadcast(COMPACT_LANES_TILE - 1, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+            p_zero = pl.reg.broadcast(0, lanes=COMPACT_LANES_TILE, dtype=pl.UINT32)
+            p_carry = p_zero
+            for p_i in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
+                p_offset = p_i * COMPACT_LANES_TILE
+                p_value = pl.reg.load(target, p_offset, lanes=COMPACT_LANES_TILE)
+                p_prob = pl.reg.exp(p_value, p_mask)
+                p_scaled = pl.reg.muls(p_prob, COMPACT_SCALE, p_mask)
+                p_fixed = pl.reg.convert(p_scaled, dtype=pl.INT32, rounding='Z', saturate=True)
+                p_prefix = pl.reg.interpret_cast(p_fixed, dtype=pl.UINT32)
+                for p_s in pl.unroll(6):
+                    p_distance = pl.cast(1 << p_s, pl.INT32)
+                    p_idx = pl.reg.adds(p_lane, -p_distance, p_mask)
+                    p_idx = pl.reg.bitwise_and(p_idx, p_last, p_mask)
+                    p_shifted = pl.reg.gather_lanes(p_prefix, p_idx)
+                    p_valid = pl.reg.compares(p_lane, p_distance, p_mask, predicate='ge')
+                    p_delta = pl.reg.select(p_valid, p_shifted, p_zero)
+                    p_prefix = pl.reg.add(p_prefix, p_delta, p_mask)
+                p_prefix = pl.reg.add(p_prefix, p_carry, p_mask)
+                p_carry = pl.reg.gather_lanes(p_prefix, p_last)
+                p_write = pl.reg.store(p_cdf, p_offset, p_prefix)
+        if verify:
+            draft = pl.tile.load(aligned, [draft_row, 0], [1, COMPACT_TOPK], target_memory=pl.Mem.Vec)
+            draft = pl.reshape(draft, [COMPACT_TOPK])
+            with pl.reg_scope():
+                q_mask = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+                q_lane = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                q_last = pl.reg.broadcast(COMPACT_LANES_TILE - 1, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                q_zero = pl.reg.broadcast(0, lanes=COMPACT_LANES_TILE, dtype=pl.UINT32)
+                q_carry = q_zero
+                for q_i in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
+                    q_offset = q_i * COMPACT_LANES_TILE
+                    q_value = pl.reg.load(draft, q_offset, lanes=COMPACT_LANES_TILE)
+                    q_prob = pl.reg.exp(q_value, q_mask)
+                    q_scaled = pl.reg.muls(q_prob, COMPACT_SCALE, q_mask)
+                    q_fixed = pl.reg.convert(q_scaled, dtype=pl.INT32, rounding='Z', saturate=True)
+                    q_prefix = pl.reg.interpret_cast(q_fixed, dtype=pl.UINT32)
+                    for q_s in pl.unroll(6):
+                        q_distance = pl.cast(1 << q_s, pl.INT32)
+                        q_idx = pl.reg.adds(q_lane, -q_distance, q_mask)
+                        q_idx = pl.reg.bitwise_and(q_idx, q_last, q_mask)
+                        q_shifted = pl.reg.gather_lanes(q_prefix, q_idx)
+                        q_valid = pl.reg.compares(q_lane, q_distance, q_mask, predicate='ge')
+                        q_delta = pl.reg.select(q_valid, q_shifted, q_zero)
+                        q_prefix = pl.reg.add(q_prefix, q_delta, q_mask)
+                    q_prefix = pl.reg.add(q_prefix, q_carry, q_mask)
+                    q_carry = pl.reg.gather_lanes(q_prefix, q_last)
+                    q_write = pl.reg.store(q_cdf, q_offset, q_prefix)
+        p_bits = pl.reshape(pl.reinterpret_view(p_cdf, pl.INT32), [1, COMPACT_TOPK])
+        p_out = pl.tile.store(p_bits, [row, 0], p_out)
+        if verify:
+            q_bits = pl.reshape(pl.reinterpret_view(q_cdf, pl.INT32), [1, COMPACT_TOPK])
+            q_out = pl.tile.store(q_bits, [row, 0], q_out)
+    pl.system.barrier(pipe=pl.PipeType.ALL)
+    with pl.simt_scope(dims=(1, 1, 1)):
+        for slot in pl.range(slots):
+            row = first_row + slot
+            row_verify = False
+            sample_draft_row = pl.cast(0, pl.INT32)
+            if verify_enabled:
+                row_verify = pl.simt.load(is_verify, (row,)) != 0
+                sample_draft_row = pl.simt.load(identity, (row,))
+            seed_bits = pl.simt.load(seeds, (row // control_stride,))
+            seed = pl.simt.bitcast(seed_bits, pl.UINT64)
+            position = pl.simt.load(positions, (row,))
+            sequence = pl.cast(position, pl.UINT64) * 3
+            resid = pl.cast(-1, pl.INT32)
+            if verify_enabled:
+                resid = pl.simt.load(local_ids, (sample_draft_row,))
+                draft_lp = pl.const(COMPACT_NEG_INF, pl.FP32)
+                if resid >= 0:
+                    draft_lp = pl.simt.load(aligned, (sample_draft_row, resid))
+                pl.simt.store(selected_draft_lp, (row,), draft_lp)
+            accept = True
+            sample_id = pl.cast(-1, pl.INT32)
+            total = pl.simt.bitcast(pl.simt.load(p_out, (row, COMPACT_TOPK - 1), l1cache="uncache"), pl.UINT32)
+            if row_verify:
+                zp = pl.cast(total, pl.INT64)
+                outside_bits = pl.simt.load(outside, (row,))
+                outside_mass = pl.cast(pl.simt.bitcast(outside_bits, pl.UINT32), pl.INT64)
+                q_total = pl.simt.bitcast(pl.simt.load(q_out, (row, COMPACT_TOPK - 1), l1cache="uncache"), pl.UINT32)
+                zq = pl.cast(q_total, pl.INT64) + outside_mass
+                px = pl.const(0, pl.INT64)
+                qx = zp * outside_mass
+                pp = pl.const(0, pl.INT64)
+                qp = pl.const(0, pl.INT64)
+                qx_end = pl.const(0, pl.INT64)
+                if resid >= 0:
+                    if resid > 0:
+                        pp = pl.cast(pl.simt.bitcast(pl.simt.load(p_out, (row, resid - 1), l1cache="uncache"), pl.UINT32), pl.INT64)
+                        qp = pl.cast(pl.simt.bitcast(pl.simt.load(q_out, (row, resid - 1), l1cache="uncache"), pl.UINT32), pl.INT64)
+                    px_end = pl.cast(pl.simt.bitcast(pl.simt.load(p_out, (row, resid), l1cache="uncache"), pl.UINT32), pl.INT64)
+                    qx_end = pl.cast(pl.simt.bitcast(pl.simt.load(q_out, (row, resid), l1cache="uncache"), pl.UINT32), pl.INT64)
+                    px = zq * (px_end - pp)
+                    qx = zp * (qx_end - qp)
+                random_value = pl.const(0, pl.INT64)
+                if px < qx:
+                    r64_sequence = sequence + pl.const(2, pl.UINT64)
+                    r64_limit = pl.cast(qx, pl.UINT64)
+                    r64_cutoff = (~pl.const(0, pl.UINT64)) // r64_limit * r64_limit
+                    r64_sample = r64_cutoff
+                    r64_counter = pl.const(0, pl.UINT64)
+                    while r64_sample >= r64_cutoff:
+                        r64_key0 = pl.cast(seed, pl.UINT32)
+                        r64_key1 = pl.cast(seed >> 32, pl.UINT32)
+                        r64_c0 = pl.cast(r64_counter, pl.UINT32)
+                        r64_c1 = pl.cast(r64_counter >> 32, pl.UINT32)
+                        r64_c2 = pl.cast(r64_sequence, pl.UINT32)
+                        r64_c3 = pl.cast(r64_sequence >> 32, pl.UINT32)
+                        for r64_round in pl.unroll(10):
+                            r64_m0 = pl.cast(r64_c0, pl.UINT64) * pl.const(0xD2511F53, pl.UINT64)
+                            r64_m1 = pl.cast(r64_c2, pl.UINT64) * pl.const(0xCD9E8D57, pl.UINT64)
+                            r64_c0 = pl.cast(r64_m1 >> 32, pl.UINT32) ^ r64_c1 ^ r64_key0
+                            r64_c1 = pl.cast(r64_m1, pl.UINT32)
+                            r64_c2 = pl.cast(r64_m0 >> 32, pl.UINT32) ^ r64_c3 ^ r64_key1
+                            r64_c3 = pl.cast(r64_m0, pl.UINT32)
+                            if r64_round < 9:
+                                r64_key0 = r64_key0 + pl.const(0x9E3779B9, pl.UINT32)
+                                r64_key1 = r64_key1 + pl.const(0xBB67AE85, pl.UINT32)
+                        r64_sample = (pl.cast(r64_c0, pl.UINT64) << 32) | pl.cast(r64_c1, pl.UINT64)
+                        if r64_sample >= r64_cutoff:
+                            r64_sample = (pl.cast(r64_c2, pl.UINT64) << 32) | pl.cast(r64_c3, pl.UINT64)
+                        r64_counter = r64_counter + pl.const(1, pl.UINT64)
+                    random_u64 = r64_sample % r64_limit
+                    random_value = pl.cast(random_u64, pl.INT64)
+                if random_value < px:
+                    sample_id = resid
+                else:
+                    h = random_value
+                    group_lo = pl.cast(0, pl.INT32)
+                    group_hi = pl.cast(COMPACT_TOPK, pl.INT32)
+                    if resid >= 0:
+                        h = zq * pp - (zp * qx_end - random_value)
+                        group_lo = pl.cast(-1, pl.INT32)
+                        for level in pl.unroll(10):
+                            if group_lo < 0:
+                                width = pl.cast(1 << level, pl.INT32)
+                                twice_width = pl.cast(2 * width, pl.INT32)
+                                left = pl.cast(resid // twice_width * twice_width, pl.INT32)
+                                if resid & width == 0:
+                                    endpoint_hi_bound = left + twice_width
+                                    endpoint_hi = pl.const(0, pl.INT64)
+                                    if endpoint_hi_bound > 0:
+                                        endpoint_hi_p = pl.simt.bitcast(pl.simt.load(p_out, (row, endpoint_hi_bound - 1), l1cache="uncache"), pl.UINT32)
+                                        endpoint_hi_q = pl.simt.bitcast(pl.simt.load(q_out, (row, endpoint_hi_bound - 1), l1cache="uncache"), pl.UINT32)
+                                        endpoint_hi = zq * pl.cast(endpoint_hi_p, pl.INT64) - zp * pl.cast(endpoint_hi_q, pl.INT64)
+                                    if endpoint_hi > h:
+                                        group_lo = left + width
+                                        group_hi = left + twice_width
+                                else:
+                                    endpoint_lo_bound = left
+                                    endpoint_lo = pl.const(0, pl.INT64)
+                                    if endpoint_lo_bound > 0:
+                                        endpoint_lo_p = pl.simt.bitcast(pl.simt.load(p_out, (row, endpoint_lo_bound - 1), l1cache="uncache"), pl.UINT32)
+                                        endpoint_lo_q = pl.simt.bitcast(pl.simt.load(q_out, (row, endpoint_lo_bound - 1), l1cache="uncache"), pl.UINT32)
+                                        endpoint_lo = zq * pl.cast(endpoint_lo_p, pl.INT64) - zp * pl.cast(endpoint_lo_q, pl.INT64)
+                                    if endpoint_lo <= h:
+                                        group_lo = left
+                                        group_hi = left + width
+                    while group_hi - group_lo > 1:
+                        mid = pl.cast((group_lo + group_hi) // 2, pl.INT32)
+                        mid_height_bound = mid
+                        mid_height = pl.const(0, pl.INT64)
+                        if mid_height_bound > 0:
+                            mid_height_p = pl.simt.bitcast(pl.simt.load(p_out, (row, mid_height_bound - 1), l1cache="uncache"), pl.UINT32)
+                            mid_height_q = pl.simt.bitcast(pl.simt.load(q_out, (row, mid_height_bound - 1), l1cache="uncache"), pl.UINT32)
+                            mid_height = zq * pl.cast(mid_height_p, pl.INT64) - zp * pl.cast(mid_height_q, pl.INT64)
+                        if mid_height > h:
+                            group_hi = mid
+                        else:
+                            group_lo = mid
+                    sample_id = group_lo
+                    accept = False
+            else:
+                r32_sequence = sequence
+                r32_limit = total
+                r32_cutoff = (~pl.const(0, pl.UINT32)) // r32_limit * r32_limit
+                r32_sample = r32_cutoff
+                r32_counter = pl.const(0, pl.UINT64)
+                while r32_sample >= r32_cutoff:
+                    r32_key0 = pl.cast(seed, pl.UINT32)
+                    r32_key1 = pl.cast(seed >> 32, pl.UINT32)
+                    r32_c0 = pl.cast(r32_counter, pl.UINT32)
+                    r32_c1 = pl.cast(r32_counter >> 32, pl.UINT32)
+                    r32_c2 = pl.cast(r32_sequence, pl.UINT32)
+                    r32_c3 = pl.cast(r32_sequence >> 32, pl.UINT32)
+                    for r32_round in pl.unroll(10):
+                        r32_m0 = pl.cast(r32_c0, pl.UINT64) * pl.const(0xD2511F53, pl.UINT64)
+                        r32_m1 = pl.cast(r32_c2, pl.UINT64) * pl.const(0xCD9E8D57, pl.UINT64)
+                        r32_c0 = pl.cast(r32_m1 >> 32, pl.UINT32) ^ r32_c1 ^ r32_key0
+                        r32_c1 = pl.cast(r32_m1, pl.UINT32)
+                        r32_c2 = pl.cast(r32_m0 >> 32, pl.UINT32) ^ r32_c3 ^ r32_key1
+                        r32_c3 = pl.cast(r32_m0, pl.UINT32)
+                        if r32_round < 9:
+                            r32_key0 = r32_key0 + pl.const(0x9E3779B9, pl.UINT32)
+                            r32_key1 = r32_key1 + pl.const(0xBB67AE85, pl.UINT32)
+                    r32_sample = r32_c0
+                    if r32_sample >= r32_cutoff:
+                        r32_sample = r32_c1
+                    if r32_sample >= r32_cutoff:
+                        r32_sample = r32_c2
+                    if r32_sample >= r32_cutoff:
+                        r32_sample = r32_c3
+                    r32_counter = r32_counter + pl.const(1, pl.UINT64)
+                target_u32 = r32_sample % r32_limit
+                fresh_lo = pl.const(0, pl.INT32)
+                fresh_hi = pl.const(COMPACT_TOPK, pl.INT32)
+                for fresh_step in pl.range(11):
+                    if fresh_lo < fresh_hi:
+                        fresh_mid = (fresh_lo + fresh_hi) // 2
+                        fresh_value = pl.simt.bitcast(pl.simt.load(p_out, (row, fresh_mid), l1cache="uncache"), pl.UINT32)
+                        if fresh_value <= target_u32:
+                            fresh_lo = pl.cast(fresh_mid + 1, pl.INT32)
+                        else:
+                            fresh_hi = pl.cast(fresh_mid, pl.INT32)
+                sample_id = fresh_lo
+            pl.simt.store(selected, (row,), sample_id)
+            if verify_enabled:
+                pl.simt.store(accepted, (row,), pl.cast(accept, pl.INT8))
+    return p_out, q_out, logprobs, selected, accepted, selected_draft_lp
 
 
-@pl.jit.inline
-def _sample_row(
+@pl.jit.aiv
+def lookup_aiv(
+    indices: pl.Tensor,
+    selected: pl.Tensor,
+    tokens: pl.InOut[pl.Tensor],
+    packed_output: pl.constexpr,
+):
+    block = pl.tile.get_block_idx()
+    rows = pl.tensor.dim(indices, 0)
+    with pl.simt_scope(dims=(COMPACT_LOOKUP_THREADS, 1, 1)):
+        thread = pl.simt.thread_idx(pl.simt.Axis.X)
+        row = block * COMPACT_LOOKUP_THREADS + thread
+        if packed_output:
+            live_row = row < rows
+        else:
+            live_row = row < COMPACT_ROWS
+        if live_row:
+            candidate = pl.simt.load(selected, (row,))
+            token = pl.cast(-1, pl.INT32)
+            if candidate >= 0 and candidate < COMPACT_TOPK:
+                token = pl.simt.load(indices, (row, candidate))
+            if packed_output:
+                pl.simt.store(tokens, (row, 0), token)
+                for col in pl.unroll(SAMPLED_IDS_PAD - 1):
+                    pl.simt.store(tokens, (row, col + 1), pl.cast(0, pl.INT32))
+            else:
+                pl.simt.store(tokens, (row,), token)
+    return tokens
+
+
+@pl.jit.inline(auto_scope=False)
+def sample(
     logits: pl.Tensor,
-    logits_grid: pl.Tensor,
-    filtered_logits: pl.Tensor,
-    probabilities: pl.Tensor,
     temperatures: pl.Tensor,
     top_ks: pl.Tensor,
     top_ps: pl.Tensor,
     seeds: pl.Tensor,
     positions: pl.Tensor,
     sampled_ids: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    scratch_row: pl.Scalar[pl.INDEX],
 ):
-    temperature = pl.read(temperatures, [row])
-    if temperature >= SAMPLING_EPS:
-        seed = pl.read(seeds, [row])
-        position = pl.read(positions, [row])
-        seed_index = pl.cast(seed, pl.INDEX)
-        position_index = pl.cast(position, pl.INDEX)
-        random_key_index = seed_index + position_index * POSITION_MULTIPLIER
-        random_key = pl.cast(random_key_index % RANDOM_KEY_MODULUS, pl.INT32)
-        row_max = _row_max(logits, row)
-        top_k = pl.read(top_ks, [row])
-        top_p = pl.read(top_ps, [row])
-        use_top_k = top_k > 0 and top_k < VOCAB
-        use_top_p = top_p > 0.0 and top_p < 1.0
-        if use_top_k or use_top_p:
-            _filter_logits(
-                logits, row, filtered_logits, scratch_row, probabilities,
-                row_max, temperature, top_k, top_p, False, False,
-            )
-            zero = pl.cast(0.0, pl.FP32)
-            one = pl.cast(1.0, pl.FP32)
-            best_index = _gumbel_argmax(filtered_logits, scratch_row, random_key, zero, one)
-        else:
-            best_index = _gumbel_argmax(logits, row, random_key, row_max, temperature)
-    else:
-        best_index = _greedy_sample_logits(logits_grid, row)
-    sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
-    sampled_row[:, :] = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
-    pl.write(sampled_row, [0, 0], best_index)
-    sampled_ids[row : row + 1, :] = sampled_row
-
-
-@pl.jit.inline
-def sample(
-    logits: pl.Tensor,
-    sampling_temperatures: pl.Tensor,
-    sampling_top_ks: pl.Tensor,
-    sampling_top_ps: pl.Tensor,
-    sampling_seeds: pl.Tensor,
-    sampling_positions: pl.Tensor,
-    sampled_ids: pl.Tensor,
-):
-    """Sample each logits row in one AIV worker."""
-    sample_rows = pl.tensor.dim(logits, 0)
-    workers = pl.min(sample_rows, SAMPLE_WORKERS_TILE)
-    logits_grid = pl.reshape(logits, [sample_rows * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
-    # Each worker reuses its two scratch rows across all assigned logits rows.
-    processed_logits = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
-    probabilities = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
-    for worker in pl.spmd(workers, name_hint="sample_rows"):
-        for slot in pl.range(worker, sample_rows, workers):
-            row = _sample_worker_row(slot, sample_rows)
-            _sample_row(
-                logits, logits_grid, processed_logits, probabilities, sampling_temperatures,
-                sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions, sampled_ids, row, worker,
-            )
+    """Sample fresh tokens using the shared compact sampling kernels."""
+    rows = pl.tensor.dim(logits, 0)
+    values = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.FP32)
+    indices = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.INT32)
+    with pl.spmd(rows, name_hint="sample_topk"):
+        values, indices = sample_topk(logits, values, indices)
+    p_cdf = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.INT32)
+    q_cdf = pl.create_tensor([1, COMPACT_TOPK], dtype=pl.INT32)
+    logprobs = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.FP32)
+    selected = pl.create_tensor([rows], dtype=pl.INT32)
+    accepted = pl.create_tensor([1], dtype=pl.INT8)
+    no_verify = pl.create_tensor([1], dtype=pl.INT8)
+    selected_draft_lp = pl.create_tensor([1], dtype=pl.FP32)
+    with pl.spmd(pl.min(rows, COMPACT_WORKERS), name_hint="fused_sampling"):
+        p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
+            values, temperatures, top_ps, top_ks, values, positions, positions, positions,
+            seeds, positions, no_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, False, 1,
+        )
+    with pl.spmd((rows + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS, name_hint="sample_lookup"):
+        sampled_ids = lookup_aiv(indices, selected, sampled_ids, True)
     return sampled_ids
 
 
-@pl.jit
-def sample_test(
-    logits: pl.Tensor[[SAMPLE_ROWS, VOCAB], pl.FP32],
-    temperatures: pl.Tensor[[SAMPLE_ROWS], pl.FP32],
-    top_ks: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
-    top_ps: pl.Tensor[[SAMPLE_ROWS], pl.FP32],
-    seeds: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
-    positions: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
-    sampled_ids: pl.Out[pl.Tensor[[SAMPLE_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
-):
-    return sample(logits, temperatures, top_ks, top_ps, seeds, positions, sampled_ids)
-
-
-@pl.jit.inline
-def _store_exp_weights(
-    filtered_logits: pl.Tensor,
-    weights_out: pl.Tensor,
-    worker: pl.Scalar[pl.INDEX],
-):
-    sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-        score = filtered_logits[worker : worker + 1, start : start + ARGMAX_BLOCK_TILE]
-        exp_score = pl.exp(score)
-        weights_out[worker : worker + 1, start : start + ARGMAX_BLOCK_TILE] = exp_score
-        weights = pl.reshape(exp_score, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE])
-        sums = pl.add(sums, weights)
-    partial_sums = pl.row_sum(sums)
-    normalizer = pl.cast(0.0, pl.FP32)
-    for lane in pl.range(ARGMAX_ROWS_TILE):
-        normalizer = normalizer + pl.read(partial_sums, [lane, 0])
-
-    return normalizer
-
-
-@pl.jit.inline
-def _verify_unfiltered_weights(
-    logits: pl.Tensor,
-    weights_out: pl.Tensor,
-    worker: pl.Scalar[pl.INDEX],
-    src_row: pl.Scalar[pl.INDEX],
-    row_max: pl.Scalar[pl.FP32],
-    temperature: pl.Scalar[pl.FP32],
-):
-    sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-        score = logits[src_row : src_row + 1, start : start + ARGMAX_BLOCK_TILE]
-        scaled = pl.div(pl.sub(score, row_max), temperature)
-        exp_score = pl.exp(scaled)
-        weights_out[worker : worker + 1, start : start + ARGMAX_BLOCK_TILE] = exp_score
-        weights = pl.reshape(exp_score, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE])
-        sums = pl.add(sums, weights)
-    partial_sums = pl.row_sum(sums)
-    normalizer = pl.cast(0.0, pl.FP32)
-    for lane in pl.range(ARGMAX_ROWS_TILE):
-        normalizer = normalizer + pl.read(partial_sums, [lane, 0])
-
-    return normalizer
-
-
-@pl.jit.inline
-def _categorical_sample(
-    weights: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    uniform: pl.Scalar[pl.FP32],
-):
-    # Cache each mass in UB so the CDF search reuses the original FP32 sums.
-    block_masses = pl.full([1, (VOCAB // CATEGORICAL_WIDTH_TILE + 7) // 8 * 8], dtype=pl.FP32, value=0.0)
-    total = pl.cast(0.0, pl.FP32)
-    # Batch 5 original tiles per DMA. The 32-lane row reductions and both
-    # FP32 accumulation orders remain identical to the scalar-tile sampler.
-    for base in pl.range(0, VOCAB, 5 * CATEGORICAL_WIDTH_TILE):
-        group = weights[row : row + 1, base : base + 5 * CATEGORICAL_WIDTH_TILE]
-        partials = pl.row_sum(pl.reshape(group, [5 * 8, CATEGORICAL_WIDTH_TILE // 8]))
-        for block in pl.range(5):
-            mass = pl.cast(0.0, pl.FP32)
-            for lane in pl.range(8):
-                mass = mass + pl.read(partials, [block * 8 + lane, 0])
-            pl.write(block_masses, [0, base // CATEGORICAL_WIDTH_TILE + block], mass)
-            total = total + mass
-
-    threshold = uniform * total
-    cumulative = pl.cast(0.0, pl.FP32)
-    selected_tile = pl.cast(-1, pl.INDEX)
-    last_tile = pl.cast(0, pl.INDEX)
-    local_threshold = pl.cast(0.0, pl.FP32)
-    for start in pl.range(0, VOCAB, CATEGORICAL_WIDTH_TILE):
-        if selected_tile < 0:
-            mass = pl.read(block_masses, [0, start // CATEGORICAL_WIDTH_TILE])
-            if mass > 0.0:
-                last_tile = start
-                if threshold < cumulative + mass:
-                    selected_tile = start
-                    local_threshold = threshold - cumulative
-            cumulative = cumulative + mass
-
-    start = last_tile
-    if selected_tile >= 0:
-        start = selected_tile
-    else:
-        local_threshold = total
-    tile = weights[row : row + 1, start : start + CATEGORICAL_WIDTH_TILE]
-    cumulative = pl.cast(0.0, pl.FP32)
-    selected = pl.cast(-1, pl.INT32)
-    last = pl.cast(start, pl.INT32)
-    for lane in pl.range(CATEGORICAL_WIDTH_TILE):
-        if selected < 0:
-            weight = pl.read(tile, [0, lane])
-            cumulative = cumulative + weight
-            if weight > 0.0:
-                last = pl.cast(start + lane, pl.INT32)
-                if local_threshold < cumulative:
-                    selected = last
-    return pl.max(selected, last)
-
-
-@pl.jit.inline
-def _verify_stochastic_row(
-    normalizer: pl.Scalar[pl.FP32],
-    correction_logits: pl.Tensor,
-    worker: pl.Scalar[pl.INDEX],
-    proposal: pl.Scalar[pl.INT32],
-    uniform: pl.Scalar[pl.FP32],
-    correction_uniform: pl.Scalar[pl.FP32],
-    proposal_state: pl.Tensor,
-    slot: pl.Scalar[pl.INDEX],
-    proposal_start: pl.Scalar[pl.INDEX],
-):
-    selected = proposal
-    accepted = pl.cast(0, pl.INT32)
-    column = pl.cast(proposal, pl.INDEX)
-    block_start = column // 8 * 8
-    block_offset = column % 8
-    draft_word = pl.load(proposal_state, [slot, proposal_start + block_start], [1, 8])
-    draft_tile = pl.reinterpret_view(draft_word, pl.FP32)
-    draft_scaled = normalizer * pl.read(draft_tile, [0, block_offset])
-    # Reload vector-written scratch through the tile pipeline.
-    target_tile = pl.load(correction_logits, [worker, block_start], [1, 8])
-    target_weight = pl.read(target_tile, [0, block_offset])
-    if uniform * draft_scaled < target_weight:
-        accepted = pl.cast(1, pl.INT32)
-    else:
-        for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-            target_block = pl.load(
-                correction_logits, [worker, start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
-            )
-            target = pl.reshape(target_block, [ARGMAX_BLOCK_TILE])
-            draft_start = proposal_start + start
-            words = pl.load(
-                proposal_state, [slot, draft_start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
-            )
-            draft = pl.reshape(pl.reinterpret_view(words, pl.FP32), [ARGMAX_BLOCK_TILE])
-            out = pl.create_tile([ARGMAX_BLOCK_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-            with pl.reg_scope():
-                full = pl.reg.full_mask(lanes=64)
-                divisor = pl.reg.broadcast(normalizer, lanes=64, dtype=pl.FP32)
-                for i in pl.hardware_loop(ARGMAX_BLOCK_TILE // 64):
-                    p_weight = pl.reg.load(target, i * 64, lanes=64)
-                    q = pl.reg.load(draft, i * 64, lanes=64)
-                    q_weight = pl.reg.mul(q, divisor, full)
-                    diff = pl.reg.sub(p_weight, q_weight, full)
-                    pos = pl.reg.maximums(diff, 0.0, full)
-                    _stored = pl.reg.store(out, i * 64, pos, full)
-            pl.store(pl.reshape(out, [1, ARGMAX_BLOCK_TILE]), [worker, start], correction_logits)
-        selected = _categorical_sample(correction_logits, worker, correction_uniform)
-    return selected, accepted
-
-
-# Counter domains for Markov proposals, acceptance, and residual sampling.
-PROPOSAL_STREAM = 0x1D7EBC31
-ACCEPT_STREAM = 0x3569B3A9
-CORRECTION_STREAM = 0x7114A26D
-TARGET_STREAM = 0x5823A79D
-
-
-@pl.jit.inline
-def dspark_random_key(
-    seed: pl.Scalar[pl.INT32],
-    position: pl.Scalar[pl.INT32],
-    stream: pl.constexpr,
-):
-    mask = pl.cast(0xFFFFFFFF, pl.INT64)
-    shift = pl.cast(16, pl.INT64)
-    multiplier = pl.cast(HASH_MULTIPLIER, pl.INT64)
-    stride = pl.cast(POSITION_MULTIPLIER, pl.INT64)
-    seed_word = pl.cast(seed, pl.INT64)
-    position_word = pl.cast(position, pl.INT64)
-    stream_word = pl.cast(stream, pl.INT64)
-    word = (seed_word + position_word * stride + stream_word) & mask
-    word = ((word ^ (word >> shift)) * multiplier) & mask
-    word = ((word ^ (word >> shift)) * multiplier) & mask
-    positive_mask = pl.cast(0x7FFFFFFF, pl.INT64)
-    return pl.cast((word ^ (word >> shift)) & positive_mask, pl.INT32)
-
-
-@pl.jit.inline
-def _dspark_uniform(
-    seed: pl.Scalar[pl.INT32],
-    position: pl.Scalar[pl.INT32],
-    stream: pl.constexpr,
-):
-    key = dspark_random_key(seed, position, stream)
-    bits = pl.cast(key >> pl.cast(8, pl.INT32), pl.INT32)
-    return (pl.cast(bits, pl.FP32) + 0.5) * UINT23_SCALE
-
-
-@pl.jit.inline
-def _select_markov_proposal_token(
-    logits_grid: pl.Tensor,
-    masses: pl.Tensor,
-    weights: pl.Tensor,
-    temperatures: pl.Tensor,
-    seeds: pl.Tensor,
-    first_positions: pl.Tensor,
-    request: pl.Scalar[pl.INDEX],
-    step: pl.Scalar[pl.INDEX],
-    rows_per_request: pl.constexpr,
-):
-    """Draw using vocabulary-ordered block masses and the proposal RNG stream."""
-    row = request * rows_per_request
-    temperature = pl.read(temperatures, [row])
-    position = pl.cast(pl.read(first_positions, [request]) + step, pl.INT32)
-    if temperature >= SAMPLING_EPS:
-        seed = pl.read(seeds, [row])
-        uniform = _dspark_uniform(seed, position, PROPOSAL_STREAM)
-        block_masses = masses[request : request + 1, 0 : VOCAB // PROPOSAL_PANEL_WIDTH * PROPOSAL_MASS_STRIDE]
-        total = pl.cast(0.0, pl.FP32)
-        for chunk in pl.range(VOCAB // PROPOSAL_PANEL_WIDTH):
-            for block in pl.range(PROPOSAL_BLOCKS_PER_PANEL):
-                total = total + pl.read(block_masses, [0, chunk * PROPOSAL_MASS_STRIDE + block])
-        threshold = uniform * total
-        cumulative = pl.cast(0.0, pl.FP32)
-        selected_tile = pl.cast(-1, pl.INDEX)
-        last_tile = pl.cast(0, pl.INDEX)
-        local_threshold = pl.cast(0.0, pl.FP32)
-        for chunk in pl.range(VOCAB // PROPOSAL_PANEL_WIDTH):
-            for block in pl.range(PROPOSAL_BLOCKS_PER_PANEL):
-                if selected_tile < 0:
-                    mass = pl.read(block_masses, [0, chunk * PROPOSAL_MASS_STRIDE + block])
-                    if mass > 0.0:
-                        start = (chunk * PROPOSAL_BLOCKS_PER_PANEL + block) * CATEGORICAL_WIDTH_TILE
-                        last_tile = start
-                        if threshold < cumulative + mass:
-                            selected_tile = start
-                            local_threshold = threshold - cumulative
-                    cumulative = cumulative + mass
-
-        start = last_tile
-        if selected_tile >= 0:
-            start = selected_tile
-        else:
-            local_threshold = total
-        tile = weights[request : request + 1, start : start + CATEGORICAL_WIDTH_TILE]
-        cumulative = pl.cast(0.0, pl.FP32)
-        selected = pl.cast(-1, pl.INT32)
-        last = pl.cast(start, pl.INT32)
-        for lane in pl.range(CATEGORICAL_WIDTH_TILE):
-            if selected < 0:
-                weight = pl.read(tile, [0, lane])
-                cumulative = cumulative + weight
-                if weight > 0.0:
-                    last = pl.cast(start + lane, pl.INT32)
-                    if local_threshold < cumulative:
-                        selected = last
-        token = pl.max(selected, last)
-    else:
-        token = _greedy_sample_logits(logits_grid, request)
-    return token
-
-
-@pl.jit.inline
-def _markov_normalizer(weights: pl.Tensor, request: pl.Scalar[pl.INDEX]):
-    sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-        raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
-        sums = pl.add(sums, pl.reshape(raw, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE]))
-    partial_sums = pl.row_sum(sums)
-    normalizer = pl.cast(0.0, pl.FP32)
-    for lane in pl.range(ARGMAX_ROWS_TILE):
-        normalizer = normalizer + pl.read(partial_sums, [lane, 0])
-    return normalizer
-
-
-@pl.jit.inline
-def _top2_scaled_logits(
-    logits: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    row_max: pl.Scalar[pl.FP32],
-    temperature: pl.Scalar[pl.FP32],
-):
-    """Find the two highest scaled logits, preferring lower token IDs on ties."""
-    best_score = pl.cast(FP32_NEG_INF, pl.FP32)
-    next_score = pl.cast(FP32_NEG_INF, pl.FP32)
-    best_id = pl.cast(0, pl.INT32)
-    next_id = pl.cast(1, pl.INT32)
-    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
-        values = pl.load(logits, [row, start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec)
-        scaled = pl.div(pl.sub(values, row_max), temperature)
-        lanes = pl.reshape(scaled, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE])
-        scratch = pl.create_tile([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        first = pl.tile.row_argmax(lanes, scratch)
-        maxima = pl.tile.create([1, ARGMAX_ROWS_TILE], pl.FP32)
-        for lane in pl.range(ARGMAX_ROWS_TILE):
-            index = pl.cast(pl.tile.read(first, [lane, 0]), pl.INDEX)
-            pl.tile.write(maxima, [0, lane], pl.tile.read(lanes, [lane, index]))
-            pl.tile.write(lanes, [lane, index], pl.cast(FP32_NEG_INF, pl.FP32))
-        second = pl.tile.row_argmax(lanes, scratch)
-        for lane in pl.range(ARGMAX_ROWS_TILE):
-            first_index = pl.tile.read(first, [lane, 0])
-            second_index = pl.tile.read(second, [lane, 0])
-            # All remaining scores in this lane may have zero exponential weight.
-            if first_index == second_index:
-                second_index = pl.cast(0, pl.INT32)
-                if first_index == 0:
-                    second_index = pl.cast(1, pl.INT32)
-            first_score = pl.tile.read(maxima, [0, lane])
-            second_score = pl.tile.read(lanes, [lane, pl.cast(second_index, pl.INDEX)])
-            base = pl.cast(start + lane * ARGMAX_WIDTH_TILE, pl.INT32)
-            first_id = base + first_index
-            second_id = base + second_index
-            if base == 0 or first_score > best_score:
-                if base == 0 or second_score > best_score:
-                    next_score = second_score
-                    next_id = second_id
-                else:
-                    next_score = best_score
-                    next_id = best_id
-                best_score = first_score
-                best_id = first_id
-            elif first_score > next_score:
-                next_score = first_score
-                next_id = first_id
-    return best_id, best_score, next_id, next_score
-
-
-@pl.jit.inline
-def _proposal_mass(
-    state: pl.Tensor,
-    slot: pl.Scalar[pl.INDEX],
-    start: pl.Scalar[pl.INDEX],
-    token: pl.Scalar[pl.INT32],
-):
-    offset = pl.cast(token, pl.INDEX)
-    words = pl.load(state, [slot, start + offset // 8 * 8], [1, 8])
-    return pl.tile.read(pl.reinterpret_view(words, pl.FP32), [0, offset % 8])
-
-
-@pl.jit.inline
-def _sample_top2_target(
-    logits: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    row_max: pl.Scalar[pl.FP32],
-    temperature: pl.Scalar[pl.FP32],
-    row_proposals: pl.Tensor,
-    proposal_state: pl.Tensor,
-    slot: pl.Scalar[pl.INT32],
-    seed: pl.Scalar[pl.INT32],
-    position: pl.Scalar[pl.INT32],
-):
-    best, best_score, second, second_score = _top2_scaled_logits(logits, row, row_max, temperature)
-    # Sample in ascending vocabulary order, matching the dense CDF and its tie rule.
-    lo = pl.min(best, second)
-    hi = pl.max(best, second)
-    scores = pl.full([1, 8], dtype=pl.FP32, value=0.0)
-    if lo == best:
-        pl.write(scores, [0, 0], best_score)
-        pl.write(scores, [0, 1], second_score)
-    else:
-        pl.write(scores, [0, 0], second_score)
-        pl.write(scores, [0, 1], best_score)
-    weights = pl.exp(scores)
-    lo_mass = pl.read(weights, [0, 0])
-    hi_mass = pl.read(weights, [0, 1])
-    normalizer = lo_mass + hi_mass
-    token = pl.cast(0, pl.INT32)
-    flag = pl.cast(0, pl.INT32)
-    draw = _dspark_uniform(seed, position, TARGET_STREAM)
-    if slot >= 0:
-        proposal = pl.read(row_proposals, [row, 0])
-        start = pl.cast(pl.read(row_proposals, [row, 2]), pl.INDEX)
-        src = pl.cast(slot, pl.INDEX)
-        target_mass = pl.cast(0.0, pl.FP32)
-        if proposal == lo:
-            target_mass = lo_mass
-        elif proposal == hi:
-            target_mass = hi_mass
-        q_mass = _proposal_mass(proposal_state, src, start, proposal)
-        if _dspark_uniform(seed, position, ACCEPT_STREAM) * (normalizer * q_mass) < target_mass:
-            flag = pl.cast(1, pl.INT32)
-            token = proposal
-        else:
-            flag = pl.cast(-1, pl.INT32)
-            draw = _dspark_uniform(seed, position, CORRECTION_STREAM)
-            # Only the two retained target IDs can have positive residual mass.
-            lo_draft = _proposal_mass(proposal_state, src, start, lo)
-            hi_draft = _proposal_mass(proposal_state, src, start, hi)
-            lo_mass = pl.max(lo_mass - normalizer * lo_draft, 0.0)
-            hi_mass = pl.max(hi_mass - normalizer * hi_draft, 0.0)
-    if flag <= 0:
-        total = lo_mass + hi_mass
-        if total > 0.0:
-            token = hi
-            if hi_mass == 0.0 or draw * total < lo_mass:
-                token = lo
-    return token, flag
-
-
-@pl.jit.inline
+@pl.jit.inline(auto_scope=False)
 def dspark_rejection_sample(
+    logits: pl.Tensor[[COMPACT_ROWS, VOCAB], pl.FP32],
+    proposals: pl.Tensor,
+    active_widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    temperatures: pl.Tensor[[DECODE_BATCH], pl.FP32],
+    top_ps: pl.Tensor[[DECODE_BATCH], pl.FP32],
+    seeds: pl.Tensor[[DECODE_BATCH], pl.INT64],
+    positions: pl.Tensor[[COMPACT_ROWS], pl.INT32],
+    token_pool: pl.Tensor[[COMPACT_POOL_ROWS], pl.INT32],
+    index_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
+    prob_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
+    sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+):
+    """Produce raw target decisions; decode_accept owns prefix and cache commit."""
+    read_rows = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+    is_verify = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT8)
+    row_to_req = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+    prepare_read_rows(proposals, active_widths, read_rows, is_verify, row_to_req)
+    candidate = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+    accepted = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT8)
+    logprobs = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.FP32)
+    selected = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+    selected_draft_lp = pl.create_tensor([COMPACT_ROWS], dtype=pl.FP32)
+    topk_values = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.FP32)
+    target_ids = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.INT32)
+    aligned = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.FP32)
+    local = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+    identity = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+    outside = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+    with pl.spmd(COMPACT_ROWS, name_hint="sample_topk"):
+        topk_values, target_ids = sample_topk(logits, topk_values, target_ids)
+    with pl.spmd(COMPACT_WORKERS, name_hint="sample_remap"):
+        aligned, local, identity, outside = sample_remap(index_pool, prob_pool, token_pool, read_rows,
+                                                        target_ids, aligned, local, identity, outside)
+    p_cdf = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.INT32)
+    q_cdf = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.INT32)
+    with pl.spmd(COMPACT_ROW_WORKERS, name_hint="fused_sampling"):
+        p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
+            topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
+            seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
+        )
+    with pl.spmd(COMPACT_WORKERS, name_hint="sample_lookup"):
+        candidate = lookup_aiv(target_ids, selected, candidate, False)
+    with pl.spmd(pl.min(64, COMPACT_ROWS), name_hint="compact_pack_decisions"):
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, COMPACT_ROWS, 64):
+            out = pl.tile.full([1, SAMPLED_IDS_PAD], pl.INT32, 0)
+            request = pl.read(row_to_req, [row])
+            if request >= 0:
+                pl.tile.write(out, [0, 0], pl.read(candidate, [row]))
+                if pl.read(is_verify, [row]) != 0:
+                    decision = pl.cast(-1, pl.INT32)
+                    if pl.read(accepted, [row]) != 0:
+                        decision = pl.cast(1, pl.INT32)
+                    pl.tile.write(out, [0, 1], decision)
+            pl.store(out, [row, 0], sampled_ids)
+    return sampled_ids
+
+
+@pl.jit.inline(auto_scope=False)
+def pad_logits(
     logits: pl.Tensor,
-    row_proposals: pl.Tensor,
-    proposal_state: pl.Tensor,
-    temperatures: pl.Tensor,
-    top_ks: pl.Tensor,
-    top_ps: pl.Tensor,
-    seeds: pl.Tensor,
-    positions: pl.Tensor,
-    decisions: pl.Tensor,
+    start_row: pl.Scalar[pl.INDEX],
+    end_row: pl.Scalar[pl.INDEX],
+    *,
+    ordered: pl.constexpr = True,
 ):
-    rows = pl.tensor.dim(logits, 0)
-    worker_limit = pl.min(SAMPLE_WORKERS_TILE, pl.system.available_aiv_count())
-    workers = pl.min(rows, worker_limit)
-    logits_grid = pl.reshape(logits, [rows * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
-    filtered_logits = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
-    probabilities = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
-    residual_weights = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
-    for worker in pl.spmd(workers, name_hint="dspark_rejection_sample"):
-        for row in pl.range(worker, rows, workers):
-            slot = pl.read(row_proposals, [row, 1])
-            temperature = pl.read(temperatures, [row])
-            decision_flag = pl.cast(0, pl.INT32)
-            if temperature >= SAMPLING_EPS:
-                row_max = _row_max(logits, row)
-                top_k = pl.read(top_ks, [row])
-                top_p = pl.read(top_ps, [row])
-                seed = pl.read(seeds, [row])
-                position = pl.read(positions, [row])
-                if top_k == 2 and (top_p <= 0.0 or top_p >= 1.0):
-                    token, decision_flag = _sample_top2_target(
-                        logits, row, row_max, temperature, row_proposals, proposal_state, slot,
-                        seed, position,
-                    )
-                else:
-                    if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
-                        _filter_logits(
-                            logits, row, filtered_logits, worker, probabilities,
-                            row_max, temperature, top_k, top_p, True, True,
-                        )
-                        normalizer = _store_exp_weights(filtered_logits, residual_weights, worker)
-                    else:
-                        normalizer = _verify_unfiltered_weights(
-                            logits, residual_weights, worker, row, row_max, temperature,
-                        )
-                    if slot >= 0:
-                        proposal = pl.read(row_proposals, [row, 0])
-                        uniform = _dspark_uniform(seed, position, ACCEPT_STREAM)
-                        correction_uniform = _dspark_uniform(seed, position, CORRECTION_STREAM)
-                        proposal_start = pl.cast(pl.read(row_proposals, [row, 2]), pl.INDEX)
-                        token, accepted = _verify_stochastic_row(
-                            normalizer, residual_weights, worker, proposal, uniform,
-                            correction_uniform, proposal_state, pl.cast(slot, pl.INDEX), proposal_start,
-                        )
-                        decision_flag = pl.cast(accepted * 2 - 1, pl.INT32)
-                    else:
-                        uniform = _dspark_uniform(seed, position, TARGET_STREAM)
-                        token = _categorical_sample(residual_weights, worker, uniform)
-            else:
-                token = _greedy_sample_logits(logits_grid, row)
-                if slot >= 0:
-                    proposal = pl.read(row_proposals, [row, 0])
-                    decision_flag = pl.cast(-1, pl.INT32)
-                    if token == proposal:
-                        decision_flag = pl.cast(1, pl.INT32)
-            decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
-            pl.write(decision, [0, 0], token)
-            pl.write(decision, [0, 1], decision_flag)
-            decisions[row : row + 1, :] = decision
-    return decisions
-
-
-@pl.jit(auto_scope=False)
-def rejection_sample_test(
-    logits: pl.Tensor[[VERIFY_ROWS_DYN, VOCAB], pl.FP32],
-    row_proposals: pl.Tensor[[VERIFY_ROWS_DYN, SAMPLED_IDS_PAD], pl.INT32],
-    proposal_state: pl.Tensor[[VERIFY_ROWS_DYN, VOCAB], pl.INT32],
-    temperatures: pl.Tensor[[VERIFY_ROWS_DYN], pl.FP32],
-    top_ks: pl.Tensor[[VERIFY_ROWS_DYN], pl.INT32],
-    top_ps: pl.Tensor[[VERIFY_ROWS_DYN], pl.FP32],
-    seeds: pl.Tensor[[VERIFY_ROWS_DYN], pl.INT32],
-    positions: pl.Tensor[[VERIFY_ROWS_DYN], pl.INT32],
-    decisions: pl.Out[pl.Tensor[[VERIFY_ROWS_DYN, SAMPLED_IDS_PAD], pl.INT32]],
-):
-    logits.bind_dynamic(0, VERIFY_ROWS_DYN)
-    return dspark_rejection_sample(
-        logits, row_proposals, proposal_state, temperatures, top_ks, top_ps, seeds, positions, decisions,
-    )
-
-
-def _gumbel_noise(seed, position):
-    import numpy as np
-
-    counters = np.arange(VOCAB, dtype=np.uint32)
-    random_key = np.uint32((seed + position * POSITION_MULTIPLIER) % RANDOM_KEY_MODULUS)
-
-    def hash_bits(values, multiplier, offset):
-        values = np.asarray(values, dtype=np.uint32)
-        with np.errstate(over="ignore"):
-            values = values + np.uint32(offset)
-            values = values & np.uint32(0x7FFFFFFF)
-            values = values ^ (values >> np.uint32(16))
-            values = values * np.uint32(multiplier)
-            values = values & np.uint32(0x7FFFFFFF)
-            values = values ^ (values >> np.uint32(16))
-            values = values * np.uint32(multiplier)
-            values = values & np.uint32(0x7FFFFFFF)
-            values = values ^ (values >> np.uint32(16))
-        return values
-
-    random_bits = hash_bits(counters, HASH_MULTIPLIER, TOKEN_HASH_OFFSET) ^ hash_bits(
-        random_key, KEY_HASH_MULTIPLIER, KEY_HASH_OFFSET
-    )
-    uniform_bits = (random_bits >> np.uint32(8)).astype(np.float32)
-    uniform_centered = uniform_bits + np.float32(0.5)
-    uniform = uniform_centered * np.float32(UINT23_SCALE)
-    return -np.log(-np.log(uniform))
+    """Initialize padded rows [start_row, end_row) of an FP32 logit buffer."""
+    workers = pl.min(64, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="compact_pad_logits"):
+        worker = pl.tile.get_block_idx()
+        # Touch an untouched live tile via MTE2/MTE3 so the graph builder
+        # orders overlapping padding writes after the upstream LM head gather.
+        if ordered and worker == 0 and start_row > 0:
+            anchor = pl.load(logits, [0, 0], [1, 16])
+            logits = pl.store(anchor, [0, 0], logits)
+        row_count = pl.max(0, end_row - start_row)
+        tiles_per_row = (VOCAB + 4095) // 4096
+        total_tiles = row_count * tiles_per_row
+        zeros = pl.tile.full([1, 4096], pl.FP32, 0.0)
+        for work in pl.range(worker, total_tiles, workers):
+            row = start_row + work // tiles_per_row
+            col = (work % tiles_per_row) * 4096
+            count = pl.min(4096, VOCAB - col)
+            logits = pl.store(pl.set_validshape(zeros, 1, count), [row, col], logits)
+        pl.system.barrier(pipe=pl.PipeType.ALL)
+    return logits
 
 
 def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixture=False):
     import torch
 
     from golden import TensorSpec
+
+    rng_fixture = (
+        SAMPLE_ROWS >= 16 and not dspark_fixture
+        and temperature is None and top_k is None and top_p is None
+    )
 
     def init_logits():
         generator = torch.Generator().manual_seed(20260821)
@@ -1217,6 +862,10 @@ def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixtu
         if SAMPLE_ROWS > 6:
             logits[6] = torch.linspace(-1e-10, 1e-10, VOCAB)
             logits[6, 0] = 1.0
+        if rng_fixture:
+            logits[8:16].fill_(-100.0)
+            logits[8:16, 17] = 0.0
+            logits[8:16, 60000] = 1.0986122886681098
         return logits
 
     def repeat_rows(values, dtype):
@@ -1226,7 +875,7 @@ def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixtu
     temperatures = temperature
     top_ks = top_k
     top_ps = top_p
-    seeds = repeat_rows([1, 7, 19, 1234, 42, 99, 2026, 65537], torch.int32)
+    seeds = repeat_rows([1, 7, 19, 1234, 42, 99, 2026, 65537], torch.int64)
     positions = repeat_rows([0, 1, 17, 1024, 4, 55, 4096, 32767], torch.int32)
     if temperatures is None:
         temperatures = repeat_rows([0.0, 0.3, 0.7, 1.0, 0.0, 0.5, 1.3, 2.0], torch.float32)
@@ -1236,215 +885,187 @@ def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixtu
         top_ps = repeat_rows([1.0, 0.9, 0.95, 0.5, 1.0, 0.99, 0.8, 0.999], torch.float32)
     if dspark_fixture:
         batch = SAMPLE_ROWS // DECODE_SEQ
-        seeds = torch.arange(batch, dtype=torch.int32).repeat_interleave(DECODE_SEQ)
+        seeds = torch.arange(batch, dtype=torch.int64).repeat_interleave(DECODE_SEQ)
         temperatures = torch.where(seeds % 2 == 0, 0.7, 0.0)
         positions = torch.arange(DECODE_SEQ, dtype=torch.int32).repeat(batch)
-        top_ks = 0
-        top_ps = 0.0
+        top_ks = -1
+        top_ps = 1.0
+
+    temperatures = torch.as_tensor(temperatures, dtype=torch.float32).expand(SAMPLE_ROWS).clone()
+    top_ks = torch.as_tensor(top_ks, dtype=torch.int32).expand(SAMPLE_ROWS).clone()
+    top_ps = torch.as_tensor(top_ps, dtype=torch.float32).expand(SAMPLE_ROWS).clone()
+    if rng_fixture:
+        # Keep the candidate order constant while varying the seed,
+        # position, and probability of the two nonzero fixed-point masses.
+        seeds[8:16] = torch.tensor([2, 3, 1, 2, 1, 9, 2, 5], dtype=torch.int64)
+        temperatures[8:16] = torch.tensor([2.0, 1.0, 2.0, 1.0, 2.0, 0.5, 1.0, 2.0])
+        top_ks[8:16] = -1
+        top_ps[8:16] = 1.0
+    low_temperature = temperatures < SAMPLING_EPS
+    temperatures[low_temperature] = SAMPLING_EPS
+    top_ks[low_temperature] = -1
+    top_ps[low_temperature] = 1.0
 
     return [
         TensorSpec("logits", [SAMPLE_ROWS, VOCAB], torch.float32, init_value=init_logits),
         TensorSpec("temperatures", [SAMPLE_ROWS], torch.float32, init_value=temperatures),
         TensorSpec("top_ks", [SAMPLE_ROWS], torch.int32, init_value=top_ks),
         TensorSpec("top_ps", [SAMPLE_ROWS], torch.float32, init_value=top_ps),
-        TensorSpec("seeds", [SAMPLE_ROWS], torch.int32, init_value=seeds),
+        TensorSpec("seeds", [SAMPLE_ROWS], torch.int64, init_value=seeds),
         TensorSpec("positions", [SAMPLE_ROWS], torch.int32, init_value=positions),
         TensorSpec("sampled_ids", [SAMPLE_ROWS, SAMPLED_IDS_PAD], torch.int32),
     ]
 
 
-def golden_sample(tensors):
+def validate_sample(tensors):
+    """Check fresh samples against the compact top-p/top-k support."""
     import torch
 
-    tensors["sampled_ids"].zero_()
-    for row in range(SAMPLE_ROWS):
-        logits = tensors["logits"][row].float()
+    logits = tensors["logits"]
+    sampled = tensors["sampled_ids"]
+    if bool(sampled[:, 1:].any()):
+        raise ValueError("Fresh sampling must zero the decision padding")
+    for row in range(logits.shape[0]):
+        token = int(sampled[row, 0])
         temperature = float(tensors["temperatures"][row])
         top_k = int(tensors["top_ks"][row])
         top_p = float(tensors["top_ps"][row])
-        if temperature < SAMPLING_EPS:
-            selected = torch.argmax(logits)
-        else:
-            seed = int(tensors["seeds"][row])
-            position = int(tensors["positions"][row])
-            noise = torch.from_numpy(_gumbel_noise(seed, position))
-            scaled_logits = (logits - logits.max()) / temperature
-            if 0 < top_k < VOCAB:
-                boundary = torch.topk(scaled_logits, top_k).values[-1]
-                greater_mask = scaled_logits > boundary
-                boundary_indices = torch.nonzero(scaled_logits == boundary).flatten()
-                boundary_keep = top_k - int(torch.sum(greater_mask))
-                keep_mask = greater_mask.clone()
-                keep_mask[boundary_indices[:boundary_keep]] = True
-                filtered_logits = torch.full_like(scaled_logits, -torch.inf)
-                filtered_logits[keep_mask] = scaled_logits[keep_mask]
-                scaled_logits = filtered_logits
-            if 0.0 < top_p < 1.0:
-                # FP32 nucleus cutoff.
-                probs = torch.softmax(scaled_logits, dim=-1)
-                total_mass = probs.sum()
-                if bool(total_mass >= top_p):
-                    sorted_probs, _ = torch.sort(probs, descending=True)
-                    cumulative = torch.cumsum(sorted_probs, dim=0)
-                    target = torch.tensor(top_p, dtype=torch.float32)
-                    boundary_index = int(torch.searchsorted(cumulative, target, right=False))
-                    boundary = sorted_probs[boundary_index]
-                    keep_mask = probs > boundary
-                    cumulative_mass = probs[keep_mask].sum()
-                    tie_indices = torch.nonzero(probs == boundary).flatten()
-                    for tie_index in tie_indices.tolist():
-                        if bool(cumulative_mass < target):
-                            keep_mask[tie_index] = True
-                            cumulative_mass = cumulative_mass + probs[tie_index]
-                    filtered_logits = torch.full_like(scaled_logits, -torch.inf)
-                    filtered_logits[keep_mask] = scaled_logits[keep_mask]
-                    scaled_logits = filtered_logits
-            selected = torch.argmax(scaled_logits + noise)
-        tensors["sampled_ids"][row, 0] = selected.to(torch.int32)
+        if token < 0 or token >= VOCAB:
+            raise ValueError(f"Invalid sampled token {token} at row {row}")
+        candidates = torch.topk(logits[row], COMPACT_TOPK, sorted=True).values
+        probabilities = torch.softmax((candidates - candidates[0]) / temperature, dim=0)
+        p_limit = int((probabilities.cumsum(0) - probabilities <= top_p).sum())
+        k_limit = min(top_k, COMPACT_TOPK) if top_k > 0 else COMPACT_TOPK
+        limit = max(1, min(k_limit, p_limit))
+        if logits[row, token] < candidates[limit - 1]:
+            raise ValueError(f"Sampled token {token} outside top-p/top-k support at row {row}")
+    print("[SAMPLE] Fresh sampling support passed.", flush=True)
+
+
+def validate_seeded_sample(tensors):
+    """Check Philox decisions on identical logits with two nonzero masses."""
+    import torch
+
+    def philox_first_word(seed, position):
+        mask = (1 << 32) - 1
+        sequence = (position * 3) & ((1 << 64) - 1)
+        counter = (0, 0, sequence & mask, sequence >> 32)
+        key = (seed & mask, (seed >> 32) & mask)
+        for _ in range(10):
+            a, b, c, d = counter
+            m0 = a * 0xD2511F53
+            m1 = c * 0xCD9E8D57
+            counter = (m1 >> 32 ^ b ^ key[0], m1 & mask,
+                       m0 >> 32 ^ d ^ key[1], m0 & mask)
+            key = ((key[0] + 0x9E3779B9) & mask, (key[1] + 0xBB67AE85) & mask)
+        return counter[0]
+
+    candidates = torch.tensor([17, 60000])
+    expected = [[], []]
+    for row in range(8, 16):
+        logits = tensors["logits"][row, candidates].double()
+        temperature = float(tensors["temperatures"][row])
+        probability = torch.softmax(logits / temperature, dim=0)
+        word = philox_first_word(int(tensors["seeds"][row]), int(tensors["positions"][row]))
+        # Fixture words lie below the quantized CDF total and away from
+        # the two-candidate probability boundary.
+        draw = word / COMPACT_SCALE
+        for order in range(2):
+            first = order
+            second = 1 - order
+            expected[order].append(int(candidates[first if draw < probability[first] else second]))
+    actual = tensors["sampled_ids"][8:16, 0].tolist()
+    # Equal input rows have the same native TopK order, which need not be
+    # sorted. Accept either consistent candidate ordering.
+    if actual not in expected:
+        raise ValueError(f"Seeded fresh sampling mismatch: got {actual}, expected one of {expected}")
+    print("[SAMPLE] Seeded stochastic decisions passed.", flush=True)
+
+
+@pl.jit(auto_scope=False)
+def sample_test(
+    logits: pl.Tensor[[SAMPLE_ROWS, VOCAB], pl.FP32],
+    temperatures: pl.Tensor[[SAMPLE_ROWS], pl.FP32],
+    top_ks: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
+    top_ps: pl.Tensor[[SAMPLE_ROWS], pl.FP32],
+    seeds: pl.Tensor[[SAMPLE_ROWS], pl.INT64],
+    positions: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
+    sampled_ids: pl.Out[pl.Tensor[[SAMPLE_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+):
+    return sample(logits, temperatures, top_ks, top_ps, seeds, positions, sampled_ids)
+
+
+@pl.jit(auto_scope=False)
+def rejection_sample_test(
+    logits: pl.Tensor[[COMPACT_ROWS, VOCAB], pl.FP32],
+    proposals: pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32],
+    active_widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    temperatures: pl.Tensor[[DECODE_BATCH], pl.FP32],
+    top_ps: pl.Tensor[[DECODE_BATCH], pl.FP32],
+    seeds: pl.Tensor[[DECODE_BATCH], pl.INT64],
+    positions: pl.Tensor[[COMPACT_ROWS], pl.INT32],
+    token_pool: pl.Tensor[[COMPACT_POOL_ROWS], pl.INT32],
+    index_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
+    prob_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
+    sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+):
+    return dspark_rejection_sample(logits, proposals, active_widths, temperatures, top_ps, seeds,
+                                   positions, token_pool, index_pool, prob_pool, sampled_ids)
 
 
 def build_rejection_specs():
+    """Cover accepted, corrected, bonus and inactive rows with deterministic candidate distributions."""
     import torch
-
     from golden import TensorSpec
 
-    def repeat(values, dtype):
-        return torch.tensor(values, dtype=dtype).repeat((SAMPLE_ROWS + len(values) - 1) // len(values))[:SAMPLE_ROWS]
-
-    # The top two IDs straddle a lane; the tied third ID starts a new tile.
-    tie_ids = [ARGMAX_WIDTH_TILE - 1, ARGMAX_WIDTH_TILE, ARGMAX_BLOCK_TILE]
-
-    def target_logits():
-        logits = torch.full((SAMPLE_ROWS, VOCAB), -1000.0)
-        logits[:, 7] = torch.log(torch.tensor(0.25))
-        logits[:, 23] = torch.log(torch.tensor(0.75))
-        logits[8::12, 23] = torch.log(torch.tensor(0.125))
-        logits[8::12, VOCAB - 1] = torch.log(torch.tensor(0.625))
-        # Cut through equal positive probabilities on opposite sides of the vocabulary.
-        for rows in (slice(12, None, 24), slice(13, None, 24)):
-            logits[rows, 7] = torch.log(torch.tensor(0.5))
-            logits[rows, 23] = torch.log(torch.tensor(0.25))
-            logits[rows, VOCAB - 1] = logits[rows, 23]
-        for rows in (slice(14, None, 24), slice(15, None, 24)):
-            logits[rows].fill_(-1000.0)
-            logits[rows, tie_ids] = 0.0
-        logits[16::24].fill_(-1000.0)
-        logits[16::24, VOCAB - 1] = 0.0
-        return logits
-
-    proposals = torch.full((SAMPLE_ROWS, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
-    proposals[:, 0] = repeat([7, 7, 99, -1, 23, 7, 7, 7, 7, 23, 23, -1], torch.int32)
-    proposals[:, 1] = repeat([23, 23, 7, -1, -1, -1, 23, 23, 99, 7, 7, -1], torch.int32)
-    proposal_probs = torch.zeros((SAMPLE_ROWS, VOCAB), dtype=torch.float32)
-    for row in range(SAMPLE_ROWS):
-        token, other = proposals[row, :2].tolist()
-        if other >= 0:
-            proposal_probs[row, token] = 0.6
-            proposal_probs[row, other] = 0.3
-            proposal_probs[row, 101] = 0.1
-            proposals[row, 1] = row
-            proposals[row, 2] = 0
-    temperatures = repeat([1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0], torch.float32)
-    top_ks = repeat([0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 1, 0], torch.int32)
-    top_ps = repeat([1, 1, 0.7, 1, 1, 1, 1, 1, 0.7, 1, 1, 1], torch.float32)
-    # The higher-ID member of the tie must be rejected by either filter.
-    for first, k, p in ((12, 2, 1.0), (13, 0, 0.7)):
-        for row in range(first, SAMPLE_ROWS, 24):
-            proposals[row, :3] = torch.tensor([VOCAB - 1, row, 0])
-            proposal_probs[row].zero_()
-            proposal_probs[row, VOCAB - 1] = 0.0001
-            proposal_probs[row, 1] = 0.9999
-            temperatures[row], top_ks[row], top_ps[row] = 1.0, k, p
-    for first, proposed in ((14, tie_ids[2]), (15, tie_ids[1])):
-        for row in range(first, SAMPLE_ROWS, 24):
-            proposals[row, :3] = torch.tensor([proposed, row, 0])
-            proposal_probs[row].zero_()
-            proposal_probs[row, tie_ids[2]] = 0.9
-            proposal_probs[row, tie_ids[1]] = 0.1
-            temperatures[row], top_ks[row], top_ps[row] = 1.0, 2, 1.0
-    # A target-only draw retains the single nonzero weight when its runner-up underflows.
-    proposals[16::24, :3] = -1
-    temperatures[16::24], top_ks[16::24], top_ps[16::24] = 1.0, 2, 0.0
-    seeds = torch.arange(SAMPLE_ROWS, dtype=torch.int32) - 3
-    positions = torch.arange(SAMPLE_ROWS, dtype=torch.int32) + 65531
+    rows = COMPACT_ROWS
+    logits = torch.full((rows, VOCAB), -40.0)
+    winners = torch.arange(rows) + 10000
+    logits[torch.arange(rows), winners] = 10.0
+    proposals = torch.full((rows, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
+    widths = torch.arange(DECODE_BATCH, dtype=torch.int32) % (DECODE_SEQ + 1)
+    token_pool = torch.full((COMPACT_POOL_ROWS,), VOCAB - 1, dtype=torch.int32)
+    index_pool = torch.arange(COMPACT_TOPK, dtype=torch.int32).repeat(COMPACT_POOL_ROWS, 1)
+    index_pool[:, 0] = VOCAB - 1
+    prob_pool = torch.full((COMPACT_POOL_ROWS, COMPACT_TOPK), -torch.inf)
+    prob_pool[:, 0] = 0
+    for req in range(DECODE_BATCH):
+        slot = DECODE_BATCH - 1 - req
+        for step in range(max(int(widths[req]) - 1, 0)):
+            row = req * DECODE_SEQ + step
+            physical = (slot + 1) * DSPARK_QUERY_WIDTH + step
+            draft = int(winners[row]) + (row % 2) * 1000
+            proposals[row, :3] = torch.tensor([draft, slot, physical], dtype=torch.int32)
+            token_pool[physical] = draft
+            index_pool[physical, 0] = draft
     return [
-        TensorSpec("logits", [SAMPLE_ROWS, VOCAB], torch.float32, init_value=target_logits),
-        TensorSpec("row_proposals", [SAMPLE_ROWS, SAMPLED_IDS_PAD], torch.int32, init_value=proposals),
-        TensorSpec("proposal_state", [SAMPLE_ROWS, VOCAB], torch.int32, init_value=proposal_probs.view(torch.int32)),
-        TensorSpec("temperatures", [SAMPLE_ROWS], torch.float32, init_value=temperatures),
-        TensorSpec("top_ks", [SAMPLE_ROWS], torch.int32, init_value=top_ks),
-        TensorSpec("top_ps", [SAMPLE_ROWS], torch.float32, init_value=top_ps),
-        TensorSpec("seeds", [SAMPLE_ROWS], torch.int32, init_value=seeds),
-        TensorSpec("positions", [SAMPLE_ROWS], torch.int32, init_value=positions),
-        TensorSpec("decisions", [SAMPLE_ROWS, SAMPLED_IDS_PAD], torch.int32),
+        TensorSpec("logits", [rows, VOCAB], torch.float32, logits),
+        TensorSpec("proposals", list(proposals.shape), torch.int32, proposals),
+        TensorSpec("active_widths", [DECODE_BATCH], torch.int32, widths),
+        TensorSpec("temperatures", [DECODE_BATCH], torch.float32, 0.7),
+        TensorSpec("top_ps", [DECODE_BATCH], torch.float32, 0.95),
+        TensorSpec("seeds", [DECODE_BATCH], torch.int64, 71),
+        TensorSpec("positions", [rows], torch.int32, torch.arange(rows, dtype=torch.int32)),
+        TensorSpec("token_pool", [COMPACT_POOL_ROWS], torch.int32, token_pool),
+        TensorSpec("index_pool", list(index_pool.shape), torch.int32, index_pool),
+        TensorSpec("prob_pool", list(prob_pool.shape), torch.float32, prob_pool),
+        TensorSpec("sampled_ids", [rows, SAMPLED_IDS_PAD], torch.int32),
     ]
 
 
 def golden_rejection_sample(tensors):
-    import torch
-
-    decisions = tensors["decisions"]
+    """Expected raw decisions for single-token target and draft distributions."""
+    decisions = tensors["sampled_ids"]
     decisions.zero_()
-    for row in range(SAMPLE_ROWS):
-        proposal, slot = tensors["row_proposals"][row, :2].tolist()
-        temperature = float(tensors["temperatures"][row])
-        logits = tensors["logits"][row]
-        if temperature < SAMPLING_EPS:
-            token = int(logits.argmax())
+    winners = tensors["logits"].argmax(dim=1)
+    for req, width in enumerate(tensors["active_widths"].tolist()):
+        for step in range(width):
+            row = req * DECODE_SEQ + step
+            token = winners[row]
             decisions[row, 0] = token
-            if slot >= 0:
-                decisions[row, 1] = 1 if token == proposal else -1
-            continue
-        top_k = int(tensors["top_ks"][row])
-        top_p = float(tensors["top_ps"][row])
-        target = golden_dspark_probs(logits, temperature, top_k, top_p)
-        seed = int(tensors["seeds"][row])
-        position = int(tensors["positions"][row])
-        if slot < 0:
-            decisions[row, 0] = golden_categorical(target, seed, position, TARGET_STREAM)
-            continue
-        uniform = golden_dspark_uniform(seed, position, ACCEPT_STREAM)
-        draft = tensors["proposal_state"][slot].view(torch.float32)
-        accepted = uniform * float(draft[proposal]) < float(target[proposal])
-        token = proposal
-        if not accepted:
-            weights = (target - draft).clamp_min(0)
-            token = golden_categorical(weights, seed, position, CORRECTION_STREAM)
-        decisions[row, 0] = token
-        decisions[row, 1] = 1 if accepted else -1
-
-
-def golden_dspark_probs(logits, temperature, top_k, top_p):
-    import torch
-
-    scores, indices = torch.sort(logits / temperature, descending=True, stable=True)
-    if 0.0 < top_p < 1.0:
-        probs = scores.softmax(0)
-        scores[probs.cumsum(0) - probs >= top_p] = -torch.inf
-    if 0 < top_k < logits.numel():
-        scores[top_k:] = -torch.inf
-    result = torch.zeros_like(scores)
-    result[indices] = scores.softmax(0)
-    return result
-
-
-def golden_dspark_uniform(seed, position, stream):
-    return ((_golden_dspark_key(seed, position, stream) >> 8) + 0.5) * UINT23_SCALE
-
-
-def golden_categorical(weights, seed, position, stream):
-    import torch
-
-    cumulative = weights.double().cumsum(0)
-    threshold = golden_dspark_uniform(seed, position, stream) * cumulative[-1]
-    return int(torch.searchsorted(cumulative, threshold, right=True))
-
-
-def _golden_dspark_key(seed, position, stream):
-    word = (seed + position * POSITION_MULTIPLIER + stream) & 0xFFFFFFFF
-    for _ in range(2):
-        word = ((word ^ (word >> 16)) * HASH_MULTIPLIER) & 0xFFFFFFFF
-    return (word ^ (word >> 16)) & 0x7FFFFFFF
+            if step < width - 1:
+                pool_row = tensors["proposals"][row, 2]
+                decisions[row, 1] = 1 if tensors["token_pool"][pool_row] == token else -1
 
 
 if __name__ == "__main__":
@@ -1483,7 +1104,7 @@ if __name__ == "__main__":
     cases = []
     if not args.rejection:
         specs = build_tensor_specs(args.temperature, args.top_k, args.top_p, dspark_fixture=args.dspark_fixture)
-        cases.append((sample_test, specs, golden_sample))
+        cases.append((sample_test, specs, None))
     elif args.dspark_fixture or any(value is not None for value in overrides):
         parser.error("--rejection uses its own sampling fixture")
 
@@ -1510,8 +1131,13 @@ if __name__ == "__main__":
             ),
             rtol=0,
             atol=0,
+            return_tensors=fn is sample_test,
         )
         if not result.passed:
             if result.error:
                 print(result.error)
             raise SystemExit(1)
+        if fn is sample_test and not args.compile_only:
+            validate_sample(result.tensors)
+            if SAMPLE_ROWS >= 16 and not uses_custom_inputs and args.golden_data is None:
+                validate_seeded_sample(result.tensors)

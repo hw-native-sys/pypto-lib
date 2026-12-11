@@ -28,12 +28,17 @@ _shape_parser.add_argument("--runtime-dir")
 _shape_parser.add_argument("--weight-bank-size", type=int, choices=(1, C.FLASH.num_hidden_layers))
 _shape_parser.add_argument("--ep", type=int, default=2, choices=[2, 4, 8])
 _shape_parser.add_argument("--capacity", type=int, default=128)
+_shape_parser.add_argument("--max-requests", type=int, default=16)
 _shape_parser.add_argument("--moe-tokens", type=int, default=1024)
 _shape_parser.add_argument("--dp", type=int)
 _shape_options = _shape_parser.parse_known_args()[0]
 C.EP_SIZE = _shape_options.ep
 _MAX_CHUNK_TOKENS = 4096
 CAPACITY = _shape_options.capacity
+PREFILL_REQUEST_CAPACITY = _shape_options.max_requests
+PREFILL_LOGIT_ROWS = (PREFILL_REQUEST_CAPACITY + 15) // 16 * 16
+if PREFILL_REQUEST_CAPACITY <= 0:
+    _shape_parser.error("--max-requests must be positive")
 CP_SIZE = C.CP_SIZE
 LOCAL_CAPACITY = 2 * ((CAPACITY + 2 * CP_SIZE - 1) // (2 * CP_SIZE))
 HC_PRE_ROW_TILE = 64 if LOCAL_CAPACITY <= 128 else 128
@@ -69,10 +74,10 @@ from engram import (
     engram, zero_engram_window_sources,
 )
 from utils import paged_slots, window_metadata
-from lm_head import MAX_LOGIT_ROWS, clear_lm_head_signals, lm_head
+from lm_head import clear_lm_head_signals, lm_head
 from gate import gather_routing_bias
-from sample import sample
-from mega_moe import workspace_bytes
+from sample import SAMPLING_EPS, sample
+from mega_moe import workspace_layout
 from prefill_moe import FORWARD_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
 from compressor import STATE_WIDTH
 from prefill_c1a_full import (
@@ -157,7 +162,9 @@ if WEIGHT_BANK_SIZE is None:
 REPLAY_STREAMS = HC_MULT + 1
 REPLAY_MIX_WIDTH = HC_MULT * HC_MULT + 2 * HC_MULT
 HC_WINDOW_WIDTH = REPLAY_STREAMS * D + (REPLAY_MIX_WIDTH + 15) // 16 * 16
-MOE_WORKSPACE_BYTES = workspace_bytes(RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
+MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
+    RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
+)
 
 SMOKE_RING_HEAP_BYTES = 4 * 1024**3
 DRAFT_CACHE_SENTINEL = 71
@@ -655,25 +662,25 @@ def prefill_fwd(
     state_cache: pl.InOut[pl.Tensor[[3, STATE_BLOCKS_DYN, C.STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16, pl.NZ],
-    logit_rows: pl.Tensor[[16], pl.INT32],
-    sampling_temperatures: pl.Tensor[[16], pl.FP32],
-    sampling_top_ks: pl.Tensor[[16], pl.INT32],
-    sampling_top_ps: pl.Tensor[[16], pl.FP32],
-    sampling_seeds: pl.Tensor[[16], pl.INT32],
-    sampling_positions: pl.Tensor[[16], pl.INT32],
+    logit_rows: pl.Tensor[[PREFILL_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[B_DYN], pl.FP32],
+    sampling_top_ks: pl.Tensor[[B_DYN], pl.INT32],
+    sampling_top_ps: pl.Tensor[[B_DYN], pl.FP32],
+    sampling_seeds: pl.Tensor[[B_DYN], pl.INT64],
+    sampling_positions: pl.Tensor[[B_DYN], pl.INT32],
     x_hc_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     pre_mix_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     dspark_target_hidden: pl.Out[pl.Tensor[[CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[16, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[16, 8], pl.INT32]],
+    logits: pl.Out[pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[B_DYN, 8], pl.INT32]],
     moe_workspace: pld.DistributedTensor,
     attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     hc_window: pld.DistributedTensor[[LOCAL_CAPACITY, HC_WINDOW_WIDTH], pl.FP32],
     hc_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
-    head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * 16, D], pl.BF16],
+    head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
-    head_logits: pld.DistributedTensor[[16, VOCAB], pl.BF16],
+    head_logits: pld.DistributedTensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.BF16],
     head_logits_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
 ):
@@ -820,13 +827,17 @@ def prefill_fwd(
 
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 1) + CAPACITY + pl.tensor.dim(main_slots, 2), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([LOCAL_CAPACITY, 640], dtype=pl.INT32)
+    cp_rank = rank % CP_SIZE
+    enc_cp_chunk = (encoder_count + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
+    enc_cp_head = pl.max(0, pl.min(enc_cp_chunk, encoder_count - cp_rank * enc_cp_chunk))
+    enc_cp_tail = pl.max(0, pl.min(enc_cp_chunk, encoder_count - (2 * CP_SIZE - 1 - cp_rank) * enc_cp_chunk))
+    local_encoder_active = pl.cast(enc_cp_head + enc_cp_tail, pl.INT32)
     for layer in pl.range(N_LAYERS):
         stage = layer // 20
         active = encoder_count
         if stage == 1:
             active = decoder_count
         cp_chunk = (active + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
-        cp_rank = rank % CP_SIZE
         cp_head = pl.max(0, pl.min(cp_chunk, active - cp_rank * cp_chunk))
         cp_tail = pl.max(0, pl.min(cp_chunk, active - (2 * CP_SIZE - 1 - cp_rank) * cp_chunk))
         local_active = pl.cast(cp_head + cp_tail, pl.INT32)
@@ -963,12 +974,18 @@ def prefill_fwd(
             attn_payload = pl.create_tensor([attn_rows, D], dtype=pl.FP8E4M3FN)
             attn_scale_pitch = (attn_rows + 3) // 4 * 4
             attn_scales = pl.create_tensor([D // 64, attn_scale_pitch], dtype=pl.INT16)
-            mega_mhc(
-                moe_output, moe_residual, moe_pre, moe_post, moe_mix,
-                layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
-                attn_payload, attn_scales,
-            )
+            # Layer 20 refreshes all encoder rows before prefill_replay_hc and
+            # prefill_publish_decoder pack and publish the encoder extent.
+            mhc_active = local_active
+            if layer == 20:
+                mhc_active = local_encoder_active
+            if mhc_active > 0:
+                mega_mhc(
+                    moe_output[:mhc_active, :], moe_residual, moe_pre, moe_post, moe_mix,
+                    layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                    attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
+                    attn_payload, attn_scales,
+                )
 
         if DSPARK_TARGET_LAYER_IDS[0] <= layer and layer <= DSPARK_LAST_TARGET_LAYER:
             target_column = pl.cast((layer - DSPARK_TARGET_LAYER_IDS[0]) * D, pl.INT32)
@@ -1062,24 +1079,18 @@ def prefill_fwd(
                     local_active, rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, active, layer + 1, mode,
                     c1a_phase=False,
                 )
-        ffn_rows = pl.tensor.dim(attn_output, 0)
-        ffn_input = pl.create_tensor([ffn_rows, D], dtype=pl.BF16)
-        ffn_payload = pl.create_tensor([ffn_rows, D], dtype=pl.FP8E4M3FN)
-        ffn_scale_pitch = (ffn_rows + 3) // 4 * 4
-        ffn_scales = pl.create_tensor([D // 64, ffn_scale_pitch], dtype=pl.INT16)
-        mega_mhc(
+        moe_ready = prefill_megamoe_slabs(
             attn_output, attn_residual, attn_pre, attn_post, attn_mix,
             layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
             moe_residual, moe_pre, moe_post, moe_mix,
-            ffn_input, ffn_payload, ffn_scales,
-        )
-        moe_ready = prefill_megamoe_slabs(
-            ffn_input, layer_gate_weight, layer_gate_bias,
+            layer_gate_weight, layer_gate_bias,
             layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale,
             layer_routed_w3, layer_routed_w3_scale,
             layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
             layer_shared_w3, layer_shared_w3_scale,
-            moe_output, moe_workspace, local_active, moe_ready, capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS,
+            moe_output, moe_workspace, local_active, moe_ready,
+            payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_mhc_only=True,
         )
 
     if decoder_count < CAPACITY:
@@ -1116,27 +1127,18 @@ def prefill_fwd(
             rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, group_size=CP_SIZE, projected=False,
         )
 
-    owner_logit_rows = pl.create_tensor([16], dtype=pl.INT32)
-    with pl.spmd(1, name_hint="prefill_logit_owners"):
-        writer = pl.tile.get_block_idx()
-        for row in pl.range(writer, 16):
-            source = pl.read(logit_rows, [row])
-            owner_source = pl.cast(-1, pl.INT32)
-            if source >= 0 and source < CAPACITY:
-                owner_source = source
-            pl.write(owner_logit_rows, [row], owner_source)
-
     head_rows = CAPACITY
     head_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
     hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
     lm_head(
-        head_normalized, lm_head_weight, owner_logit_rows, logits,
+        head_normalized, lm_head_weight, logit_rows, logits,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
-        rank, MAX_LOGIT_ROWS,
+        rank, PREFILL_LOGIT_ROWS,
     )
     clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
+    sample_rows = pl.tensor.dim(sampling_temperatures, 0)
     sample(
-        logits, sampling_temperatures, sampling_top_ks, sampling_top_ps,
+        logits[:sample_rows, :], sampling_temperatures, sampling_top_ks, sampling_top_ps,
         sampling_seeds, sampling_positions, sampled_ids,
     )
     return logits, sampled_ids
@@ -1217,20 +1219,20 @@ def l2_prefill_fwd(
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16, pl.NZ],
-    logit_rows: pl.Tensor[[16], pl.INT32],
-    sampling_temperatures: pl.Tensor[[16], pl.FP32],
-    sampling_top_ks: pl.Tensor[[16], pl.INT32],
-    sampling_top_ps: pl.Tensor[[16], pl.FP32],
-    sampling_seeds: pl.Tensor[[16], pl.INT32],
-    sampling_positions: pl.Tensor[[16], pl.INT32],
+    logit_rows: pl.Tensor[[PREFILL_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[B_DYN], pl.FP32],
+    sampling_top_ks: pl.Tensor[[B_DYN], pl.INT32],
+    sampling_top_ps: pl.Tensor[[B_DYN], pl.FP32],
+    sampling_seeds: pl.Tensor[[B_DYN], pl.INT64],
+    sampling_positions: pl.Tensor[[B_DYN], pl.INT32],
     moe_workspace: pld.DistributedTensor,
     attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     hc_window: pld.DistributedTensor[[LOCAL_CAPACITY, HC_WINDOW_WIDTH], pl.FP32],
     hc_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
-    head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * 16, D], pl.BF16],
+    head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
-    head_logits: pld.DistributedTensor[[16, VOCAB], pl.BF16],
+    head_logits: pld.DistributedTensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.BF16],
     head_logits_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
     window_cache: pl.InOut[pl.Tensor[[40, WINDOW_PAGES, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     compressed_cache: pl.InOut[pl.Tensor[[5, PAGES, 64, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
@@ -1240,8 +1242,8 @@ def l2_prefill_fwd(
     x_hc_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     pre_mix_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     dspark_target_hidden: pl.Out[pl.Tensor[[CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[16, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[16, 8], pl.INT32]],
+    logits: pl.Out[pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[B_DYN, 8], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ) -> None:
     prefill_fwd(
@@ -1360,12 +1362,12 @@ def l3_prefill_fwd(
     state_block_table: pl.Tensor[[RANKS, B_DYN, 1], pl.INT32],
     final_norm_weight: pl.Tensor[[RANKS, D], pl.BF16],
     lm_head_weight: pl.Tensor[[RANKS, D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16],
-    logit_rows: pl.Tensor[[RANKS, 16], pl.INT32],
-    sampling_temperatures: pl.Tensor[[RANKS, 16], pl.FP32],
-    sampling_top_ks: pl.Tensor[[RANKS, 16], pl.INT32],
-    sampling_top_ps: pl.Tensor[[RANKS, 16], pl.FP32],
-    sampling_seeds: pl.Tensor[[RANKS, 16], pl.INT32],
-    sampling_positions: pl.Tensor[[RANKS, 16], pl.INT32],
+    logit_rows: pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[RANKS, B_DYN], pl.FP32],
+    sampling_top_ks: pl.Tensor[[RANKS, B_DYN], pl.INT32],
+    sampling_top_ps: pl.Tensor[[RANKS, B_DYN], pl.FP32],
+    sampling_seeds: pl.Tensor[[RANKS, B_DYN], pl.INT64],
+    sampling_positions: pl.Tensor[[RANKS, B_DYN], pl.INT32],
     window_cache: pl.InOut[pl.Tensor[[RANKS, 40, WINDOW_PAGES, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     compressed_cache: pl.InOut[pl.Tensor[[RANKS, 5, PAGES, 64, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache: pl.InOut[pl.Tensor[[RANKS, 5, PAGES, 64, 1, 64], pl.UINT8]],
@@ -1374,8 +1376,8 @@ def l3_prefill_fwd(
     x_hc_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT, D], pl.BF16]],
     pre_mix_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32]],
     dspark_target_hidden: pl.Out[pl.Tensor[[RANKS, CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[RANKS, 16, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[RANKS, 16, 8], pl.INT32]],
+    logits: pl.Out[pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[RANKS, B_DYN, 8], pl.INT32]],
 ):
     """Append a packed CED chunk. Each DP group owns its requests and caches across calls.
 
@@ -1403,9 +1405,9 @@ def l3_prefill_fwd(
     attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     hc_window_buffer = pld.alloc_window_buffer([LOCAL_CAPACITY, HC_WINDOW_WIDTH], dtype=pl.FP32)
     hc_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
-    head_hidden_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE * 16, D], dtype=pl.BF16)
+    head_hidden_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
     head_hidden_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-    head_logits_buffer = pld.alloc_window_buffer([16, VOCAB], dtype=pl.BF16)
+    head_logits_buffer = pld.alloc_window_buffer([PREFILL_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
     head_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
@@ -1413,9 +1415,9 @@ def l3_prefill_fwd(
         attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
         hc_window = pld.window(hc_window_buffer, [LOCAL_CAPACITY, HC_WINDOW_WIDTH], dtype=pl.FP32)
         hc_arrived = pld.window(hc_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
-        head_hidden = pld.window(head_hidden_buffer, [LM_HEAD_TP_SIZE * 16, D], dtype=pl.BF16)
+        head_hidden = pld.window(head_hidden_buffer, [LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
         head_hidden_done = pld.window(head_hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        head_logits = pld.window(head_logits_buffer, [16, VOCAB], dtype=pl.BF16)
+        head_logits = pld.window(head_logits_buffer, [PREFILL_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_fwd(
             embedding_weight[rank],
@@ -1534,20 +1536,20 @@ def l2_prefill_fwd_dspark(
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16, pl.NZ],
-    logit_rows: pl.Tensor[[16], pl.INT32],
-    sampling_temperatures: pl.Tensor[[16], pl.FP32],
-    sampling_top_ks: pl.Tensor[[16], pl.INT32],
-    sampling_top_ps: pl.Tensor[[16], pl.FP32],
-    sampling_seeds: pl.Tensor[[16], pl.INT32],
-    sampling_positions: pl.Tensor[[16], pl.INT32],
+    logit_rows: pl.Tensor[[PREFILL_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[B_DYN], pl.FP32],
+    sampling_top_ks: pl.Tensor[[B_DYN], pl.INT32],
+    sampling_top_ps: pl.Tensor[[B_DYN], pl.FP32],
+    sampling_seeds: pl.Tensor[[B_DYN], pl.INT64],
+    sampling_positions: pl.Tensor[[B_DYN], pl.INT32],
     moe_workspace: pld.DistributedTensor,
     attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     hc_window: pld.DistributedTensor[[LOCAL_CAPACITY, HC_WINDOW_WIDTH], pl.FP32],
     hc_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
-    head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * 16, D], pl.BF16],
+    head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
-    head_logits: pld.DistributedTensor[[16, VOCAB], pl.BF16],
+    head_logits: pld.DistributedTensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.BF16],
     head_logits_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
     draft_main_proj_weight: pl.Tensor[[D, DSPARK_MAIN_IN], pl.FP8E4M3FN],
     draft_main_proj_scale: pl.Tensor[[DSPARK_MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
@@ -1568,8 +1570,8 @@ def l2_prefill_fwd_dspark(
     x_hc_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.BF16]],
     pre_mix_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     dspark_target_hidden: pl.Out[pl.Tensor[[CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[16, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[16, 8], pl.INT32]],
+    logits: pl.Out[pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[B_DYN, 8], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ) -> None:
     prefill_fwd(
@@ -1696,12 +1698,12 @@ def l3_prefill_fwd_dspark(
     state_block_table: pl.Tensor[[RANKS, B_DYN, 1], pl.INT32],
     final_norm_weight: pl.Tensor[[RANKS, D], pl.BF16],
     lm_head_weight: pl.Tensor[[RANKS, D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16],
-    logit_rows: pl.Tensor[[RANKS, 16], pl.INT32],
-    sampling_temperatures: pl.Tensor[[RANKS, 16], pl.FP32],
-    sampling_top_ks: pl.Tensor[[RANKS, 16], pl.INT32],
-    sampling_top_ps: pl.Tensor[[RANKS, 16], pl.FP32],
-    sampling_seeds: pl.Tensor[[RANKS, 16], pl.INT32],
-    sampling_positions: pl.Tensor[[RANKS, 16], pl.INT32],
+    logit_rows: pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[RANKS, B_DYN], pl.FP32],
+    sampling_top_ks: pl.Tensor[[RANKS, B_DYN], pl.INT32],
+    sampling_top_ps: pl.Tensor[[RANKS, B_DYN], pl.FP32],
+    sampling_seeds: pl.Tensor[[RANKS, B_DYN], pl.INT64],
+    sampling_positions: pl.Tensor[[RANKS, B_DYN], pl.INT32],
     draft_main_proj_weight: pl.Tensor[[RANKS, D, DSPARK_MAIN_IN], pl.FP8E4M3FN],
     draft_main_proj_scale: pl.Tensor[[RANKS, DSPARK_MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     draft_main_norm_weight: pl.Tensor[[RANKS, D], pl.BF16],
@@ -1721,8 +1723,8 @@ def l3_prefill_fwd_dspark(
     x_hc_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT, D], pl.BF16]],
     pre_mix_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32]],
     dspark_target_hidden: pl.Out[pl.Tensor[[RANKS, CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[RANKS, 16, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[RANKS, 16, 8], pl.INT32]],
+    logits: pl.Out[pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[RANKS, B_DYN, 8], pl.INT32]],
 ):
     """Append a packed CED chunk. Each DP group owns its requests and caches across calls.
 
@@ -1752,9 +1754,9 @@ def l3_prefill_fwd_dspark(
     attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     hc_window_buffer = pld.alloc_window_buffer([LOCAL_CAPACITY, HC_WINDOW_WIDTH], dtype=pl.FP32)
     hc_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
-    head_hidden_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE * 16, D], dtype=pl.BF16)
+    head_hidden_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
     head_hidden_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-    head_logits_buffer = pld.alloc_window_buffer([16, VOCAB], dtype=pl.BF16)
+    head_logits_buffer = pld.alloc_window_buffer([PREFILL_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
     head_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
@@ -1762,9 +1764,9 @@ def l3_prefill_fwd_dspark(
         attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
         hc_window = pld.window(hc_window_buffer, [LOCAL_CAPACITY, HC_WINDOW_WIDTH], dtype=pl.FP32)
         hc_arrived = pld.window(hc_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
-        head_hidden = pld.window(head_hidden_buffer, [LM_HEAD_TP_SIZE * 16, D], dtype=pl.BF16)
+        head_hidden = pld.window(head_hidden_buffer, [LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
         head_hidden_done = pld.window(head_hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        head_logits = pld.window(head_logits_buffer, [16, VOCAB], dtype=pl.BF16)
+        head_logits = pld.window(head_logits_buffer, [PREFILL_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_fwd_dspark(
             embedding_weight[rank],
@@ -1924,8 +1926,8 @@ def prepare_prefill_inputs(
     batch = len(lengths)
     request_capacity = batch if request_capacity is None else request_capacity
     integer_capacity = not isinstance(request_capacity, bool) and isinstance(request_capacity, Integral)
-    if not integer_capacity or not batch <= request_capacity <= 16:
-        raise ValueError("request_capacity must cover the batch and fit the 16 output slots")
+    if not integer_capacity or not batch <= request_capacity <= PREFILL_REQUEST_CAPACITY:
+        raise ValueError("request_capacity must cover the batch and fit the configured request slots")
     if CP_SIZE > 1 and request_capacity != 1:
         raise ValueError("CP > 1 requires one prefill request per DP group")
     starts = [start_pos] * batch if isinstance(start_pos, Integral) else list(start_pos)
@@ -1986,10 +1988,12 @@ def prepare_prefill_inputs(
 
     initial_pre = torch.zeros((capacity, M.hc_mult), dtype=torch.float32)
     initial_pre[:, 0] = 1.0
-    logit_rows = torch.full((16,), -1, dtype=torch.int32)
+    logit_rows = torch.full((PREFILL_LOGIT_ROWS,), -1, dtype=torch.int32)
+    sampling_positions = torch.zeros(request_capacity, dtype=torch.int32)
     for request, length in enumerate(lengths):
         if length:
             logit_rows[request] = query_starts[request + 1] - 1
+            sampling_positions[request] = starts[request] + length
     window_pages = pages if window_block_table is None else max(1, int(swa_table.max()) + 1)
     if window_block_table is not None and cache_state is not None:
         window_pages = cache_state["window_cache"].shape[1]
@@ -2055,11 +2059,11 @@ def prepare_prefill_inputs(
         "index_scales": native_cache("index_scales", scale_shape, torch.float8_e8m0fnu, 127),
         "state_cache": native_cache("state_cache", state_shape, torch.float32),
         "logit_rows": logit_rows,
-        "sampling_temperatures": torch.zeros(16, dtype=torch.float32),
-        "sampling_top_ks": torch.zeros(16, dtype=torch.int32),
-        "sampling_top_ps": torch.zeros(16, dtype=torch.float32),
-        "sampling_seeds": torch.zeros(16, dtype=torch.int32),
-        "sampling_positions": torch.zeros(16, dtype=torch.int32),
+        "sampling_temperatures": torch.full((request_capacity,), SAMPLING_EPS, dtype=torch.float32),
+        "sampling_top_ks": torch.full((request_capacity,), -1, dtype=torch.int32),
+        "sampling_top_ps": torch.ones(request_capacity, dtype=torch.float32),
+        "sampling_seeds": torch.zeros(request_capacity, dtype=torch.int64),
+        "sampling_positions": sampling_positions,
     }
     validate_prefill_caches(values, swa_table, compressed_tables, state_tables)
     return values
@@ -2102,8 +2106,7 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
         "x_hc_out": ([RANKS, CAPACITY, HC_MULT, D], torch.bfloat16),
         "pre_mix_out": ([RANKS, CAPACITY, HC_MULT], torch.float32),
         "dspark_target_hidden": ([RANKS, CAPACITY, DSPARK_MAIN_IN], torch.bfloat16),
-        "logits": ([RANKS, 16, VOCAB], torch.float32),
-        "sampled_ids": ([RANKS, 16, 8], torch.int32),
+        "logits": ([RANKS, PREFILL_LOGIT_ROWS, VOCAB], torch.float32),
     }
     from utils import prefill_batch_layout
 
@@ -2116,6 +2119,7 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
         workload.dp_tokens = [CAPACITY, CAPACITY // 2, *([0] * max(0, DP_SIZE - 2))][:DP_SIZE]
     lengths, starts = prefill_batch_layout(workload)
     request_capacity = max(map(len, lengths))
+    outputs["sampled_ids"] = ([RANKS, request_capacity, 8], torch.int32)
     if max_seq_len is None:
         max_seq_len = CAPACITY if retain_caches is not None else CAPACITY + max(map(max, starts))
     rank_values = []
@@ -2142,8 +2146,8 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
             request_capacity=request_capacity, max_seq_len=max_seq_len, cache_state=previous,
         )
         values["engram_ids"][:2 * N_HASH_COLS, 0] = 0
-        values["sampling_temperatures"][0] = 0.7 if dp_rank % 2 == 0 else 0.0
-        values["sampling_seeds"] = torch.arange(16, dtype=torch.int32)
+        values["sampling_temperatures"][0] = 0.7 if dp_rank % 2 == 0 else SAMPLING_EPS
+        values["sampling_seeds"] = torch.arange(request_capacity, dtype=torch.int64)
         if dspark:
             context_slots = values["window_slots"][1]
             context_positions = values["position_ids"][1].clamp_min(0)
@@ -2332,6 +2336,7 @@ if __name__ == "__main__":
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths per DP, e.g. '17,15;32'")
     parser.add_argument("--start-pos", type=parse_prefill_groups, help="request prefix lengths per DP")
     parser.add_argument("--capacity", type=int, default=CAPACITY)
+    parser.add_argument("--max-requests", type=int, default=PREFILL_REQUEST_CAPACITY)
     parser.add_argument("--max-seq-len", type=int, help="reserved history length per request, shared by all chunks")
     parser.add_argument("--moe-tokens", type=int, default=MOE_TOKENS)
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(RANKS)))
@@ -2420,7 +2425,7 @@ if __name__ == "__main__":
                 if torch.any(cache[rank, layer, ~written] != DRAFT_CACHE_SENTINEL):
                     raise AssertionError(f"rank {rank} drafter layer {layer} changed an unmapped cache row")
         print("[FWD] Target taps and drafter context KV passed the zero-weight reference.", flush=True)
-        if CP_SIZE == 1 and CAPACITY == BLOCK_SIZE and args.query_lens is None and args.start_pos is None:
+        if CP_SIZE == 1 and CAPACITY == BLOCK_SIZE and PREFILL_REQUEST_CAPACITY >= 2 and args.query_lens is None and args.start_pos is None:
             _check_chunk_history_layout()
     if not result.passed:
         raise SystemExit(result.error or 1)

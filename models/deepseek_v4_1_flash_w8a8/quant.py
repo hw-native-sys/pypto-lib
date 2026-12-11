@@ -388,18 +388,18 @@ def _quantize_projection_activation_into(
     num_tokens: pl.Scalar[pl.INT32], padded_rows: pl.Scalar[pl.INT32],
     width: pl.constexpr, dense_query: pl.constexpr, prefill: pl.constexpr,
 ):
-    if not prefill and num_tokens == 1 and padded_rows == 16:
-        if width == 5120:
-            _quantize_decode_wide_row(source, payload, scale, width)
-        else:
-            _quantize_decode_active_row(source, payload, scale, width)
-    elif not prefill and width == 5120 and num_tokens == 2 and padded_rows == 16:
-        _quantize_decode_wide_pair(source, payload, scale, width)
-    elif prefill:
+    if prefill:
         if width == 2304:
             _quantize_prefill_rows(source, payload, scale, num_tokens, padded_rows, width, width)
         else:
             _quantize_prefill_rows(source, payload, scale, num_tokens, padded_rows, width, 1280)
+    elif num_tokens == 1 and padded_rows == 16:
+        if width == 5120:
+            _quantize_decode_wide_row(source, payload, scale, width)
+        else:
+            _quantize_decode_active_row(source, payload, scale, width)
+    elif width == 5120 and num_tokens == 2 and padded_rows == 16:
+        _quantize_decode_wide_pair(source, payload, scale, width)
     elif padded_rows <= 32:
         panels = (width + QUANT_REDUCE_TILE - 1) // QUANT_REDUCE_TILE
         partials = pl.create_tensor([padded_rows // 8 * panels, 8], dtype=pl.FP32)

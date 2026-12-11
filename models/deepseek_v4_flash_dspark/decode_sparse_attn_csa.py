@@ -118,10 +118,6 @@ def _csa_qk_pv_fused(
     positions: pl.Tensor[[T_DYN, 1], pl.INT32],
     window: pl.Tensor[[T_DYN, WIN], pl.INT32],
     original: pl.Tensor[[ORI_BLOCK_NUM_DYN * BLOCK_SIZE, HEAD_DIM], pl.BF16],
-    kv: pl.InOut[pl.Tensor[[NUM_QK_CORES * QK_TRANSFER_SLOTS * ATTN_K_TILE, HEAD_DIM], pl.BF16]],
-    score: pl.InOut[pl.Tensor[[NUM_QK_CORES * QK_TRANSFER_SLOTS * QK_H_TILE, ATTN_K_TILE], pl.FP32]],
-    probability: pl.InOut[pl.Tensor[[NUM_QK_CORES * QK_TRANSFER_SLOTS * QK_H_TILE, ATTN_K_TILE], pl.BF16]],
-    pv: pl.InOut[pl.Tensor[[NUM_QK_CORES * QK_TRANSFER_SLOTS * QK_H_TILE, HEAD_DIM], pl.FP32]],
     swap: pl.Tensor[[H_TILE, ROPE_DIM], pl.INT32],
     sink: pl.Tensor[[H, 1], pl.FP32],
     indices: pl.Tensor[[T_DYN, CMP_TOPK], pl.INT32],
@@ -129,10 +125,14 @@ def _csa_qk_pv_fused(
     bias: pl.Tensor[[T_DYN, PADDED_TOPK], pl.FP32],
     cos: pl.Tensor[[T_PAD, ROPE_DIM], pl.FP32],
     sin: pl.Tensor[[T_PAD, ROPE_DIM], pl.FP32],
+    kv: pl.InOut[pl.Tensor[[NUM_QK_CORES * QK_TRANSFER_SLOTS * ATTN_K_TILE, HEAD_DIM], pl.BF16]],
+    score: pl.InOut[pl.Tensor[[NUM_QK_CORES * QK_TRANSFER_SLOTS * QK_H_TILE, ATTN_K_TILE], pl.FP32]],
+    probability: pl.InOut[pl.Tensor[[NUM_QK_CORES * QK_TRANSFER_SLOTS * QK_H_TILE, ATTN_K_TILE], pl.BF16]],
+    pv: pl.InOut[pl.Tensor[[NUM_QK_CORES * QK_TRANSFER_SLOTS * QK_H_TILE, HEAD_DIM], pl.FP32]],
     output: pl.InOut[pl.Tensor[[PACKED_ROWS_DYN, O_GROUP_IN], pl.BF16]],
     tokens: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX], publish_tpad: pl.Scalar[pl.INDEX],
-) -> pl.Tensor[[PACKED_ROWS_DYN, O_GROUP_IN], pl.BF16]:
-    return output
+) -> None:
+    ...
 
 
 from decode_indexer import SCORE_ARENA_ROWS, TOPK_CANDIDATES_PER_LEAF, TOPK_QUERY_WORKERS, indexer_topk_leaf_publish
@@ -350,11 +350,13 @@ def _sparse_attn_preplanned(
     qk_workers = pl.min(NUM_QK_CORES, pl.system.available_cluster_count())
     if FUSE_FINAL:
         with pl.spmd(qk_workers, name_hint="qk_pv", deps=[qk_plan_tid, rope_tid], allow_early_resolve=True) as fused_tid:
-            o_packed_heads = _csa_qk_pv_fused(
+            _csa_qk_pv_fused(
                 ffts_workspace, q_flat, valid_block_mask, position_ids, window_swa_indices, ori_kv_flat,
-                kv_transfer, score_transfer, probability_transfer, pv_transfer,
                 rope_swap_idx, attn_sink_col, cmp_sparse_indices, cmp_kv_flat, sparse_bias,
-                rope_cos_il, rope_sin_signed, o_packed_heads, t_dim, qk_workers, T_PAD,
+                rope_cos_il, rope_sin_signed,
+                kv_transfer, score_transfer, probability_transfer, pv_transfer,
+                o_packed_heads,
+                t_dim, qk_workers, T_PAD,
             )
         qk_tid = fused_tid
     else:

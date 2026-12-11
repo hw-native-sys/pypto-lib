@@ -194,7 +194,7 @@ def store_prefill_tail(
                     for offset in pl.range(first, length):
                         position = start + offset
                         pl.write(positions, [slot, position % TAIL_ROWS], pl.cast(position, pl.INT32))
-    return pl.reshape(flat_tail, [leases, TAIL_ROWS, MAIN_DIM]), positions
+    return tail, positions
 
 
 @pl.jit
@@ -208,7 +208,7 @@ def capture_prefill_tail_rank(
     gather_signal: pl.InOut[pld.DistributedTensor[[TP, 1], pl.INT32]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Gather rank-major taps and retain each lease's tail entirely on device."""
     descriptors.bind_dynamic(0, REQUESTS_DYN)
     state_meta.bind_dynamic(0, LEASES_DYN)
@@ -269,8 +269,7 @@ def capture_prefill_tail_rank(
                     value=pl.cast(-2, pl.INT32), op=pld.NotifyOp.AtomicAdd,
                 )
         pl.write(group_hidden, [0, 0], anchor)
-    stored_tail, stored_positions = store_prefill_tail(descriptors, state_meta, group_hidden, tail, positions)
-    return stored_tail, stored_positions, gather_signal
+    store_prefill_tail(descriptors, state_meta, group_hidden, tail, positions)
 
 
 @pl.jit.host

@@ -11,13 +11,12 @@
 
 import pypto.language as pl
 import pypto.language.distributed as pld
-from config import TP_SIZE
-from config import FLASH as M, WINDOW_CACHE_GROUP
-from config import QA_KV_DTYPE, T_DYN, LOCAL_T_DYN, ORI_BLOCKS_DYN
-from sparse_attention import publish_window_row, swa_attention_partial
-from qkv_proj_rope import decode_qkv_proj_rope
-from o_proj import decode_swa_o_proj_ordered, decode_tp_output_post
+
+from config import LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
+from o_proj import ATTN_PARTIAL_WIDTH, decode_swa_o_proj_ordered, decode_tp_output_post
+from qkv_proj_rope import decode_qkv_proj_rope
+from sparse_attention import publish_window_row, swa_attention_partial
 
 
 # model config
@@ -36,8 +35,6 @@ MIX_HC = M.mix_hc
 MX_GROUP = M.weight_block_size[0]
 
 # tiling
-
-
 @pl.jit.inline(auto_scope=False)
 def decode_swa(
     x_hc: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
@@ -63,7 +60,7 @@ def decode_swa(
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM], pl.UINT8],
     window_cache_scale: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM // WINDOW_CACHE_GROUP], pl.BF16],
-    attention_output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
+    attention_output: pl.Tensor[[LOCAL_T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
     attention_hidden: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
     attention_pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
     ffn_input: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
@@ -73,6 +70,7 @@ def decode_swa(
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
+    local_b4: pl.Scalar[pl.BOOL] = False,
 ):
     """Run one SWA attention sublayer and emit the staggered mix for the next sublayer."""
     tokens = pl.tensor.dim(x_hc, 0)
@@ -101,10 +99,10 @@ def decode_swa(
     )
     if num_tokens > 0:
         decode_swa_o_proj_ordered(
-            attended, swa_wo_a, swa_wo_b, rope_cos, rope_sin, attention_output, num_tokens,
+            attended, swa_wo_a, swa_wo_b, rope_cos, rope_sin, attention_output, num_tokens, local_b4,
         )
     decode_tp_output_post(
         attention_output, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
-        x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input,
+        x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input, local_b4,
     )
     return attention_hidden, attention_pre_mix

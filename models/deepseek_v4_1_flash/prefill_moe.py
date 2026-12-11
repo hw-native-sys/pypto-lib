@@ -44,7 +44,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= config.EP_SIZ
 from config import FLASH as M
 from config import EP_SIZE, SUPPORTED_EP_SIZES
 from config import MOE_TOKENS, MOE_RECV_MAX, LOCAL_T_DYN, ROUTE_T_DYN
-from mega_moe import forward_routed_weight_spec, specialize_megamoe, workspace_bytes
+from mega_moe import forward_routed_weight_spec, megamoe_slab, workspace_layout
 from gate import gate, route_tokens, gather_routing_bias, prepare_routing_bias
 from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
 
@@ -53,11 +53,7 @@ from expert_routed import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
     ROUTED_CUBE_WORKER_TILE, ROUTED_VECTOR_WORKER_TILE, expert_routed_scatter,
 )
-from hc import golden_hc_norm
-from hc import (
-    mega_mhc,
-    build_stacked_hc_specs, golden_mega_mhc,
-)
+from hc import build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe
 
 
 # model config
@@ -101,7 +97,9 @@ SCALE_PACK_TMP_TILE = 2 * ((K_SCALE + 63) // 32) * 32
 RECV_GATHER_TILE = 32
 
 
-MOE_WORKSPACE_BYTES = workspace_bytes(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
+MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
+    EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=VALIDATION_TOKENS,
+)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -465,10 +463,6 @@ def prefill_moe(
     return round_ready
 
 
-_prefill_megamoe_native = specialize_megamoe(N_LOCAL_EXPERTS, TOPK)
-_forward_megamoe_native = specialize_megamoe(FORWARD_LOCAL_EXPERTS, TOPK)
-
-
 @pl.jit.inline(auto_scope=False)
 def prefill_megamoe(
     normalized: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
@@ -480,7 +474,8 @@ def prefill_megamoe(
     shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     output: pl.Tensor[[MOE_TOKENS, D], pl.BF16],
     moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
-    local_experts: pl.constexpr,
+    source_row: pl.Scalar[pl.INDEX],
+    capacity: pl.constexpr, local_experts: pl.constexpr,
 ):
     indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
@@ -488,26 +483,21 @@ def prefill_megamoe(
         normalized, gate_weight, correction_bias, num_tokens, indices, weights,
         n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
     )
-    if local_experts == FORWARD_LOCAL_EXPERTS:
-        ready = _forward_megamoe_native(
-            indices, normalized, weights, output,
-            routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-            shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-            moe_workspace, num_tokens,
-        )
-    else:
-        ready = _prefill_megamoe_native(
-            indices, normalized, weights, output,
-            routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-            shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-            moe_workspace, num_tokens,
-        )
-    return ready
+    return megamoe_slab(
+        indices, normalized, weights, output,
+        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+        shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+        moe_workspace, num_tokens, source_row, input_rows=capacity,
+    )
 
 
 @pl.jit.inline(auto_scope=False)
 def prefill_megamoe_slabs(
-    normalized: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Tensor, next_pre_mix: pl.Tensor, next_post_mix: pl.Tensor, next_residual_mix: pl.Tensor,
+    gate_weight: pl.Tensor, correction_bias: pl.Tensor,
     routed_w1: pl.Tensor, routed_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     routed_w2: pl.Tensor, routed_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     routed_w3: pl.Tensor, routed_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
@@ -516,13 +506,34 @@ def prefill_megamoe_slabs(
     shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     output: pl.Tensor,
     moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
-    reuse_ready: pl.Scalar[pl.TASK_ID], capacity: pl.constexpr, local_experts: pl.constexpr,
+    reuse_ready: pl.Scalar[pl.TASK_ID],
+    payload_offset: pl.constexpr, scale_offset: pl.constexpr,
+    capacity: pl.constexpr, local_experts: pl.constexpr,
+    active_mhc_only: pl.constexpr,
 ):
-    """Route and compute fixed-capacity expert slabs."""
+    """Normalize, publish, and compute fixed-capacity expert slabs."""
+    ffn_rows = pl.tensor.dim(previous, 0)
+    normalized = pl.create_tensor([ffn_rows, D], dtype=pl.BF16)
+    if active_mhc_only:
+        active_mhc_rows = pl.min(num_tokens, ffn_rows)
+        if active_mhc_rows > 0:
+            mega_mhc_moe(
+                previous[:active_mhc_rows, :], residual, pre_mix, post_mix, residual_mix,
+                function, scale, base, norm_weight,
+                next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+                normalized, moe_workspace, payload_offset, scale_offset,
+            )
+    else:
+        mega_mhc_moe(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            normalized, moe_workspace, payload_offset, scale_offset,
+        )
+
     round_completion = pl.array.create(1, pl.TASK_ID)
     round_completion[0] = reuse_ready
     row_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
-    physical_rows = pl.min(capacity, pl.min(pl.tensor.dim(normalized, 0), pl.tensor.dim(output, 0)))
+    physical_rows = pl.min(capacity, pl.min(ffn_rows, pl.tensor.dim(output, 0)))
     # All EP ranks participate in the same rounds, including empty slabs.
     for offset in pl.range(0, capacity, MOE_TOKENS):
         rows = pl.max(0, pl.min(MOE_TOKENS, physical_rows - offset))
@@ -562,7 +573,8 @@ def prefill_megamoe_slabs(
                 round_source, gate_weight, round_bias,
                 routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
                 shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-                round_output, moe_workspace, active, local_experts,
+                round_output, moe_workspace, active, offset,
+                capacity=capacity, local_experts=local_experts,
             )
             if full_slab:
                 round_completion[0] = ready
@@ -611,31 +623,33 @@ def l2_prefill_megamoe(
 ):
     correction_bias.bind_dynamic(0, BIAS_DYN)
     num_active = pl.read(num_tokens, [ep_rank])
-    mhc_rows = pl.tensor.dim(previous, 0)
-    normalized = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
-    mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
-    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
-    mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
-    mega_mhc(
-        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
-        hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-        normalized, mhc_payload, mhc_scales,
-    )
     if VALIDATE_SLABS:
         started = pl.system.task_dummy(deps=[])
         completed = prefill_megamoe_slabs(
-            normalized, gate_weight, correction_bias,
+            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            gate_weight, correction_bias,
             routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
             shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-            output, moe_workspace, num_active, started, capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS,
+            output, moe_workspace, num_active, started,
+            payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+            capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS, active_mhc_only=False,
         )
     else:
+        normalized = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
+        mega_mhc_moe(
+            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            normalized, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+        )
         prefill_megamoe(
             normalized, gate_weight, correction_bias,
             routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
             shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-            output, moe_workspace, num_active, N_LOCAL_EXPERTS,
+            output, moe_workspace, num_active, 0,
+            capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS,
         )
 
 

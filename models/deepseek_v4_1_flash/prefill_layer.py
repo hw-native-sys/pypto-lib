@@ -44,9 +44,9 @@ from prefill_c2a_full import build_c2a_specs
 from prefill_c2a_full import golden_c2a_prefill
 from prefill_moe import (
     N_LOCAL_EXPERTS, prefill_megamoe_slabs, build_tensor_specs as build_moe_specs, golden_lazy_prefill_moe,
-    MOE_WORKSPACE_BYTES,
 )
-from hc import golden_prefill_attention_hc, mega_mhc
+from mega_moe import workspace_layout
+from hc import golden_prefill_attention_hc
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 
 
@@ -68,6 +68,9 @@ MOE_INTER = M.moe_intermediate_size
 N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
 TOPK = M.num_experts_per_tok
 MX_GROUP = M.weight_block_size[0]
+MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
+    EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
+)
 
 
 @pl.jit(auto_scope=False)
@@ -105,23 +108,17 @@ def l2_prefill_layer_ffn(
 ):
     attn_output.bind_dynamic(0, LOCAL_T_DYN)
     active = pl.read(num_tokens, [0])
-    ffn_rows = pl.tensor.dim(attn_output, 0)
-    normalized = pl.create_tensor([ffn_rows, D], dtype=pl.BF16)
-    ffn_payload = pl.create_tensor([ffn_rows, D], dtype=pl.FP8E4M3FN)
-    ffn_scale_pitch = (ffn_rows + 3) // 4 * 4
-    ffn_scales = pl.create_tensor([D // 64, ffn_scale_pitch], dtype=pl.INT16)
-    mega_mhc(
+    started = pl.system.task_dummy(deps=[])
+    completed = prefill_megamoe_slabs(
         attn_output, attn_residual, attn_pre_mix, attn_post_mix, attn_residual_mix,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, w_ffn_norm,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-        normalized, ffn_payload, ffn_scales,
-    )
-    started = pl.system.task_dummy(deps=[])
-    completed = prefill_megamoe_slabs(
-        normalized, gate_weight, correction_bias,
+        gate_weight, correction_bias,
         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        output, moe_workspace, active, started, capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS,
+        output, moe_workspace, active, started,
+        payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+        capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS, active_mhc_only=False,
     )
 
 

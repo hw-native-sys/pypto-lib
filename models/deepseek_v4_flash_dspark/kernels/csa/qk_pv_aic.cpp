@@ -835,67 +835,67 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
       ori_kv_flat_inline276__ssa_v1_tensor->start_offset;
 
   // Unpack tensor: kv_transfer_inline366__ssa_v0
-  __gm__ Tensor *kv_transfer_inline366__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[6]);
+  __gm__ Tensor *kv_transfer_inline366__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[13]);
   __gm__ bfloat16_t *kv_transfer_inline366__ssa_v0 =
       reinterpret_cast<__gm__ bfloat16_t *>(kv_transfer_inline366__ssa_v0_tensor->buffer.addr) +
       kv_transfer_inline366__ssa_v0_tensor->start_offset;
 
   // Unpack tensor: score_transfer_inline367__ssa_v0
-  __gm__ Tensor *score_transfer_inline367__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[7]);
+  __gm__ Tensor *score_transfer_inline367__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[14]);
   __gm__ float *score_transfer_inline367__ssa_v0 =
       reinterpret_cast<__gm__ float *>(score_transfer_inline367__ssa_v0_tensor->buffer.addr) +
       score_transfer_inline367__ssa_v0_tensor->start_offset;
 
   // Unpack tensor: probability_transfer_inline368__ssa_v0
-  __gm__ Tensor *probability_transfer_inline368__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[8]);
+  __gm__ Tensor *probability_transfer_inline368__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[15]);
   __gm__ bfloat16_t *probability_transfer_inline368__ssa_v0 =
       reinterpret_cast<__gm__ bfloat16_t *>(probability_transfer_inline368__ssa_v0_tensor->buffer.addr) +
       probability_transfer_inline368__ssa_v0_tensor->start_offset;
 
   // Unpack tensor: pv_transfer_inline369__ssa_v0
-  __gm__ Tensor *pv_transfer_inline369__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[9]);
+  __gm__ Tensor *pv_transfer_inline369__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[16]);
   __gm__ float *pv_transfer_inline369__ssa_v0 =
       reinterpret_cast<__gm__ float *>(pv_transfer_inline369__ssa_v0_tensor->buffer.addr) +
       pv_transfer_inline369__ssa_v0_tensor->start_offset;
 
   // Unpack tensor: rope_swap_idx_inline332__ssa_v1
-  __gm__ Tensor *rope_swap_idx_inline332__ssa_v1_tensor = reinterpret_cast<__gm__ Tensor *>(args[10]);
+  __gm__ Tensor *rope_swap_idx_inline332__ssa_v1_tensor = reinterpret_cast<__gm__ Tensor *>(args[6]);
   __gm__ int32_t *rope_swap_idx_inline332__ssa_v1 =
       reinterpret_cast<__gm__ int32_t *>(rope_swap_idx_inline332__ssa_v1_tensor->buffer.addr) +
       rope_swap_idx_inline332__ssa_v1_tensor->start_offset;
 
   // Unpack tensor: attn_sink_col_inline358__ssa_v0
-  __gm__ Tensor *attn_sink_col_inline358__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[11]);
+  __gm__ Tensor *attn_sink_col_inline358__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[7]);
   __gm__ float *attn_sink_col_inline358__ssa_v0 =
       reinterpret_cast<__gm__ float *>(attn_sink_col_inline358__ssa_v0_tensor->buffer.addr) +
       attn_sink_col_inline358__ssa_v0_tensor->start_offset;
 
   // Unpack tensor: cmp_sparse_indices_inline278__ssa_v0
-  __gm__ Tensor *cmp_sparse_indices_inline278__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[12]);
+  __gm__ Tensor *cmp_sparse_indices_inline278__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[8]);
   __gm__ int32_t *cmp_sparse_indices_inline278__ssa_v0 =
       reinterpret_cast<__gm__ int32_t *>(cmp_sparse_indices_inline278__ssa_v0_tensor->buffer.addr) +
       cmp_sparse_indices_inline278__ssa_v0_tensor->start_offset;
 
   // Unpack tensor: cmp_kv_flat_inline356__ssa_v0
-  __gm__ Tensor *cmp_kv_flat_inline356__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[13]);
+  __gm__ Tensor *cmp_kv_flat_inline356__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor *>(args[9]);
   __gm__ bfloat16_t *cmp_kv_flat_inline356__ssa_v0 =
       reinterpret_cast<__gm__ bfloat16_t *>(cmp_kv_flat_inline356__ssa_v0_tensor->buffer.addr) +
       cmp_kv_flat_inline356__ssa_v0_tensor->start_offset;
 
   // Unpack tensor: sparse_bias_inline277__rv_v2
-  __gm__ Tensor *sparse_bias_inline277__rv_v2_tensor = reinterpret_cast<__gm__ Tensor *>(args[14]);
+  __gm__ Tensor *sparse_bias_inline277__rv_v2_tensor = reinterpret_cast<__gm__ Tensor *>(args[10]);
   __gm__ float *sparse_bias_inline277__rv_v2 =
       reinterpret_cast<__gm__ float *>(sparse_bias_inline277__rv_v2_tensor->buffer.addr) +
       sparse_bias_inline277__rv_v2_tensor->start_offset;
 
   // Unpack tensor: rope_cos_il_inline330__rv_v2
-  __gm__ Tensor *rope_cos_il_inline330__rv_v2_tensor = reinterpret_cast<__gm__ Tensor *>(args[15]);
+  __gm__ Tensor *rope_cos_il_inline330__rv_v2_tensor = reinterpret_cast<__gm__ Tensor *>(args[11]);
   __gm__ float *rope_cos_il_inline330__rv_v2 =
       reinterpret_cast<__gm__ float *>(rope_cos_il_inline330__rv_v2_tensor->buffer.addr) +
       rope_cos_il_inline330__rv_v2_tensor->start_offset;
 
   // Unpack tensor: rope_sin_signed_inline331__rv_v2
-  __gm__ Tensor *rope_sin_signed_inline331__rv_v2_tensor = reinterpret_cast<__gm__ Tensor *>(args[16]);
+  __gm__ Tensor *rope_sin_signed_inline331__rv_v2_tensor = reinterpret_cast<__gm__ Tensor *>(args[12]);
   __gm__ float *rope_sin_signed_inline331__rv_v2 =
       reinterpret_cast<__gm__ float *>(rope_sin_signed_inline331__rv_v2_tensor->buffer.addr) +
       rope_sin_signed_inline331__rv_v2_tensor->start_offset;

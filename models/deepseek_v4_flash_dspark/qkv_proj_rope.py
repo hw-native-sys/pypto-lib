@@ -1227,7 +1227,7 @@ def qkv_proj_rope_test(
     kv: pl.Out[pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16]],
     qr: pl.Out[pl.Tensor[[T_DYN, Q_LORA], pl.INT8]],
     qr_scale: pl.Out[pl.Tensor[[T_DYN, 1], pl.FP32]],
-):
+) -> None:
     x.bind_dynamic(0, T_DYN)
     rope_cos.bind_dynamic(0, T_DYN)
     rope_sin.bind_dynamic(0, T_DYN)
@@ -1254,7 +1254,6 @@ def qkv_proj_rope_test(
         qr_scale,
         late_dep,
     )
-    return q
 
 
 # Split-branch coverage geometry: q on a CP-local token slice, kv on the full run.
@@ -1280,7 +1279,7 @@ def q_kv_split_test(
     qr: pl.Out[pl.Tensor[[SPLIT_T_LOCAL, Q_LORA], pl.INT8]],
     qr_scale: pl.Out[pl.Tensor[[SPLIT_T_LOCAL, 1], pl.FP32]],
     kv: pl.Out[pl.Tensor[[SPLIT_T_FULL, HEAD_DIM], pl.BF16]],
-):
+) -> None:
     """Drive the q and kv branches at different token counts, as CP does."""
     q_cos_il = pl.create_tensor([SPLIT_T_LOCAL, ROPE_DIM], dtype=pl.FP32)
     q_sin_signed = pl.create_tensor([SPLIT_T_LOCAL, ROPE_DIM], dtype=pl.FP32)
@@ -1316,7 +1315,6 @@ def q_kv_split_test(
         kv,
         late_dep,
     )
-    return q
 
 
 def golden_q_kv_split(tensors):

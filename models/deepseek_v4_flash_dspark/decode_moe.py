@@ -21,7 +21,7 @@ from moe_common import (
     N_RANKS, N_ROUTES, NUM_REDUNDANT_EXPERTS, RECV_MAX, ROUTING_CHOICES, T, TOPK, VOCAB,
     _EP_CHOICES, _EP_DEFAULT, _EXPERTS_PER_RANK_DEFAULT, _build_tensor_specs, _golden_moe_single,
 )
-from eplb import make_moe_eplb
+from eplb import make_load_publisher, make_replica_lookup
 from expert_routed import (
     D_OUT_TILE_ACT, MID_D_ACT_TILE, MID_TILE, MM_GATE_INNER, MM_INTER_TILE,
     QUANT_ROW_TILE, RECV_TILE, TAIL_D_OUT_TILE_ACT, TAIL_TILE, TILES_PER_EXPERT,
@@ -34,6 +34,8 @@ from hc_pre import COMB_T_TILE, _hc_pre_impl, hc_pre
 
 # Dynamic shape variables.
 SCATTER_T_DYN = pl.dynamic("SCATTER_T_DYN")
+SCATTER_META_COLS = pl.dynamic("SCATTER_META_COLS")
+SCATTER_LOCAL_EXPERTS = pl.dynamic("SCATTER_LOCAL_EXPERTS")
 
 # recv_x/recv_aux laid out [expert, source, slot], flattened to
 # [N_LOCAL * RECV_MAX, D]. Lane (e, src, slot) flat row = e * RECV_MAX +
@@ -197,6 +199,35 @@ def _shared_prefix_16(
         sh[row : row + 8, :] = pl.full([8, D], dtype=pl.BF16, value=0.0)
 
 
+@pl.jit.incore
+def expert_tile_scatter(
+    recv_y: pl.Tensor[[SCATTER_T_DYN, D], pl.BF16],
+    recv_meta_local: pl.Tensor[[N_RANKS, SCATTER_META_COLS], pl.INT32],
+    recv_routes: pl.Tensor[[SCATTER_LOCAL_EXPERTS, RECV_MAX], pl.INT32],
+    routed_y_buf: pl.InOut[pld.DistributedTensor[[N_ROUTES, D], pl.BF16]],
+    local_e: pl.Scalar[pl.INDEX],
+    tile_row: pl.Scalar[pl.INDEX],
+    valid_rows: pl.Scalar[pl.INDEX],
+):
+    """Return one disjoint interval of compact rows to its source ranks."""
+    # Target and drafter share this callable in one decode graph. Their padded
+    # metadata row widths can differ when only the target has replica slots.
+    row_begin = tile_row + pl.tile.get_block_idx() * SCATTER_ROW_TILE
+    row_end = pl.min(row_begin + SCATTER_ROW_TILE, tile_row + valid_rows)
+    source_begin = pl.cast(0, pl.INDEX)
+    for src in pl.range(N_RANKS):
+        source_rows = pl.cast(pl.read(recv_meta_local, [src, local_e]), pl.INDEX)
+        source_end = source_begin + source_rows
+        for compact_row in pl.range(pl.max(row_begin, source_begin), pl.min(row_end, source_end)):
+            route = pl.cast(pl.read(recv_routes, [local_e, compact_row]), pl.INDEX)
+            pld.tensor.put(
+                dst=routed_y_buf, peer=src, src=recv_y,
+                dst_offsets=[route, 0], src_offsets=[compact_row - tile_row, 0], shape=[1, D],
+            )
+        source_begin = source_end
+    return routed_y_buf
+
+
 def make_moe(local_experts: int, *, enable_eplb: bool = False):
     """Specialize decode dispatch and expert storage without changing logical gate width."""
     if not 0 < local_experts <= N_EXPERTS_GLOBAL:
@@ -217,10 +248,9 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
     MID_AIC, MID_AIV = _expert_group_launch_counts(EXPERT_GROUP_TILE, MID_TILE, MID_D_TILE, MID_D_ACT_TILE)
     FULL_AIC, FULL_AIV = _expert_group_launch_counts(EXPERT_GROUP_TILE, RECV_TILE, D_OUT_TILE, D_OUT_TILE_ACT)
     TAIL_AIC, TAIL_AIV = _expert_group_launch_counts(EXPERT_GROUP_TILE, TAIL_TILE, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT)
-    route_eplb, export_eplb = make_moe_eplb(
-        enabled=enable_eplb, logical_experts=N_EXPERTS_GLOBAL, ranks=N_RANKS,
-        tokens=T, top_k=TOPK, local_slots=LOCAL_EXPERTS, bank_layers=EPLB_LAYERS,
-    )
+    lookup = make_replica_lookup(logical_experts=N_EXPERTS_GLOBAL, ranks=N_RANKS,
+                                 bank_layers=EPLB_LAYERS, single_replica=LOCAL_EXPERTS * N_RANKS == N_EXPERTS_GLOBAL)
+    publish_counts = make_load_publisher(local_slots=LOCAL_EXPERTS, bank_layers=EPLB_LAYERS)
 
     @pl.jit.inline
     def dispatch(
@@ -245,6 +275,12 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         data_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
         num_tokens: pl.Scalar[pl.INT32],
         my_rank: pl.Scalar[pl.INT32],
+        mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
+        replicas: pl.Tensor[[EPLB_BANK_ROWS], pl.INT32],
+        source_rows: pl.Tensor[[T], pl.INT32],
+        load: pl.Tensor[[EPLB_LAYERS, LOCAL_META_SLOTS], pl.INT32],
+        control: pl.Tensor[[2], pl.INT32],
+        layer_id: pl.Scalar[pl.INT32],
         # 1-based MoE call id; `arrived`/`data_arrived` are monotonic so waits use `>= moe_epoch`.
         moe_epoch: pl.Scalar[pl.INT32],
         output_tokens: pl.Scalar[pl.INT32],
@@ -276,13 +312,29 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     cursor[d * LOCAL_EXPERTS + e] = 0
             # Route ids ride one UB tile; a per-element pl.read is a GM access.
             indices_tile = pl.tile.load(indices, [0, 0], [T, IDX_PAD], valid_shape=[T, TOPK])
-            for t in pl.range(active_tokens):
-                for k in pl.range(TOPK):
-                    eid = pl.tile.read(indices_tile, [t, k])
-                    # An invalid token row keeps every route at -1; it neither
-                    # lands in a receive lane nor may index the cursor.
-                    if eid >= 0:
-                        cursor[eid] = cursor[eid] + 1
+            if enable_eplb:
+                epoch = pl.read(control, [0])
+                for t in pl.range(active_tokens):
+                    valid = pl.read(source_rows, [t]) >= 0
+                    for k in pl.range(TOPK):
+                        eid = pl.cast(-1, pl.INT32)
+                        if valid:
+                            logical = pl.tile.read(indices_tile, [t, k])
+                            eid = lookup(mapping, replicas, layer_id, logical, t + my_rank * T + k + epoch)
+                            cursor[eid] = cursor[eid] + 1
+                        pl.tile.write(indices_tile, [t, k], eid)
+                for t in pl.range(active_tokens, T):
+                    for k in pl.range(TOPK):
+                        pl.tile.write(indices_tile, [t, k], pl.cast(-1, pl.INT32))
+                pl.tile.store(indices_tile, [0, 0], indices)
+            else:
+                for t in pl.range(active_tokens):
+                    for k in pl.range(TOPK):
+                        eid = pl.tile.read(indices_tile, [t, k])
+                        # An invalid token row keeps every route at -1; it neither
+                        # lands in a receive lane nor may index the cursor.
+                        if eid >= 0:
+                            cursor[eid] = cursor[eid] + 1
 
             # One meta row per dst (all LOCAL_EXPERTS counts, zeros included), then bump the
             # per-source arrival counter. AtomicAdd on a monotonic window is
@@ -319,6 +371,8 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     pl.write(recv_meta_local, [src, e], count)
                     acc = acc + count
                 pl.write(recv_count_out, [e, 0], acc)
+            if enable_eplb:
+                publish_counts(recv_count_out, load, control, layer_id, 0)
 
         # Each source contributes PUSH_GROUPS credits to every peer in every epoch.
         # Short decode batches can cover four expert lanes per block after their puts.
@@ -486,33 +540,6 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         return gather_done
 
 
-    @pl.jit.incore
-    def expert_tile_scatter(
-        recv_y: pl.Tensor[[SCATTER_T_DYN, D], pl.BF16],
-        recv_meta_local: pl.Tensor[[N_RANKS, LOCAL_META_SLOTS], pl.INT32],
-        recv_routes: pl.Tensor[[LOCAL_EXPERTS, RECV_MAX], pl.INT32],
-        routed_y_buf: pl.InOut[pld.DistributedTensor[[N_ROUTES, D], pl.BF16]],
-        local_e: pl.Scalar[pl.INDEX],
-        tile_row: pl.Scalar[pl.INDEX],
-        valid_rows: pl.Scalar[pl.INDEX],
-    ):
-        """Return one disjoint interval of compact rows to its source ranks."""
-        row_begin = tile_row + pl.tile.get_block_idx() * SCATTER_ROW_TILE
-        row_end = pl.min(row_begin + SCATTER_ROW_TILE, tile_row + valid_rows)
-        source_begin = pl.cast(0, pl.INDEX)
-        for src in pl.range(N_RANKS):
-            source_rows = pl.cast(pl.read(recv_meta_local, [src, local_e]), pl.INDEX)
-            source_end = source_begin + source_rows
-            for compact_row in pl.range(pl.max(row_begin, source_begin), pl.min(row_end, source_end)):
-                route = pl.cast(pl.read(recv_routes, [local_e, compact_row]), pl.INDEX)
-                pld.tensor.put(
-                    dst=routed_y_buf, peer=src, src=recv_y,
-                    dst_offsets=[route, 0], src_offsets=[compact_row - tile_row, 0], shape=[1, D],
-                )
-            source_begin = source_end
-        return routed_y_buf
-
-
     @pl.jit.inline(auto_scope=False)
     def scatter_expert_tile(
         recv_y: pl.Tensor,
@@ -570,7 +597,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         eplb_mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
         eplb_replicas: pl.Tensor[[EPLB_BANK_ROWS], pl.INT32],
         eplb_source_rows: pl.Tensor[[T], pl.INT32],
-        eplb_load: pl.Tensor[[EPLB_LAYERS, META_SLOTS], pl.INT32],
+        eplb_load: pl.Tensor[[EPLB_LAYERS, LOCAL_META_SLOTS], pl.INT32],
         eplb_control: pl.Tensor[[2], pl.INT32],
         layer_id: pl.Scalar[pl.INT32],
         num_tokens: pl.Scalar[pl.INT32],
@@ -587,11 +614,6 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
             x_mixed, norm_w, gate_w, gate_bias,
             layer_id, num_tokens, tid2eid, input_ids,
             x_norm_i8, x_norm_scale, indices, weights,
-        )
-
-        physical_indices = route_eplb(
-            indices, eplb_mapping, eplb_replicas, eplb_source_rows, eplb_control,
-            layer_id, num_tokens, my_rank,
         )
 
         shared_out = pl.create_tensor([T, D], dtype=pl.BF16)
@@ -616,13 +638,14 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         recv_meta_local = pl.create_tensor([N_RANKS, LOCAL_META_SLOTS], dtype=pl.INT32, manual_dep=True)
         gather_ready = pl.array.create(LOCAL_EXPERTS * TILES_PER_EXPERT, pl.TASK_ID)
         dispatch_done = dispatch(
-            physical_indices, x_norm_i8, x_norm_scale, weights,
+            indices, x_norm_i8, x_norm_scale, weights,
             recv_x_out, recv_scale_out, recv_w_out, recv_r_route_out, recv_count_out, recv_meta_local,
             gather_ready,
             recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived,
-            num_tokens, my_rank, moe_epoch, output_tokens,
+            num_tokens, my_rank,
+            eplb_mapping, eplb_replicas, eplb_source_rows, eplb_load, eplb_control, layer_id,
+            moe_epoch, output_tokens,
         )
-        export_eplb(recv_count_out, eplb_load, eplb_control, layer_id, 0, dispatch_done)
 
         aic_count = pl.system.available_cluster_count()
         aiv_count = pl.system.available_aiv_count()
@@ -766,7 +789,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
 
         completion_tid = combine(
             shared_out, ffn_out,
-            routed_y_buf, physical_indices, combine_arrived, scatter_done,
+            routed_y_buf, indices, combine_arrived, scatter_done,
             num_tokens, my_rank, moe_epoch,
         )
         return completion_tid
@@ -810,7 +833,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         eplb_mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
         eplb_replicas: pl.Tensor[[EPLB_BANK_ROWS], pl.INT32],
         eplb_source_rows: pl.Tensor[[T], pl.INT32],
-        eplb_load: pl.Tensor[[EPLB_LAYERS, META_SLOTS], pl.INT32],
+        eplb_load: pl.Tensor[[EPLB_LAYERS, LOCAL_META_SLOTS], pl.INT32],
         eplb_control: pl.Tensor[[2], pl.INT32],
         # scalars last: runtime TaskArgs forbids a tensor arg after a scalar arg.
         layer_id: pl.Scalar[pl.INT32],
@@ -890,15 +913,12 @@ def moe_test(
     shared_w3_scale: pl.Tensor[[MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
     shared_w2_scale: pl.Tensor[[D], pl.FP32],
-    # final output
-    x_next: pl.InOut[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     # EPLB placement: per-rank placement table, replica counts, load history,
     # and [route epoch, publish-enable] control.
     eplb_mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
     eplb_replicas: pl.Tensor[[EPLB_BANK_ROWS], pl.INT32],
     eplb_load: pl.Tensor[[EPLB_LAYERS, META_SLOTS], pl.INT32],
     eplb_control: pl.Tensor[[2], pl.INT32],
-    retired_signals: pl.InOut[pl.Tensor[[3, N_RANKS], pl.INT32]],
     # windows
     recv_meta: pld.DistributedTensor[[N_RANKS, META_SLOTS], pl.INT32],
     recv_x: pld.DistributedTensor[[N_LOCAL * RECV_MAX, D], pl.INT8],
@@ -908,6 +928,9 @@ def moe_test(
     data_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    # final output
+    x_next: pl.InOut[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    retired_signals: pl.InOut[pl.Tensor[[3, N_RANKS], pl.INT32]],
     # scalars last: runtime TaskArgs forbids a tensor arg after a scalar arg.
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
@@ -980,16 +1003,16 @@ def l3_moe(
     shared_w3_scale: pl.Tensor[[N_RANKS, MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[N_RANKS, D, MOE_INTER], pl.INT8],
     shared_w2_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
-    x_next: pl.InOut[pl.Tensor[[MOE_ROUNDS, N_RANKS, T, HC_MULT, D], pl.FP32]],
     eplb_mapping: pl.Tensor[[N_RANKS, EPLB_BANK_ROWS, N_RANKS], pl.INT32],
     eplb_replicas: pl.Tensor[[N_RANKS, EPLB_BANK_ROWS], pl.INT32],
-    eplb_load: pl.InOut[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
     eplb_control: pl.Tensor[[N_RANKS, 2], pl.INT32],
+    x_next: pl.InOut[pl.Tensor[[MOE_ROUNDS, N_RANKS, T, HC_MULT, D], pl.FP32]],
+    eplb_load: pl.InOut[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
     retired_signals: pl.InOut[pl.Tensor[[N_RANKS, 3, N_RANKS], pl.INT32]],
     layer_id: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     output_tokens: pl.Scalar[pl.INT32],
-):
+) -> None:
     recv_meta_buf = pld.alloc_window_buffer([N_RANKS, META_SLOTS], dtype=pl.INT32)
     recv_x_buf = pld.alloc_window_buffer([N_LOCAL * RECV_MAX, D], dtype=pl.INT8)
     recv_aux_buf = pld.alloc_window_buffer([N_LOCAL * RECV_MAX, AUX_PAD], dtype=pl.FP32)
@@ -1018,11 +1041,11 @@ def l3_moe(
                 routed_w2[r], routed_w2_scale[r],
                 shared_w1[r], shared_w1_scale[r], shared_w3[r], shared_w3_scale[r],
                 shared_w2[r], shared_w2_scale[r],
-                x_next[round_id, r],
                 eplb_mapping[r], eplb_replicas[r], eplb_load[r], eplb_control[r],
-                retired_signals[r],
                 recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived,
                 routed_y_buf, combine_arrived,
+                x_next[round_id, r],
+                retired_signals[r],
                 layer_id, num_tokens, output_tokens, r, moe_epoch, finalize_moe,
                 device=r,
             )
@@ -1038,11 +1061,11 @@ def golden_moe_rounds(tensors):
     if CHECK_MOE_RETIREMENT:
         tensors["retired_signals"].zero_()
 
-def build_rounds_tensor_specs(layer_id=0, num_tokens=T, routing="uniform", output_tokens=-1):
+def build_rounds_tensor_specs(layer_id=0, num_tokens=T, routing="uniform", output_tokens=-1, *, record_eplb=True):
     import torch
     from golden import ScalarSpec, TensorSpec
 
-    specs = _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds=MOE_ROUNDS)
+    specs = _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds=MOE_ROUNDS, record_eplb=record_eplb)
     specs.insert(-2, TensorSpec("retired_signals", [N_RANKS, 3, N_RANKS], torch.int32, init_value=-1, resident="stacked"))
     specs.append(ScalarSpec("output_tokens", torch.int32, output_tokens))
     return specs
@@ -1080,6 +1103,8 @@ if __name__ == "__main__":
                         help="HC output rows; defaults to -1 to keep the full capacity")
     parser.add_argument("--enable-eplb", action="store_true", default=False,
                         help="route through the placement table and publish per-slot loads")
+    parser.add_argument("--skip-eplb-record", action="store_true",
+                        help="exercise the unsampled path with a prefilled statistics buffer")
     parser.add_argument("--num-redundant-experts", type=int, default=NUM_REDUNDANT_EXPERTS,
                         help="physical slots beyond the logical expert count (must divide by EP)")
     parser.add_argument("--weight-bank-size", type=int, default=EPLB_LAYERS,
@@ -1129,6 +1154,7 @@ if __name__ == "__main__":
                 num_tokens=num_tokens,
                 output_tokens=output_tokens,
                 routing=args.routing,
+                record_eplb=not args.skip_eplb_record,
             ),
             golden_fn=golden_moe_rounds,
             golden_data=args.golden_data,
