@@ -733,8 +733,9 @@ def dispatch_decode_pair(
     peers: pl.constexpr,
     experts: pl.constexpr,
     slab_rows: pl.constexpr,
+    top_k: pl.constexpr = TOPK,
 ):
-    rows_per_rank = slab_rows * TOPK
+    rows_per_rank = slab_rows * top_k
     ids = pl.create_tensor([1, experts], dtype=pl.INT32)
     aux = pl.create_tensor([2, AUX_WIDTH], dtype=pl.FP32)
     masks = pl.create_tensor([1, PEER_MASK_WIDTH], dtype=pl.INT32)
@@ -744,7 +745,7 @@ def dispatch_decode_pair(
         ids_tile = pl.tile.full([1, experts], dtype=pl.INT32, value=-1)
         for token in pl.range(2):
             aux_tile = pl.tile.full([1, AUX_WIDTH], dtype=pl.FP32, value=0.0)
-            for choice in pl.range(TOPK):
+            for choice in pl.range(top_k):
                 eid = pl.read(indices, [token, choice])
                 dst = eid // experts
                 mask = pl.tile.read(masks_tile, [0, dst])
@@ -752,9 +753,9 @@ def dispatch_decode_pair(
                     pl.tile.write(masks_tile, [0, dst], pl.const(1, pl.INT32))
                 elif mask < 2:
                     pl.tile.write(masks_tile, [0, dst], pl.cast(mask + 2, pl.INT32))
-                pl.tile.write(ids_tile, [0, token * TOPK + choice], eid)
+                pl.tile.write(ids_tile, [0, token * top_k + choice], eid)
                 pl.tile.write(aux_tile, [0, choice], pl.read(weights, [token, choice]))
-            pl.tile.write(aux_tile, [0, TOPK], pl.read(scales, [0, token]))
+            pl.tile.write(aux_tile, [0, top_k], pl.read(scales, [0, token]))
             pl.store(aux_tile, [token, 0], aux)
         pl.store(masks_tile, [0, 0], masks)
         pl.store(ids_tile, [0, 0], ids)
@@ -793,7 +794,7 @@ def dispatch_decode_pair(
         # Gate produces unique expert IDs within each token. An expert can
         # therefore receive at most one route per token across all sources.
         for src in pl.range(peers):
-            for slot in pl.range(2 * TOPK):
+            for slot in pl.range(2 * top_k):
                 eid = pl.read(recv_meta, [src, slot])
                 if eid // experts == rank:
                     expert = eid % experts
@@ -830,11 +831,11 @@ def dispatch_decode_pair(
                     addr = pl.read(plan, [expert, row])
                     src = addr // rows_per_rank
                     slot = addr % rows_per_rank
-                    offset = src * rows_per_rank + slot // TOPK
+                    offset = src * rows_per_rank + slot // top_k
                     hidden = pl.load(recv_x, [offset, 0], [1, D])
                     x_out = pl.store(hidden, [start + row, 0], x_out)
-                    pl.tile.write(scale_tile, [0, row - first], pl.read(recv_aux, [offset, TOPK]))
-                    pl.tile.write(weight_tile, [0, row - first], pl.read(recv_aux, [offset, slot % TOPK]))
+                    pl.tile.write(scale_tile, [0, row - first], pl.read(recv_aux, [offset, top_k]))
+                    pl.tile.write(weight_tile, [0, row - first], pl.read(recv_aux, [offset, slot % top_k]))
                     pl.tile.write(route_tile, [0, row - first], addr)
                 pl.store(scale_tile, [0, start + first], scale_out)
                 pl.store(weight_tile, [0, start + first], weight_out)
@@ -871,17 +872,15 @@ def _return_paired_experts(
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
 ):
-    if local_experts != N_LOCAL_EXPERTS or top_k != TOPK:
-        return reuse_deps[0]
     ready, compact = dispatch_decode_pair(
         indices, payload, scales, weights, recv_scale, recv_weight, recv_route, recv_count,
         recv_meta, recv_x, recv_weights, data_arrived,
-        ep_rank, moe_epoch, reuse_deps, EP_SIZE, N_LOCAL_EXPERTS, slab_rows,
+        ep_rank, moe_epoch, reuse_deps, EP_SIZE, local_experts, slab_rows, top_k=top_k,
     )
     return grouped_decode_experts(
         compact, recv_scale_column, recv_weight, recv_count,
         routed_w1, routed_s1, routed_w3, routed_s3, routed_w2, routed_s2,
-        recv_route, routed_output, ready, slab_rows * TOPK,
+        recv_route, routed_output, ready, slab_rows * top_k, local_experts=local_experts,
     )
 
 
@@ -1096,7 +1095,8 @@ def moe_sublayer(
         round_tids = pl.array.create(1, pl.TASK_ID)
         # The next Decode dispatch waits for all current window readers.
         if ((TP_SIZE == 1 or (PACKED_ROUTED_WEIGHTS and TP_SIZE == 4 and all_two_rows != 0))
-                and not prefill and source_mask == (1 << EP_SIZE) - 1 and moe_epoch < DECODE_MOE_LAYERS):
+                and not prefill and local_experts == N_LOCAL_EXPERTS and top_k == TOPK
+                and source_mask == (1 << EP_SIZE) - 1 and moe_epoch < DECODE_MOE_LAYERS):
             round_tids[0] = output_ready
         else:
             # Complete all peer readers before reusing the windows.

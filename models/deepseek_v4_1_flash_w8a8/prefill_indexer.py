@@ -1301,6 +1301,12 @@ def _prefill_index_scores(
     """Score contiguous paged MX index keys."""
     groups = pl.cast((num_tokens + query_tile - 1) // query_tile, pl.INDEX)
     width = pl.tensor.dim(output, 1)
+    score_width = width
+    if ordered_keys:
+        key_limit = pl.tensor.dim(decoded_keys, 0)
+        if packed_pages:
+            key_limit = key_limit // pl.tensor.dim(block_table, 0)
+        score_width = pl.min(width, key_limit)
     table_width = pl.tensor.dim(block_table, 1)
     cache_pages = pl.tensor.dim(decoded_keys, 0) // 128
     if ordered_keys:
@@ -1316,7 +1322,7 @@ def _prefill_index_scores(
             floor = pl.reinterpret_view(floor_bits, pl.FP32)
             for token in pl.range(worker, num_tokens, clear_workers):
                 group = token // query_tile
-                panels = _index_score_panels(lengths, group, width, num_tokens, key_begin, query_tile, tile_n, skip_short)
+                panels = _index_score_panels(lengths, group, score_width, num_tokens, key_begin, query_tile, tile_n, skip_short)
                 for begin in pl.range(panels * tile_n, width, 128):
                     pl.store(pl.set_validshape(floor, 1, pl.min(128, width - begin)), [token, begin], output)
         clear_deps[0] = clear_tid
@@ -1325,7 +1331,7 @@ def _prefill_index_scores(
     query_bf16 = pl.reshape(query, [query_rows, INDEX_DIM])
     requests = pl.tensor.dim(block_table, 0)
     lane_cols = tile_n // 2
-    score_workers = pl.max(1, pl.min(pl.min(groups * ((width + tile_n - 1) // tile_n), INDEX_SCORE_WORKERS), pl.system.available_cluster_count()))
+    score_workers = pl.max(1, pl.min(pl.min(groups * ((score_width + tile_n - 1) // tile_n), INDEX_SCORE_WORKERS), pl.system.available_cluster_count()))
     with pl.spmd(score_workers, name_hint="prefill_index_mx_scores", deps=[clear_deps[0]],
                  optimizations=[pl.cross_core_slot(slot_num=2, local_slot_num=1)]) as score_tid:
         worker = pl.tile.get_block_idx()
@@ -1338,7 +1344,7 @@ def _prefill_index_scores(
             invalid_bits = pl.tile.full([1, tile_n // 2], dtype=pl.INT32, value=-8388608)
             invalid = pl.reinterpret_view(invalid_bits, pl.FP32)
         for group in pl.range(first_group, groups, score_workers):
-            panels = _index_score_panels(lengths, group, width, num_tokens, key_begin, query_tile, tile_n, skip_short)
+            panels = _index_score_panels(lengths, group, score_width, num_tokens, key_begin, query_tile, tile_n, skip_short)
             if panel_lane < panels:
                 token = group * query_tile
                 request = pl.cast(0, pl.INT32)
@@ -1405,7 +1411,7 @@ def _prefill_index_scores(
                             weighted = pl.cast(pl.cast(weighted, pl.BF16, mode="rint"), pl.FP32)
                             for row in pl.unroll(head_rows // INDEX_H):
                                 row_token = token + part * (head_rows // INDEX_H) + row
-                                if row_token < num_tokens and lane_offset < width:
+                                if row_token < num_tokens and lane_offset < score_width:
                                     heads = pl.tile.slice(weighted, [INDEX_H, tile_n // 2], [row * INDEX_H, 0])
                                     sum_tmp = pl.create_tile([INDEX_H, tile_n // 2], dtype=pl.FP32)
                                     sums = pl.cast(pl.col_sum(heads, tmp_tile=sum_tmp), pl.BF16, mode="rint")
@@ -1442,7 +1448,7 @@ def _prefill_index_scores(
                                                 pl.tile.write(peaks, [0, blocks - 1], 1e30)
                                             pl.store(pl.set_validshape(peaks, 1, blocks),
                                                      [row_token, lane_offset // CANDIDATE_BLOCK_SIZE], auxiliary)
-                                    cols = pl.min(lane_cols, width - lane_offset)
+                                    cols = pl.min(lane_cols, score_width - lane_offset)
                                     pl.store(pl.set_validshape(masked, 1, cols), [row_token, lane_offset], output)
     return score_tid
 
@@ -1517,9 +1523,12 @@ def _score_dense_band(
     """Keep query and diagonal weights in L0 while streaming ordered key panels."""
     groups = (count + 3) // 4
     width = pl.tensor.dim(scores, 1)
+    score_width = width
+    if not pool_keys and not packed:
+        score_width = pl.min(width, pl.tensor.dim(keys, 0))
     query_heads = pl.tensor.dim(query, 0) * INDEX_H
     flat = pl.reshape(query, [query_heads, INDEX_DIM])
-    workers = pl.min(pl.min(groups * ((width + 255) // 256), INDEX_SCORE_WORKERS), pl.system.available_cluster_count())
+    workers = pl.min(pl.min(groups * ((score_width + 255) // 256), INDEX_SCORE_WORKERS), pl.system.available_cluster_count())
     entry = pl.array.create(1, pl.TASK_ID)
     entry[0] = ready
     with pl.spmd(workers, name_hint="prefill_index_cube_scores", deps=[entry[0]]) as calculated:
@@ -1533,7 +1542,7 @@ def _score_dense_band(
             if pool_keys:
                 panels = width // 256
             else:
-                panels = _index_score_panels(lengths, group, width, count, key_begin, 4, 256, skip_short)
+                panels = _index_score_panels(lengths, group, score_width, count, key_begin, 4, 256, skip_short)
             if stripe < panels:
                 token = group * 4
                 key_base = pl.cast(0, pl.INDEX)
@@ -4514,7 +4523,7 @@ def l2_prefill_indexer_validation(
     _stream_ordered_index(
         query, raw_weights, cache, cache_scale, stream_keys, table, request_ids, lengths,
         stream_pool_ids, stream_pool_counts, stream_c1a,
-        num_tokens, stream_width, stream_width, pl.tensor.dim(cache, 0), 0, stream_decoded_rows,
+        num_tokens, stream_width, stream_width, pl.tensor.dim(cache, 0), 0, stream_width,
         stream_decoded, prepared, prepared, c2a=False, dense_scores=False, score_type=pl.FP32,
     )
     return query, weights, scores, c1a, c2a, pool_ids, pool_counts, pool_scores, pool_topk, stream_c1a
