@@ -54,94 +54,99 @@ def _gdn_solve_tril(
     t_out.bind_dynamic(0, T_DYN)
     t_dim = pl.tensor.dim(a_in, 0)
     chunks = t_dim // CHUNK_TILE
+    workers = pl.min(chunks, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
     a_flat = pl.reshape(a_in, [t_dim, A_WIDTH])
     t_flat = pl.reshape(t_out, [t_dim, A_WIDTH])
     inverse = pl.create_tensor([t_dim, A_WIDTH], dtype=pl.FP16)
 
-    for c0 in pl.spmd(chunks, name_hint="solve_diag"):
-        t0 = c0 * CHUNK_TILE
+    for worker in pl.spmd(workers, name_hint="solve_diag"):
         neg_eye = pl.tile.load(neg_eye_block, [0, 0], [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat)
         neg_left = pl.tile.move(neg_eye, pl.Mem.Left)
         neg_right = pl.tile.move(neg_eye, pl.Mem.Right)
-        for hh in pl.range(H):
-            col = hh * CHUNK_TILE
-            for b0 in pl.range(0, CHUNK_TILE, BLOCK_TILE):
-                row0 = t0 + b0
-                col0 = col + b0
-                block = pl.tile.load(a_flat, [row0, col0], [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat)
-                block_left = pl.tile.move(block, pl.Mem.Left)
-                block_right = pl.tile.move(block, pl.Mem.Right)
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for chunk in pl.range(worker, chunks, stride):
+            t0 = chunk * CHUNK_TILE
+            for hh in pl.range(H):
+                col = hh * CHUNK_TILE
+                for b0 in pl.range(0, CHUNK_TILE, BLOCK_TILE):
+                    row0 = t0 + b0
+                    col0 = col + b0
+                    block = pl.tile.load(a_flat, [row0, col0], [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat)
+                    block_left = pl.tile.move(block, pl.Mem.Left)
+                    block_right = pl.tile.move(block, pl.Mem.Right)
 
-                # Seed X = I - A_diag with (-I) @ (-I) + (-I) @ A_diag.
-                x = pl.tile.matmul(neg_left, neg_right)
-                x = pl.tile.matmul_acc(x, neg_left, block_right)
-                y = pl.tile.matmul(block_left, block_right)
-                for _ in pl.unroll(ND_IN - 1):
+                    # Seed X = I - A_diag with (-I) @ (-I) + (-I) @ A_diag.
+                    x = pl.tile.matmul(neg_left, neg_right)
+                    x = pl.tile.matmul_acc(x, neg_left, block_right)
+                    y = pl.tile.matmul(block_left, block_right)
+                    for _ in pl.unroll(ND_IN - 1):
+                        x_mat = pl.tile.extract(x, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
+                        x_left = pl.tile.move(x_mat, pl.Mem.Left)
+                        y_mat = pl.tile.extract(y, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
+                        y_right = pl.tile.move(y_mat, pl.Mem.Right)
+                        x = pl.tile.matmul_acc(x, x_left, y_right)
+                        y_left = pl.tile.move(y_mat, pl.Mem.Left)
+                        y = pl.tile.matmul(y_left, y_right)
                     x_mat = pl.tile.extract(x, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
                     x_left = pl.tile.move(x_mat, pl.Mem.Left)
                     y_mat = pl.tile.extract(y, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
                     y_right = pl.tile.move(y_mat, pl.Mem.Right)
                     x = pl.tile.matmul_acc(x, x_left, y_right)
-                    y_left = pl.tile.move(y_mat, pl.Mem.Left)
-                    y = pl.tile.matmul(y_left, y_right)
-                x_mat = pl.tile.extract(x, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
-                x_left = pl.tile.move(x_mat, pl.Mem.Left)
-                y_mat = pl.tile.extract(y, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
-                y_right = pl.tile.move(y_mat, pl.Mem.Right)
-                x = pl.tile.matmul_acc(x, x_left, y_right)
 
-                # Refine the inverse with X @ (2I - (I + A_diag) @ X).
-                x_mat = pl.tile.extract(x, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
-                x_left = pl.tile.move(x_mat, pl.Mem.Left)
-                x_right = pl.tile.move(x_mat, pl.Mem.Right)
-                neg_block = pl.tile.matmul(neg_left, block_right)
-                neg_mat = pl.tile.assemble(block, neg_block, [0, 0])
-                neg_block_left = pl.tile.move(neg_mat, pl.Mem.Left)
-                residual = pl.tile.matmul(neg_left, neg_right)
-                residual = pl.tile.matmul_acc(residual, neg_left, neg_right)
-                residual = pl.tile.matmul_acc(residual, neg_left, x_right)
-                residual = pl.tile.matmul_acc(residual, neg_block_left, x_right)
-                residual_mat = pl.tile.assemble(neg_mat, residual, [0, 0])
-                residual_right = pl.tile.move(residual_mat, pl.Mem.Right)
-                x = pl.tile.matmul(x_left, residual_right)
-                pl.tile.store(x, [row0, col0], inverse)
-                pl.tile.store(x, [row0, col0], t_flat)
+                    # Refine the inverse with X @ (2I - (I + A_diag) @ X).
+                    x_mat = pl.tile.extract(x, 0, 0, [BLOCK_TILE, BLOCK_TILE], target_memory=pl.Mem.Mat, dtype=pl.FP16)
+                    x_left = pl.tile.move(x_mat, pl.Mem.Left)
+                    x_right = pl.tile.move(x_mat, pl.Mem.Right)
+                    neg_block = pl.tile.matmul(neg_left, block_right)
+                    neg_mat = pl.tile.assemble(block, neg_block, [0, 0])
+                    neg_block_left = pl.tile.move(neg_mat, pl.Mem.Left)
+                    residual = pl.tile.matmul(neg_left, neg_right)
+                    residual = pl.tile.matmul_acc(residual, neg_left, neg_right)
+                    residual = pl.tile.matmul_acc(residual, neg_left, x_right)
+                    residual = pl.tile.matmul_acc(residual, neg_block_left, x_right)
+                    residual_mat = pl.tile.assemble(neg_mat, residual, [0, 0])
+                    residual_right = pl.tile.move(residual_mat, pl.Mem.Right)
+                    x = pl.tile.matmul(x_left, residual_right)
+                    pl.tile.store(x, [row0, col0], inverse)
+                    pl.tile.store(x, [row0, col0], t_flat)
 
     # The lower-left quadrant of each pair is inv_bottom @ (-A21) @ inv_top.
     for level in pl.unroll(MERGE_LEVELS):
         merge_tile = BLOCK_TILE << level
-        for c0 in pl.spmd(chunks, name_hint="solve_merge"):
-            t0 = c0 * CHUNK_TILE
+        for worker in pl.spmd(workers, name_hint="solve_merge"):
             merge_neg_eye = pl.tile.load(neg_eye_block, [0, 0], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
             merge_neg_left = pl.tile.move(merge_neg_eye, pl.Mem.Left)
             zero = pl.tile.load(neg_eye_block, [0, merge_tile], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
             zero_right = pl.tile.move(zero, pl.Mem.Right)
             upper = pl.tile.matmul(merge_neg_left, zero_right)
-            for hh in pl.range(H):
-                col = hh * CHUNK_TILE
-                for b0 in pl.range(0, CHUNK_TILE, 2 * merge_tile):
-                    row0 = t0 + b0
-                    col0 = col + b0
-                    row1 = row0 + merge_tile
-                    col1 = col0 + merge_tile
-                    off_diag = pl.tile.load(a_flat, [row1, col0], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
-                    off_right = pl.tile.move(off_diag, pl.Mem.Right)
-                    neg_off = pl.tile.matmul(merge_neg_left, off_right)
-                    neg_off_mat = pl.tile.assemble(off_diag, neg_off, [0, 0])
-                    neg_off_right = pl.tile.move(neg_off_mat, pl.Mem.Right)
-                    bottom = pl.tile.load(inverse, [row1, col1], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
-                    bottom_left = pl.tile.move(bottom, pl.Mem.Left)
-                    product = pl.tile.matmul(bottom_left, neg_off_right)
-                    product_mat = pl.tile.assemble(neg_off_mat, product, [0, 0])
-                    product_left = pl.tile.move(product_mat, pl.Mem.Left)
-                    top = pl.tile.load(inverse, [row0, col0], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
-                    top_right = pl.tile.move(top, pl.Mem.Right)
-                    lower = pl.tile.matmul(product_left, top_right)
-                    if level < MERGE_LEVELS - 1:
-                        pl.tile.store(upper, [row0, col1], inverse)
-                        pl.tile.store(lower, [row1, col0], inverse)
-                    pl.tile.store(upper, [row0, col1], t_flat)
-                    pl.tile.store(lower, [row1, col0], t_flat)
+            stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for chunk in pl.range(worker, chunks, stride):
+                t0 = chunk * CHUNK_TILE
+                for hh in pl.range(H):
+                    col = hh * CHUNK_TILE
+                    for b0 in pl.range(0, CHUNK_TILE, 2 * merge_tile):
+                        row0 = t0 + b0
+                        col0 = col + b0
+                        row1 = row0 + merge_tile
+                        col1 = col0 + merge_tile
+                        off_diag = pl.tile.load(a_flat, [row1, col0], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
+                        off_right = pl.tile.move(off_diag, pl.Mem.Right)
+                        neg_off = pl.tile.matmul(merge_neg_left, off_right)
+                        neg_off_mat = pl.tile.assemble(off_diag, neg_off, [0, 0])
+                        neg_off_right = pl.tile.move(neg_off_mat, pl.Mem.Right)
+                        bottom = pl.tile.load(inverse, [row1, col1], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
+                        bottom_left = pl.tile.move(bottom, pl.Mem.Left)
+                        product = pl.tile.matmul(bottom_left, neg_off_right)
+                        product_mat = pl.tile.assemble(neg_off_mat, product, [0, 0])
+                        product_left = pl.tile.move(product_mat, pl.Mem.Left)
+                        top = pl.tile.load(inverse, [row0, col0], [merge_tile, merge_tile], target_memory=pl.Mem.Mat)
+                        top_right = pl.tile.move(top, pl.Mem.Right)
+                        lower = pl.tile.matmul(product_left, top_right)
+                        if level < MERGE_LEVELS - 1:
+                            pl.tile.store(upper, [row0, col1], inverse)
+                            pl.tile.store(lower, [row1, col0], inverse)
+                        pl.tile.store(upper, [row0, col1], t_flat)
+                        pl.tile.store(lower, [row1, col0], t_flat)
     return t_out
 
 

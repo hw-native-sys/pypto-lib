@@ -108,9 +108,9 @@ internal. The caller supplies q, k, v, the gate, beta, and each request's
 recurrent state row. The layer returns its output and updates the recurrent
 state in place. The layer output and state are scored against the reference.
 
-The standalone and composed paths use the same operators. Both publish the
-triangular inverse as FP16, which is the dtype consumed by `wy_fast`;
-intermediate inversion arithmetic remains FP32.
+The standalone and composed paths use the same operators. The solver
+accumulates matrix products in FP32 and stores diagonal inverses and merge
+intermediates in FP16. The final inverse is also FP16, the dtype `wy_fast` consumes.
 
 `gdn_layer.py` is the delta rule alone. The surrounding block is
 [gdn_block.py](../../../models/qwen3_8_27b/gdn_block.py), below.
