@@ -72,6 +72,7 @@ def dspark_attn(
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
         window_slots, window_cache, tokens, q,
+        query_width=LOCAL_H * HEAD_DIM,
     )
     attn_payload, attn_scales = decode_mla(
         q, window_indices, window_cache, window_indices, window_cache,
