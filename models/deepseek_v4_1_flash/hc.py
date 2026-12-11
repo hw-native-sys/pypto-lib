@@ -1946,13 +1946,8 @@ def mega_mhc_moe(
     payload_offset: pl.constexpr, scale_offset: pl.constexpr,
 ):
     """Write row-major MXFP8 directly into the symmetric MegaMoE input window."""
-    rows = pl.tensor.dim(previous, 0)
-    # Give the inline kernel the logical byte extent of each workspace slice.
-    payload_bytes = moe_workspace[payload_offset:payload_offset + rows * D]
-    payload_bytes = pl.reshape(payload_bytes, [rows * D])
-    scale_bytes = moe_workspace[scale_offset:scale_offset + rows * HC_MX_SCALE_GROUPS]
-    scale_bytes = pl.reshape(scale_bytes, [rows * HC_MX_SCALE_GROUPS])
-    # Decode-only workspaces compile out the long-prefill schedule.
+    payload_bytes = moe_workspace[payload_offset:]
+    scale_bytes = moe_workspace[scale_offset:]
     _mega_mhc_impl(
         previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload_bytes, scale_bytes, True,
