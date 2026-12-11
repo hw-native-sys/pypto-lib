@@ -43,17 +43,8 @@ __aicore__ inline int32_t sampling_dim(__gm__ int64_t* args, uint32_t index, uin
     return static_cast<int32_t>(tensor->shapes[axis]);
 }
 
-__aicore__ inline void refresh_sampling_args(__gm__ int64_t* args, uint32_t count) {
-    for (uint32_t i = 0; i < count; ++i) {
-        auto* desc = reinterpret_cast<__gm__ uint8_t*>(args[i]);
-        dcci(desc, SINGLE_CACHE_LINE);
-        dcci(desc + 64, SINGLE_CACHE_LINE);
-    }
-}
-
 __aicore__ inline void remap_row_group(__gm__ float* aligned_logprobs, __gm__ int32_t* draft_local_ids, __gm__ int32_t* draft_token_ids_pool, __gm__ int32_t* draft_topk_index, __gm__ float* draft_topk_logprobs, __gm__ int32_t* identity_rows, __gm__ uint32_t* outside_mass, __gm__ int32_t* read_rows, __gm__ int32_t* target_topk_index, int32_t aligned_stride, int32_t pool_rows, int32_t target_stride, int32_t total_q, int32_t logical_block);
 extern "C" __aicore__ __attribute__((section(".text"))) void kernel_entry(__gm__ int64_t* args) {
-    refresh_sampling_args(args, 9);
     remap_row_group(
         sampling_data<float>(args, 5),
         sampling_data<int32_t>(args, 6),

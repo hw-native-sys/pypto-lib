@@ -42,14 +42,6 @@ __aicore__ inline int32_t sampling_dim(__gm__ int64_t* args, uint32_t index, uin
     return static_cast<int32_t>(tensor->shapes[axis]);
 }
 
-__aicore__ inline void refresh_sampling_args(__gm__ int64_t* args, uint32_t count) {
-    for (uint32_t i = 0; i < count; ++i) {
-        auto* desc = reinterpret_cast<__gm__ uint8_t*>(args[i]);
-        dcci(desc, SINGLE_CACHE_LINE);
-        dcci(desc + 64, SINGLE_CACHE_LINE);
-    }
-}
-
 __aicore__ inline void topk_entry_body(__gm__ int64_t* args);
 extern "C" __aicore__ __attribute__((section(".text"))) void kernel_entry(__gm__ int64_t* args) {
     topk_entry_body(args);
@@ -1665,7 +1657,6 @@ inline constexpr Config SAMPLING_CONFIG{1024, false, false, false};
 
 __aicore__ inline void topk_entry_body(__gm__ int64_t* args) {
     using namespace topk_select_ascend_fp32;
-    refresh_sampling_args(args, 3);
     asc_init();
     const int64_t pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
     asc_icache_preload(reinterpret_cast<void*>(pc), 8);

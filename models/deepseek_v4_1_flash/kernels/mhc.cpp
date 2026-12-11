@@ -3260,21 +3260,12 @@ namespace {
 using namespace deep_gemm::layout::mega_mhc;
 
 __aicore__ inline __gm__ Tensor* mhc_tensor(__gm__ int64_t* slots, int index) {
-    static_assert(alignof(Tensor) >= 64 && sizeof(Tensor) == 128);
-    auto* raw = reinterpret_cast<__gm__ uint8_t*>(slots[index]);
-    __asc_aicore::asc_dcci_single(raw);
-    if constexpr (offsetof(Tensor, shapes) + sizeof(Tensor::shapes) > 64)
-        __asc_aicore::asc_dcci_single(raw + 64);
-    return reinterpret_cast<__gm__ Tensor*>(raw);
+    return reinterpret_cast<__gm__ Tensor*>(slots[index]);
 }
 
 template <typename T>
-__aicore__ inline __gm__ T* mhc_data(__gm__ int64_t* slots, int index, bool acquire = true) {
-    static_assert(alignof(Tensor) >= 64 && offsetof(Tensor, start_offset) + sizeof(uint64_t) <= 64);
-    auto* raw = reinterpret_cast<__gm__ uint8_t*>(slots[index]);
-    if (acquire)
-        __asc_aicore::asc_dcci_single(raw);
-    auto* tensor = reinterpret_cast<__gm__ Tensor*>(raw);
+__aicore__ inline __gm__ T* mhc_data(__gm__ int64_t* slots, int index) {
+    auto* tensor = reinterpret_cast<__gm__ Tensor*>(slots[index]);
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
@@ -3282,7 +3273,7 @@ __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__g
     constexpr uint32_t hidden = 5120;
 #if defined(__DAV_CUBE__)
     return KernelArgs{
-        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1, false))},
+        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
         .gm_fn = {4 * hidden, uintptr_t(mhc_data<float>(slots, 5))},
         .workspace = mhc_data<float>(slots, 15),
         .norm_args = {
@@ -3323,9 +3314,9 @@ __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__g
     const auto* output_base = mhc_data<uint8_t>(slots, moe_input ? 9 : 13);
     const auto fp8_addr = reinterpret_cast<uintptr_t>(output_base) + (moe_input ? slots[16] : 0);
     const auto sf_addr = moe_input ? reinterpret_cast<uintptr_t>(output_base) + slots[17]
-                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, 16, false));
+                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, 16));
     return KernelArgs{
-        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1, false))},
+        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
         .gm_fn = {4 * hidden, 0},
         .workspace = mhc_data<float>(slots, 15),
         .norm_args = {
@@ -3339,7 +3330,7 @@ __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__g
             .y_sf = {hidden / 64, sf_addr},
             .y_sf_stride = scale_pitch,
         },
-        .gm_layer_input = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 0, false))},
+        .gm_layer_input = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 0))},
         .gm_shifted_prev_mix = {4, uintptr_t(mhc_data<float>(slots, 2))},
         .gm_post_mix = {4, uintptr_t(mhc_data<float>(slots, 3))},
         .gm_comb_res_mix = {4, uintptr_t(mhc_data<float>(slots, 4)), 16},

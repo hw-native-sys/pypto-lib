@@ -71,9 +71,9 @@ HCA_COMPRESS_RATIO = 128
 # paged KV cache
 PREFILL_SPARSE_TOPK = WIN + IDX_TOPK
 ORI_BLOCK_NUM = KV_ORI_BLOCK_NUM
-CMP_MAX_BLOCKS = (MAX_SEQ_LEN // DEFAULT_COMPRESS_RATIO + BLOCK_SIZE - 1) // BLOCK_SIZE
-CMP_ROW_CAPACITY_F32 = float(CMP_MAX_BLOCKS * BLOCK_SIZE)
-CMP_BLOCK_NUM = CMP_MAX_BLOCKS
+CSA_COMPRESSED_PAGE_LIMIT = (MAX_SEQ_LEN // DEFAULT_COMPRESS_RATIO + BLOCK_SIZE - 1) // BLOCK_SIZE
+CMP_ROW_CAPACITY_F32 = float(CSA_COMPRESSED_PAGE_LIMIT * BLOCK_SIZE)
+CMP_BLOCK_NUM = CSA_COMPRESSED_PAGE_LIMIT
 
 # tiling
 HEAD_TILE = 16  # storage / merge head-tile
@@ -86,6 +86,7 @@ QK_PROB_READY_EVENT = 1
 QK_PV_READY_EVENT = 2
 GATHER_TOKEN_TILE = 8
 SPARSE_OPT_GATHER_ROW_TILE = 32
+SPARSE_RAW_OFFSET_STRIDE = 16
 SPARSE_OPT_CMP_GATHER_ROW_TILE = 16
 SPARSE_OPT_CMP_GATHER_TOKEN_TILE = 8
 CMP_PAGE_SHIFT = BLOCK_SIZE.bit_length() - 1
@@ -140,7 +141,6 @@ HCA_LOG_WEIGHT_MARGIN = 32.0
 HCA_RAW_QK_CORES = 24
 HCA_GATHER_TOKEN_TILE = 8
 HCA_OVERLAP_ROW_TILE = 8  # 32-byte FP32 reduction result
-HCA_QK_CORES = HCA_QUERY_TILE * (H // QK_M_TILE)
 
 assert WIN == PREFILL_ATTN_TILE, (
     f"Sparse prefill expects WIN ({WIN}) == PREFILL_ATTN_TILE ({PREFILL_ATTN_TILE})"
@@ -661,7 +661,11 @@ def _hca_multi_panel_wave(
     raw_done: pl.Scalar[pl.TASK_ID],
 ) -> pl.Scalar[pl.TASK_ID]:
     """Pipeline compressed panels for each query."""
-    transfer_slots = HCA_QK_CORES * QK_TRANSFER_SLOTS
+    query_rows = pl.min(HCA_QUERY_TILE, pl.max(request_end - query_base, 0))
+    query_tasks = query_rows * (H // QK_M_TILE)
+    qk_clusters = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
+    qk_workers = pl.max(1, pl.min(query_tasks, qk_clusters))
+    transfer_slots = qk_workers * QK_TRANSFER_SLOTS
     transfer_heads = transfer_slots * QK_M_TILE
     score_transfer = pl.create_tensor([transfer_heads, HCA_ATTN_TILE], dtype=pl.FP32)
     probability_transfer = pl.create_tensor([transfer_heads, HCA_ATTN_TILE], dtype=pl.BF16)
@@ -670,15 +674,15 @@ def _hca_multi_panel_wave(
     li_transfer = pl.create_tensor([transfer_heads, 1], dtype=pl.FP32)
     ffts_workspace = pl.create_tensor([256], dtype=pl.INT64)
     with pl.spmd(
-        HCA_QK_CORES, name_hint="prefill_hca_stream_cmp_qk_pv", deps=[raw_done],
+        qk_workers, name_hint="prefill_hca_stream_cmp_qk_pv", deps=[raw_done],
         allow_early_resolve=True,
     ) as cmp_qk_tid:
         qk_core = pl.tile.get_block_idx()
         pl.system.set_ffts(ffts_workspace)
-        qk_local_t = qk_core // (H // QK_M_TILE)
-        qk_head_base = (qk_core % (H // QK_M_TILE)) * QK_M_TILE
-        qk_t = query_base + qk_local_t
-        if qk_t < request_end:
+        for qk_task in pl.range(qk_core, query_tasks, qk_workers):
+            qk_local_t = qk_task // (H // QK_M_TILE)
+            qk_head_base = (qk_task % (H // QK_M_TILE)) * QK_M_TILE
+            qk_t = query_base + qk_local_t
             qk_position = pl.max(pl.read(position_ids, [qk_t]), -1)
             qk_rows = pl.min(HCA_CMP_MAX_BLOCKS * HCA_CMP_STORAGE_BLOCK_SIZE, (qk_position + 1) // HCA_COMPRESS_RATIO)
             qk_blocks = (qk_rows + HCA_ATTN_TILE - 1) // HCA_ATTN_TILE
@@ -900,7 +904,7 @@ def _hca_streaming_attn_tile(
 @pl.jit.inline
 def _compressed_physical_rows(
     indices: pl.Tile[[1, PREFILL_ATTN_TILE], pl.INT32],
-    block_table: pl.Tensor[[REQUESTS_DYN, CMP_MAX_BLOCKS], pl.INT32],
+    block_table: pl.Tensor[[REQUESTS_DYN, CSA_COMPRESSED_PAGE_LIMIT], pl.INT32],
     request_id: pl.Scalar[pl.INT32],
     block_num: pl.Scalar[pl.INDEX],
 ) -> pl.Tile[[1, PREFILL_ATTN_TILE], pl.INT32]:
@@ -921,10 +925,10 @@ def _compressed_physical_rows(
         last_page_i32 = pl.yield_(pl.max(page, prior))
     last_page = pl.cast(last_page_i32, pl.INDEX)
     blocks = pl.load(
-        block_table, [request_id, 0], [1, CMP_MAX_BLOCKS],
+        block_table, [request_id, 0], [1, CSA_COMPRESSED_PAGE_LIMIT],
         valid_shape=[1, last_page + 1], target_memory=pl.MemorySpace.Vec,
     )
-    blocks = pl.set_validshape(blocks, 1, CMP_MAX_BLOCKS)
+    blocks = pl.set_validshape(blocks, 1, CSA_COMPRESSED_PAGE_LIMIT)
     tmp = pl.create_tile([1, PREFILL_ATTN_TILE], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec)
     physical_pages = pl.tile.gather(blocks, page_ids, tmp)
     physical_pages = pl.maximum(physical_pages, -1)
@@ -944,7 +948,7 @@ def _sparse_attn_wave(
     ori_kv: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
-    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CMP_MAX_BLOCKS], pl.INT32],
+    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CSA_COMPRESSED_PAGE_LIMIT], pl.INT32],
     local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     cmp_indices: pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32],
     valid_block_mask: pl.Tensor[[T_DYN, VALID_BLOCK_MASK_COLS], pl.INT32],
@@ -953,6 +957,7 @@ def _sparse_attn_wave(
     o_packed_heads: pl.Tensor[[O_GROUPS, T_PAD, HEADS_PER_GROUP, HEAD_DIM], pl.BF16],
     sparse_kv: pl.Tensor[[PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, HEAD_DIM], pl.BF16],
     sparse_bias: pl.Tensor[[PREFILL_QUERY_TILE, PREFILL_SPARSE_PAD], pl.FP32],
+    raw_offsets: pl.Tensor[[PREFILL_QUERY_TILE, SPARSE_RAW_OFFSET_STRIDE], pl.INT32],
     inverse_rope: pl.Tensor[[SPARSE_ROPE_ROWS, 2 * ROPE_DIM], pl.FP32],
     inverse_swap_idx: pl.Tensor[[HEAD_TILE, ROPE_DIM], pl.INT32],
     prior_wave_tid: pl.Scalar[pl.TASK_ID],
@@ -974,6 +979,7 @@ def _sparse_attn_wave(
     # Stage original-window rows in reverse token-tile order.
     sparse_ori_rows = PREFILL_QUERY_TILE * PREFILL_ATTN_TILE
     sparse_ori_kv = sparse_kv[0:sparse_ori_rows, 0:HEAD_DIM]
+    swa_indices_flat = pl.reshape(swa_indices, [1, t_dim * WIN])
     with pl.spmd(
         gather_blocks,
         name_hint="gather_ori_kv",
@@ -1003,17 +1009,55 @@ def _sparse_attn_wave(
             if PREFILL_SPARSE_PAD > SPARSE_BIAS_COLS:
                 gather_bias_pad = pl.full([GATHER_TOKEN_TILE, PREFILL_SPARSE_PAD - SPARSE_BIAS_COLS], dtype=pl.FP32, value=FP32_NEG_INF)
                 sparse_bias[gather_local_t0 : gather_local_t0 + GATHER_TOKEN_TILE, SPARSE_BIAS_COLS:PREFILL_SPARSE_PAD] = gather_bias_pad
-        for gather_dt in pl.range(GATHER_TOKEN_TILE):
+        overlap_tmp = pl.create_tile(
+            [HCA_OVERLAP_ROW_TILE, WIN // HCA_OVERLAP_ROW_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec,
+        )
+        zero_tail = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+        for gather_dt, (previous_start,) in pl.range(GATHER_TOKEN_TILE, init_values=(pl.const(0, pl.INDEX),)):
             gather_local_t = gather_local_t0 + gather_dt
             gather_t = query_base + gather_local_t
-            if gather_t < t_dim:
-                if gather_t < active_rows:
-                    request_id = pl.read(local_request_ids, [gather_t])
+            if gather_t < t_dim and gather_t < active_rows:
+                if pl.read(valid_block_mask, [gather_t, 0]) > 0:
                     block_base = gather_local_t * PREFILL_ATTN_TILE
-                    if pl.read(valid_block_mask, [gather_t, 0]) > 0:
-                        stage = pl.full([PREFILL_ATTN_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
-                        if request_id >= 0:
-                            gather_ori_indices = pl.load(swa_indices, [gather_t, 0], [1, PREFILL_ATTN_TILE], target_memory=pl.MemorySpace.Vec)
+                    request_id = pl.read(local_request_ids, [gather_t])
+                    if request_id >= 0:
+                        gather_ori_indices = pl.load(swa_indices, [gather_t, 0], [1, WIN])
+                        if gather_dt > 0:
+                            prior_query = gather_t - 1
+                            prior_req = pl.read(local_request_ids, [prior_query])
+                            prior_mask = pl.read(valid_block_mask, [prior_query, 0])
+                            if prior_req == request_id and prior_mask > 0:
+                                prior_head = prior_query * WIN + 1
+                                previous_shifted = pl.load(swa_indices_flat, [0, prior_head], [1, WIN])
+                                overlap_delta = pl.sub(previous_shifted, gather_ori_indices)
+                                overlap_f32 = pl.cast(overlap_delta, target_type=pl.FP32)
+                                overlap_abs = pl.abs(overlap_f32)
+                                overlap_valid = pl.set_validshape(overlap_abs, 1, WIN - 1)
+                                overlap_errors = pl.fillpad(overlap_valid, pad_value=pl.PadValue.zero)
+                                overlap_groups = pl.tile.reshape(overlap_errors, [HCA_OVERLAP_ROW_TILE, WIN // HCA_OVERLAP_ROW_TILE])
+                                max_overlap_errors = pl.row_max(overlap_groups, overlap_tmp)
+                                overlap_matches = pl.const(True, pl.BOOL)
+                                for group, (matched,) in pl.range(HCA_OVERLAP_ROW_TILE, init_values=(overlap_matches,)):
+                                    group_equal = pl.tile.read(max_overlap_errors, [group, 0]) == 0.0
+                                    overlap_matches = pl.yield_(matched and group_equal)
+                                share_prior = pl.yield_(overlap_matches)
+                            else:
+                                share_prior = pl.yield_(pl.const(False, pl.BOOL))
+                            share_raw = pl.yield_(share_prior)
+                        else:
+                            share_raw = pl.yield_(pl.const(False, pl.BOOL))
+                        if share_raw:
+                            tail_index = pl.tile.read(gather_ori_indices, [0, WIN - 1])
+                            tail_dst = previous_start + WIN
+                            if tail_index >= 0:
+                                tail_src = pl.cast(tail_index, pl.INDEX)
+                                tail_value = pl.load(ori_kv_flat, [tail_src, 0], [1, HEAD_DIM])
+                                pl.store(tail_value, [tail_dst, 0], sparse_ori_kv)
+                            else:
+                                pl.store(zero_tail, [tail_dst, 0], sparse_ori_kv)
+                            staged_start = pl.yield_(previous_start + 1)
+                        else:
+                            stage = pl.tile.full([PREFILL_ATTN_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
                             for gather_g0 in pl.range(0, PREFILL_ATTN_TILE, SPARSE_OPT_GATHER_ROW_TILE):
                                 gather_first = pl.tile.read(gather_ori_indices, [0, gather_g0])
                                 gather_contiguous = gather_first >= 0
@@ -1023,15 +1067,31 @@ def _sparse_attn_wave(
                                     gather_contiguous = pl.yield_(gather_matches)
                                 if gather_contiguous:
                                     src = pl.cast(gather_first, pl.INDEX)
-                                    stage[gather_g0 : gather_g0 + SPARSE_OPT_GATHER_ROW_TILE, :] = ori_kv_flat[src : src + SPARSE_OPT_GATHER_ROW_TILE, :]
+                                    stage = pl.tile.gather_row(
+                                        stage, ori_kv_flat, [gather_g0, 0], [src, 0], [SPARSE_OPT_GATHER_ROW_TILE, HEAD_DIM],
+                                    )
                                 else:
                                     for gather_ci in pl.range(SPARSE_OPT_GATHER_ROW_TILE):
                                         gather_ki = gather_g0 + gather_ci
                                         gather_raw = pl.tile.read(gather_ori_indices, [0, gather_ki])
                                         if gather_raw >= 0:
                                             src = pl.cast(gather_raw, pl.INDEX)
-                                            stage[gather_ki : gather_ki + 1, :] = ori_kv_flat[src : src + 1, :]
-                        sparse_ori_kv[block_base : block_base + PREFILL_ATTN_TILE, :] = stage
+                                            stage = pl.tile.gather_row(stage, ori_kv_flat, [gather_ki, 0], [src, 0], [1, HEAD_DIM])
+                            pl.store(stage, [block_base, 0], sparse_ori_kv)
+                            staged_start = pl.yield_(block_base)
+                        raw_start = pl.yield_(staged_start)
+                    else:
+                        invalid_stage = pl.tile.full([PREFILL_ATTN_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                        pl.store(invalid_stage, [block_base, 0], sparse_ori_kv)
+                        raw_start = pl.yield_(block_base)
+                    pl.write(raw_offsets, [gather_local_t, 0], pl.cast(raw_start, pl.INT32))
+                    valid_start = pl.yield_(raw_start)
+                else:
+                    valid_start = pl.yield_(previous_start)
+                next_start = pl.yield_(valid_start)
+            else:
+                next_start = pl.yield_(previous_start)
+            previous_start = pl.yield_(next_start)
 
     sparse_cmp_kv = sparse_kv[sparse_ori_rows:PREFILL_QUERY_TILE * PREFILL_SPARSE_PAD, 0:HEAD_DIM]
     with pl.spmd(
@@ -1045,6 +1105,7 @@ def _sparse_attn_wave(
         gather_sb = gather_block - gather_schedule_block * (PREFILL_ATTN_BLOCKS - 1) + 1
         gather_local_t0 = gather_token_block * SPARSE_OPT_CMP_GATHER_TOKEN_TILE
         gather_k0 = gather_sb * PREFILL_ATTN_TILE
+        zero_row = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
         for gather_dt in pl.range(SPARSE_OPT_CMP_GATHER_TOKEN_TILE):
             gather_local_t = gather_local_t0 + gather_dt
             gather_t = query_base + gather_local_t
@@ -1054,8 +1115,8 @@ def _sparse_attn_wave(
                     gather_block_valid = pl.read(valid_block_mask, [gather_t, gather_sb])
                     block_base = ((gather_sb - 1) * PREFILL_QUERY_TILE + gather_local_t) * PREFILL_ATTN_TILE
                     if gather_block_valid > 0:
-                        stage = pl.tile.full([PREFILL_ATTN_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
                         if request_id >= 0:
+                            cmp_stage = pl.tile.create([PREFILL_ATTN_TILE, HEAD_DIM], dtype=pl.BF16)
                             gather_cmp_offset = gather_k0 - WIN
                             gather_cmp_cols = pl.min(PREFILL_ATTN_TILE, IDX_TOPK - gather_cmp_offset)
                             gather_indices = pl.load(cmp_indices, [gather_t, gather_cmp_offset], [1, PREFILL_ATTN_TILE], valid_shape=[1, gather_cmp_cols], target_memory=pl.MemorySpace.Vec)
@@ -1077,15 +1138,32 @@ def _sparse_attn_wave(
                                     gather_contiguous = pl.yield_(gather_endpoints_match)
                                 if gather_contiguous:
                                     src = pl.cast(gather_first, pl.INDEX)
-                                    stage = pl.tile.gather_row(stage, cmp_kv_flat, [gather_g0, 0], [src, 0], [SPARSE_OPT_CMP_GATHER_ROW_TILE, HEAD_DIM])
+                                    cmp_stage = pl.tile.gather_row(cmp_stage, cmp_kv_flat, [gather_g0, 0], [src, 0], [SPARSE_OPT_CMP_GATHER_ROW_TILE, HEAD_DIM])
                                 else:
-                                    for gather_ci in pl.range(SPARSE_OPT_CMP_GATHER_ROW_TILE):
-                                        gather_ki = gather_g0 + gather_ci
-                                        mapped_row = pl.tile.read(gather_rows, [0, gather_ki])
-                                        if mapped_row >= 0:
-                                            src = pl.cast(mapped_row, pl.INDEX)
-                                            stage = pl.tile.gather_row(stage, cmp_kv_flat, [gather_ki, 0], [src, 0], [1, HEAD_DIM])
-                        pl.store(stage, [block_base, 0], sparse_cmp_kv)
+                                    row_groups = pl.tile.reshape(gather_rows, [PREFILL_ATTN_TILE // SPARSE_OPT_CMP_GATHER_ROW_TILE, SPARSE_OPT_CMP_GATHER_ROW_TILE])
+                                    group_index = gather_g0 // SPARSE_OPT_CMP_GATHER_ROW_TILE
+                                    group_rows = pl.tile.slice(row_groups, [1, SPARSE_OPT_CMP_GATHER_ROW_TILE], [group_index, 0])
+                                    group_f32 = pl.cast(group_rows, target_type=pl.FP32)
+                                    negative_rows = pl.tile.cmps(group_f32, 0.0, cmp_type=2)
+                                    first_negative = pl.tile.read(negative_rows, [0, 0])
+                                    last_negative = pl.tile.read(negative_rows, [0, 1])
+                                    group_present = first_negative == 0 and last_negative == 0
+                                    if group_present:
+                                        group_values = pl.tile.mgather(cmp_kv_flat, group_rows, coalesce="row", gather_oob="undefined")
+                                        cmp_stage = pl.tile.assemble(cmp_stage, group_values, [gather_g0, 0])
+                                    else:
+                                        for gather_ci in pl.range(SPARSE_OPT_CMP_GATHER_ROW_TILE):
+                                            gather_ki = gather_g0 + gather_ci
+                                            mapped_row = pl.tile.read(gather_rows, [0, gather_ki])
+                                            if mapped_row >= 0:
+                                                src = pl.cast(mapped_row, pl.INDEX)
+                                                cmp_stage = pl.tile.gather_row(cmp_stage, cmp_kv_flat, [gather_ki, 0], [src, 0], [1, HEAD_DIM])
+                                            else:
+                                                cmp_stage = pl.tile.assemble(cmp_stage, zero_row, [gather_ki, 0])
+                            pl.store(cmp_stage, [block_base, 0], sparse_cmp_kv)
+                        else:
+                            zero_block = pl.tile.full([PREFILL_ATTN_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                            pl.store(zero_block, [block_base, 0], sparse_cmp_kv)
 
     # Pipeline K blocks and keep the online-softmax state local to each query.
     transfer_slots = NUM_QK_CORES * QK_TRANSFER_SLOTS
@@ -1112,7 +1190,12 @@ def _sparse_attn_wave(
                     qk_sb = qk_tick
                     if pl.read(valid_block_mask, [qk_t, qk_sb]) > 0:
                         qk_slot = qk_core * QK_TRANSFER_SLOTS + qk_sb % QK_TRANSFER_SLOTS
-                        qk_kv_row = (qk_sb * PREFILL_QUERY_TILE + qk_local_t) * PREFILL_ATTN_TILE
+                        if qk_sb == 0:
+                            qk_raw_offset = pl.read(raw_offsets, [qk_local_t, 0])
+                            qk_kv_row = pl.yield_(pl.cast(qk_raw_offset, pl.INDEX))
+                        else:
+                            qk_cmp_offset = (qk_sb * PREFILL_QUERY_TILE + qk_local_t) * PREFILL_ATTN_TILE
+                            qk_kv_row = pl.yield_(qk_cmp_offset)
                         qk_transfer_row = qk_slot * H
                         ring_row = (qk_sb % QK_TRANSFER_SLOTS) * PREFILL_ATTN_TILE
                         kv_ring = pl.gather_row(kv_ring, sparse_kv, [ring_row, 0], [qk_kv_row, 0], [PREFILL_ATTN_TILE, HEAD_DIM])
@@ -1255,7 +1338,7 @@ def _sparse_attn_heads(
     ori_kv: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
-    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CMP_MAX_BLOCKS], pl.INT32],
+    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CSA_COMPRESSED_PAGE_LIMIT], pl.INT32],
     local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     cmp_indices: pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32],
     valid_block_mask: pl.Tensor[[T_DYN, VALID_BLOCK_MASK_COLS], pl.INT32],
@@ -1283,6 +1366,7 @@ def _sparse_attn_heads(
             [PREFILL_QUERY_TILE, PREFILL_SPARSE_PAD],
             dtype=pl.FP32,
         )
+        raw_offsets = pl.create_tensor([PREFILL_QUERY_TILE, SPARSE_RAW_OFFSET_STRIDE], dtype=pl.INT32)
         ready_tid = pl.system.task_dummy(deps=[packed_init_tid, inverse_ready])
         wave_tids[0] = ready_tid
         for query_block in pl.unroll(PREFILL_QUERY_BLOCKS):
@@ -1305,6 +1389,7 @@ def _sparse_attn_heads(
                     o_packed_heads,
                     sparse_kv,
                     sparse_bias,
+                    raw_offsets,
                     inverse_rope, inverse_swap_idx,
                     prior_wave_tid,
                     query_base,
@@ -1446,16 +1531,16 @@ def _sparse_attn_o_proj(
                 else:
                     pb_r0 = (pb_block % proj_b_rows) * PROJ_B_ROW_TILE
                     pb_slab = (pb_block // proj_b_rows) * PROJ_B_D_TILE
+                xb_l1 = pl.tile.load(pb_input, [pb_r0, 0], [PROJ_B_ROW_TILE, O_LORA], target_memory=pl.Mem.Mat)
                 for frag in pl.range(PROJ_B_D_TILE // PROJ_B_MM_N_TILE):
                     pb_out_n0 = pb_slab + frag * PROJ_B_MM_N_TILE
                     pb_weight_row0 = group_col + pb_out_n0
                     acc_b = pl.tile.create([PROJ_B_ROW_TILE, PROJ_B_MM_N_TILE], pl.INT32, target_memory=pl.Mem.Acc)
                     for kb in pl.pipeline(0, O_LORA, B_L1_K_TILE, stage=2):
-                        xb_l1 = pl.tile.load(pb_input, [pb_r0, kb], [PROJ_B_ROW_TILE, B_L1_K_TILE], target_memory=pl.Mem.Mat)
                         wb_l1 = pl.tile.load(wo_b_2d, [pb_weight_row0, kb], [PROJ_B_MM_N_TILE, B_L1_K_TILE], target_memory=pl.Mem.Mat)
                         wb_transposed = pl.tile.transpose_view(wb_l1)
                         for ki in pl.pipeline(0, B_L1_K_TILE, B_K_TILE, stage=2):
-                            xb_l0 = pl.tile.extract(xb_l1, 0, ki, [PROJ_B_ROW_TILE, B_K_TILE], target_memory=pl.Mem.Left)
+                            xb_l0 = pl.tile.extract(xb_l1, 0, kb + ki, [PROJ_B_ROW_TILE, B_K_TILE], target_memory=pl.Mem.Left)
                             wb_l0 = pl.tile.extract(wb_transposed, ki, 0, [B_K_TILE, PROJ_B_MM_N_TILE], target_memory=pl.Mem.Right)
                             acc_b = pl.tile.matmul_acc(acc_b, xb_l0, wb_l0, init_cond=(kb == 0 and ki == 0))
                     pl.tile.store(acc_b, [pb_r0, pb_out_n0], pb_output)
@@ -1623,7 +1708,7 @@ def sparse_attn_project_pair(
     ori_kv: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
-    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CMP_MAX_BLOCKS], pl.INT32],
+    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CSA_COMPRESSED_PAGE_LIMIT], pl.INT32],
     local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     cmp_indices: pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32],
     valid_block_mask: pl.Tensor[[T_DYN, VALID_BLOCK_MASK_COLS], pl.INT32],
@@ -1705,7 +1790,7 @@ def sparse_attn_compute(
     ori_kv: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
-    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CMP_MAX_BLOCKS], pl.INT32],
+    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CSA_COMPRESSED_PAGE_LIMIT], pl.INT32],
     local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     cmp_indices: pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32],
     valid_block_mask: pl.Tensor[[T_DYN, VALID_BLOCK_MASK_COLS], pl.INT32],
@@ -1739,7 +1824,7 @@ def sparse_attn_physical(
     ori_kv: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
-    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CMP_MAX_BLOCKS], pl.INT32],
+    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CSA_COMPRESSED_PAGE_LIMIT], pl.INT32],
     local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     cmp_indices: pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32],
     valid_block_mask: pl.Tensor[[T_DYN, VALID_BLOCK_MASK_COLS], pl.INT32],
@@ -1781,7 +1866,7 @@ def prefill_sparse_attn_test(
     ori_kv: pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
-    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CMP_MAX_BLOCKS], pl.INT32],
+    cmp_block_table: pl.Tensor[[REQUESTS_DYN, CSA_COMPRESSED_PAGE_LIMIT], pl.INT32],
     local_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     cmp_indices: pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32],
     valid_block_mask: pl.Tensor[[T_DYN, VALID_BLOCK_MASK_COLS], pl.INT32],
@@ -1934,7 +2019,7 @@ def get_prefill_cmp_valid(compress_ratio: int, token_count: int) -> int:
     if compress_ratio == 0:
         return 0
     if compress_ratio in (4, 128):
-        return min(IDX_TOPK, token_count // compress_ratio, CMP_MAX_BLOCKS * BLOCK_SIZE)
+        return min(IDX_TOPK, token_count // compress_ratio, CSA_COMPRESSED_PAGE_LIMIT * BLOCK_SIZE)
     raise ValueError(
         f"Unsupported compress_ratio={compress_ratio}; expected one of {SUPPORTED_COMPRESS_RATIOS}"
     )
@@ -1973,8 +2058,8 @@ def build_tensor_specs(
         return ((torch.rand(cmp_block_num, BLOCK_SIZE, 1, HEAD_DIM) - 0.5) * 0.05).to(torch.bfloat16)
 
     def init_cmp_block_table():
-        table = torch.zeros(1, CMP_MAX_BLOCKS, dtype=torch.int32)
-        for blk in range(CMP_MAX_BLOCKS):
+        table = torch.zeros(1, CSA_COMPRESSED_PAGE_LIMIT, dtype=torch.int32)
+        for blk in range(CSA_COMPRESSED_PAGE_LIMIT):
             table[0, blk] = blk % cmp_block_num
         return table
 
@@ -1997,7 +2082,7 @@ def build_tensor_specs(
                 if comp_count > 0:
                     idx[t, :comp_count] = torch.arange(comp_count, dtype=torch.int32)
         if check_cmp_upper_bound and cmp_valid > 0:
-            idx[-1, 0] = CMP_MAX_BLOCKS * BLOCK_SIZE
+            idx[-1, 0] = CSA_COMPRESSED_PAGE_LIMIT * BLOCK_SIZE
         return idx
 
     def init_valid_block_mask():
@@ -2051,7 +2136,7 @@ def build_tensor_specs(
         TensorSpec(
             "cmp_kv", [cmp_block_num, BLOCK_SIZE, 1, HEAD_DIM], torch.bfloat16, init_value=init_cmp_kv
         ),
-        TensorSpec("cmp_block_table", [1, CMP_MAX_BLOCKS], torch.int32, init_value=init_cmp_block_table),
+        TensorSpec("cmp_block_table", [1, CSA_COMPRESSED_PAGE_LIMIT], torch.int32, init_value=init_cmp_block_table),
         TensorSpec("local_request_ids", [token_count], torch.int32, init_value=init_local_request_ids),
         TensorSpec("cmp_indices", [token_count, IDX_TOPK], torch.int32, init_value=init_cmp_indices),
         TensorSpec(

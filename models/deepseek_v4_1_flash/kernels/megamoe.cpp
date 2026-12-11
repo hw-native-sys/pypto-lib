@@ -3549,13 +3549,6 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
 __aicore__ __attribute__((always_inline)) inline uint32_t read_pypto_num_ranks(__gm__ int64_t* args, int context_index)
 {
     auto* context = reinterpret_cast<__gm__ CommContext*>(args[context_index]);
-    static_assert(offsetof(CommContext, rankId) < offsetof(CommContext, windowsIn));
-    static_assert(offsetof(CommContext, rankNum) < offsetof(CommContext, windowsIn));
-    static_assert(offsetof(CommContext, winSize) < offsetof(CommContext, windowsIn));
-    const uintptr_t context_begin = reinterpret_cast<uintptr_t>(context);
-    const uintptr_t window_end = reinterpret_cast<uintptr_t>(&context->windowsIn[deep_gemm::mega_moe::layout::kMaxNumRanks]);
-    for (uintptr_t line = context_begin & ~(uintptr_t{63}); line < window_end; line += 64)
-        dcci(reinterpret_cast<__gm__ uint8_t*>(line), SINGLE_CACHE_LINE);
     const uint32_t num_ranks = context->rankNum;
     if ((num_ranks != 2 && num_ranks != 4 && num_ranks != 8) || context->rankId >= num_ranks)
         trap();
@@ -3567,7 +3560,6 @@ __aicore__ __attribute__((always_inline)) inline deep_gemm::layout::SymBuffer<> 
 {
     auto* tensor = reinterpret_cast<__gm__ Tensor*>(args[tensor_index]);
     auto* context = reinterpret_cast<__gm__ CommContext*>(args[context_index]);
-    dcci(tensor, SINGLE_CACHE_LINE);
     const uint32_t rank = context->rankId;
     const uint64_t local_window = context->windowsIn[rank];
     const uint64_t local_tensor = tensor->buffer.addr + tensor->start_offset;
@@ -3802,35 +3794,6 @@ __aicore__ __attribute__((always_inline)) inline int64_t dimension(__gm__ int64_
     return tensor->shapes[axis];
 }
 
-__aicore__ __attribute__((always_inline)) inline void acquire_metadata(__gm__ int64_t* args)
-{
-    static_assert(alignof(Tensor) >= 64 && sizeof(Tensor) == 128);
-    static_assert(offsetof(Tensor, start_offset) + sizeof(uint64_t) <= 64);
-    static_assert(offsetof(Tensor, shapes) + sizeof(Tensor::shapes) <= 128);
-    #pragma unroll
-    for (uint32_t index = 0; index < kActiveTokensArg; ++index) {
-#ifdef __DAV_CUBE__
-        if (index != kWorkspaceArg && index != kRouteWeightsArg)
-#else
-        if (index != kWorkspaceArg)
-#endif
-            dcci(reinterpret_cast<__gm__ Tensor*>(args[index]), SINGLE_CACHE_LINE);
-    }
-    if constexpr (offsetof(Tensor, shapes) + sizeof(Tensor::shapes) > 64) {
-        dcci(reinterpret_cast<__gm__ uint8_t*>(args[0]) + 64, SINGLE_CACHE_LINE);
-        dcci(reinterpret_cast<__gm__ uint8_t*>(args[kFirstWeightArg]) + 64, SINGLE_CACHE_LINE);
-        dcci(reinterpret_cast<__gm__ uint8_t*>(args[kFirstWeightArg + 6]) + 64, SINGLE_CACHE_LINE);
-        dcci(reinterpret_cast<__gm__ uint8_t*>(args[kWorkspaceArg]) + 64, SINGLE_CACHE_LINE);
-#if defined(MOE_HC_POST)
-        dcci(reinterpret_cast<__gm__ uint8_t*>(args[kResidualArg]) + 64, SINGLE_CACHE_LINE);
-        dcci(reinterpret_cast<__gm__ uint8_t*>(args[kNextHiddenArg]) + 64, SINGLE_CACHE_LINE);
-#else
-        dcci(reinterpret_cast<__gm__ uint8_t*>(args[1]) + 64, SINGLE_CACHE_LINE);
-        dcci(reinterpret_cast<__gm__ uint8_t*>(args[kOutputArg]) + 64, SINGLE_CACHE_LINE);
-#endif
-    }
-}
-
 __aicore__ __attribute__((always_inline)) inline void validate_shapes(__gm__ int64_t* args, uint32_t max_tokens, uint64_t workspace_bytes)
 {
     using namespace deep_gemm::mega_moe::layout;
@@ -3986,7 +3949,6 @@ template <bool kFullTopology>
 __aicore__ __attribute__((always_inline)) inline void run(__gm__ int64_t* args, uint32_t active_cores)
 {
     using namespace deep_gemm::mega_moe::layout;
-    acquire_metadata(args);
     const uint32_t num_ranks = read_pypto_num_ranks(args, kPeerTableArg);
     const int64_t max_tokens_raw = dimension(args, 0, 0);
     const int64_t topk_raw = dimension(args, 0, 1);
