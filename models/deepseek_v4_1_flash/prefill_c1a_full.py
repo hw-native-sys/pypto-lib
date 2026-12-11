@@ -168,9 +168,11 @@ def prefill_c1a_full(
     q_pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     q_pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
     publish_compressed: pl.constexpr = True,
+    clear_hidden_padding: pl.constexpr = True,
 ):
     q_capacity = pl.tensor.dim(kv_hidden, 0)
-    zero_bf16_padding(kv_hidden, kv_token_count)
+    if clear_hidden_padding:
+        zero_bf16_padding(kv_hidden, kv_token_count)
     pool_written = pl.array.create(1, pl.TASK_ID)
     pool_written[0] = pl.system.task_invalid()
     if kv_token_count > 0:
@@ -372,6 +374,7 @@ def l2_prefill_c1a_full(
         q_topk_indices,
         q_pool_block_ids, q_pool_block_counts,
         publish_compressed=True,
+        clear_hidden_padding=True,
     )
 
 

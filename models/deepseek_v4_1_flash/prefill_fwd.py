@@ -272,6 +272,7 @@ def prefill_attention(
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 compressed_cache,
                 q_hidden, output,
+                clear_hidden_padding=True,
             )
     else:
         if mode == 3:
@@ -288,6 +289,8 @@ def prefill_attention(
                 q_hidden, output,
                 topk_indices, pool_block_ids, pool_block_counts,
                 publish_compressed=False,
+                # Replay unpack zeroes the inactive hidden rows.
+                clear_hidden_padding=False,
             )
         elif mode == 4:
             prefill_c1a_reindex(
@@ -311,6 +314,8 @@ def prefill_attention(
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 compressed_cache,
                 q_hidden, output,
+                # QKV quantization masks inactive input rows.
+                clear_hidden_padding=False,
             )
     return output
 
@@ -903,23 +908,6 @@ def prefill_fwd(
         bias_length = bias_rows * N_EXPERTS
         bias_offset = weight_layer * bias_length
         source_bias = correction_bias[bias_offset : bias_offset + bias_length]
-        stage_gate_bias = pl.create_tensor([bias_length], dtype=pl.FP32)
-        if stage == 0:
-            gather_routing_bias(
-                source_bias, identity_rows, stage_gate_bias,
-                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
-            )
-        else:
-            gather_routing_bias(
-                source_bias, replay_rows, stage_gate_bias,
-                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
-            )
-        local_bias_rows = pl.min(bias_rows, LOCAL_CAPACITY)
-        layer_gate_bias = pl.create_tensor([local_bias_rows * N_EXPERTS], dtype=pl.FP32)
-        gather_routing_bias(
-            stage_gate_bias, q_rows[stage], layer_gate_bias,
-            moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
-        )
         expert_offset = weight_layer * LOCAL_EXPERTS
         layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8] = routed_w1[expert_offset : expert_offset + LOCAL_EXPERTS]
         expert_up_scale_offset = weight_layer * (LOCAL_EXPERTS * (D // MX_GROUP))
@@ -1079,19 +1067,51 @@ def prefill_fwd(
                     local_active, rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, active, layer + 1, mode,
                     c1a_phase=False,
                 )
-        moe_ready = prefill_megamoe_slabs(
-            attn_output, attn_residual, attn_pre, attn_post, attn_mix,
-            layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
-            moe_residual, moe_pre, moe_post, moe_mix,
-            layer_gate_weight, layer_gate_bias,
-            layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale,
-            layer_routed_w3, layer_routed_w3_scale,
-            layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
-            layer_shared_w3, layer_shared_w3_scale,
-            moe_output, moe_workspace, local_active, moe_ready,
-            payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_mhc_only=True,
-        )
+        if bias_rows == 1:
+            moe_ready = prefill_megamoe_slabs(
+                attn_output, attn_residual, attn_pre, attn_post, attn_mix,
+                layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
+                moe_residual, moe_pre, moe_post, moe_mix,
+                layer_gate_weight, source_bias,
+                layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale,
+                layer_routed_w3, layer_routed_w3_scale,
+                layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
+                layer_shared_w3, layer_shared_w3_scale,
+                moe_output, moe_workspace, local_active, moe_ready,
+                payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+                capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_mhc_only=True,
+            )
+        else:
+            stage_gate_bias = pl.create_tensor([bias_length], dtype=pl.FP32)
+            if stage == 0:
+                gather_routing_bias(
+                    source_bias, identity_rows, stage_gate_bias,
+                    moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
+                )
+            else:
+                gather_routing_bias(
+                    source_bias, replay_rows, stage_gate_bias,
+                    moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
+                )
+            local_bias_rows = pl.min(bias_rows, LOCAL_CAPACITY)
+            layer_gate_bias = pl.create_tensor([local_bias_rows * N_EXPERTS], dtype=pl.FP32)
+            gather_routing_bias(
+                stage_gate_bias, q_rows[stage], layer_gate_bias,
+                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
+            )
+            moe_ready = prefill_megamoe_slabs(
+                attn_output, attn_residual, attn_pre, attn_post, attn_mix,
+                layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
+                moe_residual, moe_pre, moe_post, moe_mix,
+                layer_gate_weight, layer_gate_bias,
+                layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale,
+                layer_routed_w3, layer_routed_w3_scale,
+                layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
+                layer_shared_w3, layer_shared_w3_scale,
+                moe_output, moe_workspace, local_active, moe_ready,
+                payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+                capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_mhc_only=True,
+            )
 
     if decoder_count < CAPACITY:
         padding_workers = pl.min(CAPACITY - decoder_count, pl.system.available_aiv_count())
