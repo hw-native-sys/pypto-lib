@@ -1,0 +1,125 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+# ci: devices=2
+# ci: no-sim
+"""Vocab-sharded token lookup and four-stream HC initialization."""
+
+if __name__ == "__main__" and not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "models.deepseek_v4_1_flash_lowlat"
+
+
+import pypto.language as pl
+import pypto.language.distributed as pld
+import torch
+import torch.nn.functional as F
+
+from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh
+from .config import FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP, D, T
+
+HC_MULT = FLASH.hc_mult
+HIDDEN_TILE = 640
+
+
+@pl.jit.inline
+def tp_embedding(
+    input_ids: pl.Tensor, embed_weight: pl.Tensor, x_hc: pl.Tensor, pre_mix: pl.Tensor,
+    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
+):
+    partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+    tiles = rows * (D // HIDDEN_TILE)
+    workers = pl.max(1, pl.min(tiles, 64))
+    for worker in pl.spmd(workers, name_hint="embedding_lookup"):
+        for block in pl.range(worker, tiles, workers):
+            row = block // (D // HIDDEN_TILE)
+            column = block % (D // HIDDEN_TILE) * HIDDEN_TILE
+            local = pl.read(input_ids, [row]) - rank * VOCAB_PER_TP
+            value = pl.tile.full([1, HIDDEN_TILE], dtype=pl.BF16, value=0.0)
+            if local >= 0 and local < VOCAB_PER_TP:
+                value = pl.load(embed_weight, [local, column], [1, HIDDEN_TILE])
+            pl.store(value, [row, column], partial)
+    embedding = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+    ready = all_reduce_mesh(partial, embedding, mesh_window, mesh_signal,
+                            rank, epoch, rows)
+    flat = pl.reshape(x_hc, [T_PAD * HC_MULT, D])
+    with pl.spmd(T_PAD, name_hint="embedding_pack_hc", deps=[ready]):
+        row = pl.tile.get_block_idx()
+        stream = pl.cast(embedding[row:row + 1, :], pl.FP32)
+        for lane in pl.unroll(HC_MULT):
+            flat[row * HC_MULT + lane:row * HC_MULT + lane + 1, :] = stream
+        mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+        pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
+        pl.store(pl.set_validshape(mix, 1, HC_MULT), [row, 0], pre_mix)
+    return x_hc, pre_mix
+
+
+def golden_embedding(ids, shards, capacity=T_PAD):
+    table = shards.flatten(0, 1)
+    hidden = table.new_zeros((capacity, table.shape[-1]), dtype=torch.float32)
+    valid = (ids >= 0) & (ids < table.shape[0])
+    hidden[:ids.numel()][valid] = F.embedding(ids[valid], table).float()
+    mix = hidden.new_zeros((capacity, HC_MULT))
+    mix[:, 0] = 1
+    return hidden[:, None, :].expand(-1, HC_MULT, -1), mix
+
+
+@pl.jit
+def embed_rank(
+    ids: pl.Tensor[[T_PAD], pl.INT64],
+    table: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
+    mesh_window: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor,
+    hidden: pl.Out[pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32]],
+    mix: pl.Out[pl.Tensor[[T_PAD, HC_MULT], pl.FP32]],
+    rank: pl.Scalar[pl.INT32],
+):
+    tp_embedding(ids, table, hidden, mix, mesh_window, mesh_signal, rank, 1, T)
+    return hidden, mix
+
+
+@pl.jit.host
+def embed_test(
+    ids: pl.Tensor[[T_PAD], pl.INT64],
+    table: pl.Tensor[[TP_SIZE, VOCAB_PER_TP, D], pl.BF16],
+    hidden: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT, D], pl.FP32]],
+    mix: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT], pl.FP32]],
+):
+    mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
+    mesh_signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    for rank in pl.range(TP_SIZE):
+        mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
+        mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        embed_rank(
+            ids, table[rank], mesh_window, mesh_signal,
+            hidden[rank], mix[rank], rank, device=rank,
+        )
+
+
+def golden_embed(tensors):
+    hidden, mix = golden_embedding(tensors["ids"][:T], tensors["table"])
+    tensors["hidden"][:] = hidden
+    tensors["mix"][:] = mix
+
+
+def build_tensor_specs():
+    from .validation import operator_specs
+
+    ids = torch.zeros(T_PAD, dtype=torch.int64)
+    ids[:T] = torch.tensor([0, VOCAB_PER_TP - 1, VOCAB_PER_TP, FLASH.vocab_size // 2, FLASH.vocab_size - 1, 0])
+    return operator_specs(embed_test, {"ids": ids, "table": torch.randn})
+
+
+if __name__ == "__main__":
+    from .validation import run_operator
+
+    run_operator(embed_test, build_tensor_specs, golden_embed, rtol=0.0, atol=0.0)
