@@ -2236,16 +2236,8 @@ __aicore__ inline void sample_publish_gather_ub(
 
 namespace markov_fused {
 
-__aicore__ inline void refresh_arg(__gm__ int64_t* args, uint32_t idx) {
-    auto* desc = reinterpret_cast<__gm__ uint8_t*>(args[idx]);
-    dcci(desc, SINGLE_CACHE_LINE);
-    dcci(desc + 64, SINGLE_CACHE_LINE);
-}
-
 static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args) {
     using namespace topk_select_ascend_fp32;
-    for (uint32_t i = 0; i < 8; ++i) refresh_arg(args, i);
-    for (uint32_t i = 9; i < 14; ++i) refresh_arg(args, i);
 
     const uint32_t row = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
@@ -2284,9 +2276,6 @@ static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args
 
 static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args) {
     using namespace topk_select_ascend_fp32;
-    refresh_arg(args, 0);
-    refresh_arg(args, 14);
-    refresh_arg(args, 15);
 
     const uint32_t worker = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
@@ -2313,8 +2302,6 @@ static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args)
 
 static __aicore__ __attribute__((noinline)) void run_merge(__gm__ int64_t* args) {
     using namespace topk_select_ascend_fp32;
-    for (uint32_t i = 1; i < 8; ++i) refresh_arg(args, i);
-    for (uint32_t i = 9; i < 16; ++i) refresh_arg(args, i);
 
     const uint32_t row = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);

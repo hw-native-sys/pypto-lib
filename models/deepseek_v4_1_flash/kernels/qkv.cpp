@@ -1396,9 +1396,7 @@ constexpr uint32_t kUpOffset = kDownScaleOffset + kQKVDim * (kHidden / 32);
 
 
 __aicore__ inline __gm__ Tensor* tensor(__gm__ int64_t* args, uint32_t index) {
-    auto* desc = reinterpret_cast<__gm__ Tensor*>(args[index]);
-    dcci(desc, SINGLE_CACHE_LINE);
-    return desc;
+    return reinterpret_cast<__gm__ Tensor*>(args[index]);
 }
 
 template<class T>
