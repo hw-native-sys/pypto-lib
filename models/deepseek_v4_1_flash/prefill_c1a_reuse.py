@@ -25,7 +25,7 @@ from qkv_proj_rope import (
     PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, qkv_quant,
 )
 from o_proj import retire_prefill_signals
-from hc import mega_mhc, golden_prefill_attention_hc
+from hc import mega_mhc, mega_mhc_prefill, golden_prefill_attention_hc
 from hc import zero_bf16_padding
 from prefill_cp_allgather import prefill_cp_input_allgather
 
@@ -207,7 +207,7 @@ def l2_prefill_c1a_reuse(
     mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
     mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
     mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
-    mega_mhc(
+    mega_mhc_prefill(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,

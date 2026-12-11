@@ -2017,6 +2017,21 @@ def mega_mhc(
 
 
 @pl.jit.inline(auto_scope=False)
+def mega_mhc_prefill(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
+    residual_mix: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor], next_post_mix: pl.Out[pl.Tensor],
+    next_residual_mix: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor],
+    scales: pl.Out[pl.Tensor],
+) -> None:
+    """Write column-major MXFP8 exponents using the long-wave schedule for prefill attention."""
+    _mega_mhc_impl(
+        previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales, False, True,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
 def mega_mhc_moe(
     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
     post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
