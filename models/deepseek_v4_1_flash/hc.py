@@ -2016,6 +2016,17 @@ def mega_mhc(
     )
 
 
+@pl.jit.incore(level=pl.Level.AIV)
+def _move_prefill_scale_tail(scales: pl.InOut[pl.Tensor], first: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX]):
+    """Move up to 63 exponent pairs in each row while retaining the full scale pitch."""
+    block = pl.tile.get_block_idx()
+    blocks = pl.tile.get_block_num()
+    for band in pl.range(block, D // 64, blocks):
+        row = pl.load(scales, [band, 0], [1, WAVE_TOKENS], valid_shape=[1, rows - first], target_memory=pl.Mem.Vec)
+        scales = pl.store(row, [band, first], scales)
+    return scales
+
+
 @pl.jit.inline(auto_scope=False)
 def mega_mhc_prefill(
     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
@@ -2025,9 +2036,23 @@ def mega_mhc_prefill(
     scales: pl.Out[pl.Tensor],
 ) -> None:
     """Write column-major MXFP8 exponents using the long-wave schedule for prefill attention."""
+    rows = pl.tensor.dim(previous, 0)
+    if rows >= PREFILL_FULL_WAVE_TOKENS and rows % WAVE_TOKENS != 0 and pl.system.available_cluster_count() == DECODE_CLUSTERS:
+        prefix = rows // WAVE_TOKENS * WAVE_TOKENS
+        _mega_mhc_impl(
+            previous[prefix:], residual[prefix:], pre_mix[prefix:], post_mix[prefix:], residual_mix[prefix:],
+            function, scale, base, norm_weight, next_residual[prefix:], next_pre_mix[prefix:], next_post_mix[prefix:],
+            next_residual_mix[prefix:], normalized[prefix:], payload[prefix:], scales, False, True,
+        )
+        # Move the tail exponents to their final columns before the prefix overwrites the first columns.
+        with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_mhc_prefill_scale_tail"):
+            scales = _move_prefill_scale_tail(scales, prefix, rows)
+    else:
+        prefix = rows
     _mega_mhc_impl(
-        previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales, False, True,
+        previous[:prefix], residual[:prefix], pre_mix[:prefix], post_mix[:prefix], residual_mix[:prefix],
+        function, scale, base, norm_weight, next_residual[:prefix], next_pre_mix[:prefix], next_post_mix[:prefix],
+        next_residual_mix[:prefix], normalized[:prefix], payload[:prefix], scales, False, True,
     )
 
 
