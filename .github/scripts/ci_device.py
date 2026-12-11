@@ -10,7 +10,6 @@
 """Pass one prepared golden dispatch to the PR/nightly device allocator."""
 
 import argparse
-import fcntl
 import os
 import shutil
 import subprocess
@@ -34,6 +33,7 @@ from golden.runner import (
     normalize_config,
 )
 from golden.spec import ScalarSpec, SparseZero, TensorSpec
+from run_device_tests import card_slots, slot
 
 
 def _stage_windows(sources, directory):
@@ -60,21 +60,6 @@ def _stage_windows(sources, directory):
     return windows
 
 
-@contextmanager
-def _slot(directory):
-    slots = list(directory.iterdir())
-    while True:
-        for path in slots:
-            with path.open("rb") as slot:
-                try:
-                    fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                yield slot
-                return
-        time.sleep(0.1)
-
-
 def _assemble(compiled, cfg):
     work_dir = Path(compiled.output_dir).resolve()
     # Compile the binaries in the directory the allocated process will reload.
@@ -93,20 +78,20 @@ def _assemble(compiled, cfg):
 def prepare_dispatch(count):
     """Bound compilation, golden generation, and the lifetime of prepared tensors separately."""
     slots = Path(os.environ["PYPTO_CI_PREPARE_SLOTS"])
-    with _slot(slots / "compile") as compiler, ExitStack() as live:
+    with slot(slots / "compile") as compiler, ExitStack() as live:
         def prepare_golden(compiled, cfg):
             distributed = _assemble(compiled, cfg)
             compiler.close()
             # Take capacity for the tensors before generating any harness inputs.
-            live.enter_context(_slot(slots / "inflight"))
-            golden = live.enter_context(_slot(slots / "golden"))
-            return partial(submit_dispatch, count, golden.close, distributed)
+            live.enter_context(slot(slots / "inflight"))
+            golden = live.enter_context(slot(slots / "golden"))
+            return partial(submit_dispatch, slots / "cards", count, golden.close, distributed)
 
         yield prepare_golden
 
 
 def submit_dispatch(
-    count, release_golden, distributed, compiled, specs, tensors, scalars, cfg, *,
+    cards, count, release_golden, distributed, compiled, specs, tensors, scalars, cfg, *,
     readback_outputs, window_sources, window_memory_source="host", persistent, reset_persistent_windows,
 ):
     work_dir = Path(compiled.output_dir).resolve()
@@ -144,22 +129,38 @@ def submit_dispatch(
         torch.save(request, directory / "request.pt")
         release_golden()
         print(f"[device] {work_dir.name} ready, requesting {count} device(s)", flush=True)
+        with card_slots(cards, count) as leases:
+            submit_replay(directory, count, leases)
+            # Require the allocated worker's actual outputs before reporting success.
+            outputs = torch.load(directory / "outputs.pt", weights_only=True, mmap=True)
+            prepared_worker = window_sources is not None or any(
+                isinstance(s, TensorSpec) and s.is_resident for s in specs
+            )
+            for spec in specs:
+                if isinstance(spec, TensorSpec) and spec.is_output:
+                    # The prepared worker uses contiguous host buffers for strided inputs and outputs.
+                    target = tensors[spec.name]
+                    if prepared_worker:
+                        target = tensors[spec.name] = target.contiguous()
+                    target.copy_(outputs[spec.name])
+
+
+def submit_replay(directory, count, leases):
+    started = time.time_ns()
+    try:
+        # Preserve the reservation while task-submit handles cancellation.
         subprocess.run([
-            "bash", ".github/scripts/run_device_tests.sh", "--submit", str(count),
-            ".github/scripts/ci_device.py", str(directory),
-        ], check=True)
-        # Require the allocated worker's actual outputs before reporting success.
-        outputs = torch.load(directory / "outputs.pt", weights_only=True, mmap=True)
-        prepared_worker = window_sources is not None or any(
-            isinstance(s, TensorSpec) and s.is_resident for s in specs
-        )
-        for spec in specs:
-            if isinstance(spec, TensorSpec) and spec.is_output:
-                # The prepared worker uses contiguous host buffers for strided inputs and outputs.
-                target = tensors[spec.name]
-                if prepared_worker:
-                    target = tensors[spec.name] = target.contiguous()
-                target.copy_(outputs[spec.name])
+            "bash", ".github/scripts/run_device_tests.sh", "--submit", str(count), "--replay", str(directory),
+        ], check=True, pass_fds=leases)
+    finally:
+        timing = directory / "replay-times"
+        if timing.is_file():
+            times = timing.read_text().split()
+            if len(times) == 2 and all(value.isdecimal() for value in times):
+                entered, finished = map(int, times)
+                if started <= entered <= finished:
+                    print(f"[device] queue-seconds={(entered - started) / 1e9:.3f} "
+                          f"replay-card-seconds={count * (finished - entered) / 1e9:.3f}", flush=True)
 
 
 def execute(directory, devices):
