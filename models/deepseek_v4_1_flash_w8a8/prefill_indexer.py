@@ -2495,7 +2495,10 @@ def _stream_ordered_index(
     bank_rows = rows
     if dense_scores:
         bank_rows = (rows + 3) // 4 * 4
-    scores = pl.create_tensor([2 * bank_rows, INDEX_BAND_TILE], dtype=score_type)
+    band_cols = pl.min(width, INDEX_BAND_TILE)
+    if dense_scores:
+        band_cols = (band_cols + 255) // 256 * 256
+    scores = pl.create_tensor([2 * bank_rows, band_cols], dtype=score_type)
     state = pl.create_tensor([rows, TOPK_PAIR_WIDTH], dtype=pl.FP32)
     block_cols = 1
     pair_cols = 1
@@ -2520,11 +2523,8 @@ def _stream_ordered_index(
     for key_begin in pl.range(0, pl.max(1, maximum_visible), INDEX_BAND_TILE):
         with pl.scope():
             slot = key_begin // INDEX_BAND_TILE % 2
-            cols = pl.min(width - key_begin, INDEX_BAND_TILE)
-            if dense_scores:
-                cols = (cols + 255) // 256 * 256
-            band = pl.slice(scores, [bank_rows, cols], [slot * bank_rows, 0])
-            active_band = band[:rows, :cols]
+            band = scores[slot * bank_rows : slot * bank_rows + bank_rows, :]
+            active_band = band[:rows, :]
             maxima = pl.slice(block_scores, [rows, block_cols], [slot * rows, 0])
             key_rows = pl.min(INDEX_BAND_TILE, pl.tensor.dim(decoded_keys, 0) - key_begin)
             keys = pl.slice(decoded_keys, [key_rows, INDEX_DIM], [key_begin, 0])
@@ -4502,8 +4502,10 @@ def l2_prefill_indexer_validation(
         pool_scores, lengths, request_ids, table, pool_ids, pool_counts, pool_topk,
         num_tokens, rescored, pool=True,
     )
-    stream_width = pl.tensor.dim(table, 1) * 128
-    stream_keys = pl.create_tensor([stream_width, INDEX_DIM], dtype=pl.BF16)
+    stream_pages = pl.tensor.dim(table, 1)
+    stream_width = stream_pages * 128
+    stream_decoded_rows = (stream_pages + 1) // 2 * 256
+    stream_keys = pl.create_tensor([stream_decoded_rows, INDEX_DIM], dtype=pl.BF16)
     stream_decoded = _decode_index_pages(
         cache, cache_scale, table, stream_keys, 0, prepared, 1, 0, packed_pages=False, packed_slots=0,
     )
@@ -4512,7 +4514,7 @@ def l2_prefill_indexer_validation(
     _stream_ordered_index(
         query, raw_weights, cache, cache_scale, stream_keys, table, request_ids, lengths,
         stream_pool_ids, stream_pool_counts, stream_c1a,
-        num_tokens, stream_width, stream_width, pl.tensor.dim(cache, 0), 0, stream_width,
+        num_tokens, stream_width, stream_width, pl.tensor.dim(cache, 0), 0, stream_decoded_rows,
         stream_decoded, prepared, prepared, c2a=False, dense_scores=False, score_type=pl.FP32,
     )
     return query, weights, scores, c1a, c2a, pool_ids, pool_counts, pool_scores, pool_topk, stream_c1a
