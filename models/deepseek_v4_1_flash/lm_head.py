@@ -809,6 +809,10 @@ def lm_head(
                 pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+            # Drain PIPE_MTE3 stores to GM before kernel exit so downstream
+            # sampling does not read stale arena memory.
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
 
 
 @pl.jit.inline(auto_scope=False)
