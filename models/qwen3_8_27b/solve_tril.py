@@ -33,6 +33,8 @@ MERGE_LEVELS = (CHUNK_TILE // BLOCK_TILE).bit_length() - 1
 # One chunk, the cross-chunk recurrence, then eight chunks. The token count must be a
 # multiple of CHUNK_TILE.
 DEFAULT_CASES = (128, 256, 1024)
+EXACT_INPUT_CASES = ("bidiagonal", "ones", "block-ones")
+INPUT_CASES = ("random", "correlated", *EXACT_INPUT_CASES)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 
@@ -155,9 +157,31 @@ def neg_eye_block(chunk: int):
 _INPUTS: dict = {}
 
 
+def _bidiagonal_input(t: int) -> torch.Tensor:
+    """Signed subdiagonal chains with an exactly representable inverse."""
+    chunks = t // CHUNK_TILE
+    generator = torch.Generator().manual_seed(42)
+    signs = torch.randint(0, 2, (chunks, H, CHUNK_TILE - 1), generator=generator)
+    subdiagonal = (2 * signs - 1).to(torch.float16)
+    # Each cross-tile link halves the chain product. Head 0 has an identity inverse.
+    subdiagonal[..., BLOCK_TILE - 1 :: BLOCK_TILE] *= 0.5
+    subdiagonal[:, 0, :] = 0
+    blocks = torch.diag_embed(subdiagonal, offset=-1)
+    return blocks.transpose(1, 2).reshape(t, H, CHUNK_TILE)
+
+
+def _ones_input(t: int, block_size: int) -> torch.Tensor:
+    """Strictly lower triangular ones within each diagonal block."""
+    row = torch.arange(CHUNK_TILE)[:, None]
+    col = row.T
+    in_block = row // block_size == col // block_size
+    matrix = ((row > col) & in_block).to(torch.float16)
+    return matrix[:, None, :].repeat(t // CHUNK_TILE, H, 1)
+
+
 def _inputs(t: int, input_case: str = "random") -> dict:
-    """Random or correlated-key validation inputs, cached by case and token extent."""
-    if input_case not in ("random", "correlated"):
+    """Validation inputs cached by case and token extent."""
+    if input_case not in INPUT_CASES:
         raise ValueError(f"unknown solve input case: {input_case}")
     key = (t, input_case)
     if key not in _INPUTS:
@@ -170,6 +194,11 @@ def _inputs(t: int, input_case: str = "random") -> dict:
             a = torch.where(lag > 0, a, 0.0).permute(1, 0, 2)
             a = a.repeat(t // CHUNK_TILE, 1, 1).to(torch.float16)
             _INPUTS[key] = {"a16": a}
+        elif input_case == "bidiagonal":
+            _INPUTS[key] = {"a16": _bidiagonal_input(t)}
+        elif input_case in ("ones", "block-ones"):
+            block_size = CHUNK_TILE if input_case == "ones" else BLOCK_TILE
+            _INPUTS[key] = {"a16": _ones_input(t, block_size)}
         else:
             st = make_inputs(t, H, D, HG)
             g_sum = cumsum_ref(st["g"], CHUNK_TILE)
@@ -202,16 +231,31 @@ def golden_gdn_solve_tril(tensors):
     tensors["t_out"].copy_(solve_tril_ref(tensors["a_in"], chunk))
 
 
+def _compare_inverse(actual: torch.Tensor, expected: torch.Tensor, **kwargs) -> tuple[bool, str]:
+    """Check the exact diagonal and upper triangle and the full inverse's accuracy."""
+    from golden import ratio_allclose
+
+    chunk = actual.shape[-1]
+    blocks = actual.reshape(-1, chunk, H, chunk).transpose(1, 2)
+    upper = torch.triu(blocks)
+    identity = torch.eye(chunk, dtype=actual.dtype, device=actual.device)
+    exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
+    ok, detail = exact(upper, identity.expand_as(upper), **kwargs)
+    if not ok:
+        return False, f"    expected ones on the diagonal and zeros above it\n{detail}"
+    return frob_ok(ftol=5e-4, pct_thd=0.0)(actual, expected, **kwargs)
+
+
 if __name__ == "__main__":
     import argparse
-    from golden import run
+    from golden import ratio_allclose, run
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--seq-len", type=int, default=None, help="one shape instead of DEFAULT_CASES")
-    parser.add_argument("--input-case", choices=("random", "correlated"), default=None)
+    parser.add_argument("--input-case", choices=INPUT_CASES, default=None)
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--runtime-dir", type=str, default=None)
@@ -221,14 +265,17 @@ if __name__ == "__main__":
     elif args.input_case:
         cases = [(args.input_case, t) for t in DEFAULT_CASES]
     else:
-        cases = [("random", t) for t in DEFAULT_CASES] + [("correlated", 256)]
+        cases = [("random", t) for t in DEFAULT_CASES]
+        cases.extend((case, 256) for case in ("correlated", *EXACT_INPUT_CASES))
     if args.seq_len and args.seq_len % CHUNK_TILE:
         parser.error(f"--seq-len must be a multiple of CHUNK_TILE={CHUNK_TILE}")
     if len(cases) > 1 and (args.golden_data or args.runtime_dir):
         parser.error("--golden-data and --runtime-dir carry one shape; name it with --seq-len")
 
+    exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
     for input_case, t in cases:
         print(f"[case] solve_tril {input_case} T={t}", flush=True)
+        compare = exact if input_case in EXACT_INPUT_CASES else _compare_inverse
         result = run(
             fn=gdn_solve_tril_test,
             specs=build_tensor_specs(t=t, input_case=input_case),
@@ -237,11 +284,11 @@ if __name__ == "__main__":
             runtime_dir=args.runtime_dir,
             save_data=args.save_data,
             config=dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
-            compare_fn={"t_out": frob_ok()},
+            compare_fn={"t_out": compare},
         )
         if not result.passed:
             if result.error:
                 print(result.error)
             # Stop at the first failure: one device failure poisons the chip run lane, so
             # every later case in this process reports a failure it did not cause.
-            raise SystemExit(f"FAILED at T={t}")
+            raise SystemExit(f"FAILED {input_case} at T={t}")
