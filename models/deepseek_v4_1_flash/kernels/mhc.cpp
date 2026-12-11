@@ -34,6 +34,7 @@ SOFTWARE.
 #include <c_api/asc_simd.h>
 #include <utils/debug/asc_assert.h>
 #include <c_api/cube_compute/cube_compute.h>
+#include <pto/pto-inst.hpp>
 
 
 // The device compiler (bisheng) defines __CCE__ and provides __aicore__ / __gm__. On the
@@ -2455,6 +2456,78 @@ namespace deep_gemm::mega_mhc {
 
 using namespace layout::mega_mhc;
 
+template <typename T, uint32_t Rows, uint32_t Columns, pto::TLoadL2Hint Hint>
+__aicore__ inline void load_matrix(uintptr_t address, __gm__ T* data, uint32_t rows, uint32_t stride) {
+    using Mat = pto::Tile<pto::TileType::Mat, T, Rows, Columns, pto::BLayout::ColMajor,
+                          pto::DYNAMIC, Columns, pto::SLayout::RowMajor, 512>;
+    using Shape = pto::Shape<1, 1, 1, pto::DYNAMIC, Columns>;
+    using Stride = pto::Stride<1, 1, 1, pto::DYNAMIC, 1>;
+    Mat tile(rows);
+    pto::TASSIGN(tile, address);
+    pto::GlobalTensor<T, Shape, Stride> global(data, Shape(rows), Stride(stride));
+    pto::TLOAD<Hint>(tile, global);
+}
+
+template <bool Left, Major Layout, typename T, uint32_t SrcMN, uint32_t SrcK, uint32_t DstMN, uint32_t DstK>
+__aicore__ inline void extract_operand(uintptr_t dest, uintptr_t source, uint32_t rows, uint32_t mn, uint32_t k) {
+    constexpr bool nz = Left == (Layout == Major::K);
+    constexpr auto order = nz ? pto::BLayout::ColMajor : pto::BLayout::RowMajor;
+    constexpr auto fractal = nz ? pto::SLayout::RowMajor : pto::SLayout::ColMajor;
+    constexpr auto m = Left ? SrcMN : SrcK;
+    constexpr auto n = Left ? SrcK : SrcMN;
+    using Mat = pto::Tile<pto::TileType::Mat, T, m, n, order, m, n, fractal, 512>;
+    using LeftTile = pto::TileLeftCompact<T, DstMN, DstK, pto::DYNAMIC, DstK>;
+    using RightTile = pto::TileRightCompact<T, DstK, DstMN, DstK, pto::DYNAMIC>;
+    using Operand = std::conditional_t<Left, LeftTile, RightTile>;
+    Mat input;
+    Operand output(rows);
+    pto::TASSIGN(input, source);
+    pto::TASSIGN(output, dest);
+    pto::TEXTRACT(output, input, Left ? mn : k, Left ? k : mn);
+}
+
+template <typename T, uint32_t M, uint32_t N, uint32_t K, pto::AccPhase Phase>
+__aicore__ inline void multiply(uintptr_t dest, uintptr_t left, uintptr_t right, uint32_t rows, bool init) {
+    pto::TileLeftCompact<T, M, K, pto::DYNAMIC, K> a(rows);
+    constexpr uint32_t padded_columns = aligned(N, FRAC_MN);
+    pto::TileRightCompact<T, K, padded_columns, K, N> b;
+    pto::TileAccCompact<float, M, padded_columns, pto::DYNAMIC, N> c(rows);
+    pto::TASSIGN(a, left);
+    pto::TASSIGN(b, right);
+    pto::TASSIGN(c, dest);
+    if (init)
+        pto::TMATMUL<Phase>(c, a, b);
+    else
+        pto::TMATMUL_ACC<Phase>(c, c, a, b);
+}
+
+template <uint32_t M, uint32_t N>
+__aicore__ inline void write_prenorm(__gm__ float* dest, uintptr_t source, uint32_t rows) {
+    constexpr uint32_t padded_columns = aligned(N, FRAC_MN);
+    using Acc = pto::TileAccCompact<float, M, padded_columns, pto::DYNAMIC, N>;
+    using Shape = pto::Shape<1, 1, 1, pto::DYNAMIC, N>;
+    using Stride = pto::Stride<1, 1, 1, N, 1>;
+    Acc acc(rows);
+    pto::TASSIGN(acc, source);
+    pto::GlobalTensor<float, Shape, Stride> global(dest, Shape(rows), Stride());
+    pto::TSTORE<pto::TStoreL2Hint::NormalFirstVictim, pto::STPhase::Final>(global, acc);
+}
+
+template <uint32_t M, uint32_t N>
+__aicore__ inline void send_post_result(uintptr_t dest, uintptr_t source, uint32_t lane) {
+    using Vec = pto::Tile<pto::TileType::Vec, bfloat16_t, M, N, pto::BLayout::RowMajor>;
+    using Acc = pto::TileAcc<float, M, N>;
+    Vec ub;
+    Acc acc;
+    pto::TASSIGN(ub, dest);
+    pto::TASSIGN(acc, source);
+    if (lane == 0)
+        pto::TMOV<pto::STPhase::Final, Vec, Acc, pto::AccToVecMode::SingleModeVec0>(ub, acc);
+    else
+        pto::TMOV<pto::STPhase::Final, Vec, Acc, pto::AccToVecMode::SingleModeVec1>(ub, acc);
+}
+
+
 template <
     uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
@@ -2659,9 +2732,8 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
                         1, l1_residual.size_per_stage() / kDataBlockBytes, 0);
                 asc_sync_pipe(PIPE_MTE2);
             }
-            set_mte2_nz(1, 1, BLOCK_M * kNumRoutes, 0);
-            asc_copy_gm2l1_nd2nz(l1_residual[stage_idx].ptr(), gm_residual.index(m_idx, h_idx).ptr(), SHAPE_H * sizeof(bfloat16_t),
-                                 asc_load_l2_cache_mode::NOTALLOC_KEEP, actual_m * kNumRoutes, BLOCK_H, 0, false);
+            load_matrix<bfloat16_t, BLOCK_M * kNumRoutes, BLOCK_H, pto::TLoadL2Hint::NotAllocKeep>(
+                l1_residual[stage_idx].addr, gm_residual.index(m_idx, h_idx).ptr(), actual_m * kNumRoutes, SHAPE_H);
             asc_unlock(PIPE_MTE2, kL1ResidualBufOffset + stage_idx);
         };
 
@@ -2717,19 +2789,28 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
                     const l0a_ptr<bfloat16_t> l0a_coeff_bf16_split2(kPostMadM, kPostMadK, l0a_coeff_bf16_split1.addr + kPostMadM * kPostMadK * sizeof(bfloat16_t));
 
                     asc_lock(PIPE_MTE1, kL0APostCoeffBufOffset + post_l0a_stage_idx);
-                    copy_l1_to_l0a(l0a_coeff_stage, l1_coeff_mads[sub_post_mad_idx * kNumSubAIVs + sub_idx], 0, 0);
-                    copy_l1_to_l0b(l0b_residual, l1_residual[l1_residual_stage_idx], 0,
-                                   sub_idx * SUB_BLOCK_M * kNumRoutes + sub_post_mad_idx * kPostMadResidualK);
+                    constexpr uint32_t coeff_columns = kNumFP32toBF16Splits * kPostMadK;
+                    extract_operand<true, Major::K, bfloat16_t, kPostMadM, coeff_columns, kPostMadM, coeff_columns>(
+                        l0a_coeff_stage.addr, l1_coeff_mads[sub_post_mad_idx * kNumSubAIVs + sub_idx].addr,
+                        kPostMadM, 0, 0);
+                    const uint32_t residual_row = sub_idx * SUB_BLOCK_M * kNumRoutes + sub_post_mad_idx * kPostMadResidualK;
+                    extract_operand<false, Major::MN, bfloat16_t, BLOCK_H, BLOCK_M * kNumRoutes, kPostMadN, kPostMadResidualK>(
+                        l0b_residual.addr, l1_residual[l1_residual_stage_idx].addr, kPostMadN, 0, residual_row);
                     // TODO: Reuse X across Post groups when the L0B stage maps to the same AIV, including tails
-                    copy_l1_to_l0b(l0b_x, l1_x_sub_blocks[sub_idx], 0, 0);
+                    extract_operand<false, Major::MN, bfloat16_t, BLOCK_H, kPostMadXK, kPostMadN, kPostMadXK>(
+                        l0b_x.addr, l1_x_sub_blocks[sub_idx].addr, kPostMadN, 0, 0);
                     asc_unlock(PIPE_MTE1, kL0BPostBufOffset + post_l0b_stage_idx);
                     asc_lock(PIPE_M, kL0BPostBufOffset + post_l0b_stage_idx);
-                    mad(l0c_new_residual_stage, l0a_coeff_bf16_split0, l0b_residual_x_stage, kPostMadM, kPostMadN, kPostMadK, asc_unit_flag_mode::ENABLE_KEEP, true);
-                    mad(l0c_new_residual_stage, l0a_coeff_bf16_split1, l0b_residual_x_stage, kPostMadM, kPostMadN, kPostMadK, asc_unit_flag_mode::ENABLE_KEEP, false);
-                    mad(l0c_new_residual_stage, l0a_coeff_bf16_split2, l0b_residual_x_stage, kPostMadM, kPostMadN, kPostMadK, asc_unit_flag_mode::ENABLE_UPDATE, false);
+                    multiply<bfloat16_t, kPostMadM, kPostMadN, kPostMadK, pto::AccPhase::Partial>(
+                        l0c_new_residual_stage.addr, l0a_coeff_bf16_split0.addr, l0b_residual_x_stage.addr, kPostMadM, true);
+                    multiply<bfloat16_t, kPostMadM, kPostMadN, kPostMadK, pto::AccPhase::Partial>(
+                        l0c_new_residual_stage.addr, l0a_coeff_bf16_split1.addr, l0b_residual_x_stage.addr, kPostMadM, false);
+                    multiply<bfloat16_t, kPostMadM, kPostMadN, kPostMadK, pto::AccPhase::Final>(
+                        l0c_new_residual_stage.addr, l0a_coeff_bf16_split2.addr, l0b_residual_x_stage.addr, kPostMadM, false);
                     asc_unlock(PIPE_M, kL0BPostBufOffset + post_l0b_stage_idx);
                     const ub_ptr<bfloat16_t> ub_new_residual_post_mad(kPostMadM, kPostMadN, ub_new_residual[ub_new_residual_stage_idx].addr + sub_post_mad_idx * kPostMadM * kPostMadN * sizeof(bfloat16_t));
-                    copy_l0c_to_ub(ub_new_residual_post_mad, l0c_new_residual_stage, kPostMadM, kPostMadN, asc_dual_dst_mode::DUAL_DST_DISABLE, sub_idx, asc_quant_mode::F322BF16, false, false, asc_unit_flag_mode::ENABLE_UPDATE);
+                    send_post_result<kPostMadM, kPostMadN>(
+                        ub_new_residual_post_mad.addr, l0c_new_residual_stage.addr, sub_idx);
                     post_l0a_stage_idx = (post_l0a_stage_idx + 1) % kNumPostL0AStages;
                     post_l0b_stage_idx = (post_l0b_stage_idx + 1) % kNumPostL0BStages;
                     post_l0c_stage_idx = (post_l0c_stage_idx + 1) % kNumPostL0CStages;
@@ -2770,7 +2851,8 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
 
             if (m_block_idx == m_block_base_idx + core_idx_in_k_split) {
                 asc_lock(PIPE_MTE1, kL1FNBufOffset + l1_fn_stage_idx);
-                copy_l1_to_l0b(l0b_fn.as_mad_aligned(BLOCK_N, kFNRestoreKBegin), l1_fn[l1_fn_stage_idx], 0, 0);
+                extract_operand<false, Major::K, float, BLOCK_N, BLOCK_K, BLOCK_N, kFNRestoreKBegin>(
+                    l0b_fn.addr, l1_fn[l1_fn_stage_idx].addr, BLOCK_N, 0, 0);
             }
             wait_intra_block(PIPE_MTE1, 0, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx);
             is_aiv_1_alive ? wait_intra_block(PIPE_MTE1, 1, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx) : void();
@@ -2779,8 +2861,9 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
                 if (restore_fn and k_idx == kFNRestoreKBegin) {
                     for (uint32_t stage_idx = 0; stage_idx < kNumPostL0BStages; ++ stage_idx)
                         asc_lock(PIPE_MTE1, kL0BPostBufOffset + stage_idx);
-                    copy_l1_to_l0b(l0b_fn[kFNRestoreKBegin / kPrenormMadK].as_mad_aligned(BLOCK_N, kFNRestoreK),
-                                   l1_fn[l1_fn_stage_idx], 0, kFNRestoreKBegin);
+                    extract_operand<false, Major::K, float, BLOCK_N, BLOCK_K, BLOCK_N, kFNRestoreK>(
+                        l0b_fn[kFNRestoreKBegin / kPrenormMadK].addr, l1_fn[l1_fn_stage_idx].addr,
+                        BLOCK_N, 0, kFNRestoreKBegin);
                     for (uint32_t stage_idx = 0; stage_idx < kNumPostL0BStages; ++ stage_idx)
                         asc_unlock(PIPE_MTE1, kL0BPostBufOffset + stage_idx);
                     // Keep FN in L1 until the last M block that restores its upper slices
@@ -2795,12 +2878,19 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
                 const auto l0a_new_residual_stage = l0a_new_residual[prenorm_l0a_stage_idx].as_mad_aligned(actual_m, kPrenormMadK);
                 asc_lock(PIPE_MTE1, kL0APrenormBufOffset + prenorm_l0a_stage_idx);
 
-                copy_l1_to_l0a(l0a_new_residual_stage, l1_new_residual[l1_new_residual_stage_idx], 0, k_idx);
+                extract_operand<true, Major::K, float, BLOCK_M, BLOCK_K, BLOCK_M, kPrenormMadK>(
+                    l0a_new_residual_stage.addr, l1_new_residual[l1_new_residual_stage_idx].addr,
+                    aligned(actual_m, FRAC_MN), 0, k_idx);
                 asc_unlock(PIPE_MTE1, kL0APrenormBufOffset + prenorm_l0a_stage_idx);
                 asc_lock(PIPE_M, kL0APrenormBufOffset + prenorm_l0a_stage_idx);
-                mad(l0c_prenorm_stage, l0a_new_residual_stage, l0b_fn[k_idx / kPrenormMadK], actual_m, kPrenormMadN, kPrenormMadK,
-                    h_idx + BLOCK_H == h_end_idx and k_idx + kPrenormMadK == BLOCK_K ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
-                    h_idx == h_begin_idx and k_idx == 0);
+                const auto fn_addr = l0b_fn[k_idx / kPrenormMadK].addr;
+                if (h_idx + BLOCK_H == h_end_idx and k_idx + kPrenormMadK == BLOCK_K)
+                    multiply<float, kPrenormMadM, kPrenormMadN, kPrenormMadK, pto::AccPhase::Final>(
+                        l0c_prenorm_stage.addr, l0a_new_residual_stage.addr, fn_addr, actual_m, false);
+                else
+                    multiply<float, kPrenormMadM, kPrenormMadN, kPrenormMadK, pto::AccPhase::Partial>(
+                        l0c_prenorm_stage.addr, l0a_new_residual_stage.addr, fn_addr, actual_m,
+                        h_idx == h_begin_idx and k_idx == 0);
                 asc_unlock(PIPE_M, kL0APrenormBufOffset + prenorm_l0a_stage_idx);
                 // Release a Post L0B stage after Prenorm consumes all of its FN slices
                 if (release_post_l0b and k_idx >= kFNRestoreKBegin and (k_idx - kFNRestoreKBegin + kPrenormMadK) % (kNumFNMadSlicesPerPostL0BStage * kPrenormMadK) == 0)
@@ -2855,8 +2945,8 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
                     const uint32_t actual_m = kFullMBlocks ? BLOCK_M : min(shape_m - m_idx, BLOCK_M);
                     const auto l0c_prenorm_stage = l0c_prenorm[prenorm_l0c_stage_idx].as_mad_aligned(actual_m, kNumHCOutputs);
                     const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, BLOCK_M>(m_idx, k_split_idx);
-                    copy_l0c_to_gm(gm_prenorm.index(workspace_m_idx, 0).ptr(), l0c_prenorm_stage, actual_m,
-                                   kNumHCOutputs, kNumHCOutputs, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                    write_prenorm<BLOCK_M, kNumHCOutputs>(
+                        gm_prenorm.index(workspace_m_idx, 0).ptr(), l0c_prenorm_stage.addr, actual_m);
                 }
             }
             // Two notification slots: reclaim only when this slot is reused
