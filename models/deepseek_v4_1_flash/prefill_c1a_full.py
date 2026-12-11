@@ -28,7 +28,7 @@ from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
 )
-from o_proj import retire_prefill_signals
+from o_proj import mx_o_projection, retire_prefill_signals
 from prefill_cp_allgather import prefill_cp_input_allgather
 from prefill_indexer import (
     index_pool_block_capacity, golden_prefill_indexer, golden_index_key, golden_select_candidate_block_pool,
@@ -37,14 +37,15 @@ from prefill_indexer import (
 )
 from qkv_proj_rope import (
     prefill_cp_full_hidden_window, prefill_cp_local_qa, prefill_cp_qkv_window, prefill_qkv_proj, prefill_q_norm,
-    prepare_prefill_swa, prepare_prefill_main, qb_proj,
+    prefill_window_kv, prepare_prefill_main, qb_proj,
 )
 from quant import (
+    MX_GROUP,
     pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache, unpack_quantized_cache,
     quantize_mxfp4_cache, dequantize_mxfp4_cache, packed_cache_compare,
 )
 from rope_tables import precompute_rope_tables
-from flashmla import merge_prefill_indices, prefill_attention_projection
+from flashmla import merge_prefill_indices, prefill_mla
 from utils import prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages
 from utils import prefill_head_tail_rows, paged_slots
 
@@ -57,6 +58,7 @@ PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
 
 D = M.hidden_size
 HEAD_DIM = M.head_dim
+Q_WIDTH = LOCAL_H * HEAD_DIM
 ROPE_DIM = M.qk_rope_head_dim
 Q_LORA = M.q_lora_rank
 O_LORA = M.o_lora_rank
@@ -195,7 +197,6 @@ def prefill_c1a_full(
     main_map: pl.Tensor[[MAP_DYN], pl.INT32],
     kv_work: pl.Tensor,
     merged_work: pl.Tensor,
-    load_main: pl.constexpr,
     q_window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
     q_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     q_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
@@ -234,7 +235,7 @@ def prefill_c1a_full(
         worker_limit = pl.cast(pl.system.available_aiv_count(), pl.INDEX)
         if kv_token_count <= 512:
             worker_limit = pl.min(worker_limit, 32)
-        _window = prepare_prefill_swa(
+        _window = prefill_window_kv(
             window_cache, history_slots, history_rows, projected, wkv_norm,
             kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, worker_limit,
         )
@@ -247,8 +248,7 @@ def prefill_c1a_full(
             )
         pool_capacity = pl.tensor.dim(q_pool_block_ids, 1)
         chunk_done = pl.system.task_invalid()
-        if load_main:
-            _prepare_prefill_main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
+        _prepare_prefill_main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
         for start in pl.range(0, kv_token_count, Q_TILE):
             active = pl.min(Q_TILE, kv_token_count - start)
             chunk_hidden = pl.slice(kv_hidden, [active, D], [start, 0])
@@ -274,9 +274,16 @@ def prefill_c1a_full(
             )
             indices = pl.slice(merged_work, [active, 640], [start, 0])
             _merged = merge_prefill_indices(indices, chunk_window_indices, chunk_topk_indices, main_map, main_offset, active)
-            _chunk_output, projection_done = prefill_attention_projection(
-                q, indices, kv_work, attn_sink, chunk_rope_cos, chunk_rope_sin,
-                wo_a, wo_a_scale, wo_b, wo_b_scale, output[start:start + active, :], active,
+            payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
+            scale_rows = pl.max(16, (active + 15) // 16 * 16)
+            scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+            prefill_mla(
+                q, indices, kv_work, attn_sink,
+                chunk_rope_cos, chunk_rope_sin, payload, scales, active,
+            )
+            _chunk_output, projection_done = mx_o_projection(
+                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                output[start:start + active, :], active, prefill=True,
             )
 
             # Bound outstanding projection and index work across consecutive chunks.
@@ -399,7 +406,7 @@ def l2_prefill_c1a_full(
         w_compressor_kv, w_compressor_norm,
         w_index_k, w_index_norm,
         w_index_q, w_index_q_scale, w_index_score,
-        history_slots, main_slots, main_map, kv_work, merged_work, True, q_window_indices,
+        history_slots, main_slots, main_map, kv_work, merged_work, q_window_indices,
         q_request_ids, q_compressed_lens,
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive,
         window_cache,
@@ -568,7 +575,6 @@ def prefill_c1a_full_cp(
     main_map: pl.Tensor[[MAP_DYN], pl.INT32],
     kv_work: pl.Tensor,
     merged_work: pl.Tensor,
-    load_main: pl.constexpr,
     q_window_indices: pl.Tensor[[LOCAL_T_DYN, 128], pl.INT32],
     q_request_ids: pl.Tensor[[LOCAL_T_DYN], pl.INT32],
     q_compressed_lens: pl.Tensor[[LOCAL_T_DYN], pl.INT32],
@@ -651,7 +657,7 @@ def prefill_c1a_full_cp(
             prefill_cp_local_qa(q_hidden, wq_a, wq_a_scale, projected, q_token_count)
 
     main_offset = pl.tensor.dim(history_slots, 0) + kv_token_count
-    if kv_token_count > 0 and load_main:
+    if kv_token_count > 0:
         main_rows = pl.tensor.dim(main_slots, 0)
         _main = prepare_prefill_main(compressed_cache, main_slots, main_rows, kv_work, main_offset)
 
@@ -682,9 +688,16 @@ def prefill_c1a_full_cp(
         _merged = merge_prefill_indices(
             indices, q_window_indices[start:end, :], chunk_topk, main_map, main_offset, active,
         )
-        _chunk_output, projection_done = prefill_attention_projection(
-            q, indices, kv_work, attn_sink, chunk_cos, chunk_sin,
-            wo_a, wo_a_scale, wo_b, wo_b_scale, output[start:end, :], active,
+        payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
+        scale_rows = pl.max(16, (active + 15) // 16 * 16)
+        scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+        prefill_mla(
+            q, indices, kv_work, attn_sink,
+            chunk_cos, chunk_sin, payload, scales, active,
+        )
+        _chunk_output, projection_done = mx_o_projection(
+            payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+            output[start:end, :], active, prefill=True,
         )
         chunk_done = pl.system.task_dummy(deps=[projection_done, selected])
         pool_written[0] = selected
@@ -817,7 +830,7 @@ def l2_prefill_c1a_full_cp(
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         w_compressor_kv, w_compressor_norm, w_index_k, w_index_norm,
         w_index_q, w_index_q_scale, w_index_score,
-        q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, True,
+        q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work,
         q_window_indices, q_request_ids, q_compressed_lens, q_tokenactive,
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive, window_cache,
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,

@@ -19,12 +19,13 @@ from config import (
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN,
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
-from flashmla import prefill_attention_projection
+from flashmla import prefill_mla
 from qkv_proj_rope import (
     prefill_cp_full_hidden_window, prefill_cp_local_qa, prefill_cp_qkv_window, prefill_qkv_proj, prefill_q_norm,
-    prepare_prefill_swa, qb_proj,
+    prefill_window_kv, qb_proj,
 )
-from o_proj import retire_prefill_signals
+from quant import MX_GROUP
+from o_proj import mx_o_projection, retire_prefill_signals
 from hc import (
     build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc, zero_bf16_padding,
 )
@@ -88,7 +89,7 @@ def prefill_swa(
         projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
         prefill_qkv_proj(kv_hidden, wq_a, wq_a_scale, wkv, wkv_scale, projected, active, 32)
         history_rows = pl.tensor.dim(history_slots, 0)
-        _window = prepare_prefill_swa(
+        _window = prefill_window_kv(
             window_cache, history_slots, history_rows, projected, wkv_norm,
             kv_rope_cos, kv_rope_sin, kv_write_slots, active, kv_work, Q_LORA, pl.system.available_aiv_count(),
         )
@@ -101,10 +102,16 @@ def prefill_swa(
 
         # Keep the full query and attention output in separate scope-depth rings.
         with pl.scope():
-            _output, _done = prefill_attention_projection(
+            payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
+            scale_rows = pl.max(16, (active + 15) // 16 * 16)
+            scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+            prefill_mla(
                 q, q_window_indices[0:active, :], kv_work, attn_sink,
-                kv_rope_cos[0:active, :], kv_rope_sin[0:active, :],
-                wo_a, wo_a_scale, wo_b, wo_b_scale, output[0:active, :], active,
+                kv_rope_cos[0:active, :], kv_rope_sin[0:active, :], payload, scales, active,
+            )
+            _output, _done = mx_o_projection(
+                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                output[0:active, :], active, prefill=True,
             )
 
     capacity = pl.tensor.dim(output, 0)
@@ -327,10 +334,16 @@ def prefill_swa_cp(
             qb_payload, wq_b, qb_scales, wq_b_scale, q, q_token_count, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
         )
         with pl.scope():
-            _output, _done = prefill_attention_projection(
+            payload = pl.create_tensor([pl.max(1, q_token_count), Q_WIDTH], dtype=pl.FP8E4M3FN)
+            scale_rows = pl.max(16, (q_token_count + 15) // 16 * 16)
+            scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+            prefill_mla(
                 q, q_window_indices[0:q_token_count, :], kv_work, attn_sink,
-                q_rope_cos[0:q_token_count, :], q_rope_sin[0:q_token_count, :],
-                wo_a, wo_a_scale, wo_b, wo_b_scale, output[0:q_token_count, :], q_token_count,
+                q_rope_cos[0:q_token_count, :], q_rope_sin[0:q_token_count, :], payload, scales, q_token_count,
+            )
+            _output, _done = mx_o_projection(
+                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                output[0:q_token_count, :], q_token_count, prefill=True,
             )
 
     capacity = pl.tensor.dim(output, 0)

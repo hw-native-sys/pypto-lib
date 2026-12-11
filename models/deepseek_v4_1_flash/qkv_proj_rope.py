@@ -1278,7 +1278,7 @@ def prefill_cp_full_hidden_window(
             PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
         )
         history_rows = pl.tensor.dim(history_slots, 0)
-        _window = prepare_prefill_swa(
+        _window = prefill_window_kv(
             window_cache, history_slots, history_rows, kv_projection, wkv_norm,
             kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, 0, pl.system.available_aiv_count(),
         )
@@ -1895,7 +1895,7 @@ def _stage_current_swa(
 
 
 @pl.jit.inline(auto_scope=False)
-def prepare_prefill_swa(
+def prefill_window_kv(
     window: pl.Tensor, history_slots: pl.Tensor, history_count: pl.Scalar[pl.INDEX],
     projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
     store_slots: pl.Tensor, current_count: pl.Scalar[pl.INDEX], kv: pl.Tensor,
@@ -2733,7 +2733,7 @@ def packed_q_window_test(projected: pl.Tensor, q_weight: pl.Tensor, kv_weight: p
                          payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32]):
     _q_norm_with_outputs(projected, q_weight, latent, payload, scales, active, False)
     workspace = pl.create_tensor([pl.tensor.dim(projected, 0), HEAD_DIM], dtype=pl.BF16)
-    _staged = prepare_prefill_swa(
+    _staged = prefill_window_kv(
         cache, slots, 0, projected, kv_weight, cos, sin, slots, active, workspace, Q_LORA, pl.system.available_aiv_count(),
     )
     return latent, cache, payload, scales
