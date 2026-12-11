@@ -125,6 +125,76 @@ def _quant_panel(
     return quantized, scale
 
 
+@pl.jit.inline(auto_scope=False)
+def _quant_panel_nz(
+    tile_rows: pl.constexpr,
+    rounded: pl.Tile[[tile_rows, 128], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    quant_bytes: pl.Tile[[tile_rows * 128], pl.INT8, pl.Mem.Vec],  # noqa: F821
+    scale_pairs: pl.Tile[[tile_rows * 2], pl.UINT16, pl.Mem.Vec],  # noqa: F821
+    row_codes: pl.Tile[[tile_rows * 4], pl.UINT16, pl.Mem.Vec],  # noqa: F821
+    nz_output: pl.Tile[[tile_rows, 64], pl.BF16, pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)],  # noqa: F821
+):
+    flat = pl.reshape(rounded, [tile_rows * 128])
+    scale_bytes = pl.reinterpret_view(scale_pairs, pl.UINT8, shape=[tile_rows * 4])
+    quant_words = pl.reinterpret_view(quant_bytes, pl.UINT32, shape=[tile_rows * 32])
+    q_bf_flat = pl.tile.reinterpret_view(quant_bytes, pl.BF16, shape=[tile_rows * 64])
+    with pl.reg_scope(auto_sync=False):
+        # Process two rows as eight independent 32-value MX groups.
+        for group_id in pl.hardware_loop(tile_rows // 8):
+            for sub_id in pl.unroll(4):
+                q_pair = group_id * 4 + sub_id
+                q_values = pl.reg.load(flat, offset=q_pair * 256, lanes=256)
+                q_bits = pl.reg.interpret_cast(q_values, dtype=pl.UINT16)
+                q_wide_mask = pl.reg.full_mask(lanes=256)
+                # BF16 magnitude bits encode ceil(log2(amax / 448)) with an E8M0 floor of 105.
+                magnitude = pl.reg.bitwise_and(q_bits, pl.reg.broadcast(32767, lanes=256, dtype=pl.UINT16))
+                maxima = pl.reg.reduce_max(magnitude, q_wide_mask, group_size=32)
+                q_group_mask = pl.reg.full_mask(lanes=8)
+                bounded = pl.reg.maximums(maxima, 14433, q_group_mask)
+                exponent = pl.reg.sub(bounded, pl.reg.broadcast(993, lanes=8, dtype=pl.UINT16))
+                q_group_shared = pl.reg.bitwise_and(exponent, pl.reg.broadcast(32640, lanes=8, dtype=pl.UINT16))
+                q_group_bias = pl.reg.broadcast(32512, lanes=8, dtype=pl.UINT16)
+                q_group_inverse = pl.reg.sub(q_group_bias, q_group_shared)
+                q_wide_inverse = pl.reg.group_broadcast(q_group_inverse, lanes=256)
+                q_wide_reciprocal = pl.reg.interpret_cast(q_wide_inverse, dtype=pl.BF16)
+                q_wide_scaled = pl.reg.mul(q_values, q_wide_reciprocal)
+                q_wide_float = pl.reg.convert(q_wide_scaled, dtype=pl.FP32)
+                q_wide_fp8 = pl.reg.convert(q_wide_float, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+                q_wide_words = pl.reg.interpret_cast(q_wide_fp8, dtype=pl.UINT32)
+                _q_quant_written = pl.reg.store(quant_words, offset=q_pair * 64, value=q_wide_words)
+                q_codes = pl.reg.shift_rights(q_group_shared, 7, q_group_mask)
+                _row_written = pl.reg.store(row_codes, offset=q_pair * 8, value=q_codes)
+        # Both the packed scales and NZ repack read the UB scratch written above.
+        pl.reg.mem_bar("VST_VLD")
+        # Pack the four row codes into the two 16-row scale planes.
+        q_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT16)
+        q_mask = pl.reg.full_mask(lanes=64)
+        q_row_mask = pl.reg.broadcast(15, lanes=64, dtype=pl.UINT16)
+        q_row_id = pl.reg.bitwise_and(q_lane, q_row_mask)
+        q_row_offset = pl.reg.shift_lefts(q_row_id, 2, q_mask)
+        q_plane_mask = pl.reg.broadcast(16, lanes=64, dtype=pl.UINT16)
+        q_plane = pl.reg.bitwise_and(q_lane, q_plane_mask)
+        q_plane = pl.reg.shift_rights(q_plane, 3, q_mask)
+        q_lo_idx = pl.reg.bitwise_or(q_row_offset, q_plane)
+        q_hi_idx = pl.reg.adds(q_lo_idx, 1, q_mask)
+        q_valid = pl.reg.active_mask(32, lanes=64)
+        for q_block in pl.hardware_loop(tile_rows // 16):
+            q_src = pl.reg.load(row_codes, offset=q_block * 64, lanes=64)
+            q_lo = pl.reg.gather_lanes(q_src, q_lo_idx)
+            q_hi = pl.reg.gather_lanes(q_src, q_hi_idx)
+            q_hi = pl.reg.shift_lefts(q_hi, 8, q_mask)
+            q_packed = pl.reg.bitwise_or(q_lo, q_hi)
+            _scales_stored = pl.reg.store(scale_pairs, offset=q_block * 32, value=q_packed, mask=q_valid)
+        for q_row in pl.hardware_loop(tile_rows):
+            q_words = pl.reg.load(q_bf_flat, offset=q_row * 64, lanes=64)
+            q_written = pl.reg.store(nz_output, offset=q_row * 16, value=q_words, block_stride=tile_rows + 1)
+    quantized = pl.reshape(quant_bytes, [tile_rows, 128])
+    quantized = pl.reinterpret_view(quantized, pl.FP8E4M3FN)
+    scale = pl.reshape(scale_bytes, [tile_rows // 16, 128 // 2])
+    scale = pl.reinterpret_view(scale, pl.FP8E8M0)
+    return quantized, scale
+
+
 @pl.jit.incore(level=pl.Level.AIC)
 def _m128_cube(
     x: pl.Tensor,
@@ -577,19 +647,22 @@ def _m128_vector(
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, nz_slot)
     pl.system.wait_intra_block(pl.cast(9 + lane * 16, pl.INT32), pipe=pl.PipeType.V)
     pl.tile.mark_remote_written(mailbox)
-    q, codes = _quant_panel(ROWS, mailbox, ROWS, quant, pairs, codes_tmp, False, True, 4)
+    q_nz: pl.Tile[[ROWS, 64], pl.BF16, pl.MemRef("m128_epi", slots=4)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([ROWS, 64], pl.BF16, target_memory=pl.Mem.Vec)
+    if ROWS == 128:
+        q, codes = _quant_panel_nz(ROWS, mailbox, quant, pairs, codes_tmp, q_nz)
+    else:
+        q, codes = _quant_panel(ROWS, mailbox, ROWS, quant, pairs, codes_tmp, False, True, 4)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
+        q_flat = pl.tile.reshape(q, [ROWS * 128])
+        q_bf_flat = pl.tile.reinterpret_view(pl.tile.reinterpret_view(q_flat, pl.INT8), pl.BF16, shape=[ROWS * 64])
+        with pl.reg_scope(auto_sync=False):
+            for q_row in pl.hardware_loop(ROWS):
+                q_words = pl.reg.load(q_bf_flat, offset=q_row * 64, lanes=64)
+                q_written = pl.reg.store(q_nz, offset=q_row * 16, value=q_words, block_stride=ROWS + 1)
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
     target_a: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("m128_a", slots=4)[0], pl.Mem.Mat] = pl.tile.create([ROWS, 128], pl.BF16, target_memory=pl.Mem.Mat)
-    q_flat = pl.tile.reshape(q, [ROWS * 128])
-    q_bf_flat = pl.tile.reinterpret_view(pl.tile.reinterpret_view(q_flat, pl.INT8), pl.BF16, shape=[ROWS * 64])
-    q_nz: pl.Tile[[ROWS, 64], pl.BF16, pl.MemRef("m128_epi", slots=4)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([ROWS, 64], pl.BF16, target_memory=pl.Mem.Vec)
-    with pl.reg_scope(auto_sync=False):
-        for q_row in pl.hardware_loop(ROWS):
-            q_words = pl.reg.load(q_bf_flat, offset=q_row * 64, lanes=64)
-            q_written = pl.reg.store(q_nz, offset=q_row * 16, value=q_words, block_stride=ROWS + 1)
-    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
-    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
     # The NZ column offset must be a compile-time constant; the lane selects the K half.
     if lane == 0:
         pushed_a = pl.tile.assemble(target_a, q_nz, [0, 0])
