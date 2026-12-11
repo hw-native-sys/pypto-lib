@@ -53,6 +53,7 @@ from decode_c1a_reindex import decode_c1a_reindex
 from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
+from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_plan
 from decode_swa import decode_swa
 from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, zero_qkv_proj_weights
 from hc import hc_capture, hc_head_norm, mega_mhc, hc_post, hc_pre, mega_mhc_moe
@@ -572,6 +573,14 @@ def decode_decoder(
     pool_block_capacity = pl.min(CANDIDATE_TOPK_BLOCKS, pl.max(32, (pool_blocks_raw + 31) // 32 * 32))
     pool_block_ids = pl.create_tensor([tokens, pool_block_capacity], dtype=pl.INT32)
     pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
+    (
+        reindex_pool_ids,
+        reindex_pool_counts,
+        reindex_phys_starts,
+        reindex_mapping,
+        reindex_kv_splits,
+        reindex_compact,
+    ) = alloc_sparse_reindex_plan(tokens, pool_block_capacity)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
     active_mhc_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
@@ -648,26 +657,58 @@ def decode_decoder(
                     reindex_index_cache_scale = pl.reshape(reindex_index_cache_scale_units, [index_blocks_per_source, C1A_STORAGE_ROWS, 1, INDEX_DIM // INDEX_CACHE_GROUP])
                     reindex_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[reindex_index_source_id]
                     layer_indexed_wqkv = wqkv_indexed[reindex_index_source_id]
-                    with pl.graph("c1a_reindex_attention"):
-                        decode_c1a_reindex(
-                            attn_norm, payload, scales,
-                            layer_indexed_wqkv,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
-                            window_slots, window_indices,
-                            layer_window_cache,
-                            layer_compressed_cache,
-                            token_to_req_indices, c1a_compressed_lens,
-                            reindex_index_cache, reindex_index_cache_scale,
-                            c1a_index_block_table,
-                            pool_block_ids, pool_block_counts,
-                            reindex_index_weights_proj,
-                            topk_indices,
-                            attention_output, attention_count,
-                        )
+                    if layer == 24:
+                        with pl.graph("c1a_reindex_first_attention"):
+                            prepare_sparse_reindex_plan(
+                                pool_block_ids, pool_block_counts, c1a_compressed_lens, token_to_req_indices,
+                                c1a_index_block_table, reindex_index_cache,
+                                reindex_pool_ids, reindex_pool_counts,
+                                reindex_phys_starts, reindex_mapping, reindex_kv_splits, attention_count,
+                            )
+                            decode_c1a_reindex(
+                                attn_norm, payload, scales,
+                                layer_indexed_wqkv,
+                                layer_kv_norm,
+                                layer_sink,
+                                layer_wo_a, layer_wo_a_scale,
+                                layer_wo_b, layer_wo_b_scale,
+                                compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                                window_slots, window_indices,
+                                layer_window_cache,
+                                layer_compressed_cache,
+                                token_to_req_indices, c1a_compressed_lens,
+                                reindex_index_cache, reindex_index_cache_scale,
+                                c1a_index_block_table,
+                                reindex_pool_ids, reindex_pool_counts,
+                                reindex_index_weights_proj,
+                                topk_indices,
+                                attention_output,
+                                reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
+                                attention_count, True,
+                            )
+                    else:
+                        with pl.graph("c1a_reindex_reuse_attention"):
+                            decode_c1a_reindex(
+                                attn_norm, payload, scales,
+                                layer_indexed_wqkv,
+                                layer_kv_norm,
+                                layer_sink,
+                                layer_wo_a, layer_wo_a_scale,
+                                layer_wo_b, layer_wo_b_scale,
+                                compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                                window_slots, window_indices,
+                                layer_window_cache,
+                                layer_compressed_cache,
+                                token_to_req_indices, c1a_compressed_lens,
+                                reindex_index_cache, reindex_index_cache_scale,
+                                c1a_index_block_table,
+                                reindex_pool_ids, reindex_pool_counts,
+                                reindex_index_weights_proj,
+                                topk_indices,
+                                attention_output,
+                                reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
+                                attention_count, False,
+                            )
                 else:
                     indexed_layers_before = C2A_SOURCE_COUNT + 1 + (layer - 20) // 4
                     ordinary_weight_layer = (layer - indexed_layers_before) % QKV_WEIGHT_BANK_SIZE
