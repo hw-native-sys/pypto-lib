@@ -521,25 +521,25 @@ def fused_sampling_aiv(
             row_verify = False
             sample_draft_row = pl.cast(0, pl.INT32)
             if verify_enabled:
-                row_verify = pl.simt.load(is_verify, (row,)) != 0
-                sample_draft_row = pl.simt.load(identity, (row,))
-            seed_bits = pl.simt.load(seeds, (row // control_stride,))
+                row_verify = pl.simt.load(is_verify, (row,), l1cache="uncache") != 0
+                sample_draft_row = pl.simt.load(identity, (row,), l1cache="uncache")
+            seed_bits = pl.simt.load(seeds, (row // control_stride,), l1cache="uncache")
             seed = pl.simt.bitcast(seed_bits, pl.UINT64)
-            position = pl.simt.load(positions, (row,))
+            position = pl.simt.load(positions, (row,), l1cache="uncache")
             sequence = pl.cast(position, pl.UINT64) * 3
             resid = pl.cast(-1, pl.INT32)
             if verify_enabled:
-                resid = pl.simt.load(local_ids, (sample_draft_row,))
+                resid = pl.simt.load(local_ids, (sample_draft_row,), l1cache="uncache")
                 draft_lp = pl.const(COMPACT_NEG_INF, pl.FP32)
                 if resid >= 0:
-                    draft_lp = pl.simt.load(aligned, (sample_draft_row, resid))
-                pl.simt.store(selected_draft_lp, (row,), draft_lp)
+                    draft_lp = pl.simt.load(aligned, (sample_draft_row, resid), l1cache="uncache")
+                pl.simt.store(selected_draft_lp, (row,), draft_lp, l1cache="uncache")
             accept = True
             sample_id = pl.cast(-1, pl.INT32)
             total = pl.simt.bitcast(pl.simt.load(p_out, (row, COMPACT_TOPK - 1), l1cache="uncache"), pl.UINT32)
             if row_verify:
                 zp = pl.cast(total, pl.INT64)
-                outside_bits = pl.simt.load(outside, (row,))
+                outside_bits = pl.simt.load(outside, (row,), l1cache="uncache")
                 outside_mass = pl.cast(pl.simt.bitcast(outside_bits, pl.UINT32), pl.INT64)
                 q_total = pl.simt.bitcast(pl.simt.load(q_out, (row, COMPACT_TOPK - 1), l1cache="uncache"), pl.UINT32)
                 zq = pl.cast(q_total, pl.INT64) + outside_mass
@@ -677,9 +677,13 @@ def fused_sampling_aiv(
                         else:
                             fresh_hi = pl.cast(fresh_mid, pl.INT32)
                 sample_id = fresh_lo
-            pl.simt.store(selected, (row,), sample_id)
+            pl.simt.store(selected, (row,), sample_id, l1cache="uncache")
             if verify_enabled:
-                pl.simt.store(accepted, (row,), pl.cast(accept, pl.INT8))
+                pl.simt.store(accepted, (row,), pl.cast(accept, pl.INT8), l1cache="uncache")
+        # Fence SIMT GM stores and drain all pipes before kernel exit
+        # (see hw-native-sys/pypto#3815).
+        pl.simt.threadfence()
+    pl.system.barrier(pipe=pl.PipeType.ALL)
     return p_out, q_out, logprobs, selected, accepted, selected_draft_lp
 
 
@@ -700,16 +704,21 @@ def lookup_aiv(
         else:
             live_row = row < COMPACT_ROWS
         if live_row:
-            candidate = pl.simt.load(selected, (row,))
+            candidate = pl.simt.load(selected, (row,), l1cache="uncache")
             token = pl.cast(-1, pl.INT32)
             if candidate >= 0 and candidate < COMPACT_TOPK:
-                token = pl.simt.load(indices, (row, candidate))
+                token = pl.simt.load(indices, (row, candidate), l1cache="uncache")
             if packed_output:
-                pl.simt.store(tokens, (row, 0), token)
+                pl.simt.store(tokens, (row, 0), token, l1cache="uncache")
                 for col in pl.unroll(SAMPLED_IDS_PAD - 1):
-                    pl.simt.store(tokens, (row, col + 1), pl.cast(0, pl.INT32))
+                    pl.simt.store(tokens, (row, col + 1), pl.cast(0, pl.INT32), l1cache="uncache")
             else:
-                pl.simt.store(tokens, (row,), token)
+                pl.simt.store(tokens, (row,), token, l1cache="uncache")
+        # Pure-SIMT AIV kernels omit ptoas_auto_sync_tail(PIPE_ALL); drain SIMT
+        # GM stores before exit so downstream tasks do not read stale heap data
+        # (see hw-native-sys/pypto#3815).
+        pl.simt.threadfence()
+    pl.system.barrier(pipe=pl.PipeType.ALL)
     return tokens
 
 
