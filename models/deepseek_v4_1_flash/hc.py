@@ -71,7 +71,6 @@ SMALL_K_TILE = 160
 # Each large-token Post slab publishes all four routes to the projection.
 QUAD_HIDDEN_TILE = 320
 QUAD_K_TILE = 160
-QUAD_SLABS = PAIR_HIDDEN_TILE // QUAD_HIDDEN_TILE
 
 # The 72-token path uses four token groups and eight K splits. At 32 and 64 tokens two groups use sixteen splits.
 DECODE_TOKENS = 72
@@ -88,6 +87,9 @@ WAVE_NORM_ROW_TILE = 16
 WAVE_NORM_HIDDEN_TILE = 1280
 WAVE_NORM_WORKERS = 32
 PREFILL_MIN_ROWS = 2048
+# Two clusters project each 32-token group, so 32 clusters cover sixteen groups per wave.
+PREFILL_PROJECT_SPLITS = 2
+PREFILL_WAVE_TOKENS = DECODE_CLUSTERS // PREFILL_PROJECT_SPLITS * (2 * WAVE_ROW_TILE)
 PREFILL_MIX_ROWS = 16
 PREFILL_SPLIT_STRIDE = PREFILL_MIX_ROWS * MIX_PAD
 PREFILL_NORM_WORKERS = 48
@@ -1114,14 +1116,21 @@ def _preapply_slab(
 def _post_inputs(
     previous: pl.Tensor, residual: pl.Tensor, first: pl.Scalar[pl.INDEX],
     depth: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX], INPUT_ROWS: pl.constexpr, HIDDEN_TILE: pl.constexpr,
+    STREAM: pl.constexpr,
 ):
     """Load one activation span and its four source routes."""
     rows = pl.tensor.dim(previous, 0)
     residual_rows = pl.tensor.view(residual, [rows * HC_MULT, D])
-    prior = pl.load(previous, [first, depth], [INPUT_ROWS, HIDDEN_TILE], valid_shape=[active, HIDDEN_TILE], target_memory=pl.Mem.Vec)
+    if STREAM:
+        prior = pl.load(previous, [first, depth], [INPUT_ROWS, HIDDEN_TILE], valid_shape=[active, HIDDEN_TILE], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+    else:
+        prior = pl.load(previous, [first, depth], [INPUT_ROWS, HIDDEN_TILE], valid_shape=[active, HIDDEN_TILE], target_memory=pl.Mem.Vec)
     prior = pl.set_validshape(prior, INPUT_ROWS, HIDDEN_TILE)
     prior = pl.reshape(prior, [INPUT_ROWS * HIDDEN_TILE])
-    values = pl.load(residual_rows, [first * HC_MULT, depth], [INPUT_ROWS * HC_MULT, HIDDEN_TILE], valid_shape=[active * HC_MULT, HIDDEN_TILE], target_memory=pl.Mem.Vec)
+    if STREAM:
+        values = pl.load(residual_rows, [first * HC_MULT, depth], [INPUT_ROWS * HC_MULT, HIDDEN_TILE], valid_shape=[active * HC_MULT, HIDDEN_TILE], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+    else:
+        values = pl.load(residual_rows, [first * HC_MULT, depth], [INPUT_ROWS * HC_MULT, HIDDEN_TILE], valid_shape=[active * HC_MULT, HIDDEN_TILE], target_memory=pl.Mem.Vec)
     values = pl.set_validshape(values, INPUT_ROWS * HC_MULT, HIDDEN_TILE)
     values = pl.reshape(values, [INPUT_ROWS * HC_MULT * HIDDEN_TILE])
     return prior, values
@@ -1133,10 +1142,10 @@ def _post_slab(
     next_residual: pl.Tensor, normalized: pl.Tensor, partials: pl.Tensor,
     first: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX], lane: pl.Scalar[pl.INDEX], split: pl.Scalar[pl.INDEX],
     split_rows: pl.Scalar[pl.INDEX], rms_offset: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX],
-    OUTPUT_ROWS: pl.constexpr,
+    OUTPUT_ROWS: pl.constexpr, SPLITS: pl.constexpr, HIDDEN_TILE: pl.constexpr,
 ):
     """Compute the four residual routes and publish projection panels, activations and square sums."""
-    depth = split * PAIR_HIDDEN_TILE
+    depth = split * HIDDEN_TILE
     post_tile = pl.load(post, [first, 0], [ROW_TILE, HC_PAD], valid_shape=[active, HC_MULT], target_memory=pl.Mem.Vec)
     post_tile = pl.reshape(pl.set_validshape(post_tile, ROW_TILE, HC_PAD), [ROW_TILE * HC_PAD])
     comb_tile = pl.load(comb, [first, 0], [ROW_TILE, 16], valid_shape=[active, 16], target_memory=pl.Mem.Vec)
@@ -1148,9 +1157,9 @@ def _post_slab(
     row_sums = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     total_rows = pl.tensor.dim(next_residual, 0)
     residual_rows = pl.tensor.view(next_residual, [total_rows * HC_MULT, D])
-    for slab in pl.range(QUAD_SLABS):
+    for slab in pl.range(HIDDEN_TILE // QUAD_HIDDEN_TILE):
         offset = depth + slab * QUAD_HIDDEN_TILE
-        prior, values = _post_inputs(previous, residual, first, offset, active, OUTPUT_ROWS, QUAD_HIDDEN_TILE)
+        prior, values = _post_inputs(previous, residual, first, offset, active, OUTPUT_ROWS, QUAD_HIDDEN_TILE, SPLITS == PREFILL_PROJECT_SPLITS)
         words: pl.Tile[[POST_NZ_PITCH * HC_MULT * QUAD_HIDDEN_TILE], pl.FP32, pl.MemRef("quad_nz"), pl.Mem.Vec] = pl.create_tile([POST_NZ_PITCH * HC_MULT * QUAD_HIDDEN_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         pl.system.get_buf(0, pipe=pl.PipeType.V)
         _post_slab_pair(prior, values, post_tile, comb_tile, routes, words, active, OUTPUT_ROWS, 0)
@@ -1167,14 +1176,17 @@ def _post_slab(
         pl.system.set_intra_block(5, pipe=pl.PipeType.MTE3)
         flight = pl.reshape(routes, [OUTPUT_ROWS * HC_MULT, QUAD_HIDDEN_TILE])
         flight = pl.set_validshape(flight, active * HC_MULT, QUAD_HIDDEN_TILE)
-        pl.store(flight, [first * HC_MULT, offset], residual_rows)
+        if SPLITS == PREFILL_PROJECT_SPLITS:
+            pl.store(flight, [first * HC_MULT, offset], residual_rows, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+        else:
+            pl.store(flight, [first * HC_MULT, offset], residual_rows)
         if slab == 0:
             _preapply_slab(routes, activation, pre_tile, row_sums, active, OUTPUT_ROWS, False)
         else:
             _preapply_slab(routes, activation, pre_tile, row_sums, active, OUTPUT_ROWS, True)
         produced = pl.set_validshape(pl.reshape(activation, [OUTPUT_ROWS, QUAD_HIDDEN_TILE]), active, QUAD_HIDDEN_TILE)
         pl.store(produced, [first, offset], normalized)
-    target = pl.tensor.view(partials, [MHC_PROJECT_SPLITS * (MIX_PAD + 3), total_rows])
+    target = pl.tensor.view(partials, [SPLITS * (MIX_PAD + 3), total_rows])
     outgoing = pl.set_validshape(pl.reshape(row_sums, [2, 32]), 2, active)
     pl.store(outgoing, [split * (MIX_PAD + 3) + MIX_PAD, first], target)
 
@@ -1182,14 +1194,15 @@ def _post_slab(
 @pl.jit.inline(auto_scope=False)
 def _project_slab(
     function: pl.Tensor, partials: pl.Tensor, task: pl.Scalar[pl.INDEX], split_rows: pl.Scalar[pl.INDEX],
+    SPLITS: pl.constexpr, HIDDEN_TILE: pl.constexpr,
 ):
-    """Accumulate four routes over two hidden slabs for a 32-token projection."""
-    first = task // MHC_PROJECT_SPLITS * 32
-    split = task % MHC_PROJECT_SPLITS
-    depth = split * PAIR_HIDDEN_TILE
+    """Accumulate four routes across the hidden slabs for a 32-token projection."""
+    first = task // SPLITS * 32
+    split = task % SPLITS
+    depth = split * HIDDEN_TILE
     acc = pl.tile.create([32, MIX_PAD], pl.FP32, target_memory=pl.Mem.Acc, compact=True)
     acc = pl.set_validshape(acc, 32, MIX_HC)
-    for slab in pl.range(QUAD_SLABS):
+    for slab in pl.range(HIDDEN_TILE // QUAD_HIDDEN_TILE):
         offset = depth + slab * QUAD_HIDDEN_TILE
         panel: pl.Tile[[32, HC_MULT * QUAD_HIDDEN_TILE], pl.FP32, pl.MemRef("quad_l1"), pl.Mem.Mat] = pl.create_tile([32, HC_MULT * QUAD_HIDDEN_TILE], dtype=pl.FP32, target_memory=pl.Mem.Mat)
         pl.system.set_intra_block(4, pipe=pl.PipeType.MTE1)
@@ -1240,14 +1253,14 @@ def _mega_mhc_pair_cube(
     MULTI_WAVE: pl.constexpr,
     SPLITS: pl.constexpr, HIDDEN_TILE: pl.constexpr, K_TILE: pl.constexpr,
 ):
-    """Project four residual routes from two successive FP32 NZ panels."""
+    """Project four residual routes from successive FP32 NZ panels."""
     block = pl.tile.get_block_idx()
     if MULTI_WAVE:
         blocks = pl.tile.get_block_num()
-        split_rows = pl.tensor.dim(partials, 0) // MHC_PROJECT_SPLITS
-        tasks = rows // (2 * WAVE_ROW_TILE) * MHC_PROJECT_SPLITS
+        split_rows = pl.tensor.dim(partials, 0) // SPLITS
+        tasks = rows // (2 * WAVE_ROW_TILE) * SPLITS
         for task in pl.range(block, tasks, blocks):
-            partials = _project_slab(function, partials, task, split_rows)
+            partials = _project_slab(function, partials, task, split_rows, SPLITS, HIDDEN_TILE)
     else:
         partials = _resident_projection(function, partials, block, (DECODE_CLUSTERS // SPLITS) * 2 * ROW_TILE + 2 * STATS_TOKEN_STRIDE // MIX_PAD, SPLITS, HIDDEN_TILE, K_TILE)
     if MULTI_WAVE:
@@ -1307,7 +1320,7 @@ def _resident_post(
     comb_tile = pl.reshape(pl.set_validshape(comb_tile, ROW_TILE, 16), [ROW_TILE * 16])
     pre_tile = pl.load(pre, [first, 0], [ROW_TILE, HC_PAD], valid_shape=[active, HC_MULT], target_memory=pl.Mem.Vec)
     pre_tile = pl.reshape(pl.set_validshape(pre_tile, ROW_TILE, HC_PAD), [ROW_TILE * HC_PAD])
-    prior, values = _post_inputs(previous, residual, first, depth, active, OUTPUT_ROWS, HIDDEN_TILE)
+    prior, values = _post_inputs(previous, residual, first, depth, active, OUTPUT_ROWS, HIDDEN_TILE, False)
     activation = pl.create_tile([OUTPUT_ROWS * HIDDEN_TILE], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     totals = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     squares = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
@@ -1372,33 +1385,38 @@ def _prefill_mix_coefficients(
     partials: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
     next_pre: pl.Tensor, next_post: pl.Tensor, next_comb: pl.Tensor,
     first: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
-    split_rows: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX],
+    split_rows: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX], SPLITS: pl.constexpr,
 ):
     """Update the mixing coefficients for sixteen consecutive tokens."""
-    inverse = _stream_inverse(partials, first, split_rows, hc_offset, False, PREFILL_MIX_ROWS, MHC_PROJECT_SPLITS)
-    source = pl.tensor.view(partials, [MHC_PROJECT_SPLITS, split_rows * MIX_PAD])
-    tile = pl.load(source, [0, first * MIX_PAD], [MHC_PROJECT_SPLITS, PREFILL_SPLIT_STRIDE], target_memory=pl.Mem.Vec)
-    tile = pl.reshape(tile, [MHC_PROJECT_SPLITS * PREFILL_SPLIT_STRIDE])
+    inverse = _stream_inverse(partials, first, split_rows, hc_offset, False, PREFILL_MIX_ROWS, SPLITS)
+    source = pl.tensor.view(partials, [SPLITS, split_rows * MIX_PAD])
+    tile = pl.load(source, [0, first * MIX_PAD], [SPLITS, PREFILL_SPLIT_STRIDE], target_memory=pl.Mem.Vec)
+    tile = pl.reshape(tile, [SPLITS * PREFILL_SPLIT_STRIDE])
     sums = pl.create_tile([PREFILL_SPLIT_STRIDE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-    # Pair projection splits in the same order as the four-token epilogue.
     with pl.reg_scope(auto_sync=False):
         pl.reg.mem_bar("VST_VLD")
         full = pl.reg.full_mask(lanes=64)
         for pair in pl.hardware_loop(PREFILL_SPLIT_STRIDE // 64):
             pos = pair * 64
-            low0 = pl.reg.load(tile, pos, lanes=64)
-            high0 = pl.reg.load(tile, pos + 4 * PREFILL_SPLIT_STRIDE, lanes=64)
-            a = pl.reg.add(low0, high0, full)
-            low1 = pl.reg.load(tile, pos + PREFILL_SPLIT_STRIDE, lanes=64)
-            high1 = pl.reg.load(tile, pos + 5 * PREFILL_SPLIT_STRIDE, lanes=64)
-            b = pl.reg.add(low1, high1, full)
-            low2 = pl.reg.load(tile, pos + 2 * PREFILL_SPLIT_STRIDE, lanes=64)
-            high2 = pl.reg.load(tile, pos + 6 * PREFILL_SPLIT_STRIDE, lanes=64)
-            c = pl.reg.add(low2, high2, full)
-            low3 = pl.reg.load(tile, pos + 3 * PREFILL_SPLIT_STRIDE, lanes=64)
-            high3 = pl.reg.load(tile, pos + 7 * PREFILL_SPLIT_STRIDE, lanes=64)
-            d = pl.reg.add(low3, high3, full)
-            total = pl.reg.add(pl.reg.add(pl.reg.add(a, b, full), c, full), d, full)
+            if SPLITS == MHC_PROJECT_SPLITS:
+                low0 = pl.reg.load(tile, pos, lanes=64)
+                high0 = pl.reg.load(tile, pos + 4 * PREFILL_SPLIT_STRIDE, lanes=64)
+                a = pl.reg.add(low0, high0, full)
+                low1 = pl.reg.load(tile, pos + PREFILL_SPLIT_STRIDE, lanes=64)
+                high1 = pl.reg.load(tile, pos + 5 * PREFILL_SPLIT_STRIDE, lanes=64)
+                b = pl.reg.add(low1, high1, full)
+                low2 = pl.reg.load(tile, pos + 2 * PREFILL_SPLIT_STRIDE, lanes=64)
+                high2 = pl.reg.load(tile, pos + 6 * PREFILL_SPLIT_STRIDE, lanes=64)
+                c = pl.reg.add(low2, high2, full)
+                low3 = pl.reg.load(tile, pos + 3 * PREFILL_SPLIT_STRIDE, lanes=64)
+                high3 = pl.reg.load(tile, pos + 7 * PREFILL_SPLIT_STRIDE, lanes=64)
+                d = pl.reg.add(low3, high3, full)
+                total = pl.reg.add(pl.reg.add(pl.reg.add(a, b, full), c, full), d, full)
+            else:
+                total = pl.reg.load(tile, pos, lanes=64)
+                for part in pl.unroll(SPLITS - 1):
+                    other = pl.reg.load(tile, pos + (part + 1) * PREFILL_SPLIT_STRIDE, lanes=64)
+                    total = pl.reg.add(total, other, full)
             _save = pl.reg.store(sums, pos, total)
     bias = pl.load(base, [0, 0], [1, MIX_PAD], valid_shape=[1, MIX_HC], target_memory=pl.Mem.Vec)
     bias = pl.reshape(bias, [MIX_PAD])
@@ -1520,6 +1538,51 @@ def _prefill_mix_coefficients(
     pl.store(pl.reshape(comb, [16, 16]), [first, 0], next_comb)
 
 
+@pl.jit.inline(auto_scope=False)
+def _post_wave_rows(
+    previous: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor, post: pl.Tensor, comb: pl.Tensor,
+    next_residual: pl.Tensor, normalized: pl.Tensor, partials: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX], blocks: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX], split: pl.Scalar[pl.INDEX], split_rows: pl.Scalar[pl.INDEX],
+    rms_offset: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX], SPLITS: pl.constexpr, HIDDEN_TILE: pl.constexpr,
+):
+    """Publish residuals, projection panels and norms for a grid-strided sequence of token groups."""
+    tasks = rows // (2 * WAVE_ROW_TILE) * SPLITS
+    for task in pl.range(block, tasks, blocks):
+        first = (2 * (task // SPLITS) + lane) * WAVE_ROW_TILE
+        _post_slab(
+            previous, residual, pre, post, comb, next_residual, normalized, partials,
+            first, WAVE_ROW_TILE, lane, split, split_rows, rms_offset, hc_offset, WAVE_ROW_TILE, SPLITS, HIDDEN_TILE,
+        )
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_epilogue(
+    normalized: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, norm_weight: pl.Tensor, partials: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, next_pre: pl.Tensor, next_post: pl.Tensor, next_comb: pl.Tensor,
+    worker: pl.Scalar[pl.INDEX], blocks: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+    split_rows: pl.Scalar[pl.INDEX], rms_offset: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX],
+    SPLITS: pl.constexpr, ROW_MAJOR: pl.constexpr,
+):
+    """Distribute complete rows of RMSNorm, quantization and Sinkhorn over the vector workers."""
+    # Full-width RMS and MXFP8 tiles use 48 AIVs. The other 16 update four mixing matrices per register.
+    if worker < PREFILL_NORM_WORKERS:
+        for tile in pl.range(worker, rows // NORM_ROW_TILE, PREFILL_NORM_WORKERS):
+            _resident_norm(
+                normalized, payload, scales, norm_weight, partials, tile, rows // NORM_ROW_TILE,
+                split_rows, rms_offset, NORM_ROW_TILE, D, SPLITS, ROW_MAJOR,
+            )
+        pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+    else:
+        pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+        mix_workers = blocks * 2 - PREFILL_NORM_WORKERS
+        for band in pl.range(worker - PREFILL_NORM_WORKERS, rows // PREFILL_MIX_ROWS, mix_workers):
+            _prefill_mix_coefficients(
+                partials, scale, base, next_pre, next_post, next_comb,
+                band * PREFILL_MIX_ROWS, rows, split_rows, hc_offset, SPLITS,
+            )
+
+
 @pl.jit.incore(level=pl.Level.AIV)
 def _mega_mhc_resident_vector(
     lane_rows: pl.Scalar[pl.INDEX],
@@ -1554,13 +1617,8 @@ def _mega_mhc_resident_vector(
         split_rows = pl.tensor.dim(partials, 0) // SPLITS
         rms_offset = rows * (ROW_TILE // WAVE_ROW_TILE) * MIX_PAD
         hc_offset = rms_offset + rows
-        tasks = rows // (2 * WAVE_ROW_TILE) * SPLITS
-        for task in pl.range(block, tasks, blocks):
-            first = (2 * (task // SPLITS) + lane) * WAVE_ROW_TILE
-            _post_slab(
-                previous, residual, pre, post, comb, next_residual, normalized, partials,
-                first, WAVE_ROW_TILE, lane, split, split_rows, rms_offset, hc_offset, WAVE_ROW_TILE,
-            )
+        _post_wave_rows(previous, residual, pre, post, comb, next_residual, normalized, partials,
+                        rows, block, blocks, lane, split, split_rows, rms_offset, hc_offset, SPLITS, HIDDEN_TILE)
     else:
         split_rows = (DECODE_CLUSTERS // SPLITS) * 2 * ROW_TILE + 2 * STATS_TOKEN_STRIDE // MIX_PAD
         rms_offset = (DECODE_CLUSTERS // SPLITS) * 2 * ROW_TILE * MIX_PAD
@@ -1583,22 +1641,10 @@ def _mega_mhc_resident_vector(
         pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
     pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
     if PREFILL_CAPABLE and rows >= PREFILL_MIN_ROWS:
-        # Full-width RMS and MXFP8 tiles use 48 AIVs. The other 16 update four mixing matrices per register.
-        if worker < PREFILL_NORM_WORKERS:
-            for tile in pl.range(worker, rows // NORM_ROW_TILE, PREFILL_NORM_WORKERS):
-                _resident_norm(
-                    normalized, payload, scales, norm_weight, partials, tile, rows // NORM_ROW_TILE,
-                    split_rows, rms_offset, NORM_ROW_TILE, D, SPLITS, ROW_MAJOR,
-                )
-            pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
-        else:
-            pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
-            mix_workers = blocks * 2 - PREFILL_NORM_WORKERS
-            for band in pl.range(worker - PREFILL_NORM_WORKERS, rows // PREFILL_MIX_ROWS, mix_workers):
-                _prefill_mix_coefficients(
-                    partials, scale, base, next_pre, next_post, next_comb,
-                    band * PREFILL_MIX_ROWS, rows, split_rows, hc_offset,
-                )
+        _prefill_epilogue(
+            normalized, payload, scales, norm_weight, partials, scale, base, next_pre, next_post, next_comb,
+            worker, blocks, rows, split_rows, rms_offset, hc_offset, MHC_PROJECT_SPLITS, ROW_MAJOR,
+        )
     elif MULTI_WAVE and rows == 256:
         # Each AIV normalizes its producing token group and hidden band, then mixes four tokens.
         home_group = (block // SPLITS) * 2 + lane + (1 - split % 2) * 8
@@ -1652,6 +1698,50 @@ def _mega_mhc_resident_vector(
     return next_residual, next_pre, next_post, next_comb, payload, normalized, scales
 
 
+@pl.jit.incore(level=pl.Level.AIV)
+def _mega_mhc_prefill_vector(
+    previous: pl.Tensor,
+    residual: pl.Tensor,
+    pre: pl.Tensor,
+    post: pl.Tensor,
+    comb: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    norm_weight: pl.Tensor,
+    partials: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor],
+    next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor],
+    next_comb: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor],
+    scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr,
+):
+    """Produce four BF16 residuals and their local statistics, then normalize or compute mixing coefficients."""
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
+    rows = pl.tensor.dim(previous, 0)
+    block = pl.tile.get_block_idx()
+    blocks = pl.tile.get_block_num()
+    lane = pl.tile.get_subblock_idx()
+    split = block % PREFILL_PROJECT_SPLITS
+    split_rows = pl.tensor.dim(partials, 0) // PREFILL_PROJECT_SPLITS
+    rms_offset = rows * (ROW_TILE // WAVE_ROW_TILE) * MIX_PAD
+    hc_offset = rms_offset + rows
+    _post_wave_rows(previous, residual, pre, post, comb, next_residual, normalized, partials,
+                    rows, block, blocks, lane, split, split_rows, rms_offset, hc_offset, PREFILL_PROJECT_SPLITS, D // PREFILL_PROJECT_SPLITS)
+    worker = lane * blocks + block
+    pl.system.sync_set(2, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
+    # Each vector lane publishes when its local Cube has finished the projection stores.
+    pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE3)
+    pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
+    pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+    _prefill_epilogue(
+        normalized, payload, scales, norm_weight, partials, scale, base, next_pre, next_post, next_comb,
+        worker, blocks, rows, split_rows, rms_offset, hc_offset, PREFILL_PROJECT_SPLITS, ROW_MAJOR,
+    )
+    return next_residual, next_pre, next_post, next_comb, payload, normalized, scales
+
+
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def _mega_mhc_resident_group(
     rows: pl.Scalar[pl.INDEX],
@@ -1684,6 +1774,36 @@ def _mega_mhc_resident_group(
         previous, residual, pre, post, comb, scale, base, norm_weight, partials,
         next_residual, next_pre, next_post, next_comb, payload, normalized, scales,
         MULTI_WAVE, SPLITS, HIDDEN_TILE, POST_ROWS, ROW_MAJOR, PREFILL_CAPABLE,
+    )
+    return partials, next_residual, next_pre, next_post, next_comb, payload, normalized, scales
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _mega_mhc_prefill_group(
+    rows: pl.Scalar[pl.INDEX],
+    previous: pl.Tensor,
+    residual: pl.Tensor,
+    pre: pl.Tensor,
+    post: pl.Tensor,
+    comb: pl.Tensor,
+    function: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    norm_weight: pl.Tensor,
+    partials: pl.InOut[pl.Tensor],
+    next_residual: pl.Out[pl.Tensor],
+    next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor],
+    next_comb: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor],
+    scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr,
+):
+    """Pair the local Cube projection with its two vector producers."""
+    partials = _mega_mhc_pair_cube(rows, function, partials, True, PREFILL_PROJECT_SPLITS, D // PREFILL_PROJECT_SPLITS, PAIR_K_TILE)
+    next_residual, next_pre, next_post, next_comb, payload, normalized, scales = _mega_mhc_prefill_vector(
+        previous, residual, pre, post, comb, scale, base, norm_weight, partials,
+        next_residual, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR,
     )
     return partials, next_residual, next_pre, next_post, next_comb, payload, normalized, scales
 
@@ -1761,14 +1881,23 @@ def _mega_mhc_impl(
         projection_rows = rows * (ROW_TILE // WAVE_ROW_TILE)
         # Each split holds its projection, two adjacent square-sum rows and padding for the final vector load.
         split_rows = projection_rows + 3 * rows // MIX_PAD
-        wave_partials = pl.create_tensor([MHC_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
-        with pl.spmd(clusters, name_hint="mega_mhc_waves", sync_start=True):
-            _mega_mhc_resident_group(
-                rows, WAVE_ROW_TILE,
-                previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
-                wave_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, True,
-                MHC_PROJECT_SPLITS, PAIR_HIDDEN_TILE, PAIR_K_TILE, POST_ROWS_TILE, ROW_MAJOR, PREFILL_CAPABLE,
-            )
+        if PREFILL_CAPABLE and rows >= PREFILL_MIN_ROWS and rows % PREFILL_WAVE_TOKENS == 0:
+            prefill_partials = pl.create_tensor([PREFILL_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
+            with pl.spmd(clusters, name_hint="mega_mhc_prefill", sync_start=True):
+                _mega_mhc_prefill_group(
+                    rows,
+                    previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
+                    prefill_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR,
+                )
+        else:
+            wave_partials = pl.create_tensor([MHC_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
+            with pl.spmd(clusters, name_hint="mega_mhc_waves", sync_start=True):
+                _mega_mhc_resident_group(
+                    rows, WAVE_ROW_TILE,
+                    previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
+                    wave_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, True,
+                    MHC_PROJECT_SPLITS, PAIR_HIDDEN_TILE, PAIR_K_TILE, POST_ROWS_TILE, ROW_MAJOR, PREFILL_CAPABLE,
+                )
     else:
         partials = pl.create_tensor([MHC_PROJECT_SPLITS * groups * 32, MIX_PAD], dtype=pl.FP32)
         with pl.spmd(clusters, name_hint="mega_mhc", sync_start=True):
@@ -1818,8 +1947,11 @@ def mega_mhc_moe(
 ):
     """Write row-major MXFP8 directly into the symmetric MegaMoE input window."""
     rows = pl.tensor.dim(previous, 0)
+    # Give the inline kernel the logical byte extent of each workspace slice.
     payload_bytes = moe_workspace[payload_offset:payload_offset + rows * D]
+    payload_bytes = pl.reshape(payload_bytes, [rows * D])
     scale_bytes = moe_workspace[scale_offset:scale_offset + rows * HC_MX_SCALE_GROUPS]
+    scale_bytes = pl.reshape(scale_bytes, [rows * HC_MX_SCALE_GROUPS])
     # Decode-only workspaces compile out the long-prefill schedule.
     _mega_mhc_impl(
         previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
