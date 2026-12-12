@@ -67,7 +67,11 @@ def expert_shared(
         gate_up_i32 = pl.create_tensor([SH_M_TILE, 2 * MOE_INTER], dtype=pl.INT32)
         for nb in pl.spmd(2 * MOE_INTER // MM_INTER_TILE, name_hint="sh_gate_up_mm", allow_early_resolve=True):
             n0 = nb * MM_INTER_TILE
-            acc = pl.create_tensor([SH_M_TILE, MM_INTER_TILE], dtype=pl.INT32)
+            acc = pl.set_validshape(
+                pl.create_tensor([SH_M_TILE, MM_INTER_TILE], dtype=pl.INT32),
+                valid_rows,
+                MM_INTER_TILE,
+            )
             for k0 in pl.pipeline(0, D, K_TILE, stage=2):
                 xs_k = pl.slice(x_int8, [SH_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
                 w_k = w_gate_up[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
@@ -79,9 +83,8 @@ def expert_shared(
         # AIV block owns two rows across the full intermediate axis, so
         # this stage can start alongside the EP dispatch.
         # The activation/quant walk covers SH_ROW_TILE rows per block. A
-        # trailing odd row runs in one extra block whose second row reads past
-        # ``valid_rows`` and is never written back: the w2 epilogue masks every
-        # row at or beyond ``valid_rows``.
+        # trailing odd row runs in one extra block whose dummy second row is
+        # zero-filled before the static store and masked by the w2 epilogue.
         h_fp32 = pl.create_tensor([SH_M_TILE, MOE_INTER], dtype=pl.FP32)
         h_i8 = pl.create_tensor([SH_M_TILE, MOE_INTER], dtype=pl.INT8)
         h_scale_dq = pl.create_tensor([SH_M_TILE, SH_ROW_PAD], dtype=pl.FP32, manual_dep=True)
@@ -94,11 +97,25 @@ def expert_shared(
             row0 = row_block * SH_ROW_TILE
             blk_rows = pl.min(pl.cast(SH_ROW_TILE, pl.INDEX), valid_rows - row0)
             x_scale_blk = pl.slice(x_scale, [SH_ROW_PAD, 1], [ts0 + row0, 0], valid_shape=[blk_rows, 1])
-            row_amax = pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=0.0)
+            row_amax = pl.set_validshape(
+                pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=0.0),
+                1,
+                SH_ROW_TILE,
+            )
             for part in pl.pipeline(MOE_INTER // ACT_INTER_TILE, stage=1):
                 n0 = part * ACT_INTER_TILE
-                gate_chunk_i32 = pl.slice(gate_up_i32, [SH_ROW_PAD, ACT_INTER_TILE], [row0, n0], valid_shape=[SH_ROW_TILE, ACT_INTER_TILE])
-                up_chunk_i32 = pl.slice(gate_up_i32, [SH_ROW_PAD, ACT_INTER_TILE], [row0, MOE_INTER + n0], valid_shape=[SH_ROW_TILE, ACT_INTER_TILE])
+                gate_chunk_i32 = pl.slice(
+                    gate_up_i32,
+                    [SH_ROW_PAD, ACT_INTER_TILE],
+                    [row0, n0],
+                    valid_shape=[blk_rows, ACT_INTER_TILE],
+                )
+                up_chunk_i32 = pl.slice(
+                    gate_up_i32,
+                    [SH_ROW_PAD, ACT_INTER_TILE],
+                    [row0, MOE_INTER + n0],
+                    valid_shape=[blk_rows, ACT_INTER_TILE],
+                )
                 gate_w_scale = pl.reshape(w_gate_up_scale[n0 : n0 + ACT_INTER_TILE], [1, ACT_INTER_TILE])
                 up_w_scale = pl.reshape(w_gate_up_scale[MOE_INTER + n0:MOE_INTER + n0 + ACT_INTER_TILE], [1, ACT_INTER_TILE])
                 gate_w_bf16 = pl.cast(gate_w_scale, pl.BF16, mode="rint")
@@ -117,20 +134,28 @@ def expert_shared(
                     gate_fp32 = pl.minimum(gate_fp32, SWIGLU_LIMIT)
                     up_fp32 = pl.maximum(pl.minimum(up_fp32, SWIGLU_LIMIT), -SWIGLU_LIMIT)
                 gate_buffer = pl.create_tensor([SH_ROW_PAD, ACT_INTER_TILE], dtype=pl.FP32)
+                gate_buffer[:, :] = pl.full([SH_ROW_PAD, ACT_INTER_TILE], dtype=pl.FP32, value=0.0)
                 gate_buffer[:, :] = gate_fp32
-                sigmoid = accurate_sigmoid(gate_buffer, SH_ROW_PAD, ACT_INTER_TILE)
+                sigmoid = pl.set_validshape(
+                    accurate_sigmoid(gate_buffer, SH_ROW_PAD, ACT_INTER_TILE),
+                    blk_rows,
+                    ACT_INTER_TILE,
+                )
                 gated = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
                 gated_bf16 = pl.cast(gated, pl.BF16, mode="rint")
-                gated = pl.cast(gated_bf16, pl.FP32)
-                # A 1-row trailing block reads one scale row; re-widen its dummy
-                # second row so the store keeps its static slice. That row is
-                # masked at the w2 output.
-                gated = pl.set_validshape(gated, SH_ROW_TILE, ACT_INTER_TILE)
+                gated_valid = pl.cast(gated_bf16, pl.FP32)
+                # A 1-row trailing block computes one valid row; zero-fill its
+                # dummy second row before re-widening for the static store.
+                gated_buffer = pl.create_tensor([SH_ROW_PAD, ACT_INTER_TILE], dtype=pl.FP32)
+                gated_buffer[:, :] = pl.full([SH_ROW_PAD, ACT_INTER_TILE], dtype=pl.FP32, value=0.0)
+                gated_buffer[:, :] = gated_valid
+                gated = pl.set_validshape(gated_buffer, SH_ROW_TILE, ACT_INTER_TILE)
                 chunk_amax = pl.reshape(pl.row_max(pl.abs(gated)), [1, SH_ROW_PAD])
                 row_amax = pl.maximum(row_amax, chunk_amax)
                 h_fp32[row0:row0 + SH_ROW_TILE, n0:n0 + ACT_INTER_TILE] = gated[0:SH_ROW_TILE, :]
 
             amax_buffer = pl.create_tensor([1, SH_ROW_PAD], dtype=pl.FP32)
+            amax_buffer[:, :] = pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=1.0)
             zero_rows = pl.cmp(row_amax, 0.0, cmp_type=0)
             amax_buffer[:, :] = pl.add(row_amax, zero_rows)
             row_scale_q = pl.create_tensor([1, SH_ROW_PAD], dtype=pl.FP32)
@@ -139,15 +164,17 @@ def expert_shared(
             inverse_maximum = accurate_divide(one, amax_buffer)
             row_scale_q[:, :] = pl.mul(inverse_maximum, INT8_SCALE_MAX)
             scale_dq_buffer = pl.create_tensor([1, SH_ROW_PAD], dtype=pl.FP32)
+            scale_dq_buffer[:, :] = pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=0.0)
             scale_dq_buffer[:, :] = pl.mul(row_amax, 1.0 / INT8_SCALE_MAX)
             row_scale_q_col = pl.reshape(row_scale_q, [SH_ROW_PAD, 1])
             row_scale_dq_col = pl.reshape(scale_dq_buffer, [SH_ROW_PAD, 1])
             row_scale_dq = pl.row_expand(pl.full([SH_ROW_PAD, SH_ROW_PAD], dtype=pl.FP32, value=0.0), row_scale_dq_col)
             h_scale_dq[row0 : row0 + SH_ROW_TILE, :] = row_scale_dq[0:SH_ROW_TILE, :]
+            row_scale_q_col_valid = pl.set_validshape(row_scale_q_col, SH_ROW_TILE, 1)
             for q_idx in pl.pipeline(0, MOE_INTER // QUANT_TILE, stage=1):
                 k0 = q_idx * QUANT_TILE
                 h_fp32_slice = pl.slice(h_fp32, [SH_ROW_PAD, QUANT_TILE], [row0, k0], valid_shape=[SH_ROW_TILE, QUANT_TILE])
-                h_scaled = pl.row_expand_mul(h_fp32_slice, row_scale_q_col)
+                h_scaled = pl.row_expand_mul(h_fp32_slice, row_scale_q_col_valid)
                 h_i32 = pl.cast(h_scaled, target_type=pl.INT32, mode="rint")
                 h_fp16 = pl.cast(h_i32, target_type=pl.FP16, mode="round")
                 h_i8[row0 : row0 + SH_ROW_TILE, k0 : k0 + QUANT_TILE] = pl.cast(

@@ -583,7 +583,7 @@ def hc_project(x_hc: pl.Tensor, function: pl.Tensor, one_token: pl.constexpr = F
             valid_rows = pl.min(T_TILE, t_dim - t0)
             if one_token:
                 valid_rows = 1
-            sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
+            sq_sum = pl.set_validshape(pl.full([1, T_TILE], dtype=pl.FP32, value=0.0), 1, valid_rows)
             for kb in pl.pipeline(HC_DIM // RMS_K_TILE, stage=4):
                 k0 = kb * RMS_K_TILE
                 rms_x_tile = pl.slice(
@@ -612,7 +612,11 @@ def hc_project(x_hc: pl.Tensor, function: pl.Tensor, one_token: pl.constexpr = F
             valid_rows = pl.min(LINEAR_T_TILE, t_dim - t0)
             if one_token:
                 valid_rows = 1
-            acc = pl.create_tensor([LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32)
+            acc = pl.set_validshape(
+                pl.create_tensor([LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32),
+                valid_rows,
+                MIX_HC,
+            )
             for kb in pl.pipeline(LINEAR_K_PER_SPLIT // LINEAR_K_TILE, stage=2):
                 k0 = k_base + kb * LINEAR_K_TILE
                 linear_x_tile = pl.slice(
@@ -662,7 +666,7 @@ def hc_project_decode(
                 valid_rows = pl.min(T_TILE, t_dim - t0)
                 if one_token:
                     valid_rows = 1
-                sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
+                sq_sum = pl.set_validshape(pl.full([1, T_TILE], dtype=pl.FP32, value=0.0), 1, valid_rows)
                 for kb in pl.pipeline(HC_DIM // DECODE_RMS_K_TILE, stage=1):
                     k0 = kb * DECODE_RMS_K_TILE
                     rms_x_tile = pl.slice(
@@ -693,7 +697,11 @@ def hc_project_decode(
             valid_rows = pl.min(LINEAR_T_TILE, t_dim - t0)
             if one_token:
                 valid_rows = 1
-            acc = pl.create_tensor([LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32)
+            acc = pl.set_validshape(
+                pl.create_tensor([LINEAR_T_TILE, MIX_PAD], dtype=pl.FP32),
+                valid_rows,
+                MIX_HC,
+            )
             for kb in pl.pipeline(DECODE_LINEAR_K_PER_SPLIT // LINEAR_K_TILE, stage=2):
                 k0 = k_base + kb * LINEAR_K_TILE
                 linear_x_tile = pl.slice(

@@ -83,7 +83,11 @@ def lm_head(
             vocab0 = block * LM_VOCAB_TILE
             valid_rows = pl.min(LM_ROW_TILE, rows - row0)
             valid_vocab = pl.min(LM_VOCAB_TILE, LOCAL_VOCAB - vocab0)
-            accum = pl.create_tensor([LM_ROW_TILE, LM_VOCAB_TILE], dtype=pl.FP32)
+            accum = pl.set_validshape(
+                pl.create_tensor([LM_ROW_TILE, LM_VOCAB_TILE], dtype=pl.FP32),
+                valid_rows,
+                valid_vocab,
+            )
             for k0 in pl.pipeline(0, D, LM_K_TILE, stage=2):
                 hidden = pl.slice(normalized, [LM_ROW_TILE, LM_K_TILE], [row0, k0], valid_shape=[valid_rows, LM_K_TILE])
                 vocab = pl.slice(weight, [LM_VOCAB_TILE, LM_K_TILE], [vocab0, k0], valid_shape=[valid_vocab, LM_K_TILE])
@@ -152,7 +156,11 @@ def lm_head_project(
         for block in pl.spmd(HEAD_VOCAB_PAD // HEAD_N_TILE, name_hint="lm_head_projection"):
             vocab0 = block * HEAD_N_TILE
             valid_rows = pl.min(LM_ROW_TILE, rows - row0)
-            accum = pl.create_tensor([LM_ROW_TILE, HEAD_N_TILE], dtype=pl.FP32)
+            accum = pl.set_validshape(
+                pl.create_tensor([LM_ROW_TILE, HEAD_N_TILE], dtype=pl.FP32),
+                valid_rows,
+                HEAD_N_TILE,
+            )
             for k0 in pl.pipeline(0, D, HEAD_K_TILE, stage=2):
                 projection_hidden = pl.slice(x, [LM_ROW_TILE, HEAD_K_TILE], [row0, k0], valid_shape=[valid_rows, HEAD_K_TILE])
                 projection_vocab = weight[vocab0 : vocab0 + HEAD_N_TILE, k0 : k0 + HEAD_K_TILE]

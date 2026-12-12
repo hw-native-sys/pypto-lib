@@ -329,7 +329,7 @@ def vision_swiglu(
         exponent[:, :] = pl.neg(gate_fp32)
         exponential = accurate_exp(exponent)
         denominator[:, :] = pl.add(exponential, 1.0)
-        silu = accurate_divide(gate_buffer, denominator)
+        silu = pl.set_validshape(accurate_divide(gate_buffer, denominator), valid_rows, ACT_N_TILE)
         silu_bf16 = pl.cast(silu, pl.BF16, mode="rint")
         product = pl.mul(pl.cast(silu_bf16, pl.FP32), up_fp32)
         result = pl.cast(product, pl.BF16, mode="rint")
@@ -635,7 +635,7 @@ def vision_merger_activation(
     for block in pl.spmd((rows + MERGE_M_TILE - 1) // MERGE_M_TILE, name_hint="vision_merger_layernorm_gelu"):
         row0 = block * MERGE_M_TILE
         valid_rows = pl.min(MERGE_M_TILE, rows - row0)
-        total = pl.full([1, MERGE_M_TILE], dtype=pl.FP32, value=0.0)
+        total = pl.set_validshape(pl.full([1, MERGE_M_TILE], dtype=pl.FP32, value=0.0), 1, valid_rows)
         for col0 in pl.range(0, D, MERGE_N_TILE):
             source = pl.slice(x, [MERGE_M_TILE, MERGE_N_TILE], [row0, col0], valid_shape=[valid_rows, MERGE_N_TILE])
             value = pl.cast(source, pl.FP32)
@@ -643,7 +643,7 @@ def vision_merger_activation(
             total = pl.add(total, partial_sum)
         mean_row = pl.mul(total, 1.0 / D)
         mean = pl.reshape(mean_row, [MERGE_M_TILE, 1])
-        squared_total = pl.full([1, MERGE_M_TILE], dtype=pl.FP32, value=0.0)
+        squared_total = pl.set_validshape(pl.full([1, MERGE_M_TILE], dtype=pl.FP32, value=0.0), 1, valid_rows)
         for col0 in pl.range(0, D, MERGE_N_TILE):
             source = pl.slice(x, [MERGE_M_TILE, MERGE_N_TILE], [row0, col0], valid_shape=[valid_rows, MERGE_N_TILE])
             centered = pl.row_expand_sub(pl.cast(source, pl.FP32), mean)
@@ -653,7 +653,7 @@ def vision_merger_activation(
         variance_buffer = pl.create_tensor([1, MERGE_M_TILE], dtype=pl.FP32)
         variance_buffer[:, :] = variance
         inverse_row = accurate_rsqrt(variance_buffer)
-        inverse = pl.reshape(inverse_row, [MERGE_M_TILE, 1])
+        inverse = pl.set_validshape(pl.reshape(inverse_row, [MERGE_M_TILE, 1]), valid_rows, 1)
         for col0 in pl.range(0, D, MERGE_N_TILE):
             source = pl.slice(x, [MERGE_M_TILE, MERGE_N_TILE], [row0, col0], valid_shape=[valid_rows, MERGE_N_TILE])
             centered = pl.row_expand_sub(pl.cast(source, pl.FP32), mean)
@@ -666,7 +666,7 @@ def vision_merger_activation(
             z = pl.mul(normalized_fp32, 0.7071067811865476)
             gelu_denominator = pl.create_tensor([MERGE_M_TILE, MERGE_N_TILE], dtype=pl.FP32)
             gelu_denominator[:, :] = pl.add(pl.mul(pl.abs(z), 0.3275911), 1.0)
-            t = accurate_reciprocal(gelu_denominator)
+            t = pl.set_validshape(accurate_reciprocal(gelu_denominator), valid_rows, MERGE_N_TILE)
             polynomial = pl.add(pl.mul(t, 1.061405429), -1.453152027)
             polynomial = pl.add(pl.mul(t, polynomial), 1.421413741)
             polynomial = pl.add(pl.mul(t, polynomial), -0.284496736)
