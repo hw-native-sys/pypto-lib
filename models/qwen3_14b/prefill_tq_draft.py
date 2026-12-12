@@ -164,7 +164,11 @@ def prefill_layer_tq(
 
             # Stage 1.1: RMSNorm (vector ops).
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="rmsnorm"):
-                partial_sq = pl.full([1, TOK_TILE], dtype=pl.FP32, value=0.0)
+                partial_sq = pl.set_validshape(
+                    pl.full([1, TOK_TILE], dtype=pl.FP32, value=0.0),
+                    1,
+                    valid_tok,
+                )
                 for kb in pl.range(HIDDEN_BLOCKS):
                     k0 = kb * K_CHUNK
                     x_chunk = pl.cast(
@@ -548,8 +552,12 @@ def prefill_layer_tq(
                                  valid_shape=[valid_tok, Q_OUT_CHUNK]),
                         target_type=pl.FP32,
                     )
-                    mm_out = pl.slice(resid1_tile, [TOK_TILE, Q_OUT_CHUNK],
-                                      [0, o0])
+                    mm_out = pl.slice(
+                        resid1_tile,
+                        [TOK_TILE, Q_OUT_CHUNK],
+                        [0, o0],
+                        valid_shape=[valid_tok, Q_OUT_CHUNK],
+                    )
                     resid1_tile = pl.assemble(
                         resid1_tile, pl.add(mm_out, resid_chunk), [0, o0],
                     )
