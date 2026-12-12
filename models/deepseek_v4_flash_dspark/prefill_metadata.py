@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Shared dynamic request axes and device-side lowering for packed prefill."""
 
+from __future__ import annotations
+
 import pypto.language as pl
 
 

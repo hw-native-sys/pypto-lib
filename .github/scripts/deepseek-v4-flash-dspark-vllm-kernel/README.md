@@ -100,6 +100,8 @@ In each owning process, initialize PyPTO on the current A5 device for
 `host_build_graph` and use a Gloo group in expert-rank order.
 
 ```python
+import torch
+
 from dspark_kernel import DSparkRankKernel, load_dspark_kernel, rank_local_stage
 
 with rank_local_stage(group, "restore V4.1 decode"):
@@ -110,7 +112,20 @@ kernel = DSparkRankKernel(artifact, group, local_rank, language_model=native_mod
 ```
 
 Supply the remaining `kernel.inputs` to `kernel.submit`, including W2,
-the scales and the draft weights. The kernel retains the original W13
+the scales and the draft weights. All ranks call eager `submit` in the same
+order. A failed input, owner or call-frame check stops every rank before
+launch. For graph capture, agree on the recording result outside the
+capture stream before publishing or replaying the graph.
+
+```python
+with rank_local_stage(group, "record V4.1 decode"):
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        kernel.submit(values)
+    torch.npu.synchronize()
+```
+
+The kernel retains the original W13
 owners and constructs the two address tables inside each process. Keep the
 model and expert placement immutable until all work and captured graphs
 have been retired. If recording before prefill, call

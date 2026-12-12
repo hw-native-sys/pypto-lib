@@ -783,8 +783,8 @@ def _decode_fwd(
                 moe_retired, global_token_bound,
             )
 
-    if TP_SIZE == 1:
-        # Cache lengths are shared by all HCA layers in this decode step.
+    if TP_SIZE == 1 and HBG_PROGRAM_CONTEXT_LIMIT == 0:
+        # HBG uses the context-sized table width until device lengths are available.
         hca_requests = (pl.cast(owner_tokens, pl.INDEX) + HCA_QUERY_WIDTH - 1) // HCA_QUERY_WIDTH
         hca_cmp_columns = hca_visible_cmp_columns(hca_cmp_block_table, hca_kv_seq_lens, hca_requests)
     else:

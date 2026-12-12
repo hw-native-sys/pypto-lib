@@ -30,7 +30,7 @@ from pypto.runtime._artifact_runtime import restore_artifact
 from pypto.runtime.kernel.context import get_process_kernel_state
 from pypto.runtime.shmem_gloo import acquire_gloo_shmem_window
 from pypto.torch import launch
-from pypto.torch.interop import describe_kernel_call
+from pypto.torch.interop import CallFrame, describe_kernel_call
 
 
 def dspark_ring_heap(runtime: str) -> int | tuple[int, ...]:
@@ -170,6 +170,7 @@ class DSparkRankKernel:
         self, artifact: CompiledArtifact, group: dist.ProcessGroup, local_rank: int, *, language_model=None,
     ) -> None:
         with rank_local_stage(group, "register DSpark kernel"):
+            self.group = group
             self.artifact = artifact
             templates = _communication_templates(artifact)
             state = get_process_kernel_state()
@@ -210,8 +211,7 @@ class DSparkRankKernel:
             self.parameters = tuple(self.info)
             self.inputs = frozenset(self.parameters).difference(self._bound)
 
-    def submit(self, values: Mapping[str, torch.Tensor | int]) -> None:
-        """Enqueue one rank's step on the caller's current torch stream."""
+    def _prepare(self, values: Mapping[str, torch.Tensor | int]) -> CallFrame:
         if self.inputs != values.keys():
             raise ValueError(
                 f"Invalid DSpark arguments: missing={sorted(self.inputs - values.keys())}, "
@@ -221,7 +221,7 @@ class DSparkRankKernel:
             self.native_w13.verify()
         bound = (self._bound[name] if name in self._bound else values[name] for name in self.parameters)
         metadata = self.artifact.metadata
-        frame = describe_kernel_call(
+        return describe_kernel_call(
             metadata.parameters,
             metadata.return_aliases,
             tuple(bound),
@@ -230,4 +230,15 @@ class DSparkRankKernel:
             distributed_indices=tuple(index for _, index in metadata.comm_context_bindings),
             append_contexts=True,
         )
+
+    def submit(self, values: Mapping[str, torch.Tensor | int]) -> None:
+        """Agree before eager launch. Capture callers must agree before replay."""
+        if torch.npu.is_current_stream_capturing():
+            # The frame binds the recording stream. The caller surrounds the
+            # whole recording with rank_local_stage so Gloo runs outside it.
+            frame = self._prepare(values)
+        else:
+            with rank_local_stage(self.group, "prepare DSpark submission"):
+                frame = self._prepare(values)
+                launch.check_frame(frame, self.config)
         launch.invoke(self.artifact, frame, self.config)

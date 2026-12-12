@@ -9,9 +9,11 @@
 """Host contracts for DSpark cache slots and independent LM-head groups."""
 
 import ast
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -22,6 +24,45 @@ MODEL_DIR = Path(__file__).resolve().parents[2] / "models" / "deepseek_v4_flash_
 sys.path.insert(0, str(MODEL_DIR))
 
 from utils import block_table, pack_nz, state_slot_mapping
+
+
+@pytest.mark.parametrize(("tp", "context_limit"), [(1, 256), (4, 2052)])
+def test_fused_decode_compiles_with_device_prepared_lengths(monkeypatch, tmp_path, tp, context_limit):
+    """Cover TP1 HCA and the first TP4 context with more than 512 compressed rows."""
+    import pypto
+
+    if getattr(pypto, "__pypto_stub__", False):
+        pytest.skip("Fused HBG code generation requires PyPTO")
+    from pypto import CacheConfig
+    from pypto.ir.distributed_compiled_program import DistributedConfig
+    from pypto.pypto_core import passes
+    from pypto.runtime import RunConfig
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(MODEL_DIR))
+    monkeypatch.setattr(sys, "argv", [
+        "dspark", "--tp", str(tp), "--ep", "8", "--dp", str(8 // tp),
+        "--lm-head-tp", "4", "--weight-bank-size", "43",
+    ])
+    runtime = "host_build_graph"
+    run_config = RunConfig(codegen_only=True, cache_config=CacheConfig(enabled=False),
+                           distributed_config=DistributedConfig(runtime=runtime, device_ids=list(range(8))))
+    # These kernels specialize to the serving layout at import time.
+    with patch.dict(sys.modules):
+        for path in MODEL_DIR.glob("*.py"):
+            sys.modules.pop(path.stem, None)
+        import config
+
+        config.HBG_PROGRAM_CONTEXT_LIMIT = context_limit
+        config.DECODE_BATCH = 16 * tp
+        config.DECODE_TOKENS = config.DECODE_BATCH * config.DECODE_SEQ
+        from decode_fwd_dspark import l3_decode_fwd_dspark
+
+        with passes.PassContext([], runtime=passes.runtime_kind_from_name(runtime)):
+            compiled = l3_decode_fwd_dspark.compile(config=run_config)
+    meta = json.loads((Path(compiled.output_dir) / "distributed_meta.json").read_text())
+    assert meta["distributed_config"]["runtime"] == runtime
+    assert meta["distributed_config"]["device_ids"] == list(range(8))
 
 
 def _fused_target_arguments(tp, sequence=8):

@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import timedelta
 from types import ModuleType, SimpleNamespace
@@ -144,7 +144,8 @@ def test_restore_uses_the_manifest_pinned_by_the_kernel_directory(tmp_path, monk
 def native_w13_model(monkeypatch):
     # Synthetic addresses exercise descriptor construction without allocating any expert payloads.
     device = SimpleNamespace(type="npu", index=2)
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 2), raising=False)
+    npu = SimpleNamespace(current_device=lambda: 2, is_current_stream_capturing=lambda: False)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(get_npu_format=lambda w: w.fmt))
     layers = []
     placement = torch.full((384,), -1, dtype=torch.int32)
@@ -219,6 +220,7 @@ def test_native_w13_kernel_binds_immutable_tables_outside_request_inputs(monkeyp
     monkeypatch.setattr(V41NativeW13, "device_tables", lambda _: tables)
     describe = Mock()
     monkeypatch.setattr(kernel, "describe_kernel_call", describe)
+    monkeypatch.setattr(kernel.launch, "check_frame", Mock())
     monkeypatch.setattr(kernel.launch, "invoke", Mock())
     worker = kernel.DSparkRankKernel(artifact, object(), 2, language_model=native_w13_model)
     assert worker.inputs == {"rank"}
@@ -405,6 +407,76 @@ def _exercise_handoff_failure(rank, rendezvous, phase):
 @pytest.mark.parametrize("phase", ["register", "weights"])
 def test_peer_failure_stops_both_ranks_before_the_next_collective(tmp_path, phase):
     torch.multiprocessing.spawn(_exercise_handoff_failure, ((tmp_path / "gloo").as_uri(), phase), nprocs=2)
+
+
+def _exercise_submission(rank, rendezvous):
+    import dspark_decode as decode  # noqa: PLC0415
+    import dspark_kernel as kernel  # noqa: PLC0415
+    import torch.distributed as dist  # noqa: PLC0415
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        group = dist.group.WORLD
+        npu = Mock()
+        npu.is_current_stream_capturing.return_value = False
+        gather = dist.all_gather_object
+
+        @contextmanager
+        def recording(graph):
+            npu.is_current_stream_capturing.return_value = True
+            try:
+                with patch.object(dist, "all_gather_object", side_effect=AssertionError("Gloo during capture")):
+                    yield
+            finally:
+                npu.is_current_stream_capturing.return_value = False
+
+        npu.graph = recording
+        params = [SimpleNamespace(name=name) for name in ("rank", "workspace", "context")]
+        metadata = SimpleNamespace(parameters=params, return_aliases=(), comm_context_bindings=((2, 1),))
+        artifact = SimpleNamespace(platform="a2a3", metadata=metadata)
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(kernel, "get_process_kernel_state"),
+            patch.object(kernel, "_communication_templates", return_value={"workspace": torch.empty(8)}),
+            patch.object(kernel, "acquire_gloo_shmem_window"),
+            patch.object(kernel, "describe_kernel_call") as describe,
+            patch.object(kernel.launch, "check_frame") as check,
+            patch.object(kernel.launch, "invoke") as invoke,
+        ):
+            worker = kernel.DSparkRankKernel(artifact, group, rank)
+            worker.native_w13 = Mock()
+            values = {"rank": rank}
+            for failure in ("inputs", "owner", "describe", "frame"):
+                for name, operation in (("owner", worker.native_w13.verify), ("describe", describe), ("frame", check)):
+                    operation.side_effect = ValueError(name) if rank == 1 and failure == name else None
+                message = "Invalid DSpark arguments" if failure == "inputs" else failure
+                with pytest.raises(RuntimeError, match=f"rank 1: ValueError: {message}"):
+                    worker.submit({} if rank == 1 and failure == "inputs" else values)
+                invoke.assert_not_called()
+            check.side_effect = None
+            worker.submit(values)
+            invoke.assert_called_once_with(artifact, describe.return_value, worker.config)
+
+            adapter = object.__new__(decode.DSparkDecode)
+            adapter.group, adapter.decode, adapter.values = group, worker, values
+            adapter.state, adapter.graph, adapter.replays, adapter.capture_decode = Mock(), None, 0, True
+            describe.side_effect = ValueError("recording") if rank == 1 else None
+            with pytest.raises(RuntimeError, match="rank 1: ValueError: recording"):
+                adapter._submit_decode()
+            assert adapter.graph is None and adapter.replays == 0
+            npu.NPUGraph.return_value.replay.assert_not_called()
+            describe.side_effect = None
+            adapter._submit_decode()
+            with patch.object(dist, "all_gather_object", wraps=gather) as collective:
+                adapter._submit_decode()
+                collective.assert_not_called()
+            assert adapter.graph.replay.call_count == adapter.replays == 2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_submission_agrees_before_eager_launch_or_first_replay(tmp_path):
+    torch.multiprocessing.spawn(_exercise_submission, ((tmp_path / "submit").as_uri(),), nprocs=2)
 
 
 def _exercise_result_broadcast(rank, rendezvous):

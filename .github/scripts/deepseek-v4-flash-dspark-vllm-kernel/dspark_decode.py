@@ -180,7 +180,7 @@ class DSparkDecode:
                 with torch.npu.graph(graph):
                     self.decode.submit(self.values)
                 torch.npu.synchronize()
-                self.graph = graph
+            self.graph = graph
         self.graph.replay()
         self.replays += 1
 
