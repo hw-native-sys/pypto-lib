@@ -20,7 +20,7 @@ from config import (
 )
 from flashmla import merge_prefill_indices, prefill_mla
 from qkv_proj_rope import (
-    prefill_qkv_proj, prefill_q_norm, prefill_window_kv, prepare_prefill_main, qb_proj,
+    qkv_quant, fused_qa_window_kv_proj, prefill_q_norm, prefill_window_kv, prepare_prefill_main, qb_proj,
     prefill_cp_qkv_window, prefill_cp_full_hidden_window, prefill_cp_local_qa,
 )
 from quant import MX_GROUP
@@ -86,11 +86,15 @@ def prefill_c1a_reuse(
     """Project Q and window KV and attend to the previously selected main KV rows."""
     capacity = pl.tensor.dim(kv_hidden, 0)
     zero_bf16_padding(kv_hidden, kv_token_count)
-    padded_rows = (capacity + 255) // 256 * 256
-    projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
-    _projection = prefill_qkv_proj(kv_hidden, wq_a, wq_a_scale, wkv, wkv_scale, projected, kv_token_count, 32)
-    history_rows = pl.tensor.dim(history_slots, 0)
     if kv_token_count > 0:
+        padded_rows = (capacity + 255) // 256 * 256
+        projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
+        qkv_payload, qkv_scales, _rows = qkv_quant(kv_hidden, kv_token_count, row_tile=256)
+        fused_qa_window_kv_proj(
+            qkv_payload, qkv_scales, wq_a, wq_a_scale, wkv, wkv_scale,
+            projected, kv_token_count, 32,
+        )
+        history_rows = pl.tensor.dim(history_slots, 0)
         _window = prefill_window_kv(
             window_cache, history_slots, history_rows, projected, wkv_norm,
             kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.system.available_aiv_count(),

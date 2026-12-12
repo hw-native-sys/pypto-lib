@@ -21,8 +21,8 @@ from config import (
 )
 from flashmla import prefill_mla
 from qkv_proj_rope import (
-    prefill_cp_full_hidden_window, prefill_cp_local_qa, prefill_cp_qkv_window, prefill_qkv_proj, prefill_q_norm,
-    prefill_window_kv, qb_proj,
+    qkv_quant, fused_qa_window_kv_proj, prefill_q_norm, prefill_window_kv, qb_proj,
+    prefill_cp_qkv_window, prefill_cp_full_hidden_window, prefill_cp_local_qa,
 )
 from quant import MX_GROUP
 from o_proj import mx_o_projection, retire_prefill_signals
@@ -87,7 +87,11 @@ def prefill_swa(
     if active > 0:
         padded_rows = (pl.tensor.dim(kv_hidden, 0) + 255) // 256 * 256
         projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
-        prefill_qkv_proj(kv_hidden, wq_a, wq_a_scale, wkv, wkv_scale, projected, active, 32)
+        qkv_payload, qkv_scales, _rows = qkv_quant(kv_hidden, active, row_tile=256)
+        fused_qa_window_kv_proj(
+            qkv_payload, qkv_scales, wq_a, wq_a_scale, wkv, wkv_scale,
+            projected, active, 32,
+        )
         history_rows = pl.tensor.dim(history_slots, 0)
         _window = prefill_window_kv(
             window_cache, history_slots, history_rows, projected, wkv_norm,

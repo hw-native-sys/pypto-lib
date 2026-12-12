@@ -36,8 +36,8 @@ from prefill_indexer import (
     prefill_indexer, publish_c1a_index_key,
 )
 from qkv_proj_rope import (
-    prefill_cp_full_hidden_window, prefill_cp_local_qa, prefill_cp_qkv_window, prefill_qkv_proj, prefill_q_norm,
-    prefill_window_kv, prepare_prefill_main, qb_proj,
+    qkv_quant, fused_qa_window_kv_proj, prefill_q_norm, prefill_window_kv, prepare_prefill_main, qb_proj,
+    prefill_cp_qkv_window, prefill_cp_full_hidden_window, prefill_cp_local_qa,
 )
 from quant import (
     MX_GROUP,
@@ -230,7 +230,11 @@ def prefill_c1a_full(
     if kv_token_count > 0:
         padded_rows = (q_capacity + 255) // 256 * 256
         projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
-        prefill_qkv_proj(kv_hidden, wq_a, wq_a_scale, wkv, wkv_scale, projected, kv_token_count, 32)
+        qkv_payload, qkv_scales, _rows = qkv_quant(kv_hidden, kv_token_count, row_tile=256)
+        fused_qa_window_kv_proj(
+            qkv_payload, qkv_scales, wq_a, wq_a_scale, wkv, wkv_scale,
+            projected, kv_token_count, 32,
+        )
         history_rows = pl.tensor.dim(history_slots, 0)
         worker_limit = pl.cast(pl.system.available_aiv_count(), pl.INDEX)
         if kv_token_count <= 512:

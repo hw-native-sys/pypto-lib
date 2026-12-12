@@ -1166,19 +1166,17 @@ def _fused_qa_window_kv_proj(
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_qkv_proj(
-    hidden: pl.Tensor,
+def fused_qa_window_kv_proj(
+    payload: pl.Tensor, scales: pl.Tensor,
     qa: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN], qa_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
     kv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN], kv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     projected: pl.Tensor, active: pl.Scalar[pl.INT32], worker_limit: pl.Scalar[pl.INDEX],
 ):
-    """Quantize hidden once and project both resident weight banks into adjacent BF16 columns."""
-    if active > 0:
-        payload, scales, _rows = qkv_quant(hidden, active, row_tile=256)
-        tiles = ((active + 255) // 256) * (QKV_WIDTH // 224)
-        workers = pl.min(tiles, pl.min(worker_limit, pl.system.available_cluster_count()))
-        with pl.spmd(workers, name_hint="fused_qa_window_kv_proj"):
-            _fused_qa_window_kv_proj(payload, scales, qa, qa_scale, kv, kv_scale, projected, active)
+    """Project quantized hidden rows into adjacent BF16 Q-A and window KV columns."""
+    tiles = ((active + 255) // 256) * (QKV_WIDTH // 224)
+    workers = pl.min(tiles, pl.min(worker_limit, pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="fused_qa_window_kv_proj"):
+        _fused_qa_window_kv_proj(payload, scales, qa, qa_scale, kv, kv_scale, projected, active)
     return projected
 
 
@@ -1219,7 +1217,10 @@ def prefill_cp_qkv_window(
     """Keep Q on its owner. Restore normalized and rotated window KV in global token order on every CP rank."""
     capacity = pl.tensor.dim(hidden, 0)
     zero_bf16_padding(hidden, active)
-    _projection = prefill_qkv_proj(hidden, wq_a, wq_a_scale, wkv, wkv_scale, projected, active, NATIVE_CORES)
+    if active > 0:
+        payload, scales, _rows = qkv_quant(hidden, active, row_tile=256)
+        fused_qa_window_kv_proj(payload, scales, wq_a, wq_a_scale, wkv, wkv_scale, projected, active, NATIVE_CORES)
+
     history_rows = pl.tensor.dim(history_slots, 0)
     local_kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
     _current = _stage_current_swa(
