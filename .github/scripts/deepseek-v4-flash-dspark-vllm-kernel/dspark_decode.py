@@ -112,12 +112,9 @@ class DSparkDecode:
                 device=self.device,
                 dtype=_to_torch_dtype(param.dtype),
             )
-            width = pool.shape[1]
             for ordinal, row in enumerate(rows[key]):
-                pos = row.positions.to(self.device)
-                pool[ordinal * (blocks + DECODE_BATCH) + (pos // width) % blocks, pos % width] = row.values.reshape(
-                    len(pos), *pool.shape[2:]
-                ).to(pool.dtype)
+                start = ordinal * (blocks + DECODE_BATCH)
+                row.copy_into(pool[start : start + blocks])
             cache[key] = pool
         return cache
 

@@ -30,6 +30,7 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, choices=range(1, limit + 1), default=limit, metavar=f"1..{limit}")
     parser.add_argument("--output", type=Path, required=True, help="Write the generated token IDs as JSON")
     parser.add_argument("--expected-runtime", choices=("tensormap_and_ringbuffer", "host_build_graph"))
+    parser.add_argument("--warm-native-decode", action="store_true", help="Warm the native decode graph at startup before the DSpark handoff")
     args = parser.parse_args()
     prompt = json.loads(args.prompt.read_text())
     if not isinstance(prompt, list) or len(prompt) != NATIVE_DECODE.prompt_tokens or any(type(t) is not int or t < 0 for t in prompt):
@@ -40,7 +41,7 @@ def main() -> None:
         options.update(dspark_bundle=str(args.kernels.resolve()), dspark_decode_capture=True)
     # Ascend captures the native decode. DSpark records its own fused kernel after prefill.
     graph_config = {"mode": 0, "cudagraph_mode": "NONE"}
-    if args.native:
+    if args.native or args.warm_native_decode:
         graph_config.update(
             cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[8], max_cudagraph_capture_size=8
         )
@@ -55,7 +56,7 @@ def main() -> None:
         worker_cls=f"dspark_worker.{worker}",
         additional_config=options,
         kv_cache_memory_bytes=2 << 30,
-        enforce_eager=not args.native,
+        enforce_eager=not (args.native or args.warm_native_decode),
         max_model_len=NATIVE_DECODE.max_model_len,
         max_num_seqs=8,
         max_num_batched_tokens=256,

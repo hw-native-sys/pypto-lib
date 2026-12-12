@@ -61,6 +61,16 @@ python "$scripts/smoke.py" --model "$MODEL" --kernels "$KERNELS" \
     --prompt prompt.json --output dspark.json
 ```
 
+The A3 W8A8 handoff uses Ascend Triton, when installed, to transpose
+physical NZ expert tiles. Other environments use the Torch conversion. The worker prepares the shape specializations at startup and
+retains each source allocation until its device copy completes.
+
+For a cold-request latency comparison with native vLLM, pass
+`--warm-native-decode` to warm the same native decode graph at startup.
+The 128-token prefill runs eagerly and DSpark captures its own fused
+decode graph after the handoff. Include engine initialization when
+comparing total wall time.
+
 The eight-card smoke runs native and DSpark generation in separate engines. Prepare `$OUTPUT/kernels/tmr` and `$OUTPUT/kernels/hbg`
 using the commands above. Put a JSON array of 128 prompt token IDs in `$OUTPUT/prompt.json`.
 Inside the allocation run the smoke. After the allocation compare both 64-token outputs with the native output on the host.

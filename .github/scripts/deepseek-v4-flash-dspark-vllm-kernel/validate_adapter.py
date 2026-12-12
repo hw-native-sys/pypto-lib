@@ -503,13 +503,28 @@ def test_native_handoff_retains_live_history_and_only_complete_compressed_rows(r
     assert {r.pool for r in rows} == expected.keys()
     for row in rows:
         i, j, selected = expected[row.pool]
-        assert row.positions.tolist() == list(selected)
+        assert row.first_position == selected.start
+        assert len(row.values) == len(selected)
         assert row.values.flatten().tolist() == [
             int(caches[i][tables[j][pos // 8], pos % 8, 0]) for pos in selected
         ]
     # Simulate vLLM recycling a cache page for another request after prefill.
     caches[1].zero_()
-    assert rows[0].values.count_nonzero() == len(rows[0].positions)
+    assert rows[0].values.count_nonzero() == len(rows[0].values)
+
+
+@pytest.mark.parametrize(("start", "count"), [(0, 0), (1, 2), (7, 4), (3, 8), (5, 11)])
+def test_native_cache_copy_writes_only_live_ring_rows(start, count):
+    from dspark_handoff import NativeCacheRows  # noqa: PLC0415
+
+    pool = torch.full((4, 4, 2), -1, dtype=torch.float32)
+    expected = pool.clone()
+    values = torch.arange(count * 2, dtype=torch.int32).reshape(count, 2)
+    for offset, row in enumerate(values):
+        position = (start + offset) % 8
+        expected[1 + position // 4, position % 4] = row
+    NativeCacheRows("pool", start, values).copy_into(pool[1:3])
+    assert torch.equal(pool, expected)
 
 
 def test_native_cache_reuses_row_indices_only_for_matching_tables_and_pool_geometry(monkeypatch):

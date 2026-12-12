@@ -88,8 +88,22 @@ class NativeCacheRows:
     """Logical row numbers and values that must survive release of the native cache."""
 
     pool: str
-    positions: torch.Tensor
+    first_position: int
     values: torch.Tensor
+
+    def copy_into(self, pages: torch.Tensor) -> None:
+        """Copy consecutive logical rows into this layer's paged ring."""
+        ring = pages.flatten(0, 1)
+        count = min(len(self.values), len(ring))
+        if not count:
+            return
+        skipped = len(self.values) - count
+        values = self.values[skipped:].reshape(count, *ring.shape[1:])
+        begin = (self.first_position + skipped) % len(ring)
+        first = min(count, len(ring) - begin)
+        ring[begin : begin + first].copy_(values[:first])
+        if first < count:
+            ring[:count - first].copy_(values[first:])
 
 
 def native_cache_rows(
@@ -128,9 +142,9 @@ def native_cache_rows(
             if torch.any((slots < width) | (slots >= tensor.shape[0] * width)).item():
                 raise ValueError(f"Unallocated native cache page for {pool}")
             slots = slots.to(tensor.device)
-            slot_indices[key] = positions, slots // width, slots % width
-        positions, pages, offsets = slot_indices[key]
-        return NativeCacheRows(pool, positions, tensor[pages, offsets])
+            slot_indices[key] = slots // width, slots % width
+        pages, offsets = slot_indices[key]
+        return NativeCacheRows(pool, start, tensor[pages, offsets])
 
     # The caller shares this cache only while its retained block tables are immutable.
     slot_indices = {} if indices is None else indices

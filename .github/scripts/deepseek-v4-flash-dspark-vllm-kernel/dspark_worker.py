@@ -22,8 +22,9 @@ from config import NATIVE_DECODE
 from dspark_decode import DSparkDecode
 from dspark_handoff import capture_prompt_tail, native_cache_rows, validate_request_shape
 from dspark_kernel import rank_local_stage
-from dspark_weights import consume_native_expert_weights
+from dspark_weights import consume_native_expert_weights, native_nz_kernels
 from vllm import SamplingParams
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_tp_group, get_world_group
 from vllm.forward_context import get_forward_context
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
@@ -65,7 +66,10 @@ class DSparkWorker(NPUWorker):
             config.parallel_config.tensor_parallel_size != NATIVE_DECODE.ranks
             or config.parallel_config.world_size != NATIVE_DECODE.ranks
             or not config.parallel_config.enable_expert_parallel
-            or not config.model_config.enforce_eager
+            or (
+                not config.model_config.enforce_eager
+                and config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            )
             or config.model_config.max_model_len != NATIVE_DECODE.max_model_len
             or config.model_config.enable_sleep_mode
             or config.cache_config.enable_prefix_caching
@@ -73,7 +77,7 @@ class DSparkWorker(NPUWorker):
             or scheduler.async_scheduling
             or config.speculative_config is not None
         ):
-            raise ValueError("DSpark requires eager TP8/EP8, length 256 and one unsplit request")
+            raise ValueError("DSpark requires eager prefill, TP8/EP8, length 256 and one unsplit request")
         kernels = config.additional_config.get("dspark_bundle")
         if not kernels:
             raise ValueError("Set additional_config['dspark_bundle'] to the compiled DSpark kernels directory")
@@ -91,6 +95,11 @@ class DSparkWorker(NPUWorker):
                 self.local_rank,
                 capture_decode=config.additional_config.get("dspark_decode_capture", False),
             )
+        with rank_local_stage(self._group, "prepare native expert transpose"):
+            nz = native_nz_kernels()
+            if nz is not None:
+                experts = self.model_runner.get_model().model.layers[0].mlp.experts
+                nz.warm_expert_transpose(experts.w2_weight, experts.w13_weight)
         self._active_request = None
         self._decoding = False
         self._handoff_failed = False

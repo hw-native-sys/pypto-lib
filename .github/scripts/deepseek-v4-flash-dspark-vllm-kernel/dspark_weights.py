@@ -10,8 +10,18 @@
 """Stage DSpark weights and convert the live native expert banks."""
 
 from collections.abc import Callable, Mapping
+from importlib.util import find_spec
 
 import torch
+
+
+def native_nz_kernels():
+    """Use the Ascend Triton backend when the vLLM environment provides it."""
+    if find_spec("triton") is None or find_spec("triton.backends.ascend") is None:
+        return None
+    import dspark_nz  # noqa: PLC0415
+
+    return dspark_nz
 
 
 def pack_transposed_expert_weight(native_nd: torch.Tensor) -> torch.Tensor:
@@ -278,28 +288,30 @@ def consume_native_expert_weights(
             raise ValueError("Unexpected padding in native NZ allocation")
         return result
 
-    def transposed_tiles(source: torch.Tensor) -> torch.Tensor:
-        count, rows, cols = source.shape
-        if source.untyped_storage().nbytes() != source.numel() or source.storage_offset() or not source.is_contiguous():
-            dense = torch_npu.npu_format_cast(source, 2).contiguous().view(torch.uint8)
-            blocked = dense.view(count, rows // 32, 2, 16, cols // 32, 2, 16)
-            return blocked.permute(0, 1, 4, 5, 6, 2, 3)
-        # NZ stores column tiles before row tiles, with 16 rows and 32 INT8 columns.
-        # Split both axes into groups of 16 so the transpose can write the final tile order.
-        physical = physical_byte_view(source, 0, source.numel())
-        blocked = physical.view(count, cols // 32, rows // 32, 2, 16, 2, 16)
-        return blocked.permute(0, 2, 1, 5, 6, 3, 4)
+    nz = native_nz_kernels()
 
-    def write_tiles(bank: torch.Tensor, layer: int, tiles: torch.Tensor) -> None:
-        size = tiles.numel()
-        target = physical_byte_view(bank, layer * size, size)
-        target.view(tiles.shape).copy_(tiles)
+    def write_projection(source, target, width, offset=0):
+        if (
+            nz is not None
+            and source.numel() <= 2**31 - 1
+            and source.untyped_storage().nbytes() == source.numel()
+            and not source.storage_offset()
+            and source.is_contiguous()
+        ):
+            physical = physical_byte_view(source, 0, source.numel())
+            nz.transpose_nz(physical, target, source.shape, width, offset)
+        else:
+            dense = torch_npu.npu_format_cast(source, 2)[:, :, offset : offset + width]
+            target.copy_(pack_transposed_expert_weight(dense))
+
+    def layer_bytes(bank, layer, size):
+        return physical_byte_view(bank, layer * size, size)
 
     stream = torch.npu.current_stream(device)
     down = allocate(hidden, intermediate)
     for layer in reversed(range(layers)):
         source = down_weights.pop()
-        write_tiles(down, layer, transposed_tiles(source))
+        write_projection(source, layer_bytes(down, layer, source.numel()), hidden)
         # The physical byte view borrows the source allocation until copy completion.
         stream.synchronize()
         del source
@@ -309,11 +321,13 @@ def consume_native_expert_weights(
     up_parts = []
     for layer in reversed(range(layers)):
         source = gate_up_weights.pop()
-        gate_tiles, up_tiles = transposed_tiles(source).chunk(2, dim=2)
-        write_tiles(gate, layer, gate_tiles)
-        up_parts.append(up_tiles.contiguous())
+        size = source.numel() // 2
+        up_layer = torch.empty(size, dtype=torch.uint8, device=device)
+        write_projection(source, layer_bytes(gate, layer, size), intermediate)
+        write_projection(source, up_layer, intermediate, intermediate)
+        up_parts.append(up_layer)
         stream.synchronize()
-        del source, gate_tiles, up_tiles
+        del source, up_layer
     torch.npu.empty_cache()
 
     up = allocate(intermediate, hidden)
