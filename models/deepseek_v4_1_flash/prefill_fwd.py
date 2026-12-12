@@ -80,28 +80,14 @@ from sample import SAMPLING_EPS, sample
 from mega_moe import workspace_layout
 from prefill_moe import FORWARD_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
 from compressor import STATE_WIDTH
-from prefill_c1a_full import (
-    prefill_publish_decoder,
-    prefill_c1a_full,
-    prefill_c1a_full_cp,
-)
-from prefill_swa import (
-    prefill_swa,
-    prefill_swa_cp,
-)
 from o_proj import retire_prefill_signals
-from prefill_c2a_full import (
-    prefill_c2a_full,
-    prefill_c2a_full_cp,
+from prefill_swa import prefill_swa, prefill_swa_cp
+from prefill_c2a_full import prefill_c2a_full, prefill_c2a_full_cp
+from prefill_c1a_full import (
+    prefill_c1a_full, prefill_c1a_full_cp, prefill_publish_decoder, prefill_publish_decoder_cp,
 )
-from prefill_c1a_reindex import (
-    prefill_c1a_reindex,
-    prefill_c1a_reindex_cp,
-)
-from prefill_c1a_reuse import (
-    prefill_c1a_reuse,
-    prefill_c1a_reuse_cp,
-)
+from prefill_c1a_reindex import prefill_c1a_reindex, prefill_c1a_reindex_cp
+from prefill_c1a_reuse import prefill_c1a_reuse, prefill_c1a_reuse_cp
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 
 # Dynamic shape variables.
@@ -216,7 +202,7 @@ def prefill_attention(
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
     state_cache: pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32],
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    c2a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
+    compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
     index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN, pl.NZ],
@@ -227,7 +213,6 @@ def prefill_attention(
     topk_indices: pl.Tensor[[LOCAL_CAPACITY, INDEX_TOPK], pl.INT32],
     output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     output_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
-    kv_hidden: pl.Tensor[[CAPACITY, D], pl.BF16],
     output: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     local_tokens: pl.Scalar[pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -243,7 +228,7 @@ def prefill_attention(
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
-                history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices,
+                history_slots, kv_work, q_window_indices,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 q_hidden, output,
             )
@@ -254,9 +239,9 @@ def prefill_attention(
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 compressor_wkv, compressor_wgate, compressor_norm_weight,
                 index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
-                history_slots, main_slots, main_map, kv_work, merged_work, True, q_window_indices, q_request_ids, q_compressed_lens,
+                history_slots, main_slots, main_map, kv_work, merged_work, q_window_indices, q_request_ids, q_compressed_lens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_rope_cos, compressed_rope_sin, c2a_compressed_slots,
+                compressed_rope_cos, compressed_rope_sin, compressed_slots,
                 token_to_req_indices, position_ids, query_start_loc,
                 state_block_table, state_cache,
                 compressed_cache, index_cache, index_cache_scale, c2a_index_block_table,
@@ -268,9 +253,8 @@ def prefill_attention(
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
-                history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices,
+                history_slots, kv_work, merged_work,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache,
                 q_hidden, output,
             )
     else:
@@ -281,9 +265,9 @@ def prefill_attention(
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 compressor_wkv, compressor_norm_weight,
                 index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
-                history_slots, main_slots, main_map, kv_work, merged_work, True, q_window_indices, q_request_ids, q_compressed_lens,
+                history_slots, main_slots, main_map, kv_work, merged_work, q_window_indices, q_request_ids, q_compressed_lens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_rope_cos, compressed_rope_sin, c2a_compressed_slots,
+                compressed_rope_cos, compressed_rope_sin, compressed_slots,
                 compressed_cache, index_cache, index_cache_scale, c1a_index_block_table,
                 q_hidden, output,
                 topk_indices, pool_block_ids, pool_block_counts,
@@ -295,10 +279,10 @@ def prefill_attention(
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 index_wq_b, index_wq_b_scale, index_weights_proj,
-                history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, q_request_ids, q_compressed_lens,
+                history_slots, main_map, kv_work, merged_work, q_window_indices, q_request_ids, q_compressed_lens,
                 pool_block_ids, pool_block_counts,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache, index_cache, index_cache_scale, c1a_index_block_table,
+                index_cache, index_cache_scale, c1a_index_block_table,
                 q_hidden, output,
                 topk_indices,
             )
@@ -307,12 +291,11 @@ def prefill_attention(
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
-                history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices,
+                history_slots, kv_work, merged_work,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache,
                 q_hidden, output,
             )
-    return output
+    return output, attention_epoch
 
 
 @pl.jit.inline(auto_scope=False)
@@ -361,7 +344,7 @@ def prefill_attention_cp(
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
     state_cache: pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32],
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    c2a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
+    compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
     index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN, pl.NZ],
@@ -372,7 +355,6 @@ def prefill_attention_cp(
     topk_indices: pl.Tensor[[LOCAL_CAPACITY, INDEX_TOPK], pl.INT32],
     output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     output_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
-    kv_hidden: pl.Tensor[[CAPACITY, D], pl.BF16],
     output: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     local_tokens: pl.Scalar[pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -382,6 +364,8 @@ def prefill_attention_cp(
     mode: pl.Scalar[pl.INT32],
     c1a_phase: pl.constexpr,
 ):
+    # C2A full returns the last epoch used by its compressor and window collectives.
+    window_epoch = attention_epoch
     if not c1a_phase:
         if mode == 0:
             prefill_swa_cp(
@@ -389,29 +373,29 @@ def prefill_attention_cp(
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, local_tokens,
+                q_rope_cos, q_rope_sin, history_slots, kv_work, q_window_indices, local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
+                output,
             )
         elif mode == 1:
-            prefill_c2a_full_cp(
+            _attn, window_epoch = prefill_c2a_full_cp(
                 q_hidden,
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 compressor_wkv, compressor_wgate, compressor_norm_weight,
                 index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, True, q_window_indices, q_request_ids, q_compressed_lens, local_tokens,
+                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, q_window_indices, q_request_ids, q_compressed_lens, local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_rope_cos, compressed_rope_sin, c2a_compressed_slots,
+                compressed_rope_cos, compressed_rope_sin, compressed_slots,
                 token_to_req_indices, position_ids, query_start_loc,
                 state_block_table, state_cache,
                 compressed_cache, index_cache, index_cache_scale, c2a_index_block_table,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
+                output,
                 topk_indices,
             )
         elif mode == 2:
@@ -420,12 +404,11 @@ def prefill_attention_cp(
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices, local_tokens,
+                q_rope_cos, q_rope_sin, history_slots, kv_work, merged_work, local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
+                output,
             )
     else:
         if mode == 3:
@@ -436,13 +419,13 @@ def prefill_attention_cp(
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 compressor_wkv, compressor_norm_weight,
                 index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, True, q_window_indices, q_request_ids, q_compressed_lens, local_tokens,
+                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, q_window_indices, q_request_ids, q_compressed_lens, local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_rope_cos, compressed_rope_sin, c2a_compressed_slots,
+                compressed_rope_cos, compressed_rope_sin, compressed_slots,
                 compressed_cache, index_cache, index_cache_scale, c1a_index_block_table,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
+                output,
                 topk_indices, pool_block_ids, pool_block_counts,
                 publish_compressed=False,
             )
@@ -453,14 +436,14 @@ def prefill_attention_cp(
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 index_wq_b, index_wq_b_scale, index_weights_proj,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, q_request_ids, q_compressed_lens,
+                q_rope_cos, q_rope_sin, history_slots, main_map, kv_work, merged_work, q_window_indices, q_request_ids, q_compressed_lens,
                 pool_block_ids, pool_block_counts,
                 local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache, index_cache, index_cache_scale, c1a_index_block_table,
+                index_cache, index_cache_scale, c1a_index_block_table,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
+                output,
                 topk_indices,
             )
         elif mode == 5:
@@ -469,14 +452,13 @@ def prefill_attention_cp(
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
-                q_rope_cos, q_rope_sin, history_slots, main_slots, main_map, kv_work, merged_work, False, q_window_indices, topk_indices, local_tokens,
+                q_rope_cos, q_rope_sin, history_slots, kv_work, merged_work, local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                compressed_cache,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-                kv_hidden, output,
+                output,
             )
-    return output
+    return output, window_epoch
 
 
 prefill_attention_entry = prefill_attention_cp if CP_SIZE > 1 else prefill_attention
@@ -535,11 +517,12 @@ def prefill_replay_hc(
         global_hidden = local_hidden
         global_mix = local_mix
         copied = packed
-    with pl.spmd(32, name_hint="prefill_replay_encoder", deps=[copied]):
-        worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, CAPACITY, 32):
-            encoder_row = pl.reshape(global_hidden[row:row + 1, 0:1, :], [1, D])
-            encoder_normalized[row:row + 1, :] = pl.cast(encoder_row, pl.BF16, mode="rint")
+    if CP_SIZE == 1:
+        with pl.spmd(32, name_hint="prefill_replay_encoder", deps=[copied]):
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(worker, CAPACITY, 32):
+                encoder_row = pl.reshape(global_hidden[row:row + 1, 0:1, :], [1, D])
+                encoder_normalized[row:row + 1, :] = pl.cast(encoder_row, pl.BF16, mode="rint")
     with pl.spmd(32, name_hint="prefill_replay_unpack", deps=[copied]):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, LOCAL_CAPACITY, 32):
@@ -816,6 +799,9 @@ def prefill_fwd(
     moe_post = pl.create_tensor([LOCAL_CAPACITY, HC_MULT, 1], dtype=pl.FP32)
     moe_mix = pl.create_tensor([LOCAL_CAPACITY, HC_MULT, HC_MULT], dtype=pl.FP32)
     moe_ready = pl.system.task_dummy(deps=[])
+    # Keep the last collective epoch alive across per-layer attention scopes.
+    last_attention_epoch = pl.array.create(1, pl.INT32)
+    last_attention_epoch[0] = 0
     hc_epoch = 0
     history_pages = pl.tensor.dim(compressed_cache, 1)
     c1a_cache_units = compressed_cache[3:5, :history_pages]
@@ -827,6 +813,7 @@ def prefill_fwd(
 
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 1) + CAPACITY + pl.tensor.dim(main_slots, 2), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([LOCAL_CAPACITY, 640], dtype=pl.INT32)
+    cp_group_base = rank // CP_SIZE * CP_SIZE
     cp_rank = rank % CP_SIZE
     enc_cp_chunk = (encoder_count + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
     enc_cp_head = pl.max(0, pl.min(enc_cp_chunk, encoder_count - cp_rank * enc_cp_chunk))
@@ -874,6 +861,8 @@ def prefill_fwd(
         layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[hidden_scale_offset : hidden_scale_offset + D // MX_GROUP]
         layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
         output_scale_offset = weight_layer * (LOCAL_O_WIDTH // 64)
+        scale_end = output_scale_offset + LOCAL_O_WIDTH // 64
+        layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16] = wo_b_scale[output_scale_offset:scale_end]
         layer_shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w1[weight_layer]
         layer_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[hidden_scale_offset : hidden_scale_offset + D // MX_GROUP]
         layer_shared_w2: pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
@@ -941,7 +930,7 @@ def prefill_fwd(
                     hc_epoch = hc_epoch + 1
                     boundary_ready = prefill_cp_gather_hc(
                         post_hidden, post_pre, restore_indices[0], x_hc_out, pre_mix_out,
-                        hc_window, hc_arrived, rank // CP_SIZE * CP_SIZE, cp_rank, hc_epoch, moe_ready,
+                        hc_window, hc_arrived, cp_group_base, cp_rank, hc_epoch, moe_ready,
                         group_size=CP_SIZE, streams=HC_MULT, mix_width=HC_MULT, cast_hidden=True,
                     )
                 else:
@@ -998,7 +987,7 @@ def prefill_fwd(
                 tap_mix = pl.reshape(attn_pre, [LOCAL_CAPACITY, HC_MULT])
                 tap_ready = prefill_cp_gather_hc(
                     attn_residual, tap_mix, restore_indices[stage], x_hc_out, pre_mix_out,
-                    hc_window, hc_arrived, rank // CP_SIZE * CP_SIZE, cp_rank, hc_epoch, moe_ready,
+                    hc_window, hc_arrived, cp_group_base, cp_rank, hc_epoch, moe_ready,
                     group_size=CP_SIZE, streams=HC_MULT, mix_width=HC_MULT, cast_hidden=True,
                 )
                 moe_ready = tap_ready
@@ -1008,24 +997,33 @@ def prefill_fwd(
                 local_residual = pl.reshape(attn_residual, [CAPACITY, HC_DIM])
                 hc_capture(local_residual, dspark_target_hidden, active, target_column)
 
+        attention_epoch = pl.cast(last_attention_epoch[0] + 1, pl.INT32)
         if layer == 20:
             hc_epoch = hc_epoch + 1
+            if CP_SIZE > 1:
+                # Publish the complete encoder cache before replay overwrites local hidden rows.
+                _encoder_ready = prefill_publish_decoder_cp(
+                    q_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
+                    rope_cos[1], rope_sin[1], c1a_compressed_slots, c1a_cache, c1a_index, c1a_scale,
+                    local_encoder_active, encoder_count, attention_window, attention_arrived, restore_indices[0],
+                    cp_group_base, cp_rank, attention_epoch,
+                )
+                attention_epoch = pl.cast(attention_epoch + 1, pl.INT32)
             prefill_replay_hc(
                 q_hidden, attn_residual, attn_pre, attn_post, attn_mix,
                 restore_indices[0], q_rows[1], replay_rows, kv_hidden, hc_window, hc_arrived,
-                rank // CP_SIZE * CP_SIZE, cp_rank, hc_epoch,
+                cp_group_base, cp_rank, hc_epoch,
             )
-            prefill_publish_decoder(
-                kv_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
-                rope_cos[1], rope_sin[1], c1a_compressed_slots, c1a_cache, c1a_index, c1a_scale, encoder_count,
-            )
+            if CP_SIZE == 1:
+                _encoder_ready = prefill_publish_decoder(
+                    kv_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
+                    rope_cos[1], rope_sin[1], c1a_compressed_slots, c1a_cache, c1a_index, c1a_scale, encoder_count,
+                )
 
         with pl.scope():
             mode = 0
-            cache_slot = 0
             rope_slot = 0
             if layer >= 20:
-                cache_slot = 3
                 rope_slot = 2
                 mode = 5
                 if layer == 20:
@@ -1033,56 +1031,56 @@ def prefill_fwd(
                 elif layer % 4 == 0:
                     mode = 4
             elif layer >= 2:
-                cache_slot = (layer - 2) // 6
                 rope_slot = 1
                 mode = 2
                 if (layer - 2) % 6 == 0:
                     mode = 1
-            state_slot = pl.min(cache_slot, 2)
 
             if layer >= 20:
-                prefill_attention_entry(
+                _attn, window_epoch = prefill_attention_entry(
                     q_hidden,
                     layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
                     layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
-                    layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[output_scale_offset : output_scale_offset + LOCAL_O_WIDTH // 64],
+                    layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
                     rope_cos[rope_slot], rope_sin[rope_slot], window_slots[stage], history_slots[stage],
                     main_slots[stage, 1], main_map[stage, 1], kv_work, merged_work, q_window_indices[stage],
                     q_rope_cos[rope_slot], q_rope_sin[rope_slot], q_request_ids[stage], q_compressed_lens[stage],
                     restore_indices[stage], window_cache[layer], c1a_cache, token_to_req_indices[stage],
                     c1a_index, c1a_scale, c2a_index_block_table, c1a_index_block_table,
-                    position_ids[stage], compressed_cos, compressed_sin,
-                    layer_compressor_wkv, layer_compressor_wgate,
-                    query_start_loc[stage], state_block_table, state_cache[state_slot], layer_compressor_norm,
-                    c2a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale,
+                    position_ids[stage], rope_cos[1], rope_sin[1],
+                    c1a_compressor_wkv, layer_compressor_wgate,
+                    query_start_loc[stage], state_block_table, state_cache[c2a_source], layer_compressor_norm,
+                    c1a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale,
                     layer_index_weights, pool_block_ids, pool_block_counts, topk_indices,
                     attention_window, attention_arrived,
-                    kv_hidden, attn_output,
-                    local_active, rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, active, layer + 1, mode,
+                    attn_output,
+                    local_active, cp_group_base, cp_rank, active, attention_epoch, mode,
                     c1a_phase=True,
                 )
             else:
-                prefill_attention_entry(
+                _attn, window_epoch = prefill_attention_entry(
                     q_hidden,
                     layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
                     layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
-                    layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[output_scale_offset : output_scale_offset + LOCAL_O_WIDTH // 64],
+                    layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
                     rope_cos[rope_slot], rope_sin[rope_slot], window_slots[stage], history_slots[stage],
                     main_slots[stage, 0], main_map[stage, 0], kv_work, merged_work, q_window_indices[stage],
                     q_rope_cos[rope_slot], q_rope_sin[rope_slot], q_request_ids[stage], q_compressed_lens[stage],
-                    restore_indices[stage], window_cache[layer], compressed_cache[cache_slot],
+                    restore_indices[stage], window_cache[layer], compressed_cache[c2a_source],
                     token_to_req_indices[stage],
-                    index_cache[cache_slot], index_scales[cache_slot], c2a_index_block_table, c1a_index_block_table,
+                    index_cache[c2a_source], index_scales[c2a_source], c2a_index_block_table, c1a_index_block_table,
                     position_ids[stage], compressed_cos, compressed_sin,
                     layer_compressor_wkv, layer_compressor_wgate,
-                    query_start_loc[stage], state_block_table, state_cache[state_slot], layer_compressor_norm,
+                    query_start_loc[stage], state_block_table, state_cache[c2a_source], layer_compressor_norm,
                     c2a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale,
                     layer_index_weights, pool_block_ids, pool_block_counts, topk_indices,
                     attention_window, attention_arrived,
-                    kv_hidden, attn_output,
-                    local_active, rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, active, layer + 1, mode,
+                    attn_output,
+                    local_active, cp_group_base, cp_rank, active, attention_epoch, mode,
                     c1a_phase=False,
                 )
+            last_attention_epoch[0] = window_epoch
+
         moe_ready = prefill_megamoe_slabs(
             attn_output, attn_residual, attn_pre, attn_post, attn_mix,
             layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
@@ -1113,7 +1111,7 @@ def prefill_fwd(
     if CP_SIZE > 1:
         hc_finished = prefill_cp_gather_hc(
             final_local, final_local_pre, restore_indices[1], x_hc_out, pre_mix_out,
-            hc_window, hc_arrived, rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, hc_epoch + 1, moe_ready,
+            hc_window, hc_arrived, cp_group_base, cp_rank, hc_epoch + 1, moe_ready,
             group_size=CP_SIZE, streams=HC_MULT, mix_width=HC_MULT, cast_hidden=True,
         )
     else:
@@ -1124,11 +1122,11 @@ def prefill_fwd(
     if CP_SIZE > 1:
         retire_prefill_signals(
             x_hc_out, attention_arrived,
-            rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, group_size=CP_SIZE, projected=False,
+            cp_group_base, cp_rank, group_size=CP_SIZE, projected=False,
         )
         retire_prefill_signals(
             x_hc_out, hc_arrived,
-            rank // CP_SIZE * CP_SIZE, rank % CP_SIZE, group_size=CP_SIZE, projected=False,
+            cp_group_base, cp_rank, group_size=CP_SIZE, projected=False,
         )
 
     head_rows = CAPACITY

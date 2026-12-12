@@ -10,13 +10,15 @@
 """Compression projections, rotary embedding, cache publication, and ratio-2 ring state."""
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 
 import torch
 
 from config import (
     FLASH as M, STATE_CAPACITY, B_DYN, Q_START_DYN, STATE_BLOCKS_DYN, T_DYN, CMP_BLOCKS_DYN,
-    COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS,
+    COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS, CP_SIZE, LOCAL_T_DYN,
 )
+from prefill_cp_allgather import prefill_cp_gather_rows
 from quant import unpack_bf16_nz
 from rmsnorm import golden_rms_norm
 
@@ -368,7 +370,7 @@ def c1a_compressor_publish(
 def _c2a_compressor_project_tile(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
     weight: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
-    output: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
+    output: pl.Tensor,
     row: pl.Scalar[pl.INDEX],
     col: pl.Scalar[pl.INDEX],
     rows: pl.Scalar[pl.INDEX],
@@ -400,8 +402,8 @@ def c2a_compressor_project(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
     wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     wgate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
-    kv_out: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
-    score_out: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
+    kv_out: pl.Tensor,
+    score_out: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     n_tile: pl.constexpr,
     weight_cache: pl.constexpr,
@@ -614,6 +616,21 @@ def _rotate_quantize(
     return (packed, factors)
 
 
+@pl.jit.inline(auto_scope=False)
+def _store_c2a_latent(rotated: pl.Tile[[512], pl.BF16, pl.Mem.Vec], cosine: pl.Tensor, sine: pl.Tensor,
+                      token: pl.Scalar[pl.INDEX], target: pl.Scalar[pl.INDEX], cache_flat: pl.Tensor):
+    cosine_row = pl.load(cosine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
+    cosv = pl.reshape(cosine_row, [32])
+    sine_row = pl.load(sine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
+    sinv = pl.reshape(sine_row, [32])
+    payload, factors = _rotate_quantize(rotated, cosv, sinv)
+    payload_row = pl.reshape(payload, [1, 256])
+    pl.store(payload_row, [target, 0], cache_flat)
+    factor_tile = pl.reshape(factors, [1, 64])
+    factor_row = pl.tile.slice(factor_tile, [1, 32], [0, 0])
+    pl.store(factor_row, [target, 256], cache_flat)
+
+
 @pl.jit.incore
 def _c2a_compress(
     kv_proj: pl.Tensor,
@@ -728,16 +745,7 @@ def _c2a_compress(
                                         ):
                                             target = pl.cast(-1, pl.INT64)
                             if target >= 0:
-                                cosine_row = pl.load(cosine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
-                                cosv = pl.reshape(cosine_row, [32])
-                                sine_row = pl.load(sine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
-                                sinv = pl.reshape(sine_row, [32])
-                                payload, factors = _rotate_quantize(rotated, cosv, sinv)
-                                payload_row = pl.reshape(payload, [1, 256])
-                                pl.store(payload_row, [target, 0], cache_flat)
-                                factor_tile = pl.reshape(factors, [1, 64])
-                                factor_row = pl.tile.slice(factor_tile, [1, 32], [0, 0])
-                                pl.store(factor_row, [target, 256], cache_flat)
+                                _store_c2a_latent(rotated, cosine, sine, token, target, cache_flat)
                         else:
                             zero = pl.tile.full([1, 512], dtype=pl.BF16, value=0.0)
                             pl.store(zero, [token, 0], latent)
@@ -868,6 +876,181 @@ def c2a_compressor_publish(
             )
         completed = branch_completed
     return completed
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_c2a_compressor(
+    hidden: pl.Tensor, wkv: pl.Tensor, wgate: pl.Tensor, gamma: pl.Tensor,
+    query_start: pl.Tensor, positions: pl.Tensor, request_ids: pl.Tensor,
+    state_table: pl.Tensor, state: pl.Tensor, slots: pl.Tensor,
+    cos: pl.Tensor, sin: pl.Tensor, cache: pl.Tensor, count: pl.Scalar[pl.INT32],
+):
+    """Project and pool a complete prefill sequence, retaining the latent for index-key publication."""
+    capacity = pl.tensor.dim(positions, 0)
+    full_hidden = pl.reshape(hidden, [capacity, D])
+    values = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.FP32)
+    scores = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.FP32)
+    c2a_compressor_project(full_hidden, wkv, wgate, values, scores, count, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT)
+    latent = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+    published = c2a_compressor_publish(
+        values, scores, query_start, positions, request_ids, state_table, state, gamma, latent, count,
+        cos, sin, slots, cache, partition="token",
+    )
+    return latent, published
+
+
+@pl.jit.inline(auto_scope=False)
+def _c2a_tail_row(row: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX]):
+    segment = row // width
+    owner = pl.min(segment, 2 * CP_SIZE - 1 - segment)
+    tail_side = segment // CP_SIZE
+    end = pl.min(count, (segment + 1) * width)
+    return (owner * 2 + tail_side + 1) * STATE_CAPACITY - (end - row)
+
+
+@pl.jit.inline(auto_scope=False)
+def cp_compress_c2(
+    hidden: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
+    wkv: pl.Tensor,
+    wgate: pl.Tensor,
+    gamma: pl.Tensor,
+    positions: pl.Tensor,
+    state_table: pl.Tensor,
+    state: pl.Tensor,
+    slots: pl.Tensor,
+    cos: pl.Tensor,
+    sin: pl.Tensor,
+    cache: pl.Tensor,
+    restore: pl.Tensor[[T_DYN], pl.INT32],
+    window: pld.DistributedTensor,
+    arrived: pld.DistributedTensor,
+    base: pl.Scalar[pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+    tail_epoch: pl.Scalar[pl.INT32],
+    pooled_epoch: pl.Scalar[pl.INT32],
+    local_count: pl.Scalar[pl.INT32],
+    count: pl.Scalar[pl.INT32],
+):
+    """Pool on the owner of each odd position; exchange predecessor and state tails losslessly."""
+    global_capacity = pl.tensor.dim(restore, 0)
+    width = pl.cast((count + 2 * CP_SIZE - 1) // (2 * CP_SIZE), pl.INDEX)
+    max_width = (global_capacity + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
+    half = (max_width + 1) // 2
+    head = pl.max(0, pl.min(width, count - rank * width))
+    tail_count = local_count - head
+    local_rows = pl.tensor.dim(hidden, 0)
+    local_hidden = pl.reshape(hidden, [local_rows, D])
+    values = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.FP32)
+    scores = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.FP32)
+    c2a_compressor_project(local_hidden, wkv, wgate, values, scores, local_count, n_tile=128,
+                           weight_cache=pl.CachePolicy.DEFAULT)
+    local_tails = pl.create_tensor([2 * STATE_CAPACITY, 4 * HEAD_DIM], dtype=pl.BF16)
+    with pl.spmd(pl.min(2 * STATE_CAPACITY, pl.system.available_aiv_count()), name_hint="c2a_pack_cp_tails"):
+        worker = pl.tile.get_block_idx()
+        for slot in pl.range(worker, 2 * STATE_CAPACITY, pl.tile.get_block_num()):
+            row = head - STATE_CAPACITY + slot
+            valid = row >= 0
+            if slot >= STATE_CAPACITY:
+                row = head + tail_count - 2 * STATE_CAPACITY + slot
+                valid = row >= head
+            if valid:
+                v = pl.load(values, [row, 0], [1, HEAD_DIM])
+                s = pl.load(scores, [row, 0], [1, HEAD_DIM])
+                pl.store(pl.reinterpret_view(v, pl.BF16), [slot, 0], local_tails)
+                pl.store(pl.reinterpret_view(s, pl.BF16), [slot, 2 * HEAD_DIM], local_tails)
+            else:
+                local_tails[slot:slot + 1, :] = pl.full([1, 4 * HEAD_DIM], dtype=pl.BF16, value=0.0)
+    tail_storage = pl.create_tensor([CP_SIZE * 2 * STATE_CAPACITY, 4 * HEAD_DIM], dtype=pl.BF16)
+    tails, tails_ready = prefill_cp_gather_rows(local_tails, window, arrived, tail_storage, base, rank, CP_SIZE * 2 * STATE_CAPACITY,
+                                                 tail_epoch, CP_SIZE, 4 * HEAD_DIM)
+    local = pl.create_tensor([2 * half, HEAD_DIM], dtype=pl.BF16)
+    sr = pl.reshape(state, [pl.tensor.dim(state, 0) * STATE_CAPACITY, 2 * HEAD_DIM])
+    workers = pl.max(1, pl.min(2 * half, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="c2a_cp_local_pool", deps=[tails_ready]) as pooled:
+        block = pl.read(state_table, [0, 0])
+        worker = pl.tile.get_block_idx()
+        weight = pl.reshape(pl.load(gamma, [0], [HEAD_DIM], target_memory=pl.Mem.Vec), [HEAD_DIM])
+        for pair in pl.range(worker, 2 * half, workers):
+            segment = pl.cast(rank, pl.INDEX)
+            local_start = pl.cast(0, pl.INDEX)
+            length = head
+            if pair >= half:
+                segment = 2 * CP_SIZE - 1 - rank
+                local_start = head
+                length = tail_count
+            within = (pair % half) * 2
+            local_row = local_start + within
+            row = segment * width + within
+            result = pl.tile.full([HEAD_DIM], dtype=pl.BF16, value=0.0)
+            if within < length and block >= 0 and block < pl.tensor.dim(state, 0):
+                position = pl.cast(pl.read(positions, [row]), pl.INDEX)
+                if position % 2 == 0:
+                    within = within + 1
+                    row = row + 1
+                    local_row = local_row + 1
+                    position = position + 1
+                if within < length and position >= 0:
+                    ck = pl.reshape(pl.load(values, [local_row, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec), [HEAD_DIM])
+                    cs = pl.reshape(pl.load(scores, [local_row, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec), [HEAD_DIM])
+                    pk = pl.create_tile([1, HEAD_DIM], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                    ps = pl.create_tile([1, HEAD_DIM], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                    if within > 0:
+                        pk = pl.load(values, [local_row - 1, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
+                        ps = pl.load(scores, [local_row - 1, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
+                    elif row > 0:
+                        source = _c2a_tail_row(row - 1, width, count)
+                        pkw = pl.load(tails, [source, 0], [1, 2 * HEAD_DIM], target_memory=pl.Mem.Vec)
+                        psw = pl.load(tails, [source, 2 * HEAD_DIM], [1, 2 * HEAD_DIM], target_memory=pl.Mem.Vec)
+                        pk = pl.reinterpret_view(pkw, pl.FP32)
+                        ps = pl.reinterpret_view(psw, pl.FP32)
+                    else:
+                        source = block * STATE_CAPACITY + (position - 1) % STATE_CAPACITY
+                        pk = pl.load(sr, [source, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
+                        ps = pl.load(sr, [source, HEAD_DIM], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
+                    result, _rotated = _pool_normalize(ck, cs, pl.reshape(pk, [HEAD_DIM]), pl.reshape(ps, [HEAD_DIM]), weight)
+            pl.store(pl.reshape(result, [1, HEAD_DIM]), [pair, 0], local)
+    group_storage = pl.create_tensor([CP_SIZE * 2 * half, HEAD_DIM], dtype=pl.BF16)
+    full, gathered = prefill_cp_gather_rows(local, window, arrived, group_storage, base, rank, CP_SIZE * 2 * half,
+                                              pooled_epoch, CP_SIZE, HEAD_DIM)
+    latent = pl.create_tensor([global_capacity, HEAD_DIM], dtype=pl.BF16)
+    flat = pl.reshape(cache, [pl.tensor.dim(cache, 0) * C2A_STORAGE_ROWS, COMPRESSED_CACHE_BYTES])
+    with pl.spmd(workers, name_hint="c2a_cp_publish_pairs", deps=[gathered]) as published:
+        block = pl.read(state_table, [0, 0])
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, global_capacity, workers):
+            value = pl.tile.full([HEAD_DIM], dtype=pl.BF16, value=0.0)
+            if row < count and block >= 0 and block < pl.tensor.dim(state, 0):
+                position = pl.cast(pl.read(positions, [row]), pl.INDEX)
+                if position >= 0 and position % 2 == 1:
+                    segment = row // width
+                    owner = pl.min(segment, 2 * CP_SIZE - 1 - segment)
+                    index = (owner * 2 + segment // CP_SIZE) * half + (row % width) // 2
+                    value = pl.reshape(pl.load(full, [index, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec), [HEAD_DIM])
+                    target = pl.read(slots, [row])
+                    if target >= 0:
+                        for future in pl.range(row + 2, count, 2):
+                            if pl.read(slots, [future]) == target:
+                                target = pl.cast(-1, pl.INT64)
+                    pl.store(pl.reshape(value, [1, HEAD_DIM]), [row, 0], latent)
+                    if target >= 0:
+                        _store_c2a_latent(value, cos, sin, row, target, flat)
+                else:
+                    pl.store(pl.reshape(value, [1, HEAD_DIM]), [row, 0], latent)
+            else:
+                pl.store(pl.reshape(value, [1, HEAD_DIM]), [row, 0], latent)
+    tail_workers = pl.max(1, pl.min(STATE_CAPACITY, pl.system.available_aiv_count()))
+    with pl.spmd(tail_workers, name_hint="c2a_cp_commit_tail", deps=[pooled, published]) as committed:
+        block = pl.read(state_table, [0, 0])
+        worker = pl.tile.get_block_idx()
+        for offset in pl.range(worker, pl.min(count, STATE_CAPACITY), pl.tile.get_block_num()):
+            row = count - 1 - offset
+            position = pl.cast(pl.read(positions, [row]), pl.INDEX)
+            if position >= 0 and block >= 0 and block < pl.tensor.dim(state, 0):
+                source = _c2a_tail_row(row, width, count)
+                words = pl.load(tails, [source, 0], [1, 4 * HEAD_DIM])
+                pl.store(pl.reinterpret_view(words, pl.FP32), [block * STATE_CAPACITY + position % STATE_CAPACITY, 0], sr)
+    complete = pl.system.task_dummy(deps=[committed, published])
+    return latent, complete
 
 
 @pl.jit
