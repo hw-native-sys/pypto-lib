@@ -537,7 +537,7 @@ def kda_projection(
         biased = pl.col_expand_add(g_part, dt_bias_row[0:1, n0 : n0 + KDA_DIM])
         a_fill = pl.create_tensor([4, KDA_DIM], dtype=pl.FP32)
         a_fill[:, :] = pl.add(pl.mul(biased, 0.0), pl.read(a_log, [n0 // KDA_DIM]))
-        rate = accurate_exp(a_fill)
+        rate = pl.set_validshape(accurate_exp(a_fill), rows, KDA_DIM)
         scaled = pl.create_tensor([4, KDA_DIM], dtype=pl.FP32)
         scaled[:, :] = pl.mul(biased, rate)
         gate_h = accurate_sigmoid(scaled, 4, KDA_DIM)

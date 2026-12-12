@@ -185,7 +185,7 @@ def int8_linear_tile(
     channel_scale = pl.slice(weight_scale, [N_TILE], [w_start], valid_shape=[valid_columns])
     channel_scale_bf16 = pl.cast(channel_scale, pl.BF16, mode="rint")
     channel_scale = pl.cast(channel_scale_bf16, pl.FP32)
-    products = pl.cast(accum, pl.FP32, mode="rint")
+    products = pl.set_validshape(pl.cast(accum, pl.FP32, mode="rint"), valid_rows, valid_columns)
     row_dequantized = pl.row_expand_mul(products, row_scale_column)
     channel_scale_row = pl.reshape(channel_scale, [1, N_TILE])
     return pl.col_expand_mul(row_dequantized, channel_scale_row)

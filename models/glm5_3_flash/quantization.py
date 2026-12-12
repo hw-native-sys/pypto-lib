@@ -61,7 +61,7 @@ def quantize_bf16_rows(
         scale_buffer[:, :] = pl.mul(inverse_maximum, INT8_SCALE_MAX)
         inverse_scale = pl.mul(maximum, 1.0 / INT8_SCALE_MAX)
         inverse_column = pl.reshape(inverse_scale, [QUANT_M_TILE, 1])
-        scale_column = pl.reshape(scale_buffer, [QUANT_M_TILE, 1])
+        scale_column = pl.set_validshape(pl.reshape(scale_buffer, [QUANT_M_TILE, 1]), valid_rows, 1)
         scale_lanes = pl.full([QUANT_M_TILE, 8], dtype=pl.FP32, value=0.0)
         scale_values = pl.row_expand(scale_lanes, inverse_column)
         scales[row0 : row0 + QUANT_M_TILE, :] = pl.set_validshape(scale_values, valid_rows, 8)

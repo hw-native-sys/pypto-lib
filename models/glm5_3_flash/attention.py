@@ -497,7 +497,11 @@ def prefill_sparse_attn(
             for tc in pl.range(t_mm // PREFILL_MM_T_TILE):
                 t0 = tc * PREFILL_MM_T_TILE
                 valid_rows = pl.min(PREFILL_MM_T_TILE, t_dim - t0)
-                acc = pl.create_tensor([PREFILL_MM_T_TILE, EXPAND_N_TILE], dtype=pl.FP32)
+                acc = pl.set_validshape(
+                    pl.create_tensor([PREFILL_MM_T_TILE, EXPAND_N_TILE], dtype=pl.FP32),
+                    valid_rows,
+                    EXPAND_N_TILE,
+                )
                 for kb in pl.pipeline(KV_LORA // EXPAND_K_TILE, stage=2):
                     k0 = kb * EXPAND_K_TILE
                     ctx_tile = pl.slice(context, [PREFILL_MM_T_TILE, EXPAND_K_TILE], [head * t_dim + t0, k0], valid_shape=[valid_rows, EXPAND_K_TILE])

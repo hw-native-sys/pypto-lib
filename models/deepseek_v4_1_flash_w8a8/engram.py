@@ -198,7 +198,11 @@ def engram_gate(
             root = pl.sqrt(pl.maximum(pl.abs(dot), CLAMP))
             nonnegative = pl.cmps(dot, 0.0, cmp_type=5)
             signed = pl.tile.select(nonnegative, root, pl.neg(root))
-            gate = pl.reshape(pl.recip(pl.add(pl.exp(pl.neg(signed)), 1.0)), [T_TILE, 1])
+            gate = pl.set_validshape(
+                pl.reshape(pl.recip(pl.add(pl.exp(pl.neg(signed)), 1.0)), [T_TILE, 1]),
+                valid_rows,
+                1,
+            )
             for d0 in pl.range(0, D, D_TILE):
                 output_source = pl.load(x_flat, [t0, c * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
                 output_value = pl.load(kv, [t0, HC_MULT * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])

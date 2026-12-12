@@ -125,7 +125,10 @@ def expert_routed(
             h_scale_dq = pl.create_tensor([RECV_TILE, 1], dtype=pl.FP32, manual_dep=True)
             for act_blk in pl.spmd(MOE_INTER // ACT_INTER_TILE, name_hint="exp_gate_up_act"):
                 a0 = act_blk * ACT_INTER_TILE
-                x_scale_col = pl.slice(x_scale, [RECV_TILE, 1], [flat_row, 0], valid_shape=[valid_rows, 1])
+                x_scale_col = pl.fillpad(
+                    pl.slice(x_scale, [RECV_TILE, 1], [flat_row, 0], valid_shape=[valid_rows, 1]),
+                    pad_value=pl.PadValue.zero,
+                )
                 gate_w_scale = pl.reshape(w_gate_up_scale[local_e, a0:a0 + ACT_INTER_TILE], [1, ACT_INTER_TILE])
                 up_w_scale = pl.reshape(w_gate_up_scale[local_e, MOE_INTER + a0:MOE_INTER + a0 + ACT_INTER_TILE], [1, ACT_INTER_TILE])
                 gate_w_bf16 = pl.cast(gate_w_scale, pl.BF16, mode="rint")
@@ -193,7 +196,10 @@ def expert_routed(
                     y_2d = pl.cast(y_2d_i32, target_type=pl.FP32, mode="none")
                     y_2d = pl.col_expand_mul(pl.row_expand_mul(y_2d, h_scale_dq), w2_scale_chunk)
                     y_bf16 = pl.cast(y_2d, pl.BF16, mode="rint")
-                    y_2d = pl.row_expand_mul(pl.cast(y_bf16, pl.FP32), w_row_blk)
+                    y_2d = pl.row_expand_mul(
+                        pl.set_validshape(pl.cast(y_bf16, pl.FP32), valid_rows, D_ACT_TILE),
+                        w_row_blk,
+                    )
                     y_valid = pl.set_validshape(y_2d, valid_rows, D_ACT_TILE)
                     output[flat_row:flat_row + RECV_TILE, d0:d0 + D_ACT_TILE] = y_valid
 

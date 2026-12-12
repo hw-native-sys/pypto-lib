@@ -145,7 +145,7 @@ def vision_norm(
             mean_square_mul = pl.mul(total, inv_width)
             mean_square = pl.add(mean_square_mul, 1e-06)
             inverse_row = pl.rsqrt(mean_square, high_precision=True)
-            inverse = pl.reshape(inverse_row, [8, 1])
+            inverse = pl.set_validshape(pl.reshape(inverse_row, [8, 1]), nr, 1)
             for c0 in pl.range(0, width, 128):
                 nc = pl.min(128, width - c0)
                 value_slice_2 = pl.slice(x, [8, 128], [r0, c0], valid_shape=[nr, nc])
