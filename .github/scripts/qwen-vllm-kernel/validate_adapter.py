@@ -9,8 +9,11 @@
 """Check Kernel staging and capture replay ownership on CPU before device allocation."""
 
 import gc
+import subprocess
+import sys
 import weakref
 from itertools import product
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
@@ -23,6 +26,13 @@ BATCH = 16
 
 
 class AdapterValidation(TestCase):
+    def test_smoke_helpers_import_without_device_frameworks(self):
+        result = subprocess.run(
+            [sys.executable, "-c", "import smoke"],
+            cwd=Path(__file__).resolve().parent, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def _config(self, *, capture, async_scheduling, kernel):
         return SimpleNamespace(
             model_config=SimpleNamespace(
@@ -236,6 +246,205 @@ class AdapterValidation(TestCase):
                 with self.assertRaises(RuntimeError):
                     counter.check_submission(graph, before_calls, before_failures)
                 counter.close()
+
+
+class RequestValidation(TestCase):
+    def _llm(self, *, fault=None, cleanup_fault=None, chunk=1):
+        from smoke import EXPECTED, PROMPT
+
+        class Engine:
+            def __init__(self):
+                self.ids = []
+                self.offset = 0
+                self.rounds = 0
+                self.process = SimpleNamespace(exitcode=None)
+                self.resources = SimpleNamespace(
+                    engine_dead=False, engine_manager=SimpleNamespace(processes=[self.process]),
+                )
+                self.engine_core = self
+                self.closed = False
+                self.teardown = []
+
+            def add_request(self, request_id, prompt, sampling):
+                if fault == "admission":
+                    raise RuntimeError("admission failed")
+                if prompt != {"prompt_token_ids": PROMPT}:
+                    raise AssertionError("unexpected prompt")
+                self.ids.append(request_id)
+
+            def has_unfinished_requests(self):
+                return self.offset < len(EXPECTED)
+
+            def step(self):
+                if fault == "step":
+                    raise RuntimeError("step failed")
+                end = min(self.offset + chunk, len(EXPECTED))
+                finished = end == len(EXPECTED)
+                outputs = [SimpleNamespace(
+                    request_id=request_id, prompt_token_ids=PROMPT, finished=finished,
+                    outputs=[SimpleNamespace(
+                        index=0, token_ids=EXPECTED[self.offset:end], finish_reason="length" if finished else None,
+                    )],
+                ) for request_id in reversed(self.ids)]
+                self.offset = end
+                if fault == "missing":
+                    return outputs[:-1]
+                if fault == "foreign":
+                    outputs[0].request_id = "unknown"
+                if fault == "prompt":
+                    outputs[0].prompt_token_ids = [1]
+                if fault == "candidate":
+                    outputs[0].outputs[0].index = 1
+                if fault == "multiple":
+                    outputs[0].outputs *= 2
+                if fault == "token":
+                    outputs[0].outputs[0].token_ids = [0]
+                if fault == "cumulative":
+                    outputs[0].outputs[0].token_ids = EXPECTED[:end]
+                if fault == "premature":
+                    outputs[0].finished = True
+                    outputs[0].outputs[0].finish_reason = "length"
+                if fault == "unfinished":
+                    outputs[0].finished = False
+                if fault == "reason" and finished:
+                    outputs[0].outputs[0].finish_reason = "stop"
+                if fault == "early_reason":
+                    outputs[0].outputs[0].finish_reason = "length"
+                if fault == "duplicate" and finished:
+                    outputs.append(outputs[0])
+                return outputs
+
+            def shutdown(self, timeout):
+                self.teardown.append("shutdown")
+                self.closed = True
+                self.process.exitcode = 1 if cleanup_fault == "exit" else 0
+                if cleanup_fault == "shutdown":
+                    raise RuntimeError("shutdown failed")
+
+        engine = Engine()
+
+        def sleep(*, level, mode):
+            if level == 0 and mode == "abort":
+                engine.teardown.append("abort")
+                if cleanup_fault == "abort":
+                    raise RuntimeError("abort failed")
+                engine.offset = len(EXPECTED)
+                return
+            engine.ids = []
+            engine.offset = 0
+            engine.rounds += 1
+
+        def rpc(method):
+            if method == "close_kernel":
+                engine.teardown.append("close_busy" if engine.has_unfinished_requests() else "close_idle")
+                if cleanup_fault == "close":
+                    raise RuntimeError("close failed")
+                return [{"graph_reset": True, "pypto_reentered": True, "torch_usable": cleanup_fault != "receipt"}]
+            steps = (len(EXPECTED) - 1) * engine.rounds
+            return [{
+                "device_id": 3, "failed": False, "steps": steps, "audited_steps": steps,
+                "native_prefills": BATCH * engine.rounds,
+                "audited_address_ranges": steps * BATCH * LAYERS * 2,
+                "captures": 1, "replays": steps, "record_only_verified": True,
+            }]
+
+        return SimpleNamespace(llm_engine=engine, sleep=sleep, wake_up=lambda **kwargs: None, collective_rpc=rpc)
+
+    def test_delta_stream_accepts_reordered_rows_and_multi_token_chunks(self):
+        from smoke import EXPECTED, collect_cohort
+
+        for chunk in (1, 3, len(EXPECTED)):
+            with self.subTest(chunk=chunk):
+                rows = collect_cohort(self._llm(chunk=chunk), object(), batch=BATCH, cohort=0)
+                self.assertEqual(len(rows), BATCH)
+                self.assertEqual(len({row["request_id"] for row in rows}), BATCH)
+                for row in rows:
+                    self.assertEqual(row["tokens"], EXPECTED)
+                    self.assertEqual(row["finish_reason"], "length")
+                    self.assertTrue(row["finished"])
+
+    def test_delta_stream_rejects_invalid_request_outputs(self):
+        from smoke import collect_cohort
+
+        for fault in ("missing", "foreign", "prompt", "candidate", "multiple", "token", "cumulative",
+                      "premature", "unfinished", "reason", "early_reason", "duplicate"):
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                collect_cohort(self._llm(fault=fault), object(), batch=BATCH, cohort=0)
+
+    def test_cohorts_preserve_existing_audits_and_checked_shutdown(self):
+        from smoke import EXPECTED, run_requests
+
+        for capture in (False, True):
+            for cohorts in (1, 2):
+                with self.subTest(capture=capture, cohorts=cohorts):
+                    llm = self._llm()
+                    result = run_requests(
+                        llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=capture, cohorts=cohorts,
+                    )
+                    self.assertEqual(result["cohort_tokens"], [[EXPECTED] * BATCH] * cohorts)
+                    self.assertEqual(len(result["request_streams"]), cohorts)
+                    self.assertEqual(result["engine_exit_code"], 0)
+                    self.assertEqual(llm.llm_engine.teardown, ["close_idle", "shutdown"])
+                    self.assertTrue(llm.llm_engine.closed)
+
+    def test_bad_first_delta_stops_decode_before_capture_reset(self):
+        from smoke import run_requests
+
+        for failure, expected in (
+            (None, ["abort", "close_idle", "shutdown"]),
+            ("abort", ["abort", "shutdown"]),
+            ("dead", ["shutdown"]),
+        ):
+            with self.subTest(failure=failure):
+                llm = self._llm(fault="token", cleanup_fault=failure)
+                llm.llm_engine.resources.engine_dead = failure == "dead"
+                with self.assertRaisesRegex(RuntimeError, "incorrect Kernel token stream"):
+                    run_requests(llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=True, cohorts=1)
+                self.assertEqual(llm.llm_engine.teardown, expected)
+
+    def test_worker_audit_failures_cannot_pass_request_acceptance(self):
+        from smoke import run_requests
+
+        failures = {
+            "device_id": 4, "native_prefills": 0, "failed": True, "steps": 0, "audited_steps": 0,
+            "audited_address_ranges": 0, "captures": 0, "replays": 0, "record_only_verified": False,
+        }
+        for field, value in failures.items():
+            with self.subTest(field=field):
+                llm = self._llm()
+                rpc = llm.collective_rpc
+
+                def invalid_stats(method):
+                    result = rpc(method)
+                    if method == "kernel_stats":
+                        result[0][field] = value
+                    return result
+
+                llm.collective_rpc = invalid_stats
+                with self.assertRaises(RuntimeError):
+                    run_requests(llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=True, cohorts=1)
+                self.assertTrue(llm.llm_engine.closed)
+
+    def test_execution_failure_survives_cleanup_failure(self):
+        from smoke import run_requests
+
+        for fault in ("admission", "step"):
+            for cleanup_fault in (None, "close", "shutdown", "exit", "receipt"):
+                with self.subTest(fault=fault, cleanup=cleanup_fault):
+                    llm = self._llm(fault=fault, cleanup_fault=cleanup_fault)
+                    with self.assertRaisesRegex(RuntimeError, f"{fault} failed"):
+                        run_requests(llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=True, cohorts=1)
+                    self.assertTrue(llm.llm_engine.closed)
+
+    def test_cleanup_failure_cannot_pass_acceptance(self):
+        from smoke import run_requests
+
+        for cleanup_fault in ("close", "shutdown", "exit", "receipt"):
+            with self.subTest(cleanup=cleanup_fault):
+                llm = self._llm(cleanup_fault=cleanup_fault)
+                with self.assertRaises(RuntimeError):
+                    run_requests(llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=True, cohorts=1)
+                self.assertTrue(llm.llm_engine.closed)
 
 
 if __name__ == "__main__":
