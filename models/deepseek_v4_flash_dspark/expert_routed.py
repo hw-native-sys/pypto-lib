@@ -8,14 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4 MoE routed expert: gate/up matmul, SwiGLU, requant, W2, output scaling."""
 
-
 from types import SimpleNamespace
 
 import pypto.language as pl
 
 from config import (FLASH as M, DECODE_BATCH, DECODE_SEQ, INT8_SCALE_MAX, INT8_AMAX_EPS,
                     EP, RECV_MAX, MOE_TOKENS)
-
 
 # model config
 B = DECODE_BATCH
@@ -73,6 +71,10 @@ MID_D_ACT_TILE = 512 if MOE_TOKENS <= 8 else 256
 
 assert RECV_MAX % RECV_TILE == 0, "RECV_MAX must be a whole number of RECV_TILE row-tiles"
 
+EXPERT_GROUP_TILE = 1
+
+W2_ACT_INNER = min(W2_ACT_INNER, 4)
+EXPERT_GROUP_TILE = 1
 
 @pl.jit.incore
 def _gate_up_python(
@@ -200,7 +202,6 @@ def _gate_up_python(
                 pl.store(up_acc, [out_row, n0], up)
     return gate, up
 
-
 def _expert_geometry(local_experts: int):
     """Per-instantiation constants that depend on the local expert capacity."""
     if local_experts <= 0:
@@ -218,7 +219,6 @@ def _expert_geometry(local_experts: int):
         expert_group_tile=4 if local_experts % 4 == 0 else (2 if local_experts % 2 == 0 else 1),
     )
 
-
 class ExpertRoutedTile:
     """One specialized expert tile plus the geometry its caller must pass."""
 
@@ -233,7 +233,6 @@ class ExpertRoutedTile:
         self.tail_d_out_tile = geometry.tail_d_out_tile
         self.mid_k_tile = geometry.mid_k_tile
         self.mid_d_tile = geometry.mid_d_tile
-
 
 def make_expert_routed_tile(local_experts: int):
     """Specialize the expert bank extent independently for target and drafter."""
@@ -283,19 +282,15 @@ def make_expert_routed_tile(local_experts: int):
             if ROW_TILE <= 64 and expert_rows <= RECV_TILE:
                 with pl.spmd(GROUP_TILE * MOE_INTER // (MM_GATE_INNER * MM_INTER_TILE), name_hint="exp_gate_up_mm", deps=[inputs_ready]):
                     gate_tile_i32, up_tile_i32 = _gate_up_python(
-                        recv_x_tile,
-                        routed_w1, routed_w3,
-                        gate_tile_i32, up_tile_i32,
-                        0, local_e, ROW_TILE, GROUP_TILE, True,
+                        recv_x_tile, routed_w1, routed_w3,
+                        gate_tile_i32, up_tile_i32, 0, local_e, ROW_TILE, GROUP_TILE, True,
                     )
 
             else:
                 with pl.spmd(GROUP_TILE * MOE_INTER // (MM_GATE_INNER * MM_INTER_TILE), name_hint="exp_gate_up_mm", deps=[inputs_ready]):
                     gate_tile_i32, up_tile_i32 = _gate_up_python(
-                        recv_x_tile,
-                        routed_w1, routed_w3,
-                        gate_tile_i32, up_tile_i32,
-                        0, local_e, ROW_TILE, GROUP_TILE, False,
+                        recv_x_tile, routed_w1, routed_w3,
+                        gate_tile_i32, up_tile_i32, 0, local_e, ROW_TILE, GROUP_TILE, False,
                     )
 
             with pl.spmd(GROUP_TILE * ROW_TILE // QUANT_ROW_TILE, name_hint="exp_gate_up_act_q") as quant_tid:
@@ -425,12 +420,10 @@ def make_expert_routed_tile(local_experts: int):
 
     return ExpertRoutedTile(expert_routed_tile, geometry)
 
-
 expert_routed_tile = make_expert_routed_tile(N_LOCAL_EXPERTS).tile
 
-
 @pl.jit(auto_scope=False)
-def expert_routed_test(
+def _expert_routed_before_fence(
     recv_x: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX, D], pl.INT8],
     recv_scale_dq: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
     recv_weights: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
@@ -537,6 +530,113 @@ def expert_routed_test(
                             recv_y_flat[flat_tile_row : flat_tile_row + TAIL_TILE, :] = recv_y_tail
     return recv_y
 
+@pl.jit(auto_scope=False)
+def expert_routed_test(
+    recv_x: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX, D], pl.INT8],
+    recv_scale_dq: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
+    recv_weights: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
+    recv_expert_count: pl.Tensor[[N_LOCAL_EXPERTS, 1], pl.INT32],
+    routed_w1: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
+    routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER], pl.FP32],
+    routed_w3: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
+    routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER], pl.FP32],
+    routed_w2: pl.Tensor[[N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8, pl.NZ],
+    routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS, D], pl.FP32],
+    recv_y: pl.Out[pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX, D], pl.BF16]],
+):
+    recv_y_flat = pl.reshape(recv_y, [N_LOCAL_EXPERTS * RECV_MAX, D])
+    d_tiles = D // ZERO_D_TILE
+    # Rows past an expert's receive count are never written by a tile; zero them
+    # so the whole recv_y slab matches the golden.
+    with pl.spmd(ZERO_WORKERS, name_hint="expert_recv_y_zero") as clear_done:
+        worker = pl.tile.get_block_idx()
+        zero_tile = pl.full([RECV_TILE, ZERO_D_TILE], dtype=pl.BF16, value=0.0)
+        for block in pl.range(worker, N_LOCAL_EXPERTS * TILES_PER_EXPERT * d_tiles, ZERO_WORKERS):
+            zero_row = (block // d_tiles) * RECV_TILE
+            zero_col = (block % d_tiles) * ZERO_D_TILE
+            recv_y_flat[zero_row : zero_row + RECV_TILE, zero_col : zero_col + ZERO_D_TILE] = zero_tile
+    for group_start in pl.parallel(0, N_LOCAL_EXPERTS, EXPERT_GROUP_TILE):
+        group_min = pl.cast(RECV_MAX, pl.INDEX)
+        group_max = pl.cast(0, pl.INDEX)
+        for member in pl.range(EXPERT_GROUP_TILE):
+            count = pl.cast(pl.read(recv_expert_count, [group_start + member, 0]), pl.INDEX)
+            group_min = pl.min(group_min, count)
+            group_max = pl.max(group_max, count)
+        if RECV_TILE == 64 and group_min > TAIL_TILE and group_max <= MID_TILE:
+            with pl.scope():
+                dst_start = group_start * RECV_MAX
+                grouped_y_mid = recv_y_flat[dst_start : dst_start + (EXPERT_GROUP_TILE - 1) * RECV_MAX + MID_TILE, :]
+                expert_routed_tile(
+                    recv_x, recv_scale_dq, recv_weights,
+                    routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                    recv_expert_count, grouped_y_mid,
+                    group_start, 0, group_max, clear_done,
+                    MID_TILE, MID_K_TILE, MID_D_TILE, MID_D_ACT_TILE, EXPERT_GROUP_TILE, RECV_MAX,
+                )
+        elif group_min > MID_TILE and group_max <= RECV_TILE:
+            with pl.scope():
+                dst_start = group_start * RECV_MAX
+                grouped_y = recv_y_flat[dst_start : dst_start + (EXPERT_GROUP_TILE - 1) * RECV_MAX + RECV_TILE, :]
+                expert_routed_tile(
+                    recv_x, recv_scale_dq, recv_weights,
+                    routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                    recv_expert_count, grouped_y,
+                    group_start, 0, group_max, clear_done,
+                    RECV_TILE, INTER_K, D_OUT_TILE, D_OUT_TILE_ACT, EXPERT_GROUP_TILE, RECV_MAX,
+                )
+        elif group_min > 0 and group_max <= TAIL_TILE:
+            with pl.scope():
+                dst_start = group_start * RECV_MAX
+                grouped_y_tail = recv_y_flat[dst_start : dst_start + (EXPERT_GROUP_TILE - 1) * RECV_MAX + TAIL_TILE, :]
+                expert_routed_tile(
+                    recv_x, recv_scale_dq, recv_weights,
+                    routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                    recv_expert_count, grouped_y_tail,
+                    group_start, 0, group_max, clear_done,
+                    TAIL_TILE, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, EXPERT_GROUP_TILE, RECV_MAX,
+                )
+        else:
+            for local_e in pl.parallel(group_start, group_start + EXPERT_GROUP_TILE):
+                n_rows = pl.cast(pl.read(recv_expert_count, [local_e, 0]), pl.INDEX)
+                n_tiles = (n_rows + RECV_TILE - 1) // RECV_TILE
+                for tile in pl.parallel(n_tiles):
+                    tile_row = tile * RECV_TILE
+                    valid_rows = pl.min(RECV_TILE, n_rows - tile_row)
+                    flat_tile_row = local_e * RECV_MAX + tile_row
+                    if RECV_TILE == 64 and valid_rows > TAIL_TILE and valid_rows <= MID_TILE:
+                        with pl.scope():
+                            recv_y_mid = pl.create_tensor([MID_TILE, D], dtype=pl.BF16)
+                            expert_routed_tile(
+                                recv_x, recv_scale_dq, recv_weights,
+                                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                                recv_expert_count, recv_y_mid,
+                                local_e, tile_row, valid_rows, clear_done,
+                                MID_TILE, MID_K_TILE, MID_D_TILE, MID_D_ACT_TILE, 1, MID_TILE,
+                            )
+                            recv_y_flat[flat_tile_row : flat_tile_row + MID_TILE, :] = recv_y_mid
+                    elif valid_rows > TAIL_TILE or RECV_TILE <= TAIL_TILE:
+                        with pl.scope():
+                            recv_y_tile = pl.create_tensor([RECV_TILE, D], dtype=pl.BF16)
+                            expert_routed_tile(
+                                recv_x, recv_scale_dq, recv_weights,
+                                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                                recv_expert_count, recv_y_tile,
+                                local_e, tile_row, valid_rows, clear_done,
+                                RECV_TILE, INTER_K, D_OUT_TILE, D_OUT_TILE_ACT, 1, RECV_TILE,
+                            )
+                            recv_y_flat[flat_tile_row : flat_tile_row + RECV_TILE, :] = recv_y_tile
+                    else:
+                        with pl.scope():
+                            recv_y_tail = pl.create_tensor([TAIL_TILE, D], dtype=pl.BF16)
+                            expert_routed_tile(
+                                recv_x, recv_scale_dq, recv_weights,
+                                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                                recv_expert_count, recv_y_tail,
+                                local_e, tile_row, valid_rows, clear_done,
+                                TAIL_TILE, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, 1, TAIL_TILE,
+                            )
+                            recv_y_flat[flat_tile_row : flat_tile_row + TAIL_TILE, :] = recv_y_tail
+    return recv_y
 
 def golden_expert_routed(tensors):
     """Torch reference for the routed expert. recv_y is the per-row routing-
@@ -585,7 +685,6 @@ def golden_expert_routed(tensors):
         recv_y[e, :n_rows, :] = h @ w2[e].T
 
     tensors["recv_y"][:] = recv_y.to(torch.bfloat16)
-
 
 def gen_routed_weight(shape, dequant_std):
     """Synthesize a routed-expert per-channel-symmetric INT8 weight + FP32 scale by
@@ -640,7 +739,6 @@ def gen_routed_weight(shape, dequant_std):
 
     scale = (scale * (dequant_std / (w_i8.float() * scale).std())).squeeze(-1).float()
     return pack_nz(w_i8.reshape(*shape)), scale.reshape(*lead, out)
-
 
 def build_tensor_specs(expert_counts=None):
     from utils import int8_quant_per_row
@@ -708,7 +806,6 @@ def build_tensor_specs(expert_counts=None):
         TensorSpec("recv_y", [N_LOCAL_EXPERTS, RECV_MAX, D], torch.bfloat16),
     ]
 
-
 def compare_expert_rows(actual, expected, *, inputs, **kwargs):
     """Compare packed active rows and require every inactive row to be zero."""
     from golden import ratio_reldiff
@@ -725,7 +822,6 @@ def compare_expert_rows(actual, expected, *, inputs, **kwargs):
         expected_rows.append(expected[expert, :count])
     compare = ratio_reldiff(diff_thd=2e-3, pct_thd=0.01)
     return compare(torch.cat(actual_rows), torch.cat(expected_rows), inputs=inputs, **kwargs)
-
 
 if __name__ == "__main__":
     import subprocess
