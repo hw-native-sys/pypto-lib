@@ -94,6 +94,7 @@ PREFILL_MIN_WINDOW_ROWS = 2048
 PREFILL_PROJECT_SPLITS = 2
 PREFILL_FULL_WAVE_TOKENS = DECODE_CLUSTERS * (2 * ROW_TILE)
 PREFILL_WAVE_TOKENS = PREFILL_FULL_WAVE_TOKENS // PREFILL_PROJECT_SPLITS
+PREFILL_SPLIT_LIMIT = 2 * PREFILL_FULL_WAVE_TOKENS // 3
 PREFILL_QKV_TILE = 256
 PREFILL_MIX_ROWS = ROW_TILE
 PREFILL_SPLIT_STRIDE = PREFILL_MIX_ROWS * MIX_PAD
@@ -2565,7 +2566,7 @@ def _mega_mhc_impl(
     normalized: pl.Out[pl.Tensor],
     payload: pl.Out[pl.Tensor],
     scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr,
-    PREFILL_CAPABLE: pl.constexpr, scale_column: pl.Scalar[pl.INDEX],
+    PREFILL_CAPABLE: pl.constexpr, scale_column: pl.Scalar[pl.INDEX], split_limit: pl.Scalar[pl.INDEX],
 ) -> None:
     """Run HC post, coefficient projection, and MXFP8 pre-normalization as one MIX task."""
     rows = pl.tensor.dim(previous, 0)
@@ -2633,9 +2634,8 @@ def _mega_mhc_impl(
         else:
             padded = rows
         split_rows = padded + 3 * padded // MIX_PAD
-        # Prefill handles suffixes of up to 512 rows separately. Above two-thirds
-        # occupancy, use the full hidden dimension and keep both inverse norms local.
-        if PREFILL_CAPABLE and rows > 2 * PREFILL_FULL_WAVE_TOKENS // 3:
+        # Keep both inverse norms local when the wave uses the full hidden dimension.
+        if PREFILL_CAPABLE and rows > split_limit:
             _prefill_full_waves(
                 previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
                 next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
@@ -2711,7 +2711,8 @@ def mega_mhc(
     """Write lazy HC state, BF16 normalization and column-major MXFP8 exponent pairs."""
     _mega_mhc_impl(
         previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales, False, False, 0,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales,
+        False, False, 0, PREFILL_SPLIT_LIMIT,
     )
 
 
@@ -2737,7 +2738,7 @@ def prefill_qkv_prefix(rows: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32]):
     # The packed path handles full-width waves and a single short split-K task.
     # Preserve the other schedules and the zero-fill contract for masked inputs.
     if (
-        rows == active and rows > 2 * PREFILL_FULL_WAVE_TOKENS // 3
+        rows == active and rows > PREFILL_SPLIT_LIMIT
         and rows - prefix <= MEDIUM_DECODE_TOKENS
         and pl.system.available_cluster_count() == DECODE_CLUSTERS
     ):
@@ -2826,12 +2827,14 @@ def mega_mhc_prefill(
         _mega_mhc_impl(
             previous[prefix:], residual[prefix:], pre_mix[prefix:], post_mix[prefix:], residual_mix[prefix:],
             function, scale, base, norm_weight, next_residual[prefix:], next_pre_mix[prefix:], next_post_mix[prefix:],
-            next_residual_mix[prefix:], normalized[prefix:], payload[prefix:], scales, False, True, prefix,
+            next_residual_mix[prefix:], normalized[prefix:], payload[prefix:], scales,
+            False, True, prefix, PREFILL_SPLIT_LIMIT,
         )
     _mega_mhc_impl(
         previous[:prefix], residual[:prefix], pre_mix[:prefix], post_mix[:prefix], residual_mix[:prefix],
         function, scale, base, norm_weight, next_residual[:prefix], next_pre_mix[:prefix], next_post_mix[:prefix],
-        next_residual_mix[:prefix], normalized[:prefix], payload[:prefix], scales, False, True, 0,
+        next_residual_mix[:prefix], normalized[:prefix], payload[:prefix], scales,
+        False, True, 0, PREFILL_SPLIT_LIMIT,
     )
 
 
@@ -2850,7 +2853,21 @@ def mega_mhc_moe(
     scale_bytes = moe_workspace[scale_offset:]
     if (scale_offset - payload_offset) >= PREFILL_MIN_WINDOW_ROWS * D:
         rows = pl.tensor.dim(previous, 0)
-        step = pl.max(1, _prefill_prefix(rows))
+        # Reuse weights across groups of four waves. Run the remainder
+        # separately when the last wave leaves at least one vector lane idle.
+        group_rows = 4 * PREFILL_FULL_WAVE_TOKENS
+        tail = rows % PREFILL_FULL_WAVE_TOKENS
+        if (
+            rows > group_rows and PREFILL_WAVE_TOKENS < tail
+            and tail <= PREFILL_FULL_WAVE_TOKENS - ROW_TILE
+            and pl.system.available_cluster_count() == DECODE_CLUSTERS
+        ):
+            step = rows // group_rows * group_rows
+            # Preserve the original full-width reduction for 513 to 682 remaining rows.
+            split_limit = PREFILL_WAVE_TOKENS
+        else:
+            step = pl.max(1, _prefill_prefix(rows))
+            split_limit = PREFILL_SPLIT_LIMIT
         # Give scratch statistics and every output view the same active row count.
         for first in pl.range(0, pl.max(1, rows), step):
             end = pl.min(rows, first + step)
@@ -2859,12 +2876,13 @@ def mega_mhc_moe(
                 residual_mix[first:end], function, scale, base, norm_weight,
                 next_residual[first:end], next_pre_mix[first:end], next_post_mix[first:end],
                 next_residual_mix[first:end], normalized[first:end],
-                payload_bytes[first * D:], scale_bytes[first * HC_MX_SCALE_GROUPS:], True, True, 0,
+                payload_bytes[first * D:], scale_bytes[first * HC_MX_SCALE_GROUPS:], True, True, 0, split_limit,
             )
     else:
         _mega_mhc_impl(
             previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-            next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload_bytes, scale_bytes, True, False, 0,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload_bytes, scale_bytes,
+            True, False, 0, PREFILL_SPLIT_LIMIT,
         )
 
 
