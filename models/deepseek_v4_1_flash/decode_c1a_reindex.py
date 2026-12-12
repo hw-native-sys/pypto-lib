@@ -98,6 +98,7 @@ def decode_c1a_reindex(
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
         window_slots, window_cache, tokens, projected_query,
+        query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
     )
     pack_projected_index_query(
         projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
