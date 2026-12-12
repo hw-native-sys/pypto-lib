@@ -642,6 +642,7 @@ def prefill_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[2], pl.INT32],
+    all_counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -706,6 +707,13 @@ def prefill_fwd(
     rope_sin = pl.create_tensor([3, CAPACITY, 32], dtype=pl.FP32)
     encoder_count = pl.read(counts, [0])
     decoder_count = pl.read(counts, [1])
+    # Every EP rank must run the same number of MoE slabs, so bound the rounds
+    # by the largest active prefix across ranks instead of the full capacity.
+    max_encoder_count = pl.read(all_counts, [0, 0])
+    max_decoder_count = pl.read(all_counts, [0, 1])
+    for count_rank in pl.unroll(RANKS - 1):
+        max_encoder_count = pl.max(max_encoder_count, pl.read(all_counts, [count_rank + 1, 0]))
+        max_decoder_count = pl.max(max_decoder_count, pl.read(all_counts, [count_rank + 1, 1]))
     materialize_rope_rows(
         freqs_cos[0], freqs_sin[0], position_ids[0], encoder_count, rope_cos[0], rope_sin[0], False,
         worker_limit=32,
@@ -835,6 +843,9 @@ def prefill_fwd(
         active = encoder_count
         if stage == 1:
             active = decoder_count
+        max_active = max_encoder_count
+        if stage == 1:
+            max_active = max_decoder_count
         cp_chunk = (active + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
         cp_rank = rank % CP_SIZE
         cp_head = pl.max(0, pl.min(cp_chunk, active - cp_rank * cp_chunk))
@@ -1081,7 +1092,7 @@ def prefill_fwd(
             layer_routed_w3, layer_routed_w3_scale,
             layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
             layer_shared_w3, layer_shared_w3_scale,
-            moe_output, moe_workspace, local_active, moe_ready,
+            moe_output, moe_workspace, local_active, max_active, moe_ready,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
         )
 
@@ -1193,6 +1204,7 @@ def l2_prefill_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[2], pl.INT32],
+    all_counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1260,7 +1272,7 @@ def l2_prefill_fwd(
         shared_w1, shared_w1_scale,
         shared_w2, shared_w2_scale,
         shared_w3, shared_w3_scale,
-        counts, replay_rows,
+        counts, all_counts, replay_rows,
         position_ids, freqs_cos, freqs_sin,
         window_slots, history_slots, main_slots, main_map, window_indices,
         c2a_compressed_slots, c1a_compressed_slots,
@@ -1433,7 +1445,7 @@ def l3_prefill_fwd(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts[rank], replay_rows[rank],
+            counts[rank], counts, replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -1510,6 +1522,7 @@ def l2_prefill_fwd_dspark(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[2], pl.INT32],
+    all_counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1588,7 +1601,7 @@ def l2_prefill_fwd_dspark(
         shared_w1, shared_w1_scale,
         shared_w2, shared_w2_scale,
         shared_w3, shared_w3_scale,
-        counts, replay_rows,
+        counts, all_counts, replay_rows,
         position_ids, freqs_cos, freqs_sin,
         window_slots, history_slots, main_slots, main_map, window_indices,
         c2a_compressed_slots, c1a_compressed_slots,
@@ -1782,7 +1795,7 @@ def l3_prefill_fwd_dspark(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts[rank], replay_rows[rank],
+            counts[rank], counts, replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],

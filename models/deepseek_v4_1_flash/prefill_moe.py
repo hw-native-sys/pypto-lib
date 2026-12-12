@@ -512,6 +512,7 @@ def make_prefill_megamoe(capacity, local_experts):
         shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
         output: pl.Tensor,
         moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
+        max_tokens: pl.Scalar[pl.INT32],
         reuse_ready: pl.Scalar[pl.TASK_ID],
         payload_offset: pl.constexpr, scale_offset: pl.constexpr,
     ):
@@ -528,8 +529,9 @@ def make_prefill_megamoe(capacity, local_experts):
         round_completion[0] = reuse_ready
         row_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
         physical_rows = pl.min(capacity, pl.min(ffn_rows, pl.tensor.dim(output, 0)))
-        # All EP ranks participate in the same rounds, including empty slabs.
-        for offset in pl.range(0, capacity, MOE_TOKENS):
+        # All EP ranks run the same number of rounds; skip slabs beyond the largest active prefix.
+        rounds = pl.max(1, (max_tokens + MOE_TOKENS - 1) // MOE_TOKENS)
+        for offset in pl.range(0, rounds * MOE_TOKENS, MOE_TOKENS):
             rows = pl.max(0, pl.min(MOE_TOKENS, physical_rows - offset))
             active = pl.max(0, pl.min(rows, num_tokens - offset))
             full_slab = rows == MOE_TOKENS
@@ -622,6 +624,9 @@ def l2_prefill_megamoe(
     num_active = pl.read(num_tokens, [ep_rank])
     if VALIDATE_SLABS:
         started = pl.system.task_dummy(deps=[])
+        max_active = num_active
+        for token_rank in pl.unroll(EP_SIZE):
+            max_active = pl.max(max_active, pl.read(num_tokens, [token_rank]))
         completed = prefill_megamoe_slabs(
             previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
             hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
@@ -629,7 +634,7 @@ def l2_prefill_megamoe(
             gate_weight, correction_bias,
             routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
             shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-            output, moe_workspace, num_active, started,
+            output, moe_workspace, num_active, max_active, started,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
         )
     else:
