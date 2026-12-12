@@ -536,9 +536,9 @@ def make_prefill_megamoe(capacity, local_experts):
             active = pl.max(0, pl.min(rows, num_tokens - offset))
             full_slab = rows == MOE_TOKENS
             with pl.scope():
-                with pl.spmd(1, name_hint="prefill_moe_rows", deps=[round_completion[0]]) as rows_ready:
+                with pl.spmd(32, name_hint="prefill_moe_rows", deps=[round_completion[0]]) as rows_ready:
                     writer = pl.tile.get_block_idx()
-                    for row in pl.range(writer, MOE_TOKENS):
+                    for row in pl.range(writer, MOE_TOKENS, 32):
                         source_row = pl.cast(-1, pl.INT32)
                         if row < active:
                             source_row = pl.cast(offset + row, pl.INT32)
