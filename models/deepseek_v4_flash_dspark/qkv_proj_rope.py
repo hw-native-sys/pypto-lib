@@ -976,11 +976,13 @@ def kv_proj_rope(
                     partial_t0 = partial_row_base + dense_t0
                     kv_partials[partial_t0 : partial_t0 + KV_DENSE_M_TILE, kv_col0 : kv_col0 + KV_N_TILE] = dense_acc
                 for t0 in pl.range(kv_full_rows + kv_m_group * KV_M_TILE, t_matmul, kv_m_groups * KV_M_TILE):
-                    kv_acc = pl.create_tensor([KV_M_TILE, KV_N_TILE], dtype=pl.FP32)
-                    for db in pl.pipeline(KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
+                    kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
+                    x_t0 = tile_base + t0
+                    kv_x_first = pl.slice(x_view, [KV_M_TILE, KV_K_TILE], [x_t0, kv_k_base], valid_shape=[kv_rows, KV_K_TILE])
+                    wkv_first = wkv[kv_k_base : kv_k_base + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
+                    kv_acc = pl.matmul(kv_x_first, wkv_first, out_dtype=pl.FP32)
+                    for db in pl.pipeline(1, KV_SPLIT_K_TILE // KV_K_TILE, stage=2):
                         d0 = kv_k_base + db * KV_K_TILE
-                        kv_rows = pl.min(KV_M_TILE, tile_rows - t0)
-                        x_t0 = tile_base + t0
                         kv_x_chunk_bf16 = pl.slice(
                             x_view,
                             [KV_M_TILE, KV_K_TILE],
@@ -988,7 +990,7 @@ def kv_proj_rope(
                             valid_shape=[kv_rows, KV_K_TILE],
                         )
                         wkv_chunk = wkv[d0 : d0 + KV_K_TILE, kv_col0 : kv_col0 + KV_N_TILE]
-                        kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk, init_cond=(db == 0))
+                        kv_acc = pl.matmul_acc(kv_acc, kv_x_chunk_bf16, wkv_chunk)
                     partial_t0 = partial_row_base + t0
                     kv_partials[partial_t0 : partial_t0 + KV_M_TILE, kv_col0 : kv_col0 + KV_N_TILE] = kv_acc
 
