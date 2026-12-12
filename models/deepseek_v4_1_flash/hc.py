@@ -61,6 +61,7 @@ MHC_PROJECT_K_TILE = 128
 MHC_PROJECT_SPLITS = 8
 
 NORM_ROW_TILE = 8
+PREFILL_NORM_ROWS = 4
 NORM_HIDDEN_TILE = 1024
 HIDDEN_PARTS = D // NORM_HIDDEN_TILE
 
@@ -2086,6 +2087,53 @@ def _mega_mhc_short_vector(
 
 
 @pl.jit.inline(auto_scope=False)
+def _norm_full_band(
+    y: pl.Tile[[RESIDUAL_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec],
+    values: pl.Tile[[INPUT_TILE_ELEMENTS], pl.FP32, pl.Mem.Vec],
+    gain: pl.Tile[[PRIOR_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec],
+    inv_start: pl.Scalar[pl.INDEX],
+):
+    """Normalize four complete rows with the inverse norms kept in registers."""
+    y = pl.reshape(y, [PREFILL_NORM_ROWS * D])
+    inverse = pl.reshape(values, [64])
+    gain = pl.reshape(gain, [D])
+    with pl.reg_scope(auto_sync=False):
+        pl.reg.mem_bar("VST_VLD")
+        mask = pl.reg.full_mask(lanes=64)
+        inv0 = pl.reg.broadcast(pl.reg.load(inverse, inv_start, lanes=1), lanes=64, dtype=pl.FP32)
+        inv1 = pl.reg.broadcast(pl.reg.load(inverse, inv_start + 1, lanes=1), lanes=64, dtype=pl.FP32)
+        inv2 = pl.reg.broadcast(pl.reg.load(inverse, inv_start + 2, lanes=1), lanes=64, dtype=pl.FP32)
+        inv3 = pl.reg.broadcast(pl.reg.load(inverse, inv_start + 3, lanes=1), lanes=64, dtype=pl.FP32)
+        for chunk in pl.hardware_loop(D // 64):
+            g = pl.reg.convert(pl.reg.load(gain, chunk * 64, lanes=64), dtype=pl.FP32)
+            pos0 = chunk * 64
+            v0 = pl.reg.convert(pl.reg.load(y, pos0, lanes=64), dtype=pl.FP32)
+            pos1 = D + chunk * 64
+            v1 = pl.reg.convert(pl.reg.load(y, pos1, lanes=64), dtype=pl.FP32)
+            pos2 = 2 * D + chunk * 64
+            v2 = pl.reg.convert(pl.reg.load(y, pos2, lanes=64), dtype=pl.FP32)
+            pos3 = 3 * D + chunk * 64
+            v3 = pl.reg.convert(pl.reg.load(y, pos3, lanes=64), dtype=pl.FP32)
+            prod0 = pl.reg.mul(v0, inv0, mask)
+            prod1 = pl.reg.mul(v1, inv1, mask)
+            prod2 = pl.reg.mul(v2, inv2, mask)
+            prod3 = pl.reg.mul(v3, inv3, mask)
+            val0 = pl.reg.mul(prod0, g, mask)
+            val1 = pl.reg.mul(prod1, g, mask)
+            val2 = pl.reg.mul(prod2, g, mask)
+            val3 = pl.reg.mul(prod3, g, mask)
+            w0 = pl.reg.convert(val0, dtype=pl.BF16, rounding="R", saturate=False)
+            w1 = pl.reg.convert(val1, dtype=pl.BF16, rounding="R", saturate=False)
+            w2 = pl.reg.convert(val2, dtype=pl.BF16, rounding="R", saturate=False)
+            w3 = pl.reg.convert(val3, dtype=pl.BF16, rounding="R", saturate=False)
+            _out0 = pl.reg.store(y, pos0, w0)
+            _out1 = pl.reg.store(y, pos1, w1)
+            _out2 = pl.reg.store(y, pos2, w2)
+            _out3 = pl.reg.store(y, pos3, w3)
+    return y
+
+
+@pl.jit.inline(auto_scope=False)
 def _finish_prefill(
     partials: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, next_pre: pl.Tensor, next_post: pl.Tensor,
     next_comb: pl.Tensor, normalized: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor,
@@ -2094,30 +2142,60 @@ def _finish_prefill(
     active: pl.Scalar[pl.INDEX], ROW_MAJOR: pl.constexpr, WAVES: pl.constexpr, WAVE: pl.constexpr, PACK_QKV: pl.constexpr,
 ):
     """Normalize, quantize and update coefficients for one vector lane."""
-    # Only the mixing coefficients need the Cube result. Normalize while the last projection runs.
-    # Column-major scales from both 8-row tiles share one 16-row store.
     if ROW_MAJOR:
         sf = pl.create_tile([NORM_ROW_TILE * ((D + 1023) // 1024 * 16)], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
     else:
         sf = pl.create_tile([D // 64 * ROW_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
-    for tile in pl.range((active + NORM_ROW_TILE - 1) // NORM_ROW_TILE):
-        row = first + tile * NORM_ROW_TILE
-        # Use the local count so the compiler can fold the bounds of full waves.
-        if WAVES > 1:
-            valid = pl.min(NORM_ROW_TILE, active - tile * NORM_ROW_TILE)
+    # Normalize while the Cube finishes the projection. Only the mixing coefficients depend on it.
+    if WAVES == 4 and WAVE < 3:
+        if ROW_MAJOR:
+            band_sf = pl.create_tile([PREFILL_NORM_ROWS * (D // 64)], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
         else:
-            valid = pl.min(NORM_ROW_TILE, rows - row)
-        raw = pl.load(normalized, [row, 0], [NORM_ROW_TILE, D],
-                      valid_shape=[valid, D], target_memory=pl.Mem.Vec)
-        y = pl.reshape(pl.set_validshape(raw, NORM_ROW_TILE, D), [NORM_ROW_TILE * D])
-        y = _norm_hidden_tile(
-            y, inverses, gain, NORM_ROW_TILE, D, 1, NORM_ROW_TILE, ROW_TILE + tile * NORM_ROW_TILE, 4,
-        )
-        quant = pl.create_tile([NORM_ROW_TILE * D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
-        _store_norm_tile(
-            y, quant, sf, tile * NORM_ROW_TILE, normalized, payload, scales, row, 0, valid,
-            NORM_ROW_TILE, D, ROW_MAJOR, 0, False, PACK_QKV,
-        )
+            band_sf = sf
+        # The first three waves have 16 valid rows per lane. Four rows at
+        # a time leave enough UB to fetch the next band during quantization.
+        band = pl.load(normalized, [first, 0], [PREFILL_NORM_ROWS, D], target_memory=pl.Mem.Vec)
+        for part in pl.unroll(ROW_TILE // PREFILL_NORM_ROWS):
+            offset = part * PREFILL_NORM_ROWS
+            out_row = first + offset
+            band_y = pl.reshape(band, [PREFILL_NORM_ROWS * D])
+            # Hoist the four inverse norms for MoE and packed QKV.
+            # Standalone attention shares each gain across the four rows in its inner loop.
+            if ROW_MAJOR or PACK_QKV:
+                band_y = _norm_full_band(band_y, inverses, gain, ROW_TILE + offset)
+            else:
+                band_y = _norm_hidden_tile(
+                    band_y, inverses, gain, PREFILL_NORM_ROWS, D, 1, PREFILL_NORM_ROWS,
+                    ROW_TILE + offset, PREFILL_NORM_ROWS,
+                )
+            if part + 1 < ROW_TILE // PREFILL_NORM_ROWS:
+                band = pl.load(
+                    normalized, [out_row + PREFILL_NORM_ROWS, 0], [PREFILL_NORM_ROWS, D], target_memory=pl.Mem.Vec,
+                )
+            band_q = pl.create_tile([PREFILL_NORM_ROWS * D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+            _store_norm_tile(
+                band_y, band_q, band_sf, offset, normalized, payload, scales, out_row, 0,
+                PREFILL_NORM_ROWS, PREFILL_NORM_ROWS, D, ROW_MAJOR, 0, False, PACK_QKV,
+            )
+    else:
+        for tile in pl.range((active + NORM_ROW_TILE - 1) // NORM_ROW_TILE):
+            row = first + tile * NORM_ROW_TILE
+            # Use the local count so the compiler can fold the bounds of full waves.
+            if WAVES > 1:
+                valid = pl.min(NORM_ROW_TILE, active - tile * NORM_ROW_TILE)
+            else:
+                valid = pl.min(NORM_ROW_TILE, rows - row)
+            raw = pl.load(normalized, [row, 0], [NORM_ROW_TILE, D],
+                          valid_shape=[valid, D], target_memory=pl.Mem.Vec)
+            y = pl.reshape(pl.set_validshape(raw, NORM_ROW_TILE, D), [NORM_ROW_TILE * D])
+            y = _norm_hidden_tile(
+                y, inverses, gain, NORM_ROW_TILE, D, 1, NORM_ROW_TILE, ROW_TILE + tile * NORM_ROW_TILE, 4,
+            )
+            quant = pl.create_tile([NORM_ROW_TILE * D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+            _store_norm_tile(
+                y, quant, sf, tile * NORM_ROW_TILE, normalized, payload, scales, row, 0, valid,
+                NORM_ROW_TILE, D, ROW_MAJOR, 0, False, PACK_QKV,
+            )
     if PACK_QKV:
         _store_qkv_scales(sf, scales, first, 0, active, D)
     elif not ROW_MAJOR:
