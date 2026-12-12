@@ -423,7 +423,11 @@ def o_proj_reduce_scatter(
                 dq_row = dq_rb * ACT_T_TILE
                 dq_n0 = dq_nb * ACT_N_TILE
                 dq_rows = pl.min(ACT_T_TILE, local_t - dq_row)
-                dq_acc = pl.full([ACT_T_TILE, ACT_N_TILE], dtype=pl.FP32, value=0.0)
+                dq_acc = pl.set_validshape(
+                    pl.full([ACT_T_TILE, ACT_N_TILE], dtype=pl.FP32, value=0.0),
+                    dq_rows,
+                    ACT_N_TILE,
+                )
                 for dq_group in pl.pipeline(LOCAL_O_GROUPS, stage=2):
                     dq_col = dq_group * D + dq_n0
                     dq_i32 = pl.slice(
@@ -437,7 +441,11 @@ def o_proj_reduce_scatter(
                         own_scale, [1, ACT_T_TILE], [dq_group, dq_row], valid_shape=[1, dq_rows]
                     )
                     dq_scol = pl.reshape(dq_srow, [ACT_T_TILE, 1])
-                    dq_acc = pl.add(dq_acc, pl.row_expand_mul(dq_fp32, dq_scol))
+                    dq_acc = pl.set_validshape(
+                        pl.add(dq_acc, pl.row_expand_mul(dq_fp32, dq_scol)),
+                        dq_rows,
+                        ACT_N_TILE,
+                    )
                 dq_wscale = pl.reshape(wo_b_scale[dq_n0 : dq_n0 + ACT_N_TILE], [1, ACT_N_TILE])
                 dq_bf16 = pl.cast(pl.col_expand_mul(dq_acc, dq_wscale), target_type=pl.BF16, mode="rint")
                 dq_stage = owner * LOCAL_T_PAD + dq_row

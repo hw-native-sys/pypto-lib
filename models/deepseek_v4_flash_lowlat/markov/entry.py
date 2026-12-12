@@ -246,10 +246,14 @@ def greedy_markov_step(
         confidence_block = pl.tile.get_block_idx()
         request_base = confidence_block * CONFIDENCE_PAD
         valid_rows = pl.min(CONFIDENCE_PAD, batch - request_base)
-        confidence_logit = pl.full(
-            [1, CONFIDENCE_PAD],
-            dtype=pl.FP32,
-            value=0.0,
+        confidence_logit = pl.set_validshape(
+            pl.full(
+                [1, CONFIDENCE_PAD],
+                dtype=pl.FP32,
+                value=0.0,
+            ),
+            1,
+            valid_rows,
         )
         for hidden_block in pl.range(D // HIDDEN_TILE):
             hidden_offset = hidden_block * HIDDEN_TILE
@@ -267,12 +271,16 @@ def greedy_markov_step(
                 0:1,
                 hidden_offset : hidden_offset + HIDDEN_TILE,
             ]
-            confidence_logit = pl.add(
-                confidence_logit,
-                pl.reshape(
-                    pl.row_sum(pl.col_expand_mul(hidden_fp32, hidden_weight)),
-                    [1, CONFIDENCE_PAD],
+            confidence_logit = pl.set_validshape(
+                pl.add(
+                    confidence_logit,
+                    pl.reshape(
+                        pl.row_sum(pl.col_expand_mul(hidden_fp32, hidden_weight)),
+                        [1, CONFIDENCE_PAD],
+                    ),
                 ),
+                1,
+                valid_rows,
             )
         markov_bf16 = pl.slice(
             markov_embedding,

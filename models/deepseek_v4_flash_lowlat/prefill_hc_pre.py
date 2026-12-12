@@ -52,7 +52,7 @@ def hc_pre_with_input_ready(
     for t in pl.spmd((t_dim + T_TILE - 1) // T_TILE, name_hint="hc_pre_rms", deps=[input_ready], allow_early_resolve=True):
         t0 = t * T_TILE
         rms_rows = pl.min(T_TILE, t_dim - t0)
-        sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
+        sq_sum = pl.set_validshape(pl.full([1, T_TILE], dtype=pl.FP32, value=0.0), 1, rms_rows)
         for kb in pl.pipeline(HC_DIM // RMS_K_TILE, stage=4):
             k0 = kb * RMS_K_TILE
             x_chunk = pl.slice(x_flat, [T_TILE, RMS_K_TILE], [t0, k0], valid_shape=[rms_rows, RMS_K_TILE])

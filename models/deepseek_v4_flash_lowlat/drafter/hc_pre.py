@@ -89,13 +89,15 @@ def hc_pre_gates(
     for t in pl.spmd(token_tiles, name_hint="hc_pre_rms", allow_early_resolve=True):
         t0 = t * T_TILE
         valid_rows = pl.min(T_TILE, t_dim - t0)
-        sq_sum = pl.full([1, T_TILE], dtype=pl.FP32, value=0.0)
+        sq_sum = pl.set_validshape(pl.full([1, T_TILE], dtype=pl.FP32, value=0.0), 1, valid_rows)
         for kb in pl.pipeline(HC_DIM // RMS_K_TILE, stage=4):
             k0 = kb * RMS_K_TILE
             if valid_rows == T_TILE:
                 x_chunk_full = x_flat[t0 : t0 + T_TILE, k0 : k0 + RMS_K_TILE]
                 x_sq_full = pl.mul(x_chunk_full, x_chunk_full)
-                x_sq_row_full = pl.reshape(pl.row_sum(x_sq_full), [1, T_TILE])
+                x_sq_row_full = pl.set_validshape(
+                    pl.reshape(pl.row_sum(x_sq_full), [1, T_TILE]), 1, valid_rows
+                )
                 sq_sum = pl.add(sq_sum, x_sq_row_full)
             else:
                 x_chunk_tail = pl.slice(
