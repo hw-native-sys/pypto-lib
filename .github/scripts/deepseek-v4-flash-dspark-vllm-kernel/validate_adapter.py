@@ -148,6 +148,8 @@ def test_single_request_host_layout_matches_the_compiled_owner(rank, first_slot)
     assert inputs["num_tokens_per_owner"].tolist() == [8, 0, 0, 0, 0, 0, 0, 0]
     assert inputs["group_state_slot_ids"][0].item() == (0 if rank < 4 else -1)
     assert inputs["state_slot_ids"][0].item() == first_slot
+    assert inputs["hca_cmp_block_table"].shape == (16, 32)
+    assert inputs["group_hca_cmp_block_table"].shape == (64, 32)
 
 
 @pytest.mark.parametrize("rank", [2, 6])

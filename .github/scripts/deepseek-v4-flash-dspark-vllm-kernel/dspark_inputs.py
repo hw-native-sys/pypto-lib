@@ -10,6 +10,7 @@
 """Prepare immutable rank-local parameters and the single-request decode layout."""
 
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -69,8 +70,8 @@ def load_checkpoint_weights(model: Path, rank: int, layout) -> tuple[dict[str, t
 def decode_inputs(rank: int) -> dict[str, torch.Tensor]:
     """Build the single-request RoPE and cache tables for this physical rank."""
     from pypto_serving.model.deepseek_dspark.npu_runner import (  # noqa: PLC0415
+        DSPARK_COMPRESSED_BLOCK_TOKENS,
         DSPARK_DECODE_CMP_C4_TABLE_BLOCKS,
-        DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS,
         DSPARK_DECODE_ORI_TABLE_BLOCKS,
     )
 
@@ -85,11 +86,14 @@ def decode_inputs(rank: int) -> dict[str, torch.Tensor]:
     base["num_tokens_per_owner"] = owner_tokens
     base["grammar_mask"] = torch.full((128, 160, 64), -1, dtype=torch.int16)
     base["valid_draft_counts"] = torch.full((DECODE_BATCH,), NATIVE_DECODE.draft_tokens, dtype=torch.int32)
+    # The HCA gather schedules work for every 32 columns of its compressed page table.
+    hca_pages_per_tile = 32
+    hca_tiles = math.ceil(NATIVE_DECODE.max_model_len / (hca_pages_per_tile * DSPARK_COMPRESSED_BLOCK_TOKENS))
     tabs = {
         "ori": ("raw_kv_pool", DSPARK_DECODE_ORI_TABLE_BLOCKS),
         "csa_cmp": ("csa_cmp_kv", DSPARK_DECODE_CMP_C4_TABLE_BLOCKS),
         "idx": ("csa_idx_kv_cache", DSPARK_DECODE_CMP_C4_TABLE_BLOCKS),
-        "hca_cmp": ("hca_cmp_kv", DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS),
+        "hca_cmp": ("hca_cmp_kv", hca_tiles * hca_pages_per_tile),
         "hca_state": ("hca_compress_state", 32),
         "csa_state": ("csa_compress_state", 8),
         "csa_inner_state": ("csa_inner_compress_state", 8),
