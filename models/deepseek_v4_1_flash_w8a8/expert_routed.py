@@ -918,7 +918,8 @@ def expert_routed_scatter(
 
 GROUP_ROW_TILE = 16
 # An expert receives at most one route from each of the two rows per source.
-MAX_GROUPS = N_LOCAL_EXPERTS * ((2 * EP_SIZE + GROUP_ROW_TILE - 1) // GROUP_ROW_TILE)
+GROUPS_PER_EXPERT = (2 * EP_SIZE + GROUP_ROW_TILE - 1) // GROUP_ROW_TILE
+MAX_GROUPS = N_LOCAL_EXPERTS * GROUPS_PER_EXPERT
 GROUP_GATE_N_TILE = 128
 GROUP_GATE_K_TILE = 512
 GROUP_DOWN_N_TILE = 256
@@ -931,11 +932,13 @@ def _plan_decode_groups(
     recv_count: pl.Tensor,
     plan: pl.Tensor,
     input_ready: pl.Scalar[pl.TASK_ID],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
     """Pack (expert, receive row offset, live rows) tiles for all four stages."""
+    max_groups = local_experts * GROUPS_PER_EXPERT
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="routed_grouped_plan", deps=[input_ready]) as ready:
         group = pl.const(0, pl.INDEX)
-        for expert in pl.range(N_LOCAL_EXPERTS):
+        for expert in pl.range(local_experts):
             count = pl.cast(pl.read(recv_count, [expert, 0]), pl.INDEX)
             start = pl.cast(pl.read(recv_count, [expert, 1]), pl.INDEX)
             for row in pl.range(0, count, GROUP_ROW_TILE):
@@ -943,24 +946,26 @@ def _plan_decode_groups(
                 pl.write(plan, [group, 1], pl.cast(start + row, pl.INT32))
                 pl.write(plan, [group, 2], pl.cast(pl.min(GROUP_ROW_TILE, count - row), pl.INT32))
                 group = group + 1
-        pl.write(plan, [MAX_GROUPS, 0], pl.cast(group, pl.INT32))
+        pl.write(plan, [max_groups, 0], pl.cast(group, pl.INT32))
     return ready
 
 
 @pl.jit.inline(auto_scope=False)
 def _gate_up_nz(
     recv_x: pl.Tensor,
-    w1: pl.Tensor[[N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8, pl.NZ],
-    w3: pl.Tensor[[N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8, pl.NZ],
+    w1: pl.Tensor,
+    w3: pl.Tensor,
     plan: pl.Tensor,
     w13: pl.Tensor,
     planned: pl.Scalar[pl.TASK_ID],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
+    max_groups = local_experts * GROUPS_PER_EXPERT
     panels = MOE_INTER // GROUP_GATE_N_TILE
-    workers = pl.min(MAX_GROUPS * panels, pl.system.available_cluster_count())
+    workers = pl.min(max_groups * panels, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="routed_grouped_gate_up", deps=[planned]) as ready:
         worker = pl.tile.get_block_idx()
-        groups = pl.cast(pl.read(plan, [MAX_GROUPS, 0]), pl.INDEX)
+        groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
         for panel in pl.range(0, panels):
             col = panel * GROUP_GATE_N_TILE
             first_group = (worker + workers - (panel * groups) % workers) % workers
@@ -997,14 +1002,16 @@ def _gate_up_nd(
     plan: pl.Tensor,
     w13: pl.Tensor,
     planned: pl.Scalar[pl.TASK_ID],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
-    w1 = pl.reshape(routed_w1, [N_LOCAL_EXPERTS * MOE_INTER, D])
-    w3 = pl.reshape(routed_w3, [N_LOCAL_EXPERTS * MOE_INTER, D])
+    max_groups = local_experts * GROUPS_PER_EXPERT
+    w1 = pl.reshape(routed_w1, [local_experts * MOE_INTER, D])
+    w3 = pl.reshape(routed_w3, [local_experts * MOE_INTER, D])
     panels = MOE_INTER // GROUP_GATE_N_TILE
-    workers = pl.min(MAX_GROUPS * panels, pl.system.available_cluster_count())
+    workers = pl.min(max_groups * panels, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="routed_grouped_gate_up", deps=[planned]) as ready:
         worker = pl.tile.get_block_idx()
-        groups = pl.cast(pl.read(plan, [MAX_GROUPS, 0]), pl.INDEX)
+        groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
         for index in pl.range(worker, groups * panels, workers):
             group = index // panels
             col = index % panels * GROUP_GATE_N_TILE
@@ -1043,11 +1050,13 @@ def _group_activation(
     payload: pl.Tensor,
     scale: pl.Tensor,
     gate_up_ready: pl.Scalar[pl.TASK_ID],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
-    workers = pl.min(MAX_GROUPS * VECTORS_PER_GROUP, pl.system.available_aiv_count())
+    max_groups = local_experts * GROUPS_PER_EXPERT
+    workers = pl.min(max_groups * VECTORS_PER_GROUP, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="routed_grouped_activation", deps=[gate_up_ready]) as ready:
         worker = pl.tile.get_block_idx()
-        groups = pl.cast(pl.read(plan, [MAX_GROUPS, 0]), pl.INDEX)
+        groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
         for index in pl.range(worker, groups * VECTORS_PER_GROUP, workers):
             group = index // VECTORS_PER_GROUP
             row = index % VECTORS_PER_GROUP * VEC_M_TILE
@@ -1105,18 +1114,20 @@ def _group_activation(
 def _down_nz(
     payload: pl.Tensor,
     scale: pl.Tensor,
-    weight: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
+    weight: pl.Tensor,
     routed_w2_scale: pl.Tensor,
     plan: pl.Tensor,
     output: pl.Tensor,
     activated: pl.Scalar[pl.TASK_ID],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
+    max_groups = local_experts * GROUPS_PER_EXPERT
     panels = D // GROUP_DOWN_N_TILE
-    workers = pl.min(MAX_GROUPS * panels, pl.system.available_cluster_count())
+    workers = pl.min(max_groups * panels, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="routed_grouped_down", deps=[activated],
                  optimizations=[pl.cross_core_slot(slot_num=1)]) as ready:
         worker = pl.tile.get_block_idx()
-        groups = pl.cast(pl.read(plan, [MAX_GROUPS, 0]), pl.INDEX)
+        groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
         for panel in pl.range(0, panels):
             col = panel * GROUP_DOWN_N_TILE
             first_group = (worker + workers - (panel * groups) % workers) % workers
@@ -1151,14 +1162,16 @@ def _down_nd(
     plan: pl.Tensor,
     output: pl.Tensor,
     activated: pl.Scalar[pl.TASK_ID],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
-    weight = pl.reshape(routed_w2, [N_LOCAL_EXPERTS * D, MOE_INTER])
+    max_groups = local_experts * GROUPS_PER_EXPERT
+    weight = pl.reshape(routed_w2, [local_experts * D, MOE_INTER])
     panels = D // GROUP_DOWN_N_TILE
-    workers = pl.min(MAX_GROUPS * panels, pl.system.available_cluster_count())
+    workers = pl.min(max_groups * panels, pl.system.available_cluster_count())
     with pl.spmd(workers, name_hint="routed_grouped_down", deps=[activated],
                  optimizations=[pl.cross_core_slot(slot_num=1)]) as ready:
         worker = pl.tile.get_block_idx()
-        groups = pl.cast(pl.read(plan, [MAX_GROUPS, 0]), pl.INDEX)
+        groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
         for index in pl.range(worker, groups * panels, workers):
             group = index // panels
             col = index % panels * GROUP_DOWN_N_TILE
@@ -1199,21 +1212,25 @@ def grouped_decode_experts(
     routed_output: pld.DistributedTensor,
     input_ready: pl.Scalar[pl.TASK_ID],
     routes_per_source: pl.constexpr,
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
     """Compute all live local experts in four stages, then return their rows."""
-    plan = pl.create_tensor([MAX_GROUPS + 1, 3], dtype=pl.INT32, manual_dep=True)
-    w13 = pl.create_tensor([MAX_GROUPS * GROUP_ROW_TILE, 2 * MOE_INTER], dtype=pl.INT32, manual_dep=True)
-    payload = pl.create_tensor([MAX_GROUPS * GROUP_ROW_TILE, MOE_INTER], dtype=pl.INT8, manual_dep=True)
-    scale = pl.create_tensor([MAX_GROUPS * GROUP_ROW_TILE, 1], dtype=pl.FP32, manual_dep=True)
-    output = pl.create_tensor([MAX_GROUPS * GROUP_ROW_TILE, D], dtype=pl.BF16, manual_dep=True)
-    planned = _plan_decode_groups(recv_count, plan, input_ready)
-    projected = _gate_up(recv_x, w1, w3, plan, w13, planned)
-    activated = _group_activation(source_scale, route_weight, s1, s3, plan, w13, payload, scale, projected)
-    down = _down(payload, scale, w2, s2, plan, output, activated)
-    workers = pl.min(MAX_GROUPS, pl.system.available_aiv_count())
+    max_groups = local_experts * GROUPS_PER_EXPERT
+    plan = pl.create_tensor([max_groups + 1, 3], dtype=pl.INT32, manual_dep=True)
+    w13 = pl.create_tensor([max_groups * GROUP_ROW_TILE, 2 * MOE_INTER], dtype=pl.INT32, manual_dep=True)
+    payload = pl.create_tensor([max_groups * GROUP_ROW_TILE, MOE_INTER], dtype=pl.INT8, manual_dep=True)
+    scale = pl.create_tensor([max_groups * GROUP_ROW_TILE, 1], dtype=pl.FP32, manual_dep=True)
+    output = pl.create_tensor([max_groups * GROUP_ROW_TILE, D], dtype=pl.BF16, manual_dep=True)
+    planned = _plan_decode_groups(recv_count, plan, input_ready, local_experts=local_experts)
+    projected = _gate_up(recv_x, w1, w3, plan, w13, planned, local_experts=local_experts)
+    activated = _group_activation(
+        source_scale, route_weight, s1, s3, plan, w13, payload, scale, projected, local_experts=local_experts,
+    )
+    down = _down(payload, scale, w2, s2, plan, output, activated, local_experts=local_experts)
+    workers = pl.min(max_groups, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="routed_grouped_return", deps=[down]) as returned:
         worker = pl.tile.get_block_idx()
-        groups = pl.cast(pl.read(plan, [MAX_GROUPS, 0]), pl.INDEX)
+        groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
         for group in pl.range(worker, groups, workers):
             start = pl.cast(pl.read(plan, [group, 1]), pl.INDEX)
             live = pl.cast(pl.read(plan, [group, 2]), pl.INDEX)
