@@ -20,7 +20,6 @@ import pypto.language.distributed as pld
 import torch
 
 from prefill_cp_allgather import prefill_cp_input_allgather
-from hc import zero_bf16_padding
 from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
 from gemm import (
     MX_M_TILE, MX_K_TILE,
@@ -1181,17 +1180,6 @@ def fused_qa_window_kv_proj(
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_cp_local_qa(
-    hidden: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor, projected: pl.Tensor, active: pl.Scalar[pl.INT32],
-):
-    """Write only the Q-A columns when the full-hidden gather supplies window KV."""
-    if active > 0:
-        payload, scales, _rows = qkv_quant(hidden, active, row_tile=256)
-        _qa = qa_proj(payload, wq_a, scales, wq_a_scale, projected, active, 24, 256, 256, 64)
-    return projected
-
-
-@pl.jit.inline(auto_scope=False)
 def prefill_q_norm(projected: pl.Tensor, weight: pl.Tensor, start: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32],
                    write_latent: pl.constexpr):
     """Normalize a Q-B chunk and pack its MX scales contiguously. Index-Q can also read its BF16 latent."""
@@ -1205,23 +1193,16 @@ def prefill_q_norm(projected: pl.Tensor, weight: pl.Tensor, start: pl.Scalar[pl.
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_cp_qkv_window(
-    hidden: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor, wkv: pl.Tensor, wkv_scale: pl.Tensor,
-    active: pl.Scalar[pl.INT32],
+def prefill_cp_window_kv(
+    projected: pl.Tensor, active: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX],
     wkv_norm: pl.Tensor, local_rope_cos: pl.Tensor, local_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
     kv_active: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
     cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor, restore: pl.Tensor,
     group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
-    projected: pl.Tensor,
 ):
-    """Keep Q on its owner. Restore normalized and rotated window KV in global token order on every CP rank."""
-    capacity = pl.tensor.dim(hidden, 0)
-    zero_bf16_padding(hidden, active)
-    if active > 0:
-        payload, scales, _rows = qkv_quant(hidden, active, row_tile=256)
-        fused_qa_window_kv_proj(payload, scales, wq_a, wq_a_scale, wkv, wkv_scale, projected, active, NATIVE_CORES)
-
+    """Normalize and rotate local KV, restore global token order, and publish the window cache."""
     history_rows = pl.tensor.dim(history_slots, 0)
+    # The restore map uses the local shard capacity, excluding projection tile padding.
     local_kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
     _current = _stage_current_swa(
         projected, wkv_norm, local_rope_cos, local_rope_sin,
@@ -1250,40 +1231,17 @@ def prefill_cp_qkv_window(
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_cp_full_hidden_window(
-    q_hidden: pl.Tensor, q_token_count: pl.Scalar[pl.INT32], wkv: pl.Tensor, wkv_scale: pl.Tensor,
-    wkv_norm: pl.Tensor, kv_rope_cos: pl.Tensor, kv_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
-    kv_token_count: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
-    cp_hidden_window: pld.DistributedTensor, cp_hidden_arrived: pld.DistributedTensor, kv_restore_indices: pl.Tensor,
-    cp_group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], attention_epoch: pl.Scalar[pl.INT32],
+def init_cp_window_projection(
+    capacity: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32], full_ready: pl.Scalar[pl.TASK_ID],
 ):
-    """Gather hidden rows across empty shards and project the global window KV."""
-    zero_bf16_padding(q_hidden, q_token_count)
-    kv_capacity = pl.tensor.dim(kv_write_slots, 0)
-    global_hidden = pl.create_tensor([kv_capacity, D], dtype=pl.BF16)
-    restored, full_ready = prefill_cp_input_allgather(
-        q_hidden, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_hidden,
-        cp_group_base, cp_rank, attention_epoch, CP_SIZE, D,
-    )
-    if kv_token_count > 0:
-        kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
-        workers = pl.min(64, pl.system.available_aiv_count())
-        with pl.spmd(workers, name_hint="prefill_cp_window_begin", deps=[full_ready]):
-            worker = pl.tile.get_block_idx()
-            for row in pl.range(worker, kv_token_count, workers):
-                kv_projection[row:row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
-        kv_payload, kv_scales, _kv_rows = qkv_quant(restored, kv_token_count, row_tile=256)
-        kv_proj(
-            kv_payload, kv_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE,
-            PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-        )
-        history_rows = pl.tensor.dim(history_slots, 0)
-        _window = prefill_window_kv(
-            window_cache, history_slots, history_rows, kv_projection, wkv_norm,
-            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, 0, pl.system.available_aiv_count(),
-        )
-    return restored, full_ready
+    """Initialize the global KV projection buffer after the hidden gather completes."""
+    kv_projection = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+    workers = pl.min(64, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_cp_window_begin", deps=[full_ready]):
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, active, workers):
+            kv_projection[row:row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+    return kv_projection
 
 
 @pl.jit.inline(auto_scope=False)
