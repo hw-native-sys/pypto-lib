@@ -33,7 +33,6 @@ _shape_parser.add_argument("--moe-tokens", type=int, default=1024)
 _shape_parser.add_argument("--dp", type=int)
 _shape_options = _shape_parser.parse_known_args()[0]
 C.EP_SIZE = _shape_options.ep
-_MAX_CHUNK_TOKENS = 4096
 CAPACITY = _shape_options.capacity
 PREFILL_REQUEST_CAPACITY = _shape_options.max_requests
 PREFILL_LOGIT_ROWS = (PREFILL_REQUEST_CAPACITY + 15) // 16 * 16
@@ -48,8 +47,8 @@ if C.EP_SIZE % CP_SIZE or _shape_options.dp not in (None, DP_SIZE):
     _shape_parser.error("prefill requires EP = CP * DP")
 if C.EP_SIZE % C.LM_HEAD_TP_SIZE:
     _shape_parser.error("EP must be divisible by LM head TP")
-if not 16 <= CAPACITY <= _MAX_CHUNK_TOKENS or CAPACITY % 16:
-    _shape_parser.error(f"--capacity must be between 16 and {_MAX_CHUNK_TOKENS} and a multiple of 16")
+if not 16 <= CAPACITY <= C.PREFILL_MAX_TOKENS or CAPACITY % 16:
+    _shape_parser.error(f"--capacity must be between 16 and {C.PREFILL_MAX_TOKENS} and a multiple of 16")
 C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _shape_options.moe_tokens))
 
 from utils import make_prefill_plan, prefill_store_tail
@@ -77,8 +76,8 @@ from utils import paged_slots, window_metadata
 from lm_head import clear_lm_head_signals, lm_head
 from gate import gather_routing_bias
 from sample import SAMPLING_EPS, sample
-from mega_moe import workspace_layout
-from prefill_moe import FORWARD_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
+from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
+from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
 from compressor import STATE_WIDTH
 from prefill_c1a_full import (
     prefill_publish_decoder,
@@ -102,8 +101,6 @@ from prefill_c1a_reuse import (
     prefill_c1a_reuse,
     prefill_c1a_reuse_cp,
 )
-from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
-
 # Dynamic shape variables.
 VOCAB_DYN = pl.dynamic("PREFILL_VOCAB_DYN")
 BIAS_DYN = pl.dynamic("PREFILL_FORWARD_BIAS_DYN")
@@ -903,23 +900,26 @@ def prefill_fwd(
         bias_length = bias_rows * N_EXPERTS
         bias_offset = weight_layer * bias_length
         source_bias = correction_bias[bias_offset : bias_offset + bias_length]
-        stage_gate_bias = pl.create_tensor([bias_length], dtype=pl.FP32)
-        if stage == 0:
+        local_bias_rows = pl.min(bias_rows, LOCAL_CAPACITY)
+        layer_gate_bias = pl.create_tensor([local_bias_rows * N_EXPERTS], dtype=pl.FP32)
+        if bias_rows == 1:
             gather_routing_bias(
-                source_bias, identity_rows, stage_gate_bias,
+                source_bias, identity_rows, layer_gate_bias,
                 moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
             )
         else:
+            stage_rows = identity_rows
+            if stage != 0:
+                stage_rows = replay_rows
+            stage_gate_bias = pl.create_tensor([bias_length], dtype=pl.FP32)
             gather_routing_bias(
-                source_bias, replay_rows, stage_gate_bias,
+                source_bias, stage_rows, stage_gate_bias,
                 moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
             )
-        local_bias_rows = pl.min(bias_rows, LOCAL_CAPACITY)
-        layer_gate_bias = pl.create_tensor([local_bias_rows * N_EXPERTS], dtype=pl.FP32)
-        gather_routing_bias(
-            stage_gate_bias, q_rows[stage], layer_gate_bias,
-            moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
-        )
+            gather_routing_bias(
+                stage_gate_bias, q_rows[stage], layer_gate_bias,
+                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
+            )
         expert_offset = weight_layer * LOCAL_EXPERTS
         layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8] = routed_w1[expert_offset : expert_offset + LOCAL_EXPERTS]
         expert_up_scale_offset = weight_layer * (LOCAL_EXPERTS * (D // MX_GROUP))
