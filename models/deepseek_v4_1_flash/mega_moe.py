@@ -186,7 +186,7 @@ def workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate, *, i
     if hidden % 256 or intermediate % 256 or topk <= 0:
         raise ValueError("Invalid persistent MegaMoE shape")
     experts = ep * local_experts
-    if not topk <= experts <= 384:
+    if not topk <= experts <= 1024:
         raise ValueError("TopK/expert count is outside the model contract")
     offset = 0
 

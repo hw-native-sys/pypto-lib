@@ -10,10 +10,77 @@
 # ci: no-sim
 """DeepSeek-V4.1 decode MoE with HC and expert parallelism."""
 
+import argparse
+import os
 import sys
 import pypto.language as pl
 import pypto.language.distributed as pld
 import config
+
+
+def add_eplb_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register opt-in EPLB replica routing flags for V4.1 decode harnesses."""
+    parser.add_argument(
+        "--eplb",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="enable EPLB logical-to-physical expert replica routing",
+    )
+    parser.add_argument(
+        "--logical-experts",
+        type=int,
+        default=None,
+        help="number of target logical experts (defaults to EP * experts-per-rank)",
+    )
+    parser.add_argument(
+        "--draft-logical-experts",
+        type=int,
+        default=None,
+        help="number of drafter logical experts (defaults to EP * draft-experts-per-rank)",
+    )
+    parser.add_argument(
+        "--eplb-max-replicas",
+        type=int,
+        default=8,
+        help="width of logical_to_physical replica lookup table",
+    )
+
+
+def _parse_eplb_options():
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    add_eplb_arguments(parser)
+    opts = parser.parse_known_args(sys.argv[1:])[0]
+    if not opts.eplb and os.environ.get("PYPTO_V41_EPLB") == "1":
+        opts.eplb = True
+    if opts.eplb_max_replicas <= 0:
+        parser.error("--eplb-max-replicas must be positive")
+    return opts
+
+
+_eplb_options = _parse_eplb_options()
+EPLB_ENABLED = bool(_eplb_options.eplb)
+REQUESTED_LOGICAL_EXPERTS = _eplb_options.logical_experts
+REQUESTED_DRAFT_LOGICAL_EXPERTS = _eplb_options.draft_logical_experts
+EPLB_MAX_REPLICAS = int(_eplb_options.eplb_max_replicas)
+
+
+MAX_LOGICAL_EXPERTS = config.FLASH.n_routed_experts
+
+
+def resolve_logical_experts(requested, physical_total: int, topk: int) -> int:
+    """Resolve logical expert count independently from physical slot count."""
+    logical = physical_total if requested is None else int(requested)
+    max_logical = min(physical_total, MAX_LOGICAL_EXPERTS)
+    if not topk <= logical <= max_logical:
+        raise ValueError(
+            f"logical experts ({logical}) must be in [{topk}, {max_logical}] "
+            f"(physical_total={physical_total}, max_logical={MAX_LOGICAL_EXPERTS})"
+        )
+    if not EPLB_ENABLED and logical != physical_total:
+        raise ValueError(
+            f"--logical-experts={logical} differs from physical_total={physical_total}; pass --eplb"
+        )
+    return logical
 
 
 def parse_expert_token():
@@ -42,8 +109,8 @@ N_LOCAL_EXPERTS = config.N_LOCAL_EXPERTS if _requested_experts is None else _req
 FORWARD_LOCAL_EXPERTS = 64 if config.EP_SIZE == 2 and _requested_experts is None else N_LOCAL_EXPERTS
 config.set_moe_tokens((_token_capacity + 15) // 16 * 16)
 _test_experts = config.EP_SIZE * N_LOCAL_EXPERTS
-if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts <= 384:
-    raise ValueError("--experts-per-rank must give between TopK and 384 total routed experts")
+if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts <= 1024:
+    raise ValueError("--experts-per-rank must give between TopK and 1024 total routed physical slots")
 
 
 from config import FLASH as M, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
@@ -65,8 +132,9 @@ D = M.hidden_size
 HC_MULT = M.hc_mult
 HC_DIM = M.hc_dim
 MIX_HC = M.mix_hc
-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
 TOPK = M.num_experts_per_tok
+N_PHYSICAL_SLOTS = EP_SIZE * N_LOCAL_EXPERTS
+N_EXPERTS = resolve_logical_experts(REQUESTED_LOGICAL_EXPERTS, N_PHYSICAL_SLOTS, TOPK)
 MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
 
@@ -259,6 +327,7 @@ def decode_moe(
     dispatch_worker_limit: pl.constexpr = 0,
 ) -> pl.Scalar[pl.TASK_ID]:
     """Route normalized BF16 tokens through separate dispatch, expert and combine kernels."""
+    pl.static_assert(gate_weight.shape[0] == EP_SIZE * local_experts, "Split MoE requires one slot per expert")
     t = MOE_TOKENS
     rw13, rw2, ract, sw13, sw2, sact = _decode_ffn_workers(num_tokens, local_experts, topk)
     # MoE transport and routed-result scope.
@@ -358,22 +427,100 @@ def decode_megamoe(
 
 
 @pl.jit.inline(auto_scope=False)
+def eplb_map_routes(
+    logical_ids: pl.Tensor,
+    logical_to_physical: pl.Tensor,
+    replica_count: pl.Tensor,
+    physical_ids: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+    layer_id: pl.Scalar[pl.INT32],
+    n_logical: pl.constexpr,
+    n_ranks: pl.constexpr,
+    local_experts: pl.constexpr,
+    topk: pl.constexpr,
+    bank_layers: pl.constexpr,
+    balanced: pl.constexpr = False,
+):
+    """Map logical top-k expert IDs to physical EP slots via EPLB replica tables."""
+    capacity = pl.tensor.dim(logical_ids, 0)
+    workers = pl.min(capacity, pl.system.available_aiv_count())
+    layer_base = (layer_id % bank_layers) * n_logical
+    with pl.spmd(workers, name_hint="eplb_select_replica"):
+        core = pl.tile.get_block_idx()
+        for row in pl.range(core, capacity, workers):
+            values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+            for lane in pl.unroll(topk):
+                logical = pl.read(logical_ids, [row, lane])
+                phys = pl.cast(0, pl.INT32)
+                if row < num_tokens and logical >= 0 and logical < n_logical:
+                    table_row = layer_base + logical
+                    cnt = pl.max(pl.read(replica_count, [table_row]), 1)
+                    seed = row + lane * 3 + rank * 7 + layer_id * 11
+                    replica = seed % cnt
+                    phys = pl.read(logical_to_physical, [table_row, replica])
+                    if balanced:
+                        expanded = num_tokens * topk
+                        rank_offset = rank * expanded + rank
+                        offset = row * topk + lane + rank_offset
+                        peer = offset % n_ranks
+                        local_slot = (offset // n_ranks) % local_experts
+                        balanced_phys = pl.cast(peer * local_experts + local_slot, pl.INT32)
+                        if phys >= 0:
+                            phys = balanced_phys
+                pl.tile.write(values, [0, lane], phys)
+            valid_values = pl.set_validshape(values, 1, topk)
+            physical_ids = pl.store(valid_values, [row, 0], physical_ids)
+    return physical_ids
+
+
+@pl.jit.inline(auto_scope=False)
 def route_decode_megamoe(
     x_norm: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32], force_topk: pl.Tensor,
-    local_experts: pl.constexpr, topk: pl.constexpr,
+    local_experts: pl.constexpr, topk: pl.constexpr, n_logical: pl.constexpr,
 ):
     """Select the routes and weights for the native MegaMoE launch."""
+    pl.static_assert(
+        n_logical == EP_SIZE * local_experts,
+        "Non-EPLB routing requires one slot per logical expert. Use the EPLB path with replica tables.",
+    )
     indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
     weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
     route_tokens(
         x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
-        n_experts=EP_SIZE * local_experts, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
+        n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
     )
     if BALANCED_ROUTING:
         dispatch_indices = force_topk
     else:
         dispatch_indices = indices
+    return dispatch_indices, weights
+
+
+@pl.jit.inline(auto_scope=False)
+def route_decode_megamoe_eplb(
+    x_norm: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    eplb_l2p: pl.Tensor, eplb_rc: pl.Tensor,
+    rank: pl.Scalar[pl.INT32], layer_id: pl.Scalar[pl.INT32],
+    local_experts: pl.constexpr, topk: pl.constexpr,
+    n_logical: pl.constexpr, bank_layers: pl.constexpr,
+):
+    """Route over logical experts and map selected IDs to physical EP slots via EPLB."""
+    indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
+    weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
+    route_tokens(
+        x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
+        n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
+    )
+    mapped_indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
+    dispatch_indices = eplb_map_routes(
+        indices, eplb_l2p, eplb_rc, mapped_indices,
+        num_tokens, rank, layer_id,
+        n_logical, EP_SIZE, local_experts, topk, bank_layers,
+        balanced=BALANCED_ROUTING,
+    )
     return dispatch_indices, weights
 
 
@@ -425,7 +572,7 @@ def l2_megamoe(
     )
     moe_indices, moe_weights = route_decode_megamoe(
         x_norm, gate_weight, correction_bias, local_num_tokens, force_topk,
-        N_LOCAL_EXPERTS, TOPK,
+        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
     )
     decode_megamoe(
         moe_indices, x_norm, moe_weights, output,
@@ -914,6 +1061,133 @@ def _local_hc_compare(num_tokens):
     return compare
 
 
+_EPLB_TEST_CAPACITY = 16
+_EPLB_TEST_ACTIVE = 12
+_EPLB_TEST_LOGICAL = 8
+_EPLB_TEST_RANKS = 2
+_EPLB_TEST_LOCAL = 8
+_EPLB_TEST_BANK_LAYERS = 2
+_EPLB_TEST_MAX_REPLICAS = 4
+
+
+@pl.jit
+def _validate_eplb_map_routes(
+    logical_ids: pl.Tensor[[_EPLB_TEST_CAPACITY, TOPK], pl.INT32],
+    logical_to_physical: pl.Tensor[[_EPLB_TEST_BANK_LAYERS * _EPLB_TEST_LOGICAL, _EPLB_TEST_MAX_REPLICAS], pl.INT32],
+    replica_count: pl.Tensor[[_EPLB_TEST_BANK_LAYERS * _EPLB_TEST_LOGICAL], pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+    layer_id: pl.Scalar[pl.INT32],
+    physical_ids: pl.Out[pl.Tensor[[_EPLB_TEST_CAPACITY, TOPK], pl.INT32]],
+    balanced_ids: pl.Out[pl.Tensor[[_EPLB_TEST_CAPACITY, TOPK], pl.INT32]],
+):
+    """Standalone device entry that validates EPLB replica mapping."""
+    physical_ids = eplb_map_routes(
+        logical_ids, logical_to_physical, replica_count, physical_ids,
+        num_tokens, rank, layer_id,
+        _EPLB_TEST_LOGICAL, _EPLB_TEST_RANKS, _EPLB_TEST_LOCAL, TOPK, _EPLB_TEST_BANK_LAYERS,
+        balanced=False,
+    )
+    balanced_ids = eplb_map_routes(
+        logical_ids, logical_to_physical, replica_count, balanced_ids,
+        num_tokens, rank, layer_id,
+        _EPLB_TEST_LOGICAL, _EPLB_TEST_RANKS, _EPLB_TEST_LOCAL, TOPK, _EPLB_TEST_BANK_LAYERS,
+        balanced=True,
+    )
+    return physical_ids, balanced_ids
+
+
+def _build_eplb_validation_specs():
+    """Build deterministic inputs that test hot-expert replica spread and tail zeroing."""
+    import torch
+    from golden import ScalarSpec, TensorSpec
+
+    rows = _EPLB_TEST_CAPACITY
+    bank_rows = _EPLB_TEST_BANK_LAYERS * _EPLB_TEST_LOGICAL
+    logical_ids = torch.zeros((rows, TOPK), dtype=torch.int32)
+    for row in range(rows):
+        logical_ids[row, 0] = 0  # Hot expert with 2 replicas at fixed lane 0.
+        logical_ids[row, 1] = 1  # Hot expert with 3 replicas at fixed lane 1.
+        for lane in range(2, TOPK):
+            logical_ids[row, lane] = (row + lane) % _EPLB_TEST_LOGICAL
+    logical_ids[_EPLB_TEST_ACTIVE - 1, TOPK - 1] = -1  # Out-of-range guard check.
+
+    logical_to_physical = torch.zeros((bank_rows, _EPLB_TEST_MAX_REPLICAS), dtype=torch.int32)
+    replica_count = torch.ones((bank_rows,), dtype=torch.int32)
+    # Layer 0 placements (distinct from layer 1 to exercise bank_layers modulo).
+    for expert in range(_EPLB_TEST_LOGICAL):
+        logical_to_physical[expert, 0] = expert
+    # Layer 1 placements (selected when layer_id=3, bank_layers=2).
+    layer1 = _EPLB_TEST_LOGICAL
+    layer1_table = (
+        (3, 11),
+        (1, 7, 14),
+        (5,),
+        (2, 9, 12, 15),
+        (4, 10),
+        (6, 13, 0),
+        (8,),
+        (15, 2),
+    )
+    for expert, replicas in enumerate(layer1_table):
+        replica_count[layer1 + expert] = len(replicas)
+        for rep_idx, phys in enumerate(replicas):
+            logical_to_physical[layer1 + expert, rep_idx] = phys
+
+    return [
+        TensorSpec("logical_ids", [rows, TOPK], torch.int32, init_value=logical_ids),
+        TensorSpec(
+            "logical_to_physical",
+            [bank_rows, _EPLB_TEST_MAX_REPLICAS],
+            torch.int32,
+            init_value=logical_to_physical,
+        ),
+        TensorSpec("replica_count", [bank_rows], torch.int32, init_value=replica_count),
+        ScalarSpec("num_tokens", torch.int32, _EPLB_TEST_ACTIVE, compile_runtime=True),
+        ScalarSpec("rank", torch.int32, 1, compile_runtime=True),
+        ScalarSpec("layer_id", torch.int32, 3, compile_runtime=True),
+        TensorSpec("physical_ids", [rows, TOPK], torch.int32, init_value=torch.full((rows, TOPK), -1, dtype=torch.int32)),
+        TensorSpec("balanced_ids", [rows, TOPK], torch.int32, init_value=torch.full((rows, TOPK), -1, dtype=torch.int32)),
+    ]
+
+
+def _golden_eplb_validation(tensors):
+    """Reference EPLB replica mapping for _validate_eplb_map_routes."""
+    import torch
+
+    logical_ids = tensors["logical_ids"]
+    logical_to_physical = tensors["logical_to_physical"]
+    replica_count = tensors["replica_count"]
+    num_tokens = int(tensors["num_tokens"])
+    rank = int(tensors["rank"])
+    layer_id = int(tensors["layer_id"])
+    rows, topk = logical_ids.shape
+    layer_base = (layer_id % _EPLB_TEST_BANK_LAYERS) * _EPLB_TEST_LOGICAL
+    rank_offset = rank * (num_tokens * topk) + rank
+
+    expected_phys = torch.zeros((rows, topk), dtype=torch.int32)
+    expected_bal = torch.zeros((rows, topk), dtype=torch.int32)
+    for row in range(rows):
+        for lane in range(topk):
+            logical = int(logical_ids[row, lane].item())
+            if row < num_tokens and 0 <= logical < _EPLB_TEST_LOGICAL:
+                table_row = layer_base + logical
+                cnt = max(int(replica_count[table_row].item()), 1)
+                seed = row + lane * 3 + rank * 7 + layer_id * 11
+                phys = int(logical_to_physical[table_row, seed % cnt].item())
+                expected_phys[row, lane] = phys
+                offset = row * topk + lane + rank_offset
+                peer = offset % _EPLB_TEST_RANKS
+                local_slot = (offset // _EPLB_TEST_RANKS) % _EPLB_TEST_LOCAL
+                expected_bal[row, lane] = peer * _EPLB_TEST_LOCAL + local_slot if phys >= 0 else phys
+
+    # Confirm hot experts at fixed lanes spread across every replica.
+    assert set(expected_phys[:num_tokens, 0].tolist()) == {3, 11}
+    assert set(expected_phys[:num_tokens, 1].tolist()) == {1, 7, 14}
+    tensors["physical_ids"].copy_(expected_phys)
+    tensors["balanced_ids"].copy_(expected_bal)
+
+
 if __name__ == "__main__":
     import torch
     from pypto.ir import DistributedConfig
@@ -1019,3 +1293,23 @@ if __name__ == "__main__":
         )
         if not result.passed:
             raise SystemExit(result.error or 1)
+
+    if args.runtime_dir is None and not args.golden_data and not _bench_enabled():
+        eplb_result = run(
+            a5_default_runtime="host_build_graph",
+            fn=_validate_eplb_map_routes,
+            specs=_build_eplb_validation_specs(),
+            golden_fn=_golden_eplb_validation,
+            config=dict(
+                backend_type=args.backend_type,
+                execution_mode=args.execution_mode,
+                device_id=device_ids[0],
+                log_level=args.log_level,
+            ),
+            compile_only=args.compile_only,
+            rtol=0,
+            atol=0,
+        )
+        print(eplb_result)
+        if not eplb_result.passed:
+            raise SystemExit(eplb_result.error or 1)

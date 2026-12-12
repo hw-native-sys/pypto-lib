@@ -33,7 +33,11 @@ from expert_routed import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
 )
 from input_pack import pack_x_hc
-from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe
+from decode_moe import (
+    BALANCED_ROUTING, REQUESTED_DRAFT_LOGICAL_EXPERTS,
+    initialize_balanced_routes, resolve_logical_experts,
+    route_decode_megamoe, route_decode_megamoe_eplb,
+)
 
 from hc import hc_post, mega_mhc, hc_pre, mega_mhc_moe
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
@@ -67,8 +71,11 @@ if _shape_options.runtime_dir and (
         _default_bank_size = _replay_qkv[1]
     if _replay_routed_w1 is not None:
         _default_packed = _replay_routed_w1[-1] == FP4_PANEL_ROWS * MX_PACKED_LANE_COLS
-if _shape_options.draft_experts_per_rank <= 0 or EP_SIZE * _shape_options.draft_experts_per_rank < DSPARK_NUM_EXPERTS_PER_TOK:
-    _shape_parser.error("--draft-experts-per-rank must give at least draft TopK routed experts")
+if (
+    _shape_options.draft_experts_per_rank <= 0
+    or not DSPARK_NUM_EXPERTS_PER_TOK <= EP_SIZE * _shape_options.draft_experts_per_rank <= 1024
+):
+    _shape_parser.error("--draft-experts-per-rank must give between draft TopK and 1024 routed physical slots")
 
 
 # model config
@@ -89,10 +96,10 @@ DRAFT_WEIGHT_BANK_SIZE = _shape_options.draft_weight_bank_size or _default_bank_
 if DRAFT_WEIGHT_BANK_SIZE not in (1, DSPARK_DRAFT_LAYERS):
     _shape_parser.error(f"draft weight bank size must be 1 or {DSPARK_DRAFT_LAYERS}")
 N_LOCAL_EXPERTS = _shape_options.draft_experts_per_rank
-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
+TOPK = DSPARK_NUM_EXPERTS_PER_TOK
+N_EXPERTS = resolve_logical_experts(REQUESTED_DRAFT_LOGICAL_EXPERTS, EP_SIZE * N_LOCAL_EXPERTS, TOPK)
 MOE_INTER = FLASH.moe_intermediate_size
 MX_GROUP = FLASH.weight_block_size[0]
-TOPK = DSPARK_NUM_EXPERTS_PER_TOK
 
 MAIN_IN = DSPARK_DRAFT_LAYERS * D
 DSPARK_WINDOW = FLASH.sliding_window
@@ -573,9 +580,9 @@ def dspark_metadata(
             pl.store(pl.set_validshape(row_ids, 1, valid), [0, start], flat_proposal_rows)
 
         if core == 0:
-            offsets = pl.tile.full([1, DECODE_BATCH], pl.INT32, 0)
+            offsets = pl.tile.full([1, (DECODE_BATCH + 7) // 8 * 8], pl.INT32, 0)
             stopped = pl.tile.full([1, (DECODE_BATCH + 31) // 32 * 32], pl.INT8, 0)
-            pl.store(offsets, [0, 0], flat_offsets)
+            pl.store(pl.set_validshape(offsets, 1, DECODE_BATCH), [0, 0], flat_offsets)
             pl.store(pl.set_validshape(stopped, 1, DECODE_BATCH), [0, 0], flat_stopped)
 
         # Per-request anchor and unique physical pool write slot.
@@ -800,6 +807,9 @@ def dspark_query(
     moe_workspace: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
     submitted_requests: pl.Scalar[pl.INDEX],
+    draft_eplb_l2p: pl.Tensor,
+    draft_eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     # MOE_TOKENS must cover batch * DSPARK_QUERY_WIDTH query rows.
     padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
@@ -824,7 +834,7 @@ def dspark_query(
     batch = pl.tensor.dim(anchor_ids, 0)
     query_tokens = batch * DSPARK_QUERY_WIDTH
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING:
+    if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, query_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     attention_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     attn_norm = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
@@ -901,10 +911,17 @@ def dspark_query(
         layer_shared_w2 = shared_w2[weight_layer]
         layer_shared_w3 = shared_w3[weight_layer]
         with pl.graph("draft_megamoe"):
-            moe_indices, moe_weights = route_decode_megamoe(
-                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
-                N_LOCAL_EXPERTS, TOPK,
-            )
+            if use_eplb:
+                moe_indices, moe_weights = route_decode_megamoe_eplb(
+                    ffn_input, layer_gate_weight, layer_correction_bias, query_tokens,
+                    draft_eplb_l2p, draft_eplb_rc, rank, layer,
+                    N_LOCAL_EXPERTS, TOPK, N_EXPERTS, DRAFT_WEIGHT_BANK_SIZE,
+                )
+            else:
+                moe_indices, moe_weights = route_decode_megamoe(
+                    ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
+                    N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+                )
             megamoe(
                 moe_indices, ffn_input, moe_weights, moe_output,
                 layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,

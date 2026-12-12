@@ -71,7 +71,9 @@ from engram import (
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout
 from decode_moe import (
-    BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
+    BALANCED_ROUTING, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
+    REQUESTED_LOGICAL_EXPERTS, initialize_balanced_routes, resolve_logical_experts,
+    route_decode_megamoe, route_decode_megamoe_eplb,
 )
 
 
@@ -95,8 +97,8 @@ INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
 CANDIDATE_BLOCK_SIZE = M.candidate_block_size
 CANDIDATE_TOPK_BLOCKS = M.candidate_topk_blocks
-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
 TOPK = M.num_experts_per_tok
+N_EXPERTS = resolve_logical_experts(REQUESTED_LOGICAL_EXPERTS, EP_SIZE * N_LOCAL_EXPERTS, TOPK)
 MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
 
@@ -213,6 +215,9 @@ def decode_encoder(
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    eplb_l2p: pl.Tensor,
+    eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     attention_count = pl.read(attention_num_tokens, [rank])
     x_hc.bind_dynamic(0, T_DYN)
@@ -282,7 +287,7 @@ def decode_encoder(
             x_anchor = pl.read(x_hc, [0, 0, 0])
             pl.write(ffn_input, [0, 0], x_anchor)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING:
+    if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     for layer in pl.range(0, 20):
         with pl.scope():
@@ -450,10 +455,17 @@ def decode_encoder(
                 )
             # Idle ranks still participate in the expert exchange.
             with pl.graph("decode_encoder_moe"):
-                moe_indices, moe_weights = route_decode_megamoe(
-                    ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
-                    N_LOCAL_EXPERTS, TOPK,
-                )
+                if use_eplb:
+                    moe_indices, moe_weights = route_decode_megamoe_eplb(
+                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
+                        eplb_l2p, eplb_rc, rank, layer,
+                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS, WEIGHT_BANK_SIZE,
+                    )
+                else:
+                    moe_indices, moe_weights = route_decode_megamoe(
+                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
+                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+                    )
                 megamoe(
                     moe_indices, ffn_input, moe_weights, moe_output,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
@@ -532,6 +544,9 @@ def decode_decoder(
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    eplb_l2p: pl.Tensor,
+    eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     attention_count = pl.read(attention_num_tokens, [rank])
     x_hc.bind_dynamic(0, T_DYN)
@@ -585,7 +600,7 @@ def decode_decoder(
     has_local_work = attention_count > 0 or local_moe_tokens > 0
     active_mhc_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING:
+    if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     for layer in pl.range(20, 40):
         with pl.scope():
@@ -759,10 +774,17 @@ def decode_decoder(
                 )
             # Idle ranks still participate in the expert exchange.
             with pl.graph("decode_decoder_moe"):
-                moe_indices, moe_weights = route_decode_megamoe(
-                    ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
-                    N_LOCAL_EXPERTS, TOPK,
-                )
+                if use_eplb:
+                    moe_indices, moe_weights = route_decode_megamoe_eplb(
+                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
+                        eplb_l2p, eplb_rc, rank, layer,
+                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS, WEIGHT_BANK_SIZE,
+                    )
+                else:
+                    moe_indices, moe_weights = route_decode_megamoe(
+                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
+                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+                    )
                 megamoe(
                     moe_indices, ffn_input, moe_weights, moe_output,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
@@ -859,6 +881,9 @@ def decode_fwd(
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    eplb_l2p: pl.Tensor,
+    eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
     engram_ids.bind_dynamic(0, ENGRAM_LOOKUPS_DYN)
@@ -902,6 +927,7 @@ def decode_fwd(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        eplb_l2p, eplb_rc, use_eplb=use_eplb,
     )
     result = decode_decoder(
         wqkv, wqkv_indexed,
@@ -933,6 +959,7 @@ def decode_fwd(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        eplb_l2p, eplb_rc, use_eplb=use_eplb,
     )
     return result, pre_mix
 
@@ -1031,6 +1058,7 @@ def l2_decode_fwd(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        moe_num_tokens, moe_num_tokens, use_eplb=False,
     )
 
 

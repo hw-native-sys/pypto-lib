@@ -980,12 +980,16 @@ def prefill_fwd(
             if layer == 20:
                 mhc_active = local_encoder_active
             if mhc_active > 0:
-                mega_mhc(
-                    moe_output[:mhc_active, :], moe_residual, moe_pre, moe_post, moe_mix,
-                    layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                    attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
-                    attn_payload, attn_scales,
-                )
+                # Per-layer pl.graph phase boundary lets A5 HBG calendar reuse SoC SRAM
+                # notification counters across layers (staying well under the 2048 HW cap
+                # at 128K+ context) while skipping the O(N^2) whole-calendar barrier solver.
+                with pl.graph("prefill_mega_mhc"):
+                    mega_mhc(
+                        moe_output[:mhc_active, :], moe_residual, moe_pre, moe_post, moe_mix,
+                        layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                        attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
+                        attn_payload, attn_scales,
+                    )
 
         if DSPARK_TARGET_LAYER_IDS[0] <= layer and layer <= DSPARK_LAST_TARGET_LAYER:
             target_column = pl.cast((layer - DSPARK_TARGET_LAYER_IDS[0]) * D, pl.INT32)
@@ -1129,7 +1133,10 @@ def prefill_fwd(
 
     head_rows = CAPACITY
     head_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
-    hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
+    # Use a pl.graph phase boundary so A5 HBG calendar training skips the O(N^2)
+    # whole-calendar barrier-cut solver on 20k-task 4K prefill graphs.
+    with pl.graph("prefill_head_norm"):
+        hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
     lm_head(
         head_normalized, lm_head_weight, logit_rows, logits,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
@@ -2174,6 +2181,8 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
             shape = [RANKS, *rank_shape]
             unit_weights = ("final_norm_weight", "draft_main_norm_weight", "draft_kv_norm_weight")
             value = 1.0 if dtype == torch.float8_e8m0fnu or name in unit_weights else 0.0
+            if name == "lm_head_weight":
+                value = 0.0078125
             if name in ("wo_a_scale", "wo_b_scale"):
                 value = 0x7F7F
             if name in ("routed_w1", "routed_w2", "routed_w3"):
@@ -2399,12 +2408,33 @@ if __name__ == "__main__":
         replay = specs[DSPARK_PREFILL_TENSORS.index("replay_rows")].init_value
         emb_table = specs[DSPARK_PREFILL_TENSORS.index("embedding_weight")].init_value
         emb_ids = specs[DSPARK_PREFILL_TENSORS.index("embedding_ids")].init_value
+        logit_row_ids = specs[DSPARK_PREFILL_TENSORS.index("logit_rows")].init_value
+        checked_logits = 0
         for rank, count in enumerate(active_rows):
             expected_tap[rank, :count] = emb_table[rank, emb_ids[rank, replay[rank, :count].long()]]
             final_hc = result.tensors["x_hc_out"][rank, :count].bfloat16()
             expected_hc = expected_tap[rank, :count, None, :].expand_as(final_hc)
             if not torch.equal(final_hc, expected_hc):
                 raise AssertionError(f"rank {rank} final HC post differs from the zero-weight reference")
+            for req_idx, row_id in enumerate(logit_row_ids[rank].tolist()):
+                if row_id < 0:
+                    continue
+                collapsed = (
+                    result.tensors["x_hc_out"][rank, row_id].float()
+                    * result.tensors["pre_mix_out"][rank, row_id].float()[:, None]
+                ).sum(dim=0).bfloat16().float()
+                normed = (collapsed * torch.rsqrt(collapsed.square().mean() + M.rms_norm_eps)).bfloat16().float()
+                expected_logit = float(normed.sum().item()) * 0.0078125
+                actual_logits = result.tensors["logits"][rank, req_idx]
+                if not torch.allclose(actual_logits, torch.full_like(actual_logits, expected_logit), rtol=1e-2, atol=1e-1):
+                    max_err = float((actual_logits - expected_logit).abs().max().item())
+                    raise AssertionError(
+                        f"rank {rank} req {req_idx} head-norm logits differ from reference "
+                        f"(expected={expected_logit:.4f}, max_err={max_err:.4f})"
+                    )
+                checked_logits += 1
+        if checked_logits == 0:
+            raise AssertionError("expected at least one active prefill logit row to verify")
         for tap, layer in enumerate(DSPARK_TARGET_LAYER_IDS):
             tap_rows = target_hidden[:, :, tap * D : (tap + 1) * D]
             if not torch.equal(tap_rows, expected_tap):
