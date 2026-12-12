@@ -67,11 +67,8 @@ def expert_shared(
         gate_up_i32 = pl.create_tensor([SH_M_TILE, 2 * MOE_INTER], dtype=pl.INT32)
         for nb in pl.spmd(2 * MOE_INTER // MM_INTER_TILE, name_hint="sh_gate_up_mm", allow_early_resolve=True):
             n0 = nb * MM_INTER_TILE
-            acc = pl.set_validshape(
-                pl.create_tensor([SH_M_TILE, MM_INTER_TILE], dtype=pl.INT32),
-                valid_rows,
-                MM_INTER_TILE,
-            )
+            acc_raw = pl.create_tensor([SH_M_TILE, MM_INTER_TILE], dtype=pl.INT32)
+            acc = pl.set_validshape(acc_raw, valid_rows, MM_INTER_TILE)
             for k0 in pl.pipeline(0, D, K_TILE, stage=2):
                 xs_k = pl.slice(x_int8, [SH_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
                 w_k = w_gate_up[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
@@ -97,25 +94,12 @@ def expert_shared(
             row0 = row_block * SH_ROW_TILE
             blk_rows = pl.min(pl.cast(SH_ROW_TILE, pl.INDEX), valid_rows - row0)
             x_scale_blk = pl.slice(x_scale, [SH_ROW_PAD, 1], [ts0 + row0, 0], valid_shape=[blk_rows, 1])
-            row_amax = pl.set_validshape(
-                pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=0.0),
-                1,
-                SH_ROW_TILE,
-            )
+            row_amax_init = pl.full([1, SH_ROW_PAD], dtype=pl.FP32, value=0.0)
+            row_amax = pl.set_validshape(row_amax_init, 1, SH_ROW_TILE)
             for part in pl.pipeline(MOE_INTER // ACT_INTER_TILE, stage=1):
                 n0 = part * ACT_INTER_TILE
-                gate_chunk_i32 = pl.slice(
-                    gate_up_i32,
-                    [SH_ROW_PAD, ACT_INTER_TILE],
-                    [row0, n0],
-                    valid_shape=[blk_rows, ACT_INTER_TILE],
-                )
-                up_chunk_i32 = pl.slice(
-                    gate_up_i32,
-                    [SH_ROW_PAD, ACT_INTER_TILE],
-                    [row0, MOE_INTER + n0],
-                    valid_shape=[blk_rows, ACT_INTER_TILE],
-                )
+                gate_chunk_i32 = pl.slice(gate_up_i32, [SH_ROW_PAD, ACT_INTER_TILE], [row0, n0], valid_shape=[blk_rows, ACT_INTER_TILE])
+                up_chunk_i32 = pl.slice(gate_up_i32, [SH_ROW_PAD, ACT_INTER_TILE], [row0, MOE_INTER + n0], valid_shape=[blk_rows, ACT_INTER_TILE])
                 gate_w_scale = pl.reshape(w_gate_up_scale[n0 : n0 + ACT_INTER_TILE], [1, ACT_INTER_TILE])
                 up_w_scale = pl.reshape(w_gate_up_scale[MOE_INTER + n0:MOE_INTER + n0 + ACT_INTER_TILE], [1, ACT_INTER_TILE])
                 gate_w_bf16 = pl.cast(gate_w_scale, pl.BF16, mode="rint")
@@ -136,11 +120,8 @@ def expert_shared(
                 gate_buffer = pl.create_tensor([SH_ROW_PAD, ACT_INTER_TILE], dtype=pl.FP32)
                 gate_buffer[:, :] = pl.full([SH_ROW_PAD, ACT_INTER_TILE], dtype=pl.FP32, value=0.0)
                 gate_buffer[:, :] = gate_fp32
-                sigmoid = pl.set_validshape(
-                    accurate_sigmoid(gate_buffer, SH_ROW_PAD, ACT_INTER_TILE),
-                    blk_rows,
-                    ACT_INTER_TILE,
-                )
+                sigmoid_raw = accurate_sigmoid(gate_buffer, SH_ROW_PAD, ACT_INTER_TILE)
+                sigmoid = pl.set_validshape(sigmoid_raw, blk_rows, ACT_INTER_TILE)
                 gated = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
                 gated_bf16 = pl.cast(gated, pl.BF16, mode="rint")
                 gated_valid = pl.cast(gated_bf16, pl.FP32)

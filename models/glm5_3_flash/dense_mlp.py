@@ -64,11 +64,8 @@ def dense_mlp(
         gate_up_i32 = pl.create_tensor([DN_M_TILE, 2 * LOCAL_DENSE_INTER], dtype=pl.INT32)
         for nb in pl.spmd(2 * LOCAL_DENSE_INTER // MM_INTER_TILE, name_hint="dn_gate_up_mm", allow_early_resolve=True):
             n0 = nb * MM_INTER_TILE
-            acc = pl.set_validshape(
-                pl.create_tensor([DN_M_TILE, MM_INTER_TILE], dtype=pl.INT32),
-                valid_rows,
-                MM_INTER_TILE,
-            )
+            acc_raw = pl.create_tensor([DN_M_TILE, MM_INTER_TILE], dtype=pl.INT32)
+            acc = pl.set_validshape(acc_raw, valid_rows, MM_INTER_TILE)
             for k0 in pl.pipeline(0, D, K_TILE, stage=2):
                 xs_k = pl.slice(x_int8, [DN_M_TILE, K_TILE], [ts0, k0], valid_shape=[valid_rows, K_TILE])
                 w_k = w_gate_up[n0 : n0 + MM_INTER_TILE, k0 : k0 + K_TILE]
@@ -87,25 +84,12 @@ def dense_mlp(
             row0 = row_block * DN_ROW_TILE
             blk_rows = pl.min(pl.cast(DN_ROW_TILE, pl.INDEX), valid_rows - row0)
             x_scale_blk = pl.slice(x_scale, [DN_ROW_PAD, 1], [ts0 + row0, 0], valid_shape=[blk_rows, 1])
-            row_amax = pl.set_validshape(
-                pl.full([1, DN_ROW_PAD], dtype=pl.FP32, value=0.0),
-                1,
-                DN_ROW_TILE,
-            )
+            row_amax_init = pl.full([1, DN_ROW_PAD], dtype=pl.FP32, value=0.0)
+            row_amax = pl.set_validshape(row_amax_init, 1, DN_ROW_TILE)
             for part in pl.pipeline(LOCAL_DENSE_INTER // ACT_INTER_TILE, stage=1):
                 n0 = part * ACT_INTER_TILE
-                gate_chunk_i32 = pl.slice(
-                    gate_up_i32,
-                    [DN_ROW_PAD, ACT_INTER_TILE],
-                    [row0, n0],
-                    valid_shape=[blk_rows, ACT_INTER_TILE],
-                )
-                up_chunk_i32 = pl.slice(
-                    gate_up_i32,
-                    [DN_ROW_PAD, ACT_INTER_TILE],
-                    [row0, LOCAL_DENSE_INTER + n0],
-                    valid_shape=[blk_rows, ACT_INTER_TILE],
-                )
+                gate_chunk_i32 = pl.slice(gate_up_i32, [DN_ROW_PAD, ACT_INTER_TILE], [row0, n0], valid_shape=[blk_rows, ACT_INTER_TILE])
+                up_chunk_i32 = pl.slice(gate_up_i32, [DN_ROW_PAD, ACT_INTER_TILE], [row0, LOCAL_DENSE_INTER + n0], valid_shape=[blk_rows, ACT_INTER_TILE])
                 gate_w_scale = pl.reshape(w_gate_up_scale[n0 : n0 + ACT_INTER_TILE], [1, ACT_INTER_TILE])
                 up_w_scale = pl.reshape(w_gate_up_scale[LOCAL_DENSE_INTER + n0:LOCAL_DENSE_INTER + n0 + ACT_INTER_TILE], [1, ACT_INTER_TILE])
                 gate_w_bf16 = pl.cast(gate_w_scale, pl.BF16, mode="rint")
@@ -129,11 +113,8 @@ def dense_mlp(
                 exponential = accurate_exp(exp_argument)
                 denominator = pl.create_tensor([DN_ROW_PAD, ACT_INTER_TILE], dtype=pl.FP32)
                 denominator[:, :] = pl.add(exponential, 1.0)
-                silu_value = pl.set_validshape(
-                    accurate_divide(gate_buffer, denominator),
-                    blk_rows,
-                    ACT_INTER_TILE,
-                )
+                silu_raw = accurate_divide(gate_buffer, denominator)
+                silu_value = pl.set_validshape(silu_raw, blk_rows, ACT_INTER_TILE)
                 product = pl.mul(silu_value, up_fp32)
                 gated_valid = pl.cast(pl.cast(product, pl.BF16, mode="rint"), pl.FP32)
                 gated_buffer = pl.create_tensor([DN_ROW_PAD, ACT_INTER_TILE], dtype=pl.FP32)
@@ -157,11 +138,8 @@ def dense_mlp(
             row_scale_q_col = pl.reshape(row_scale_q, [DN_ROW_PAD, 1])
             dequant = pl.mul(row_amax, 1.0 / INT8_SCALE_MAX)
             row_scale_dq_col = pl.reshape(dequant, [DN_ROW_PAD, 1])
-            row_scale_dq_full = pl.set_validshape(
-                pl.full([DN_ROW_PAD, DN_ROW_PAD], dtype=pl.FP32, value=0.0),
-                DN_ROW_TILE,
-                DN_ROW_PAD,
-            )
+            row_scale_dq_init = pl.full([DN_ROW_PAD, DN_ROW_PAD], dtype=pl.FP32, value=0.0)
+            row_scale_dq_full = pl.set_validshape(row_scale_dq_init, DN_ROW_TILE, DN_ROW_PAD)
             row_scale_dq = pl.row_expand(row_scale_dq_full, row_scale_dq_col)
             h_scale_dq[row0 : row0 + DN_ROW_TILE, :] = row_scale_dq[0:DN_ROW_TILE, :]
             row_scale_q_col_valid = pl.set_validshape(row_scale_q_col, DN_ROW_TILE, 1)
@@ -244,7 +222,8 @@ def dense_mlp_bf16(
         exponential = accurate_exp(exp_argument)
         denominator = pl.create_tensor([BF16_ACT_M_TILE, BF16_N_TILE], dtype=pl.FP32)
         denominator[:, :] = pl.add(exponential, 1.0)
-        silu_value = pl.set_validshape(accurate_divide(gate_buffer, denominator), rows, BF16_N_TILE)
+        silu_raw = accurate_divide(gate_buffer, denominator)
+        silu_value = pl.set_validshape(silu_raw, rows, BF16_N_TILE)
         product = pl.mul(silu_value, up)
         product_bf16 = pl.cast(product, pl.BF16, mode="rint")
         activated[t0:t0 + BF16_ACT_M_TILE, n0:n0 + BF16_N_TILE] = pl.set_validshape(product_bf16, rows, BF16_N_TILE)
