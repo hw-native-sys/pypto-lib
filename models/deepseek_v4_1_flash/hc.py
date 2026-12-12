@@ -638,7 +638,8 @@ def _quantize_groups(
     y: pl.Tile[[RESIDUAL_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec],
     quant: pl.Tile[[RESIDUAL_TILE_ELEMENTS], pl.INT8, pl.Mem.Vec],
     sf: pl.Tile[[SCALE_ELEMENTS], pl.UINT16, pl.Mem.Vec], sf_start: pl.Scalar[pl.INDEX],
-    TILE_ROWS: pl.constexpr, TILE_HIDDEN: pl.constexpr, ROW_MAJOR: pl.constexpr, GROUPS: pl.constexpr, ROWS_PER_BATCH: pl.constexpr,
+    TILE_ROWS: pl.constexpr, TILE_HIDDEN: pl.constexpr, ROW_MAJOR: pl.constexpr,
+    GROUPS: pl.constexpr, ROWS_PER_BATCH: pl.constexpr, SCALE_STRIDE: pl.constexpr,
 ):
     """Find BF16 maxima, compute a batch of power-of-two scales and quantize the same values."""
     y = pl.reshape(y, [TILE_ROWS * TILE_HIDDEN])
@@ -670,23 +671,33 @@ def _quantize_groups(
         if not ROW_MAJOR:
             pairs = pl.reg.full_mask(lanes=GROUPS // 2)
             idx = pl.reg.index_gen(0, lanes=GROUPS // 2, dtype=pl.UINT16)
-            idx = pl.reg.shift_lefts(idx, 4, pairs)
+            if ROWS_PER_BATCH > 1:
+                # One 32-byte block per row holds 16 maxima, or eight packed exponent pairs.
+                # Scatter [row, pair] into [pair, token] with a 16-token pitch.
+                low = pl.reg.bitwise_and(idx, pl.reg.broadcast(7, lanes=GROUPS // 2, dtype=pl.UINT16), pairs)
+                idx = pl.reg.add(pl.reg.shift_lefts(low, 4, pairs), pl.reg.shift_rights(idx, 3, pairs), pairs)
+            else:
+                idx = pl.reg.shift_lefts(idx, 4, pairs)
         for row in pl.hardware_loop(TILE_ROWS // ROWS_PER_BATCH):
             for band in pl.hardware_loop(ROWS_PER_BATCH * TILE_HIDDEN // (32 * GROUPS)):
-                at = row * (ROWS_PER_BATCH * TILE_HIDDEN // 32) + band * GROUPS
-                maxima = pl.reg.load(peaks, at, lanes=GROUPS)
+                if ROW_MAJOR:
+                    at = row * (ROWS_PER_BATCH * TILE_HIDDEN // 32) + band * GROUPS
+                else:
+                    at = row * (ROWS_PER_BATCH * TILE_HIDDEN // 32) + band * (GROUPS // ROWS_PER_BATCH)
+                maxima = pl.reg.load(peaks, at, lanes=GROUPS, block_stride=SCALE_STRIDE)
                 # BF16 bits 0x3861 are the first that yield the scale for the 1e-4 floor.
                 bounded = pl.reg.maximums(maxima, 14433, groups)
                 shared = pl.reg.bitwise_and(pl.reg.sub(bounded, exp_bias, groups), exp_mask, groups)
                 inv = pl.reg.sub(inv_bias, shared, groups)
-                _inverse = pl.reg.store(peaks, at, inv)
+                _inverse = pl.reg.store(peaks, at, inv, block_stride=SCALE_STRIDE)
                 code = pl.reg.shift_rights(shared, 7, groups)
                 packed = pl.reg.interpret_cast(pl.reg.convert(code, dtype=pl.UINT8, saturate=False), dtype=pl.UINT16)
                 if ROW_MAJOR:
                     pair_offset = row * ROWS_PER_BATCH * ((TILE_HIDDEN + 1023) // 1024 * 16) + band * (GROUPS // 2)
                     _codes = pl.reg.store(sf, pair_offset, packed)
                 else:
-                    _codes = pl.reg.scatter(sf, idx, packed, pairs, base_offset=band * GROUPS * 8 + sf_start + row)
+                    pair_offset = band * (GROUPS // ROWS_PER_BATCH // 2) * ROW_TILE + sf_start + row * ROWS_PER_BATCH
+                    _codes = pl.reg.scatter(sf, idx, packed, pairs, base_offset=pair_offset)
     with pl.reg_scope(auto_sync=False):
         pl.reg.mem_bar("VST_VLD")
         for chunk in pl.hardware_loop(TILE_ROWS * TILE_HIDDEN // 256):
@@ -765,11 +776,15 @@ def _store_norm_tile(
     # Each exponent covers 32 values. Whole 1024-column bands have no row padding,
     # so row-major scales can be batched across rows. Column-major scales scatter by token.
     if ROW_MAJOR and TILE_HIDDEN % 1024 == 0:
-        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 64, TILE_ROWS)
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 64, TILE_ROWS, None)
+    elif not STORE_COLUMNS:
+        # Full-width attention reuses the scale tile across two batches of eight tokens.
+        # Load one block of maxima per row, stepping by the hidden width in 512-value blocks.
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 64, 4, TILE_HIDDEN // 512)
     elif TILE_HIDDEN % 1024 == 0:
-        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 32, 1)
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 32, 1, None)
     else:
-        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 8, 1)
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, 8, 1, None)
     quant = pl.reshape(quant, [TILE_ROWS * TILE_HIDDEN])
     pl.store(pl.set_validshape(pl.reshape(y, [TILE_ROWS, TILE_HIDDEN]), active, TILE_HIDDEN), [first, depth], normalized)
     if ROW_MAJOR:
