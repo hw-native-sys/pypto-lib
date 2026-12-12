@@ -648,6 +648,43 @@ class TestNoValidation:
         assert not (build_dir / "data" / "out").exists()
 
 
+class TestPrepareOnly:
+    def test_prepare_with_cache_produces_standalone_replay(self, populated_cache, three_kinds_specs, build_dir):
+        specs = [*three_kinds_specs, ScalarSpec("rows", torch.int32, 4)]
+        _save_tensors(populated_cache / "in", {"rows": torch.tensor(3, dtype=torch.int32)})
+        with (
+            patch("pypto.ir.compile", return_value=_FakeCompiled(build_dir)),
+            patch("golden.runner._build_chip_binaries_off_card") as build,
+            patch("golden.runner._dispatch", side_effect=AssertionError("unexpected device dispatch")),
+        ):
+            result = run(fn=object(), specs=specs, golden_data=str(populated_cache), prepare_only=True)
+
+        assert result.passed, result.error
+        build.assert_called_once()
+        for path in populated_cache.glob("*/*.pt"):
+            saved = result.work_dir / "data" / path.relative_to(populated_cache)
+            assert torch.equal(torch.load(saved, weights_only=True), torch.load(path, weights_only=True))
+
+    def test_prepare_rejects_compile_only(self, three_kinds_specs):
+        with patch("pypto.ir.compile", side_effect=AssertionError("unexpected compile")):
+            result = run(fn=object(), specs=three_kinds_specs, prepare_only=True, compile_only=True)
+        assert not result.passed and "compile_only" in result.error
+
+
+@pytest.mark.parametrize("mismatch", ["missing golden", "dtype"])
+def test_offline_check_rejects_mismatched_snapshots(monkeypatch, populated_cache, three_kinds_specs, mismatch):
+    dump = populated_cache / "actuals"
+    outputs = {p.stem: torch.load(p, weights_only=True) for p in (populated_cache / "out").glob("*.pt")}
+    if mismatch == "missing golden":
+        (populated_cache / "out" / "state.pt").unlink()
+    else:
+        outputs["state"] = outputs["state"].half()
+    _save_tensors(dump, outputs)
+    monkeypatch.setenv("PYPTO_VALIDATE_DUMP", str(dump))
+    result = run(fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache))
+    assert not result.passed and mismatch in result.error and "state" in result.error
+
+
 class TestCompileOnly:
     """``compile_only=True`` short-circuits after compile."""
 

@@ -124,6 +124,44 @@ def packed_query_lengths(tokens, requests, query_lens=None):
     return list(query_lens)
 
 
+def index_candidate_pool_fixture(lengths: torch.Tensor) -> torch.Tensor:
+    """Build a sorted Reindex input with Full's valid prefix, newest block and -1 padding."""
+    block_size, capacity = M.candidate_block_size, M.candidate_topk_blocks
+    counts = (lengths.clamp_min(0) + block_size - 1) // block_size
+    blocks = torch.arange(capacity, dtype=torch.int32, device=lengths.device)
+    pool = blocks.expand(lengths.numel(), -1).masked_fill(blocks >= counts[:, None], -1)
+    # Once the pool fills, keep the first capacity - 1 blocks and the causal tail.
+    pool[:, -1] = torch.where(counts >= capacity, counts - 1, -1)
+    return pool
+
+
+def validate_decode_candidate_pool(pool: torch.Tensor, lengths: torch.Tensor, tokens: int) -> None:
+    """Validate Full's fixed-pitch output before sparse planning trusts its prefix."""
+    if lengths.dtype != torch.int32 or lengths.shape != (tokens,) or (lengths < 0).any():
+        raise ValueError("Expected one nonnegative int32 compressed length per query")
+    size, capacity = M.candidate_block_size, M.candidate_topk_blocks
+    if pool.dtype != torch.int32 or pool.shape != (tokens, capacity):
+        raise ValueError(f"Expected int32 pool_block_ids of shape [{tokens}, {capacity}]")
+    counts = (lengths.long()[:, None] + size - 1) // size
+    valid = torch.arange(capacity, device=lengths.device) < counts
+    if ((pool >= 0) != valid).any() or (pool >= counts).any() or (pool < -1).any():
+        raise ValueError("Expected a complete in-range candidate prefix followed by -1 padding")
+    if (valid[:, 1:] & (pool[:, 1:] <= pool[:, :-1])).any():
+        raise ValueError("Candidate IDs must be strictly increasing")
+
+
+def expand_decode_index_table(
+    request_table: torch.Tensor, request_ids: torch.Tensor, capacity: int | None = None,
+) -> torch.Tensor:
+    """Expand [..., requests, pages] to one page-table row per packed decode query."""
+    table = request_table.index_select(-2, request_ids.long())
+    if capacity is None or capacity == request_ids.numel():
+        return table
+    if capacity < request_ids.numel():
+        raise ValueError("decode table capacity is smaller than the active query count")
+    return torch.nn.functional.pad(table, (0, 0, 0, capacity - request_ids.numel()), value=-1)
+
+
 def paged_slots(
     positions: torch.Tensor,
     request_ids: torch.Tensor,
@@ -236,6 +274,24 @@ def make_prefill_plan(window_indices, query_lens, starts, history_capacity, bloc
         row += n
         h += retained
     return indices, history, main, inverse
+
+
+def prefill_index_metadata(query_lens, starts, ratio, capacity):
+    """Return gathered key starts, exclusive ends and visible lengths in packed query order."""
+    import torch
+
+    ks, ke, klen = torch.zeros((3, capacity), dtype=torch.int32)
+    row = base = 0
+    for count, prefix in zip(query_lens, starts, strict=True):
+        if not count:
+            continue
+        rows = slice(row, row + count)
+        ks[rows] = base
+        klen[rows] = (torch.arange(1, count + 1, dtype=torch.int32) + prefix) // ratio
+        ke[rows] = base + klen[rows]
+        base += (prefix + count) // ratio
+        row += count
+    return ks, ke, klen
 
 
 def prefill_store_tail(slots, query_lens, window=128):

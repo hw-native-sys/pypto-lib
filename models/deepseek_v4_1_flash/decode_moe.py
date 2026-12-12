@@ -826,7 +826,10 @@ def golden_moe(tensors):
     import torch
     from mega_moe import golden_weight_views
     tensors = golden_weight_views(tensors)
-    from hc import golden_mega_mhc, golden_hc_mixes, golden_hc_collapse, golden_hc_norm, golden_hc_post
+    from hc import (
+        golden_hc_collapse, golden_hc_mixes, golden_hc_norm, golden_hc_post,
+        golden_mega_hc_collapse, golden_mega_mhc,
+    )
     from gate import golden_gate_normalized_core
     from expert_shared import golden_expert_shared
     from expert_routed import golden_expert_routed
@@ -852,8 +855,10 @@ def golden_moe(tensors):
             residual_mix[rank] = residual
         tensors["next_pre_mix"].copy_(next_pre_mix)
 
+    # Mega HC fuses the route multiply-adds before the BF16 normalization boundary.
+    collapse = golden_mega_hc_collapse if lazy_hc else golden_hc_collapse
     x_mixed = torch.stack([
-        golden_hc_collapse(x_hc[rank], pre_mix[rank]).to(torch.bfloat16)
+        collapse(x_hc[rank], pre_mix[rank]).to(torch.bfloat16)
         for rank in range(EP_SIZE)
     ])
     if not lazy_hc:

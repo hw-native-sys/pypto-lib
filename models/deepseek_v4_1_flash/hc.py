@@ -996,9 +996,36 @@ def build_decode_attention_hc_specs(specs, fixture_names, seed, *, trim_rows=Non
     return [by_name[name] for name in fixture_names]
 
 
+def _golden_mega_hc_post(previous, residual, post_mix, residual_mix):
+    """Match the two K fragments of each of the three BF16 MADs in mhc.cpp."""
+    streams = residual.double()
+    x = previous.float().unsqueeze(-2)
+    mix = residual_mix.float()
+    post = post_mix.float()
+    value = torch.zeros_like(residual, dtype=torch.float32)
+    for _ in range(3):
+        mix_part = mix.bfloat16().float()
+        post_part = post.bfloat16().float()
+        mix = mix - mix_part
+        post = post - post_part
+        # Round after the four-stream dot, then accumulate the previous sublayer.
+        value += (mix_part.transpose(-1, -2).double() @ streams).float()
+        value += post_part.unsqueeze(-1) * x
+    return value.to(residual.dtype)
+
+
+def golden_mega_hc_collapse(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+    """Round each Mega HC route FMA once, then round the RMS input to BF16."""
+    value = torch.zeros_like(x[..., 0, :], dtype=torch.float32)
+    for stream in range(M.hc_mult):
+        coefficient = pre_mix[..., stream].double().unsqueeze(-1)
+        value = (value.double() + x[..., stream, :].double() * coefficient).float()
+    return value.bfloat16()
+
+
 def golden_mega_mhc(tensors, weights):
     """Validate the incoming BF16 post and next FP32 mixes for local or stacked ranks."""
-    residual = golden_hc_post(
+    residual = _golden_mega_hc_post(
         tensors["previous"], tensors["residual"], tensors["prev_post_mix"].squeeze(-1),
         tensors["prev_residual_mix"],
     )

@@ -203,17 +203,9 @@ def _unpack_fp4(payload: torch.Tensor) -> torch.Tensor:
 
 
 def golden_index_query_fp4(value: torch.Tensor) -> torch.Tensor:
-    """Round FP32 query groups to E2M1, with midpoint ties away from zero."""
-    grouped = value.float().unflatten(-1, (-1, 32))
-    maximum = grouped.abs().amax(dim=-1, keepdim=True)
-    raw_scale = (maximum / 6.0).clamp_min(2.0**-126)
-    scale = torch.exp2(torch.ceil(torch.log2(raw_scale)))
-    normalized = grouped / scale
-    levels = FP4_VALUES[:8].to(value.device)
-    boundaries = (levels[:-1] + levels[1:]) * 0.5
-    indices = torch.bucketize(normalized.abs().contiguous(), boundaries, right=True)
-    rounded = torch.copysign(levels[indices], normalized) * scale
-    return rounded.flatten(-2)
+    """Cast BF16 RoPE results to E2M1 with the same G32 UE8M0 recipe as index K."""
+    payload, scale = quantize_mxfp4_cache(value.bfloat16(), 32, "e8m0", round_to_even=True)
+    return dequantize_mxfp4_cache(payload, scale, 32, "e8m0")
 
 
 def quantize_mxfp4_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -507,6 +499,118 @@ def unpack_quantized_cache(
         return cache[..., :width], cache[..., width:].view(torch.float8_e4m3fn)
     return cache[..., :width].view(torch.float8_e4m3fn), cache[..., width:].view(torch.float8_e8m0fnu)
 
+
+def pack_fused_index_cache(payload: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Pack complete index-cache pages as ``[page DATA | page SF]`` bytes."""
+    if payload.dtype != torch.uint8 or scale.element_size() != 1:
+        raise ValueError("Index cache payload and scale must use byte-sized storage")
+    if payload.ndim < 3 or scale.ndim != payload.ndim:
+        raise ValueError("Index cache payload and scale must have matching page dimensions")
+    if payload.shape[-2:] != (1, 64) or scale.shape[-2:] != (1, 4):
+        raise ValueError("Index cache rows must contain 64 DATA bytes and 4 SF bytes")
+    if payload.shape[:-2] != scale.shape[:-2]:
+        raise ValueError("Index cache payload and scale must have identical leading shapes")
+    page_rows = payload.shape[-3]
+    if page_rows <= 0:
+        raise ValueError("Index cache pages must contain at least one row")
+    leading = payload.shape[:-3]
+    payload_page = payload.contiguous().reshape(*leading, page_rows * 64)
+    scale_page = scale.contiguous().view(torch.uint8).reshape(*leading, page_rows * 4)
+    fused = torch.cat((payload_page, scale_page), dim=-1)
+    return fused.contiguous().reshape(*leading, page_rows, 1, 68)
+
+
+def unpack_fused_index_cache(fused: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return UINT8 DATA/SF views from complete ``[page DATA | page SF]`` pages."""
+    if fused.dtype != torch.uint8 or fused.ndim < 3 or fused.shape[-2:] != (1, 68):
+        raise ValueError("Fused index cache rows must contain 68 UINT8 bytes")
+    page_rows = fused.shape[-3]
+    if page_rows <= 0:
+        raise ValueError("Fused index cache pages must contain at least one row")
+    leading = fused.shape[:-3]
+    flat = fused.contiguous().reshape(*leading, page_rows * 68)
+    payload = flat[..., :page_rows * 64].reshape(*leading, page_rows, 1, 64)
+    scale = flat[..., page_rows * 64:].reshape(*leading, page_rows, 1, 4)
+    return payload, scale
+
+
+def fused_index_cache_compare(payload_compare, scale_compare):
+    """Compare fused index-cache DATA and SF with their independent gates."""
+
+    def compare(actual, expected, **kwargs):
+        actual_payload, actual_scale = unpack_fused_index_cache(actual)
+        expected_payload, expected_scale = unpack_fused_index_cache(expected)
+        payload_ok, payload_detail = payload_compare(actual_payload, expected_payload, **kwargs)
+        actual_scale_bf16 = actual_scale.to(torch.bfloat16)
+        expected_scale_bf16 = expected_scale.to(torch.bfloat16)
+        scale_ok, scale_detail = scale_compare(actual_scale_bf16, expected_scale_bf16, **kwargs)
+        return payload_ok and scale_ok, "\n".join(filter(None, (payload_detail, scale_detail)))
+
+    return compare
+
+
+def mapped_fp4_cache_compare(
+    mapping_name: str,
+    *,
+    mapping_shape: tuple[int, ...],
+    block_size: int,
+    pool_name: str,
+    leading_rank_axis: bool = False,
+    max_error_ratio: float = 0.005,
+    allow_signed_zero: bool = False,
+):
+    """Bound sparse E2M1 changes after floating-point model computation.
+
+    The existing mapped comparator keeps every unwritten byte exact and bounds
+    differing written bytes by the declared ratio. A second, unconditional gate
+    rejects sign changes or a jump over more than one magnitude level in either
+    nibble. Callers can opt into treating both encodings of zero as equal for
+    the sign check. This is an end-to-end numerical policy,
+    not an exact quantizer test or a proof of a floating-point error bound.
+    """
+    from golden import mapped_pool_ratio_allclose
+
+    mapped = mapped_pool_ratio_allclose(
+        mapping_name, mapping_shape=mapping_shape, block_size=block_size,
+        leading_rank_axis=leading_rank_axis, pool_name=pool_name,
+        atol=0.0, rtol=0.0, max_error_ratio=max_error_ratio,
+    )
+
+    def compare(actual, expected, **kwargs):
+        if actual.dtype != torch.uint8 or expected.dtype != torch.uint8:
+            return False, f"{pool_name}: packed E2M1 payload must have UINT8 storage"
+        ok, detail = mapped(actual, expected, **kwargs)
+        if not ok:
+            return False, detail
+        a = actual.detach().cpu().to(torch.int16)
+        e = expected.detach().cpu().to(torch.int16)
+        sign_bits = torch.bitwise_and(torch.bitwise_xor(a, e), 0x88)
+        sign_changed = sign_bits != 0
+        if bool(sign_changed.any()):
+            changes = sign_bits[sign_changed]
+            if allow_signed_zero:
+                magnitude = a[sign_changed] | e[sign_changed]
+                low_changed = ((changes & 0x08) != 0) & ((magnitude & 0x07) != 0)
+                high_changed = ((changes & 0x80) != 0) & ((magnitude & 0x70) != 0)
+                changes = low_changed | high_changed
+            count = int(torch.count_nonzero(changes))
+            if count:
+                positions = sign_changed.nonzero()[changes != 0][:4]
+                examples = []
+                for position in positions.tolist():
+                    coordinate = tuple(position)
+                    actual_byte = int(a[coordinate])
+                    expected_byte = int(e[coordinate])
+                    examples.append(f"{coordinate} actual=0x{actual_byte:02x} golden=0x{expected_byte:02x}")
+                return False, f"{pool_name}: E2M1 sign changed in {count} byte(s): " + "; ".join(examples)
+        low_distance = ((a & 7) - (e & 7)).abs()
+        high_distance = (((a >> 4) & 7) - ((e >> 4) & 7)).abs()
+        invalid = (low_distance > 1) | (high_distance > 1)
+        if bool(invalid.any()):
+            return False, f"{pool_name}: E2M1 magnitude skips a level in {int(invalid.sum())} byte(s)"
+        return True, ""
+
+    return compare
 
 def _copy_cache_rows(destination: torch.Tensor, source: torch.Tensor, rows: torch.Tensor) -> None:
     destination_rows = destination.flatten(0, 1).view(torch.uint8)
