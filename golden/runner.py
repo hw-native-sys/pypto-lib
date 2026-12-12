@@ -59,6 +59,14 @@ def _save_tensors(dest_dir: Path, tensors: dict[str, torch.Tensor]) -> None:
         torch.save(tensor, dest_dir / f"{name}.pt")
 
 
+# Off-card precision workflow (local tooling, not part of the upstream contract).
+#   PYPTO_DUMP_ACTUALS=<dir>   a replay writes its outputs there and skips validation
+#   PYPTO_VALIDATE_DUMP=<dir>  compares such a dump against golden_data/out with the
+#                              entry's real comparators, without compile or dispatch
+_DUMP_ACTUALS_ENV = "PYPTO_DUMP_ACTUALS"
+_VALIDATE_DUMP_ENV = "PYPTO_VALIDATE_DUMP"
+
+
 def _load_tensors(src_dir: Path, subdir: str, names: list[str]) -> dict[str, torch.Tensor]:
     """Load ``src_dir/subdir/{name}.pt`` for each name."""
     return {n: torch.load(src_dir / subdir / f"{n}.pt", weights_only=True) for n in names}
@@ -1265,6 +1273,7 @@ def _run_l3_resident(
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     readback_outputs: bool = False,
+    dump_dir: str | None = None,
 ) -> Any:
     """Dispatch an L3 program keeping resident weights device-resident.
 
@@ -1451,7 +1460,9 @@ def _run_l3_resident(
 
     def _readback_and_validate(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
         _readback_resident_outputs(rt, resident_specs, resident_handles, tensors)
-        if golden_outputs is not None:
+        if dump_dir is not None:
+            _dump_outputs(dump_dir, tensor_specs, tensors)
+        elif golden_outputs is not None:
             _validate(
                 tensor_specs, tensors, golden_outputs, rtol, atol, compare_fn, scalar_specs_eff,
             )
@@ -1496,7 +1507,7 @@ def _run_l3_resident(
             dispatch_index += 1
 
         _run_one()
-        if golden_outputs is not None:
+        if golden_outputs is not None or dump_dir is not None:
             _readback_and_validate(rt, resident_handles)
         for _ in range(warmup - 1):
             _run_one()
@@ -1576,6 +1587,45 @@ def _reload_from_dir(work_dir: Path, cfg: Any) -> Any:
     )
 
 
+def _build_chip_binaries_off_card(work_dir: Path, platform: str) -> None:
+    """Run the dispatch-time kernel build now, off the card.
+
+    The on-card dispatch compiles every kernel and orchestration whose binary is
+    not already cached, i.e. while it holds the card. This is that same
+    device-free build step, run ahead of time: it leaves the per-chip caches the
+    dispatch then hits, so the card is only used to execute.
+    """
+    from pypto.runtime.device_runner import _compile_and_assemble
+    from pypto.runtime.kernel_compiler import KernelCompiler
+
+    next_levels = work_dir / "next_levels"
+    chips = [
+        chip for chip in (work_dir, *sorted(next_levels.glob("*")))
+        if (chip / "kernel_config.py").is_file()
+    ]
+    if not chips:
+        raise RuntimeError(f"no chip build directory with kernel_config.py under {work_dir}")
+
+    # ``compile_incore`` errors do not name the kernel source, and the parallel
+    # build only surfaces its first failed future. Attach the source here so an
+    # off-card build failure is actionable without another on-card attempt.
+    untagged = KernelCompiler.compile_incore
+
+    def compile_incore_named(self, source_path, *args, **kwargs):
+        try:
+            return untagged(self, source_path, *args, **kwargs)
+        except Exception as error:
+            raise RuntimeError(f"kernel build failed for {source_path}: {error}") from error
+
+    KernelCompiler.compile_incore = compile_incore_named
+    try:
+        for chip in chips:
+            with _Stage(f"build kernels [{chip.name}]"):
+                _compile_and_assemble(chip, platform)
+    finally:
+        KernelCompiler.compile_incore = untagged
+
+
 def _compute_golden(
     specs: list[TensorSpec | ScalarSpec],
     tensor_specs: list[TensorSpec],
@@ -1616,6 +1666,95 @@ def _compute_golden(
         if save_data:
             _save_tensors(work_dir / "data" / "out", golden_outputs)
         return golden_outputs
+
+
+def _dump_outputs(
+    dump_dir: str,
+    tensor_specs: list[TensorSpec],
+    tensors: dict[str, torch.Tensor],
+) -> Path:
+    """Persist a replay's outputs so precision can be judged off the card."""
+    dest = Path(dump_dir)
+    _save_tensors(
+        dest,
+        {spec.name: tensors[spec.name] for spec in tensor_specs if spec.is_output},
+    )
+    return dest
+
+
+def _validate_dump_only(
+    dump_dir: str,
+    data_dir: Path | None,
+    tensor_specs: list[TensorSpec],
+    scalar_specs: list[ScalarSpec],
+    rtol: float,
+    atol: float,
+    compare_fn: dict[str, Callable],
+    start: float,
+) -> RunResult:
+    """Compare an off-card dump of a replay against ``golden_data/out``.
+
+    The on-card replay only runs kernels (``PYPTO_DUMP_ACTUALS``); this half
+    loads those tensors here and applies the entry's own comparators to them,
+    so no compile, dispatch or comparison work happens inside the device task.
+    """
+    if data_dir is None:
+        return RunResult(passed=False, error=f"{_VALIDATE_DUMP_ENV} requires golden_data")
+    # Directions come from the snapshot layout, not from a compiled artifact: the
+    # ``out/`` files are the outputs, and ``in/`` holds the tensors (and 0-dim
+    # scalars) the comparators may need. Nothing here is stamped by a compile.
+    out_dir = data_dir / "out"
+    in_dir = data_dir / "in"
+    out_names = sorted(p.stem for p in out_dir.glob("*.pt"))
+    if not out_names:
+        return RunResult(passed=False, error=f"validate dump: {out_dir} has no outputs")
+    dump_root = Path(dump_dir)
+    dumped_names = sorted(p.stem for p in dump_root.glob("*.pt"))
+    missing = [n for n in out_names if n not in dumped_names]
+    if missing:
+        return RunResult(passed=False, error=f"validate dump: {dump_dir} is missing {missing}")
+    extra = [n for n in dumped_names if n not in out_names]
+    if extra:
+        return RunResult(passed=False, error=f"validate dump: missing golden outputs for {extra}")
+    scalar_names = {spec.name for spec in scalar_specs}
+    try:
+        actuals = _load_tensors(dump_root, "", out_names)
+        golden = _load_tensors(data_dir, "out", out_names)
+        scalar_specs_eff = _effective_scalar_specs(scalar_specs, data_dir)
+        input_names = sorted(
+            p.stem for p in in_dir.glob("*.pt")
+            if p.stem not in scalar_names and p.stem not in set(out_names)
+        )
+        inputs = _load_tensors(data_dir, "in", input_names)
+    except (ValueError, FileNotFoundError) as e:
+        return RunResult(passed=False, error=f"validate dump: {e}")
+    for name in out_names:
+        if actuals[name].dtype != golden[name].dtype:
+            return RunResult(
+                passed=False,
+                error=f"validate dump: {name!r} dtype {actuals[name].dtype} != golden {golden[name].dtype}",
+            )
+        if tuple(actuals[name].shape) != tuple(golden[name].shape):
+            return RunResult(
+                passed=False,
+                error=(
+                    f"validate dump: {name!r} shape {tuple(actuals[name].shape)} != "
+                    f"golden {tuple(golden[name].shape)}"
+                ),
+            )
+    inputs.update({name: spec.value for name, spec in scalar_specs_eff.items()})
+    try:
+        with _Stage("validate dump"):
+            validate_golden(
+                actuals, golden, rtol=rtol, atol=atol, compare_fn=compare_fn, inputs=inputs,
+            )
+    except AssertionError as e:
+        total = time.time() - start
+        print(f"[RUN] FAIL ({total:.2f}s, validate dump: no compile, no dispatch)", flush=True)
+        return RunResult(passed=False, error=str(e), execution_time=total)
+    total = time.time() - start
+    print(f"[RUN] PASS ({total:.2f}s, validate dump: no compile, no dispatch)", flush=True)
+    return RunResult(passed=True, execution_time=total)
 
 
 def _validate(
@@ -1694,6 +1833,7 @@ def _run_pipeline(
     atol: float,
     compare_fn: dict[str, Callable] | None,
     compile_only: bool,
+    prepare_only: bool,
     runtime_dir: str | None,
     save_data: bool,
     a5_default_runtime: str | None,
@@ -1721,10 +1861,26 @@ def _run_pipeline(
 
     if compile_only and runtime_dir is not None:
         return RunResult(passed=False, error="runtime_dir is incompatible with compile_only")
+    if prepare_only and compile_only:
+        return RunResult(passed=False, error="prepare_only is incompatible with compile_only")
+    if prepare_only and runtime_dir is not None:
+        return RunResult(passed=False, error="prepare_only is incompatible with runtime_dir")
 
     data_dir = Path(golden_data) if golden_data is not None else None
+    # The on-device replay loads what this run persists, so a prepare-only run always snapshots.
+    if prepare_only:
+        save_data = True
     tensor_specs = [s for s in specs if isinstance(s, TensorSpec)]
     scalar_specs = [s for s in specs if isinstance(s, ScalarSpec)]
+    dump_actuals = os.environ.get(_DUMP_ACTUALS_ENV) or None
+    validate_dump = os.environ.get(_VALIDATE_DUMP_ENV) or None
+    if prepare_only and (dump_actuals or validate_dump):
+        return RunResult(passed=False, error="prepare_only cannot dump or validate device outputs")
+    if dump_actuals is not None and validate_dump is not None:
+        return RunResult(
+            passed=False,
+            error=f"{_DUMP_ACTUALS_ENV} and {_VALIDATE_DUMP_ENV} are mutually exclusive",
+        )
 
     start = time.time()
     work_dir: Path | None = None
@@ -1746,6 +1902,12 @@ def _run_pipeline(
             compile_state = prologue(scalar_specs, data_dir)
     except ValueError as e:
         return _fail(str(e))
+
+    if validate_dump is not None:
+        return _validate_dump_only(
+            validate_dump, data_dir, tensor_specs, scalar_specs,
+            rtol, atol, compare_fn, start,
+        )
 
     compiled: Any
     if runtime_dir is not None:
@@ -1780,7 +1942,11 @@ def _run_pipeline(
         print(f"[RUN] PASS ({total:.2f}s)", flush=True)
         return RunResult(passed=True, execution_time=total, work_dir=work_dir)
 
-    device_dispatch = prepare_device_dispatch(compiled, cfg) if prepare_device_dispatch is not None else None
+    device_dispatch = (
+        prepare_device_dispatch(compiled, cfg)
+        if prepare_device_dispatch is not None and not prepare_only
+        else None
+    )
 
     # A data_dir saved by a program with no golden_fn holds in/ but no out/.
     # Replaying it reuses the inputs; there is simply nothing to validate.
@@ -1802,11 +1968,33 @@ def _run_pipeline(
         return _fail(str(e))
 
     golden_outputs: dict[str, torch.Tensor] | None = None
-    if not inputs_only_replay and (golden_fn is not None or golden_data is not None):
+    if dump_actuals is None and not inputs_only_replay and (golden_fn is not None or golden_data is not None):
         golden_outputs = _compute_golden(
             specs, tensor_specs, scalar_specs_eff, tensors,
             work_dir, data_dir, golden_fn, save_data,
         )
+
+    if prepare_only:
+        if data_dir is not None:
+            # Repack the effective replay inputs, including cached scalars. The source
+            # can be a temporary ABI conversion that disappears when the CLI exits.
+            inputs = {s.name: tensors[s.name] for s in tensor_specs if s.is_input}
+            inputs.update({name: spec.value for name, spec in scalar_specs_eff.items()})
+            _save_tensors(work_dir / "data" / "in", inputs)
+            if golden_outputs is not None:
+                _save_tensors(work_dir / "data" / "out", golden_outputs)
+        # Off-card preparation ends with the kernel build the dispatch would
+        # otherwise run on the card. Nothing below may touch a device; the
+        # printed work_dir is what the short on-card replay passes as runtime_dir.
+        _build_chip_binaries_off_card(work_dir, cfg.platform)
+        total = time.time() - start
+        print(f"[RUN] work_dir: {work_dir}", flush=True)
+        print(
+            f"[RUN] PASS ({total:.2f}s, prepare only: compile, kernels, inputs and golden "
+            "saved; no device dispatch)",
+            flush=True,
+        )
+        return RunResult(passed=True, execution_time=total, work_dir=work_dir)
 
     benchmark_enabled = device_dispatch is None and _bench_enabled()
     stepped = sorted(n for n, s in scalar_specs_eff.items() if s.has_benchmark_step)
@@ -1818,9 +2006,13 @@ def _run_pipeline(
         )
         benchmark_enabled = False
 
+    dumped: Path | None = None
+
     def _pass(bench: Any) -> RunResult:
         total = time.time() - start
-        if inputs_only_replay:
+        if dumped is not None:
+            skip_note = f", validation deferred: actuals dumped to {dumped}"
+        elif inputs_only_replay:
             skip_note = ", validation skipped: golden_data has no out/"
         elif golden_outputs is None:
             skip_note = ", validation skipped: no golden_fn or golden_data"
@@ -1850,17 +2042,21 @@ def _run_pipeline(
                     window_memory_source=window_memory_source,
                     persistent=persistent,
                     reset_persistent_windows=reset_persistent_windows,
-                    readback_outputs=return_tensors,
+                    readback_outputs=return_tensors or dump_actuals is not None,
+                    dump_dir=dump_actuals,
                 )
             except (AssertionError, ValueError) as e:
                 return _fail(str(e))
+        if dump_actuals is not None:
+            dumped = Path(dump_actuals)
+            print(f"[RUN] dump actuals -> {dumped}", flush=True)
         return _pass(bench)
 
     with _Stage("runtime"):
         if device_dispatch is not None:
             device_dispatch(
                 compiled, specs, tensors, scalar_specs_eff, cfg,
-                readback_outputs=golden_outputs is not None or return_tensors, window_sources=window_sources,
+                readback_outputs=golden_outputs is not None or return_tensors or dump_actuals is not None, window_sources=window_sources,
                 window_memory_source=window_memory_source,
                 persistent=persistent, reset_persistent_windows=reset_persistent_windows,
             )
@@ -1869,7 +2065,11 @@ def _run_pipeline(
 
     # Validate the dedicated correctness dispatch before benchmark launches
     # mutate output or inout tensors in place.
-    if golden_outputs is not None:
+    if dump_actuals is not None:
+        dumped = _dump_outputs(dump_actuals, tensor_specs, tensors)
+        print(f"[RUN] dump actuals -> {dumped}", flush=True)
+
+    if golden_outputs is not None and dumped is None:
         try:
             _validate(
                 tensor_specs, tensors, golden_outputs,
@@ -2006,6 +2206,7 @@ def run(
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
+    prepare_only: bool = False,
 ) -> RunResult:
     """Compile *fn*, run it on device, and validate against golden.
 
@@ -2048,6 +2249,16 @@ def run(
         compare_fn: Per-output-name overrides for ``torch.allclose``; see
             :func:`golden.validation.validate_golden`.
         compile_only: Stop after code generation; skip execute and validate.
+        prepare_only: Off-card preparation for a later short on-card replay.
+            Compiles, builds every kernel binary, generates inputs and computes
+            golden as usual, but never dispatches to a device. The kernel build
+            is the same device-free step the dispatch would otherwise run on the
+            card. Inputs and golden are always persisted to
+            ``{work_dir}/data/in`` and ``{work_dir}/data/out`` (as *save_data*),
+            ``[RUN] work_dir: <dir>`` is printed, and the returned
+            :attr:`RunResult.work_dir` is what to pass as *runtime_dir* with
+            ``golden_data="{work_dir}/data"``. Incompatible with
+            *compile_only* and *runtime_dir*.
         runtime_dir: Pre-compiled ``build_output/`` directory to reuse. Skips
             compile and invalidates cached ``.so``/``.bin`` so cpp edits
             rebuild; the compile-side config is ignored and *compile_only* is
@@ -2087,7 +2298,9 @@ def run(
         from ci_device import prepare_dispatch
 
         preparation = prepare_dispatch(int(count))
-    with _log_level_scope(config), preparation as prepare_device_dispatch:
+    # A prepare-only run must not enter a device-provisioning context (CI device
+    # pools included): it ends before the dispatch that context exists for.
+    with _log_level_scope(config), (nullcontext() if prepare_only else preparation) as prepare_device_dispatch:
         return _run_pipeline(
             specs,
             compile_step=compile_step,
@@ -2100,6 +2313,7 @@ def run(
             atol=atol,
             compare_fn=compare_fn,
             compile_only=compile_only,
+            prepare_only=prepare_only,
             runtime_dir=runtime_dir,
             save_data=save_data,
             a5_default_runtime=a5_default_runtime,

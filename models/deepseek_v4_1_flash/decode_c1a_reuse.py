@@ -237,6 +237,8 @@ if __name__ == "__main__":
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
     parser.add_argument("--runtime-dir", type=str, default=None)
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="off-card step: compile and save inputs/golden, never dispatch to a device")
     parser.add_argument("--dump-passes", action="store_true", default=False)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
     args = parser.parse_args()
@@ -277,6 +279,7 @@ if __name__ == "__main__":
         save_data=args.save_data,
         golden_data=replay_path,
         runtime_dir=args.runtime_dir,
+        prepare_only=args.prepare_only,
         config=dict(
             backend_type=args.backend_type,
             execution_mode=args.execution_mode,
@@ -297,7 +300,6 @@ if __name__ == "__main__":
                 torch.equal(actual, expected), "Compressed cache bytes changed",
             ),
             "index_cache": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
-            "index_cache_scale": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
         },
     )
     if replay_dir is not None:

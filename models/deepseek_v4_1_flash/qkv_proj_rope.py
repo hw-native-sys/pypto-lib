@@ -924,7 +924,7 @@ def q_proj(
         qa_m_tile, qa_n_tile, qa_k_tile, qa_max_workers, qb_m_tile,
     )
     q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
-    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers)
+    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, tokens, LOCAL_H * HEAD_DIM, 0, qb_m_tile, qb_n_tile, qb_k_tile, qb_max_workers, False)
     return qb_payload, qb_scales
 
 
@@ -942,7 +942,7 @@ def decode_qkv_proj(
         DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32, DECODE_Q_M_TILE,
     )
     q_norm_quant(projected, q_norm_weight, query_latent, qb_payload, qb_scales, tokens)
-    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, tokens, LOCAL_H * HEAD_DIM, 0, DECODE_Q_M_TILE, 256, 128, 32)
+    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, tokens, LOCAL_H * HEAD_DIM, 0, DECODE_Q_M_TILE, 256, 128, 32, False)
     kv_proj(payload, scales, wkv, wkv_scale, kv_projection, tokens,
             m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
     return qb_payload, qb_scales
@@ -1377,6 +1377,7 @@ def qb_proj(
     N_TILE: pl.constexpr,
     K_TILE: pl.constexpr,
     max_workers: pl.constexpr,
+    scale_grouped: pl.constexpr,
 ):
     """Project unrotated Q with the same MX pipeline for full and partial row tiles."""
     n_tiles = width // N_TILE
@@ -1384,12 +1385,12 @@ def qb_proj(
     if n_tiles % 4 == 0 and n_tiles >= 4 * max_workers:
         output = _qb_prefill_projection(
             payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
-            M_TILE, N_TILE, K_TILE, max_workers, 4,
+            M_TILE, N_TILE, K_TILE, max_workers, 4, scale_grouped,
         )
     else:
         output = _qb_prefill_projection(
             payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
-            M_TILE, N_TILE, K_TILE, max_workers, 1,
+            M_TILE, N_TILE, K_TILE, max_workers, 1, scale_grouped,
         )
     return output
 
@@ -1401,11 +1402,17 @@ def _qb_prefill_projection(
     width: pl.Scalar[pl.INDEX], row_start: pl.Scalar[pl.INDEX],
     M_TILE: pl.constexpr, N_TILE: pl.constexpr, K_TILE: pl.constexpr,
     max_workers: pl.constexpr, panels_per_wave: pl.constexpr,
+    scale_grouped: pl.constexpr,
 ):
     """Divide the M/N grid into contiguous groups of panels, reusing A across each row."""
     weight: pl.Tensor[[Q_LORA, packed_weight.shape[1]], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
-    scale_rows = pl.tensor.dim(activation_scale, 1) // 40
-    scale_matrix = pl.reshape(activation_scale, [scale_rows, 40])
+    if scale_grouped:
+        scale_matrix = pl.tensor.view(
+            activation_scale, [pl.tensor.dim(activation_scale, 0), 40], layout=pl.ND,
+        )
+    else:
+        scale_rows = pl.tensor.dim(activation_scale, 1) // 40
+        scale_matrix = pl.reshape(activation_scale, [scale_rows, 40])
     bands = weight_scale.shape[1] // 16
     b_packed = pl.tensor.view(weight_scale, [bands, 16 * 40], layout=pl.ND)
     waves_per_row = width // N_TILE // panels_per_wave
@@ -2096,6 +2103,12 @@ def prepare_decode_qkv_specs(specs, args, param_names, golden_fn, *, indexed=Fal
                     f"Replay bundle lacks required tensor {name!r}. Regenerate it with --save-data at this revision."
                 )
             value = torch.load(path, mmap=True, weights_only=True)
+            if name == "index_block_table" and (value.ndim != 2 or value.shape[0] != args.tokens):
+                raise ValueError("Decode replay needs one index_block_table row per query. Regenerate the saved inputs.")
+            if name == "pool_block_ids" and (
+                value.dtype != torch.int32 or value.shape != (args.tokens, M.candidate_topk_blocks)
+            ):
+                raise ValueError("Decode replay requires a fixed-width int32 candidate pool. Regenerate the saved inputs.")
             specs.append(TensorSpec(name, list(value.shape), value.dtype))
     elif not args.compile_only:
         reference_weights = {

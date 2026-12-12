@@ -130,7 +130,7 @@ def prefill_c1a_reuse(
         with pl.scope():
             indices = pl.slice(merged_work, [active, 640], [0, 0])
             if load_main:
-                _merged = merge_prefill_indices(indices, active_window_indices, active_compressed_indices, main_map, main_offset, active)
+                _merged = merge_prefill_indices(indices, active_window_indices, active_compressed_indices, main_offset, active)
             output_view = output[0:active, :]
             _output, _output_ready = prefill_attention_projection(
                     q, indices, kv_work, attn_sink, active_rope_cos, active_rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -419,7 +419,7 @@ def prefill_c1a_reuse_cp(
             )
             indices = pl.slice(merged_work, [active, 640], [start, 0])
             if load_main:
-                _merged = merge_prefill_indices(indices, chunk_window_indices, chunk_compressed_indices, main_map, main_offset, active)
+                _merged = merge_prefill_indices(indices, chunk_window_indices, chunk_compressed_indices, main_offset, active)
             output_view = output[start:start + active, :]
             _chunk_output, projection_done = prefill_attention_projection(
                     q, indices, kv_work, attn_sink, chunk_rope_cos, chunk_rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -653,6 +653,9 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--save-data", action="store_true")
+    parser.add_argument("--runtime-dir", help="pre-compiled build_output directory to replay without recompiling")
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="off-card step: compile and save inputs/golden, never dispatch to a device")
     parser.add_argument("--golden-data", help="replay a compatible data directory containing in/ and out/")
     parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
     parser.add_argument("--enable-dep-gen", action="store_true")
@@ -673,6 +676,8 @@ if __name__ == "__main__":
         specs=build_c1a_specs(args, entry, mode="reuse"),
         golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, functools.partial(golden_c1a_prefill, mode="reuse")),
         compile_only=args.compile_only,
+        prepare_only=args.prepare_only,
+        runtime_dir=args.runtime_dir,
         save_data=args.save_data,
         golden_data=args.golden_data,
         config=dict(
