@@ -94,6 +94,21 @@ class AdapterValidation(TestCase):
                             validate_config(config, capture=capture)
                         setattr(config.scheduler_config, field, original)
 
+    def test_capture_overlap_requires_boolean_async_capture(self):
+        versions = {"vllm": "0.20.2", "vllm-ascend": "0.20.2rc1"}
+        with patch("qwen_model.importlib.metadata.version", side_effect=versions.__getitem__):
+            for capture, scheduling, value in product((False, True), (False, True), (False, True, "true", 1, None)):
+                with self.subTest(capture=capture, scheduling=scheduling, value=value):
+                    kernel = {"runtime": "tmr", "cache": "prepared-cache", "capture_overlap": value}
+                    if scheduling:
+                        kernel[f"experimental_async_{'capture' if capture else 'eager'}"] = True
+                    config = self._config(capture=capture, async_scheduling=scheduling, kernel=kernel)
+                    if type(value) is bool and (not value or (capture and scheduling)):
+                        validate_config(config, capture=capture)
+                    else:
+                        with self.assertRaises(ValueError):
+                            validate_config(config, capture=capture)
+
     def test_active_batch_admission(self):
         for capture in (False, True):
             for scheduling in (False, True):
@@ -250,7 +265,7 @@ class AdapterValidation(TestCase):
 
 class RequestValidation(TestCase):
     def _llm(self, *, fault=None, cleanup_fault=None, chunk=1):
-        from smoke import EXPECTED, PROMPT
+        from smoke import CASES, OUTPUT_LENGTH
 
         class Engine:
             def __init__(self):
@@ -268,24 +283,28 @@ class RequestValidation(TestCase):
             def add_request(self, request_id, prompt, sampling):
                 if fault == "admission":
                     raise RuntimeError("admission failed")
-                if prompt != {"prompt_token_ids": PROMPT}:
+                if prompt != {"prompt_token_ids": CASES[len(self.ids) % 2][0]}:
                     raise AssertionError("unexpected prompt")
                 self.ids.append(request_id)
 
             def has_unfinished_requests(self):
-                return self.offset < len(EXPECTED)
+                return self.offset < OUTPUT_LENGTH
 
             def step(self):
                 if fault == "step":
                     raise RuntimeError("step failed")
-                end = min(self.offset + chunk, len(EXPECTED))
-                finished = end == len(EXPECTED)
+                end = min(self.offset + chunk, OUTPUT_LENGTH)
+                finished = end == OUTPUT_LENGTH
                 outputs = [SimpleNamespace(
-                    request_id=request_id, prompt_token_ids=PROMPT, finished=finished,
+                    request_id=request_id, prompt_token_ids=CASES[i % 2][0], finished=finished,
                     outputs=[SimpleNamespace(
-                        index=0, token_ids=EXPECTED[self.offset:end], finish_reason="length" if finished else None,
+                        index=0, token_ids=CASES[i % 2][1][self.offset:end],
+                        finish_reason="length" if finished else None,
                     )],
-                ) for request_id in reversed(self.ids)]
+                ) for i, request_id in enumerate(self.ids)]
+                outputs.reverse()
+                if fault == "swap":
+                    outputs[0].outputs, outputs[1].outputs = outputs[1].outputs, outputs[0].outputs
                 self.offset = end
                 if fault == "missing":
                     return outputs[:-1]
@@ -300,7 +319,7 @@ class RequestValidation(TestCase):
                 if fault == "token":
                     outputs[0].outputs[0].token_ids = [0]
                 if fault == "cumulative":
-                    outputs[0].outputs[0].token_ids = EXPECTED[:end]
+                    outputs[0].outputs[0].token_ids = CASES[1][1][:end]
                 if fault == "premature":
                     outputs[0].finished = True
                     outputs[0].outputs[0].finish_reason = "length"
@@ -328,7 +347,7 @@ class RequestValidation(TestCase):
                 engine.teardown.append("abort")
                 if cleanup_fault == "abort":
                     raise RuntimeError("abort failed")
-                engine.offset = len(EXPECTED)
+                engine.offset = OUTPUT_LENGTH
                 return
             engine.ids = []
             engine.offset = 0
@@ -340,7 +359,7 @@ class RequestValidation(TestCase):
                 if cleanup_fault == "close":
                     raise RuntimeError("close failed")
                 return [{"graph_reset": True, "pypto_reentered": True, "torch_usable": cleanup_fault != "receipt"}]
-            steps = (len(EXPECTED) - 1) * engine.rounds
+            steps = (OUTPUT_LENGTH - 1) * engine.rounds
             return [{
                 "device_id": 3, "failed": False, "steps": steps, "audited_steps": steps,
                 "native_prefills": BATCH * engine.rounds,
@@ -351,17 +370,23 @@ class RequestValidation(TestCase):
         return SimpleNamespace(llm_engine=engine, sleep=sleep, wake_up=lambda **kwargs: None, collective_rpc=rpc)
 
     def test_delta_stream_accepts_reordered_rows_and_multi_token_chunks(self):
-        from smoke import EXPECTED, collect_cohort
+        from smoke import CASES, OUTPUT_LENGTH, collect_cohort
 
-        for chunk in (1, 3, len(EXPECTED)):
+        for chunk in (1, 3, OUTPUT_LENGTH):
             with self.subTest(chunk=chunk):
                 rows = collect_cohort(self._llm(chunk=chunk), object(), batch=BATCH, cohort=0)
                 self.assertEqual(len(rows), BATCH)
                 self.assertEqual(len({row["request_id"] for row in rows}), BATCH)
-                for row in rows:
-                    self.assertEqual(row["tokens"], EXPECTED)
+                for i, row in enumerate(rows):
+                    self.assertEqual(row["tokens"], CASES[i % 2][1])
                     self.assertEqual(row["finish_reason"], "length")
                     self.assertTrue(row["finished"])
+
+    def test_delta_stream_rejects_swapped_token_chains(self):
+        from smoke import OUTPUT_LENGTH, collect_cohort
+
+        with self.assertRaisesRegex(RuntimeError, "incorrect Kernel token stream"):
+            collect_cohort(self._llm(fault="swap", chunk=OUTPUT_LENGTH), object(), batch=BATCH, cohort=0)
 
     def test_delta_stream_rejects_invalid_request_outputs(self):
         from smoke import collect_cohort
@@ -372,7 +397,7 @@ class RequestValidation(TestCase):
                 collect_cohort(self._llm(fault=fault), object(), batch=BATCH, cohort=0)
 
     def test_cohorts_preserve_existing_audits_and_checked_shutdown(self):
-        from smoke import EXPECTED, run_requests
+        from smoke import CASES, run_requests
 
         for capture in (False, True):
             for cohorts in (1, 2):
@@ -381,7 +406,8 @@ class RequestValidation(TestCase):
                     result = run_requests(
                         llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=capture, cohorts=cohorts,
                     )
-                    self.assertEqual(result["cohort_tokens"], [[EXPECTED] * BATCH] * cohorts)
+                    expected = [CASES[i % 2][1] for i in range(BATCH)]
+                    self.assertEqual(result["cohort_tokens"], [expected] * cohorts)
                     self.assertEqual(len(result["request_streams"]), cohorts)
                     self.assertEqual(result["engine_exit_code"], 0)
                     self.assertEqual(llm.llm_engine.teardown, ["close_idle", "shutdown"])

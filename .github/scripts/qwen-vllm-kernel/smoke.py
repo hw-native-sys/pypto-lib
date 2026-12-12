@@ -15,25 +15,32 @@ import os
 from importlib.metadata import version
 from pathlib import Path
 
-PROMPT = [785, 6722, 315, 9625, 374]
-EXPECTED = [12095, 13, 3555, 374, 279, 6722, 315, 279]
+# Equal-length France/Germany prompts keep B16 intact while exposing row swaps.
+CASES = (
+    ([785, 6722, 315, 9625, 374], [12095, 13, 3555, 374, 279, 6722, 315, 279]),
+    ([785, 6722, 315, 9856, 374], [19846, 13, 576, 6722, 315, 9625, 374, 12095]),
+)
+OUTPUT_LENGTH = len(CASES[0][1])
 
 
 def collect_cohort(llm, sampling, *, batch, cohort):
     """Check each DELTA stream independently of Engine output order."""
     engine = llm.llm_engine
     rows = {}
+    cases = {}
     llm.sleep(level=0, mode="keep")
     # LLM.enqueue forces FINAL_ONLY; the Engine boundary preserves DELTA.
     for index in range(batch):
         request_id = f"qwen-{cohort}-{index}"
         rows[request_id] = {"request_id": request_id, "tokens": [], "finished": False, "finish_reason": None}
-        engine.add_request(request_id, {"prompt_token_ids": PROMPT}, sampling)
+        cases[request_id] = CASES[index % len(CASES)]
+        engine.add_request(request_id, {"prompt_token_ids": cases[request_id][0].copy()}, sampling)
     llm.wake_up(tags=["scheduling"])
     while engine.has_unfinished_requests():
         for result in engine.step():
-            if result.request_id not in rows or result.prompt_token_ids != PROMPT:
+            if result.request_id not in rows or result.prompt_token_ids != cases[result.request_id][0]:
                 raise RuntimeError("unexpected request or prompt in Kernel output")
+            expected = cases[result.request_id][1]
             row = rows[result.request_id]
             if row["finished"] or len(result.outputs) != 1 or result.outputs[0].index != 0:
                 raise RuntimeError("duplicate terminal output or unexpected Kernel candidates")
@@ -41,11 +48,11 @@ def collect_cohort(llm, sampling, *, batch, cohort):
             if not result.finished and output.finish_reason is not None:
                 raise RuntimeError(f"nonterminal Kernel output has a finish reason: {result.request_id}")
             row["tokens"].extend(output.token_ids)
-            if len(row["tokens"]) > len(EXPECTED) or row["tokens"] != EXPECTED[:len(row["tokens"])]:
+            if row["tokens"] != expected[:len(row["tokens"])]:
                 raise RuntimeError(f"incorrect Kernel token stream: {result.request_id}")
             row["finished"] = result.finished
             row["finish_reason"] = output.finish_reason
-            if result.finished and (output.finish_reason != "length" or row["tokens"] != EXPECTED):
+            if result.finished and (output.finish_reason != "length" or row["tokens"] != expected):
                 raise RuntimeError(f"incomplete Kernel request: {result.request_id}")
     if any(not row["finished"] for row in rows.values()):
         raise RuntimeError("Kernel Engine stopped before every request completed")
@@ -68,7 +75,7 @@ def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts):
                 raise RuntimeError(f"worker did not use the allocated physical device: {stats}")
             if stats["native_prefills"] != batch * (cohort + 1):
                 raise RuntimeError(f"expected {batch * (cohort + 1)} native prefilled requests, got {stats}")
-            steps = (len(EXPECTED) - 1) * (cohort + 1)
+            steps = (OUTPUT_LENGTH - 1) * (cohort + 1)
             if stats["failed"] or stats["steps"] != steps or stats["audited_steps"] != steps:
                 raise RuntimeError(f"expected {steps} successful audited decode steps, got {stats}")
             # Each short request uses one KV page per layer for both K and V.
@@ -167,18 +174,23 @@ def main():
                 "runtime": args.runtime,
                 "cache": str(args.prepared.resolve() / "jit-cache"),
                 f"experimental_async_{args.mode}": args.async_scheduling,
+                "capture_overlap": capture and args.async_scheduling,
             },
             "ascend_compilation_config": {"enable_npugraph_ex": False},
         },
     )
     sampling = SamplingParams(
-        temperature=0, max_tokens=len(EXPECTED), ignore_eos=True, output_kind=RequestOutputKind.DELTA,
+        temperature=0, max_tokens=OUTPUT_LENGTH, ignore_eos=True, output_kind=RequestOutputKind.DELTA,
     )
     cohorts = 2 if args.async_scheduling else 1
     acceptance = run_requests(
         llm, sampling, batch=BATCH, layers=LAYERS, device=int(os.environ["TASK_DEVICE"]),
         capture=capture, cohorts=cohorts,
     )
+    if capture and args.async_scheduling:
+        counts = acceptance["capture_overlap"]
+        if not counts or not counts["prepared"] or not counts["identity"]:
+            raise RuntimeError(f"async capture missed stream preparation or identity selection: {counts}")
     result = {
         "mode": args.mode,
         "async_scheduling": args.async_scheduling,
@@ -187,8 +199,8 @@ def main():
         "artifact_metadata_sha256": metadata_sha256,
         "requests": BATCH * cohorts,
         "cohorts": cohorts,
-        "input_tokens_per_request": len(PROMPT),
-        "output_tokens_per_request": len(EXPECTED),
+        "input_tokens_per_request": len(CASES[0][0]),
+        "output_tokens_per_request": OUTPUT_LENGTH,
         **acceptance,
     }
     args.output.write_text(json.dumps(result, indent=2) + "\n")

@@ -11,7 +11,7 @@
 import hashlib
 import os
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +22,8 @@ from pypto.jit._persistent import JITArtifactStore
 from decode_fwd import configure_layer_graph, decode_logits
 from compile_decode import RUNTIMES, decode_samples
 from kernel_io import ReplayCounter, stage_inputs, validate_active_batch
+from capture_inputs import CaptureInputs, PinnedCopies
+from capture_overlap import replay_barrier_required
 from models.qwen3_14b.contract import get_qwen3_14b_contract
 from qwen_model import (
     BATCH,
@@ -342,6 +344,80 @@ class CaptureRunner(KernelRunner):
     replays = 0
     record_only_verified = False
 
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        policy = getattr(self, "capture_input_policy", None)
+        if policy is None:
+            return super().execute_model(scheduler_output, *args, **kwargs)
+        try:
+            active = policy.begin(scheduler_output)
+            with PinnedCopies(policy) if active else nullcontext():
+                result = super().execute_model(scheduler_output, *args, **kwargs)
+            policy.finish()
+            return result
+        except BaseException as primary:
+            try:
+                policy.abort()
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
+
+    def _prepare_inputs(self, *args, **kwargs):
+        policy = getattr(self, "capture_input_policy", None)
+        native = super()._prepare_inputs
+        return native(*args, **kwargs) if policy is None else policy.prepare(native, *args, **kwargs)
+
+    def _prepare_input_ids(self, *args, **kwargs):
+        policy = getattr(self, "capture_input_policy", None)
+        if policy is None:
+            return super()._prepare_input_ids(*args, **kwargs)
+        with policy.input_ids_context():
+            return super()._prepare_input_ids(*args, **kwargs)
+
+    def _select_sample_hidden_states(self, hidden_states, logits_indices):
+        policy = getattr(self, "capture_input_policy", None)
+        if policy is None:
+            return hidden_states[logits_indices]
+        return policy.select(hidden_states, logits_indices, self.model.unwrap().kernel.values["out"])
+
+    def sample_tokens(self, *args, **kwargs):
+        policy = getattr(self, "capture_input_policy", None)
+        try:
+            if policy is not None:
+                policy.before_sampling()
+            result = super().sample_tokens(*args, **kwargs)
+        except BaseException as primary:
+            try:
+                if policy is not None:
+                    policy.consumer_stream = torch.npu.current_stream(self.device)
+                    policy.abort()
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
+        if policy is not None:
+            policy.sampled(result)
+        return result
+
+    def _native_replay_barrier_required(self):
+        from vllm_ascend.compilation import acl_graph
+
+        params = acl_graph._graph_params
+        policy = getattr(self, "capture_input_policy", None)
+        overlap_eligible = False
+        if policy is not None and policy.slot is not None:
+            from capture_inputs import permits_borrowed_logits
+
+            overlap_eligible = (
+                policy.borrow_allowed
+                and permits_borrowed_logits(self.input_batch.sampling_metadata)
+            )
+        return replay_barrier_required(
+            policy is not None and policy.slot is not None,
+            overlap_eligible,
+            self.record_only_verified,
+            self.model.unwrap().kernel.closed,
+            params,
+        )
+
     def capture_model(self):
         wrapper = self.model
         if self.record_only_verified:
@@ -364,18 +440,33 @@ class CaptureRunner(KernelRunner):
         for entry in wrapper.concrete_aclgraph_entries.values():
             entry._replay_counter = ReplayCounter(entry.aclgraph)
         self.record_only_verified = True
+        config = self.vllm_config.additional_config["kernel"]
+        if config.get("capture_overlap", False):
+            if not self.use_async_scheduling:
+                raise ValueError("capture overlap requires async scheduling")
+            if ("replay_barrier_required" not in vars(wrapper)
+                    or not callable(getattr(NPUModelRunner, "_select_sample_hidden_states", None))):
+                raise RuntimeError("capture overlap requires the explicit Ascend input/replay adapter")
+            self.capture_input_policy = CaptureInputs(self)
+            wrapper.replay_barrier_required = self._native_replay_barrier_required
         return consumed
 
     def _model_forward(self, num_tokens_padded, input_ids=None, *args, **kwargs):
         context = get_forward_context()
+        policy = getattr(self, "capture_input_policy", None)
         if context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
-            return super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
+            result = super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
+            if policy is not None:
+                policy.native_complete()
+            return result
         model = self.model.unwrap()
         validate_active_batch(
             self.input_batch.num_reqs, batch=BATCH, async_scheduling=self.use_async_scheduling, capture=True,
         )
         metadata = next(iter(context.attn_metadata.values()))
         table = model.kernel.stage(input_ids, metadata)
+        if policy is not None:
+            policy.stage_complete()
         if not self.input_batch.num_reqs:
             return super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
         if not self.record_only_verified or metadata.num_prefills or num_tokens_padded != BATCH:
@@ -408,11 +499,15 @@ class CaptureWorker(KernelWorker):
             raise ValueError("expected vLLM full decode graphs")
 
     def kernel_stats(self):
+        policy = getattr(self.model_runner, "capture_input_policy", None)
         return {
             **super().kernel_stats(),
             "captures": len(self.model_runner.model.concrete_aclgraph_entries),
             "replays": self.model_runner.replays,
             "record_only_verified": self.model_runner.record_only_verified,
+            "capture_overlap": None if policy is None else {
+                **policy.counts, "slots": policy.ring.slot_count,
+            },
         }
 
     def close_kernel(self):
@@ -422,6 +517,11 @@ class CaptureWorker(KernelWorker):
         backend = wrapper.unwrap().kernel
         if backend is None or backend.closed:
             return None
+        policy = getattr(self.model_runner, "capture_input_policy", None)
+        if policy is not None:
+            policy.close()
+            self.model_runner.capture_input_policy = None
+            wrapper.replay_barrier_required = None
         torch.npu.synchronize(self.device)
         for entry in wrapper.concrete_aclgraph_entries.values():
             counter = getattr(entry, "_replay_counter", None)
