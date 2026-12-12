@@ -163,7 +163,10 @@ def _hc_head(
         d_base = (blk % (D // D_SPMD)) * D_SPMD
         valid_rows = pl.min(T_TILE, t_dim - t0)
         scale = pl.read(hc_head_scale, [0])
-        base = pl.reshape(pl.slice(hc_head_base, [HC_VPAD], [0], valid_shape=[HC_MULT]), [1, HC_VPAD])
+        base = pl.fillpad(
+            pl.reshape(pl.slice(hc_head_base, [HC_VPAD], [0], valid_shape=[HC_MULT]), [1, HC_VPAD]),
+            pad_value=pl.PadValue.zero,
+        )
         # sq_part is [RMS_OK, T], so the per-token total is a column sum; transposing the
         # slab makes it one row_sum landing in the [T_TILE, 1] shape row_expand_mul wants
         ssq_slab = pl.set_validshape(sq_part[0:RMS_OK, t0 : t0 + T_TILE], RMS_OK, T_TILE)
