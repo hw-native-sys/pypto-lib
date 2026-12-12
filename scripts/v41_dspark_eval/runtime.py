@@ -1,0 +1,1699 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Offline A5 compiler, host_orch launch-skew optimizer, runtime session, and strace timing."""
+
+from __future__ import annotations
+
+import ast
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+from statistics import mean, median
+import subprocess
+import sys
+import time
+from typing import Any
+
+import torch
+
+from scripts.v41_dspark_eval.data_io import (
+    CACHE_POOL_NAMES,
+    DECODE_SEQ,
+    DEVICE_STATE_NAMES,
+    LOG,
+    N_C1A_SOURCES,
+    N_C2A_SOURCES,
+    N_TARGET_LAYERS,
+    WORLD_SIZE,
+    EngramHashTables,
+    EvalCaseConfig,
+    ExpandedBatchPlan,
+    MappedPrepackedFiles,
+    ResidentPrepackedWeights,
+    bootstrap_python_paths,
+    build_engram_hash_tables,
+    copy_cpu_to_stacked,
+    copy_stacked_to_cpu,
+    default_model_dir,
+    default_workdir,
+    fmt_duration,
+    fmt_gb,
+    fmt_rate,
+    load_json,
+    open_engram_domain,
+    restore_expanded_pools_to_device,
+    restore_tensor_lz4_exact,
+    save_json,
+)
+
+
+# ---------------------------------------------------------------------------
+# L3 host_orch.py Launch-Skew Optimizer (AST Rewrite, Forward-Compatible)
+# ---------------------------------------------------------------------------
+
+OPT_MARKER = "# [v41_dspark_eval:host_orch_opt_v1]"
+
+_HELPER_BLOCK = """\
+# --- v41_dspark_eval host_orch_opt helpers (self-contained, no sys.path dependency) ---
+from pathlib import Path as _EvalPath
+from pypto.runtime.distributed_runner import (
+    _dfx_rank_label as _eval_dfx_rank_label,
+    _record_dispatch_program as _eval_record_dispatch_program,
+    _resolve_chip_worker as _eval_resolve_chip_worker,
+)
+
+def _eval_prepare_wires(callables, worker, key, source, shape, count):
+    if count <= 0:
+        return None
+    col = prepare_rank_column(callables, worker, key, source, shape)
+    return col[1] if col is not None else None
+
+def _eval_submit_chip_group(
+    orch,
+    callable_id,
+    task_args_list,
+    config,
+    workers,
+    *,
+    ccu_bindings=None,
+):
+    if not task_args_list:
+        return None
+    resolved = [_eval_resolve_chip_worker(orch, w) for w in workers]
+    if isinstance(ccu_bindings, dict):
+        bindings = {"ccu_bindings": {rw: ccu_bindings[w] for w, rw in zip(workers, resolved)}}
+    elif ccu_bindings is not None:
+        bindings = {"ccu_bindings": ccu_bindings}
+    else:
+        bindings = {}
+    if len(set(resolved)) != len(resolved) or not hasattr(orch, "submit_next_level_group"):
+        handles = []
+        for idx, (ta, w) in enumerate(zip(task_args_list, resolved)):
+            item_bind = {}
+            if isinstance(ccu_bindings, dict):
+                item_bind = {"ccu_bindings": ccu_bindings[workers[idx]]}
+            elif ccu_bindings is not None:
+                item_bind = {"ccu_bindings": ccu_bindings}
+            handles.append(_submit_chip(orch, callable_id, ta, config, w, **item_bind))
+        return handles
+    base = config.output_prefix
+    if not base:
+        return orch.submit_next_level_group(
+            callable_id, task_args_list, config, workers=resolved, **bindings
+        )
+    idx_map = getattr(orch, "_dfx_dispatch_idx", None)
+    if idx_map is None:
+        idx_map = orch._dfx_dispatch_idx = {}
+    planned = []
+    for w in resolved:
+        rank_label = _eval_dfx_rank_label(w)
+        k = idx_map.get(rank_label, 0)
+        _eval_record_dispatch_program(orch, callable_id, _EvalPath(f"{base}/{rank_label}/d{k}"))
+        planned.append((rank_label, k))
+    handle = orch.submit_next_level_group(
+        callable_id, task_args_list, config, workers=resolved, **bindings
+    )
+    for rank_label, k in planned:
+        idx_map[rank_label] = k + 1
+    return handle
+# --- end v41_dspark_eval host_orch_opt helpers ---
+"""
+
+
+def _references_name(node: ast.AST, target: str) -> bool:
+    return any(isinstance(n, ast.Name) and n.id == target for n in ast.walk(node))
+
+
+def _match_tensors_key(node: ast.AST) -> str | None:
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "tensors"
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, str)
+    ):
+        return node.slice.value
+    return None
+
+
+def _match_range_stop(iter_node: ast.AST) -> ast.AST | None:
+    if (
+        not isinstance(iter_node, ast.Call)
+        or not isinstance(iter_node.func, ast.Name)
+        or iter_node.func.id != "range"
+        or iter_node.keywords
+    ):
+        return None
+    args = iter_node.args
+    if len(args) == 1:
+        return args[0]
+    if len(args) == 2 and isinstance(args[0], ast.Constant) and args[0].value == 0:
+        return args[1]
+    if (
+        len(args) == 3
+        and isinstance(args[0], ast.Constant) and args[0].value == 0
+        and isinstance(args[2], ast.Constant) and args[2].value == 1
+    ):
+        return args[1]
+    return None
+
+
+@dataclass
+class _RankSliceSpec:
+    stmt_idx: int
+    tmp_name: str
+    src_name: str
+    upper_exprs: list[str]
+    rhs_code: str
+    inline_only: bool = False
+
+
+def _match_rank_slice_stmt(stmt: ast.stmt, loop_var: str) -> _RankSliceSpec | None:
+    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+        return None
+    tmp_name = _match_tensors_key(stmt.targets[0])
+    if tmp_name is None or not isinstance(stmt.value, ast.Subscript):
+        return None
+    src_name = _match_tensors_key(stmt.value.value)
+    if src_name is None:
+        return None
+
+    idx = stmt.value.slice
+    upper_exprs: list[str] = []
+    if isinstance(idx, ast.Name) and idx.id == loop_var:
+        pass
+    elif isinstance(idx, ast.Tuple) and len(idx.elts) >= 1:
+        first = idx.elts[0]
+        if not (isinstance(first, ast.Name) and first.id == loop_var):
+            return None
+        for elt in idx.elts[1:]:
+            if (
+                not isinstance(elt, ast.Slice)
+                or not (isinstance(elt.lower, ast.Constant) and elt.lower.value == 0)
+                or elt.upper is None
+                or elt.step is not None
+                or _references_name(elt.upper, loop_var)
+            ):
+                return None
+            upper_exprs.append(ast.unparse(elt.upper))
+    else:
+        return None
+
+    return _RankSliceSpec(-1, tmp_name, src_name, upper_exprs, ast.unparse(stmt.value))
+
+
+def _match_submit_chip_stmt(stmt: ast.stmt) -> ast.Call | None:
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+        and stmt.value.func.id == "_submit_chip"
+        and len(stmt.value.args) == 5
+    ):
+        return stmt.value
+    return None
+
+
+def _match_add_chip_tensor_arg(stmt: ast.stmt) -> tuple[ast.Call, str | None] | None:
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+        and stmt.value.func.id == "add_chip_tensor_arg"
+        and len(stmt.value.args) == 7
+        and not stmt.value.keywords
+    ):
+        return stmt.value, _match_tensors_key(stmt.value.args[2])
+    return None
+
+
+def _contains_other_submit(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "_submit_chip":
+                    return True
+                if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                    "submit_next_level", "submit_next_level_group", "submit_sub", "submit_sub_group",
+                }:
+                    return True
+    return False
+
+
+def _find_entry_function(tree: ast.Module) -> ast.FunctionDef | None:
+    marked: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if (
+                isinstance(tgt, ast.Attribute)
+                and tgt.attr == "_pypto_distributed_entry"
+                and isinstance(tgt.value, ast.Name)
+                and isinstance(stmt.value, ast.Constant)
+                and stmt.value.value is True
+            ):
+                marked.add(tgt.value.id)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name in marked:
+            return stmt
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.args.args and stmt.args.args[0].arg == "orch":
+            return stmt
+    return None
+
+
+def _count_tensor_key_refs(root: ast.AST, key: str) -> int:
+    return sum(1 for node in ast.walk(root) if _match_tensors_key(node) == key)
+
+
+def _collect_mutated_tensor_keys(stmts: list[ast.stmt]) -> set[str]:
+    mutated: set[str] = set()
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    key = _match_tensors_key(tgt)
+                    if key is not None:
+                        mutated.add(key)
+            elif isinstance(node, ast.AugAssign):
+                key = _match_tensors_key(node.target)
+                if key is not None:
+                    mutated.add(key)
+            elif isinstance(node, ast.Delete):
+                for tgt in node.targets:
+                    key = _match_tensors_key(tgt)
+                    if key is not None:
+                        mutated.add(key)
+    return mutated
+
+
+def _find_candidate_rank_loops(entry_fn: ast.FunctionDef) -> list[ast.For]:
+    loops: list[ast.For] = []
+
+    def _walk(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.For):
+                if (
+                    isinstance(stmt.target, ast.Name)
+                    and not stmt.orelse
+                    and stmt.body
+                    and _match_range_stop(stmt.iter) is not None
+                    and _match_submit_chip_stmt(stmt.body[-1]) is not None
+                    and not _contains_other_submit(stmt.body[:-1])
+                ):
+                    loops.append(stmt)
+                else:
+                    _walk(stmt.body)
+            elif isinstance(stmt, ast.With):
+                _walk(stmt.body)
+            elif isinstance(stmt, ast.If):
+                _walk(stmt.body)
+                _walk(stmt.orelse)
+
+    _walk(entry_fn.body)
+    return loops
+
+
+def _render_optimized_loop(
+    entry_fn: ast.FunctionDef,
+    for_node: ast.For,
+    lines: list[str],
+    batch_idx: int,
+) -> tuple[list[str], dict[str, int]]:
+    assert isinstance(for_node.target, ast.Name)
+    loop_var = for_node.target.id
+    stop_node = _match_range_stop(for_node.iter)
+    assert stop_node is not None
+    stop_code = ast.unparse(stop_node)
+
+    submit_call = _match_submit_chip_stmt(for_node.body[-1])
+    assert submit_call is not None
+    orch_arg, callee_arg, ta_arg, config_arg, worker_arg = submit_call.args
+    if any(_references_name(a, loop_var) for a in (stop_node, orch_arg, callee_arg, config_arg)):
+        raise ValueError("Rank loop has loop-variant stop/orch/callee/config expression")
+
+    ccu_kw: ast.keyword | None = None
+    for kw in submit_call.keywords:
+        if kw.arg == "ccu_bindings":
+            ccu_kw = kw
+        else:
+            raise ValueError(f"Unsupported _submit_chip keyword argument: {kw.arg}")
+
+    mutated_keys = _collect_mutated_tensor_keys(for_node.body)
+    slices_by_stmt: dict[int, _RankSliceSpec] = {}
+    slices_by_tmp: dict[str, _RankSliceSpec] = {}
+    for idx, stmt in enumerate(for_node.body[:-1]):
+        spec = _match_rank_slice_stmt(stmt, loop_var)
+        if spec is None or spec.src_name in mutated_keys or spec.tmp_name in slices_by_tmp:
+            continue
+        spec.stmt_idx = idx
+        slices_by_stmt[idx] = spec
+        slices_by_tmp[spec.tmp_name] = spec
+
+    add_arg_uses: dict[str, int] = {}
+    for stmt in for_node.body[:-1]:
+        matched = _match_add_chip_tensor_arg(stmt)
+        if matched is not None and matched[1] is not None:
+            add_arg_uses[matched[1]] = add_arg_uses.get(matched[1], 0) + 1
+
+    for tmp_name, spec in slices_by_tmp.items():
+        uses_in_add = add_arg_uses.get(tmp_name, 0)
+        spec.inline_only = uses_in_add >= 1 and _count_tensor_key_refs(entry_fn, tmp_name) == 1 + uses_in_add
+
+    invariant_keys_order: list[str] = []
+    invariant_var_by_key: dict[str, str] = {}
+    for stmt in for_node.body[:-1]:
+        matched = _match_add_chip_tensor_arg(stmt)
+        if matched is None:
+            continue
+        _, key = matched
+        if key is None or key in mutated_keys or key in slices_by_tmp:
+            continue
+        if key not in invariant_var_by_key:
+            var_name = f"__inv_w_{batch_idx}_{len(invariant_keys_order)}"
+            invariant_var_by_key[key] = var_name
+            invariant_keys_order.append(key)
+
+    for_header_line = lines[for_node.lineno - 1]
+    indent = for_header_line[: len(for_header_line) - len(for_header_line.lstrip(" \t"))]
+    body_indent = indent + "    "
+
+    orch_code = ast.unparse(orch_arg)
+    callee_code = ast.unparse(callee_arg)
+    ta_code = ast.unparse(ta_arg)
+    config_code = ast.unparse(config_arg)
+    worker_code = ast.unparse(worker_arg)
+
+    worker_local = f"_eval_worker_{batch_idx}"
+    callee_local = f"_eval_callee_{batch_idx}"
+    args_list_local = f"__batch_args_{batch_idx}"
+    workers_list_local = f"__batch_workers_{batch_idx}"
+    ccu_map_local = f"__batch_ccu_{batch_idx}"
+    ccu_is_per_rank = ccu_kw is not None and _references_name(ccu_kw.value, loop_var)
+
+    out: list[str] = [
+        f"{indent}{worker_local} = {orch_code}._worker",
+        f"{indent}{callee_local} = {callee_code}",
+    ]
+    for spec in slices_by_stmt.values():
+        dims_tuple = "(" + ", ".join([stop_code, *spec.upper_exprs]) + ",)"
+        cache_key = f"{entry_fn.name}.{spec.tmp_name}"
+        if spec.inline_only:
+            out.append(
+                f"{indent}__rc_w_{batch_idx}_{spec.tmp_name} = _eval_prepare_wires("
+                f'callables, {worker_local}, "{cache_key}", tensors["{spec.src_name}"], '
+                f"{dims_tuple}, {stop_code})"
+            )
+        else:
+            out.append(
+                f"{indent}__rc_{batch_idx}_{spec.tmp_name} = prepare_rank_column("
+                f'callables, {worker_local}, "{cache_key}", tensors["{spec.src_name}"], '
+                f"{dims_tuple}) if {stop_code} > 0 else None"
+            )
+    for key in invariant_keys_order:
+        inv_var = invariant_var_by_key[key]
+        out.append(f'{indent}{inv_var} = make_tensor_arg({worker_local}, tensors["{key}"]) if {stop_code} > 0 else None')
+    out.extend([f"{indent}{args_list_local} = []", f"{indent}{workers_list_local} = []"])
+    if ccu_is_per_rank:
+        out.append(f"{indent}{ccu_map_local} = {{}}")
+
+    out.append(for_header_line)
+    for idx, stmt in enumerate(for_node.body[:-1]):
+        if idx in slices_by_stmt:
+            spec = slices_by_stmt[idx]
+            if spec.inline_only:
+                continue
+            rc_var = f"__rc_{batch_idx}_{spec.tmp_name}"
+            out.append(f"{body_indent}if {rc_var} is None:")
+            for raw in lines[stmt.lineno - 1 : stmt.end_lineno]:
+                out.append("    " + raw)
+            out.append(f"{body_indent}else:")
+            out.append(f'{body_indent}    tensors["{spec.tmp_name}"] = {rc_var}[0][{loop_var}]')
+            continue
+
+        matched_add = _match_add_chip_tensor_arg(stmt)
+        if matched_add is not None:
+            call_node, key = matched_add
+            arg0 = ast.unparse(call_node.args[0])
+            arg1_orig = ast.unparse(call_node.args[1])
+            arg1 = worker_local if arg1_orig == f"{orch_code}._worker" else arg1_orig
+            rest = [ast.unparse(a) for a in call_node.args[3:]]
+            if key is not None and key in slices_by_tmp:
+                spec = slices_by_tmp[key]
+                if spec.inline_only:
+                    rc_w = f"__rc_w_{batch_idx}_{spec.tmp_name}"
+                    arg2 = f"({rc_w}[{loop_var}] if {rc_w} is not None else {spec.rhs_code})"
+                else:
+                    rc_var = f"__rc_{batch_idx}_{spec.tmp_name}"
+                    arg2 = f'({rc_var}[1][{loop_var}] if {rc_var} is not None else tensors["{key}"])'
+            elif key is not None and key in invariant_var_by_key:
+                arg2 = invariant_var_by_key[key]
+            else:
+                arg2 = ast.unparse(call_node.args[2])
+            out.append(f"{body_indent}add_chip_tensor_arg({arg0}, {arg1}, {arg2}, {', '.join(rest)})")
+            continue
+
+        out.extend(lines[stmt.lineno - 1 : stmt.end_lineno])
+
+    out.append(f"{body_indent}{args_list_local}.append({ta_code})")
+    out.append(f"{body_indent}{workers_list_local}.append({worker_code})")
+    if ccu_is_per_rank and ccu_kw is not None:
+        out.append(f"{body_indent}{ccu_map_local}[{worker_code}] = {ast.unparse(ccu_kw.value)}")
+
+    if ccu_is_per_rank:
+        ccu_suffix = f", ccu_bindings={ccu_map_local}"
+    elif ccu_kw is not None:
+        ccu_suffix = f", ccu_bindings={ast.unparse(ccu_kw.value)}"
+    else:
+        ccu_suffix = ""
+    out.append(
+        f"{indent}_eval_submit_chip_group("
+        f"{orch_code}, {callee_local}, {args_list_local}, {config_code}, {workers_list_local}{ccu_suffix})"
+    )
+    return out, {
+        "hoisted_rank_columns": len(slices_by_stmt),
+        "inlined_rank_columns": sum(1 for s in slices_by_stmt.values() if s.inline_only),
+        "hoisted_invariant_tensors": len(invariant_keys_order),
+        "batched_dispatches": 1,
+    }
+
+
+def optimize_host_orch_source(source: str) -> tuple[str, dict[str, Any]]:
+    """Rewrite generated PyPTO ``host_orch.py`` to hoist rank columns and batch group submits.
+
+    Gracefully returns a no-op if the source is already optimized or if upstream PyPTO
+    natively emits ``submit_next_level_group``.
+    """
+    if OPT_MARKER in source:
+        return source, {
+            "optimized": True, "already_optimized": True, "loops_rewritten": 0,
+            "hoisted_rank_columns": 0, "inlined_rank_columns": 0, "hoisted_invariant_tensors": 0,
+        }
+    if "submit_next_level_group" in source:
+        return source, {
+            "optimized": False, "native_batched": True, "loops_rewritten": 0,
+            "hoisted_rank_columns": 0, "inlined_rank_columns": 0, "hoisted_invariant_tensors": 0,
+        }
+
+    tree = ast.parse(source)
+    entry_fn = _find_entry_function(tree)
+    if entry_fn is None:
+        return source, {"optimized": False, "reason": "no_entry_function", "loops_rewritten": 0}
+    loops = _find_candidate_rank_loops(entry_fn)
+    if not loops:
+        return source, {"optimized": False, "reason": "no_candidate_rank_loop", "loops_rewritten": 0}
+
+    lines = source.splitlines()
+    total_stats: dict[str, Any] = {
+        "optimized": True, "already_optimized": False, "entry_name": entry_fn.name,
+        "loops_rewritten": 0, "hoisted_rank_columns": 0,
+        "inlined_rank_columns": 0, "hoisted_invariant_tensors": 0,
+    }
+    replacements: list[tuple[int, int, list[str]]] = []
+    for batch_idx, for_node in enumerate(loops):
+        assert for_node.end_lineno is not None
+        new_block, loop_stats = _render_optimized_loop(entry_fn, for_node, lines, batch_idx)
+        replacements.append((for_node.lineno - 1, for_node.end_lineno, new_block))
+        total_stats["loops_rewritten"] += 1
+        total_stats["hoisted_rank_columns"] += loop_stats["hoisted_rank_columns"]
+        total_stats["inlined_rank_columns"] += loop_stats["inlined_rank_columns"]
+        total_stats["hoisted_invariant_tensors"] += loop_stats["hoisted_invariant_tensors"]
+
+    new_lines = list(lines)
+    for start_idx, end_idx, block in reversed(replacements):
+        new_lines[start_idx:end_idx] = block
+
+    insert_after = 0
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)) and stmt.end_lineno is not None:
+            insert_after = max(insert_after, stmt.end_lineno)
+        else:
+            break
+    new_lines[insert_after:insert_after] = ["", *_HELPER_BLOCK.splitlines(), ""]
+    new_source = OPT_MARKER + "\n" + "\n".join(new_lines) + "\n"
+    compile(new_source, "<host_orch_opt>", "exec")
+    return new_source, total_stats
+
+
+def _sync_distributed_meta_digest(host_orch_path: Path) -> bool:
+    compiled_dir = host_orch_path.parent.parent
+    meta_path = compiled_dir / "distributed_meta.json"
+    if not meta_path.is_file():
+        return False
+    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    if "entry_digest" not in raw:
+        return False
+    try:
+        from pypto.ir.compiled_program import _load_meta
+        from pypto.ir.distributed_compiled_program import (
+            _DISTRIBUTED_META_FILENAME,
+            _EXTERNAL_META_SCHEMA,
+            _META_SCHEMA,
+            _host_entry_digest,
+        )
+
+        meta = _load_meta(meta_path, filename=_DISTRIBUTED_META_FILENAME, schema=(_META_SCHEMA, _EXTERNAL_META_SCHEMA))
+        new_digest = _host_entry_digest(host_orch_path, meta["param_infos"])
+    except Exception:
+        digest = hashlib.sha256(host_orch_path.read_bytes())
+        digest.update(json.dumps(raw.get("params", []), sort_keys=True).encode())
+        new_digest = digest.hexdigest()
+
+    if raw.get("entry_digest") == new_digest:
+        return True
+    raw["entry_digest"] = new_digest
+    tmp_meta = meta_path.with_suffix(".json.opt_tmp")
+    tmp_meta.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    tmp_meta.replace(meta_path)
+    return True
+
+
+def optimize_host_orch_file(host_orch_path: Path | str, *, force: bool = False) -> dict[str, Any]:
+    path = Path(host_orch_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"host_orch.py not found: {path}")
+    orig_path = path.with_suffix(".py.orig")
+    if force and orig_path.is_file():
+        raw_source = orig_path.read_text(encoding="utf-8")
+    else:
+        raw_source = path.read_text(encoding="utf-8")
+        if OPT_MARKER in raw_source:
+            return {
+                "path": str(path), "orig_path": str(orig_path) if orig_path.is_file() else None,
+                "optimized": True, "already_optimized": True,
+                "entry_digest_synced": _sync_distributed_meta_digest(path),
+            }
+    new_source, stats = optimize_host_orch_source(raw_source)
+    if not stats.get("optimized"):
+        stats["path"] = str(path)
+        return stats
+    if not orig_path.is_file():
+        shutil.copy2(path, orig_path)
+    tmp_path = path.with_suffix(".py.opt_tmp")
+    tmp_path.write_text(new_source, encoding="utf-8")
+    tmp_path.replace(path)
+    stats["path"] = str(path)
+    stats["orig_path"] = str(orig_path)
+    stats["entry_digest_synced"] = _sync_distributed_meta_digest(path)
+    return stats
+
+
+def restore_host_orch_file(host_orch_path: Path | str) -> bool:
+    """Restore ``host_orch.py`` from ``host_orch.py.orig`` and re-sync ``distributed_meta.json``."""
+    path = Path(host_orch_path).resolve()
+    orig_path = path.with_suffix(".py.orig")
+    if not orig_path.is_file():
+        return False
+    shutil.copy2(orig_path, path)
+    _sync_distributed_meta_digest(path)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Offline A5 Compiler & L2 Native Prebuilder
+# ---------------------------------------------------------------------------
+
+_ARTIFACT_FORMAT = "v41_dspark_compiled_case_v3"
+_BUILD_INPUTS = ("pypto_lib", "pypto", "simpler", "pto_isa", "ptoas")
+
+
+def source_tree_identity(path: Path) -> str:
+    """Hash model and kernel sources, including local edits and untracked files."""
+    if not path.is_dir():
+        raise FileNotFoundError(f"Missing source directory: {path}")
+    digest = hashlib.sha256()
+    for src in sorted(path.rglob("*")):
+        if src.suffix in (".py", ".c", ".cc", ".cpp", ".h", ".hpp", ".inc") and src.is_file():
+            digest.update(src.relative_to(path).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(src.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def suite_build_identity() -> str:
+    """Bind cached programs to the model, entry, and effective A5 build tools."""
+    root = bootstrap_python_paths()
+    from pypto.jit._toolchain import capture_toolchain
+
+    tools = capture_toolchain("a5", "host_build_graph")
+    if not tools.usable:
+        raise RuntimeError(f"Cannot verify A5 toolchain for artifact reuse: {tools.failures}")
+    inputs = (
+        source_tree_identity(root / "models/deepseek_v4_1_flash"),
+        hashlib.sha256(Path(__file__).with_name("entries.py").read_bytes()).hexdigest(),
+        OPT_MARKER,
+        tools.digest,
+    )
+    return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+
+
+def _entry_name(cfg: EvalCaseConfig) -> str:
+    return "l3_decode_fwd_dspark_eval" if cfg.eplb or cfg.accept_control else "l3_decode_fwd_dspark"
+
+
+def validate_artifact(
+    artifact_dir: Path,
+    cfg: EvalCaseConfig,
+    *,
+    prebuild_l2: bool | None = None,
+    optimize_host_orch: bool | None = None,
+) -> dict[str, Any]:
+    """Check the compiled ABI and program identity before reuse or loading."""
+    artifact_dir = Path(artifact_dir).resolve()
+    try:
+        ready = (artifact_dir / "ready.txt").read_text(encoding="utf-8").strip()
+        manifest = load_json(artifact_dir / "manifest.json")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Incomplete artifact at {artifact_dir}: {exc}") from exc
+    if ready != f"OK {cfg.artifact_case_key}" or not isinstance(manifest, dict):
+        raise ValueError(f"Invalid artifact marker or manifest at {artifact_dir}")
+
+    # GB8 and GB16 deliberately use the same two-slot program.
+    compiled_cfg = replace(cfg, global_batch=cfg.compiled_per_rank_batch * WORLD_SIZE)
+    expected = {
+        "format": _ARTIFACT_FORMAT,
+        "entry_name": _entry_name(cfg),
+        "config": compiled_cfg.to_dict(),
+    }
+    for key, value in expected.items():
+        if manifest.get(key) != value:
+            raise ValueError(f"Artifact {key} mismatch at {artifact_dir}")
+    for key, requested in (("l2_prebuilt", prebuild_l2), ("optimize_host_orch", optimize_host_orch)):
+        if not isinstance(manifest.get(key), bool) or (requested is not None and manifest[key] != requested):
+            raise ValueError(f"Artifact {key} mismatch at {artifact_dir}")
+    from scripts.v41_dspark_eval.versions import compatible_sources
+
+    if not compatible_sources(manifest.get("build_pins"), *_BUILD_INPUTS):
+        raise ValueError(f"Build revisions changed at {artifact_dir}. Run prepare with the requested pins.")
+    if manifest.get("build_identity") != suite_build_identity():
+        raise ValueError(f"Model, entry or toolchain changed since compilation at {artifact_dir}")
+    names, metadata = manifest.get("param_names"), manifest.get("param_meta")
+    if (
+        not isinstance(names, list) or not names or not isinstance(metadata, list)
+        or any(not isinstance(item, dict) for item in metadata)
+        or [item.get("name") for item in metadata] != names
+    ):
+        raise ValueError(f"Inconsistent argument metadata at {artifact_dir}")
+    compiled = artifact_dir / "compiled"
+    chip = "next_levels/" + _entry_name(cfg).replace("l3_", "l2_", 1)
+    required = ["distributed_meta.json", "orchestration/host_orch.py", f"{chip}/kernel_config.py"]
+    if manifest["l2_prebuilt"]:
+        required.extend(("binary_manifest.json", f"{chip}/binary_manifest.json"))
+    if any(not (compiled / file).is_file() for file in required):
+        raise ValueError(f"Incomplete compiled program at {compiled}")
+    return manifest
+
+
+def compile_single_in_process(
+    cfg: EvalCaseConfig,
+    artifact_dir: Path,
+    *,
+    prebuild_l2: bool = True,
+    optimize_host_orch: bool = True,
+) -> None:
+    """Compile one EvalCaseConfig in a clean subprocess (model shapes freeze at import time)."""
+    t0 = time.perf_counter()
+    artifact_dir = Path(artifact_dir).resolve()
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "ready.txt").unlink(missing_ok=True)
+    cfg = replace(cfg, global_batch=cfg.compiled_per_rank_batch * WORLD_SIZE)
+    for key in ("PYPTO_V41_EPLB", "PYPTO_V41_ACCEPT_CONTROL", "PYPTO_V41_DECODE_BATCH"):
+        os.environ.pop(key, None)
+    sys.argv = cfg.build_model_argv("v41_dspark_eval")
+    build_identity = suite_build_identity()
+    compiled_dir = artifact_dir / "compiled"
+    if compiled_dir.exists():
+        shutil.rmtree(compiled_dir)
+    compiled_dir.mkdir(parents=True, exist_ok=True)
+
+    from engram import engram_projection_codegen
+    from pypto.ir import DistributedConfig
+    from pypto.pypto_core import passes
+    from pypto.runtime import RunConfig
+    from scripts.v41_dspark_eval import entries as eval_mod
+
+    entry = eval_mod.select_dspark_entry()
+    if (
+        entry.__name__ != _entry_name(cfg)
+        or eval_mod.EPLB_ENABLED != cfg.eplb
+        or eval_mod.ACCEPT_CONTROL_ENABLED != cfg.accept_control
+        or eval_mod.DECODE_BATCH != cfg.compiled_per_rank_batch
+    ):
+        raise RuntimeError(f"Imported DSpark entry does not match {cfg.artifact_case_key}")
+    LOG.info(
+        "COMPILE",
+        LOG.text(
+            f"[1/3] PyPTO JIT 与 PTOAS 生成代码  |  {cfg.artifact_case_key}  |  入口 {entry.__name__}  |  "
+            f"每卡批量 {eval_mod.DECODE_BATCH}  |  目标模型 {eval_mod.TARGET_FWD_N_EXPERTS}/{eval_mod.TARGET_FWD_N_LOCAL_EXPERTS}  |  "
+            f"草稿模型 {eval_mod.DRAFT_N_EXPERTS}/{eval_mod.DRAFT_N_LOCAL_EXPERTS}  |  "
+            f"EPLB {'开启' if eval_mod.EPLB_ENABLED else '关闭'}  |  接受率控制{'开启' if eval_mod.ACCEPT_CONTROL_ENABLED else '关闭'}",
+            f"[1/3] PyPTO JIT + PTOAS codegen: case={cfg.artifact_case_key} | entry={entry.__name__} | "
+            f"DECODE_BATCH={eval_mod.DECODE_BATCH} | target={eval_mod.TARGET_FWD_N_EXPERTS}/{eval_mod.TARGET_FWD_N_LOCAL_EXPERTS} | "
+            f"draft={eval_mod.DRAFT_N_EXPERTS}/{eval_mod.DRAFT_N_LOCAL_EXPERTS} | "
+            f"EPLB={eval_mod.EPLB_ENABLED} | ACCEPT_CTRL={eval_mod.ACCEPT_CONTROL_ENABLED}",
+        ),
+    )
+
+    with engram_projection_codegen():
+        run_cfg = RunConfig(
+            platform="a5",
+            codegen_only=True,
+            save_kernels=True,
+            save_kernels_dir=str(compiled_dir),
+            enable_chip_swimlane=cfg.enable_chip_swimlane,
+            distributed_config=DistributedConfig(
+                device_ids=list(range(WORLD_SIZE)),
+                runtime="host_build_graph",
+                num_sub_workers=0,
+            ),
+            ring_heap=cfg.ring_heap_bytes(),
+            ring_dep_pool=131072,
+        )
+        runtime_kind = passes.runtime_kind_from_name("host_build_graph")
+        with passes.PassContext(
+            [],
+            runtime=runtime_kind,
+            verification_level=passes.get_default_verification_level(),
+            diagnostic_phase=passes.get_default_diagnostic_phase(),
+        ):
+            compiled = entry.compile(config=run_cfg)
+
+    actual_dir = Path(getattr(compiled, "output_dir", None) or compiled_dir).resolve()
+    if actual_dir != compiled_dir:
+        shutil.copytree(actual_dir, compiled_dir, dirs_exist_ok=True)
+        actual_dir = compiled_dir
+    LOG.info("COMPILE", LOG.text(
+        f"[1/3] 代码生成完成，用时 {fmt_duration(time.perf_counter() - t0)}  ·  {actual_dir}",
+        f"[1/3] Codegen finished in {fmt_duration(time.perf_counter() - t0)} -> {actual_dir}",
+    ))
+
+    l2_prebuilt = False
+    if prebuild_l2:
+        t_l2 = time.perf_counter()
+        LOG.info("COMPILE", LOG.text(
+            "[2/3] 在 CPU 上预编译 A5 L2 原生 CCE 程序…",
+            "[2/3] Prebuilding A5 L2 native CCE binaries on CPU...",
+        ))
+        from pypto.runtime._prebuilt import BuildKind, prepare_prebuilt
+
+        prepare_prebuilt(actual_dir, "a5", BuildKind.DISTRIBUTED)
+        l2_prebuilt = True
+        LOG.info("COMPILE", LOG.text(
+            f"[2/3] 分布式程序预编译完成，用时 {fmt_duration(time.perf_counter() - t_l2)}。",
+            f"[2/3] Prebuilt distributed READY binaries in {fmt_duration(time.perf_counter() - t_l2)}",
+        ))
+
+    host_orch_opt_stats: dict[str, Any] = {"optimized": False}
+    if optimize_host_orch:
+        host_orch_path = actual_dir / "orchestration" / "host_orch.py"
+        host_orch_opt_stats = optimize_host_orch_file(host_orch_path)
+        LOG.info(
+            "COMPILE",
+            LOG.text(
+                f"[3/3] 主机编排优化{'完成' if host_orch_opt_stats.get('optimized') else '跳过'}  |  "
+                f"提取 {host_orch_opt_stats.get('hoisted_rank_columns', 0)} 列分卡参数、"
+                f"{host_orch_opt_stats.get('hoisted_invariant_tensors', 0)} 个不变张量，"
+                f"改写 {host_orch_opt_stats.get('loops_rewritten', 0)} 个调度循环。",
+                f"[3/3] host_orch_opt: optimized={host_orch_opt_stats.get('optimized')} "
+                f"rank_cols={host_orch_opt_stats.get('hoisted_rank_columns', 0)} "
+                f"inv_tensors={host_orch_opt_stats.get('hoisted_invariant_tensors', 0)} "
+                f"batched_loops={host_orch_opt_stats.get('loops_rewritten', 0)}",
+            ),
+        )
+
+    infos, _, _ = compiled._get_metadata()
+    param_meta = [
+        {"name": name, "shape": list(info.shape), "dtype": str(info.dtype)}
+        for name, info in zip(entry.param_names, infos, strict=True)
+    ]
+    from scripts.v41_dspark_eval.versions import pinned_sources
+
+    manifest = {
+        "format": _ARTIFACT_FORMAT,
+        "build_pins": pinned_sources(*_BUILD_INPUTS),
+        "build_identity": build_identity,
+        "optimize_host_orch": optimize_host_orch,
+        "config": cfg.to_dict(),
+        "entry_name": entry.__name__,
+        "compiled_dir": "compiled",
+        "param_names": list(entry.param_names),
+        "param_meta": param_meta,
+        "l2_prebuilt": l2_prebuilt,
+        "host_orch_opt": host_orch_opt_stats,
+        "compile_sec": round(time.perf_counter() - t0, 2),
+    }
+    if build_identity != suite_build_identity():
+        raise RuntimeError("DSpark model or build inputs changed during compilation. Re-run prepare.")
+    save_json(artifact_dir / "manifest.json", manifest)
+    (artifact_dir / "ready.txt").write_text(f"OK {cfg.artifact_case_key}\n", encoding="utf-8")
+    LOG.info("COMPILE", LOG.text(
+        f"编译产物就绪，总用时 {fmt_duration(time.perf_counter() - t0)}  ·  {artifact_dir}",
+        f"Artifact READY: {artifact_dir} (total {fmt_duration(time.perf_counter() - t0)})",
+    ))
+
+
+def compile_case_subprocess(
+    cfg: EvalCaseConfig,
+    artifacts_root: Path,
+    *,
+    force: bool = False,
+    prebuild_l2: bool = True,
+    optimize_host_orch: bool = True,
+) -> Path:
+    """Compile one EvalCaseConfig in a fresh subprocess and return its artifact directory."""
+    artifact_dir = Path(artifacts_root).resolve() / cfg.artifact_case_key
+    options = {"prebuild_l2": prebuild_l2, "optimize_host_orch": optimize_host_orch}
+    if (artifact_dir / "ready.txt").is_file() and not force:
+        try:
+            validate_artifact(artifact_dir, cfg, **options)
+        except ValueError as exc:
+            LOG.info("COMPILE", LOG.text(
+                f"缓存已失效，开始重新编译。{exc}",
+                f"Recompiling stale artifact: {exc}",
+            ))
+        else:
+            LOG.info("COMPILE", LOG.text(
+                f"复用编译产物  {cfg.artifact_case_key}",
+                f"Cache hit: reusing compiled artifact {cfg.artifact_case_key}",
+            ))
+            return artifact_dir
+
+    eval_cli = Path(__file__).resolve().parent / "eval.py"
+    compiled_gb = cfg.compiled_per_rank_batch * WORLD_SIZE
+    cmd = [
+        sys.executable,
+        str(eval_cli),
+        "_compile_worker",
+        "--artifacts-root", str(Path(artifacts_root).resolve()),
+        "--ep-mode", str(cfg.ep_mode),
+        "--eplb" if cfg.eplb else "--no-eplb",
+        "--global-batch", str(compiled_gb),
+        "--routing-mode", cfg.routing_mode,
+        "--accept-control" if cfg.accept_control else "--no-accept-control",
+        "--lm-head-tp", str(cfg.lm_head_tp),
+        "--weight-bank-size", str(cfg.weight_bank_size),
+        "--draft-weight-bank-size", str(cfg.draft_weight_bank_size),
+        "--engram-mode", cfg.engram_mode,
+        "--packed-routed-weights" if cfg.packed_routed_weights else "--no-packed-routed-weights",
+        "--enable-chip-swimlane", str(cfg.enable_chip_swimlane),
+        "--eplb-max-replicas", str(cfg.eplb_max_replicas),
+        "--prebuild-l2" if prebuild_l2 else "--no-prebuild-l2",
+        "--optimize-host-orch" if optimize_host_orch else "--no-optimize-host-orch",
+    ]
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    log_path = artifact_dir / "compile.log"
+    t0 = time.perf_counter()
+    LOG.info("COMPILE", LOG.text(
+        f"正在独立进程中编译 {cfg.artifact_case_key}，完整日志见 {log_path}。",
+        f"Compiling {cfg.artifact_case_key} in isolated subprocess (full log: {log_path})...",
+    ))
+    # Compiler diagnostics go to a file. Only the parent refreshes the terminal.
+    env = {**os.environ, "PYPTO_BENCH": "0", "V41_EVAL_TTY": "0"}
+    (artifact_dir / "ready.txt").unlink(missing_ok=True)
+    with log_path.open("w", encoding="utf-8") as log_f:
+        with subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT) as proc:
+            try:
+                while True:
+                    try:
+                        code = proc.wait(timeout=1.0 if LOG.interactive else None)
+                        break
+                    except subprocess.TimeoutExpired:
+                        LOG.waiting("COMPILE", cfg.artifact_case_key, time.perf_counter() - t0)
+            except BaseException:
+                proc.kill()
+                raise
+    if code != 0:
+        tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-45:])
+        raise RuntimeError(f"Compile failed for {cfg.artifact_case_key} (exit={code}):\n{tail}")
+    m = validate_artifact(artifact_dir, cfg, **options)
+    opt = m.get("host_orch_opt", {})
+    LOG.info(
+        "COMPILE",
+        LOG.text(
+            f"{cfg.artifact_case_key} 编译完成，用时 {fmt_duration(time.perf_counter() - t0)}  |  "
+            f"入口 {m.get('entry_name')}  |  L2 预编译{'完成' if m.get('l2_prebuilt') else '跳过'}  |  "
+            f"主机编排优化{'完成' if opt.get('optimized') else '跳过'}",
+            f"Compiled {cfg.artifact_case_key} in {fmt_duration(time.perf_counter() - t0)} | "
+            f"entry={m.get('entry_name')} | l2_prebuilt={m.get('l2_prebuilt')} | "
+            f"host_orch_opt={opt.get('optimized', False)}",
+        ),
+    )
+    return artifact_dir
+
+
+# ---------------------------------------------------------------------------
+# Standalone A5 DSpark Session (Weights, Engram, KV Pools, HBM Accounting)
+# ---------------------------------------------------------------------------
+
+HOST_STEP_INPUT_NAMES = frozenset((
+    "slot_ids", "generations",
+    "target_window_table", "target_c2a_table", "target_c1a_table",
+    "c2a_index_block_table", "c1a_index_block_table", "state_block_table", "draft_table",
+    "engram_token_map", "engram_multipliers", "engram_primes", "engram_offsets",
+    "moe_num_tokens", "attention_num_tokens",
+    "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
+    "forced_accept_counts",
+))
+
+HOST_STEP_OUTPUT_NAMES = frozenset((
+    "active_widths", "accepted_ids", "accepted_counts",
+    "num_sampled", "last_sampled", "draft_ids", "confidences", "committed", "target_sampled_ids",
+))
+
+DEVICE_SCRATCH_OUTPUT_NAMES = frozenset((
+    "x_hc", "pre_mix", "position_ids", "request_ids",
+    "window_slots", "window_indices", "c2a_slots", "c1a_slots", "query_starts",
+    "target_hidden_padded", "anchor_ids", "first_query_positions",
+    "context_slots", "context_rope_cos", "context_rope_sin",
+    "query_rope_cos", "query_rope_sin", "draft_head_hidden",
+))
+
+
+def _resolve_target_rope_tables(max_seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+    bootstrap_python_paths()
+    from models.deepseek_v4_1_flash import rope_tables
+
+    target_single = rope_tables.prepare_decode_rope_tables(max_seq_len).to(torch.float32).contiguous()
+    draft_single = target_single[0].contiguous()
+    return (
+        target_single.unsqueeze(0).expand(WORLD_SIZE, *target_single.shape).contiguous(),
+        draft_single.unsqueeze(0).expand(WORLD_SIZE, *draft_single.shape).contiguous(),
+    )
+
+
+@dataclass
+class PoolAllocationGeometry:
+    """Exact physical block capacities for allocating the 6 resident KV cache pools."""
+
+    window_pages_per_source: int
+    c2a_pages_per_source: int
+    c1a_pages_per_source: int
+    state_slots_per_source: int
+    draft_blocks_per_layer: int
+    req_window_pages: int
+    req_c2a_pages: int
+    req_c1a_pages: int
+    req_draft_pages: int
+    max_seq_len: int
+
+    @property
+    def window_total_blocks(self) -> int:
+        return N_TARGET_LAYERS * self.window_pages_per_source
+
+    @property
+    def compressed_total_units(self) -> int:
+        return N_C2A_SOURCES * self.c2a_pages_per_source + 2 * N_C1A_SOURCES * self.c1a_pages_per_source
+
+    @property
+    def state_total_blocks(self) -> int:
+        return N_C2A_SOURCES * self.state_slots_per_source
+
+
+class StandaloneDSparkSession:
+    """Own a compiled DSpark program, persistent DistributedWorker, weights, Engram, and KV pools."""
+
+    def __init__(
+        self,
+        artifact_dir: Path | str,
+        *,
+        devices: tuple[int, ...],
+        model_dir: Path | str | None = None,
+        prepacked_dir: Path | str | None = None,
+        pool_geom: PoolAllocationGeometry,
+        engram_tables: EngramHashTables | None = None,
+        synthetic_weights: bool = False,
+        zero_engram: bool = False,
+        enable_chip_swimlane: int | None = None,
+    ) -> None:
+        bootstrap_python_paths()
+        from pypto.ir import DistributedCompiledProgram, DistributedConfig
+        from pypto.ir.compiled_program import _to_torch_dtype
+        from pypto.runtime import RunConfig
+
+        self.artifact_dir = Path(artifact_dir).resolve()
+        self.cfg = EvalCaseConfig.from_dict(load_json(self.artifact_dir / "manifest.json")["config"])
+        if enable_chip_swimlane is not None:
+            self.cfg = replace(self.cfg, enable_chip_swimlane=enable_chip_swimlane)
+        self.manifest = validate_artifact(self.artifact_dir, self.cfg)
+        self.devices = tuple(devices)
+        self.model_dir = Path(model_dir).resolve() if model_dir else default_model_dir().resolve()
+        self.prepacked_dir = Path(prepacked_dir).resolve() if prepacked_dir else (default_workdir() / "prepacked")
+        self.pool_geom = pool_geom
+        self.synthetic_weights = synthetic_weights
+        self.zero_engram = zero_engram
+
+        compiled_dir = self.artifact_dir / "compiled"
+        self.run_config = RunConfig(
+            platform="a5",
+            enable_chip_swimlane=self.cfg.enable_chip_swimlane,
+            distributed_config=DistributedConfig(
+                device_ids=list(self.devices),
+                runtime="host_build_graph",
+                num_sub_workers=0,
+            ),
+            ring_heap=self.cfg.ring_heap_bytes(),
+            ring_dep_pool=131072,
+        )
+        self.compiled = DistributedCompiledProgram.from_dir(
+            compiled_dir,
+            backend_type=self.run_config.backend_type,
+            platform=self.run_config.platform,
+            distributed_config=self.run_config.distributed_config,
+        )
+
+        infos, _, _ = self.compiled._get_metadata()
+        self.param_names = list(self.manifest["param_names"])
+        if len(infos) != len(self.param_names):
+            raise RuntimeError(f"Compiled metadata count ({len(infos)}) != manifest param_names ({len(self.param_names)})")
+        self.param_infos = dict(zip(self.param_names, infos, strict=True))
+        self.param_dtypes: dict[str, torch.dtype] = {}
+        self.param_raw_shapes: dict[str, tuple[int, ...]] = {}
+        for name, info in self.param_infos.items():
+            if getattr(info, "is_distributed", False):
+                continue
+            self.param_dtypes[name] = _to_torch_dtype(info.dtype)
+            self.param_raw_shapes[name] = tuple(int(d) for d in info.shape)
+
+        self.concrete_shapes = self._resolve_concrete_shapes()
+        self.engram_tables = engram_tables or build_engram_hash_tables(
+            self.model_dir,
+            mode=self.cfg.engram_mode,
+            table_rows=self.cfg.engram_table_rows,
+            parallel_size=self.cfg.engram_parallel_size,
+            world_size=WORLD_SIZE,
+        )
+
+        self.host_buffers: dict[str, torch.Tensor] = {}
+        for name in self.param_names:
+            if name in HOST_STEP_INPUT_NAMES or name in HOST_STEP_OUTPUT_NAMES:
+                shape = self.concrete_shapes[name]
+                dtype = self.param_dtypes[name]
+                self.host_buffers[name] = torch.zeros(shape, dtype=dtype).share_memory_()
+
+        for k, v in self.engram_tables.as_dict().items():
+            if k in self.host_buffers:
+                self.host_buffers[k].copy_(v.to(self.host_buffers[k].dtype))
+
+        self._stack = ExitStack()
+        self.worker: Any = None
+        self._mapped_files: MappedPrepackedFiles | None = None
+        self.weights: ResidentPrepackedWeights | None = None
+        self._owned_stacked: list[Any] = []
+        self.device_buffers: dict[str, Any] = {}
+        self.engram_scales: Any = None
+        self.engram_payload: Any = None
+        self.telemetry: dict[str, Any] = {
+            "artifact_dir": str(self.artifact_dir),
+            "entry_name": self.manifest["entry_name"],
+            "artifact_format": self.manifest["format"],
+            "build_identity": self.manifest["build_identity"],
+            "host_orch_opt": self.manifest.get("host_orch_opt", {}),
+        }
+
+    def _resolve_concrete_shapes(self) -> dict[str, tuple[int, ...]]:
+        g = self.pool_geom
+        B = self.cfg.compiled_per_rank_batch
+        vocab = 129280
+        resolved: dict[str, tuple[int, ...]] = {}
+        for name, shape in self.param_raw_shapes.items():
+            dims = list(shape)
+            if name == "target_embedding_weight":
+                dims[1] = vocab
+            elif name == "target_window_table":
+                dims[2] = g.req_window_pages
+            elif name in ("target_c2a_table", "c2a_index_block_table"):
+                dims[1], dims[2] = B, g.req_c2a_pages
+            elif name in ("target_c1a_table", "c1a_index_block_table"):
+                dims[1], dims[2] = B, g.req_c1a_pages
+            elif name == "state_block_table":
+                dims[1] = B
+            elif name == "qkv_rope_tables":
+                dims[2] = g.max_seq_len
+            elif name == "draft_rope_table":
+                dims[1] = g.max_seq_len
+            elif name == "draft_table":
+                dims[3] = g.req_draft_pages
+            elif name == "window_cache_pool":
+                dims[1] = g.window_total_blocks
+            elif name in ("compressed_cache_pool", "index_cache_pool", "index_cache_scale_pool"):
+                dims[1] = g.compressed_total_units
+            elif name == "state_cache_pool":
+                dims[1] = g.state_total_blocks
+            elif name == "draft_window_cache":
+                dims[2] = g.draft_blocks_per_layer
+            elif name == "target_hidden_padded":
+                dims[1] = self.cfg.moe_tokens
+            elif name in ("draft_head_hidden", "draft_ids", "confidences"):
+                dims[1] = B
+            if any(d <= 0 for d in dims):
+                raise ValueError(f"Unresolved dynamic shape for parameter {name!r}: raw={shape} -> {dims}")
+            resolved[name] = tuple(dims)
+        return resolved
+
+    def _alloc_stacked_device(self, name: str, init_cpu: torch.Tensor | None = None) -> Any:
+        from pypto.runtime import StackedDeviceTensor
+
+        shape = self.concrete_shapes[name]
+        dtype = self.param_dtypes[name]
+        shards = [self.worker.alloc_tensor(shape[1:], dtype, worker_id=rank) for rank in range(WORLD_SIZE)]
+        stacked = StackedDeviceTensor(tuple(shards), shape, tuple(range(WORLD_SIZE)))
+        self._owned_stacked.append(stacked)
+        if init_cpu is not None:
+            copy_cpu_to_stacked(init_cpu.to(dtype), stacked, self.worker)
+        return stacked
+
+    def __enter__(self) -> "StandaloneDSparkSession":
+        t_enter = time.perf_counter()
+        LOG.info(
+            "SESSION",
+            LOG.text(
+                f"正在初始化 8 卡 A5 会话  |  设备 {list(self.devices)}  |  {self.artifact_dir.name}  |  "
+                f"入口 {self.manifest.get('entry_name')}  |  "
+                f"主机编排优化{'开启' if self.manifest.get('host_orch_opt', {}).get('optimized') else '关闭'}",
+                f"Initializing 8x A5 session on devices {list(self.devices)} | "
+                f"artifact={self.artifact_dir.name} | entry={self.manifest.get('entry_name')} | "
+                f"host_orch_opt={self.manifest.get('host_orch_opt', {}).get('optimized', False)}",
+            ),
+        )
+        inherited: list[Any] = list(self.host_buffers.values())
+        if not self.synthetic_weights:
+            from scripts.v41_dspark_eval.data_io import validate_prepacked_model
+
+            validate_prepacked_model(self.prepacked_dir, self.model_dir, self.cfg.expert_topology)
+            self._mapped_files = MappedPrepackedFiles(self.prepacked_dir, self.cfg.expert_topology)
+            self._stack.callback(self._mapped_files.close)
+            inherited.extend(self._mapped_files.inherited_host_tensors())
+
+        t_wk = time.perf_counter()
+        self.worker = self._stack.enter_context(
+            self.compiled.prepare(
+                self.run_config,
+                persistent=True,
+                reset_persistent_windows=False,
+                inherited_host_tensors=tuple(inherited),
+            )
+        )
+        worker_sec = time.perf_counter() - t_wk
+        self.telemetry["worker_prepare_sec"] = round(worker_sec, 3)
+        LOG.info("SESSION", LOG.text(
+            f"分布式工作进程就绪，设备 {list(self.devices)}，用时 {fmt_duration(worker_sec)}。",
+            f"DistributedWorker ready on devices {list(self.devices)} in {fmt_duration(worker_sec)}",
+        ))
+
+        # 1) Engram CommDomain.
+        self.engram_scales, self.engram_payload, eng_tel = self._stack.enter_context(
+            open_engram_domain(
+                self.worker, self.model_dir, self.engram_tables,
+                world_size=WORLD_SIZE, zero_fill=self.zero_engram,
+            )
+        )
+        self.telemetry["engram"] = eng_tel
+
+        # 2) Resident weights.
+        weight_param_shapes = {
+            name: self.concrete_shapes[name]
+            for name in self.concrete_shapes
+            if name not in HOST_STEP_INPUT_NAMES
+            and name not in HOST_STEP_OUTPUT_NAMES
+            and name not in DEVICE_SCRATCH_OUTPUT_NAMES
+            and name not in CACHE_POOL_NAMES
+            and name not in DEVICE_STATE_NAMES
+            and name not in ("qkv_rope_tables", "draft_rope_table")
+        }
+        if self.synthetic_weights:
+            from scripts.v41_dspark_eval.data_io import build_eplb_tables
+
+            t_w = time.perf_counter()
+            LOG.info("WEIGHTS", LOG.text(
+                f"正在分配 {len(weight_param_shapes)} 个合成权重张量…",
+                f"Allocating synthetic weights ({len(weight_param_shapes)} tensors)...",
+            ))
+            w_bytes = 0
+            eplb_tables = build_eplb_tables(
+                self.cfg.expert_topology, self.cfg.weight_bank_size, self.cfg.draft_weight_bank_size,
+            )
+            for name, shape in weight_param_shapes.items():
+                dtype = self.param_dtypes[name]
+                val = torch.zeros(shape, dtype=dtype)
+                if name in eplb_tables:
+                    val.copy_(eplb_tables[name])
+                elif dtype == torch.float8_e8m0fnu:
+                    val.view(torch.uint8).fill_(127)
+                elif name in ("wo_a_scale", "wo_b_scale", "draft_wo_a_scale", "draft_wo_b_scale"):
+                    val.fill_(0x7F7F)
+                elif name in ("final_norm_weight", "draft_main_norm_weight", "markov_final_norm_weight"):
+                    val.fill_(1.0)
+                self.device_buffers[name] = self._alloc_stacked_device(name, val)
+                w_bytes += int(torch.Size(shape[1:]).numel()) * torch.empty((), dtype=dtype).element_size()
+            self.telemetry["weights"] = {
+                "weight_profile": "synthetic",
+                "transfer_mode": "synthetic",
+                "bytes_per_card": w_bytes,
+                "total_bytes_8cards": w_bytes * WORLD_SIZE,
+                "elapsed_sec": round(time.perf_counter() - t_w, 3),
+            }
+        else:
+            self.weights = ResidentPrepackedWeights(
+                self.worker,
+                self.prepacked_dir,
+                self.cfg.expert_topology,
+                param_shapes=weight_param_shapes,
+                param_dtypes=self.param_dtypes,
+                lm_head_tp=self.cfg.lm_head_tp,
+                weight_bank_size=self.cfg.weight_bank_size,
+                draft_weight_bank_size=self.cfg.draft_weight_bank_size,
+                mapped_files=self._mapped_files,
+            )
+            self.device_buffers.update(self.weights.tensors)
+            self.telemetry["weights"] = self.weights.telemetry
+
+        # 3) RoPE tables.
+        target_rope, draft_rope = _resolve_target_rope_tables(self.pool_geom.max_seq_len)
+        self.device_buffers["qkv_rope_tables"] = self._alloc_stacked_device("qkv_rope_tables", target_rope)
+        self.device_buffers["draft_rope_table"] = self._alloc_stacked_device("draft_rope_table", draft_rope)
+        rope_bytes = int(self.device_buffers["qkv_rope_tables"].shards[0].nbytes + self.device_buffers["draft_rope_table"].shards[0].nbytes)
+        del target_rope, draft_rope
+
+        # 4) KV pools, DSpark recurrent state, and scratch buffers.
+        kv_bytes, state_bytes, scratch_bytes = 0, 0, 0
+        for name in (*CACHE_POOL_NAMES, *DEVICE_STATE_NAMES, *DEVICE_SCRATCH_OUTPUT_NAMES):
+            if name in self.concrete_shapes:
+                buf = self._alloc_stacked_device(name)
+                self.device_buffers[name] = buf
+                nb = int(buf.shards[0].nbytes)
+                if name in CACHE_POOL_NAMES:
+                    kv_bytes += nb
+                elif name in DEVICE_STATE_NAMES:
+                    state_bytes += nb
+                else:
+                    scratch_bytes += nb
+
+        w_card = int(self.telemetry["weights"]["bytes_per_card"])
+        eng_card = int(eng_tel.get("bytes_per_card", 0))
+        ring_card = int(sum(self.cfg.ring_heap_bytes()))
+        resident_total = w_card + eng_card + kv_bytes + rope_bytes + state_bytes + scratch_bytes
+        self.telemetry["hbm_per_card_bytes"] = {
+            "weights": w_card,
+            "engram": eng_card,
+            "kv_cache_pools": kv_bytes,
+            "rope_state_scratch": rope_bytes + state_bytes + scratch_bytes,
+            "resident_tensors_total": resident_total,
+            "ring_heap_reserved": ring_card,
+            "estimated_total_with_ring": resident_total + ring_card,
+        }
+        LOG.info(
+            "HBM",
+            LOG.text(
+                f"每卡权重 {fmt_gb(w_card)}  |  Engram {fmt_gb(eng_card)}  |  KV 缓存 {fmt_gb(kv_bytes)}  |  "
+                f"RoPE、状态及临时缓冲区 {fmt_gb(rope_bytes + state_bytes + scratch_bytes)}  |  "
+                f"常驻合计 {fmt_gb(resident_total)}，另预留环形堆 {fmt_gb(ring_card)}  |  "
+                f"会话初始化用时 {fmt_duration(time.perf_counter() - t_enter)}",
+                f"Per-card resident allocation: weights={fmt_gb(w_card)} | engram={fmt_gb(eng_card)} | "
+                f"kv_pools={fmt_gb(kv_bytes)} | rope+state+scratch={fmt_gb(rope_bytes + state_bytes + scratch_bytes)} | "
+                f"resident_total={fmt_gb(resident_total)} (+ ring_heap={fmt_gb(ring_card)}) | "
+                f"session_init={fmt_duration(time.perf_counter() - t_enter)}",
+            ),
+        )
+        self._bound_args = self._assemble_bound_args()
+        return self
+
+    def _assemble_bound_args(self) -> tuple[Any, ...]:
+        args: list[Any] = []
+        for name in self.param_names:
+            if name == "engram_scales":
+                args.append(self.engram_scales)
+            elif name == "engram_payload":
+                args.append(self.engram_payload)
+            elif name in self.host_buffers:
+                args.append(self.host_buffers[name])
+            elif name in self.device_buffers:
+                args.append(self.device_buffers[name])
+            else:
+                raise KeyError(f"Missing bound argument for parameter {name!r}")
+        return tuple(args)
+
+    def load_exact_snapshot(
+        self,
+        snapshot_dir: Path | str,
+        manifest: dict[str, Any],
+        dspark_state: dict[str, torch.Tensor],
+        host_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Restore exact-shape 6 KV pools (with per-pool CRC32 progress), DSpark state, and host tables."""
+        t0 = time.perf_counter()
+        pools_dir = Path(snapshot_dir) / "pools"
+        total_8cards = sum(int(manifest["pool_layouts"][n]["bytes"]) for n in CACHE_POOL_NAMES)
+        LOG.info(
+            "KVCACHE",
+            LOG.text(
+                f"正在从 {Path(snapshot_dir).resolve()} 原样恢复 KV 缓存  |  "
+                f"输入 {manifest['pool_geometry'].get('prompt_tokens', '?')} 个 token  |  "
+                f"6 个缓存池每卡 {fmt_gb(total_8cards // WORLD_SIZE)}，合计 {fmt_gb(total_8cards)}。",
+                f"Restoring exact KV-cache snapshot from {Path(snapshot_dir).resolve()} | "
+                f"prompt={manifest['pool_geometry'].get('prompt_tokens', '?')} tokens | "
+                f"6 pools = {fmt_gb(total_8cards // WORLD_SIZE)}/card ({fmt_gb(total_8cards)} total)",
+            ),
+        )
+        done_8cards = 0
+        pool_records: list[dict[str, Any]] = []
+        for idx, name in enumerate(CACHE_POOL_NAMES, 1):
+            pt = time.perf_counter()
+            layout = manifest["pool_layouts"][name]
+            blocks = restore_tensor_lz4_exact(pools_dir / name, self.device_buffers[name], layout, worker=self.worker)
+            dt = time.perf_counter() - pt
+            b_all = int(layout["bytes"])
+            done_8cards += b_all
+            pool_records.append({
+                "pool": name, "bytes_per_card": b_all // WORLD_SIZE, "bytes_8cards": b_all,
+                "lz4_blocks_checked": blocks, "crc32_verified": True, "elapsed_sec": round(dt, 3),
+            })
+            LOG.progress(
+                "KVCACHE", done_8cards, total_8cards,
+                LOG.text(
+                    f"[{idx}/6] {name}（每卡 {fmt_gb(b_all // WORLD_SIZE)}，{blocks} 个块通过 CRC32）",
+                    f"[{idx}/6] {name} ({fmt_gb(b_all // WORLD_SIZE)}/card, {blocks} blocks CRC32 OK)",
+                ),
+                elapsed_sec=time.perf_counter() - t0, unit_bytes=True, extra=LOG.text("本阶段 ", "Stage ") + fmt_duration(dt),
+            )
+
+        for name in DEVICE_STATE_NAMES:
+            copy_cpu_to_stacked(dspark_state[name], self.device_buffers[name], self.worker)
+        for name in (
+            "slot_ids", "generations",
+            "target_window_table", "target_c2a_table", "target_c1a_table",
+            "c2a_index_block_table", "c1a_index_block_table", "state_block_table", "draft_table",
+            "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
+            "engram_token_map", "engram_multipliers", "engram_primes", "engram_offsets",
+        ):
+            if name in host_meta and name in self.host_buffers:
+                self.host_buffers[name].copy_(host_meta[name].to(self.host_buffers[name].dtype))
+
+        elapsed = time.perf_counter() - t0
+        kv_tel = {
+            "mode": "real_snapshot_exact",
+            "snapshot_dir": str(Path(snapshot_dir).resolve()),
+            "crc32_verified": True,
+            "bytes_per_card": total_8cards // WORLD_SIZE,
+            "total_bytes_8cards": total_8cards,
+            "elapsed_sec": round(elapsed, 3),
+            "agg_gib_per_s": round((total_8cards / (1024.0 ** 3)) / max(elapsed, 1e-6), 2),
+            "pools": pool_records,
+        }
+        self.telemetry["kv_cache"] = kv_tel
+        LOG.info(
+            "KVCACHE",
+            LOG.text(
+                f"KV 快照与 6 个 DSpark 状态张量已恢复，用时 {fmt_duration(elapsed)}，"
+                f"总带宽 {fmt_rate(total_8cards, elapsed)}，全部通过 CRC32 校验。",
+                f"Exact snapshot + 6 DSpark state tensors restored in {fmt_duration(elapsed)} "
+                f"({fmt_rate(total_8cards, elapsed)} agg, all CRC32 OK)",
+            ),
+        )
+        return kv_tel
+
+    def load_expanded_snapshot(
+        self,
+        snapshot_dir: Path | str,
+        manifest: dict[str, Any],
+        plan: ExpandedBatchPlan,
+    ) -> dict[str, Any]:
+        """Stream-expand a dumped snapshot to target_per_rank_batch with zero physical page aliasing."""
+        kv_tel = restore_expanded_pools_to_device(
+            snapshot_dir, manifest, plan,
+            {name: self.device_buffers[name] for name in CACHE_POOL_NAMES},
+            self.worker,
+        )
+        for name in DEVICE_STATE_NAMES:
+            copy_cpu_to_stacked(getattr(plan, name), self.device_buffers[name], self.worker)
+        for name in (
+            "slot_ids", "generations",
+            "target_window_table", "target_c2a_table", "target_c1a_table",
+            "c2a_index_block_table", "c1a_index_block_table", "state_block_table", "draft_table",
+            "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
+        ):
+            if name in self.host_buffers:
+                self.host_buffers[name].copy_(getattr(plan, name).to(self.host_buffers[name].dtype))
+        active_tokens = plan.target_batch * DECODE_SEQ
+        self.host_buffers["attention_num_tokens"].fill_(active_tokens)
+        self.host_buffers["moe_num_tokens"].fill_(active_tokens)
+        self.telemetry["kv_cache"] = kv_tel
+        return kv_tel
+
+    def step(self) -> None:
+        self.worker.run(self.compiled, *self._bound_args, config=self.run_config)
+
+    def read_device_buffer(self, name: str) -> torch.Tensor:
+        return copy_stacked_to_cpu(self.device_buffers[name], self.worker)
+
+    def close(self) -> None:
+        if self.worker is not None:
+            for stacked in reversed(self._owned_stacked):
+                try:
+                    self.worker.free_stacked_tensor(stacked)
+                except Exception:
+                    pass
+            self._owned_stacked.clear()
+            if self.weights is not None:
+                self.weights.close()
+                self.weights = None
+        self._stack.close()
+        self.worker = None
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if exc_type is not None:
+            import traceback
+
+            LOG.info("SESSION", LOG.text(
+                f"会话发生异常，正在释放资源（{exc_type.__name__} · {exc_val}）。",
+                f"Releasing session resources after {exc_type.__name__}: {exc_val}",
+            ))
+            traceback.print_exception(exc_type, exc_val, exc_tb, file=sys.stderr)
+            try:
+                self.close()
+            except Exception as close_exc:
+                LOG.info("WARNING", LOG.text(
+                    f"会话清理也遇到错误，保留原始异常。{close_exc}",
+                    f"Secondary teardown error (suppressed): {close_exc}",
+                ))
+            return
+        self.close()
+
+
+# ---------------------------------------------------------------------------
+# Strace Device Timing & Launch-Skew Extraction + Swimlane Multi-Color Audit
+# ---------------------------------------------------------------------------
+
+def extract_per_rank_device_ms(
+    stats: Any,
+    *,
+    warmup: int,
+    rounds: int,
+    devices: tuple[int, ...],
+    log_text: str,
+) -> dict[str, Any]:
+    """Map measured chip processes to logical ranks, preserving the configured device order."""
+    rank_by_device = {dev: rank for rank, dev in enumerate(devices)}
+    if len(devices) != WORLD_SIZE or len(rank_by_device) != WORLD_SIZE:
+        raise ValueError(f"Expected {WORLD_SIZE} distinct devices, got {devices}")
+    # The PyPTO parser has already discarded warmup and any swimlane graph passes.
+    measured = getattr(stats, "rounds_dispatches", None)
+    if rounds <= 0 or not measured or len(measured) != rounds or getattr(stats, "warmup", warmup) != warmup:
+        raise ValueError("Missing or inconsistent measured rounds in device trace")
+    pids = set(measured[0])
+    if len(pids) != WORLD_SIZE or any(set(row) != pids for row in measured):
+        raise ValueError("Incomplete or changing chip process set in device trace")
+    pid_to_rank = {}
+    for m in re.finditer(r"\[chip_process\s+pid=(\d+)\s+dev=(\d+)\]", log_text):
+        pid, dev = int(m.group(1)), int(m.group(2))
+        if pid not in pids:
+            continue
+        rank = rank_by_device.get(dev)
+        if rank is None or (pid in pid_to_rank and pid_to_rank[pid] != rank):
+            raise ValueError(f"Unexpected device mapping for chip process {pid} on device {dev}")
+        pid_to_rank[pid] = rank
+    if set(pid_to_rank.values()) != set(range(WORLD_SIZE)):
+        raise ValueError(f"Cannot identify all logical ranks for devices {devices} from chip process logs")
+
+    samples = {
+        name: {rank: [] for rank in range(WORLD_SIZE)}
+        for name in ("aicore_wall_us", "device_wall_us", "effective_us")
+    }
+    launch_skews_ms = []
+    for row in measured:
+        starts = []
+        for pid, invocations in row.items():
+            rank = pid_to_rank[pid]
+            if not invocations:
+                raise ValueError(f"Missing dispatch for rank {rank}")
+            host_starts = [s.ts for inv in invocations for s in inv.spans if s.name == "chip.run"]
+            if host_starts:
+                starts.append(min(host_starts))
+            for name, per_rank in samples.items():
+                if name == "aicore_wall_us":
+                    durations = [
+                        sum(s.dur_us for s in inv.spans if s.name.endswith("aicore_wall"))
+                        for inv in invocations
+                    ]
+                else:
+                    durations = [float(getattr(inv, name, 0.0)) for inv in invocations]
+                if all(t > 0 for t in durations):
+                    per_rank[rank].append(float(sum(durations)))
+        if len(starts) == WORLD_SIZE:
+            launch_skews_ms.append((max(starts) - min(starts)) / 1e6)
+
+    for metric_name, chosen in samples.items():
+        if all(len(values) == rounds for values in chosen.values()):
+            break
+    else:
+        raise ValueError("No complete per-rank device timing metric in trace")
+
+    per_rank_median_ms = {str(r): round(median(chosen[r]) / 1000.0, 4) for r in range(WORLD_SIZE)}
+    medians = "  ".join(f"R{rank}={ms:.3f}" for rank, ms in per_rank_median_ms.items())
+    LOG.info("TIMING", LOG.text(
+        f"{metric_name}  ·  {rounds} 轮各卡中位数（ms）  {medians}",
+        f"{metric_name}  ·  Per-rank medians in ms over {rounds} rounds  {medians}",
+    ))
+    fastest_rank = min(range(WORLD_SIZE), key=lambda r: per_rank_median_ms[str(r)])
+    slowest_rank = max(range(WORLD_SIZE), key=lambda r: per_rank_median_ms[str(r)])
+    per_round_max_ms = [max(chosen[r][i] for r in range(WORLD_SIZE)) / 1000.0 for i in range(rounds)]
+    result: dict[str, Any] = {
+        "source": metric_name,
+        "per_rank_raw_us": {str(r): chosen[r] for r in range(WORLD_SIZE)},
+        "per_rank_median_ms": per_rank_median_ms,
+        "fastest_rank": fastest_rank,
+        "fastest_rank_median_ms": per_rank_median_ms[str(fastest_rank)],
+        "slowest_rank": slowest_rank,
+        "slowest_rank_median_ms": per_rank_median_ms[str(slowest_rank)],
+        "collective_step_median_ms": round(median(per_round_max_ms), 4),
+        "collective_step_mean_ms": round(mean(per_round_max_ms), 4),
+        "collective_step_min_ms": round(min(per_round_max_ms), 4),
+        "collective_step_max_ms": round(max(per_round_max_ms), 4),
+        "per_round_collective_ms": [round(x, 4) for x in per_round_max_ms],
+    }
+    if len(launch_skews_ms) == rounds:
+        result["host_launch_skew_median_ms"] = round(median(launch_skews_ms), 4)
+        result["host_launch_skew_max_ms"] = round(max(launch_skews_ms), 4)
+    by_rank_device = samples["device_wall_us"]
+    if metric_name != "device_wall_us" and all(len(v) == rounds for v in by_rank_device.values()):
+        result["device_wall_per_rank_median_ms"] = {
+            str(r): round(median(by_rank_device[r]) / 1000.0, 4) for r in range(WORLD_SIZE)
+        }
+    return result
+
+
+def _test_runtime() -> None:
+    """Exercise artifact validation and physical-device mapping on CPU."""
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from unittest import TestCase
+    from unittest.mock import patch
+
+    from scripts.v41_dspark_eval.versions import pinned_sources
+
+    check = TestCase()
+    cfg = EvalCaseConfig(ep_mode=64, eplb=True, global_batch=8)
+    cfg16 = replace(cfg, global_batch=16)
+    with TemporaryDirectory() as tmp, patch.object(sys.modules[__name__], "suite_build_identity") as identity:
+        identity.return_value = "test-build"
+        root = Path(tmp) / cfg.artifact_case_key
+        compiled = root / "compiled"
+        (compiled / "orchestration").mkdir(parents=True)
+        chip = compiled / "next_levels/l2_decode_fwd_dspark_eval"
+        chip.mkdir(parents=True)
+        (chip / "kernel_config.py").touch()
+        (compiled / "distributed_meta.json").touch()
+        (compiled / "orchestration/host_orch.py").touch()
+        (root / "ready.txt").write_text(f"OK {cfg.artifact_case_key}\n", encoding="utf-8")
+        manifest = {
+            "format": _ARTIFACT_FORMAT, "entry_name": _entry_name(cfg), "config": cfg16.to_dict(),
+            "build_pins": pinned_sources(*_BUILD_INPUTS),
+            "build_identity": identity.return_value, "l2_prebuilt": False, "optimize_host_orch": True,
+            "param_names": ["slot_ids"], "param_meta": [{"name": "slot_ids"}],
+        }
+        save_json(root / "manifest.json", manifest)
+        check.assertEqual(validate_artifact(root, cfg), validate_artifact(root, cfg16))
+        with check.assertRaises(ValueError):
+            validate_artifact(root, cfg, prebuild_l2=True)
+        with check.assertRaises(ValueError):
+            validate_artifact(root, cfg, optimize_host_orch=False)
+        for field, old in (
+            ("format", "v41_dspark_compiled_case_v1"), ("entry_name", "l3_decode_fwd_dspark_accept"),
+            ("config", replace(cfg16, eplb_max_replicas=4).to_dict()), ("build_identity", "old-build"),
+        ):
+            save_json(root / "manifest.json", {**manifest, field: old})
+            with check.assertRaises(ValueError):
+                validate_artifact(root, cfg)
+        save_json(root / "manifest.json", manifest)
+        with patch.object(subprocess, "Popen") as launch, patch.object(LOG, "info"):
+            launch.return_value.__enter__.return_value.wait.return_value = 1
+            with check.assertRaises(RuntimeError):
+                compile_case_subprocess(cfg, root.parent, force=True)
+            check.assertEqual(launch.call_args.kwargs["env"]["V41_EVAL_TTY"], "0")
+        check.assertFalse((root / "ready.txt").exists())
+
+    devices = (15, 9, 10, 11, 12, 13, 14, 8)
+    log = "".join(f"[chip_process pid={100 + dev} dev={dev}] ready\n" for dev in devices)
+    dispatches = {}
+    for rank, dev in enumerate(devices):
+        spans = [
+            SimpleNamespace(name="chip.run", ts=rank * 100000),
+            SimpleNamespace(name="chip.run.runner_run.aicore_wall", dur_us=1000 + rank),
+        ]
+        dispatches[100 + dev] = [SimpleNamespace(spans=spans)]
+    stats = SimpleNamespace(rounds_dispatches=[dispatches])
+    with patch.object(LOG, "info"):
+        timing = extract_per_rank_device_ms(stats, warmup=0, rounds=1, devices=devices, log_text=log)
+    check.assertEqual((timing["fastest_rank"], timing["slowest_rank"]), (0, 7))
+    check.assertEqual(timing["host_launch_skew_median_ms"], 0.7)
+    with check.assertRaises(ValueError):
+        extract_per_rank_device_ms(stats, warmup=0, rounds=1, devices=devices, log_text="")
+
+
+def audit_and_convert_swimlane(raw_swimlane_dir: Path, out_json_path: Path, compiled_dir: Path) -> dict[str, Any]:
+    """Expand shell-only deps.json if needed, convert offline, and enforce zero-anonymous-task audit."""
+    expand_script = Path.home() / ".gemini/config/skills/repro/scripts/expand_graph.py"
+    raw_swimlane_dir = Path(raw_swimlane_dir).resolve()
+    out_json_path = Path(out_json_path).resolve()
+    out_json_path.parent.mkdir(parents=True, exist_ok=True)
+
+    deps_files = list(raw_swimlane_dir.rglob("deps.json"))
+    expanded_dir = raw_swimlane_dir
+    if deps_files:
+        sample_deps = json.loads(deps_files[0].read_text(encoding="utf-8"))
+        tasks = sample_deps.get("tasks", sample_deps if isinstance(sample_deps, list) else [])
+        if any(isinstance(t, dict) and t.get("kernel_ids") == [-1, -1, -1] for t in tasks):
+            if not expand_script.is_file():
+                raise RuntimeError(
+                    f"Shell-only deps.json in {raw_swimlane_dir}, but {expand_script} is missing; "
+                    "refusing to emit unexpanded swimlane JSON."
+                )
+            expanded_dir = out_json_path.parent / "expanded_swimlane"
+            expanded_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run([sys.executable, str(expand_script), str(raw_swimlane_dir), str(compiled_dir), str(expanded_dir)], check=True)
+
+    subprocess.run([sys.executable, "-m", "simpler_setup.tools.swimlane_converter", str(expanded_dir), "-o", str(out_json_path)], check=True)
+
+    trace = json.loads(out_json_path.read_text(encoding="utf-8"))
+    events = trace.get("traceEvents", trace if isinstance(trace, list) else [])
+    x_events = [e for e in events if isinstance(e, dict) and e.get("ph") == "X"]
+    func_neg1 = sum(1 for ev in x_events if "FuncId:-1" in str((ev.get("args") or {}).get("event-hint", "")))
+    anon_tasks = sum(1 for ev in x_events if str(ev.get("name", "")).startswith(("task(g", "task_spmd(g")))
+    if func_neg1 > 0 or anon_tasks > 0:
+        out_json_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Swimlane multi-color audit failed (FuncId:-1={func_neg1}, anonymous={anon_tasks}); deleted invalid JSON.")
+    return {
+        "swimlane_json": str(out_json_path),
+        "x_event_count": len(x_events),
+        "func_id_neg1_count": func_neg1,
+        "anonymous_task_count": anon_tasks,
+    }

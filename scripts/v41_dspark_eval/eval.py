@@ -1,0 +1,3280 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Unified CLI for DeepSeek-V4.1-Flash 128K DSpark accuracy and performance evaluation on 8x Ascend A5.
+
+Subcommands:
+  doctor       Check toolchain provenance, disk assets, and run optional CPU self-tests (--self-test).
+  sync         Select isolated checkouts for exact Git commits (no branch switching).
+  init-config  Generate a clean, human-editable JSON configuration template.
+  prepare      Offline CPU prep: prepack real weights + compile & L2-prebuild A5 artifacts.
+  dump         Run pypto-serving to dump a real mid-inference 6-pool KV cache + reference trace.
+  accuracy     Check standalone pypto-lib continuation (EP8, EPLB OFF, real weights).
+  perf         Run standalone pypto-lib 128K decode benchmark sweep (EP8..64, EPLB ON/OFF, GB 8..512).
+  report       Generate a unified timestamped Markdown + JSON + CSV report from existing result artifacts.
+  run          End-to-end orchestration (doctor -> prepare -> optional dump -> accuracy -> perf -> report).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from contextlib import nullcontext
+import csv
+import hashlib
+from dataclasses import asdict, replace
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import platform
+import shlex
+import socket
+from statistics import median
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts.v41_dspark_eval.terminal import launch
+
+if __name__ == "__main__" and not os.environ.get("V41_EVAL_LOG_FILE") and not {"-h", "--help"}.intersection(sys.argv):
+    raise SystemExit(launch(Path(__file__).resolve(), sys.argv[1:]))
+
+import torch
+
+from scripts.v41_dspark_eval.data_io import (
+    BLOCK_SIZE,
+    DECODE_SEQ,
+    DSPARK_SPEC_TOKENS,
+    LOG,
+    STATE_ANCHOR,
+    STATE_COMMITTED,
+    STATE_DRAFT_COUNT,
+    STATE_ENGRAM_HISTORY_START,
+    STATE_ENGRAM_HISTORY_WIDTH,
+    STATE_GENERATION,
+    STATE_LIMIT,
+    STATE_VALID,
+    SUPPORTED_EP_MODES,
+    DEFAULT_TARGET_ACCEPT_RATE,
+    SUPPORTED_GLOBAL_BATCHES,
+    checkpoint_identity,
+    WORLD_SIZE,
+    EvalCaseConfig,
+    bootstrap_python_paths,
+    build_engram_hash_tables,
+    build_eplb_placement,
+    build_expanded_batch_plan,
+    compute_engram_hashes_cpu,
+    copy_cpu_to_stacked,
+    default_model_dir,
+    default_serving_dir,
+    default_workdir,
+    file_page_cache_pct,
+    fmt_duration,
+    fmt_gb,
+    golden_eplb_map_routes,
+    load_json,
+    load_rank_shard_to_cpu,
+    load_snapshot_metadata,
+    make_accept_plan,
+    parse_device_ids,
+    prepack_routed_profile,
+    prepack_shared_backbone,
+    repo_root,
+    save_json,
+    save_tensor_lz4,
+    warm_page_cache,
+)
+from scripts.v41_dspark_eval.runtime import (
+    OPT_MARKER,
+    PoolAllocationGeometry,
+    StandaloneDSparkSession,
+    compile_case_subprocess,
+    compile_single_in_process,
+    extract_per_rank_device_ms,
+    optimize_host_orch_file,
+    optimize_host_orch_source,
+    restore_host_orch_file,
+    validate_artifact,
+    suite_build_identity,
+)
+from scripts.v41_dspark_eval.serving_dump import (
+    DEFAULT_SAMPLE_QUESTION, run_serving_dump, run_serving_precompile, snapshot_ready,
+)
+from scripts.v41_dspark_eval.versions import (
+    DEFAULT_PINS, active_versions, add_version_args, configure_versions, resolve_pins,
+)
+
+REPORT_SCHEMA_VERSION = "v41_dspark_eval_report/v1"
+
+
+# ---------------------------------------------------------------------------
+# Environment Provenance & Configuration Helpers
+# ---------------------------------------------------------------------------
+
+def _git_info(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.exists():
+        return {"present": False, "path": str(path) if path else None}
+    root = path.resolve()
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        branch = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "-C", str(root), "status", "--porcelain"],
+                text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+        )
+        return {"present": True, "path": str(root), "branch": branch, "commit": sha, "dirty": dirty}
+    except Exception:
+        return {"present": True, "path": str(root), "branch": "unknown", "commit": "non-git", "dirty": None}
+
+
+def collect_environment_provenance(
+    *,
+    model_dir: Path | None = None,
+    workdir: Path | None = None,
+    serving_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Probe exact git SHAs and runtime versions for pypto-lib, pypto, simpler, pypto-serving, CANN, and PyTorch."""
+    wd = (workdir or default_workdir()).resolve()
+    mdir = (model_dir or default_model_dir()).resolve()
+    sdir = serving_dir.resolve() if serving_dir is not None else default_serving_dir(wd)
+    bootstrap_python_paths(serving_dir=sdir)
+
+    pins = active_versions()
+
+    def location(key: str, env: str) -> Path | None:
+        value = pins.get(key, {}).get("path") or os.environ.get(env)
+        return Path(value) if value else None
+
+    pypto_root = location("pypto", "PYPTO_SRC")
+    simpler_root = location("simpler", "SIMPLER_ROOT")
+
+    cann_home = (
+        os.environ.get("ASCEND_HOME_PATH")
+        or os.environ.get("ASCEND_TOOLKIT_HOME")
+        or os.environ.get("ASCEND_OPP_PATH")
+        or "unset"
+    )
+    ptoas_root = os.environ.get("PTOAS_ROOT", "unset")
+
+    now_local = datetime.now().astimezone()
+    return {
+        "captured_at_local": now_local.isoformat(timespec="seconds"),
+        "captured_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "hostname": socket.gethostname(),
+        "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "python_version": platform.python_version(),
+        "torch_version": torch.__version__,
+        "cann_home": cann_home,
+        "ptoas_root": ptoas_root,
+        "model_dir": str(mdir),
+        "model_dir_exists": mdir.is_dir(),
+        "workdir": str(wd),
+        "pins": pins,
+        "terminal_log": os.environ.get("V41_EVAL_LOG_FILE"),
+        "repos": {
+            "suite": _git_info(_REPO_ROOT),
+            "pypto_lib": _git_info(repo_root()),
+            "pto_isa": _git_info(location("pto_isa", "PTO_ISA_ROOT")),
+            "pypto": _git_info(pypto_root),
+            "simpler": _git_info(simpler_root),
+            "pypto_serving": _git_info(sdir),
+        },
+    }
+
+
+def default_config_template(
+    *,
+    model_dir: Path | None = None,
+    workdir: Path | None = None,
+    serving_dir: Path | None = None,
+) -> dict[str, Any]:
+    wd = (workdir or default_workdir()).resolve()
+    mdir = (model_dir or default_model_dir()).resolve()
+    sdir = serving_dir.resolve() if serving_dir is not None else default_serving_dir(wd)
+    return {
+        "lang": LOG.lang,
+        "pins": dict(DEFAULT_PINS),
+        "show_sample": None,
+        "paths": {
+            "log_dir": "",
+            "lib_dir": "",
+            "pypto_src": os.environ.get("PYPTO_SRC", ""),
+            "simpler_root": os.environ.get("SIMPLER_ROOT", ""),
+            "ptoas_root": os.environ.get("PTOAS_ROOT", ""),
+            "model_dir": str(mdir),
+            "workdir": str(wd),
+            "serving_dir": str(sdir) if sdir is not None else "",
+            "snapshot_dir": str(wd / "snapshots" / "real_128k_r1"),
+        },
+        "hardware": {
+            "devices": "0,1,2,3,4,5,6,7",
+        },
+        "dump": {
+            "sample_question": None,
+            "prompt_tokens": 131072,
+            "prefill_chunk_tokens": 2048,
+            "requests_per_rank": 1,
+            "warmup_steps": 2,
+            "verify_steps": 16,
+            "lm_head_tp": 8,
+            "engram_mode": "deepinfer",
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "seed": 2026,
+            "resumable": True,
+            "max_wall_sec": 140.0,
+        },
+        "accuracy": {
+            "ep_mode": 8,
+            "eplb": False,
+            "lm_head_tp": 8,
+            "engram_mode": "deepinfer",
+            "max_steps": 16,
+            "conf_atol": 1e-4,
+        },
+        "perf": {
+            "ep_mode": "all",
+            "eplb": True,
+            "routing_mode": "real",
+            "global_batches": list(SUPPORTED_GLOBAL_BATCHES),
+            "accept_control": True,
+            "target_accept_rate": DEFAULT_TARGET_ACCEPT_RATE,
+            "lm_head_tp": 1,
+            "engram_mode": "deepinfer",
+            "weight_bank_size": 40,
+            "draft_weight_bank_size": 3,
+            "eplb_max_replicas": 8,
+            "warmup": 3,
+            "rounds": 10,
+            "optimize_host_orch": True,
+            "packed_routed_weights": True,
+            "enable_chip_swimlane": 0,
+        },
+    }
+
+
+def _load_optional_config(path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return {}
+    return load_json(Path(path).resolve())
+
+
+def _parse_batches(raw: str | list[int]) -> list[int]:
+    if isinstance(raw, list):
+        return [int(x) for x in raw]
+    return [int(x.strip()) for x in str(raw).split(",") if x.strip()]
+
+
+def _resolve_artifact_dir(
+    artifacts_root: Path,
+    cfg: EvalCaseConfig,
+    *,
+    explicit_dir: Path | None = None,
+) -> Path:
+    directory = (explicit_dir or artifacts_root / cfg.artifact_case_key).resolve()
+    try:
+        validate_artifact(directory, cfg)
+    except ValueError as exc:
+        raise ValueError(f"{exc}. Rerun prepare with the requested case options.") from exc
+    return directory
+
+
+def _option(args: argparse.Namespace, config: dict[str, Any], name: str, default: Any) -> Any:
+    value = getattr(args, name, None)
+    return config.get(name, default) if value is None else value
+
+
+def _perf_cases(args: argparse.Namespace, perf: dict[str, Any]) -> list[EvalCaseConfig]:
+    """Resolve the same physical cases for preparation and execution."""
+    ep = _option(args, perf, "ep_mode", "all")
+    modes = SUPPORTED_EP_MODES if ep == "all" else (int(ep),)
+    batches = _parse_batches(args.batches if args.batches is not None else perf.get("global_batches", list(SUPPORTED_GLOBAL_BATCHES)))
+    if not batches or len(set(batches)) != len(batches):
+        raise ValueError("Expected a nonempty list of distinct global batches")
+    options = {
+        name: _option(args, perf, name, default)
+        for name, default in (
+            ("routing_mode", "real"), ("accept_control", True), ("lm_head_tp", 1),
+            ("weight_bank_size", 40), ("draft_weight_bank_size", 3), ("engram_mode", "deepinfer"),
+            ("packed_routed_weights", True), ("enable_chip_swimlane", 0), ("eplb_max_replicas", 8),
+        )
+    }
+    eplb = _option(args, perf, "eplb", True)
+    if not all(isinstance(v, bool) for v in (eplb, options["accept_control"], options["packed_routed_weights"])):
+        raise ValueError("Expected boolean values for eplb, accept_control and packed_routed_weights")
+    if options["enable_chip_swimlane"] not in range(5):
+        raise ValueError("enable_chip_swimlane must be in [0, 4]")
+    return [
+        EvalCaseConfig(ep_mode=mode, eplb=eplb, global_batch=gb, **options)
+        for mode in modes for gb in batches
+    ]
+
+
+def _accept_schedule(warmup: int, rounds: int, per_rank_batch: int, target_rate: float) -> torch.Tensor:
+    """Keep rounding and the phase of the measured schedule independent of warmup."""
+    measured = make_accept_plan(rounds, WORLD_SIZE, per_rank_batch, target_rate)
+    if not warmup:
+        return measured
+    return torch.cat([make_accept_plan(warmup, WORLD_SIZE, per_rank_batch, target_rate), measured])
+
+
+# ---------------------------------------------------------------------------
+# Accuracy Verification (EP8, EPLB OFF, Real Weights + Dumped KV Cache)
+# ---------------------------------------------------------------------------
+
+def _tensor_exact(actual: torch.Tensor, ref: torch.Tensor) -> bool:
+    return actual.shape == ref.shape and actual.dtype == ref.dtype and torch.equal(
+        actual.contiguous().view(torch.uint8), ref.contiguous().view(torch.uint8),
+    )
+
+
+def _float_metrics(actual: torch.Tensor, ref: torch.Tensor) -> dict[str, float | bool]:
+    if actual.shape != ref.shape or actual.dtype != ref.dtype or not actual.numel():
+        raise ValueError("Accuracy verification requires nonempty tensors with matching shapes and dtypes")
+    a = actual.to(torch.float64).reshape(-1)
+    r = ref.to(torch.float64).reshape(-1)
+    if not torch.isfinite(a).all() or not torch.isfinite(r).all():
+        raise ValueError("Nonfinite confidence or hidden state during accuracy verification")
+    diff = (a - r).abs()
+    max_abs = float(diff.max().item())
+    mean_abs = float(diff.mean().item())
+    denom = float((a.norm() * r.norm()).item())
+    cos = float(torch.dot(a, r).item() / denom) if denom > 0 else (1.0 if max_abs == 0.0 else 0.0)
+    return {
+        "exact": _tensor_exact(actual, ref),
+        "max_abs_err": max_abs,
+        "mean_abs_err": mean_abs,
+        "cosine_sim": min(1.0, cos) if max_abs == 0.0 else cos,
+    }
+
+
+def _readable_continuation(text: str) -> bool:
+    """Use a lightweight text heuristic to skip short, repetitive and punctuation-heavy fragments."""
+    import re
+
+    if not 10 <= len(text) <= 400 or len(set(text)) < 6:
+        return False
+    if sum(c.isalpha() for c in text) < 0.65 * len(text) or re.search(r"(.{1,20})\1{3}", text):
+        return False
+    if len(re.findall(r"[\u3400-\u9fff]", text)) >= 8 and re.search(r"[\u3400-\u9fff]{4}", text):
+        return True
+    words = re.findall(r"[a-z]+", text.lower())
+    connectors = {
+        "a", "an", "and", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of", "on", "the", "to", "with",
+    }
+    return len(set(words)) >= 5 and bool(connectors.intersection(words)) and sum(len(w) >= 3 for w in words) >= 3
+
+
+def _accepted_sample(
+    model_dir: Path, context: dict[str, Any], accepted: list[int], engram_mode: str, *, anchor: int | None = None,
+) -> dict[str, Any] | None:
+    """Decode one contiguous prefix of the verified post-warmup continuation."""
+    from tokenizers import Tokenizer
+
+    from scripts.v41_dspark_eval.serving_dump import sample_line
+
+    tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    eos_id = load_json(model_dir / "config.json").get("eos_token_id")
+    ids = accepted[:accepted.index(eos_id)] if eos_id in accepted else accepted
+    vocab = tokenizer.get_vocab_size()
+    if not ids or any(token < 0 or token >= vocab for token in ids):
+        return None
+    if anchor is not None and (anchor == eos_id or not 0 <= anchor < vocab):
+        return None
+    # With no warmup, serving initialized slot[0] with the first generated
+    # token. Keep its provenance distinct from the verified decode IDs.
+    decoded = ([anchor] if anchor is not None else []) + ids
+    text = sample_line(tokenizer.decode(decoded, skip_special_tokens=False))
+    if not _readable_continuation(text):
+        return None
+    return {
+        "source": "accuracy_accepted_ids", "rank": 0, "request": 0, "engram_mode": engram_mode,
+        "prompt": context["prompt"], "prompt_kind": context["prompt_kind"],
+        "prompt_is_excerpt": context["prompt_is_excerpt"], "custom": context["custom"],
+        "text": text, "token_ids": ids, "continuation": True, "prefill_token_id": anchor,
+    }
+
+
+def run_accuracy_eval(
+    *,
+    snapshot_dir: Path,
+    device: str = "0,1,2,3,4,5,6,7",
+    model_dir: Path | None = None,
+    workdir: Path | None = None,
+    prepacked_dir: Path | None = None,
+    artifacts_root: Path | None = None,
+    artifact_dir: Path | None = None,
+    output_dir: Path | None = None,
+    lm_head_tp: int | None = None,
+    engram_mode: str | None = None,
+    packed_routed_weights: bool = True,
+    max_steps: int | None = None,
+    conf_atol: float = 1e-4,
+    emit_report: bool = True,
+    command_line: str | None = None,
+) -> dict[str, Any]:
+    """Compare standalone DSpark outputs and recorded state against a pypto-serving trace."""
+    from scripts.v41_dspark_eval.serving_dump import (
+        active_decode_state, load_reference_trace, sample_enabled, sample_line,
+    )
+
+    if max_steps is not None and (type(max_steps) is not int or max_steps <= 0):
+        raise ValueError("max_steps must be a positive integer")
+    if not 0 <= conf_atol < float("inf"):
+        raise ValueError("conf_atol must be finite and nonnegative")
+    t0 = time.perf_counter()
+    os.environ.setdefault("PYPTO_RUNTIME_LOG", "WARNING")
+    wd = (workdir or default_workdir()).resolve()
+    mdir = (model_dir or default_model_dir()).resolve()
+    pp_dir = (prepacked_dir or (wd / "prepacked")).resolve()
+    art_root = (artifacts_root or (wd / "artifacts")).resolve()
+    snap_dir = Path(snapshot_dir).resolve()
+    devices = parse_device_ids(device, WORLD_SIZE)
+
+    manifest, dspark_state, host_meta = load_snapshot_metadata(snap_dir)
+    ref_trace = load_reference_trace(snap_dir, manifest)
+    ref_steps = ref_trace["steps"]
+    check_state = "snapshot_id" in manifest
+    geom = manifest["pool_geometry"]
+
+    serving_batch = int(geom["serving_decode_batch"])
+    resolved_tp = int(geom.get("lm_head_tp", lm_head_tp if lm_head_tp is not None else 8))
+    resolved_engram = str(geom.get("engram_mode", engram_mode or "deepinfer"))
+    if lm_head_tp is not None and resolved_tp != lm_head_tp:
+        raise ValueError(f"Snapshot requires LM-head TP={resolved_tp}, got {lm_head_tp}")
+    if engram_mode is not None and resolved_engram != engram_mode:
+        raise ValueError(f"Snapshot requires Engram mode {resolved_engram}, got {engram_mode}")
+    expected_checkpoint = manifest.get("dump_config", {}).get("checkpoint_identity")
+    if expected_checkpoint and checkpoint_identity(mdir) != expected_checkpoint:
+        raise ValueError("Accuracy checkpoint differs from the snapshot checkpoint")
+    context = ref_trace.get("sample_context") if check_state and expected_checkpoint else None
+    if context and (
+        not sample_enabled(context["custom"]) or not context["prompt"]
+        or context["prompt"] != sample_line(context["prompt"]) or len(context["prompt"]) > 240
+    ):
+        context = None
+    sample_ids: list[int] = []
+    sample = None
+    reqs_per_rank = int(geom["requests_per_rank"])
+    if not 1 <= reqs_per_rank <= serving_batch:
+        raise ValueError("Snapshot requests per rank must fit the serving batch and be positive")
+
+    cfg = EvalCaseConfig(
+        ep_mode=8,
+        eplb=False,
+        global_batch=serving_batch * WORLD_SIZE,
+        routing_mode="real",
+        accept_control=False,
+        lm_head_tp=resolved_tp,
+        weight_bank_size=40,
+        draft_weight_bank_size=3,
+        engram_mode=resolved_engram,
+        packed_routed_weights=packed_routed_weights,
+    )
+    resolved_art = _resolve_artifact_dir(art_root, cfg, explicit_dir=artifact_dir)
+
+    pool_geom = PoolAllocationGeometry(
+        window_pages_per_source=int(geom["window_pages_per_source"]),
+        c2a_pages_per_source=int(geom["c2a_pages_per_source"]),
+        c1a_pages_per_source=int(geom["c1a_pages_per_source"]),
+        state_slots_per_source=int(geom["state_slots_per_source"]),
+        draft_blocks_per_layer=int(geom["draft_blocks_per_layer"]),
+        req_window_pages=int(geom["req_window_pages"]),
+        req_c2a_pages=int(geom["req_c2a_pages"]),
+        req_c1a_pages=int(geom["req_c1a_pages"]),
+        req_draft_pages=int(geom["req_draft_pages"]),
+        max_seq_len=int(geom["max_seq_len"]),
+    )
+
+    steps_to_run = min(len(ref_steps), max_steps) if max_steps is not None else len(ref_steps)
+    out_dir = (output_dir or (wd / "results" / f"accuracy_{snap_dir.name}")).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    t = LOG.text
+    LOG.banner(t("精度校验  ·  原生 EP8，真实权重", "Accuracy verification  ·  native EP8, real weights"), {
+        t("模型配置", "Model"): f"EPLB {_report_switch(False)}  ·  LM-head TP{resolved_tp}  ·  Engram {resolved_engram}",
+        t("输入长度", "Input"): f"{geom['prompt_tokens']:,} tokens",
+        t("每卡请求", "Requests/card"): reqs_per_rank,
+        t("校验步数", "Steps"): f"{steps_to_run}  ·  conf_atol={conf_atol:.1e}",
+        t("状态覆盖", "State checks"): (t("活跃槽位与 MTP 行", "Live slots and MTP rows") if check_state
+                                       else t("旧快照未记录逐步状态", "Unavailable in legacy trace")),
+        t("快照", "Snapshot"): str(snap_dir), t("编译产物", "Artifact"): str(resolved_art),
+        t("设备", "Devices"): list(devices),
+    })
+
+    step_reports: list[dict[str, Any]] = []
+    all_passed = True
+    step0_hidden_metrics: dict[str, Any] = {}
+    session_telemetry: dict[str, Any] = {}
+
+    with StandaloneDSparkSession(
+        resolved_art,
+        devices=devices,
+        model_dir=mdir,
+        prepacked_dir=pp_dir,
+        pool_geom=pool_geom,
+    ) as session:
+        session.load_exact_snapshot(snap_dir, manifest, dspark_state, host_meta)
+        if context:
+            kind = LOG.text("输入末尾", "Prompt tail") if context["prompt_is_excerpt"] else LOG.text("问题", "Question")
+            LOG.info("PROMPT", f"rank 0 / {LOG.text('请求', 'request')} 0 · {kind}  {context['prompt']}")
+        t_steps = time.perf_counter()
+
+        for step_idx in range(steps_to_run):
+            rec = ref_steps[step_idx]
+            inp = rec["inputs"]
+            ref_out = rec["outputs"]
+
+            for k in (
+                "slot_ids", "generations",
+                "target_window_table", "target_c2a_table", "target_c1a_table",
+                "c2a_index_block_table", "c1a_index_block_table",
+                "state_block_table", "draft_table",
+                "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
+                "attention_num_tokens", "moe_num_tokens",
+            ):
+                session.host_buffers[k].copy_(inp[k].to(session.host_buffers[k].dtype))
+
+            t_s = time.perf_counter()
+            session.step()
+            step_ms = (time.perf_counter() - t_s) * 1000.0
+
+            act_widths = session.host_buffers["active_widths"][:, :reqs_per_rank]
+            ref_widths = ref_out["active_widths"][:, :reqs_per_rank]
+            act_counts = session.host_buffers["accepted_counts"][:, :reqs_per_rank]
+            ref_counts = ref_out["accepted_counts"][:, :reqs_per_rank]
+            act_ids = session.host_buffers["accepted_ids"][:, :reqs_per_rank]
+            ref_ids = ref_out["accepted_ids"][:, :reqs_per_rank]
+            act_last = session.host_buffers["last_sampled"][:, :reqs_per_rank]
+            ref_last = ref_out["last_sampled"][:, :reqs_per_rank]
+            act_draft = session.host_buffers["draft_ids"][:, :reqs_per_rank]
+            ref_draft = ref_out["draft_ids"][:, :reqs_per_rank]
+            act_committed = session.host_buffers["committed"][:, :reqs_per_rank]
+            ref_committed = ref_out["committed"][:, :reqs_per_rank]
+            act_conf = session.host_buffers["confidences"][:, :reqs_per_rank]
+            ref_conf = ref_out["confidences"][:, :reqs_per_rank]
+
+            if (ref_counts < 1).any() or (ref_counts > ref_widths).any() or (ref_widths > DECODE_SEQ).any():
+                raise ValueError(f"Reference step {step_idx} has invalid acceptance counts or widths")
+            widths_ok = _tensor_exact(act_widths, ref_widths)
+            counts_ok = _tensor_exact(act_counts, ref_counts)
+            ids_ok = _tensor_exact(act_ids, ref_ids)
+            last_ok = _tensor_exact(act_last, ref_last)
+            draft_ok = _tensor_exact(act_draft, ref_draft)
+            committed_ok = _tensor_exact(act_committed, ref_committed)
+            conf_m = _float_metrics(act_conf, ref_conf)
+            if step_idx == 0:
+                for name, rows in (("target_hidden_padded", reqs_per_rank * DECODE_SEQ),
+                                   ("draft_head_hidden", reqs_per_rank)):
+                    if name in ref_out:
+                        actual = session.read_device_buffer(name)[:, :rows]
+                        hm = _float_metrics(actual, ref_out[name][:, :rows])
+                        step0_hidden_metrics[name] = hm
+                        LOG.info(
+                            "ACCURACY",
+                            t("首步核对 ", "Step 0 ") + f"{name}  max_abs_err={hm['max_abs_err']:.3e} | "
+                            f"mean_abs_err={hm['mean_abs_err']:.3e} | cosine_sim={hm['cosine_sim']:.8f}",
+                        )
+            hidden_ok = step_idx != 0 or all(m["exact"] for m in step0_hidden_metrics.values())
+            state_mismatches = []
+            state_conf_error = 0.0
+            if check_state:
+                state = active_decode_state(session.read_device_buffer, inp["slot_ids"], reqs_per_rank)
+                for name, actual in state.items():
+                    expected = rec["post_state"][name]
+                    if name == "mtp_confidence_pool":
+                        metrics = _float_metrics(actual, expected)
+                        state_conf_error = metrics["max_abs_err"]
+                        if not metrics["exact"]:
+                            state_mismatches.append(name)
+                    elif not _tensor_exact(actual, expected):
+                        state_mismatches.append(name)
+            exact_outputs = widths_ok and counts_ok and ids_ok and last_ok and draft_ok and committed_ok
+            state_ok = not (set(state_mismatches) - {"mtp_confidence_pool"}) and state_conf_error <= conf_atol
+            step_ok = exact_outputs and hidden_ok and state_ok and conf_m["max_abs_err"] <= conf_atol
+            if not step_ok:
+                all_passed = False
+            if context and all_passed and len(sample_ids) < 64:
+                count = min(int(act_counts[0, 0]), 64 - len(sample_ids))
+                sample_ids.extend(act_ids[0, 0, :count].tolist())
+
+            step_entry: dict[str, Any] = {
+                "step": step_idx,
+                "passed": step_ok,
+                "exact": step_ok and conf_m["exact"] and not state_mismatches,
+                "post_state_exact": not state_mismatches if check_state else None,
+                "post_state_mismatches": state_mismatches if check_state else None,
+                "mtp_confidences_max_abs_err": state_conf_error if check_state else None,
+                "confidences_exact": conf_m["exact"],
+                "active_widths_exact": widths_ok,
+                "accepted_counts_exact": counts_ok,
+                "accepted_ids_exact": ids_ok,
+                "last_sampled_exact": last_ok,
+                "draft_ids_exact": draft_ok,
+                "committed_exact": committed_ok,
+                "confidences_max_abs_err": conf_m["max_abs_err"],
+                "mean_accepted_tokens": round(float(act_counts.float().mean().item()), 4),
+                "step_wall_ms": round(step_ms, 2),
+            }
+            if not step_ok:
+                step_entry["sample_mismatch"] = {
+                    "actual_counts_r0": act_counts[0].tolist(),
+                    "ref_counts_r0": ref_counts[0].tolist(),
+                    "actual_ids_r0": act_ids[0].tolist(),
+                    "ref_ids_r0": ref_ids[0].tolist(),
+                    "actual_draft_r0": act_draft[0].tolist(),
+                    "ref_draft_r0": ref_draft[0].tolist(),
+                }
+            step_reports.append(step_entry)
+
+            status_str = (t("逐位一致", "EXACT") if step_entry["exact"] else
+                          t("容差内通过", "TOLERATED") if step_ok else t("失败", "FAIL"))
+            LOG.progress(
+                "ACCURACY", step_idx + 1, steps_to_run,
+                f"{status_str}  ·  " + t("平均接受数 ", "Accepted ") + f"{step_entry['mean_accepted_tokens']:.2f}"
+                + t("  ·  置信度误差 ", "  ·  Confidence error ") + f"{conf_m['max_abs_err']:.2e}",
+                elapsed_sec=time.perf_counter() - t_steps, extra=f"{step_ms:.2f} ms",
+            )
+            if not step_ok:
+                LOG.info("ERROR", t(f"第 {step_idx + 1} 步未通过", f"Step {step_idx + 1} failed")
+                         + f"  ids={ids_ok}  draft={draft_ok}  counts={counts_ok}  state={state_mismatches}")
+
+        # Decode once outside the step timers and only after all verification checks succeeded.
+        if context and all_passed:
+            anchor = None
+            if manifest.get("warmup_steps") == 0:
+                slot = int(host_meta["slot_ids"][0, 0])
+                anchor = int(dspark_state["state_tokens"][0, slot, 0])
+            sample = _accepted_sample(mdir, context, sample_ids, resolved_engram, anchor=anchor)
+            if sample:
+                label = t("预热后续写片段", "Post-warmup continuation") if anchor is None else t("模型回答", "Model response")
+                LOG.info("OUTPUT", f"rank 0 / {LOG.text('请求', 'request')} 0 · {label} ({resolved_engram})  {sample['text']}")
+            else:
+                LOG.info("OUTPUT", LOG.text("未检测到可读的连续文本，略过示例。", "No readable continuation to show."))
+        session_telemetry = dict(session.telemetry)
+
+    report_data = {
+        "passed": all_passed,
+        "snapshot_dir": str(snap_dir),
+        "artifact_dir": str(resolved_art),
+        "prompt_tokens": int(geom["prompt_tokens"]),
+        "dump_seq_lens": list(geom["dump_seq_lens"]),
+        "requests_per_rank": reqs_per_rank,
+        "global_active_requests": reqs_per_rank * WORLD_SIZE,
+        "serving_decode_batch": serving_batch,
+        "engram_mode": resolved_engram,
+        "lm_head_tp": resolved_tp,
+        "ep_mode": 8,
+        "eplb": False,
+        "conf_atol": conf_atol,
+        "verified_steps": steps_to_run,
+        "post_state_checked": check_state,
+        "snapshot_id": manifest.get("snapshot_id"),
+        "passed_steps": sum(1 for s in step_reports if s["passed"]),
+        "exact_match_steps": sum(1 for s in step_reports if s["exact"]),
+        "step0_hidden_metrics": step0_hidden_metrics,
+        "steps": step_reports,
+        "telemetry": session_telemetry,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+
+    if sample:
+        report_data["generation_sample"] = sample
+    report_data["environment"] = collect_environment_provenance(model_dir=mdir, workdir=wd)
+    report_data["devices"] = list(devices)
+    save_json(out_dir / "accuracy_result.json", report_data)
+    save_json(out_dir / "accuracy_report.json", report_data)
+    LOG.info("RESULT" if all_passed else "ERROR",
+             _accuracy_line(report_data) + "  ·  " + fmt_duration(report_data["elapsed_sec"]))
+    if emit_report:
+        prov = report_data["environment"]
+        report_paths = generate_timestamped_report(
+            out_dir,
+            provenance=prov,
+            accuracy_result=report_data,
+            command_line=command_line,
+        )
+        report_data["report_paths"] = report_paths
+    return report_data
+
+
+def _test_accuracy() -> None:
+    """Exercise verdicts with one live request in nonzero slot 1 on each simulated rank."""
+    from unittest.mock import Mock, patch
+
+    from scripts.v41_dspark_eval.data_io import CACHE_POOL_NAMES
+    from scripts.v41_dspark_eval.serving_dump import (
+        DEFAULT_SAMPLE_QUESTION, _sample_prompt, active_decode_state, load_reference_trace, sample_line,
+    )
+
+    geometry = dict.fromkeys((
+        "window_pages_per_source", "c2a_pages_per_source", "c1a_pages_per_source", "state_slots_per_source",
+        "draft_blocks_per_layer", "req_window_pages", "req_c2a_pages", "req_c1a_pages", "req_draft_pages",
+        "max_seq_len", "requests_per_rank", "prompt_tokens",
+    ), 1)
+    geometry.update(serving_decode_batch=2, dump_seq_lens=[2] * WORLD_SIZE)
+    manifest = {
+        "pool_geometry": geometry, "verify_steps": 1, "snapshot_id": "test",
+        "pool_layouts": {name: {"storage": "host"} for name in CACHE_POOL_NAMES},
+    }
+    inputs = {name: torch.ones(WORLD_SIZE, 2, dtype=torch.int32) for name in (
+        "slot_ids", "generations", "target_window_table", "target_c2a_table", "target_c1a_table",
+        "c2a_index_block_table", "c1a_index_block_table", "state_block_table", "draft_table",
+        "sampling_temperatures", "sampling_top_ps", "sampling_seeds", "attention_num_tokens", "moe_num_tokens",
+    )}
+    inputs["slot_ids"][:, 1] = -1
+    outputs = {name: torch.ones(WORLD_SIZE, 2, dtype=torch.int32) for name in (
+        "active_widths", "accepted_counts", "accepted_ids", "last_sampled", "draft_ids", "committed",
+    )}
+    outputs["confidences"] = torch.ones(WORLD_SIZE, 2, DSPARK_SPEC_TOKENS)
+    device = {
+        "target_hidden_padded": torch.ones(WORLD_SIZE, 8, 4),
+        "draft_head_hidden": torch.ones(WORLD_SIZE, 2, 3, 4),
+        "state_tokens": torch.ones(WORLD_SIZE, 2, 4, dtype=torch.int64),
+        "state_meta": torch.ones(WORLD_SIZE, 2, 9, dtype=torch.int32),
+        "mtp_token_ids_pool": torch.ones(WORLD_SIZE, 9, dtype=torch.int32),
+        "mtp_confidence_pool": torch.ones(WORLD_SIZE, 9),
+        "mtp_logprobs_index_pool": torch.ones(WORLD_SIZE, 9, 2, dtype=torch.int32),
+        "mtp_logprobs_pool": torch.full((WORLD_SIZE, 9, 2), float("-inf")),
+    }
+    session = Mock(host_buffers={**inputs, **outputs}, telemetry={}, read_device_buffer=device.__getitem__)
+    step = {
+        "step": 0, "inputs": inputs,
+        "outputs": {**outputs, **{name: device[name] for name in ("target_hidden_padded", "draft_head_hidden")}},
+        "post_state": active_decode_state(device.__getitem__, inputs["slot_ids"], 1),
+    }
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(globals(), {
+        "LOG": Mock(text=LOG.text), "_resolve_artifact_dir": Mock(return_value=Path(tmp)),
+        "StandaloneDSparkSession": Mock(return_value=nullcontext(session)),
+    }):
+        root = Path(tmp)
+        trace = root / "reference_trace.pt"
+        (root / "pools").mkdir()
+        for name in CACHE_POOL_NAMES:
+            (root / "pools" / (name + ".lz4b")).touch()
+        torch.save({}, root / "dspark_state.pt")
+        torch.save(inputs, root / "host_meta.pt")
+        save_json(root / "manifest.json", manifest)
+
+        def evaluate(**options):
+            return run_accuracy_eval(snapshot_dir=root, output_dir=root, emit_report=False, **options)
+
+        for invalid in ({"steps": [], "verify_steps": 0}, {"steps": [step], "verify_steps": 1}):
+            torch.save(invalid, trace)
+            assert not snapshot_ready(root)
+            try:
+                load_reference_trace(root, manifest)
+            except ValueError:
+                continue
+            raise AssertionError("Accepted an empty or unrelated reference trace")
+        torch.save({"steps": [step], "verify_steps": 1, "snapshot_id": "test"}, trace)
+        assert snapshot_ready(root)
+        for bad_limit in (0, -1):
+            try:
+                evaluate(max_steps=bad_limit)
+            except ValueError:
+                continue
+            raise AssertionError("Accepted a nonpositive step limit")
+        device["state_meta"][0, 0, STATE_COMMITTED] += 1
+        assert evaluate()["exact_match_steps"] == 1
+        for name, index in (
+            ("state_meta", (0, 1, STATE_COMMITTED)), ("mtp_token_ids_pool", (0, 6)),
+            ("target_hidden_padded", (0, 0, 0)), ("draft_head_hidden", (0, 0, 0, 0)),
+        ):
+            device[name][index] += 1
+            assert not evaluate()["passed"], name
+            device[name][index] -= 1
+        outputs["confidences"][0, 0, 0] -= 5e-5
+        tolerated = evaluate()
+        assert tolerated["passed"] and tolerated["exact_match_steps"] == 0
+        assert not evaluate(conf_atol=0)["passed"]
+        del manifest["snapshot_id"], step["post_state"]
+        save_json(root / "manifest.json", manifest)
+        torch.save({"steps": [step], "verify_steps": 1}, trace)
+        assert snapshot_ready(root) and not evaluate()["post_state_checked"]
+
+        from tokenizers import Tokenizer, models
+
+        # Stand-in vocabulary and host buffers exercise the same path as real device readback.
+        labels = ["<unk>", "<end>", "The", "cache", "avoids", "repeating", "earlier", "work."]
+        vocab = {word: index for index, word in enumerate(labels)}
+        Tokenizer(models.WordLevel(vocab)).save(str(root / "tokenizer.json"))
+        save_json(root / "config.json", {"eos_token_id": 1})
+        assert not sample_line("unsafe\x1b[31m") and not sample_line("unsafe\u202etext")
+        assert not _readable_continuation("l-wer__q Text_ xyz_r, BN B GC, DEF K")
+        assert _readable_continuation("缓存可以避免对已有内容重复计算。")
+        adapter = Mock()
+        adapter.apply_chat_template.side_effect = lambda messages, **kw: messages[0]["content"]
+        adapter.encode.side_effect = lambda text: list(text.encode())
+        prompt = [65] * 256
+        with patch.dict(os.environ):
+            os.environ.pop("V41_EVAL_SHOW_SAMPLE", None)
+            assert _sample_prompt(adapter, prompt, None, custom_context=True) is None
+            assert _sample_prompt(adapter, prompt.copy(), "Private question", custom_context=False) is None
+            with patch.dict(os.environ, V41_EVAL_SHOW_SAMPLE="1"):
+                private = _sample_prompt(adapter, prompt.copy(), "Private question", custom_context=False)
+                assert private["custom"] and private["prompt"] == "Private question"
+            context = _sample_prompt(adapter, prompt, DEFAULT_SAMPLE_QUESTION, custom_context=False)
+            assert len(prompt) == 256 and bytes(prompt).endswith(context["prompt"].encode())
+            manifest.update(
+                snapshot_id="test", verify_steps=2, dump_config={"checkpoint_identity": checkpoint_identity(root)},
+            )
+            save_json(root / "manifest.json", manifest)
+            steps = []
+            for index, ids in enumerate(([2, 3, 4, -1], [5, 6, 7, 1])):
+                expected = dict(step["outputs"])
+                expected["accepted_ids"] = torch.tensor(ids).repeat(WORLD_SIZE, 2, 1)
+                expected["active_widths"] = torch.full((WORLD_SIZE, 2), 4)
+                expected["accepted_counts"] = torch.full((WORLD_SIZE, 2), 3 + index)
+                steps.append({
+                    "step": index, "inputs": inputs, "outputs": expected,
+                    "post_state": active_decode_state(device.__getitem__, inputs["slot_ids"], 1),
+                })
+            torch.save({"steps": steps, "verify_steps": 2, "snapshot_id": "test", "sample_context": context}, trace)
+
+            def replay():
+                records = iter(steps)
+                session.step.side_effect = lambda: session.host_buffers.update(next(records)["outputs"])
+                return evaluate(model_dir=root)
+
+            sample = replay()["generation_sample"]
+            anchored = _accepted_sample(root, context, list(range(3, 8)), "host-full", anchor=2)
+            assert anchored["text"] == sample["text"] and anchored["prefill_token_id"] == 2
+            assert anchored["token_ids"] == list(range(3, 8))
+            assert sample["text"] == " ".join(labels[2:]) and sample["token_ids"] == list(range(2, 8))
+            device["state_meta"][0, 1, STATE_COMMITTED] += 1
+            assert "generation_sample" not in replay()
+            device["state_meta"][0, 1, STATE_COMMITTED] -= 1
+            os.environ["V41_EVAL_SHOW_SAMPLE"] = "0"
+            assert "generation_sample" not in replay()
+
+
+# ---------------------------------------------------------------------------
+# Performance sweep on physical EP8 with optional per-rank expert equivalence
+# ---------------------------------------------------------------------------
+
+def _populate_synthetic_128k_state(
+    session: StandaloneDSparkSession,
+    *,
+    per_rank_batch: int,
+    compiled_batch: int,
+    start_pos: int,
+    max_seq_len: int,
+) -> None:
+    """Populate valid synthetic-layout 128K KV cache & DSpark state (only when --synthetic-kv is set)."""
+    from models.deepseek_v4_1_flash.quant import unpack_quantized_cache
+
+    B = per_rank_batch
+    B_tbl = compiled_batch
+    g = session.pool_geom
+    LOG.info("KVCACHE", LOG.text("初始化合成 KV 缓存", "Initializing synthetic KV pools")
+             + f"  start_pos={start_pos}  B/rank={B}  compiled={B_tbl}")
+    for pool_name in ("window_cache_pool", "compressed_cache_pool", "draft_window_cache"):
+        shape = session.concrete_shapes[pool_name]
+        compressed = pool_name == "compressed_cache_pool"
+        buf = torch.full(shape, 0x21 if compressed else 0x20, dtype=torch.uint8)
+        _, factors = unpack_quantized_cache(buf, compressed)
+        factors.fill_(1.0)
+        copy_cpu_to_stacked(buf, session.device_buffers[pool_name], session.worker)
+        del buf
+
+    idx_buf = torch.full(session.concrete_shapes["index_cache_pool"], 0x21, dtype=torch.uint8)
+    copy_cpu_to_stacked(idx_buf, session.device_buffers["index_cache_pool"], session.worker)
+    del idx_buf
+
+    idx_sc = torch.empty(session.concrete_shapes["index_cache_scale_pool"], dtype=torch.float8_e8m0fnu)
+    idx_sc.view(torch.uint8).fill_(127)
+    copy_cpu_to_stacked(idx_sc, session.device_buffers["index_cache_scale_pool"], session.worker)
+    del idx_sc
+
+    st_buf = torch.zeros(session.concrete_shapes["state_cache_pool"], dtype=torch.float32)
+    copy_cpu_to_stacked(st_buf, session.device_buffers["state_cache_pool"], session.worker)
+    del st_buf
+
+    win_tbl = torch.full((WORLD_SIZE, B_tbl, g.req_window_pages), g.window_pages_per_source - 1, dtype=torch.int32)
+    c2a_tbl = torch.full((WORLD_SIZE, B_tbl, g.req_c2a_pages), g.c2a_pages_per_source - 1, dtype=torch.int32)
+    c1a_tbl = torch.full((WORLD_SIZE, B_tbl, g.req_c1a_pages), g.c1a_pages_per_source - 1, dtype=torch.int32)
+    dr_tbl = torch.full((WORLD_SIZE, 3, B_tbl, g.req_draft_pages), g.draft_blocks_per_layer - 1, dtype=torch.int32)
+    st_bt = torch.full((WORLD_SIZE, B_tbl, 1), g.state_slots_per_source - 1, dtype=torch.int32)
+
+    win_tbl[:, :B] = torch.arange(B * g.req_window_pages, dtype=torch.int32).reshape(1, B, g.req_window_pages)
+    c2a_tbl[:, :B] = torch.arange(B * g.req_c2a_pages, dtype=torch.int32).reshape(1, B, g.req_c2a_pages)
+    c1a_tbl[:, :B] = torch.arange(B * g.req_c1a_pages, dtype=torch.int32).reshape(1, B, g.req_c1a_pages)
+    dr_tbl[:, :, :B] = torch.arange(B * g.req_draft_pages, dtype=torch.int32).reshape(1, 1, B, g.req_draft_pages)
+    st_bt[:, :B, 0] = torch.arange(B, dtype=torch.int32).unsqueeze(0)
+
+    slot_ids = torch.full((WORLD_SIZE, B_tbl), -1, dtype=torch.int32)
+    slot_ids[:, :B] = torch.arange(B, dtype=torch.int32).unsqueeze(0)
+    gens = torch.zeros((WORLD_SIZE, B_tbl), dtype=torch.int32)
+    gens[:, :B] = 1
+    session.host_buffers["slot_ids"].copy_(slot_ids)
+    session.host_buffers["generations"].copy_(gens)
+    session.host_buffers["target_window_table"].copy_(win_tbl)
+    session.host_buffers["target_c2a_table"].copy_(c2a_tbl)
+    session.host_buffers["target_c1a_table"].copy_(c1a_tbl)
+    session.host_buffers["c2a_index_block_table"].copy_(c2a_tbl)
+    session.host_buffers["c1a_index_block_table"].copy_(c1a_tbl)
+    session.host_buffers["state_block_table"].copy_(st_bt)
+    session.host_buffers["draft_table"].copy_(dr_tbl)
+    session.host_buffers["sampling_temperatures"].fill_(0.3)
+    session.host_buffers["sampling_top_ps"].fill_(0.95)
+    session.host_buffers["sampling_seeds"].copy_(
+        torch.arange(B_tbl, dtype=torch.int64).unsqueeze(0).expand(WORLD_SIZE, B_tbl)
+    )
+    session.host_buffers["attention_num_tokens"].fill_(B * DECODE_SEQ)
+    session.host_buffers["moe_num_tokens"].fill_(B * DECODE_SEQ)
+
+    vocab = 129280
+    st_tokens = torch.full((WORLD_SIZE, B_tbl, DECODE_SEQ), 100, dtype=torch.int64)
+    st_meta = torch.zeros((WORLD_SIZE, B_tbl, 16), dtype=torch.int32)
+    st_meta[:, :B, STATE_VALID] = 1
+    st_meta[:, :B, STATE_GENERATION] = 1
+    st_meta[:, :B, STATE_ANCHOR] = start_pos
+    st_meta[:, :B, STATE_COMMITTED] = start_pos
+    st_meta[:, :B, STATE_DRAFT_COUNT] = 3
+    st_meta[:, :B, STATE_LIMIT] = max_seq_len
+    st_meta[:, :B, STATE_ENGRAM_HISTORY_START : STATE_ENGRAM_HISTORY_START + STATE_ENGRAM_HISTORY_WIDTH] = 42
+
+    pool_rows = session.concrete_shapes["mtp_token_ids_pool"][1]
+    compact_k = session.concrete_shapes["mtp_logprobs_index_pool"][2]
+    mtp_ids = torch.full((WORLD_SIZE, pool_rows), vocab - 1, dtype=torch.int32)
+    mtp_ids[:, 3 : (B + 1) * 3] = 100
+    mtp_conf = torch.ones((WORLD_SIZE, pool_rows), dtype=torch.float32)
+    mtp_idx = torch.arange(compact_k, dtype=torch.int32).view(1, 1, -1).expand(WORLD_SIZE, pool_rows, -1).clone()
+    mtp_idx[:, :, 0] = vocab - 1
+    mtp_idx[:, 3 : (B + 1) * 3, 0] = 100
+    mtp_lp = torch.full((WORLD_SIZE, pool_rows, compact_k), float("-inf"), dtype=torch.float32)
+    mtp_lp[:, :, 0] = 0.0
+
+    copy_cpu_to_stacked(st_tokens, session.device_buffers["state_tokens"], session.worker)
+    copy_cpu_to_stacked(st_meta, session.device_buffers["state_meta"], session.worker)
+    copy_cpu_to_stacked(mtp_ids, session.device_buffers["mtp_token_ids_pool"], session.worker)
+    copy_cpu_to_stacked(mtp_conf, session.device_buffers["mtp_confidence_pool"], session.worker)
+    copy_cpu_to_stacked(mtp_idx, session.device_buffers["mtp_logprobs_index_pool"], session.worker)
+    copy_cpu_to_stacked(mtp_lp, session.device_buffers["mtp_logprobs_pool"], session.worker)
+    session.telemetry["kv_cache"] = {
+        "mode": "synthetic",
+        "crc32_verified": False,
+        "bytes_per_card": int(session.telemetry.get("hbm_per_card_bytes", {}).get("kv_cache_pools", 0)),
+        "total_bytes_8cards": int(session.telemetry.get("hbm_per_card_bytes", {}).get("kv_cache_pools", 0)) * WORLD_SIZE,
+        "elapsed_sec": 0.0,
+    }
+
+
+def run_single_batch_perf(
+    *,
+    global_batch: int,
+    ep_mode: int = 64,
+    eplb: bool = True,
+    routing_mode: str = "real",
+    accept_control: bool = True,
+    target_accept_rate: float = DEFAULT_TARGET_ACCEPT_RATE,
+    lm_head_tp: int = 1,
+    weight_bank_size: int = 40,
+    draft_weight_bank_size: int = 3,
+    engram_mode: str = "deepinfer",
+    packed_routed_weights: bool = True,
+    eplb_max_replicas: int = 8,
+    enable_chip_swimlane: int = 0,
+    warmup: int = 3,
+    rounds: int = 10,
+    snapshot_dir: Path | None = None,
+    synthetic_kv: bool = False,
+    synthetic_weights: bool = False,
+    zero_engram: bool = False,
+    start_pos: int = 131072,
+    artifacts_root: Path | None = None,
+    model_dir: Path | None = None,
+    prepacked_dir: Path | None = None,
+    workdir: Path | None = None,
+    device: str = "0,1,2,3,4,5,6,7",
+) -> dict[str, Any]:
+    """Execute one complete benchmark case for a single global DP8 batch size on 8x A5."""
+    t_case = time.perf_counter()
+    bootstrap_python_paths()
+    os.environ["SIMPLER_DEVICE_STRACE_ENABLE"] = "1"
+    if warmup < 0 or rounds <= 0:
+        raise ValueError("warmup must be nonnegative and rounds must be positive")
+    wd = (workdir or default_workdir()).resolve()
+    mdir = (model_dir or default_model_dir()).resolve()
+    pp_dir = (prepacked_dir or (wd / "prepacked")).resolve()
+    art_root = (artifacts_root or (wd / "artifacts")).resolve()
+    devices = parse_device_ids(device, WORLD_SIZE)
+    per_rank_batch = global_batch // WORLD_SIZE
+
+    cfg = EvalCaseConfig(
+        ep_mode=ep_mode,
+        eplb=eplb,
+        global_batch=global_batch,
+        routing_mode=routing_mode,
+        accept_control=accept_control,
+        lm_head_tp=lm_head_tp,
+        weight_bank_size=weight_bank_size,
+        draft_weight_bank_size=draft_weight_bank_size,
+        engram_mode=engram_mode,
+        packed_routed_weights=packed_routed_weights,
+        enable_chip_swimlane=enable_chip_swimlane,
+        eplb_max_replicas=eplb_max_replicas,
+    )
+    artifact_dir = _resolve_artifact_dir(art_root, cfg)
+    total_steps = warmup + rounds
+    compiled_batch = cfg.compiled_per_rank_batch
+    topo = cfg.expert_topology
+
+    if synthetic_kv:
+        headroom = (total_steps + 4) * DECODE_SEQ + BLOCK_SIZE
+        max_seq_len = ((start_pos + headroom + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
+        req_prefix_pages = (max_seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+        req_win_pages = 3
+        pool_geom = PoolAllocationGeometry(
+            window_pages_per_source=per_rank_batch * req_win_pages + 1,
+            c2a_pages_per_source=per_rank_batch * req_prefix_pages + 1,
+            c1a_pages_per_source=per_rank_batch * req_prefix_pages + 1,
+            state_slots_per_source=per_rank_batch + 1,
+            draft_blocks_per_layer=per_rank_batch * req_win_pages + 1,
+            req_window_pages=req_win_pages,
+            req_c2a_pages=req_prefix_pages,
+            req_c1a_pages=req_prefix_pages,
+            req_draft_pages=req_win_pages,
+            max_seq_len=max_seq_len,
+        )
+        manifest = expanded_plan = None
+        kv_source_label = f"synthetic_{start_pos}"
+        actual_context_tokens = start_pos
+    else:
+        if snapshot_dir is None:
+            raise ValueError("--snapshot-dir is required unless --synthetic-kv is explicitly passed")
+        snap_resolved = Path(snapshot_dir).resolve()
+        manifest, dspark_state, host_meta = load_snapshot_metadata(snap_resolved)
+        expected_checkpoint = manifest.get("dump_config", {}).get("checkpoint_identity")
+        if expected_checkpoint and expected_checkpoint != checkpoint_identity(mdir):
+            raise ValueError("Performance checkpoint differs from the snapshot checkpoint")
+        expanded_plan = build_expanded_batch_plan(
+            manifest, dspark_state, host_meta,
+            target_per_rank_batch=per_rank_batch,
+            compiled_per_rank_batch=compiled_batch,
+            extra_decode_steps=total_steps + 4,
+        )
+        pool_geom = PoolAllocationGeometry(
+            window_pages_per_source=expanded_plan.window_pages_per_source,
+            c2a_pages_per_source=expanded_plan.c2a_pages_per_source,
+            c1a_pages_per_source=expanded_plan.c1a_pages_per_source,
+            state_slots_per_source=expanded_plan.state_slots_per_source,
+            draft_blocks_per_layer=expanded_plan.draft_blocks_per_layer,
+            req_window_pages=expanded_plan.req_window_pages,
+            req_c2a_pages=expanded_plan.req_c2a_pages,
+            req_c1a_pages=expanded_plan.req_c1a_pages,
+            req_draft_pages=expanded_plan.req_draft_pages,
+            max_seq_len=expanded_plan.max_seq_len,
+        )
+        kv_source_label = str(snap_resolved)
+        actual_context_tokens = int(manifest["pool_geometry"].get("prompt_tokens", start_pos))
+
+    accept_plan = (
+        _accept_schedule(warmup, rounds, per_rank_batch, target_accept_rate)
+        if accept_control
+        else None
+    )
+
+    planned_rate = float(accept_plan[warmup:].double().mean()) if accept_plan is not None else None
+    t = LOG.text
+    mode = _ep_label({"ep_mode": ep_mode})
+    LOG.banner(t("性能测试", "Performance") + f"  ·  {mode}  ·  GB {global_batch}", {
+        t("每卡请求 / 验证行", "Requests / verify rows per card"): f"{per_rank_batch} / {per_rank_batch * DECODE_SEQ}",
+        t("专家与路由", "Experts and routing"): f"EPLB {_report_switch(eplb)}  ·  "
+            + t("目标 ", "Target ") + f"{topo.target_logical_experts}/{topo.target_local_physical_slots}"
+            + t("  ·  草稿 ", "  ·  Draft ") + f"{topo.draft_logical_experts}/{topo.draft_local_physical_slots}  ·  {routing_mode}",
+        t("权重", "Weights"): t("合成", "Synthetic") if synthetic_weights else t("真实", "Real"),
+        "Engram / LM-head": f"{engram_mode} / TP{lm_head_tp}",
+        t("每步接受数", "Acceptance"): (
+            t("目标 / 计划 ", "Target / planned ") + f"{target_accept_rate:.5f} / {planned_rate:.5f}"
+            if accept_control else t("自然接受", "Natural acceptance")),
+        t("输入", "Inputs"): f"{actual_context_tokens:,} tokens  ·  {kv_source_label}",
+        t("预热 / 测量", "Warmup / measured"): f"{warmup} / {rounds}",
+        t("设备", "Devices"): list(devices), t("编译产物", "Artifact"): str(artifact_dir),
+    })
+
+    from pypto.runtime.bench import (
+        _STRACE_LOG_LEVEL,
+        _capture_fd_stderr,
+        _parse_stats_from_strace,
+    )
+    from pypto.runtime.log_config import configure_log, current_level
+
+    host_round_ms: list[float] = []
+    measured_accepted_counts: list[float] = []
+    measured_active_widths: list[float] = []
+    strace_timing: dict[str, Any] = {"source": "none"}
+    session_telemetry: dict[str, Any] = {}
+
+    prior_level = current_level()
+    configure_log(_STRACE_LOG_LEVEL)
+    try:
+        with tempfile.TemporaryDirectory(prefix="v41-perf-strace-") as tmp_dir:
+            strace_log = Path(tmp_dir) / "strace.log"
+            try:
+                with _capture_fd_stderr(strace_log):
+                    with StandaloneDSparkSession(
+                        artifact_dir,
+                        devices=devices,
+                        model_dir=mdir,
+                        prepacked_dir=pp_dir,
+                        pool_geom=pool_geom,
+                        synthetic_weights=synthetic_weights,
+                        zero_engram=zero_engram,
+                    ) as session:
+                        if synthetic_kv:
+                            _populate_synthetic_128k_state(
+                                session,
+                                per_rank_batch=per_rank_batch,
+                                compiled_batch=compiled_batch,
+                                start_pos=start_pos,
+                                max_seq_len=pool_geom.max_seq_len,
+                            )
+                        else:
+                            session.load_expanded_snapshot(snapshot_dir, manifest, expanded_plan)
+
+                        t_loop = time.perf_counter()
+                        for step_idx in range(total_steps):
+                            if accept_plan is not None:
+                                buf = session.host_buffers["forced_accept_counts"]
+                                buf.zero_()
+                                buf[:, :per_rank_batch].copy_(accept_plan[step_idx])
+                            t_step = time.perf_counter()
+                            session.step()
+                            elapsed_ms = (time.perf_counter() - t_step) * 1000.0
+                            acc_all = session.host_buffers["accepted_counts"]
+                            wid_all = session.host_buffers["active_widths"]
+                            step_acc = float(acc_all[:, :per_rank_batch].float().mean().item())
+                            step_wid = float(wid_all[:, :per_rank_batch].float().mean().item())
+                            if per_rank_batch < compiled_batch and bool((acc_all[:, per_rank_batch:] != 0).any()):
+                                raise RuntimeError("Inactive padding slot committed tokens unexpectedly")
+                            if accept_plan is not None and not torch.equal(acc_all[:, :per_rank_batch], accept_plan[step_idx]):
+                                raise RuntimeError(f"Per-request acceptance diverged from plan at step {step_idx}")
+                            if step_idx < warmup:
+                                LOG.info(
+                                    "WARMUP",
+                                    f"{step_idx + 1}/{warmup}  " + t("主机耗时 ", "Host ")
+                                    + f"{elapsed_ms:.2f} ms  ·  " + t("接受数 ", "Accepted ") + f"{step_acc:.3f}",
+                                )
+                            else:
+                                host_round_ms.append(elapsed_ms)
+                                measured_accepted_counts.append(step_acc)
+                                measured_active_widths.append(step_wid)
+                                r_num = step_idx - warmup + 1
+                                LOG.progress(
+                                    "PERF", r_num, rounds,
+                                    f"GB{global_batch}  " + t("测量 ", "Round ") + f"{r_num}/{rounds}",
+                                    elapsed_sec=time.perf_counter() - t_loop,
+                                    extra=t("主机 ", "Host ") + f"{elapsed_ms:.2f} ms  ·  "
+                                    + t("接受数 ", "Accepted ") + f"{step_acc:.3f}  ·  s={step_wid:.2f}",
+                                )
+                        session_telemetry = dict(session.telemetry)
+            except BaseException:
+                if strace_log.is_file():
+                    tail_lines = strace_log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
+                    print("=== Captured stderr tail before failure ===", file=sys.stderr, flush=True)
+                    print("\n".join(tail_lines), file=sys.stderr, flush=True)
+                    print("=== End captured stderr tail ===", file=sys.stderr, flush=True)
+                raise
+
+            try:
+                log_text = strace_log.read_text(encoding="utf-8", errors="replace")
+                stats = _parse_stats_from_strace(
+                    log_text, rounds=rounds, warmup=warmup, distributed=True,
+                )
+                strace_timing = extract_per_rank_device_ms(
+                    stats, warmup=warmup, rounds=rounds, log_text=log_text, devices=devices,
+                )
+            except Exception as exc:
+                strace_timing["fallback_reason"] = str(exc)
+                LOG.info("WARNING", t("设备计时不可用，改用主机时延", "Device timing unavailable, using host time")
+                         + f"  ({exc})")
+    finally:
+        configure_log(prior_level)
+
+    actual_accept_rate = sum(measured_accepted_counts) / max(1, len(measured_accepted_counts))
+    actual_width = sum(measured_active_widths) / max(1, len(measured_active_widths))
+    host_median_ms = median(host_round_ms)
+
+    if strace_timing.get("source") != "none":
+        fastest_ms = float(strace_timing["fastest_rank_median_ms"])
+        slowest_ms = float(strace_timing["slowest_rank_median_ms"])
+        collective_ms = float(strace_timing["collective_step_median_ms"])
+        timing_source = str(strace_timing["source"])
+    else:
+        fastest_ms = slowest_ms = collective_ms = host_median_ms
+        timing_source = "host_wall_ms"
+
+    if actual_accept_rate <= 0:
+        raise ValueError("No accepted tokens in measured rounds")
+    tpot_fastest_ms = fastest_ms / actual_accept_rate
+    tpot_slowest_ms = slowest_ms / actual_accept_rate
+    global_tps_slowest = (global_batch * actual_accept_rate) / (slowest_ms / 1000.0)
+    per_card_tps_slowest = global_tps_slowest / WORLD_SIZE
+    global_tps_fastest = (global_batch * actual_accept_rate) / (fastest_ms / 1000.0)
+    per_card_tps_fastest = global_tps_fastest / WORLD_SIZE
+
+    result = {
+        "case_key": cfg.case_key,
+        "artifact_case_key": cfg.artifact_case_key,
+        "ep_mode": ep_mode,
+        "physical_ep": WORLD_SIZE,
+        "equivalent_ep": ep_mode != WORLD_SIZE,
+        "devices": list(devices),
+        "eplb_max_replicas": eplb_max_replicas,
+        "packed_routed_weights": packed_routed_weights,
+        "enable_chip_swimlane": enable_chip_swimlane,
+        "zero_engram": zero_engram,
+        "eplb": eplb,
+        "target_logical_experts": topo.target_logical_experts,
+        "target_local_physical_slots": topo.target_local_physical_slots,
+        "draft_logical_experts": topo.draft_logical_experts,
+        "draft_local_physical_slots": topo.draft_local_physical_slots,
+        "routing_mode": routing_mode,
+        "engram_mode": engram_mode,
+        "lm_head_tp": lm_head_tp,
+        "weight_bank_size": weight_bank_size,
+        "draft_weight_bank_size": draft_weight_bank_size,
+        "synthetic_weights": synthetic_weights,
+        "kv_source": kv_source_label,
+        "context_tokens": actual_context_tokens,
+        "global_batch": global_batch,
+        "per_rank_batch": per_rank_batch,
+        "compiled_per_rank_batch": compiled_batch,
+        "per_rank_verify_rows": per_rank_batch * DECODE_SEQ,
+        "warmup": warmup,
+        "rounds": rounds,
+        "accept_control": accept_control,
+        "target_accept_rate": target_accept_rate if accept_control else None,
+        "planned_accept_rate": planned_rate,
+        "measured_accept_rate": round(actual_accept_rate, 8),
+        "measured_active_width": round(actual_width, 4),
+        "timing_source": timing_source,
+        "fastest_rank_median_ms": round(fastest_ms, 4),
+        "slowest_rank_median_ms": round(slowest_ms, 4),
+        "collective_step_median_ms": round(collective_ms, 4),
+        "host_wall_median_ms": round(host_median_ms, 4),
+        "host_launch_skew_median_ms": strace_timing.get("host_launch_skew_median_ms"),
+        "tpot_fastest_ms": round(tpot_fastest_ms, 4),
+        "tpot_slowest_ms": round(tpot_slowest_ms, 4),
+        "global_tok_per_s_slowest": round(global_tps_slowest, 2),
+        "per_card_tok_per_s_slowest": round(per_card_tps_slowest, 2),
+        "global_tok_per_s_fastest": round(global_tps_fastest, 2),
+        "per_card_tok_per_s_fastest": round(per_card_tps_fastest, 2),
+        "strace": strace_timing,
+        "telemetry": session_telemetry,
+        "case_elapsed_sec": round(time.perf_counter() - t_case, 2),
+    }
+
+    LOG.info("SUMMARY", _perf_line(result))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Automated, Schema-Stable, Unambiguous, Timestamped Report Generator
+# ---------------------------------------------------------------------------
+
+def _accuracy_line(result: dict[str, Any]) -> str:
+    t = LOG.text
+    verdict = t("精度通过", "Accuracy passed") if result["passed"] else t("精度失败", "Accuracy failed")
+    n = result["verified_steps"]
+    if "passed_steps" in result:
+        counts = t(f"{result['passed_steps']}/{n} 步通过，{result['exact_match_steps']} 步逐位一致",
+                   f"{result['passed_steps']}/{n} steps passed, {result['exact_match_steps']} bit-exact")
+    else:
+        counts = t(f"按旧版标准通过 {result.get('exact_match_steps', '—')}/{n} 步",
+                   f"{result.get('exact_match_steps', '—')}/{n} passed legacy checks")
+    scope = (t("含循环状态与 MTP", "Includes recurrent state and MTP") if result.get("post_state_checked")
+             else t("旧快照未核验逐步状态", "Legacy trace without post-step state checks"))
+    return f"{verdict}  ·  {counts}  ·  {scope}"
+
+
+def _perf_line(row: dict[str, Any]) -> str:
+    t, num = LOG.text, _report_num
+    source = row.get("timing_source")
+    if source and source != "host_wall_ms":
+        times = t("最快 / 最慢卡", "Fastest / slowest rank") + (
+            f" {num(row.get('fastest_rank_median_ms'))} / {num(row.get('slowest_rank_median_ms'))} ms"
+        )
+    else:
+        times = t("主机", "Host") + f" {num(row.get('host_wall_median_ms'))} ms"
+    return "  ·  ".join((
+        f"{_ep_label(row)}  GB {row['global_batch']}",
+        t("接受数 ", "Accepted ") + num(row.get("measured_accept_rate"), ".5f"),
+        times, f"TPOT {num(row.get('tpot_slowest_ms'), '.4f')} ms",
+        t("八卡 ", "8 cards ") + num(row.get("global_tok_per_s_slowest"), ",.1f") + " tok/s",
+        source or "—",
+    ))
+
+
+def _terminal_performance(rows: list[dict[str, Any]]) -> None:
+    """Group results by timing domain so a host fallback cannot look like a device measurement."""
+    from scripts.v41_dspark_eval.data_io import _cells
+
+    t, num = LOG.text, _report_num
+    for source in dict.fromkeys(row.get("timing_source") for row in rows):
+        device = source and source != "host_wall_ms"
+        timing = [t("最快卡", "Fast"), t("最慢卡", "Slow")] if device else [t("主机", "Host")]
+        table = [["EP", "GB", t("每卡", "Local"), t("接受数", "Accepted"), *timing, "TPOT", t("八卡 tok/s", "8-card tok/s")]]
+        for row in rows:
+            if row.get("timing_source") != source:
+                continue
+            times = (["fastest_rank_median_ms", "slowest_rank_median_ms"] if device else ["host_wall_median_ms"])
+            table.append([
+                _ep_label(row), str(row["global_batch"]), str(row.get("per_rank_batch", "—")),
+                num(row.get("measured_accept_rate"), ".5f"), *(num(row.get(k)) for k in times),
+                num(row.get("tpot_slowest_ms"), ".4f"), num(row.get("global_tok_per_s_slowest"), ",.1f"),
+            ])
+        widths = [max(map(_cells, col)) for col in zip(*table, strict=True)]
+        lines = []
+        for fields in table:
+            cells = []
+            for i, value in enumerate(fields):
+                padding = " " * (widths[i] - _cells(value))
+                cells.append(value + padding if i == 0 else padding + value)
+            lines.append("  ".join(cells))
+        lines.insert(1, "  ".join("─" * n for n in widths))
+        units = t("单步时延 ms  ·  TPOT ms/token", "Step latency ms  ·  TPOT ms/token")
+        LOG.info("PERF", (source or "—") + "  ·  " + units + "\n\n" + "\n".join(lines) + "\n")
+
+
+def show_summary(payload: dict[str, Any]) -> None:
+    """Present the same recorded rows and rounding as the Markdown report."""
+    t = LOG.text
+    acc = payload.get("accuracy")
+    rows = (payload.get("performance") or {}).get("primary", [])
+    LOG.banner(t("本次评测结果", "Evaluation results") + "  ·  " + payload["report_id"])
+    if acc:
+        LOG.info("RESULT" if acc["passed"] else "ERROR", _accuracy_line(acc))
+        if hidden := (acc.get("step0_hidden_metrics") or {}).get("target_hidden_padded"):
+            LOG.info("ACCURACY", t("首步目标隐藏状态最大绝对误差 ", "Initial target hidden max error ")
+                     + _report_num(hidden.get("max_abs_err"), ".6e"))
+    if rows:
+        first = rows[0]
+        LOG.info("SUMMARY", t(f"共 {len(rows)} 组，", f"{len(rows)} cases, ")
+                 + f"{first.get('context_tokens', '—')} tokens  ·  EPLB {_report_switch(first.get('eplb'))}  ·  "
+                 + t("预热 / 测量 ", "Warmup / measured ") + f"{first.get('warmup', '—')} / {first.get('rounds', '—')}")
+        _terminal_performance(rows)
+    sample = (acc or {}).get("generation_sample")
+    if sample and acc["passed"]:
+        if sample.get("prompt"):
+            LOG.info("PROMPT", sample["prompt"][-400:])
+        LOG.info("OUTPUT", t("模型续写  ", "Model continuation  ") + sample["text"][:600])
+    for key, filename in payload["files"].items():
+        if key != "terminal_log":
+            LOG.info("REPORT", f"{key.upper():<8}  {filename}")
+
+
+def _row_key(row: dict[str, Any]) -> tuple[int, int]:
+    return int(row["ep_mode"]), int(row["global_batch"])
+
+
+def _ep_label(row: dict[str, Any]) -> str:
+    ep = int(row["ep_mode"])
+    if ep == WORLD_SIZE:
+        return LOG.text(f"原生 EP{ep}", f"EP{ep} native")
+    return LOG.text(f"等效 EP{ep}", f"EP{ep} equivalent")
+
+
+def _check_sweep(rows: list[dict[str, Any]]) -> None:
+    """Avoid labelling heterogeneous input files with the first case's settings."""
+    if len({_row_key(r) for r in rows}) != len(rows):
+        raise ValueError("Duplicate EP and global batch in report inputs")
+    for field in (
+        "eplb", "routing_mode", "context_tokens", "kv_source", "engram_mode", "zero_engram", "lm_head_tp",
+        "accept_control", "target_accept_rate", "warmup", "rounds", "synthetic_weights",
+        "weight_bank_size", "draft_weight_bank_size", "eplb_max_replicas", "packed_routed_weights",
+        "enable_chip_swimlane", "input_identity",
+    ):
+        if len({r.get(field) for r in rows}) > 1:
+            raise ValueError(f"Mixed {field} in report inputs. Use a separate output directory for each sweep.")
+
+
+def _load_perf_dir(perf_dir: Path) -> list[dict[str, Any]]:
+    pdir = Path(perf_dir).resolve()
+    summary_file = pdir / "perf_summary.json"
+    gb_files = [*pdir.glob("gb[0-9]*.json"), *pdir.glob("ep[0-9]*/gb[0-9]*.json")]
+    if gb_files:
+        rows = [load_json(f) for f in gb_files]
+    elif summary_file.is_file():
+        rows = list(load_json(summary_file).get("results", []))
+    else:
+        raise FileNotFoundError(f"No gb*.json or perf_summary.json found in {pdir}")
+    rows.sort(key=_row_key)
+    return rows
+
+
+def _load_accuracy_source(path: Path) -> dict[str, Any]:
+    p = Path(path).resolve()
+    if p.is_file():
+        return load_json(p)
+    for name in ("accuracy_result.json", "accuracy_report.json"):
+        cand = p / name
+        if cand.is_file():
+            return load_json(cand)
+    raise FileNotFoundError(f"No accuracy_result.json or accuracy_report.json found under {p}")
+
+
+def _report_cell(value: Any) -> str:
+    """Escape untrusted table cells, including labels, paths and revision names."""
+    import html
+
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, bool):
+        return LOG.text("是", "Yes") if value else LOG.text("否", "No")
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_report_cell(v) for v in value) or "—"
+    text = html.escape(str(value), quote=False)
+    for char in "\\|*[]~" + chr(96):
+        text = text.replace(char, f"&#{ord(char)};")
+    return "<br>".join(text.splitlines())
+
+
+def _report_block(text: str, syntax: str = "text") -> str:
+    """Keep literal prompts, generated tokens and commands inside one fenced block."""
+    import re
+
+    longest = max((len(s) for s in re.findall(r"~+", text)), default=0)
+    fence = "~" * max(3, longest + 1)
+    return f"{fence}{syntax}\n{text}\n{fence}"
+
+
+def _report_table(lines: list[str], headers: str, rows: list, numeric_from: int | None = None) -> None:
+    columns = headers.split("|")
+    lines.append("| " + " | ".join(columns) + " |")
+    lines.append("|" + "|".join(
+        "---:" if numeric_from is not None and i >= numeric_from else "---" for i in range(len(columns))
+    ) + "|")
+    for row in rows:
+        if len(row) != len(columns):
+            raise ValueError(f"Report row does not match columns {columns}")
+        lines.append("| " + " | ".join(_report_cell(field) for field in row) + " |")
+    lines.append("")
+
+
+def _report_num(value: Any, spec: str = ".3f") -> str:
+    return "—" if value is None else format(float(value), spec)
+
+
+def _report_switch(value: bool | None) -> str:
+    if value is None:
+        return "—"
+    return LOG.text("开启", "On") if value else LOG.text("关闭", "Off")
+
+
+def _report_environments(lines: list[str], result: dict[str, Any]) -> None:
+    """Group matching measurement environments without using the current host as a substitute."""
+    t = LOG.text
+    acc = result.get("accuracy")
+    perf = result.get("performance") or {}
+    cmp_rows = (perf.get("comparison") or {}).get("results", [])
+    labels = {
+        "suite": t("评测脚本", "Evaluation suite"),
+        "pypto_lib": "pypto-lib", "pypto": "pypto", "simpler": "simpler",
+        "pypto_serving": "pypto-serving", "pto_isa": "PTO ISA", "ptoas": "PTOAS",
+    }
+    status_labels = {
+        "ok": t("匹配", "Matched"), "missing": t("缺失", "Missing"),
+        "mismatch": t("不匹配", "Mismatch"), "unverified": t("未核验", "Unverified"),
+        "dirty": t("有本地修改", "Modified"), "unpinned": t("未指定", "Unpinned"),
+    }
+
+    def versions(env: dict[str, Any]) -> None:
+        rows = []
+        pins = env.get("pins") or {}
+        repos = env.get("repos") or {}
+        for key, label in labels.items():
+            if key == "suite" and key not in repos:
+                continue
+            pin = pins.get(key) or {}
+            repo = repos.get(key) or {}
+            state = pin.get("status")
+            actual = pin.get("actual") if pin else repo.get("commit")
+            if repo.get("present") is False and not pin:
+                state = "missing"
+            rows.append([
+                label, pin.get("requested"), actual, status_labels.get(state, state),
+                repo.get("branch"), repo.get("dirty"), pin.get("path") or repo.get("path"),
+            ])
+        _report_table(lines, t(
+            "组件|指定版本|实际版本或提交|核验|分支|本地修改|路径",
+            "Component|Requested|Actual version or commit|Check|Branch|Modified|Path",
+        ), rows)
+        lib = pins.get("pypto_lib", {})
+        if lib.get("status") == "ok" and lib.get("requested") != lib.get("actual"):
+            lines.extend([t("pypto-lib 的实际检出提交不同，模型与 golden 源码已逐项核对，与指定提交相同。",
+                            "The pypto-lib checkout differs from the pin. Its model and golden sources match the pinned revision."), ""])
+        _report_table(lines, t("运行环境|记录值", "Runtime|Recorded value"), [
+            [t("主机与系统", "Host and OS"), [env.get("hostname"), env.get("os")]],
+            ["Python / PyTorch", [env.get("python_version"), env.get("torch_version")]],
+            ["CANN / PTOAS", [env.get("cann_home"), env.get("ptoas_root")]],
+            [t("模型目录", "Checkpoint"), env.get("model_dir")],
+            [t("工作目录", "Working directory"), env.get("workdir")],
+        ])
+
+    groups = {}
+    for role, records in [
+        (t("精度", "Accuracy"), [acc] if acc else []),
+        (t("性能", "Performance"), perf.get("primary") or []),
+        (t("对照", "Baseline"), cmp_rows),
+    ]:
+        for row in records:
+            env = row.get("environment") or {}
+            components = {k: v for k, v in env.items() if not k.startswith("captured_at") and k != "terminal_log"}
+            key = json.dumps(components, sort_keys=True)
+            group = groups.setdefault(key, {"env": env, "cases": {}, "logs": set()})
+            if env.get("terminal_log"):
+                group["logs"].add(env["terminal_log"])
+            devices = row.get("devices") or (row.get("run_options") or {}).get("device")
+            case = f"{role} · EP{row['ep_mode']}" if row.get("global_batch") else role
+            if devices:
+                ids = ",".join(map(str, devices)) if isinstance(devices, list) else str(devices)
+                case += t(f" · 卡号 {ids}", f" · devices {ids}")
+            group["cases"].setdefault(case, [])
+            if row.get("global_batch"):
+                group["cases"][case].append(str(row["global_batch"]))
+
+    if groups:
+        lines.extend([t("## 测量环境", "## Measurement environments"), ""])
+        for group in groups.values():
+            for case, batches in group["cases"].items():
+                suffix = f" · GB {', '.join(batches)}" if batches else ""
+                lines.append(f"- {_report_cell(case)}{_report_cell(suffix) if suffix else ''}")
+            for log in sorted(group["logs"]):
+                lines.append(t("- 测量日志 ", "- Measurement log ") + _report_cell(log))
+            lines.append("")
+            if group["env"]:
+                versions(group["env"])
+            else:
+                lines.extend([t(
+                    "这些结果未记录测量环境，无法确认测试时使用的软件版本。",
+                    "These results contain no measurement environment. Their software versions are unknown.",
+                ), ""])
+
+    lines.extend([t("## 报告生成环境", "## Report generation environment"), "", t(
+        "下表记录生成本报告时检测到的版本。原始测量使用的版本以上面的测量记录为准。",
+        "These versions were detected when writing this report. Measurement records identify the tested versions.",
+    ), ""])
+    versions(result.get("environment") or {})
+
+
+def _report_accuracy(lines: list[str], acc: dict[str, Any]) -> None:
+    t, number = LOG.text, _report_num
+    lines.extend([t("## 精度验证", "## Accuracy verification"), ""])
+    _report_table(lines, t("项目|记录值", "Setting|Recorded value"), [
+        ["EP / EPLB", [_ep_label(acc) if acc.get("ep_mode") else None, _report_switch(acc.get("eplb"))]],
+        ["Engram / LM-head TP", [acc.get("engram_mode"), acc.get("lm_head_tp")]],
+        [t("提示词长度（token）", "Prompt tokens"), acc.get("prompt_tokens")],
+        [t("快照中的序列长度", "Sequence lengths at capture"), acc.get("dump_seq_lens")],
+        [t("每卡请求数 / 全局请求数", "Requests per card / total"), [acc.get("requests_per_rank"), acc.get("global_active_requests")]],
+        [t("KV 快照", "KV snapshot"), acc.get("snapshot_dir")],
+        [t("验证耗时", "Verification time"), fmt_duration(acc["elapsed_sec"]) if acc.get("elapsed_sec") is not None else None],
+    ])
+    if "passed_steps" in acc:
+        if acc.get("post_state_checked"):
+            lines.append(t(
+                "逐步核对活跃请求的解码状态和 MTP 缓存行。committed 表示草稿发布标志。",
+                "Each step checks live request state and MTP cache rows. The committed field checks proposal publication.",
+            ))
+        else:
+            lines.append(t("本次未核对解码后的状态。", "Post-decode state was not checked."))
+        lines.append(t(
+            "输出和 MTP 置信度按绝对误差判定。其余已核对的张量需逐位一致，包括记录的第 0 步隐藏状态。",
+            "Output and MTP confidences use an absolute tolerance. All other checked tensors, including recorded step 0 hidden states, must match bit for bit.",
+        ))
+    else:
+        lines.append(t(
+            "旧版结果仅记录当时的通过步数，隐藏状态指标只供参考。旧版未单独统计逐位一致的步数或验证解码后的状态。",
+            "Legacy results record passing steps only. Hidden-state errors are diagnostic. No bitwise step count or post-decode state check was recorded.",
+        ))
+    if acc.get("conf_atol") is not None:
+        lines.append(t("置信度误差上限 ", "Confidence error limit ") + number(acc["conf_atol"], ".2e"))
+    lines.append("")
+    hidden = acc.get("step0_hidden_metrics") or {}
+    if hidden:
+        lines.extend([t("### 第 0 步隐藏状态", "### Step 0 hidden states"), ""])
+        _report_table(lines, t(
+            "张量|逐位一致|最大绝对误差|平均绝对误差|余弦相似度",
+            "Tensor|Bitwise match|Max absolute error|Mean absolute error|Cosine similarity",
+        ), [
+            [name, m.get("exact"), number(m.get("max_abs_err"), ".6e"),
+             number(m.get("mean_abs_err"), ".6e"), number(m.get("cosine_sim"), ".8f")]
+            for name, m in hidden.items()
+        ], 2)
+    rows = []
+    for step in acc.get("steps") or []:
+        status = {True: t("通过", "PASS"), False: t("失败", "FAIL")}.get(step.get("passed"))
+        if step.get("passed") and step.get("exact") is not None:
+            status = t("逐位一致", "EXACT") if step["exact"] else t("容差内", "Within tolerance")
+        diffs = step.get("post_state_mismatches")
+        if diffs == []:
+            diffs = t("无", "None")
+        rows.append([
+            step.get("step"), status, step.get("active_widths_exact"), step.get("accepted_counts_exact"),
+            step.get("accepted_ids_exact"), step.get("last_sampled_exact"), step.get("draft_ids_exact"),
+            step.get("committed_exact"), number(step.get("confidences_max_abs_err"), ".3e"),
+            number(step.get("mtp_confidences_max_abs_err"), ".3e"), diffs, number(step.get("mean_accepted_tokens")),
+        ])
+    if rows:
+        lines.extend([t("### 逐步核对", "### Step checks"), ""])
+        _report_table(lines, t(
+            "步|结果|验证宽度|接受数|接受 ID|末次采样|草稿 ID|发布标志|置信度最大误差|MTP 最大误差|状态差异|平均接受数",
+            "Step|Result|Width|Counts|Accepted IDs|Last sample|Draft IDs|Committed|Max confidence error|Max MTP error|State differences|Mean accepted",
+        ), rows)
+
+
+def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
+    t, num = LOG.text, _report_num
+    primary = perf["primary"]
+    baseline = perf.get("comparison") or {}
+    first = primary[0]
+    routing = {"real": t("真实", "Real"), "balanced": t("均衡", "Balanced")}
+    route = first.get("routing_mode")
+    lines.extend([t("## 解码性能", "## Decode performance"), ""])
+    _report_table(lines, t("项目|配置", "Setting|Configuration"), [
+        [t("运行入口", "Entry points"), sorted({r["telemetry"]["entry_name"] for r in primary if (r.get("telemetry") or {}).get("entry_name")})],
+        [t("上下文长度（token）", "Context tokens"), first.get("context_tokens")],
+        [t("KV 来源", "KV source"), first.get("kv_source")],
+        [t("EPLB / 最大副本数", "EPLB / max replicas"), [_report_switch(first.get("eplb")), first.get("eplb_max_replicas")]],
+        [t("路由 / LM-head TP", "Routing / LM-head TP"), [routing.get(route, route), first.get("lm_head_tp")]],
+        [t("Engram 模式 / 零填充", "Engram mode / zero fill"), [first.get("engram_mode"), first.get("zero_engram")]],
+        [t("合成权重 / 路由权重打包视图", "Synthetic weights / packed routed view"), [first.get("synthetic_weights"), first.get("packed_routed_weights")]],
+        [t("权重库层数（目标 / 草稿）", "Weight banks (target / draft)"), [first.get("weight_bank_size"), first.get("draft_weight_bank_size")]],
+        [t("预热 / 测量轮数", "Warmup / measured rounds"), [first.get("warmup"), first.get("rounds")]],
+        [t("接受数控制 / 目标值", "Controlled acceptance / target"), [_report_switch(first.get("accept_control")), first.get("target_accept_rate")]],
+    ])
+    if 1 in (first.get("weight_bank_size"), first.get("draft_weight_bank_size")):
+        lines.extend([t(
+            "权重库层数为 1 的部分复用第 0 层参数。这是性能测试配置。",
+            "A one-layer weight bank reuses layer 0 parameters for this performance test.",
+        ), ""])
+    if any("run_identity" not in row for row in primary):
+        lines.extend([t(
+            "部分旧记录缺少构建标识，无法据此确认实际运行的程序版本。",
+            "Some legacy measurements lack a build identifier. Their executable revision cannot be verified.",
+        ), ""])
+    lines.extend([t(
+        "全局批量 GB 为 8 张物理卡上的请求数之和。等效 EP 通过调整每卡专家数模拟，通信仍在 8 卡之间进行。",
+        "Global batch (GB) sums requests on eight physical cards. Equivalent EP changes the experts per card while communication stays on eight cards.",
+    ), ""])
+    modes = []
+    for ep in sorted({r["ep_mode"] for r in primary}):
+        group = [r for r in primary if r["ep_mode"] == ep]
+        row = group[0]
+        modes.append([
+            _ep_label(row), row.get("target_logical_experts"), row.get("target_local_physical_slots"),
+            row.get("draft_logical_experts"), row.get("draft_local_physical_slots"),
+            [r["global_batch"] for r in group],
+        ])
+    _report_table(lines, t(
+        "EP|目标逻辑专家数|目标槽位/卡|草稿逻辑专家数|草稿槽位/卡|全局批量",
+        "EP|Target experts|Target slots/card|Draft experts|Draft slots/card|Global batches",
+    ), modes, 1)
+    if any(r["global_batch"] == 8 and r.get("compiled_per_rank_batch") == 2 for r in primary):
+        lines.extend([t(
+            "GB 8 每卡启用 1 个请求，编译容量为 2，第二个槽位停用。",
+            "GB 8 uses one active request per card and leaves the second compiled slot inactive.",
+        ), ""])
+    lines.extend([t("### 吞吐与每 token 耗时", "### Throughput and time per output token"), ""])
+    host_only = any(r.get("timing_source") == "host_wall_ms" for r in primary)
+    if host_only:
+        lines.extend([t(
+            "标记为 host_wall_ms 的行仅有主机计时。该行的主 TPOT 和吞吐按主机耗时计算，设备指标留空。",
+            "Rows marked host_wall_ms use host time for primary TPOT and throughput. Device metrics are unavailable for these rows.",
+        ), ""])
+    rows, latency, ranks = [], [], []
+    for row in primary:
+        case = [_ep_label(row), row["global_batch"]]
+        trace = row.get("strace") or {}
+        source = row.get("timing_source")
+        device = bool(source and source != "host_wall_ms")
+        rows.append([
+            *case, row.get("per_rank_batch"), row.get("per_rank_verify_rows"), num(row.get("planned_accept_rate"), ".5f"),
+            num(row.get("measured_accept_rate"), ".5f"), num(row.get("tpot_slowest_ms"), ".4f"),
+            num(row.get("tpot_fastest_ms"), ".4f") if device else None,
+            num(row.get("per_card_tok_per_s_slowest"), ",.1f"), num(row.get("global_tok_per_s_slowest"), ",.1f"),
+        ])
+        skew = row.get("host_launch_skew_median_ms")
+        latency.append([
+            *case, source, num(row.get("fastest_rank_median_ms")) if device else None,
+            num(row.get("slowest_rank_median_ms")) if device else None,
+            num(row.get("collective_step_median_ms")) if device else None,
+            num(row.get("host_wall_median_ms")), num(skew if skew is not None else trace.get("host_launch_skew_median_ms")),
+        ])
+        medians = trace.get("per_rank_median_ms") or {}
+        if device and medians:
+            values = [medians.get(str(i), medians.get(i)) for i in range(WORLD_SIZE)]
+            spread = max(values) - min(values) if None not in values else None
+            stats = [trace.get(f"collective_step_{stat}_ms") for stat in ("min", "mean", "max")]
+            rounds = trace.get("per_round_collective_ms")
+            if None in stats and rounds:
+                stats = [min(rounds), sum(rounds) / len(rounds), max(rounds)]
+            ranks.append([*case, *map(num, values), num(spread), " / ".join(map(num, stats))])
+    _report_table(lines, t(
+        "EP|GB|请求/卡|验证行/卡|计划接受数|实测接受数|主 TPOT (ms)|最快卡 TPOT (ms)|单卡 tok/s|八卡 tok/s",
+        "EP|GB|Requests/card|Verify rows/card|Planned acceptance|Measured acceptance|Primary TPOT (ms)|Fastest TPOT (ms)|tok/s/card|8-card tok/s",
+    ), rows, 1)
+    lines.extend([t("### 单步时延（ms）", "### Step latency (ms)"), ""])
+    _report_table(lines, t("EP|GB|计时来源|最快卡|最慢卡|集体完成|主机|启动偏差",
+                           "EP|GB|Timing source|Fastest|Slowest|Collective|Host|Launch skew"), latency, 3)
+    if ranks:
+        lines.extend([t("### 各卡单步时延中位数（ms）", "### Median step latency by rank (ms)"), ""])
+        _report_table(lines, "EP|GB|R0|R1|R2|R3|R4|R5|R6|R7|" + t(
+            "极差|集体完成最小 / 均值 / 最大", "Spread|Collective min / mean / max",
+        ), ranks, 1)
+    if baseline:
+        by_case = {_row_key(r): r for r in baseline["results"]}
+        comparison = []
+        for row in primary:
+            other = by_case.get(_row_key(row))
+            if other is None:
+                continue
+            for field in ("timing_source", "context_tokens", "warmup", "rounds", "target_accept_rate", "routing_mode"):
+                if row.get(field) != other.get(field):
+                    raise ValueError(f"Cannot compare {_row_key(row)} with different {field}")
+            ref = other.get("slowest_rank_median_ms")
+            current = row.get("slowest_rank_median_ms")
+            delta = current - ref if current is not None and ref is not None else None
+            pct = f"{100 * delta / ref:+.2f}%" if ref and delta is not None else None
+            comparison.append([
+                _ep_label(row), row["global_batch"], row.get("timing_source"), num(current), num(ref),
+                num(delta, "+.3f"), pct, num(row.get("global_tok_per_s_slowest"), ",.1f"),
+                num(other.get("global_tok_per_s_slowest"), ",.1f"),
+            ])
+        label = _report_cell(baseline.get("label"))
+        lines.extend([t("### 同配置对照", "### Matched comparisons"), "",
+                      t(f"对照组为 {label}。时延差值为主测减去对照，百分比以对照为分母。",
+                        f"Baseline group is {label}. Latency deltas subtract the baseline and percentages use the baseline as denominator."), ""])
+        if comparison:
+            _report_table(lines, t(
+                "EP|GB|计时来源|主测 ms|对照 ms|差值 ms|变化|主测 tok/s|对照 tok/s",
+                "EP|GB|Source|Primary ms|Baseline ms|Delta ms|Change|Primary tok/s|Baseline tok/s",
+            ), comparison, 3)
+        else:
+            lines.extend([t("两组没有相同的 EP 和批量组合。", "No matching EP and batch pairs were recorded."), ""])
+
+
+def _report_telemetry(lines: list[str], acc: dict[str, Any] | None, rows: list[dict[str, Any]]) -> None:
+    t = LOG.text
+
+    def size(value):
+        return fmt_gb(value) if value is not None else "—"
+
+    def amount(data):
+        elapsed = data.get("elapsed_sec")
+        return size(data.get("bytes_per_card")) + " / " + (fmt_duration(elapsed) if elapsed is not None else "—")
+
+    records = []
+    for row in ([acc] if acc else []) + rows:
+        tel = row.get("telemetry") or {}
+        w, engram, kv, hbm = (tel.get(k) or {} for k in ("weights", "engram", "kv_cache", "hbm_per_card_bytes"))
+        if not any((w, engram, kv, hbm)):
+            continue
+        case = t("精度", "Accuracy") if row is acc else f"{_ep_label(row)} · GB {row['global_batch']}"
+        crc = kv.get("crc32_verified")
+        verified = t("已校验", "Verified") if crc else (t("未校验", "Unchecked") if crc is False else None)
+        records.append([
+            case, w.get("transfer_mode"), amount(w), _report_num(w.get("agg_gib_per_s"), ".2f"),
+            amount(engram), amount(kv), kv.get("mode"), verified, size(hbm.get("resident_tensors_total")),
+            size(hbm.get("ring_heap_reserved")),
+        ])
+    if records:
+        lines.extend([t("## 数据加载与单卡 HBM", "## Data loading and HBM per card"), ""])
+        _report_table(lines, t(
+            "测试|传输方式|权重/耗时|总带宽 GiB/s|Engram/耗时|KV/耗时|KV 模式|CRC32|常驻张量|环形堆",
+            "Case|Transfer|Weights/time|Total GiB/s|Engram/time|KV/time|KV mode|CRC32|Resident tensors|Ring heap",
+        ), records)
+
+
+def _report_markdown(payload: dict[str, Any]) -> str:
+    t = LOG.text
+    acc, perf = payload["accuracy"], payload["performance"]
+    rows = (perf or {}).get("primary", [])
+    verdict = {
+        "PASS": t("通过", "PASS"), "FAIL": t("失败", "FAIL"),
+        "COMPLETED": t("性能测量已完成", "Performance completed"), "EMPTY": t("无测量结果", "No measurements"),
+    }[payload["overall_status"]]
+    lines = [
+        "# DeepSeek V4.1 Flash · DSpark " + t("评测报告", "evaluation report"),
+        "",
+        f"{payload['generated_at_local']} · {payload['generated_at_utc']} UTC",
+        "",
+        t("## 结果概览", "## Results at a glance"),
+        "",
+    ]
+    if acc:
+        n = acc["verified_steps"]
+        if "passed_steps" in acc:
+            passed, exact = acc["passed_steps"], acc.get("exact_match_steps", "—")
+            lines.append(t(f"- **精度{verdict}**。共验证 {n} 步，{passed} 步通过，{exact} 步逐位一致。",
+                           f"- **Accuracy {verdict}**. {passed} of {n} steps passed and {exact} matched bit for bit."))
+        else:
+            passed = acc.get("exact_match_steps", "—")
+            lines.append(t(f"- **精度{verdict}**。按旧版标准，{n} 步中有 {passed} 步通过。",
+                           f"- **Accuracy {verdict}**. {passed} of {n} steps passed the legacy checks."))
+    else:
+        lines.append(f"- **{verdict}**")
+    if rows:
+        eps = t("、", ", ").join(dict.fromkeys(_ep_label(row) for row in rows))
+        lines.append(t(f"- **性能**覆盖 {len(rows)} 组配置，包含{eps}。",
+                       f"- **Performance** covers {len(rows)} cases across {eps}."))
+    lines.extend(["", t("表格中的破折号表示未记录或不适用。", "A dash indicates an unrecorded or inapplicable value."), ""])
+    if acc:
+        _report_accuracy(lines, acc)
+    if perf:
+        _report_performance(lines, perf)
+    _report_telemetry(lines, acc, rows)
+    lines.extend([t("## 指标口径", "## Metric definitions"), "",
+                  t(f"DSpark 每步提议 {DSPARK_SPEC_TOKENS} 个 token，每个请求的验证宽度为 {DECODE_SEQ}。",
+                    f"DSpark proposes {DSPARK_SPEC_TOKENS} tokens per step with a verification width of {DECODE_SEQ} per request."), ""])
+    if rows:
+        lines.extend([
+            t("- **接受数**为每个活跃请求每步平均提交的 token 数。受控模式将测量阶段的总数取到最接近目标的整数。",
+              "- **Acceptance** is the mean number of committed tokens per active request per step. Controlled runs round the measured token budget to the nearest integer."),
+            t("- **设备计时**按每卡、每轮累加调度耗时，依次选择数据完整的 aicore_wall_us、device_wall_us 或 effective_us。",
+              "- **Device time** sums dispatches per rank and round. The first complete metric is used in order of aicore_wall_us, device_wall_us and effective_us."),
+            t("- **最快卡与最慢卡**分别取各卡单步时延中位数的最小值和最大值。集体完成时延先取每轮各卡最大值，再取各轮中位数。",
+              "- **Fastest and slowest** are the minimum and maximum of rank medians. Collective latency is the median of the per-round maxima."),
+            t("- **主机时延**为 worker.run 调用耗时的中位数。启动偏差为各轮首个 chip.run 在不同卡间的最大启动时间差的中位数。",
+              "- **Host latency** is the median duration of worker.run. Launch skew is the median gap between the earliest and latest rank starts of chip.run in each round."),
+            t("- **TPOT** = 单步时延（ms）÷ 实测接受数。主指标使用最慢卡时延，主机回退行使用主机时延。",
+              "- **TPOT** = step latency in ms / measured acceptance. The primary metric uses the slowest rank, or host time for host-only rows."),
+            t("- **八卡吞吐** = GB × 1,000 ÷ 主 TPOT。单卡吞吐为八卡吞吐除以 8。",
+              "- **Eight-card throughput** = GB × 1,000 / primary TPOT. Per-card throughput divides this by eight."),
+            "",
+        ])
+    _report_environments(lines, payload)
+    lines.extend([t("## 报告文件与命令", "## Report files and command"), ""])
+    outputs = [
+        [t("报告标识", "Report ID"), payload["report_id"]],
+        [t("数据格式", "Schema"), payload["schema_version"]],
+    ]
+    for key, label in (("markdown", "Markdown"), ("json", "JSON"), ("csv", "CSV"), ("terminal_log", t("终端日志", "Terminal log"))):
+        if payload["files"].get(key):
+            outputs.append([label, payload["files"][key]])
+    _report_table(lines, t("项目|内容", "Item|Value"), outputs)
+    if payload.get("command_line"):
+        lines.extend([t("本次执行命令", "Command used for this report"), "",
+                      _report_block(payload["command_line"], "bash"), ""])
+
+    # Only display an actual, verified continuation. Leave the original text untranslated.
+    sample = (acc or {}).get("generation_sample") or {}
+    if acc and acc.get("passed") and (sample.get("text") or "").strip():
+        lines.extend([t("## 模型输出示例", "## Model output sample"), ""])
+        mode = sample.get("engram_mode") or acc.get("engram_mode")
+        if mode == "deepinfer":
+            mode = t("DeepInfer 设备端 Engram（1,600 万行）", "DeepInfer device Engram (16 million rows)")
+        if sample.get("prefill_token_id") is None:
+            note = t("片段来自预热后精度回放中实际接受的 token。",
+                     "This excerpt decodes accepted tokens from the accuracy replay after warmup.")
+        else:
+            note = t("首个 token 由预填充生成，其余 token 来自通过精度校验的解码步骤。",
+                     "Prefill supplied the first token. The remaining tokens came from verified decode steps.")
+        lines.extend([note, ""])
+        _report_table(lines, t("卡序号|请求序号|接受的 token 数|Engram", "Rank|Request|Accepted tokens|Engram"), [[
+            sample.get("rank"), sample.get("request"), len(sample["token_ids"]) if "token_ids" in sample else None, mode,
+        ]])
+        if sample.get("prompt"):
+            prompt = sample["prompt"]
+            excerpt = sample.get("prompt_is_excerpt") or len(prompt) > 400
+            label = t("提示词末尾", "Prompt tail") if excerpt else t("提示词", "Prompt")
+            if sample.get("prompt_kind") == "question" and not excerpt:
+                label = t("末尾问题", "Final question")
+            lines.extend([f"**{label}**", "", _report_block(prompt[-400:]), ""])
+        text = sample["text"]
+        label = t("模型续写", "Model continuation")
+        if len(text) > 600:
+            label += t("（前 600 个字符）", " (first 600 characters)")
+        lines.extend([f"**{label}**", "", _report_block(text[:600])])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def generate_timestamped_report(
+    output_dir: Path,
+    *,
+    provenance: dict[str, Any],
+    accuracy_result: dict[str, Any] | None = None,
+    perf_results: list[dict[str, Any]] | None = None,
+    compare_perf_results: list[dict[str, Any]] | None = None,
+    compare_label: str = "Comparison Baseline",
+    command_line: str | None = None,
+    timestamp_tag: str | None = None,
+) -> dict[str, str]:
+    """Emit timestamped Markdown, JSON, and CSV evaluation reports with stable unambiguous schema."""
+    out_dir = Path(output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    now_local = datetime.now().astimezone()
+    ts_tag = timestamp_tag or now_local.strftime("%Y%m%d_%H%M%S")
+    if (out_dir / f"v41_dspark_eval_report_{ts_tag}.json").exists():
+        ts_tag += now_local.strftime("_%f")
+    report_id = f"v41_dspark_eval_{ts_tag}"
+
+    perf_sorted = sorted(perf_results or [], key=_row_key)
+    cmp_sorted = sorted(compare_perf_results or [], key=_row_key)
+    _check_sweep(perf_sorted)
+    _check_sweep(cmp_sorted)
+    if accuracy_result is not None and int(accuracy_result.get("verified_steps", 0)) <= 0:
+        raise ValueError("Cannot report an accuracy verdict with no verified steps")
+
+    if accuracy_result is not None and not isinstance(accuracy_result.get("passed"), bool):
+        raise ValueError("Accuracy report requires a recorded boolean verdict")
+    if accuracy_result and "generation_sample" in accuracy_result:
+        from scripts.v41_dspark_eval.serving_dump import sample_enabled
+
+        sample = accuracy_result["generation_sample"] or {}
+        from scripts.v41_dspark_eval.serving_dump import sample_line
+        if (not accuracy_result["passed"] or not sample_enabled(sample.get("custom", True))
+                or sample.get("source") != "accuracy_accepted_ids" or not sample.get("token_ids")
+                or sample_line(sample.get("text", "")) != sample.get("text")
+                or not _readable_continuation(sample.get("text", ""))
+                or sample_line(sample.get("prompt") or "") != (sample.get("prompt") or "")):
+            accuracy_result = {k: v for k, v in accuracy_result.items() if k != "generation_sample"}
+    if cmp_sorted and not perf_sorted:
+        raise ValueError("A comparison requires primary performance results")
+    if accuracy_result is not None and perf_sorted:
+        overall_status = "PASS" if accuracy_result.get("passed") else "FAIL"
+        scope_label = "End-to-End Accuracy + Performance"
+    elif accuracy_result is not None:
+        overall_status = "PASS" if accuracy_result.get("passed") else "FAIL"
+        scope_label = "Accuracy Verification Only"
+    elif perf_sorted:
+        overall_status = "COMPLETED"
+        scope_label = "Performance Sweep Only"
+    else:
+        overall_status = "EMPTY"
+        scope_label = "Environment Snapshot"
+
+    md_path = out_dir / f"v41_dspark_eval_report_{ts_tag}.md"
+    json_path = out_dir / f"v41_dspark_eval_report_{ts_tag}.json"
+    csv_path = out_dir / f"v41_dspark_eval_perf_{ts_tag}.csv"
+
+    paths_out: dict[str, str] = {"markdown": str(md_path), "json": str(json_path)}
+
+    if log_path := os.environ.get("V41_EVAL_LOG_FILE"):
+        paths_out["terminal_log"] = log_path
+
+    # Keep machine-readable column names independent of the report language.
+    if perf_sorted:
+        csv_fields = [
+            "global_batch", "per_rank_batch", "per_rank_verify_rows",
+            "ep_mode", "physical_ep", "equivalent_ep", "eplb", "routing_mode", "engram_mode", "lm_head_tp",
+            "context_tokens", "accept_control", "target_accept_rate", "planned_accept_rate", "measured_accept_rate",
+            "timing_source", "fastest_rank_median_ms", "slowest_rank_median_ms",
+            "collective_step_median_ms", "host_wall_median_ms", "host_launch_skew_median_ms",
+            "tpot_fastest_ms", "tpot_slowest_ms",
+            "per_card_tok_per_s_slowest", "global_tok_per_s_slowest",
+            "per_card_tok_per_s_fastest", "global_tok_per_s_fastest",
+        ]
+        paths_out["csv"] = str(csv_path)
+
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "language": LOG.lang,
+        "report_id": report_id,
+        "generated_at_local": now_local.isoformat(timespec="seconds"),
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "scope": scope_label,
+        "overall_status": overall_status,
+        "command_line": command_line,
+        "environment_scope": "report_generation",
+        "environment": provenance,
+        "accuracy": accuracy_result,
+        "performance": {
+            "primary": perf_sorted,
+            "comparison": {"label": compare_label, "results": cmp_sorted} if cmp_sorted else None,
+        } if perf_sorted else None,
+        "files": paths_out,
+    }
+    markdown = _report_markdown(payload)
+    if perf_sorted:
+        with csv_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=csv_fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(perf_sorted)
+    save_json(json_path, payload)
+    md_path.write_text(markdown, encoding="utf-8")
+    show_summary(payload)
+    return paths_out
+
+
+# ---------------------------------------------------------------------------
+# Built-In CPU Self-Test Suite (Zero NPU Required)
+# ---------------------------------------------------------------------------
+
+def run_cpu_self_tests(*, model_dir: Path, workdir: Path, serving_dir: Path | None) -> None:
+    """Verify AST signature contract, batch overrides, EPLB, accept-rate, Engram, KV expansion, host_orch_opt, and reporting."""
+    t = LOG.text
+    LOG.banner(t("CPU 自检  ·  无需占卡", "CPU self-tests  ·  no device required"))
+    lib_root = repo_root()
+
+    # 1) AST SignatureContractValid check on entries.py (latest PyPTO ParamDirectionOrder 1005 & ReturnWritableContract 1006).
+    entries_src = Path(__file__).with_name("entries.py").read_text(encoding="utf-8")
+    tree = ast.parse(entries_src)
+    checked_fns = 0
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in ("l2_decode_fwd_dspark_eval", "l3_decode_fwd_dspark_eval"):
+            checked_fns += 1
+            assert node.returns is not None and ast.unparse(node.returns) == "None", (
+                f"{node.name} must annotate -> None for ReturnWritableContract (1006)"
+            )
+            order_rank = {"In": 0, "InOut": 1, "Out": 2}
+            max_seen = 0
+            for arg in node.args.args:
+                if arg.annotation is None:
+                    continue
+                ann = ast.unparse(arg.annotation)
+                direction = None
+                if ann.startswith("pl.InOut[") or ann.startswith("pld.InOut["):
+                    direction = "InOut"
+                elif ann.startswith("pl.Out[") or ann.startswith("pld.Out["):
+                    direction = "Out"
+                elif ann.startswith("pl.Tensor[") or ann.startswith("pld.Tensor[") or ann.startswith("pl.In[") or ann.startswith("pld.In["):
+                    direction = "In"
+                if direction is not None:
+                    rank = order_rank[direction]
+                    assert rank >= max_seen, (
+                        f"{node.name} parameter {arg.arg} ({direction}) violates strict In -> InOut -> Out order!"
+                    )
+                    max_seen = rank
+    assert checked_fns == 2
+    LOG.info("SELFTEST", LOG.text("[通过 1/15] 入口签名与参数方向", "[PASS 1/15] entries.py strict In -> InOut -> Out & -> None contract (latest PyPTO 1005/1006)"))
+
+    # 2) Decode-batch overrides (GB 8..512) and entry ABI selection.
+    cases = [
+        (8, False, False, 8, "l3_decode_fwd_dspark", 384, 48, 128, 16),
+        (64, True, True, 8, "l3_decode_fwd_dspark_eval", 48, 7, 16, 3),
+        (64, True, False, 16, "l3_decode_fwd_dspark_eval", 48, 7, 16, 3),
+        (64, False, True, 32, "l3_decode_fwd_dspark_eval", 48, 6, 16, 2),
+        (64, True, True, 64, "l3_decode_fwd_dspark_eval", 48, 7, 16, 3),
+        (64, True, True, 128, "l3_decode_fwd_dspark_eval", 48, 7, 16, 3),
+        (64, True, True, 256, "l3_decode_fwd_dspark_eval", 48, 7, 16, 3),
+        (8, True, True, 512, "l3_decode_fwd_dspark_eval", 384, 49, 128, 17),
+        (16, True, True, 512, "l3_decode_fwd_dspark_eval", 192, 25, 64, 9),
+        (32, True, True, 512, "l3_decode_fwd_dspark_eval", 96, 13, 32, 5),
+    ]
+    for ep_mode, eplb, acc, gb, expected_entry, t_log, t_loc, d_log, d_loc in cases:
+        cfg = EvalCaseConfig(ep_mode=ep_mode, eplb=eplb, global_batch=gb, accept_control=acc)
+        code = (
+            "import sys, json; "
+            f"sys.argv = {cfg.build_model_argv()!r}; "
+            f"sys.path.insert(0, {str(_REPO_ROOT)!r}); "
+            f"sys.path.insert(0, {str(lib_root / 'models/deepseek_v4_1_flash')!r}); "
+            "from scripts.v41_dspark_eval.data_io import bootstrap_python_paths; bootstrap_python_paths(); "
+            "from scripts.v41_dspark_eval import entries as m; "
+            "e = m.select_dspark_entry(); "
+            "print(json.dumps({"
+            "'entry': e.__name__, 'batch': m.DECODE_BATCH, 't_log': m.TARGET_FWD_N_EXPERTS, "
+            "'t_loc': m.TARGET_FWD_N_LOCAL_EXPERTS, 'd_log': m.DRAFT_N_EXPERTS, "
+            "'d_loc': m.DRAFT_N_LOCAL_EXPERTS, 'eplb_flag': m.EPLB_ENABLED, 'acc_flag': m.ACCEPT_CONTROL_ENABLED"
+            "}))"
+        )
+        out = subprocess.check_output([sys.executable, "-c", code], text=True).strip().splitlines()[-1]
+        info = json.loads(out)
+        assert info["entry"] == expected_entry, info
+        assert info["batch"] == cfg.compiled_per_rank_batch, info
+        assert (info["t_log"], info["t_loc"], info["d_log"], info["d_loc"]) == (t_log, t_loc, d_log, d_loc), info
+        assert info["eplb_flag"] == eplb and info["acc_flag"] == acc, info
+    LOG.info("SELFTEST", LOG.text("[通过 2/15] 批量覆盖与入口选择", "[PASS 2/15] decode-batch overrides (GB 8..512) and unified entry ABI selection"))
+
+    # 3) EPLB placement & routing invariants.
+    hot = [[37, 12, 41, 3, 29, 0, 47, 19] for _ in range(4)]
+    l2p, rc, p2l = build_eplb_placement(48, 8, 7, max_replicas=8, bank_layers=4, hot_experts_per_layer=hot)
+    assert l2p.shape == (4 * 48, 8) and rc.shape == (4 * 48,) and p2l.shape == (4, 8, 7)
+    for layer in range(4):
+        assert int(rc[layer * 48 : (layer + 1) * 48].sum().item()) == 56
+        seen_phys: set[int] = set()
+        for e in range(48):
+            cnt = int(rc[layer * 48 + e].item())
+            assert cnt == (2 if e in hot[layer] else 1)
+            for idx in range(cnt):
+                ps = int(l2p[layer * 48 + e, idx].item())
+                assert 0 <= ps < 56 and ps not in seen_phys
+                seen_phys.add(ps)
+                assert int(p2l[layer, ps // 7, ps % 7].item()) == e
+        assert len(seen_phys) == 56
+
+    logical_ids = torch.randint(0, 48, (64, 6), dtype=torch.int32)
+    mapped_real = golden_eplb_map_routes(
+        logical_ids, l2p, rc, num_tokens=64, rank=3, layer_id=2,
+        n_logical=48, n_ranks=8, local_experts=7, bank_layers=4, balanced=False,
+    )
+    for row in range(64):
+        for lane in range(6):
+            ps = int(mapped_real[row, lane].item())
+            assert int(p2l[2, ps // 7, ps % 7].item()) == int(logical_ids[row, lane].item())
+
+    counts = torch.zeros(56, dtype=torch.int64)
+    for rank in range(8):
+        mapped_bal = golden_eplb_map_routes(
+            logical_ids, l2p, rc, num_tokens=64, rank=rank, layer_id=2,
+            n_logical=48, n_ranks=8, local_experts=7, bank_layers=4, balanced=True,
+        )
+        for ps in mapped_bal.reshape(-1).tolist():
+            counts[ps] += 1
+    assert counts.min().item() > 0 and (counts.max().item() - counts.min().item()) <= 1
+    LOG.info("SELFTEST", LOG.text("[通过 3/15] EPLB 专家分配与路由", "[PASS 3/15] EPLB placement & real/balanced routing invariants (56/24 physical slots)"))
+
+    # 4) Accept-rate 3.5 exact schedule across GB 8..512.
+    for gb in SUPPORTED_GLOBAL_BATCHES:
+        rb = gb // WORLD_SIZE
+        plan = make_accept_plan(15, WORLD_SIZE, rb, target_rate=3.5)
+        assert plan.shape == (15, WORLD_SIZE, rb)
+        assert set(plan.unique().tolist()) == {3, 4}
+        assert abs(float(plan.float().mean().item()) - 3.5) < 1e-9
+        for step in range(15):
+            assert abs(float(plan[step].float().mean().item()) - 3.5) < 1e-9
+    LOG.info("SELFTEST", LOG.text("[通过 4/15] 接受数交替调度", "[PASS 4/15] Deterministic [3, 4] accept-rate schedule == exact 3.500 across GB 8..512"))
+
+    # 5) DeepInfer 16M Engram hash tables & bounds.
+    if model_dir.is_dir() and (model_dir / "tokenizer.json").is_file():
+        tables = build_engram_hash_tables(model_dir, mode="deepinfer")
+        assert tables.table_rows == 16_000_000 and tables.shard_rows == 4_000_000 and tables.parallel_size == 4
+        for layer in range(2):
+            for col in range(24):
+                off = int(tables.offsets[layer, col].item())
+                p = int(tables.primes[layer, col].item())
+                shard = col // 6
+                assert shard * 4_000_000 <= off < off + p <= (shard + 1) * 4_000_000
+        toks = torch.tensor([10, 200, 3456, 78901, 129000, 5, 42, 9999], dtype=torch.int64)
+        hashes = compute_engram_hashes_cpu(toks, tables, history_newest_first=[77, 88, 99])
+        assert hashes.shape == (2, 8, 24) and int(hashes.min().item()) >= 0 and int(hashes.max().item()) < 16_000_000
+        shards = hashes // 4_000_000
+        for s in range(4):
+            assert int((shards[0, 0] == s).sum().item()) == 6
+        LOG.info("SELFTEST", LOG.text("[通过 5/15] DeepInfer Engram 分片与哈希", "[PASS 5/15] DeepInfer 16M Engram hash tables & [0, 16_000_000) shard bounds"))
+    else:
+        LOG.info("SELFTEST", t("[跳过 5/15] 缺少模型分词器", "[SKIP 5/15] Missing tokenizer") + f"  {model_dir}")
+
+    # 6) LZ4+CRC32 snapshot round-trip & zero-aliasing batch expansion.
+    with tempfile.TemporaryDirectory(prefix="v41-snap-unit-") as tmp:
+        p = Path(tmp) / "test_tensor"
+        src = torch.randint(0, 255, (8, 16, 128), dtype=torch.uint8)
+        layout = save_tensor_lz4(p, src)
+        for r in range(8):
+            assert torch.equal(load_rank_shard_to_cpu(p, layout, r), src[r])
+
+    B_srv = 16
+    host_meta = {
+        "slot_ids": torch.full((8, B_srv), -1, dtype=torch.int32),
+        "generations": torch.zeros((8, B_srv), dtype=torch.int32),
+        "target_window_table": torch.zeros((8, B_srv, 3), dtype=torch.int32),
+        "target_c2a_table": torch.zeros((8, B_srv, 1025), dtype=torch.int32),
+        "target_c1a_table": torch.zeros((8, B_srv, 1025), dtype=torch.int32),
+        "state_block_table": torch.zeros((8, B_srv, 1), dtype=torch.int32),
+        "draft_table": torch.zeros((8, 3, B_srv, 3), dtype=torch.int32),
+        "sampling_temperatures": torch.full((8, B_srv), 0.3, dtype=torch.float32),
+        "sampling_top_ps": torch.full((8, B_srv), 0.95, dtype=torch.float32),
+        "sampling_seeds": torch.arange(B_srv, dtype=torch.int64).unsqueeze(0).repeat(8, 1),
+    }
+    host_meta["slot_ids"][:, 0] = 0
+    host_meta["generations"][:, 0] = 1
+    host_meta["target_window_table"][:, 0] = torch.arange(3, dtype=torch.int32)
+    host_meta["target_c2a_table"][:, 0] = torch.arange(1025, dtype=torch.int32)
+    host_meta["target_c1a_table"][:, 0] = torch.arange(1025, dtype=torch.int32)
+    host_meta["draft_table"][:, :, 0] = torch.arange(3, dtype=torch.int32)
+
+    dspark_state = {
+        "state_tokens": torch.full((8, B_srv, 4), 123, dtype=torch.int64),
+        "state_meta": torch.zeros((8, B_srv, 16), dtype=torch.int32),
+        "mtp_token_ids_pool": torch.full((8, 195), 129279, dtype=torch.int32),
+        "mtp_confidence_pool": torch.ones((8, 195), dtype=torch.float32),
+        "mtp_logprobs_index_pool": torch.zeros((8, 195, 1024), dtype=torch.int32),
+        "mtp_logprobs_pool": torch.zeros((8, 195, 1024), dtype=torch.float32),
+    }
+    dspark_state["state_meta"][:, 0, STATE_VALID] = 1
+    dspark_state["state_meta"][:, 0, STATE_GENERATION] = 1
+    dspark_state["state_meta"][:, 0, STATE_ANCHOR] = 131072
+    dspark_state["state_meta"][:, 0, STATE_COMMITTED] = 131072
+    dspark_state["state_meta"][:, 0, STATE_DRAFT_COUNT] = 3
+    dspark_state["state_meta"][:, 0, STATE_LIMIT] = 131200
+    dspark_state["mtp_token_ids_pool"][:, 3:6] = torch.tensor([55, 66, 77], dtype=torch.int32)
+
+    manifest = {"pool_geometry": {"max_seq_len": 131200}}
+    for gb in SUPPORTED_GLOBAL_BATCHES:
+        rb = gb // WORLD_SIZE
+        cb = max(2, rb)
+        exp = build_expanded_batch_plan(
+            manifest, dspark_state, host_meta,
+            target_per_rank_batch=rb, compiled_per_rank_batch=cb, extra_decode_steps=20,
+        )
+        assert exp.target_window_table[0, :rb].unique().numel() == rb * exp.req_window_pages
+        assert exp.target_c2a_table[0, :rb].unique().numel() == rb * exp.req_c2a_pages
+        assert exp.target_c1a_table[0, :rb].unique().numel() == rb * exp.req_c1a_pages
+        assert exp.state_block_table[0, :rb].unique().numel() == rb
+        assert exp.draft_table[0, 0, :rb].unique().numel() == rb * exp.req_draft_pages
+        if rb < cb:
+            assert bool((exp.slot_ids[:, rb:] == -1).all())
+            assert bool((exp.state_meta[:, rb:, STATE_VALID] == 0).all())
+    LOG.info("SELFTEST", LOG.text("[通过 6/15] KV 压缩、校验和批量扩展", "[PASS 6/15] LZ4+CRC32 snapshot round-trip & zero-aliasing batch expansion (GB 8..512)"))
+
+    # 7) lm_head_project TP=1 barrier guard.
+    lm_src = (lib_root / "models/deepseek_v4_1_flash/lm_head.py").read_text(encoding="utf-8")
+    body = lm_src.split("def lm_head_project(", 1)[1].split("def lm_head(", 1)[0]
+    assert "pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)" in body
+    assert "pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)" in body
+    LOG.info("SELFTEST", LOG.text("[通过 7/15] LM-head 同步检查", "[PASS 7/15] lm_head_project (TP=1) drains AIC/AIV PIPE_ALL before exit"))
+
+    # 8) host_orch_opt AST rewrite, equivalence, DFX marking, and backup/restore.
+    sample_src = '''\
+import torch
+from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
+from pypto.runtime.tensor_arg import make_tensor_arg, check_window_capacity
+from pypto.runtime.distributed_runner import add_chip_tensor_arg, _submit_chip
+from pypto.runtime.distributed_runner import prepare_rank_column
+
+def _alloc_intermediates(tensors, world_size=1):
+    tensors["__comm_d0_ord"] = [torch.zeros((1,), dtype=torch.int32) for _ in range(max(world_size, 1))]
+
+def l3_sample_decode(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size, _domain_provider=None, _window_sources=None):
+    VOCAB_DYN = tensors["emb__ssa_v0"].shape[1]
+    BLOCKS_DYN = tensors["kv_pool__ssa_v0"].shape[1]
+    with (_domain_provider or orch.allocate_domain)(name="comm_d0") as __comm_d0:
+        t__tmp_v0 = world_size
+        for rank__idx_v0 in range(0, t__tmp_v0, 1):
+            tensors["t__tmp_v1"] = tensors["slot_ids__ssa_v0"][rank__idx_v0, 0:8]
+            tensors["t__tmp_v2"] = tensors["emb__ssa_v0"][rank__idx_v0, 0:VOCAB_DYN, 0:4]
+            tensors["t__tmp_v3"] = tensors["kv_pool__ssa_v0"][rank__idx_v0, 0:BLOCKS_DYN, 0:2]
+            _ta_0 = TaskArgs()
+            add_chip_tensor_arg(_ta_0, orch._worker, tensors["t__tmp_v1"], TensorArgType.INPUT, callables, "l2_sample", 0)
+            add_chip_tensor_arg(_ta_0, orch._worker, tensors["engram_map__ssa_v0"], TensorArgType.INPUT, callables, "l2_sample", 1)
+            add_chip_tensor_arg(_ta_0, orch._worker, tensors["t__tmp_v2"], TensorArgType.INPUT, callables, "l2_sample", 2)
+            add_chip_tensor_arg(_ta_0, orch._worker, tensors["moe_num_tokens__ssa_v0"], TensorArgType.INPUT, callables, "l2_sample", 3)
+            add_chip_tensor_arg(_ta_0, orch._worker, tensors["t__tmp_v3"], TensorArgType.INOUT, callables, "l2_sample", 4)
+            _ta_0.add_tensor(make_tensor_arg(orch._worker, tensors["__comm_d0_ord"][rank__idx_v0]), TensorArgType.INOUT)
+            _ta_0.add_scalar(rank__idx_v0)
+            _keep.append(_ta_0)
+            _submit_chip(orch, callables["l2_sample"], _ta_0, config, rank__idx_v0)
+
+l3_sample_decode._pypto_distributed_entry = True
+'''
+    opt_src, stats = optimize_host_orch_source(sample_src)
+    assert OPT_MARKER in opt_src and stats["loops_rewritten"] == 1 and stats["hoisted_rank_columns"] == 3
+    opt_src2, stats2 = optimize_host_orch_source(opt_src)
+    assert opt_src2 == opt_src and stats2["already_optimized"] is True
+
+    with tempfile.TemporaryDirectory(prefix="v41-ho-opt-") as tmp:
+        compiled_tmp = Path(tmp) / "compiled"
+        orch_dir = compiled_tmp / "orchestration"
+        orch_dir.mkdir(parents=True)
+        ho_path = orch_dir / "host_orch.py"
+        ho_path.write_text(sample_src, encoding="utf-8")
+        meta_obj = {
+            "schema": 4,
+            "supported_execution_modes": ["program"],
+            "params": [
+                {"name": "slot_ids__ssa_v0", "direction": "In", "shape": [8, 8], "dtype": "int32", "layout": "ND"},
+                {"name": "ext_win", "direction": "In", "shape": [8], "dtype": "uint8", "layout": "ND", "is_distributed": True},
+            ],
+            "num_return_types": 0,
+            "platform": "a5",
+            "backend_type": "Ascend950",
+            "distributed_config": {"device_ids": [0, 1], "num_sub_workers": 0, "runtime": "host_build_graph", "aicpu_thread_num": 0},
+            "entry_digest": "stale",
+        }
+        (compiled_tmp / "distributed_meta.json").write_text(json.dumps(meta_obj, indent=2), encoding="utf-8")
+        f_stats = optimize_host_orch_file(ho_path)
+        assert f_stats["entry_digest_synced"] is True
+        assert restore_host_orch_file(ho_path) is True and ho_path.read_text(encoding="utf-8") == sample_src
+
+    class _FakeTaskArgs:
+        def __init__(self) -> None:
+            self.tensors: list[tuple[torch.Tensor, str]] = []
+            self.scalars: list[int] = []
+
+        def add_tensor(self, t: Any, tag: str) -> None:
+            self.tensors.append((t, tag))
+
+        def add_scalar(self, v: int) -> None:
+            self.scalars.append(int(v))
+
+    class _FakeOrch:
+        def __init__(self) -> None:
+            self._worker = object()
+            self.single_submits: list[tuple[Any, _FakeTaskArgs, int]] = []
+            self.group_submits: list[tuple[Any, list[_FakeTaskArgs], list[int]]] = []
+            self._dfx_chip_names: dict[int, str] = {}
+
+        def allocate_domain(self, **_kw: Any) -> Any:
+            return nullcontext(None)
+
+        def submit_next_level(self, cid: Any, ta: _FakeTaskArgs, _cfg: Any, *, worker: int) -> str:
+            self.single_submits.append((cid, ta, worker))
+            return f"single:{worker}"
+
+        def submit_next_level_group(self, cid: Any, tas: list[_FakeTaskArgs], _cfg: Any, *, workers: list[int]) -> str:
+            self.group_submits.append((cid, tas, list(workers)))
+            return "group"
+
+    def _exec_ho(code: str, tensors_in: dict[str, Any]) -> _FakeOrch:
+        ns: dict[str, Any] = {}
+        exec(compile(code, "<test_ho>", "exec"), ns)
+        ns["TaskArgs"] = _FakeTaskArgs
+        ns["TensorArgType"] = SimpleNamespace(INPUT="IN", INOUT="INOUT", OUTPUT_EXISTING="OUT")
+        ns["prepare_rank_column"] = lambda _c, _w, _k, src, shp: (src.unbind(0), src.unbind(0)) if isinstance(src, torch.Tensor) and tuple(src.shape) == shp else None
+        ns["make_tensor_arg"] = lambda _w, t: t
+        ns["add_chip_tensor_arg"] = lambda ta, _w, t, tag, _c, _n, _i: ta.add_tensor(t, tag)
+        ns["_submit_chip"] = lambda orch, cid, ta, cfg, w: orch.submit_next_level(cid, ta, cfg, worker=w)
+        ns["_eval_resolve_chip_worker"] = lambda _o, w: int(w)
+        ns["_eval_dfx_rank_label"] = lambda w: f"rank{w}"
+        orch = _FakeOrch()
+        cid = object()
+        orch._dfx_chip_names[id(cid)] = "l2_sample"
+        tensors = dict(tensors_in)
+        ns["_alloc_intermediates"](tensors, world_size=8)
+        ns["l3_sample_decode"](orch, None, SimpleNamespace(output_prefix=""), tensors=tensors, callables={"l2_sample": cid}, sub_ids={}, _keep=[], world_size=8)
+        return orch
+
+    base_t = {
+        "slot_ids__ssa_v0": torch.arange(8 * 8, dtype=torch.int32).reshape(8, 8),
+        "emb__ssa_v0": torch.arange(8 * 5 * 4, dtype=torch.int32).reshape(8, 5, 4),
+        "kv_pool__ssa_v0": torch.arange(8 * 3 * 2, dtype=torch.int32).reshape(8, 3, 2),
+        "engram_map__ssa_v0": torch.arange(16, dtype=torch.int32),
+        "moe_num_tokens__ssa_v0": torch.tensor([32], dtype=torch.int32),
+    }
+    o_orig, o_opt = _exec_ho(sample_src, base_t), _exec_ho(opt_src, base_t)
+    assert len(o_orig.single_submits) == 8 and len(o_opt.group_submits) == 1
+    for r in range(8):
+        for (t0, tag0), (t1, tag1) in zip(o_orig.single_submits[r][1].tensors, o_opt.group_submits[0][1][r].tensors, strict=True):
+            assert tag0 == tag1 and torch.equal(t0, t1)
+    LOG.info("SELFTEST", LOG.text("[通过 8/15] 主机调度优化等价性", "[PASS 8/15] host_orch_opt AST rewrite, digest sync, backup/restore, and group-submit equivalence"))
+
+    # 9) Timestamped report generator smoke test.
+    with tempfile.TemporaryDirectory(prefix="v41-report-unit-") as tmp:
+        prov = collect_environment_provenance(model_dir=model_dir, workdir=workdir, serving_dir=serving_dir)
+        mock_acc = {
+            "passed": True,
+            "snapshot_dir": "/tmp/mock_snap",
+            "prompt_tokens": 131072,
+            "dump_seq_lens": [131078] * 8,
+            "lm_head_tp": 8,
+            "engram_mode": "deepinfer",
+            "verified_steps": 2,
+            "exact_match_steps": 2,
+            "elapsed_sec": 12.3,
+            "step0_hidden_metrics": {"target_hidden_padded": {"max_abs_err": 0.0, "mean_abs_err": 0.0, "cosine_sim": 1.0}},
+            "steps": [
+                {"step": 0, "passed": True, "active_widths_exact": True, "accepted_counts_exact": True,
+                 "accepted_ids_exact": True, "last_sampled_exact": True, "draft_ids_exact": True,
+                 "committed_exact": True, "confidences_max_abs_err": 0.0, "mean_accepted_tokens": 3.5},
+            ],
+        }
+        mock_perf = [{
+            "global_batch": 64, "per_rank_batch": 8, "per_rank_verify_rows": 32,
+            "ep_mode": 64, "eplb": True, "routing_mode": "real", "engram_mode": "deepinfer",
+            "lm_head_tp": 1, "context_tokens": 131072, "kv_source": "/tmp/mock_snap",
+            "accept_control": True, "target_accept_rate": 3.5, "measured_accept_rate": 3.5,
+            "timing_source": "aicore_wall_us", "fastest_rank_median_ms": 20.0,
+            "slowest_rank_median_ms": 20.5, "collective_step_median_ms": 20.6,
+            "host_wall_median_ms": 21.0, "host_launch_skew_median_ms": 0.14,
+            "tpot_fastest_ms": 5.7143, "tpot_slowest_ms": 5.8571,
+            "per_card_tok_per_s_slowest": 1365.85, "global_tok_per_s_slowest": 10926.83,
+            "warmup": 3, "rounds": 10,
+        }]
+        from unittest.mock import patch
+
+        matrix = [dict(mock_perf[0], ep_mode=ep, global_batch=gb, per_rank_batch=gb // WORLD_SIZE)
+                  for ep in SUPPORTED_EP_MODES for gb in SUPPORTED_GLOBAL_BATCHES]
+        for lang in ("zh", "en"):
+            with patch.dict(os.environ, V41_EVAL_LANG=lang), patch.dict(globals(), {"show_summary": lambda data: None}):
+                rpaths = generate_timestamped_report(
+                    Path(tmp) / lang, provenance=prov, accuracy_result=mock_acc, perf_results=matrix,
+                    timestamp_tag="20261212_120000",
+                )
+                assert Path(rpaths["markdown"]).name == "v41_dspark_eval_report_20261212_120000.md"
+                report = load_json(rpaths["json"])
+                assert report["overall_status"] == "PASS" and report["language"] == lang
+                assert len(Path(rpaths["csv"]).read_text().splitlines()) == 29
+                md = Path(rpaths["markdown"]).read_text(encoding="utf-8")
+                assert t("指标口径", "Metric definitions") in md
+                assert all(_ep_label({"ep_mode": ep}) in md for ep in SUPPORTED_EP_MODES)
+                assert "5.8571" in md and "10,926.8" in md
+    LOG.info("SELFTEST", LOG.text("[通过 9/15] 中英文报告、JSON 与 CSV", "[PASS 9/15] Automated timestamped report schema (Markdown + JSON + CSV)"))
+    from scripts.v41_dspark_eval.data_io import _test_routing, _test_logger
+    from scripts.v41_dspark_eval.runtime import _test_runtime
+
+    _test_routing()
+    LOG.info("SELFTEST", LOG.text("[通过 10/15] 专家布局与受控接受数", "[PASS 10/15] EP8..64 mapping, replica tables and balanced accept plans"))
+    _test_runtime()
+    LOG.info("SELFTEST", LOG.text("[通过 11/15] 编译缓存与物理设备映射", "[PASS 11/15] Stale artifacts and physical device to rank mapping"))
+    _test_accuracy()
+    LOG.info("SELFTEST", LOG.text("[通过 12/15] 精度、循环状态与参考轨迹", "[PASS 12/15] Accuracy, state and trace validation"))
+    _test_evaluation_pipeline()
+    from scripts.v41_dspark_eval.terminal import test_transcript
+    from scripts.v41_dspark_eval.versions import test_versions
+
+    _test_logger()
+    test_transcript()
+    LOG.info("SELFTEST", t("[通过 14/15] 双语进度与纯文本日志", "[PASS 14/15] Bilingual progress and plain-text logs"))
+    test_versions()
+    LOG.info("SELFTEST", t("[通过 15/15] 版本锁定与隔离检出", "[PASS 15/15] Revision pins and checkout isolation"))
+    LOG.info("RESULT", t("CPU 自检完成，跳过项请见上方记录。", "CPU checks completed. See above for any skips."))
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Handlers & Unified CLI
+# ---------------------------------------------------------------------------
+
+def _test_evaluation_pipeline() -> None:
+    """Verify the shared CLI matrix, measured schedule, resume and paused run."""
+    from unittest.mock import Mock, patch
+
+    parser = build_parser()
+    cases = _perf_cases(parser.parse_args(["perf"]), {})
+    assert len(cases) == 28 and len({c.artifact_case_key for c in cases}) == 24
+    for case in cases:
+        assert case.eplb and case.accept_control
+        schedule = _accept_schedule(3, 10, case.per_rank_batch, 3.4)
+        assert torch.equal(schedule[3:], _accept_schedule(0, 10, case.per_rank_batch, 3.4))
+        assert schedule[3:].double().mean().item() == 3.4
+    perf = dict(ep_mode=32, weight_bank_size=1, draft_weight_bank_size=1, eplb_max_replicas=4)
+    for command in ("prepare", "perf", "run"):
+        args = parser.parse_args([command, "--batches", "64", "--no-packed-routed-weights", "--enable-chip-swimlane", "1"])
+        case, = _perf_cases(args, perf)
+        assert (case.ep_mode, case.weight_bank_size, case.draft_weight_bank_size, case.eplb_max_replicas) == (32, 1, 1, 4)
+        assert not case.packed_routed_weights and case.enable_chip_swimlane == 1
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wd = Path(tmp)
+        cfg = default_config_template(workdir=wd)
+        save_json(wd / "config.json", cfg)
+        result = Mock(side_effect=lambda request: {"global_batch": 8, "ep_mode": 64})
+        case = _perf_cases(parser.parse_args(["perf", "--ep-mode", "64", "--batches", "8"]), {})[0]
+        artifact = wd / "artifacts" / case.artifact_case_key / "manifest.json"
+        save_json(artifact, {"version": 1})
+        common = ["--config", str(wd / "config.json"), "--ep-mode", "64", "--batches", "8"]
+        args = parser.parse_args(["perf", *common, "--synthetic-kv", "--synthetic-weights",
+                                  "--output-dir", tmp, "--resume", "--no-report"])
+        with patch.dict(globals(), {
+            "LOG": Mock(text=LOG.text), "validate_artifact": Mock(), "collect_environment_provenance": Mock(return_value={}),
+            "checkpoint_identity": Mock(return_value="test"), "suite_build_identity": Mock(return_value="test"),
+            "_run_perf_request": result,
+        }):
+            _cmd_perf(args)
+            _cmd_perf(args)
+            assert result.call_count == 1
+            args.target_accept_rate = 3.5
+            _cmd_perf(args)
+            args.rounds = 100
+            _cmd_perf(args)
+            save_json(artifact, {"version": 2})
+            _cmd_perf(args)
+            assert result.call_count == 4
+
+            snap = Path(cfg["paths"]["snapshot_dir"])
+            marker = snap / "_prefill_ckpt" / "ckpt_meta.pt"
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            args = parser.parse_args(["run", *common, "--skip-prepare", "--dump-if-missing"])
+            with patch.object(subprocess, "run") as sub, patch.dict(globals(), {"run_accuracy_eval": Mock()}):
+                assert _cmd_run(args) == 0 and not run_accuracy_eval.called
+                cmd = sub.call_args.args[0]
+                assert cmd[2] == "dump" and cmd[cmd.index("--config") + 1] == str(wd / "config.json")
+    LOG.info("SELFTEST", LOG.text("[通过 13/15] 评测矩阵与断点续跑", "[PASS 13/15] Matrix, acceptance, CLI, cache invalidation and paused dump"))
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    cfg_file = _load_optional_config(args.config)
+    paths_cfg = cfg_file.get("paths", {})
+    mdir = Path(args.model_dir or paths_cfg.get("model_dir") or default_model_dir()).resolve()
+    wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
+    sdir_raw = args.serving_dir or paths_cfg.get("serving_dir")
+    sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
+
+    prov = collect_environment_provenance(model_dir=mdir, workdir=wd, serving_dir=sdir)
+    t = LOG.text
+    LOG.banner(t("评测环境与数据", "Environment and inputs"), {
+        t("主机", "Host"): f"{prov['hostname']}  ·  {prov['os']}",
+        "Python / PyTorch": f"{prov['python_version']} / {prov['torch_version']}",
+        "CANN": prov["cann_home"], "PTOAS": prov["ptoas_root"],
+        t("模型目录", "Checkpoint"): str(mdir), t("工作目录", "Working directory"): str(wd),
+    })
+    if not mdir.is_dir():
+        LOG.info("WARNING", t("未找到本地模型权重。", "Checkpoint directory not found."))
+    prepacked_root = wd / "prepacked"
+    ready = (prepacked_root / "shared_backbone/manifest.json").is_file()
+    LOG.info("ASSETS", t("主干权重已打包", "Backbone packed") if ready else t("主干权重待打包", "Backbone not packed"))
+    for manifest in sorted((prepacked_root / "routed").glob("*/manifest.json")):
+        rank0 = manifest.parent / "rank0.safetensors"
+        pct = file_page_cache_pct(rank0) if rank0.is_file() else None
+        status = t("首卡缓存 ", "Rank 0 in page cache ") + f"{pct:.0f}%" if pct is not None else "—"
+        LOG.info("ASSETS", f"{manifest.parent.name}  ·  {status}")
+    artifacts = list((wd / "artifacts").glob("*/ready.txt"))
+    LOG.info("ASSETS", t(f"检测到 {len(artifacts)} 个编译标记，使用前将核验版本。",
+                         f"Found {len(artifacts)} build markers. Versions are checked before use."))
+    snapshots = sorted(p.parent.name for p in (wd / "snapshots").glob("*/manifest.json"))
+    LOG.info("ASSETS", t("KV 快照  ", "KV snapshots  ") + (", ".join(snapshots) or "—"))
+
+    if args.self_test:
+        if not __debug__:
+            raise RuntimeError("Run CPU checks without Python optimization (-O)")
+        run_cpu_self_tests(model_dir=mdir, workdir=wd, serving_dir=sdir)
+    return 0
+
+
+def _cmd_init_config(args: argparse.Namespace) -> int:
+    out_path = Path(args.output).resolve()
+    tpl = default_config_template(
+        model_dir=args.model_dir,
+        workdir=args.workdir,
+        serving_dir=args.serving_dir,
+    )
+    tpl["pins"] = resolve_pins(args, {})
+    tpl["show_sample"] = getattr(args, "show_sample", None)
+    for field in ("lib_dir", "pypto_src", "simpler_root", "ptoas_root", "log_dir"):
+        if getattr(args, field, None):
+            tpl["paths"][field] = str(getattr(args, field).resolve())
+    save_json(out_path, tpl)
+    LOG.info("CONFIG", LOG.text("配置已写入  ", "Configuration saved  ") + str(out_path))
+    LOG.info("CONFIG", f"python scripts/v41_dspark_eval/eval.py doctor --config {shlex.quote(str(out_path))}")
+    return 0
+
+
+def _cmd_prepare(args: argparse.Namespace) -> int:
+    cfg_file = _load_optional_config(args.config)
+    paths_cfg = cfg_file.get("paths", {})
+    perf_cfg = cfg_file.get("perf", {})
+    acc_cfg = cfg_file.get("accuracy", {})
+
+    mdir = Path(args.model_dir or paths_cfg.get("model_dir") or default_model_dir()).resolve()
+    wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
+    sdir_raw = args.serving_dir or paths_cfg.get("serving_dir")
+    sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
+    pp_dir = Path(args.prepacked_dir or (wd / "prepacked")).resolve()
+    art_root = Path(args.artifacts_root or (wd / "artifacts")).resolve()
+
+    bootstrap_python_paths(serving_dir=sdir)
+    cases = [] if args.skip_perf else _perf_cases(args, perf_cfg)
+    if args.include_eplb_off:
+        cases.extend([replace(c, eplb=False) for c in cases if c.eplb])
+    acc_tp = int(acc_cfg.get("lm_head_tp", 8))
+    acc_engram = args.engram_mode or acc_cfg.get("engram_mode", "deepinfer")
+    if not args.skip_accuracy:
+        cases.insert(0, EvalCaseConfig(8, False, 128, lm_head_tp=acc_tp, engram_mode=acc_engram))
+    profiles = {case.expert_topology.weight_profile: case.expert_topology for case in cases}
+    compile_cases = {case.artifact_case_key: case for case in cases}
+    t = LOG.text
+    LOG.banner(t("离线准备  ·  CPU", "Offline preparation  ·  CPU"), {
+        t("模型目录", "Checkpoint"): str(mdir), t("权重目录", "Packed weights"): str(pp_dir),
+        t("编译目录", "Builds"): str(art_root), t("专家配置", "Profiles"): ", ".join(profiles),
+        t("待核验的编译配置", "Programs to check"): len(compile_cases) if not args.skip_compile else 0,
+    })
+
+    if not args.skip_prepack:
+        prepack_shared_backbone(mdir, pp_dir, force=args.force)
+        for topo in profiles.values():
+            prepack_routed_profile(mdir, pp_dir, topo, force=args.force)
+
+    if not args.skip_compile:
+        for idx, case in enumerate(compile_cases.values(), 1):
+            LOG.info("PREPARE", f"[{idx}/{len(compile_cases)}] " + t("核验编译产物  ", "Checking program  ")
+                     + case.artifact_case_key)
+            compile_case_subprocess(
+                case, art_root, force=args.force, prebuild_l2=args.prebuild_l2,
+                optimize_host_orch=_option(args, perf_cfg, "optimize_host_orch", True),
+            )
+
+    if args.serving_precompile:
+        # Weight packing imports model config with different shape defaults.
+        # Serving must import its topology in a fresh interpreter.
+        dump_cfg = cfg_file.get("dump", {})
+        _run_dump_worker(args, mdir, wd, sdir, [
+            "--precompile-only",
+            "--engram-mode", args.engram_mode or dump_cfg.get("engram_mode", acc_engram),
+            "--lm-head-tp", str(dump_cfg.get("lm_head_tp", acc_tp)),
+        ])
+
+    if args.warm_cache:
+        warm_files: list[Path] = []
+        shared_dir = pp_dir / "shared_backbone"
+        for fn in ("heads_and_engram.safetensors", "backbone_layers.safetensors", "draft_shared.safetensors"):
+            if (shared_dir / fn).is_file():
+                warm_files.append(shared_dir / fn)
+        for profile in profiles:
+            rdir = pp_dir / "routed" / profile
+            warm_files.extend(sorted(rdir.glob("rank*.safetensors")))
+        snap_dir = args.snapshot_dir or (Path(paths_cfg["snapshot_dir"]) if paths_cfg.get("snapshot_dir") else None)
+        if snap_dir is not None and (Path(snap_dir) / "pools").is_dir():
+            warm_files.extend(sorted((Path(snap_dir) / "pools").glob("*.lz4b")))
+        warm_page_cache(warm_files, label=t("权重与 KV 快照", "weights & KV snapshot files"))
+
+    LOG.info("RESULT", t("离线准备完成", "Offline preparation completed"))
+    return 0
+
+
+def _run_dump_worker(
+    args: argparse.Namespace, model_dir: Path, workdir: Path, serving_dir: Path | None, flags: list[str],
+) -> None:
+    LOG.info("RUN", LOG.text("启动独立的 serving 进程", "Starting an isolated serving process"))
+    cmd = [sys.executable, str(Path(__file__).resolve()), "dump",
+           "--model-dir", str(model_dir), "--workdir", str(workdir)]
+    if args.config:
+        cmd.extend(["--config", str(args.config.resolve())])
+    if serving_dir:
+        cmd.extend(["--serving-dir", str(serving_dir)])
+    env = dict(os.environ)
+    if getattr(args, "sample_question", None):
+        env["V41_EVAL_QUESTION"] = args.sample_question
+    subprocess.run([*cmd, *flags], check=True, env=env)
+
+
+def _cmd_dump(args: argparse.Namespace) -> int:
+    cfg_file = _load_optional_config(args.config)
+    paths_cfg = cfg_file.get("paths", {})
+    hw_cfg = cfg_file.get("hardware", {})
+    dump_cfg = cfg_file.get("dump", {})
+
+    mdir = Path(args.model_dir or paths_cfg.get("model_dir") or default_model_dir()).resolve()
+    wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
+    sdir_raw = args.serving_dir or paths_cfg.get("serving_dir")
+    sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
+    engram_mode = str(args.engram_mode or dump_cfg.get("engram_mode", "deepinfer"))
+    lm_head_tp = int(args.lm_head_tp if args.lm_head_tp is not None else dump_cfg.get("lm_head_tp", 8))
+
+    if args.precompile_only:
+        run_serving_precompile(
+            model_dir=mdir, workdir=wd, serving_dir=sdir,
+            prebuilt_dir=args.prebuilt_dir, engram_mode=engram_mode, lm_head_tp=lm_head_tp,
+        )
+        return 0
+
+    prompt_tokens = int(args.prompt_tokens if args.prompt_tokens is not None else dump_cfg.get("prompt_tokens", 131072))
+    out_dir = Path(
+        args.output_dir
+        or paths_cfg.get("snapshot_dir")
+        or (wd / "snapshots" / f"real_{prompt_tokens // 1024}k_r{args.requests_per_rank or dump_cfg.get('requests_per_rank', 1)}")
+    ).resolve()
+    question = args.sample_question or os.environ.get("V41_EVAL_QUESTION") or dump_cfg.get("sample_question")
+    if question:
+        from scripts.v41_dspark_eval.serving_dump import sample_enabled, sample_line
+
+        custom = args.prompts_file is not None or question != DEFAULT_SAMPLE_QUESTION
+        if sample_enabled(custom) and 0 < len(sample_line(question)) <= 240:
+            LOG.info("PROMPT", LOG.text("首个请求的末尾问题  ", "Final question for request 0  ") + sample_line(question))
+    run_serving_dump(
+        output_dir=out_dir,
+        device=str(args.device or hw_cfg.get("devices", "0,1,2,3,4,5,6,7")),
+        model_dir=mdir,
+        workdir=wd,
+        serving_dir=sdir,
+        prepacked_dir=args.prepacked_dir,
+        prebuilt_dir=args.prebuilt_dir,
+        prompt_tokens=prompt_tokens,
+        prefill_chunk_tokens=int(args.prefill_chunk_tokens if args.prefill_chunk_tokens is not None else dump_cfg.get("prefill_chunk_tokens", 2048)),
+        requests_per_rank=int(args.requests_per_rank if args.requests_per_rank is not None else dump_cfg.get("requests_per_rank", 1)),
+        warmup_steps=int(args.warmup_steps if args.warmup_steps is not None else dump_cfg.get("warmup_steps", 2)),
+        verify_steps=int(args.verify_steps if args.verify_steps is not None else dump_cfg.get("verify_steps", 16)),
+        lm_head_tp=lm_head_tp,
+        engram_mode=engram_mode,
+        temperature=float(args.temperature if args.temperature is not None else dump_cfg.get("temperature", 0.0)),
+        top_p=float(args.top_p if args.top_p is not None else dump_cfg.get("top_p", 1.0)),
+        seed=int(args.seed if args.seed is not None else dump_cfg.get("seed", 2026)),
+        prompts_file=args.prompts_file,
+        sample_question=question,
+        resumable=bool(args.resumable if args.resumable is not None else dump_cfg.get("resumable", False)),
+        max_wall_sec=float(args.max_wall_sec if args.max_wall_sec is not None else dump_cfg.get("max_wall_sec", 0.0)),
+    )
+    return 0
+
+
+def _cmd_accuracy(args: argparse.Namespace) -> int:
+    cfg_file = _load_optional_config(args.config)
+    paths_cfg = cfg_file.get("paths", {})
+    hw_cfg = cfg_file.get("hardware", {})
+    acc_cfg = cfg_file.get("accuracy", {})
+
+    mdir = Path(args.model_dir or paths_cfg.get("model_dir") or default_model_dir()).resolve()
+    wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
+    snap = args.snapshot_dir or (Path(paths_cfg["snapshot_dir"]) if paths_cfg.get("snapshot_dir") else (wd / "snapshots" / "real_128k_r1"))
+
+    sdir = args.serving_dir or paths_cfg.get("serving_dir")
+    bootstrap_python_paths(Path(sdir) if sdir else default_serving_dir(wd))
+    res = run_accuracy_eval(
+        snapshot_dir=Path(snap),
+        device=str(args.device or hw_cfg.get("devices", "0,1,2,3,4,5,6,7")),
+        model_dir=mdir,
+        workdir=wd,
+        prepacked_dir=args.prepacked_dir,
+        artifacts_root=args.artifacts_root,
+        artifact_dir=args.artifact_dir,
+        output_dir=args.output_dir,
+        lm_head_tp=args.lm_head_tp if args.lm_head_tp is not None else acc_cfg.get("lm_head_tp"),
+        engram_mode=args.engram_mode or acc_cfg.get("engram_mode"),
+        max_steps=args.max_steps if args.max_steps is not None else acc_cfg.get("max_steps"),
+        conf_atol=float(args.conf_atol if args.conf_atol is not None else acc_cfg.get("conf_atol", 1e-4)),
+        emit_report=not args.no_report,
+        command_line=_command_line(),
+    )
+    return 0 if res["passed"] else 1
+
+
+def _file_identity(path: Path) -> str:
+    """Bind a result to input metadata and the generation of large payload files."""
+    digest = hashlib.sha256(str(path.resolve()).encode())
+    for item in sorted(path.rglob("*")):
+        if not item.is_file() or (item.name != "manifest.json" and item.suffix not in (".pt", ".safetensors", ".lz4b")):
+            continue
+        stat = item.stat()
+        digest.update(f"{item.relative_to(path)}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+        if item.name in ("manifest.json", "eplb_tables.pt"):
+            digest.update(item.read_bytes())
+    return digest.hexdigest()
+
+
+def _resume_result(path: Path, identity: str) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        result = load_json(path)
+    except (ValueError, OSError):
+        return None
+    if isinstance(result, dict) and result.get("run_identity") == identity:
+        return result
+    LOG.info("PERF", LOG.text("旧结果不匹配，重新测量  ", "Stale result, rerunning  ") + path.name)
+    return None
+
+
+def _run_perf_request(request: dict[str, Any]) -> dict[str, Any]:
+    kwargs = dict(request)
+    for key in ("model_dir", "workdir", "prepacked_dir", "artifacts_root", "snapshot_dir"):
+        if kwargs[key] is not None:
+            kwargs[key] = Path(kwargs[key])
+    return run_single_batch_perf(**kwargs)
+
+
+def _cmd_perf(args: argparse.Namespace) -> int:
+    config = _load_optional_config(args.config)
+    paths = config.get("paths", {})
+    perf = config.get("perf", {})
+    mdir = Path(args.model_dir or paths.get("model_dir") or default_model_dir()).resolve()
+    wd = Path(args.workdir or paths.get("workdir") or default_workdir()).resolve()
+    sdir_raw = args.serving_dir or paths.get("serving_dir")
+    sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
+    bootstrap_python_paths(sdir)
+    pp_dir = Path(args.prepacked_dir or (wd / "prepacked")).resolve()
+    art_root = Path(args.artifacts_root or (wd / "artifacts")).resolve()
+    device = str(args.device or config.get("hardware", {}).get("devices", "0,1,2,3,4,5,6,7"))
+    parse_device_ids(device)
+    cases = _perf_cases(args, perf)
+    first = cases[0]
+    matrix = len({c.ep_mode for c in cases}) > 1
+    mode = "all" if matrix else str(first.ep_mode)
+    default_out = wd / "results" / f"perf_ep{mode}_eplb{int(first.eplb)}_{first.routing_mode}"
+    out_dir = Path(args.output_dir or default_out).resolve()
+    snap = None if args.synthetic_kv else Path(
+        args.snapshot_dir or paths.get("snapshot_dir") or (wd / "snapshots" / "real_128k_r1")
+    ).resolve()
+    if snap is not None and not snapshot_ready(snap, require_trace=False):
+        raise ValueError(LOG.text("KV 快照缺失或不完整  ", "Missing or incomplete KV snapshot  ") + str(snap))
+    options = dict(
+        device=device, model_dir=str(mdir), workdir=str(wd), prepacked_dir=str(pp_dir),
+        artifacts_root=str(art_root), snapshot_dir=str(snap) if snap else None,
+        synthetic_kv=args.synthetic_kv, synthetic_weights=args.synthetic_weights,
+        zero_engram=args.zero_engram, start_pos=args.start_pos,
+        target_accept_rate=float(_option(args, perf, "target_accept_rate", DEFAULT_TARGET_ACCEPT_RATE)),
+        warmup=int(_option(args, perf, "warmup", 3)), rounds=int(_option(args, perf, "rounds", 10)),
+    )
+    if options["warmup"] < 0 or options["rounds"] <= 0:
+        raise ValueError("warmup must be nonnegative and rounds must be positive")
+    provenance = collect_environment_provenance(model_dir=mdir, workdir=wd, serving_dir=sdir)
+    inputs = {
+        "snapshot": _file_identity(snap) if snap else None,
+        "checkpoint": checkpoint_identity(mdir),
+        "shared": _file_identity(pp_dir / "shared_backbone") if not args.synthetic_weights else None,
+        "build": suite_build_identity(),
+        "versions": {k: v["requested"] for k, v in active_versions().items()},
+        "suite": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob("*.py")},
+    }
+    input_identity = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    routed = {}
+    results = []
+    for idx, case in enumerate(cases, 1):
+        profile = case.expert_topology.weight_profile
+        if not args.synthetic_weights and profile not in routed:
+            routed[profile] = _file_identity(pp_dir / "routed" / profile)
+        artifact = art_root / case.artifact_case_key
+        validate_artifact(artifact, case, optimize_host_orch=_option(args, perf, "optimize_host_orch", None))
+        request = {**asdict(case), **options}
+        key = {
+            **inputs, "request": request, "routed": routed.get(profile),
+            "artifact": hashlib.sha256((artifact / "manifest.json").read_bytes()).hexdigest(),
+        }
+        identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+        case_dir = out_dir / f"ep{case.ep_mode}" if matrix else out_dir
+        res_json = case_dir / f"gb{case.global_batch}.json"
+        result = _resume_result(res_json, identity) if args.resume else None
+        if result is not None:
+            LOG.info("PERF", f"[{idx}/{len(cases)}] " + LOG.text("复用已核验结果  ", "Verified cache hit  ")
+                     + _perf_line(result))
+        else:
+            LOG.info("PERF", f"[{idx}/{len(cases)}] " + LOG.text("启动测量  ", "Starting measurement  ")
+                     + f"{_ep_label(asdict(case))}  ·  GB {case.global_batch}  ·  "
+                     + LOG.text("每卡请求 ", "Requests/card ") + str(case.per_rank_batch))
+            if len(cases) == 1:
+                result = _run_perf_request(request)
+            else:
+                case_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=case_dir) as tmp:
+                    output = Path(tmp) / "result.json"
+                    env = dict(os.environ)
+                    if sdir:
+                        env["PYPTO_SERVING"] = str(sdir)
+                    subprocess.run([
+                        sys.executable, str(Path(__file__).resolve()), "_perf_worker",
+                        "--request", json.dumps(request), "--result-json", str(output),
+                    ], check=True, env=env)
+                    result = load_json(output)
+            result.update(run_identity=identity, input_identity=input_identity, environment=provenance, run_options=request)
+            save_json(res_json, result)
+        results.append(result)
+
+    save_json(out_dir / "perf_summary.json", {"results": results})
+    if not args.no_report:
+        generate_timestamped_report(
+            out_dir, provenance=provenance, perf_results=results, command_line=_command_line(),
+        )
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    cfg_file = _load_optional_config(args.config)
+    paths_cfg = cfg_file.get("paths", {})
+    mdir = Path(args.model_dir or paths_cfg.get("model_dir") or default_model_dir()).resolve()
+    wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
+    sdir_raw = args.serving_dir or paths_cfg.get("serving_dir")
+    sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
+
+    LOG.info("REPORT", LOG.text("读取已保存的测量数据", "Reading saved measurements"))
+    acc_data = _load_accuracy_source(args.accuracy) if args.accuracy is not None else None
+    perf_data = _load_perf_dir(args.perf_dir) if args.perf_dir is not None else None
+    cmp_data = _load_perf_dir(args.compare_perf_dir) if args.compare_perf_dir is not None else None
+    if acc_data is None and perf_data is None:
+        raise ValueError("Provide at least one of --accuracy or --perf-dir to generate a report.")
+
+    out_dir = Path(args.output_dir or (wd / "reports")).resolve()
+    prov = collect_environment_provenance(model_dir=mdir, workdir=wd, serving_dir=sdir)
+    generate_timestamped_report(
+        out_dir,
+        provenance=prov,
+        accuracy_result=acc_data,
+        perf_results=perf_data,
+        compare_perf_results=cmp_data,
+        compare_label=args.compare_label,
+        command_line=_command_line(),
+    )
+    return 0 if acc_data is None or acc_data["passed"] else 1
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    """End-to-end orchestration: doctor -> prepare -> optional dump -> accuracy -> perf -> unified report."""
+    cfg_file = _load_optional_config(args.config)
+    paths_cfg = cfg_file.get("paths", {})
+    hw_cfg = cfg_file.get("hardware", {})
+    perf_cfg = cfg_file.get("perf", {})
+    acc_cfg = cfg_file.get("accuracy", {})
+
+    mdir = Path(args.model_dir or paths_cfg.get("model_dir") or default_model_dir()).resolve()
+    wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
+    sdir_raw = args.serving_dir or paths_cfg.get("serving_dir")
+    sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
+    device = str(args.device or hw_cfg.get("devices", "0,1,2,3,4,5,6,7"))
+    snap_dir = Path(args.snapshot_dir or paths_cfg.get("snapshot_dir") or (wd / "snapshots" / "real_128k_r1")).resolve()
+    cases = [] if args.skip_perf else _perf_cases(args, perf_cfg)
+    prov = collect_environment_provenance(model_dir=mdir, workdir=wd, serving_dir=sdir)
+    if args.skip_perf and args.skip_accuracy:
+        raise ValueError("run requires at least one of accuracy or performance")
+    t = LOG.text
+    LOG.banner(t("整网评测计划", "End-to-end evaluation plan"), {
+        t("工作目录", "Working directory"): str(wd), t("快照", "Snapshot"): str(snap_dir),
+        t("设备", "Devices"): device, t("精度", "Accuracy"): t("跳过", "Skipped") if args.skip_accuracy else "EP8 · EPLB OFF",
+        t("性能用例", "Performance cases"): len(cases),
+    })
+    if not args.skip_prepare:
+        _cmd_prepare(argparse.Namespace(
+            **vars(args), prepacked_dir=None, artifacts_root=None, skip_prepack=False, skip_compile=False,
+            include_eplb_off=False, serving_precompile=False, prebuild_l2=True, warm_cache=False, force=False,
+        ))
+
+    question = args.sample_question or cfg_file.get("dump", {}).get("sample_question")
+    if question and snapshot_ready(snap_dir, require_trace=not args.skip_accuracy):
+        saved = load_json(snap_dir / "manifest.json").get("dump_config", {}).get("sample_question_sha256")
+        if saved != hashlib.sha256(question.encode()).hexdigest():
+            raise ValueError(LOG.text("快照中的问题与当前问题不符，请为新问题指定新的快照目录。",
+                                      "Question differs from snapshot. Select a fresh snapshot directory."))
+    if not snapshot_ready(snap_dir, require_trace=not args.skip_accuracy):
+        if not args.dump_if_missing:
+            raise FileNotFoundError(LOG.text("KV 快照缺失或不完整，可用 --dump-if-missing 生成  ",
+                                             "Missing or incomplete KV snapshot. Use --dump-if-missing  ") + str(snap_dir))
+        flags = ["--output-dir", str(snap_dir), "-d", device]
+        if args.engram_mode:
+            flags.extend(["--engram-mode", args.engram_mode])
+        _run_dump_worker(args, mdir, wd, sdir, flags)
+        if not snapshot_ready(snap_dir, require_trace=not args.skip_accuracy):
+            if (snap_dir / "_prefill_ckpt" / "ckpt_meta.pt").is_file():
+                LOG.info("PREFILL", t("进度已保存，重复本次命令即可继续。", "Paused at checkpoint. Repeat this command to resume."))
+                return 0
+            raise RuntimeError("Serving worker finished without a complete snapshot or resumable checkpoint")
+
+    LOG.info("ASSETS", t("已确认评测快照可用  ", "Evaluation snapshot available  ") + str(snap_dir))
+    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_out_dir = Path(args.output_dir or (wd / "reports" / ("run_resume" if args.resume else f"run_{ts_tag}"))).resolve()
+    run_out_dir.mkdir(parents=True, exist_ok=True)
+    acc_res = None
+    if not args.skip_accuracy:
+        acc_res = run_accuracy_eval(
+            snapshot_dir=snap_dir, device=device, model_dir=mdir, workdir=wd,
+            output_dir=run_out_dir / "accuracy",
+            lm_head_tp=acc_cfg.get("lm_head_tp"), engram_mode=args.engram_mode or acc_cfg.get("engram_mode"),
+            max_steps=acc_cfg.get("max_steps"), conf_atol=float(acc_cfg.get("conf_atol", 1e-4)),
+            emit_report=False,
+        )
+
+    perf_res = None
+    if not args.skip_perf:
+        perf_out = run_out_dir / "perf"
+        perf_ns = argparse.Namespace(
+            **vars(args), prepacked_dir=None, artifacts_root=None, synthetic_weights=False,
+            synthetic_kv=False, zero_engram=False, start_pos=131072, no_report=True,
+        )
+        perf_ns.snapshot_dir = snap_dir
+        perf_ns.output_dir = perf_out
+        _cmd_perf(perf_ns)
+        perf_res = load_json(perf_out / "perf_summary.json")["results"]
+
+    generate_timestamped_report(
+        run_out_dir, provenance=prov, accuracy_result=acc_res, perf_results=perf_res,
+        command_line=_command_line(), timestamp_tag=ts_tag,
+    )
+    return 0 if (acc_res is None or acc_res["passed"]) else 1
+
+
+def _cmd_compile_worker(args: argparse.Namespace) -> int:
+    cfg = EvalCaseConfig(
+        ep_mode=args.ep_mode,
+        eplb=args.eplb,
+        global_batch=args.global_batch,
+        routing_mode=args.routing_mode,
+        accept_control=args.accept_control,
+        lm_head_tp=args.lm_head_tp,
+        weight_bank_size=args.weight_bank_size,
+        draft_weight_bank_size=args.draft_weight_bank_size,
+        engram_mode=args.engram_mode,
+        packed_routed_weights=args.packed_routed_weights,
+        enable_chip_swimlane=args.enable_chip_swimlane,
+        eplb_max_replicas=args.eplb_max_replicas,
+    )
+    compile_single_in_process(
+        cfg,
+        Path(args.artifacts_root).resolve() / cfg.artifact_case_key,
+        prebuild_l2=args.prebuild_l2,
+        optimize_host_orch=args.optimize_host_orch,
+    )
+    return 0
+
+
+def _cmd_perf_worker(args: argparse.Namespace) -> int:
+    save_json(args.result_json, _run_perf_request(json.loads(args.request)))
+    return 0
+
+
+def _add_case_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--ep-mode", choices=["all", *(str(n) for n in SUPPORTED_EP_MODES)],
+                        help=LOG.text("默认 all。EP8 使用真实八卡，其余 EP 按每卡专家数等效。", "Default all. EP8 is native, larger EP sizes use eight-card equivalents."))
+    parser.add_argument("--batches", help=LOG.text("逗号分隔的全局批量，默认 8,16,32,64,128,256,512", "Comma-separated global batches (default 8,16,32,64,128,256,512)"))
+    parser.add_argument("--eplb", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--routing-mode", choices=["real", "balanced"])
+    parser.add_argument("--accept-control", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--lm-head-tp", type=int, choices=[1, 2, 4, 8])
+    parser.add_argument("--weight-bank-size", type=int, choices=[1, 40])
+    parser.add_argument("--draft-weight-bank-size", type=int, choices=[1, 3])
+    parser.add_argument("--engram-mode", choices=["deepinfer", "host-full"])
+    parser.add_argument("--packed-routed-weights", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--eplb-max-replicas", type=int)
+    parser.add_argument("--enable-chip-swimlane", type=int, choices=range(5))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
+    common.add_argument("--lang", choices=("zh", "en"), help=LOG.text("终端与报告语言，默认中文", "Terminal and report language (default zh)"))
+    common.add_argument("--log-dir", type=Path, help=LOG.text("终端日志目录（UTF-8）", "UTF-8 transcript directory"))
+    common.add_argument("--log-file", type=Path, help=LOG.text("指定新日志文件的完整路径", "Exact path for a new UTF-8 transcript"))
+    common.add_argument("--show-sample", action=argparse.BooleanOptionalAction,
+                        help=LOG.text("允许展示自定义问题与模型续写，--no-show-sample 关闭全部示例", "Allow custom prompt/output excerpts, or suppress all with --no-show-sample"))
+    add_version_args(common)
+    parser = argparse.ArgumentParser(
+        prog="eval.py", parents=[common], allow_abbrev=False,
+        description=LOG.text("DeepSeek V4.1 Flash 128K DSpark 精度与性能评测（8 张 Ascend A5）",
+                             "DeepSeek V4.1 Flash 128K DSpark accuracy and performance evaluation on 8 Ascend A5s"),
+    )
+    sub = parser.add_subparsers(dest="command", required=True,
+                                metavar="{doctor,init-config,sync,prepare,dump,accuracy,perf,report,run}")
+
+    p_sync = sub.add_parser("sync", parents=[common], allow_abbrev=False,
+                            help=LOG.text("将指定提交检出到独立的源码目录", "Fetch missing pinned sources into isolated directories"))
+    for name in ("config", "workdir", "serving-dir"):
+        p_sync.add_argument("--" + name, type=Path)
+    p_sync.set_defaults(func=_cmd_sync)
+
+    # doctor
+    p_doc = sub.add_parser("doctor", parents=[common], allow_abbrev=False, help=LOG.text("核验工具链、权重和快照，可选 CPU 自检", "Inspect toolchain versions, disk assets, and optionally run CPU self-tests"))
+    p_doc.add_argument("--config", type=Path, default=None)
+    p_doc.add_argument("--model-dir", type=Path, default=None)
+    p_doc.add_argument("--workdir", type=Path, default=None)
+    p_doc.add_argument("--serving-dir", type=Path, default=None)
+    p_doc.add_argument("--self-test", action="store_true", help=LOG.text("运行 15 项 CPU 自检，无需占卡", "Run all 15 CPU self-tests (zero NPU needed)"))
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    # init-config
+    p_init = sub.add_parser("init-config", parents=[common], allow_abbrev=False, help=LOG.text("生成可编辑的 JSON 配置", "Write a clean, human-editable JSON configuration template"))
+    p_init.add_argument("-o", "--output", type=Path, default=Path("eval_config.json"))
+    p_init.add_argument("--model-dir", type=Path, default=None)
+    p_init.add_argument("--workdir", type=Path, default=None)
+    p_init.add_argument("--serving-dir", type=Path, default=None)
+    p_init.set_defaults(func=_cmd_init_config)
+
+    # prepare
+    p_prep = sub.add_parser("prepare", parents=[common], allow_abbrev=False, help=LOG.text("在 CPU 上打包权重、编译并预构建 A5 程序", "Offline CPU prep: prepack real weights + compile & L2-prebuild A5 programs"))
+    p_prep.add_argument("--config", type=Path, default=None)
+    p_prep.add_argument("--model-dir", type=Path, default=None)
+    p_prep.add_argument("--workdir", type=Path, default=None)
+    p_prep.add_argument("--serving-dir", type=Path, default=None)
+    p_prep.add_argument("--prepacked-dir", type=Path, default=None)
+    p_prep.add_argument("--artifacts-root", type=Path, default=None)
+    _add_case_options(p_prep)
+    p_prep.add_argument("--include-eplb-off", action="store_true", help=LOG.text("同时准备关闭 EPLB 的对照组", "Also prepack/compile EPLB OFF toggle cases"))
+    p_prep.add_argument("--skip-prepack", action="store_true")
+    p_prep.add_argument("--skip-compile", action="store_true")
+    p_prep.add_argument("--skip-accuracy", action="store_true")
+    p_prep.add_argument("--skip-perf", action="store_true")
+    p_prep.add_argument("--serving-precompile", action="store_true", help=LOG.text("同时离线编译 pypto-serving 程序", "Also CPU-precompile pypto-serving programs"))
+    p_prep.add_argument("--warm-cache", action="store_true", help=LOG.text("将权重和快照预读到主机页缓存", "Sequentially pre-warm OS page cache on CPU before time-capped NPU jobs"))
+    p_prep.add_argument("--snapshot-dir", type=Path, default=None, help=LOG.text("为 --warm-cache 指定需要预热的快照目录", "Optional snapshot dir to include when --warm-cache is set"))
+    p_prep.add_argument("--prebuild-l2", action=argparse.BooleanOptionalAction, default=True)
+    p_prep.add_argument("--optimize-host-orch", action=argparse.BooleanOptionalAction, default=None)
+    p_prep.add_argument("--force", action="store_true")
+    p_prep.set_defaults(func=_cmd_prepare)
+
+    # dump
+    p_dump = sub.add_parser("dump", parents=[common], allow_abbrev=False, help=LOG.text("采集 pypto-serving 六个 KV 池及参考轨迹", "Dump real mid-inference 6-pool KV cache & reference trace from pypto-serving"))
+    p_dump.add_argument("--config", type=Path, default=None)
+    p_dump.add_argument("--model-dir", type=Path, default=None)
+    p_dump.add_argument("--workdir", type=Path, default=None)
+    p_dump.add_argument("--serving-dir", type=Path, default=None)
+    p_dump.add_argument("--prepacked-dir", type=Path, default=None)
+    p_dump.add_argument("--prebuilt-dir", type=Path, default=None)
+    p_dump.add_argument("--precompile-only", action="store_true")
+    p_dump.add_argument("--sample-question", nargs="?", const=DEFAULT_SAMPLE_QUESTION,
+                        help=LOG.text("给首个请求追加问题，保持输入长度不变", "End request 0 with a question while preserving the prompt length"))
+    p_dump.add_argument("--output-dir", type=Path, default=None)
+    p_dump.add_argument("-d", "--device", type=str, default=None)
+    p_dump.add_argument("--prompt-tokens", type=int, default=None)
+    p_dump.add_argument("--prefill-chunk-tokens", type=int, default=None)
+    p_dump.add_argument("--requests-per-rank", type=int, default=None)
+    p_dump.add_argument("--warmup-steps", type=int, default=None)
+    p_dump.add_argument("--verify-steps", type=int, default=None)
+    p_dump.add_argument("--lm-head-tp", type=int, choices=[1, 2, 4, 8], default=None)
+    p_dump.add_argument("--engram-mode", choices=["deepinfer", "host-full"], default=None)
+    p_dump.add_argument("--temperature", type=float, default=None)
+    p_dump.add_argument("--top-p", type=float, default=None)
+    p_dump.add_argument("--seed", type=int, default=None)
+    p_dump.add_argument("--prompts-file", type=Path, default=None)
+    p_dump.add_argument("--resumable", action=argparse.BooleanOptionalAction, default=None)
+    p_dump.add_argument("--max-wall-sec", type=float, default=None)
+    p_dump.set_defaults(func=_cmd_dump)
+
+    # accuracy
+    p_acc = sub.add_parser("accuracy", parents=[common], allow_abbrev=False, help=LOG.text("使用原生 EP8、关闭 EPLB 验证独立解码精度", "Verify standalone pypto-lib DSpark continuation (EP8, EPLB OFF)"))
+    p_acc.add_argument("--config", type=Path, default=None)
+    p_acc.add_argument("--snapshot-dir", type=Path, default=None)
+    p_acc.add_argument("--model-dir", type=Path, default=None)
+    p_acc.add_argument("--serving-dir", type=Path)
+    p_acc.add_argument("--workdir", type=Path, default=None)
+    p_acc.add_argument("--prepacked-dir", type=Path, default=None)
+    p_acc.add_argument("--artifacts-root", type=Path, default=None)
+    p_acc.add_argument("--artifact-dir", type=Path, default=None)
+    p_acc.add_argument("--output-dir", type=Path, default=None)
+    p_acc.add_argument("-d", "--device", type=str, default=None)
+    p_acc.add_argument("--lm-head-tp", type=int, choices=[1, 2, 4, 8], default=None)
+    p_acc.add_argument("--engram-mode", choices=["deepinfer", "host-full"], default=None)
+    p_acc.add_argument("--max-steps", type=int, default=None)
+    p_acc.add_argument("--conf-atol", type=float, default=None)
+    p_acc.add_argument("--no-report", action="store_true")
+    p_acc.set_defaults(func=_cmd_accuracy)
+
+    # perf
+    p_perf = sub.add_parser("perf", parents=[common], allow_abbrev=False, help=LOG.text("测试 128K 上下文解码性能（全局批量 8 到 512）", "Run standalone pypto-lib 128K decode performance sweep (GB 8..512)"))
+    p_perf.add_argument("--config", type=Path, default=None)
+    _add_case_options(p_perf)
+    p_perf.add_argument("--target-accept-rate", type=float, default=None, help=LOG.text("每个请求每步接受的 token 数，默认 3.4", "Tokens/request/step (default 3.4)"))
+    p_perf.add_argument("--optimize-host-orch", action=argparse.BooleanOptionalAction)
+    p_perf.add_argument("--warmup", type=int, default=None)
+    p_perf.add_argument("--rounds", type=int, default=None)
+    p_perf.add_argument("--snapshot-dir", type=Path, default=None)
+    p_perf.add_argument("--synthetic-kv", action="store_true")
+    p_perf.add_argument("--synthetic-weights", action="store_true")
+    p_perf.add_argument("--zero-engram", action="store_true")
+    p_perf.add_argument("--start-pos", type=int, default=131072)
+    p_perf.add_argument("--artifacts-root", type=Path, default=None)
+    p_perf.add_argument("--model-dir", type=Path, default=None)
+    p_perf.add_argument("--serving-dir", type=Path)
+    p_perf.add_argument("--prepacked-dir", type=Path, default=None)
+    p_perf.add_argument("--workdir", type=Path, default=None)
+    p_perf.add_argument("--output-dir", type=Path, default=None)
+    p_perf.add_argument("--resume", action="store_true")
+    p_perf.add_argument("--no-report", action="store_true")
+    p_perf.add_argument("-d", "--device", type=str, default=None)
+    p_perf.set_defaults(func=_cmd_perf)
+
+    # report
+    p_rep = sub.add_parser("report", parents=[common], allow_abbrev=False, help=LOG.text("合并已有结果并生成带时间戳的 Markdown、JSON 和 CSV", "Generate unified timestamped Markdown + JSON + CSV report"))
+    p_rep.add_argument("--config", type=Path, default=None)
+    p_rep.add_argument("--accuracy", type=Path, default=None, help=LOG.text("精度结果目录或 accuracy_result.json 路径", "Path to accuracy result dir or accuracy_result.json"))
+    p_rep.add_argument("--perf-dir", type=Path, default=None, help=LOG.text("性能结果目录（包含 gb*.json）", "Primary performance results directory (containing gb*.json)"))
+    p_rep.add_argument("--compare-perf-dir", type=Path, default=None, help=LOG.text("对照组性能结果目录", "Optional comparison perf directory (e.g. EPLB OFF)"))
+    p_rep.add_argument("--compare-label", type=str, default="EPLB OFF")
+    p_rep.add_argument("--output-dir", type=Path, default=None)
+    p_rep.add_argument("--model-dir", type=Path, default=None)
+    p_rep.add_argument("--workdir", type=Path, default=None)
+    p_rep.add_argument("--serving-dir", type=Path, default=None)
+    p_rep.set_defaults(func=_cmd_report)
+
+    # run
+    p_run = sub.add_parser("run", parents=[common], allow_abbrev=False, help=LOG.text("一键运行精度、性能评测并生成报告", "One-command end-to-end accuracy + performance evaluation + unified report"))
+    p_run.add_argument("--config", type=Path, default=None)
+    p_run.add_argument("--model-dir", type=Path, default=None)
+    p_run.add_argument("--workdir", type=Path, default=None)
+    p_run.add_argument("--serving-dir", type=Path, default=None)
+    p_run.add_argument("--snapshot-dir", type=Path, default=None)
+    p_run.add_argument("--sample-question", nargs="?", const=DEFAULT_SAMPLE_QUESTION,
+                        help=LOG.text("给首个请求追加问题，保持输入长度不变", "End request 0 with a question while preserving the prompt length"))
+    p_run.add_argument("--output-dir", type=Path, default=None)
+    p_run.add_argument("-d", "--device", type=str, default=None)
+    _add_case_options(p_run)
+    p_run.add_argument("--target-accept-rate", type=float)
+    p_run.add_argument("--warmup", type=int)
+    p_run.add_argument("--rounds", type=int)
+    p_run.add_argument("--optimize-host-orch", action=argparse.BooleanOptionalAction, default=None)
+    p_run.add_argument("--skip-prepare", action="store_true")
+    p_run.add_argument("--skip-accuracy", action="store_true")
+    p_run.add_argument("--skip-perf", action="store_true")
+    p_run.add_argument("--dump-if-missing", action="store_true")
+    p_run.add_argument("--resume", action="store_true")
+    p_run.set_defaults(func=_cmd_run)
+
+    # Hidden internal subprocess workers
+    p_cw = sub.add_parser("_compile_worker")
+    p_cw.add_argument("--artifacts-root", type=Path, required=True)
+    p_cw.add_argument("--ep-mode", type=int, choices=SUPPORTED_EP_MODES, required=True)
+    p_cw.add_argument("--eplb", action=argparse.BooleanOptionalAction, required=True)
+    p_cw.add_argument("--global-batch", type=int, required=True)
+    p_cw.add_argument("--routing-mode", choices=["real", "balanced"], default="real")
+    p_cw.add_argument("--accept-control", action=argparse.BooleanOptionalAction, default=False)
+    p_cw.add_argument("--lm-head-tp", type=int, choices=[1, 2, 4, 8], default=1)
+    p_cw.add_argument("--weight-bank-size", type=int, choices=[1, 40], default=40)
+    p_cw.add_argument("--draft-weight-bank-size", type=int, choices=[1, 3], default=3)
+    p_cw.add_argument("--engram-mode", choices=["deepinfer", "host-full"], default="deepinfer")
+    p_cw.add_argument("--packed-routed-weights", action=argparse.BooleanOptionalAction, default=True)
+    p_cw.add_argument("--enable-chip-swimlane", type=int, choices=range(5), default=0)
+    p_cw.add_argument("--eplb-max-replicas", type=int, default=8)
+    p_cw.add_argument("--prebuild-l2", action=argparse.BooleanOptionalAction, default=True)
+    p_cw.add_argument("--optimize-host-orch", action=argparse.BooleanOptionalAction, default=True)
+    p_cw.set_defaults(func=_cmd_compile_worker)
+
+    p_pw = sub.add_parser("_perf_worker")
+    p_pw.add_argument("--request", required=True)
+    p_pw.add_argument("--result-json", type=Path, required=True)
+    p_pw.set_defaults(func=_cmd_perf_worker)
+
+    return parser
+
+
+def _command_line() -> str:
+    """Do not copy custom question text into reproduction commands."""
+    args = list(sys.argv)
+    for i, arg in enumerate(args):
+        if arg.startswith("--sample-question="):
+            args[i] = "--sample-question=<redacted>"
+        if arg == "--sample-question" and i + 1 < len(args) and not args[i + 1].startswith("-"):
+            args[i + 1] = "<redacted>"
+    return shlex.join(["python3", *args])
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    config = _load_optional_config(args.config)
+    wd = Path(args.workdir or config.get("paths", {}).get("workdir") or default_workdir()).resolve()
+    path = wd / "sources" / "resolved.json"
+    save_json(path, active_versions())
+    LOG.info("RESULT", LOG.text("源码已就绪，版本清单", "Sources ready. Revision manifest") + f"  {path}")
+    LOG.info("SETUP", LOG.text("新源码需按安装指南构建，再用 doctor 验证环境。",
+                               "Build fresh source checkouts per the installation guide, then run doctor."))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Select help text before argparse handles --help.
+    early = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    early.add_argument("--lang", choices=("zh", "en"))
+    language = early.parse_known_args(argv)[0].lang
+    if language:
+        os.environ["V41_EVAL_LANG"] = language
+    args = build_parser().parse_args(argv)
+    config = _load_optional_config(getattr(args, "config", None))
+    lang = getattr(args, "lang", None) or os.environ.get("V41_EVAL_LANG") or config.get("lang", "zh")
+    if lang not in ("zh", "en"):
+        raise ValueError("lang must be zh or en")
+    os.environ["V41_EVAL_LANG"] = lang
+    show = _option(args, config, "show_sample", None)
+    if show is not None and (hasattr(args, "show_sample") or "V41_EVAL_SHOW_SAMPLE" not in os.environ):
+        if not isinstance(show, bool):
+            raise ValueError("show_sample must be a boolean or null")
+        os.environ["V41_EVAL_SHOW_SAMPLE"] = str(int(show))
+    for key in ("PYPTO_V41_DECODE_BATCH", "PYPTO_V41_EPLB", "PYPTO_V41_ACCEPT_CONTROL"):
+        os.environ.pop(key, None)
+    worker = args.command.startswith("_") or bool(active_versions())
+    if not worker:
+        LOG.banner("DeepSeek V4.1 Flash  ·  DSpark", {
+            LOG.text("任务", "Command"): args.command,
+            LOG.text("语言", "Language"): LOG.text("中文", "English"),
+        })
+    if args.command != "init-config":
+        configure_versions(args, config, quiet=worker)
+        if not worker and args.command not in ("sync", "report"):
+            LOG.info("ENV", LOG.text("已设置源码搜索路径  ·  工作目录 ", "Sources configured  ·  work directory ")
+                     + str(Path(getattr(args, "workdir", None) or config.get("paths", {}).get("workdir")
+                                or default_workdir()).resolve()))
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, FileNotFoundError, RuntimeError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            LOG.info("ERROR", LOG.text(f"子任务失败，退出码 {exc.returncode}，详情见上方日志。",
+                                       f"Worker exited with code {exc.returncode}. See details above."))
+        else:
+            LOG.info("ERROR", str(exc))
+        raise SystemExit(1) from None
