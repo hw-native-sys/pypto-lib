@@ -532,58 +532,97 @@ def prefill_megamoe_slabs(
 
     round_completion = pl.array.create(1, pl.TASK_ID)
     round_completion[0] = reuse_ready
-    row_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
-    physical_rows = pl.min(capacity, pl.min(ffn_rows, pl.tensor.dim(output, 0)))
-    # All EP ranks participate in the same rounds, including empty slabs.
-    for offset in pl.range(0, capacity, MOE_TOKENS):
-        rows = pl.max(0, pl.min(MOE_TOKENS, physical_rows - offset))
-        active = pl.max(0, pl.min(rows, num_tokens - offset))
-        full_slab = rows == MOE_TOKENS
-        with pl.scope():
-            with pl.spmd(1, name_hint="prefill_moe_rows", deps=[round_completion[0]]) as rows_ready:
-                writer = pl.tile.get_block_idx()
-                for row in pl.range(writer, MOE_TOKENS):
-                    source_row = pl.cast(-1, pl.INT32)
-                    if row < active:
-                        source_row = pl.cast(offset + row, pl.INT32)
-                    pl.write(row_ids, [row], source_row)
-            bias_rows = pl.min(pl.tensor.dim(correction_bias, 0) // (EP_SIZE * local_experts), MOE_TOKENS)
-            bias_tile_rows = bias_rows
-            if bias_rows > 1:
-                bias_tile_rows = (bias_rows + 15) // 16 * 16
-            round_bias = pl.create_tensor([bias_tile_rows * EP_SIZE * local_experts], dtype=pl.FP32)
-            gather_routing_bias(
-                correction_bias, row_ids, round_bias, rows_ready, n_experts=EP_SIZE * local_experts, refresh_row_ids=True,
-            )
-            if full_slab:
-                round_source = pl.slice(normalized, [MOE_TOKENS, D], [offset, 0])
-                round_output = pl.slice(output, [MOE_TOKENS, D], [offset, 0])
-            else:
-                # The gate's fixed M tile reads a full physical slab.
-                round_source = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
-                round_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
-                with pl.spmd(32, name_hint="prefill_moe_tail_input"):
-                    worker = pl.tile.get_block_idx()
-                    for row in pl.range(worker, MOE_TOKENS, 32):
-                        if row < rows:
-                            round_source[row:row + 1, :] = normalized[offset + row:offset + row + 1, :]
-                        else:
-                            round_source[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
-            ready = prefill_megamoe(
-                round_source, gate_weight, round_bias,
-                routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
-                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-                round_output, moe_workspace, active, offset,
-                capacity=capacity, local_experts=local_experts,
-            )
-            if full_slab:
-                round_completion[0] = ready
-            else:
-                with pl.spmd(32, name_hint="prefill_moe_results", deps=[ready]) as copied:
-                    worker = pl.tile.get_block_idx()
-                    for row in pl.range(worker, rows, 32):
-                        output[offset + row:offset + row + 1, :] = round_output[row:row + 1, :]
-                round_completion[0] = copied
+    source_rows = pl.tensor.dim(correction_bias, 0) // (EP_SIZE * local_experts)
+    physical_rows = pl.min(capacity, pl.min(pl.tensor.dim(normalized, 0), pl.tensor.dim(output, 0)))
+    # Share one router launch across two complete physical slabs.
+    if source_rows == 1 and capacity % (2 * MOE_TOKENS) == 0 and physical_rows == capacity:
+        for group in pl.range(0, capacity, 2 * MOE_TOKENS):
+            with pl.scope():
+                group_source = pl.slice(normalized, [2 * MOE_TOKENS, D], [group, 0])
+                group_indices = pl.create_tensor([2 * MOE_TOKENS, TOPK], dtype=pl.INT32)
+                group_weights = pl.create_tensor([2 * MOE_TOKENS, TOPK], dtype=pl.FP32)
+                group_active = pl.max(0, pl.min(2 * MOE_TOKENS, num_tokens - group))
+                route_tokens(
+                    group_source, gate_weight, correction_bias, group_active, group_indices, group_weights,
+                    n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=2 * MOE_TOKENS, fused_prefill=True,
+                )
+                for local in pl.range(0, 2 * MOE_TOKENS, MOE_TOKENS):
+                    with pl.scope():
+                        offset = group + local
+                        active = pl.max(0, pl.min(MOE_TOKENS, num_tokens - offset))
+                        round_source = pl.slice(normalized, [MOE_TOKENS, D], [offset, 0])
+                        round_output = pl.slice(output, [MOE_TOKENS, D], [offset, 0])
+                        round_indices = pl.slice(group_indices, [MOE_TOKENS, TOPK], [local, 0])
+                        round_weights = pl.slice(group_weights, [MOE_TOKENS, TOPK], [local, 0])
+                        ready = megamoe_slab(
+                            round_indices, round_source, round_weights, round_output,
+                            routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                            shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+                            moe_workspace, active, offset, input_rows=capacity,
+                        )
+                        round_completion[0] = ready
+    else:
+        # All EP ranks participate in the same rounds, including empty slabs.
+        for offset in pl.range(0, capacity, MOE_TOKENS):
+            rows = pl.max(0, pl.min(MOE_TOKENS, physical_rows - offset))
+            active = pl.max(0, pl.min(rows, num_tokens - offset))
+            full_slab = rows == MOE_TOKENS
+            with pl.scope():
+                if full_slab:
+                    round_source = pl.slice(normalized, [MOE_TOKENS, D], [offset, 0])
+                    round_output = pl.slice(output, [MOE_TOKENS, D], [offset, 0])
+                else:
+                    # The gate's fixed M tile reads a full physical slab.
+                    round_source = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
+                    round_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
+                    with pl.spmd(32, name_hint="prefill_moe_tail_input"):
+                        worker = pl.tile.get_block_idx()
+                        for row in pl.range(worker, MOE_TOKENS, 32):
+                            if row < rows:
+                                round_source[row:row + 1, :] = normalized[offset + row:offset + row + 1, :]
+                            else:
+                                round_source[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                if source_rows == 1:
+                    # The gate already broadcasts a single expert vector.
+                    ready = prefill_megamoe(
+                        round_source, gate_weight, correction_bias,
+                        routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+                        shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                        round_output, moe_workspace, active, offset,
+                        capacity=capacity, local_experts=local_experts,
+                    )
+                else:
+                    row_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
+                    with pl.spmd(1, name_hint="prefill_moe_rows", deps=[round_completion[0]]) as rows_ready:
+                        writer = pl.tile.get_block_idx()
+                        for row in pl.range(writer, MOE_TOKENS):
+                            source_row = pl.cast(-1, pl.INT32)
+                            if row < active:
+                                source_row = pl.cast(offset + row, pl.INT32)
+                            pl.write(row_ids, [row], source_row)
+                    bias_rows = pl.min(source_rows, MOE_TOKENS)
+                    bias_tile_rows = bias_rows
+                    if bias_rows > 1:
+                        bias_tile_rows = (bias_rows + 15) // 16 * 16
+                    round_bias = pl.create_tensor([bias_tile_rows * EP_SIZE * local_experts], dtype=pl.FP32)
+                    gather_routing_bias(
+                        correction_bias, row_ids, round_bias, rows_ready, n_experts=EP_SIZE * local_experts, refresh_row_ids=True,
+                    )
+                    ready = prefill_megamoe(
+                        round_source, gate_weight, round_bias,
+                        routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+                        shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                        round_output, moe_workspace, active, offset,
+                        capacity=capacity, local_experts=local_experts,
+                    )
+                if full_slab:
+                    round_completion[0] = ready
+                else:
+                    with pl.spmd(32, name_hint="prefill_moe_results", deps=[ready]) as copied:
+                        worker = pl.tile.get_block_idx()
+                        for row in pl.range(worker, rows, 32):
+                            output[offset + row:offset + row + 1, :] = round_output[row:row + 1, :]
+                    round_completion[0] = copied
     return round_completion[0]
 
 

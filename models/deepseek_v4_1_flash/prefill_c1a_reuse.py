@@ -90,9 +90,11 @@ def prefill_c1a_reuse(
     # Outputs.
     kv_hidden: pl.Tensor[[T_DYN, D], pl.BF16],
     output: pl.Tensor[[T_DYN, D], pl.BF16],
+    clear_hidden_padding: pl.constexpr = True,
 ):
     q_capacity = pl.tensor.dim(kv_hidden, 0)
-    zero_bf16_padding(kv_hidden, kv_token_count)
+    if clear_hidden_padding:
+        zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         kv_capacity = pl.tensor.dim(kv_hidden, 0)
         kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
@@ -224,6 +226,7 @@ def l2_prefill_c1a_reuse(
         compressed_cache,
         kv_hidden,
         output,
+        clear_hidden_padding=True,
     )
 
 
