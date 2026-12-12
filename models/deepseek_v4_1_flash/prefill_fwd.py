@@ -149,16 +149,22 @@ if N_EXPERTS % 16:
     _shape_parser.error("--experts-per-rank must give a total expert count aligned to 16")
 _standalone_smoke = __name__ == "__main__" and not _shape_options.compile_only
 WEIGHT_BANK_SIZE = _shape_options.weight_bank_size
-if WEIGHT_BANK_SIZE is None:
-    if _shape_options.runtime_dir:
-        from utils import forward_replay_weight_shapes
+if _shape_options.runtime_dir:
+    from utils import forward_replay_weight_shapes
 
-        weight_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir)
-        if "wq_a" not in weight_shapes or weight_shapes["wq_a"][1] not in (1, N_LAYERS):
-            _shape_parser.error("could not infer the prefill weight-bank size from --runtime-dir")
+    weight_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir)
+    for name in ("wq_a", "wkv"):
+        if name not in weight_shapes or weight_shapes[name][1] not in (1, N_LAYERS):
+            _shape_parser.error(f"could not infer the {name} bank size from --runtime-dir")
+    if WEIGHT_BANK_SIZE is None:
         WEIGHT_BANK_SIZE = weight_shapes["wq_a"][1]
-    else:
+    WKV_BANK_SIZE = weight_shapes["wkv"][1]
+else:
+    if WEIGHT_BANK_SIZE is None:
         WEIGHT_BANK_SIZE = 1 if _standalone_smoke else N_LAYERS
+    # The standalone fixture gives each layer a distinct KV projection even
+    # when all other weights share one bank. Imported models keep their layout.
+    WKV_BANK_SIZE = N_LAYERS if __name__ == "__main__" else WEIGHT_BANK_SIZE
 REPLAY_STREAMS = HC_MULT + 1
 REPLAY_MIX_WIDTH = HC_MULT * HC_MULT + 2 * HC_MULT
 HC_WINDOW_WIDTH = REPLAY_STREAMS * D + (REPLAY_MIX_WIDTH + 15) // 16 * 16
@@ -603,7 +609,7 @@ def prefill_fwd(
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -870,7 +876,7 @@ def prefill_fwd(
         layer_wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN] = wq_b[weight_layer]
         query_scale_offset = weight_layer * (Q_LORA // MX_GROUP)
         layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[query_scale_offset : query_scale_offset + Q_LORA // MX_GROUP]
-        layer_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[weight_layer]
+        layer_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[layer % WKV_BANK_SIZE]
         layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[hidden_scale_offset : hidden_scale_offset + D // MX_GROUP]
         layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
         output_scale_offset = weight_layer * (LOCAL_O_WIDTH // 64)
@@ -1172,7 +1178,7 @@ def l2_prefill_fwd(
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -1315,7 +1321,7 @@ def l3_prefill_fwd(
     q_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[RANKS, WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -1489,7 +1495,7 @@ def l2_prefill_fwd_dspark(
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -1651,7 +1657,7 @@ def l3_prefill_fwd_dspark(
     q_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[RANKS, WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -1827,7 +1833,7 @@ PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd.param_names if name not 
 DSPARK_PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd_dspark.param_names if name not in _ENGRAM_WINDOWS)
 
 
-def forward_weight_layouts(local_experts: int, *, layers: int):
+def forward_weight_layouts(local_experts: int, *, layers: int, wkv_layers: int | None = None):
     """Return full attention weights and rank-local expert layouts."""
     d = M.hidden_size
     inter = M.moe_intermediate_size
@@ -1854,7 +1860,7 @@ def forward_weight_layouts(local_experts: int, *, layers: int):
         "q_norm_weight": ((layers * M.q_lora_rank,), torch.bfloat16),
         "wq_b": ((layers, M.q_lora_rank, local_h * M.head_dim), torch.float8_e4m3fn),
         "wq_b_scale": ((layers * (M.q_lora_rank // 32), local_h * M.head_dim), torch.float8_e8m0fnu),
-        "wkv": ((layers, d, M.head_dim), torch.float8_e4m3fn),
+        "wkv": ((layers if wkv_layers is None else wkv_layers, d, M.head_dim), torch.float8_e4m3fn),
         "wkv_scale": ((layers * (d // 32), M.head_dim), torch.float8_e8m0fnu),
         "kv_norm_weight": ((layers * M.head_dim,), torch.bfloat16),
         "attn_sink": ((layers * local_h,), torch.float32),
@@ -2076,6 +2082,16 @@ def prepare_prefill_inputs(
     return values
 
 
+def _smoke_wkv():
+    """Mark layer i with a negative column i outside the rotary tail."""
+    from quant import pack_fp8_nz
+
+    columns = torch.full((WKV_BANK_SIZE, HEAD_DIM), 1.0 / 64)
+    columns.fill_diagonal_(-1.0 / 64)
+    weights = columns.to(torch.float8_e4m3fn)[:, None, :].expand(-1, D, -1)
+    return pack_fp8_nz(weights).unsqueeze(0).expand(RANKS, -1, -1, -1).contiguous()
+
+
 def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_len: int | None = None):
     """Build independent per-DP batches for target or DSpark prefill.
 
@@ -2089,7 +2105,7 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
     from mega_moe import forward_routed_weight_spec
     from prefill_moe import _route_bias
 
-    weight_layouts = forward_weight_layouts(LOCAL_EXPERTS, layers=WEIGHT_BANK_SIZE)
+    weight_layouts = forward_weight_layouts(LOCAL_EXPERTS, layers=WEIGHT_BANK_SIZE, wkv_layers=WKV_BANK_SIZE)
     if dspark:
         weight_layouts.update({
             "draft_main_proj_weight": ((D, DSPARK_MAIN_IN), torch.float8_e4m3fn),
@@ -2179,8 +2195,12 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
         if name in weight_layouts:
             rank_shape, dtype = weight_layouts[name]
             shape = [RANKS, *rank_shape]
-            unit_weights = ("final_norm_weight", "draft_main_norm_weight", "draft_kv_norm_weight")
+            unit_weights = (
+                "attn_norm_weight", "kv_norm_weight", "final_norm_weight", "draft_main_norm_weight", "draft_kv_norm_weight",
+            )
             value = 1.0 if dtype == torch.float8_e8m0fnu or name in unit_weights else 0.0
+            if name == "wkv":
+                value = _smoke_wkv
             if name == "lm_head_weight":
                 value = 0.0078125
             if name in ("wo_a_scale", "wo_b_scale"):
@@ -2203,6 +2223,38 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
             spec.resident = "stacked"
         specs.append(spec)
     return specs
+
+
+def _check_prefill_window_cache(specs, window_cache):
+    """Check each layer's retained bytes after all layers have reused the BF16 workspace."""
+    from qkv_proj_rope import golden_rope_tail
+    from quant import pack_quantized_cache, quantize_mxfp8_cache
+
+    inputs = {spec.name: spec.init_value for spec in specs}
+    cache = window_cache.reshape(RANKS, N_LAYERS, -1, WINDOW_CACHE_BYTES)
+    for rank in range(RANKS):
+        # The first two layers use base RoPE. Compressed attention uses YaRN for its SWA keys.
+        for first, stop, stage, profile in ((0, 2, 0, 0), (2, 20, 0, 1), (20, N_LAYERS, 1, 1)):
+            slots = inputs["window_slots"][rank, stage]
+            live = slots >= 0
+            if not live.any():
+                continue
+            positions = inputs["position_ids"][rank, stage, live].long()
+            cosine = inputs["freqs_cos"][rank, profile, positions]
+            sine = inputs["freqs_sin"][rank, profile, positions]
+            # All columns have equal magnitude. RMSNorm preserves the sign
+            # of the layer-specific column and rounds the magnitude to one.
+            rows = torch.ones((stop - first, positions.numel(), HEAD_DIM), dtype=torch.bfloat16)
+            columns = torch.arange(first, stop) % WKV_BANK_SIZE
+            rows[torch.arange(stop - first), :, columns] = -1
+            rotated = golden_rope_tail(rows, cosine[None], sine[None])
+            expected = pack_quantized_cache(*quantize_mxfp8_cache(rotated))
+            actual = cache[rank, first:stop, slots[live].long()]
+            if not torch.equal(actual, expected):
+                layer, row, byte = (actual != expected).nonzero()[0].tolist()
+                raise AssertionError(
+                    f"rank {rank} layer {first + layer} SWA cache mismatch at position {positions[row]}, byte {byte}"
+                )
 
 
 def _check_chunk_history_layout():
@@ -2339,7 +2391,7 @@ if __name__ == "__main__":
     parser.add_argument("--ep", type=int, default=RANKS, choices=[2, 4, 8])
     parser.add_argument("--dp", type=int, default=DP_SIZE, choices=[1, 2, 4, 8])
     parser.add_argument("--experts-per-rank", type=int, default=LOCAL_EXPERTS, help="routed experts on each EP rank")
-    bank_help = "layer weight sets (default: 1 for smoke, full layer count for --compile-only)"
+    bank_help = "layer weight sets except per-layer WKV (default: 1 for smoke, full layer count for --compile-only)"
     parser.add_argument("--weight-bank-size", type=int, choices=(1, N_LAYERS), default=WEIGHT_BANK_SIZE, help=bank_help)
     parser.add_argument("--requests", type=int, default=1)
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths per DP, e.g. '17,15;32'")
@@ -2397,6 +2449,9 @@ if __name__ == "__main__":
             return_tensors=True,
         )
     if result.passed and not args.compile_only:
+        if WKV_BANK_SIZE == 1:
+            print("[FWD] Shared WKV replay checks RoPE profiles only. Recompile to check layer identity.")
+        _check_prefill_window_cache(specs, result.tensors["window_cache"])
         target_hidden = result.tensors["dspark_target_hidden"]
         for name in ("x_hc_out", "pre_mix_out", "logits"):
             if not torch.isfinite(result.tensors[name]).all():
@@ -2415,7 +2470,7 @@ if __name__ == "__main__":
             final_hc = result.tensors["x_hc_out"][rank, :count].bfloat16()
             expected_hc = expected_tap[rank, :count, None, :].expand_as(final_hc)
             if not torch.equal(final_hc, expected_hc):
-                raise AssertionError(f"rank {rank} final HC post differs from the zero-weight reference")
+                raise AssertionError(f"rank {rank} final HC post differs from the embedding reference")
             for req_idx, row_id in enumerate(logit_row_ids[rank].tolist()):
                 if row_id < 0:
                     continue
@@ -2438,7 +2493,7 @@ if __name__ == "__main__":
         for tap, layer in enumerate(DSPARK_TARGET_LAYER_IDS):
             tap_rows = target_hidden[:, :, tap * D : (tap + 1) * D]
             if not torch.equal(tap_rows, expected_tap):
-                raise AssertionError(f"DSpark prefill layer {layer} tap differs from the zero-weight reference")
+                raise AssertionError(f"DSpark prefill layer {layer} tap differs from the embedding reference")
         from quant import quantize_mxfp8_cache, unpack_quantized_cache
 
         _, expected_scales = quantize_mxfp8_cache(torch.zeros((1, HEAD_DIM), dtype=torch.bfloat16))
@@ -2454,7 +2509,7 @@ if __name__ == "__main__":
                     raise AssertionError(f"rank {rank} drafter layer {layer} context KV differs from the zero-weight reference")
                 if torch.any(cache[rank, layer, ~written] != DRAFT_CACHE_SENTINEL):
                     raise AssertionError(f"rank {rank} drafter layer {layer} changed an unmapped cache row")
-        print("[FWD] Target taps and drafter context KV passed the zero-weight reference.", flush=True)
+        print("[FWD] Target SWA cache, hidden taps and drafter context KV passed.", flush=True)
         if CP_SIZE == 1 and CAPACITY == BLOCK_SIZE and PREFILL_REQUEST_CAPACITY >= 2 and args.query_lens is None and args.start_pos is None:
             _check_chunk_history_layout()
     if not result.passed:
