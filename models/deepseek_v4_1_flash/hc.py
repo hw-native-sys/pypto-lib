@@ -404,9 +404,16 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
     """Zero padding rows beyond the local active token count."""
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0 and valid_rows < tokens:
-        for row in pl.spmd(tokens, name_hint="zero_bf16_padding"):
-            if row >= valid_rows:
-                x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+        workers = pl.min(tokens, 32)
+        for worker in pl.spmd(workers, name_hint="zero_bf16_padding"):
+            for first in pl.range(worker * 8, tokens, workers * 8):
+                if first >= valid_rows and first + 8 <= tokens:
+                    # Full 8-row tiles stay contiguous; only the tile that
+                    # straddles the active prefix needs per-row stores.
+                    x[first : first + 8, 0:D] = pl.full([8, D], dtype=pl.BF16, value=0.0)
+                elif first + 8 > valid_rows:
+                    for row in pl.range(pl.max(first, valid_rows), pl.min(first + 8, tokens)):
+                        x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
 
 
 @pl.jit.incore
