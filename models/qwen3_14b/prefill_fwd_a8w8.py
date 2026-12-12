@@ -117,7 +117,11 @@ def prefill_layer(
                 normed_tile = pl.create_tensor([TOK_TILE, HIDDEN], dtype=pl.BF16)
 
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="rmsnorm"):
-                    partial_sq = pl.full([1, TOK_TILE], dtype=pl.FP32, value=0.0)
+                    partial_sq = pl.set_validshape(
+                        pl.full([1, TOK_TILE], dtype=pl.FP32, value=0.0),
+                        1,
+                        valid_tok,
+                    )
                     for kb in pl.range(HIDDEN_BLOCKS):
                         rms_sum_k0 = kb * K_CHUNK
                         rms_sum_chunk = pl.cast(
@@ -577,9 +581,11 @@ def prefill_layer(
                                      valid_shape=[valid_tok, Q_OUT_CHUNK]),
                             target_type=pl.FP32,
                         )
-                        resid1_chunk = pl.add(o_deq, resid_chunk)
-                        resid1_chunk_valid = pl.tensor.set_validshape(resid1_chunk, valid_tok, Q_OUT_CHUNK)
-                        resid1_tile = pl.assemble(resid1_tile, resid1_chunk_valid, [0, out_proj_o0])
+                        resid1_chunk = pl.add(
+                            pl.set_validshape(o_deq, valid_tok, Q_OUT_CHUNK),
+                            resid_chunk,
+                        )
+                        resid1_tile = pl.assemble(resid1_tile, resid1_chunk, [0, out_proj_o0])
 
                 post_norm_tile = pl.create_tensor([TOK_TILE, HIDDEN], dtype=pl.BF16)
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="post_rmsnorm"):

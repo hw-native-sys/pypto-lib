@@ -779,8 +779,12 @@ def _rope_kv_cache_phase(
                     pl.row_expand_mul(k_raw, k_inv_rms),
                     k_norm_g,
                 )
-                k_lo_g = pl.slice(k_normed, [ROPE_T_GROUP, HALF_DIM], [0, 0])
-                k_hi_g = pl.slice(k_normed, [ROPE_T_GROUP, HALF_DIM], [0, HALF_DIM])
+                k_lo_g = pl.slice(
+                    k_normed, [ROPE_T_GROUP, HALF_DIM], [0, 0], valid_shape=[group_tok, HALF_DIM]
+                )
+                k_hi_g = pl.slice(
+                    k_normed, [ROPE_T_GROUP, HALF_DIM], [0, HALF_DIM], valid_shape=[group_tok, HALF_DIM]
+                )
                 k_rot_lo_g = pl.sub(
                     pl.mul(k_lo_g, cos_lo_g),
                     pl.mul(k_hi_g, sin_lo_g),
@@ -1079,7 +1083,11 @@ def prefill_layer(
                             ti0 = work_id * RMSNORM_TOK_GROUP
                             if ti0 < valid_tok:
                                 rms_tok = pl.min(RMSNORM_TOK_GROUP, valid_tok - ti0)
-                                sq_sum = pl.full([1, RMSNORM_TOK_GROUP], dtype=pl.FP32, value=0.0)
+                                sq_sum = pl.set_validshape(
+                                    pl.full([1, RMSNORM_TOK_GROUP], dtype=pl.FP32, value=0.0),
+                                    1,
+                                    rms_tok,
+                                )
                                 for rb in pl.range(HIDDEN_BLOCKS):
                                     k0 = rb * K_CHUNK
                                     rms_x_chunk = pl.cast(
@@ -1274,7 +1282,12 @@ def prefill_layer(
                                 ),
                                 target_type=pl.FP32,
                             )
-                            out_proj_chunk = pl.slice(out_proj_tile, [TOK_TILE, OUT_RESID_CHUNK], [0, o0])
+                            out_proj_chunk = pl.slice(
+                                out_proj_tile,
+                                [TOK_TILE, OUT_RESID_CHUNK],
+                                [0, o0],
+                                valid_shape=[valid_tok, OUT_RESID_CHUNK],
+                            )
                             resid1_tile = pl.assemble(resid1_tile, pl.add(out_proj_chunk, resid_chunk), [0, o0])
 
                     post_norm_tile = pl.slice(post_norm_mtile, [TOK_TILE, HIDDEN], [p0, 0])
@@ -1290,7 +1303,11 @@ def prefill_layer(
                             ti0 = work_id * RMSNORM_TOK_GROUP
                             if ti0 < valid_tok:
                                 rms_tok = pl.min(RMSNORM_TOK_GROUP, valid_tok - ti0)
-                                post_sq_sum = pl.full([1, RMSNORM_TOK_GROUP], dtype=pl.FP32, value=0.0)
+                                post_sq_sum = pl.set_validshape(
+                                    pl.full([1, RMSNORM_TOK_GROUP], dtype=pl.FP32, value=0.0),
+                                    1,
+                                    rms_tok,
+                                )
                                 for rb in pl.range(HIDDEN_BLOCKS):
                                     k0 = rb * K_CHUNK
                                     post_x_chunk_sq = pl.slice(
