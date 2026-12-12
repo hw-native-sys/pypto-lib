@@ -275,6 +275,8 @@ def decode_accept(
     context_rope_sin: pl.Tensor[[TARGET_ROWS, ROPE_HALF], pl.FP32],
     query_rope_cos: pl.Tensor[[QUERY_ROWS, ROPE_HALF], pl.FP32],
     query_rope_sin: pl.Tensor[[QUERY_ROWS, ROPE_HALF], pl.FP32],
+    forced_accept_counts: pl.Tensor,
+    use_accept_control: pl.constexpr = False,
 ):
     """Accept proposals by slot owner and publish each request's context and query rows."""
     block_tables.bind_dynamic(2, TABLE_DYN)
@@ -301,6 +303,7 @@ def decode_accept(
                 owner = owned_slot
             if owner % DECODE_BATCH == _core:
                 accepted = pl.cast(0, pl.INT32)
+                ids = pl.tile.full([1, 8], dtype=pl.INT32, value=-1)
                 anchor = pl.cast(0, pl.INT32)
                 can_draft = pl.cast(0, pl.INT32)
                 next_token = pl.cast(0, pl.INT64)
@@ -328,9 +331,18 @@ def decode_accept(
                                     matched = pl.cast(offset + 1, pl.INT32)
                                 else:
                                     still_matching = pl.cast(0, pl.INT32)
+                        if use_accept_control:
+                            forced = pl.read(forced_accept_counts, [request])
+                            if forced > 0 and forced <= count + 1:
+                                matched = pl.cast(forced - 1, pl.INT32)
                         accepted = pl.cast(matched + 1, pl.INT32)
                         next_token = pl.cast(pl.read(sampled_ids, [request * ROWS + matched, 0]), pl.INT64)
                         old_tokens = pl.load(state_tokens, [slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
+                        # The accepted prefix must match the proposals used for KV and Engram history.
+                        for offset in pl.range(matched):
+                            proposal = pl.cast(pl.tile.read(old_tokens, [0, offset + 1]), pl.INT32)
+                            pl.tile.write(ids, [0, offset], proposal)
+                        pl.tile.write(ids, [0, matched], pl.cast(next_token, pl.INT32))
                         new_history = pl.tile.create([1, 8], pl.INT32)
                         for hist_idx in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
                             if matched >= hist_idx:
@@ -404,10 +416,6 @@ def decode_accept(
                     sin_query = pl.load(rope_table, [first, ROPE_HALF], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
                     pl.store(cos_query, [query_base, 0], query_rope_cos)
                     pl.store(sin_query, [query_base, 0], query_rope_sin)
-                ids = pl.tile.full([1, 8], dtype=pl.INT32, value=-1)
-                for offset in pl.range(accepted):
-                    token = pl.read(sampled_ids, [context_base + offset, 0])
-                    pl.tile.write(ids, [0, offset], token)
                 pl.store(pl.set_validshape(ids, 1, ROWS), [request, 0], accepted_ids)
 
                 for layer in pl.range(DSPARK_DRAFT_LAYERS):

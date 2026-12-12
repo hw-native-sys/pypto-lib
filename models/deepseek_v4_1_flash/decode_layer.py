@@ -311,7 +311,7 @@ def l2_decode_layer(
     )
     moe_indices, moe_weights = route_decode_megamoe(
         ffn_input, gate_weight, correction_bias, local_moe_tokens, force_topk,
-        N_LOCAL_EXPERTS, TOPK,
+        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
     )
     decode_megamoe(
         moe_indices, ffn_input, moe_weights, output,

@@ -606,6 +606,8 @@ def lm_head_project(
                 else:
                     _lm_head_store_local_panel(panel, logits, lane_row, column, rows, row_tile // 2)
                 pl.tfree_to_aic(panel)
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return logits
 
 
