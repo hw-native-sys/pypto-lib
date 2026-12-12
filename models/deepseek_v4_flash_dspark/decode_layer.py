@@ -552,6 +552,7 @@ def decode_layer_swa(
         eplb_source_rows_ph = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
         eplb_load_ph = pl.create_tensor([EPLB_LAYERS, META_SLOTS], dtype=pl.INT32)
         eplb_control_ph = pl.create_tensor([2], dtype=pl.INT32)
+        comm_epoch = pl.array.create(1, pl.TASK_ID)
         moe(
             x_attn_moe,
             hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
@@ -566,6 +567,7 @@ def decode_layer_swa(
             eplb_mapping_ph, eplb_replicas_ph, eplb_source_rows_ph, eplb_load_ph, eplb_control_ph,
             layer_id, owner_tokens, my_rank, moe_epoch,
             pl.const(-1, pl.INT32),
+            comm_epoch, pl.const(N_RANKS * MOE_TOKENS, pl.INT32),
         )
 
         for token in pl.spmd(MOE_TOKENS, name_hint="decode_layer_active_trim"):
@@ -959,6 +961,7 @@ def decode_layer_hca(
         eplb_source_rows_ph = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
         eplb_load_ph = pl.create_tensor([EPLB_LAYERS, META_SLOTS], dtype=pl.INT32)
         eplb_control_ph = pl.create_tensor([2], dtype=pl.INT32)
+        comm_epoch = pl.array.create(1, pl.TASK_ID)
         moe(
             x_attn_moe,
             hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
@@ -973,6 +976,7 @@ def decode_layer_hca(
             eplb_mapping_ph, eplb_replicas_ph, eplb_source_rows_ph, eplb_load_ph, eplb_control_ph,
             layer_id, owner_tokens, my_rank, moe_epoch,
             pl.const(-1, pl.INT32),
+            comm_epoch, pl.const(N_RANKS * MOE_TOKENS, pl.INT32),
         )
 
         for token in pl.spmd(MOE_TOKENS, name_hint="decode_layer_active_trim"):
@@ -1456,6 +1460,7 @@ def decode_layer_csa(
         eplb_source_rows_ph = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
         eplb_load_ph = pl.create_tensor([EPLB_LAYERS, META_SLOTS], dtype=pl.INT32)
         eplb_control_ph = pl.create_tensor([2], dtype=pl.INT32)
+        comm_epoch = pl.array.create(1, pl.TASK_ID)
         moe(
             x_attn_moe,
             hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
@@ -1470,6 +1475,7 @@ def decode_layer_csa(
             eplb_mapping_ph, eplb_replicas_ph, eplb_source_rows_ph, eplb_load_ph, eplb_control_ph,
             layer_id, owner_tokens, my_rank, moe_epoch,
             pl.const(-1, pl.INT32),
+            comm_epoch, pl.const(N_RANKS * MOE_TOKENS, pl.INT32),
         )
 
         for token in pl.spmd(MOE_TOKENS, name_hint="decode_layer_active_trim"):

@@ -324,3 +324,7 @@ with is rejected rather than silently ignored.
 
 `config.py`, `utils.py`, `rope_interleave.py`, and `prefill_o_proj.py` have no
 `__main__` block: they are imported rather than run.
+
+## Native prefill and DSpark decode on eight A3 NPUs
+
+The [eight-rank vLLM Ascend integration](../../../.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/README.md) runs native prefill and passes its state to the existing DSpark drafter bootstrap and fused decode kernels.

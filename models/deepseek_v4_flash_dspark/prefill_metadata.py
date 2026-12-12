@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Shared dynamic request axes and device-side lowering for packed prefill."""
 
+from __future__ import annotations
+
 import pypto.language as pl
 
 
@@ -20,6 +22,25 @@ CHECKPOINT_TILES_DYN = pl.dynamic("PREFILL_METADATA_CHECKPOINT_TILES_DYN")
 # tiling
 METADATA_TOKEN_TILE = 512
 CHECKPOINTS_PER_TILE = 6
+
+
+@pl.jit.inline(auto_scope=False)
+def checkpoint_extra_rows(
+    ends: pl.Tensor,
+    tile_position: pl.Scalar[pl.INT32],
+    tail_base: pl.Scalar[pl.INDEX],
+    STATE_ROWS: pl.constexpr,
+):
+    count = pl.cast(0, pl.INDEX)
+    previous = pl.cast(0, pl.INT32)
+    if pl.read(ends, [0]) > 0:
+        for i in pl.range(pl.tensor.dim(ends, 0)):
+            end = pl.read(ends, [i])
+            begin = pl.max(tile_position, pl.max(end - STATE_ROWS, previous))
+            stop = pl.min(tile_position + tail_base, end)
+            count = count + pl.max(0, stop - begin)
+            previous = pl.max(previous, end)
+    return count
 
 
 @pl.jit.inline

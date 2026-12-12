@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4 configuration"""
 
+import sys
 from dataclasses import dataclass
 from typing import Literal, Optional, Tuple
 
@@ -242,6 +243,32 @@ PRESETS = {p.name: p for p in (DEMO, FLASH, PRO)}
 DECODE_BATCH = 64                 # B: requests per decode step, per DP rank
 DSPARK_SPEC_TOKENS = 7            # drafts the DSpark drafter proposes per request
 DECODE_SEQ = 1 + DSPARK_SPEC_TOKENS  # S: tokens the target model verifies per step
+
+
+@dataclass(frozen=True)
+class NativeDecodeConfig:
+    """Fixed layout shared by native prefill handoff and the compiled DSpark kernels."""
+
+    ranks: int = 8
+    tp_size: int = 4
+    lm_head_tp_size: int = 4
+    owner_rank: int = 0
+    prompt_tokens: int = 128
+    max_output_tokens: int = 64
+    max_model_len: int = 256
+    draft_tokens: int = DSPARK_SPEC_TOKENS
+
+    @property
+    def owner_group_base(self) -> int:
+        return self.owner_rank // self.tp_size * self.tp_size
+
+
+NATIVE_DECODE = NativeDecodeConfig()
+# The standalone model CLI also supports compiling the single-request HBG specialization.
+NATIVE_SINGLE_REQUEST_HBG = "--native-single-request-hbg" in sys.argv
+# Serving sets its enforced maximum sequence length when it compiles native HBG programs.
+HBG_PROGRAM_CONTEXT_LIMIT = 0
+
 DECODE_TOKENS = DECODE_BATCH * DECODE_SEQ
 DECODE_START_POS = 8192
 PREFILL_BATCH = 1                 # B: prefill batch for the current kernel programs

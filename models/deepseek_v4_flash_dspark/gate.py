@@ -11,6 +11,7 @@
 
 import pypto.language as pl
 
+from config import HBG_PROGRAM_CONTEXT_LIMIT
 from config import (FLASH as M, MOE_TOKENS, FP32_NEG_INF,
                     INT8_SCALE_MAX, INT8_AMAX_EPS)
 
@@ -105,6 +106,9 @@ def _gate(
         for tok in pl.range(tok0, pl.min(tok0 + NORM_TOKEN_TILE, active_gate_tokens)):
             rms_x = pl.cast(pl.tile.load(x_mixed, [tok, 0], [1, D]), pl.FP32)
             xg = pl.tile.load(xg_buf, [tok, 0], [1, D])
+            if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                if pl.read(input_ids, [tok]) < 0:
+                    xg = pl.tile.full([1, D], dtype=pl.FP32, value=0.0)
 
             sq_rows = pl.reshape(pl.mul(rms_x, rms_x), [ROW_PAD, FFN_REDUCE_TILE])
             sq_partial_tmp = pl.create_tile([ROW_PAD, FFN_REDUCE_TILE], dtype=pl.FP32)
@@ -227,6 +231,8 @@ def _gate(
             for hs_tt in pl.range(GATE_T_TILE):
                 hs_row = pl.min(t1 + hs_tt, T - 1)
                 hs_token = pl.cast(pl.read(input_ids, [hs_row]), pl.INDEX)
+                if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                    hs_token = pl.max(hs_token, 0)
                 for hs_k in pl.range(TOPK):
                     pl.write(hs_idx_tile, [hs_tt, hs_k], pl.read(tid2eid, [hs_token, hs_k]))
                 for hs_pad_k in pl.range(TOPK, TOPK_PAD):
@@ -245,8 +251,14 @@ def _gate(
             for hs_wt_tt in pl.range(GATE_T_TILE):
                 if t1 + hs_wt_tt < active_tokens:
                     for hs_wt_k in pl.range(TOPK):
-                        pl.write(indices, [t1 + hs_wt_tt, hs_wt_k], pl.read(hs_idx_read, [hs_wt_tt, hs_wt_k]))
-                        pl.write(weights, [t1 + hs_wt_tt, hs_wt_k], pl.read(hs_weights_pad, [hs_wt_tt, hs_wt_k]))
+                        route_index = pl.read(hs_idx_read, [hs_wt_tt, hs_wt_k])
+                        route_weight = pl.read(hs_weights_pad, [hs_wt_tt, hs_wt_k])
+                        if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                            if pl.read(input_ids, [t1 + hs_wt_tt]) < 0:
+                                route_index = pl.cast(-1, pl.INT32)
+                                route_weight = pl.cast(0.0, pl.FP32)
+                        pl.write(indices, [t1 + hs_wt_tt, hs_wt_k], route_index)
+                        pl.write(weights, [t1 + hs_wt_tt, hs_wt_k], route_weight)
         else:
             gp_bias_row = pl.reshape(gate_bias, [1, N_EXPERTS])
             gp_ones = pl.full([GATE_T_TILE, N_EXPERTS], dtype=pl.FP32, value=1.0)
@@ -285,8 +297,14 @@ def _gate(
             for nm_tt in pl.range(GATE_T_TILE):
                 if t1 + nm_tt < active_tokens:
                     for nm_k in pl.range(TOPK):
-                        pl.write(indices, [t1 + nm_tt, nm_k], pl.read(topk_idx_read, [nm_tt, nm_k]))
-                        pl.write(weights, [t1 + nm_tt, nm_k], pl.read(nm_weights_pad, [nm_tt, nm_k]))
+                        route_index = pl.read(topk_idx_read, [nm_tt, nm_k])
+                        route_weight = pl.read(nm_weights_pad, [nm_tt, nm_k])
+                        if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                            if pl.read(input_ids, [t1 + nm_tt]) < 0:
+                                route_index = pl.cast(-1, pl.INT32)
+                                route_weight = pl.cast(0.0, pl.FP32)
+                        pl.write(indices, [t1 + nm_tt, nm_k], route_index)
+                        pl.write(weights, [t1 + nm_tt, nm_k], route_weight)
 
     # The @pl.inline parser requires inline call expressions to have a return
     # value. weights is convenient because it's already pl.Out and reads as

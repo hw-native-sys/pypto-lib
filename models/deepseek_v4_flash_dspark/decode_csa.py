@@ -38,6 +38,7 @@ config.TP = TP_SIZE
 import pypto.language as pl
 import pypto.language.distributed as pld
 
+from config import HBG_PROGRAM_CONTEXT_LIMIT, NATIVE_SINGLE_REQUEST_HBG
 from config import (
     FLASH as M,
     DECODE_BATCH,
@@ -362,11 +363,14 @@ def _decode_csa(
         qr_hadamard_scale_dq = pl.create_tensor([IDX_T_PAD * IDX_N_HEADS, 1], dtype=pl.FP32)
         # When every cache fits Top-K, attention consumes the complete visible set.
         # Keep compressor/cache updates, but omit query scoring and sorting in CSA.
-        local_b_dim = pl.tensor.dim(kv_seq_lens, 0)
-        max_indexer_cache_len = 0
-        for short_batch in pl.range(local_b_dim):
-            short_cache_len = pl.read(kv_seq_lens, [short_batch]) // COMPRESS_RATIO
-            max_indexer_cache_len = pl.max(max_indexer_cache_len, short_cache_len)
+        # PROGRAM HBG builds the graph before the device produces the step's lengths.
+        # The native single-request graph always fits Top-K.
+        max_indexer_cache_len = HBG_PROGRAM_CONTEXT_LIMIT // COMPRESS_RATIO
+        if HBG_PROGRAM_CONTEXT_LIMIT == 0 and not NATIVE_SINGLE_REQUEST_HBG:
+            local_b_dim = pl.tensor.dim(kv_seq_lens, 0)
+            for short_batch in pl.range(local_b_dim):
+                short_cache_len = pl.read(kv_seq_lens, [short_batch]) // COMPRESS_RATIO
+                max_indexer_cache_len = pl.max(max_indexer_cache_len, short_cache_len)
         # Task-ID array slots retain dependencies across conditional scopes.
         indexer_phase_deps = pl.array.create(IDX_DEP_COUNT, pl.TASK_ID)
         if max_indexer_cache_len <= IDX_TOPK:
@@ -511,7 +515,7 @@ def _decode_csa(
                 x_normed_t, weights_proj, qr_hadamard_i8, qr_hadamard_scale_dq,
                 idx_kv_cache, idx_kv_scale, idx_block_table,
                 idx_topk_scores, idx_topk,
-                idx_positions, kv_seq_lens,
+                idx_positions, kv_seq_lens, max_indexer_cache_len,
                 idx_cache_write_tid, idx_hadamard_tid, qh_quant_tid, IDX_WEIGHTS_WORKERS,
                 False,
             )
