@@ -18,13 +18,14 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from config import NATIVE_DECODE
+from dspark_weights import V41NativeW13
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._identity import ToolchainIdentity
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.param_info import _to_torch_dtype
 from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
 from pypto.jit.artifact_cache import ArtifactStore
+from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime._artifact_runtime import restore_artifact
 from pypto.runtime.kernel.context import get_process_kernel_state
 from pypto.runtime.shmem_gloo import acquire_gloo_shmem_window
@@ -41,11 +42,37 @@ def dspark_ring_heap(runtime: str) -> int | tuple[int, ...]:
     raise ValueError(f"Unsupported DSpark runtime: {runtime}")
 
 
-def load_dspark_kernel(directory: Path, scratch: Path, phase: str) -> CompiledArtifact:
+def load_dspark_kernel(
+    directory: Path, scratch: Path, phase: str, *, native_w13_sha256: str | None = None,
+) -> CompiledArtifact:
     """Validate the selected binary-ready artifact before binding the worker."""
+    if native_w13_sha256 is None:
+        from config import NATIVE_DECODE  # noqa: PLC0415
+
+        platform = "a2a3"
+        request = asdict(NATIVE_DECODE)
+    else:
+        # The native and banked V4.1 graphs have the same request geometry.
+        # Require a separate pin for the graph that consumes address tables.
+        if phase != "decode":
+            raise ValueError("Native W13 is available only for A5 decode")
+        platform = "a5"
+        request = {
+            "model": "DeepseekV41ForCausalLM", "ranks": V41NativeW13.RANKS,
+            "cp_size": 1, "lm_head_tp_size": 1, "decode_batch": 16, "draft_tokens": 3,
+            "engram_table_rows": [384006168, 384016682], "packed_routed_weights": False,
+        }
     pointer = json.loads((directory / "kernel.json").read_text())
-    if not isinstance(pointer, dict) or pointer.get("request") != asdict(NATIVE_DECODE):
-        raise ValueError(f"Incompatible DSpark request layout in {directory}; rerun prepare.py")
+    if not isinstance(pointer, dict) or pointer.get("request") != request:
+        hint = "rerun prepare.py" if platform == "a2a3" else "check the native W13 graph"
+        raise ValueError(f"Incompatible DSpark request layout in {directory}; {hint}")
+    # Only the original A2/A3 pointers omitted the target.
+    if pointer.get("platform", "a2a3") != platform:
+        raise ValueError(f"Expected DSpark platform {platform} in {directory}")
+    if native_w13_sha256 is not None and (
+        pointer.get("runtime") != "host_build_graph" or pointer.get("sha256") != native_w13_sha256
+    ):
+        raise ValueError("Expected the pinned native W13 HBG graph")
     if pointer.get("phase") != phase:
         raise ValueError(f"Expected the DSpark {phase} artifact in {directory}")
     manifest = (directory / pointer["manifest"]).resolve()
@@ -76,10 +103,31 @@ def load_dspark_kernel(directory: Path, scratch: Path, phase: str) -> CompiledAr
         raise ValueError("DSpark pointer must name the canonical artifact manifest")
     scratch.mkdir(parents=True, exist_ok=True)
     artifact = restore_artifact(store, hit.handle, scratch, consumer=ArtifactExecutionMode.KERNEL)
+    if artifact.platform != platform:
+        raise ValueError(f"DSpark platform disagrees with the artifact in {directory}")
+    if native_w13_sha256 is not None:
+        _validate_native_w13(artifact)
     artifact.load()
     if artifact.runtime_name != pointer.get("runtime"):
         raise ValueError(f"DSpark runtime disagrees with the artifact in {directory}")
     return artifact
+
+
+def _validate_native_w13(artifact: CompiledArtifact) -> None:
+    """Reject ordinary routed matrices before passing them any device addresses."""
+    metadata = artifact.metadata
+    if metadata is None or artifact.platform != "a5":
+        raise ValueError("Expected A5 metadata for native W13")
+    params = {p.name: p for p in metadata.parameters}
+    distributed = {metadata.parameters[i].name for _, i in metadata.comm_context_bindings or ()}
+    for name in ("routed_w1", "routed_w3"):
+        param = params.get(name)
+        if (
+            param is None or param.direction != ParamDirection.In or param.is_distributed or name in distributed
+            or param.shape != V41NativeW13.TABLE_SHAPE or param.layout != "ND"
+            or _to_torch_dtype(param.dtype) != torch.uint8
+        ):
+            raise ValueError(f"Expected a native W13 descriptor for {name}")
 
 
 @contextmanager
@@ -118,12 +166,24 @@ def _communication_templates(artifact: CompiledArtifact) -> dict[str, torch.Tens
 class DSparkRankKernel:
     """Keep symmetric buffers alive across decode steps in one initialized KERNEL worker."""
 
-    def __init__(self, artifact: CompiledArtifact, group: dist.ProcessGroup, local_rank: int) -> None:
+    def __init__(
+        self, artifact: CompiledArtifact, group: dist.ProcessGroup, local_rank: int, *, language_model=None,
+    ) -> None:
         with rank_local_stage(group, "register DSpark kernel"):
             self.artifact = artifact
             templates = _communication_templates(artifact)
             state = get_process_kernel_state()
             self.config = state.require_config()
+            self.native_w13 = None
+            if artifact.platform == "a5":
+                if artifact.runtime_name != "host_build_graph":
+                    raise ValueError("Native W13 requires HBG")
+                if language_model is None or dist.get_world_size(group) != V41NativeW13.RANKS:
+                    raise ValueError("Native W13 requires an EP8 group and a live V4.1 model")
+                _validate_native_w13(artifact)
+                self.native_w13 = V41NativeW13(language_model, dist.get_rank(group), local_rank)
+            elif language_model is not None:
+                raise ValueError("Native W13 requires A5")
             state.ensure_callable(artifact, self.config)
         self.window = acquire_gloo_shmem_window(
             rank=dist.get_rank(group),
@@ -139,13 +199,16 @@ class DSparkRankKernel:
             }
             for slot in self.slots.values():
                 slot.zero_()
+            self._bound = dict(self.slots)
+            if self.native_w13 is not None:
+                self._bound.update(self.native_w13.device_tables())
             # Remote writes may begin as soon as the first rank submits a step.
             torch.npu.current_stream(local_rank).synchronize()
             metadata = artifact.metadata
             first_context = metadata.comm_context_bindings[0][0]
             self.info = {p.name: p for p in metadata.parameters[:first_context]}
             self.parameters = tuple(self.info)
-            self.inputs = frozenset(self.parameters).difference(self.slots)
+            self.inputs = frozenset(self.parameters).difference(self._bound)
 
     def submit(self, values: Mapping[str, torch.Tensor | int]) -> None:
         """Enqueue one rank's step on the caller's current torch stream."""
@@ -154,7 +217,9 @@ class DSparkRankKernel:
                 f"Invalid DSpark arguments: missing={sorted(self.inputs - values.keys())}, "
                 f"unexpected={sorted(values.keys() - self.inputs)}"
             )
-        bound = (self.slots[name] if name in self.slots else values[name] for name in self.parameters)
+        if self.native_w13 is not None:
+            self.native_w13.verify()
+        bound = (self._bound[name] if name in self._bound else values[name] for name in self.parameters)
         metadata = self.artifact.metadata
         frame = describe_kernel_call(
             metadata.parameters,

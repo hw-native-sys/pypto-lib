@@ -47,13 +47,14 @@ def compile_kernel(directory: Path, phase: str, runtime: str) -> None:
     )
     artifact.load()
     built = artifact._artifact_runtime
-    if built is None or artifact.runtime_name != runtime:
+    if built is None or artifact.platform != "a2a3" or artifact.runtime_name != runtime:
         raise RuntimeError("DSpark preparation requires a persistent kernel artifact")
     manifest = built.directory / "artifact_manifest.json"
     record = {
         "manifest": str(manifest.relative_to(directory)),
         "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
         "phase": phase,
+        "platform": artifact.platform,
         "runtime": runtime,
         "request": asdict(NATIVE_DECODE),
     }

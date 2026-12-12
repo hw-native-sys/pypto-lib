@@ -74,3 +74,38 @@ cmp "$OUTPUT/native-result.json" "$OUTPUT/dspark-hbg-result.json"
 Run the host handoff checks with `python -m pytest -q "$scripts/validate_adapter.py"`.
 In a one-NPU allocation, set `PYPTO_DSPARK_NZ_TEST=1` and select
 `-k native_expert_weights_and_nz_staging` for device weight layout and upload coverage.
+
+## Bind an existing A5 V4.1 native W13 graph
+
+A V4.1 worker with an existing HBG KERNEL decode artifact can keep the
+live vLLM Ascend gate/up weights on their original devices. This API
+requires EP8, CP1, LM-head TP1, a 16-request bucket and three draft tokens.
+The target must accept two read-only UINT8 address tables of shape
+`[1920, 1, 128]`. The worker verifies the platform, artifact digest and
+descriptor ABI before binding the tables. Obtain the expected SHA-256
+of `artifact_manifest.json` from the build that produced the native graph.
+Ordinary banked graphs can have the same request geometry.
+
+In each owning process, initialize PyPTO on the current A5 device for
+`host_build_graph` and use a Gloo group in expert-rank order.
+
+```python
+from dspark_kernel import DSparkRankKernel, load_dspark_kernel, rank_local_stage
+
+with rank_local_stage(group, "restore V4.1 decode"):
+    artifact = load_dspark_kernel(
+        decode_directory, scratch, "decode", native_w13_sha256=expected_manifest_sha256,
+    )
+kernel = DSparkRankKernel(artifact, group, local_rank, language_model=native_model.language_model)
+```
+
+Supply the remaining `kernel.inputs` to `kernel.submit`, including W2,
+the scales and the draft weights. The kernel retains the original W13
+owners and constructs the two address tables inside each process. Keep the
+model and expert placement immutable until all work and captured graphs
+have been retired. If recording before prefill, call
+`kernel.native_w13.verify()` on all ranks after prefill and before replay
+inside a `rank_local_stage`. Rebuild the bindings on any weight reload.
+The `prepare.py` and `smoke.py` commands above still target A2/A3. A5
+graph compilation, request scheduling and KV transfer are separate from
+this binding API.

@@ -12,7 +12,6 @@
 from collections.abc import Callable, Mapping
 
 import torch
-from utils import pack_nz
 
 
 def pack_transposed_expert_weight(native_nd: torch.Tensor) -> torch.Tensor:
@@ -27,7 +26,88 @@ def pack_transposed_expert_weight(native_nd: torch.Tensor) -> torch.Tensor:
     experts, inputs, outputs = native_nd.shape
     if min(experts, inputs, outputs) <= 0 or inputs % 32 or outputs % 16:
         raise ValueError("Expert dimensions must contain whole 16 by 32 NZ tiles")
+    # Only the W8A8 model directory provides this converter.
+    from utils import pack_nz  # noqa: PLC0415
+
     return pack_nz(native_nd.transpose(1, 2)).reshape(-1).view(torch.uint8)
+
+
+class V41NativeW13:
+    """Pin each rank's live MXFP4 gate/up tensors for an A5 V4.1 decode graph.
+
+    Format 50 stores [48, 160, 4608, 16] bytes per layer. The kernel
+    reads one descriptor at the start of each 48-row segment and applies
+    its own expert and K offsets. Device addresses never enter a cache.
+    """
+
+    RANKS = 8
+    LAYERS = 40
+    EXPERTS = 48
+    INTERMEDIATE = 2304
+    K_BYTES = 2560
+    LAYER_BYTES = EXPERTS * K_BYTES * 2 * INTERMEDIATE
+    TABLE_SHAPE = (LAYERS * EXPERTS, 1, 128)
+
+    def __init__(self, language_model, rank: int, local_rank: int) -> None:
+        import torch_npu  # noqa: PLC0415
+
+        self.language_model = language_model
+        self.local_rank = local_rank
+        if not 0 <= rank < self.RANKS or len(language_model.model.layers) != self.LAYERS:
+            raise ValueError("Native W13 requires V4.1 with 40 layers and EP8")
+        if torch.npu.current_device() != local_rank:
+            raise ValueError("Native W13 must be bound on its owning device")
+
+        self.owners = []
+        addresses = set()
+        start = rank * self.EXPERTS
+        expected = torch.full((self.RANKS * self.EXPERTS,), -1, dtype=torch.int64, device="cpu")
+        expected[start : start + self.EXPERTS] = torch.arange(self.EXPERTS, device="cpu")
+        for index, layer in enumerate(language_model.model.layers):
+            experts = layer.mlp.experts.routed_experts
+            weight = experts.w13_weight
+            pointer = weight.data_ptr()
+            storage = weight.untyped_storage()
+            if (
+                weight.device.type != "npu" or weight.device.index != local_rank
+                or weight.dtype != torch.uint8 or int(torch_npu.get_npu_format(weight)) != 50
+                or tuple(weight.shape) != (self.EXPERTS, self.K_BYTES, 2 * self.INTERMEDIATE)
+                or weight.stride() != (self.K_BYTES * 2 * self.INTERMEDIATE, 1, self.K_BYTES)
+                or weight.storage_offset() != 0 or storage.nbytes() != self.LAYER_BYTES
+                or storage.data_ptr() != pointer or not pointer or pointer % 32 or pointer in addresses
+            ):
+                raise ValueError(f"Incompatible native W13 storage at layer {index}")
+            mapping = experts._expert_map.detach().cpu()
+            if mapping.dtype not in (torch.int32, torch.int64) or not torch.equal(mapping, expected):
+                raise ValueError(f"Incompatible native expert placement at layer {index}")
+            self.owners.append((weight, pointer))
+            addresses.add(pointer)
+
+    def device_tables(self) -> dict[str, torch.Tensor]:
+        device = self.owners[0][0].device
+        return {"routed_w1": self._table(1).to(device), "routed_w3": self._table(3).to(device)}
+
+    def _table(self, projection: int) -> torch.Tensor:
+        # Up starts after one gate projection in the first physical K tile.
+        offset = self.INTERMEDIATE * 16 if projection == 3 else 0
+        tag = 0x4453504B57313300 + projection
+        rows = [[ptr + offset, tag, self.LAYER_BYTES, i] for i, (_, ptr) in enumerate(self.owners)]
+        headers = torch.zeros((self.LAYERS, self.EXPERTS, 16), dtype=torch.int64, device="cpu")
+        headers[:, 0, :4] = torch.tensor(rows, dtype=torch.int64, device="cpu")
+        return headers.view(torch.uint8).reshape(self.TABLE_SHAPE)
+
+    def verify(self) -> None:
+        """Reject model reload, storage replacement or device migration before replay."""
+        layers = self.language_model.model.layers
+        if torch.npu.current_device() != self.local_rank or len(layers) != self.LAYERS:
+            raise RuntimeError("Native W13 model or device changed")
+        for index, (owner, address) in enumerate(self.owners):
+            current = layers[index].mlp.experts.routed_experts.w13_weight
+            if (
+                current is not owner or current.data_ptr() != address or current.device.index != self.local_rank
+                or current.untyped_storage().nbytes() != self.LAYER_BYTES
+            ):
+                raise RuntimeError(f"Native W13 owner changed at layer {index}")
 
 
 def physical_byte_view(tensor: torch.Tensor, offset: int, length: int) -> torch.Tensor:

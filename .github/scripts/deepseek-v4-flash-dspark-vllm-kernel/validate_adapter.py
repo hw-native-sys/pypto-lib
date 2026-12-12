@@ -25,6 +25,7 @@ from config import NATIVE_DECODE
 from dspark_handoff import capture_prompt_tail, native_cache_rows, validate_request_shape
 from dspark_weights import (
     ResidentWeightBanks,
+    V41NativeW13,
     pack_transposed_expert_weight,
 )
 from utils import pack_nz, unpack_nz
@@ -53,10 +54,22 @@ def test_invalid_dspark_request_is_rejected_before_prefill(prompt_length, schedu
         validate_request_shape(prompt, scheduled, max_tokens)
 
 
+def _native_w13_params():
+    from pypto.ir.param_info import _ParamInfo  # noqa: PLC0415
+    from pypto.pypto_core import DataType  # noqa: PLC0415
+    from pypto.pypto_core.ir import ParamDirection  # noqa: PLC0415
+
+    return [_ParamInfo(name, ParamDirection.In, (1920, 1, 128), DataType.UINT8, "ND")
+            for name in ("routed_w1", "routed_w3")]
+
+
 @pytest.mark.parametrize(("case", "error"), [
     ("canonical", None), ("copy", "canonical artifact manifest"), ("owner", "request layout"),
     ("prompt", "request layout"), ("phase", "Expected the DSpark decode"), ("runtime", "runtime disagrees"),
-    ("legacy", "rerun prepare.py"),
+    ("legacy", "rerun prepare.py"), ("wrong_platform", "Expected DSpark platform a2a3"),
+    ("wrong_binary", "platform disagrees"), ("native", None), ("native_digest", "pinned native W13"),
+    ("native_runtime", "pinned native W13"), ("native_bank", "descriptor for routed_w3"),
+    ("native_no_platform", "Expected DSpark platform a5"), ("native_as_a3", "request layout"),
 ])
 def test_restore_uses_the_manifest_pinned_by_the_kernel_directory(tmp_path, monkeypatch, case, error):
     import dspark_kernel as artifacts  # noqa: PLC0415
@@ -77,7 +90,22 @@ def test_restore_uses_the_manifest_pinned_by_the_kernel_directory(tmp_path, monk
     selected.write_bytes(data)
     pointer = dict(manifest=str(selected.relative_to(tmp_path)), sha256=hashlib.sha256(data).hexdigest(),
                    request=asdict(NATIVE_DECODE), phase="decode", runtime="host_build_graph")
-    if case == "owner":
+    options = {}
+    if case.startswith("native"):
+        pointer["request"] = {
+            "model": "DeepseekV41ForCausalLM", "ranks": 8, "cp_size": 1, "lm_head_tp_size": 1,
+            "decode_batch": 16, "draft_tokens": 3, "engram_table_rows": [384006168, 384016682],
+            "packed_routed_weights": False,
+        }
+        if case != "native_as_a3":
+            options["native_w13_sha256"] = digest if case == "native_digest" else pointer["sha256"]
+        if case != "native_no_platform":
+            pointer["platform"] = "a5"
+        if case == "native_runtime":
+            pointer["runtime"] = "tensormap_and_ringbuffer"
+    elif case == "wrong_platform":
+        pointer["platform"] = "a5"
+    elif case == "owner":
         pointer["request"]["owner_rank"] = 1
     elif case == "prompt":
         pointer["request"]["prompt_tokens"] = 127
@@ -89,16 +117,123 @@ def test_restore_uses_the_manifest_pinned_by_the_kernel_directory(tmp_path, monk
     lookup = SimpleNamespace(handle=SimpleNamespace(directory=slot))
     monkeypatch.setattr(artifacts.ArtifactStore, "lookup", lambda *args: lookup)
     restore = Mock()
+    restore.return_value.platform = "a5" if case.startswith("native") or case == "wrong_binary" else "a2a3"
+    if case.startswith("native"):
+        params = _native_w13_params()
+        if case == "native_bank":
+            from dataclasses import replace  # noqa: PLC0415
+
+            params[1] = replace(params[1], shape=(1920, 46080, 128))
+        restore.return_value.metadata = SimpleNamespace(parameters=params, comm_context_bindings=())
     restore.return_value.runtime_name = "tensormap_and_ringbuffer" if case == "runtime" else "host_build_graph"
     monkeypatch.setattr(artifacts, "restore_artifact", restore)
     if error:
         with pytest.raises(ValueError, match=error):
-            artifacts.load_dspark_kernel(tmp_path, tmp_path / "scratch", "decode")
-        if case != "runtime":
+            artifacts.load_dspark_kernel(tmp_path, tmp_path / "scratch", "decode", **options)
+        if case not in {"runtime", "wrong_binary", "native_bank"}:
             restore.assert_not_called()
+        if case != "runtime":
+            restore.return_value.load.assert_not_called()
     else:
-        assert artifacts.load_dspark_kernel(tmp_path, tmp_path / "scratch", "decode") is restore.return_value
+        actual = artifacts.load_dspark_kernel(tmp_path, tmp_path / "scratch", "decode", **options)
+        assert actual is restore.return_value
         restore.return_value.load.assert_called_once_with()
+
+
+@pytest.fixture
+def native_w13_model(monkeypatch):
+    # Synthetic addresses exercise descriptor construction without allocating any expert payloads.
+    device = SimpleNamespace(type="npu", index=2)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 2), raising=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(get_npu_format=lambda w: w.fmt))
+    layers = []
+    placement = torch.full((384,), -1, dtype=torch.int32)
+    placement[288:336] = torch.arange(48)
+    for i in range(40):
+        address = (i + 1) << 30
+        storage = SimpleNamespace(data_ptr=lambda p=address: p, nbytes=lambda: 566231040)
+        weight = SimpleNamespace(
+            shape=(48, 2560, 4608), stride=lambda: (11796480, 1, 2560), dtype=torch.uint8, fmt=50,
+            device=device, storage_offset=lambda: 0, data_ptr=storage.data_ptr, untyped_storage=lambda s=storage: s,
+        )
+        routed = SimpleNamespace(w13_weight=weight, _expert_map=placement.clone())
+        layers.append(SimpleNamespace(mlp=SimpleNamespace(experts=SimpleNamespace(routed_experts=routed))))
+    return SimpleNamespace(model=SimpleNamespace(layers=layers))
+
+
+def test_native_w13_descriptors_cover_both_halves_and_retain_their_owners(native_w13_model):
+    resident = V41NativeW13(native_w13_model, rank=6, local_rank=2)
+    resident.verify()
+    for projection, offset in ((1, 0), (3, 2304 * 16)):
+        table = resident._table(projection)
+        assert table.shape == (1920, 1, 128) and table.dtype == torch.uint8
+        rows = table.view(torch.int64).reshape(40, 48, 16)
+        for i, layer in enumerate(rows):
+            assert layer[0, :4].tolist() == [((i + 1) << 30) + offset, 0x4453504B57313300 + projection, 566231040, i]
+            assert layer.count_nonzero() == (4 if i else 3)
+    experts = native_w13_model.model.layers[7].mlp.experts.routed_experts
+    experts.w13_weight = SimpleNamespace(**vars(experts.w13_weight))
+    with pytest.raises(RuntimeError, match="owner changed at layer 7"):
+        resident.verify()
+
+
+@pytest.mark.parametrize("case", ["stride", "format", "size", "device", "alias", "placement"])
+def test_native_w13_rejects_incompatible_experts(native_w13_model, case):
+    layers = native_w13_model.model.layers
+    experts = layers[3].mlp.experts.routed_experts
+    weight = experts.w13_weight
+    if case == "stride":
+        weight.stride = lambda: (11796480, 4608, 1)
+    elif case == "format":
+        weight.fmt = 29
+    elif case == "size":
+        weight.untyped_storage().nbytes = lambda: 566231039
+    elif case == "device":
+        weight.device = SimpleNamespace(type="npu", index=6)
+    elif case == "alias":
+        experts.w13_weight = layers[0].mlp.experts.routed_experts.w13_weight
+    elif case == "placement":
+        experts._expert_map[288] = 1
+    with pytest.raises(ValueError, match="at layer 3"):
+        V41NativeW13(native_w13_model, rank=6, local_rank=2)
+
+
+def test_native_w13_kernel_binds_immutable_tables_outside_request_inputs(monkeypatch, native_w13_model):
+    import dspark_kernel as kernel  # noqa: PLC0415
+
+    params = _native_w13_params() + [SimpleNamespace(name=name) for name in ("rank", "workspace", "context")]
+    metadata = SimpleNamespace(parameters=params, return_aliases=(), comm_context_bindings=((4, 3),))
+    artifact = SimpleNamespace(platform="a5", runtime_name="host_build_graph", metadata=metadata)
+    state = Mock()
+    state.require_config.return_value = SimpleNamespace(platform="a5", device_id=2)
+    monkeypatch.setattr(kernel, "get_process_kernel_state", lambda: state)
+    monkeypatch.setattr(kernel, "rank_local_stage", lambda *_: nullcontext())
+    monkeypatch.setattr(kernel.dist, "get_rank", lambda _: 6)
+    monkeypatch.setattr(kernel.dist, "get_world_size", lambda _: 8)
+    monkeypatch.setattr(kernel, "_communication_templates", lambda _: {"workspace": torch.empty(8)})
+    window = Mock()
+    window.as_torch_tensor.return_value = torch.ones(8)
+    monkeypatch.setattr(kernel, "acquire_gloo_shmem_window", lambda **_: window)
+    monkeypatch.setattr(torch.npu, "current_stream", Mock(), raising=False)
+    tables = {"routed_w1": torch.ones(8), "routed_w3": torch.full((8,), 3)}
+    monkeypatch.setattr(V41NativeW13, "device_tables", lambda _: tables)
+    describe = Mock()
+    monkeypatch.setattr(kernel, "describe_kernel_call", describe)
+    monkeypatch.setattr(kernel.launch, "invoke", Mock())
+    worker = kernel.DSparkRankKernel(artifact, object(), 2, language_model=native_w13_model)
+    assert worker.inputs == {"rank"}
+    assert worker.slots["workspace"].count_nonzero() == 0
+    assert tables["routed_w1"].sum() == 8 and tables["routed_w3"].sum() == 24
+    with pytest.raises(ValueError, match="unexpected"):
+        worker.submit({"rank": 6, **tables})
+    worker.submit({"rank": 6})
+    args = describe.call_args.args[2]
+    assert args[0] is tables["routed_w1"] and args[1] is tables["routed_w3"]
+    assert args[2] == 6 and args[3] is worker.slots["workspace"]
+    native_w13_model.model.layers[0].mlp.experts.routed_experts.w13_weight.data_ptr = lambda: 0
+    with pytest.raises(RuntimeError, match="owner changed at layer 0"):
+        worker.submit({"rank": 6})
+    describe.assert_called_once()
 
 
 @pytest.mark.parametrize("capture", [True, False])
