@@ -295,7 +295,11 @@ def project_two_row_reference_reduce(
         for panel in pl.range(panels):
             if panel % workers == worker:
                 column = panel * DECODE_B1_O_B_N_TILE
-                total = pl.tile.full([16, DECODE_B1_O_B_N_TILE], dtype=pl.FP32, value=0.0)
+                total = pl.set_validshape(
+                    pl.tile.full([16, DECODE_B1_O_B_N_TILE], dtype=pl.FP32, value=0.0),
+                    2,
+                    DECODE_B1_O_B_N_TILE,
+                )
                 for shard in pl.unroll(REFERENCE_TP):
                     shard_col = shard * REFERENCE_O_WIDTH
                     seed = pl.tile.create(

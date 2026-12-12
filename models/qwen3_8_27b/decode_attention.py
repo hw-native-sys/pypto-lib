@@ -162,10 +162,10 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
 
                 # The running max and sum are [Q_PAD, 1] columns seeded from a reduction,
                 # so they take the layout the reductions produce.
-                zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
+                zero_scores = pl.set_validshape(pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0), GROUP, page)
                 zero_col = pl.row_max(zero_scores)
                 m_init = pl.add(zero_col, MASK_NEG)
-                acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
+                acc_init = pl.set_validshape(pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0), GROUP, D)
 
                 for p, (m_run, l_run, acc_run) in pl.range(
                         pages, init_values=(m_init, zero_col, acc_init)):
@@ -186,7 +186,11 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
                     v_tile = v_pages[r0 : r0 + page, kd0 : kd0 + D]
                     pv = pl.matmul(probs_bf, v_tile, out_dtype=pl.FP32)
                     acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
-                    m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
+                    m_end, l_end, acc_end = pl.yield_(
+                        pl.set_validshape(m_new, GROUP, 1),
+                        pl.set_validshape(l_new, GROUP, 1),
+                        pl.set_validshape(acc_new, GROUP, D),
+                    )
 
                 ctx = pl.row_expand_mul(acc_end, pl.recip(l_end, high_precision=True))
                 o_rows[qr0 : qr0 + GROUP, 0:D] = pl.cast(
@@ -258,10 +262,10 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
                 qr0 = i * HQ + j * GROUP
                 kd0 = j * D
                 q_tile = pl.slice(q_rows, [Q_PAD, D], [qr0, 0], valid_shape=[GROUP, D])
-                zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
+                zero_scores = pl.set_validshape(pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0), GROUP, page)
                 zero_col = pl.row_max(zero_scores)
                 m_init = pl.add(zero_col, MASK_NEG)
-                acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
+                acc_init = pl.set_validshape(pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0), GROUP, D)
 
                 for pp, (m_run, l_run, acc_run) in pl.range(
                         n_pages, init_values=(m_init, zero_col, acc_init)):
@@ -282,10 +286,16 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
                     v_tile = v_pages[r0 : r0 + page, kd0 : kd0 + D]
                     pv = pl.matmul(probs_bf, v_tile, out_dtype=pl.FP32)
                     acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
-                    m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
+                    m_end, l_end, acc_end = pl.yield_(
+                        pl.set_validshape(m_new, GROUP, 1),
+                        pl.set_validshape(l_new, GROUP, 1),
+                        pl.set_validshape(acc_new, GROUP, D),
+                    )
 
                 pr0 = ((i * HKV + j) * splits + s) * Q_PAD
-                ones_ml = pl.full([Q_PAD, ML_COLS], dtype=pl.FP32, value=1.0)
+                ones_ml = pl.set_validshape(
+                    pl.full([Q_PAD, ML_COLS], dtype=pl.FP32, value=1.0), GROUP, ML_COLS
+                )
                 acc_part[pr0 : pr0 + Q_PAD, 0:D] = acc_end
                 m_part[pr0 : pr0 + Q_PAD, 0:ML_COLS] = pl.row_expand_mul(ones_ml, m_end)
                 l_part[pr0 : pr0 + Q_PAD, 0:ML_COLS] = pl.row_expand_mul(ones_ml, l_end)
@@ -304,24 +314,32 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
                 i = task // HKV
                 j = task % HKV
                 base = (i * HKV + j) * splits * Q_PAD
-                zero_scores = pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0)
+                zero_scores = pl.set_validshape(pl.full([Q_PAD, page], dtype=pl.FP32, value=0.0), GROUP, page)
                 zero_col = pl.row_max(zero_scores)
                 m_init = pl.add(zero_col, MASK_NEG)
-                acc_init = pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0)
+                acc_init = pl.set_validshape(pl.full([Q_PAD, D], dtype=pl.FP32, value=0.0), GROUP, D)
                 for sp, (m_run, l_run, acc_run) in pl.range(
                         splits, init_values=(m_init, zero_col, acc_init)):
                     sr0 = base + sp * Q_PAD
                     # Every column holds the same value, so the maximum is that value.
-                    m_s = pl.row_max(pl.slice(m_part, [Q_PAD, ML_COLS], [sr0, 0]))
-                    l_s = pl.row_max(pl.slice(l_part, [Q_PAD, ML_COLS], [sr0, 0]))
-                    acc_s = pl.slice(acc_part, [Q_PAD, D], [sr0, 0])
+                    m_s = pl.row_max(
+                        pl.slice(m_part, [Q_PAD, ML_COLS], [sr0, 0], valid_shape=[GROUP, ML_COLS])
+                    )
+                    l_s = pl.row_max(
+                        pl.slice(l_part, [Q_PAD, ML_COLS], [sr0, 0], valid_shape=[GROUP, ML_COLS])
+                    )
+                    acc_s = pl.slice(acc_part, [Q_PAD, D], [sr0, 0], valid_shape=[GROUP, D])
                     m_new = pl.maximum(m_run, m_s)
                     alpha = pl.exp(pl.sub(m_run, m_new))
                     beta = pl.exp(pl.sub(m_s, m_new))
                     l_new = pl.add(pl.mul(l_run, alpha), pl.mul(l_s, beta))
                     acc_new = pl.add(pl.row_expand_mul(acc_run, alpha),
                                      pl.row_expand_mul(acc_s, beta))
-                    m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
+                    m_end, l_end, acc_end = pl.yield_(
+                        pl.set_validshape(m_new, GROUP, 1),
+                        pl.set_validshape(l_new, GROUP, 1),
+                        pl.set_validshape(acc_new, GROUP, D),
+                    )
 
                 qr0 = i * HQ + j * GROUP
                 ctx = pl.row_expand_mul(acc_end, pl.recip(l_end, high_precision=True))
