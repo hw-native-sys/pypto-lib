@@ -28,9 +28,9 @@ from decode_metadata import (
     STATE_TOKEN_WIDTH, STATE_VALID,
 )
 from rmsnorm import rms_norm
-from mega_moe import FP4_PANEL_ROWS, megamoe, use_packed_decode_weights, workspace_layout
-from expert_routed import (
-    MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+from mega_moe import (
+    FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    megamoe, use_packed_decode_weights, workspace_layout,
 )
 from input_pack import pack_x_hc
 from decode_moe import (

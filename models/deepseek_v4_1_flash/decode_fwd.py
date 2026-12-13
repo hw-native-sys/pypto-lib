@@ -68,10 +68,12 @@ from engram import (
     ENGRAM_K, ENGRAM_LOOKUPS_DYN, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
     build_random_engram_ids, zero_engram_window_sources,
 )
-from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
-from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout
+from mega_moe import (
+    FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout,
+)
 from decode_moe import (
-    BALANCED_ROUTING, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
+    BALANCED_ROUTING, EP_SIZE, N_LOCAL_EXPERTS,
     REQUESTED_LOGICAL_EXPERTS, initialize_balanced_routes, resolve_logical_experts,
     route_decode_megamoe, route_decode_megamoe_eplb,
 )
