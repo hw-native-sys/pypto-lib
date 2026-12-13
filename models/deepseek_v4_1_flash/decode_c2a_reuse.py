@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
-"""C2A reuse decode attention with HC."""
+"""Decode attention for C2A and C1A layers that reuse compressed indices."""
 
 
 from quant import decode_window_cache_compare
@@ -21,11 +21,11 @@ from config import (
     COMPRESSED_CACHE_BYTES,
 )
 from hc import (
-    build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
+    build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mhc_project,
 )
 from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, NATIVE_WEIGHT_BYTES,
-    decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
+    decode_qkv_fixture_names, prepare_decode_qkv_specs,
 )
 from flashmla import decode_mla
 from o_proj import mx_o_projection
@@ -37,20 +37,31 @@ LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
 D = M.hidden_size
 HEAD_DIM = M.head_dim
 ROPE_DIM = M.qk_rope_head_dim
-Q_LORA = M.q_lora_rank
 O_LORA = M.o_lora_rank
 O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 HC_MULT = M.hc_mult
 HC_DIM = M.hc_dim
 MIX_HC = M.mix_hc
 INDEX_TOPK = M.index_topk
-MX_GROUP = M.weight_block_size[0]
-
 
 
 @pl.jit.inline(auto_scope=False)
-def decode_c2a_reuse(
-    payload: pl.Tensor[[T_DYN, D], pl.FP8E4M3FN],
+def decode_reuse_attention(
+    previous: pl.Tensor,
+    residual: pl.Tensor,
+    pre_mix: pl.Tensor,
+    prev_post_mix: pl.Tensor,
+    prev_residual_mix: pl.Tensor,
+    hc_attn_fn: pl.Tensor,
+    hc_attn_scale: pl.Tensor,
+    hc_attn_base: pl.Tensor,
+    attn_norm_weight: pl.Tensor,
+    next_residual: pl.Tensor,
+    next_pre_mix: pl.Tensor,
+    next_post_mix: pl.Tensor,
+    next_residual_mix: pl.Tensor,
+    normalized: pl.Tensor,
+    payload: pl.Tensor,
     scales: pl.Tensor,
     wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
@@ -65,20 +76,23 @@ def decode_c2a_reuse(
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
+    output: pl.Tensor[[T_DYN, D], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    """Run native QKV, sparse attention and O projection."""
-    tokens = pl.tensor.dim(payload, 0)
-    query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    qkv_proj(
-        payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, query,
-    )
+    """Update the window and write the next HC state and attention output.
 
+    The projected query and the normalized, payload and scale buffers are scratch.
+    """
+    mhc_project(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales,
+        wqkv, kv_norm_weight, qkv_rope_table, qkv_positions, window_slots, window_cache, query,
+    )
     attn_payload, attn_scales = decode_mla(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
@@ -86,7 +100,7 @@ def decode_c2a_reuse(
     mx_o_projection(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
-    return output
+    return attn_payload, attn_scales
 
 
 @pl.jit
@@ -133,16 +147,15 @@ def l2_decode_c2a_reuse(
     payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
     mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
     scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
-    mega_mhc(
+    query = pl.create_tensor([mhc_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    decode_reuse_attention(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-        normalized, payload, scales,
-    )
-    decode_c2a_reuse(
-        payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos,
-        rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
-        compressed_cache, compressed_indices, output, num_tokens,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales,
+        wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+        rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices,
+        window_cache, compressed_cache, compressed_indices,
+        query, output, num_tokens,
     )
 
 

@@ -8,6 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Shared Host utilities, metadata lowering, and validation helpers."""
 
+import errno
+import hashlib
+import os
+from contextlib import suppress
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
 import torch
 
 import config as C
@@ -15,6 +22,41 @@ from config import BLOCK_SIZE, FLASH as M
 
 
 DECODE_FIXTURE_PREFIX = 8192
+
+
+def materialize_kernel_source(text: str, *dependencies: Path) -> Path:
+    """Cache an extern entry by its compile-time defines and included kernel sources."""
+    digest = hashlib.sha256(text.encode())
+    for path in dependencies:
+        digest.update(path.name.encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    key = digest.hexdigest()
+
+    def publish(directory: Path) -> Path:
+        source = directory / "entry.cpp"
+        if source.is_file():
+            return source
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+                temporary.write(text)
+            temporary_path.replace(source)
+        finally:
+            if temporary_path is not None:
+                with suppress(OSError):
+                    temporary_path.unlink(missing_ok=True)
+        return source
+
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").resolve()
+    try:
+        return publish(cache / "pypto-lib" / "native_sources" / key)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        build_root = Path(os.environ.get("PYPTO_PROG_BUILD_DIR") or "build_output").resolve()
+        return publish(build_root / "native_sources" / key)
 
 
 def forward_replay_weight_shapes(runtime_dir):
@@ -39,7 +81,6 @@ def parse_prefill_groups(value):
 def prefill_index_validation_cases(args, ratio, *, reindex=False):
     """Exercise score-dependent TopK in the default prefill index validations."""
     import copy
-    import os
     import sys
 
     # CI supplies only the platform and device. A requested workload, capture,

@@ -112,7 +112,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts
 
 
 from config import FLASH as M, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
-from gate import mega_gate
+from gate import GATE_NATIVE_SUPPORTED, mega_gate, mega_gate_eplb
 from mega_moe import (
     FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
     forward_routed_weight_spec,
@@ -293,17 +293,32 @@ def route_decode_megamoe_eplb(
     """Route over logical experts and map selected IDs to physical EP slots via EPLB."""
     indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
     weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
-    mega_gate(
-        x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
-        n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
-    )
-    mapped_indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
-    dispatch_indices = eplb_map_routes(
-        indices, eplb_l2p, eplb_rc, mapped_indices,
-        num_tokens, rank, layer_id,
-        n_logical, EP_SIZE, local_experts, topk, bank_layers,
-        balanced=BALANCED_ROUTING,
-    )
+    # Bound the resident score tile and both replica tables. Larger
+    # shapes and balanced fixtures use the general router and map.
+    if (
+        GATE_NATIVE_SUPPORTED and not BALANCED_ROUTING and MOE_TOKENS <= 512 and n_logical <= 384
+        and topk <= 16 and EPLB_MAX_REPLICAS <= 8
+    ):
+        bias = pl.reshape(correction_bias, [pl.tensor.dim(correction_bias, 0) // n_logical, n_logical])
+        table_start = pl.cast((layer_id % bank_layers) * n_logical, pl.INT32)
+        replica_seed = pl.cast(rank * 7 + layer_id * 11, pl.INT32)
+        mega_gate_eplb(
+            x_norm, gate_weight, bias, eplb_l2p, eplb_rc, indices, weights,
+            num_tokens, table_start, replica_seed, n_logical, MOE_TOKENS,
+        )
+        dispatch_indices = indices
+    else:
+        mega_gate(
+            x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
+            n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
+        )
+        mapped_indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
+        dispatch_indices = eplb_map_routes(
+            indices, eplb_l2p, eplb_rc, mapped_indices,
+            num_tokens, rank, layer_id,
+            n_logical, EP_SIZE, local_experts, topk, bank_layers,
+            balanced=BALANCED_ROUTING,
+        )
     return dispatch_indices, weights
 
 

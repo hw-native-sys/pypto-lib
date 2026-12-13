@@ -894,15 +894,14 @@ def dspark_query(
             layer_padded_slots = padded_slots[layer]
             layer_padded_indices = padded_indices[layer]
             layer_window_cache = window_cache[layer]
-            with pl.graph("draft_attention"):
-                dspark_attn(
-                    payload, scales, layer_wqkv,
-                    layer_kv_norm_weight, layer_attn_sink,
-                    layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[weight_layer],
-                    rope_cos, rope_sin, draft_rope_table, qkv_positions, layer_padded_slots,
-                    layer_padded_indices, layer_window_cache,
-                    attention_output, query_tokens,
-                )
+            dspark_attn(
+                payload, scales, layer_wqkv,
+                layer_kv_norm_weight, layer_attn_sink,
+                layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[weight_layer],
+                rope_cos, rope_sin, draft_rope_table, qkv_positions, layer_padded_slots,
+                layer_padded_indices, layer_window_cache,
+                attention_output, query_tokens,
+            )
             next_pre = moe_pre
             if layer == DSPARK_DRAFT_LAYERS - 1:
                 next_pre = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT, 1])
@@ -921,24 +920,23 @@ def dspark_query(
         layer_shared_w1 = shared_w1[weight_layer]
         layer_shared_w2 = shared_w2[weight_layer]
         layer_shared_w3 = shared_w3[weight_layer]
-        with pl.graph("draft_megamoe"):
-            if use_eplb:
-                moe_indices, moe_weights = route_decode_megamoe_eplb(
-                    ffn_input, layer_gate_weight, layer_correction_bias, query_tokens,
-                    draft_eplb_l2p, draft_eplb_rc, rank, layer,
-                    N_LOCAL_EXPERTS, TOPK, N_EXPERTS, DRAFT_WEIGHT_BANK_SIZE,
-                )
-            else:
-                moe_indices, moe_weights = route_decode_megamoe(
-                    ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
-                    N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
-                )
-            megamoe(
-                moe_indices, ffn_input, moe_weights, moe_output,
-                layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
-                layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
-                moe_workspace, query_tokens, prepared_input=True,
+        if use_eplb:
+            moe_indices, moe_weights = route_decode_megamoe_eplb(
+                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens,
+                draft_eplb_l2p, draft_eplb_rc, rank, layer,
+                N_LOCAL_EXPERTS, TOPK, N_EXPERTS, DRAFT_WEIGHT_BANK_SIZE,
             )
+        else:
+            moe_indices, moe_weights = route_decode_megamoe(
+                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
+                N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+            )
+        megamoe(
+            moe_indices, ffn_input, moe_weights, moe_output,
+            layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
+            layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
+            moe_workspace, query_tokens, prepared_input=True,
+        )
     if query_tokens > 0:
         hc_post(
             pl.slice(moe_output, [query_tokens, D], [0, 0]),
@@ -986,79 +984,30 @@ def dspark_context_kv_proj(
             a_scales = pl.tensor.view(a_window, [m_tile, scale_width], layout=pl.MX_A_ZZ)
             b_window = pl.tensor.view(b_bytes, [n_tile * scale_width], offsets=[weight_col * scale_width])
             b_scales = pl.tensor.view(b_window, [scale_width, n_tile], layout=pl.MX_B_NN)
-            # Prefetch four K payload panels per cycle and reuse the scale tiles across cycles.
-            acc = pl.tile.create([m_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            full_sa = pl.load(a_scales, [0, 0], [m_tile, D // 32], target_memory=pl.Mem.Mat)
-            full_sb = pl.load(b_scales, [0, 0], [D // 32, n_tile], target_memory=pl.Mem.Mat)
-            for slot in pl.unroll(2):
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            for cycle in pl.range(D // (4 * k_tile)):
-                # Keep four payload panels per operand in contiguous L1 slots.
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * k_tile)
-                a0: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[0], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-                b0: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[0], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * k_tile) + k_tile
-                a1: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[1], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-                b1: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[1], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * k_tile) + 2 * k_tile
-                a2: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[2], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-                b2: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[2], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * k_tile) + 3 * k_tile
-                a3: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[3], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-                b3: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[3], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3, core_type=pl.KernelType.AIC)
-                for bank in pl.unroll(4):
-                    a, b = a0, b0
-                    if bank == 1:
-                        a, b = a1, b1
-                    elif bank == 2:
-                        a, b = a2, b2
-                    elif bank == 3:
-                        a, b = a3, b3
-                    slot = bank % 2
-                    k_group = (cycle * 4 + bank) * groups
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-                    left: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_left", slots=2)[slot], pl.Mem.Left] = pl.tile.extract(a, 0, 0, [m_tile, k_tile], target_memory=pl.Mem.Left)
-                    # A5 derives the MX scale address from the payload address divided by 16.
-                    left_scale: pl.Tile[[m_tile, k_tile // 32], pl.FP8E8M0, pl.MemRef("kv_decode_left_scale", slots=3)[2 * slot], pl.Mem.LeftScale] = pl.tile.extract(full_sa, 0, k_group, [m_tile, k_tile // 32], target_memory=pl.Mem.LeftScale)
-                    right: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_right", slots=2)[slot], pl.Mem.Right] = pl.tile.extract(b, 0, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
-                    right_scale: pl.Tile[[k_tile // 32, n_tile], pl.FP8E8M0, pl.MemRef("kv_decode_right_scale", slots=3)[2 * slot], pl.Mem.RightScale] = pl.tile.extract(full_sb, k_group, 0, [k_tile // 32, n_tile], target_memory=pl.Mem.RightScale)
-                    if cycle + 1 < D // (4 * k_tile):
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
-                    if bank == 0 and cycle == 0:
-                        acc = pl.matmul_mx(left, left_scale, right, right_scale)
-                    else:
-                        acc = pl.matmul_mx_acc(acc, left, left_scale, right, right_scale)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            for slot in pl.unroll(2):
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            # Up to 64 full FP8 rows fit in L1 alongside the pipelined
+            # weight panels. Larger tiles stream both operands.
+            if m_tile <= 64:
+                full_a = pl.load(payload, [row, 0], [m_tile, D], target_memory=pl.Mem.Mat)
+                a0 = full_a[:, :k_tile]
+            else:
+                a0 = pl.load(payload, [row, 0], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+            sa0 = pl.load(a_scales, [0, 0], [m_tile, groups])
+            b0 = pl.load(nz_weight, [0, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+            sb0 = pl.load(b_scales, [0, 0], [groups, n_tile])
+            acc = pl.matmul_mx(a0, sa0, b0, sb0)
+            for k in pl.pipeline(k_tile, D, k_tile, stage=2):
+                if m_tile <= 64:
+                    a = pl.tile.slice(full_a, [m_tile, k_tile], [0, k])
+                else:
+                    a = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+                sa = pl.load(a_scales, [0, k // 32], [m_tile, groups])
+                b = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+                sb = pl.load(b_scales, [k // 32, 0], [groups, n_tile])
+                acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
             valid = pl.set_validshape(acc, valid_rows, n_tile)
             layer_row = col // HEAD_DIM * tokens + row
             layer_col = col % HEAD_DIM
             kv_projection = pl.store(valid, [layer_row, layer_col], kv_projection)
-            # Finish this tile before loading the next tile into the same L1 banks.
-            if task + pl.tile.get_block_num() < tasks:
-                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-        # Wait for the final output store before this worker returns.
-        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
     return kv_projection
 
 
@@ -1203,8 +1152,13 @@ def dspark_context_kv_layers(
     merged_wkv = pl.reshape(wkv, [D, weight_bank_size * HEAD_DIM])
     merged_scale = pl.reshape(wkv_scale, [D // MX_GROUP, weight_bank_size * HEAD_DIM])
     projected = pl.create_tensor([DSPARK_DRAFT_LAYERS * tokens, HEAD_DIM], dtype=pl.BF16)
-    projected = dspark_context_kv_proj(payload, scales, merged_wkv, merged_scale, projected, tokens,
-                                      m_tile=m_tile, n_tile=n_tile, k_tile=256, weight_width=weight_bank_size * HEAD_DIM)
+    # Reserve two panels in each 64 KiB L0 operand buffer.
+    projected = dspark_context_kv_proj(
+        payload, scales, merged_wkv, merged_scale, projected, tokens,
+        m_tile=m_tile, n_tile=n_tile,
+        k_tile=512 if m_tile <= 64 and n_tile <= 64 else 256,
+        weight_width=weight_bank_size * HEAD_DIM,
+    )
     tiles = (tokens + publish_row_tile - 1) // publish_row_tile
     available_vectors = 2 * pl.system.available_cluster_count()
     workers = pl.max(1, pl.min(tiles, available_vectors))
