@@ -36,7 +36,6 @@ from prefill_cp_allgather import prefill_cp_input_allgather
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
-PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
 
 D = M.hidden_size
 HEAD_DIM = M.head_dim
@@ -687,7 +686,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups
+    from utils import parse_prefill_groups, prefill_batch_layout
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C1A reuse")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -717,6 +716,14 @@ if __name__ == "__main__":
         if len(args.dp_tokens) != args.dp or any(n < 0 or n > args.tokens for n in args.dp_tokens):
             parser.error("dp-tokens must contain one count per DP group, each in [0, tokens]")
     torch.set_num_threads(8)
+    # The 8K prefill with two 124K prefixes exceeds the original 1 GiB heap.
+    # Reserve space for BF16 queries, equally sized attention scratch and
+    # the expanded KV prefixes on the busiest rank. Round up to a power of two.
+    _, starts = prefill_batch_layout(args)
+    cached_rows = max(map(sum, starts))
+    workspace_bytes = (2 * LOCAL_H * args.tokens + cached_rows) * HEAD_DIM * 2
+    heap_bytes = max(1024**3, 1 << (workspace_bytes - 1).bit_length())
+
     entry = l3_prefill_c1a_reuse if CP_SIZE == 1 else l3_prefill_c1a_reuse_cp
     result = run(
         a5_default_runtime="host_build_graph",
@@ -732,7 +739,7 @@ if __name__ == "__main__":
             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
             enable_chip_swimlane=args.enable_chip_swimlane,
             enable_dep_gen=args.enable_dep_gen,
-            ring_heap=PREFILL_ATTN_RING_HEAP,
+            ring_heap=(heap_bytes,) * 4,
         ),
         compare_fn={
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
