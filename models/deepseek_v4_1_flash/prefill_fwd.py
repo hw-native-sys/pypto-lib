@@ -50,7 +50,7 @@ if C.EP_SIZE % C.LM_HEAD_TP_SIZE:
     _shape_parser.error("EP must be divisible by LM head TP")
 if not 16 <= CAPACITY <= _MAX_CHUNK_TOKENS or CAPACITY % 16:
     _shape_parser.error(f"--capacity must be between 16 and {_MAX_CHUNK_TOKENS} and a multiple of 16")
-default_moe_tokens = LOCAL_CAPACITY if C.EP_SIZE == 8 else 1024
+default_moe_tokens = min(LOCAL_CAPACITY, 4096) if C.EP_SIZE == 8 else 1024
 moe_tokens = default_moe_tokens if _shape_options.moe_tokens is None else _shape_options.moe_tokens
 C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, moe_tokens))
 
