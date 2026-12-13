@@ -158,6 +158,7 @@ def main():
         enable_prefix_caching=False,
         enable_chunked_prefill=False,
         async_scheduling=args.async_scheduling,
+        scheduler_cls="qwen_scheduler.QwenAsyncScheduler" if args.async_scheduling else "qwen_scheduler.QwenScheduler",
         block_size=128,
         num_gpu_blocks_override=SMOKE_CACHE_PAGES,
         worker_cls="qwen_kernel_worker.CaptureWorker" if capture else "qwen_kernel_worker.KernelWorker",

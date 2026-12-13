@@ -25,6 +25,54 @@ from qwen_model import HEADS, HIDDEN, LAYERS, MAX_SEQ_LEN, validate_config
 BATCH = 16
 
 
+class PrivatePageValidation(TestCase):
+    def _pool(self, count, caching=False):
+        from qwen_scheduler import use_private_pages
+        from vllm.v1.core.block_pool import BlockPool
+
+        pool = BlockPool(count, caching, 128)
+        original = pool.free_block_queue
+        use_private_pages(pool)
+        if caching:
+            self.assertIs(pool.free_block_queue, original)
+        return pool
+
+    def test_repeated_prefill_and_decode(self):
+        pool = self._pool(512)
+        for _ in range(7):
+            groups = [pool.get_new_blocks(27) for _ in range(BATCH)]
+            for i, group in enumerate(groups):
+                self.assertEqual([b.block_id for b in group], list(range(1 + i * 27, 28 + i * 27)))
+                group.extend(pool.get_new_blocks(1))
+                self.assertEqual(group[-1].block_id, 433 + i)
+            for group in reversed(groups):
+                pool.free_blocks(reversed(group))
+            self.assertEqual(pool.get_num_free_blocks(), 511)
+
+    def test_partial_release_and_reallocation(self):
+        pool = self._pool(9)
+        first = pool.get_new_blocks(3)
+        live = pool.get_new_blocks(2)
+        pool.touch(first[:1])
+        pool.free_blocks(reversed(first))
+        self.assertEqual(pool.get_new_blocks(0), [])
+        reused = pool.get_new_blocks(3)
+        self.assertEqual([b.block_id for b in reused], [2, 3, 6])
+        self.assertEqual([b.ref_cnt for b in live], [1, 1])
+        self.assertEqual(first[0].ref_cnt, 1)
+        pool.free_blocks(first[:1])
+        pool.free_blocks(reversed(reused))
+        self.assertEqual([b.block_id for b in pool.get_new_blocks(6)], [1, 2, 3, 6, 7, 8])
+        self.assertEqual(pool.get_num_free_blocks(), 0)
+
+    def test_prefix_cache_keeps_eviction_priority(self):
+        pool = self._pool(5, caching=True)
+        blocks = pool.get_new_blocks(3)
+        pool.free_blocks(reversed(blocks))
+        pool.touch(blocks[1:2])
+        self.assertEqual([b.block_id for b in pool.get_new_blocks(3)], [4, 3, 1])
+
+
 class AdapterValidation(TestCase):
     def test_smoke_helpers_import_without_device_frameworks(self):
         result = subprocess.run(

@@ -46,6 +46,15 @@ Omit both flags, or set both to `False`, for synchronous scheduling.
 The adapter retains the framework's device-token handoff, final sampler,
 stream ordering, result readiness and shutdown handling.
 
+## Private KV pages
+
+For direct `LLM` calls, use `scheduler_cls="qwen_scheduler.QwenScheduler"`
+for sync or `scheduler_cls="qwen_scheduler.QwenAsyncScheduler"` for async,
+as in `smoke.py`. The scheduler allocates the lowest free page IDs after
+request releases, including partial releases. It never moves live KV data.
+The policy leaves vLLM's prefix-cache eviction queue unchanged and does
+not add prefix-cache support to the adapter.
+
 ## Scope and lifecycle
 
 The async path is experimental and limited to Qwen3-14B BF16 on a single A3,
