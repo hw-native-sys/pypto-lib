@@ -3800,6 +3800,7 @@ __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTo
         buffer_ptr, data<bfloat16_t>(args, 1), output, active, 2 * core + lane, topology.vectors());
     v41_official_input::publication_fence<workspace>(buffer_ptr, sym.rank_idx, core, lane, topology);
 #else
+#if !defined(MOE_SKIP_OUTPUT_TAIL_ZERO)
     if (active < workspace.config.num_max_tokens_per_rank) {
         v41_official_input::zero_output_tail<workspace>(output, active, 2 * core + lane, topology.vectors());
 #ifdef __DAV_VEC__
@@ -3807,6 +3808,7 @@ __aicore__ inline void run(__gm__ int64_t* args, deep_gemm::CoreTopology<kFullTo
         dsb(DSB_DDR);
 #endif
     }
+#endif
 #endif
     const auto weights = deep_gemm::mega_moe::layout::make_original_weights(
         data<uint8_t>(args, kFirstWeightArg), data<uint8_t>(args, kFirstWeightArg + 1),

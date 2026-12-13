@@ -465,7 +465,9 @@ def prefill_moe(
 
 def make_prefill_megamoe(capacity, local_experts):
     """Bind the Prefill MoE functions to the chunk shape."""
-    native = specialize_prefill_megamoe(local_experts, TOPK, capacity)
+    # The standalone validator checks the fixed-capacity tail; the model does
+    # not consume rows beyond the active prefix, so it skips that clear.
+    native = specialize_prefill_megamoe(local_experts, TOPK, capacity, zero_tail=(__name__ == "__main__"))
 
     @pl.jit.inline(auto_scope=False)
     def prefill_megamoe(

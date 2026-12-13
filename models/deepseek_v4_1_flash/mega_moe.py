@@ -254,6 +254,7 @@ def workspace_bytes(ep, local_experts, tokens, topk, hidden, intermediate):
 
 def _megamoe_external_kernel(
     local_experts, topk, packed_routed_weights=False, *, entry="megamoe", input_rows=0,
+    zero_tail=True,
 ):
     """Prepare a content-addressed, shape-specialized native entry."""
     if packed_routed_weights and MOE_TOKENS > 80 and not 128 <= MOE_TOKENS <= 384:
@@ -270,6 +271,9 @@ def _megamoe_external_kernel(
         )
         values["MOE_INPUT_PAYLOAD_OFFSET"] = payload_offset
         values["MOE_INPUT_SCALE_OFFSET"] = scale_offset
+        if not zero_tail:
+            # The model never consumes output rows beyond the active prefix.
+            values["MOE_SKIP_OUTPUT_TAIL_ZERO"] = 1
     text = "".join(f"#define {name} {value}\n" for name, value in values.items())
     text += '#include "megamoe.cpp"\n'
     digest = hashlib.sha256(text.encode())
@@ -298,9 +302,10 @@ def _megamoe_external_kernel(
 
 
 @lru_cache(maxsize=None)
-def specialize_prefill_megamoe(local_experts, topk, input_rows):
+def specialize_prefill_megamoe(local_experts, topk, input_rows, zero_tail=True):
     """Bind the native Prefill kernel that reads a slab of the chunk's input."""
-    @_megamoe_external_kernel(local_experts, topk, entry="prefill", input_rows=input_rows)
+    @_megamoe_external_kernel(local_experts, topk, entry="prefill", input_rows=input_rows,
+                              zero_tail=zero_tail)
     def _prefill_megamoe(
         indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
         w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
