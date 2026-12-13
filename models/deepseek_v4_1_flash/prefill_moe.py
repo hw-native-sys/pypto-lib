@@ -942,7 +942,7 @@ def make_prefill_megamoe(capacity, local_experts, *, reference=False):
     ):
         indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
         weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
-        route_tokens(
+        mega_gate(
             normalized, gate_weight, correction_bias, num_tokens, indices, weights,
             n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
         )
