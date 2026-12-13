@@ -25,22 +25,23 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse
+from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
 from .config import (
     FLASH as M,
 )
 from .config import (
+    COMPRESSED_CACHE_BYTES,
     LOCAL_H,
     LOCAL_O_GROUPS,
     LOCAL_O_WIDTH,
     T_PAD,
     TP_SIZE,
-    T,
+    WINDOW_CACHE_BYTES,
 )
 from .gemm import golden_mxfp8_linear_grouped_sum, mx_projection_tile
 from .qkv_proj_rope import golden_rope_interleave
 from .quant import unpack_fp8_nz, unstack_mx_b_banks
-from .sparse_attention import SPARSE_COMPACT_STAT_OFFSET
+from .sparse_attention import SPARSE_COMPACT_STAT_OFFSET, WINDOW_KEYS, gather_sparse_attention_partials
 
 # model config
 D = M.hidden_size
@@ -49,9 +50,10 @@ ROPE_DIM = M.qk_rope_head_dim
 O_LORA = M.o_lora_rank
 O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 HC_MULT = M.hc_mult
+INDEX_TOPK = M.index_topk
 
 
-O_OUT_TILE = 256
+O_OUT_TILE = 160
 O_QUANT_HEADS_PER_GROUP = 8
 O_QUANT_LANES = 64                      # FP32 lanes in one 256-byte vector register
 O_QUANT_SCALE_GROUPS = HEAD_DIM // 32
@@ -295,24 +297,31 @@ def _merge_split_partials_strip(
     window = pl.tile.full([T_PAD, MERGE_STRIP_COLS], dtype=pl.BF16, value=0.0)
     values = pl.tile.reshape(window, [T_PAD * MERGE_STRIP_COLS])
     sink_tile = pl.load(attn_sink, [0], [LOCAL_H], target_memory=pl.Mem.Vec)
-    for t in pl.range(num_tokens):
-        slot_base = t * split_parts
-        maxima = pl.load(partials, [slot_base, SPARSE_COMPACT_STAT_OFFSET], [split_parts, 64], target_memory=pl.Mem.Vec)
-        sums = pl.load(partials, [slot_base, SPARSE_COMPACT_STAT_OFFSET + 64], [split_parts, 64], target_memory=pl.Mem.Vec)
-        numerators = pl.load(partials, [slot_base, head * HEAD_DIM + col0], [split_parts, MERGE_STRIP_COLS], target_memory=pl.Mem.Vec)
-        m_flat = pl.tile.reshape(maxima, [split_parts * 64])
-        l_flat = pl.tile.reshape(sums, [split_parts * 64])
-        o_flat = pl.tile.reshape(numerators, [split_parts * MERGE_STRIP_COLS])
-        with pl.reg_scope():
-            full = pl.reg.full_mask(lanes=64)
-            active = pl.reg.active_mask(split_parts, lanes=64)
-            lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-            offsets = pl.reg.shift_lefts(lane, 6, full)
-            m = pl.reg.gather(m_flat, offsets, active, base_offset=head)
-            l = pl.reg.gather(l_flat, offsets, active, base_offset=head)
-            first = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
-            sink = pl.reg.gather(sink_tile, first, full, base_offset=head)
-            zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+    # Stage the valid token partitions together. Read only the eight heads sharing an aligned FP32 row.
+    valid_parts = pl.cast(num_tokens, pl.INDEX) * split_parts
+    first_head = head // 8 * 8
+    maxima = pl.load(partials, [0, SPARSE_COMPACT_STAT_OFFSET + first_head], [T_PAD * split_parts, 8],
+                     valid_shape=[valid_parts, 8], target_memory=pl.Mem.Vec)
+    sums = pl.load(partials, [0, SPARSE_COMPACT_STAT_OFFSET + 64 + first_head], [T_PAD * split_parts, 8],
+                   valid_shape=[valid_parts, 8], target_memory=pl.Mem.Vec)
+    m_flat = pl.reshape(pl.set_validshape(maxima, T_PAD * split_parts, 8), [T_PAD * split_parts * 8])
+    l_flat = pl.reshape(pl.set_validshape(sums, T_PAD * split_parts, 8), [T_PAD * split_parts * 8])
+    numerators = pl.load(partials, [0, head * HEAD_DIM + col0], [T_PAD * split_parts, MERGE_STRIP_COLS],
+                         valid_shape=[valid_parts, MERGE_STRIP_COLS], target_memory=pl.Mem.Vec)
+    numerators = pl.set_validshape(numerators, T_PAD * split_parts, MERGE_STRIP_COLS)
+    o_flat = pl.reshape(numerators, [T_PAD * split_parts * MERGE_STRIP_COLS])
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        active = pl.reg.active_mask(split_parts, lanes=64)
+        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        offsets = pl.reg.shift_lefts(lane, 3, full)
+        first = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+        sink = pl.reg.gather(sink_tile, first, full, base_offset=head)
+        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        for t in pl.hardware_loop(pl.cast(num_tokens, pl.INDEX)):
+            slot = t * split_parts
+            m = pl.reg.gather(m_flat, offsets, active, base_offset=slot * 8 + head % 8)
+            l = pl.reg.gather(l_flat, offsets, active, base_offset=slot * 8 + head % 8)
             nonempty = pl.reg.compares(l, 0.0, active, predicate="gt")
             m_eff = pl.reg.select(nonempty, m, sink)
             peak = pl.reg.reduce_max(m_eff, active)
@@ -333,7 +342,7 @@ def _merge_split_partials_strip(
                 for part in pl.unroll(split_parts):
                     index = pl.reg.broadcast(pl.cast(part, pl.UINT32), lanes=64, dtype=pl.UINT32)
                     weight = pl.reg.gather_lanes(weights, index)
-                    numerator = pl.reg.load(o_flat, part * MERGE_STRIP_COLS + chunk * 64, lanes=64)
+                    numerator = pl.reg.load(o_flat, (slot + part) * MERGE_STRIP_COLS + chunk * 64, lanes=64)
                     contribution = pl.reg.mul(numerator, weight, full)
                     acc = pl.reg.add(acc, contribution, full)
                 rounded = pl.reg.convert(acc, dtype=pl.BF16, rounding="R", saturate=False)
@@ -418,15 +427,14 @@ def _project_hc_post(
     quant = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     scales_b = pl.create_tensor([1, T_PAD * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
     wa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wo_a[:, :]
-    workers = pl.min(32, LOCAL_O_WIDTH // 64)
+    workers = pl.min(pl.system.available_cluster_count(), LOCAL_O_WIDTH // 64)
     for worker in pl.spmd(workers, name_hint="proj_o_a_quant", allow_early_resolve=True):
-        for base in pl.range(0, LOCAL_O_WIDTH // 64, workers):
-            tile = base + worker
+        for tile in pl.range(worker, LOCAL_O_WIDTH // 64, pl.tile.get_block_num()):
             group = tile // (O_LORA // 64)
             col = tile % (O_LORA // 64) * 64
             acc = mx_projection_tile(
                 payload, scales, wa, wo_a_scale, group * T_PAD, group, col,
-                O_GROUP_IN, 256, 64, banks=LOCAL_O_GROUPS, batched_nz=False, scale_slot=0,
+                O_GROUP_IN, 512, 64, banks=LOCAL_O_GROUPS, batched_nz=False, scale_slot=0,
             )
             latent_vec = pl.tile.move(
                 acc, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box,
@@ -438,10 +446,15 @@ def _project_hc_post(
 
     partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
-    for block in pl.spmd(D // O_OUT_TILE, name_hint="proj_o_b", allow_early_resolve=True):
-        col = block * O_OUT_TILE
-        partial_tile = mx_projection_tile(quant, scales_b, wb, wo_b_scale, 0, 0, col, LOCAL_O_WIDTH, 256, O_OUT_TILE, banks=1, batched_nz=False, scale_slot=0)
-        pl.store(partial_tile, [0, col], partial)
+    out_workers = pl.min(D // O_OUT_TILE, pl.system.available_cluster_count())
+    for worker in pl.spmd(out_workers, name_hint="proj_o_b", allow_early_resolve=True):
+        for block in pl.range(worker, D // O_OUT_TILE, pl.tile.get_block_num()):
+            col = block * O_OUT_TILE
+            partial_tile = mx_projection_tile(
+                quant, scales_b, wb, wo_b_scale, 0, 0, col, LOCAL_O_WIDTH, 256, O_OUT_TILE,
+                banks=1, batched_nz=False, scale_slot=0,
+            )
+            pl.store(partial_tile, [0, col], partial)
     all_reduce_mesh_hc_post_collapse(
         partial, residual, post_mix, residual_mix, output, mesh_window, mesh_signal, rank, epoch, rows,
         pre_mix, collapsed, sq_partials, active_only, collapse=active_only,
@@ -467,9 +480,19 @@ def golden_o_partial(attended, cos, sin, wa, sa, wb, sb):
     return golden_mxfp8_linear_grouped_sum(latent, unpack_fp8_nz(wb), sb, output_dtype=torch.bfloat16)
 
 
+# Four tokens need 20 clusters for five-way split attention. Six tokens
+# would select whole-token attention on a 24-cluster allocation.
+TEST_TOKENS = 4
+
+
 @pl.jit
 def projection_rank(
-    attended: pl.Tensor[[T_PAD, LOCAL_H * HEAD_DIM], pl.BF16],
+    query: pl.Tensor[[T_PAD, LOCAL_H * HEAD_DIM], pl.BF16],
+    sink: pl.Tensor[[LOCAL_H], pl.FP32],
+    window: pl.Tensor[[1, WINDOW_KEYS, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[1, WINDOW_KEYS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_ids: pl.Tensor[[T_PAD, WINDOW_KEYS], pl.INT32],
+    compressed_ids: pl.Tensor[[T_PAD, INDEX_TOPK], pl.INT32],
     wa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
     sa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
     wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
@@ -481,20 +504,45 @@ def projection_rank(
     comb: pl.Tensor[[T_PAD, HC_MULT, HC_MULT], pl.FP32],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
+    merged: pl.Out[pl.Tensor[[T_PAD, LOCAL_H * HEAD_DIM], pl.BF16]],
     latent_scales: pl.Out[pl.Tensor[[1, T_PAD * (LOCAL_O_WIDTH // 32)], pl.FP8E8M0]],
     output: pl.Out[pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32]],
+    num_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
 ):
-    output, scales = o_proj_hc_post(attended, wa, sa, wb, sb, cos, sin, residual, post, comb, output, T,
-                          mesh_window, mesh_signal, rank, 1, T, post, attended, comb, active_only=False)
+    attended = pl.create_tensor([T_PAD, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    use_split, partials = gather_sparse_attention_partials(
+        query, window_ids, window, compressed_ids, compressed, sink, attended, num_tokens, compressed_keys=INDEX_TOPK,
+    )
+    if use_split != 0:
+        for worker in pl.spmd(LOCAL_H * MERGE_STRIPS_PER_HEAD, name_hint="inspect_merged_attention"):
+            head = worker // MERGE_STRIPS_PER_HEAD
+            col = worker % MERGE_STRIPS_PER_HEAD * MERGE_STRIP_COLS
+            strip = _merge_split_partials_strip(partials, sink, head, col, num_tokens, 5)
+            pl.store(strip, [0, head * HEAD_DIM + col], merged)
+    else:
+        for head in pl.spmd(LOCAL_H, name_hint="inspect_whole_attention"):
+            tile = pl.load(attended, [0, head * HEAD_DIM], [T_PAD, HEAD_DIM], valid_shape=[num_tokens, HEAD_DIM])
+            pl.store(pl.fillpad(tile, pad_value=pl.PadValue.zero), [0, head * HEAD_DIM], merged)
+    output, scales = o_proj_hc_post_partials(
+        attended, wa, sa, wb, sb, cos, sin, residual, post, comb, output, num_tokens,
+        mesh_window, mesh_signal, rank, 1, TEST_TOKENS, post, attended, comb, False, partials, sink, use_split, 5,
+    )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_latent_scales"):
         latent_scales[:, :] = scales[:, :]
-    return latent_scales, output
+    anchor = pl.reshape(output, [T_PAD * HC_MULT * D])
+    clear_mesh_signals(anchor, mesh_signal)
+    return merged, latent_scales, output
 
 
 @pl.jit.host
 def projection_test(
-    attended: pl.Tensor[[TP_SIZE, T_PAD, LOCAL_H * HEAD_DIM], pl.BF16],
+    query: pl.Tensor[[TP_SIZE, T_PAD, LOCAL_H * HEAD_DIM], pl.BF16],
+    sink: pl.Tensor[[TP_SIZE, LOCAL_H], pl.FP32],
+    window: pl.Tensor[[1, WINDOW_KEYS, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[1, WINDOW_KEYS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_ids: pl.Tensor[[T_PAD, WINDOW_KEYS], pl.INT32],
+    compressed_ids: pl.Tensor[[T_PAD, INDEX_TOPK], pl.INT32],
     wa: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
     sa: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS * O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
     wb: pl.Tensor[[TP_SIZE, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
@@ -504,6 +552,7 @@ def projection_test(
     residual: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
     post: pl.Tensor[[T_PAD, HC_MULT], pl.FP32],
     comb: pl.Tensor[[T_PAD, HC_MULT, HC_MULT], pl.FP32],
+    merged: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, LOCAL_H * HEAD_DIM], pl.BF16]],
     latent_scales: pl.Out[pl.Tensor[[TP_SIZE, 1, T_PAD * (LOCAL_O_WIDTH // 32)], pl.FP8E8M0]],
     output: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT, D], pl.FP32]],
 ):
@@ -513,11 +562,35 @@ def projection_test(
         mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
         mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
         projection_rank(
-            attended[rank], wa[rank], sa[rank], wb[rank],
+            query[rank], sink[rank], window, compressed, window_ids, compressed_ids, wa[rank], sa[rank], wb[rank],
             sb[rank], cos, sin, residual,
             post, comb, mesh_window, mesh_signal,
-            latent_scales[rank], output[rank], rank, device=rank,
+            merged[rank], latent_scales[rank], output[rank], TEST_TOKENS, rank, device=rank,
         )
+
+
+def golden_attention(tensors):
+    """Evaluate a single softmax over all selected windows, compressed keys and the sink."""
+    from .quant import unpack_fp4_e2m1, unpack_quantized_cache
+
+    keys = []
+    masks = []
+    for name in ("window", "compressed"):
+        ids = tensors[name + "_ids"][:TEST_TOKENS].long()
+        data, scale = unpack_quantized_cache(tensors[name][0, :, 0], name == "compressed")
+        if name == "compressed":
+            data = unpack_fp4_e2m1(data)
+        values = data.float() * scale.float().repeat_interleave(HEAD_DIM // scale.shape[-1], -1)
+        keys.append(values[ids.clamp_min(0)])
+        masks.append(ids < 0)
+    kv = torch.cat(keys, 1)
+    query = tensors["query"][:, :TEST_TOKENS].unflatten(-1, (LOCAL_H, HEAD_DIM)).float()
+    scores = (query @ kv.transpose(1, 2)) * HEAD_DIM**-0.5
+    scores.masked_fill_(torch.cat(masks, 1)[:, None, :], -torch.inf)
+    sink = tensors["sink"][:, None, :, None].expand(-1, TEST_TOKENS, -1, 1)
+    weights = torch.cat((scores, sink), -1).softmax(-1)[..., :-1]
+    tensors["merged"].zero_()
+    tensors["merged"][:, :TEST_TOKENS] = (weights @ kv).flatten(-2).bfloat16()
 
 
 def golden_projection(tensors):
@@ -526,23 +599,48 @@ def golden_projection(tensors):
     from .quant import golden_mx_a_codes
 
     partials = []
-    for rank, heads in enumerate(tensors["attended"]):
+    golden_attention(tensors)
+    for rank, heads in enumerate(tensors["merged"]):
         weights = [tensors[name][rank] for name in ("wa", "sa", "wb", "sb")]
         latent = golden_o_latent(heads.unflatten(-1, (LOCAL_H, HEAD_DIM)), tensors["cos"], tensors["sin"], *weights[:2])
-        latent[T:] = 0
+        latent[TEST_TOKENS:] = 0
         tensors["latent_scales"][rank].view(torch.uint8)[:] = golden_mx_a_codes(latent)
         partials.append(golden_mxfp8_linear_grouped_sum(latent, unpack_fp8_nz(weights[2]), weights[3], output_dtype=torch.bfloat16))
     summed = golden_mesh(partials)
-    summed[T:] = 0
+    summed[TEST_TOKENS:] = 0
     tensors["output"][:] = golden_hc_post(summed, tensors["residual"], tensors["post"], tensors["comb"])
 
 
 def build_tensor_specs():
+    from .quant import pack_fp4_e2m1, unpack_quantized_cache
     from .validation import operator_specs, small_fp8, small_scale
 
-    angles = torch.randn(T_PAD, ROPE_DIM // 2)
-    initial = dict(attended=torch.randn, cos=angles.cos(), sin=angles.sin(), residual=torch.randn,
-                   post=torch.rand, comb=torch.rand)
+    # Positive queries and increasing key scales make each nonempty partition
+    # set a new maximum. Its repeated keys have unit weights before BF16 PV.
+    rows = torch.arange(T_PAD)[:, None]
+    heads = torch.arange(TP_SIZE * LOCAL_H).reshape(TP_SIZE, 1, LOCAL_H)
+    gains = ((3 * heads + 5 * rows) % 16 * 2 + 1) / 256
+    query = gains.bfloat16().repeat_interleave(HEAD_DIM, dim=-1)
+    turns = (rows + torch.arange(ROPE_DIM // 2)) % 4
+    cos = torch.tensor([1.0, 0.0, -1.0, 0.0])[turns]
+    sin = torch.tensor([0.0, 1.0, 0.0, -1.0])[turns]
+    keys = torch.arange(WINDOW_KEYS)[:, None]
+    codes = 1 + (keys + torch.arange(HEAD_DIM) // 64) % 7
+    key_scales = 2.0 ** (keys // T_PAD - 5)
+    window = torch.empty(1, WINDOW_KEYS, 1, WINDOW_CACHE_BYTES, dtype=torch.uint8)
+    compressed = torch.empty(1, WINDOW_KEYS, 1, COMPRESSED_CACHE_BYTES, dtype=torch.uint8)
+    for cache, fp4 in ((window, False), (compressed, True)):
+        data, scales = unpack_quantized_cache(cache, fp4)
+        data[0, :, 0] = pack_fp4_e2m1(codes) if fp4 else codes
+        scales[0, :, 0] = key_scales
+    # Repeated keys give each partition a different mass. The middle partition is empty.
+    indices = torch.full((T_PAD, 5, WINDOW_KEYS), -1, dtype=torch.int32)
+    for part, count in enumerate((1, 3, 0, 2, 4)):
+        indices[:, part, :count] = rows + part * T_PAD
+    sink = torch.linspace(-0.75, 0.75, TP_SIZE * LOCAL_H).reshape(TP_SIZE, LOCAL_H)
+    initial = dict(query=query, sink=sink, window=window, compressed=compressed, window_ids=indices[:, 0].contiguous(),
+                   compressed_ids=indices[:, 1:].flatten(1).contiguous(), cos=cos, sin=sin,
+                   residual=torch.randn, post=torch.rand, comb=torch.rand)
     initial["sa"] = lambda: small_scale((TP_SIZE, LOCAL_O_GROUPS * O_GROUP_IN // 32, O_LORA))
     initial["sb"] = lambda: small_scale((TP_SIZE, LOCAL_O_WIDTH // 32, D))
     initial["wa"] = lambda: small_fp8((TP_SIZE, LOCAL_O_GROUPS * O_GROUP_IN, O_LORA))
@@ -550,8 +648,12 @@ def build_tensor_specs():
     return operator_specs(projection_test, initial)
 
 
-if __name__ == "__main__":
+def validate():
     from .validation import exact_fp8_bytes, run_operator
 
     run_operator(projection_test, build_tensor_specs, golden_projection, rtol=0.012, atol=0.012,
                  compare_fn={"latent_scales": exact_fp8_bytes})
+
+
+if __name__ == "__main__":
+    validate()

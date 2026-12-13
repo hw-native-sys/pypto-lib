@@ -224,18 +224,21 @@ def test_prepare_compressed_lens():
 
 
 def test_engram_nonzero_update():
-    from .engram import D, HC_MULT, N_HASH_COLS, T_PAD, golden_engram_update
+    from .engram import D, HC_MULT, T_PAD, golden_engram_update
 
     owners = torch.arange(T_PAD) % 2
-    ids = owners[None, :, None].expand(2, T_PAD, N_HASH_COLS)
+    ids = owners[None, :, None].expand(2, T_PAD, 2)
     payload = torch.tensor([[1, -2], [3, -3]]).to(torch.float8_e4m3fn).view(torch.uint8).unsqueeze(-1)
     scales = torch.tensor([[127, 128], [126, 127]], dtype=torch.uint8).unsqueeze(-1)
     columns = torch.tensor([1, -1, 2, -2, 3]).repeat_interleave(D).float()
     x = torch.full((T_PAD, HC_MULT, D), 0.5)
     gain = torch.full((HC_MULT, D), D**-0.5)
     output = torch.empty(2, 2, T_PAD, HC_MULT, D)
-    tensors = dict(ids=ids, projection=columns.reshape(2, 1, -1), gain=gain, hidden=x, output=output)
-    golden_engram_update(tensors, payload, scales)
+    weight = torch.zeros(2, 64, columns.numel() // 2)
+    weight[:, 0] = columns.reshape(2, -1)
+    factors = torch.full((2, 2, weight.shape[-1]), 127, dtype=torch.uint8)
+    tensors = dict(ids=ids, projection=weight, projection_scale=factors, gain=gain, hidden=x, output=output)
+    golden_engram_update(tensors, payload.expand(-1, -1, 32), scales)
     # Dense projection of the first lookup channel, in global vocabulary and column order.
     lookup = torch.tensor([[1.0, 1.5], [-4.0, -3.0]])[:, owners]
     kv = (lookup[..., None] @ columns[None, :]).bfloat16().float()
@@ -263,12 +266,19 @@ def test_decode_publication():
     meta[..., state.STATE_DRAFT_COUNT] = width
     probs = meta[..., state.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (width, VOCAB))
     probs.fill_(1 / VOCAB)
-    tokens = torch.arange(width + 1).repeat(2, 1, 1)
+    tokens = torch.tensor([0, 106083, 113050, 56688, 92283, 90643]).repeat(2, 1, 1)
     committed = torch.ones(2, 1, dtype=torch.int32)
     outputs = dict(state_meta=meta, state_tokens=tokens, draft_ids=tokens[..., 1:].clone(),
                    accepted_counts=committed.clone(), confidences=torch.full((2, 1, width), 0.5),
                    last_sampled=tokens[..., 0], committed=committed, accepted_ids=tokens.int())
     verify_decode_state_outputs(outputs)
+    # A wrong token can be replicated consistently across ranks and saved state.
+    tokens[..., 1] = 0
+    outputs["draft_ids"][..., 0] = 0
+    with pytest.raises(AssertionError, match="Unexpected draft tokens"):
+        verify_decode_state_outputs(outputs)
+    tokens[..., 1] = 106083
+    outputs["draft_ids"][..., 0] = 106083
     committed[1, 0] = 0
     with pytest.raises(ValueError, match="committed"):
         verify_decode_state_outputs(outputs)

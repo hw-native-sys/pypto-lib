@@ -61,16 +61,25 @@ def _mesh_wait(mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], ep
 def _mesh_sum(partial: pl.Tensor, window: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
               lane: pl.Scalar[pl.INDEX], t: pl.Scalar[pl.INDEX], d0: pl.Scalar[pl.INDEX], rows: pl.constexpr,
               width: pl.constexpr, valid_rows: pl.Scalar[pl.INDEX]):
-    total = pl.tile.full([rows, width], pl.FP32, value=0.0)
-    total = pl.set_validshape(total, valid_rows, width)
-    for src in pl.range(TP_SIZE):
-        if src == rank:
-            local = pl.load(partial, [t, d0], [rows, width], valid_shape=[valid_rows, width])
-            total = pl.add(total, pl.cast(local, pl.FP32))
-        else:
-            remote = pl.load(window, [lane + src * T_PAD + t, d0], [rows, width], valid_shape=[valid_rows, width])
-            total = pl.add(total, pl.cast(remote, pl.FP32))
-    return pl.cast(total, pl.BF16, mode="rint")
+    # Gather all rank strips together. The local rank never sends to itself.
+    banks = pl.tensor.view(window, [2 * TP_SIZE, T_PAD, D])
+    strips = pl.load(banks, [lane // T_PAD, t, d0], [TP_SIZE, rows, width], target_memory=pl.Mem.Vec)
+    packed = pl.reshape(strips, [TP_SIZE * rows, width])
+    local = pl.load(partial, [t, d0], [rows, width], target_memory=pl.Mem.Vec)
+    packed = pl.tile.assemble(packed, local, [pl.cast(rank, pl.INDEX) * rows, 0])
+    values = pl.reshape(packed, [TP_SIZE * rows * width])
+    result = pl.create_tile([rows * width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        mask = pl.reg.full_mask(lanes=64)
+        for segment in pl.hardware_loop(rows * width // 64):
+            # FP32 addition order is observable in the rounded BF16 result.
+            total = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+            for src in pl.unroll(TP_SIZE):
+                part = pl.reg.load(values, src * rows * width + segment * 64, lanes=64)
+                total = pl.reg.add(total, pl.reg.convert(part, dtype=pl.FP32), mask)
+            rounded = pl.reg.convert(total, dtype=pl.BF16, rounding="R", saturate=False)
+            _written = pl.reg.store(result, segment * 64, rounded, mask)
+    return pl.set_validshape(pl.reshape(result, [rows, width]), valid_rows, width)
 
 
 @pl.jit.inline(auto_scope=False)

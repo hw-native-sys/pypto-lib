@@ -24,6 +24,8 @@ W2_N = ROUTED_W2_N_TILE
 W2_PACKET = W2_K if W2_K == 320 else 192
 W2_SLOT = W2_PACKET * W2_N
 W2_RESULT = T_PAD * W2_N * 4
+# A single-packet expert can use the second weight slot before the shared result arrives.
+W2_LOOKAHEAD = 2 if W2_PACKET == W2_K else 1
 W13_WEIGHT_RING = 4 * W13_SLOT
 W13_RESULT_RING = 2 * W13_RESULT
 W2_WEIGHT_RING = 3 * W2_SLOT
@@ -142,13 +144,25 @@ def _expert_w13_vector(
             pair = pl.system.tpop_from_aic(shape=[T_PAD, W13_N], dtype=pl.FP32, split=0, id=1)
             rounded = pl.cast(pair, pl.BF16, mode="rint")
             pl.system.tfree_to_aic(pair, id=1)
-            values = pl.cast(rounded, pl.FP32)
-            g = pl.tile.slice(values, [T_PAD, ROUTED_INTER_TILE], [0, 0])
-            u = pl.tile.slice(values, [T_PAD, ROUTED_INTER_TILE], [0, ROUTED_INTER_TILE])
-            g = pl.minimum(g, LIMIT)
-            u = pl.maximum(pl.minimum(u, LIMIT), -LIMIT)
-            sigmoid = pl.recip(pl.add(pl.exp(pl.mul(g, -1.0)), 1.0))
-            hidden = pl.mul(pl.mul(g, sigmoid), u)
+            # Each row holds one vector of gates and one vector of up values.
+            values = pl.reshape(rounded, [T_PAD * W13_N])
+            result = pl.create_tile([T_PAD * ROUTED_INTER_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                full = pl.reg.full_mask(lanes=64)
+                upper = pl.reg.broadcast(LIMIT, lanes=64, dtype=pl.FP32)
+                lower = pl.reg.broadcast(-LIMIT, lanes=64, dtype=pl.FP32)
+                one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                for row in pl.hardware_loop(T_PAD):
+                    off = row * W13_N
+                    g = pl.reg.convert(pl.reg.load(values, off, lanes=64), dtype=pl.FP32)
+                    u = pl.reg.convert(pl.reg.load(values, off + ROUTED_INTER_TILE, lanes=64), dtype=pl.FP32)
+                    g = pl.reg.minimum(g, upper, full)
+                    u = pl.reg.maximum(pl.reg.minimum(u, upper, full), lower, full)
+                    denominator = pl.reg.add(pl.reg.exp(pl.reg.muls(g, -1.0, full), full), one, full)
+                    sigmoid = pl.reg.div(one, denominator, full)
+                    value = pl.reg.mul(pl.reg.mul(g, sigmoid, full), u, full)
+                    _out = pl.reg.store(result, row * ROUTED_INTER_TILE, value, full)
+            hidden = pl.reshape(result, [T_PAD, ROUTED_INTER_TILE])
             data, scale = pl.quant_mx(hidden, group_axis=1, quant_scale_alg="ocp")
             col = panel * ROUTED_INTER_TILE
             payload = pl.store(data, [slot * T_PAD, col], payload)
@@ -237,12 +251,14 @@ def _expert_w2_vector(
     for panel in pl.range(pl.tile.get_block_idx(), ROUTED_W2_PANELS, pl.tile.get_block_num()):
         if used > 0:
             _push_w2(w2, ids, 0, panel, lane)
+        if W2_LOOKAHEAD == 2 and used > 1:
+            _push_w2(w2, ids, 1, panel, lane)
         shared = pl.system.tpop_from_aic(shape=[T_PAD // 2, W2_N], dtype=pl.FP32, split=1, id=1)
         total = pl.tile.move(shared, target_memory=pl.Mem.Vec)
         pl.system.tfree_to_aic(shared, id=1)
         for slot in pl.range(used):
-            if slot + 1 < used:
-                _push_w2(w2, ids, slot + 1, panel, lane)
+            if slot + W2_LOOKAHEAD < used:
+                _push_w2(w2, ids, slot + W2_LOOKAHEAD, panel, lane)
             factors = pl.load(coeff, [slot, row], [1, T_PAD // 2])
             factors = pl.reshape(factors, [T_PAD // 2, 1])
             acc = pl.system.tpop_from_aic(shape=[T_PAD // 2, W2_N], dtype=pl.FP32, split=1, id=1)

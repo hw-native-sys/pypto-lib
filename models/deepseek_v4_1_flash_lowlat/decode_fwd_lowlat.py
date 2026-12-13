@@ -94,7 +94,7 @@ from .lm_head import SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head
 from .markov import LOGIT_ROWS, MARKOV_RANK, markov_propose
 from .quant import unpack_quantized_cache
 from .rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
-from .sample import dspark_rejection_sample
+from .sample import PROPOSAL_STREAM, dspark_rejection_sample, golden_uniform
 from .target_layers import (
     C2A_SOURCE_COUNT,
     COMPRESSED_SOURCE_UNITS,
@@ -874,6 +874,14 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2):
         check_replicated(field, meta[..., getattr(state_ops, field)])
     check_replicated("confidences", confidences, rtol=1e-4, atol=1e-6)
     check_replicated("stored proposals", probs, rtol=1e-4, atol=1e-6)
+
+    # With uniform proposals the FP32 threshold directly indexes the vocabulary.
+    for request, count in enumerate(accepted[0].tolist()):
+        first = start_pos + count
+        draws = [golden_uniform(request, first + step, PROPOSAL_STREAM) for step in range(DSPARK_QUERY_WIDTH)]
+        expected = (torch.tensor(draws, dtype=torch.float32) * VOCAB).long().clamp_max(VOCAB - 1)
+        torch.testing.assert_close(drafts[0, request].long(), expected, rtol=0, atol=0,
+                                   msg=f"Unexpected draft tokens for request {request}")
 
 
 if __name__ == "__main__":

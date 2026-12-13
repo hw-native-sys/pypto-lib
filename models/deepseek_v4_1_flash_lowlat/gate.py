@@ -20,7 +20,7 @@ import pypto.language as pl
 import torch
 
 from .config import FLASH as M
-from .config import MOE_TOKENS, N_EXPERTS
+from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS
 
 # model config
 T = MOE_TOKENS
@@ -32,9 +32,12 @@ TOPK = M.num_experts_per_tok
 ROUTE_SCALE = M.routed_scaling_factor
 
 # tiling
-GATE_T_TILE = 4
+# Route the six decode tokens together. Each row uses eight of 64 lanes.
+GATE_T_TILE = DECODE_MAX_TOKENS
 GATE_M_TILE = 16
-GATE_N_TILE = 32
+# A 384-expert projection fits in a single wave of 24 cube workers.
+GATE_N_TILE = 16
+GATE_K_TILE = 1280
 T_PAD = ((T + GATE_M_TILE - 1) // GATE_M_TILE) * GATE_M_TILE
 QUANT_TILE = 256
 QUANT_TASK_TILE = QUANT_TILE
@@ -140,7 +143,17 @@ def _gate_rank_rows(
             selection = pl.reg.add(score, bias_value, full)
             _biased_written = pl.reg.store(biased, segment * 64, selection)
     biased = pl.reshape(biased, [GATE_T_TILE, columns])
-    range_row = pl.tile.arange(pl.cast(column, pl.UINT32), [1, columns], dtype=pl.UINT32)
+    # Generate a single row of expert IDs in 64-lane vectors.
+    indices = pl.create_tile([((columns + 63) // 64) * 64], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        mask = pl.reg.active_mask(pl.min(columns, 64), lanes=64)
+        for index in pl.hardware_loop((columns + 63) // 64):
+            offset = pl.cast(column + index * 64, pl.UINT32)
+            values = pl.reg.adds(lane, offset, mask)
+            _ids = pl.reg.store(indices, index * 64, values, mask)
+    padded_indices = pl.reshape(indices, [1, ((columns + 63) // 64) * 64])
+    range_row = pl.tile.slice(padded_indices, [1, columns], [0, 0])
     range_tile = pl.create_tile([GATE_T_TILE, columns], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
     range_tile = pl.tile.col_expand(range_tile, range_row)
     sorted32 = pl.tile.sort32(biased, range_tile)
@@ -413,7 +426,7 @@ def _gate_project(xg_buf: pl.Tensor, gate_w: pl.Tensor, active_tokens: pl.Scalar
             row = block // column_tiles * GATE_M_TILE
             col = block % column_tiles * n_tile
             rows = pl.min(GATE_M_TILE, active_tokens - row)
-            acc = _gate_project_tile(xg_buf, gate_w, row, col, rows, n_tile, 1024)
+            acc = _gate_project_tile(xg_buf, gate_w, row, col, rows, n_tile, GATE_K_TILE)
             pl.store(acc, [row, col], logits)
     return logits
 
@@ -432,11 +445,7 @@ def route_tokens(
     """Project BF16 rows and select routes from biased scores."""
     active_tokens = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T))
     bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
-    # Use 16 expert columns when all projection tiles fit in one A5 wave.
-    logits = _gate_project(
-        xg_buf, gate_w, active_tokens, n_experts,
-        16 if (T_PAD // GATE_M_TILE) * ((n_experts + 15) // 16) <= 32 else GATE_N_TILE,
-    )
+    logits = _gate_project(xg_buf, gate_w, active_tokens, n_experts, GATE_N_TILE)
     indices, weights = _gate_select_routes(
         logits, bias, indices, weights, active_tokens, topk,
         32 if n_experts <= 32 else ((n_experts + 127) // 128) * 128, n_experts,
@@ -452,7 +461,6 @@ def route_and_compact(
 ):
     active_tokens = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T))
     bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
-    # Project 32 expert columns per tile.
     logits = _gate_project(xg_buf, gate_w, active_tokens, n_experts, GATE_N_TILE)
     return _select_compact(
         logits, bias, active_tokens, active_experts, route_weights, count, slots, n_experts, topk,
@@ -478,7 +486,7 @@ def _select_compact(
             prefixes, scores = _gate_rank_rows(columns, raw, bias, start, 0, n_experts)
             selected_ids, selected_weights = _gate_route_tiles(columns, prefixes, scores, topk)
             for local in pl.range(rows):
-                for route in pl.range(topk):
+                for route in pl.unroll(topk):
                     expert = pl.read(selected_ids, [local, route])
                     slot = pl.read(slot_map, [0, expert])
                     if slot < 0:

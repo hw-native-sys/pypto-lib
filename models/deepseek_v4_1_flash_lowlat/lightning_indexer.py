@@ -22,7 +22,9 @@ INDEX_DIM = FLASH.index_head_dim
 Q_LORA = FLASH.q_lora_rank
 QUERY_WIDTH = INDEX_H * INDEX_DIM
 
-INDEX_Q_K_TILE = 128
+INDEX_Q_K_TILE = 256
+INDEX_Q_HEADS_TILE = 1
+INDEX_Q_N_TILE = INDEX_Q_HEADS_TILE * INDEX_DIM
 
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
@@ -141,7 +143,7 @@ def _project_index_query_tiles(
     route: pl.Tensor,
     guarded: pl.constexpr,
 ):
-    """Keep each two-head weight panel in Mat across the row tiles in a task."""
+    """Keep each head panel in Mat across the row tiles in a task."""
     scale_width = Q_LORA // 32
     capacity = pl.tensor.dim(payload, 0)
     flat_scales = pl.reshape(activation_scale, [capacity * scale_width])
@@ -152,15 +154,15 @@ def _project_index_query_tiles(
     with pl.spmd(workers, name_hint="idx_q_fused_reg", deps=[ready]) as completed:
         worker = pl.tile.get_block_idx()
         block_num = pl.tile.get_block_num()
-        waves = (INDEX_H // 2 + block_num - 1) // block_num
+        waves = (INDEX_H // INDEX_Q_HEADS_TILE + block_num - 1) // block_num
         if guarded:
             if pl.read(route, [0]) == 0:
                 waves = pl.cast(0, pl.INDEX)
         for wave in pl.range(waves):
             block = wave * block_num + worker
-            if block < INDEX_H // 2:
-                full_b = pl.tile.load(nz_weight, [0, block * 256], [Q_LORA, 256], target_memory=pl.MemorySpace.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                full_sb = pl.tile.load(b_scale, [0, block * 256], [scale_width, 256], target_memory=pl.MemorySpace.Mat)
+            if block < INDEX_H // INDEX_Q_HEADS_TILE:
+                full_b = pl.tile.load(nz_weight, [0, block * INDEX_Q_N_TILE], [Q_LORA, INDEX_Q_N_TILE], target_memory=pl.MemorySpace.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                full_sb = pl.tile.load(b_scale, [0, block * INDEX_Q_N_TILE], [scale_width, INDEX_Q_N_TILE], target_memory=pl.MemorySpace.Mat)
                 for begin in pl.range(0, num_tokens, row_tile):
                     full_a = pl.tile.load(payload, [begin, 0], [row_tile, Q_LORA], target_memory=pl.MemorySpace.Mat)
                     # Each M-aligned row tile is contiguous in the packed activation scale stream.
@@ -175,7 +177,7 @@ def _project_index_query_tiles(
                         sin_rows = pl.tile.load(sine, [row, 0], [row_tile // 2 + 1, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
                         cos_rows = pl.tile.fillpad_inplace(cos_rows)
                         sin_rows = pl.tile.fillpad_inplace(sin_rows)
-                    for head in pl.range(2):
+                    for head in pl.range(INDEX_Q_HEADS_TILE):
                         # Every other scale slot matches the address of its paired L0 data slot.
                         col = head * INDEX_DIM
                         a0: pl.Tile[[row_tile, INDEX_Q_K_TILE], pl.FP8E4M3FN, pl.MemRef("idx_q_a_l0", slots=2)[0], pl.Mem.Left] = pl.tile.extract(
@@ -338,12 +340,12 @@ def _project_index_query_tiles(
                                         _scale_written = pl.reg.store(scale_words, token_row * 8, scale_word, q_single)
                                 payload_tile = pl.reshape(packed, [row_tile // 2, 64])
                                 payload_valid = pl.set_validshape(payload_tile, rows, 64)
-                                output = pl.tile.store(payload_valid, [row, block * 128 + head * 64], output)
+                                output = pl.tile.store(payload_valid, [row, (block * INDEX_Q_HEADS_TILE + head) * 64], output)
                                 scale_matrix = pl.reshape(scale_words, [row_tile // 2 + 8, 8])
                                 scale_tile = pl.reinterpret_view(scale_matrix, pl.UINT8)
                                 encoded = pl.reinterpret_view(scale_tile, pl.FP8E8M0)
                                 scale_valid = pl.set_validshape(encoded, rows, 4)
-                                output_scale = pl.tile.store(scale_valid, [row, block * 8 + head * 4], output_scale)
+                                output_scale = pl.tile.store(scale_valid, [row, (block * INDEX_Q_HEADS_TILE + head) * 4], output_scale)
     return completed
 
 

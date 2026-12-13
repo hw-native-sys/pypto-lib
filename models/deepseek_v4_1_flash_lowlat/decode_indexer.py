@@ -39,10 +39,11 @@ INDEX_KEY_EPS = FLASH.rms_norm_eps
 _SCALE_COUNT = INDEX_DIM // INDEX_CACHE_GROUP
 
 # tiling
-INDEX_PROJ_N_TILE = 128
+INDEX_PROJ_N_TILE = 32
 INDEX_WEIGHT_K_SPLIT_TILE = 4
-INDEX_WEIGHT_K_TILE = 256
-INDEX_PROJ_K_TILE = 256
+INDEX_WEIGHT_M_TILE = 16
+INDEX_WEIGHT_K_TILE = 640
+INDEX_PROJ_K_TILE = 512
 INDEX_KEY_BYTE_TILE = 256
 INDEX_KEY_ROW_TILE = 8
 INDEX_KEY_SLOT_TILE = 32
@@ -511,34 +512,34 @@ def project_index_weights(
 ):
     tokens = pl.tensor.dim(source, 0)
     partials = pl.create_tensor([INDEX_WEIGHT_K_SPLIT_TILE * tokens, INDEX_H], dtype=pl.FP32)
-    blocks = (num_tokens + 79) // 80
+    blocks = (num_tokens + INDEX_WEIGHT_M_TILE - 1) // INDEX_WEIGHT_M_TILE
     with pl.spmd(INDEX_WEIGHT_K_SPLIT_TILE, name_hint="proj_idx_w"):
         split = pl.tile.get_block_idx()
         begin = split * (D // INDEX_WEIGHT_K_SPLIT_TILE)
         for block in pl.range(blocks):
-            row = block * 80
-            rows = pl.min(80, num_tokens - row)
-            a = pl.load(source, [row, begin], [80, INDEX_WEIGHT_K_TILE], valid_shape=[rows, INDEX_WEIGHT_K_TILE], target_memory=pl.MemorySpace.Mat)
+            row = block * INDEX_WEIGHT_M_TILE
+            rows = pl.min(INDEX_WEIGHT_M_TILE, num_tokens - row)
+            a = pl.load(source, [row, begin], [INDEX_WEIGHT_M_TILE, INDEX_WEIGHT_K_TILE], valid_shape=[rows, INDEX_WEIGHT_K_TILE], target_memory=pl.MemorySpace.Mat)
             w = pl.load(weight, [begin, 0], [INDEX_WEIGHT_K_TILE, INDEX_H], target_memory=pl.MemorySpace.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-            full_a = pl.set_validshape(a, 80, INDEX_WEIGHT_K_TILE)
+            full_a = pl.set_validshape(a, INDEX_WEIGHT_M_TILE, INDEX_WEIGHT_K_TILE)
             acc = pl.matmul(full_a, w)
             k_begin = begin + INDEX_WEIGHT_K_TILE
             k_end = begin + D // INDEX_WEIGHT_K_SPLIT_TILE
             for k in pl.pipeline(k_begin, k_end, INDEX_WEIGHT_K_TILE, stage=2):
-                a = pl.load(source, [row, k], [80, INDEX_WEIGHT_K_TILE], valid_shape=[rows, INDEX_WEIGHT_K_TILE], target_memory=pl.MemorySpace.Mat)
+                a = pl.load(source, [row, k], [INDEX_WEIGHT_M_TILE, INDEX_WEIGHT_K_TILE], valid_shape=[rows, INDEX_WEIGHT_K_TILE], target_memory=pl.MemorySpace.Mat)
                 w = pl.load(weight, [k, 0], [INDEX_WEIGHT_K_TILE, INDEX_H], target_memory=pl.MemorySpace.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                full_a = pl.set_validshape(a, 80, INDEX_WEIGHT_K_TILE)
+                full_a = pl.set_validshape(a, INDEX_WEIGHT_M_TILE, INDEX_WEIGHT_K_TILE)
                 acc = pl.matmul_acc(acc, full_a, w)
             value = pl.set_validshape(acc, rows, INDEX_H)
             partials = pl.store(value, [split * tokens + row, 0], partials)
-    with pl.spmd(pl.max(pl.min((num_tokens + 15) // 16, 8), 1), name_hint="reduce_idx_w"):
+    with pl.spmd(pl.max(pl.min((num_tokens + INDEX_WEIGHT_M_TILE - 1) // INDEX_WEIGHT_M_TILE, 8), 1), name_hint="reduce_idx_w"):
         worker = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
-        for row in pl.range(worker * 16, num_tokens, workers * 16):
-            rows = pl.min(16, num_tokens - row)
-            reduced = pl.load(partials, [row, 0], [16, INDEX_H], valid_shape=[rows, INDEX_H])
+        for row in pl.range(worker * INDEX_WEIGHT_M_TILE, num_tokens, workers * INDEX_WEIGHT_M_TILE):
+            rows = pl.min(INDEX_WEIGHT_M_TILE, num_tokens - row)
+            reduced = pl.load(partials, [row, 0], [INDEX_WEIGHT_M_TILE, INDEX_H], valid_shape=[rows, INDEX_H])
             for split in pl.range(1, INDEX_WEIGHT_K_SPLIT_TILE):
-                partial_value = pl.load(partials, [split * tokens + row, 0], [16, INDEX_H], valid_shape=[rows, INDEX_H])
+                partial_value = pl.load(partials, [split * tokens + row, 0], [INDEX_WEIGHT_M_TILE, INDEX_H], valid_shape=[rows, INDEX_H])
                 reduced = pl.add(reduced, partial_value)
             rounded = pl.cast(reduced, pl.BF16, mode="rint")
             output = pl.store(rounded, [row, 0], output)
@@ -570,7 +571,7 @@ def c1a_index(
         projection_payload, index_wq_b, projection_scale_backing, index_wq_b_scale,
         cos, sin, query, query_scale,
         num_tokens, pl.system.task_invalid(),
-        worker_limit=INDEX_H // 2, route=projection_payload, guarded=False,
+        worker_limit=INDEX_H, route=projection_payload, guarded=False,
     )
     weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
     project_index_weights(x, index_weights_proj, weights, num_tokens)
