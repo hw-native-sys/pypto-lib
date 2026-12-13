@@ -1945,6 +1945,164 @@ def engram_dual_project(
 
 
 @pl.jit.inline(auto_scope=False)
+def _load_native_head(
+    table: pl.Tensor,
+    table_scales: pl.Tensor,
+    idx: pl.Scalar[pl.INT32],
+):
+    """Read a head directly from one layer-local Engram table."""
+    row = pl.cast(pl.max(idx, 0), pl.INDEX)
+    raw = pl.load(table, [row, 0], [1, HEAD_DIM])
+    codes = pl.load(table_scales, [row, 0], [1, MX_GROUP], valid_shape=[1, HEAD_DIM // MX_GROUP])
+    return raw, codes
+
+
+@pl.jit.inline(auto_scope=False)
+def _gather_native_panels(
+    ids: pl.Tensor, table: pl.Tensor, table_scales: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor,
+    layer: pl.constexpr, tokens: pl.Scalar[pl.INDEX], m: pl.constexpr,
+    chunks: pl.constexpr, chunk: pl.Scalar[pl.INDEX],
+    worker: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX],
+):
+    """Gather one K chunk from a single layer. Invalid and padded heads stay zero."""
+    first_id = layer * (pl.tensor.dim(ids, 0) // 2)
+    chunk_heads = N_HASH_COLS // chunks
+    tiles_per_row = chunk_heads // HEADS_PER_TILE
+    for work in pl.range(worker, m * tiles_per_row, workers):
+        row = work // tiles_per_row
+        tile = work % tiles_per_row
+        first_head = chunk * chunk_heads + tile * HEADS_PER_TILE
+        raw = pl.tile.full([HEADS_PER_TILE, HEAD_DIM], dtype=pl.UINT8, value=0)
+        codes = pl.tile.full([HEADS_PER_TILE, MX_GROUP], dtype=pl.UINT8, value=0)
+        if row < tokens:
+            base = first_id + row * N_HASH_COLS + first_head
+            for pair in pl.unroll(HEADS_PER_TILE // 2):
+                idx0 = pl.read(ids, [base + pair * 2, 0])
+                idx1 = pl.read(ids, [base + pair * 2 + 1, 0])
+                r0, c0 = _load_native_head(table, table_scales, idx0)
+                r1, c1 = _load_native_head(table, table_scales, idx1)
+                if idx0 >= 0:
+                    raw = pl.tile.assemble(raw, r0, [pair * 2, 0])
+                    codes = pl.tile.assemble(codes, c0, [pair * 2, 0])
+                if idx1 >= 0:
+                    raw = pl.tile.assemble(raw, r1, [pair * 2 + 1, 0])
+                    codes = pl.tile.assemble(codes, c1, [pair * 2 + 1, 0])
+        packed, scale_row = _pack_table_panel(raw, codes)
+        payload = pl.store(packed, [layer * m + row, first_head * HEAD_DIM], payload)
+        scales = pl.store(scale_row, [chunk * m + row, tile * GROUPS_PER_TILE], scales)
+    return payload, scales
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _native_lookup_aiv(
+    ids: pl.Tensor,
+    table: pl.Tensor,
+    table_scales: pl.Tensor,
+    table_layer14: pl.Tensor, table_scales_layer14: pl.Tensor,
+    payload_both: pl.InOut[pl.Tensor],
+    scales_l0: pl.InOut[pl.Tensor],
+    scales_l1: pl.InOut[pl.Tensor],
+    tokens: pl.Scalar[pl.INDEX],
+    m: pl.constexpr,
+    k_chunks_l0: pl.constexpr,
+    k_chunks_l1: pl.constexpr,
+):
+    """Publish the two native table panels in the order expected by the shared projection."""
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    lane = pl.tile.get_subblock_idx()
+    vector_worker = worker * 2 + lane
+    vector_workers = workers * 2
+    for chunk in pl.unroll(k_chunks_l0):
+        payload_both, scales_l0 = _gather_native_panels(
+            ids, table, table_scales, payload_both, scales_l0,
+            0, tokens, m, k_chunks_l0, chunk, vector_worker, vector_workers,
+        )
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        pl.system.set_intra_block(pl.cast(chunk, pl.INT32), pipe=pl.PipeType.MTE3)
+    for chunk in pl.unroll(k_chunks_l1):
+        payload_both, scales_l1 = _gather_native_panels(
+            ids, table_layer14, table_scales_layer14, payload_both, scales_l1,
+            1, tokens, m, k_chunks_l1, chunk, vector_worker, vector_workers,
+        )
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        pl.system.set_intra_block(pl.cast(k_chunks_l0 + chunk, pl.INT32), pipe=pl.PipeType.MTE3)
+    return payload_both, scales_l0, scales_l1
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _native_mix_group(
+    ids: pl.Tensor,
+    table: pl.Tensor,
+    table_scales: pl.Tensor,
+    table_layer14: pl.Tensor, table_scales_layer14: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    payload_both: pl.InOut[pl.Tensor],
+    scales_l0: pl.InOut[pl.Tensor],
+    scales_l1: pl.InOut[pl.Tensor],
+    kv0: pl.InOut[pl.Tensor],
+    kv1: pl.InOut[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX],
+    m: pl.constexpr,
+    k_chunks_l0: pl.constexpr,
+    k_chunks_l1: pl.constexpr,
+):
+    payload_both, scales_l0, scales_l1 = _native_lookup_aiv(
+        ids, table, table_scales, table_layer14, table_scales_layer14,
+        payload_both, scales_l0, scales_l1,
+        rows, m, k_chunks_l0, k_chunks_l1,
+    )
+    kv0, kv1 = engram_mxfp8_project_dual_chunk_outer_aic(
+        payload_both, scales_l0, scales_l1, wkv, wkv_scale, kv0, kv1,
+        0, rows, m, 4, k_chunks_l0, k_chunks_l1, 2,
+    )
+    return payload_both, scales_l0, scales_l1, kv0, kv1
+
+
+@pl.jit.inline(auto_scope=False)
+def _native_project_tile(
+    ids: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, payload14: pl.Tensor, scales14: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, kv0: pl.Tensor, kv1: pl.Tensor,
+    tokens: pl.Scalar[pl.INDEX], m: pl.constexpr, chunks0: pl.constexpr, chunks1: pl.constexpr,
+):
+    workers = pl.system.available_cluster_count()
+    values = pl.create_tensor([2 * m, ENGRAM_K], dtype=pl.FP8E4M3FN)
+    codes0 = pl.create_tensor([chunks0 * m, ENGRAM_K // MX_GROUP // chunks0], dtype=pl.FP8E8M0)
+    codes1 = pl.create_tensor([chunks1 * m, ENGRAM_K // MX_GROUP // chunks1], dtype=pl.FP8E8M0)
+    with pl.spmd(workers, sync_start=True, name_hint="engram_native") as done:
+        _native_mix_group(
+            ids, payload, scales, payload14, scales14, wkv, wkv_scale, values, codes0, codes1,
+            kv0, kv1, tokens, m, chunks0, chunks1,
+        )
+    return done
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_native_project(
+    ids: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, payload14: pl.Tensor, scales14: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, kv0: pl.Tensor, kv1: pl.Tensor, tokens: pl.Scalar[pl.INDEX],
+):
+    """Project both native tables for the 16 x 4 rank kernel using the shared AIC implementation."""
+    weights = pl.reshape(wkv, [ENGRAM_K, 2 * ENGRAM_WEIGHT_N])
+    codes = pl.reshape(wkv_scale, [ENGRAM_K // 32, 2 * ENGRAM_WEIGHT_N])
+    if tokens <= 16:
+        done = _native_project_tile(
+            ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 16, 2, 1,
+        )
+    elif tokens <= 32:
+        done = _native_project_tile(
+            ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 32, 3, 3,
+        )
+    else:
+        done = _native_project_tile(
+            ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 64, 3, 3,
+        )
+    return done
+
+
+@pl.jit.inline(auto_scope=False)
 def engram_gate_apply(
     kv: pl.Tensor,
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],

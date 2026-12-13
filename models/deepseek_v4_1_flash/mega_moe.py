@@ -288,6 +288,7 @@ def _megamoe(
     active_tokens: pl.Scalar[pl.INT32],
     prepared_rows: pl.Scalar[pl.INDEX],
     source_row: pl.Scalar[pl.INDEX],
+    native_w13_layer: pl.Scalar[pl.INDEX],
 ) -> None:
     ...
 
@@ -313,6 +314,7 @@ def megamoe(
     workspace: pld.DistributedTensor,
     num_tokens: pl.Scalar[pl.INT32],
     prepared_input: pl.constexpr,
+    native_w13_layer: pl.Scalar[pl.INDEX],
 ):
     """Launch the mixed-core MegaMoE kernel on a single physical slab."""
     if prepared_input:
@@ -325,7 +327,7 @@ def megamoe(
             indices, normalized, weights,
             w1, w1_scale, w3, w3_scale, w2, w2_scale,
             shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-            workspace, output, num_tokens, prepared_rows, 0,
+            workspace, output, num_tokens, prepared_rows, 0, native_w13_layer,
         )
     return ready
 
@@ -360,7 +362,7 @@ def megamoe_slab(
             indices, normalized, weights,
             w1, w1_scale, w3, w3_scale, w2, w2_scale,
             shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-            workspace, output, num_tokens, input_rows, source_row,
+            workspace, output, num_tokens, input_rows, source_row, 0,
         )
     return ready
 
@@ -435,7 +437,7 @@ def local_compute_test(
                 routed_w1_packed, routed_w1_scale, routed_w3_packed, routed_w3_scale,
                 routed_w2_packed, routed_w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                workspace, active, prepared_input=False,
+                workspace, active, prepared_input=False, native_w13_layer=0,
             )
             with pl.spmd(64, name_hint="ffn_copy", deps=[down_ready]) as copied:
                 core = pl.tile.get_block_idx()

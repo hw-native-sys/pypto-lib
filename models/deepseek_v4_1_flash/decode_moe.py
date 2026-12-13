@@ -422,7 +422,7 @@ def decode_megamoe(
         indices, normalized, weights, output,
         w1, w1_scale, w3, w3_scale, w2, w2_scale,
         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-        workspace, num_tokens, prepared_input=True,
+        workspace, num_tokens, prepared_input=True, native_w13_layer=0,
     )
 
 

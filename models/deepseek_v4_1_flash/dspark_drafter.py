@@ -926,7 +926,7 @@ def dspark_query(
                 moe_indices, ffn_input, moe_weights, moe_output,
                 layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
                 layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
-                moe_workspace, query_tokens, prepared_input=True,
+                moe_workspace, query_tokens, prepared_input=True, native_w13_layer=0,
             )
     if query_tokens > 0:
         hc_post(
@@ -1116,7 +1116,7 @@ def dspark_kv(
     main_proj_weight: pl.Tensor[[D, MAIN_IN], pl.FP8E4M3FN],
     main_proj_scale: pl.Tensor[[MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     main_norm_weight: pl.Tensor[[D], pl.BF16],
-    num_tokens: pl.Tensor[[1], pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
     context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, T_DYN], pl.INT64],
     context_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     context_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -1140,7 +1140,7 @@ def dspark_kv(
     context_slots.bind_dynamic(1, T_DYN)
     context_rope_cos.bind_dynamic(0, T_DYN)
     context_rope_sin.bind_dynamic(0, T_DYN)
-    if pl.read(num_tokens, [0]) > 0:
+    if num_tokens > 0:
         context_tokens = pl.tensor.dim(target_hidden, 0)
         # RMS consumes only the active context rows.
         proj_rows = proj_m_tile
@@ -1225,7 +1225,7 @@ def _dspark_prefill_context_kv_rank(
 ) -> None:
     dspark_kv(
         target_hidden, main_proj_weight, main_proj_scale, main_norm_weight,
-        num_tokens, context_slots, context_rope_cos, context_rope_sin,
+        pl.read(num_tokens, [0]), context_slots, context_rope_cos, context_rope_sin,
         wkv, wkv_scale, kv_norm_weight, window_cache,
         DSPARK_DRAFT_LAYERS, PROJ_MAX_M_TILE, 80, 96, 64, False, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
         proj_dynamic=True,
