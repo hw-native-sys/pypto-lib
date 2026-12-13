@@ -27,7 +27,8 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=str, default=None)
     parser.add_argument("--ep", type=int, choices=[2, 4, 8], default=2)
     parser.add_argument("--experts-per-rank", type=int, default=4)
-    parser.add_argument("--case", choices=["all", "bounds", "tails", "zero", "full", "balanced", "shared"], default="all")
+    cases = ("all", "bounds", "tails", "zero", "full", "balanced", "shared", "native_w13")
+    parser.add_argument("--case", choices=cases, default="all")
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
@@ -40,6 +41,8 @@ if __name__ == "__main__":
     test_experts = args.ep * args.experts_per_rank
     if args.experts_per_rank <= 0 or not config.FLASH.num_experts_per_tok <= test_experts <= 384:
         parser.error("--experts-per-rank must give between TopK and 384 total routed experts")
+    if args.case == "native_w13" and (args.ep, args.experts_per_rank, config.MOE_TOKENS) != (8, 48, 64):
+        parser.error("native_w13 requires --ep 8 --experts-per-rank 48 and 64 physical tokens")
     device_ids = list(range(args.ep)) if args.device is None else [int(value) for value in args.device.split(",")]
     if len(device_ids) != args.ep or len(set(device_ids)) != args.ep:
         parser.error("--device must name one distinct device per EP rank")
@@ -78,6 +81,20 @@ def pack_checkpoint_zn(weight):
     return weight.view(torch.uint8).unflatten(-1, (-1, 16)).transpose(-3, -2).contiguous()
 
 
+def _split_weight_zn(value, k, n):
+    """Recover checkpoint ZN bytes from split FP4 experts one expert at a time."""
+    tiles = value.reshape(-1, n // 256, k // 256, 128, 2, 128)
+    result = torch.empty_like(value, memory_format=torch.contiguous_format).reshape(-1, k // 32, n, 16)
+    for i, tile in enumerate(tiles):
+        lo, hi = tile.unbind(-2)
+        even = (lo & 15) | ((hi & 15) << 4)
+        odd = (lo >> 4) | (hi & 240)
+        raw = torch.stack((even, odd), dim=-1).reshape(n // 256, k // 256, 128, 256)
+        raw = raw.permute(0, 3, 1, 2).reshape(n, k // 2)
+        result[i].copy_(pack_checkpoint_zn(raw))
+    return result
+
+
 def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, sparse_zero=None):
     from quant import pack_fp8_nz, unpack_mx_b_scale
 
@@ -103,20 +120,9 @@ def _resident_weight(tensors, name, projection, local_experts, upload_shape, *, 
         ]
         return torch.cat(chunks, dim=-1).contiguous().reshape(upload_shape)
 
-    # The split fixture stores each pair of output columns in a byte. Recover
-    # checkpoint nibble pairs along K, one expert at a time to bound host memory,
-    # then pack each 128-column sub-panel contiguously for 1D GM->UB/L1->L0B bursts.
     panel_cols = 256 if projection.startswith("routed_w2") else 128
     sub_panels = panel_cols // 128
-    tiles = value.reshape(-1, n // 256, k // 256, 128, 2, 128)
-    result = torch.empty_like(value, memory_format=torch.contiguous_format).reshape(-1, k // 32, n, 16)
-    for i, tile in enumerate(tiles):
-        lo, hi = tile.unbind(-2)
-        even = (lo & 15) | ((hi & 15) << 4)
-        odd = (lo >> 4) | (hi & 240)
-        raw = torch.stack((even, odd), dim=-1).reshape(n // 256, k // 256, 128, 256)
-        raw = raw.permute(0, 3, 1, 2).reshape(n, k // 2)
-        result[i].copy_(pack_checkpoint_zn(raw))
+    result = _split_weight_zn(value, k, n)
     result = result.reshape(-1, k // 256, 8, n // panel_cols, sub_panels, 128, 16)
     return result.permute(0, 3, 1, 4, 2, 5, 6).contiguous().reshape(upload_shape)
 
@@ -386,14 +392,71 @@ def compare_active_moe_rows(counts, compare, *, zero_tail=False):
     return compare_ranks
 
 
+# A rank uploads one layer of resident MXFP4 weights for this case. Keep the
+# Torch reference small by mapping its two experts to the first and last
+# physical slots. All other cases keep the original split-bank ABI.
+_NATIVE_CASE = __name__ == "__main__" and args.case == "native_w13"
+_TEST_EXPERTS = 2 if _NATIVE_CASE else N_LOCAL_EXPERTS
+_TEST_STRIDE = N_LOCAL_EXPERTS - 1 if _NATIVE_CASE else 1
+_TEST_ROWS = MOE_TOKENS if _NATIVE_CASE else RECV_MAX
+_TEST_LAYER = M.num_hidden_layers if _NATIVE_CASE else 0
+_TEST_W1_ROWS = 2 * MX_W1_PACKED_ROWS if _NATIVE_CASE else MX_W1_PACKED_ROWS
+_TEST_W3_EXPERTS = 2 if _NATIVE_CASE else N_LOCAL_EXPERTS
+_TEST_W3_ROWS = 1 if _NATIVE_CASE else MX_W3_PACKED_ROWS
+
+
+@pl.jit.extern(core_type="aiv", source=MEGAMOE_SOURCE.with_name("w13_fixture.cpp"), include_dirs=MEGAMOE_INCLUDES)
+def _bind_test_w13(
+    pair: pl.Tensor, headers: pl.Tensor, gate: pl.Out[pl.Tensor], up: pl.Out[pl.Tensor],
+) -> None:
+    ...
+
+
+def _native_test_weight_spec(name, shape, dtype, init):
+    """Pack independent W1 and W3 goldens into a single native layer at upload."""
+    from golden.spec import SparseZero, TensorSpec
+
+    upload = [EP_WORLD_SIZE, N_LOCAL_EXPERTS * (shape[1] // _TEST_EXPERTS), *shape[2:]]
+    if name == "routed_w1_packed":
+        upload[2] = _TEST_W1_ROWS
+    elif name == "routed_w3_packed":
+        upload = [EP_WORLD_SIZE, 2, 1, MX_PACKED_LANE_COLS]
+
+    def pack(tensors):
+        if name == "routed_w3_packed":
+            # Only relative offsets cross the host boundary. The binding task
+            # fills in the local base once the pair is on the destination rank.
+            header = torch.zeros(EP_WORLD_SIZE, 2, MX_PACKED_LANE_COLS // 8, dtype=torch.int64)
+            header[:, 1, 0] = MOE_INTER * 16
+            header[:, 0, 1] = 0x4453504B57313301
+            header[:, 1, 1] = 0x4453504B57313303
+            header[:, :, 2] = N_LOCAL_EXPERTS * D * MOE_INTER
+            header[:, :, 3] = _TEST_LAYER - 1
+            return header.view(torch.uint8).reshape(upload)
+
+        if name == "routed_w1_packed":
+            # Native layout is [expert, K/32, gate + up, 16] on each rank.
+            gate = _split_weight_zn(tensors[name], D, MOE_INTER)
+            up = _split_weight_zn(tensors["routed_w3_packed"], D, MOE_INTER)
+            values = torch.cat((gate, up), dim=2)
+        else:
+            values = _resident_weight(tensors, name, name.removesuffix("_packed"), _TEST_EXPERTS, shape)
+        full = SparseZero(upload, dtype)()
+        slots = full.view(torch.uint8).reshape(EP_WORLD_SIZE, N_LOCAL_EXPERTS, -1)
+        slots[:, ::_TEST_STRIDE].copy_(values.view(torch.uint8).reshape(EP_WORLD_SIZE, _TEST_EXPERTS, -1))
+        return full
+
+    return TensorSpec(name, shape, dtype, init_value=init, resident="stacked", pack_for_upload=pack, upload_shape=upload)
+
+
 @pl.jit(auto_scope=False)
 def local_compute_test(
-    normalized: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX, D], pl.BF16],
-    recv_weights: pl.Tensor[[N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
-    recv_expert_count: pl.Tensor[[N_LOCAL_EXPERTS, 1], pl.INT32],
-    routed_w1_packed: pl.Tensor[[N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    normalized: pl.Tensor[[_TEST_EXPERTS, _TEST_ROWS, D], pl.BF16],
+    recv_weights: pl.Tensor[[_TEST_EXPERTS, _TEST_ROWS], pl.FP32],
+    recv_expert_count: pl.Tensor[[_TEST_EXPERTS, 1], pl.INT32],
+    routed_w1_packed: pl.Tensor[[N_LOCAL_EXPERTS, _TEST_W1_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[N_LOCAL_EXPERTS * K_SCALE, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    routed_w3_packed: pl.Tensor[[N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w3_packed: pl.Tensor[[_TEST_W3_EXPERTS, _TEST_W3_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w3_scale: pl.Tensor[[N_LOCAL_EXPERTS * K_SCALE, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     routed_w2_packed: pl.Tensor[[N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w2_scale: pl.Tensor[[N_LOCAL_EXPERTS * H_SCALE, D], pl.FP8E8M0, pl.MX_B_NN],
@@ -404,22 +467,30 @@ def local_compute_test(
     shared_w2: pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN],
     shared_w2_scale: pl.Tensor[[H_SCALE, D], pl.FP8E8M0, pl.MX_B_NN],
     workspace: pld.DistributedTensor,
-    routed_y: pl.InOut[pl.Tensor[[N_LOCAL_EXPERTS * RECV_MAX, D], pl.BF16]],
+    routed_y: pl.InOut[pl.Tensor[[_TEST_EXPERTS * _TEST_ROWS, D], pl.BF16]],
     rank: pl.Scalar[pl.INT32],
 ):
     """Validate expert rows through the production EP pipeline."""
-    recv_x_flat = pl.reshape(normalized, [N_LOCAL_EXPERTS * RECV_MAX, D])
+    recv_x_flat = pl.reshape(normalized, [_TEST_EXPERTS * _TEST_ROWS, D])
     indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     route_weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
     output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     completed = pl.array.create(1, pl.TASK_ID)
     completed[0] = pl.system.task_dummy(deps=[])
+    if _NATIVE_CASE:
+        gate = pl.create_tensor([N_LOCAL_EXPERTS, 1, MX_PACKED_LANE_COLS], dtype=pl.UINT8)
+        up = pl.create_tensor([N_LOCAL_EXPERTS, 1, MX_PACKED_LANE_COLS], dtype=pl.UINT8)
+        with pl.spmd(1, name_hint="bind_test_w13"):
+            _bind_test_w13(routed_w1_packed, routed_w3_packed, gate, up)
+    else:
+        gate = routed_w1_packed
+        up = routed_w3_packed
     peer = (rank + 1) % EP_WORLD_SIZE
-    for expert in pl.range(N_LOCAL_EXPERTS):
+    for expert in pl.range(_TEST_EXPERTS):
         count = pl.read(recv_expert_count, [expert, 0])
-        for begin in pl.range(0, RECV_MAX, MOE_TOKENS):
+        for begin in pl.range(0, _TEST_ROWS, MOE_TOKENS):
             active = pl.max(0, pl.min(MOE_TOKENS, count - begin))
-            source_row = expert * RECV_MAX + begin
+            source_row = expert * _TEST_ROWS + begin
             source = pl.slice(recv_x_flat, [MOE_TOKENS, D], [source_row, 0])
             with pl.spmd(1, name_hint="expert_test_routes", deps=[completed[0]]):
                 writer = pl.tile.get_block_idx()
@@ -428,16 +499,16 @@ def local_compute_test(
                         index = pl.cast(-1, pl.INT32)
                         weight = pl.cast(0.0, pl.FP32)
                         if row < active and slot == 0:
-                            index = pl.cast(peer * N_LOCAL_EXPERTS + expert, pl.INT32)
+                            index = pl.cast(peer * N_LOCAL_EXPERTS + expert * _TEST_STRIDE, pl.INT32)
                             weight = pl.read(recv_weights, [expert, begin + row])
                         pl.write(indices, [row, slot], index)
                         pl.write(route_weights, [row, slot], weight)
             down_ready = megamoe(
                 indices, source, route_weights, output,
-                routed_w1_packed, routed_w1_scale, routed_w3_packed, routed_w3_scale,
+                gate, routed_w1_scale, up, routed_w3_scale,
                 routed_w2_packed, routed_w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                workspace, active, prepared_input=False, native_w13_layer=0,
+                workspace, active, prepared_input=False, native_w13_layer=_TEST_LAYER,
             )
             with pl.spmd(64, name_hint="ffn_copy", deps=[down_ready]) as copied:
                 core = pl.tile.get_block_idx()
@@ -456,12 +527,12 @@ _LOCAL_COMPUTE_WINDOW_BYTES = workspace_bytes(EP_WORLD_SIZE, N_LOCAL_EXPERTS, MO
 
 @pl.jit.host
 def distributed_compute_test(
-    normalized: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS, RECV_MAX, D], pl.BF16],
-    recv_weights: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS, RECV_MAX], pl.FP32],
-    recv_expert_count: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS, 1], pl.INT32],
-    routed_w1_packed: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    normalized: pl.Tensor[[EP_WORLD_SIZE, _TEST_EXPERTS, _TEST_ROWS, D], pl.BF16],
+    recv_weights: pl.Tensor[[EP_WORLD_SIZE, _TEST_EXPERTS, _TEST_ROWS], pl.FP32],
+    recv_expert_count: pl.Tensor[[EP_WORLD_SIZE, _TEST_EXPERTS, 1], pl.INT32],
+    routed_w1_packed: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS, _TEST_W1_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS * K_SCALE, MOE_INTER], pl.FP8E8M0],
-    routed_w3_packed: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
+    routed_w3_packed: pl.Tensor[[EP_WORLD_SIZE, _TEST_W3_EXPERTS, _TEST_W3_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w3_scale: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS * K_SCALE, MOE_INTER], pl.FP8E8M0],
     routed_w2_packed: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w2_scale: pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS * H_SCALE, D], pl.FP8E8M0],
@@ -471,7 +542,7 @@ def distributed_compute_test(
     shared_w3_scale: pl.Tensor[[EP_WORLD_SIZE, K_SCALE, MOE_INTER], pl.FP8E8M0],
     shared_w2: pl.Tensor[[EP_WORLD_SIZE, MOE_INTER, D], pl.FP8E4M3FN],
     shared_w2_scale: pl.Tensor[[EP_WORLD_SIZE, H_SCALE, D], pl.FP8E8M0],
-    routed_y: pl.InOut[pl.Tensor[[EP_WORLD_SIZE, N_LOCAL_EXPERTS * RECV_MAX, D], pl.BF16]],
+    routed_y: pl.InOut[pl.Tensor[[EP_WORLD_SIZE, _TEST_EXPERTS * _TEST_ROWS, D], pl.BF16]],
 ):
     """Run guarded expert-row validation across EP peers."""
     storage = pld.alloc_window_buffer([_LOCAL_COMPUTE_WINDOW_BYTES], dtype=pl.UINT8)
@@ -498,7 +569,7 @@ def golden_distributed_compute(tensors):
     for rank in range(EP_WORLD_SIZE):
         local = golden_weight_views({name: value[rank] for name, value in tensors.items()})
         payload, codes = quantize_mxfp8_upward_e8m0(local["normalized"].reshape(-1, D).float())
-        local["recv_x"] = payload.reshape(N_LOCAL_EXPERTS, RECV_MAX, D)
+        local["recv_x"] = payload.reshape(_TEST_EXPERTS, _TEST_ROWS, D)
         local["recv_mx_scale"] = pack_mx_a_scale(codes).reshape(1, -1)
         golden_local_compute(local)
 
@@ -535,8 +606,12 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
     from quant import pack_mx_b_scale
 
     shared_only = case == "shared"
+    # Both native experts must contribute, with one partial and one complete
+    # 16-row tile. Other cases preserve the rank-dependent receive counts.
+    workload = "zero" if shared_only else case
     local_specs = [
-        build_tensor_specs("zero" if shared_only else case, tail_offset=tail_offset + rank, seed=20261028 + rank, local_experts=N_LOCAL_EXPERTS)
+        build_tensor_specs("tails" if _NATIVE_CASE else workload, tail_offset=0 if _NATIVE_CASE else tail_offset + rank,
+                           seed=20261028 + rank, local_experts=_TEST_EXPERTS)
         for rank in range(EP_WORLD_SIZE)
     ]
 
@@ -544,7 +619,7 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
         rows = []
         for rank in range(EP_WORLD_SIZE):
             g = torch.Generator().manual_seed(20261028 + rank)
-            x = torch.randn(N_LOCAL_EXPERTS, RECV_MAX, D, dtype=torch.bfloat16, generator=g)
+            x = torch.randn(_TEST_EXPERTS, _TEST_ROWS, D, dtype=torch.bfloat16, generator=g)
             counts = next(s for s in local_specs[rank] if s.name == "recv_expert_count").create_tensor()
             for e, count in enumerate(counts.flatten().tolist()):
                 x[e, count:] = float("nan")
@@ -552,14 +627,14 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
         return torch.stack(rows)
 
     def shared_normalized():
-        x = torch.zeros(EP_WORLD_SIZE, N_LOCAL_EXPERTS, RECV_MAX, D, dtype=torch.bfloat16)
+        x = torch.zeros(EP_WORLD_SIZE, _TEST_EXPERTS, _TEST_ROWS, D, dtype=torch.bfloat16)
         blocks = torch.arange(D // 256, dtype=torch.float32)
         panel_values = (0.5 + 0.125 * (blocks % 5)).to(torch.bfloat16).repeat_interleave(256)
         for rank in range(EP_WORLD_SIZE):
             x[rank, 0, 0] = torch.roll(panel_values, shifts=rank * 256)
         return x
 
-    specs = [TensorSpec("normalized", [EP_WORLD_SIZE, N_LOCAL_EXPERTS, RECV_MAX, D], torch.bfloat16,
+    specs = [TensorSpec("normalized", [EP_WORLD_SIZE, _TEST_EXPERTS, _TEST_ROWS, D], torch.bfloat16,
                         init_value=shared_normalized if shared_only else normalized)]
     for index, local in enumerate(local_specs[0][:-1]):
         if local.name in ("recv_x", "recv_mx_scale"):
@@ -580,7 +655,11 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
                 init[:, 0, 0] = 1
             else:
                 init = 1 if local.name.endswith("_scale") else 0
-        if local.name.startswith("routed_"):
+        if _NATIVE_CASE and local.name == "recv_weights":
+            specs.append(TensorSpec(local.name, [EP_WORLD_SIZE, _TEST_EXPERTS, _TEST_ROWS], local.dtype, init_value=1))
+        elif _NATIVE_CASE and resident:
+            specs.append(_native_test_weight_spec(local.name, shape, local.dtype, init))
+        elif local.name.startswith("routed_"):
             specs.append(forward_routed_weight_spec(local.name, shape, local.dtype, init, False,
                                                     local_experts=N_LOCAL_EXPERTS))
         else:
@@ -607,7 +686,7 @@ def build_distributed_tensor_specs(case="bounds", *, tail_offset=0):
         specs.append(forward_routed_weight_spec("shared_" + layer, shape, torch.float8_e4m3fn, shared_weight if shared_only else 0, False,
                                                 local_experts=N_LOCAL_EXPERTS))
         specs.append(TensorSpec("shared_" + layer + "_scale", scale_shape, torch.float8_e8m0fnu, init_value=unit_scale, resident="stacked"))
-    specs.append(TensorSpec("routed_y", [EP_WORLD_SIZE, N_LOCAL_EXPERTS * RECV_MAX, D], torch.bfloat16, init_value=OUTPUT_SENTINEL))
+    specs.append(TensorSpec("routed_y", [EP_WORLD_SIZE, _TEST_EXPERTS * _TEST_ROWS, D], torch.bfloat16, init_value=OUTPUT_SENTINEL))
     return specs
 
 
@@ -618,7 +697,8 @@ if __name__ == "__main__":
     for case in cases:
         tail_rounds = (6 + N_LOCAL_EXPERTS - 1) // N_LOCAL_EXPERTS if case == "tails" else 1
         for tail_round in range(tail_rounds):
-            print(f"Fused routed compute: case={case}, tail_round={tail_round}, ep={EP_WORLD_SIZE}, experts={N_LOCAL_EXPERTS}, stride={RECV_MAX}")
+            shape = f"ep={EP_WORLD_SIZE}, experts={N_LOCAL_EXPERTS}, stride={_TEST_ROWS}"
+            print(f"Fused routed compute: case={case}, tail_round={tail_round}, {shape}")
             result = run(
                 a5_default_runtime="host_build_graph",
                 fn=distributed_compute_test,

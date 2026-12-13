@@ -163,6 +163,32 @@ The command writes `decode/kernel.json` below the output directory and
 prints the manifest SHA-256. Keep this digest separately and verify it
 before loading a graph. Device addresses are never part of the artifact.
 
+To check native panel loads on eight A5 devices, run the bounded expert case
+from the same environment. Add `--compile-only` for a host code generation
+check.
+
+```bash
+python models/deepseek_v4_1_flash/mega_moe.py -p a5 --ep 8 --experts-per-rank 48 --case native_w13
+```
+
+Each rank routes 15 and 16 rows to experts 0 and 47 on its peer. The case
+uses distinct, nonzero W1 and W3 weights and binds the last layer's two
+descriptors after upload. The reference uses the original split weights.
+It compares active rows with the existing expert error budget and checks
+that every inactive row retains its sentinel. The default two-device cases
+continue to use banked weights.
+
+Check the layer-local Engram path with two bounded tables per rank. By
+default this command exercises 16, 32 and 64 physical rows. Each rank has
+four active rows with a mix of valid and negative head IDs. A negative ID
+contributes zero without reading either table. The case compares the
+residual of layers 1 and 14 separately and requires all padded rows to keep
+their original values.
+
+```bash
+python models/deepseek_v4_1_flash/engram.py -p a5 -d 0,1 --native-tables
+```
+
 ## Vision
 
 The [vision encoder](../../../models/deepseek_v4_1_flash/vision.py) is a BF16 ViT

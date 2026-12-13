@@ -62,6 +62,7 @@ def test_rank_signature_and_pinned_layout(layout):
     _run("""
         import inspect
         import sys
+        from copy import copy
         from types import SimpleNamespace
 
         import pytest
@@ -98,6 +99,20 @@ def test_rank_signature_and_pinned_layout(layout):
         }
         artifact = SimpleNamespace(metadata=SimpleNamespace(parameters=list(params.values())))
         check_layout(artifact, fused, layout)
+        named = artifact.metadata.parameters
+        versioned = [copy(p) for p in named]
+        for i, p in enumerate(versioned):
+            p.name = f"{p.name}__ssa_v{i}"
+        artifact.metadata.parameters = versioned
+        check_layout(artifact, fused, layout)
+        versioned.append(params["routed_w1"])
+        with pytest.raises(ValueError, match="Duplicate compiled parameter names"):
+            check_layout(artifact, fused, layout)
+        versioned.pop()
+        next(p for p in versioned if p.name.startswith("routed_w1__ssa_v")).name = "routed_w1__ssa_v0_extra"
+        with pytest.raises(ValueError, match="routed_w1"):
+            check_layout(artifact, fused, layout)
+        artifact.metadata.parameters = named
         other = "banked" if layout == "native_w13" else "native_w13"
         with pytest.raises(ValueError, match="routed_w1"):
             check_layout(artifact, fused, other)

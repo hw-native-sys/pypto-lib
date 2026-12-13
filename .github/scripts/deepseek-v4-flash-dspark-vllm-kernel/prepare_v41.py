@@ -60,12 +60,15 @@ def specialize(layout: str):
 
 def check_layout(artifact, fused, layout: str) -> None:
     """Check the restored signature before publishing the manifest pointer."""
+    from golden.runner import _strip_ssa_suffix
     from pypto.pypto_core import DataType
     from pypto.pypto_core.ir import ParamDirection
 
     if layout not in LAYOUTS or artifact.metadata is None:
         raise ValueError("Expected V4.1 layout and compiled parameter metadata")
-    params = {p.name: p for p in artifact.metadata.parameters}
+    params = {_strip_ssa_suffix(p.name): p for p in artifact.metadata.parameters}
+    if len(params) != len(artifact.metadata.parameters):
+        raise ValueError("Duplicate compiled parameter names after SSA normalization")
     target = fused.target_fwd
     native = layout == "native_w13"
     expected = {
