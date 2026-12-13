@@ -41,7 +41,7 @@ from .config import (
 from .config import DRAFT_EXPERTS as N_EXPERTS
 from .config import MOE_INTER_LOCAL as MOE_INTER
 from .dspark_attn import dspark_attn, dspark_context_kv
-from .gemm import mx_projection_tile
+from .gemm import _mx_projection_tile
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
 from .moe_tp import moe_tp
 from .qkv_proj_rope import qkv_quant
@@ -89,8 +89,8 @@ def dspark_proj(
         pl.store(pl.reshape(scale, [1, 128]), [0, block * 128], scales)
     weight_nz: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN, pl.NZ] = main_proj_weight[:, :]
     for block in pl.spmd(D // 160, name_hint="dspark_proj"):
-        acc = mx_projection_tile(payload, scales, weight_nz, main_proj_scale, 0, 0, block * 160,
-                                 MAIN_IN, 256, 160, banks=1, batched_nz=False, scale_slot=0)
+        acc = _mx_projection_tile(payload, scales, weight_nz, main_proj_scale, 0, 0, block * 160,
+                                 MAIN_IN, 384, 160, banks=1, batched_nz=False, scale_slot=0, stream_weight=True)
         pl.store(acc, [0, block * 160], projected)
     return projected
 

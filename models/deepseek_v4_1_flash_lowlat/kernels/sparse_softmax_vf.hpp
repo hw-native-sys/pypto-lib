@@ -18,7 +18,7 @@ __tf__ __aicore__ inline void update(
     typename Weights::TileDType __out__ weights, typename State::TileDType __out__ maximum,
     typename State::TileDType __out__ denominator, typename State::TileDType __out__ correction,
     typename Scores::TileDType __in__ scores, typename Indices::TileDType __in__ indices,
-    typename State::TileDType __in__ previous_max, typename State::TileDType __in__ previous_den) {
+    typename State::TileDType __in__ previous_max, typename State::TileDType __in__ previous_den, uint16_t active_heads) {
     auto p = (__ubuf__ uint16_t*)__cce_get_tile_ptr(weights);
     auto m = (__ubuf__ float*)__cce_get_tile_ptr(maximum);
     auto l = (__ubuf__ float*)__cce_get_tile_ptr(denominator);
@@ -37,7 +37,7 @@ __tf__ __aicore__ inline void update(
         MaskReg all16 = pset_b16(PAT_ALL);
         uint32_t one_count = 1;
         MaskReg one = CreatePredicate<float>(one_count);
-        uint32_t head_count = Weights::Rows;
+        uint32_t head_count = active_heads;
         MaskReg heads = CreatePredicate<float>(head_count);
         RegTensor<int32_t> i0, i1;
         RegTensor<uint32_t> first;
@@ -55,7 +55,7 @@ __tf__ __aicore__ inline void update(
         vlds(prior_den, old_l, 0, NORM);
         mem_bar(VLD_VST);
         // First pass: one maximum per head, in the existing contiguous state layout.
-        for (uint16_t row = 0; row < Weights::Rows; ++row) {
+        for (uint16_t row = 0; row < active_heads; ++row) {
             RegTensor<float> x0, x1, mx, old;
             vlds(x0, qk, row * 128, NORM);
             vlds(x1, qk, row * 128 + 64, NORM);
@@ -77,7 +77,7 @@ __tf__ __aicore__ inline void update(
         vexp(corr, corr, heads, MODE_ZEROING);
         vsts(corr, c, 0, NORM_B32, heads);
         // Second pass: probabilities and each head's new tile sum.
-        for (uint16_t row = 0; row < Weights::Rows; ++row) {
+        for (uint16_t row = 0; row < active_heads; ++row) {
             RegTensor<float> x0, x1, mx, sum0, sum1;
             vlds(x0, qk, row * 128, NORM);
             vlds(x1, qk, row * 128 + 64, NORM);
@@ -115,14 +115,14 @@ __tf__ __aicore__ inline void update(
 template <typename Values, typename State>
 __tf__ __aicore__ inline void accumulate(
     typename Values::TileDType __out__ result, typename Values::TileDType __in__ previous,
-    typename Values::TileDType __in__ weighted, typename State::TileDType __in__ correction) {
+    typename Values::TileDType __in__ weighted, typename State::TileDType __in__ correction, uint16_t active_heads) {
     auto dst = (__ubuf__ float*)__cce_get_tile_ptr(result);
     auto old = (__ubuf__ float*)__cce_get_tile_ptr(previous);
     auto pv = (__ubuf__ float*)__cce_get_tile_ptr(weighted);
     auto corr = (__ubuf__ float*)__cce_get_tile_ptr(correction);
     __VEC_SCOPE__ {
         MaskReg all = pset_b32(PAT_ALL);
-        for (uint16_t row = 0; row < Values::Rows; ++row) {
+        for (uint16_t row = 0; row < active_heads; ++row) {
             RegTensor<float> c;
             vlds(c, corr, row, BRC_B32);
             for (uint16_t col = 0; col < Values::Cols; col += 64) {
@@ -140,13 +140,13 @@ __tf__ __aicore__ inline void accumulate(
 template <typename State, bool ClampDenominator = false>
 __tf__ __aicore__ inline void normalization(
     typename State::TileDType __out__ multiplier, typename State::TileDType __in__ maximum,
-    typename State::TileDType __in__ denominator, typename State::TileDType __in__ sinks) {
+    typename State::TileDType __in__ denominator, typename State::TileDType __in__ sinks, uint16_t active_heads) {
     auto dst = (__ubuf__ float*)__cce_get_tile_ptr(multiplier);
     auto max = (__ubuf__ float*)__cce_get_tile_ptr(maximum);
     auto den = (__ubuf__ float*)__cce_get_tile_ptr(denominator);
     auto sink = (__ubuf__ float*)__cce_get_tile_ptr(sinks);
     __VEC_SCOPE__ {
-        uint32_t count = State::Cols;
+        uint32_t count = active_heads;
         MaskReg heads = CreatePredicate<float>(count);
         RegTensor<float> m, l, s, mx, corr;
         vlds(m, max, 0, NORM);
@@ -171,7 +171,7 @@ template <bool First, typename Result, typename Values, typename State>
 __tf__ __aicore__ inline void finish(
     typename Result::TileDType __out__ result, typename Values::TileDType __in__ previous,
     typename Values::TileDType __in__ weighted, typename State::TileDType __in__ correction,
-    typename State::TileDType __in__ multiplier) {
+    typename State::TileDType __in__ multiplier, uint16_t active_heads) {
     auto dst = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(result);
     auto old = (__ubuf__ float*)__cce_get_tile_ptr(previous);
     auto pv = (__ubuf__ float*)__cce_get_tile_ptr(weighted);
@@ -179,7 +179,7 @@ __tf__ __aicore__ inline void finish(
     auto scale = (__ubuf__ float*)__cce_get_tile_ptr(multiplier);
     __VEC_SCOPE__ {
         MaskReg all = pset_b32(PAT_ALL);
-        for (uint16_t row = 0; row < Values::Rows; ++row) {
+        for (uint16_t row = 0; row < active_heads; ++row) {
             RegTensor<float> c, norm;
             if constexpr (!First) vlds(c, corr, row, BRC_B32);
             vlds(norm, scale, row, BRC_B32);

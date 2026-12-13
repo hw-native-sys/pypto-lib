@@ -31,10 +31,10 @@ STATE_WIDTH = 2 * M.head_dim
 
 # tiling
 C1A_PROJ_M_TILE = 16
-C1A_PROJ_N_TILE = 64
-C1A_PROJ_K_TILE = 512
+C1A_PROJ_N_TILE = 32
+C1A_PROJ_K_TILE = 1024
 C2A_PROJ_M_TILE = 16
-C2A_PROJ_K_TILE = 256
+C2A_PROJ_K_TILE = 1024
 
 
 @pl.jit.inline(auto_scope=False)
@@ -413,13 +413,12 @@ def c2a_compressor_project(
         for block in pl.range(worker, blocks, workers):
             row = block // (2 * HEAD_DIM // n_tile) * C2A_PROJ_M_TILE
             rows = pl.min(C2A_PROJ_M_TILE, num_tokens - row)
-            for panel in pl.unroll(2 * HEAD_DIM // n_tile):
-                if block % (2 * HEAD_DIM // n_tile) == panel:
-                    col = panel % (HEAD_DIM // n_tile) * n_tile
-                    if panel < HEAD_DIM // n_tile:
-                        kv_out = _c2a_compressor_project_tile(x, wkv, kv_out, row, col, rows, n_tile, weight_cache)
-                    else:
-                        score_out = _c2a_compressor_project_tile(x, wgate, score_out, row, col, rows, n_tile, weight_cache)
+            panel = block % (2 * HEAD_DIM // n_tile)
+            col = panel % (HEAD_DIM // n_tile) * n_tile
+            if panel < HEAD_DIM // n_tile:
+                kv_out = _c2a_compressor_project_tile(x, wkv, kv_out, row, col, rows, n_tile, weight_cache)
+            else:
+                score_out = _c2a_compressor_project_tile(x, wgate, score_out, row, col, rows, n_tile, weight_cache)
     return kv_out, score_out
 
 

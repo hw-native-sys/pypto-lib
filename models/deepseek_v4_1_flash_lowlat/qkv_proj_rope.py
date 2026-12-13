@@ -40,6 +40,9 @@ Q_LORA = M.q_lora_rank
 QKV_SCALE_TILE = MX_M_TILE * MX_K_TILE // 32
 WINDOW_PUBLISH_WORKER_TILE = 12
 Q_PROJ_TILE = 64
+KV_PROJ_N_TILE = 32
+KV_PROJ_K_TILE = 640
+Q_NORM_TILE = 128
 WINDOW_HEAD_DIM = 512
 
 # Window tiling.
@@ -58,17 +61,17 @@ def q_norm_quant_from_partials(
     active: pl.Scalar[pl.INDEX],
 ):
     """Normalize and quantize one query strip per worker using row sum-of-squares partials."""
-    for block in pl.spmd(Q_LORA // Q_PROJ_TILE, name_hint="q_norm_quant", allow_early_resolve=True):
-        col = block * Q_PROJ_TILE
+    for block in pl.spmd(Q_LORA // Q_NORM_TILE, name_hint="q_norm_quant", allow_early_resolve=True):
+        col = block * Q_NORM_TILE
         source = pl.load(
-            projected, [0, col], [T_PAD, Q_PROJ_TILE], valid_shape=[active, Q_PROJ_TILE], target_memory=pl.Mem.Vec,
+            projected, [0, col], [T_PAD, Q_NORM_TILE], valid_shape=[active, Q_NORM_TILE], target_memory=pl.Mem.Vec,
         )
-        source = pl.set_validshape(source, T_PAD, Q_PROJ_TILE)
-        source = pl.reshape(source, [T_PAD * Q_PROJ_TILE])
+        source = pl.set_validshape(source, T_PAD, Q_NORM_TILE)
+        source = pl.reshape(source, [T_PAD * Q_NORM_TILE])
         sums = pl.load(q_sq_partials, [0, 0], [Q_LORA // Q_PROJ_TILE, T_PAD], target_memory=pl.Mem.Vec)
         sums = pl.reshape(sums, [(Q_LORA // Q_PROJ_TILE) * T_PAD])
-        gamma = pl.load(weight, [col], [Q_PROJ_TILE], target_memory=pl.Mem.Vec)
-        normalized = pl.tile.full([T_PAD * Q_PROJ_TILE], dtype=pl.BF16, value=0.0)
+        gamma = pl.load(weight, [col], [Q_NORM_TILE], target_memory=pl.Mem.Vec)
+        normalized = pl.tile.full([T_PAD * Q_NORM_TILE], dtype=pl.BF16, value=0.0)
         normalized = pl.tile.move(normalized, target_memory=pl.Mem.Vec)
         with pl.reg_scope():
             mask = pl.reg.full_mask(lanes=Q_PROJ_TILE)
@@ -76,7 +79,6 @@ def q_norm_quant_from_partials(
             lane = pl.reg.index_gen(0, lanes=Q_PROJ_TILE, dtype=pl.UINT32)
             offsets = pl.reg.muls(lane, T_PAD, used)
             one = pl.reg.broadcast(1.0, lanes=Q_PROJ_TILE, dtype=pl.FP32)
-            gain = pl.reg.convert(pl.reg.load(gamma, 0, lanes=Q_PROJ_TILE), dtype=pl.FP32)
             for row in pl.hardware_loop(active):
                 indices = pl.reg.adds(offsets, pl.cast(row, pl.UINT32), used)
                 partials = pl.reg.gather(sums, indices, used)
@@ -85,17 +87,20 @@ def q_norm_quant_from_partials(
                 mean_square = pl.reg.muls(total, 1.0 / Q_LORA, mask)
                 variance = pl.reg.adds(mean_square, EPS, mask)
                 inverse = pl.reg.sqrt(pl.reg.div(one, variance, mask), mask)
-                offset = row * Q_PROJ_TILE
-                value = pl.reg.convert(pl.reg.load(source, offset, lanes=Q_PROJ_TILE), dtype=pl.FP32)
-                scaled = pl.reg.mul(pl.reg.mul(value, inverse, mask), gain, mask)
-                rounded = pl.reg.convert(scaled, dtype=pl.BF16, rounding="R", saturate=False)
-                _ = pl.reg.store(normalized, offset, rounded, mask)
-        tile = pl.reshape(normalized, [T_PAD, Q_PROJ_TILE])
-        valid_latent = pl.tile.slice(tile, [T_PAD, Q_PROJ_TILE], [0, 0], valid_shape=[active, Q_PROJ_TILE])
+                for section in pl.unroll(Q_NORM_TILE // Q_PROJ_TILE):
+                    gamma_offset = section * Q_PROJ_TILE
+                    gain = pl.reg.convert(pl.reg.load(gamma, gamma_offset, lanes=Q_PROJ_TILE), dtype=pl.FP32)
+                    offset = row * Q_NORM_TILE + gamma_offset
+                    value = pl.reg.convert(pl.reg.load(source, offset, lanes=Q_PROJ_TILE), dtype=pl.FP32)
+                    scaled = pl.reg.mul(pl.reg.mul(value, inverse, mask), gain, mask)
+                    rounded = pl.reg.convert(scaled, dtype=pl.BF16, rounding="R", saturate=False)
+                    _ = pl.reg.store(normalized, offset, rounded, mask)
+        tile = pl.reshape(normalized, [T_PAD, Q_NORM_TILE])
+        valid_latent = pl.tile.slice(tile, [T_PAD, Q_NORM_TILE], [0, 0], valid_shape=[active, Q_NORM_TILE])
         pl.store(valid_latent, [0, col], latent)
         data, scale = pl.quant_mx(tile, group_axis=1, quant_scale_alg="ocp")
         pl.store(data, [0, col], payload)
-        pl.store(pl.reshape(scale, [1, Q_PROJ_TILE // 2]), [0, col // 2], scales)
+        pl.store(pl.reshape(scale, [1, Q_NORM_TILE // 2]), [0, col // 2], scales)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -165,7 +170,7 @@ def q_proj_rope(
         col = block * Q_PROJ_TILE
         acc = mx_projection_tile(
             payload, scales, wq_a_nz, wq_a_scale,
-            0, 0, col, D, 256, Q_PROJ_TILE, banks=1, batched_nz=False, scale_slot=0,
+            0, 0, col, D, 512, Q_PROJ_TILE, banks=1, batched_nz=False, scale_slot=0,
         )
         acc_vec = pl.tile.move(
             acc, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box,
@@ -193,7 +198,7 @@ def q_proj_rope(
         for base in pl.range(0, LOCAL_H * HEAD_DIM // ROPE_DIM, 32):
             col = (base + worker) * ROPE_DIM
             acc = mx_projection_tile(qb_payload, qb_scales, wq_b_nz, wq_b_scale, 0, 0, col,
-                                     Q_LORA, 256, ROPE_DIM, banks=1, batched_nz=False, scale_slot=0)
+                                     Q_LORA, 320, ROPE_DIM, banks=1, batched_nz=False, scale_slot=0)
             valid = pl.cast(num_tokens, pl.INDEX)
             if col % HEAD_DIM == HEAD_DIM - ROPE_DIM:
                 cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
@@ -547,11 +552,15 @@ def _store_q_b_rope_tail(
 def kv_proj(payload: pl.Tensor, scales: pl.Tensor, weight: pl.Tensor, weight_scale: pl.Tensor,
             output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
     weight_nz: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
-    for block in pl.spmd(HEAD_DIM // 64, name_hint="proj_kv", allow_early_resolve=True):
-        acc = mx_projection_tile(payload, scales, weight_nz, weight_scale, 0, 0, block * 64, D, 256, 64, banks=1, batched_nz=False, scale_slot=0)
+    for block in pl.spmd(HEAD_DIM // KV_PROJ_N_TILE, name_hint="proj_kv", allow_early_resolve=True):
+        col = block * KV_PROJ_N_TILE
+        acc = mx_projection_tile(
+            payload, scales, weight_nz, weight_scale, 0, 0, col, D, KV_PROJ_K_TILE, KV_PROJ_N_TILE,
+            banks=1, batched_nz=False, scale_slot=0,
+        )
         rounded = pl.cast(acc, pl.BF16, mode="rint")
-        value = pl.set_validshape(rounded, pl.cast(num_tokens, pl.INDEX), 64)
-        pl.store(value, [0, block * 64], output)
+        value = pl.set_validshape(rounded, pl.cast(num_tokens, pl.INDEX), KV_PROJ_N_TILE)
+        pl.store(value, [0, col], output)
     return output
 
 
@@ -574,16 +583,33 @@ def golden_rope_interleave(
 
 
 @pl.jit
-def window_publish_test(
+def projection_window_test(
+    hidden: pl.Tensor[[T_PAD, D], pl.BF16],
+    wa: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
+    sa: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0],
+    norm: pl.Tensor[[Q_LORA], pl.BF16],
+    wb: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
+    sb: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
+    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
+    skv: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0],
     source: pl.Tensor[[T_PAD, HEAD_DIM], pl.BF16],
     gamma: pl.Tensor[[HEAD_DIM], pl.BF16],
     cos: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
     sin: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
     slots: pl.Tensor[[T_PAD], pl.INT64],
     cache: pl.InOut[pl.Tensor[[1, WINDOW_PAGE_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    latent: pl.Out[pl.Tensor[[T_PAD, Q_LORA], pl.BF16]],
+    packed_scales: pl.Out[pl.Tensor[[1, T_PAD * (Q_LORA // 32)], pl.FP8E8M0]],
+    query: pl.Out[pl.Tensor[[T_PAD, LOCAL_H * HEAD_DIM], pl.BF16]],
+    kv: pl.Out[pl.Tensor[[T_PAD, HEAD_DIM], pl.BF16]],
 ):
+    payload, scales = qkv_quant(hidden, T_PAD)
+    _, codes = q_proj_rope(payload, scales, wa, sa, norm, wb, sb, cos, sin, latent, query, T_PAD)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_query_scales"):
+        packed_scales[:, :] = codes[:, :]
+    kv_proj(payload, scales, wkv, skv, kv, T_PAD)
     window_publish(source, gamma, cos, sin, slots, cache, T_PAD)
-    return cache
+    return cache, latent, packed_scales, query, kv
 
 
 def golden_window_publish(tensors):
@@ -601,12 +627,31 @@ def golden_window_publish(tensors):
             factors[0, slot, 0] = scales[row]
 
 
+def golden_projection_window(tensors):
+    from .gemm import golden_mxfp8_linear_grouped_sum
+    from .quant import golden_mx_a_codes, unpack_fp8_nz
+
+    def project(x, name):
+        weight = unpack_fp8_nz(tensors["w" + name])
+        return golden_mxfp8_linear_grouped_sum(x, weight, tensors["s" + name], output_dtype=torch.bfloat16)
+
+    projected = project(tensors["hidden"], "a")
+    latent = torch.nn.functional.rms_norm(projected.float(), (Q_LORA,), tensors["norm"].float(), EPS).bfloat16()
+    tensors["latent"][:] = latent
+    tensors["packed_scales"].view(torch.uint8)[:] = golden_mx_a_codes(latent)
+    query = project(latent, "b").unflatten(-1, (LOCAL_H, HEAD_DIM))
+    query[..., -ROPE_DIM:] = golden_rope_interleave(query[..., -ROPE_DIM:], tensors["cos"], tensors["sin"])
+    tensors["query"][:] = query.flatten(1)
+    tensors["kv"][:] = project(tensors["hidden"], "kv")
+    golden_window_publish(tensors)
+
+
 if __name__ == "__main__":
     import argparse
 
     from golden import run
 
-    from .validation import exact_fp8_bytes, operator_specs
+    from .validation import exact_fp8_bytes, operator_specs, small_fp8, small_scale
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
@@ -619,10 +664,16 @@ if __name__ == "__main__":
     slots[:3] = torch.tensor([15, 16, 17])
     source = torch.arange(T_PAD * HEAD_DIM).reshape(T_PAD, HEAD_DIM).remainder(7).sub(3)
     gamma = torch.arange(HEAD_DIM).div(32, rounding_mode="floor").remainder(4).exp2()
-    specs = operator_specs(window_publish_test, dict(source=source, gamma=gamma, cos=0, sin=1, slots=slots, cache=165))
-    result = run(fn=window_publish_test, specs=specs, golden_fn=golden_window_publish,
+    torch.manual_seed(71)
+    inputs = dict(source=source, gamma=gamma, cos=0, sin=1, slots=slots, cache=165,
+                  hidden=torch.randn, norm=torch.linspace(0.5, 1.5, Q_LORA))
+    for name, k, n in (("a", D, Q_LORA), ("b", Q_LORA, LOCAL_H * HEAD_DIM), ("kv", D, HEAD_DIM)):
+        inputs["w" + name] = small_fp8((k, n))
+        inputs["s" + name] = small_scale((k // 32, n))
+    specs = operator_specs(projection_window_test, inputs)
+    result = run(fn=projection_window_test, specs=specs, golden_fn=golden_projection_window, rtol=0.008, atol=0,
                  config=dict(backend_type="a5", execution_mode=False, device_id=args.device),
                  compile_only=args.compile_only, runtime_dir=args.runtime_dir,
-                 a5_default_runtime="host_build_graph", compare_fn={"cache": exact_fp8_bytes})
+                 a5_default_runtime="host_build_graph", compare_fn={"cache": exact_fp8_bytes, "packed_scales": exact_fp8_bytes})
     if not result.passed:
         raise SystemExit(result.error or 1)

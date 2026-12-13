@@ -821,6 +821,12 @@ __aicore__ inline void dequant_half(__gm__ int64_t* args, const TileTask& task, 
     }
 }
 
+// P and PV keep their fixed row pitches. Only the live heads need vector arithmetic.
+__aicore__ inline uint16_t local_heads(__gm__ int64_t* args) {
+    const int remaining = valid_heads_of(args) - get_sub_block_id(args) * VEC_HEADS;
+    return remaining <= 0 ? 0 : (remaining < VEC_HEADS ? remaining : VEC_HEADS);
+}
+
 __aicore__ inline void softmax_publish(__gm__ int64_t* args, const TileTask& task, int tick) {
     const int lane = get_sub_block_id(args);
     const int column = task.compressed ? task.part * TILE_KEYS - args[ARG_WINDOW_KEYS] : task.part * TILE_KEYS;
@@ -851,7 +857,7 @@ __aicore__ inline void softmax_publish(__gm__ int64_t* args, const TileTask& tas
     TASSIGN(weights, P_STAGING_UB);
     sparse_softmax::update<decltype(weights), decltype(score), decltype(ids), decltype(maximum)>(
         weights.data(), next_max.data(), denominator.data(), correction.data(), score.data(), ids.data(),
-        maximum.data(), denominator.data());
+        maximum.data(), denominator.data(), local_heads(args));
     TMOV(maximum, next_max);
     set_intra_block(PIPE_V, FLAG_SCORE_FREE);
     set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_SOFTMAX_ID));
@@ -868,9 +874,8 @@ __aicore__ inline void softmax_publish(__gm__ int64_t* args, const TileTask& tas
 __aicore__ inline void store_channel(__gm__ int64_t* args, const TileTask& task, int channel) {
     set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(channel));
     wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(channel));
-    const int valid = valid_heads_of(args);
     const int head = get_sub_block_id(args) * VEC_HEADS;
-    const int valid_local = valid > head ? (valid - head < VEC_HEADS ? valid - head : VEC_HEADS) : 0;
+    const int valid_local = local_heads(args);
     if (valid_local > 0) {
         Tile<TileType::Vec, bfloat16_t, VEC_HEADS, 256, BLayout::RowMajor, DYNAMIC, 256> active(valid_local);
         TASSIGN(active, channel * PV_CHANNEL_BYTES + PV_ROW_HALF_BYTES);
@@ -892,8 +897,7 @@ __aicore__ inline void store_partial_channel(
     __gm__ int64_t* args, const TileTask& task, int channel, ChannelHalf& acc,
     State& maximum, State& denominator) {
     const int head = get_sub_block_id(args) * VEC_HEADS;
-    const int valid = valid_heads_of(args);
-    const int valid_local = valid > head ? (valid - head < VEC_HEADS ? valid - head : VEC_HEADS) : 0;
+    const int valid_local = local_heads(args);
     if (valid_local == 0) {
         set_intra_block(PIPE_V, FLAG_PV_FREE + channel);
         return;
@@ -940,6 +944,7 @@ __aicore__ inline void store_partial_channel(
 
 template <bool FullSplit, bool SignalReady = true>
 __aicore__ inline void update_pv(__gm__ int64_t* args, const TileTask& task, int tick) {
+    const uint16_t active_heads = local_heads(args);
     const int alpha_slot = (tick - 1) & 1;
     State maximum, denominator, sink, alpha, factor;
     TASSIGN(maximum, MAX_STATE_UB + task.query_slot * STATE_SLOT_STRIDE);
@@ -948,7 +953,7 @@ __aicore__ inline void update_pv(__gm__ int64_t* args, const TileTask& task, int
     TASSIGN(alpha, ALPHA_STATE_UB + alpha_slot * STATE_SLOT_STRIDE);
     TASSIGN(factor, FINAL_CORRECTION_UB);
     if (task.last && task.partial_slot < 0) {
-        sparse_softmax::normalization<State>(factor.data(), maximum.data(), denominator.data(), sink.data());
+        sparse_softmax::normalization<State>(factor.data(), maximum.data(), denominator.data(), sink.data(), active_heads);
     }
     for (int channel = 0; channel < 2; ++channel) {
         ChannelHalf acc, partial;
@@ -959,21 +964,21 @@ __aicore__ inline void update_pv(__gm__ int64_t* args, const TileTask& task, int
         wait_intra_block(PIPE_V, FLAG_PV_READY + channel);
         if (task.last && task.partial_slot >= 0) {
             if (!task.first) {
-                sparse_softmax::accumulate<ChannelHalf, State>(acc.data(), acc.data(), partial.data(), alpha.data());
+                sparse_softmax::accumulate<ChannelHalf, State>(acc.data(), acc.data(), partial.data(), alpha.data(), active_heads);
             }
             store_partial_channel<FullSplit, SignalReady>(args, task, channel, acc, maximum, denominator);
         } else if (task.last) {
             if (task.first) {
                 sparse_softmax::finish<true, ResultBf16, ChannelHalf, State>(
-                    result.data(), acc.data(), acc.data(), alpha.data(), factor.data());
+                    result.data(), acc.data(), acc.data(), alpha.data(), factor.data(), active_heads);
             } else {
                 sparse_softmax::finish<false, ResultBf16, ChannelHalf, State>(
-                    result.data(), acc.data(), partial.data(), alpha.data(), factor.data());
+                    result.data(), acc.data(), partial.data(), alpha.data(), factor.data(), active_heads);
             }
             store_channel(args, task, channel);
         } else {
             if (!task.first) {
-                sparse_softmax::accumulate<ChannelHalf, State>(acc.data(), acc.data(), partial.data(), alpha.data());
+                sparse_softmax::accumulate<ChannelHalf, State>(acc.data(), acc.data(), partial.data(), alpha.data(), active_heads);
             }
             set_intra_block(PIPE_V, FLAG_PV_FREE + channel);
         }
@@ -982,8 +987,7 @@ __aicore__ inline void update_pv(__gm__ int64_t* args, const TileTask& task, int
 
 __aicore__ inline void load_sink(__gm__ int64_t* args) {
     const int head = get_sub_block_id(args) * VEC_HEADS;
-    const int valid = valid_heads_of(args);
-    const int valid_local = valid > head ? (valid - head < VEC_HEADS ? valid - head : VEC_HEADS) : 0;
+    const int valid_local = local_heads(args);
     State sink;
     TASSIGN(sink, SINK_UB);
     auto sink_data = data<float>(args, ARG_SINK);

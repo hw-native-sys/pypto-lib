@@ -6,21 +6,54 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# ci: devices=2
+# ci: no-sim
 """Select replicated hidden rows and all-gather their vocabulary-sharded logits."""
+
+if __name__ == "__main__" and not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "models.deepseek_v4_1_flash_lowlat"
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from .config import FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP, D
+from .comm_mesh import clear_mesh_signals
+from .config import D, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
+from .markov import MARKOV_RANK, _markov_scores
 
 VOCAB = FLASH.vocab_size
 SAMPLED_IDS_PAD = 8
 VOCAB_TILE = 160
+# A 16-row BF16 publish tile occupies 101 KiB and covers 1/5 of a TP8 shard.
+PUBLISH_TILE = 3232
 K_TILE = 256
+# Gather and project the vocabulary with independent column widths.
+PROJECT_TILE = 128
+# Leave a full last tile when the shard divides evenly, so its static width is always positive.
+LAST_TILE = (VOCAB_PER_TP - 1) // PROJECT_TILE
+LAST_WIDTH = VOCAB_PER_TP - LAST_TILE * PROJECT_TILE
 
 
 @pl.jit.inline
-def lm_head(hidden: pl.Tensor, weight: pl.Tensor, indices: pl.Tensor, logits: pl.Tensor,
+def _lm_project_tile(
+    selected: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    col: pl.Scalar[pl.INDEX], width: pl.constexpr,
+):
+    """Project one contiguous panel of the local NZ weight shard."""
+    acc = pl.create_tile([T_PAD, width], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+    for k in pl.pipeline(0, D, K_TILE, stage=2):
+        a = pl.load(selected, [0, k], [T_PAD, K_TILE], target_memory=pl.Mem.Mat)
+        b = pl.load(weight, [k, col], [K_TILE, width], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        acc = pl.tile.matmul_acc(acc, a, b, init_cond=k == 0)
+    return acc
+
+
+@pl.jit.inline
+def lm_head(hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+            indices: pl.Tensor, logits: pl.Tensor,
             window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32]):
     selected = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     for row in pl.spmd(T_PAD, name_hint="lm_head_select"):
@@ -31,18 +64,18 @@ def lm_head(hidden: pl.Tensor, weight: pl.Tensor, indices: pl.Tensor, logits: pl
         pl.store(value, [row, 0], selected)
     shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
     for worker in pl.spmd(32, name_hint="lm_head_project"):
-        for tile in pl.range(worker, VOCAB_PER_TP // VOCAB_TILE, 32):
-            col = tile * VOCAB_TILE
-            acc = pl.create_tile([T_PAD, VOCAB_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            for k in pl.pipeline(0, D, K_TILE, stage=2):
-                a = pl.load(selected, [0, k], [T_PAD, K_TILE], target_memory=pl.Mem.Mat)
-                b = pl.load(weight, [k, col], [K_TILE, VOCAB_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                acc = pl.tile.matmul_acc(acc, a, b, init_cond=k == 0)
+        for tile in pl.range(worker, LAST_TILE, 32):
+            col = tile * PROJECT_TILE
+            acc = _lm_project_tile(selected, weight, col, PROJECT_TILE)
             pl.store(acc, [0, col], shard)
+        if worker == LAST_TILE % 32:
+            start = LAST_TILE * PROJECT_TILE
+            tail = _lm_project_tile(selected, weight, start, LAST_WIDTH)
+            pl.store(tail, [0, start], shard)
     with pl.spmd(TP_SIZE, name_hint="lm_head_publish") as published:
         peer = pl.tile.get_block_idx()
         pld.tensor.put(dst=window, peer=peer, src=shard, dst_offsets=[0, rank * VOCAB_PER_TP],
-                       src_offsets=[0, 0], shape=[T_PAD, VOCAB_PER_TP], chunk_rows=T_PAD, chunk_cols=VOCAB_TILE)
+                       src_offsets=[0, 0], shape=[T_PAD, VOCAB_PER_TP], chunk_rows=T_PAD, chunk_cols=PUBLISH_TILE)
         pld.system.notify(target=signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
     for worker in pl.spmd(64, name_hint="lm_head_gather", deps=[published]):
         for owner in pl.range(TP_SIZE):
@@ -63,3 +96,85 @@ def clear_lm_head_signals(committed: pl.Tensor, target: pld.DistributedTensor, d
             pl.write(draft, [peer, 0], pl.cast(0, pl.INT32))
         pl.write(committed, [0], anchor)
     return committed
+
+
+@pl.jit
+def logits_rank(
+    hidden: pl.Tensor[[T_PAD, D], pl.BF16],
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16],
+    indices: pl.Tensor[[T_PAD], pl.INT32],
+    embedding: pl.Tensor[[T_PAD, MARKOV_RANK], pl.BF16],
+    w2: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
+    window: pld.DistributedTensor,
+    signal: pld.DistributedTensor,
+    logits: pl.Out[pl.Tensor[[T_PAD, VOCAB], pl.FP32]],
+    scores: pl.Out[pl.Tensor[[T_PAD, VOCAB], pl.FP32]],
+    rank: pl.Scalar[pl.INT32],
+):
+    local: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ] = weight[:, :]
+    lm_head(hidden, local, indices, logits, window, signal, rank)
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
+        scores = _markov_scores(logits, embedding, w2, scores, pl.cast(0, pl.INDEX))
+    anchor = pl.reshape(scores, [T_PAD * VOCAB])
+    clear_mesh_signals(anchor, signal)
+    return logits, scores
+
+
+@pl.jit.host
+def logits_test(
+    hidden: pl.Tensor[[T_PAD, D], pl.BF16],
+    weight: pl.Tensor[[TP_SIZE, D, VOCAB_PER_TP], pl.BF16],
+    indices: pl.Tensor[[T_PAD], pl.INT32],
+    embedding: pl.Tensor[[T_PAD, MARKOV_RANK], pl.BF16],
+    w2: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
+    logits: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
+    scores: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
+):
+    buffer = pld.alloc_window_buffer([T_PAD, VOCAB], dtype=pl.BF16)
+    done = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    for rank in pl.range(TP_SIZE):
+        window = pld.window(buffer, [T_PAD, VOCAB], dtype=pl.BF16)
+        signal = pld.window(done, [TP_SIZE, 1], dtype=pl.INT32)
+        logits_rank(hidden, weight[rank], indices, embedding, w2, window, signal,
+                    logits[rank], scores[rank], rank, device=rank)
+
+
+def golden_logits(tensors):
+    import torch
+
+    ids = tensors["indices"].long()
+    selected = tensors["hidden"][ids.clamp_min(0)].float()
+    selected[ids < 0] = 0
+    shards = []
+    for packed in tensors["weight"]:
+        nz = packed.view(VOCAB_PER_TP // 16, D // 16, 16, 16)
+        weight = nz.movedim(0, 2).reshape(D, VOCAB_PER_TP)
+        shards.append((selected @ weight.float()).bfloat16().float())
+    logits = torch.cat(shards, dim=1)
+    tensors["logits"][:] = logits
+    tensors["scores"][:] = logits + tensors["embedding"].float() @ tensors["w2"].float().T
+
+
+def logits_specs():
+    import torch
+
+    from .quant import pack_bf16_nz
+    from .validation import operator_specs
+
+    def values(*shape):
+        return torch.randint(-3, 4, shape, dtype=torch.int8).bfloat16() / 8
+
+    indices = torch.arange(T_PAD - 2, -2, -1, dtype=torch.int32)
+    initial = dict(hidden=values(T_PAD, D), indices=indices, embedding=values(T_PAD, MARKOV_RANK),
+                   w2=values(VOCAB, MARKOV_RANK), weight=lambda: pack_bf16_nz(values(TP_SIZE, D, VOCAB_PER_TP)))
+    return operator_specs(logits_test, initial)
+
+
+def validate():
+    from .validation import run_operator
+
+    run_operator(logits_test, logits_specs, golden_logits, rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    validate()

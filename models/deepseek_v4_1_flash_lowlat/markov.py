@@ -107,10 +107,13 @@ def _markov_score_cube(
     block = pl.tile.get_block_idx()
     blocks = pl.tile.get_block_num()
     padded = pl.tensor.dim(embedding, 0)
-    for panel in pl.range(block, VOCAB // VOCAB_TILE, blocks):
-        col = panel * VOCAB_TILE
-        for row in pl.range(0, padded, 16):
-            left = pl.load(embedding, [row, 0], [16, MARKOV_RANK], target_memory=pl.Mem.Mat)
+    panels = (VOCAB // VOCAB_TILE - block + blocks - 1) // blocks
+    # Hold the embedding in L1 while this worker streams its vocabulary panels.
+    for row in pl.range(0, padded, 16):
+        left = pl.load(embedding, [row, 0], [16, MARKOV_RANK], target_memory=pl.Mem.Mat)
+        for index in pl.pipeline(0, panels, 1, stage=2):
+            panel = block + index * blocks
+            col = panel * VOCAB_TILE
             right = pl.load(w2, [col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
             product = pl.matmul(left, pl.tile.transpose_view(right), out_dtype=pl.FP32)
             pl.system.tpush_to_aiv(product, split=1, id=0)
@@ -133,11 +136,12 @@ def _markov_score_vector(
     lane = pl.tile.get_subblock_idx()
     padded = pl.tensor.dim(embedding, 0)
     batch = pl.tensor.dim(scores, 0)
-    for panel in pl.range(block, VOCAB // VOCAB_TILE, blocks):
-        col = panel * VOCAB_TILE
-        for first in pl.range(0, padded, 16):
-            row = first + lane * 8
-            valid = pl.max(0, pl.min(batch - row, 8))
+    # Drain panels in the same row-major order as the Cube producer.
+    for first in pl.range(0, padded, 16):
+        row = first + lane * 8
+        valid = pl.max(0, pl.min(batch - row, 8))
+        for panel in pl.range(block, VOCAB // VOCAB_TILE, blocks):
+            col = panel * VOCAB_TILE
             if valid > 0:
                 logit = pl.load(
                     base, [row, step * VOCAB + col], [8, VOCAB_TILE],

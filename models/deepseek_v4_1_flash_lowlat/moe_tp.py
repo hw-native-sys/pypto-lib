@@ -66,6 +66,7 @@ from .routed_expert import expert_w13_swiglu, expert_w2_combine
 HC_MULT = FLASH.hc_mult
 LIMIT = FLASH.swiglu_limit
 INTER_TILE = ROUTED_INTER_TILE
+SHARED_K_TILE = 640
 OUT_TILE = ROUTED_W2_N_TILE
 MIX_HC = FLASH.mix_hc
 CASE_EXPERTS = 8
@@ -78,10 +79,10 @@ def _shared_projection(
     col: pl.Scalar[pl.INDEX], output: pl.Tensor,
 ):
     if MOE_INTER_LOCAL % INTER_TILE != 0 and col + INTER_TILE > MOE_INTER_LOCAL:
-        tail = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, 256, 32, banks=1, batched_nz=False, scale_slot=0)
+        tail = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, SHARED_K_TILE, 32, banks=1, batched_nz=False, scale_slot=0)
         pl.store(tail, [0, col], output)
     else:
-        acc = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, 256, INTER_TILE, banks=1, batched_nz=False, scale_slot=0)
+        acc = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, SHARED_K_TILE, INTER_TILE, banks=1, batched_nz=False, scale_slot=0)
         pl.store(acc, [0, col], output)
     return output
 
@@ -358,7 +359,7 @@ def moe_test(
 
 def golden_moe(tensors):
     from .comm_mesh import golden_mesh
-    from .hc import golden_hc_collapse, golden_hc_head_norm, golden_hc_mixes, golden_hc_post
+    from .hc import golden_hc_head_norm, golden_hc_mixes, golden_hc_post
 
     x = tensors["residual"]
     normalized = golden_hc_head_norm(x[:T], tensors["mix"][:T], tensors["norm"])
@@ -389,8 +390,18 @@ def golden_moe(tensors):
     updated = golden_hc_post(summed, x, post, comb)
     tensors["output"][:] = updated
 
-    x = updated[:1]
-    normalized = golden_hc_head_norm(x, pre[:1], tensors["norm"])
+    collapsed, updated = golden_decode_step(tensors, updated[:1], pre[:1])
+    tensors["next_collapsed"][:] = collapsed
+    tensors["next_sq"].zero_()
+    tensors["next_sq"][..., 0] = collapsed.float().reshape(1, -1, HC_COL_TILE).square().sum(-1)
+    tensors["next_sq"][..., 1] = updated.reshape(1, HC_MULT, -1, HC_COL_TILE).square().sum((1, 3))
+
+
+def golden_decode_step(tensors, x, pre):
+    from .comm_mesh import golden_mesh
+    from .hc import golden_hc_collapse, golden_hc_head_norm, golden_hc_mixes, golden_hc_post
+
+    normalized = golden_hc_head_norm(x, pre, tensors["norm"])
     indices, weights = golden_routes(normalized, tensors["gate_w"], tensors["bias"], TOPK)
     partials = []
     for rank in range(TP_SIZE):
@@ -400,10 +411,18 @@ def golden_moe(tensors):
     pre, post, comb = golden_hc_mixes(x, tensors["function"], tensors["scale"], tensors["base"])
     updated = golden_hc_post(golden_mesh(partials), x, post, comb)
     collapsed = golden_hc_collapse(updated, pre).bfloat16()
-    tensors["next_collapsed"][:] = collapsed
-    tensors["next_sq"].zero_()
-    tensors["next_sq"][..., 0] = collapsed.float().reshape(1, -1, HC_COL_TILE).square().sum(-1)
-    tensors["next_sq"][..., 1] = updated.reshape(1, HC_MULT, -1, HC_COL_TILE).square().sum((1, 3))
+    return collapsed, updated
+
+
+def compare_decode_collapse(actual, expected, *, actual_outputs, inputs, **kwargs):
+    """Check the second quantized step at its validated input, retaining end-to-end square checks."""
+    from golden import ratio_allclose
+
+    x = actual_outputs["output"][0, :1]
+    pre = actual_outputs["next_mix"][0, :1]
+    collapsed, _ = golden_decode_step(inputs, x, pre)
+    compare = ratio_allclose(max_error_ratio=0)
+    return compare(actual, collapsed.expand_as(expected), actual_outputs=actual_outputs, inputs=inputs, **kwargs)
 
 
 def build_tensor_specs():
@@ -454,7 +473,7 @@ def validate():
 
     run_operator(moe_test, build_tensor_specs, golden_moe, rtol=0.015, atol=0.015,
                  compare_fn={"output": ratio_allclose(atol=0.015, rtol=0.015, max_error_ratio=1e-4),
-                             "tail_scales": exact_fp8_bytes})
+                             "tail_scales": exact_fp8_bytes, "next_collapsed": compare_decode_collapse})
 
 
 if __name__ == "__main__":

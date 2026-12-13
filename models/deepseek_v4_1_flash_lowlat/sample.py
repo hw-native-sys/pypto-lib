@@ -6,7 +6,15 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# ci: no-sim
 """Greedy, stochastic, and rejection sampling for DeepSeek-V4.1 logits."""
+
+if __name__ == "__main__" and not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "models.deepseek_v4_1_flash_lowlat"
 
 import pypto.language as pl
 
@@ -98,7 +106,7 @@ def _row_max(
 ):
     maxima = pl.full([SAMPLE_BLOCK_ROWS_TILE, TEMPERATURE_WIDTH_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
     block_width = SAMPLE_BLOCK_ROWS_TILE * TEMPERATURE_WIDTH_TILE
-    for vocab_tile in pl.range(VOCAB // block_width):
+    for vocab_tile in pl.pipeline(0, VOCAB // block_width, 1, stage=2):
         start = vocab_tile * block_width
         flat_scores = logits[row : row + 1, start : start + block_width]
         scores = pl.reshape(flat_scores, [SAMPLE_BLOCK_ROWS_TILE, TEMPERATURE_WIDTH_TILE])
@@ -492,7 +500,7 @@ def _store_exp_weights(
     worker: pl.Scalar[pl.INDEX],
 ):
     sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+    for start in pl.pipeline(0, VOCAB, ARGMAX_BLOCK_TILE, stage=2):
         score = filtered_logits[worker : worker + 1, start : start + ARGMAX_BLOCK_TILE]
         exp_score = pl.exp(score)
         weights_out[worker : worker + 1, start : start + ARGMAX_BLOCK_TILE] = exp_score
@@ -516,7 +524,7 @@ def _verify_unfiltered_weights(
     temperature: pl.Scalar[pl.FP32],
 ):
     sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-    for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+    for start in pl.pipeline(0, VOCAB, ARGMAX_BLOCK_TILE, stage=2):
         score = logits[src_row : src_row + 1, start : start + ARGMAX_BLOCK_TILE]
         scaled = pl.div(pl.sub(score, row_max), temperature)
         exp_score = pl.exp(scaled)
@@ -542,7 +550,7 @@ def _categorical_sample(
     total = pl.cast(0.0, pl.FP32)
     # Batch 5 original tiles per DMA. The 32-lane row reductions and both
     # FP32 accumulation orders remain identical to the scalar-tile sampler.
-    for base in pl.range(0, VOCAB, 5 * CATEGORICAL_WIDTH_TILE):
+    for base in pl.pipeline(0, VOCAB, 5 * CATEGORICAL_WIDTH_TILE, stage=2):
         group = weights[row : row + 1, base : base + 5 * CATEGORICAL_WIDTH_TILE]
         partials = pl.row_sum(pl.reshape(group, [5 * 8, CATEGORICAL_WIDTH_TILE // 8]))
         for block in pl.range(5):
@@ -613,7 +621,7 @@ def _verify_stochastic_row(
     if uniform * draft_scaled < target_weight:
         accepted = pl.cast(1, pl.INT32)
     else:
-        for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        for start in pl.pipeline(0, VOCAB, ARGMAX_BLOCK_TILE, stage=2):
             target_block = pl.load(
                 correction_logits, [worker, start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
             )
@@ -739,14 +747,14 @@ def sample_markov_proposal_row(
         token = pl.max(selected, last)
 
         sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
-        for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        for start in pl.pipeline(0, VOCAB, ARGMAX_BLOCK_TILE, stage=2):
             raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
             sums = pl.add(sums, pl.reshape(raw, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE]))
         partial_sums = pl.row_sum(sums)
         normalizer = pl.cast(0.0, pl.FP32)
         for lane in pl.range(ARGMAX_ROWS_TILE):
             normalizer = normalizer + pl.read(partial_sums, [lane, 0])
-        for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
+        for start in pl.pipeline(0, VOCAB, ARGMAX_BLOCK_TILE, stage=2):
             raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
             probs = pl.div(raw, normalizer)
             dest = step * VOCAB + start
@@ -830,3 +838,114 @@ def dspark_rejection_sample(
             pl.write(decision, [0, 1], decision_flag)
             decisions[row : row + 1, :] = decision
     return decisions
+
+
+def golden_uniform(seed, position, stream):
+    """Compute a counter-based uniform draw using unsigned 32-bit arithmetic."""
+    value = (seed + position * POSITION_MULTIPLIER + stream) & 0xFFFFFFFF
+    for _ in range(2):
+        value = ((value ^ (value >> 16)) * HASH_MULTIPLIER) & 0xFFFFFFFF
+    bits = ((value ^ (value >> 16)) & 0x7FFFFFFF) >> 8
+    return (bits + 0.5) * UINT23_SCALE
+
+
+@pl.jit
+def sampling_test(
+    logits: pl.Tensor[[3, VOCAB], pl.FP32],
+    widths: pl.Tensor[[1], pl.INT32],
+    proposals: pl.Tensor[[3, SAMPLED_IDS_PAD], pl.INT32],
+    state: pl.Tensor[[1, 2 * VOCAB], pl.INT32],
+    temperatures: pl.Tensor[[3], pl.FP32],
+    top_ks: pl.Tensor[[3], pl.INT32],
+    top_ps: pl.Tensor[[3], pl.FP32],
+    seeds: pl.Tensor[[3], pl.INT32],
+    positions: pl.Tensor[[3], pl.INT32],
+    decisions: pl.Out[pl.Tensor[[3, SAMPLED_IDS_PAD], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[3, VOCAB], pl.FP32]],
+    totals: pl.Out[pl.Tensor[[3, 8], pl.FP32]],
+):
+    dspark_rejection_sample(logits, widths, proposals, state, temperatures, top_ks, top_ps, seeds, positions, decisions)
+    filtered = pl.create_tensor([3, VOCAB], dtype=pl.FP32)
+    scratch = pl.create_tensor([3, VOCAB], dtype=pl.FP32)
+    for row in pl.spmd(3, name_hint="inspect_filter"):
+        maximum = _row_max(logits, row)
+        temperature = pl.read(temperatures, [row])
+        k = pl.read(top_ks, [row])
+        p = pl.read(top_ps, [row])
+        _filter_logits(logits, row, filtered, row, scratch, maximum, temperature, k, p, True, True)
+        normalizer = _store_exp_weights(filtered, weights, row)
+        total = pl.full([1, 8], dtype=pl.FP32, value=0.0)
+        pl.write(total, [0, 0], normalizer)
+        totals[row : row + 1, :] = total
+    return decisions, weights, totals
+
+
+def golden_sampling(tensors):
+    import torch
+
+    tensors["decisions"].zero_()
+    tensors["totals"].zero_()
+    for row, logits in enumerate(tensors["logits"]):
+        scores = (logits - logits.max()) / tensors["temperatures"][row]
+        values, ids = scores.sort(descending=True)
+        probabilities = values.softmax(0)
+        mass_before = probabilities.cumsum(0) - probabilities
+        keep = mass_before < tensors["top_ps"][row]
+        kept = ids[keep][:int(tensors["top_ks"][row])]
+        weights = torch.zeros_like(scores)
+        weights[kept] = scores[kept].exp()
+        tensors["weights"][row] = weights
+        tensors["totals"][row, 0] = weights.sum()
+        probs = weights / weights.sum()
+        seed = int(tensors["seeds"][row])
+        position = int(tensors["positions"][row])
+        proposal, slot, start = tensors["proposals"][row, :3].tolist()
+        flag = 0
+        stream = TARGET_STREAM
+        if slot >= 0:
+            draft = tensors["state"][slot, start:start + VOCAB].view(torch.float32)
+            draw = golden_uniform(seed, position, ACCEPT_STREAM)
+            if draw * draft[proposal] < probs[proposal]:
+                tensors["decisions"][row, :2] = torch.tensor([proposal, 1])
+                continue
+            probs = (probs - draft).clamp_min(0)
+            stream = CORRECTION_STREAM
+            flag = -1
+        cdf = probs.cumsum(0)
+        threshold = golden_uniform(seed, position, stream) * cdf[-1]
+        tensors["decisions"][row, 0] = torch.searchsorted(cdf, threshold, right=True)
+        tensors["decisions"][row, 1] = flag
+
+
+if __name__ == "__main__":
+    import argparse
+
+    import torch
+    from golden import run
+
+    from .validation import operator_specs
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--runtime-dir")
+    args = parser.parse_args()
+    logits = torch.full((3, VOCAB), -40.0)
+    logits[:, [83, 1279, 1280, VOCAB - 1]] = torch.tensor([
+        [0.5, 1.25, 0.75, 1.0], [0.5, 1.0, 0.75, 1.25], [0.5, 0.75, 1.25, 1.0],
+    ])
+    proposals = torch.zeros(3, SAMPLED_IDS_PAD, dtype=torch.int32)
+    proposals[:, :3] = torch.tensor([[1279, 0, 0], [VOCAB - 1, 0, VOCAB], [0, -1, 0]])
+    draft = torch.zeros(2, VOCAB)
+    draft[0, 1279:1281] = torch.tensor([0.125, 0.875])
+    draft[1, -1] = 1.0
+    positions = torch.tensor([131072, 131076, 131074], dtype=torch.int32)
+    initial = dict(logits=logits, widths=3, proposals=proposals, state=draft.view(torch.int32).reshape(1, -1),
+                   temperatures=1.0, top_ks=3, top_ps=torch.tensor([0.95, 0.95, 0.6]), seeds=71, positions=positions)
+    result = run(fn=sampling_test, specs=operator_specs(sampling_test, initial), golden_fn=golden_sampling,
+                 rtol=0, atol=1e-5,
+                 config=dict(backend_type="a5", execution_mode=False, device_id=args.device),
+                 compile_only=args.compile_only, runtime_dir=args.runtime_dir, a5_default_runtime="host_build_graph")
+    if not result.passed:
+        raise SystemExit(result.error or 1)
