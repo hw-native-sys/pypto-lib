@@ -1,0 +1,78 @@
+diff --git a/vllm_ascend/compilation/acl_graph.py b/vllm_ascend/compilation/acl_graph.py
+index 02da5a3..89c2285 100644
+--- a/vllm_ascend/compilation/acl_graph.py
++++ b/vllm_ascend/compilation/acl_graph.py
+@@ -71,6 +71,9 @@ class ACLGraphWrapper:
+         enable_enpu: bool = False,
+     ):
+         self.runnable = runnable
++        # A specialized runner may own all replay metadata on the invocation
++        # stream. The default retains native attention-update ordering.
++        self.replay_barrier_required: Callable[[], bool] | None = None
+         self.vllm_config = vllm_config
+         self.runtime_mode = runtime_mode
+         self.compilation_config = vllm_config.compilation_config
+@@ -208,7 +211,8 @@ class ACLGraphWrapper:
+         # When FULL + EAGLE draft (merge path), replay does not need this barrier.
+         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
+         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
+-        if not self.enable_enpu and need_sync:
++        requires_barrier = self.replay_barrier_required
++        if not self.enable_enpu and need_sync and (requires_barrier is None or requires_barrier()):
+             torch.npu.current_stream().synchronize()
+         entry.aclgraph.replay()
+         return entry.output
+diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
+index 57d1bb4..9327c07 100644
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -1100,7 +1100,15 @@ class NPUModelRunner(GPUModelRunner):
+                 logits_indices = self.pcp_manager.get_logits_indices(cu_num_tokens, num_reqs, tokens_original)
+                 logits_indices = logits_indices.pin_memory().to(self.device, non_blocking=True)
+             else:
+-                logits_indices = self.query_start_loc.gpu[1 : num_reqs + 1] - 1
++                index_policy = getattr(self, "capture_input_policy", None)
++                if index_policy is None:
++                    logits_indices = self.query_start_loc.gpu[1 : num_reqs + 1] - 1
++                else:
++                    logits_indices = index_policy.produce_indices(
++                        self.query_start_loc.gpu[1 : num_reqs + 1],
++                        num_scheduled_tokens,
++                        self.query_start_loc.np[: num_reqs + 1],
++                    )
+         else:
+             # Get the number of draft tokens for each request.
+             # Iterate over the dictionary rather than all requests since not all
+@@ -1661,6 +1669,10 @@ class NPUModelRunner(GPUModelRunner):
+                 self.draft_token_ids_cpu[:num_reqs] = 0
+             self.draft_token_ids_event.record()
+
++    def _select_sample_hidden_states(self, hidden_states, logits_indices):
++        """Default row selection; specialized runners may prove an identity."""
++        return hidden_states[logits_indices]
++
+     @torch.inference_mode()
+     def execute_model(
+         self,
+@@ -2039,18 +2051,18 @@ class NPUModelRunner(GPUModelRunner):
+                     self._finalize_dump_data()
+                     return output
+
+-                sample_hidden_states = hidden_states[logits_indices]
++                sample_hidden_states = self._select_sample_hidden_states(hidden_states, logits_indices)
+                 logits = self.model.compute_logits(sample_hidden_states)
+             else:
+                 # Rare case.
+                 assert not self.is_pooling_model
+
+                 if not get_pp_group().is_last_rank:
+-                    sample_hidden_states = hidden_states[logits_indices]
++                    sample_hidden_states = self._select_sample_hidden_states(hidden_states, logits_indices)
+                     get_pp_group().send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
+                     logits = None
+                 else:
+-                    sample_hidden_states = hidden_states[logits_indices]
++                    sample_hidden_states = self._select_sample_hidden_states(hidden_states, logits_indices)
+                     logits = self.model.compute_logits(sample_hidden_states)
+
+                 model_output_broadcast_data: dict[str, Any] = {}
