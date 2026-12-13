@@ -60,6 +60,11 @@ advances the backbone using each request's existing cache. Prefill can split
 attention work across context-parallel ranks. MoE distributes experts across
 ranks in both phases, and the vocabulary projection can be sharded independently.
 
+Use `--prefill-megamoe reference` to select the single-file reference kernel
+when compiling Prefill on an A5 with 32 available clusters. It supports EP2 and
+EP8, with one rank-local MoE slab of up to 4,096 rows aligned to 16. Set
+`--moe-tokens` to the rank-local capacity. The default is `--prefill-megamoe pypto`.
+
 [DSpark](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) uses a draft
 model to propose three tokens. The target model verifies the draft and applies
 rejection sampling.

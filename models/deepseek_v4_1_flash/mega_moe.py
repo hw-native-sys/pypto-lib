@@ -11,7 +11,9 @@
 """DeepSeek-V4.1 fused shared and routed experts with distributed transport."""
 
 import argparse
+import hashlib
 import os
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -297,6 +299,154 @@ def _megamoe(
     source_row: pl.Scalar[pl.INDEX],
 ) -> None:
     ...
+
+
+def prefill_reference_workspace_layout(ep, local_experts, tokens, topk, hidden, intermediate):
+    """Return the native reference window size and its input payload and scale offsets."""
+    if ep not in (2, 8) or not 16 <= tokens <= 32768 or tokens % 16:
+        raise ValueError("Reference Prefill MegaMoE requires EP2 or EP8 and 16-aligned capacity up to 32768")
+    if topk != TOPK or hidden != D or intermediate != MOE_INTER or not topk <= ep * local_experts <= 384:
+        raise ValueError("Invalid DeepSeek-V4.1 reference Prefill MegaMoE shape")
+
+    # Match layout::Workspace in kernels/prefill_megamoe_reference.cpp.
+    sector_bytes = 128
+    buffer_alignment = 512
+    block_m = 256
+    block_n = 256
+    completion_blocks = 16
+    max_experts = 1024
+    max_ranks = 256
+    aic_cores = 32
+    offset = 0
+
+    def ceil_div(value, divisor):
+        return (value + divisor - 1) // divisor
+
+    def align(value, multiple):
+        return ceil_div(value, multiple) * multiple
+
+    def allocate(count, stride, alignment=None):
+        nonlocal offset
+        start = align(offset, stride if alignment is None else alignment)
+        offset = start + count * stride
+        return start
+
+    def fp8(rows, columns):
+        payload = allocate(rows * columns, 1, buffer_alignment)
+        scale = allocate(rows * ceil_div(columns, 64), 2, buffer_alignment)
+        return payload, scale
+
+    routed_assignments = ep * tokens * topk
+    normal_blocks = ceil_div(routed_assignments, block_m)
+    # The low-latency reservation never exceeds kNumFastSrcSlotsPerExpert rows.
+    low_latency_tokens = min(tokens, completion_blocks * block_m)
+    low_latency_blocks = ceil_div(ep * low_latency_tokens * topk, block_m // 2)
+    max_m_blocks = max(normal_blocks, low_latency_blocks) + local_experts
+    shared_m_blocks = ceil_div(tokens, block_m)
+    max_progress_blocks = shared_m_blocks + max_m_blocks
+    linear1_n_blocks = intermediate // (block_n // 2)
+    linear2_n_blocks = hidden // block_n
+    compute_blocks = 1 + ceil_div(aic_cores, linear2_n_blocks) + ceil_div(3 * aic_cores, linear1_n_blocks)
+    ring_blocks = min(max_m_blocks, align(compute_blocks + 2 * completion_blocks, completion_blocks))
+    full_rows = max_m_blocks * block_m
+    ring_rows = ring_blocks * block_m
+    src_slots_per_expert = align(tokens * topk, sector_bytes // 8)
+    src_indices = ep * local_experts * src_slots_per_expert
+    src_m_end_gm_stride = align(align(ep, 32 // 4), sector_bytes // 4)
+    fast_src_slots_per_expert = completion_blocks * block_m
+
+    allocate(1, sector_bytes)  # dispatch_epoch
+    allocate(1, sector_bytes)  # retired
+    allocate(max_ranks, sector_bytes)  # combine_ready_prefix
+    allocate(max_experts, 4)  # expert_recv_count
+    allocate(max_experts, 4)  # expert_recv_stats
+    allocate(max_experts * fast_src_slots_per_expert, 8, buffer_alignment)  # fast_src_metadata
+    allocate(1, 4, sector_bytes)  # routed_m_block_count
+    allocate(4 * max_progress_blocks * 4, sector_bytes)  # progress.blocks
+    allocate(aic_cores, sector_bytes)  # progress.num_issued_gemms
+    allocate(aic_cores, sector_bytes)  # progress.metadata_ready
+    allocate(local_experts * src_m_end_gm_stride, 4, buffer_alignment)  # expert_src_m_end
+    allocate(local_experts, 4, sector_bytes)  # expert_src_m_stride
+    allocate(src_indices, 8, buffer_alignment)  # src_token_metadata
+    allocate(src_indices, 4, buffer_alignment)  # expert_token_topk_idx
+    input_payload, input_scales = fp8(tokens, hidden)
+    allocate(tokens * topk, 8, buffer_alignment)  # input.topk_idx
+    allocate(tokens * topk, 4, buffer_alignment)  # input.topk_weights
+    fp8(ring_rows, hidden)  # routed.l1_acts
+    allocate(full_rows, 4, buffer_alignment)  # routed.topk_weights
+    allocate(full_rows, 4, buffer_alignment)  # routed.src_metadata
+    fp8(ring_rows, intermediate)  # routed.l2_acts
+    allocate(ring_rows * hidden, 2, buffer_alignment)  # routed.output
+    allocate((topk + 1) * tokens * hidden, 2, buffer_alignment)  # combine_input
+    fp8(shared_m_blocks * block_m, intermediate)  # shared_l2_acts
+    allocate(tokens * topk, 4, buffer_alignment)  # token_dst_metadata
+    return align(offset, 2 * 1024 * 1024), input_payload, input_scales
+
+
+def _prefill_reference_kernel(local_experts, topk, input_rows):
+    """Build the shape-specialized reference Prefill MegaMoE entry."""
+    kernels = Path(__file__).parent / "kernels"
+    source = "prefill_megamoe_reference.cpp"
+    workspace, payload_offset, scale_offset = prefill_reference_workspace_layout(
+        EP_WORLD_SIZE, local_experts, MOE_TOKENS, topk, D, MOE_INTER,
+    )
+    values = dict(
+        DEEPINFER_REFERENCE_FORWARD=1,
+        DEEPINFER_REFERENCE_RANKS=EP_WORLD_SIZE,
+        DEEPINFER_REFERENCE_LOCAL_EXPERTS=local_experts,
+        DEEPINFER_REFERENCE_CAPACITY=MOE_TOKENS,
+        DEEPINFER_REFERENCE_WORKSPACE_BYTES=workspace,
+        DEEPINFER_REFERENCE_PAYLOAD_OFFSET=payload_offset,
+        DEEPINFER_REFERENCE_SCALE_OFFSET=scale_offset,
+    )
+    text = "".join(f"#define {name} {value}\n" for name, value in values.items())
+    text += f'#include "{source}"\n'
+    digest = hashlib.sha256(text.encode())
+    digest.update((kernels / source).read_bytes())
+    cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
+    directory = cache / "pypto-lib" / "megamoe" / digest.hexdigest()
+    wrapper = directory / "entry.cpp"
+    if not wrapper.exists():
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary = directory / f"entry.{os.getpid()}.tmp"
+        temporary.write_text(text)
+        temporary.replace(wrapper)
+    elif wrapper.read_text() != text:
+        raise RuntimeError("MegaMoE source cache mismatch")
+    cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+    from pypto.runtime import pto_isa_include_dir
+    include_dirs = [kernels, pto_isa_include_dir()]
+    relatives = ("asc", "asc/include", "include", "asc/include/basic_api")
+    for base in (cann / "compiler", cann, cann / (os.uname().machine + "-linux")):
+        for relative in relatives:
+            path = (base / relative).resolve()
+            if path.is_dir() and path not in include_dirs:
+                include_dirs.append(path)
+    return pl.jit.extern(core_type="mixed", aic_source=wrapper, aiv_source=wrapper,
+                         dual_aiv_dispatch=True, include_dirs=tuple(include_dirs))
+
+
+@lru_cache(maxsize=None)
+def specialize_prefill_megamoe(local_experts, topk, input_rows, *, reference=False):
+    """Bind the reference Prefill kernel that reads a slab of the chunk's input."""
+    if not reference:
+        raise ValueError("the default Prefill path uses the module-level _megamoe entry")
+
+    @_prefill_reference_kernel(local_experts, topk, input_rows)
+    def _prefill_megamoe(
+        indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
+        w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
+        w2: pl.Tensor, w2_scale: pl.Tensor,
+        shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
+        shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
+        shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
+        workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
+        active_tokens: pl.Scalar[pl.INT32],
+        source_row: pl.Scalar[pl.INDEX],
+    ) -> None:
+        ...
+
+    return _prefill_megamoe
 
 
 @pl.jit.inline(auto_scope=False)
