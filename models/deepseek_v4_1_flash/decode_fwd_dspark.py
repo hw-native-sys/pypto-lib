@@ -1336,6 +1336,10 @@ if __name__ == "__main__":
         _validate_compact_metadata(result.tensors, active_requests)
         # This reference belongs to the synthetic fixture's weights.
         if args.golden_data is None:
+            if any(n != args.active_requests for n in active_requests):
+                raise AssertionError("Submitted count differs from the requested batch")
+            if not (result.tensors["active_widths"][:, :args.active_requests] == ROWS).all():
+                raise AssertionError("Every active fixture request must verify all DSpark rows")
             expected_draft = _draft_hc_head_reference()
             for rank, count in enumerate(active_requests):
                 draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
