@@ -451,6 +451,7 @@ def decode_publish(
     local_x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.BF16],
     local_pre_mix: pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32],
     local_target_hidden: pl.Tensor[[PADDED_ROWS, MAIN_IN], pl.BF16],
+    captured_rows: pl.Scalar[pl.INT32],
     local_position_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     local_request_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     local_window_slots: pl.Tensor[[PADDED_ROWS], pl.INT32],
@@ -491,8 +492,12 @@ def decode_publish(
         for row in pl.range(block, PADDED_ROWS, pl.tile.get_block_num()):
             hidden_tile = pl.load(source_x, [row, 0], [1, HC_MULT * D])
             pl.store(hidden_tile, [row, 0], published_x)
-            target_tile = pl.load(local_target_hidden, [row, 0], [1, MAIN_IN])
-            pl.store(target_tile, [row, 0], target_hidden)
+            if row < captured_rows:
+                target_tile = pl.load(local_target_hidden, [row, 0], [1, MAIN_IN])
+                pl.store(target_tile, [row, 0], target_hidden)
+            else:
+                padding = pl.tile.full([1, MAIN_IN], dtype=pl.BF16, value=0.0)
+                pl.store(padding, [row, 0], target_hidden)
             indices_tile = pl.load(local_window_indices, [row, 0], [1, WINDOW])
             pl.store(indices_tile, [row, 0], window_indices)
 

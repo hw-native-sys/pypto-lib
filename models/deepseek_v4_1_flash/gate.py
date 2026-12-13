@@ -9,12 +9,8 @@
 # ci: no-sim
 """DeepSeek-V4.1 A5 MoE router: BF16 input, MX quantization, projection, and top-k weights."""
 
-import errno
-import hashlib
 import os
-from contextlib import suppress
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import pypto.language as pl
 import torch
@@ -24,6 +20,7 @@ from config import (
     DECODE_MAX_TOKENS, DSPARK_N_ROUTED_EXPERTS, DSPARK_NUM_EXPERTS_PER_TOK,
     EP_SIZE, FLASH as M, MOE_TOKENS, N_LOCAL_EXPERTS, PREFILL_MAX_TOKENS,
 )
+from utils import materialize_kernel_source
 
 
 # model config
@@ -64,7 +61,57 @@ TOPK_PAD = 8
 SORT_PAD = TOPK_PAD * 2
 
 
+MEGA_GATE_MAX_SPLITS = 8
 MEGA_GATE_SOURCE = Path(__file__).parent / "kernels" / "mega_gate.cpp"
+EPLB_GATE_SOURCE = materialize_kernel_source('#define MEGA_GATE_EPLB\n#include "mega_gate.cpp"\n', MEGA_GATE_SOURCE)
+_CANN_GATE = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+EPLB_GATE_INCLUDES = tuple(dict.fromkeys(
+    path.resolve()
+    for base in (_CANN_GATE / "compiler", _CANN_GATE, _CANN_GATE / (os.uname().machine + "-linux"))
+    for relative in ("asc", "asc/include", "asc/include/basic_api", "include")
+    for path in (MEGA_GATE_SOURCE.parent, base / relative)
+    if path.is_dir()
+))
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=EPLB_GATE_SOURCE, aiv_source=EPLB_GATE_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=EPLB_GATE_INCLUDES,
+)
+def _mega_gate_eplb(
+    x: pl.Tensor,
+    gate_w: pl.Tensor,
+    gate_bias: pl.Tensor,
+    l2p: pl.Tensor,
+    replica_count: pl.Tensor,
+    scratch: pl.Out[pl.Tensor],
+    indices: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    table_start: pl.Scalar[pl.INT32],
+    replica_seed: pl.Scalar[pl.INT32],
+) -> None:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def mega_gate_eplb(
+    x: pl.Tensor, gate_w: pl.Tensor, bias: pl.Tensor,
+    l2p: pl.Tensor, replica_count: pl.Tensor,
+    indices: pl.Tensor, weights: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    table_start: pl.Scalar[pl.INT32], replica_seed: pl.Scalar[pl.INT32],
+    n_experts: pl.constexpr, capacity: pl.constexpr,
+):
+    """Project gate scores, select top-k and publish physical expert IDs."""
+    stride = ((n_experts + 15) // 16) * 16
+    scratch = pl.create_tensor([capacity * MEGA_GATE_MAX_SPLITS * stride], dtype=pl.FP32)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mega_gate_eplb"):
+        _mega_gate_eplb(
+            x, gate_w, bias, l2p, replica_count, scratch, indices, weights,
+            num_tokens, table_start, replica_seed,
+        )
+    return weights
 
 
 @pl.jit.inline
@@ -288,25 +335,6 @@ def _gate_general_select_abi(
     return indices, weights
 
 
-def _materialize_gate_source(directory: Path, text: str) -> Path:
-    """Publish a generated Gate source atomically."""
-    source = directory / "entry.cpp"
-    if source.is_file():
-        return source
-    directory.mkdir(parents=True, exist_ok=True)
-    temporary_path = None
-    try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as temporary:
-            temporary_path = Path(temporary.name)
-            temporary.write(text)
-        temporary_path.replace(source)
-    finally:
-        if temporary_path is not None:
-            with suppress(OSError):
-                temporary_path.unlink(missing_ok=True)
-    return source
-
-
 def _gate_external(
     name: str, *, mode: str, experts: int = GATE_SPLITK_EXPERTS,
     replay_m_tile: int = GATE_SPLITK_REPLAY_M_TILE,
@@ -327,18 +355,7 @@ def _gate_external(
     if topk != TOPK:
         text += f'#define FUSED_GATE_TOPK {topk}\n'
     text += f'#include "{source_file.name}"\n'
-    digest = hashlib.sha256(text.encode())
-    digest.update(source_file.read_bytes())
-
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").resolve()
-    key = digest.hexdigest()
-    try:
-        source = _materialize_gate_source(cache / "pypto-lib" / "moe-gate" / key, text)
-    except OSError as error:
-        if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-            raise
-        build_root = Path(os.environ.get("PYPTO_PROG_BUILD_DIR") or "build_output").resolve()
-        source = _materialize_gate_source(build_root / "native_sources" / "moe-gate" / key, text)
+    source = materialize_kernel_source(text, source_file)
     if core_type == "aic":
         kernel = pl.jit.extern(core_type="aic", aic_source=source, include_dirs=(kernels,))(_gate_general_project_abi)
     elif core_type == "aiv":
@@ -1096,6 +1113,70 @@ def _route_specs(num_tokens, capacity, experts, topk, *, token_bias, score_extre
     ]
 
 
+# The equivalent EP64 draft has two logical experts per rank and one extra slot.
+_EPLB_VALIDATION_CAPACITY = 192
+_EPLB_VALIDATION_EXPERTS = DSPARK_N_ROUTED_EXPERTS // 8
+_EPLB_VALIDATION_SEED = (1 << 31) - 1 - 1024
+
+
+@pl.jit
+def _eplb_gate_validation(
+    x_normed: pl.Tensor[[_EPLB_VALIDATION_CAPACITY, D], pl.BF16],
+    gate_w: pl.Tensor[[_EPLB_VALIDATION_EXPERTS, D], pl.BF16],
+    gate_bias: pl.Tensor[[_EPLB_VALIDATION_EXPERTS], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    l2p: pl.Tensor[[2 * _EPLB_VALIDATION_EXPERTS, 8], pl.INT32],
+    replica_count: pl.Tensor[[2 * _EPLB_VALIDATION_EXPERTS], pl.INT32],
+    indices: pl.InOut[pl.Tensor[[_EPLB_VALIDATION_CAPACITY, DSPARK_NUM_EXPERTS_PER_TOK], pl.INT32]],
+    weights: pl.InOut[pl.Tensor[[_EPLB_VALIDATION_CAPACITY, DSPARK_NUM_EXPERTS_PER_TOK], pl.FP32]],
+):
+    """Use the second bank and a seed beyond the range of exact FP32 integers."""
+    bias = pl.reshape(gate_bias, [1, _EPLB_VALIDATION_EXPERTS])
+    table_start = pl.cast(_EPLB_VALIDATION_EXPERTS, pl.INT32)
+    seed = pl.cast(_EPLB_VALIDATION_SEED, pl.INT32)
+    mega_gate_eplb(
+        x_normed, gate_w, bias, l2p, replica_count, indices, weights,
+        num_tokens, table_start, seed, _EPLB_VALIDATION_EXPERTS, _EPLB_VALIDATION_CAPACITY,
+    )
+    return indices, weights
+
+
+def _golden_eplb_gate(tensors):
+    tensors["indices"].zero_()
+    tensors["weights"].zero_()
+    _golden_active_routes(tensors)
+    active = int(tensors["num_tokens"])
+    logical = tensors["indices"][:active].long() + _EPLB_VALIDATION_EXPERTS
+    seed = torch.arange(active)[:, None] + 3 * torch.arange(DSPARK_NUM_EXPERTS_PER_TOK) + _EPLB_VALIDATION_SEED
+    replica = seed % tensors["replica_count"][logical]
+    tensors["indices"][:active] = tensors["l2p"][logical, replica]
+
+
+def _eplb_gate_specs(num_tokens):
+    from golden import TensorSpec
+
+    experts = _EPLB_VALIDATION_EXPERTS
+    slots = experts // 8 + 1
+    logical = torch.arange(experts, dtype=torch.int32)
+    mapping = torch.full((experts, 8), -1, dtype=torch.int32)
+    mapping[:, 0] = logical % 8 * slots + logical // 8
+    # The shared bias selects experts 0, 5 and 10. Spread the eight spare
+    # slots over the first two so the modulo uses divisors 7, 3 and 1.
+    mapping[0, 1:7] = torch.arange(1, 7) * slots + slots - 1
+    mapping[5, 1:3] = torch.tensor([0, 7]) * slots + slots - 1
+    counts = torch.ones(experts, dtype=torch.int32)
+    counts[0], counts[5] = 7, 3
+    specs = _route_specs(
+        num_tokens, _EPLB_VALIDATION_CAPACITY, experts, DSPARK_NUM_EXPERTS_PER_TOK, token_bias=False,
+    )
+    return [
+        *specs[:-2],
+        TensorSpec("l2p", [2 * experts, 8], torch.int32, init_value=torch.cat((torch.full_like(mapping, -1), mapping))),
+        TensorSpec("replica_count", [2 * experts], torch.int32, init_value=torch.cat((torch.ones_like(counts), counts))),
+        *specs[-2:],
+    ]
+
+
 def build_tensor_specs(num_tokens=T, *, token_bias=False, experts=N_EXPERTS):
     import torch
     from golden import ScalarSpec, TensorSpec
@@ -1449,6 +1530,20 @@ if __name__ == "__main__":
                     print(result.error)
                 raise SystemExit(1)
             decode_runtimes[runtime_key] = str(result.work_dir)
+
+        torch.manual_seed(args.seed)
+        result = run(
+            a5_default_runtime="host_build_graph",
+            fn=_eplb_gate_validation,
+            specs=_eplb_gate_specs(_EPLB_VALIDATION_CAPACITY - 1),
+            golden_fn=_golden_eplb_gate,
+            compile_only=args.compile_only,
+            config=run_config,
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        if not result.passed:
+            raise SystemExit(result.error or 1)
 
         prefill_counts = [280] if args.compile_only else [280, 512, 513, PREFILL_MAX_TOKENS - 1, PREFILL_MAX_TOKENS]
         prefill_cases = [(PREFILL_MAX_TOKENS, active, True) for active in prefill_counts]
