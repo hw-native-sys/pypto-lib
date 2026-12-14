@@ -41,6 +41,9 @@ import statistics
 import time
 from math import gcd
 
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import QWEN3_8_27B
+
 STAGES = ("chunk_cumsum", "scaled_dot_kkt", "solve_tril", "wy_fast",
           "chunk_h", "chunk_o")
 # The block's other kernels (Q4), off by default: `--stages gated_rmsnorm`. Their
@@ -50,9 +53,6 @@ BLOCK_KERNELS = ("quant_x", "in_proj_qkv", "in_proj_z", "in_proj_ab", "short_con
 # The whole block as one program, for the composed number against the sum of the
 # parts above: `--stages gdn_block`. It carries its own run config.
 COMPOSED = ("gdn_block",)
-
-from chunk_cumsum import CHUNK_TILE
-from config import QWEN3_8_27B
 
 D = QWEN3_8_27B.linear_value_head_dim
 CHUNK = CHUNK_TILE
@@ -97,7 +97,8 @@ def bench_stage(stage: str, t: int, backend_type: str, device: int,
     """One compile and one timed loop. Returns the record for this (stage, shape)."""
     from golden import run
 
-    mod = importlib.import_module("chunk_o_pipe" if stage == "chunk_o" else stage)
+    module_name = "chunk_o_pipe" if stage == "chunk_o" else stage
+    mod = importlib.import_module(f"models.qwen3_8_27b.{module_name}")
     config = dict(backend_type=backend_type, execution_mode=sim, device_id=device)
     if stage in COMPOSED:
         fn = mod.build_kernel(t=t)

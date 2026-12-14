@@ -62,6 +62,47 @@ request's final convolution and recurrent state in the first GDN layer and
 verifies that inactive recurrent-state rows stay zero. A passing run prints
 `[GOLDEN] PASS logits and GDN caches`.
 
+## Serving interface
+
+The model exposes two L3/HOST factories for the 24-layer text decoder.
+
+| Module | Factory | Output |
+| --- | --- | --- |
+| [prefill_text_fwd.py](../../../models/qwen3_5_0_8b/prefill_text_fwd.py) | `build_l3_kernel(t, rows=..., max_pages=..., kv_layer_stride=..., state_count=...)` | Packed prefill with selected FP32 next-token logits |
+| [decode_fwd.py](../../../models/qwen3_5_0_8b/decode_fwd.py) | `build_l3_kernel(batch, max_pages=..., kv_rows=..., state_count=..., active_rows=...)` | FP32 residual and BF16 MLP output for one token per request |
+
+Both use the [shared Qwen serving ABI](../qwen3_8_27b/index.md#serving-interface).
+The caller supplies request metadata, stacked weights and the convolution,
+recurrent, K and V buffers. Prefill updates the four buffers in place for
+decode to use. For the full decoder pass, set decode's `group_start` to zero,
+then send its residual and MLP outputs through the shared
+[`rms_lm_head.build_l3_kernel`](../../../models/qwen3_8_27b/rms_lm_head.py)
+with `hidden=1024` to obtain logits.
+
+Decode accepts up to 128 requests. Its tensor batch dimension rounds up to
+a multiple of 16, and `active_rows` defaults to the unpadded `batch`
+argument for GDN. The caller supplies one embedded token per live row.
+Full attention also visits the padding rows, which need a valid sequence
+length and private scratch pages. Packed prefill uses the token alignment
+and extent limits above.
+
+## Benchmark Gated DeltaNet prefill
+
+Run the six delta-rule stages on one Ascend A2/A3 device using synthetic
+inputs. The benchmark reports median device Effective latency per stage
+and sequence length. Set `TASK_DEVICE` to your allocated device ID.
+
+```bash
+python -m models.qwen3_5_0_8b.bench -d "$TASK_DEVICE" \
+    --seq-len 4096,8192,16384 --json gdn-bench.json
+```
+
+Use `--stages gdn_block` to time one complete GDN block with generated
+layer weights at the same sequence lengths. Use `--data reference` to
+feed the individual stages from the Torch delta-rule chain. It is
+intended for short sequences. `--sim` runs the cases without device
+timings. [Benchmark metric](../../debug-and-tune/performance-tuning.md#measuring-the-benchmark-loop-pypto_bench)
+
 ## Files
 
 | File | Role |
@@ -69,3 +110,4 @@ verifies that inactive recurrent-state rows stay zero. A passing run prints
 | [config.py](../../../models/qwen3_5_0_8b/config.py) | Sets the 0.8B dimensions and attention head counts for the shared kernels. |
 | [weights.py](../../../models/qwen3_5_0_8b/weights.py) | Loads the text tensors, ties the vocabulary head to the embedding weight, and packs the mixed W8A8/BF16 decoder weights in memory. |
 | [text_fwd.py](../../../models/qwen3_5_0_8b/text_fwd.py) | Provides the CLI and `text_forward`, manages per-request caches, and checks results against Torch. |
+| [bench.py](../../../models/qwen3_5_0_8b/bench.py) | Sweeps single-sequence GDN prefill shapes and reports per-stage device latency. |

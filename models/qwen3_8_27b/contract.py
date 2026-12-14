@@ -17,26 +17,21 @@ their kernel ABI from this table instead of rediscovering checkpoint names.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
-try:
-    from .config import (
-        FULL_ATTENTION,
-        LINEAR_ATTENTION,
-        QWEN3_8_27B,
-        Qwen38Config,
-        Qwen38Dimensions,
-        dimensions,
-    )
-except ImportError:
-    from config import (
-        FULL_ATTENTION,
-        LINEAR_ATTENTION,
-        QWEN3_8_27B,
-        Qwen38Config,
-        Qwen38Dimensions,
-        dimensions,
-    )
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.qwen3_8_27b.config import (
+    FULL_ATTENTION,
+    LINEAR_ATTENTION,
+    QWEN3_8_27B,
+    Qwen38Config,
+    Qwen38Dimensions,
+    dimensions,
+)
 
 
 BF16 = "bf16"

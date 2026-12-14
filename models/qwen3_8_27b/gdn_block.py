@@ -263,16 +263,19 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
     return gdn_block_packed
 
 
-def _cache_pools(resume: bool):
+def _cache_pools(resume: bool, config=QWEN3_8_27B):
     """The decode pools with one owned row; new sequences start at zero."""
     import torch
 
-    conv = torch.full((4, KCONV - 1, CQKV), -99.0, dtype=torch.bfloat16)
-    state = torch.full((4, H, D, D), -1.0, dtype=torch.float32)
+    conv_shape = (config.linear_conv_kernel_dim - 1, config.qkv_width)
+    d = config.linear_value_head_dim
+    state_shape = (config.linear_num_value_heads, d, d)
+    conv = torch.full((4, *conv_shape), -99.0, dtype=torch.bfloat16)
+    state = torch.full((4, *state_shape), -1.0, dtype=torch.float32)
     if resume:
         gen = torch.Generator().manual_seed(91)
-        conv[2] = (torch.randn(KCONV - 1, CQKV, generator=gen) * 0.1).to(torch.bfloat16)
-        state[2] = torch.randn(H, D, D, generator=gen) * 0.02
+        conv[2] = (torch.randn(conv_shape, generator=gen) * 0.1).to(torch.bfloat16)
+        state[2] = torch.randn(state_shape, generator=gen) * 0.02
     else:
         conv[2] = 0.0
         state[2] = 0.0
@@ -341,9 +344,9 @@ def loader_block_weights() -> dict:
     return layer
 
 
-def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int = D,
+def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int | None = None, hg: int = HG, d: int | None = None,
                        chunk: int = CHUNK_TILE, weights: str | None = None,
-                       resume: bool = False, checkpoint: bool = False):
+                       resume: bool = False, checkpoint: bool = False, *, config=QWEN3_8_27B):
     """Every weight the block reads, plus the delta rule's three constants."""
     import torch
     from golden import TensorSpec
@@ -351,9 +354,14 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, 
     from models.qwen3_8_27b import reference
     from models.qwen3_8_27b.weights import load_weights, stacked_ab_weight
 
+    c, cqkv, cv, k = config.hidden_size, config.qkv_width, config.value_width, config.linear_conv_kernel_dim
+    state_h, state_d = config.linear_num_value_heads, config.linear_value_head_dim
+    h = state_h if h is None else h
+    d = state_d if d is None else d
+
     @cache
     def block_weights():
-        return loader_block_weights() if checkpoint else load_weights(QWEN3_8_27B, weights)
+        return loader_block_weights() if checkpoint else load_weights(config, weights)
 
     def projection(module: str):
         """One INT8 projection and its flat scales, whichever source drew the layer.
@@ -377,7 +385,7 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, 
         return stacked_ab_weight(block_weights())
 
     def taps():
-        return block_weights()["conv1d.weight"].reshape(CQKV, KCONV).t().contiguous().float()
+        return block_weights()["conv1d.weight"].reshape(cqkv, k).t().contiguous().float()
 
     def param(name):
         return lambda: block_weights()[name].to(torch.bfloat16)
@@ -391,18 +399,17 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, 
         return (rows > cols).float()
 
     return [
-        TensorSpec("x", [t, C], torch.bfloat16,
-                   init_value=lambda: reference.make_block_inputs(t, QWEN3_8_27B)),
-        TensorSpec("w_qkv", [CQKV, C], torch.int8, init_value=w_qkv),
-        TensorSpec("w_qkv_scale", [CQKV], torch.float32, init_value=w_qkv_scale),
-        TensorSpec("w_z", [CV, C], torch.int8, init_value=w_z),
-        TensorSpec("w_z_scale", [CV], torch.float32, init_value=w_z_scale),
-        TensorSpec("w_ab", [2 * h, C], torch.bfloat16, init_value=stacked_ab),
-        TensorSpec("conv_w", [KCONV, CQKV], torch.float32, init_value=taps),
+        TensorSpec("x", [t, c], torch.bfloat16, init_value=lambda: reference.make_block_inputs(t, config)),
+        TensorSpec("w_qkv", [cqkv, c], torch.int8, init_value=w_qkv),
+        TensorSpec("w_qkv_scale", [cqkv], torch.float32, init_value=w_qkv_scale),
+        TensorSpec("w_z", [cv, c], torch.int8, init_value=w_z),
+        TensorSpec("w_z_scale", [cv], torch.float32, init_value=w_z_scale),
+        TensorSpec("w_ab", [2 * h, c], torch.bfloat16, init_value=stacked_ab),
+        TensorSpec("conv_w", [k, cqkv], torch.float32, init_value=taps),
         TensorSpec("a_log", [h], torch.bfloat16, init_value=param("A_log")),
         TensorSpec("dt_bias", [h], torch.bfloat16, init_value=param("dt_bias")),
         TensorSpec("norm_w", [d], torch.bfloat16, init_value=param("norm.weight")),
-        TensorSpec("w_out", [C, CV], torch.bfloat16, init_value=param("out_proj.weight")),
+        TensorSpec("w_out", [c, cv], torch.bfloat16, init_value=param("out_proj.weight")),
         TensorSpec("tril", [chunk, chunk], torch.float32, init_value=init_tril),
         TensorSpec("mask_strict", [chunk, chunk], torch.float32, init_value=init_mask_strict),
         TensorSpec("eye", [chunk, chunk], torch.float16,
@@ -414,11 +421,11 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, 
         TensorSpec("row_base", [t], torch.int32, init_value=lambda: torch.zeros(t, dtype=torch.int32)),
         TensorSpec("state_rows", [1], torch.int32, init_value=lambda: torch.tensor([2], dtype=torch.int32)),
         TensorSpec("row_ends", [1], torch.int32, init_value=lambda: torch.tensor([t], dtype=torch.int32)),
-        TensorSpec("conv_state", [4, KCONV - 1, CQKV], torch.bfloat16,
-                   init_value=lambda: _cache_pools(resume)[0]),
-        TensorSpec("final_state", [4, H, D, D], torch.float32,
-                   init_value=lambda: _cache_pools(resume)[1]),
-        TensorSpec("out", [t, C], torch.bfloat16),
+        TensorSpec("conv_state", [4, k - 1, cqkv], torch.bfloat16,
+                   init_value=lambda: _cache_pools(resume, config)[0]),
+        TensorSpec("final_state", [4, state_h, state_d, state_d], torch.float32,
+                   init_value=lambda: _cache_pools(resume, config)[1]),
+        TensorSpec("out", [t, c], torch.bfloat16),
     ]
 
 
@@ -504,7 +511,7 @@ def golden_gdn_block(tensors):
 def build_packed_tensor_specs(t: int = 2048, starts: tuple[int, ...] = (0, 256),
                               state_rows: tuple[int, ...] = (1, 3),
                               pool_rows: int = 5, weights: str | None = None,
-                              resume: bool = False):
+                              resume: bool = False, *, config=QWEN3_8_27B):
     import torch
     from golden import TensorSpec
 
@@ -516,22 +523,25 @@ def build_packed_tensor_specs(t: int = 2048, starts: tuple[int, ...] = (0, 256),
             or any(row < 0 or row >= pool_rows for row in state_rows)):
         raise ValueError("packed GDN block needs complete rows and distinct cache owners")
     ends = starts[1:] + (t,)
+    h, d = config.linear_num_value_heads, config.linear_value_head_dim
+    conv_shape = (config.linear_conv_kernel_dim - 1, config.qkv_width)
+    state_shape = (h, d, d)
 
     def pools():
-        conv = torch.full((pool_rows, KCONV - 1, CQKV), -99.0, dtype=torch.bfloat16)
-        final = torch.full((pool_rows, H, D, D), -1.0, dtype=torch.float32)
+        conv = torch.full((pool_rows, *conv_shape), -99.0, dtype=torch.bfloat16)
+        final = torch.full((pool_rows, *state_shape), -1.0, dtype=torch.float32)
         for owner, row in enumerate(state_rows):
             gen = torch.Generator().manual_seed(91 + owner)
             if resume:
-                conv[row] = (torch.randn(KCONV - 1, CQKV, generator=gen) * 0.1).to(torch.bfloat16)
-                final[row] = torch.randn(H, D, D, generator=gen) * 0.02
+                conv[row] = (torch.randn(conv_shape, generator=gen) * 0.1).to(torch.bfloat16)
+                final[row] = torch.randn(state_shape, generator=gen) * 0.02
             else:
                 conv[row] = 0.0
                 final[row] = 0.0
         return conv, final
 
     conv, final = pools()
-    base = build_tensor_specs(t=t, weights=weights, resume=resume)
+    base = build_tensor_specs(t=t, weights=weights, resume=resume, config=config)
     row_base = torch.empty(t, dtype=torch.int32)
     row_owner = torch.empty(t, dtype=torch.int32)
     for owner, (start, end) in enumerate(zip(starts, ends)):
@@ -547,10 +557,8 @@ def build_packed_tensor_specs(t: int = 2048, starts: tuple[int, ...] = (0, 256),
                    init_value=lambda: torch.tensor(ends, dtype=torch.int32)),
         TensorSpec("state_rows", [len(starts)], torch.int32,
                    init_value=lambda: torch.tensor(state_rows, dtype=torch.int32)),
-        TensorSpec("conv_state", [pool_rows, KCONV - 1, CQKV], torch.bfloat16,
-                   init_value=lambda: conv),
-        TensorSpec("final_state", [pool_rows, H, D, D], torch.float32,
-                   init_value=lambda: final),
+        TensorSpec("conv_state", list(conv.shape), torch.bfloat16, init_value=lambda: conv),
+        TensorSpec("final_state", list(final.shape), torch.float32, init_value=lambda: final),
     ] + [spec for spec in base if spec.name == "out"]
 
 

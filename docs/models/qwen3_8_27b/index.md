@@ -9,6 +9,9 @@ Qwen3.8-27B interleaves three Gated DeltaNet layers with one gated-attention
 layer, `LLLA` repeated sixteen times over 64 layers, so 48 of its layers run the
 operators in this directory.
 
+Run the commands below from the repository root with the root on `PYTHONPATH`
+(for example, `export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"`).
+
 ## Model configuration
 
 [config.py](../../../models/qwen3_8_27b/config.py) carries the values from the

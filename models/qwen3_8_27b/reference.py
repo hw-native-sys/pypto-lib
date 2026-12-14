@@ -43,14 +43,11 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 
-if __package__:
-    from .config import GDN_QUANT, QWEN3_8_27B, Qwen38Config
-    from .utils import _check, _report
-    from .delta_rule_reference import REF_DTYPE, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref, chunk_h_ref, chunk_o_ref
-else:
-    from config import GDN_QUANT, QWEN3_8_27B, Qwen38Config
-    from utils import _check, _report
-    from delta_rule_reference import REF_DTYPE, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref, chunk_h_ref, chunk_o_ref
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B, Qwen38Config
+from models.qwen3_8_27b.delta_rule_reference import (
+    REF_DTYPE, chunk_h_ref, chunk_o_ref, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref,
+)
+from models.qwen3_8_27b.utils import _check, _report
 
 MAX_THREADS = 32
 
@@ -662,10 +659,7 @@ def mlp_inputs(key: str, t: int, hidden: int, inter: int, seed: int = 42,
                 st[name] = q
                 st[name + "_scale"] = scale
         else:
-            if __package__:
-                from .weights import modelslim_quantize_rows
-            else:
-                from weights import modelslim_quantize_rows
+            from models.qwen3_8_27b.weights import modelslim_quantize_rows
 
             layer = torch.load(weights, weights_only=True)
             for name, module in MLP_MODULES:
@@ -851,10 +845,7 @@ def attn_inputs(key: str, t: int, cfg: Qwen38Config, weights: str | None = None,
                 dense[name] = (torch.randn(cfg.head_dim, generator=gen) * 0.5).to(MODEL_DTYPE)
             quantize = quantize_rows
         else:
-            if __package__:
-                from .weights import modelslim_quantize_rows
-            else:
-                from weights import modelslim_quantize_rows
+            from models.qwen3_8_27b.weights import modelslim_quantize_rows
 
             layer = torch.load(weights, weights_only=True)
             dense = {name: layer[name + ".weight"] for name in (*ATTN_WEIGHTS, "q_norm", "k_norm")}

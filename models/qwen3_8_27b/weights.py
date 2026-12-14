@@ -61,35 +61,18 @@ from typing import Any, BinaryIO
 
 import torch
 
-if __package__:
-    from . import reference
-    from .utils import _report
-    from .config import FULL_ATTENTION, LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
-    from .contract import (
-        BF16,
-        FP32,
-        INT8,
-        QWEN3_8_27B_TEXT_CONTRACT,
-        Qwen38TextContract,
-        WeightSpec,
-        make_text_contract,
-    )
-else:
-    _REPO_ROOT = str(Path(__file__).resolve().parents[2])
-    if _REPO_ROOT not in sys.path:
-        sys.path.insert(0, _REPO_ROOT)
-    from models.qwen3_8_27b import reference
-    from models.qwen3_8_27b.utils import _report
-    from models.qwen3_8_27b.config import FULL_ATTENTION, LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
-    from models.qwen3_8_27b.contract import (
-        BF16,
-        FP32,
-        INT8,
-        QWEN3_8_27B_TEXT_CONTRACT,
-        Qwen38TextContract,
-        WeightSpec,
-        make_text_contract,
-    )
+from models.qwen3_8_27b import reference
+from models.qwen3_8_27b.config import FULL_ATTENTION, LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
+from models.qwen3_8_27b.contract import (
+    BF16,
+    FP32,
+    INT8,
+    QWEN3_8_27B_TEXT_CONTRACT,
+    Qwen38TextContract,
+    WeightSpec,
+    make_text_contract,
+)
+from models.qwen3_8_27b.utils import _report
 
 
 BF16_REPO = "Qwen/Qwen3.8-27B"

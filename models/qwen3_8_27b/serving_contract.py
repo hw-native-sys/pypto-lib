@@ -8,14 +8,17 @@
 # -----------------------------------------------------------------------------------------------------------
 """Lightweight Qwen3.8 kernel shape and scheduling capabilities for serving."""
 
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
-try:    # imported as `models.qwen3_8_27b.serving_contract`, by the contract test
-    from .config import (DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
-                         MAX_PREFILL_TOKENS, PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS)
-except ImportError:     # imported with the model directory on `sys.path`, by the kernels
-    from config import (DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
-                        MAX_PREFILL_TOKENS, PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS)
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.qwen3_8_27b.config import (
+    DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
+    MAX_PREFILL_TOKENS, PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS,
+)
 
 
 @dataclass(frozen=True)

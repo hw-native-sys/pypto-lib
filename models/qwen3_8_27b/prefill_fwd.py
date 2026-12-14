@@ -7,6 +7,12 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 """Qwen3.8-27B decoder stack over packed prefill requests and their cache pools."""
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 import pypto.language as pl
 
 from models.qwen3_8_27b import gated_attention, gdn_block, prefill_layer, short_conv, utils

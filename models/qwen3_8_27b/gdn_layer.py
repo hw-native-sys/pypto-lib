@@ -22,8 +22,7 @@ import pypto.language as pl
 import torch
 
 from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE, DISPATCH_TOKENS, cumsum_ref
-from models.qwen3_8_27b.chunk_h import (FSTATE_DYN, chunk_h_ref, compare_final_state,
-                     row_base_table)
+from models.qwen3_8_27b.chunk_h import FSTATE_DYN, chunk_h_ref, compare_final_state, row_base_table
 from models.qwen3_8_27b.config import QWEN3_8_27B
 from models.qwen3_8_27b.delta_rule_reference import chunk_o_ref
 from models.qwen3_8_27b.reference import frob_ok, make_inputs, to_hT

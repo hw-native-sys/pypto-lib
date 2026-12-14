@@ -27,8 +27,9 @@ import torch
 
 from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
 from models.qwen3_8_27b.config import QWEN3_8_27B
-from models.qwen3_8_27b.delta_rule_reference import (chunk_h_ref, chunk_o_ref, cumsum_ref, kkt_ref,
-                                  solve_tril_ref, wy_fast_ref)
+from models.qwen3_8_27b.delta_rule_reference import (
+    chunk_h_ref, chunk_o_ref, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref,
+)
 from models.qwen3_8_27b.reference import flat_state, frob_ok, make_inputs, to_hT
 
 # Dynamic shape variables.
