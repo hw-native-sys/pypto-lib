@@ -3452,19 +3452,8 @@ __aicore__ inline void dispatch(
 
 } // namespace
 
-#if defined(MEGA_MHC_GATE) || defined(MHC_QKV)
-__aicore__ inline void normalize_mhc(__gm__ int64_t* slots) {
-#else
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
-#endif
+__aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
     constexpr uint32_t hidden = 5120;
-    const auto* prev_tensor = mhc_tensor(slots, 0);
-    const auto* res_tensor = mhc_tensor(slots, 1);
-    const uint32_t prev_rows = static_cast<uint32_t>(prev_tensor->shapes[0]);
-    const uint32_t res_rows = static_cast<uint32_t>(res_tensor->shapes[0]);
-    const uint32_t rows = prev_rows < res_rows ? prev_rows : res_rows;
-    if (rows == 0)
-        return;
     const bool moe_input = is_moe_window(slots);
     if (moe_input) {
         // The payload and scale regions belong to a fixed-capacity window.
@@ -3482,7 +3471,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
 #endif
     const uint32_t workers = get_block_num(slots);
     const uint32_t compute_workers = workers - workers % kNumKSplits;
-    if (rows != 0 && worker < compute_workers) {
+    // All lanes require at least one complete K-split group.
+    if (compute_workers == 0)
+        trap();
+    if (worker < compute_workers) {
 #if defined(__DAV_CUBE__)
         // Scale layout affects only the AIV quantization store; share one Cube instantiation.
         if (compute_workers == deep_gemm::kNumAICores)
@@ -3503,7 +3495,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         }
 #endif
 #if defined(__DAV_VEC__)
-    } else if (rows != 0) {
+    } else {
         // FFTS waits cover the whole launch, including lanes without a K partition.
         asc_init();
         const uint32_t tokens_per_chunk = kNumTokensPerAIC * (compute_workers / kNumKSplits);
@@ -3533,9 +3525,19 @@ constexpr unsigned kProjectionInputReady = 12;
 #else
 #include "mega_gate.cpp"
 #endif
+#endif
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
-    normalize_mhc(slots);
+    // Empty launches skip both sides of the normalization-to-projection handoff.
+    const auto* prev_tensor = mhc_tensor(slots, 0);
+    const auto* res_tensor = mhc_tensor(slots, 1);
+    const uint32_t prev_rows = static_cast<uint32_t>(prev_tensor->shapes[0]);
+    const uint32_t res_rows = static_cast<uint32_t>(res_tensor->shapes[0]);
+    const uint32_t rows = prev_rows < res_rows ? prev_rows : res_rows;
+    if (rows == 0)
+        return;
+    normalize_mhc(slots, rows);
+#if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
 #if defined(__DAV_VEC__)
     // Publish all normalized rows before projection reuses the HC workspace.
     asc_sync_inter_arrive(PIPE_MTE3, kProjectionRowsReady);
@@ -3547,5 +3549,5 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
 #else
     project_gate(slots);
 #endif
-}
 #endif
+}
