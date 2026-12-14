@@ -28,6 +28,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+// AICore's text-only loader rejects allocated .rodata sections; disable
+// device-side assert strings from asc_assert.h when compiling for AICore.
+#if defined(__CCE_AICORE__) && !defined(NDEBUG)
+#define NDEBUG
+#endif
+
 #ifdef __cpp_concepts
 #undef __cpp_concepts
 #endif

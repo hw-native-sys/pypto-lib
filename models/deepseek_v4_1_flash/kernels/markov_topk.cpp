@@ -28,6 +28,11 @@ SOFTWARE.
 //   mode 1: Split-N stage 1 (per-shard Top-1024 -> GM)
 //   mode 2: Split-N stage 2 (merge shard Top-1024 in UB + Sample + Pool + Next W1 Gather)
 #define DEEP_SELECT_IS_BUILD_ON_ASCEND 1
+// AICore's text-only loader rejects allocated .rodata sections; disable
+// device-side assert strings from asc_assert.h when compiling for AICore.
+#if defined(__CCE_AICORE__) && !defined(NDEBUG)
+#define NDEBUG
+#endif
 
 #include "tensor.h"
 #include "intrinsic.h"
