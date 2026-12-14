@@ -50,12 +50,13 @@ from config import (
 from compressor import STATE_WIDTH
 from decode_c1a_full import decode_c1a_full
 from decode_c1a_reindex import decode_c1a_reindex
-from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
-from decode_c2a_reuse import decode_c2a_reuse
+from decode_c2a_reuse import decode_reuse_attention
+from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_plan
 from decode_swa import decode_swa
 from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, zero_qkv_proj_weights
-from hc import hc_capture, hc_head_norm, mega_mhc, hc_post, hc_pre, mega_mhc_moe
+from gate import GATE_NATIVE_SUPPORTED, mega_gate_eplb
+from hc import PROJECT_ROWS, hc_capture, hc_head_norm, hc_post, hc_pre, mega_mhc, mega_mhc_moe, mhc_gate
 from input_pack import prepare_compressed_lens
 from lm_head import VOCAB, clear_lm_head_signals, lm_head
 from sample import sample
@@ -67,10 +68,14 @@ from engram import (
     ENGRAM_K, ENGRAM_LOOKUPS_DYN, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
     build_random_engram_ids, zero_engram_window_sources,
 )
-from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
-from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout
+from mega_moe import (
+    FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout,
+)
 from decode_moe import (
-    BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
+    BALANCED_ROUTING, EPLB_MAX_REPLICAS, EP_SIZE, N_LOCAL_EXPERTS,
+    REQUESTED_LOGICAL_EXPERTS, initialize_balanced_routes, resolve_logical_experts,
+    route_decode_megamoe, route_decode_megamoe_eplb,
 )
 
 
@@ -94,9 +99,13 @@ INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
 CANDIDATE_BLOCK_SIZE = M.candidate_block_size
 CANDIDATE_TOPK_BLOCKS = M.candidate_topk_blocks
-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
 TOPK = M.num_experts_per_tok
+N_EXPERTS = resolve_logical_experts(REQUESTED_LOGICAL_EXPERTS, EP_SIZE * N_LOCAL_EXPERTS, TOPK)
 MOE_INTER = M.moe_intermediate_size
+FUSE_MHC_GATE = (
+    GATE_NATIVE_SUPPORTED and not BALANCED_ROUTING and MOE_TOKENS <= 512
+    and N_EXPERTS <= 384 and TOPK <= 16 and EPLB_MAX_REPLICAS <= 8
+)
 MX_GROUP = M.weight_block_size[0]
 
 
@@ -136,6 +145,58 @@ FWD_INDEX_BLOCKS_DYN = pl.dynamic("FWD_INDEX_BLOCKS_DYN")
 FWD_STATE_BLOCKS_DYN = pl.dynamic("FWD_STATE_BLOCKS_DYN")
 FWD_C2A_TABLE_DYN = pl.dynamic("FWD_C2A_TABLE_DYN")
 FWD_C1A_TABLE_DYN = pl.dynamic("FWD_C1A_TABLE_DYN")
+
+
+@pl.jit.inline(auto_scope=False)
+def _ffn_input_and_routes(
+    attention: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor, post: pl.Tensor, mix: pl.Tensor,
+    function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], window: pl.InOut[pl.Tensor],
+    gate_weight: pl.Tensor, correction_bias: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32], force_topk: pl.Tensor,
+    l2p: pl.Tensor, counts: pl.Tensor, rank: pl.Scalar[pl.INT32], layer: pl.Scalar[pl.INT32],
+    use_eplb: pl.constexpr,
+):
+    """Prepare the symmetric input window and physical routes for a target layer."""
+    if use_eplb and FUSE_MHC_GATE:
+        indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
+        weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
+        bias = pl.reshape(correction_bias, [1, N_EXPERTS])
+        table_start = pl.cast((layer % WEIGHT_BANK_SIZE) * N_EXPERTS, pl.INT32)
+        seed = pl.cast(rank * 7 + layer * 11, pl.INT32)
+        if rows > 0:
+            mhc_gate(
+                attention[:rows, :], residual, pre, post, mix, function, scale, base, norm_weight,
+                next_residual, next_pre, next_post, next_mix, normalized, window,
+                MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+                gate_weight, bias, l2p, counts, indices, weights, active, table_start, seed, N_EXPERTS, MOE_TOKENS,
+            )
+        else:
+            # Idle ranks still need zeroed routes for the expert exchange.
+            mega_gate_eplb(
+                normalized, gate_weight, bias, l2p, counts, indices, weights,
+                active, table_start, seed, N_EXPERTS, MOE_TOKENS,
+            )
+    else:
+        if rows > 0:
+            mega_mhc_moe(
+                attention[:rows, :], residual, pre, post, mix, function, scale, base, norm_weight,
+                next_residual, next_pre, next_post, next_mix, normalized, window,
+                MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+            )
+        if use_eplb:
+            indices, weights = route_decode_megamoe_eplb(
+                normalized, gate_weight, correction_bias, active, l2p, counts, rank, layer,
+                N_LOCAL_EXPERTS, TOPK, N_EXPERTS, WEIGHT_BANK_SIZE,
+            )
+        else:
+            indices, weights = route_decode_megamoe(
+                normalized, gate_weight, correction_bias, active, force_topk,
+                N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+            )
+    return indices, weights
 
 
 @pl.jit.inline(auto_scope=False)
@@ -212,6 +273,9 @@ def decode_encoder(
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    eplb_l2p: pl.Tensor,
+    eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     attention_count = pl.read(attention_num_tokens, [rank])
     x_hc.bind_dynamic(0, T_DYN)
@@ -270,6 +334,7 @@ def decode_encoder(
     ffn_input = pl.create_tensor([tokens, D], dtype=pl.BF16)
     previous = pl.slice(moe_output, [tokens, D], [0, 0])
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
+    ordinary_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
     active_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
@@ -281,8 +346,11 @@ def decode_encoder(
             x_anchor = pl.read(x_hc, [0, 0, 0])
             pl.write(ffn_input, [0, 0], x_anchor)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING:
+    if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
+    # Only layer 1 creates a second Engram projection. Reuse one no-op
+    # predecessor for the other layers instead of creating it in each scope.
+    empty_engram = pl.system.task_dummy(deps=[])
     for layer in pl.range(0, 20):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -301,7 +369,7 @@ def decode_encoder(
                 layer_wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16] = pl.slice(wo_a_scale, [LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], [weight_layer * LOCAL_O_GROUPS, 0, 0])
                 layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
                 layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // 64, D], [weight_layer * (LOCAL_O_WIDTH // 64), 0])
-                engram_proj1_done = pl.system.task_dummy(deps=[])
+                engram_proj1_done = empty_engram
                 if layer == 0 or layer == 1 or layer == 14:
                     if layer == 0:
                         boundary_pre = pl.reshape(pre_mix, [tokens, HC_MULT])
@@ -343,7 +411,7 @@ def decode_encoder(
                         layer_norm_weight, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                         HC_PRE_ROW_TILE,
                     )
-                else:
+                elif (layer - 2) % 6 == 0:
                     mega_mhc(
                         previous[:active_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
                         layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
@@ -377,50 +445,46 @@ def decode_encoder(
                     full_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16] = pl.slice(index_norm_weight, [INDEX_DIM], [full_source_id * INDEX_DIM])
                     full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_source_id]
                     layer_indexed_wqkv = wqkv_indexed[full_source_id]
-                    with pl.graph("c2a_full_attention"):
-                        decode_c2a_full(
-                            attn_norm, payload, scales,
-                            layer_indexed_wqkv,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
-                            window_slots, window_indices,
-                            layer_window_cache,
-                            full_compressed_cache,
-                            token_to_req_indices, c2a_compressed_lens,
-                            full_index_cache, full_index_cache_scale,
-                            c2a_index_block_table, position_ids,
-                            c2a_rope_cos, c2a_rope_sin,
-                            full_c2a_compressor_wkv, full_c2a_compressor_wgate,
-                            query_start_loc, state_block_table,
-                            full_state_cache, full_compressor_norm,
-                            c2a_compressed_slots,
-                            full_index_wk, full_index_norm,
-                            full_index_weights_proj,
-                            topk_indices,
-                            attention_output, attention_count,
-                        )
+                    # The index metadata and slot list use independent inputs.
+                    # Let them run alongside the projection and compression.
+                    decode_c2a_full(
+                        attn_norm, payload, scales,
+                        layer_indexed_wqkv,
+                        layer_kv_norm,
+                        layer_sink,
+                        layer_wo_a, layer_wo_a_scale,
+                        layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                        window_slots, window_indices,
+                        layer_window_cache,
+                        full_compressed_cache,
+                        token_to_req_indices, c2a_compressed_lens,
+                        full_index_cache, full_index_cache_scale,
+                        c2a_index_block_table, position_ids,
+                        c2a_rope_cos, c2a_rope_sin,
+                        full_c2a_compressor_wkv, full_c2a_compressor_wgate,
+                        query_start_loc, state_block_table,
+                        full_state_cache, full_compressor_norm,
+                        c2a_compressed_slots,
+                        full_index_wk, full_index_norm,
+                        full_index_weights_proj,
+                        topk_indices,
+                        attention_output, attention_count,
+                    )
                 else:
                     reuse_source_id = (layer - 2) // 6
                     reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
                     layer_wqkv = wqkv[(layer - reuse_source_id - 1) % QKV_WEIGHT_BANK_SIZE]
-                    with pl.graph("c2a_reuse_attention"):
-                        decode_c2a_reuse(
-                            payload, scales,
-                            layer_wqkv,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
-                            window_slots, window_indices,
-                            layer_window_cache,
-                            reuse_compressed_cache,
-                            topk_indices,
-                            attention_output, attention_count,
-                        )
+                    decode_reuse_attention(
+                        previous[:active_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
+                        layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                        attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
+                        layer_wqkv, layer_kv_norm, layer_sink,
+                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                        window_slots, window_indices, layer_window_cache, reuse_compressed_cache, topk_indices,
+                        ordinary_query, attention_output, attention_count,
+                    )
             ffn_routed_base = weight_layer * N_LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -440,25 +504,19 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            if has_local_work:
-                mega_mhc_moe(
-                    attention_output[:active_rows, :], layer_residual, attn_pre, attn_post, attn_mix,
-                    ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
-                    moe_residual, moe_pre, moe_post, moe_mix,
-                    ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
-                )
-            # Idle ranks still participate in the expert exchange.
-            with pl.graph("decode_encoder_moe"):
-                moe_indices, moe_weights = route_decode_megamoe(
-                    ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
-                    N_LOCAL_EXPERTS, TOPK,
-                )
-                megamoe(
-                    moe_indices, ffn_input, moe_weights, moe_output,
-                    ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
-                    ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                    moe_workspace, local_moe_tokens, prepared_input=True,
-                )
+            moe_indices, moe_weights = _ffn_input_and_routes(
+                attention_output, layer_residual, attn_pre, attn_post, attn_mix,
+                ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
+                moe_residual, moe_pre, moe_post, moe_mix, ffn_input, moe_workspace,
+                ffn_gate_weight, ffn_correction_bias, active_rows, local_moe_tokens, force_topk,
+                eplb_l2p, eplb_rc, rank, layer, use_eplb,
+            )
+            megamoe(
+                moe_indices, ffn_input, moe_weights, moe_output,
+                ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
+                ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
+                moe_workspace, local_moe_tokens, prepared_input=True,
+            )
     return token_rope_cos, token_rope_sin
 
 
@@ -531,6 +589,9 @@ def decode_decoder(
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    eplb_l2p: pl.Tensor,
+    eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     attention_count = pl.read(attention_num_tokens, [rank])
     x_hc.bind_dynamic(0, T_DYN)
@@ -568,15 +629,24 @@ def decode_decoder(
     ffn_input = pl.create_tensor([tokens, D], dtype=pl.BF16)
     previous = pl.slice(moe_output, [tokens, D], [0, 0])
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
+    ordinary_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     pool_blocks_raw = pl.tensor.dim(c1a_index_block_table, 1) * (BLOCK_SIZE // CANDIDATE_BLOCK_SIZE)
     pool_block_capacity = pl.min(CANDIDATE_TOPK_BLOCKS, pl.max(32, (pool_blocks_raw + 31) // 32 * 32))
     pool_block_ids = pl.create_tensor([tokens, pool_block_capacity], dtype=pl.INT32)
     pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
+    (
+        reindex_pool_ids,
+        reindex_pool_counts,
+        reindex_phys_starts,
+        reindex_mapping,
+        reindex_kv_splits,
+        reindex_compact,
+    ) = alloc_sparse_reindex_plan(tokens, pool_block_capacity)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
     active_mhc_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING:
+    if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     for layer in pl.range(20, 40):
         with pl.scope():
@@ -596,11 +666,26 @@ def decode_decoder(
                 layer_wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16] = pl.slice(wo_a_scale, [LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], [weight_layer * LOCAL_O_GROUPS, 0, 0])
                 layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
                 layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // 64, D], [weight_layer * (LOCAL_O_WIDTH // 64), 0])
-                mega_mhc(
-                    previous[:active_mhc_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
-                    layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
-                    attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
-                )
+                if (layer - 20) % 4 == 0:
+                    mega_mhc(
+                        previous[:active_mhc_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
+                        layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                        attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
+                    )
+                else:
+                    indexed_layers_before = C2A_SOURCE_COUNT + 1 + (layer - 20) // 4
+                    ordinary_weight_layer = (layer - indexed_layers_before) % QKV_WEIGHT_BANK_SIZE
+                    layer_wqkv = wqkv[ordinary_weight_layer]
+                    decode_reuse_attention(
+                        previous[:active_mhc_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
+                        layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                        attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
+                        layer_wqkv, layer_kv_norm, layer_sink,
+                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                        window_slots, window_indices, layer_window_cache, layer_compressed_cache, topk_indices,
+                        ordinary_query, attention_output, attention_count,
+                    )
                 if DSPARK_TARGET_LAYER_IDS[0] <= layer and layer <= DSPARK_LAST_TARGET_LAYER:
                     active_rows = pl.cast(pl.min(local_moe_tokens, tokens), pl.INT32)
                     target_column = pl.cast((layer - DSPARK_TARGET_LAYER_IDS[0]) * D, pl.INT32)
@@ -648,7 +733,36 @@ def decode_decoder(
                     reindex_index_cache_scale = pl.reshape(reindex_index_cache_scale_units, [index_blocks_per_source, C1A_STORAGE_ROWS, 1, INDEX_DIM // INDEX_CACHE_GROUP])
                     reindex_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[reindex_index_source_id]
                     layer_indexed_wqkv = wqkv_indexed[reindex_index_source_id]
-                    with pl.graph("c1a_reindex_attention"):
+                    if layer == 24:
+                        with pl.graph("c1a_reindex_first_attention"):
+                            prepare_sparse_reindex_plan(
+                                pool_block_ids, pool_block_counts, c1a_compressed_lens, token_to_req_indices,
+                                c1a_index_block_table, reindex_index_cache,
+                                reindex_pool_ids, reindex_pool_counts,
+                                reindex_phys_starts, reindex_mapping, reindex_kv_splits, attention_count,
+                            )
+                            decode_c1a_reindex(
+                                attn_norm, payload, scales,
+                                layer_indexed_wqkv,
+                                layer_kv_norm,
+                                layer_sink,
+                                layer_wo_a, layer_wo_a_scale,
+                                layer_wo_b, layer_wo_b_scale,
+                                compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                                window_slots, window_indices,
+                                layer_window_cache,
+                                layer_compressed_cache,
+                                token_to_req_indices, c1a_compressed_lens,
+                                reindex_index_cache, reindex_index_cache_scale,
+                                c1a_index_block_table,
+                                reindex_pool_ids, reindex_pool_counts,
+                                reindex_index_weights_proj,
+                                topk_indices,
+                                attention_output,
+                                reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
+                                attention_count, True,
+                            )
+                    else:
                         decode_c1a_reindex(
                             attn_norm, payload, scales,
                             layer_indexed_wqkv,
@@ -663,29 +777,12 @@ def decode_decoder(
                             token_to_req_indices, c1a_compressed_lens,
                             reindex_index_cache, reindex_index_cache_scale,
                             c1a_index_block_table,
-                            pool_block_ids, pool_block_counts,
+                            reindex_pool_ids, reindex_pool_counts,
                             reindex_index_weights_proj,
                             topk_indices,
-                            attention_output, attention_count,
-                        )
-                else:
-                    indexed_layers_before = C2A_SOURCE_COUNT + 1 + (layer - 20) // 4
-                    ordinary_weight_layer = (layer - indexed_layers_before) % QKV_WEIGHT_BANK_SIZE
-                    layer_wqkv = wqkv[ordinary_weight_layer]
-                    with pl.graph("c1a_reuse_attention"):
-                        decode_c1a_reuse(
-                            payload, scales,
-                            layer_wqkv,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
-                            window_slots, window_indices,
-                            layer_window_cache,
-                            layer_compressed_cache,
-                            topk_indices,
-                            attention_output, attention_count,
+                            attention_output,
+                            reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
+                            attention_count, False,
                         )
             ffn_routed_base = weight_layer * N_LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
@@ -706,28 +803,22 @@ def decode_decoder(
             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            if has_local_work:
-                next_pre = moe_pre
-                if layer == N_LAYERS - 1:
-                    next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
-                mega_mhc_moe(
-                    attention_output[:active_mhc_rows, :], attn_residual, attn_pre, attn_post, attn_mix,
-                    ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
-                    moe_residual, next_pre, moe_post, moe_mix,
-                    ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
-                )
-            # Idle ranks still participate in the expert exchange.
-            with pl.graph("decode_decoder_moe"):
-                moe_indices, moe_weights = route_decode_megamoe(
-                    ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
-                    N_LOCAL_EXPERTS, TOPK,
-                )
-                megamoe(
-                    moe_indices, ffn_input, moe_weights, moe_output,
-                    ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
-                    ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                    moe_workspace, local_moe_tokens, prepared_input=True,
-                )
+            next_pre = moe_pre
+            if layer == N_LAYERS - 1:
+                next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
+            moe_indices, moe_weights = _ffn_input_and_routes(
+                attention_output, attn_residual, attn_pre, attn_post, attn_mix,
+                ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
+                moe_residual, next_pre, moe_post, moe_mix, ffn_input, moe_workspace,
+                ffn_gate_weight, ffn_correction_bias, active_mhc_rows, local_moe_tokens, force_topk,
+                eplb_l2p, eplb_rc, rank, layer, use_eplb,
+            )
+            megamoe(
+                moe_indices, ffn_input, moe_weights, moe_output,
+                ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
+                ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
+                moe_workspace, local_moe_tokens, prepared_input=True,
+            )
     if has_local_work:
         hc_post(
             pl.slice(previous, [active_mhc_rows, D], [0, 0]),
@@ -818,6 +909,9 @@ def decode_fwd(
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    eplb_l2p: pl.Tensor,
+    eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
     engram_ids.bind_dynamic(0, ENGRAM_LOOKUPS_DYN)
@@ -861,6 +955,7 @@ def decode_fwd(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        eplb_l2p, eplb_rc, use_eplb=use_eplb,
     )
     result = decode_decoder(
         wqkv, wqkv_indexed,
@@ -892,6 +987,7 @@ def decode_fwd(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        eplb_l2p, eplb_rc, use_eplb=use_eplb,
     )
     return result, pre_mix
 
@@ -990,6 +1086,7 @@ def l2_decode_fwd(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        moe_num_tokens, moe_num_tokens, use_eplb=False,
     )
 
 
@@ -1260,6 +1357,109 @@ from rope_tables import prepare_decode_rope_tables
 from utils import paged_slots, window_metadata
 
 
+@pl.jit(auto_scope=False)
+def _validate_reuse_attention(
+    previous: pl.Tensor[[PROJECT_ROWS, D], pl.BF16],
+    residual: pl.Tensor[[PROJECT_ROWS, HC_MULT, D], pl.BF16],
+    pre_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32],
+    prev_post_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, HC_MULT], pl.FP32],
+    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_attn_scale: pl.Tensor[[3], pl.FP32],
+    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
+    attn_norm_weight: pl.Tensor[[D], pl.BF16],
+    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
+    kv_norm: pl.Tensor[[M.head_dim], pl.BF16],
+    rope: pl.Tensor[[PROJECT_ROWS, M.qk_rope_head_dim], pl.FP32],
+    positions: pl.Tensor[[PROJECT_ROWS], pl.INT32],
+    window_slots: pl.Tensor[[PROJECT_ROWS], pl.INT32],
+    wi: pl.Tensor[[PROJECT_ROWS, BLOCK_SIZE], pl.INT32],
+    ci: pl.Tensor[[PROJECT_ROWS, INDEX_TOPK], pl.INT32],
+    extra: pl.Tensor[[1, C.CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    sink: pl.Tensor[[LOCAL_H], pl.FP32],
+    cos: pl.Tensor[[PROJECT_ROWS, ROPE_DIM // 2], pl.FP32],
+    sin: pl.Tensor[[PROJECT_ROWS, ROPE_DIM // 2], pl.FP32],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
+    window: pl.InOut[pl.Tensor[[1, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    next_residual: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, HC_MULT], pl.FP32]],
+    query: pl.Out[pl.Tensor[[PROJECT_ROWS, LOCAL_H * HEAD_DIM], pl.BF16]],
+    payload: pl.Out[pl.Tensor[[PROJECT_ROWS, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN]],
+    scales: pl.Out[pl.Tensor[[LOCAL_H * HEAD_DIM // 64, PROJECT_ROWS], pl.INT16]],
+    output: pl.Out[pl.Tensor[[PROJECT_ROWS, D], pl.BF16]],
+):
+    """Expose both sides of the attention-to-projection boundary on the shared forward path."""
+    extra.bind_dynamic(1, C.CACHE_ROWS_DYN)
+    norm = pl.create_tensor([PROJECT_ROWS, D], dtype=pl.BF16)
+    x = pl.create_tensor([PROJECT_ROWS, D], dtype=pl.FP8E4M3FN)
+    xs = pl.create_tensor([D // 64, PROJECT_ROWS], dtype=pl.INT16)
+    active = pl.cast(PROJECT_ROWS, pl.INT32)
+    values, pairs = decode_reuse_attention(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, norm, x, xs,
+        wqkv, kv_norm, sink, wo_a, wo_a_scale, wo_b, wo_b_scale, cos, sin, rope, positions,
+        window_slots, wi, window, extra, ci, query, output, active,
+    )
+    # Only the fixture publishes these two intermediate buffers.
+    workers = pl.min(PROJECT_ROWS, pl.system.available_aiv_count())
+    for lane in pl.spmd(workers, name_hint="check_reuse_attention"):
+        for row in pl.range(lane, PROJECT_ROWS, pl.tile.get_block_num()):
+            v = pl.load(values, [row, 0], [1, LOCAL_H * HEAD_DIM])
+            pl.store(v, [row, 0], payload)
+            scale_tile = pl.load(pairs, [row * 32, 0], [32, PROJECT_ROWS])
+            pl.store(scale_tile, [row * 32, 0], scales)
+    return window, next_residual, next_pre_mix, next_post_mix, next_residual_mix, query, payload, scales, output
+
+
+def _reuse_validation(cache_rows):
+    """Alternate published window rows and compressed rows from each physical layout."""
+    from golden import TensorSpec, ratio_allclose
+    from flashmla import fused_checks
+    from hc import build_mhc_project_specs, golden_mhc_project
+    from o_proj import build_o_proj_specs, golden_o_proj_validation
+    from quant import pack_quantized_cache, quantize_mxfp4_cache
+
+    specs = build_mhc_project_specs()
+    fields = {spec.name: spec for spec in specs}
+    angles = fields["rope"].init_value[fields["positions"].init_value.long()]
+    cos, sin = angles.chunk(2, dim=1)
+    wi = torch.full((PROJECT_ROWS, BLOCK_SIZE), -1, dtype=torch.int32)
+    ci = torch.full((PROJECT_ROWS, INDEX_TOPK), -1, dtype=torch.int32)
+    wi[::2, 0] = fields["window_slots"].init_value[::2]
+    ci[1::2, 0] = cache_rows - 1 - torch.arange(PROJECT_ROWS // 2, dtype=torch.int32)
+    generator = torch.Generator().manual_seed(cache_rows)
+    signs = torch.randint(2, (1, cache_rows, 1, HEAD_DIM), generator=generator).bfloat16() * 2 - 1
+    extra = pack_quantized_cache(*quantize_mxfp4_cache(signs, 16, "e4m3"))
+    # One visible key and a negligible sink keep both MX encodings exact.
+    values = dict(wi=wi, ci=ci, extra=extra, sink=torch.full((LOCAL_H,), -1000.0),
+                  cos=cos.contiguous(), sin=sin.contiguous())
+    for name, value in values.items():
+        fields[name] = TensorSpec(name, list(value.shape), value.dtype, init_value=value)
+    for spec in build_o_proj_specs(PROJECT_ROWS, pad_to_tile=True, prefill=False):
+        if spec.name in ("payload", "scales", "output"):
+            spec.init_value = 0
+        fields[spec.name] = spec
+
+    attention, checks = fused_checks(exact=True)
+
+    def reference(tensors):
+        golden_mhc_project(tensors)
+        attention(dict(tensors, q=tensors["query"], compressed_keys=INDEX_TOPK))
+        golden_o_proj_validation(dict(tensors, num_tokens=PROJECT_ROWS))
+
+    mix = ratio_allclose(atol=2.5e-5, rtol=5e-3)
+    checks.update(next_pre_mix=mix, next_post_mix=mix, next_residual_mix=mix,
+                  next_residual=ratio_allclose(atol=5e-4, rtol=8e-3, max_error_ratio=1e-3),
+                  output=ratio_allclose(atol=1e-2, rtol=1.0 / 128))
+    return [fields[name] for name in _validate_reuse_attention.param_names], reference, checks
+
+
 def _torch_dtype(dtype):
     values = {
         pl.BF16: torch.bfloat16,
@@ -1377,6 +1577,7 @@ def build_tensor_specs(*, sparse_zero_routed=False):
 if __name__ == "__main__":
 
     from golden import run
+    from golden.runner import _bench_enabled
     from pypto.ir import DistributedConfig
 
     parser = argparse.ArgumentParser()
@@ -1410,6 +1611,17 @@ if __name__ == "__main__":
     devices = [int(device) for device in args.device.split(",") if device]
     if len(devices) != EP_SIZE or len(set(devices)) != EP_SIZE:
         parser.error(f"need exactly {EP_SIZE} distinct devices, got {devices}")
+    if not args.runtime_dir and not _bench_enabled():
+        for label, cache_rows in (("C2A", C2A_STORAGE_ROWS), ("C1A", C1A_STORAGE_ROWS)):
+            print(f"[FWD] {label} reuse attention and output projection", flush=True)
+            inputs, reference, checks = _reuse_validation(cache_rows)
+            check = run(
+                fn=_validate_reuse_attention, specs=inputs, golden_fn=reference, compare_fn=checks,
+                a5_default_runtime="host_build_graph", compile_only=args.compile_only,
+                config=dict(backend_type="a5", execution_mode=False, device_id=devices[0]),
+            )
+            if not check.passed:
+                raise SystemExit(check.error or 1)
     specs = build_tensor_specs(sparse_zero_routed=True)
     config = dict(
         backend_type=args.backend_type,

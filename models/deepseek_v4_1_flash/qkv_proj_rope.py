@@ -19,7 +19,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from prefill_cp_allgather import prefill_cp_input_allgather
+from prefill_cp_allgather import prefill_cp_gather_rows
 from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
 from gemm import (
     MX_M_TILE, MX_K_TILE,
@@ -1214,20 +1214,35 @@ def prefill_cp_window_kv(
             worker = pl.tile.get_block_idx()
             for row in pl.range(active + worker, capacity, workers):
                 local_kv[row:row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
-    current = pl.slice(kv_work, [pl.cast(kv_active, pl.INDEX), HEAD_DIM], [history_rows, 0])
-    restored_kv, gathered = prefill_cp_input_allgather(
-        local_kv, cp_window, cp_arrived, restore, current, group_base, cp_rank, epoch, CP_SIZE, HEAD_DIM,
+    gathered_rows = capacity * CP_SIZE
+    rank_storage = pl.create_tensor([gathered_rows, HEAD_DIM], dtype=pl.BF16)
+    rank_kv, gathered = prefill_cp_gather_rows(
+        local_kv, cp_window, cp_arrived, rank_storage, group_base, cp_rank, gathered_rows, epoch, CP_SIZE, HEAD_DIM,
     )
+    # Restore both the attention workspace and a layer-local source for delayed cache writes.
+    rows = pl.cast(kv_active, pl.INDEX)
+    restored_kv = pl.create_tensor([rows, HEAD_DIM], dtype=pl.BF16)
+    restore_workers = pl.max(1, pl.min(rows, pl.min(32, pl.system.available_aiv_count())))
+    with pl.spmd(restore_workers, name_hint="cp_restore_window_kv", deps=[gathered]) as restored:
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, rows, restore_workers):
+            source = pl.cast(pl.read(restore, [row]), pl.INDEX)
+            if source >= 0:
+                value = pl.load(rank_kv, [source, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
+            else:
+                value = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+            pl.store(value, [history_rows + row, 0], kv_work)
+            pl.store(value, [row, 0], restored_kv)
     if kv_active > 0:
         history_loaded = _load_prefill_pages(window_cache, history_slots, kv_work, 0, history_rows, False)
         cache_rows = pl.tensor.dim(window_cache, 0) * pl.tensor.dim(window_cache, 1)
         flat = pl.reshape(window_cache, [cache_rows, WINDOW_CACHE_BYTES])
         cache_bytes = pl.reshape(window_cache, [1, cache_rows * WINDOW_CACHE_BYTES])
         workers = pl.max(1, pl.min((kv_active + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE, pl.system.available_aiv_count()))
-        with pl.spmd(workers, name_hint="prefill_cp_publish_window", deps=[history_loaded, gathered]):
+        with pl.spmd(workers, name_hint="prefill_cp_publish_window", deps=[history_loaded, restored]):
             _published, _bytes = norm_rope_publish(restored_kv, wkv_norm, local_rope_cos, local_rope_sin, kv_write_slots,
                                                    flat, cache_bytes, kv_active, transformed=True, source_column=0)
-    return gathered
+    return restored
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1869,16 +1884,12 @@ def prefill_window_kv(
     cache_bytes = pl.reshape(window, [1, pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1) * WINDOW_CACHE_BYTES])
     if current_count >= WINDOW_PAGE_SIZE:
         workers = pl.min((current_count + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE, pl.system.available_aiv_count())
-        # Publish retained rows directly from the projection while keeping the full BF16 working set for attention.
-        with pl.spmd(workers, name_hint="prefill_publish_window", deps=[history_loaded, current_ready]):
-            _published, _bytes = norm_rope_publish(projection, weight, cos, sin, store_slots, flat, cache_bytes,
-                                                   current_count, transformed=False, source_column=source_column)
     else:
         workers = pl.max(1, pl.min(current_count, pl.min(WINDOW_PUBLISH_WORKER_TILE, pl.system.available_aiv_count())))
-        current = pl.slice(kv, [current_count, HEAD_DIM], [history_count, 0])
-        with pl.spmd(workers, name_hint="prefill_publish_window_staged", deps=[history_loaded, current_ready]):
-            _published_tail, _tail_bytes = norm_rope_publish(current, weight, cos, sin, store_slots, flat, cache_bytes,
-                                                             current_count, transformed=True, source_column=0)
+    # Publish from this layer's projection even when later layers reuse the attention workspace.
+    with pl.spmd(workers, name_hint="prefill_publish_window", deps=[history_loaded, current_ready]):
+        _published, _bytes = norm_rope_publish(projection, weight, cos, sin, store_slots, flat, cache_bytes,
+                                               current_count, transformed=False, source_column=source_column)
     return kv
 
 

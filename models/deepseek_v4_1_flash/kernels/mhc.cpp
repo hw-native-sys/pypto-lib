@@ -3259,22 +3259,37 @@ namespace {
 
 using namespace deep_gemm::layout::mega_mhc;
 
+// The two mixed entries insert inputs before the HC outputs.
+// Only the gate appends results before the window offsets and mode.
+#if defined(MHC_QKV)
+constexpr int kExtraInputs = 6;
+constexpr int kGateResults = 0;
+#elif defined(MEGA_MHC_GATE)
+constexpr int kExtraInputs = 4;
+constexpr int kGateResults = 2;
+#else
+constexpr int kExtraInputs = 0;
+constexpr int kGateResults = 0;
+#endif
+constexpr int kHcOffsets = 16 + kExtraInputs + kGateResults;
+constexpr int kHcWorkspace = 15 + kExtraInputs;
+constexpr int kHcScales = 16 + kExtraInputs;
+
+__aicore__ inline bool is_moe_window(__gm__ int64_t* slots) {
+#ifdef MHC_QKV
+    return false;
+#else
+    return slots[kHcOffsets + 2] != 0;
+#endif
+}
+
 __aicore__ inline __gm__ Tensor* mhc_tensor(__gm__ int64_t* slots, int index) {
-    static_assert(alignof(Tensor) >= 64 && sizeof(Tensor) == 128);
-    auto* raw = reinterpret_cast<__gm__ uint8_t*>(slots[index]);
-    __asc_aicore::asc_dcci_single(raw);
-    if constexpr (offsetof(Tensor, shapes) + sizeof(Tensor::shapes) > 64)
-        __asc_aicore::asc_dcci_single(raw + 64);
-    return reinterpret_cast<__gm__ Tensor*>(raw);
+    return reinterpret_cast<__gm__ Tensor*>(slots[index]);
 }
 
 template <typename T>
-__aicore__ inline __gm__ T* mhc_data(__gm__ int64_t* slots, int index, bool acquire = true) {
-    static_assert(alignof(Tensor) >= 64 && offsetof(Tensor, start_offset) + sizeof(uint64_t) <= 64);
-    auto* raw = reinterpret_cast<__gm__ uint8_t*>(slots[index]);
-    if (acquire)
-        __asc_aicore::asc_dcci_single(raw);
-    auto* tensor = reinterpret_cast<__gm__ Tensor*>(raw);
+__aicore__ inline __gm__ T* mhc_data(__gm__ int64_t* slots, int index) {
+    auto* tensor = reinterpret_cast<__gm__ Tensor*>(slots[index]);
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
@@ -3282,9 +3297,9 @@ __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__g
     constexpr uint32_t hidden = 5120;
 #if defined(__DAV_CUBE__)
     return KernelArgs{
-        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1, false))},
+        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
         .gm_fn = {4 * hidden, uintptr_t(mhc_data<float>(slots, 5))},
-        .workspace = mhc_data<float>(slots, 15),
+        .workspace = mhc_data<float>(slots, kHcWorkspace),
         .norm_args = {
             .shape_m = rows,
             .weight = {0, 0},
@@ -3315,31 +3330,31 @@ __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__g
     };
 #else
     constexpr float eps = 1e-6f;
-    const bool moe_input = slots[18] != 0;
-    const int residual_slot = moe_input ? 10 : 9;
+    const bool moe_input = is_moe_window(slots);
+    const int residual_slot = (moe_input ? 10 : 9) + kExtraInputs;
     const uint32_t scale_pitch = moe_input
         ? hidden / 64
-        : static_cast<uint32_t>(reinterpret_cast<__gm__ Tensor*>(slots[16])->shapes[1]);
-    const auto* output_base = mhc_data<uint8_t>(slots, moe_input ? 9 : 13);
-    const auto fp8_addr = reinterpret_cast<uintptr_t>(output_base) + (moe_input ? slots[16] : 0);
-    const auto sf_addr = moe_input ? reinterpret_cast<uintptr_t>(output_base) + slots[17]
-                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, 16, false));
+        : static_cast<uint32_t>(mhc_tensor(slots, kHcScales)->shapes[1]);
+    const auto* output_base = mhc_data<uint8_t>(slots, (moe_input ? 9 : 13) + kExtraInputs);
+    const auto fp8_addr = reinterpret_cast<uintptr_t>(output_base) + (moe_input ? slots[kHcOffsets] : 0);
+    const auto sf_addr = moe_input ? reinterpret_cast<uintptr_t>(output_base) + slots[kHcOffsets + 1]
+                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, kHcScales));
     return KernelArgs{
-        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1, false))},
+        .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
         .gm_fn = {4 * hidden, 0},
-        .workspace = mhc_data<float>(slots, 15),
+        .workspace = mhc_data<float>(slots, kHcWorkspace),
         .norm_args = {
             .shape_m = rows,
             .weight = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 8))},
             .new_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, residual_slot))},
             .eps = eps,
             .scale = 1.0f,
-            .y_bf16 = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 14))},
+            .y_bf16 = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 14 + kExtraInputs))},
             .y_fp8 = {hidden, fp8_addr},
             .y_sf = {hidden / 64, sf_addr},
             .y_sf_stride = scale_pitch,
         },
-        .gm_layer_input = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 0, false))},
+        .gm_layer_input = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 0))},
         .gm_shifted_prev_mix = {4, uintptr_t(mhc_data<float>(slots, 2))},
         .gm_post_mix = {4, uintptr_t(mhc_data<float>(slots, 3))},
         .gm_comb_res_mix = {4, uintptr_t(mhc_data<float>(slots, 4)), 16},
@@ -3397,8 +3412,11 @@ __aicore__ inline void dispatch(
     const uint32_t tokens_per_chunk = kNumTokensPerAIC * aic_cores_per_split;
     // Apply the full-chip tuning thresholds to the same work per K-split core.
     const uint32_t tuning_rows = deep_gemm::ceil_div(rows * (deep_gemm::kNumAICores / kNumKSplits), aic_cores_per_split);
-    const bool use_m16 = busiest_rows(rows, 32, aic_cores_per_split) -
-                         busiest_rows(rows, 16, aic_cores_per_split) >= 16;
+    // A small prefix needs at most two M16 tiles per K split. Avoid
+    // processing the unused half of the M32 post and normalization tile.
+    const bool use_m16 = tuning_rows <= 24 ||
+                         busiest_rows(rows, 32, aic_cores_per_split) -
+                             busiest_rows(rows, 16, aic_cores_per_split) >= 16;
     if (tuning_rows <= 80) {
         if (use_m16)
             launch<kRowMajor, 1024, 1, 8, true, 16, kFixedWorkers>(slots, rows, worker, lane, workers);
@@ -3429,7 +3447,11 @@ __aicore__ inline void dispatch(
 
 } // namespace
 
+#if defined(MEGA_MHC_GATE) || defined(MHC_QKV)
+__aicore__ inline void normalize_mhc(__gm__ int64_t* slots) {
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
+#endif
     constexpr uint32_t hidden = 5120;
     const auto* prev_tensor = mhc_tensor(slots, 0);
     const auto* res_tensor = mhc_tensor(slots, 1);
@@ -3438,13 +3460,13 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t rows = prev_rows < res_rows ? prev_rows : res_rows;
     if (rows == 0)
         return;
-    const bool moe_input = slots[18] != 0;
+    const bool moe_input = is_moe_window(slots);
     if (moe_input) {
         // The payload and scale regions belong to a fixed-capacity window.
-        const int64_t payload_bytes = slots[17] - slots[16];
+        const int64_t payload_bytes = slots[kHcOffsets + 1] - slots[kHcOffsets];
         if (payload_bytes < 0 || static_cast<uint64_t>(rows) * hidden > static_cast<uint64_t>(payload_bytes))
             trap();
-    } else if ((rows + 3) / 4 * 4 > static_cast<uint32_t>(mhc_tensor(slots, 16)->shapes[1])) {
+    } else if ((rows + 3) / 4 * 4 > static_cast<uint32_t>(mhc_tensor(slots, kHcScales)->shapes[1])) {
         trap();
     }
     const auto ctrl = get_ctrl();
@@ -3497,3 +3519,28 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
 #endif
     set_ctrl(ctrl);
 }
+
+#if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
+constexpr unsigned kProjectionRowsReady = 11;
+constexpr unsigned kProjectionInputReady = 12;
+#ifdef MHC_QKV
+#include "qkv.cpp"
+#else
+#include "mega_gate.cpp"
+#endif
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
+    normalize_mhc(slots);
+#if defined(__DAV_VEC__)
+    // Publish all normalized rows before projection reuses the HC workspace.
+    asc_sync_inter_arrive(PIPE_MTE3, kProjectionRowsReady);
+    asc_sync_inter_wait(PIPE_MTE3, kProjectionRowsReady);
+    asc_sync_intra_arrive(PIPE_MTE3, kProjectionInputReady + 16 * get_sub_block_id(slots));
+#endif
+#ifdef MHC_QKV
+    project_query(slots);
+#else
+    project_gate(slots);
+#endif
+}
+#endif

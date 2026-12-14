@@ -26,20 +26,20 @@ from config import (
 from compressor import STATE_WIDTH
 from decode_c1a_full import decode_c1a_full
 from decode_c1a_reindex import decode_c1a_reindex
-from decode_c1a_reuse import decode_c1a_reuse
 from decode_c2a_full import decode_c2a_full
-from decode_c2a_reuse import decode_c2a_reuse
+from decode_c2a_reuse import decode_reuse_attention
 from decode_swa import decode_swa
+from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_plan
 from hc import build_decode_attention_hc_specs, golden_decode_attention_hc, mega_mhc, mega_mhc_moe
 from qkv_proj_rope import (
     NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, QKV_UNPACKED_INPUTS,
     pack_qkv_proj_weights, unpack_qkv_proj_weights,
 )
-from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 from decode_moe import (
     BALANCED_ROUTING, EP_SIZE, N_EXPERTS, N_LOCAL_EXPERTS, MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
     decode_megamoe, initialize_balanced_routes, route_decode_megamoe,
 )
+from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
 
 
 # model config
@@ -168,11 +168,14 @@ def l2_decode_layer(
     normalized = pl.create_tensor([tokens, D], dtype=pl.BF16)
     payload = pl.create_tensor([tokens, D], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([D // 64, (tokens + 3) // 4 * 4], dtype=pl.INT16)
-    mega_mhc(
-        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
-        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        attention_residual, attention_pre, attention_post, attention_mix, normalized, payload, scales,
-    )
+    c2a_full = layer_id < 20 and (layer_id - 2) % 6 == 0
+    c1a_indexed = layer_id >= 20 and layer_id % 4 == 0
+    if layer_id < 2 or c2a_full or c1a_indexed:
+        mega_mhc(
+            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+            attention_residual, attention_pre, attention_post, attention_mix, normalized, payload, scales,
+        )
     if layer_id < 2:
         decode_swa(
             payload, scales,
@@ -186,46 +189,31 @@ def l2_decode_layer(
             attention_output,
             attention_num_tokens,
         )
-    elif layer_id < 20:
-        if (layer_id - 2) % 6 == 0:
-            decode_c2a_full(
-                normalized, payload, scales,
-                wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
-                kv_norm_weight,
-                attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                rope_cos, rope_sin, qkv_rope_table, qkv_positions,
-                window_slots, window_indices,
-                window_cache, compressed_cache,
-                token_to_req_indices, compressed_lens,
-                index_cache, index_cache_scale, index_block_table,
-                position_ids,
-                compressed_rope_cos, compressed_rope_sin,
-                compressor_wkv,
-                compressor_wgate,
-                query_start_loc, state_block_table, state_cache,
-                compressor_norm_weight,
-                compressed_slots,
-                index_wk, index_norm_weight,
-                index_weights_proj,
-                topk_indices,
-                attention_output,
-                attention_num_tokens,
-            )
-        else:
-            decode_c2a_reuse(
-                payload, scales,
-                wqkv[:NATIVE_WEIGHT_BYTES],
-                kv_norm_weight,
-                attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                rope_cos, rope_sin, qkv_rope_table, qkv_positions,
-                window_slots, window_indices,
-                window_cache, compressed_cache,
-                topk_indices,
-                attention_output,
-                attention_num_tokens,
-            )
+    elif c2a_full:
+        decode_c2a_full(
+            normalized, payload, scales,
+            wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
+            kv_norm_weight,
+            attn_sink,
+            wo_a, wo_a_scale, wo_b, wo_b_scale,
+            rope_cos, rope_sin, qkv_rope_table, qkv_positions,
+            window_slots, window_indices,
+            window_cache, compressed_cache,
+            token_to_req_indices, compressed_lens,
+            index_cache, index_cache_scale, index_block_table,
+            position_ids,
+            compressed_rope_cos, compressed_rope_sin,
+            compressor_wkv,
+            compressor_wgate,
+            query_start_loc, state_block_table, state_cache,
+            compressor_norm_weight,
+            compressed_slots,
+            index_wk, index_norm_weight,
+            index_weights_proj,
+            topk_indices,
+            attention_output,
+            attention_num_tokens,
+        )
     elif layer_id == 20:
         decode_c1a_full(
             normalized, payload, scales,
@@ -248,7 +236,20 @@ def l2_decode_layer(
             attention_output,
             attention_num_tokens,
         )
-    elif layer_id % 4 == 0:
+    elif c1a_indexed:
+        (
+            clean_pool_ids,
+            clean_pool_counts,
+            phys_starts,
+            mapping,
+            kv_splits,
+            compact,
+        ) = alloc_sparse_reindex_plan(pl.tensor.dim(pool_block_ids, 0), pl.tensor.dim(pool_block_ids, 1))
+        prepare_sparse_reindex_plan(
+            pool_block_ids, pool_block_counts, compressed_lens, request_ids,
+            index_block_table, index_cache,
+            clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, attention_num_tokens,
+        )
         decode_c1a_reindex(
             normalized, payload, scales,
             wqkv[:NATIVE_INDEXED_WEIGHT_BYTES],
@@ -260,25 +261,27 @@ def l2_decode_layer(
             window_cache, compressed_cache,
             request_ids, compressed_lens,
             index_cache, index_cache_scale, index_block_table,
-            pool_block_ids, pool_block_counts,
+            clean_pool_ids, clean_pool_counts,
             index_weights_proj,
             topk_indices,
             attention_output,
+            phys_starts, mapping, kv_splits, compact,
             attention_num_tokens,
+            True,
         )
     else:
-        decode_c1a_reuse(
-            payload, scales,
-            wqkv[:NATIVE_WEIGHT_BYTES],
-            kv_norm_weight,
-            attn_sink,
-            wo_a, wo_a_scale, wo_b, wo_b_scale,
-            rope_cos, rope_sin, qkv_rope_table, qkv_positions,
-            window_slots, window_indices,
-            window_cache, compressed_cache,
-            compressed_indices,
-            attention_output,
-            attention_num_tokens,
+        selected_indices = compressed_indices
+        if layer_id < 20:
+            selected_indices = topk_indices
+        query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+        decode_reuse_attention(
+            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+            attention_residual, attention_pre, attention_post, attention_mix, normalized, payload, scales,
+            wqkv[:NATIVE_WEIGHT_BYTES], kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+            rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices,
+            window_cache, compressed_cache, selected_indices,
+            query, attention_output, attention_num_tokens,
         )
 
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
@@ -295,7 +298,7 @@ def l2_decode_layer(
     )
     moe_indices, moe_weights = route_decode_megamoe(
         ffn_input, gate_weight, correction_bias, local_moe_tokens, force_topk,
-        N_LOCAL_EXPERTS, TOPK,
+        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
     )
     decode_megamoe(
         moe_indices, ffn_input, moe_weights, output,
@@ -943,7 +946,8 @@ def _attention_values() -> dict[str, torch.Tensor | None]:
     wq_b, wq_b_scale = _mxfp8_weight(64, 128)
     wkv, wkv_scale = _mxfp8_weight(64, 64)
     wo_b = torch.randn(64, 64).clamp(-448, 448).to(torch.float8_e4m3fn)
-    wo_b_scale = torch.full((1, 64), 0x7F7F, dtype=torch.int16)
+    # Keep the singleton K-pair axis at unit stride for the UINT8 view of each output channel.
+    wo_b_scale = torch.full((64, 1), 0x7F7F, dtype=torch.int16).T
     wq_a = pack_fp8_nz(wq_a)
     wq_b = pack_fp8_nz(wq_b)
     wkv = pack_fp8_nz(wkv)
