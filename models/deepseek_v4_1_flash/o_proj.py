@@ -381,7 +381,7 @@ def _m128_cube(
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
             next_col = (worker + 1) % 32 * 256
             if ROWS == 128:
-                next_half_1: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[1], pl.Mem.Mat] = pl.load(mid, [0, next_col], [128, 128], target_memory=pl.Mem.Mat)
+                next_half_1: pl.Tile[[128, 64], pl.BF16, pl.MemRef("m128_a", slots=4)[1], pl.Mem.Mat] = pl.load(mid, [0, (next_col) // 2], [128, 64], target_memory=pl.Mem.Mat)
             else:
                 next_a: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[1], pl.Mem.Mat] = pl.tile.create([ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                 next_a = pl.tile.gather_row(next_a, mid, [0, 0], [0, next_col], [ROWS, 128])
@@ -404,7 +404,7 @@ def _m128_cube(
             pl.system.sync_wait(1, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
             if ROWS == 128:
-                next_half_2: pl.Tile[[128, 128], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[2], pl.Mem.Mat] = pl.load(mid, [0, col + 128], [128, 128], target_memory=pl.Mem.Mat)
+                next_half_2: pl.Tile[[128, 64], pl.BF16, pl.MemRef("m128_a", slots=4)[2], pl.Mem.Mat] = pl.load(mid, [0, (col + 128) // 2], [128, 64], target_memory=pl.Mem.Mat)
             else:
                 next_a: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[1], pl.Mem.Mat] = pl.tile.create([ROWS, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
                 next_a = pl.tile.gather_row(next_a, mid, [0, 128], [0, col + 128], [ROWS, 128])
@@ -453,7 +453,7 @@ def _m128_cube(
         else:
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot, core_type=pl.KernelType.AIC)
             if ROWS == 128:
-                next_a2: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(mid, [0, col], [128, 256], target_memory=pl.Mem.Mat)
+                next_a2: pl.Tile[[128, 128], pl.BF16, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(mid, [0, (col) // 2], [128, 128], target_memory=pl.Mem.Mat)
             else:
                 next_a2: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(mid, [0, col], [ROWS, 256], target_memory=pl.Mem.Mat)
             if ROWS == 128:
@@ -494,7 +494,7 @@ def _m128_cube(
     col = (worker + 31) % 32 * 256
     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot, core_type=pl.KernelType.AIC)
     if ROWS == 128:
-        next_a2: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(mid, [0, col], [128, 256], target_memory=pl.Mem.Mat)
+        next_a2: pl.Tile[[128, 128], pl.BF16, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(mid, [0, (col) // 2], [128, 128], target_memory=pl.Mem.Mat)
     else:
         next_a2: pl.Tile[[ROWS, 256], pl.FP8E4M3FN, pl.MemRef("m128_a", slots=4)[slot], pl.Mem.Mat] = pl.load(mid, [0, col], [ROWS, 256], target_memory=pl.Mem.Mat)
     if ROWS == 128:
@@ -681,11 +681,10 @@ def _m128_vector(
     sent_sf = pl.tile.assemble(own_sf, sf_nz, [lane * (ROWS // 8), 0])
     pl.system.set_intra_block(pl.cast(11 + lane * 16, pl.INT32), pipe=pl.PipeType.MTE3)
     if ROWS == 128:
-        q_fp8 = pl.tile.reinterpret_view(q_nz, pl.FP8E4M3FN)
         if lane == 0:
-            mid = pl.tile.store(q_fp8, [0, worker * 256], mid)
+            mid = pl.tile.store(q_nz, [0, (worker % 32) * 128], mid)
         else:
-            mid = pl.tile.store(q_fp8, [0, worker * 256 + 128], mid)
+            mid = pl.tile.store(q_nz, [0, (worker % 32) * 128 + 64], mid)
     else:
         mid = pl.store(q, [0, worker * 256 + lane * 128], mid)
     if ROWS == 128:
@@ -4077,7 +4076,7 @@ def _task(
         elif active <= 64:
             ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 64)
         elif active <= 128:
-            mid_nz = pl.create_tensor([128, 8192], dtype=pl.FP8E4M3FN, layout=pl.NZ)
+            mid_nz = pl.create_tensor([128, 4096], dtype=pl.BF16, layout=pl.NZ)
             ready = _m128_pipeline(x, xs, wv, wvs, mid_nz, ms, wo, wos, y, deps, dep_count, 128)
         elif active == 192:
             ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, 3)
