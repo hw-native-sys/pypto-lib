@@ -1973,51 +1973,43 @@ AICORE inline void copy_zn_l1_to_l0b(uint32_t destination, uint32_t source, uint
     pto::TEXTRACT(right, tile, k_begin, n_begin);
 }
 
-template <pto::Layout SourceLayout, uint32_t Columns>
-AICORE inline void load_scale_columns_pto(uint32_t destination, __gm__ const uint8_t* scales,
-                                          uint32_t input_k, uint32_t output_n,
-                                          uint32_t expert, uint32_t column, uint32_t k_begin,
-                                          uint32_t valid_pairs, asc_load_l2_cache_mode cache_hint) {
-    constexpr uint32_t ScaleRows = 64;
-    using Scale = pto::Tile<pto::TileType::Mat, float8_e8m0_t, ScaleRows, Columns,
-                            pto::BLayout::ColMajor, pto::DYNAMIC, Columns,
-                            pto::SLayout::ColMajor, 32>;
-    using Global = pto::GlobalTensor<float8_e8m0_t,
-        pto::TileShape2D<float8_e8m0_t, pto::DYNAMIC, Columns, SourceLayout>,
-        pto::BaseShape2D<float8_e8m0_t, pto::DYNAMIC, pto::DYNAMIC, SourceLayout>, SourceLayout>;
-    uint64_t offset = 0;
-    if constexpr (SourceLayout == pto::Layout::MX_B_DN) {
-        offset = static_cast<uint64_t>(expert) * output_n * (input_k / 32) +
-                 column * (input_k / 32) + k_begin / 32;
-    } else {
-        offset = static_cast<uint64_t>(column) * (input_k / 32) + (k_begin / 32) * 16;
-    }
-    Scale target(valid_pairs * 2);
-    pto::TASSIGN(target, destination);
-    Global source(reinterpret_cast<__gm__ float8_e8m0_t*>(const_cast<__gm__ uint8_t*>(scales)) + offset,
-                  typename Global::Shape(valid_pairs * 2, Columns),
-                  typename Global::Stride(input_k / 32, output_n));
-    if constexpr (DEEPINFER_REFERENCE_CAPACITY <= 512) {
-        if (cache_hint == asc_load_l2_cache_mode::NOTALLOC_KEEP)
-            pto::TLOAD<pto::TLoadL2Hint::NotAllocKeep>(target, source);
-        else
-            pto::TLOAD<pto::TLoadL2Hint::NormalFirstVictim>(target, source);
-    } else {
-        pto::TLOAD(target, source);
-    }
-}
-
+// The resident routed scale layout written by mega_moe.py::_resident_weight is
+// [expert][n_panel][32-pair chunk][col_frac][pair_in_chunk][16 columns x 2 K groups],
+// i.e. the L1 layout of l1_sfb, chunked along K. Copy it with plain GM->L1 bursts so
+// every (column, K group) scale lands on the same L1 byte the mainline kernel uses.
 template <uint32_t Columns>
 AICORE inline void load_scale_columns(uint32_t destination, __gm__ const uint8_t* scales,
                                       uint32_t input_k, uint32_t output_n,
                                       uint32_t expert, uint32_t column, uint32_t k_begin,
                                       uint32_t valid_pairs, asc_load_l2_cache_mode cache_hint, bool shared) {
+    static_assert(Columns == 128 || Columns == 256);
+    constexpr uint32_t kNumColFracs = Columns / 16;
+    constexpr uint32_t kL1PairCap = 32;
+    constexpr uint32_t kDstStrideBytes = kL1PairCap * 32;
+    auto* dst = reinterpret_cast<__cbuf__ uint8_t*>(destination);
+    asc_set_gm2l1_loop_size(1, 1);
+    asc_set_gm2l1_loop1_stride(0, 0);
+    asc_set_gm2l1_loop2_stride(0, 0);
     if (shared) {
-        load_scale_columns_pto<pto::Layout::MX_B_NN, Columns>(destination, scales, input_k, output_n,
-            expert, column, k_begin, valid_pairs, cache_hint);
+        const uint64_t src_stride = static_cast<uint64_t>(input_k / 64) * 32;
+        const uint64_t offset = static_cast<uint64_t>(column / 16) * src_stride +
+                                static_cast<uint64_t>(k_begin / 64) * 32;
+        asc_copy_gm2l1_align(dst, const_cast<__gm__ uint8_t*>(scales) + offset,
+                             kNumColFracs, valid_pairs * 32, 0, 0, false, cache_hint,
+                             src_stride, kDstStrideBytes);
     } else {
-        load_scale_columns_pto<pto::Layout::MX_B_DN, Columns>(destination, scales, input_k, output_n,
-            expert, column, k_begin, valid_pairs, cache_hint);
+        const uint64_t offset = ((static_cast<uint64_t>(expert) * (output_n / Columns) + (column / Columns)) *
+                                 (input_k / 32) + (k_begin / 32)) * Columns;
+        if (valid_pairs == kL1PairCap) {
+            constexpr uint32_t kFullBytes = kNumColFracs * kDstStrideBytes;
+            asc_copy_gm2l1_align(dst, const_cast<__gm__ uint8_t*>(scales) + offset,
+                                 1, kFullBytes, 0, 0, false, cache_hint,
+                                 kFullBytes, kFullBytes);
+        } else {
+            asc_copy_gm2l1_align(dst, const_cast<__gm__ uint8_t*>(scales) + offset,
+                                 kNumColFracs, valid_pairs * 32, 0, 0, false, cache_hint,
+                                 valid_pairs * 32, kDstStrideBytes);
+        }
     }
 }
 
@@ -2606,7 +2598,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));
     // FIX destination in AIV1 UB, matching aiv1_epilogue_comm
     constexpr ub_ptr<bfloat16_t> ub_accum(STORE_BLOCK_M, BLOCK_N);
+    // cann_weights::load_scale_columns writes one 32-pair L1 chunk per column fraction.
     static_assert(kNumSFPairsPerChunk > 0 and kNumSFPairsPerChunk % (BLOCK_K / MX_SF_DIVISOR) == 0);
+    static_assert(kNumSFPairsPerChunk == 32, "scale loader L1 stride assumes 32 pairs per chunk");
     static_assert(l1_sfb.offset(kNumSFStages) <= L1SizeBytes, "L1 overflow");
 
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
