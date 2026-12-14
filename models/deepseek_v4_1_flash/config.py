@@ -240,6 +240,7 @@ FLASH = DeepSeekV41Config(
 
 
 DECODE_BATCH = 16
+MAX_DECODE_BATCH = 256
 DECODE_SEQ = 4
 DSPARK_SPEC_TOKENS = DECODE_SEQ - 1
 BLOCK_SIZE = 128
@@ -347,8 +348,8 @@ def _apply_runtime_decode_batch() -> None:
             requested = int(env_batch)
     if requested is None or requested == DECODE_BATCH:
         return
-    if not 1 <= requested <= 64:
-        raise ValueError(f"--decode-batch must be in [1, 64], got {requested}")
+    if not 1 <= requested <= 64 and requested not in (128, MAX_DECODE_BATCH):
+        raise ValueError(f"--decode-batch must be in [1, 64] or one of 128, {MAX_DECODE_BATCH}, got {requested}")
     max_tokens = requested * DECODE_SEQ
     moe_tokens = (max_tokens + 15) // 16 * 16
     globals()["DECODE_BATCH"] = requested

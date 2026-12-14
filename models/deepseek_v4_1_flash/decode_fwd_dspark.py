@@ -20,8 +20,6 @@ if __name__ == "__main__":
     # Fresh smoke runs select bounded weights and packed panels for both child kernels.
     if not any(arg.partition("=")[0] == "--runtime-dir" for arg in sys.argv[1:]):
         sys.argv[1:1] = ["--weight-bank-size", "1", "--draft-weight-bank-size", "1", "--packed-routed-weights"]
-    if not any(arg == "--experts-per-rank" or arg.startswith("--experts-per-rank=") for arg in sys.argv[1:]):
-        sys.argv[1:1] = ["--experts-per-rank", "16"]
 
 from config import (
     BLOCK_SIZE,
@@ -389,8 +387,10 @@ def _decode_fwd_dspark_body(
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
         eplb_l2p, eplb_rc, use_eplb=use_eplb,
     )
+    # Only the live MoE rows were captured by the target layers.
+    captured_rows = pl.cast(pl.max(0, pl.min(pl.read(moe_num_tokens, [rank]), PADDED_ROWS)), pl.INT32)
     decode_publish(
-        local_x_hc, local_pre_mix, local_target_hidden_padded,
+        local_x_hc, local_pre_mix, local_target_hidden_padded, captured_rows,
         local_position_ids, local_request_ids, local_window_slots, local_window_indices,
         local_c2a_slots, local_c1a_slots, local_query_starts,
         x_hc, pre_mix, target_hidden_padded,
@@ -1036,6 +1036,9 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     target_rope_tables = target_fwd.prepare_decode_rope_tables(limit)
     draft_rope_table = torch.zeros(EP_SIZE, limit, 2 * STATE_OPS_ROPE_HALF, dtype=torch.float32)
     draft_rope_table[..., :STATE_OPS_ROPE_HALF] = 1.0
+    # All tokens on a rank share a nonzero row with alternating channel signs.
+    target_embedding = torch.arange(1, EP_SIZE + 1, dtype=torch.bfloat16)[:, None, None].expand(-1, 1, D).clone()
+    target_embedding[..., 1::2].neg_()
     draft_embedding, draft_pre_bias = _draft_hc_fixture()
     draft_ffn_base = torch.zeros(DRAFT_EP_SIZE, DRAFT_WEIGHT_BANK_SIZE, FLASH.mix_hc)
     draft_ffn_base[..., :HC_MULT] = draft_pre_bias
@@ -1052,6 +1055,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
         "index_cache_scale_pool": 1.0,
         "qkv_rope_tables": target_rope_tables.unsqueeze(0).repeat(EP_SIZE, 1, 1, 1),
         "draft_rope_table": draft_rope_table,
+        "target_embedding_weight": lambda: target_embedding.expand(-1, VOCAB, -1).contiguous(),
         "draft_embedding_weight": lambda: draft_embedding.expand(DRAFT_EP_SIZE, DRAFT_VOCAB, D).contiguous(),
         "draft_hc_ffn_base": draft_ffn_base,
         "draft_main_norm_weight": 1.0,
@@ -1173,6 +1177,9 @@ def _validate_published_metadata(tensors, active_requests):
 
     query_starts = torch.arange(DECODE_BATCH + 1, dtype=torch.int32) * ROWS
     for rank, count in enumerate(active_requests):
+        captured = int(tensors["moe_num_tokens"][rank])
+        padding = tensors["target_hidden_padded"][rank, captured:]
+        torch.testing.assert_close(padding, torch.zeros_like(padding), rtol=0, atol=0)
         if count == 0 or not (tensors["active_widths"][rank, :count] == ROWS).all():
             continue
         live_rows = count * ROWS
@@ -1338,8 +1345,17 @@ if __name__ == "__main__":
         _validate_compact_metadata(result.tensors, active_requests)
         # This reference belongs to the synthetic fixture's weights.
         if args.golden_data is None:
+            if any(n != args.active_requests for n in active_requests):
+                raise AssertionError("Submitted count differs from the requested batch")
+            if not (result.tensors["active_widths"][:, :args.active_requests] == ROWS).all():
+                raise AssertionError("Every active fixture request must verify all DSpark rows")
             expected_draft = _draft_hc_head_reference()
             for rank, count in enumerate(active_requests):
+                # Zero attention, MoE and Engram outputs leave four identical
+                # BF16 residual streams. Their mean at each tap is the embedding.
+                live = result.tensors["target_hidden_padded"][rank, :count * ROWS].reshape(-1, 2)
+                expected_pair = live.new_tensor([rank + 1, -(rank + 1)])
+                torch.testing.assert_close(live, expected_pair.expand_as(live), rtol=0, atol=0)
                 draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
                 torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2 ** -8)
         _validate_published_metadata(result.tensors, active_requests)
