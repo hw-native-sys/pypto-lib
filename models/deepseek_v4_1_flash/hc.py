@@ -3711,6 +3711,7 @@ def build_mhc_project_specs():
     signs = torch.randint(2, (rows, D), generator=generator).bfloat16() * 2 - 1
     specs[0].init_value = signs
     specs[1].init_value = 0.0
+    specs[8].init_value = 1.0  # Unit RMSNorm gain preserves the signed units through MXFP8.
     down = M.q_lora_rank + M.head_dim
     packed = zero_qkv_proj_weights((NATIVE_WEIGHT_BYTES,))
     down_values = packed[:down * D].reshape(down, D)
