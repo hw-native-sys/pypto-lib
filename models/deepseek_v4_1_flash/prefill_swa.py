@@ -123,9 +123,10 @@ def prefill_swa(
 
     capacity = pl.tensor.dim(output, 0)
     if active < capacity:
-        with pl.spmd(32, name_hint="prefill_swa_zero_padding"):
+        padding_workers = pl.min(capacity - active, pl.system.available_aiv_count())
+        with pl.spmd(padding_workers, name_hint="prefill_swa_zero_padding"):
             worker = pl.tile.get_block_idx()
-            for row in pl.range(active + worker, capacity, 32):
+            for row in pl.range(active + worker, capacity, padding_workers):
                 output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
     return output
 
@@ -381,9 +382,10 @@ def prefill_swa_cp(
     capacity = pl.tensor.dim(output, 0)
     if q_token_count < capacity:
         # Empty shards must finish gathering before output can retire the peer signals.
-        with pl.spmd(32, name_hint="prefill_swa_zero_padding", deps=[window_ready[0]]):
+        padding_workers = pl.min(capacity - q_token_count, pl.system.available_aiv_count())
+        with pl.spmd(padding_workers, name_hint="prefill_swa_zero_padding", deps=[window_ready[0]]):
             worker = pl.tile.get_block_idx()
-            for row in pl.range(q_token_count + worker, capacity, 32):
+            for row in pl.range(q_token_count + worker, capacity, padding_workers):
                 output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
     return output
 

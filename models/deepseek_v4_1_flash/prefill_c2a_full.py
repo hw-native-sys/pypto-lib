@@ -205,9 +205,10 @@ def prefill_c2a_full(
             )
 
     if kv_token_count < capacity:
-        with pl.spmd(32, name_hint="prefill_c2a_full_zero_padding"):
+        padding_workers = pl.min(capacity - kv_token_count, pl.system.available_aiv_count())
+        with pl.spmd(padding_workers, name_hint="prefill_c2a_full_zero_padding"):
             worker = pl.tile.get_block_idx()
-            for row in pl.range(kv_token_count + worker, capacity, 32):
+            for row in pl.range(kv_token_count + worker, capacity, padding_workers):
                 output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
                 q_topk_indices[row:row + 1, :] = pl.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
     return output
@@ -651,9 +652,10 @@ def prefill_c2a_full_cp(
 
     if q_token_count < capacity:
         # Empty ranks retire the window only after both cache publications are ordered.
-        with pl.spmd(32, name_hint="prefill_c2a_full_cp_zero_padding", deps=[window_ready[0], cache_ready[0]]):
+        padding_workers = pl.min(capacity - q_token_count, pl.system.available_aiv_count())
+        with pl.spmd(padding_workers, name_hint="prefill_c2a_full_cp_zero_padding", deps=[window_ready[0], cache_ready[0]]):
             worker = pl.tile.get_block_idx()
-            for row in pl.range(q_token_count + worker, capacity, 32):
+            for row in pl.range(q_token_count + worker, capacity, padding_workers):
                 output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
                 q_topk_indices[row:row + 1, :] = pl.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
     return output, window_epoch

@@ -512,8 +512,10 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
     """Zero padding rows beyond the local active token count."""
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0 and valid_rows < tokens:
-        for row in pl.spmd(tokens, name_hint="zero_bf16_padding"):
-            if row >= valid_rows:
+        workers = pl.min(tokens - valid_rows, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="zero_bf16_padding"):
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(valid_rows + worker, tokens, workers):
                 x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
 
 

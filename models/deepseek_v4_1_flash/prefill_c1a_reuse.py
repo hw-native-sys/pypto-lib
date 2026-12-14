@@ -125,9 +125,10 @@ def prefill_c1a_reuse(
             )
 
     if kv_token_count < capacity:
-        with pl.spmd(32, name_hint="prefill_c1a_reuse_zero_padding"):
+        padding_workers = pl.min(capacity - kv_token_count, pl.system.available_aiv_count())
+        with pl.spmd(padding_workers, name_hint="prefill_c1a_reuse_zero_padding"):
             worker = pl.tile.get_block_idx()
-            for row in pl.range(kv_token_count + worker, capacity, 32):
+            for row in pl.range(kv_token_count + worker, capacity, padding_workers):
                 output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
     return output
 
@@ -408,9 +409,10 @@ def prefill_c1a_reuse_cp(
 
     if q_token_count < capacity:
         # Padding must not retire peer signals before the gather completes.
-        with pl.spmd(32, name_hint="prefill_c1a_reuse_zero_padding", deps=[window_ready[0]]):
+        padding_workers = pl.min(capacity - q_token_count, pl.system.available_aiv_count())
+        with pl.spmd(padding_workers, name_hint="prefill_c1a_reuse_zero_padding", deps=[window_ready[0]]):
             worker = pl.tile.get_block_idx()
-            for row in pl.range(q_token_count + worker, capacity, 32):
+            for row in pl.range(q_token_count + worker, capacity, padding_workers):
                 output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
     return output
 

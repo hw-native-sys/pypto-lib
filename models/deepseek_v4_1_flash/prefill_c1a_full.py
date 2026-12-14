@@ -296,9 +296,10 @@ def prefill_c1a_full(
             chunk_done = pl.system.task_dummy(deps=[projection_done, _index_ready])
             pool_written[0] = _index_ready
     if kv_token_count < q_capacity:
-        with pl.spmd(32, name_hint="prefill_c1a_full_zero_padding"):
+        padding_workers = pl.min(q_capacity - kv_token_count, pl.system.available_aiv_count())
+        with pl.spmd(padding_workers, name_hint="prefill_c1a_full_zero_padding"):
             worker = pl.tile.get_block_idx()
-            for row in pl.range(kv_token_count + worker, q_capacity, 32):
+            for row in pl.range(kv_token_count + worker, q_capacity, padding_workers):
                 zero_output = pl.full([1, D], dtype=pl.BF16, value=0.0)
                 output[row:row + 1, :] = zero_output
                 q_topk_indices[row:row + 1, :] = pl.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
@@ -733,9 +734,10 @@ def prefill_c1a_full_cp(
 
     if q_token_count < q_capacity:
         # Empty shards must finish the gather and cache publication before retiring peer signals.
-        with pl.spmd(32, name_hint="prefill_c1a_full_cp_zero_padding", deps=[window_ready[0], index_ready[0]]):
+        padding_workers = pl.min(q_capacity - q_token_count, pl.system.available_aiv_count())
+        with pl.spmd(padding_workers, name_hint="prefill_c1a_full_cp_zero_padding", deps=[window_ready[0], index_ready[0]]):
             worker = pl.tile.get_block_idx()
-            for row in pl.range(q_token_count + worker, q_capacity, 32):
+            for row in pl.range(q_token_count + worker, q_capacity, padding_workers):
                 output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
                 q_topk_indices[row:row + 1, :] = pl.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
                 empty_pool = pl.full([1, POOL_TILE], dtype=pl.INT32, value=-1)
