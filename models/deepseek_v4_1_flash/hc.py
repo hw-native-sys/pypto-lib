@@ -12,15 +12,18 @@
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 
 import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
 from config import BLOCK_SIZE, FLASH as M, T_DYN, WINDOW_CACHE_BYTES
-from gate import mega_gate_eplb
-from qkv_proj_rope import NATIVE_WEIGHT_BYTES, qkv_proj
+from gate import MEGA_GATE_MAX_SPLITS
+from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from rmsnorm import _rms_norm_rows, golden_rms_norm
+from utils import materialize_kernel_source
 
 
 # Dynamic shape variables.
@@ -104,6 +107,121 @@ PREFILL_NORM_WORKERS = 48
 
 STATS_TOKEN_STRIDE = (DECODE_TOKENS + 15) // 16 * 16
 # Each K split stores its padded projection first, then one RMS and one HC square sum per token.
+
+# Only the fused QKV and EPLB kernels still use the native MegaMHC source.
+MHC_SOURCE = Path(__file__).parent / "kernels" / "mhc.cpp"
+_CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+MHC_INCLUDES = tuple(dict.fromkeys(
+    path.resolve()
+    for path in (
+        MHC_SOURCE.parent,
+        _CANN / "asc",
+        _CANN / "asc/include",
+        _CANN / "asc/include/basic_api",
+        _CANN / "include",
+    )
+    if path.is_dir()
+))
+
+
+PROJECT_SOURCE = materialize_kernel_source(
+    '#define MHC_QKV\n#include "mhc.cpp"\n', MHC_SOURCE, MHC_SOURCE.parent / "qkv.cpp",
+)
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=PROJECT_SOURCE, aiv_source=PROJECT_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)
+def _mhc_project(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
+    residual_mix: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    weights: pl.Tensor, kv_norm: pl.Tensor, rope: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
+    window: pl.InOut[pl.Tensor], next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], workspace: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def mhc_project(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
+    residual_mix: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], weights: pl.Tensor, kv_norm: pl.Tensor,
+    rope: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor, window: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    """Project HC output into the ordinary query and update the local KV window.
+
+    The BF16, FP8 and scale buffers are scratch after projection.
+    The residual and mix tensors remain live for the subsequent FFN.
+    """
+    rows = pl.tensor.dim(previous, 0)
+    workspace_rows = (rows + 63) // 64 * 64
+    workspace = pl.create_tensor([workspace_rows * 8 * (MIX_HC + 2)], dtype=pl.FP32)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mhc_project"):
+        _mhc_project(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            weights, kv_norm, rope, positions, slots, window, next_residual, next_pre, next_post,
+            next_mix, payload, normalized, workspace, scales, query,
+        )
+
+
+MHC_GATE_SOURCE = materialize_kernel_source(
+    '#define MEGA_MHC_GATE\n#include "mhc.cpp"\n', MHC_SOURCE, MHC_SOURCE.parent / "mega_gate.cpp",
+)
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=MHC_GATE_SOURCE, aiv_source=MHC_GATE_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)
+def _mhc_gate(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    gate_weight: pl.Tensor, bias: pl.Tensor, l2p: pl.Tensor, rc: pl.Tensor,
+    moe_workspace: pl.InOut[pl.Tensor],
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], workspace: pl.Out[pl.Tensor],
+    indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_input: pl.Scalar[pl.INT64],
+    active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
+):
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def mhc_gate(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], moe_workspace: pl.InOut[pl.Tensor],
+    payload_offset: pl.constexpr, scale_offset: pl.constexpr,
+    gate_weight: pl.Tensor, bias: pl.Tensor, l2p: pl.Tensor, rc: pl.Tensor,
+    indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
+    experts: pl.constexpr, capacity: pl.constexpr,
+):
+    """Publish normalized rows and their selected routes using one workspace."""
+    rows = pl.tensor.dim(previous, 0)
+    mhc_size = (rows + 63) // 64 * 64 * 8 * (MIX_HC + 2)
+    gate_size = capacity * MEGA_GATE_MAX_SPLITS * ((experts + 15) // 16 * 16)
+    workspace = pl.create_tensor([pl.max(mhc_size, gate_size)], dtype=pl.FP32)
+    workers = pl.system.available_cluster_count()
+    with pl.spmd(workers, sync_start=True, name_hint="mhc_gate"):
+        _mhc_gate(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            gate_weight, bias, l2p, rc, moe_workspace, next_residual, next_pre_mix, next_post_mix,
+            next_residual_mix, normalized, workspace, indices, weights,
+            payload_offset, scale_offset, 1, active, table_offset, seed,
+        )
+
 
 @pl.jit.inline(auto_scope=False)
 def _hc_sinkhorn_tile(
@@ -2357,52 +2475,6 @@ def mega_mhc_moe(
             next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload_bytes, scale_bytes,
             True, False, 0, PREFILL_SPLIT_LIMIT,
         )
-
-
-@pl.jit.inline(auto_scope=False)
-def mhc_project(
-    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
-    residual_mix: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
-    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
-    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
-    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], weights: pl.Tensor, kv_norm: pl.Tensor,
-    rope: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor, window: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
-):
-    """Project HC output into the ordinary query and update the local KV window.
-
-    The BF16, FP8 and scale buffers are scratch after projection.
-    The residual and mix tensors remain live for the subsequent FFN.
-    """
-    mega_mhc(
-        previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-        next_residual, next_pre, next_post, next_mix, normalized, payload, scales,
-    )
-    qkv_proj(payload, scales, kv_norm, weights, rope, positions, slots, window, pl.tensor.dim(previous, 0), query)
-
-
-@pl.jit.inline(auto_scope=False)
-def mhc_gate(
-    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
-    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
-    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
-    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
-    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
-    normalized: pl.Out[pl.Tensor], moe_workspace: pl.InOut[pl.Tensor],
-    payload_offset: pl.constexpr, scale_offset: pl.constexpr,
-    gate_weight: pl.Tensor, bias: pl.Tensor, l2p: pl.Tensor, rc: pl.Tensor,
-    indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
-    active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
-    experts: pl.constexpr, capacity: pl.constexpr,
-):
-    """Run MegaMHC followed by the EPLB gate on the freshly normalized rows."""
-    mega_mhc_moe(
-        previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, moe_workspace,
-        payload_offset, scale_offset,
-    )
-    mega_gate_eplb(
-        normalized, gate_weight, bias, l2p, rc, indices, weights, active, table_offset, seed, experts, capacity,
-    )
 
 
 @pl.jit.incore(level=pl.Level.AIV)

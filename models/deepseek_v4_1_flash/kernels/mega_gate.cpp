@@ -35,7 +35,7 @@ SOFTWARE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
-#ifdef MEGA_GATE_EPLB
+#if defined(MEGA_GATE_EPLB) || defined(MEGA_MHC_GATE)
 #define ASCENDC_DUMP 0
 #define ASCENDC_TILING_KEY_VAR_IMPL 0
 #endif
@@ -90,7 +90,7 @@ __simd_callee__ inline vector_f32 SqrtSoftplus(vector_f32 logits, vector_f32 zer
 } // namespace deepseek_v41_gate_math
 #endif
 
-#ifndef MEGA_GATE_EPLB
+#if !defined(MEGA_GATE_EPLB) && !defined(MEGA_MHC_GATE)
 #ifndef FUSED_GATE_REPLAY_EXPERTS
 #define FUSED_GATE_REPLAY_EXPERTS 384
 #endif
@@ -1356,7 +1356,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 
 #undef GATE_SLOT_EVENT
 
-#else // MEGA_GATE_EPLB
+#else // MEGA_GATE_EPLB or MEGA_MHC_GATE
 
 #include <type_traits>
 #include <utility>
@@ -1366,7 +1366,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 
 namespace deep_gemm::mega_gate_pypto {
 
-// Decode-only EPLB routing for both target and draft layers.
+// Decode-only EPLB routing. The standalone entry is used by draft
+// layers and idle ranks. The mixed entry receives its HC workspace
+// and produces the same physical IDs without a second launch.
+
 template <typename T1, typename T2>
 __aicore__ constexpr auto ceil_div(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b; }
 
@@ -2027,6 +2030,23 @@ __aicore__ inline void run_mega_gate(
         uint32_t l0a_stage_idx = 0;
         uint32_t l0b_stage_idx = 0;
 
+#ifdef MEGA_MHC_GATE
+        // A cube can keep one complete gate panel if each subsequent
+        // wave assigns it the same N block and K split. Activations can
+        // still advance through the normal four-stage L1 ring.
+        const bool same_panel = num_tasks <= num_cores || (pipeline && num_cores % tasks_per_m == 0);
+        const bool keep_panel = same_panel &&
+            uint64_t(block_n) * shape_k * sizeof(bfloat16_t) <= L1SizeBytes - l1b_pool.addr;
+        const auto wait_for_normalized = [&]() __aicore__ {
+            wait_intra_block(PIPE_MTE2, 0, kProjectionInputReady);
+            wait_intra_block(PIPE_MTE2, 1, kProjectionInputReady);
+        };
+        // Retire both credits on idle clusters as well.
+        if (block_idx >= num_tasks)
+            wait_for_normalized();
+#else
+        constexpr bool keep_panel = false;
+#endif
 
         const auto run_task = [&](uint32_t task_idx) __aicore__ {
             uint32_t m_block_idx, n_block_idx, k_split_idx;
@@ -2052,6 +2072,16 @@ __aicore__ inline void run_mega_gate(
             const auto b = gm_b.batch(k_split_idx).index(n_idx, 0);
             const auto d = gm_d.batch(k_split_idx).index(m_idx, n_idx);
 
+#ifdef MEGA_MHC_GATE
+            if (task_idx == block_idx) {
+                if (keep_panel) {
+                    const l1_ptr<bfloat16_t> panel(aligned_n, shape_k, l1b_pool.addr);
+                    copy_gm_to_l1(panel, b, actual_n, shape_k, l2_ctrl_b);
+                }
+                wait_for_normalized();
+            }
+#endif
+
             for (uint32_t n_sub = 0; n_sub < num_n_subs; ++n_sub)
                 wait<PIPE_FIX, PIPE_M>(kL0CEmpty, n_sub);
 
@@ -2060,10 +2090,12 @@ __aicore__ inline void run_mega_gate(
                 const uint32_t actual_k = min_val(shape_k - k_idx, BLOCK_K);
                 const bool is_last_k = k_idx + BLOCK_K >= shape_k;
                 const l1_ptr<bfloat16_t> l1a_tile(aligned_m, BLOCK_K, l1a_pool[l1_stage_idx].addr);
-                const l1_ptr<bfloat16_t> l1b_tile(aligned_n, BLOCK_K, l1b_pool[l1_stage_idx].addr);
+                const l1_ptr<bfloat16_t> l1b_tile(
+                    aligned_n, keep_panel ? shape_k : BLOCK_K, keep_panel ? l1b_pool.addr : l1b_pool[l1_stage_idx].addr);
                 wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                 copy_gm_to_l1(l1a_tile, a.index(0, k_idx), actual_m, actual_k, l2_ctrl_a);
-                copy_gm_to_l1(l1b_tile, b.index(0, k_idx), actual_n, actual_k, l2_ctrl_b);
+                if (!keep_panel)
+                    copy_gm_to_l1(l1b_tile, b.index(0, k_idx), actual_n, actual_k, l2_ctrl_b);
                 notify<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
                 wait<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
@@ -2083,7 +2115,7 @@ __aicore__ inline void run_mega_gate(
                     const auto l0b_tile = l0b[l0b_stage_idx].as_mad_aligned(sub_n, actual_k);
                     const auto l0c_tile = l0c[n_sub].as_mad_aligned(actual_m, sub_n);
                     wait<PIPE_M, PIPE_MTE1>(kL0BEmpty, l0b_stage_idx);
-                    copy_l1_to_l0b(l0b_tile, l1b_tile, n_mad_idx, 0);
+                    copy_l1_to_l0b(l0b_tile, l1b_tile, n_mad_idx, keep_panel ? k_idx : 0);
                     notify<PIPE_MTE1, PIPE_M>(kL0BFull, l0b_stage_idx);
                     wait<PIPE_MTE1, PIPE_M>(kL0BFull, l0b_stage_idx);
                     asc_mmad(l0c_tile.ptr(), l0a_tile.ptr(), l0b_tile.ptr(),
@@ -2286,11 +2318,19 @@ __aicore__ inline int64_t gate_dim(__gm__ int64_t* slots, uint32_t index, uint32
 // 2: bias [bias_rows, n_experts] FP32
 // EPLB adds two inputs before scratch and passes a layer offset and seed after num_tokens.
 
+#ifdef MEGA_MHC_GATE
+__aicore__ inline void project_gate(__gm__ int64_t* slots) {
+    constexpr uint32_t normalized = 18, gate_weight = 9, gate_bias = 10;
+    constexpr uint32_t replica_table = 11, counts_table = 12;
+    constexpr uint32_t scratch = kHcWorkspace, active_arg = kHcOffsets + 3;
+    static_assert(scratch == 19 && active_arg == 25);
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     constexpr uint32_t normalized = 0, gate_weight = 1, gate_bias = 2;
     constexpr uint32_t replica_table = 3, counts_table = 4;
     constexpr uint32_t scratch = 5;
     constexpr uint32_t active_arg = scratch + 3;
+#endif
     const int64_t x_rows = gate_dim(slots, normalized, 0);
     const uint32_t shape_n = static_cast<uint32_t>(gate_dim(slots, gate_weight, 0));
     const uint32_t full_k = static_cast<uint32_t>(gate_dim(slots, gate_weight, 1));
@@ -2359,4 +2399,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     set_ctrl(saved_ctrl);
 }
 
-#endif // MEGA_GATE_EPLB
+#endif // MEGA_GATE_EPLB or MEGA_MHC_GATE
