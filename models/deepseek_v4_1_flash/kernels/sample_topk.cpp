@@ -25,6 +25,11 @@ SOFTWARE.
 */
 // PTO-ISA TopK for contiguous target verification rows.
 #define DEEP_SELECT_IS_BUILD_ON_ASCEND 1
+// AICore's text-only loader rejects allocated .rodata sections; disable
+// device-side assert strings from asc_assert.h when compiling for AICore.
+#if defined(__CCE_AICORE__) && !defined(NDEBUG)
+#define NDEBUG
+#endif
 
 #include "tensor.h"
 #include "intrinsic.h"
@@ -1660,11 +1665,12 @@ __aicore__ inline void topk_entry_body(__gm__ int64_t* args) {
     asc_init();
     const int64_t pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
     asc_icache_preload(reinterpret_cast<void*>(pc), 8);
-    const uint32_t row = get_block_idx(args);
+    const uint32_t rows = sampling_dim(args, 0, 0);
+    const uint32_t workers = get_block_num(args);
+    if (sampling_dim(args, 1, 0) != rows || sampling_dim(args, 2, 0) != rows) {
+        trap();
+    }
     RowArgs r;
-    r.row_in = sampling_data<float>(args, 0) + row * 129280;
-    r.row_out_value = sampling_data<float>(args, 1) + row * 1024;
-    r.row_out_index = sampling_data<int32_t>(args, 2) + row * 1024;
     r.output_idx_offset = 0;
     r.valid_len = 129280;
     r.topk = 1024;
@@ -1672,6 +1678,12 @@ __aicore__ inline void topk_entry_body(__gm__ int64_t* args) {
     r.abort_when_nan_found = true;
     r.idx_oob_fill = INT32_MAX;
     r.value_oob_fill = -__builtin_inff();
-    Kernel<SAMPLING_CONFIG>::run(r);
-    asc_sync_pipe(PIPE_ALL);
+    for (uint32_t row = get_block_idx(args); row < rows; row += workers) {
+        r.row_in = sampling_data<float>(args, 0) + row * 129280;
+        r.row_out_value = sampling_data<float>(args, 1) + row * 1024;
+        r.row_out_index = sampling_data<int32_t>(args, 2) + row * 1024;
+        Kernel<SAMPLING_CONFIG>::run(r);
+        // Drain both output stores before the next scan reuses the UB.
+        asc_sync_pipe(PIPE_ALL);
+    }
 }

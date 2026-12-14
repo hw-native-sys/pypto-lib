@@ -6,6 +6,49 @@ and asynchronous scheduling. Each case writes its own log and result JSON. Async
 cohorts in the same Engine and check cumulative decode and replay counts.
 CPU adapter validation runs before compilation and device allocation.
 
+## Async capture overlap
+
+`setup_runtime.sh` applies the Lib-owned selection and replay hooks to a
+fresh checkout of the pinned vLLM-Ascend revision before installation.
+The patch digest accompanies the source revisions. Only the two async
+capture cases opt in with `kernel.capture_overlap=true`. The smoke checks
+that preparation was submitted on the separate stream and identity selection
+ran. The `prepared` count measures submissions, not temporal overlap. To
+measure overlap, compare device timestamps for replay N and preparation
+N+1 with the same KV audits enabled in both configurations.
+
+For full B16 decode, four staging slots protect pinned host copies. The
+preparation stream waits for the preceding input staging event, and the
+replay stream waits for prepared metadata and the previous sampling or
+output copy. Sampling on another stream waits for logits recorded after
+model execution. A new stream or prefill invalidates the staging anchor.
+Unproven indices retain the gather. Without a verified recording and a
+safe sampling contract, replay retains the native barrier.
+
+## Request acceptance
+
+The existing smoke drains vLLM Engine outputs in DELTA mode. Each cohort
+interleaves two prompts with distinct greedy continuations across 16
+uniquely identified requests while scheduling is paused, then
+checks each request's prompt, candidate, complete golden token chain and
+length termination. Output order and multi-token chunks may vary; missing
+requests, cumulative output in a DELTA stream and output after termination
+fail the check. Async cases retain their two consecutive cohorts.
+
+Result JSON retains `tokens`, `cohort_tokens`, worker audits and cleanup
+receipts, and adds `request_streams` with the request IDs, token histories
+and terminal states. Device selection, per-layer KV address audits, decode
+counts and capture replay checks remain mandatory. On failure, a live Engine
+aborts pending requests and pauses scheduling before kernel teardown. If the
+pause fails, shutdown still runs without resetting a potentially busy graph.
+Cleanup must succeed before acceptance
+passes, and a cleanup error cannot hide the original execution failure.
+
+These checks run in the existing eight-case Kernel CI matrix. The short
+golden workload checks request correctness and lifecycle, not long-context
+coverage or performance. Program Mode request acceptance belongs to
+PyPTO Serving.
+
 ## Scheduling
 
 Synchronous scheduling is the default in `smoke.py`. Pass
@@ -22,6 +65,15 @@ An enabled flag requires its matching worker mode and async scheduling.
 Omit both flags, or set both to `False`, for synchronous scheduling.
 The adapter retains the framework's device-token handoff, final sampler,
 stream ordering, result readiness and shutdown handling.
+
+## Private KV pages
+
+For direct `LLM` calls, use `scheduler_cls="qwen_scheduler.QwenScheduler"`
+for sync or `scheduler_cls="qwen_scheduler.QwenAsyncScheduler"` for async,
+as in `smoke.py`. The scheduler allocates the lowest free page IDs after
+request releases, including partial releases. It never moves live KV data.
+The policy leaves vLLM's prefix-cache eviction queue unchanged and does
+not add prefix-cache support to the adapter.
 
 ## Scope and lifecycle
 

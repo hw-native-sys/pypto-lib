@@ -3962,7 +3962,7 @@ __aicore__ __attribute__((always_inline)) inline void run(__gm__ int64_t* args, 
     if (topk_raw != 3 && topk_raw != 6)
         trap();
     const uint32_t topk = static_cast<uint32_t>(topk_raw);
-    if (total_experts < topk || total_experts > 384)
+    if (total_experts < topk || total_experts > kNumMaxExperts)
         trap();
 #ifdef __DAV_CUBE__
     run_variant<0, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores, topk, max_tokens <= 512);

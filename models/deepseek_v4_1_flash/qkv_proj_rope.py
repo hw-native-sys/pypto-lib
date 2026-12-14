@@ -1109,7 +1109,6 @@ def _flush_window(
     targets: pl.Tile[[WINDOW_ROW_TILE], pl.INT64, pl.Mem.Vec],
     rows: pl.Scalar[pl.INDEX],
     cache: pl.Tensor,
-    transformed: pl.constexpr,
 ):
     raw = pl.reshape(inputs, [WINDOW_ROW_TILE * WINDOW_HEAD_DIM])
     cos = pl.reshape(cosine, [WINDOW_ROW_TILE * 32])
@@ -1125,9 +1124,7 @@ def _flush_window(
     sin = pl.tile.slice(sin, [1, WINDOW_ROW_TILE * 32], [0, 0], valid_shape=[1, rows * 32])
     sin = pl.reshape(sin, [WINDOW_ROW_TILE * 32])
     # A constant row count lets PTOAS prove the VF buffers do not overlap.
-    if transformed:
-        payload, factors = _encode_window(raw, rows)
-    elif rows == 2:
+    if rows == 2:
         payload, factors = _window_postprocess(raw, weight, cos, sin, 2)
     elif rows == 3:
         payload, factors = _window_postprocess(raw, weight, cos, sin, 3)
@@ -1186,7 +1183,6 @@ def norm_rope_publish(
     slots: pl.Tensor,
     cache: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
-    transformed: pl.constexpr,
 ) -> pl.Tensor:
     """Normalize, rotate, quantize, and publish rows owned by this worker."""
     worker = pl.cast(pl.tile.get_block_idx(), pl.UINT64)
@@ -1226,12 +1222,12 @@ def norm_rope_publish(
                 lane = lane + run
                 pending = pending + run
                 if pending == WINDOW_ROW_TILE:
-                    cache = _flush_window(inputs, gamma, cosv, sinv, targets, WINDOW_ROW_TILE, cache, transformed)
+                    cache = _flush_window(inputs, gamma, cosv, sinv, targets, WINDOW_ROW_TILE, cache)
                     pending = 0
             else:
                 lane = lane + 1
     if pending > 0:
-        cache = _flush_window(inputs, gamma, cosv, sinv, targets, pending, cache, transformed)
+        cache = _flush_window(inputs, gamma, cosv, sinv, targets, pending, cache)
     return cache
 
 
@@ -1250,7 +1246,7 @@ def window_publish(
     cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
     flat_cache = pl.reshape(cache, [cache_rows, pl.tensor.dim(cache, 3)])
     with pl.spmd(workers, name_hint="norm_rope_pub_win"):
-        _published = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache, num_tokens, transformed=False)
+        _published = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache, num_tokens)
     return cache
 
 
@@ -1349,9 +1345,10 @@ def prepare_prefill_swa(window: pl.Tensor, history_slots: pl.Tensor, history_cou
     current_ready = _stage_current_swa(projection, weight, cos, sin, kv, history_count, current_count)
     flat = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
     workers = pl.max(1, pl.min(current_count, WINDOW_PUBLISH_WORKER_TILE))
-    current = pl.slice(kv, [current_count, HEAD_DIM], [history_count, 0])
+    # Publish retained rows from this layer's projection. Later attention
+    # stages overwrite the shared BF16 workspace before all readers finish.
     with pl.spmd(workers, name_hint="prefill_publish_window", deps=[history_loaded, current_ready]):
-        _norm_rope_publish = norm_rope_publish(current, weight, cos, sin, store_slots, flat, current_count, transformed=True)
+        _norm_rope_publish = norm_rope_publish(projection, weight, cos, sin, store_slots, flat, current_count)
     return kv
 
 
@@ -1765,6 +1762,7 @@ def qkv_proj(
     payload: pl.Tensor, native_scales: pl.Tensor, kv_norm: pl.Tensor,
     wqkv: pl.Tensor, rope_table: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
     window_cache: pl.InOut[pl.Tensor], rows: pl.Scalar[pl.INDEX], query: pl.Out[pl.Tensor],
+    deps: pl.Array[1, pl.TASK_ID], dep_count: pl.constexpr,
 ):
     """Project logical rows using a contiguous INT16 scale backing and native RoPE metadata."""
     qkv = pl.create_tensor([rows, QKV_WIDTH], dtype=pl.BF16)
@@ -1773,7 +1771,9 @@ def qkv_proj(
 
     clusters = pl.system.available_cluster_count()
     workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.max(1, pl.system.available_aiv_count() // 2)))
-    with pl.spmd(workers, sync_start=True, name_hint="qkv_proj"):
+    with pl.spmd(
+        workers, sync_start=True, name_hint="qkv_proj", deps=[deps[i] for i in range(dep_count)],
+    ):
         _qkv_proj(
             payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
             window_cache, qkv, qa, qa_scales, query,
