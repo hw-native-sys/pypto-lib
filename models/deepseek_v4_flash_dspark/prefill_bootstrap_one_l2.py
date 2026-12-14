@@ -83,6 +83,10 @@ METADATA_GROUP_QUERY = prefill_bootstrap_metadata.GROUP_QUERY
 METADATA_LEASES_DYN = prefill_bootstrap_metadata.LEASES_DYN
 METADATA_POSITIONS_DYN = prefill_bootstrap_metadata.POSITIONS_DYN
 METADATA_QUERY = prefill_bootstrap_metadata.QUERY
+
+# Align the Cube-to-Vector split. The extra rows have masked logit selectors.
+_BOOTSTRAP_QUERY_ROWS = METADATA_BATCH * DRAFTER_DSPARK_QUERY_PAD
+BOOTSTRAP_MARKOV_ROWS = min((_BOOTSTRAP_QUERY_ROWS + 15) // 16 * 16, dspark_markov.DRAFT_HEAD_ROWS)
 METADATA_ROPE_DIM = prefill_bootstrap_metadata.ROPE_DIM
 METADATA_TABLE_DEPTH = prefill_bootstrap_metadata.TABLE_DEPTH
 METADATA_TP = prefill_bootstrap_metadata.TP
@@ -240,7 +244,7 @@ def l2_bootstrap_one_l2(
             logits_window, logits_done,
             draft_token_ids, confidence_probs,
             rank // MARKOV_TP_SIZE * MARKOV_TP_SIZE, rank % MARKOV_TP_SIZE,
-            METADATA_BATCH * DRAFTER_DSPARK_QUERY_PAD,
+            BOOTSTRAP_MARKOV_ROWS,
         )
     with pl.scope():
         publish_inline(descriptors, sampled_ids, draft_token_ids, state_tokens, state_meta, window, signal, rank // PUBLISH_TP * PUBLISH_TP, rank % PUBLISH_TP)

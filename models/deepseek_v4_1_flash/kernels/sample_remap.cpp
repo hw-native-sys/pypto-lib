@@ -43,17 +43,8 @@ __aicore__ inline int32_t sampling_dim(__gm__ int64_t* args, uint32_t index, uin
     return static_cast<int32_t>(tensor->shapes[axis]);
 }
 
-__aicore__ inline void refresh_sampling_args(__gm__ int64_t* args, uint32_t count) {
-    for (uint32_t i = 0; i < count; ++i) {
-        auto* desc = reinterpret_cast<__gm__ uint8_t*>(args[i]);
-        dcci(desc, SINGLE_CACHE_LINE);
-        dcci(desc + 64, SINGLE_CACHE_LINE);
-    }
-}
-
-__aicore__ inline void remap_row_group(__gm__ float* aligned_logprobs, __gm__ int32_t* draft_local_ids, __gm__ int32_t* draft_token_ids_pool, __gm__ int32_t* draft_topk_index, __gm__ float* draft_topk_logprobs, __gm__ int32_t* identity_rows, __gm__ uint32_t* outside_mass, __gm__ int32_t* read_rows, __gm__ int32_t* target_topk_index, int32_t aligned_stride, int32_t pool_rows, int32_t target_stride, int32_t total_q, int32_t logical_block);
+__aicore__ inline void remap_row_group(__gm__ float* aligned_logprobs, __gm__ int32_t* draft_local_ids, __gm__ int32_t* draft_token_ids_pool, __gm__ int32_t* draft_topk_index, __gm__ float* draft_topk_logprobs, __gm__ int32_t* identity_rows, __gm__ uint32_t* outside_mass, __gm__ int32_t* read_rows, __gm__ int32_t* target_topk_index, int32_t aligned_stride, int32_t pool_rows, int32_t target_stride, int32_t total_q, int32_t logical_block, int32_t workers);
 extern "C" __aicore__ __attribute__((section(".text"))) void kernel_entry(__gm__ int64_t* args) {
-    refresh_sampling_args(args, 9);
     remap_row_group(
         sampling_data<float>(args, 5),
         sampling_data<int32_t>(args, 6),
@@ -64,7 +55,7 @@ extern "C" __aicore__ __attribute__((section(".text"))) void kernel_entry(__gm__
         sampling_data<uint32_t>(args, 8),
         sampling_data<int32_t>(args, 3),
         sampling_data<int32_t>(args, 4),
-        1024, sampling_dim(args, 0, 0), 1024, sampling_dim(args, 4, 0), get_block_idx(args)
+        1024, sampling_dim(args, 0, 0), 1024, sampling_dim(args, 4, 0), get_block_idx(args), get_block_num(args)
     );
     asc_sync_pipe(PIPE_ALL);
 }
@@ -273,7 +264,7 @@ __aicore__ inline void pto_store_row(__gm__ float* dst, uint64_t ub_offset) {
   pto::TSTORE<pto::TStoreL2Hint::NotAllocClean>(g, tile);
 }
 
-__aicore__ inline void remap_row_group(__gm__ float* aligned_logprobs, __gm__ int32_t* draft_local_ids, __gm__ int32_t* draft_token_ids_pool, __gm__ int32_t* draft_topk_index, __gm__ float* draft_topk_logprobs, __gm__ int32_t* identity_rows, __gm__ uint32_t* outside_mass, __gm__ int32_t* read_rows, __gm__ int32_t* target_topk_index, int32_t aligned_stride, int32_t pool_rows, int32_t target_stride, int32_t total_q, int32_t logical_block) {
+__aicore__ inline void remap_row_group(__gm__ float* aligned_logprobs, __gm__ int32_t* draft_local_ids, __gm__ int32_t* draft_token_ids_pool, __gm__ int32_t* draft_topk_index, __gm__ float* draft_topk_logprobs, __gm__ int32_t* identity_rows, __gm__ uint32_t* outside_mass, __gm__ int32_t* read_rows, __gm__ int32_t* target_topk_index, int32_t aligned_stride, int32_t pool_rows, int32_t target_stride, int32_t total_q, int32_t logical_block, int32_t workers) {
   asc_init();
   __ubuf__ uint8_t *buf_dyn_shmem = (__ubuf__ uint8_t *)0;
   int32_t source_row = 0;
@@ -286,51 +277,49 @@ __aicore__ inline void remap_row_group(__gm__ float* aligned_logprobs, __gm__ in
   asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));
   asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(1));
   query_ub_version_counter_1 = 0;
-  for (int32_t w = 0; w < ((total_q + 63) >> 6); ++w) {
-    if (((w * 64) + ((int32_t)logical_block)) < total_q) {
-      asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(1));
-      pto_load_row(target_topk_index + (w * 64 + logical_block) * target_stride, 47232 * 4);
-      source_row = static_cast<int32_t>(asc_load_dev(
-          reinterpret_cast<__gm__ uint32_t*>(read_rows + w * 64 + logical_block)));
-      if (0 < (pool_rows - source_row)) {
-        pto_load_row(draft_topk_index + source_row * 1024, 45184 * 4);
-      }
-      asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));
-      if (0 < (pool_rows - source_row)) {
-        pto_load_row(draft_topk_logprobs + source_row * 1024, 46208 * 4);
-      }
-      asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(0));
-      int32_t condval;
-      if (((0 <= source_row) && (source_row < pool_rows))) {
-        condval = static_cast<int32_t>(asc_load_dev(
-            reinterpret_cast<__gm__ uint32_t*>(draft_token_ids_pool + source_row)));
-      } else {
-        condval = 0;
-      }
-      draft_token_id = condval;
-      asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>((query_ub_version_counter_1 & 1)));
-      asc_sync_wait(PIPE_S, PIPE_V, static_cast<event_t>(1));
-      asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(0));
-      _remap_draft_topk_kernel_simd_vf_0(draft_token_id, buf_dyn_shmem, query_ub_version_counter_1);
-      asc_sync_notify(PIPE_V, PIPE_S, static_cast<event_t>(1));
-      asc_sync_notify(PIPE_V, PIPE_MTE3, static_cast<event_t>((query_ub_version_counter_1 & 1)));
-      asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(1));
-      asc_sync_wait(PIPE_S, PIPE_V, static_cast<event_t>(0));
-      _remap_draft_topk_kernel_simd_vf_1(buf_dyn_shmem, query_ub_version_counter_1);
-      asc_sync_notify(PIPE_V, PIPE_S, static_cast<event_t>(0));
-      asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));
-      asc_sync_wait(PIPE_V, PIPE_S, static_cast<event_t>(1));
-      write_gm_bypass(((__gm__ int32_t*)draft_local_ids + ((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)logical_block)))), ((__ubuf__ int32_t*)buf_dyn_shmem)[48256]);
-      asc_sync_notify(PIPE_S, PIPE_V, static_cast<event_t>(1));
-      write_gm_bypass(((__gm__ int32_t*)identity_rows + ((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)logical_block)))), ((w * 64) + ((int32_t)logical_block)));
-      asc_sync_wait(PIPE_V, PIPE_S, static_cast<event_t>(0));
-      write_gm_bypass(((__gm__ uint32_t*)outside_mass + ((((int64_t)w) * (int64_t)64) + ((int64_t)((int32_t)logical_block)))), ((__ubuf__ uint32_t*)buf_dyn_shmem)[48264]);
-      asc_sync_notify(PIPE_S, PIPE_V, static_cast<event_t>(0));
-      asc_sync_wait(PIPE_V, PIPE_MTE3, static_cast<event_t>((query_ub_version_counter_1 & 1)));
-      pto_store_row(aligned_logprobs + (w * 64 + logical_block) * aligned_stride, ((query_ub_version_counter_1 & 1) * 1024 + 43136) * 4);
-      asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>((query_ub_version_counter_1 & 1)));
-      query_ub_version_counter_1 = (query_ub_version_counter_1 + 1);
+  for (int32_t row = logical_block; row < total_q; row += workers) {
+    asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(1));
+    pto_load_row(target_topk_index + row * target_stride, 47232 * 4);
+    source_row = static_cast<int32_t>(asc_load_dev(
+        reinterpret_cast<__gm__ uint32_t*>(read_rows + row)));
+    if (0 < (pool_rows - source_row)) {
+      pto_load_row(draft_topk_index + source_row * 1024, 45184 * 4);
     }
+    asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));
+    if (0 < (pool_rows - source_row)) {
+      pto_load_row(draft_topk_logprobs + source_row * 1024, 46208 * 4);
+    }
+    asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(0));
+    int32_t condval;
+    if (((0 <= source_row) && (source_row < pool_rows))) {
+      condval = static_cast<int32_t>(asc_load_dev(
+          reinterpret_cast<__gm__ uint32_t*>(draft_token_ids_pool + source_row)));
+    } else {
+      condval = 0;
+    }
+    draft_token_id = condval;
+    asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>((query_ub_version_counter_1 & 1)));
+    asc_sync_wait(PIPE_S, PIPE_V, static_cast<event_t>(1));
+    asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(0));
+    _remap_draft_topk_kernel_simd_vf_0(draft_token_id, buf_dyn_shmem, query_ub_version_counter_1);
+    asc_sync_notify(PIPE_V, PIPE_S, static_cast<event_t>(1));
+    asc_sync_notify(PIPE_V, PIPE_MTE3, static_cast<event_t>((query_ub_version_counter_1 & 1)));
+    asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(1));
+    asc_sync_wait(PIPE_S, PIPE_V, static_cast<event_t>(0));
+    _remap_draft_topk_kernel_simd_vf_1(buf_dyn_shmem, query_ub_version_counter_1);
+    asc_sync_notify(PIPE_V, PIPE_S, static_cast<event_t>(0));
+    asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));
+    asc_sync_wait(PIPE_V, PIPE_S, static_cast<event_t>(1));
+    write_gm_bypass(draft_local_ids + row, ((__ubuf__ int32_t*)buf_dyn_shmem)[48256]);
+    asc_sync_notify(PIPE_S, PIPE_V, static_cast<event_t>(1));
+    write_gm_bypass(identity_rows + row, row);
+    asc_sync_wait(PIPE_V, PIPE_S, static_cast<event_t>(0));
+    write_gm_bypass(outside_mass + row, ((__ubuf__ uint32_t*)buf_dyn_shmem)[48264]);
+    asc_sync_notify(PIPE_S, PIPE_V, static_cast<event_t>(0));
+    asc_sync_wait(PIPE_V, PIPE_MTE3, static_cast<event_t>((query_ub_version_counter_1 & 1)));
+    pto_store_row(aligned_logprobs + row * aligned_stride, ((query_ub_version_counter_1 & 1) * 1024 + 43136) * 4);
+    asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>((query_ub_version_counter_1 & 1)));
+    query_ub_version_counter_1 = (query_ub_version_counter_1 + 1);
   }
   asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(0));
   asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(1));

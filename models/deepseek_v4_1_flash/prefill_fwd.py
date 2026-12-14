@@ -29,11 +29,10 @@ _shape_parser.add_argument("--weight-bank-size", type=int, choices=(1, C.FLASH.n
 _shape_parser.add_argument("--ep", type=int, default=2, choices=[2, 4, 8])
 _shape_parser.add_argument("--capacity", type=int, default=128)
 _shape_parser.add_argument("--max-requests", type=int, default=16)
-_shape_parser.add_argument("--moe-tokens", type=int)
+_shape_parser.add_argument("--moe-tokens", type=int, default=None)
 _shape_parser.add_argument("--dp", type=int)
 _shape_options = _shape_parser.parse_known_args()[0]
 C.EP_SIZE = _shape_options.ep
-_MAX_CHUNK_TOKENS = 4096
 CAPACITY = _shape_options.capacity
 PREFILL_REQUEST_CAPACITY = _shape_options.max_requests
 PREFILL_LOGIT_ROWS = (PREFILL_REQUEST_CAPACITY + 15) // 16 * 16
@@ -48,11 +47,12 @@ if C.EP_SIZE % CP_SIZE or _shape_options.dp not in (None, DP_SIZE):
     _shape_parser.error("prefill requires EP = CP * DP")
 if C.EP_SIZE % C.LM_HEAD_TP_SIZE:
     _shape_parser.error("EP must be divisible by LM head TP")
-if not 16 <= CAPACITY <= _MAX_CHUNK_TOKENS or CAPACITY % 16:
-    _shape_parser.error(f"--capacity must be between 16 and {_MAX_CHUNK_TOKENS} and a multiple of 16")
-default_moe_tokens = min(LOCAL_CAPACITY, 4096) if C.EP_SIZE == 8 else 1024
-moe_tokens = default_moe_tokens if _shape_options.moe_tokens is None else _shape_options.moe_tokens
-C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, moe_tokens))
+if not 16 <= CAPACITY <= C.PREFILL_MAX_TOKENS or CAPACITY % 16:
+    _shape_parser.error(f"--capacity must be between 16 and {C.PREFILL_MAX_TOKENS} and a multiple of 16")
+# EP8 defaults to one 4K slab per rank-local chunk; other EP sizes keep 1K.
+_default_moe_tokens = min(LOCAL_CAPACITY, 4096) if C.EP_SIZE == 8 else 1024
+_moe_tokens = _default_moe_tokens if _shape_options.moe_tokens is None else _shape_options.moe_tokens
+C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _moe_tokens))
 
 from utils import make_prefill_plan, prefill_store_tail
 from config import (
@@ -79,8 +79,8 @@ from utils import paged_slots, window_metadata
 from lm_head import clear_lm_head_signals, lm_head
 from gate import gather_routing_bias
 from sample import SAMPLING_EPS, sample
-from mega_moe import workspace_layout
-from prefill_moe import FORWARD_LOCAL_EXPERTS as LOCAL_EXPERTS, make_prefill_megamoe
+from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
+from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
 from compressor import STATE_WIDTH
 from prefill_c1a_full import (
     prefill_publish_decoder,
@@ -104,8 +104,6 @@ from prefill_c1a_reuse import (
     prefill_c1a_reuse,
     prefill_c1a_reuse_cp,
 )
-from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
-
 # Dynamic shape variables.
 VOCAB_DYN = pl.dynamic("PREFILL_VOCAB_DYN")
 BIAS_DYN = pl.dynamic("PREFILL_FORWARD_BIAS_DYN")
@@ -151,23 +149,28 @@ if N_EXPERTS % 16:
     _shape_parser.error("--experts-per-rank must give a total expert count aligned to 16")
 _standalone_smoke = __name__ == "__main__" and not _shape_options.compile_only
 WEIGHT_BANK_SIZE = _shape_options.weight_bank_size
-if WEIGHT_BANK_SIZE is None:
-    if _shape_options.runtime_dir:
-        from utils import forward_replay_weight_shapes
+if _shape_options.runtime_dir:
+    from utils import forward_replay_weight_shapes
 
-        weight_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir)
-        if "wq_a" not in weight_shapes or weight_shapes["wq_a"][1] not in (1, N_LAYERS):
-            _shape_parser.error("could not infer the prefill weight-bank size from --runtime-dir")
+    weight_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir)
+    for name in ("wq_a", "wkv"):
+        if name not in weight_shapes or weight_shapes[name][1] not in (1, N_LAYERS):
+            _shape_parser.error(f"could not infer the {name} bank size from --runtime-dir")
+    if WEIGHT_BANK_SIZE is None:
         WEIGHT_BANK_SIZE = weight_shapes["wq_a"][1]
-    else:
+    WKV_BANK_SIZE = weight_shapes["wkv"][1]
+else:
+    if WEIGHT_BANK_SIZE is None:
         WEIGHT_BANK_SIZE = 1 if _standalone_smoke else N_LAYERS
+    # The standalone fixture gives each layer a distinct KV projection even
+    # when all other weights share one bank. Imported models keep their layout.
+    WKV_BANK_SIZE = N_LAYERS if __name__ == "__main__" else WEIGHT_BANK_SIZE
 REPLAY_STREAMS = HC_MULT + 1
 REPLAY_MIX_WIDTH = HC_MULT * HC_MULT + 2 * HC_MULT
 HC_WINDOW_WIDTH = REPLAY_STREAMS * D + (REPLAY_MIX_WIDTH + 15) // 16 * 16
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
     RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
 )
-_, prefill_megamoe_slabs = make_prefill_megamoe(LOCAL_CAPACITY, LOCAL_EXPERTS)
 
 SMOKE_RING_HEAP_BYTES = 4 * 1024**3
 DRAFT_CACHE_SENTINEL = 71
@@ -606,7 +609,7 @@ def prefill_fwd(
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -642,7 +645,6 @@ def prefill_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[2], pl.INT32],
-    all_counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -707,13 +709,6 @@ def prefill_fwd(
     rope_sin = pl.create_tensor([3, CAPACITY, 32], dtype=pl.FP32)
     encoder_count = pl.read(counts, [0])
     decoder_count = pl.read(counts, [1])
-    # Every EP rank must run the same number of MoE slabs, so bound the rounds
-    # by the largest active prefix across ranks instead of the full capacity.
-    max_encoder_count = pl.read(all_counts, [0, 0])
-    max_decoder_count = pl.read(all_counts, [0, 1])
-    for count_rank in pl.unroll(RANKS - 1):
-        max_encoder_count = pl.max(max_encoder_count, pl.read(all_counts, [count_rank + 1, 0]))
-        max_decoder_count = pl.max(max_decoder_count, pl.read(all_counts, [count_rank + 1, 1]))
     materialize_rope_rows(
         freqs_cos[0], freqs_sin[0], position_ids[0], encoder_count, rope_cos[0], rope_sin[0], False,
         worker_limit=32,
@@ -838,16 +833,17 @@ def prefill_fwd(
 
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 1) + CAPACITY + pl.tensor.dim(main_slots, 2), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([LOCAL_CAPACITY, 640], dtype=pl.INT32)
+    cp_rank = rank % CP_SIZE
+    enc_cp_chunk = (encoder_count + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
+    enc_cp_head = pl.max(0, pl.min(enc_cp_chunk, encoder_count - cp_rank * enc_cp_chunk))
+    enc_cp_tail = pl.max(0, pl.min(enc_cp_chunk, encoder_count - (2 * CP_SIZE - 1 - cp_rank) * enc_cp_chunk))
+    local_encoder_active = pl.cast(enc_cp_head + enc_cp_tail, pl.INT32)
     for layer in pl.range(N_LAYERS):
         stage = layer // 20
         active = encoder_count
         if stage == 1:
             active = decoder_count
-        max_active = max_encoder_count
-        if stage == 1:
-            max_active = max_decoder_count
         cp_chunk = (active + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
-        cp_rank = rank % CP_SIZE
         cp_head = pl.max(0, pl.min(cp_chunk, active - cp_rank * cp_chunk))
         cp_tail = pl.max(0, pl.min(cp_chunk, active - (2 * CP_SIZE - 1 - cp_rank) * cp_chunk))
         local_active = pl.cast(cp_head + cp_tail, pl.INT32)
@@ -880,7 +876,7 @@ def prefill_fwd(
         layer_wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN] = wq_b[weight_layer]
         query_scale_offset = weight_layer * (Q_LORA // MX_GROUP)
         layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[query_scale_offset : query_scale_offset + Q_LORA // MX_GROUP]
-        layer_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[weight_layer]
+        layer_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[layer % WKV_BANK_SIZE]
         layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[hidden_scale_offset : hidden_scale_offset + D // MX_GROUP]
         layer_wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN] = wo_b[weight_layer]
         output_scale_offset = weight_layer * (LOCAL_O_WIDTH // 64)
@@ -913,23 +909,26 @@ def prefill_fwd(
         bias_length = bias_rows * N_EXPERTS
         bias_offset = weight_layer * bias_length
         source_bias = correction_bias[bias_offset : bias_offset + bias_length]
-        stage_gate_bias = pl.create_tensor([bias_length], dtype=pl.FP32)
-        if stage == 0:
+        local_bias_rows = pl.min(bias_rows, LOCAL_CAPACITY)
+        layer_gate_bias = pl.create_tensor([local_bias_rows * N_EXPERTS], dtype=pl.FP32)
+        if bias_rows == 1:
             gather_routing_bias(
-                source_bias, identity_rows, stage_gate_bias,
+                source_bias, identity_rows, layer_gate_bias,
                 moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
             )
         else:
+            stage_rows = identity_rows
+            if stage != 0:
+                stage_rows = replay_rows
+            stage_gate_bias = pl.create_tensor([bias_length], dtype=pl.FP32)
             gather_routing_bias(
-                source_bias, replay_rows, stage_gate_bias,
+                source_bias, stage_rows, stage_gate_bias,
                 moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
             )
-        local_bias_rows = pl.min(bias_rows, LOCAL_CAPACITY)
-        layer_gate_bias = pl.create_tensor([local_bias_rows * N_EXPERTS], dtype=pl.FP32)
-        gather_routing_bias(
-            stage_gate_bias, q_rows[stage], layer_gate_bias,
-            moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
-        )
+            gather_routing_bias(
+                stage_gate_bias, q_rows[stage], layer_gate_bias,
+                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
+            )
         expert_offset = weight_layer * LOCAL_EXPERTS
         layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8] = routed_w1[expert_offset : expert_offset + LOCAL_EXPERTS]
         expert_up_scale_offset = weight_layer * (LOCAL_EXPERTS * (D // MX_GROUP))
@@ -984,12 +983,22 @@ def prefill_fwd(
             attn_payload = pl.create_tensor([attn_rows, D], dtype=pl.FP8E4M3FN)
             attn_scale_pitch = (attn_rows + 3) // 4 * 4
             attn_scales = pl.create_tensor([D // 64, attn_scale_pitch], dtype=pl.INT16)
-            mega_mhc(
-                moe_output, moe_residual, moe_pre, moe_post, moe_mix,
-                layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
-                attn_payload, attn_scales,
-            )
+            # Layer 20 refreshes all encoder rows before prefill_replay_hc and
+            # prefill_publish_decoder pack and publish the encoder extent.
+            mhc_active = local_active
+            if layer == 20:
+                mhc_active = local_encoder_active
+            if mhc_active > 0:
+                # Per-layer pl.graph phase boundary lets A5 HBG calendar reuse SoC SRAM
+                # notification counters across layers (staying well under the 2048 HW cap
+                # at 128K+ context) while skipping the O(N^2) whole-calendar barrier solver.
+                with pl.graph("prefill_mega_mhc"):
+                    mega_mhc(
+                        moe_output[:mhc_active, :], moe_residual, moe_pre, moe_post, moe_mix,
+                        layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                        attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
+                        attn_payload, attn_scales,
+                    )
 
         if DSPARK_TARGET_LAYER_IDS[0] <= layer and layer <= DSPARK_LAST_TARGET_LAYER:
             target_column = pl.cast((layer - DSPARK_TARGET_LAYER_IDS[0]) * D, pl.INT32)
@@ -1092,8 +1101,9 @@ def prefill_fwd(
             layer_routed_w3, layer_routed_w3_scale,
             layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
             layer_shared_w3, layer_shared_w3_scale,
-            moe_output, moe_workspace, local_active, max_active, moe_ready,
+            moe_output, moe_workspace, local_active, moe_ready,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_mhc_only=True,
         )
 
     if decoder_count < CAPACITY:
@@ -1132,7 +1142,10 @@ def prefill_fwd(
 
     head_rows = CAPACITY
     head_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
-    hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
+    # Use a pl.graph phase boundary so A5 HBG calendar training skips the O(N^2)
+    # whole-calendar barrier-cut solver on 20k-task 4K prefill graphs.
+    with pl.graph("prefill_head_norm"):
+        hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
     lm_head(
         head_normalized, lm_head_weight, logit_rows, logits,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
@@ -1168,7 +1181,7 @@ def l2_prefill_fwd(
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -1204,7 +1217,6 @@ def l2_prefill_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[2], pl.INT32],
-    all_counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1272,7 +1284,7 @@ def l2_prefill_fwd(
         shared_w1, shared_w1_scale,
         shared_w2, shared_w2_scale,
         shared_w3, shared_w3_scale,
-        counts, all_counts, replay_rows,
+        counts, replay_rows,
         position_ids, freqs_cos, freqs_sin,
         window_slots, history_slots, main_slots, main_map, window_indices,
         c2a_compressed_slots, c1a_compressed_slots,
@@ -1312,7 +1324,7 @@ def l3_prefill_fwd(
     q_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[RANKS, WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -1445,7 +1457,7 @@ def l3_prefill_fwd(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts[rank], counts, replay_rows[rank],
+            counts[rank], replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -1486,7 +1498,7 @@ def l2_prefill_fwd_dspark(
     q_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -1522,7 +1534,6 @@ def l2_prefill_fwd_dspark(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[2], pl.INT32],
-    all_counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1601,7 +1612,7 @@ def l2_prefill_fwd_dspark(
         shared_w1, shared_w1_scale,
         shared_w2, shared_w2_scale,
         shared_w3, shared_w3_scale,
-        counts, all_counts, replay_rows,
+        counts, replay_rows,
         position_ids, freqs_cos, freqs_sin,
         window_slots, history_slots, main_slots, main_map, window_indices,
         c2a_compressed_slots, c1a_compressed_slots,
@@ -1649,7 +1660,7 @@ def l3_prefill_fwd_dspark(
     q_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
     wq_b_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
+    wkv: pl.Tensor[[RANKS, WKV_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     kv_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
@@ -1795,7 +1806,7 @@ def l3_prefill_fwd_dspark(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts[rank], counts, replay_rows[rank],
+            counts[rank], replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -1825,7 +1836,7 @@ PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd.param_names if name not 
 DSPARK_PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd_dspark.param_names if name not in _ENGRAM_WINDOWS)
 
 
-def forward_weight_layouts(local_experts: int, *, layers: int):
+def forward_weight_layouts(local_experts: int, *, layers: int, wkv_layers: int | None = None):
     """Return full attention weights and rank-local expert layouts."""
     d = M.hidden_size
     inter = M.moe_intermediate_size
@@ -1852,7 +1863,7 @@ def forward_weight_layouts(local_experts: int, *, layers: int):
         "q_norm_weight": ((layers * M.q_lora_rank,), torch.bfloat16),
         "wq_b": ((layers, M.q_lora_rank, local_h * M.head_dim), torch.float8_e4m3fn),
         "wq_b_scale": ((layers * (M.q_lora_rank // 32), local_h * M.head_dim), torch.float8_e8m0fnu),
-        "wkv": ((layers, d, M.head_dim), torch.float8_e4m3fn),
+        "wkv": ((layers if wkv_layers is None else wkv_layers, d, M.head_dim), torch.float8_e4m3fn),
         "wkv_scale": ((layers * (d // 32), M.head_dim), torch.float8_e8m0fnu),
         "kv_norm_weight": ((layers * M.head_dim,), torch.bfloat16),
         "attn_sink": ((layers * local_h,), torch.float32),
@@ -2074,6 +2085,16 @@ def prepare_prefill_inputs(
     return values
 
 
+def _smoke_wkv():
+    """Mark layer i with a negative column i outside the rotary tail."""
+    from quant import pack_fp8_nz
+
+    columns = torch.full((WKV_BANK_SIZE, HEAD_DIM), 1.0 / 64)
+    columns.fill_diagonal_(-1.0 / 64)
+    weights = columns.to(torch.float8_e4m3fn)[:, None, :].expand(-1, D, -1)
+    return pack_fp8_nz(weights).unsqueeze(0).expand(RANKS, -1, -1, -1).contiguous()
+
+
 def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_len: int | None = None):
     """Build independent per-DP batches for target or DSpark prefill.
 
@@ -2087,7 +2108,7 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
     from mega_moe import forward_routed_weight_spec
     from prefill_moe import _route_bias
 
-    weight_layouts = forward_weight_layouts(LOCAL_EXPERTS, layers=WEIGHT_BANK_SIZE)
+    weight_layouts = forward_weight_layouts(LOCAL_EXPERTS, layers=WEIGHT_BANK_SIZE, wkv_layers=WKV_BANK_SIZE)
     if dspark:
         weight_layouts.update({
             "draft_main_proj_weight": ((D, DSPARK_MAIN_IN), torch.float8_e4m3fn),
@@ -2177,8 +2198,14 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
         if name in weight_layouts:
             rank_shape, dtype = weight_layouts[name]
             shape = [RANKS, *rank_shape]
-            unit_weights = ("final_norm_weight", "draft_main_norm_weight", "draft_kv_norm_weight")
+            unit_weights = (
+                "attn_norm_weight", "kv_norm_weight", "final_norm_weight", "draft_main_norm_weight", "draft_kv_norm_weight",
+            )
             value = 1.0 if dtype == torch.float8_e8m0fnu or name in unit_weights else 0.0
+            if name == "wkv":
+                value = _smoke_wkv
+            if name == "lm_head_weight":
+                value = 0.0078125
             if name in ("wo_a_scale", "wo_b_scale"):
                 value = 0x7F7F
             if name in ("routed_w1", "routed_w2", "routed_w3"):
@@ -2199,6 +2226,38 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
             spec.resident = "stacked"
         specs.append(spec)
     return specs
+
+
+def _check_prefill_window_cache(specs, window_cache):
+    """Check each layer's retained bytes after all layers have reused the BF16 workspace."""
+    from qkv_proj_rope import golden_rope_tail
+    from quant import pack_quantized_cache, quantize_mxfp8_cache
+
+    inputs = {spec.name: spec.init_value for spec in specs}
+    cache = window_cache.reshape(RANKS, N_LAYERS, -1, WINDOW_CACHE_BYTES)
+    for rank in range(RANKS):
+        # The first two layers use base RoPE. Compressed attention uses YaRN for its SWA keys.
+        for first, stop, stage, profile in ((0, 2, 0, 0), (2, 20, 0, 1), (20, N_LAYERS, 1, 1)):
+            slots = inputs["window_slots"][rank, stage]
+            live = slots >= 0
+            if not live.any():
+                continue
+            positions = inputs["position_ids"][rank, stage, live].long()
+            cosine = inputs["freqs_cos"][rank, profile, positions]
+            sine = inputs["freqs_sin"][rank, profile, positions]
+            # All columns have equal magnitude. RMSNorm preserves the sign
+            # of the layer-specific column and rounds the magnitude to one.
+            rows = torch.ones((stop - first, positions.numel(), HEAD_DIM), dtype=torch.bfloat16)
+            columns = torch.arange(first, stop) % WKV_BANK_SIZE
+            rows[torch.arange(stop - first), :, columns] = -1
+            rotated = golden_rope_tail(rows, cosine[None], sine[None])
+            expected = pack_quantized_cache(*quantize_mxfp8_cache(rotated))
+            actual = cache[rank, first:stop, slots[live].long()]
+            if not torch.equal(actual, expected):
+                layer, row, byte = (actual != expected).nonzero()[0].tolist()
+                raise AssertionError(
+                    f"rank {rank} layer {first + layer} SWA cache mismatch at position {positions[row]}, byte {byte}"
+                )
 
 
 def _check_chunk_history_layout():
@@ -2335,7 +2394,7 @@ if __name__ == "__main__":
     parser.add_argument("--ep", type=int, default=RANKS, choices=[2, 4, 8])
     parser.add_argument("--dp", type=int, default=DP_SIZE, choices=[1, 2, 4, 8])
     parser.add_argument("--experts-per-rank", type=int, default=LOCAL_EXPERTS, help="routed experts on each EP rank")
-    bank_help = "layer weight sets (default: 1 for smoke, full layer count for --compile-only)"
+    bank_help = "layer weight sets except per-layer WKV (default: 1 for smoke, full layer count for --compile-only)"
     parser.add_argument("--weight-bank-size", type=int, choices=(1, N_LAYERS), default=WEIGHT_BANK_SIZE, help=bank_help)
     parser.add_argument("--requests", type=int, default=1)
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths per DP, e.g. '17,15;32'")
@@ -2393,6 +2452,9 @@ if __name__ == "__main__":
             return_tensors=True,
         )
     if result.passed and not args.compile_only:
+        if WKV_BANK_SIZE == 1:
+            print("[FWD] Shared WKV replay checks RoPE profiles only. Recompile to check layer identity.")
+        _check_prefill_window_cache(specs, result.tensors["window_cache"])
         target_hidden = result.tensors["dspark_target_hidden"]
         for name in ("x_hc_out", "pre_mix_out", "logits"):
             if not torch.isfinite(result.tensors[name]).all():
@@ -2404,16 +2466,37 @@ if __name__ == "__main__":
         replay = specs[DSPARK_PREFILL_TENSORS.index("replay_rows")].init_value
         emb_table = specs[DSPARK_PREFILL_TENSORS.index("embedding_weight")].init_value
         emb_ids = specs[DSPARK_PREFILL_TENSORS.index("embedding_ids")].init_value
+        logit_row_ids = specs[DSPARK_PREFILL_TENSORS.index("logit_rows")].init_value
+        checked_logits = 0
         for rank, count in enumerate(active_rows):
             expected_tap[rank, :count] = emb_table[rank, emb_ids[rank, replay[rank, :count].long()]]
             final_hc = result.tensors["x_hc_out"][rank, :count].bfloat16()
             expected_hc = expected_tap[rank, :count, None, :].expand_as(final_hc)
             if not torch.equal(final_hc, expected_hc):
-                raise AssertionError(f"rank {rank} final HC post differs from the zero-weight reference")
+                raise AssertionError(f"rank {rank} final HC post differs from the embedding reference")
+            for req_idx, row_id in enumerate(logit_row_ids[rank].tolist()):
+                if row_id < 0:
+                    continue
+                collapsed = (
+                    result.tensors["x_hc_out"][rank, row_id].float()
+                    * result.tensors["pre_mix_out"][rank, row_id].float()[:, None]
+                ).sum(dim=0).bfloat16().float()
+                normed = (collapsed * torch.rsqrt(collapsed.square().mean() + M.rms_norm_eps)).bfloat16().float()
+                expected_logit = float(normed.sum().item()) * 0.0078125
+                actual_logits = result.tensors["logits"][rank, req_idx]
+                if not torch.allclose(actual_logits, torch.full_like(actual_logits, expected_logit), rtol=1e-2, atol=1e-1):
+                    max_err = float((actual_logits - expected_logit).abs().max().item())
+                    raise AssertionError(
+                        f"rank {rank} req {req_idx} head-norm logits differ from reference "
+                        f"(expected={expected_logit:.4f}, max_err={max_err:.4f})"
+                    )
+                checked_logits += 1
+        if checked_logits == 0:
+            raise AssertionError("expected at least one active prefill logit row to verify")
         for tap, layer in enumerate(DSPARK_TARGET_LAYER_IDS):
             tap_rows = target_hidden[:, :, tap * D : (tap + 1) * D]
             if not torch.equal(tap_rows, expected_tap):
-                raise AssertionError(f"DSpark prefill layer {layer} tap differs from the zero-weight reference")
+                raise AssertionError(f"DSpark prefill layer {layer} tap differs from the embedding reference")
         from quant import quantize_mxfp8_cache, unpack_quantized_cache
 
         _, expected_scales = quantize_mxfp8_cache(torch.zeros((1, HEAD_DIM), dtype=torch.bfloat16))
@@ -2429,7 +2512,7 @@ if __name__ == "__main__":
                     raise AssertionError(f"rank {rank} drafter layer {layer} context KV differs from the zero-weight reference")
                 if torch.any(cache[rank, layer, ~written] != DRAFT_CACHE_SENTINEL):
                     raise AssertionError(f"rank {rank} drafter layer {layer} changed an unmapped cache row")
-        print("[FWD] Target taps and drafter context KV passed the zero-weight reference.", flush=True)
+        print("[FWD] Target SWA cache, hidden taps and drafter context KV passed.", flush=True)
         if CP_SIZE == 1 and CAPACITY == BLOCK_SIZE and PREFILL_REQUEST_CAPACITY >= 2 and args.query_lens is None and args.start_pos is None:
             _check_chunk_history_layout()
     if not result.passed:

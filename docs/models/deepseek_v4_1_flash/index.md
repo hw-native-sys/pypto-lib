@@ -5,6 +5,14 @@ sparse attention, and multi-stream hyper-connections. This implementation also
 includes Engram embeddings, DSpark speculative decoding, and a standalone
 vision encoder.
 
+## Development priorities
+
+| Field | Current priority |
+| --- | --- |
+| Performance target | Decode with 4 query tokens per request, per-rank batch sizes 8, 16, 32, 64, 128, and 256, 128K context, and an EP64-equivalent MoE workload. Native prefill with TP1/CP1 attention using full attention weights and an EP8-equivalent MoE workload. Each request has a total sequence length of 128K (131,072 tokens), including new tokens. Target per-rank workloads are 2K (one request with a 126K cached prefix), 4K (one request with a 124K cached prefix), and 8K (two requests, each with 4K new tokens and a 124K cached prefix). Apply optimizations to the shared implementation across all attention layers and adapt all affected callers. |
+| Deferred performance work | Performance tuning for other token counts and prefill parallel configurations remains secondary to these targets; correctness and the shared fused output projection / HC-post implementation remain required. |
+| Compatibility requirements | Preserve correctness and interface contracts for already supported paths, including other token counts and DP/CP configurations. Update affected callers to use revised shared implementations. The optimized C++ routed FFN requires A5 device execution; simulation requests fail explicitly rather than selecting a different numerical implementation. |
+
 ## Text backbone
 
 | Component | Configuration |
@@ -88,15 +96,23 @@ without an additional per-request top-k limit. The caller supplies logical
 `slot_ids` and `generations`; the device maintains current sampling positions
 in recurrent state. Markov confidence weights use BF16.
 
-The per-rank persistent MTP pool contains 65 physical slots (64 request slots
-and reserved slot 0), with three rows per slot:
+Set `--decode-batch` to the request capacity **per rank**. Supported
+capacities are 1 through 64, 128 and 256. Each request has space for four
+verification rows. In the standalone `decode_fwd_dspark.py` fixture,
+`--active-requests` selects the number submitted per rank and defaults to 1.
+With `--decode-batch 256 --active-requests 256` on eight physical cards,
+one call submits 2,048 requests with 8,192 verification rows.
+
+The per-rank persistent MTP pool uses `max(65, B + 1)` slots, including
+reserved slot 0. Each slot has three rows. The row count `P` is 195 for
+B up to 64, 387 for B=128 and 771 for B=256.
 
 | Tensor | Shape | Dtype |
-| --- | --- | --- |
-| `mtp_token_ids_pool` | `[195]` | INT32 |
-| `mtp_confidence_pool` | `[195]` | FP32 |
-| `mtp_logprobs_index_pool` | `[195, 1024]` | INT32 |
-| `mtp_logprobs_pool` | `[195, 1024]` | FP32 |
+|---|---|---|
+| `mtp_token_ids_pool` | `[P]` | INT32 |
+| `mtp_confidence_pool` | `[P]` | FP32 |
+| `mtp_logprobs_index_pool` | `[P, 1024]` | INT32 |
+| `mtp_logprobs_pool` | `[P, 1024]` | FP32 |
 
 Logical slot `s` maps to physical slot `s+1`; zero-based proposal `j` is stored
 at row `(s+1)*3+j`. Initialize each reserved slot-0 row with token

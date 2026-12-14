@@ -79,36 +79,39 @@ def _hc_post(
     y_flat = pl.reshape(y, [t_dim, HC_DIM])
 
     token_tiles = (t_dim + T_TILE - 1) // T_TILE
-    for block in pl.spmd(token_tiles * HC_D_BLOCKS, name_hint="hc_post"):
-        token_block = block // HC_D_BLOCKS
-        d0 = (block % HC_D_BLOCKS) * HC_D_TILE
-        t0 = token_block * T_TILE
-        for t in pl.pipeline(t0, t0 + T_TILE, stage=2):
-            if t < active_tokens:
-                x_tile = pl.load(
-                    x, [t, d0], [1, HC_D_TILE], target_memory=pl.MemorySpace.Vec,
-                )
-                x_row = pl.cast(x_tile, target_type=pl.FP32)
-                # One GM load supplies every output's ordered residual sum.
-                residual_tile = pl.load(
-                    residual, [t, 0, d0], [1, HC_MULT, HC_D_TILE],
-                    target_memory=pl.MemorySpace.Vec,
-                )
-                residual_bank = pl.reshape(residual_tile, [HC_MULT, HC_D_TILE])
-                for out_h in pl.unroll(HC_MULT):
-                    post_w = pl.read(post, [t, out_h])
-                    y_row = pl.mul(x_row, post_w)
-                    for in_h in pl.unroll(HC_MULT):
-                        comb_w = pl.read(comb, [t, in_h * HC_MULT + out_h])
-                        res_row = pl.tile.slice(residual_bank, [1, HC_D_TILE], [in_h, 0])
-                        y_row = pl.add(y_row, pl.mul(res_row, comb_w))
-                    out_d0 = out_h * D + d0
-                    y_flat = pl.store(y_row, [t, out_d0], y_flat)
-            elif t < t_dim:
-                zero_row = pl.full([1, HC_D_TILE], dtype=pl.FP32, value=0.0)
-                for zero_h in pl.unroll(HC_MULT):
-                    zero_d0 = zero_h * D + d0
-                    y_flat[t : t + 1, zero_d0 : zero_d0 + HC_D_TILE] = zero_row
+    logical_blocks = token_tiles * HC_D_BLOCKS
+    workers = pl.min(logical_blocks, pl.system.available_aiv_count())
+    for worker in pl.spmd(workers, name_hint="hc_post"):
+        for block in pl.range(worker, logical_blocks, pl.tile.get_block_num()):
+            token_block = block // HC_D_BLOCKS
+            d0 = (block % HC_D_BLOCKS) * HC_D_TILE
+            t0 = token_block * T_TILE
+            for t in pl.pipeline(t0, t0 + T_TILE, stage=2):
+                if t < active_tokens:
+                    x_tile = pl.load(
+                        x, [t, d0], [1, HC_D_TILE], target_memory=pl.MemorySpace.Vec,
+                    )
+                    x_row = pl.cast(x_tile, target_type=pl.FP32)
+                    # One GM load supplies every output's ordered residual sum.
+                    residual_tile = pl.load(
+                        residual, [t, 0, d0], [1, HC_MULT, HC_D_TILE],
+                        target_memory=pl.MemorySpace.Vec,
+                    )
+                    residual_bank = pl.reshape(residual_tile, [HC_MULT, HC_D_TILE])
+                    for out_h in pl.unroll(HC_MULT):
+                        post_w = pl.read(post, [t, out_h])
+                        y_row = pl.mul(x_row, post_w)
+                        for in_h in pl.unroll(HC_MULT):
+                            comb_w = pl.read(comb, [t, in_h * HC_MULT + out_h])
+                            res_row = pl.tile.slice(residual_bank, [1, HC_D_TILE], [in_h, 0])
+                            y_row = pl.add(y_row, pl.mul(res_row, comb_w))
+                        out_d0 = out_h * D + d0
+                        y_flat = pl.store(y_row, [t, out_d0], y_flat)
+                elif t < t_dim:
+                    zero_row = pl.full([1, HC_D_TILE], dtype=pl.FP32, value=0.0)
+                    for zero_h in pl.unroll(HC_MULT):
+                        zero_d0 = zero_h * D + d0
+                        y_flat[t : t + 1, zero_d0 : zero_d0 + HC_D_TILE] = zero_row
     return y
 
 

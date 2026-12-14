@@ -64,6 +64,9 @@ def validate_config(config, *, capture):
             raise ValueError("Kernel async opt-in must be a boolean")
         if opt_in and (candidate != mode or not scheduler.async_scheduling):
             raise ValueError(f"Experimental {candidate} async requires {candidate} and async scheduling")
+    overlap = kernel.get("capture_overlap", False)
+    if type(overlap) is not bool or (overlap and not (capture and scheduler.async_scheduling)):
+        raise ValueError("capture_overlap must be boolean and requires asynchronous capture when enabled")
     if scheduler.async_scheduling and not kernel.get(f"experimental_async_{mode}", False):
         raise ValueError(f"Kernel {mode} async requires explicit experimental opt-in")
     if scheduler.enable_chunked_prefill or scheduler.max_num_seqs != BATCH:

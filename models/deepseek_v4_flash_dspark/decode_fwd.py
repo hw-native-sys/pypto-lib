@@ -1627,9 +1627,9 @@ def l3_decode_fwd_eplb(
     x_out: pl.Out[pl.Tensor[[N_RANKS, T_DYN, D], pl.BF16]],
     logits: pl.Out[pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS, LM_HEAD_VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[N_RANKS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
-    eplb_load: pl.Out[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
+    eplb_load: pl.InOut[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
 ) -> None:
-    """EPLB HOST ABI v1. Allocate each communication window once and submit one decode forward child."""
+    """EPLB HOST ABI v2. Allocate each communication window once and submit one decode forward child."""
     embed_weight.bind_dynamic(1, EMBED_VOCAB_DYN)
     input_ids.bind_dynamic(1, T_DYN)
     hidden_workspace.bind_dynamic(1, T_DYN)

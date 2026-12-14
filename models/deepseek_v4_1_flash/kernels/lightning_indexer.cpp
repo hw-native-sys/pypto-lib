@@ -39,7 +39,19 @@ SOFTWARE.
 #include "intrinsic.h"
 
 namespace {
-enum Stage : int64_t { kMetadata = 0, kAttention = 1, kScore = 2, kPool = 3, kScoreCandidates = 4 };
+enum Stage : int64_t {
+    kMetadata = 0,
+    kAttention = 1,
+    kScore = 2,
+    kPool = 3,
+    kScoreCandidates = 4,
+    kReindexSelect = 5,
+    kIndexQRopeFp4 = 6,
+    kReindexPlan = 7,
+    kReindexBuild = 8,
+    kReindexFirst = 9,
+    kReindexReuse = 10,
+};
 
 template <typename T>
 __aicore__ inline __gm__ T* data(__gm__ int64_t* args, int slot) {
@@ -69,6 +81,7 @@ __aicore__ inline __gm__ T* data(__gm__ int64_t* args, int slot) {
 // This header is pure C++: no <kernel_operator.h>, no intrinsics, so it can be included
 // from host translation units. Keep it dependency-free.
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -1862,6 +1875,1229 @@ static __aicore__ __attribute__((noinline)) void score(__gm__ int64_t* args) {
     asc_sync();
     set_ctrl(saved_ctrl);
 }
+
+#if !defined(PREFILL_FP32_HEAD_SUM)
+// DeepGEMM-Ascend: fd5d22d8 (paged_sparse_mqa_logits)
+// === DeepGEMM layout/sparse_mqa_logits.hpp ===
+
+
+namespace deep_gemm::layout::sparse_mqa {
+
+inline constexpr uint32_t kNumMaxHeads = 32;
+inline constexpr uint32_t kHeadDim = 128;
+inline constexpr uint32_t kBlockQ = 4;
+inline constexpr uint64_t kMetadataAlignmentBytes = 512;
+inline constexpr uint32_t kSparseSFBytes = kHeadDim / MX_SF_DIVISOR * sizeof(int16_t);
+inline constexpr uint32_t kSparseUBBytes = 216 * 1024;  // Usable sparse-kernel UB budget.
+
+// Maximum KV tokens processed per split.
+__aicore__ constexpr uint32_t get_split_kv(bool is_paged, bool is_fp4 = false) {
+    return is_paged && !is_fp4 ? 256 : 512;
+}
+
+} // namespace deep_gemm::layout::sparse_mqa
+
+namespace deep_gemm::layout::sparse_mqa_logits {
+
+using namespace sparse_mqa;
+inline constexpr uint32_t kNumMetadataThreads = 512;
+inline constexpr uint32_t kNumQueriesPerMMA = 2;
+inline constexpr uint32_t kNumMMAsPerQBlock = kBlockQ / kNumQueriesPerMMA;
+inline constexpr uint32_t kSplitKV = get_split_kv(false);
+
+// Runtime layout header; byte offsets are relative to the metadata tensor base.
+struct MetadataHeader {
+    uint32_t num_max_sparse_blocks;
+    uint64_t physical_blocks_offset, kv_split_outputs_offset, schedule_offset;
+};
+static_assert(sizeof(MetadataHeader) == 32);
+static_assert(sizeof(MetadataHeader) <= kMetadataAlignmentBytes);
+
+struct QBlockHeader {
+    uint32_t num_merged_kv_blocks;
+    uint32_t num_q_block_queries;
+};
+
+struct QBlockSplitKVOutputInfo {
+    // Low 16 bits: output begin; high 16 bits: token count.
+    uint32_t output_ranges[kBlockQ];
+    struct {
+        uint32_t lo;
+        uint32_t hi;
+    } masks[kBlockQ];
+};
+
+struct ScheduleBoundary {
+    uint32_t query_begin, kv_split_begin;
+};
+static_assert(sizeof(ScheduleBoundary) == 2 * sizeof(uint32_t));
+static_assert(alignof(ScheduleBoundary) == alignof(uint32_t));
+static_assert(offsetof(ScheduleBoundary, kv_split_begin) == sizeof(uint32_t));
+
+static_assert(sizeof(QBlockHeader) == 8);
+static_assert(sizeof(QBlockSplitKVOutputInfo) == 48);
+
+inline constexpr uint32_t kQBlockHeaderWords = sizeof(QBlockHeader) / sizeof(uint32_t);
+
+} // namespace deep_gemm::layout::sparse_mqa_logits
+
+namespace deep_gemm::layout::paged_sparse_mqa_logits {
+
+using namespace sparse_mqa;
+inline constexpr uint32_t kMaxOutputTokens = 16384;
+inline constexpr uint32_t kNumBuckets = 1u << kBlockQ;
+inline constexpr uint32_t kCompactPageTokens = 64;
+// A QBlock may page-pad each bucket; reserve spare physical block slots for the union.
+inline constexpr uint32_t kPhysicalBlockSlack = 32;
+
+__aicore__ constexpr uint32_t get_max_kv_splits_per_q_block(uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t split_kv) {
+    const uint32_t kv_split_blocks = split_kv / sparse_block_kv;
+    return (kBlockQ * num_max_sparse_blocks + kv_split_blocks - 1) / kv_split_blocks + kNumBuckets - 1;
+}
+
+// At most one extra bucket set per core boundary.
+__aicore__ constexpr uint32_t get_boundary_blocks(uint32_t sparse_block_kv) {
+    return kNumBuckets * (kCompactPageTokens / sparse_block_kv);
+}
+
+// Prepare-only scratch; not part of the persistent metadata.
+struct QBlockStats {
+    uint32_t num_q_block_queries, cost;
+    uint32_t packed_block_counts[2];
+};
+
+static_assert(sizeof(QBlockStats) == 4 * sizeof(uint32_t));
+
+// Each AIV writes its final descriptor range; a core consumes its two ranges in order.
+struct SplitKVRange {
+    uint32_t begin, end;
+};
+static_assert(sizeof(SplitKVRange) == 2 * sizeof(uint32_t));
+
+// One KV split and the output mapping for each of its two query pairs.
+struct SplitKV {
+    uint32_t compact_page_idx, control, query_begin, num_q_block_kv_splits;
+    uint32_t map_begins[2];
+    uint32_t output_ranges[kBlockQ];  // Per core/QBlock interval: low 16 bits: token begin; high 16 bits: token count.
+
+    static constexpr uint32_t kNumBlocksShift = 4;
+    static constexpr uint32_t kNumQBlockQueriesShift = 11;
+    static constexpr uint32_t kQBlockBegin = 1u << 14;
+    static constexpr uint32_t kQBlockEnd = 1u << 15;
+
+    __aicore__ static uint32_t query_mask(uint32_t control, uint32_t pair_idx) { return (control >> (2 * pair_idx)) & 3u; }
+    __aicore__ static uint32_t num_blocks(uint32_t control) { return (control >> kNumBlocksShift) & 127u; }
+    __aicore__ static uint32_t num_q_block_queries(uint32_t control) { return (control >> kNumQBlockQueriesShift) & 7u; }
+};
+
+inline constexpr uint32_t kSplitKVWords = sizeof(SplitKV) / sizeof(uint32_t);
+static_assert(sizeof(SplitKV) == 10 * sizeof(uint32_t));
+
+} // namespace deep_gemm::layout::paged_sparse_mqa_logits
+
+// === DeepGEMM simd/sparse_mqa_logits.hpp ===
+
+
+namespace deep_gemm {
+
+using namespace __cce_simd;
+
+// Gather one 32-byte DATA fragment per token; offsets are in uint32_t words.
+// With F words per fragment and D words per token, lane i = t*F + r reads
+//   indices[i] = t*D + r, 0 <= r < F.
+template <uint32_t kDataStrideWords>
+__simd_callee__ inline void sparse_mqa_logits_make_data_indices(vector_uint32_t& indices) {
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    constexpr uint32_t kFragmentWords = 32 / sizeof(uint32_t);
+    vector_uint32_t lane, row, column, bits;
+    asc_arange(reinterpret_cast<vector_int32_t&>(lane), 0);
+    asc_shiftright_scalar(row, lane, __builtin_ctz(kFragmentWords), mask);
+    asc_duplicate_scalar(bits, kFragmentWords - 1);
+    asc_and(column, lane, bits, mask);
+    asc_mul_scalar(row, row, kDataStrideWords, mask);
+    asc_add(indices, row, column, mask);
+}
+
+// Transpose token-major scales x[token, pair] to y[group, pair, token within group]:
+//   y[g, p, r] = x[g*G + r, p], 0 <= r < G, 0 <= p < 2.
+// G = 16 tokens per group; each token has two uint16_t scale fields.
+__simd_callee__ inline void sparse_mqa_logits_make_sf_indices(vector_uint16_t& indices) {
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t lane, row, pair, bits;
+    asc_arange(reinterpret_cast<vector_int16_t&>(lane), static_cast<int16_t>(0));
+    asc_duplicate_scalar(bits, static_cast<uint16_t>(FRAC_MN - 1));
+    asc_and(row, lane, bits, mask);
+    asc_shiftright_scalar(pair, lane, __builtin_ctz(2 * FRAC_MN), mask);
+    asc_shiftleft_scalar(pair, pair, __builtin_ctz(FRAC_MN), mask);
+    asc_add(row, row, pair, mask);
+    asc_shiftright_scalar(pair, lane, __builtin_ctz(FRAC_MN), mask);
+    asc_duplicate_scalar(bits, static_cast<uint16_t>(1));
+    asc_and(pair, pair, bits, mask);
+    asc_shiftleft_scalar(row, row, 1, mask);
+    asc_add(indices, row, pair, mask);
+}
+
+template <
+    uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kLogitsStride,
+    uint32_t kNumQueries, bool kMappedOutput, bool kIsFP4, bool kConvert
+>
+__simd_callee__ inline void sparse_mqa_logits_reduce(
+    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
+    uint32_t mask0_lo, uint32_t mask0_hi, uint32_t mask1_lo, uint32_t mask1_hi,
+    __ubuf__ uint32_t* data_src, __ubuf__ uint32_t* data_dst, __ubuf__ uint16_t* sf_dst,
+    __ubuf__ uint16_t* mapping, uint32_t map_begin0, uint32_t map_begin1,
+    uint32_t num_selected_blocks0, uint32_t num_selected_blocks1, uint32_t output_begin0 = 0, uint32_t output_begin1 = 0
+) {
+    constexpr uint32_t kHeadPitch = aligned(kNumHeads, FRAC_MN);
+    constexpr uint32_t kNumVecElems = asc_get_vf_len() / sizeof(bfloat16_t);
+    constexpr uint32_t kNumVecRegs = kNumElems / kNumVecElems;
+    constexpr uint32_t kBlocksPerVector = kNumVecElems / kSparseBlockKV;
+    static_assert((kSparseBlockKV == 8 || kSparseBlockKV == 16) && (kNumQueries == 1 || kNumQueries == 2));
+    static_assert(!kMappedOutput || !kConvert);
+    // For query q and token t, reduce scores s with weights w over H heads:
+    //   a[0] = 0; a[h+1] = mula_bf16(a[h], s[q, h, t], w[q, h]); sum[q, t] = a[H].
+    // s is already ReLU'ed by FIX; mula_bf16 produces a BF16 result at every step.
+    // Interleaved KV conversion does not change the head order.
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    vector_bfloat16_t sum[kNumVecRegs][kNumQueries];
+    #pragma unroll
+    for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
+        #pragma unroll
+        for (uint32_t q_idx = 0; q_idx < kNumQueries; ++ q_idx)
+            asc_duplicate_scalar(sum[vec_idx][q_idx], static_cast<bfloat16_t>(0), all);
+    }
+    vector_int16_t lane, block_lane;
+    asc_arange(lane, static_cast<int16_t>(0));
+    asc_shiftright_scalar(block_lane, lane, __builtin_ctz(kSparseBlockKV), all);
+    vector_uint16_t one, block_bits;
+    if constexpr (!kMappedOutput) {
+        asc_duplicate_scalar(one, static_cast<uint16_t>(1));
+        asc_shiftleft(block_bits, one, block_lane, all);
+    }
+    constexpr uint32_t kDataBytes = layout::sparse_mqa_logits::kHeadDim / (kIsFP4 ? 2 : 1);
+    constexpr uint32_t kDataWords = kDataBytes / sizeof(uint32_t);
+    constexpr uint32_t kFragmentWords = 32 / sizeof(uint32_t);
+    constexpr uint32_t kRowsPerVector = sizeof(vector_uint32_t) / 32;
+    constexpr uint32_t kNumConvertRows = layout::sparse_mqa_logits::kSplitKV / 2;
+    constexpr uint32_t kNZRowStride = kNumConvertRows + 1;
+    vector_uint32_t convert_indices;
+    vector_uint16_t sf_indices;
+    const auto all32 = asc_create_mask_b32(PAT_ALL);
+    if constexpr (kConvert) {
+        static_assert(kNumConvertRows == kLogitsStride / 2);
+        sparse_mqa_logits_make_data_indices<kDataWords>(convert_indices);
+        sparse_mqa_logits_make_sf_indices(sf_indices);
+    }
+    auto score_ptr0 = score;
+    auto score_ptr1 = score + kHeadPitch * kNumElems;
+    auto weight_ptr0 = weights;
+    auto weight_ptr1 = weights + (kMappedOutput ? kNumHeads : kHeadPitch);
+    constexpr uint32_t kHeadsPerSF = kConvert ? sizeof(vector_uint16_t) / 4 / kRowsPerVector : kNumHeads;
+    // Convert half a KV split regardless of the number of reduced heads.
+    constexpr uint32_t kNumHeadSteps = kConvert ? kNumConvertRows / kRowsPerVector : kNumHeads;
+    #pragma unroll (kNumHeadSteps > kNumHeads ? kNumHeadSteps / kHeadsPerSF : 1)
+    for (uint32_t head_begin = 0; head_begin < kNumHeadSteps; head_begin += kHeadsPerSF) {
+        #pragma unroll 2
+        for (uint32_t head_idx = head_begin; head_idx < head_begin + kHeadsPerSF; ++ head_idx) {
+            if constexpr (kConvert) {
+                #pragma unroll
+                for (uint32_t frag_idx = 0; frag_idx < kDataWords / kFragmentWords; ++ frag_idx) {
+                    const uint32_t row_idx = head_idx * kRowsPerVector;
+                    vector_uint32_t values;
+                    asc_gather(values, data_src + row_idx * kDataWords + frag_idx * kFragmentWords, convert_indices, all32);
+                    asc_storealign(data_dst + (frag_idx * kNZRowStride + row_idx) * kFragmentWords, values, all32);
+                }
+            }
+            if (kNumHeadSteps == kNumHeads || head_idx < kNumHeads) {
+                vector_bfloat16_t weight0, weight1;
+                asc_loadalign_brc_postupdate(weight0, weight_ptr0, 1);
+                if constexpr (kNumQueries == 2)
+                    asc_loadalign_brc_postupdate(weight1, weight_ptr1, 1);
+                #pragma unroll
+                for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
+                    vector_bfloat16_t value0;
+                    asc_loadalign_postupdate(value0, score_ptr0, kNumVecElems);
+                    asc_mula(sum[vec_idx][0], value0, weight0, all);
+                }
+                if constexpr (kNumQueries == 2) {
+                    #pragma unroll
+                    for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
+                        vector_bfloat16_t value1;
+                        asc_loadalign_postupdate(value1, score_ptr1, kNumVecElems);
+                        asc_mula(sum[vec_idx][1], value1, weight1, all);
+                    }
+                }
+            }
+        }
+        if constexpr (kConvert) {
+            const uint32_t row_idx = head_begin * kRowsPerVector;
+            vector_uint16_t values;
+            auto* sf_src = reinterpret_cast<__ubuf__ uint16_t*>(data_src + kNumConvertRows * kDataWords) + row_idx * 2;
+            asc_gather(values, sf_src, sf_indices, all);
+            asc_storealign(sf_dst + row_idx * 2, values, all);
+        }
+    }
+    // For one query, view reduced values x and output y as [block, token within block].
+    // Mask m[b] is 1 iff this query selects source block b:
+    //   y[sum_{j < b} m[j], r] = x[b, r], for m[b] = 1.
+    // Mapping p[b] gives source block b's position in the original sparse list:
+    //   y[p[b], r] = x[b, r], for valid source blocks and output positions.
+    #pragma unroll
+    for (uint32_t q_idx = 0; q_idx < kNumQueries; ++ q_idx) {
+        const uint32_t mask_lo = q_idx ? mask1_lo : mask0_lo;
+        const uint32_t mask_hi = q_idx ? mask1_hi : mask0_hi;
+        auto query_logits = logits + q_idx * kLogitsStride;
+        vector_store_unalign store_desc;
+        vector_uint16_t output_mapping;
+        const uint32_t map_begin = q_idx ? map_begin1 : map_begin0;
+        if constexpr (kMappedOutput)
+            asc_loadalign(output_mapping, mapping + (map_begin & ~15u));
+        else
+            asc_squeeze_and_storeunalign_init();
+        #pragma unroll
+        for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
+            auto value = sum[vec_idx][q_idx];
+            const uint32_t block_idx = vec_idx * kBlocksPerVector;
+            vector_bool mask;
+            if constexpr (kMappedOutput) {
+                vector_uint16_t indices, output_block_idx, token_lane, bits;
+                asc_add_scalar(indices, reinterpret_cast<vector_uint16_t&>(block_lane), static_cast<uint16_t>(block_idx), all);
+                asc_lt_scalar(mask, indices, static_cast<uint16_t>(q_idx == 0 ? num_selected_blocks0 : num_selected_blocks1), all);
+                asc_add_scalar(indices, indices, static_cast<uint16_t>(map_begin & 15u), all);
+                asc_gather(output_block_idx, output_mapping, indices);
+                asc_shiftleft_scalar(indices, output_block_idx, __builtin_ctz(kSparseBlockKV), all);
+                asc_duplicate_scalar(bits, static_cast<uint16_t>(kSparseBlockKV - 1));
+                asc_and(token_lane, reinterpret_cast<vector_uint16_t&>(lane), bits, all);
+                asc_add(indices, indices, token_lane, all);
+                asc_add_scalar(indices, indices, static_cast<uint16_t>(0u - (q_idx ? output_begin1 : output_begin0)), all);
+                vector_bool valid;
+                asc_lt_scalar(valid, indices, static_cast<uint16_t>(kLogitsStride), mask);
+                asc_scatter(query_logits, value, indices, valid);
+            } else {
+                const uint32_t selected = block_idx < 32 ? mask_lo : mask_hi;
+                vector_uint16_t selected_bits;
+                asc_duplicate_scalar(selected_bits, static_cast<uint16_t>(selected >> (block_idx % 32)));
+                asc_and(selected_bits, selected_bits, block_bits, all);
+                asc_ne_scalar(mask, selected_bits, static_cast<uint16_t>(0), all);
+                vector_bfloat16_t packed;
+                asc_squeeze_and_storeunalign(query_logits, packed, store_desc, value, mask);
+            }
+        }
+        if constexpr (!kMappedOutput)
+            asc_squeeze_and_storeunalign_finalize(query_logits, store_desc);
+    }
+}
+
+template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries, bool kIsFP4, bool kConvert>
+__simd_vf__ inline void vf_sparse_mqa_logits_reduce_select(
+    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
+    uint32_t mask0_lo, uint32_t mask0_hi, uint32_t mask1_lo, uint32_t mask1_hi,
+    __ubuf__ uint32_t* data_src, __ubuf__ uint32_t* data_dst, __ubuf__ uint16_t* sf_dst
+) {
+    sparse_mqa_logits_reduce<kSparseBlockKV, kNumElems, kNumHeads, layout::sparse_mqa_logits::kSplitKV, kNumQueries, false, kIsFP4, kConvert>(
+        score, weights, logits, mask0_lo, mask0_hi, mask1_lo, mask1_hi, data_src, data_dst, sf_dst, nullptr, 0, 0, 0, 0);
+}
+
+template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries>
+__simd_vf__ inline void vf_sparse_mqa_logits_reduce_scatter(
+    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
+    __ubuf__ uint16_t* mapping, uint32_t map_begin0, uint32_t map_begin1,
+    uint32_t num_selected_blocks0, uint32_t num_selected_blocks1, uint32_t output_begin0, uint32_t output_begin1
+) {
+    sparse_mqa_logits_reduce<kSparseBlockKV, kNumElems, kNumHeads, layout::paged_sparse_mqa_logits::kMaxOutputTokens, kNumQueries, true, false, false>(
+        score, weights, logits, 0, 0, 0, 0, nullptr, nullptr, nullptr,
+        mapping, map_begin0, map_begin1, num_selected_blocks0, num_selected_blocks1, output_begin0, output_begin1);
+}
+
+// View token-major DATA as [token t, fragment f, word r within fragment]; convert to NZ:
+//   data_dst[f, t, r] = data_src[t, f, r].
+// Each fragment is 32 bytes; the NZ token axis includes row padding.
+// FP4/FP8 bits are unchanged. SF follows the scale transpose above.
+template <uint32_t kNZRowStride, bool kIsFP4>
+__simd_vf__ inline void vf_sparse_mqa_logits_convert_kv(
+    __ubuf__ uint32_t* data_src, __ubuf__ uint32_t* data_dst, __ubuf__ uint16_t* sf_dst,
+    __ubuf__ uint16_t* sf_src, uint32_t num_rows
+) {
+    const uint32_t num_data_rows = (num_rows + 127u) & ~127u, num_sf_rows = (num_rows + 15u) & ~15u;
+    constexpr uint32_t kDataBytes = layout::sparse_mqa_logits::kHeadDim / (kIsFP4 ? 2 : 1);
+    constexpr uint32_t kDataWords = kDataBytes / sizeof(uint32_t);
+    constexpr uint32_t kFragmentWords = 32 / sizeof(uint32_t);
+    constexpr uint32_t kRowsPerVector = sizeof(vector_uint32_t) / 32;
+    const auto all32 = asc_create_mask_b32(PAT_ALL);
+    if constexpr (kIsFP4) {
+        vector_uint32_t lane, pair, word, token, bits, indices;
+        asc_arange(reinterpret_cast<vector_int32_t&>(lane), 0);
+        asc_duplicate_scalar(bits, 1);
+        asc_and(pair, lane, bits, all32);
+        asc_shiftleft_scalar(pair, pair, 3, all32);
+        asc_shiftright_scalar(word, lane, 1, all32);
+        asc_duplicate_scalar(bits, 7);
+        asc_and(word, word, bits, all32);
+        asc_shiftright_scalar(token, lane, 4, all32);
+        asc_shiftleft_scalar(token, token, 4, all32);
+        asc_add(indices, token, word, all32);
+        asc_add(indices, indices, pair, all32);
+        for (uint32_t row_idx = 0; row_idx < num_data_rows; row_idx += kRowsPerVector) {
+            vector_uint32_t first, second, paired_first, paired_second, lo, hi;
+            asc_loadalign(first, data_src + row_idx * kDataWords);
+            asc_loadalign(second, data_src + row_idx * kDataWords + sizeof(vector_uint32_t) / sizeof(uint32_t));
+            asc_gather(paired_first, first, indices);
+            asc_gather(paired_second, second, indices);
+            asc_deintlv(lo, hi, paired_first, paired_second);
+            asc_storealign(data_dst + row_idx * kFragmentWords, lo, all32);
+            asc_storealign(data_dst + (kNZRowStride + row_idx) * kFragmentWords, hi, all32);
+        }
+    } else {
+        vector_uint32_t indices;
+        sparse_mqa_logits_make_data_indices<kDataWords>(indices);
+        #pragma unroll
+        for (uint32_t frag_idx = 0; frag_idx < kDataWords / kFragmentWords; ++ frag_idx) {
+            for (uint32_t row_idx = 0; row_idx < num_data_rows; row_idx += kRowsPerVector) {
+                vector_uint32_t values;
+                asc_gather(values, data_src + row_idx * kDataWords + frag_idx * kFragmentWords, indices, all32);
+                asc_storealign(data_dst + (frag_idx * kNZRowStride + row_idx) * kFragmentWords, values, all32);
+            }
+        }
+    }
+    const auto all16 = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t sf_indices;
+    sparse_mqa_logits_make_sf_indices(sf_indices);
+    for (uint32_t row_idx = 0; row_idx < num_sf_rows; row_idx += sizeof(vector_uint16_t) / 4) {
+        vector_uint16_t values;
+        asc_gather(values, sf_src + row_idx * 2, sf_indices, all16);
+        asc_storealign(sf_dst + row_idx * 2, values, all16);
+    }
+}
+
+} // namespace deep_gemm
+
+
+namespace deep_gemm {
+using namespace __cce_simd;
+using namespace layout::paged_sparse_mqa_logits;
+
+#if defined(__DAV_VEC__)
+__simd_vf__ inline void vf_scale_reindex_weights(__ubuf__ bfloat16_t* w) {
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    vector_bfloat16_t raw, scale, out;
+    asc_loadalign(raw, w);
+    asc_duplicate_scalar(out, static_cast<bfloat16_t>(0.0f), all);
+    asc_duplicate_scalar(scale, static_cast<bfloat16_t>(0.015625f), all);
+    asc_mula(out, raw, scale, all);
+    asc_storealign(w, out, all);
+    asc_mem_bar(VST_VLD);
+}
+
+// Prefetch token-major DATA and separate SF pages into RAW UB buffers (pure MTE2, zero SIMT).
+template <uint32_t kSplitKV, uint32_t kPageKV, bool kIsFP4, uint32_t kSparseBlockKV>
+__aicore__ inline void paged_sparse_mqa_prefetch_kv_split(
+    __gm__ uint8_t* raw_data, uint64_t data_page_stride,
+    __gm__ uint8_t* raw_sf, uint64_t sf_page_stride,
+    __gm__ uint32_t* physical_kv_token_starts, uint32_t page, uint32_t num_rows,
+    __ubuf__ uint8_t* scratch, uint32_t chunk_begin, uint32_t chunk_end
+) {
+    constexpr uint32_t kDataBytes = kHeadDim / (kIsFP4 ? 2 : 1);
+    constexpr uint32_t kRows = kSplitKV / 2, kTokenBytes = kDataBytes + kSparseSFBytes, kRawBytes = kRows * kTokenBytes;
+    constexpr uint32_t kStageBytes = 2 * kRawBytes;
+    static_assert(kPageKV == 64 || kPageKV == 128);
+    const auto byte_offset = [](uint32_t token, uint64_t page_stride, uint32_t token_bytes) __aicore__ {
+        return static_cast<uint64_t>(token / kPageKV) * page_stride + (token % kPageKV) * token_bytes;
+    };
+    const uint32_t num_chunks = ceil_div(num_rows, kRows);
+    for (uint32_t block_idx = 0; chunk_begin == 0 && block_idx < num_rows / kSparseBlockKV;
+         block_idx += kDCacheLineBytes / sizeof(uint32_t))
+        asc_datacache_preload(
+            reinterpret_cast<__gm__ uint64_t*>(physical_kv_token_starts + page * (kCompactPageTokens / kSparseBlockKV) + block_idx), 0);
+    for (uint32_t chunk_idx = chunk_begin; chunk_idx < num_chunks && chunk_idx < chunk_end; ++chunk_idx) {
+        const auto event = static_cast<event_t>(chunk_idx);
+        auto raw = scratch + chunk_idx * kStageBytes;
+        const uint32_t rows = min(kRows, num_rows - chunk_idx * kRows);
+        asc_sync_wait(PIPE_V, PIPE_MTE2, event);
+        for (uint32_t block_idx = 0; block_idx < rows / kSparseBlockKV; block_idx += 2) {
+            const uint32_t offset = page * (kCompactPageTokens / kSparseBlockKV) + chunk_idx * (kRows / kSparseBlockKV) + block_idx;
+            const uint32_t first = physical_kv_token_starts[offset], second = physical_kv_token_starts[offset + 1];
+            if (first == 0xffffffffu)
+                continue;
+            const auto copy_region = [&](uint32_t token_bytes, uint64_t page_stride, __gm__ uint8_t* src, __ubuf__ uint8_t* dst) __aicore__ {
+                const uint32_t block_bytes = kSparseBlockKV * token_bytes;
+                dst += block_idx * block_bytes;
+                const uint64_t off0 = byte_offset(first, page_stride, token_bytes);
+                if (second != 0xffffffffu && second != first) {
+                    const uint64_t off1 = byte_offset(second, page_stride, token_bytes);
+                    if (off1 > off0 && (off1 - off0) <= (1ull << 40) - 1) {
+                        copy_gm_to_ub(dst, src + off0, 2, block_bytes, off1 - off0, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                        return;
+                    }
+                }
+                copy_gm_to_ub(dst, src + off0, 1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                if (second != 0xffffffffu) {
+                    const uint64_t off1 = byte_offset(second, page_stride, token_bytes);
+                    copy_gm_to_ub(dst + block_bytes, src + off1, 1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                }
+            };
+            copy_region(kDataBytes, data_page_stride, raw_data, raw);
+            copy_region(kSparseSFBytes, sf_page_stride, raw_sf, raw + kRows * kDataBytes);
+        }
+        asc_sync_notify(PIPE_MTE2, PIPE_V, event);
+    }
+}
+
+template <uint32_t kSplitKV, bool kIsFP4>
+__aicore__ inline void paged_sparse_mqa_publish_kv_split(
+    __gm__ uint8_t* compact, uint32_t page, uint32_t num_rows, __ubuf__ uint8_t* scratch,
+    __cbuf__ uint8_t* l1_data, __cbuf__ uint8_t* l1_sf
+) {
+    constexpr uint32_t kDataBytes = kHeadDim / (kIsFP4 ? 2 : 1);
+    constexpr uint32_t kRows = kSplitKV / 2, kTokenBytes = kDataBytes + kSparseSFBytes, kRawBytes = kRows * kTokenBytes;
+    constexpr uint32_t kStageBytes = 2 * kRawBytes;
+    const uint32_t num_chunks = ceil_div(num_rows, kRows);
+    for (uint32_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+        const auto event = static_cast<event_t>(chunk_idx);
+        const uint32_t begin = chunk_idx * kRows, rows = min(kRows, num_rows - begin);
+        auto raw = scratch + chunk_idx * kStageBytes;
+        auto data = raw + kRawBytes;
+        auto scales = data + kRows * kDataBytes;
+        asc_sync_wait(PIPE_MTE2, PIPE_V, event);
+        asc_sync_wait(PIPE_MTE3, PIPE_V, event);
+        vf_sparse_mqa_logits_convert_kv<kRows, kIsFP4>(
+            reinterpret_cast<__ubuf__ uint32_t*>(raw),
+            reinterpret_cast<__ubuf__ uint32_t*>(data), reinterpret_cast<__ubuf__ uint16_t*>(scales),
+            reinterpret_cast<__ubuf__ uint16_t*>(raw + kRows * kDataBytes), rows);
+        asc_sync_notify(PIPE_V, PIPE_MTE2, event);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, event);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, event);
+        auto output = compact + static_cast<uint64_t>(page) * (kCompactPageTokens * kTokenBytes);
+        asc_copy_ub2gm_align(output + num_rows * kDataBytes + begin * kSparseSFBytes, scales, 1,
+                             rows * kSparseSFBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+                             rows * kSparseSFBytes, rows * kSparseSFBytes);
+        asc_copy_ub2gm_align(output + begin * 32, data, kDataBytes / 32, rows * 32,
+                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, num_rows * 32, kRows * 32);
+        for (uint32_t frag_idx = 0; frag_idx < kDataBytes / 32; ++frag_idx)
+            asc_copy_ub2l1(l1_data + (frag_idx * kSplitKV + begin) * 32,
+                           data + frag_idx * kRows * 32, aligned(rows, 128u) * 32);
+        asc_copy_ub2l1(l1_sf + begin * kSparseSFBytes, scales, aligned(rows, 128u) * kSparseSFBytes);
+        asc_sync_notify(PIPE_MTE3, PIPE_V, event);
+    }
+}
+#endif
+
+template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint32_t kPageKV>
+__aicore__ inline void paged_sparse_mqa_logits_core(
+    uint32_t core_id, uint32_t subblock_id,
+    uint32_t weights_stride, uint32_t logits_stride,
+    __gm__ uint8_t* q, __gm__ int16_t* sf_q,
+    __gm__ uint8_t* raw_data, uint64_t data_page_stride,
+    __gm__ uint8_t* raw_sf, uint64_t sf_page_stride,
+    __gm__ uint8_t* compact, __gm__ bfloat16_t* weights, __gm__ bfloat16_t* logits,
+    __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits
+) {
+    using qk_dtype_t = std::conditional_t<kIsFP4, float4_e2m1x2_t, float8_e4m3_t>;
+    constexpr uint32_t kHeadPitch = (kNumHeads + 15) / 16 * 16;
+    constexpr uint32_t kSplitKV = get_split_kv(true, kIsFP4);
+    constexpr uint32_t kDataBytes = kIsFP4 ? 64 : 128, kTokenBytes = kDataBytes + kSparseSFBytes;
+    static_assert(kNumHeads >= 4 && kNumHeads <= kNumMaxHeads && kNumHeads % 4 == 0);
+    constexpr uint32_t kNumScoreStages = kFirst ? 1 : 2;
+    constexpr uint32_t kNumKVStages = 6;
+    constexpr uint32_t kPageBytes = kCompactPageTokens * kTokenBytes;
+    constexpr uint32_t kKVStageBytes = kSplitKV * (kFirst ? kDataBytes : kTokenBytes);
+    constexpr uint32_t kFinishFlag = kNumScoreStages + kNumKVStages;
+    constexpr l1_ptr<qk_dtype_t> l1q(4 * kHeadPitch, kHeadDim);
+    constexpr l1_ptr<qk_dtype_t> l1kv(kSplitKV, kHeadDim, l1q.offset(1));
+    constexpr l1_ptr<int16_t> l1_sf_q(4 * kHeadPitch, 2, l1kv.addr + kNumKVStages * kKVStageBytes);
+    constexpr l1_ptr<int16_t> l1_sf_kv(kFirst ? kSplitKV : 0, 2, l1_sf_q.offset(1));
+    constexpr l1_ptr<qk_dtype_t> next_l1q(4 * kHeadPitch, kHeadDim, l1_sf_kv.offset(kNumKVStages));
+    constexpr l1_ptr<int16_t> next_l1_sf_q(4 * kHeadPitch, 2, next_l1q.offset(1));
+    static_assert(kFirst || next_l1_sf_q.offset(1) <= L1SizeBytes);
+    constexpr l0a_ptr<qk_dtype_t> pair(2 * kHeadPitch, kHeadDim);
+    constexpr l0a_ptr<qk_dtype_t> single(kHeadPitch, kHeadDim, pair.offset(2));
+    constexpr l0b_ptr<qk_dtype_t> l0b(kSplitKV, kHeadDim);
+    constexpr uint32_t kNumL0BStages = l0b.offset(2) <= L0BSizeBytes ? 2 : 1;
+    constexpr l0c_ptr<float> l0c(2 * kHeadPitch, kSplitKV);
+    constexpr ub_ptr<bfloat16_t> ub_score(2 * kHeadPitch, kSplitKV);
+    constexpr ub_ptr<bfloat16_t> ub_weights(1, aligned(2 * kNumHeads, 128u), ub_score.offset(kNumScoreStages));
+    constexpr ub_ptr<bfloat16_t> ub_q_block_logits(1, 2 * kMaxOutputTokens, ub_weights.offset(1));
+    constexpr ub_ptr<uint16_t> ub_mapping(1, 2 * kMaxOutputTokens / kSparseBlockKV + 128, ub_q_block_logits.offset(1));
+    constexpr ub_ptr<bfloat16_t> next_weights(1, aligned(2 * kNumHeads, 128u), ub_mapping.offset(1));
+    constexpr ub_ptr<uint16_t> next_ub_mapping(1, 2 * kMaxOutputTokens / kSparseBlockKV + 128, next_weights.offset(1));
+    static_assert(next_ub_mapping.offset(1) <= kSparseUBBytes);
+    constexpr ub_ptr<uint8_t> ub_first_scratch(1, 2 * kSplitKV * kTokenBytes,
+                                               kFirst ? next_ub_mapping.offset(1) : ub_mapping.offset(1));
+    static_assert(!kFirst || ub_first_scratch.offset(1) <= kSparseUBBytes);
+    static_assert(l1_sf_kv.offset(kNumKVStages) <= L1SizeBytes);
+    static_assert(single.offset(4) <= L0ASizeBytes && l0c.offset(2) <= L0CSizeBytes);
+
+    const auto ranges = reinterpret_cast<__gm__ SplitKVRange*>(kv_splits);
+    const uint32_t first_begin = ranges[2 * core_id].begin, second_begin = ranges[2 * core_id + 1].begin;
+    const uint32_t num_first_kv_splits = ranges[2 * core_id].end - first_begin;
+    const uint64_t num_kv_splits = num_first_kv_splits + static_cast<uint64_t>(ranges[2 * core_id + 1].end - second_begin);
+    const auto kv_split_records = reinterpret_cast<__gm__ SplitKV*>(ranges + 2 * kNumAICores);
+    const auto get_kv_split = [&](uint64_t kv_split_idx) __aicore__ {
+        return kv_split_records + (kv_split_idx < num_first_kv_splits ? first_begin + kv_split_idx : second_begin + kv_split_idx - num_first_kv_splits);
+    };
+#if defined(__DAV_CUBE__)
+    asc_set_mmad_direction_n();
+    set_flags<PIPE_M, PIPE_MTE1, kNumL0BStages>();
+    if constexpr (!kFirst)
+        set_flags<PIPE_MTE1, PIPE_MTE2, kNumKVStages, 2>();
+    if constexpr (kFirst)
+        for (uint32_t stage = 0; stage < kNumKVStages; ++stage)
+            set_intra_block(PIPE_MTE1, (stage ^ 1u) & 1u, kNumScoreStages + stage);
+    uint32_t l0c_stage_idx = 0, l0b_stage_idx = 0, kv_stage_idx = 0;
+    uint32_t owner_stages[2] = {};
+    uint32_t query_stage = 0;
+    const auto prefetch_data = [&](uint64_t kv_split_idx) __aicore__ {
+        if constexpr (!kFirst) {
+            if (kv_split_idx >= num_kv_splits)
+                return;
+            const uint32_t stage = kv_split_idx % kNumKVStages;
+            const auto record = get_kv_split(kv_split_idx);
+            const uint32_t page = record->compact_page_idx, n = aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens);
+            const auto event = static_cast<event_t>(2 + stage);
+            asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event);
+            asc_set_gm2l1_loop_size(1, 1);
+            asc_set_gm2l1_loop1_stride(0, 0);
+            asc_set_gm2l1_loop2_stride(0, 0);
+            asc_copy_gm2l1_align(l1kv.offset_bytes(stage * kKVStageBytes).template ptr<uint8_t>(),
+                                 compact + static_cast<uint64_t>(page) * kPageBytes, 1, n * kTokenBytes, 0, 0, false,
+                                 asc_load_l2_cache_mode::NOTALLOC_KEEP, n * kTokenBytes, n * kTokenBytes);
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE1, event);
+        }
+    };
+    const gm_ptr<int16_t> sf_q_t(2, reinterpret_cast<uintptr_t>(sf_q));
+    const auto load_query = [&](uint32_t query_begin, uint32_t num_q_block_queries, auto dst_q, auto dst_sf) __aicore__ {
+        if constexpr (kNumHeads == kHeadPitch) {
+            copy_gm_to_l1(dst_q, gm_ptr<qk_dtype_t>(kDataBytes,
+                                                    reinterpret_cast<uintptr_t>(q + static_cast<uint64_t>(query_begin) * kNumHeads * kDataBytes)), num_q_block_queries * kNumHeads, kHeadDim);
+            copy_gm_to_l1_mx(dst_sf, sf_q_t.index(query_begin * kNumHeads, 0), num_q_block_queries * kNumHeads, 2);
+        } else {
+            for (uint32_t query = 0; query < num_q_block_queries; ++query) {
+                const l1_ptr<qk_dtype_t> dst(4 * kHeadPitch, kHeadDim, dst_q.addr + query * kHeadPitch * 32);
+                const l1_ptr<int16_t> sf(4 * kHeadPitch, 2, dst_sf.addr + query * kHeadPitch * 4);
+                fill_mn_tail_block(dst, kNumHeads, kHeadPitch);
+                copy_gm_to_l1(dst, gm_ptr<qk_dtype_t>(kDataBytes,
+                                                      reinterpret_cast<uintptr_t>(q + static_cast<uint64_t>(query_begin + query) * kNumHeads * kDataBytes)), kNumHeads, kHeadDim);
+                copy_gm_to_l1_mx(sf, sf_q_t.index((query_begin + query) * kNumHeads, 0), kNumHeads, 2);
+            }
+        }
+    };
+    const auto prefetch_query = [&](uint64_t kv_split_idx, uint32_t stage) __aicore__ {
+        if constexpr (!kFirst) {
+            if (kv_split_idx >= num_kv_splits)
+                return;
+            const auto kv_split = get_kv_split(kv_split_idx);
+            const uint32_t query_begin = kv_split->query_begin, num_q_block_queries = SplitKV::num_q_block_queries(kv_split->control);
+            const auto event = static_cast<event_t>(stage);
+            asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event);
+            const auto dst_q = stage ? next_l1q : l1q;
+            const auto dst_sf = stage ? next_l1_sf_q : l1_sf_q;
+            load_query(query_begin, num_q_block_queries, dst_q, dst_sf);
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE1, event);
+        }
+    };
+    if constexpr (!kFirst)
+        set_flags<PIPE_MTE1, PIPE_MTE2, 2>();
+    prefetch_query(0, 0);
+    prefetch_data(0);
+    for (uint64_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++kv_split_idx) {
+        const auto kv_split = get_kv_split(kv_split_idx);
+        for (uint32_t pair_idx = 0; pair_idx < 2; ++pair_idx) {
+            const uint32_t query_mask = SplitKV::query_mask(kv_split->control, pair_idx);
+            if (!query_mask)
+                continue;
+            const bool load_kv = pair_idx == 0 || !SplitKV::query_mask(kv_split->control, 0);
+            const bool release_kv = pair_idx == 1 || !SplitKV::query_mask(kv_split->control, 1);
+            const uint32_t issued_n = (SplitKV::num_blocks(kv_split->control) * kSparseBlockKV + 127) / 128 * 128;
+            if (load_kv && (kv_split->control & SplitKV::kQBlockBegin)) {
+                asc_sync_notify(PIPE_M, PIPE_MTE1, EVENT_ID2);
+                asc_sync_wait(PIPE_M, PIPE_MTE1, EVENT_ID2);
+                if constexpr (kFirst) {
+                    asc_sync_notify(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+                    asc_sync_wait(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+                }
+                const uint32_t query_begin = kv_split->query_begin, num_q_block_queries = SplitKV::num_q_block_queries(kv_split->control);
+                if constexpr (kFirst) {
+                    load_query(query_begin, num_q_block_queries, l1q, l1_sf_q);
+                    asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                    asc_sync_wait(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                } else {
+                    asc_sync_wait(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(query_stage));
+                    prefetch_query(kv_split_idx + kv_split->num_q_block_kv_splits, query_stage ^ 1u);
+                }
+                const auto current_q = kFirst || query_stage == 0 ? l1q : next_l1q;
+                const auto current_sf = kFirst || query_stage == 0 ? l1_sf_q : next_l1_sf_q;
+                for (uint32_t idx = 0; idx < (num_q_block_queries + 1) / 2; ++idx) {
+                    if (idx * 2 + 1 < num_q_block_queries) {
+                        copy_l1_to_l0a(pair[idx], current_q, idx * 2 * kHeadPitch, 0);
+                        copy_l1_to_l0a_mx(pair[idx], current_sf, idx * 2 * kHeadPitch, 0, kHeadDim);
+                    }
+                    for (uint32_t q_idx = 0; q_idx < min(2u, num_q_block_queries - idx * 2); ++q_idx) {
+                        copy_l1_to_l0a(single[idx * 2 + q_idx], current_q, idx * 2 * kHeadPitch + q_idx * kHeadPitch, 0);
+                        copy_l1_to_l0a_mx(single[idx * 2 + q_idx], current_sf, idx * 2 * kHeadPitch + q_idx * kHeadPitch, 0, kHeadDim);
+                    }
+                }
+                if constexpr (!kFirst) {
+                    asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(query_stage));
+                    query_stage ^= 1u;
+                }
+                asc_sync_notify(PIPE_MTE1, PIPE_M, EVENT_ID2);
+                asc_sync_wait(PIPE_MTE1, PIPE_M, EVENT_ID2);
+            }
+            const uint32_t current_b = l0b_stage_idx;
+            const auto b_event = static_cast<event_t>(current_b);
+            const auto rhs = l0b[current_b].as_mad_aligned(issued_n, kHeadDim);
+            if (load_kv) {
+                const auto input_event = static_cast<event_t>(2 + kv_stage_idx);
+                if constexpr (kFirst) {
+                    wait_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) & 1u, kNumScoreStages + kv_stage_idx);
+                } else {
+                    asc_sync_wait(PIPE_MTE2, PIPE_MTE1, input_event);
+                    prefetch_data(kv_split_idx + 1);
+                }
+                asc_sync_wait(PIPE_M, PIPE_MTE1, b_event);
+                if constexpr (kFirst) {
+                    copy_l1_to_l0b(rhs, l1kv[kv_stage_idx], 0, 0);
+                    copy_l1_to_l0b_mx(rhs, l1_sf_kv[kv_stage_idx], 0, 0, kHeadDim);
+                    set_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) & 1u, kNumScoreStages + kv_stage_idx);
+                } else {
+                    const auto record = get_kv_split(kv_split_idx);
+                    const uint32_t n = aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens);
+                    const auto data = l1kv.offset_bytes(kv_stage_idx * kKVStageBytes);
+                    const l1_ptr<int16_t> sf(n, 2, data.addr + n * kDataBytes);
+                    asc_copy_l12l0b(rhs.ptr(), data.ptr(), 0, 0, n / FRAC_MN,
+                                    kHeadDim / get_frac_k<qk_dtype_t>(), n / FRAC_MN, issued_n / FRAC_MN);
+                    copy_l1_to_l0b_mx(rhs.as_mad_aligned(n, kHeadDim), sf, 0, 0, kHeadDim);
+                }
+                asc_sync_notify(PIPE_MTE1, PIPE_M, b_event);
+                asc_sync_wait(PIPE_MTE1, PIPE_M, b_event);
+            }
+            const uint32_t score_stage_idx = owner_stages[pair_idx]++ % kNumScoreStages;
+            const uint32_t m = query_mask == 3 ? 2 * kHeadPitch : kHeadPitch;
+            const auto result = l0c[l0c_stage_idx].as_mad_aligned(m, issued_n);
+            const auto lhs = query_mask == 3 ? pair[pair_idx] : single[pair_idx * 2 + (query_mask == 2)];
+            mad(result, lhs, rhs, m, issued_n, kHeadDim, asc_unit_flag_mode::ENABLE_UPDATE, true);
+            if (release_kv)
+                l0b_stage_idx = (l0b_stage_idx + 1) % kNumL0BStages;
+            const uint32_t owner = pair_idx;
+            wait_intra_block(PIPE_FIX, owner, score_stage_idx);
+            copy_l0c_to_ub(ub_score[score_stage_idx].as_mad_aligned(m, issued_n), result, m, issued_n,
+                           asc_dual_dst_mode::DUAL_DST_DISABLE, owner, asc_quant_mode::F322BF16,
+                           true, false, asc_unit_flag_mode::ENABLE_UPDATE);
+            set_intra_block(PIPE_FIX, owner, score_stage_idx);
+            if (release_kv) {
+                asc_sync_notify(PIPE_M, PIPE_MTE1, b_event);
+                if constexpr (!kFirst)
+                    asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(2 + kv_stage_idx));
+                kv_stage_idx = (kv_stage_idx + 1) % kNumKVStages;
+            }
+            l0c_stage_idx ^= 1;
+        }
+    }
+    // Drain all remaining pipe & intra-block tokens before persistent runtime returns.
+    wait_flags<PIPE_M, PIPE_MTE1, kNumL0BStages>();
+    if constexpr (!kFirst) {
+        wait_flags<PIPE_MTE1, PIPE_MTE2, 2>();
+        wait_flags<PIPE_MTE1, PIPE_MTE2, kNumKVStages, 2>();
+    }
+    for (uint32_t owner = 0; owner < 2; ++owner)
+        for (uint32_t s = 0; s < kNumScoreStages; ++s)
+            wait_intra_block(PIPE_FIX, owner, s);
+    set_intra_block(PIPE_FIX, 0, kFinishFlag);
+    set_intra_block(PIPE_FIX, 1, kFinishFlag);
+#elif defined(__DAV_VEC__)
+    const uint32_t aiv_idx = subblock_id;
+    uint32_t owner_stage = 0, q_block_stage = 0;
+    const auto get_num_owned_queries = [](uint32_t num_q_block_queries, uint32_t aiv_idx) __aicore__ {
+        return num_q_block_queries > aiv_idx * 2 ? min(2u, num_q_block_queries - aiv_idx * 2) : 0;
+    };
+    const auto prefetch_kv = [&](uint64_t kv_split_idx, uint32_t chunk_begin = 0, uint32_t chunk_end = 2) __aicore__ {
+        if constexpr (kFirst) {
+            const uint32_t stage = kv_split_idx % kNumKVStages;
+            if (kv_split_idx >= num_kv_splits || aiv_idx != ((stage ^ 1u) & 1u))
+                return;
+            const auto record = get_kv_split(kv_split_idx);
+            paged_sparse_mqa_prefetch_kv_split<kSplitKV, kPageKV, kIsFP4, kSparseBlockKV>(
+                raw_data, data_page_stride, raw_sf, sf_page_stride, physical_kv_token_starts,
+                record->compact_page_idx, aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens),
+                ub_first_scratch.ptr(), chunk_begin, chunk_end);
+        }
+    };
+    const auto publish_kv = [&](uint64_t kv_split_idx) __aicore__ {
+        if constexpr (kFirst) {
+            const uint32_t stage = kv_split_idx % kNumKVStages;
+            if (kv_split_idx >= num_kv_splits || aiv_idx != ((stage ^ 1u) & 1u))
+                return;
+            const auto record = get_kv_split(kv_split_idx);
+            const uint32_t n = aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens);
+            wait_intra_block(PIPE_MTE3, aiv_idx, kNumScoreStages + stage);
+            paged_sparse_mqa_publish_kv_split<kSplitKV, kIsFP4>(
+                compact, record->compact_page_idx, n,
+                ub_first_scratch.ptr(), reinterpret_cast<__cbuf__ uint8_t*>(l1kv[stage].ptr()),
+                reinterpret_cast<__cbuf__ uint8_t*>(l1_sf_kv[stage].ptr()));
+            set_intra_block(PIPE_MTE3, aiv_idx, kNumScoreStages + stage);
+        }
+    };
+    if constexpr (kFirst) {
+        set_flags<PIPE_V, PIPE_MTE2, 2>();
+        set_flags<PIPE_MTE3, PIPE_V, 2>();
+        for (uint32_t idx = 0; idx < kNumKVStages; ++idx) {
+            prefetch_kv(idx);
+            publish_kv(idx);
+        }
+    }
+    const auto prefetch_q_block = [&](uint64_t kv_split_idx, uint32_t stage) __aicore__ {
+        if (kv_split_idx >= num_kv_splits)
+            return;
+        const auto event = static_cast<event_t>(2 + stage);
+        asc_sync_wait(PIPE_V, PIPE_MTE2, event);
+        auto dst_weights = stage ? next_weights.ptr() : ub_weights.ptr();
+        auto dst_mapping = stage ? next_ub_mapping.ptr() : ub_mapping.ptr();
+        const auto kv_split = get_kv_split(kv_split_idx);
+        const uint32_t query_begin = kv_split->query_begin, num_q_block_queries = SplitKV::num_q_block_queries(kv_split->control);
+        const uint32_t num_owned_queries = get_num_owned_queries(num_q_block_queries, aiv_idx);
+        if (num_owned_queries) {
+            copy_gm_to_ub(dst_weights, weights + static_cast<uint64_t>(query_begin + aiv_idx * 2) * weights_stride,
+                          weights_stride == kNumHeads ? 1 : num_owned_queries, weights_stride == kNumHeads ? num_owned_queries * kNumHeads : kNumHeads,
+                          static_cast<uint64_t>(weights_stride == kNumHeads ? num_owned_queries * kNumHeads : weights_stride) * sizeof(bfloat16_t));
+            copy_gm_to_ub(dst_mapping, mapping + static_cast<uint64_t>(query_begin + aiv_idx * 2) * (kMaxOutputTokens / kSparseBlockKV),
+                          1, num_owned_queries * (kMaxOutputTokens / kSparseBlockKV), num_owned_queries * (kMaxOutputTokens / kSparseBlockKV) * sizeof(uint16_t),
+                          asc_load_l2_cache_mode::NOTALLOC_KEEP);
+        }
+        asc_sync_notify(PIPE_MTE2, PIPE_V, event);
+    };
+    set_flags<PIPE_V, PIPE_MTE2, 2, 2>();
+    prefetch_q_block(0, 0);
+    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID2);
+    uint32_t output_begins[2] = {};
+    set_intra_blocks<PIPE_V, kNumScoreStages>(aiv_idx);
+    for (uint64_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++kv_split_idx) {
+        const auto kv_split = get_kv_split(kv_split_idx);
+        for (uint32_t pair_idx = 0; pair_idx < 2; ++pair_idx) {
+            const uint32_t query_mask = SplitKV::query_mask(kv_split->control, pair_idx);
+            if (!query_mask)
+                continue;
+            const bool load_kv = pair_idx == 0 || !SplitKV::query_mask(kv_split->control, 0);
+            const bool release_kv = pair_idx == 1 || !SplitKV::query_mask(kv_split->control, 1);
+            if (load_kv && (kv_split->control & SplitKV::kQBlockBegin)) {
+                asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID2);
+                output_begins[0] = kv_split->output_ranges[aiv_idx * 2] & 65535u;
+                output_begins[1] = kv_split->output_ranges[aiv_idx * 2 + 1] & 65535u;
+                asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + q_block_stage));
+                vf_scale_reindex_weights(q_block_stage == 0 ? ub_weights.ptr() : next_weights.ptr());
+                prefetch_q_block(kv_split_idx + kv_split->num_q_block_kv_splits, q_block_stage ^ 1u);
+            }
+            if (load_kv)
+                prefetch_kv(kv_split_idx + kNumKVStages, 0, 1);
+            if (aiv_idx == pair_idx) {
+                const uint32_t issued_n = (SplitKV::num_blocks(kv_split->control) * kSparseBlockKV + 127) / 128 * 128;
+                const uint32_t score_stage_idx = owner_stage++ % kNumScoreStages;
+                wait_intra_block(PIPE_V, aiv_idx, score_stage_idx);
+                const auto reduce = [&](auto num_elems) __aicore__ {
+                    auto current_weights = q_block_stage == 0 ? ub_weights.ptr() : next_weights.ptr();
+                    auto current_mapping = q_block_stage == 0 ? ub_mapping.ptr() : next_ub_mapping.ptr();
+                    constexpr uint32_t kNumElems = decltype(num_elems)::value;
+                    const uint32_t num_blocks = SplitKV::num_blocks(kv_split->control);
+                    const auto control = reinterpret_cast<__gm__ volatile uint32_t*>(&kv_split->control);
+                    const uint32_t num_blocks1 = (*control >> SplitKV::kNumBlocksShift) & 127u;
+                    const uint32_t begin0 = (kv_split->map_begins[pair_idx] & 65535u);
+                    const uint32_t begin1 = (kv_split->map_begins[pair_idx] >> 16);
+                    if (query_mask == 3)
+                        vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 2>(
+                            ub_score[score_stage_idx].ptr(), current_weights, ub_q_block_logits.ptr(), current_mapping, begin0, begin1, num_blocks, num_blocks1, output_begins[0], output_begins[1]);
+                    else
+                        vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 1>(
+                            ub_score[score_stage_idx].ptr(), current_weights + (query_mask == 2 ? kNumHeads : 0),
+                            ub_q_block_logits.ptr() + (query_mask == 2 ? kMaxOutputTokens : 0),
+                            current_mapping, begin0, begin1, num_blocks, num_blocks1, output_begins[query_mask == 2], 0);
+                };
+                switch (issued_n) {
+                    case 128: reduce(std::integral_constant<uint32_t, 128>{}); break;
+                    case 256: reduce(std::integral_constant<uint32_t, 256>{}); break;
+                    case 384: reduce(std::integral_constant<uint32_t, 384>{}); break;
+                    case 512: reduce(std::integral_constant<uint32_t, 512>{}); break;
+                }
+                set_intra_block(PIPE_V, aiv_idx, score_stage_idx);
+            }
+            if (load_kv)
+                prefetch_kv(kv_split_idx + kNumKVStages, 1, 2);
+            if (release_kv)
+                publish_kv(kv_split_idx + kNumKVStages);
+            if (release_kv && (kv_split->control & SplitKV::kQBlockEnd)) {
+                asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(2 + q_block_stage));
+                q_block_stage ^= 1u;
+                const uint32_t query_begin = kv_split->query_begin, num_q_block_queries = SplitKV::num_q_block_queries(kv_split->control);
+                const uint32_t num_owned_queries = get_num_owned_queries(num_q_block_queries, aiv_idx);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID2);
+                for (uint32_t local_query_idx = 0; local_query_idx < num_owned_queries; ++local_query_idx) {
+                    const uint32_t q_idx = aiv_idx * 2 + local_query_idx, range = kv_split->output_ranges[q_idx];
+                    const uint32_t begin = output_begins[local_query_idx], count = (range & 65535u) + (range >> 16) - begin;
+                    if (count)
+                        copy_ub_to_gm(logits + static_cast<uint64_t>(query_begin + q_idx) * logits_stride + begin,
+                                      ub_q_block_logits.ptr() + local_query_idx * kMaxOutputTokens, 1, count, count * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                }
+                asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID2);
+            }
+        }
+    }
+    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID2);
+    wait_flags<PIPE_V, PIPE_MTE2, 2, 2>();
+    if constexpr (kFirst) {
+        wait_flags<PIPE_V, PIPE_MTE2, 2>();
+        wait_flags<PIPE_MTE3, PIPE_V, 2>();
+        for (uint32_t s = 0; s < kNumKVStages; ++s)
+            if (aiv_idx == ((s ^ 1u) & 1u))
+                wait_intra_block(PIPE_MTE3, aiv_idx, kNumScoreStages + s);
+    }
+    wait_intra_block(PIPE_MTE3, aiv_idx, kFinishFlag);
+#endif
+}
+
+template <bool kFirst>
+static __aicore__ __attribute__((noinline)) void run_reindex_score(__gm__ int64_t* args) {
+    if (args[10] <= 0)
+        return;
+    auto key = reinterpret_cast<__gm__ Tensor*>(args[3]);
+    auto scale = reinterpret_cast<__gm__ Tensor*>(args[4]);
+    auto weights_t = reinterpret_cast<__gm__ Tensor*>(args[2]);
+    auto logits_t = reinterpret_cast<__gm__ Tensor*>(args[9]);
+    const uint32_t worker = get_block_idx(args);
+    const uint32_t workers = get_block_num(args);
+    uint32_t subblock_id = 0;
+#if defined(__DAV_VEC__)
+    subblock_id = get_sub_block_id(args);
+#endif
+    const auto sync_intra_core = []() __aicore__ {
+        asc_sync_pipe(PIPE_ALL);
+#if defined(__DAV_CUBE__)
+        asc_sync_intra_arrive(PIPE_FIX, 8);
+        asc_sync_intra_arrive(PIPE_FIX, 24);
+        asc_sync_intra_wait(PIPE_FIX, 9);
+        asc_sync_intra_wait(PIPE_FIX, 25);
+        asc_sync_notify(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
+        asc_sync_wait(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
+#elif defined(__DAV_VEC__)
+        asc_sync_intra_wait(PIPE_V, 8);
+        asc_sync_intra_arrive(PIPE_V, 9);
+        asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID7);
+        asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID7);
+#endif
+    };
+    sync_intra_core();
+    const uint64_t saved_ctrl = get_ctrl();
+    asc_init();
+    const uint32_t weights_stride = static_cast<uint32_t>(weights_t->strides[0]);
+    const uint32_t logits_stride = static_cast<uint32_t>(logits_t->strides[0]);
+    const uint64_t data_page_stride = static_cast<uint64_t>(key->strides[0]);
+    const uint64_t sf_page_stride = static_cast<uint64_t>(scale->strides[0]);
+    for (uint32_t core_id = worker; core_id < kNumAICores; core_id += workers) {
+        if (core_id != worker)
+            sync_intra_core();
+        if (key->shapes[1] == 64) {
+            paged_sparse_mqa_logits_core<kFirst, true, 32, 8, 64>(
+                core_id, subblock_id, weights_stride, logits_stride,
+                data<uint8_t>(args, 0), reinterpret_cast<__gm__ int16_t*>(data<uint8_t>(args, 1)),
+                data<uint8_t>(args, 3), data_page_stride,
+                data<uint8_t>(args, 4), sf_page_stride,
+                data<uint8_t>(args, 8), data<bfloat16_t>(args, 2), data<bfloat16_t>(args, 9),
+                data<uint32_t>(args, 5), reinterpret_cast<__gm__ uint16_t*>(data<int16_t>(args, 6)),
+                data<uint32_t>(args, 7));
+        } else {
+            paged_sparse_mqa_logits_core<kFirst, true, 32, 8, 128>(
+                core_id, subblock_id, weights_stride, logits_stride,
+                data<uint8_t>(args, 0), reinterpret_cast<__gm__ int16_t*>(data<uint8_t>(args, 1)),
+                data<uint8_t>(args, 3), data_page_stride,
+                data<uint8_t>(args, 4), sf_page_stride,
+                data<uint8_t>(args, 8), data<bfloat16_t>(args, 2), data<bfloat16_t>(args, 9),
+                data<uint32_t>(args, 5), reinterpret_cast<__gm__ uint16_t*>(data<int16_t>(args, 6)),
+                data<uint32_t>(args, 7));
+        }
+    }
+    asc_sync();
+    set_ctrl(saved_ctrl);
+}
+
+}  // namespace deep_gemm
+
+#if defined(__DAV_VEC__)
+// Pure-AIV Ascend A5 SIMD kernel for DeepSeek V4.1 Flash projected index query:
+// slices the appended BF16 Q_B columns from projected_query, applies interleaved tail-64
+// RoPE, and quantizes to group-32 UE8M0 MXFP4 (round-half-away-from-zero).
+namespace index_q_rope {
+using namespace __cce_simd;
+
+__aicore__ inline __gm__ Tensor* tensor_desc(__gm__ int64_t* args, int slot) {
+    return reinterpret_cast<__gm__ Tensor*>(args[slot]);
+}
+
+// Convert 128 normalized FP32 values (64 even + 64 odd lanes) into 64 packed
+// FP4 E2M1x2 bytes using hardware ::vcvt with exact round-half-away-from-zero.
+__simd_callee__ inline void vf_quant_128_to_fp4_away_zero(
+    __ubuf__ uint8_t* dst_fp4, vector_float e_scaled, vector_float o_scaled,
+    vector_bool full32, vector_bool full16, vector_bool full8
+) {
+    vector_float f0, f1;
+    asc_intlv(f0, f1, e_scaled, o_scaled);
+
+    vector_uint16_t lo16, hi16;
+    asc_deintlv(lo16, hi16, reinterpret_cast<vector_uint16_t&>(f0), reinterpret_cast<vector_uint16_t&>(f1));
+
+    vector_uint16_t abs_mask, sign_mask;
+    asc_duplicate_scalar(abs_mask, static_cast<uint16_t>(0x7fffu), full16);
+    asc_duplicate_scalar(sign_mask, static_cast<uint16_t>(0x8000u), full16);
+
+    vector_uint16_t abs_hi, mag, sign_hi, high, sticky_u16;
+    asc_and(abs_hi, hi16, abs_mask, full16);
+    asc_and(sign_hi, hi16, sign_mask, full16);
+
+    // Clamp magnitude to 6.0f (BF16 0x40c0 = 16576); map NaN -> 0.
+    vector_bool is_nan_hi, is_nan_lo, is_nan, lo_nz;
+    asc_gt_scalar(is_nan_hi, abs_hi, static_cast<uint16_t>(0x7f80u), full16);
+    asc_eq_scalar(is_nan_lo, abs_hi, static_cast<uint16_t>(0x7f80u), full16);
+    asc_ne_scalar(lo_nz, lo16, static_cast<uint16_t>(0u), full16);
+    asc_and(is_nan_lo, is_nan_lo, lo_nz, full16);
+    asc_or(is_nan, is_nan_hi, is_nan_lo, full16);
+
+    asc_min_scalar(mag, abs_hi, static_cast<uint16_t>(16576u), full16);
+
+    // Setting BF16 bit 0 pushes all exact midpoints (whose low 5 mantissa bits are 0)
+    // above midpoint while keeping non-midpoints on the same side -> exact
+    // round-half-away-from-zero via ROUND_R.
+    vector_uint16_t one_u16, zero_u16;
+    asc_duplicate_scalar(one_u16, static_cast<uint16_t>(1u), full16);
+    asc_duplicate_scalar(zero_u16, static_cast<uint16_t>(0u), full16);
+    asc_or(high, mag, sign_hi, full16);
+    asc_or(sticky_u16, high, one_u16, full16);
+    asc_select(sticky_u16, zero_u16, sticky_u16, is_nan);
+
+    vector_f4e2m1x2 fp4_vec;
+    ::vcvt(fp4_vec, reinterpret_cast<vector_bfloat16_t&>(sticky_u16), full8, ROUND_R, PART_P0, MODE_ZEROING);
+    asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(dst_fp4),
+                                reinterpret_cast<vector_uint32_t&>(fp4_vec), full32);
+}
+
+// Quantize one 128-element row (even[0..63], odd[0..63]) to group-32 UE8M0 FP4
+// and return 4 UE8M0 scale codes in lanes 0..3 of a vector_uint32_t.
+__simd_callee__ inline vector_uint32_t vf_quant_row128_ue8m0(
+    __ubuf__ uint8_t* dst_fp4, vector_float even, vector_float odd,
+    vector_uint32_t pair_lo, vector_uint32_t pair_hi, vector_uint32_t group_idx32,
+    vector_bool full32, vector_bool full16, vector_bool full8
+) {
+    vector_float ae, ao, mpair, max16;
+    asc_abs(ae, even, full32);
+    asc_abs(ao, odd, full32);
+    asc_max(mpair, ae, ao, full32);
+    asc_reduce_max_datablock(max16, mpair, full32);
+
+    vector_uint32_t m0_bits, m1_bits;
+    asc_gather(m0_bits, reinterpret_cast<vector_uint32_t&>(max16), pair_lo);
+    asc_gather(m1_bits, reinterpret_cast<vector_uint32_t&>(max16), pair_hi);
+
+    vector_float amax32, clamped, raw_scale;
+    asc_max(amax32, reinterpret_cast<vector_float&>(m0_bits), reinterpret_cast<vector_float&>(m1_bits), full32);
+    asc_max_scalar(clamped, amax32, 0x1.8p-124f, full32);              // 6 * 2^-126
+    asc_mul_scalar(raw_scale, clamped, 0x1.5555555555555p-3f, full32); // * (1/6)
+
+    // exp = ceil(log2(raw_scale)) + 127 = (bits + 0x007fffff) >> 23, clamped to <= 254.
+    vector_uint32_t bits_plus, exp_u32, inv_exp_base, inv_exp, inv_bits, inv_g_bits;
+    asc_add_scalar(bits_plus, reinterpret_cast<vector_uint32_t&>(raw_scale), 0x007fffffu, full32);
+    asc_shiftright_scalar(exp_u32, bits_plus, static_cast<uint32_t>(23u), full32);
+    asc_min_scalar(exp_u32, exp_u32, 254u, full32);
+
+    asc_duplicate_scalar(inv_exp_base, 254u, full32);
+    asc_sub(inv_exp, inv_exp_base, exp_u32, full32);
+    vector_bool exp_ok;
+    asc_le_scalar(exp_ok, exp_u32, 254u, full32);
+    vector_uint32_t zero_u32;
+    asc_duplicate_scalar(zero_u32, 0u, full32);
+    asc_select(inv_exp, inv_exp, zero_u32, exp_ok);
+    asc_shiftleft_scalar(inv_bits, inv_exp, static_cast<uint32_t>(23u), full32);
+
+    asc_gather(inv_g_bits, inv_bits, group_idx32);
+    vector_float inv_g = reinterpret_cast<vector_float&>(inv_g_bits);
+
+    vector_float e_scaled, o_scaled;
+    asc_mul(e_scaled, even, inv_g, full32);
+    asc_mul(o_scaled, odd, inv_g, full32);
+
+    vf_quant_128_to_fp4_away_zero(dst_fp4, e_scaled, o_scaled, full32, full16, full8);
+    return exp_u32;
+}
+
+// Non-FMA interleaved RoPE applied in-place on 64 even + 64 odd lanes where
+// cos_vec = [1..1, cos[0..31]], sin_vec = [0..0, sin[0..31]].
+__simd_callee__ inline void vf_interleaved_rope_tail64(
+    vector_float& even, vector_float& odd, vector_float cos_vec, vector_float sin_vec, vector_bool full32
+) {
+    vector_float ec, os, es, oc, re, im;
+    asc_mul(ec, even, cos_vec, full32);
+    asc_mul(os, odd, sin_vec, full32);
+    asc_mul(es, even, sin_vec, full32);
+    asc_mul(oc, odd, cos_vec, full32);
+    asc_sub(re, ec, os, full32);
+    asc_add(im, es, oc, full32);
+    even = re;
+    odd = im;
+}
+
+__simd_vf__ inline void vf_init_cossin_prefix(__ubuf__ float* ub_cos, __ubuf__ float* ub_sin) {
+    vector_bool full32 = asc_create_mask_b32(PAT_ALL);
+    vector_float ones, zeros;
+    asc_duplicate_scalar(ones, 1.0f, full32);
+    asc_duplicate_scalar(zeros, 0.0f, full32);
+    asc_storealign(ub_cos, ones, full32);
+    asc_storealign(ub_sin, zeros, full32);
+}
+
+__simd_vf__ inline void vf_index_q_rope_fp4_16heads(
+    __ubuf__ bfloat16_t* ub_x, __ubuf__ float* ub_cos, __ubuf__ float* ub_sin,
+    __ubuf__ uint8_t* ub_out, __ubuf__ uint8_t* ub_sf
+) {
+    vector_bool full32 = asc_create_mask_b32(PAT_ALL);
+    vector_bool full16 = asc_create_mask_b16(PAT_ALL);
+    vector_bool full8 = asc_create_mask_b8(PAT_ALL);
+
+    vector_float cos_vec, sin_vec;
+    asc_loadalign(cos_vec, ub_cos);
+    asc_loadalign(sin_vec, ub_sin);
+
+    vector_int32_t lane_s32;
+    asc_arange(lane_s32, 0);
+    vector_uint32_t lane = reinterpret_cast<vector_uint32_t&>(lane_s32);
+
+    vector_uint32_t mask3, lane_mod4, pair_lo, pair_hi, group_idx32, lane_div4;
+    asc_duplicate_scalar(mask3, 3u, full32);
+    asc_and(lane_mod4, lane, mask3, full32);
+    asc_shiftleft_scalar(pair_lo, lane_mod4, 1u, full32);
+    asc_add_scalar(pair_hi, pair_lo, 1u, full32);
+    asc_shiftright_scalar(group_idx32, lane, 4u, full32);
+    asc_shiftright_scalar(lane_div4, lane, 2u, full32);
+
+    vector_uint32_t sf_acc;
+    asc_duplicate_scalar(sf_acc, 0u, full32);
+
+    #pragma unroll 4
+    for (uint32_t h = 0; h < 16u; ++h) {
+        vector_bfloat16_t x_bf;
+        asc_loadalign(x_bf, ub_x + h * 128u);
+
+        vector_float even, odd;
+        ::vcvt(even, x_bf, full16, PART_EVEN, MODE_ZEROING);
+        ::vcvt(odd, x_bf, full16, PART_ODD, MODE_ZEROING);
+
+        vf_interleaved_rope_tail64(even, odd, cos_vec, sin_vec, full32);
+
+        vector_uint32_t exp_u32 = vf_quant_row128_ue8m0(
+            ub_out + h * 64u, even, odd, pair_lo, pair_hi, group_idx32, full32, full16, full8);
+
+        // Gather exp_u32[lane & 3] into lanes [h*4 .. h*4+3] of sf_acc (64 uint32 -> 64 scale bytes).
+        vector_uint32_t exp_rep;
+        asc_gather(exp_rep, exp_u32, lane_mod4);
+        vector_bool h_mask;
+        asc_eq_scalar(h_mask, lane_div4, h, full32);
+        asc_select(sf_acc, exp_rep, sf_acc, h_mask);
+    }
+
+    asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(ub_sf), sf_acc, full32);
+}
+
+static __aicore__ __attribute__((noinline)) void run_index_q_rope_fp4(__gm__ int64_t* args) {
+    auto* proj_t = tensor_desc(args, 0);
+    auto* cos_t = tensor_desc(args, 1);
+    auto* sin_t = tensor_desc(args, 2);
+    auto* out_t = tensor_desc(args, 3);
+    auto* sf_t = tensor_desc(args, 4);
+
+    auto* proj = data<bfloat16_t>(args, 0);
+    auto* cosine = data<float>(args, 1);
+    auto* sine = data<float>(args, 2);
+    auto* out = data<uint8_t>(args, 3);
+    auto* out_sf = data<uint8_t>(args, 4);
+
+    const int32_t num_tokens = static_cast<int32_t>(args[6]);
+    const int64_t col_offset = args[7];
+    if (num_tokens <= 0) return;
+    asc_sync_pipe(PIPE_ALL);
+    const uint64_t saved_ctrl = get_ctrl();
+    asc_init();
+
+    const int32_t worker = get_block_idx(args);
+    const int32_t workers = get_block_num(args);
+    const int64_t proj_stride = proj_t->strides[0];
+    const int64_t cos_stride = cos_t->strides[0];
+    const int64_t sin_stride = sin_t->strides[0];
+    const int64_t out_stride = out_t->strides[0];
+    const int64_t sf_stride = sf_t->strides[0];
+
+    // 2-stage UB layout (11.5 KiB total).
+    constexpr uint32_t kStages = 2;
+    constexpr uint32_t kXBytes = 16 * 128 * 2;    // 4096 B
+    constexpr uint32_t kCosBytes = 64 * 4;        // 256 B (first 32 = 1.0, next 32 = cos)
+    constexpr uint32_t kSinBytes = 64 * 4;        // 256 B (first 32 = 0.0, next 32 = sin)
+    constexpr uint32_t kOutBytes = 16 * 64;       // 1024 B
+    constexpr uint32_t kSfBytes = 64;             // 64 B (pad to 256 B)
+    constexpr uint32_t kStageStride = kXBytes + kCosBytes + kSinBytes + kOutBytes + 256u;
+
+    auto* ub_base = reinterpret_cast<__ubuf__ uint8_t*>(0);
+    for (uint32_t s = 0; s < kStages; ++s) {
+        auto* st = ub_base + s * kStageStride;
+        vf_init_cossin_prefix(reinterpret_cast<__ubuf__ float*>(st + kXBytes),
+                              reinterpret_cast<__ubuf__ float*>(st + kXBytes + kCosBytes));
+    }
+    asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
+    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+    const int32_t total_tasks = num_tokens * 2;
+    uint32_t stage = 0;
+    for (int32_t task = worker; task < total_tasks; task += workers) {
+        const int64_t t = task >> 1;
+        const int64_t half = task & 1;
+        auto* st = ub_base + stage * kStageStride;
+        auto* ub_x = reinterpret_cast<__ubuf__ bfloat16_t*>(st);
+        auto* ub_cos = reinterpret_cast<__ubuf__ float*>(st + kXBytes);
+        auto* ub_sin = reinterpret_cast<__ubuf__ float*>(st + kXBytes + kCosBytes);
+        auto* ub_out = st + kXBytes + kCosBytes + kSinBytes;
+        auto* ub_sf = ub_out + kOutBytes;
+
+        const auto ev = static_cast<event_t>(stage);
+        asc_sync_wait(PIPE_V, PIPE_MTE2, ev);
+        asc_copy_gm2ub_align(ub_x, proj + t * proj_stride + col_offset + half * 2048,
+                             1, kXBytes, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                             kXBytes, kXBytes);
+        asc_copy_gm2ub_align(ub_cos + 32, cosine + t * cos_stride,
+                             1, 128, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 128, 128);
+        asc_copy_gm2ub_align(ub_sin + 32, sine + t * sin_stride,
+                             1, 128, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 128, 128);
+        asc_sync_notify(PIPE_MTE2, PIPE_V, ev);
+
+        asc_sync_wait(PIPE_MTE2, PIPE_V, ev);
+        asc_sync_wait(PIPE_MTE3, PIPE_V, ev);
+        vf_index_q_rope_fp4_16heads(ub_x, ub_cos, ub_sin, ub_out, ub_sf);
+        asc_sync_notify(PIPE_V, PIPE_MTE2, ev);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, ev);
+
+        asc_sync_wait(PIPE_V, PIPE_MTE3, ev);
+        asc_copy_ub2gm_align(out + t * out_stride + half * 1024, ub_out,
+                             1, kOutBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, kOutBytes, kOutBytes);
+        asc_copy_ub2gm_align(out_sf + t * sf_stride + half * 64, ub_sf,
+                             1, kSfBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSfBytes, kSfBytes);
+        asc_sync_notify(PIPE_MTE3, PIPE_V, ev);
+        stage ^= 1u;
+    }
+
+    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
+    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    asc_sync_pipe(PIPE_ALL);
+    asc_sync();
+    set_ctrl(saved_ctrl);
+}
+}  // namespace index_q_rope
+#endif  // __DAV_VEC__
+#endif  // !PREFILL_FP32_HEAD_SUM
+
 #if defined(__DAV_VEC__)
 #include <c_api/asc_simd.h>
 
@@ -3204,6 +4440,561 @@ static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* arg
     }
     set_ctrl(saved_ctrl);
 }
+#if !defined(PREFILL_FP32_HEAD_SUM)
+__simd_vf__ inline void fill_invalid_indices(__ubuf__ uint32_t* dst) {
+    vector_uint32_t invalid;
+    auto all = asc_create_mask_b32(PAT_ALL);
+    asc_duplicate_scalar(invalid, uint32_t(-1), all);
+    for (uint16_t chunk = 0; chunk < 8; ++chunk)
+        asc_storealign(dst + chunk * 64, invalid, all);
+}
+
+__simd_callee__ inline void map_reindex_chunk64(
+    vector_uint32_t compact, __ubuf__ uint32_t* pool_ub, __ubuf__ uint32_t* pages_ub,
+    __ubuf__ uint32_t* dst, uint32_t compact_len, uint32_t visible, uint32_t page_rows) {
+    vector_uint32_t slot_idx, off_in_blk, block_id, logical, page_index, page, offset, physical;
+    vector_uint32_t zero32, invalid, mask7, page_mask;
+    vector_bool valid_c, valid_l;
+    auto all = asc_create_mask_b32(PAT_ALL);
+    asc_duplicate_scalar(zero32, uint32_t(0), all);
+    asc_duplicate_scalar(invalid, uint32_t(-1), all);
+    asc_duplicate_scalar(mask7, uint32_t(7), all);
+    asc_duplicate_scalar(page_mask, page_rows - 1, all);
+    const int16_t page_shift = page_rows == 64 ? 6 : 7;
+    asc_lt_scalar(valid_c, compact, compact_len, all);
+    asc_shiftright_scalar(slot_idx, compact, 3, all);
+    asc_and(off_in_blk, compact, mask7, all);
+    asc_select(slot_idx, slot_idx, zero32, valid_c);
+    vgather2(block_id, pool_ub, slot_idx, valid_c);
+    asc_shiftleft_scalar(logical, block_id, 3, all);
+    asc_add(logical, logical, off_in_blk, all);
+    asc_select(logical, logical, invalid, valid_c);
+    asc_lt_scalar(valid_l, logical, visible, all);
+    asc_shiftright_scalar(page_index, logical, page_shift, all);
+    asc_select(page_index, page_index, zero32, valid_l);
+    vgather2(page, pages_ub, page_index, valid_l);
+    asc_shiftleft_scalar(physical, page, page_shift, all);
+    asc_and(offset, logical, page_mask, all);
+    asc_add(physical, physical, offset, all);
+    asc_select(physical, physical, invalid, valid_l);
+    asc_storealign(dst, physical, all);
+}
+
+// Single-load in-UB exact stable-order Top-512 radix select + physical index mapping.
+// Matches torch.argsort(..., descending=True, stable=True)[:512] bit-exactly (lowest-index tie-breaking)
+// and eliminates multi-page GM rereads and merge sort for compact_len <= 16384.
+__simd_vf__ inline void vf_reindex_select_and_map(
+    __ubuf__ bfloat16_t* scores_ub, __ubuf__ uint32_t* pool_ub, __ubuf__ uint32_t* pages_ub,
+    __ubuf__ uint16_t* pos_u16, __ubuf__ uint32_t* out_idx, __ubuf__ uint32_t* scratch_u32,
+    uint32_t compact_len, uint32_t visible, uint32_t page_rows) {
+    using namespace topk_select_ascend;
+    constexpr uint32_t kValuesPerReg = 128;
+    constexpr uint32_t kKeepMax = 512;
+    const vector_bool mask_u16 = asc_create_mask_b16(PAT_ALL);
+    const vector_bool all32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint16_t zero16, one16, fin_acc, neg_zero, exp_mask, neg_inf;
+    asc_duplicate_scalar(zero16, uint16_t(0), mask_u16);
+    asc_duplicate_scalar(one16, uint16_t(1), mask_u16);
+    asc_duplicate_scalar(fin_acc, uint16_t(0), mask_u16);
+    asc_duplicate_scalar(neg_zero, uint16_t(0x8000), mask_u16);
+    asc_duplicate_scalar(exp_mask, uint16_t(0x7f80), mask_u16);
+    asc_duplicate_scalar(neg_inf, uint16_t(0xff80), mask_u16);
+
+    // 1. Canonicalize -0.0 -> +0.0, mask non-finite -> -inf, and count finite elements.
+    auto* scores_u16 = reinterpret_cast<__ubuf__ uint16_t*>(scores_ub);
+    uint32_t remaining = compact_len;
+    for (uint32_t off = 0; off < compact_len; off += kValuesPerReg) {
+        vector_bool active = asc_update_mask_b16(remaining);
+        vector_uint16_t v, exp_bits;
+        asc_loadalign(v, scores_u16 + off);
+        vector_bool is_nz, is_fin;
+        asc_eq(is_nz, v, neg_zero, active);
+        asc_select(v, zero16, v, is_nz);
+        asc_and(exp_bits, v, exp_mask, mask_u16);
+        asc_lt_scalar(is_fin, exp_bits, uint16_t(0x7f80), active);
+        asc_select(v, v, neg_inf, is_fin);
+        vadd(fin_acc, fin_acc, one16, is_fin, MODE_MERGING);
+        asc_storealign(scores_u16 + off, v, mask_u16);
+    }
+    vector_uint32_t fin_sum_u32;
+    asc_reduce_sum(fin_sum_u32, fin_acc, mask_u16);
+    asc_storealign(scratch_u32, fin_sum_u32, all32);
+    asc_mem_bar(VST_LD);
+    asc_mem_bar(VST_VLD);
+    const uint32_t finite_count = scratch_u32[0];
+    if (finite_count == 0) {
+        vector_uint32_t invalid;
+        asc_duplicate_scalar(invalid, uint32_t(-1), all32);
+        for (uint16_t chunk = 0; chunk < 8; ++chunk)
+            asc_storealign(out_idx + chunk * 64, invalid, all32);
+        return;
+    }
+
+    const uint32_t keep_count = finite_count < kKeepMax ? finite_count : kKeepMax;
+    if (finite_count <= kKeepMax) {
+        // Keep all finite positions in ascending index order.
+        auto* pos_out = pos_u16;
+        vector_store_unalign pos_state;
+        asc_squeeze_and_storeunalign_init();
+        vector_uint16_t position;
+        asc_arange(reinterpret_cast<vector_int16_t&>(position), static_cast<int16_t>(0));
+        remaining = compact_len;
+        for (uint32_t off = 0; off < compact_len; off += kValuesPerReg) {
+            vector_bool active = asc_update_mask_b16(remaining);
+            vector_uint16_t v, exp_bits;
+            asc_loadalign(v, scores_u16 + off);
+            asc_and(exp_bits, v, exp_mask, mask_u16);
+            vector_bool is_fin;
+            asc_lt_scalar(is_fin, exp_bits, uint16_t(0x7f80), active);
+            vector_uint16_t packed;
+            asc_squeeze_and_storeunalign(pos_out, packed, pos_state, position, is_fin);
+            asc_add_scalar(position, position, static_cast<uint16_t>(kValuesPerReg), mask_u16);
+        }
+        asc_squeeze_and_storeunalign_finalize(pos_out, pos_state);
+    } else {
+        // 2. Exact 2-pass 256-bin BF16 radix selection in UB (uint16 bins never overflow for <=16384).
+        vector_uint16_t hist_low = zero16, hist_high = zero16;
+        vector_uint8_t unused_prefix;
+        topk_accumulate_histogram<true, true>(hist_low, hist_high, scores_ub, compact_len, unused_prefix);
+
+        vector_uint16_t rank, high_bucket;
+        asc_duplicate_scalar(rank, static_cast<uint16_t>(keep_count), mask_u16);
+        topk_find_bucket(high_bucket, hist_low, hist_high, rank);
+
+        vector_uint16_t previous_count, lane_mask, scratch, bucket_lane;
+        asc_duplicate_scalar(lane_mask, uint16_t(127), mask_u16);
+        asc_add_scalar(bucket_lane, high_bucket, uint16_t(-1), mask_u16);
+        asc_and(bucket_lane, bucket_lane, lane_mask, mask_u16);
+        vector_bool bucket_cond;
+        asc_le_scalar(bucket_cond, high_bucket, uint16_t(128), mask_u16);
+        asc_select(scratch, hist_low, hist_high, bucket_cond);
+        asc_gather(previous_count, scratch, bucket_lane);
+        asc_eq_scalar(bucket_cond, high_bucket, uint16_t(0), mask_u16);
+        asc_select(previous_count, zero16, previous_count, bucket_cond);
+        asc_sub(rank, rank, previous_count, mask_u16);
+        asc_duplicate_scalar(scratch, uint16_t(0xff), mask_u16);
+        asc_sub(high_bucket, scratch, high_bucket, mask_u16);
+
+        vector_uint8_t high_prefix, unused_hi;
+        asc_deintlv(high_prefix, unused_hi, reinterpret_cast<vector_uint8_t&>(high_bucket),
+                    reinterpret_cast<vector_uint8_t&>(high_bucket));
+        hist_low = zero16;
+        hist_high = zero16;
+        topk_accumulate_histogram<false>(hist_low, hist_high, scores_ub, compact_len, high_prefix);
+
+        vector_uint16_t low_bucket, threshold_key, high_bucket_count;
+        asc_duplicate_highest(high_bucket_count, hist_high, mask_u16);
+        asc_sub(rank, high_bucket_count, rank, mask_u16);
+        asc_add(rank, rank, one16, mask_u16);
+        topk_find_bucket(low_bucket, hist_low, hist_high, rank);
+
+        vector_uint16_t pivot_low_count, greater_count, equal_limit;
+        asc_and(bucket_lane, low_bucket, lane_mask, mask_u16);
+        asc_lt_scalar(bucket_cond, low_bucket, uint16_t(128), mask_u16);
+        asc_select(scratch, hist_low, hist_high, bucket_cond);
+        asc_gather(pivot_low_count, scratch, bucket_lane);
+        asc_sub(rank, high_bucket_count, pivot_low_count, mask_u16);
+        asc_add(greater_count, previous_count, rank, mask_u16);
+        asc_duplicate_scalar(rank, static_cast<uint16_t>(keep_count), mask_u16);
+        asc_sub(equal_limit, rank, greater_count, mask_u16);
+
+        asc_shiftleft_scalar(threshold_key, high_bucket, int16_t(8), mask_u16);
+        asc_or(threshold_key, threshold_key, low_bucket, mask_u16);
+        asc_ge_scalar(bucket_cond, high_bucket, uint16_t(0x80), mask_u16);
+        asc_duplicate_scalar(lane_mask, uint16_t(0x8000), mask_u16);
+        asc_duplicate_scalar(scratch, uint16_t(0xffff), mask_u16);
+        asc_select(scratch, lane_mask, scratch, bucket_cond);
+        asc_xor(threshold_key, threshold_key, scratch, mask_u16);
+
+        vector_bool threshold_negative;
+        asc_lt_scalar(threshold_negative, reinterpret_cast<vector_int16_t&>(threshold_key), int16_t(0), mask_u16);
+        vector_uint16_t compare_mask, neg_cmp_mask;
+        asc_duplicate_scalar(compare_mask, uint16_t(0), mask_u16);
+        asc_duplicate_scalar(neg_cmp_mask, uint16_t(0x7fff), mask_u16);
+        asc_select(compare_mask, neg_cmp_mask, compare_mask, threshold_negative);
+        vector_uint16_t threshold_compare;
+        asc_xor(threshold_compare, threshold_key, compare_mask, mask_u16);
+
+        // 3. Linear 0..compact_len-1 scan: outputs strictly ascending compact indices (zero sort needed).
+        vector_uint16_t equal_seen = zero16;
+        auto* pos_out = pos_u16;
+        vector_store_unalign pos_state;
+        asc_squeeze_and_storeunalign_init();
+        remaining = compact_len;
+        auto* src_ptr = scores_ub;
+        vector_uint16_t position;
+        asc_arange(reinterpret_cast<vector_int16_t&>(position), static_cast<int16_t>(0));
+        for (uint32_t off = 0; off < compact_len; off += kValuesPerReg) {
+            vector_bool active = asc_update_mask_b16(remaining);
+            vector_bfloat16_t value;
+            asc_loadalign_postupdate(value, src_ptr, static_cast<int32_t>(kValuesPerReg));
+            vector_uint16_t value_compare;
+            asc_xor(value_compare, reinterpret_cast<vector_uint16_t&>(value), compare_mask, active);
+            vector_bool greater, equal;
+            asc_gt(greater, reinterpret_cast<vector_int16_t&>(value_compare),
+                   reinterpret_cast<vector_int16_t&>(threshold_compare), active);
+            asc_eq(equal, reinterpret_cast<vector_int16_t&>(value_compare),
+                   reinterpret_cast<vector_int16_t&>(threshold_compare), active);
+            vector_uint16_t equal_prefix = zero16;
+            asc_unsqueeze(equal_prefix, equal);
+            vadd(equal_prefix, equal_prefix, one16, equal, MODE_MERGING);
+            asc_add(equal_prefix, equal_prefix, equal_seen, mask_u16);
+            vector_bool take_equal, selected;
+            asc_ge(take_equal, equal_limit, equal_prefix, equal);
+            asc_or(selected, greater, take_equal, active);
+            vector_uint16_t packed;
+            asc_squeeze_and_storeunalign(pos_out, packed, pos_state, position, selected);
+            asc_duplicate_highest(equal_seen, equal_prefix, mask_u16);
+            asc_add_scalar(position, position, static_cast<uint16_t>(kValuesPerReg), mask_u16);
+        }
+        asc_squeeze_and_storeunalign_finalize(pos_out, pos_state);
+    }
+    asc_mem_bar(VST_VLD);
+
+    // 4. Unpack uint16 -> uint32 and map compact -> logical -> physical cache row in place.
+    vector_uint16_t inv16;
+    asc_duplicate_scalar(inv16, uint16_t(0xffff), mask_u16);
+    uint32_t keep_rem = keep_count;
+    for (uint32_t c = 0; c < 4; ++c) {
+        vector_bool keep_mask = asc_update_mask_b16(keep_rem);
+        vector_uint16_t p16, lo16, hi16;
+        asc_loadalign(p16, pos_u16 + c * 128);
+        asc_select(p16, p16, inv16, keep_mask);
+        asc_intlv(lo16, hi16, p16, zero16);
+        map_reindex_chunk64(reinterpret_cast<vector_uint32_t&>(lo16), pool_ub, pages_ub,
+                            out_idx + c * 128, compact_len, visible, page_rows);
+        map_reindex_chunk64(reinterpret_cast<vector_uint32_t&>(hi16), pool_ub, pages_ub,
+                            out_idx + c * 128 + 64, compact_len, visible, page_rows);
+    }
+}
+
+static __aicore__ __attribute__((noinline)) void select_reindex_rows(__gm__ int64_t* args) {
+    using namespace topk_select_ascend;
+    auto scores_tensor = reinterpret_cast<__gm__ Tensor*>(args[0]);
+    auto table_tensor = reinterpret_cast<__gm__ Tensor*>(args[2]);
+    auto pool_tensor = reinterpret_cast<__gm__ Tensor*>(args[4]);
+    auto indices_tensor = reinterpret_cast<__gm__ Tensor*>(args[6]);
+    auto scores = tensor_data<bfloat16_t>(args, 0);
+    auto table = tensor_data<int32_t>(args, 2);
+    auto pool_ids = tensor_data<int32_t>(args, 4);
+    auto indices = tensor_data<int32_t>(args, 6);
+    const int64_t tokens = scores_tensor->shapes[0];
+    const int64_t score_stride = scores_tensor->strides[0];
+    const int64_t table_rows = table_tensor->shapes[0];
+    const uint32_t table_cols = static_cast<uint32_t>(table_tensor->shapes[1]);
+    const int64_t table_stride = table_tensor->strides[0];
+    const int64_t pool_stride = pool_tensor->strides[0];
+    const int64_t pool_cap = pool_tensor->shapes[1];
+    const int64_t index_stride = indices_tensor->strides[0];
+    const int64_t active = args[8];
+    const uint32_t page_rows = static_cast<uint32_t>(args[9]);
+    const uint32_t page_shift = page_rows == 64 ? 6u : 7u;
+    const int64_t workers = get_block_num(args);
+    const uint64_t saved_ctrl = get_ctrl();
+    for (int64_t row = get_block_idx(args); row < tokens; row += workers) {
+        int32_t visible = row < active ? read_scalar(tensor_row<int32_t>(args, 1, row)) : 0;
+        int32_t request = (row < active && visible > 0) ? read_scalar(tensor_row<int32_t>(args, 3, row)) : -1;
+        const bool req_ok = request >= 0 && request < table_rows && table_cols > 0;
+        int32_t pcnt = (row < active && visible > 0 && req_ok) ? read_scalar(tensor_row<int32_t>(args, 5, row)) : 0;
+        uint32_t count = pcnt > 0 ? static_cast<uint32_t>(pcnt < pool_cap ? pcnt : pool_cap) : 0u;
+        uint32_t compact_len = 0;
+        if (count > 0 && visible > 0 && req_ok) {
+            uint32_t max_table_blks = table_cols * (page_rows / 8u);
+            uint32_t avail_blks = static_cast<uint32_t>(visible + 7) / 8u;
+            if (avail_blks > max_table_blks) avail_blks = max_table_blks;
+            if (count > avail_blks) count = avail_blks;
+            __gm__ int32_t* row_pool = pool_ids + row * pool_stride;
+            while (count > 0) {
+                int32_t b = read_scalar(row_pool + count - 1);
+                if (b >= 0 && static_cast<uint32_t>(b) < avail_blks) {
+                    uint32_t rem = static_cast<uint32_t>(visible) - static_cast<uint32_t>(b) * 8u;
+                    compact_len = (count - 1u) * 8u + (rem < 8u ? rem : 8u);
+                    break;
+                }
+                --count;
+            }
+        }
+        auto row_indices = indices + row * index_stride;
+        AscendC::InitSocState();
+        if (compact_len == 0) {
+            auto ub_inv = reinterpret_cast<__ubuf__ uint32_t*>(0);
+            fill_invalid_indices(ub_inv);
+            set_flag(PIPE_V, PIPE_MTE3, event_t(0));
+            wait_flag(PIPE_V, PIPE_MTE3, event_t(0));
+            store_indices(row_indices, reinterpret_cast<__ubuf__ int32_t*>(ub_inv), 512);
+            asc_sync();
+            continue;
+        }
+        auto scores_ub = reinterpret_cast<__ubuf__ bfloat16_t*>(0);
+        auto pool_ub = reinterpret_cast<__ubuf__ int32_t*>(32768);
+        auto pos_u16_ub = reinterpret_cast<__ubuf__ uint16_t*>(40960);
+        auto out_idx_ub = reinterpret_cast<__ubuf__ uint32_t*>(43008);
+        auto scratch_u32_ub = reinterpret_cast<__ubuf__ uint32_t*>(45056);
+        auto table_ub = reinterpret_cast<__ubuf__ int32_t*>(49152);
+        uint32_t pages = (static_cast<uint32_t>(visible) + page_rows - 1u) >> page_shift;
+        if (pages > table_cols) pages = table_cols;
+        copy_gm_to_ubuf_align_v2(
+            scores_ub, scores + row * score_stride,
+            0, 1, compact_len * sizeof(bfloat16_t), 0, 0, false,
+            static_cast<uint8_t>(LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN),
+            compact_len * sizeof(bfloat16_t), compact_len * sizeof(bfloat16_t));
+        copy_gm_to_ubuf_align_v2(
+            pool_ub, pool_ids + row * pool_stride,
+            0, 1, count * sizeof(int32_t), 0, 0, false,
+            static_cast<uint8_t>(LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN),
+            count * sizeof(int32_t), count * sizeof(int32_t));
+        copy_gm_to_ubuf_align_v2(
+            table_ub, table + int64_t(request) * table_stride,
+            0, 1, pages * sizeof(int32_t), 0, 0, false,
+            static_cast<uint8_t>(LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN),
+            pages * sizeof(int32_t), pages * sizeof(int32_t));
+        set_flag(PIPE_MTE2, PIPE_V, event_t(0));
+        wait_flag(PIPE_MTE2, PIPE_V, event_t(0));
+        vf_reindex_select_and_map(
+            scores_ub, reinterpret_cast<__ubuf__ uint32_t*>(pool_ub),
+            reinterpret_cast<__ubuf__ uint32_t*>(table_ub),
+            pos_u16_ub, out_idx_ub, scratch_u32_ub,
+            compact_len, static_cast<uint32_t>(visible), page_rows);
+        set_flag(PIPE_V, PIPE_MTE3, event_t(0));
+        wait_flag(PIPE_V, PIPE_MTE3, event_t(0));
+        store_indices(row_indices, reinterpret_cast<__ubuf__ int32_t*>(out_idx_ub), 512);
+        asc_sync();
+    }
+    set_ctrl(saved_ctrl);
+}
+
+// Pure-AIV in-UB SIMD pool filter for sparse reindex planning: compacts valid
+// block IDs whose physical page is mapped into clean_ub and writes count to count_ub[0].
+template <uint32_t kBlocksShift>
+__simd_vf__ inline void vf_filter_reindex_pool_row(
+    __ubuf__ uint32_t* pool_ub, __ubuf__ uint32_t* table_ub,
+    __ubuf__ uint32_t* clean_ub, __ubuf__ uint32_t* count_ub,
+    uint32_t raw_count, uint32_t avail_blks, uint32_t num_pages
+) {
+    const vector_bool all32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t zero32, one32, cnt_acc;
+    asc_duplicate_scalar(zero32, uint32_t(0), all32);
+    asc_duplicate_scalar(one32, uint32_t(1), all32);
+    asc_duplicate_scalar(cnt_acc, uint32_t(0), all32);
+
+    vector_store_unalign store_state;
+    asc_squeeze_and_storeunalign_init();
+    uint32_t remaining = raw_count;
+    for (uint32_t off = 0; off < raw_count; off += 64) {
+        vector_bool active = asc_update_mask_b32(remaining);
+        vector_uint32_t b_u32;
+        asc_loadalign(b_u32, pool_ub + off);
+        // Negative int32 entries wrap to >= 0x80000000u and fail unsigned `<`.
+        vector_bool valid_b;
+        asc_lt_scalar(valid_b, b_u32, avail_blks, active);
+        vector_uint32_t page_idx;
+        asc_shiftright_scalar(page_idx, b_u32, kBlocksShift, all32);
+        asc_select(page_idx, page_idx, zero32, valid_b);
+        vector_uint32_t phys_page;
+        vgather2(phys_page, table_ub, page_idx, valid_b);
+        vector_bool ok;
+        asc_lt_scalar(ok, phys_page, num_pages, valid_b);
+        vector_uint32_t packed, add_one;
+        asc_squeeze_and_storeunalign(clean_ub, packed, store_state, b_u32, ok);
+        asc_select(add_one, one32, zero32, ok);
+        asc_add(cnt_acc, cnt_acc, add_one, all32);
+    }
+    asc_squeeze_and_storeunalign_finalize(clean_ub, store_state);
+    vector_uint32_t sum_u32;
+    asc_reduce_sum(sum_u32, cnt_acc, all32);
+    asc_storealign(count_ub, sum_u32, all32);
+    asc_mem_bar(VST_LD);
+}
+
+static __aicore__ inline uint32_t align_q_block_begin_bypass(
+    __gm__ int32_t* request_indices, uint32_t query_idx, uint32_t num_q_tokens
+) {
+    if (query_idx >= num_q_tokens)
+        return num_q_tokens;
+    const int32_t request_idx = asc_load_dev(request_indices + query_idx);
+    if (request_idx < 0)
+        return query_idx;
+    uint32_t request_begin = query_idx;
+    while (request_begin && asc_load_dev(request_indices + request_begin - 1) == request_idx)
+        --request_begin;
+    while (query_idx < num_q_tokens && asc_load_dev(request_indices + query_idx) == request_idx &&
+           (query_idx - request_begin) % deep_gemm::layout::sparse_mqa::kBlockQ)
+        ++query_idx;
+    return query_idx;
+}
+
+static __aicore__ __attribute__((noinline)) void run_reindex_plan(__gm__ int64_t* args) {
+    using namespace deep_gemm::layout::paged_sparse_mqa_logits;
+    constexpr uint32_t kNumAICores = 32;
+    constexpr uint32_t kRowCapacity = kMaxOutputTokens / 8;  // 2048
+    constexpr uint32_t kTableUbCap = 225280u / sizeof(uint32_t);  // 56320 pages (220 KiB)
+    const uint64_t saved_ctrl = get_ctrl();
+    asc_init();
+    const uint32_t worker = get_block_idx(args);
+    const uint32_t workers = get_block_num(args);
+    auto pool_t = reinterpret_cast<__gm__ Tensor*>(args[0]);
+    const int64_t active_i64 = args[10];
+    const uint32_t max_tokens = static_cast<uint32_t>(pool_t->shapes[0]);
+    const uint32_t num_q_tokens = active_i64 > 0 ? min(static_cast<uint32_t>(active_i64), max_tokens) : 0u;
+    auto range_costs = reinterpret_cast<__gm__ uint64_t*>(tensor_data<int64_t>(args, 9));
+    if (num_q_tokens == 0) {
+        if (worker == 0) {
+            for (uint32_t i = 0; i < 2 * kNumAICores; ++i)
+                asc_store_dev(range_costs + i, uint64_t{0});
+        }
+        asc_sync_pipe(PIPE_ALL);
+        asc_sync();
+        set_ctrl(saved_ctrl);
+        return;
+    }
+    auto table_t = reinterpret_cast<__gm__ Tensor*>(args[4]);
+    auto key_t = reinterpret_cast<__gm__ Tensor*>(args[5]);
+    auto clean_t = reinterpret_cast<__gm__ Tensor*>(args[6]);
+    const uint32_t pool_stride = static_cast<uint32_t>(pool_t->strides[0]);
+    const uint32_t pool_cap = static_cast<uint32_t>(pool_t->shapes[1]);
+    const uint64_t table_stride = static_cast<uint64_t>(table_t->strides[0]);
+    const int32_t table_rows = static_cast<int32_t>(table_t->shapes[0]);
+    const uint32_t table_cols = static_cast<uint32_t>(table_t->shapes[1]);
+    const uint32_t num_pages = static_cast<uint32_t>(key_t->shapes[0]);
+    const uint32_t page_rows = static_cast<uint32_t>(key_t->shapes[1]);
+    const uint32_t page_shift = page_rows == 64 ? 6u : 7u;
+    const uint32_t blocks_shift = page_rows == 64 ? 3u : 4u;
+    const uint32_t blocks_per_page = page_rows >> 3;
+    const uint32_t clean_stride = static_cast<uint32_t>(clean_t->strides[0]);
+    auto pool_ids = tensor_data<int32_t>(args, 0);
+    auto pool_counts = tensor_data<int32_t>(args, 1);
+    auto lengths = tensor_data<int32_t>(args, 2);
+    auto req_ids = tensor_data<int32_t>(args, 3);
+    auto block_table = tensor_data<int32_t>(args, 4);
+    auto clean_pool_ids = tensor_data<int32_t>(args, 6);
+    auto clean_pool_counts = tensor_data<int32_t>(args, 7);
+    auto q_block_stats = reinterpret_cast<__gm__ QBlockStats*>(tensor_data<int32_t>(args, 8));
+
+    // Full AIV UB layout (237 KiB <= 248 KiB):
+    //   [0..8192)       : pool_ub  (2048 x uint32)
+    //   [8192..16896)   : clean_ub (2176 x uint32, 128-elem squeeze headroom)
+    //   [16896..17152)  : count_ub (64 x uint32 = 256 B)
+    //   [17408..242688) : table_ub (56320 x uint32 = 220 KiB)
+    auto pool_ub = reinterpret_cast<__ubuf__ uint32_t*>(0);
+    auto clean_ub = reinterpret_cast<__ubuf__ uint32_t*>(8192);
+    auto count_ub = reinterpret_cast<__ubuf__ uint32_t*>(16896);
+    auto table_ub = reinterpret_cast<__ubuf__ uint32_t*>(17408);
+
+    for (uint32_t aiv_idx = worker; aiv_idx < 2 * kNumAICores; aiv_idx += workers) {
+        const uint32_t first = (aiv_idx * num_q_tokens + 2 * kNumAICores - 1) / (2 * kNumAICores);
+        const uint32_t end = ((aiv_idx + 1) * num_q_tokens + 2 * kNumAICores - 1) / (2 * kNumAICores);
+        uint32_t q = first < end ? align_q_block_begin_bypass(req_ids, first, num_q_tokens) : first;
+        uint64_t total_cost = 0;
+        while (q < end) {
+            const int32_t req = asc_load_dev(req_ids + q);
+            uint32_t num_q_block_queries = 1;
+            if (req >= 0) {
+                while (num_q_block_queries < kBlockQ && q + num_q_block_queries < num_q_tokens &&
+                       asc_load_dev(req_ids + q + num_q_block_queries) == req)
+                    ++num_q_block_queries;
+            }
+            int32_t klen_arr[kBlockQ] = {};
+            int32_t pcnt_arr[kBlockQ] = {};
+            uint32_t max_klen = 0;
+            for (uint32_t q_off = 0; q_off < num_q_block_queries; ++q_off) {
+                const uint32_t row_idx = q + q_off;
+                klen_arr[q_off] = asc_load_dev(lengths + row_idx);
+                pcnt_arr[q_off] = asc_load_dev(pool_counts + row_idx);
+                if (klen_arr[q_off] > 0 && static_cast<uint32_t>(klen_arr[q_off]) > max_klen)
+                    max_klen = static_cast<uint32_t>(klen_arr[q_off]);
+            }
+            const bool req_valid = req >= 0 && req < table_rows && table_cols > 0 && num_pages > 0;
+            __gm__ int32_t* bt_row = req_valid ? (block_table + static_cast<uint64_t>(req) * table_stride) : nullptr;
+            uint32_t max_pages = max_klen > 0 ? ((max_klen + page_rows - 1u) >> page_shift) : 0u;
+            if (max_pages > table_cols)
+                max_pages = table_cols;
+            const bool use_simd_table = req_valid && max_pages > 0 && max_pages <= kTableUbCap;
+            if (use_simd_table) {
+                asc_copy_gm2ub_align(
+                    table_ub, reinterpret_cast<__gm__ uint32_t*>(bt_row),
+                    1, max_pages * sizeof(uint32_t), 0, 0, false,
+                    asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                    max_pages * sizeof(uint32_t), max_pages * sizeof(uint32_t));
+            }
+            uint32_t num_blocks[kBlockQ] = {}, num_total_blocks = 0, num_max_blocks = 0;
+            for (uint32_t q_off = 0; q_off < num_q_block_queries; ++q_off) {
+                const uint32_t row_idx = q + q_off;
+                const int32_t klen = klen_arr[q_off];
+                const int32_t pcnt = pcnt_arr[q_off];
+                uint32_t written = 0;
+                if (req_valid && klen > 0 && pcnt > 0) {
+                    const uint32_t raw_count = min(min(pool_cap, kRowCapacity), static_cast<uint32_t>(pcnt));
+                    const uint32_t avail_blks = min(
+                        static_cast<uint32_t>(klen + 7) / 8u,
+                        table_cols * blocks_per_page);
+                    if (raw_count > 0 && avail_blks > 0) {
+                        __gm__ int32_t* src_row = pool_ids + static_cast<uint64_t>(row_idx) * pool_stride;
+                        __gm__ int32_t* dst_row = clean_pool_ids + static_cast<uint64_t>(row_idx) * clean_stride;
+                        if (use_simd_table) {
+                            asc_copy_gm2ub_align(
+                                pool_ub, reinterpret_cast<__gm__ uint32_t*>(src_row),
+                                1, raw_count * sizeof(uint32_t), 0, 0, false,
+                                asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                raw_count * sizeof(uint32_t), raw_count * sizeof(uint32_t));
+                            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                            if (page_rows == 64) {
+                                vf_filter_reindex_pool_row<3>(
+                                    pool_ub, table_ub, clean_ub, count_ub, raw_count, avail_blks, num_pages);
+                            } else {
+                                vf_filter_reindex_pool_row<4>(
+                                    pool_ub, table_ub, clean_ub, count_ub, raw_count, avail_blks, num_pages);
+                            }
+                            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+                            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+                            asc_ub_dcci_single(count_ub);
+                            written = *reinterpret_cast<__ubuf__ volatile uint32_t*>(count_ub);
+                            if (written > 0) {
+                                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                                asc_copy_ub2gm_align(
+                                    reinterpret_cast<__gm__ uint32_t*>(dst_row), clean_ub,
+                                    1, written * sizeof(uint32_t),
+                                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                    written * sizeof(uint32_t), written * sizeof(uint32_t));
+                                asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                                asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                            }
+                        } else {
+                            for (uint32_t slot = 0; slot < raw_count; ++slot) {
+                                const int32_t b = asc_load_dev(src_row + slot);
+                                if (b >= 0 && static_cast<uint32_t>(b) < avail_blks) {
+                                    const uint32_t page_idx = static_cast<uint32_t>(b) >> blocks_shift;
+                                    const int32_t phys_page = asc_load_dev(bt_row + page_idx);
+                                    if (phys_page >= 0 && static_cast<uint32_t>(phys_page) < num_pages)
+                                        asc_store_dev(dst_row + written++, b);
+                                }
+                            }
+                        }
+                    }
+                }
+                asc_store_dev(clean_pool_counts + row_idx, static_cast<int32_t>(written));
+                num_blocks[q_off] = written;
+                num_total_blocks += written;
+                num_max_blocks = max(num_max_blocks, written);
+            }
+            const uint32_t q_block_cost = num_total_blocks
+                ? (num_max_blocks + num_total_blocks) * 8u + 4096u * num_q_block_queries : 0u;
+            auto stats = q_block_stats + q;
+            asc_store_dev(&stats->num_q_block_queries, num_q_block_queries);
+            asc_store_dev(&stats->cost, q_block_cost);
+            asc_store_dev(&stats->packed_block_counts[0], num_blocks[0] | (num_blocks[1] << 16));
+            asc_store_dev(&stats->packed_block_counts[1], num_blocks[2] | (num_blocks[3] << 16));
+            total_cost += q_block_cost;
+            q += num_q_block_queries;
+        }
+        asc_store_dev(range_costs + aiv_idx, total_cost);
+    }
+    asc_sync_pipe(PIPE_ALL);
+    asc_sync();
+    set_ctrl(saved_ctrl);
+}
+#endif  // !PREFILL_FP32_HEAD_SUM
 #endif
 }  // namespace
 
@@ -3550,10 +5341,664 @@ static __aicore__ __attribute__((noinline)) void prepare_metadata(__gm__ int64_t
 #endif
 }
 
+#if !defined(PREFILL_FP32_HEAD_SUM)
+// DeepGEMM-Ascend: fd5d22d8 (paged_sparse_mqa_logits_metadata)
+namespace deep_gemm::paged_sparse_mqa_prep {
+
+using namespace layout::paged_sparse_mqa_logits;
+
+inline constexpr uint32_t kPrepThreads = 128;
+inline constexpr uint32_t kPrepWarps = kPrepThreads / 32;
+inline constexpr uint32_t kRowCapacity = kMaxOutputTokens / 8;  // 2048
+// Per-AIV GM scratch layout (uint32 words):
+//   gm_workspace:     8448 words (33 KiB, holds grouped token starts up to 4*2048 + 16*7)
+//   gm_merge_records: 68 * 3 * 128 = 26112 words (102 KiB)
+//   gm_output_map:    4096 words (16 KiB, uint16[4 * 2048])
+// Total = 38656 words (151 KiB/AIV -> 9.44 MiB across 64 AIVs, 100% L2-resident).
+inline constexpr uint32_t kWorkspaceWords = 8448;
+inline constexpr uint32_t kMergeRecordWords = 68 * 3 * kPrepThreads;
+inline constexpr uint32_t kOutputMapWords = 4096;
+inline constexpr uint32_t kScratchWordsPerAIV = kWorkspaceWords + kMergeRecordWords + kOutputMapWords;
+
+struct LocalHeader {
+    uint32_t bucket_counts[kNumBuckets];
+    uint32_t bucket_bases[kNumBuckets];
+    uint32_t query_bases[kBlockQ][kNumBuckets];
+    uint32_t num_padded_blocks, kv_split_begin, kv_split_end;
+};
+static_assert(sizeof(LocalHeader) <= 512);
+// UB layout (all < 8 KiB simpler SIMT UB limit!):
+//   [0..512)    : LocalHeader (396 B)
+//   [512..4608) : ub_histogram (uint16_t[16 * 128] = 4096 B) OR ub_range_costs (uint64_t[64] = 512 B)
+inline constexpr uintptr_t kUbHeaderOffset = 0;
+inline constexpr uintptr_t kUbHistogramOffset = 512;
+static_assert(kUbHistogramOffset + kNumBuckets * kPrepThreads * sizeof(uint16_t) <= 8192);
+
+template <typename T>
+__simt_callee__ __aicore__ inline T warp_prefix_sum_simt(T value, uint32_t lane_idx) {
+    for (uint32_t delta = 1; delta < 32; delta <<= 1) {
+        const T previous = asc_shfl_up(value, delta);
+        if (lane_idx >= delta)
+            value += previous;
+    }
+    return value;
+}
+
+template <uint32_t kNumInputs>
+__simt_callee__ __aicore__ inline uint32_t sorted_union_partition_gm(
+    __gm__ const uint32_t* const* inputs, const uint32_t* num_items, uint32_t thread_idx,
+    uint32_t num_threads, uint32_t* input_begins, uint32_t& num_input_items
+) {
+    constexpr uint32_t kNoKey = 0xffffffffu;
+    uint32_t num_active_inputs = 0;
+    num_input_items = 0;
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumInputs; ++i) {
+        input_begins[i] = 0;
+        num_input_items += num_items[i];
+        num_active_inputs += num_items[i] != 0;
+    }
+    uint32_t partition_begin = thread_idx * num_input_items / num_threads;
+    int32_t num_remaining = partition_begin;
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumInputs; ++i) {
+        const uint32_t num_other = num_input_items - num_items[i];
+        input_begins[i] = max(partition_begin, num_other) - num_other;
+        num_remaining -= input_begins[i];
+    }
+    const uint32_t shift = (num_active_inputs >= 2) + (num_active_inputs >= 3);
+    while (num_remaining > 0) {
+        const uint32_t step = max(static_cast<uint32_t>(num_remaining) >> shift, 1u);
+        uint32_t keys[kNumInputs], num_steps[kNumInputs], min_key = kNoKey;
+        #pragma unroll
+        for (uint32_t i = 0; i < kNumInputs; ++i) {
+            num_steps[i] = min(step, num_items[i] - input_begins[i]);
+            keys[i] = num_steps[i]
+                ? asc_ldca(const_cast<__gm__ uint32_t*>(inputs[i] + input_begins[i] + num_steps[i] - 1))
+                : kNoKey;
+            min_key = min(min_key, keys[i]);
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < kNumInputs; ++i) {
+            const uint32_t num_adv = keys[i] == min_key ? num_steps[i] : 0;
+            input_begins[i] += num_adv;
+            num_remaining -= num_adv;
+        }
+    }
+    return partition_begin - num_remaining;
+}
+
+template <uint32_t kNumInputs>
+__simt_callee__ __aicore__ inline uint32_t sorted_union_advance_gm(
+    __gm__ const uint32_t* const* inputs, const uint32_t* num_items, uint32_t* input_positions,
+    uint32_t* item_positions, uint32_t& key
+) {
+    constexpr uint32_t kNoKey = 0xffffffffu;
+    uint32_t keys[kNumInputs];
+    key = kNoKey;
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumInputs; ++i) {
+        keys[i] = input_positions[i] < num_items[i]
+            ? asc_ldca(const_cast<__gm__ uint32_t*>(inputs[i] + input_positions[i]))
+            : kNoKey;
+        key = min(key, keys[i]);
+    }
+    uint32_t input_mask = 0;
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumInputs; ++i) {
+        item_positions[i] = input_positions[i];
+        const bool advance = keys[i] == key;
+        input_mask |= static_cast<uint32_t>(advance) << i;
+        input_positions[i] += advance;
+    }
+    return input_mask;
+}
+
+__aicore__ inline uint32_t align_q_block_begin_safe(__gm__ int32_t* request_indices, uint32_t query_idx, uint32_t num_q_tokens) {
+    if (query_idx >= num_q_tokens)
+        return num_q_tokens;
+    const int32_t request_idx = request_indices[query_idx];
+    if (request_idx < 0)
+        return query_idx;
+    uint32_t request_begin = query_idx;
+    while (request_begin && request_indices[request_begin - 1] == request_idx)
+        --request_begin;
+    while (query_idx < num_q_tokens && request_indices[query_idx] == request_idx && (query_idx - request_begin) % kBlockQ)
+        ++query_idx;
+    return query_idx;
+}
+
+template <uint32_t kPageKV, uint32_t kNumQBlockQueries>
+__simt_callee__ __aicore__ inline void bucket_q_block_interval_gm(
+    __gm__ const uint32_t* const* sparse_rows,
+    __gm__ uint32_t* gm_workspace, __gm__ uint32_t* gm_merge_records, __gm__ uint16_t* gm_output_map,
+    __ubuf__ volatile uint16_t* ub_histogram, __ubuf__ volatile LocalHeader* ub_header,
+    uint32_t* query_begins, uint32_t* num_blocks,
+    __gm__ int32_t* block_table, __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping
+) {
+    constexpr uint32_t kSparseBlockKV = 8;
+    constexpr uint32_t kBlocksPerPage = kCompactPageTokens / kSparseBlockKV;  // 8
+    constexpr uint32_t kNumQBlockBuckets = 1u << kNumQBlockQueries;
+    const uint32_t thread_idx = threadIdx.x, lane_idx = thread_idx % 32, warp_idx = thread_idx / 32;
+    const uint32_t histogram_idx = thread_idx ^ warp_idx;
+    auto ub_bucket_bases = ub_header->bucket_bases;
+    constexpr uint32_t kNoKey = 0xffffffffu;
+
+    if constexpr (kNumQBlockQueries == 1) {
+        const uint32_t num_query_blocks = num_blocks[0];
+        const uint32_t num_aligned_blocks = (num_query_blocks + kBlocksPerPage - 1) / kBlocksPerPage * kBlocksPerPage;
+        for (uint32_t block_idx = 2 * thread_idx; block_idx < num_aligned_blocks; block_idx += 2 * kPrepThreads) {
+            const uint32_t first_block_idx = block_idx < num_query_blocks
+                ? asc_ldca(const_cast<__gm__ uint32_t*>(sparse_rows[0] + query_begins[0] + block_idx)) : 0;
+            const uint32_t second_block_idx = block_idx + 1 < num_query_blocks
+                ? asc_ldca(const_cast<__gm__ uint32_t*>(sparse_rows[0] + query_begins[0] + block_idx + 1)) : 0;
+            const uint32_t first_token = block_idx < num_query_blocks
+                ? static_cast<uint32_t>(asc_ldca(block_table + first_block_idx / (kPageKV / kSparseBlockKV))) * kPageKV +
+                  (first_block_idx % (kPageKV / kSparseBlockKV)) * kSparseBlockKV
+                : kNoKey;
+            const uint32_t second_token = block_idx + 1 < num_query_blocks
+                ? static_cast<uint32_t>(asc_ldca(block_table + second_block_idx / (kPageKV / kSparseBlockKV))) * kPageKV +
+                  (second_block_idx % (kPageKV / kSparseBlockKV)) * kSparseBlockKV
+                : kNoKey;
+            reinterpret_cast<__gm__ uint64_t*>(physical_kv_token_starts)[block_idx / 2] =
+                static_cast<uint64_t>(min(first_token, second_token)) | (static_cast<uint64_t>(max(first_token, second_token)) << 32);
+            if (block_idx < num_query_blocks)
+                mapping[query_begins[0] + block_idx] = static_cast<uint16_t>(query_begins[0] + block_idx + (first_token > second_token));
+            if (block_idx + 1 < num_query_blocks)
+                mapping[query_begins[0] + block_idx + 1] = static_cast<uint16_t>(query_begins[0] + block_idx + 1 - (first_token > second_token));
+        }
+        return;
+    }
+
+    for (uint32_t query_mask = 0; query_mask < kNumQBlockBuckets; ++query_mask)
+        ub_histogram[query_mask * kPrepThreads + histogram_idx] = 0;
+
+    __gm__ const uint32_t* query_blocks[kBlockQ];
+    #pragma unroll
+    for (uint32_t q = 0; q < kBlockQ; ++q)
+        query_blocks[q] = sparse_rows[q] + query_begins[q];
+
+    uint32_t input_positions[kBlockQ], num_input_blocks;
+    uint32_t num_consumed_blocks = sorted_union_partition_gm<kNumQBlockQueries>(
+        query_blocks, num_blocks, thread_idx, kPrepThreads, input_positions, num_input_blocks);
+    const uint32_t input_end = (thread_idx + 1) * num_input_blocks / kPrepThreads;
+    uint32_t num_thread_blocks = 0;
+    while (num_consumed_blocks < input_end) {
+        uint32_t query_positions[kBlockQ] = {}, block_idx;
+        const uint32_t query_mask = sorted_union_advance_gm<kNumQBlockQueries>(
+            query_blocks, num_blocks, input_positions, query_positions, block_idx);
+        num_consumed_blocks += __popc(query_mask);
+        auto merge_rec = gm_merge_records + num_thread_blocks * 3 * kPrepThreads + thread_idx;
+        merge_rec[0] = block_idx;
+        merge_rec[kPrepThreads] = (query_positions[0] + query_begins[0]) | (query_mask << 12) | ((query_positions[1] + query_begins[1]) << 16);
+        merge_rec[2 * kPrepThreads] = (query_positions[2] + query_begins[2]) | ((query_positions[3] + query_begins[3]) << 16);
+        ub_histogram[query_mask * kPrepThreads + histogram_idx] =
+            static_cast<uint16_t>(ub_histogram[query_mask * kPrepThreads + histogram_idx] + 1);
+        ++num_thread_blocks;
+    }
+    asc_syncthreads();
+
+    // Warp scan over 16 buckets (4 warps * 4 buckets/warp, 4 entries/lane).
+    for (uint32_t bucket_idx = warp_idx; bucket_idx < kNumQBlockBuckets; bucket_idx += kPrepWarps) {
+        uint32_t num_lane_blocks = 0, thread_counts[kPrepThreads / 32];
+        #pragma unroll
+        for (uint32_t scan_idx = 0; scan_idx < kPrepThreads / 32; ++scan_idx) {
+            const uint32_t thread_offset = lane_idx * (kPrepThreads / 32) + scan_idx;
+            const uint32_t cnt = ub_histogram[bucket_idx * kPrepThreads + (thread_offset ^ (thread_offset >> 5))];
+            thread_counts[scan_idx] = cnt;
+            num_lane_blocks += cnt;
+        }
+        const uint32_t block_prefix = warp_prefix_sum_simt(num_lane_blocks, lane_idx);
+        uint32_t block_offset = block_prefix - num_lane_blocks;
+        #pragma unroll
+        for (uint32_t scan_idx = 0; scan_idx < kPrepThreads / 32; ++scan_idx) {
+            const uint32_t thread_offset = lane_idx * (kPrepThreads / 32) + scan_idx;
+            const uint32_t cnt = thread_counts[scan_idx];
+            ub_histogram[bucket_idx * kPrepThreads + (thread_offset ^ (thread_offset >> 5))] = static_cast<uint16_t>(block_offset);
+            block_offset += cnt;
+        }
+        if (lane_idx == 31)
+            ub_header->bucket_counts[bucket_idx] = block_prefix;
+    }
+    asc_syncthreads();
+
+    const uint32_t num_bucket_blocks = lane_idx < kNumQBlockBuckets ? ub_header->bucket_counts[lane_idx] : 0;
+    if (warp_idx == 0) {
+        const uint32_t num_aligned_blocks = (num_bucket_blocks + kBlocksPerPage - 1) / kBlocksPerPage * kBlocksPerPage;
+        const uint32_t prefix = warp_prefix_sum_simt(num_aligned_blocks, lane_idx);
+        if (lane_idx < kNumBuckets) {
+            ub_bucket_bases[lane_idx] = prefix - num_aligned_blocks;
+            if (lane_idx >= kNumQBlockBuckets)
+                ub_header->bucket_counts[lane_idx] = 0;
+        }
+        if (lane_idx == 31)
+            ub_header->num_padded_blocks = prefix;
+    }
+    if (warp_idx < kNumQBlockQueries) {
+        const uint32_t num_selected_blocks = ((lane_idx >> warp_idx) & 1u) ? num_bucket_blocks : 0;
+        const uint32_t prefix = warp_prefix_sum_simt(num_selected_blocks, lane_idx);
+        if (lane_idx < kNumBuckets)
+            ub_header->query_bases[warp_idx][lane_idx] = prefix - num_selected_blocks;
+    }
+    asc_syncthreads();
+
+    // Store physical token starts into L2-cached gm_workspace grouped by query_mask.
+    for (uint32_t record_idx = 0; record_idx < num_thread_blocks; ++record_idx) {
+        auto merge_rec = gm_merge_records + record_idx * 3 * kPrepThreads + thread_idx;
+        const uint32_t block_idx = merge_rec[0], query_mask = (merge_rec[kPrepThreads] >> 12) & 15u;
+        const uint32_t token_start =
+            static_cast<uint32_t>(asc_ldca(block_table + block_idx / (kPageKV / kSparseBlockKV))) * kPageKV +
+            (block_idx % (kPageKV / kSparseBlockKV)) * kSparseBlockKV;
+        const uint16_t cur_off = ub_histogram[query_mask * kPrepThreads + histogram_idx];
+        ub_histogram[query_mask * kPrepThreads + histogram_idx] = static_cast<uint16_t>(cur_off + 1);
+        const uint32_t offset = ub_bucket_bases[query_mask] + cur_off;
+        gm_workspace[offset] = token_start;
+        merge_rec[0] = offset;
+    }
+    if (thread_idx < kNumQBlockBuckets) {
+        const uint32_t bcnt = ub_header->bucket_counts[thread_idx];
+        const uint32_t bpad = (bcnt + kBlocksPerPage - 1) / kBlocksPerPage * kBlocksPerPage;
+        for (uint32_t b = bcnt; b < bpad; ++b)
+            gm_workspace[ub_bucket_bases[thread_idx] + b] = kNoKey;
+    }
+    asc_threadfence_block();
+    asc_syncthreads();
+
+    // Build sorted-pair output mapping into gm_output_map.
+    for (uint32_t record_idx = 0; record_idx < num_thread_blocks; ++record_idx) {
+        auto merge_rec = gm_merge_records + record_idx * 3 * kPrepThreads + thread_idx;
+        const uint32_t offset = merge_rec[0], packed01 = merge_rec[kPrepThreads], packed23 = merge_rec[2 * kPrepThreads];
+        const uint32_t query_mask = (packed01 >> 12) & 15u;
+        uint32_t query_offsets[kNumQBlockQueries];
+        #pragma unroll
+        for (uint32_t q = 0; q < kNumQBlockQueries; ++q)
+            query_offsets[q] = ub_header->query_bases[q][query_mask];
+        const uint32_t bucket_block_idx = offset - ub_bucket_bases[query_mask];
+        const uint32_t pair_base = offset & ~1u;
+        const uint32_t t0 = reinterpret_cast<__gm__ volatile uint32_t*>(gm_workspace)[pair_base];
+        const uint32_t t1 = reinterpret_cast<__gm__ volatile uint32_t*>(gm_workspace)[pair_base + 1];
+        const bool swap_pair = t0 > t1;
+        const uint32_t sorted_block_idx = bucket_block_idx ^ static_cast<uint32_t>(swap_pair);
+        for (uint32_t q = 0; q < kNumQBlockQueries; ++q) {
+            if ((query_mask >> q) & 1u) {
+                const uint32_t packed = q < 2 ? packed01 : packed23;
+                const uint32_t output_block_idx = (packed >> ((q % 2) * 16)) & (kRowCapacity - 1);
+                gm_output_map[q * kRowCapacity + query_offsets[q] + sorted_block_idx] = static_cast<uint16_t>(output_block_idx);
+            }
+        }
+    }
+    asc_threadfence_block();
+    asc_syncthreads();
+
+    const uint32_t num_padded_blocks = ub_header->num_padded_blocks;
+    for (uint32_t block_idx = 2 * thread_idx; block_idx < num_padded_blocks; block_idx += 2 * kPrepThreads) {
+        const uint32_t first_token = reinterpret_cast<__gm__ volatile uint32_t*>(gm_workspace)[block_idx];
+        const uint32_t second_token = reinterpret_cast<__gm__ volatile uint32_t*>(gm_workspace)[block_idx + 1];
+        reinterpret_cast<__gm__ uint64_t*>(physical_kv_token_starts)[block_idx / 2] =
+            static_cast<uint64_t>(min(first_token, second_token)) | (static_cast<uint64_t>(max(first_token, second_token)) << 32);
+    }
+    #pragma unroll
+    for (uint32_t q = 0; q < kNumQBlockQueries; ++q)
+        for (uint32_t block_idx = thread_idx; block_idx < num_blocks[q]; block_idx += kPrepThreads)
+            mapping[q * kRowCapacity + query_begins[q] + block_idx] =
+                reinterpret_cast<__gm__ volatile uint16_t*>(gm_output_map)[q * kRowCapacity + block_idx];
+}
+
+__simt_callee__ __aicore__ inline void emit_bucket_kv_splits_gm(
+    __ubuf__ volatile LocalHeader* ub_header, __gm__ uint32_t* kv_splits, uint32_t kv_split_cursor,
+    uint32_t query_begin, uint64_t physical_begin, uint32_t* query_begins, uint32_t* query_counts, uint32_t num_q_block_queries
+) {
+    constexpr uint32_t kSparseBlockKV = 8, kSplitKV = 512;
+    constexpr uint32_t kBlocksPerSplitKV = kSplitKV / kSparseBlockKV;  // 64
+    constexpr uint32_t kBlocksPerPage = kCompactPageTokens / kSparseBlockKV;  // 8
+    const uint32_t lane_idx = threadIdx.x % 32;
+
+    if (num_q_block_queries == 1) {
+        const uint32_t num_blocks = query_counts[0], num_kv_splits = (num_blocks + kBlocksPerSplitKV - 1) / kBlocksPerSplitKV;
+        if (threadIdx.x == 0)
+            ub_header->kv_split_end = kv_split_cursor + num_kv_splits;
+        for (uint32_t kv_split_idx = threadIdx.x; kv_split_idx < num_kv_splits; kv_split_idx += kPrepThreads) {
+            const uint32_t block_begin = kv_split_idx * kBlocksPerSplitKV;
+            const uint32_t num_valid_blocks = min(kBlocksPerSplitKV, num_blocks - block_begin);
+            auto kv_split = reinterpret_cast<__gm__ SplitKV*>(reinterpret_cast<__gm__ SplitKVRange*>(kv_splits) + 2 * kNumAICores) + kv_split_cursor + kv_split_idx;
+            kv_split->compact_page_idx = static_cast<uint32_t>((physical_begin + block_begin) / kBlocksPerPage);
+            kv_split->control = 1u | (num_valid_blocks << SplitKV::kNumBlocksShift) | (1u << SplitKV::kNumQBlockQueriesShift) |
+                (kv_split_idx == 0 ? SplitKV::kQBlockBegin : 0u) | (kv_split_idx + 1 == num_kv_splits ? SplitKV::kQBlockEnd : 0u);
+            kv_split->query_begin = query_begin;
+            kv_split->num_q_block_kv_splits = kv_split_idx == 0 ? num_kv_splits : 0;
+            kv_split->map_begins[0] = query_begins[0] + block_begin;
+            kv_split->map_begins[1] = 0;
+            if (kv_split_idx == 0 || kv_split_idx + 1 == num_kv_splits)
+                for (uint32_t q = 0; q < kBlockQ; ++q)
+                    kv_split->output_ranges[q] = (query_begins[q] * kSparseBlockKV) | ((query_counts[q] * kSparseBlockKV) << 16);
+        }
+        return;
+    }
+
+    const uint32_t num_blocks = lane_idx < kNumBuckets ? ub_header->bucket_counts[lane_idx] : 0;
+    const uint32_t block_base = lane_idx < kNumBuckets ? ub_header->bucket_bases[lane_idx] : 0xffffffffu;
+    const uint32_t num_bucket_query_pairs = ((lane_idx & 3) != 0) + ((lane_idx & 12) != 0);
+    const uint32_t num_bucket_kv_splits = (num_blocks + kBlocksPerSplitKV - 1) / kBlocksPerSplitKV;
+    const uint32_t aiv_idx = (lane_idx & 3) == 0;
+    uint32_t query_bases[kBlockQ] = {};
+    #pragma unroll
+    for (uint32_t q = 0; q < num_q_block_queries; ++q)
+        query_bases[q] = lane_idx < kNumBuckets ? ub_header->query_bases[q][lane_idx] : 0;
+    const uint32_t shared_prefix = warp_prefix_sum_simt(num_bucket_query_pairs == 2 ? num_bucket_kv_splits : 0u, lane_idx);
+    const uint32_t aiv0_prefix = warp_prefix_sum_simt(num_bucket_query_pairs == 1 && aiv_idx == 0 ? num_bucket_kv_splits : 0u, lane_idx);
+    const uint32_t aiv1_prefix = warp_prefix_sum_simt(num_bucket_query_pairs == 1 && aiv_idx == 1 ? num_bucket_kv_splits : 0u, lane_idx);
+    const uint32_t num_shared_kv_splits = asc_shfl(shared_prefix, 31);
+    const uint32_t num_aiv0_kv_splits = asc_shfl(aiv0_prefix, 31), num_aiv1_kv_splits = asc_shfl(aiv1_prefix, 31);
+    const uint32_t num_other_aiv_kv_splits = aiv_idx ? num_aiv0_kv_splits : num_aiv1_kv_splits;
+    const uint32_t bucket_split_begin = (num_bucket_query_pairs == 2 ? shared_prefix : aiv_idx ? aiv1_prefix : aiv0_prefix) - num_bucket_kv_splits;
+    const uint32_t kv_split_end = warp_prefix_sum_simt(num_bucket_kv_splits, lane_idx), num_q_block_kv_splits = asc_shfl(kv_split_end, 31);
+    if (threadIdx.x == 0)
+        ub_header->kv_split_end = kv_split_cursor + num_q_block_kv_splits;
+    for (uint32_t split_base = threadIdx.x - lane_idx; split_base < num_q_block_kv_splits; split_base += kPrepThreads) {
+        const uint32_t split_idx = min(split_base + lane_idx, num_q_block_kv_splits - 1);
+        uint32_t bucket_idx = 0;
+        #pragma unroll
+        for (uint32_t step = (1u << num_q_block_queries) / 2; step; step /= 2)
+            if (asc_shfl(kv_split_end, bucket_idx + step - 1) <= split_idx)
+                bucket_idx += step;
+        const uint32_t kv_split_idx = split_idx - asc_shfl(kv_split_end - num_bucket_kv_splits, bucket_idx);
+        const uint32_t num_bucket_blocks = asc_shfl(num_blocks, bucket_idx), bucket_base = asc_shfl(block_base, bucket_idx);
+        const uint32_t num_query_pairs = ((bucket_idx & 3) != 0) + ((bucket_idx & 12) != 0), kv_split_aiv_idx = (bucket_idx & 3) == 0;
+        const uint32_t kv_split_begin = asc_shfl(bucket_split_begin, bucket_idx), num_peer_kv_splits = asc_shfl(num_other_aiv_kv_splits, bucket_idx);
+        uint32_t kv_split_query_bases[kBlockQ] = {};
+        #pragma unroll
+        for (uint32_t q = 0; q < num_q_block_queries; ++q)
+            kv_split_query_bases[q] = asc_shfl(query_bases[q], bucket_idx);
+        if (split_base + lane_idx >= num_q_block_kv_splits)
+            continue;
+        const uint32_t block_begin = kv_split_idx * kBlocksPerSplitKV;
+        const uint32_t num_valid_blocks = min(kBlocksPerSplitKV, num_bucket_blocks - block_begin);
+        const uint32_t local_kv_split_idx = kv_split_begin + kv_split_idx;
+        const uint32_t q_block_kv_split_idx = num_query_pairs == 2
+            ? local_kv_split_idx
+            : num_shared_kv_splits + local_kv_split_idx + min(local_kv_split_idx + kv_split_aiv_idx, num_peer_kv_splits);
+        auto kv_split = reinterpret_cast<__gm__ SplitKV*>(reinterpret_cast<__gm__ SplitKVRange*>(kv_splits) + 2 * kNumAICores) + kv_split_cursor + q_block_kv_split_idx;
+        kv_split->compact_page_idx = static_cast<uint32_t>(physical_begin / kBlocksPerPage + (bucket_base + block_begin) / kBlocksPerPage);
+        kv_split->control = bucket_idx | (num_valid_blocks << SplitKV::kNumBlocksShift) | (num_q_block_queries << SplitKV::kNumQBlockQueriesShift) |
+            (q_block_kv_split_idx == 0 ? SplitKV::kQBlockBegin : 0u) | (q_block_kv_split_idx + 1 == num_q_block_kv_splits ? SplitKV::kQBlockEnd : 0u);
+        kv_split->query_begin = query_begin;
+        kv_split->num_q_block_kv_splits = q_block_kv_split_idx == 0 ? num_q_block_kv_splits : 0;
+        if (q_block_kv_split_idx == 0 || q_block_kv_split_idx + 1 == num_q_block_kv_splits)
+            for (uint32_t q = 0; q < kBlockQ; ++q)
+                kv_split->output_ranges[q] = (query_begins[q] * kSparseBlockKV) | ((query_counts[q] * kSparseBlockKV) << 16);
+        for (uint32_t pair_idx = 0; pair_idx < 2; ++pair_idx) {
+            const uint32_t query_mask = (bucket_idx >> (pair_idx * 2)) & 3u;
+            if (!query_mask) {
+                kv_split->map_begins[pair_idx] = 0;
+                continue;
+            }
+            const uint32_t first_query_idx = pair_idx * 2 + (query_mask == 2);
+            const uint32_t first_base = query_begins[first_query_idx] + kv_split_query_bases[first_query_idx];
+            const uint32_t second_base = query_begins[2 * pair_idx + 1] + kv_split_query_bases[2 * pair_idx + 1];
+            const uint32_t first_map_begin = (first_query_idx % 2) * kRowCapacity + first_base + block_begin;
+            const uint32_t second_map_begin = query_mask == 3 ? kRowCapacity + second_base + block_begin : 0;
+            kv_split->map_begins[pair_idx] = first_map_begin | (second_map_begin << 16);
+        }
+    }
+}
+
+template <uint32_t kPageKV, bool kFullQBlock, uint32_t kNumQBlockQueries>
+__simt_vf__ __launch_bounds__(128) inline void build_q_block_interval_vf(
+    __gm__ const uint32_t* sparse_indices, uint32_t sparse_stride, uint32_t phys_cap,
+    __gm__ uint32_t* gm_scratch, __ubuf__ volatile uint16_t* ub_histogram, __ubuf__ volatile LocalHeader* ub_header,
+    uint64_t packed_block_counts, uint32_t cost,
+    __gm__ int32_t* block_table_row, __gm__ uint32_t* physical_kv_token_starts,
+    __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits,
+    uint32_t query_begin, uint32_t core_idx, uint64_t begin_cost, uint64_t end_cost
+) {
+    constexpr uint32_t kSparseBlockKV = 8, kSplitKV = 512;
+    constexpr uint32_t kBlocksPerSplitKV = kSplitKV / kSparseBlockKV;
+    constexpr uint32_t kBlocksPerPage = kCompactPageTokens / kSparseBlockKV;
+    const uint32_t thread_idx = threadIdx.x;
+    uint32_t kv_split_cursor = ub_header->kv_split_end;
+    const bool is_first_q_block = kv_split_cursor == 0;
+    uint32_t query_begins[kBlockQ], query_ends[kBlockQ], query_counts[kBlockQ], num_input_blocks = 0;
+    __gm__ const uint32_t* sparse_rows[kBlockQ];
+    #pragma unroll
+    for (uint32_t q = 0; q < kBlockQ; ++q) {
+        query_counts[q] = q < kNumQBlockQueries ? static_cast<uint32_t>((packed_block_counts >> (q * 16)) & 65535u) : 0u;
+        sparse_rows[q] = sparse_indices + static_cast<uint64_t>(query_begin + (q < kNumQBlockQueries ? q : 0u)) * sparse_stride;
+        query_begins[q] = 0;
+        query_ends[q] = query_counts[q];
+        num_input_blocks += query_counts[q];
+    }
+    if constexpr (!kFullQBlock) {
+        uint32_t num_partition_items;
+        if (begin_cost)
+            sorted_union_partition_gm<kNumQBlockQueries>(
+                sparse_rows, query_counts, static_cast<uint32_t>((begin_cost * num_input_blocks + cost - 1) / cost),
+                num_input_blocks, query_begins, num_partition_items);
+        if (end_cost < cost)
+            sorted_union_partition_gm<kNumQBlockQueries>(
+                sparse_rows, query_counts, static_cast<uint32_t>((end_cost * num_input_blocks + cost - 1) / cost),
+                num_input_blocks, query_ends, num_partition_items);
+    }
+    uint32_t input_begin = 0, input_end = 0;
+    #pragma unroll
+    for (uint32_t q = 0; q < kBlockQ; ++q) {
+        query_counts[q] = query_ends[q] - query_begins[q];
+        input_begin += query_begins[q];
+        input_end += query_ends[q];
+    }
+    if (input_begin == input_end)
+        return;
+    const uint32_t max_splits_per_q = get_max_kv_splits_per_q_block(phys_cap, kSparseBlockKV, kSplitKV);
+    if (is_first_q_block)
+        kv_split_cursor = query_begin * max_splits_per_q + input_begin / kBlocksPerSplitKV + core_idx * kNumBuckets;
+    if (thread_idx == 0 && is_first_q_block)
+        ub_header->kv_split_begin = kv_split_cursor;
+    const uint64_t physical_begin = static_cast<uint64_t>(query_begin) * (phys_cap + kPhysicalBlockSlack) +
+        (input_begin / kBlocksPerPage) * kBlocksPerPage + core_idx * get_boundary_blocks(kSparseBlockKV);
+    auto gm_workspace = gm_scratch;
+    auto gm_merge_records = gm_workspace + kWorkspaceWords;
+    auto gm_output_map = reinterpret_cast<__gm__ uint16_t*>(gm_merge_records + kMergeRecordWords);
+    bucket_q_block_interval_gm<kPageKV, kNumQBlockQueries>(
+        sparse_rows, gm_workspace, gm_merge_records, gm_output_map, ub_histogram, ub_header,
+        query_begins, query_counts, block_table_row,
+        physical_kv_token_starts + physical_begin, mapping + static_cast<uint64_t>(query_begin) * kRowCapacity);
+    emit_bucket_kv_splits_gm(
+        ub_header, kv_splits, kv_split_cursor, query_begin, physical_begin, query_begins, query_counts, kNumQBlockQueries);
+}
+
+struct PrepareCursor {
+    uint64_t total_cost, cost_prefix;
+    uint32_t prepare_idx;
+};
+
+__simt_vf__ __launch_bounds__(32) inline void init_and_find_prepare_range_vf(
+    __ubuf__ volatile uint64_t* ub_range_costs, __ubuf__ volatile LocalHeader* ub_header, uint32_t aiv_idx
+) {
+    const uint32_t lane_idx = threadIdx.x, core_idx = aiv_idx / 2;
+    if (lane_idx == 0)
+        ub_header->kv_split_begin = ub_header->kv_split_end = 0;
+    uint64_t lane_costs[2], cost_prefixes[2];
+    #pragma unroll
+    for (uint32_t b = 0; b < 2; ++b) {
+        lane_costs[b] = lane_idx + b * 32 < 2 * kNumAICores ? ub_range_costs[lane_idx + b * 32] : 0;
+        cost_prefixes[b] = warp_prefix_sum_simt(lane_costs[b], lane_idx);
+    }
+    cost_prefixes[1] += asc_shfl(cost_prefixes[0], 31);
+    const uint64_t total_cost = asc_shfl(cost_prefixes[1], 31);
+    const uint64_t search_cost = (total_cost * core_idx + kNumAICores - 1) / kNumAICores;
+    auto ub_cursor = reinterpret_cast<__ubuf__ volatile PrepareCursor*>(ub_range_costs);
+    if (lane_idx == 0) {
+        ub_cursor->total_cost = total_cost;
+        if (search_cost >= total_cost) {
+            ub_cursor->cost_prefix = total_cost;
+            ub_cursor->prepare_idx = 2 * kNumAICores;
+        }
+    }
+    #pragma unroll
+    for (uint32_t b = 0; b < 2; ++b) {
+        if (cost_prefixes[b] - lane_costs[b] <= search_cost && search_cost < cost_prefixes[b]) {
+            ub_cursor->cost_prefix = cost_prefixes[b] - lane_costs[b];
+            ub_cursor->prepare_idx = lane_idx + b * 32;
+        }
+    }
+}
+
+__simt_vf__ __launch_bounds__(32) inline void publish_kv_split_range_vf(
+    __gm__ SplitKVRange* range, __ubuf__ volatile LocalHeader* ub_header
+) {
+    if (threadIdx.x == 0) {
+        range->begin = ub_header->kv_split_begin;
+        range->end = ub_header->kv_split_end;
+    }
+}
+
+template <uint32_t kPageKV>
+__aicore__ inline void build_aiv_interval_impl(__gm__ int64_t* args, uint32_t aiv_idx, uint32_t scratch_slot, uint32_t num_q_tokens) {
+    const uint32_t core_idx = aiv_idx / 2, aiv_idx_in_core = aiv_idx % 2;
+    auto pool_t = reinterpret_cast<__gm__ Tensor*>(args[0]);
+    auto table_t = reinterpret_cast<__gm__ Tensor*>(args[2]);
+    const uint32_t pool_stride = static_cast<uint32_t>(pool_t->strides[0]);
+    const uint32_t pool_cap = static_cast<uint32_t>(pool_t->shapes[1]);
+    const uint32_t phys_cap = aligned(pool_cap, 8u);
+    const uint64_t table_stride = static_cast<uint64_t>(table_t->strides[0]);
+    auto sparse_indices = reinterpret_cast<__gm__ const uint32_t*>(data<int32_t>(args, 0));
+    auto request_indices = data<int32_t>(args, 1);
+    auto block_table = data<int32_t>(args, 2);
+    auto q_block_stats = reinterpret_cast<__gm__ QBlockStats*>(data<int32_t>(args, 3));
+    auto range_costs = reinterpret_cast<__gm__ uint64_t*>(data<int64_t>(args, 4));
+    auto physical_kv_token_starts = reinterpret_cast<__gm__ uint32_t*>(data<int32_t>(args, 6));
+    auto mapping = reinterpret_cast<__gm__ uint16_t*>(data<int16_t>(args, 7));
+    auto kv_splits = reinterpret_cast<__gm__ uint32_t*>(data<int32_t>(args, 8));
+    auto gm_scratch = reinterpret_cast<__gm__ uint32_t*>(data<int32_t>(args, 9)) +
+                      static_cast<uint64_t>(scratch_slot) * kScratchWordsPerAIV;
+
+    auto ub_header = reinterpret_cast<__ubuf__ LocalHeader*>(kUbHeaderOffset);
+    auto ub_histogram = reinterpret_cast<__ubuf__ uint16_t*>(kUbHistogramOffset);
+    auto ub_range_costs = reinterpret_cast<__ubuf__ uint64_t*>(kUbHistogramOffset);
+
+    if (aiv_idx == scratch_slot)
+        asc_dcci_entire_out();
+    copy_gm_to_ub(ub_ptr<uint32_t>(1, 4 * kNumAICores, kUbHistogramOffset),
+                  reinterpret_cast<__gm__ uint32_t*>(range_costs),
+                  1, 16 * kNumAICores, 16 * kNumAICores, 16 * kNumAICores);
+    asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    asc_vf_call<init_and_find_prepare_range_vf>(cce::dim3(32), ub_range_costs, ub_header, aiv_idx);
+    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+    asc_ub_dcci_single(ub_range_costs);
+
+    auto ub_cursor = reinterpret_cast<__ubuf__ volatile PrepareCursor*>(ub_range_costs);
+    const uint64_t total_cost = ub_cursor->total_cost;
+    const uint64_t cost_begin = (total_cost * core_idx + kNumAICores - 1) / kNumAICores;
+    const uint64_t cost_end = (total_cost * (core_idx + 1) + kNumAICores - 1) / kNumAICores;
+    uint64_t cost_prefix = ub_cursor->cost_prefix;
+    uint32_t query_begin = num_q_tokens;
+    if (ub_cursor->prepare_idx < 2 * kNumAICores) {
+        const uint32_t query_start = (static_cast<uint64_t>(ub_cursor->prepare_idx) * num_q_tokens + 2 * kNumAICores - 1) / (2 * kNumAICores);
+        query_begin = align_q_block_begin_safe(request_indices, query_start, num_q_tokens);
+    }
+
+    const auto count_selected_blocks = [&](__gm__ QBlockStats* stats, uint64_t prefix) __aicore__ {
+        const uint32_t cost = stats->cost;
+        if (!cost || prefix + cost <= cost_begin)
+            return uint64_t{0};
+        const uint64_t packed = stats->packed_block_counts[0] | (static_cast<uint64_t>(stats->packed_block_counts[1]) << 32);
+        uint64_t n = 0;
+        #pragma unroll
+        for (uint32_t q = 0; q < kBlockQ; ++q)
+            n += (packed >> (q * 16)) & 65535u;
+        if (cost_begin <= prefix && prefix + cost <= cost_end)
+            return n;
+        const uint64_t overlap = min(prefix + cost, cost_end) - max(prefix, cost_begin);
+        return (overlap * n + cost - 1) / cost;
+    };
+
+    uint64_t num_core_blocks = 0;
+    for (uint32_t q = query_begin; q < num_q_tokens && cost_prefix < cost_end;) {
+        num_core_blocks += count_selected_blocks(q_block_stats + q, cost_prefix);
+        cost_prefix += q_block_stats[q].cost;
+        q += q_block_stats[q].num_q_block_queries;
+    }
+
+    cost_prefix = ub_cursor->cost_prefix;
+    uint64_t block_prefix = 0;
+    for (uint32_t q = query_begin; q < num_q_tokens && cost_prefix < cost_end;) {
+        auto stats = q_block_stats + q;
+        const uint32_t num_q_block_queries = stats->num_q_block_queries, cost = stats->cost;
+        const uint64_t num_blocks_in_q = count_selected_blocks(stats, cost_prefix);
+        const bool is_second_aiv = 2 * block_prefix + num_blocks_in_q >= num_core_blocks;
+        block_prefix += num_blocks_in_q;
+        if (!aiv_idx_in_core && is_second_aiv)
+            break;
+        if (cost && cost_prefix + cost > cost_begin && aiv_idx_in_core == is_second_aiv) {
+            const uint64_t packed = stats->packed_block_counts[0] | (static_cast<uint64_t>(stats->packed_block_counts[1]) << 32);
+            const int32_t req_id = request_indices[q];
+            __gm__ int32_t* bt_row = block_table + static_cast<uint64_t>(req_id) * table_stride;
+            const auto build_q_block = [&]<bool kFullQBlock, uint32_t kNumQ>() __aicore__ {
+                asc_vf_call<build_q_block_interval_vf<kPageKV, kFullQBlock, kNumQ>>(
+                    cce::dim3(kPrepThreads), sparse_indices, pool_stride, phys_cap,
+                    gm_scratch, ub_histogram, ub_header, packed, cost, bt_row,
+                    physical_kv_token_starts, mapping, kv_splits, q, core_idx,
+                    cost_begin > cost_prefix ? cost_begin - cost_prefix : 0,
+                    min(static_cast<uint64_t>(cost), cost_end - cost_prefix));
+            };
+            const bool full_q = cost_begin <= cost_prefix && cost_prefix + cost <= cost_end;
+            if (full_q) {
+                if (num_q_block_queries == 1) build_q_block.template operator()<true, 1>();
+                else if (num_q_block_queries == 2) build_q_block.template operator()<true, 2>();
+                else if (num_q_block_queries == 3) build_q_block.template operator()<true, 3>();
+                else build_q_block.template operator()<true, 4>();
+            } else {
+                if (num_q_block_queries == 1) build_q_block.template operator()<false, 1>();
+                else if (num_q_block_queries == 2) build_q_block.template operator()<false, 2>();
+                else if (num_q_block_queries == 3) build_q_block.template operator()<false, 3>();
+                else build_q_block.template operator()<false, 4>();
+            }
+        }
+        cost_prefix += cost;
+        q += num_q_block_queries;
+    }
+    asc_vf_call<publish_kv_split_range_vf>(
+        cce::dim3(32), reinterpret_cast<__gm__ SplitKVRange*>(kv_splits) + aiv_idx, ub_header);
+}
+
+static __aicore__ __attribute__((noinline)) void run_reindex_build(__gm__ int64_t* args) {
+    const uint64_t saved_ctrl = get_ctrl();
+    asc_init();
+    const uint32_t worker = get_block_idx(args);
+    const uint32_t workers = get_block_num(args);
+    auto pool_t = reinterpret_cast<__gm__ Tensor*>(args[0]);
+    const int64_t active_i64 = args[10];
+    const uint32_t max_tokens = static_cast<uint32_t>(pool_t->shapes[0]);
+    const uint32_t num_q_tokens = active_i64 > 0 ? min(static_cast<uint32_t>(active_i64), max_tokens) : 0u;
+    if (num_q_tokens == 0) {
+        if (worker == 0) {
+            auto ranges = reinterpret_cast<__gm__ uint64_t*>(data<int32_t>(args, 8));
+            for (uint32_t i = 0; i < 2 * kNumAICores; ++i)
+                asc_store_dev(ranges + i, uint64_t{0});
+        }
+        asc_sync_pipe(PIPE_ALL);
+        asc_sync();
+        set_ctrl(saved_ctrl);
+        return;
+    }
+    auto key_t = reinterpret_cast<__gm__ Tensor*>(args[5]);
+    for (uint32_t aiv_idx = worker; aiv_idx < 2 * kNumAICores; aiv_idx += workers) {
+        if (key_t->shapes[1] == 64) build_aiv_interval_impl<64>(args, aiv_idx, worker, num_q_tokens);
+        else build_aiv_interval_impl<128>(args, aiv_idx, worker, num_q_tokens);
+        asc_sync_pipe(PIPE_ALL);
+    }
+    asc_sync();
+    set_ctrl(saved_ctrl);
+}
+
+}  // namespace deep_gemm::paged_sparse_mqa_prep
+#endif  // !PREFILL_FP32_HEAD_SUM
+
 #endif  // __DAV_VEC__
 // Externs pack Tensor pointers before scalar arguments. A shorter signature
 // stores its mode where longer signatures have a non-null Tensor pointer.
-// Both scoring signatures place the mode in slot 11.
+// All 10/11-tensor signatures place the mode in slot 11.
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #if defined(__DAV_VEC__)
     if (args[3] == kMetadata) {
@@ -3572,6 +6017,34 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     if (args[kModeArg] == kAttention) {
         if (args[kSortedArg]) select_rows<topk_select_ascend::Topk512Config, true, true>(args, 512, args[kActiveArg]);
         else select_rows<topk_select_ascend::Topk512Config, true, false>(args, 512, args[kActiveArg]);
+        return;
+    }
+#if !defined(PREFILL_FP32_HEAD_SUM)
+    if (args[5] == kIndexQRopeFp4) {
+        index_q_rope::run_index_q_rope_fp4(args);
+        return;
+    }
+    if (args[7] == kReindexSelect) {
+        select_reindex_rows(args);
+        return;
+    }
+    if (args[11] == kReindexPlan) {
+        run_reindex_plan(args);
+        return;
+    }
+    if (args[11] == kReindexBuild) {
+        deep_gemm::paged_sparse_mqa_prep::run_reindex_build(args);
+        return;
+    }
+#endif
+#endif
+#if !defined(PREFILL_FP32_HEAD_SUM)
+    if (args[11] == kReindexFirst) {
+        deep_gemm::run_reindex_score<true>(args);
+        return;
+    }
+    if (args[11] == kReindexReuse) {
+        deep_gemm::run_reindex_score<false>(args);
         return;
     }
 #endif

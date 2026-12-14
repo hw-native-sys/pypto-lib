@@ -1216,9 +1216,9 @@ def l3_decode_fwd_dspark_eplb(
     draft_head_hidden: pl.Out[pl.Tensor[[DRAFT_N_RANKS, B_DYN, DRAFT_DSPARK_QUERY_WIDTH, DRAFT_D], pl.BF16]],
     draft_draft_token_ids: pl.Out[pl.Tensor[[DRAFT_N_RANKS, B_DYN, DRAFT_DSPARK_QUERY_WIDTH], pl.INT32]],
     draft_confidence_probs: pl.Out[pl.Tensor[[DRAFT_N_RANKS, B_DYN, DRAFT_DSPARK_QUERY_WIDTH], pl.FP32]],
-    eplb_load: pl.Out[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
+    eplb_load: pl.InOut[pl.Tensor[[N_RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
 ) -> None:
-    """EPLB HOST ABI v1. Launch one complete DSpark decode L2 on every rank."""
+    """EPLB HOST ABI v2. Launch one complete DSpark decode L2 on every rank."""
     'Prepare, run target decode, and accept K=7 output in one L3 graph.'
     embed_weight.bind_dynamic(1, EMBED_VOCAB_DYN)
     hidden_workspace.bind_dynamic(1, T_DYN)

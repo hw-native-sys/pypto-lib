@@ -16,12 +16,14 @@ import os
 from pathlib import Path
 
 import pypto.language as pl
-import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from config import FLASH as M, T_DYN
+from config import BLOCK_SIZE, FLASH as M, T_DYN, WINDOW_CACHE_BYTES
+from gate import MEGA_GATE_MAX_SPLITS
+from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from rmsnorm import _rms_norm_rows, golden_rms_norm
+from utils import materialize_kernel_source
 
 
 # Dynamic shape variables.
@@ -50,10 +52,116 @@ PROJECTION_L0_K_TILE = 64
 
 MHC_SOURCE = Path(__file__).parent / "kernels" / "mhc.cpp"
 _CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
-MHC_INCLUDES = tuple(
-    path for path in (_CANN / "asc", _CANN / "asc/include", _CANN / "asc/include/basic_api", _CANN / "include")
+MHC_INCLUDES = tuple(dict.fromkeys(
+    path.resolve()
+    for path in (
+        MHC_SOURCE.parent,
+        _CANN / "asc",
+        _CANN / "asc/include",
+        _CANN / "asc/include/basic_api",
+        _CANN / "include",
+    )
     if path.is_dir()
+))
+
+
+PROJECT_SOURCE = materialize_kernel_source(
+    '#define MHC_QKV\n#include "mhc.cpp"\n', MHC_SOURCE, MHC_SOURCE.parent / "qkv.cpp",
 )
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=PROJECT_SOURCE, aiv_source=PROJECT_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)
+def _mhc_project(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
+    residual_mix: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    weights: pl.Tensor, kv_norm: pl.Tensor, rope: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
+    window: pl.InOut[pl.Tensor], next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], workspace: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def mhc_project(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
+    residual_mix: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], weights: pl.Tensor, kv_norm: pl.Tensor,
+    rope: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor, window: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    """Project HC output into the ordinary query and update the local KV window.
+
+    The BF16, FP8 and scale buffers are scratch after projection.
+    The residual and mix tensors remain live for the subsequent FFN.
+    """
+    rows = pl.tensor.dim(previous, 0)
+    workspace_rows = (rows + 63) // 64 * 64
+    workspace = pl.create_tensor([workspace_rows * 8 * (MIX_HC + 2)], dtype=pl.FP32)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mhc_project"):
+        _mhc_project(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            weights, kv_norm, rope, positions, slots, window, next_residual, next_pre, next_post,
+            next_mix, payload, normalized, workspace, scales, query,
+        )
+
+
+MHC_GATE_SOURCE = materialize_kernel_source(
+    '#define MEGA_MHC_GATE\n#include "mhc.cpp"\n', MHC_SOURCE, MHC_SOURCE.parent / "mega_gate.cpp",
+)
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=MHC_GATE_SOURCE, aiv_source=MHC_GATE_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)
+def _mhc_gate(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    gate_weight: pl.Tensor, bias: pl.Tensor, l2p: pl.Tensor, rc: pl.Tensor,
+    moe_workspace: pl.InOut[pl.Tensor],
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], workspace: pl.Out[pl.Tensor],
+    indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_input: pl.Scalar[pl.INT64],
+    active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
+):
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def mhc_gate(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], moe_workspace: pl.InOut[pl.Tensor],
+    payload_offset: pl.constexpr, scale_offset: pl.constexpr,
+    gate_weight: pl.Tensor, bias: pl.Tensor, l2p: pl.Tensor, rc: pl.Tensor,
+    indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
+    experts: pl.constexpr, capacity: pl.constexpr,
+):
+    """Publish normalized rows and their selected routes using one workspace."""
+    rows = pl.tensor.dim(previous, 0)
+    mhc_size = (rows + 63) // 64 * 64 * 8 * (MIX_HC + 2)
+    gate_size = capacity * MEGA_GATE_MAX_SPLITS * ((experts + 15) // 16 * 16)
+    workspace = pl.create_tensor([pl.max(mhc_size, gate_size)], dtype=pl.FP32)
+    workers = pl.system.available_cluster_count()
+    with pl.spmd(workers, sync_start=True, name_hint="mhc_gate"):
+        _mhc_gate(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            gate_weight, bias, l2p, rc, moe_workspace, next_residual, next_pre_mix, next_post_mix,
+            next_residual_mix, normalized, workspace, indices, weights,
+            payload_offset, scale_offset, 1, active, table_offset, seed,
+        )
 
 
 @pl.jit.extern(
@@ -103,7 +211,7 @@ def _mega_mhc_moe(
     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
     post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
     scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
-    moe_workspace: pl.InOut[pld.DistributedTensor],
+    moe_workspace: pl.InOut[pl.Tensor],
     next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
     next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
     normalized: pl.Out[pl.Tensor],
@@ -120,7 +228,7 @@ def mega_mhc_moe(
     scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
     next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
     next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
-    normalized: pl.Out[pl.Tensor], moe_workspace: pl.InOut[pld.DistributedTensor],
+    normalized: pl.Out[pl.Tensor], moe_workspace: pl.InOut[pl.Tensor],
     payload_offset: pl.constexpr, scale_offset: pl.constexpr,
 ):
     """Write row-major MXFP8 directly into the symmetric MegaMoE input window."""
@@ -716,9 +824,8 @@ def _hc_pre_projection_aic(
         pl.store(output, [split * pitch + row, 0], partial_flat)
         pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 7, core_type=pl.KernelType.AIC)
         pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 7, core_type=pl.KernelType.AIC)
-        if work + workers < row_blocks * PROJECTION_SPLITS:
-            # Drain the L0/L1 consumers before the next work item reuses the ring.
-            pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
+        # Drain PIPE_FIX stores to GM before kernel exit and before reusing the L0/L1 ring.
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return partials
 
 
@@ -826,9 +933,8 @@ def _hc_pre_projection_aiv(
         pl.store(row_square, [split, real_row], squares)
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
-        if work + workers < row_blocks * PROJECTION_SPLITS:
-            # Drain V reads before MTE2 prefetches the next work item into the raw ring.
-            pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
+        # Drain PIPE_MTE3 stores to GM before kernel exit and before reusing the raw ring.
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIV)
     return squares
 
 
@@ -1159,31 +1265,177 @@ def l2_mega_mhc(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
-    next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
-    next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
-    next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
-    normalized: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
-    payload: pl.Out[pl.Tensor[[T_DYN, D], pl.FP8E4M3FN]],
-    scales: pl.Out[pl.Tensor[[D // 64, HC_SCALE_PITCH_DYN], pl.INT16]],
+    next_residual: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    normalized: pl.InOut[pl.Tensor[[T_DYN, D], pl.BF16]],
+    payload: pl.InOut[pl.Tensor[[T_DYN, D], pl.FP8E4M3FN]],
+    scales: pl.InOut[pl.Tensor[[D // 64, HC_SCALE_PITCH_DYN], pl.INT16]],
+    num_tokens: pl.Scalar[pl.INT32],
 ):
-    """Validate MegaMHC including its native MXFP8 outputs."""
+    """Validate MegaMHC including its native MXFP8 outputs and active-row clamping."""
     previous.bind_dynamic(0, T_DYN)
     scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
-    mega_mhc(
-        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
-        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-        normalized, payload, scales,
-    )
+    if num_tokens < 0:
+        mega_mhc(
+            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            normalized, payload, scales,
+        )
+    elif num_tokens > 0:
+        mega_mhc(
+            previous[:num_tokens, :], residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            normalized, payload, scales,
+        )
 
 
-def build_l2_mega_mhc_specs(batch: int = 33, sequence: int = 1):
+def build_l2_mega_mhc_specs(batch: int = 33, sequence: int = 1, active_rows: int = -1):
     """Build deterministic lazy-HC state and native activation fixtures."""
-    from golden import TensorSpec
+    from golden import ScalarSpec, TensorSpec
 
     rows = batch * sequence
     pitch = (rows + 3) // 4 * 4
+    generator = torch.Generator().manual_seed(33)
+    previous = torch.randn(rows, D, generator=generator).bfloat16()
+    residual = torch.randn(rows, HC_MULT, D, generator=generator).bfloat16()
+    function = torch.randn(MIX_HC, HC_DIM, generator=generator) * 0.002
+    payload_sentinel = torch.full((rows, D), 0x5A, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    return [
+        TensorSpec("previous", [rows, D], torch.bfloat16, init_value=previous),
+        TensorSpec("residual", [rows, HC_MULT, D], torch.bfloat16, init_value=residual),
+        TensorSpec("pre_mix", [rows, HC_MULT, 1], torch.float32, init_value=0.5),
+        TensorSpec("prev_post_mix", [rows, HC_MULT, 1], torch.float32, init_value=0.5),
+        TensorSpec("prev_residual_mix", [rows, HC_MULT, HC_MULT], torch.float32, init_value=0.25),
+        TensorSpec("hc_attn_fn", [MIX_HC, HC_DIM], torch.float32, init_value=function),
+        TensorSpec("hc_attn_scale", [3], torch.float32, init_value=0.1),
+        TensorSpec("hc_attn_base", [MIX_HC], torch.float32, init_value=0.0),
+        TensorSpec("attn_norm_weight", [D], torch.bfloat16, init_value=1.0),
+        TensorSpec("next_residual", [rows, HC_MULT, D], torch.bfloat16, init_value=-7.0),
+        TensorSpec("next_pre_mix", [rows, HC_MULT, 1], torch.float32, init_value=-7.0),
+        TensorSpec("next_post_mix", [rows, HC_MULT, 1], torch.float32, init_value=-7.0),
+        TensorSpec("next_residual_mix", [rows, HC_MULT, HC_MULT], torch.float32, init_value=-7.0),
+        TensorSpec("normalized", [rows, D], torch.bfloat16, init_value=-7.0),
+        TensorSpec("payload", [rows, D], torch.float8_e4m3fn, init_value=payload_sentinel),
+        TensorSpec("scales", [D // 64, pitch], torch.int16, init_value=0x5A5A),
+        ScalarSpec("num_tokens", torch.int32, active_rows, compile_runtime=True),
+    ]
+
+
+def _mega_mhc_active_count(inputs, total_rows: int) -> int:
+    requested = int(inputs.get("num_tokens", -1))
+    return total_rows if requested < 0 else min(requested, total_rows)
+
+
+def golden_l2_mega_mhc(tensors):
+    """Reference residual, mixes, normalization, and native MXFP8 activations."""
+    from quant import quantize_mxfp8_upward_reference
+
+    total_rows = tensors["previous"].shape[0]
+    active = _mega_mhc_active_count(tensors, total_rows)
+    if active == 0:
+        return
+    sliced = {
+        name: (value[:active] if isinstance(value, torch.Tensor) and name in {
+            "previous", "residual", "pre_mix", "prev_post_mix", "prev_residual_mix",
+            "next_residual", "next_pre_mix", "next_post_mix", "next_residual_mix",
+        } else value)
+        for name, value in tensors.items()
+    }
+    residual = golden_mega_mhc(sliced, ("hc_attn_fn", "hc_attn_scale", "hc_attn_base"))
+    normalized = golden_hc_head_norm(residual, sliced["pre_mix"].squeeze(-1), tensors["attn_norm_weight"])
+    tensors["normalized"][:active].copy_(normalized)
+    payload, scales = quantize_mxfp8_upward_reference(normalized)
+    tensors["payload"][:active].copy_(payload)
+    tensors["scales"][:, :active].copy_(scales.view(torch.int16).T)
+
+
+def compare_mega_mhc_payload(actual, expected, *, inputs=None, actual_outputs, **kwargs):
+    from quant import quantize_mxfp8_upward_reference
+
+    normalized = actual_outputs.get("normalized", actual_outputs.get("output"))
+    active = _mega_mhc_active_count(inputs or {}, normalized.shape[0])
+    if active > 0:
+        payload, _ = quantize_mxfp8_upward_reference(normalized[:active])
+        if not torch.equal(actual[:active].view(torch.uint8), payload.view(torch.uint8)):
+            return False, "MXFP8 payload from normalized"
+    if not torch.equal(actual[active:].view(torch.uint8), expected[active:].view(torch.uint8)):
+        return False, "Inactive MXFP8 payload rows modified"
+    return True, "MXFP8 payload from normalized"
+
+
+def compare_mega_mhc_scales(actual, expected, *, inputs=None, actual_outputs, **kwargs):
+    from quant import quantize_mxfp8_upward_reference
+
+    normalized = actual_outputs.get("normalized", actual_outputs.get("output"))
+    total_rows = normalized.shape[0]
+    expected_pitch = (total_rows + 3) // 4 * 4
+    if actual.shape[1] != expected_pitch:
+        return False, f"Expected scale pitch {expected_pitch}, got {actual.shape[1]}"
+    active = _mega_mhc_active_count(inputs or {}, total_rows)
+    if active > 0:
+        _, scales = quantize_mxfp8_upward_reference(normalized[:active])
+        if not torch.equal(actual[:, :active], scales.view(torch.int16).T):
+            return False, "Packed column-major MXFP8 scales"
+    aligned_active = (active + 3) // 4 * 4
+    if aligned_active < expected_pitch and not torch.equal(actual[:, aligned_active:], expected[:, aligned_active:]):
+        return False, "Inactive MXFP8 scale columns modified"
+    return True, "Packed column-major MXFP8 scales"
+
+
+_MHC_MOE_WINDOW_CAPACITY = 64
+_MHC_MOE_PAYLOAD_OFFSET = 512
+_MHC_MOE_SCALE_OFFSET = _MHC_MOE_PAYLOAD_OFFSET + _MHC_MOE_WINDOW_CAPACITY * D
+_MHC_MOE_WINDOW_BYTES = _MHC_MOE_SCALE_OFFSET + _MHC_MOE_WINDOW_CAPACITY * (D // 32)
+
+
+@pl.jit
+def l2_mega_mhc_moe(
+    previous: pl.Tensor[[T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16],
+    pre_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_post_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_attn_scale: pl.Tensor[[3], pl.FP32],
+    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
+    attn_norm_weight: pl.Tensor[[D], pl.BF16],
+    next_residual: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    normalized: pl.InOut[pl.Tensor[[T_DYN, D], pl.BF16]],
+    moe_workspace: pl.InOut[pl.Tensor[[_MHC_MOE_WINDOW_BYTES], pl.UINT8]],
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    """Validate MoE-window MegaMHC row-major outputs and active-row clamping."""
+    previous.bind_dynamic(0, T_DYN)
+    if num_tokens < 0:
+        mega_mhc_moe(
+            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            normalized, moe_workspace, _MHC_MOE_PAYLOAD_OFFSET, _MHC_MOE_SCALE_OFFSET,
+        )
+    elif num_tokens > 0:
+        mega_mhc_moe(
+            previous[:num_tokens, :], residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            normalized, moe_workspace, _MHC_MOE_PAYLOAD_OFFSET, _MHC_MOE_SCALE_OFFSET,
+        )
+
+
+def build_l2_mega_mhc_moe_specs(batch: int = 33, sequence: int = 1, active_rows: int = 16):
+    """Build single-device MoE-window MegaMHC fixtures with sentinel tails."""
+    from golden import ScalarSpec, TensorSpec
+
+    rows = batch * sequence
+    if rows > _MHC_MOE_WINDOW_CAPACITY:
+        raise ValueError(f"MoE MegaMHC test window supports up to {_MHC_MOE_WINDOW_CAPACITY} rows, got {rows}")
     generator = torch.Generator().manual_seed(33)
     previous = torch.randn(rows, D, generator=generator).bfloat16()
     residual = torch.randn(rows, HC_MULT, D, generator=generator).bfloat16()
@@ -1198,43 +1450,233 @@ def build_l2_mega_mhc_specs(batch: int = 33, sequence: int = 1):
         TensorSpec("hc_attn_scale", [3], torch.float32, init_value=0.1),
         TensorSpec("hc_attn_base", [MIX_HC], torch.float32, init_value=0.0),
         TensorSpec("attn_norm_weight", [D], torch.bfloat16, init_value=1.0),
-        TensorSpec("next_residual", [rows, HC_MULT, D], torch.bfloat16),
-        TensorSpec("next_pre_mix", [rows, HC_MULT, 1], torch.float32),
-        TensorSpec("next_post_mix", [rows, HC_MULT, 1], torch.float32),
-        TensorSpec("next_residual_mix", [rows, HC_MULT, HC_MULT], torch.float32),
-        TensorSpec("normalized", [rows, D], torch.bfloat16),
-        TensorSpec("payload", [rows, D], torch.float8_e4m3fn),
-        TensorSpec("scales", [D // 64, pitch], torch.int16),
+        TensorSpec("next_residual", [rows, HC_MULT, D], torch.bfloat16, init_value=-7.0),
+        TensorSpec("next_pre_mix", [rows, HC_MULT, 1], torch.float32, init_value=-7.0),
+        TensorSpec("next_post_mix", [rows, HC_MULT, 1], torch.float32, init_value=-7.0),
+        TensorSpec("next_residual_mix", [rows, HC_MULT, HC_MULT], torch.float32, init_value=-7.0),
+        TensorSpec("normalized", [rows, D], torch.bfloat16, init_value=-7.0),
+        TensorSpec("moe_workspace", [_MHC_MOE_WINDOW_BYTES], torch.uint8, init_value=0x5A),
+        ScalarSpec("num_tokens", torch.int32, active_rows, compile_runtime=True),
     ]
 
 
-def golden_l2_mega_mhc(tensors):
-    """Reference residual, mixes, normalization, and native MXFP8 activations."""
+def golden_l2_mega_mhc_moe(tensors):
+    """Reference active-row MoE-window MegaMHC outputs with sentinel inactive rows."""
     from quant import quantize_mxfp8_upward_reference
 
-    residual = golden_mega_mhc(tensors, ("hc_attn_fn", "hc_attn_scale", "hc_attn_base"))
-    normalized = golden_hc_head_norm(residual, tensors["pre_mix"].squeeze(-1), tensors["attn_norm_weight"])
-    tensors["normalized"].copy_(normalized)
+    total_rows = tensors["previous"].shape[0]
+    active = _mega_mhc_active_count(tensors, total_rows)
+    if active == 0:
+        return
+    sliced = {
+        name: (value[:active] if isinstance(value, torch.Tensor) and name in {
+            "previous", "residual", "pre_mix", "prev_post_mix", "prev_residual_mix",
+            "next_residual", "next_pre_mix", "next_post_mix", "next_residual_mix",
+        } else value)
+        for name, value in tensors.items()
+    }
+    residual = golden_mega_mhc(sliced, ("hc_attn_fn", "hc_attn_scale", "hc_attn_base"))
+    normalized = golden_hc_head_norm(residual, sliced["pre_mix"].squeeze(-1), tensors["attn_norm_weight"])
+    tensors["normalized"][:active].copy_(normalized)
     payload, scales = quantize_mxfp8_upward_reference(normalized)
-    tensors["payload"].copy_(payload)
-    tensors["scales"][:, :normalized.shape[0]].copy_(scales.view(torch.int16).T)
+    window = tensors["moe_workspace"]
+    window[_MHC_MOE_PAYLOAD_OFFSET : _MHC_MOE_PAYLOAD_OFFSET + active * D].copy_(payload.view(torch.uint8).reshape(-1))
+    window[_MHC_MOE_SCALE_OFFSET : _MHC_MOE_SCALE_OFFSET + active * (D // 32)].copy_(scales.view(torch.uint8).reshape(-1))
 
 
-def compare_mega_mhc_payload(actual, expected, *, actual_outputs, **kwargs):
+def compare_mega_mhc_moe_workspace(actual, expected, *, inputs=None, actual_outputs, **kwargs):
     from quant import quantize_mxfp8_upward_reference
 
-    normalized = actual_outputs.get("normalized", actual_outputs.get("output"))
-    payload, _ = quantize_mxfp8_upward_reference(normalized)
-    return torch.equal(actual.view(torch.uint8), payload.view(torch.uint8)), "MXFP8 payload from normalized"
+    normalized = actual_outputs["normalized"]
+    active = _mega_mhc_active_count(inputs or {}, normalized.shape[0])
+    payload_end = _MHC_MOE_PAYLOAD_OFFSET + active * D
+    scale_end = _MHC_MOE_SCALE_OFFSET + active * (D // 32)
+    if not torch.equal(actual[:_MHC_MOE_PAYLOAD_OFFSET], expected[:_MHC_MOE_PAYLOAD_OFFSET]):
+        return False, "MoE workspace header modified"
+    if active > 0:
+        payload, scales = quantize_mxfp8_upward_reference(normalized[:active])
+        if not torch.equal(actual[_MHC_MOE_PAYLOAD_OFFSET:payload_end], payload.view(torch.uint8).reshape(-1)):
+            return False, "Row-major MoE MXFP8 payload from normalized"
+        if not torch.equal(actual[_MHC_MOE_SCALE_OFFSET:scale_end], scales.view(torch.uint8).reshape(-1)):
+            return False, "Row-major MoE MXFP8 scales"
+    if not torch.equal(actual[payload_end:_MHC_MOE_SCALE_OFFSET], expected[payload_end:_MHC_MOE_SCALE_OFFSET]):
+        return False, "Inactive MoE MXFP8 payload rows modified"
+    if not torch.equal(actual[scale_end:], expected[scale_end:]):
+        return False, "Inactive MoE MXFP8 scale rows modified"
+    return True, "Row-major MoE MXFP8 window"
 
 
-def compare_mega_mhc_scales(actual, expected, *, actual_outputs, **kwargs):
-    from quant import quantize_mxfp8_upward_reference
+PROJECT_ROWS = 16
+_QUERY_COLS = M.num_attention_heads * M.head_dim
 
-    normalized = actual_outputs.get("normalized", actual_outputs.get("output"))
-    _, scales = quantize_mxfp8_upward_reference(normalized)
-    rows = normalized.shape[0]
-    return torch.equal(actual[:, :rows], scales.view(torch.int16).T), "Packed column-major MXFP8 scales"
+
+@pl.jit
+def _validate_mhc_project(
+    previous: pl.Tensor[[PROJECT_ROWS, D], pl.BF16],
+    residual: pl.Tensor[[PROJECT_ROWS, HC_MULT, D], pl.BF16],
+    pre_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32],
+    prev_post_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, HC_MULT], pl.FP32],
+    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_attn_scale: pl.Tensor[[3], pl.FP32],
+    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
+    attn_norm_weight: pl.Tensor[[D], pl.BF16],
+    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
+    kv_norm: pl.Tensor[[M.head_dim], pl.BF16],
+    rope: pl.Tensor[[PROJECT_ROWS, M.qk_rope_head_dim], pl.FP32],
+    positions: pl.Tensor[[PROJECT_ROWS], pl.INT32],
+    window_slots: pl.Tensor[[PROJECT_ROWS], pl.INT32],
+    window: pl.InOut[pl.Tensor[[1, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    next_residual: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, HC_MULT], pl.FP32]],
+    query: pl.Out[pl.Tensor[[PROJECT_ROWS, _QUERY_COLS], pl.BF16]],
+):
+    """Check the linked projection and the HC state used by the next FFN."""
+    norm = pl.create_tensor([PROJECT_ROWS, D], dtype=pl.BF16)
+    payload = pl.create_tensor([PROJECT_ROWS, D], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([D // 64, PROJECT_ROWS], dtype=pl.INT16)
+    mhc_project(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, norm, payload, scales,
+        wqkv, kv_norm, rope, positions, window_slots, window, query,
+    )
+    return window, next_residual, next_pre_mix, next_post_mix, next_residual_mix, query
+
+
+def build_mhc_project_specs():
+    from golden import TensorSpec
+    from qkv_proj_rope import zero_qkv_proj_weights
+
+    rows = PROJECT_ROWS
+    specs = build_l2_mega_mhc_specs(rows)
+    # Signed unit activations and one-hot projection rows make the
+    # intermediate BF16 rounding points exactly representable in MXFP8.
+    generator = torch.Generator().manual_seed(744)
+    signs = torch.randint(2, (rows, D), generator=generator).bfloat16() * 2 - 1
+    specs[0].init_value = signs
+    specs[1].init_value = 0.0
+    down = M.q_lora_rank + M.head_dim
+    packed = zero_qkv_proj_weights((NATIVE_WEIGHT_BYTES,))
+    down_values = packed[:down * D].reshape(down, D)
+    up_start = down * (D + D // 32)
+    up_values = packed[up_start:up_start + _QUERY_COLS * M.q_lora_rank].reshape(_QUERY_COLS, M.q_lora_rank)
+    for matrix, stride in ((down_values, 193), (up_values, 29)):
+        indices = torch.arange(matrix.shape[0])
+        matrix[indices, indices * stride % matrix.shape[1]] = 0x38  # E4M3 encoding of 1.
+    packed[-2 * M.q_lora_rank:].view(torch.bfloat16).fill_(0.5)
+    # Encode the position in exact quarter turns on different channel pairs.
+    half = M.qk_rope_head_dim // 2
+    turns = torch.arange(rows)[:, None] >> (torch.arange(half) % 4) & 1
+    angles = torch.cat((1 - turns, turns), dim=1).float()
+    positions = torch.randperm(rows, generator=generator, dtype=torch.int32)
+    return [
+        *specs[:9],
+        TensorSpec("wqkv", [NATIVE_WEIGHT_BYTES], torch.uint8, init_value=packed),
+        TensorSpec("kv_norm", [M.head_dim], torch.bfloat16, init_value=1.0),
+        TensorSpec("rope", list(angles.shape), torch.float32, init_value=angles),
+        TensorSpec("positions", [rows], torch.int32, init_value=positions),
+        TensorSpec("window_slots", [rows], torch.int32, init_value=torch.randperm(BLOCK_SIZE, generator=generator)[:rows].int()),
+        TensorSpec("window", [1, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], torch.uint8, init_value=0x5A),
+        *specs[9:13],
+        TensorSpec("query", [rows, _QUERY_COLS], torch.bfloat16),
+    ]
+
+
+def golden_mhc_project(tensors):
+    from qkv_proj_rope import golden_rope_tail
+    from quant import pack_quantized_cache, quantize_mxfp8_cache
+
+    state = golden_mega_mhc(tensors, ("hc_attn_fn", "hc_attn_scale", "hc_attn_base"))
+    normalized = golden_hc_head_norm(state, tensors["pre_mix"].squeeze(-1), tensors["attn_norm_weight"])
+    # Both projections gather signed unit channels. Only KV is rotated before caching.
+    latent = normalized[:, torch.arange(M.q_lora_rank) * 193 % D]
+    kv = normalized[:, (torch.arange(M.head_dim) + M.q_lora_rank) * 193 % D]
+    cos, sin = tensors["rope"][tensors["positions"].long()].chunk(2, dim=1)
+    kv = golden_rope_tail(kv, cos, sin)
+    tensors["window"][0, tensors["window_slots"].long(), 0] = pack_quantized_cache(*quantize_mxfp8_cache(kv))
+    tensors["query"].copy_(latent[:, torch.arange(_QUERY_COLS) * 29 % M.q_lora_rank])
+
+
+
+# The equivalent EP64 target routes over 48 experts with a shared bias.
+_GATE_ROWS = _MHC_MOE_WINDOW_CAPACITY
+_GATE_EXPERTS = M.n_routed_experts // 8
+_GATE_TOPK = M.num_experts_per_tok
+
+
+@pl.jit
+def _validate_mhc_gate(
+    previous: pl.Tensor[[_GATE_ROWS, D], pl.BF16],
+    residual: pl.Tensor[[_GATE_ROWS, HC_MULT, D], pl.BF16],
+    pre_mix: pl.Tensor[[_GATE_ROWS, HC_MULT, 1], pl.FP32],
+    prev_post_mix: pl.Tensor[[_GATE_ROWS, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[_GATE_ROWS, HC_MULT, HC_MULT], pl.FP32],
+    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_attn_scale: pl.Tensor[[3], pl.FP32],
+    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
+    attn_norm_weight: pl.Tensor[[D], pl.BF16],
+    gate_weight: pl.Tensor[[_GATE_EXPERTS, D], pl.BF16],
+    gate_bias: pl.Tensor[[1, _GATE_EXPERTS], pl.FP32],
+    l2p: pl.Tensor[[_GATE_EXPERTS, 2], pl.INT32],
+    counts: pl.Tensor[[_GATE_EXPERTS], pl.INT32],
+    next_residual: pl.InOut[pl.Tensor[[_GATE_ROWS, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.InOut[pl.Tensor[[_GATE_ROWS, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.InOut[pl.Tensor[[_GATE_ROWS, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.InOut[pl.Tensor[[_GATE_ROWS, HC_MULT, HC_MULT], pl.FP32]],
+    normalized: pl.InOut[pl.Tensor[[_GATE_ROWS, D], pl.BF16]],
+    moe_workspace: pl.InOut[pl.Tensor[[_MHC_MOE_WINDOW_BYTES], pl.UINT8]],
+    indices: pl.Out[pl.Tensor[[_GATE_ROWS, _GATE_TOPK], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[_GATE_ROWS, _GATE_TOPK], pl.FP32]],
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    """Check that the gate reads freshly normalized rows and clears its route tail."""
+    mhc_gate(
+        previous[:num_tokens, :], residual, pre_mix, prev_post_mix, prev_residual_mix,
+        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, moe_workspace,
+        _MHC_MOE_PAYLOAD_OFFSET, _MHC_MOE_SCALE_OFFSET,
+        gate_weight, gate_bias, l2p, counts, indices, weights, num_tokens, 0, 7, _GATE_EXPERTS, _GATE_ROWS,
+    )
+    return next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, moe_workspace, indices, weights
+
+
+def _mhc_gate_specs(active):
+    from golden import TensorSpec
+
+    specs = build_l2_mega_mhc_moe_specs(_GATE_ROWS, active_rows=active)
+    # Separate the winning scores so small BF16 differences do not change
+    # the rank order. The route weights still depend on the HC result.
+    matrix = torch.eye(_GATE_EXPERTS, D, dtype=torch.bfloat16) * 0.25
+    bias = torch.zeros(1, _GATE_EXPERTS)
+    bias[0, :_GATE_TOPK] = 8 * torch.arange(_GATE_TOPK, 0, -1)
+    replicas = torch.arange(2 * _GATE_EXPERTS, dtype=torch.int32).reshape(2, -1).T.contiguous()
+    return [
+        *specs[:9],
+        TensorSpec("gate_weight", [_GATE_EXPERTS, D], torch.bfloat16, init_value=matrix),
+        TensorSpec("gate_bias", [1, _GATE_EXPERTS], torch.float32, init_value=bias),
+        TensorSpec("l2p", [_GATE_EXPERTS, 2], torch.int32, init_value=replicas),
+        TensorSpec("counts", [_GATE_EXPERTS], torch.int32, init_value=2),
+        *specs[9:-1],
+        TensorSpec("indices", [_GATE_ROWS, _GATE_TOPK], torch.int32, init_value=-1),
+        TensorSpec("weights", [_GATE_ROWS, _GATE_TOPK], torch.float32, init_value=-1.0),
+        specs[-1],
+    ]
+
+
+def _golden_mhc_gate(tensors):
+    golden_l2_mega_mhc_moe(tensors)
+    active = int(tensors["num_tokens"])
+    logits = tensors["normalized"][:active].float() @ tensors["gate_weight"].float().T
+    scores = F.softplus(logits).sqrt()
+    chosen = torch.argsort(-(scores + tensors["gate_bias"]), dim=1, stable=True)[:, :_GATE_TOPK]
+    weights = scores.gather(1, chosen)
+    seed = torch.arange(active)[:, None] + 3 * torch.arange(_GATE_TOPK) + 7
+    replicas = seed % tensors["counts"][chosen]
+    tensors["indices"].zero_()[:active] = tensors["l2p"][chosen, replicas]
+    tensors["weights"].zero_()[:active] = weights / weights.sum(1, keepdim=True) * M.routed_scaling_factor
 
 
 @pl.jit
@@ -1445,22 +1887,96 @@ if __name__ == "__main__":
         if name == "head" and not explicit_shape and not args.golden_data and not args.runtime_dir:
             shapes = [(rows, 1) for rows in (8, 9, 33)]
         for batch, sequence in shapes:
-            print(f"[HC] {name} rows={batch * sequence}", flush=True)
-            result = run(
+            active_cases = (-1,)
+            if name == "megamhc" and not explicit_shape and not args.golden_data and not args.runtime_dir:
+                active_cases = (-1, 16)
+            for active_rows in active_cases:
+                label = f"rows={batch * sequence}" if active_rows < 0 else f"rows={active_rows}/{batch * sequence}"
+                print(f"[HC] {name} {label}", flush=True)
+                specs = (
+                    build_specs(batch, sequence, active_rows=active_rows)
+                    if name == "megamhc"
+                    else build_specs(batch, sequence)
+                )
+                result = run(
+                    a5_default_runtime="host_build_graph",
+                    fn=fn,
+                    specs=specs,
+                    golden_fn=golden_fn,
+                    config=config,
+                    rtol=1e-3,
+                    atol=1e-3,
+                    compare_fn=compare_fn,
+                    compile_only=args.compile_only,
+                    save_data=args.save_data,
+                    golden_data=args.golden_data,
+                    runtime_dir=args.runtime_dir,
+                )
+                if not result.passed:
+                    failures.append(f"{name}[{label}]: {result.error or 'validation failed'}")
+                if args.compile_only:
+                    break
+        if name == "megamhc" and not explicit_shape and not args.golden_data and not args.runtime_dir:
+            projection_checks = {
+                key: compare_fn[key] for key in ("next_residual", "next_pre_mix", "next_post_mix", "next_residual_mix")
+            }
+            print(f"[HC] mhc_project rows={PROJECT_ROWS}", flush=True)
+            projection = run(
                 a5_default_runtime="host_build_graph",
-                fn=fn,
-                specs=build_specs(batch, sequence),
-                golden_fn=golden_fn,
+                fn=_validate_mhc_project,
+                specs=build_mhc_project_specs(),
+                golden_fn=golden_mhc_project,
                 config=config,
                 rtol=1e-3,
                 atol=1e-3,
-                compare_fn=compare_fn,
+                compare_fn=projection_checks,
                 compile_only=args.compile_only,
                 save_data=args.save_data,
-                golden_data=args.golden_data,
-                runtime_dir=args.runtime_dir,
             )
-            if not result.passed:
-                failures.append(f"{name}[{batch * sequence}]: {result.error or 'validation failed'}")
+            if not projection.passed:
+                failures.append(f"mhc_project: {projection.error or 'validation failed'}")
+            moe_active = 16
+            print(f"[HC] megamhc_moe rows={moe_active}/{args.batch * args.sequence}", flush=True)
+            moe_compare = {
+                "next_residual": compare_fn["next_residual"],
+                "next_pre_mix": compare_fn["next_pre_mix"],
+                "next_post_mix": compare_fn["next_post_mix"],
+                "next_residual_mix": compare_fn["next_residual_mix"],
+                "normalized": compare_fn["normalized"],
+                "moe_workspace": compare_mega_mhc_moe_workspace,
+            }
+            moe_result = run(
+                a5_default_runtime="host_build_graph",
+                fn=l2_mega_mhc_moe,
+                specs=build_l2_mega_mhc_moe_specs(args.batch, args.sequence, active_rows=moe_active),
+                golden_fn=golden_l2_mega_mhc_moe,
+                config=config,
+                rtol=1e-3,
+                atol=1e-3,
+                compare_fn=moe_compare,
+                compile_only=args.compile_only,
+                save_data=args.save_data,
+            )
+            if not moe_result.passed:
+                failures.append(
+                    f"megamhc_moe[rows={moe_active}/{args.batch * args.sequence}]: "
+                    f"{moe_result.error or 'validation failed'}"
+                )
+            gate_active = _GATE_ROWS - 1
+            print(f"[HC] mhc_gate rows={gate_active}/{_GATE_ROWS}", flush=True)
+            gate_result = run(
+                a5_default_runtime="host_build_graph",
+                fn=_validate_mhc_gate,
+                specs=_mhc_gate_specs(gate_active),
+                golden_fn=_golden_mhc_gate,
+                config=config,
+                rtol=1e-3,
+                atol=1e-3,
+                compare_fn=moe_compare,
+                compile_only=args.compile_only,
+                save_data=args.save_data,
+            )
+            if not gate_result.passed:
+                failures.append(f"mhc_gate: {gate_result.error or 'validation failed'}")
     if failures:
         raise SystemExit("; ".join(failures))

@@ -10,31 +10,17 @@
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+
 from config import (
-    CMP_BLOCKS_DYN,
-    COMPRESSED_CACHE_GROUP,
-    LOCAL_T_DYN,
-    ORI_BLOCKS_DYN,
-    QA_KV_DTYPE,
-    T_DYN,
-    TP_SIZE,
-    WINDOW_CACHE_GROUP,
+    CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE,
+    WINDOW_CACHE_GROUP, FLASH as M,
 )
-from config import FLASH as M
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
-from o_proj import decode_o_proj_nz_from_attention as o_proj
-from o_proj import decode_tp_output_post
+from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
 from qkv_proj_rope import decode_qkv_proj_rope
 from sparse_attention import (
-    GATHER_WORKERS as GATHER_WORKER_TILE,
-)
-from sparse_attention import (
+    attend_decode_selected, gather_packed, GATHER_WORKERS as GATHER_WORKER_TILE, publish_window_row,
     WORKERS as ATTEND_WORKER_TILE,
-)
-from sparse_attention import (
-    attend_decode_selected,
-    gather_packed,
-    publish_window_row,
 )
 
 # model config
@@ -94,6 +80,7 @@ def make_decode_reuse(gather_name, *, return_pre):
         attention_epoch: pl.Scalar[pl.INT32],
         selected: pl.Tensor[[LOCAL_T_DYN, 640, HEAD_DIM], pl.BF16],
         indices: pl.Tensor[[LOCAL_T_DYN, 640], pl.INT32],
+        local_b4: pl.Scalar[pl.BOOL] = False,
     ):
         tokens = pl.tensor.dim(x_hc, 0)
         post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
@@ -126,13 +113,13 @@ def make_decode_reuse(gather_name, *, return_pre):
             x_hc, hc_attn_fn, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix,
             num_tokens,
         )
-        attn_out = pl.create_tensor([tokens, D], dtype=pl.BF16)
+        attn_out = pl.create_tensor([tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         o_proj(
             attended, wo_a, wo_b, rope_cos, rope_sin, attn_out, num_tokens,
         )
         decode_tp_output_post(
             attn_out, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
-            x_hc, post_mix, residual_mix, next_pre_mix, output, ffn_input,
+            x_hc, post_mix, residual_mix, next_pre_mix, output, ffn_input, local_b4,
         )
         if return_pre:
             return output, next_pre_mix
@@ -141,6 +128,4 @@ def make_decode_reuse(gather_name, *, return_pre):
 
 
 decode_c1a_reuse = make_decode_reuse("c1a_gather", return_pre=False)
-
-
 decode_c2a_reuse = make_decode_reuse("c2a_gather", return_pre=True)
