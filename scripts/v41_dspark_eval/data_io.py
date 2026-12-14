@@ -855,7 +855,7 @@ def _matches_checkpoint(manifest: dict[str, Any], model_dir: Path, identity: str
     return (
         compatible_sources(manifest.get("packer_pins"), "pypto_lib", "pypto_serving")
         and manifest.get("model_dir") == str(model_dir.resolve())
-        and manifest.get("checkpoint_identity", identity) == identity
+        and manifest.get("checkpoint_identity") == identity
     )
 
 
@@ -881,15 +881,10 @@ def validate_prepacked_model(prepacked_dir: Path, model_dir: Path, topo: ExpertT
     """Check both weight sources before serving or standalone DMA mapping."""
     topo = backing_topology(topo)
     identity = checkpoint_identity(model_dir)
-    for profile in (prepacked_dir / "shared_backbone", prepacked_dir / "routed" / topo.weight_profile):
-        manifest_path = profile / "manifest.json"
-        if not manifest_path.is_file():
-            raise FileNotFoundError(f"Missing weight profile {profile}. Run prepare without --skip-prepack.")
-        manifest = load_json(manifest_path)
-        if not _matches_checkpoint(manifest, model_dir, identity):
-            raise ValueError(f"Checkpoint or packer revision mismatch for {profile}. Run prepare with the selected pins.")
-        if profile.name == topo.weight_profile and not _matches_routed_profile(manifest, topo):
-            raise ValueError(f"Routed profile mismatch for {profile}. Run prepare --force.")
+    from scripts.v41_dspark_eval.weight_cache import validate_profile
+
+    for profile in (None, topo):
+        validate_profile(prepacked_dir, model_dir, identity, profile)
 
 
 def build_eplb_placement(
@@ -1783,7 +1778,9 @@ def open_safetensors_dict(path: Path) -> dict[str, torch.Tensor]:
 
 def read_safetensors_header(path: Path) -> tuple[int, dict[str, dict[str, Any]], dict[str, str]]:
     with path.open("rb") as f:
-        header_len = struct.unpack("<Q", f.read(8))[0]
+        header_len = int.from_bytes(f.read(8), "little")
+        if not 0 < header_len <= min(100_000_000, os.fstat(f.fileno()).st_size - 8):
+            raise ValueError(f"Invalid safetensors header length in {path}")
         header = json.loads(f.read(header_len).decode("utf-8"))
     meta = header.pop("__metadata__", {}) or {}
     f8 = json.loads(meta.get("float8_fields", "{}"))
@@ -2170,6 +2167,7 @@ def prepack_routed_profile(
     num_layers: int = 40,
     num_draft_layers: int = 3,
     force: bool = False,
+    reuse_ranks: frozenset[int] = frozenset(),
 ) -> Path:
     """Prepack rank-sharded gate + MegaMoE routed FP4 weights & scales for one (ep_mode, eplb) profile."""
     topo = backing_topology(topo)
@@ -2271,6 +2269,9 @@ def prepack_routed_profile(
 
     total_written = 0
     for rank in range(WORLD_SIZE):
+        # Only the transactional cache passes ranks checked against the same contract.
+        if rank in reuse_ranks:
+            continue
         rt0 = time.perf_counter()
         packing = LOG.text(
             f"R{rank} 路由专家打包，每层目标模型 {topo.target_local_physical_slots} 个槽位，"

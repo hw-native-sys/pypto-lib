@@ -298,10 +298,52 @@ in a fresh interpreter so that packing cannot change the serving topology.
 Old standalone artifacts lack the required source and toolchain identity.
 Rerun `prepare` to rebuild them. Use a separate `--artifacts-root` to preserve
 old builds. The suite validates the entry, compile options and build identity before reuse.
-Legacy weight manifests identify the checkpoint by path only. Use `prepare --force`
-to repack after replacing a checkpoint in place. Missing or invalid EPLB mappings
-are rejected at load time. Run `prepare` to restore missing tables or repack with
-`--force` if an existing table is invalid.
+
+### Shared packed weights
+
+By default, `prepare` and `run` share CPU-packed weights across work directories
+under `$XDG_CACHE_HOME/pypto-lib/v41_dspark_eval/weights` (usually
+`~/.cache/pypto-lib/v41_dspark_eval/weights`). Select a volume with enough
+space for about 330 GiB for the default profiles and temporary space for the
+profiles being rebuilt. Use a filesystem supporting hard links, atomic rename
+and advisory directory locks. To use a different location for all phases,
+set `--weight-cache-dir`, `paths.weight_cache_dir` in JSON or
+`V41_EVAL_WEIGHT_CACHE`, in that order of precedence.
+
+```bash
+export V41_EVAL_WEIGHT_CACHE=/large-volume/my-weights
+python "$EVAL" prepare --config eval_config.json --skip-compile
+python "$EVAL" doctor --config eval_config.json
+```
+
+Each checkpoint gets a directory keyed by its resolved path, configuration,
+tokenizer, index, and shard names, sizes and modification times. The shared
+backbone and each routed profile have separate compatibility checks. They
+cover the packing functions, relevant model layout sources, serving revision,
+layer counts, expert placement and file metadata. The suite checks tensor
+headers, offsets, lengths, file identities and EPLB tables on reuse. These
+checks avoid a full scan of the payload. Use `prepare --force` if you suspect
+silent storage corruption.
+
+After changing a pin, run `prepare` again. PyPTO and simpler changes alone
+allow weight reuse. A lib change affecting only the Engram packer rebuilds
+the backbone and keeps compatible experts. The generating pins stay in each
+profile manifest. Compiled programs, native extensions, snapshots and saved
+results retain their own compatibility checks.
+
+One writer per checkpoint builds a private generation and hard-links unchanged
+weight files. A missing or damaged expert shard is repaired individually.
+EPLB tables can be restored without repacking experts. A successful validation
+switches `current` atomically. Existing readers keep their generation until
+they finish. The next preparation reclaims unused generations, including
+interrupted builds.
+
+`--prepacked-dir` selects a standalone directory outside this mechanism.
+For existing installations, readers also fall back to `<workdir>/prepacked`
+if no shared cache was configured or prepared. Legacy manifests require a
+checkpoint fingerprint and matching original packer pins. Run `prepare`
+without `--prepacked-dir` to populate the shared cache. Use `--skip-prepack`
+to skip weight updates.
 
 ## Dump and replay a serving snapshot
 

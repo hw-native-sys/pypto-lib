@@ -1,0 +1,380 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Checkpoint-scoped, copy-on-write cache for the offline DSpark weight packs."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager
+import fcntl
+import hashlib
+import inspect
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import tempfile
+
+import torch
+
+from scripts.v41_dspark_eval import data_io as io
+from scripts.v41_dspark_eval.data_io import LOG, ExpertTopology
+from scripts.v41_dspark_eval.versions import pinned_sources
+
+
+_SHARED = ("heads_and_engram", "backbone_layers", "draft_shared")
+_GENERATION = ".generation-"
+_PACKERS = {
+    False: (io.prepack_shared_backbone, io._pack_target_engram_weights),
+    True: (io.prepack_routed_profile, io.build_eplb_placement, io.build_eplb_tables),
+}
+
+
+def cache_path(args, paths: dict, model_dir: Path, workdir: Path, *, writing: bool = False) -> Path:
+    """Keep explicit prepacked directories usable, including old work directories."""
+    direct = getattr(args, "prepacked_dir", None)
+    override = getattr(args, "weight_cache_dir", None)
+    if direct:
+        if override:
+            raise ValueError("Choose either --prepacked-dir or --weight-cache-dir")
+        directory = Path(direct).expanduser().absolute()
+        if writing and directory.resolve().name.startswith(_GENERATION):
+            raise ValueError("Use --weight-cache-dir to update managed weights")
+        return directory
+    configured = override or paths.get("weight_cache_dir") or os.getenv("V41_EVAL_WEIGHT_CACHE")
+    base = Path(os.getenv("XDG_CACHE_HOME") or "~/.cache") / "pypto-lib/v41_dspark_eval/weights"
+    root = Path(configured or base).expanduser().resolve()
+    current = root / io.checkpoint_identity(model_dir) / "current"
+    legacy = workdir / "prepacked"
+    if not writing and not configured and not current.exists() and (legacy / "shared_backbone/manifest.json").is_file():
+        return legacy
+    return current
+
+
+def logical_path(root: Path) -> Path:
+    """Identify the checkpoint in result fingerprints independently of unrelated profile additions."""
+    return root.parent / "current" if root.name.startswith(_GENERATION) else root
+
+
+def _contract(routed: bool) -> dict:
+    # PyPTO and simpler compile and upload these bytes. Neither packs them.
+    # Keep the serving pin as its packers may also run on a different host.
+    digest = hashlib.sha256()
+    for function in (io.write_safetensors_streaming, *_PACKERS[routed]):
+        digest.update(inspect.getsource(function).encode())
+    lib = io.repo_root() / "models/deepseek_v4_1_flash"
+    files = ("gate.py", "mega_moe.py") if routed else ("engram.py", "quant.py")
+    for name in ("config.py", *files):
+        digest.update(hashlib.sha256((lib / name).read_bytes()).digest())
+    # Bump the ABI for format changes outside the packers and model files above.
+    return dict(abi=1, layout=digest.hexdigest(), world_size=io.WORLD_SIZE, **pinned_sources("pypto_serving"))
+
+
+def _record(path: Path) -> dict:
+    """Check offsets and file identity without reading hundreds of GiB on each hit."""
+    stat = path.stat()
+    offset, header, f8 = io.read_safetensors_header(path)
+    end = 0
+    if not header or not isinstance(f8, dict) or not f8.keys() <= header.keys():
+        raise ValueError(f"Invalid tensor header in {path}")
+    for name, spec in sorted(header.items(), key=lambda pair: pair[1]["data_offsets"]):
+        dtype = io.safetensors_entry_dtype(name, spec, f8)
+        shape = spec["shape"]
+        if any(type(d) is not int or d < 0 for d in shape) or (name in f8 and spec["dtype"] != "U8"):
+            raise ValueError(f"Invalid tensor {name} in {path}")
+        size = math.prod(shape) * dtype.itemsize
+        if spec["data_offsets"] != [end, end + size]:
+            raise ValueError(f"Invalid offsets for {name} in {path}")
+        end += size
+    if offset + end != stat.st_size:
+        raise ValueError(f"Wrong file length for {path}")
+    layout = hashlib.sha256(json.dumps([header, f8], sort_keys=True).encode()).hexdigest()
+    return dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns, inode=stat.st_ino, device=stat.st_dev, layout=layout)
+
+
+def _directory(root: Path, topo: ExpertTopology | None) -> Path:
+    return root / "routed" / topo.weight_profile if topo else root / "shared_backbone"
+
+
+def _names(topo: ExpertTopology | None) -> list[str]:
+    stems = [f"rank{i}" for i in range(io.WORLD_SIZE)] if topo else _SHARED
+    return [name + ".safetensors" for name in stems]
+
+
+def _inspect(folder: Path, model_dir: Path, identity: str, topo: ExpertTopology | None,
+             *, legacy: bool = False) -> tuple[set[str], bool]:
+    """Return reusable shards and completeness. A contract miss invalidates all shards."""
+    try:
+        manifest = io.load_json(folder / "manifest.json")
+        if (not isinstance(manifest, dict) or manifest.get("model_dir") != str(model_dir.resolve())
+                or manifest.get("checkpoint_identity") != identity
+                or manifest.get("num_layers") != io.N_TARGET_LAYERS
+                or manifest.get("num_draft_layers") != io.N_DRAFT_LAYERS):
+            return set(), False
+        if topo:
+            if not io._matches_routed_profile(manifest, topo):
+                return set(), False
+        elif manifest.get("format") != "v41_dspark_shared_backbone_v1":
+            return set(), False
+        saved = manifest.get("cache")
+        if saved is None and legacy and io._matches_checkpoint(manifest, model_dir, identity):
+            records = None
+        else:
+            if not isinstance(saved, dict) or saved.get("contract") != _contract(bool(topo)):
+                return set(), False
+            records = saved["files"]
+            if not isinstance(records, dict):
+                return set(), False
+    except (OSError, ValueError, KeyError):
+        return set(), False
+
+    names = _names(topo)
+    valid = set()
+    layouts = set()
+    for name in names:
+        try:
+            record = _record(folder / name)
+            if records is None or record == records.get(name):
+                valid.add(name)
+                layouts.add(record["layout"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            continue
+    if topo and len(layouts) > 1:
+        return set(), False
+    complete = len(valid) == len(names)
+    if complete and topo and topo.eplb:
+        try:
+            io._load_eplb_tables(folder, topo)
+        except Exception as exc:
+            # torch.load may raise a variety of errors for interrupted writes.
+            LOG.detail("PREPACK", LOG.text("映射表校验失败  ", "Invalid EPLB tables  ") + str(exc))
+            complete = False
+    return valid, complete
+
+
+def validate_profile(root: Path, model_dir: Path, identity: str, topo: ExpertTopology | None) -> None:
+    folder = _directory(root, topo)
+    if not (folder / "manifest.json").is_file():
+        raise FileNotFoundError(f"Missing weight profile {folder}. Run prepare without --skip-prepack.")
+    _, ready = _inspect(folder, model_dir, identity, topo, legacy=not root.resolve().name.startswith(_GENERATION))
+    if not ready:
+        raise ValueError(f"Incompatible or incomplete weights in {folder}. Run prepare with the selected pins.")
+
+
+def _stamp(folder: Path, topo: ExpertTopology | None, contract: dict) -> None:
+    manifest = io.load_json(folder / "manifest.json")
+    manifest["cache"] = {
+        "contract": contract, "files": {name: _record(folder / name) for name in _names(topo)},
+        "producer": pinned_sources("pypto_lib", "pypto_serving", "pypto", "simpler"),
+    }
+    io.save_json(folder / "manifest.json", manifest)
+
+
+@contextmanager
+def _locked(directory: Path, operation: int):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, operation)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _retire(current: Path) -> None:
+    """Called under the writer lock. Readers pin their generation via a directory lock."""
+    active = current.resolve()
+    for path in current.parent.glob(_GENERATION + "*"):
+        if path != active and path.is_dir() and not path.is_symlink():
+            try:
+                with _locked(path, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                    shutil.rmtree(path)
+            except BlockingIOError:
+                pass
+
+
+@contextmanager
+def read_weights(current: Path):
+    """Keep the exact same tree available to all workers until their parent exits."""
+    while True:
+        root = current.resolve()
+        if not root.name.startswith(_GENERATION):
+            yield root
+            return
+        try:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            if current.resolve() == root:
+                raise
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            if current.resolve() == root and root.is_dir():
+                yield root
+                return
+        finally:
+            os.close(fd)
+
+
+def _copy_pack(src: str, dst: str) -> None:
+    # Large payloads are immutable. The writer replaces them with fresh inodes.
+    if src.endswith(".safetensors"):
+        os.link(src, dst)
+    else:
+        shutil.copy2(src, dst)
+
+
+def prepare_cached_weights(
+    model_dir: Path, current: Path, profiles: list[ExpertTopology], *,
+    force: bool = False, readers: ExitStack | None = None,
+) -> Path:
+    """Serialize builders per checkpoint and atomically publish complete generations."""
+    entry = current.parent
+    entry.mkdir(parents=True, exist_ok=True, mode=0o700)
+    t = LOG.text
+    LOG.info("PREPACK", t("核验共享权重缓存，同一模型的打包任务将排队。", "Checking shared weights. Concurrent builders wait here."))
+    with _locked(entry, fcntl.LOCK_EX):
+        if current.exists() and (not current.is_symlink() or current.resolve().parent != entry
+                                 or not current.resolve().name.startswith(_GENERATION)):
+            raise ValueError(f"Unexpected managed cache directory: {current}")
+        _update(model_dir, current, profiles, force)
+        # Pin run's selection before releasing the writer lock, including during compilation.
+        return readers.enter_context(read_weights(current)) if readers is not None else current
+
+
+def _update(model_dir: Path, current: Path, profiles: list[ExpertTopology], force: bool) -> None:
+    entry = current.parent
+    t = LOG.text
+    identity = io.checkpoint_identity(model_dir)
+    if identity != entry.name:
+        raise ValueError("Checkpoint changed before weight preparation")
+    _retire(current)
+    previous = current.resolve()
+    profiles = list(dict.fromkeys(io.backing_topology(topo) for topo in profiles))
+    pending = []
+    for topo in [None, *profiles]:
+        folder = _directory(previous, topo)
+        valid, ready = (set(), False) if force else _inspect(folder, model_dir, identity, topo)
+        if ready:
+            LOG.info("PREPACK", t("复用已核验的权重  ", "Reusing verified weights  ") + folder.name)
+        else:
+            pending.append((topo, valid, _contract(bool(topo))))
+    if not pending:
+        return
+
+    stage = Path(tempfile.mkdtemp(dir=entry, prefix=_GENERATION))
+    link = entry / ".next"
+    try:
+        if previous.is_dir():
+            shutil.copytree(previous, stage, copy_function=_copy_pack, dirs_exist_ok=True)
+        layers = dict(num_layers=io.N_TARGET_LAYERS, num_draft_layers=io.N_DRAFT_LAYERS)
+        for topo, valid, contract in pending:
+            folder = _directory(stage, topo)
+            LOG.info("PREPACK", t("生成或更新权重  ", "Building or refreshing weights  ") + folder.name)
+            if topo is None:
+                io.prepack_shared_backbone(model_dir, stage, force=True, **layers)
+            elif len(valid) == io.WORLD_SIZE:
+                LOG.info("PREPACK", t("单独恢复 EPLB 映射表", "Restoring only the EPLB tables"))
+                torch.save(io.build_eplb_tables(topo, **layers), folder / "eplb_tables.pt")
+            else:
+                reuse = frozenset(i for i, name in enumerate(_names(topo)) if name in valid)
+                if reuse:
+                    LOG.info("PREPACK", t("保留已核验的分片  ", "Keeping verified ranks  ") + str(sorted(reuse)))
+                io.prepack_routed_profile(model_dir, stage, topo, force=True, reuse_ranks=reuse, **layers)
+            _stamp(folder, topo, contract)
+        if identity != io.checkpoint_identity(model_dir):
+            raise ValueError("Checkpoint changed during weight preparation")
+        for topo in [None, *profiles]:
+            validate_profile(stage, model_dir, identity, topo)
+        link.unlink(missing_ok=True)
+        link.symlink_to(stage.name, target_is_directory=True)
+        link.replace(current)
+        LOG.info("PREPACK", t("共享权重缓存已更新  ", "Shared weights published  ") + str(current))
+    finally:
+        link.unlink(missing_ok=True)
+        _retire(current)
+
+
+def test_weight_cache() -> None:
+    """Exercise publication and repair with small CPU tensors, without a serving checkout."""
+    from contextlib import redirect_stdout
+    from dataclasses import asdict
+    from io import StringIO
+    from types import SimpleNamespace
+    from unittest import TestCase
+    from unittest.mock import patch
+
+    check = TestCase()
+    topo = io.resolve_expert_topology(64, True)
+    writes = []
+
+    def pack(model, stage, profile=None, *, force, reuse_ranks=(), **layers):
+        folder = _directory(stage, profile)
+        data = {"format": "v41_dspark_shared_backbone_v1"}
+        if profile:
+            data.update(asdict(profile), format="v41_dspark_routed_profile_v1", weight_profile=profile.weight_profile)
+            folder.mkdir(parents=True, exist_ok=True)
+            torch.save(io.build_eplb_tables(profile, **layers), folder / "eplb_tables.pt")
+        for i, name in enumerate(_names(profile)):
+            if i not in reuse_ranks:
+                writes.append(name)
+                io.write_safetensors_streaming(folder / name, {"v": torch.tensor([i])})
+        io.save_json(folder / "manifest.json", dict(
+            data, **layers, model_dir=str(model), checkpoint_identity=io.checkpoint_identity(model),
+        ))
+
+    with (
+        tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()), patch.dict(os.environ),
+        patch.object(io, "prepack_shared_backbone", pack), patch.object(io, "prepack_routed_profile", pack),
+    ):
+        root = Path(tmp).resolve()
+        model = root / "checkpoint"
+        model.mkdir()
+        args = SimpleNamespace(weight_cache_dir=root / "weights")
+        current = cache_path(args, {}, model, root / "first")
+        assert current == cache_path(args, {}, model, root / "second")
+        pins = pinned_sources("pypto_lib", "pypto", "simpler", "pypto_serving")
+        with ExitStack() as readers:
+            first = prepare_cached_weights(model, current, [topo], readers=readers)
+            assert writes == _names(None) + _names(topo)
+            writes.clear()
+            for name in ("pypto_lib", "pypto", "simpler"):
+                pins[name] = "1" * 40
+                os.environ["V41_EVAL_PINS"] = json.dumps(pins)
+                prepare_cached_weights(model, current, [topo])
+                io.validate_prepacked_model(first, model, topo)
+                assert not writes and current.resolve() == first
+            with patch.object(io, "prepack_routed_profile", side_effect=RuntimeError("interrupted")):
+                with check.assertRaisesRegex(RuntimeError, "interrupted"):
+                    prepare_cached_weights(model, current, [topo], force=True)
+            assert current.resolve() == first
+            io.validate_prepacked_model(first, model, topo)
+            pins["pypto_serving"] = "2" * 40
+            os.environ["V41_EVAL_PINS"] = json.dumps(pins)
+            with check.assertRaises(ValueError):
+                io.validate_prepacked_model(first, model, topo)
+            writes.clear()
+            prepare_cached_weights(model, current, [topo])
+            assert writes == _names(None) + _names(topo)
+            assert first != current.resolve() and first.is_dir()
+        folder = _directory(current, topo)
+        writes.clear()
+        (folder / "rank3.safetensors").write_bytes(b"truncated")
+        with check.assertRaises(ValueError):
+            io.validate_prepacked_model(current.resolve(), model, topo)
+        prepare_cached_weights(model, current, [topo])
+        assert not first.exists() and writes == ["rank3.safetensors"]
+        writes.clear()
+        (folder / "eplb_tables.pt").unlink()
+        prepare_cached_weights(model, current, [topo])
+        assert not writes
+        io.validate_prepacked_model(current.resolve(), model, topo)
+        (model / "config.json").write_text("{}")
+        assert cache_path(args, {}, model, root) != current
+        with check.assertRaises(ValueError):
+            io.validate_prepacked_model(current.resolve(), model, topo)

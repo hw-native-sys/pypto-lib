@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import csv
 import hashlib
 from dataclasses import asdict, replace
@@ -136,6 +136,7 @@ from scripts.v41_dspark_eval.serving_dump import (
 from scripts.v41_dspark_eval.versions import (
     ALIGNED_TEXT_PAIR, DEFAULT_PINS, active_versions, add_version_args, configure_versions, resolve_pins,
 )
+from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepare_cached_weights, read_weights
 
 REPORT_SCHEMA_VERSION = "v41_dspark_eval_report/v2"
 DEFAULT_PERF_EPLB = True
@@ -251,6 +252,7 @@ def default_config_template(
         "show_sample": None,
         "paths": {
             "log_dir": "",
+            "weight_cache_dir": "",
             "lib_dir": "",
             "pypto_src": os.environ.get("PYPTO_SRC", ""),
             "simpler_root": os.environ.get("SIMPLER_ROOT", ""),
@@ -3487,8 +3489,12 @@ l3_sample_decode._pypto_distributed_entry = True
     _test_routing()
     _test_shared_ep8_weights()
     LOG.info("SELFTEST", LOG.text("[通过 10/15] 专家布局、EP8 权重复用与受控接受数", "[PASS 10/15] EP8..64 placement, EP8 weight reuse and balanced acceptance"))
+    from scripts.v41_dspark_eval.weight_cache import test_weight_cache
+
     _test_runtime()
-    LOG.info("SELFTEST", LOG.text("[通过 11/15] 编译缓存与物理设备映射", "[PASS 11/15] Stale artifacts and physical device to rank mapping"))
+    test_weight_cache()
+    LOG.info("SELFTEST", LOG.text("[通过 11/15] 权重复用与修复、编译缓存与物理设备映射",
+                                  "[PASS 11/15] Weight reuse and repair, stale artifacts and physical device mapping"))
     from scripts.v41_dspark_eval.serving_dump import _test_custom_prompts
 
     _test_accuracy()
@@ -3748,6 +3754,7 @@ def _test_evaluation_pipeline() -> None:
                 cmd = sub.call_args.args[0]
                 assert "--ep8-perf" not in cmd and cmd[cmd.index("--output-dir") + 1] == str(snap)
                 assert cmd[2] == "dump" and cmd[cmd.index("--config") + 1] == str(wd / "config.json")
+                assert cmd[cmd.index("--prepacked-dir") + 1] == str(args.prepacked_dir)
                 assert cmd[cmd.index("--prompts-file") + 1] == str(prompts.resolve())
                 direct = parser.parse_args(["run", *common, "--skip-perf", "--skip-prepare", "--dump-if-missing",
                                             "--question-only", "--sample-question", "Test", "--verify-steps", "5"])
@@ -3781,7 +3788,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     })
     if not mdir.is_dir():
         LOG.info("WARNING", t("未找到本地模型权重。", "Checkpoint directory not found."))
-    prepacked_root = wd / "prepacked"
+    prepacked_root = args.prepacked_dir
+    LOG.info("ASSETS", t("权重目录  ", "Packed weights  ") + str(prepacked_root))
     ready = (prepacked_root / "shared_backbone/manifest.json").is_file()
     LOG.info("ASSETS", t("主干权重已打包", "Backbone packed") if ready else t("主干权重待打包", "Backbone not packed"))
     for manifest in sorted((prepacked_root / "routed").glob("*/manifest.json")):
@@ -3811,7 +3819,7 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
     )
     tpl["pins"] = resolve_pins(args, {})
     tpl["show_sample"] = getattr(args, "show_sample", None)
-    for field in ("lib_dir", "pypto_src", "simpler_root", "ptoas_root", "log_dir"):
+    for field in ("lib_dir", "pypto_src", "simpler_root", "ptoas_root", "log_dir", "weight_cache_dir"):
         if getattr(args, field, None):
             tpl["paths"][field] = str(getattr(args, field).resolve())
     save_json(out_path, tpl)
@@ -3820,7 +3828,7 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_prepare(args: argparse.Namespace) -> int:
+def _cmd_prepare(args: argparse.Namespace, *, readers: ExitStack | None = None) -> int:
     cfg_file = _load_optional_config(args.config)
     paths_cfg = cfg_file.get("paths", {})
     perf_cfg = cfg_file.get("perf", {})
@@ -3830,7 +3838,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
     sdir_raw = args.serving_dir or paths_cfg.get("serving_dir")
     sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
-    pp_dir = Path(args.prepacked_dir or (wd / "prepacked")).resolve()
+    pp_dir = cache_path(args, paths_cfg, mdir, wd, writing=not args.skip_prepack)
     art_root = Path(args.artifacts_root or (wd / "artifacts")).resolve()
 
     bootstrap_python_paths(serving_dir=sdir)
@@ -3855,10 +3863,14 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     if not args.skip_prepack:
         LOG.detail("PREPARE", t("核验共享主干和专家权重缓存，缺少的配置将重新打包。",
                                 "Checking backbone and expert caches. Missing profiles will be packed."))
-        prepack_shared_backbone(mdir, pp_dir, force=args.force)
-        for i, topo in enumerate(profiles.values(), 1):
-            LOG.detail("PREPACK", f"{i}/{len(profiles)}  ·  {topo.weight_profile}")
-            prepack_routed_profile(mdir, pp_dir, topo, force=args.force)
+        if args.prepacked_dir:
+            prepack_shared_backbone(mdir, pp_dir, force=args.force)
+            for topo in profiles.values():
+                prepack_routed_profile(mdir, pp_dir, topo, force=args.force)
+        else:
+            pp_dir = prepare_cached_weights(mdir, pp_dir, list(profiles.values()), force=args.force, readers=readers)
+        if readers is not None:
+            args.prepacked_dir = pp_dir
 
     if not args.skip_compile:
         for idx, case in enumerate(compile_cases.values(), 1):
@@ -3884,21 +3896,22 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         warm_files = engram_checkpoint_files(mdir)
         LOG.detail("WARMCACHE", t(f"已定位 {len(warm_files)} 个完整 Engram 权重文件。",
                                   f"Located {len(warm_files)} full Engram checkpoint files."))
-        shared_dir = pp_dir / "shared_backbone"
-        for fn in ("heads_and_engram.safetensors", "backbone_layers.safetensors", "draft_shared.safetensors"):
-            if (shared_dir / fn).is_file():
-                warm_files.append(shared_dir / fn)
-        for profile in profiles:
-            rdir = pp_dir / "routed" / profile
-            warm_files.extend(sorted(rdir.glob("rank*.safetensors")))
-        if not args.skip_accuracy or any(c.ep_mode != WORLD_SIZE for c in cases):
-            snap_dir = args.snapshot_dir or paths_cfg.get("snapshot_dir") or wd / "snapshots" / "full_128k_r1"
-            warm_files.extend(sorted((Path(snap_dir) / "pools").glob("*.lz4b")))
-        if any(c.ep_mode == WORLD_SIZE for c in cases):
-            warm_files.extend(sorted((_ep8_snapshot(args, cfg_file, wd) / "pools").glob("*.lz4b")))
-        LOG.detail("WARMCACHE", t(f"已定位 {len(warm_files)} 个文件，先读取缓存驻留率。",
-                                   f"Located {len(warm_files)} files. Checking page residency before reading."))
-        warm_page_cache(warm_files, label=t("权重与 KV 快照", "weights & KV snapshot files"))
+        with read_weights(pp_dir) as packed:
+            shared_dir = packed / "shared_backbone"
+            for fn in ("heads_and_engram.safetensors", "backbone_layers.safetensors", "draft_shared.safetensors"):
+                if (shared_dir / fn).is_file():
+                    warm_files.append(shared_dir / fn)
+            for profile in profiles:
+                rdir = packed / "routed" / profile
+                warm_files.extend(sorted(rdir.glob("rank*.safetensors")))
+            if not args.skip_accuracy or any(c.ep_mode != WORLD_SIZE for c in cases):
+                snap_dir = args.snapshot_dir or paths_cfg.get("snapshot_dir") or wd / "snapshots" / "full_128k_r1"
+                warm_files.extend(sorted((Path(snap_dir) / "pools").glob("*.lz4b")))
+            if any(c.ep_mode == WORLD_SIZE for c in cases):
+                warm_files.extend(sorted((_ep8_snapshot(args, cfg_file, wd) / "pools").glob("*.lz4b")))
+            LOG.detail("WARMCACHE", t(f"已定位 {len(warm_files)} 个文件，先读取缓存驻留率。",
+                                       f"Located {len(warm_files)} files. Checking page residency before reading."))
+            warm_page_cache(warm_files, label=t("权重与 KV 快照", "weights & KV snapshot files"))
 
     LOG.info("RESULT", t("离线准备完成", "Offline preparation completed"))
     return 0
@@ -3912,6 +3925,8 @@ def _run_dump_worker(
            "--model-dir", str(model_dir), "--workdir", str(workdir)]
     if args.config:
         cmd.extend(["--config", str(args.config.resolve())])
+    if args.prepacked_dir:
+        cmd.extend(["--prepacked-dir", str(args.prepacked_dir)])
     if serving_dir:
         cmd.extend(["--serving-dir", str(serving_dir)])
     env = dict(os.environ)
@@ -4043,9 +4058,9 @@ def _cmd_accuracy(args: argparse.Namespace) -> int:
     return 0 if res["passed"] else 1
 
 
-def _file_identity(path: Path) -> str:
+def _file_identity(path: Path, *, logical: Path | None = None) -> str:
     """Bind a result to input metadata and the generation of large payload files."""
-    digest = hashlib.sha256(str(path.resolve()).encode())
+    digest = hashlib.sha256(str(logical or path.resolve()).encode())
     for item in sorted(path.rglob("*")):
         if not item.is_file() or (item.name != "manifest.json" and item.suffix not in (".pt", ".safetensors", ".lz4b")):
             continue
@@ -4128,9 +4143,13 @@ def _cmd_perf(args: argparse.Namespace) -> int:
     if options["warmup"] < 0 or options["rounds"] <= 0:
         raise ValueError("warmup must be nonnegative and rounds must be positive")
     provenance = collect_environment_provenance(model_dir=mdir, workdir=wd, serving_dir=sdir)
+    # A new generation can add another EP profile without changing this sweep's inputs.
+    stable_root = logical_path(pp_dir)
     environment = {
         "checkpoint": checkpoint_identity(mdir),
-        "shared": _file_identity(pp_dir / "shared_backbone") if not args.synthetic_weights else None,
+        "shared": None if args.synthetic_weights else _file_identity(
+            pp_dir / "shared_backbone", logical=stable_root / "shared_backbone",
+        ),
         "build": suite_build_identity(),
         "versions": {k: v["requested"] for k, v in active_versions().items()},
         "suite": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob("*.py")},
@@ -4149,12 +4168,12 @@ def _cmd_perf(args: argparse.Namespace) -> int:
         input_identity = fingerprint(inputs)
         profile = backing_topology(case.expert_topology).weight_profile
         if not args.synthetic_weights and profile not in routed:
-            routed[profile] = _file_identity(pp_dir / "routed" / profile)
+            routed[profile] = _file_identity(pp_dir / "routed" / profile, logical=stable_root / "routed" / profile)
         artifact = art_root / case.artifact_case_key
         validate_artifact(artifact, case, optimize_host_orch=_option(args, perf, "optimize_host_orch", None))
         request = {**asdict(case), **options, "snapshot_dir": str(snap) if snap else None}
         key = {
-            **inputs, "request": request, "routed": routed.get(profile),
+            **inputs, "request": dict(request, prepacked_dir=str(stable_root)), "routed": routed.get(profile),
             "artifact": hashlib.sha256((artifact / "manifest.json").read_bytes()).hexdigest(),
         }
         identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
@@ -4229,6 +4248,11 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    with ExitStack() as stack:
+        return _run_with_weights(args, stack)
+
+
+def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
     """End-to-end orchestration: doctor -> prepare -> optional dump -> accuracy -> perf -> unified report."""
     cfg_file = _load_optional_config(args.config)
     paths_cfg = cfg_file.get("paths", {})
@@ -4297,10 +4321,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if args.verify_steps > recorded:
             raise ValueError("Snapshot has too few reference steps. Select a fresh --snapshot-dir.")
     if not args.skip_prepare:
-        _cmd_prepare(argparse.Namespace(
-            **vars(args), prepacked_dir=None, artifacts_root=None, skip_prepack=False, skip_compile=False,
+        prep = argparse.Namespace(
+            **vars(args), artifacts_root=None, skip_prepack=False, skip_compile=False,
             include_eplb_off=False, serving_precompile=False, prebuild_l2=True, warm_cache=False, force=False,
-        ))
+        )
+        _cmd_prepare(prep, readers=stack)
+        args.prepacked_dir = prep.prepacked_dir
+    else:
+        args.prepacked_dir = stack.enter_context(read_weights(cache_path(args, paths_cfg, mdir, wd)))
 
     def ensure_snapshot(path, expected, *, dedicated):
         require_trace = not dedicated and not args.skip_accuracy
@@ -4343,7 +4371,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                             "Starting accuracy checks with real weights and natural acceptance."))
         acc_res = run_accuracy_eval(
             snapshot_dir=snap_dir, device=device, model_dir=mdir, workdir=wd,
-            output_dir=run_out_dir / "accuracy",
+            output_dir=run_out_dir / "accuracy", prepacked_dir=args.prepacked_dir,
             lm_head_tp=acc_cfg.get("lm_head_tp"), engram_mode=args.engram_mode or acc_cfg.get("engram_mode"),
             max_steps=args.verify_steps if args.verify_steps is not None else acc_cfg.get("max_steps"),
             conf_atol=float(acc_cfg.get("conf_atol", 1e-4)),
@@ -4355,7 +4383,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         LOG.detail("RUN", t(f"进入性能阶段，准备 {len(cases)} 个用例。", f"Starting the performance sweep with {len(cases)} cases."))
         perf_out = run_out_dir / "perf"
         perf_ns = argparse.Namespace(
-            **vars(args), prepacked_dir=None, artifacts_root=None, synthetic_weights=False,
+            **vars(args), artifacts_root=None, synthetic_weights=False,
             synthetic_kv=False, zero_engram=False, start_pos=PERF_CONTEXT_TOKENS, no_report=True,
         )
         perf_ns.snapshot_dir = snap_dir
@@ -4598,6 +4626,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--config", type=Path, default=None)
     p_run.add_argument("--model-dir", type=Path, default=None)
     p_run.add_argument("--workdir", type=Path, default=None)
+    p_run.add_argument("--prepacked-dir", type=Path, default=None)
     p_run.add_argument("--serving-dir", type=Path, default=None)
     p_run.add_argument("--snapshot-dir", type=Path, default=None)
     p_run.add_argument("--prompts-file", type=Path, help=LOG.text("采集或核对快照的 UTF-8 请求文件，每行一个问题。",
@@ -4618,6 +4647,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--skip-perf", action="store_true")
     p_run.add_argument("--dump-if-missing", action="store_true")
     p_run.add_argument("--resume", action="store_true")
+    for command in (p_init, p_doc, p_prep, p_dump, p_acc, p_perf, p_run):
+        command.add_argument("--weight-cache-dir", type=Path, help=LOG.text(
+            "按 checkpoint 指纹共享的权重缓存根目录", "Shared weight cache root, indexed by checkpoint fingerprint",
+        ))
     for command in (p_prep, p_dump, p_perf, p_run):
         command.add_argument("--ep8-snapshot-dir", type=Path, help=LOG.text(
             "原生 EP8 性能快照目录", "Independent native EP8 performance snapshot directory",
@@ -4734,10 +4767,15 @@ def main(argv: list[str] | None = None) -> int:
                                 or default_workdir()).resolve()))
     records = active_versions()
     pair = records.get("pypto", {}).get("actual"), records.get("simpler", {}).get("native_commit")
-    if pair == ALIGNED_TEXT_PAIR:
-        with a5_kernel_alignment():
-            rc = int(args.func(args))
-    else:
+    with ExitStack() as stack:
+        if pair == ALIGNED_TEXT_PAIR:
+            stack.enter_context(a5_kernel_alignment())
+        if (args.command in ("doctor", "accuracy", "perf", "dump")
+                and not getattr(args, "synthetic_weights", False) and not getattr(args, "precompile_only", False)):
+            paths = config.get("paths", {})
+            mdir = Path(args.model_dir or paths.get("model_dir") or default_model_dir()).resolve()
+            wd = Path(args.workdir or paths.get("workdir") or default_workdir()).resolve()
+            args.prepacked_dir = stack.enter_context(read_weights(cache_path(args, paths, mdir, wd)))
         rc = int(args.func(args))
     if not worker and not rc:
         LOG.detail("RESULT", LOG.text("命令已结束", "Command finished") + f"  ·  {args.command}"
