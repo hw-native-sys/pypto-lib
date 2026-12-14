@@ -189,18 +189,19 @@ def mega_mhc(
     next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
     next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
     normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
-) -> None:
-    """Write lazy HC state, BF16 normalization, and native MXFP8 activations."""
+) -> pl.Scalar[pl.TASK_ID]:
+    """Publish lazy HC state, BF16 normalization and MXFP8 activations, returning the producer task."""
     rows = pl.tensor.dim(previous, 0)
     workspace_rows = (rows + 63) // 64 * 64
     workspace = pl.create_tensor([workspace_rows * 8 * (MIX_HC + 2)], dtype=pl.FP32)
     # FFTS notifications need all available clusters to participate.
     workers = pl.system.available_cluster_count()
-    with pl.spmd(workers, sync_start=True, name_hint="mega_mhc"):
+    with pl.spmd(workers, sync_start=True, name_hint="mega_mhc") as ready:
         _mega_mhc(
             previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
             next_residual, next_pre_mix, next_post_mix, next_residual_mix, payload, normalized, workspace, scales, 0, 0,
         )
+    return ready
 
 
 @pl.jit.extern(
