@@ -173,16 +173,24 @@ def test_gate_negative_tail_and_underflow():
 
 def test_gate_routing_ir():
     import pytest
+    from pypto import backend
     from pypto.debug import torch_codegen
 
     from .gate import gate_select_test, gate_test_inputs, golden_gate_select
 
+    previous_backend = backend.get_backend_type() if backend.is_backend_configured() else None
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend950)
     try:
         code = torch_codegen(gate_select_test.specialize())
     except ValueError as error:
         if "Unsupported op 'tile.mrgsort_format2'" not in str(error):
             raise
         pytest.skip("torch_codegen lacks tile.mrgsort_format2; gate.py runs the compiled A5 case")
+    finally:
+        backend.reset_for_testing()
+        if previous_backend is not None:
+            backend.set_backend_type(previous_backend)
     functions = {}
     exec(code, functions)
     tensors = {spec.name: spec.create_tensor() for spec in operator_specs(gate_select_test, gate_test_inputs())}

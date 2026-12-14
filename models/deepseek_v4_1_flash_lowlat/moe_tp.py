@@ -163,13 +163,13 @@ def moe_tp(
     else:
         hc_moe_norm(residual, pre_mix, norm, tokens, normalized, inv_rms, active_only=active_only)
         qkv_quant_into(normalized, tokens, x, backing)
-    shared_payload, shared_backing = shared_expert_activations(
-        x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
-    )
     active_experts = pl.create_tensor([1, slots], dtype=pl.INT32)
     coefficients = pl.create_tensor([slots, T_PAD], dtype=pl.FP32)
     count = pl.create_tensor([1], dtype=pl.INT32)
     route_and_compact(normalized, gate_w, bias, tokens, active_experts, coefficients, count, slots, experts, topk)
+    shared_payload, shared_backing = shared_expert_activations(
+        x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
+    )
     mixes = hc_linear(residual, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE)
     post = pl.create_tensor([T_PAD, HC_MULT], dtype=pl.FP32)
     comb = pl.create_tensor([T_PAD, HC_MULT, HC_MULT], dtype=pl.FP32)
