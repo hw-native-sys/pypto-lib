@@ -309,7 +309,14 @@ Run device commands with the eight physical IDs assigned by the host allocator.
 The following examples use `TASK_DEVICE` from that allocation. Keep preparation
 and report generation outside the allocation on shared hosts.
 
-Write one question per nonempty line to a UTF-8 file named `requests.txt`.
+The bundled [requests.txt](requests.txt) contains the eight Chinese questions
+used for the 128K accuracy check and the equivalent EP64 snapshot. From
+the repository root, set `dump.prompts_file` to
+`scripts/v41_dspark_eval/requests.txt` or pass the path as shown below.
+Keep the file unchanged when reusing the snapshot. The suite checks its
+SHA-256 digest.
+
+For custom inputs, write one question per nonempty line to a UTF-8 file.
 Choose up to eight questions for the default one request per rank. With fewer
 questions the assignment cycles across requests. Each question appears once
 at the end of its own context, after a deterministic background. Empty files
@@ -321,8 +328,8 @@ The file and `--sample-question` are mutually exclusive.
 ```bash
 SNAP="$EVAL_WORKDIR/snapshots/full_128k_r1"
 python "$EVAL" dump -d "$TASK_DEVICE" --config eval_config.json --output-dir "$SNAP" \
-  --prompts-file requests.txt
-python "$EVAL" accuracy -d "$TASK_DEVICE" --config eval_config.json --snapshot-dir "$SNAP"
+  --prompts-file scripts/v41_dspark_eval/requests.txt --verify-steps 40
+python "$EVAL" accuracy -d "$TASK_DEVICE" --config eval_config.json --snapshot-dir "$SNAP" --max-steps 40
 python "$EVAL" perf -d "$TASK_DEVICE" --config eval_config.json --snapshot-dir "$SNAP" \
   --output-dir "$EVAL_WORKDIR/results/perf" --resume
 ```
